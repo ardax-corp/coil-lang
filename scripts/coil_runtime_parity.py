@@ -4,10 +4,10 @@
 Each program is packaged (`coil package`, with its `test`s, when it has no
 `main`) and run, and `coil --engine wasm FILE` runs it too: stdout, stderr and
 the exit status must match. A program that needs what the wasm engine lacks
-(a `// @needs` line), or that takes that engine too long, is
-compared with `coil FILE`. A program the runtime refuses for a missing body is
-counted, with what it needs. Give the roots and grants the programs need after
-`--`:
+(a `// @needs` line), or that takes that engine too long or more stack than it
+has, is compared with `coil FILE`. A program the runtime refuses for a missing
+body is counted, with what it needs. Give the roots and grants the programs
+need after `--`:
 
     scripts/coil_runtime_parity.py target/release/coil tests examples -- \\
         -A --root examples/src --root ../coil-stdlib/src
@@ -67,6 +67,8 @@ DIRECTIVE = re.compile(r"^//\s*@([A-Za-z0-9_-]+):?\s?(.*)$")
 # (`missing_platform_feature` in `coil-test/src/runner.rs`). `cwd`, a working
 # directory with a path of its own, is a need only this script knows.
 NEEDS = {"threads", "word64", "sockets", "symlinks", "ffi", "processes", "deep-stack", "cwd", *(["unix"] if os.name == "posix" else [])}
+# The wasm engine's stack is smaller than native code's, most of all on Windows.
+OVERFLOW = b"panic: stack overflow: "
 EXE = ".exe" if os.name == "nt" else ""
 
 
@@ -214,7 +216,7 @@ def observe(coil, file, head, extra, timeout, cross):
         for args, given in runs(head.get("run", [])):
             given["dir"] = os.path.join(tmp, "work") if "run" in head else None
             ends = [once(app, args, given, timeout) for _, app in apps]
-            if ends[0] is None and apps[0] is engine:
+            if apps[0] is engine and (ends[0] is None or OVERFLOW in ends[0]["stderr"]):
                 apps[0] = jit
                 ends[0] = once(jit[1], args, given, timeout)
             told = f"with {args}: " if args else ""
