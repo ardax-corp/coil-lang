@@ -102,7 +102,15 @@ fn run(compiled: Compiled, pipeline: &Pipeline, entry: Option<&Path>) -> Run {
     let dir = entry.and_then(Path::parent).map_or_else(std::env::temp_dir, Path::to_path_buf);
     let file = dir.join(format!(".coil_pipeline_{}_{}.ccoil", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     std::fs::write(&file, &bytes).expect("write the archive");
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_coil")).arg("run").arg(&file).output();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_coil"));
+    cmd.arg("run");
+    for (stem, _) in pipeline.extra_dload_grants() {
+        cmd.args(["--allow-dload", stem, "--dload-trusted", stem]);
+    }
+    for dir in pipeline.ffi_search_path_bufs() {
+        cmd.arg("--ffi-search-path").arg(dir);
+    }
+    let out = cmd.arg(&file).output();
     let _ = std::fs::remove_file(&file);
     let out = out.expect("coil run");
     let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).expect("captured output should be valid UTF-8");
@@ -122,9 +130,10 @@ fn run_each_case<'a>(compiled: Compiled, pipeline: &Pipeline, cases: &'a [(Strin
         .iter()
         .enumerate()
         .map(|(i, (name, _))| {
-            let to = (Printed::default(), Printed::default());
-            let ended = runner.run(Some(i), vec!["case".to_string()], Some(to), None).expect("a run");
-            (name.as_str(), ended.status == 0)
+            let out = Printed::default();
+            let ended = runner.run(Some(i), vec!["case".to_string()], Some((out.clone(), Printed::default())), None).expect("a run");
+            let raised = String::from_utf8_lossy(&out.take()).contains(compiler::TEST_CASE_ERR);
+            (name.as_str(), ended.status == 0 && !raised)
         })
         .collect()
 }
@@ -908,7 +917,7 @@ fn main() {
     .expect("panic example should compile");
     let run = run(compiled, &pipeline, None);
     assert!(run.panicked, "expected language-level panic");
-    assert_eq!(run.output, "panic: boom");
+    assert_eq!(run.output, "panic: boom\n");
 }
 
 #[test]
@@ -926,20 +935,8 @@ fn main() {
     let run = run(compiled, &pipeline, None);
     // An `Err` that ends `main` is not silent (#1353).
     assert!(run.panicked, "an Err returned from main fails the program");
-    assert_eq!(run.output, "panic: main returned Err(boom)");
+    assert_eq!(run.output, "panic: main returned Err(boom)\n");
 }
-
-
-
-
-
-
-
-
-
-
-
-
 
 /// How many dictionaries the program's one `PolyFnCapture` holds, past
 /// the shared entry's `kinds` word it captures last (#2506).
@@ -1052,8 +1049,6 @@ use string::{format, to_bytes};
     assert_eq!(output, "8");
 }
 
-
-
 #[test]
 fn compile_test_emits_nothing_when_checker_rejects() {
     let mut pipeline = compiler::Pipeline::new();
@@ -1072,20 +1067,6 @@ fn main() {
     );
     assert!(compiled.constants.is_empty());
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 #[cfg(unix)]
 fn ensure_ffi_libsum_built() -> std::path::PathBuf {
@@ -1671,13 +1652,6 @@ fn pipeline_gate_first_party_allow_plus_trusted_skips_hash() {
     }
 }
 
-
-
-
-
-
-
-
 #[cfg(unix)]
 fn run_ffi_example_with_lib(path: &str, lib_path: &std::path::Path) -> String {
     ensure_ffi_libsum_built();
@@ -1815,9 +1789,6 @@ fn example_ffi_varargs_prints_each_sum() {
     assert_eq!(output, "60 91.0 30.0 55.0 144.0 31.0 3.0");
 }
 
-
-
-
 #[test]
 fn example_perf_mandelbrot_ipa_emits_chunk_worker() {
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -1831,9 +1802,6 @@ fn example_perf_mandelbrot_ipa_emits_chunk_worker() {
     let output = run_compiled(compiled, &pipeline, Some(full.as_path()));
     assert_eq!(output, "625885");
 }
-
-
-
 
 /// Err arm in a binding match must still panic with the literal message.
 #[test]
@@ -1856,7 +1824,7 @@ fn main() {
     .expect("compile");
     let run = run(compiled, &pipeline, None);
     assert!(run.panicked, "expected language-level panic on Err");
-    assert_eq!(run.output, "panic: accept");
+    assert_eq!(run.output, "panic: accept\n");
 }
 
 
@@ -1928,7 +1896,7 @@ test("all ran") {
     let Run { output, panicked } = run(compiled, &pipeline, None);
     assert!(panicked, "virtual main must panic when a case fails");
     assert_eq!(
-        output, "> Test \"first fails\" failed\n> Test \"returns Err\" failed\npanic: tests failed",
+        output, "> Test \"first fails\" failed\n> Test \"returns Err\" failed\npanic: tests failed\n",
         "got {output:?}"
     );
 }
@@ -1962,6 +1930,7 @@ test("fails") {
 fn harness_isolated_case_continues_after_soft_fail() {
     let mut pipeline = test_pipeline();
     pipeline.set_include_tests(true);
+    pipeline.set_test_wrappers(true);
     let compiled = compile(
         &mut pipeline,
             r#"
@@ -1988,6 +1957,7 @@ test("c") { if !(1 + 1 == 2) { raise "assertion failed"; } }
 fn harness_isolated_case_continues_after_hard_panic() {
     let mut pipeline = test_pipeline();
     pipeline.set_include_tests(true);
+    pipeline.set_test_wrappers(true);
     let compiled = compile(
         &mut pipeline,
             r#"
@@ -2005,19 +1975,6 @@ test("after") { if !(true) { raise "assertion failed"; } }
     let results = run_each_case(compiled, &pipeline, &cases);
     assert_eq!(results, [("boom", false), ("after", true)]);
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 /// Disk-import rebind must not suppress explicit-capture checks for locals.
 #[test]
@@ -2050,10 +2007,6 @@ fn main() {
         pipeline.messages()
     );
 }
-
-
-
-
 
 #[test]
 fn production_compile_strips_harness_declarations() {
@@ -2089,23 +2042,6 @@ test("via block") { if !(true) { raise "assertion failed"; } }
     assert_eq!(pipeline.test_cases()[0].0, "via attr");
     assert_eq!(pipeline.test_cases()[1].0, "via block");
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 /// `if !done { break }` takes the break.
 #[test]
@@ -2149,13 +2085,6 @@ fn main() {
     // Heap reads, not literals: a constant compare would fold away.
     assert_eq!(run_example_src(src), "0");
 }
-
-
-
-
-
-
-
 
 /// A recursion whose leaves compare with a user `Lt` is not pure, so it
 /// gets no fork worker: the impl's static updates would be lost on worker
@@ -3589,18 +3518,6 @@ fn main() {
     assert_eq!(run_compiled(compiled, &pipeline, None), "2470");
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
 #[test]
 fn direct_class_field_access_avoids_temporary_object() {
     let src = r#"
@@ -4106,13 +4023,6 @@ fn main() {
     assert_eq!(out, "5");
 }
 
-
-
-
-
-
-
-
 #[test]
 fn thread_main_exits_without_join_still_runs_worker_recv() {
     // Regression: process exit used to kill workers still in `recv`, so
@@ -4169,21 +4079,6 @@ fn main() {
     assert_eq!(output, "leaf");
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 #[test]
 fn aggregate_float_negate_negates_as_float() {
     // Regression: float aggregate unary `-` must not negate as an int
@@ -4208,13 +4103,6 @@ fn main() {
     );
 }
 
-
-
-
-
-
-
-
 /// HostInvoke + virtual `env::args`: `?` yields argv; argv0 matches process.
 #[test]
 fn env_args_ok_has_argv0_via_host_invoke() {
@@ -4230,8 +4118,7 @@ fn main() {
 }
 "#,
     );
-    let expect = std::env::args().next().expect("process argv0");
-    assert_eq!(output, expect, "args()? argv0 must match process");
+    assert!(output.ends_with(".ccoil"), "the program is argv0: {output}");
 }
 
 /// HostInvoke + `match args()`: Ok arm binds a usable string vector.
@@ -4297,11 +4184,6 @@ fn language_default_features_are_empty() {
         "CI must not compile-gate a time cargo feature"
     );
 }
-
-
-
-
-
 
 /// #1558: `static const` still compiles for one release, with an E0129
 /// warning that says to write `const`; a `const` that does not fold has no
@@ -4485,10 +4367,6 @@ fn main() {
     );
 }
 
-
-
-
-
 /// `if (!c) { A } else { B }` inverts to `if (c) { B } else { A }`: the arms
 /// must not swap incorrectly.
 #[test]
@@ -4644,8 +4522,6 @@ fn main() {
         "expected unreachable-code warning to remain inspectable: {msgs:?}"
     );
 }
-
-
 
 /// COI-19: an `extern` block in an imported module, with a `Vec` allocation
 /// between two calls.

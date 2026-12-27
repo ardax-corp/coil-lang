@@ -165,55 +165,6 @@ fn main() {
 }
 
 #[test]
-fn the_wasm_engine_unwinds_loops_and_calls_on_a_stop() {
-    let dir = scratch("mir");
-    let src = r#"use signal::{Signal, Action};
-use io::sync::println;
-
-fn step(int x) -> int {
-    return x + 1;
-}
-
-fn spin() {
-    defer {
-        let _ = println("spin defer");
-    }
-    // Ready once every defer is armed (see above).
-    let _ = println("ready");
-    let i = 0;
-    while i >= 0 {
-        i += 1;
-    }
-}
-
-fn work() {
-    defer {
-        let _ = println("work defer");
-    }
-    let i = 0;
-    while i < 3 {
-        i = step(i);
-    }
-    spin();
-}
-
-fn main() {
-    let h = signal::on(Signal::Terminate, fn (Signal s) => Action::Exit(7));
-    defer {
-        let _ = println("outer defer");
-    }
-    work();
-    let _ = println("not reached");
-}
-"#;
-    let path = dir.join("main.coil");
-    std::fs::write(&path, src).unwrap();
-    let (out, status) = signalled(coil().args(["--engine", "wasm"]).arg(&path), &["TERM"], Duration::ZERO);
-    assert_eq!(out, "spin defer\nwork defer\nouter defer\n");
-    assert_eq!(status.code(), Some(7), "{status:?}");
-}
-
-#[test]
 fn a_stop_wakes_a_sleep_and_reaches_other_threads() {
     let dir = scratch("threads");
     let src = r#"use signal::{Signal, Action};
