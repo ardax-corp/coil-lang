@@ -8,6 +8,14 @@ runs both under Node's WASI and compares stdout and the exit code. A file both p
 refuse (FFI, sockets) is skipped. See docs/internals/wasm.md, "Compiled code".
 
     scripts/wasm_codegen_parity.py COIL RUNNER_WASM [--root DIR]... [PATH]...
+    scripts/wasm_codegen_parity.py COIL native [--root DIR]... [PATH]...
+
+With `native` for the runner, each file is packaged on the runtime written
+in Coil (`--runtime coil`) instead, and compared with the same program run
+natively (`coil --include-tests FILE`). A file whose `// @needs` names
+something WASI lacks is skipped, as `// @skip wasm-coil <why>` skips one;
+`// @xfail wasm-coil #issue` marks a filed difference. What packaging
+refuses is listed by reason, and counts for `--max-refused`.
 
 It also sums the bodies the wasm emitter refused (they run on the interpreter
 inside the package) and prints them grouped by reason; `--max-refused N` fails
@@ -41,9 +49,17 @@ def header(path):
     return lines
 
 
-def marked(lines, what):
-    pat = re.compile(rf"^// @{what} {re.escape(CELL)}\b")
+def marked(lines, what, cell=CELL):
+    pat = re.compile(rf"^// @{what} {re.escape(cell)}\b")
     return any(pat.match(line) for line in lines)
+
+
+# What a program on WASI does without (docs/internals/test-runner.md, `@needs`).
+LACKS = {"sockets", "symlinks", "ffi", "processes", "threads", "unix", "wasm"}
+
+
+def needs(lines):
+    return {w for line in lines if (m := re.match(r"^// @needs (.*)$", line)) for w in re.split(r"[\s,]+", m.group(1)) if w}
 
 
 def files(paths):
@@ -135,12 +151,41 @@ def main():
         detail = f"interpreted: exit {want[0]}, {want[1][-400:]!r}\ncompiled:    exit {got[0]}, {got[1][-400:]!r}"
         return "fail", src, detail, refused
 
+    def check_coil(index_src):
+        index, src = index_src
+        lines = header(src)
+        if marked(lines, "skip", "wasm-coil") or needs(lines) & LACKS:
+            return "skip", src, "", []
+        module = work / f"{index}.wasm"
+        flags = ["--include-tests", "-A", *roots]
+        try:
+            p = subprocess.run([str(args.coil), "package", *flags, "--target", "wasm32-wasip1", "--runtime", "coil", "-o", str(module), str(src)],
+                               env=env, capture_output=True, text=True, timeout=args.timeout, cwd=ROOT)
+            if p.returncode != 0:
+                gaps = [l.strip() for l in p.stderr.splitlines() if l.startswith("  ") and "help:" not in l]
+                if "cannot run on the runtime written in Coil" in p.stderr:
+                    return "refused", src, "", [(g, g) for g in gaps]
+                native = subprocess.run([str(args.coil), *flags, str(src)], env=env, capture_output=True, timeout=args.timeout, cwd=ROOT)
+                return ("skip", src, "", []) if native.returncode != 0 else ("fail", src, p.stderr[-800:], [])
+            n = subprocess.run([str(args.coil), *flags, str(src)], env=env, capture_output=True, timeout=args.timeout, cwd=ROOT)
+        except subprocess.TimeoutExpired as e:
+            return "fail", src, f"timed out: {e.cmd[:2]}", []
+        want = (n.returncode, n.stdout)
+        got = run(module)
+        module.unlink()
+        if marked(lines, "xfail", "wasm-coil"):
+            return ("xfail", src, "", []) if got != want else ("fail", src, "agrees, but is marked @xfail wasm-coil", [])
+        if got == want:
+            return "ok", src, "", []
+        return "fail", src, f"native: exit {want[0]}, {want[1][-400:]!r}\nwasm:   exit {got[0]}, {got[1][-400:]!r}", []
+
+    coil = str(args.runner) == "native"
     counts = {}
     failed = []
     reasons = {}
     refused_total = 0
     with cf.ThreadPoolExecutor(args.jobs) as ex:
-        for status, src, detail, refused in ex.map(check, enumerate(todo)):
+        for status, src, detail, refused in ex.map(check_coil if coil else check, enumerate(todo)):
             counts[status] = counts.get(status, 0) + 1
             refused_total += len(refused)
             for name, why in refused:
@@ -152,14 +197,14 @@ def main():
                 failed.append(rel)
                 print(f"FAIL {rel}\n  " + detail.replace("\n", "\n  "), flush=True)
     print(" ".join(f"{k} {v}" for k, v in sorted(counts.items())))
-    print(f"refused {refused_total} bodies (run on the interpreter)")
+    print(f"refused {refused_total} " + ("times (what the package lacks)" if coil else "bodies (run on the interpreter)"))
     for kind, (n, example) in sorted(reasons.items(), key=lambda kv: -kv[1][0])[: args.top]:
         print(f"  {n:6}  {kind}\n          e.g. {example}")
     if failed:
         print(f"{len(failed)} files differ:\n  " + "\n  ".join(failed))
     over = args.max_refused is not None and refused_total > args.max_refused
     if over:
-        print(f"{refused_total} refused bodies, more than --max-refused {args.max_refused}")
+        print(f"{refused_total} refused, more than --max-refused {args.max_refused}")
     sys.exit(1 if failed or over else 0)
 
 
