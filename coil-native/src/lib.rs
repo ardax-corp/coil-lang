@@ -1033,7 +1033,7 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     }
     for (gv, at) in blocks {
         let addr = b.ins().symbol_value(types::I64, gv);
-        b.ins().store(t, addr, cx, at as i32);
+        b.ins().store(t, addr, cx, at);
     }
     {
         // The entries, for calls of function values (`RT_ENTRIES`,
