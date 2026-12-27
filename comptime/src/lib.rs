@@ -1,34 +1,36 @@
 //! Compile-time execution of user macros and consts.
 //!
-//! [`IsolateMacroHost`] implements [`compiler::macros::MacroHost`]: each expansion
-//! entry runs with only pure host natives wired (see
-//! [`compiler::macros::native_allowed_at_compile_time`]), a step budget and
-//! a heap cap ([`ComptimeLimits`], `--comptime-steps` / `--comptime-mem`),
-//! so a macro cannot touch the outside world, hang the build or exhaust its
-//! memory.
+//! [`IsolateMacroHost`] implements [`compiler::macros::MacroHost`]: each
+//! expansion entry runs with only pure host natives and the IO it was
+//! granted ([`gate`]), a step budget and a heap cap ([`ComptimeLimits`],
+//! `--comptime-steps` / `--comptime-mem`), so a macro cannot touch the
+//! outside world, hang the build or exhaust its memory.
 //!
-//! A program's MIR runs on the interpreter (`coil-mir-interp`), over an
-//! [`Isolate`] that holds what a run needs (natives, statics, the heap).
+//! A program's MIR is compiled to WebAssembly together with the runtime
+//! written in Coil, and the module runs in the compiler on an engine of its
+//! own ([`eval`]). What a run may reach is that module's memory.
 //!
-//! Each thread keeps one isolate per expansion program, with the natives and
-//! the program loaded once (#1008). After a call that returns, the isolate
-//! is reset ([`Isolate::reset`]: statics and heap back to their initial
-//! state), so every call starts as on a fresh one. A call that panics, runs
-//! out of budget or aborts drops the isolate; the next call builds a new one.
+//! Each thread keeps one evaluator per expansion program (#1008). After a
+//! call its memory goes back to what it was before the first one, so every
+//! call starts as on a fresh one.
 
-mod io_gate;
+mod eval;
+mod gate;
+mod snapshot;
+mod view;
 
 use std::cell::RefCell;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
-use common::Value;
 use compiler::ComptimeLimits;
 use compiler::macros::{
     CompiledExpansion, ComptimeIo, ConstEval, ConstEvalError, ConstEvalOutcome, ConstRecord, FoldCall, FoldValue, MacroHost,
-    MacroRun, native_allowed_at_compile_time,
+    MacroRun,
 };
-use machine::native::NativeCode;
-use machine::{FfiError, HostClosureFn, Isolate, IsolateProgram, NativeFn, Object, SnapRoot};
+
+use eval::{Evaluator, Failure, Program};
+use gate::Printed;
+use snapshot::Root;
 
 /// Runs macros and consts in a sandbox.
 #[derive(Default)]
@@ -40,7 +42,7 @@ impl IsolateMacroHost {
     }
 }
 
-/// Make every pipeline created after this call run user macros on an isolate.
+/// Make every pipeline created after this call run user macros in a sandbox.
 pub fn install() {
     compiler::macros::install_default_host(IsolateMacroHost::shared());
 }
@@ -61,18 +63,22 @@ impl MacroHost for IsolateMacroHost {
         limits: &ComptimeLimits,
         io: &ComptimeIo,
     ) -> Vec<MacroRun> {
-        let outer = io_gate::set_active(Some(Arc::new(io.clone())));
+        let mut evaluator = match take_evaluator(program) {
+            Ok(e) => e,
+            Err(why) => return calls.iter().map(|_| (Err(why.clone()), Vec::new())).collect(),
+        };
+        let io = Arc::new(io.clone());
         let out = calls
             .iter()
             .map(|(entry, input)| {
-                io_gate::start_recording();
-                io_gate::start_clock(limits.timeout_secs);
-                let result = run_entry(program, *entry, input, limits)
-                    .and_then(|out| io_gate::clock_ran_out().map_or(Ok(out), Err));
-                (result, io_gate::take_recording())
+                evaluator.gate.begin(Some(Arc::clone(&io)), true, limits.timeout_secs);
+                let result = expand(&mut evaluator, *entry, input, limits);
+                let (accesses, late) = evaluator.gate.end();
+                evaluator.restore();
+                (result.and_then(|text| late.map_or(Ok(text), Err)), accesses)
             })
             .collect();
-        io_gate::set_active(outer);
+        keep_evaluator(program, evaluator);
         out
     }
 
@@ -84,248 +90,176 @@ impl MacroHost for IsolateMacroHost {
         limits: &ComptimeLimits,
         io: &[ComptimeIo],
     ) -> Result<ConstEvalOutcome, ConstEvalError> {
-        let captured = Captured::default();
-        let outer = machine::io::set_output_redirect(None);
-        let kinds = machine::swap_static_word_kinds(program.static_word_kinds.clone());
+        let entries: Vec<u32> = consts.iter().map(|c| c.entry).chain(folds.iter().map(|f| f.entry)).collect();
+        let evaluator = Program::of(program, Some(&entries)).and_then(Evaluator::new);
         let io: Vec<Arc<ComptimeIo>> = io.iter().cloned().map(Arc::new).collect();
-        let result = eval_in(program, consts, folds, limits, &io, &captured);
-        io_gate::set_active(None);
-        machine::swap_static_word_kinds(kinds);
-        machine::io::set_output_redirect(outer);
-        result
+        match evaluator {
+            Ok(evaluator) => Consts { evaluator, consts, limits, done: Vec::new(), skipped: Vec::new() }.eval(folds, &io),
+            Err(reason) => match consts.iter().position(|c| !c.silent) {
+                Some(index) => Err(ConstEvalError::Failed { index, reason }),
+                None => Ok(ConstEvalOutcome {
+                    skipped: (0..consts.len()).collect(),
+                    folded: vec![None; folds.len()],
+                    ..Default::default()
+                }),
+            },
+        }
     }
 }
 
-fn const_isolate(program: &CompiledExpansion, captured: &Captured) -> Box<Isolate> {
-    let mut isolate = new_isolate(program);
-    let _ = isolate.with_output(captured.clone());
-    isolate
+/// The initializers of a module being computed, each value in its slot.
+struct Consts<'a> {
+    evaluator: Evaluator,
+    consts: &'a [ConstEval],
+    limits: &'a ComptimeLimits,
+    /// Those computed, and those left to the program's startup.
+    done: Vec<usize>,
+    skipped: Vec<usize>,
 }
 
-fn snap_roots(isolate: &Isolate, consts: &[ConstEval], done: &[usize]) -> Vec<SnapRoot> {
-    done.iter()
-        .map(|&i| SnapRoot {
-            slot: consts[i].slot,
-            value: isolate.static_value(consts[i].slot).unwrap_or_default(),
-            kind: consts[i].kind,
-        })
-        .collect()
-}
-
-/// Run each initializer and keep its value in its slot, then snapshot them
-/// all, then run the folds. A silent item or fold that fails leaves the
-/// isolate in an unknown state, so the values computed so far move to a new one
-/// through a snapshot.
-fn eval_in(
-    program: &CompiledExpansion,
-    consts: &[ConstEval],
-    folds: &[FoldCall],
-    limits: &ComptimeLimits,
-    io: &[Arc<ComptimeIo>],
-    captured: &Captured,
-) -> Result<ConstEvalOutcome, ConstEvalError> {
-    let mut isolate = const_isolate(program, captured);
-    let mut done: Vec<usize> = Vec::new();
-    let mut skipped: Vec<usize> = Vec::new();
-    let mut silent_left = ComptimeLimits::SILENT_MODULE_STEPS;
-    let mut records = Vec::new();
-    for (index, c) in consts.iter().enumerate() {
-        if let Some(snapshot) = &c.cached {
-            for (slot, value) in isolate.heap_mut().restore_snapshot(snapshot) {
-                isolate.set_static(slot, value);
-            }
-            done.push(index);
-            continue;
-        }
-        let item_limits = if c.silent {
-            if silent_left == 0 {
-                skipped.push(index);
+impl Consts<'_> {
+    /// Run each initializer and keep its value in its slot, then snapshot
+    /// them all, then run the folds. A silent item or fold that fails leaves
+    /// the evaluator in an unknown state, so the values computed so far are
+    /// rebuilt in a fresh one from a snapshot.
+    fn eval(mut self, folds: &[FoldCall], io: &[Arc<ComptimeIo>]) -> Result<ConstEvalOutcome, ConstEvalError> {
+        let mut silent_left = ComptimeLimits::SILENT_MODULE_STEPS;
+        let mut records = Vec::new();
+        for (index, c) in self.consts.iter().enumerate() {
+            let failed = |reason| ConstEvalError::Failed { index, reason };
+            if let Some(snapshot) = &c.cached {
+                self.evaluator.rebuild(snapshot).map_err(failed)?;
+                self.done.push(index);
                 continue;
             }
-            ComptimeLimits {
-                steps: ComptimeLimits::SILENT_CALL_STEPS.min(silent_left),
-                ..*limits
+            let Some(limits) = self.item_limits(c.silent, silent_left) else {
+                self.skipped.push(index);
+                continue;
+            };
+            let e = &mut self.evaluator;
+            let grants = if c.silent { None } else { io.get(c.io as usize).cloned() };
+            e.gate.begin(grants, c.record, limits.timeout_secs);
+            let mut outcome = e.call(c.entry, &[], &limits);
+            let (accesses, late) = e.gate.end();
+            if c.silent {
+                silent_left = silent_left.saturating_sub(e.steps);
+            } else if outcome.is_ok() && let Some(late) = late {
+                // Past the clock, a result is an evaluation cut short.
+                outcome = Err(Failure::Because(late));
             }
-        } else {
-            *limits
-        };
-        captured.0.lock().expect("capture lock").clear();
-        io_gate::set_active(if c.silent { None } else { io.get(c.io as usize).cloned() });
-        if c.record {
-            io_gate::start_recording();
-        }
-        io_gate::start_clock(limits.timeout_secs);
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            call_limited(&mut isolate, c.entry, &[], &item_limits)
-        }));
-        io_gate::set_active(None);
-        let accesses = io_gate::take_recording();
-        if c.silent {
-            silent_left = silent_left.saturating_sub(isolate.steps_charged());
-        }
-        // Past the clock, a result is an evaluation cut short.
-        let outcome = match outcome {
-            Ok(Ok(_)) if !c.silent && let Some(msg) = io_gate::clock_ran_out() => Ok(Err(msg)),
-            other => other,
-        };
-        match outcome {
-            Ok(Ok(value)) => {
-                isolate.set_static(c.slot, value);
-                done.push(index);
-                if !accesses.is_empty() {
-                    let root = SnapRoot { slot: c.slot, value, kind: c.kind };
-                    // A value with no snapshot form fails the whole capture below.
-                    if let Ok(snapshot) = isolate.heap().capture_snapshot(&[root]) {
-                        records.push(ConstRecord { index, accesses, snapshot });
+            match outcome {
+                Ok(value) => {
+                    e.set_static(c.slot, value);
+                    self.done.push(index);
+                    if !accesses.is_empty() {
+                        let root = Root { slot: c.slot, value, kind: c.kind };
+                        // A value with no snapshot form fails the whole capture below.
+                        if let Ok(snapshot) = snapshot::capture(e, &[root]) {
+                            records.push(ConstRecord { index, accesses, snapshot });
+                        }
                     }
                 }
-            }
-            Ok(Err(_)) | Err(_) if c.silent => {
-                skipped.push(index);
-                isolate = rebuild(program, consts, &mut done, &mut skipped, isolate, captured)?;
-            }
-            Ok(Err(reason)) => {
-                let _ = isolate.restore_output();
-                return Err(ConstEvalError::Failed {
-                    index,
-                    reason: failure_reason(reason, captured),
-                });
-            }
-            Err(_) => {
-                return Err(ConstEvalError::Failed {
-                    index,
-                    reason: failure_reason("it aborted".to_string(), captured),
-                });
-            }
-        }
-    }
-    let snapshot = capture(&isolate, consts, &mut done, &mut skipped)?;
-    skipped.sort_unstable();
-    let mut folded = Vec::with_capacity(folds.len());
-    let mut over_budget = Vec::new();
-    for (index, f) in folds.iter().enumerate() {
-        if silent_left == 0 {
-            folded.push(None);
-            continue;
-        }
-        let item_limits = ComptimeLimits {
-            steps: ComptimeLimits::SILENT_CALL_STEPS.min(silent_left),
-            ..*limits
-        };
-        let started = std::time::Instant::now();
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let args: Vec<Value> = f
-                .args
-                .iter()
-                .map(|a| match a {
-                    FoldValue::Word(w) => Value::from(*w),
-                    FoldValue::Text(s) => {
-                        let s = isolate.heap_mut().intern(s.clone());
-                        Value::from(s.as_ptr() as *mut u8 as u64)
-                    }
-                })
-                .collect();
-            // The call borrows its string arguments: the fold owns them, and
-            // the string it hands back, until their text is read.
-            let texts: Vec<Value> = f.args.iter().zip(&args).filter(|(a, _)| matches!(a, FoldValue::Text(_))).map(|(_, v)| *v).collect();
-            for v in &texts {
-                isolate.heap_mut().rc_retain(*v);
-            }
-            let ret = call_limited(&mut isolate, f.entry, &args, &item_limits);
-            let out = ret.and_then(|ret| {
-                if !f.text {
-                    return Ok(FoldValue::Word(ret.bits()));
+                Err(_) if c.silent => {
+                    self.skipped.push(index);
+                    self.evaluator.settle();
+                    let snapshot = self.capture()?;
+                    self.evaluator.restore();
+                    self.evaluator.rebuild(&snapshot).map_err(failed)?;
                 }
-                let text = match isolate.heap().find_object_by_addr(ret.bits()) {
-                    Some(Object::String(s)) => Ok(FoldValue::Text(s.as_ref().data.to_string())),
-                    _ => Err("it did not return a string".to_string()),
-                };
-                isolate.heap_mut().rc_drop(ret);
-                text
-            });
-            for v in texts {
-                isolate.heap_mut().rc_drop(v);
+                Err(why) => return Err(failed(reason(why, &e.printed))),
             }
-            out
-        }));
-        silent_left = silent_left.saturating_sub(isolate.steps_charged());
-        if isolate.step_budget_exhausted() {
-            over_budget.push((index, started.elapsed().as_micros() as u64));
         }
-        match outcome {
-            Ok(Ok(value)) => folded.push(Some(value)),
-            _ => {
+        let snapshot = self.capture()?;
+        self.skipped.sort_unstable();
+        let mut folded = Vec::with_capacity(folds.len());
+        let mut over_budget = Vec::new();
+        for (index, f) in folds.iter().enumerate() {
+            let Some(limits) = self.item_limits(true, silent_left) else {
                 folded.push(None);
-                let _ = isolate.restore_output();
-                // What the call made before it stopped goes with the
-                // isolate: none of it is a leak (#3633).
-                isolate.heap_mut().rc_leaks_abandon();
-                isolate = restored_isolate(program, &snapshot, captured);
+                continue;
+            };
+            let e = &mut self.evaluator;
+            let started = std::time::Instant::now();
+            let value = fold(e, f, &limits);
+            silent_left = silent_left.saturating_sub(e.steps);
+            if e.over_budget {
+                over_budget.push((index, started.elapsed().as_micros() as u64));
+            }
+            if value.is_none() {
+                e.restore();
+                e.rebuild(&snapshot).map_err(|reason| ConstEvalError::Failed { index: 0, reason })?;
+            }
+            folded.push(value);
+        }
+        Ok(ConstEvalOutcome { snapshot, skipped: self.skipped, folded, over_budget, records })
+    }
+
+    /// The limits of an item, `None` for a silent one when what those have
+    /// together is spent.
+    fn item_limits(&self, silent: bool, silent_left: u64) -> Option<ComptimeLimits> {
+        let steps = ComptimeLimits::SILENT_CALL_STEPS.min(silent_left);
+        match silent {
+            false => Some(*self.limits),
+            true => (steps > 0).then_some(ComptimeLimits { steps, ..*self.limits }),
+        }
+    }
+
+    /// Snapshot the `done` items' values; a silent or `startup_ok` item whose
+    /// value has no snapshot form moves to `skipped`.
+    fn capture(&mut self) -> Result<common::HeapSnapshot, ConstEvalError> {
+        loop {
+            let root = |&i: &usize| {
+                let c = &self.consts[i];
+                Root { slot: c.slot, value: self.evaluator.static_word(c.slot), kind: c.kind }
+            };
+            let roots: Vec<Root> = self.done.iter().map(root).collect();
+            match snapshot::capture(&mut self.evaluator, &roots) {
+                Ok(snapshot) => return Ok(snapshot),
+                Err(mut e) => {
+                    let c = &self.consts[self.done[e.root]];
+                    if c.silent || c.startup_ok {
+                        self.skipped.push(self.done.remove(e.root));
+                    } else {
+                        e.root = self.done[e.root];
+                        return Err(ConstEvalError::Unsnapshottable(e));
+                    }
+                }
             }
         }
     }
-    let _ = isolate.restore_output();
-    Ok(ConstEvalOutcome {
-        snapshot,
-        skipped,
-        folded,
-        over_budget,
-        records,
-    })
 }
 
-/// A new isolate whose statics hold `snapshot`'s values.
-fn restored_isolate(program: &CompiledExpansion, snapshot: &common::HeapSnapshot, captured: &Captured) -> Box<Isolate> {
-    let mut isolate = const_isolate(program, captured);
-    for (slot, value) in isolate.heap_mut().restore_snapshot(snapshot) {
-        isolate.set_static(slot, value);
-    }
-    isolate
-}
-
-/// Snapshot the `done` items' values; a silent or `startup_ok` item whose
-/// value has no snapshot form moves to `skipped`.
-fn capture(
-    isolate: &Isolate,
-    consts: &[ConstEval],
-    done: &mut Vec<usize>,
-    skipped: &mut Vec<usize>,
-) -> Result<common::HeapSnapshot, ConstEvalError> {
-    loop {
-        match isolate.heap().capture_snapshot(&snap_roots(isolate, consts, done)) {
-            Ok(snapshot) => return Ok(snapshot),
-            Err(e) if consts[done[e.root]].silent || consts[done[e.root]].startup_ok => skipped.push(done.remove(e.root)),
-            Err(mut e) => {
-                e.root = done[e.root];
-                return Err(ConstEvalError::Unsnapshottable(e));
+/// The value of call `f`, or `None` when it fails.
+fn fold(e: &mut Evaluator, f: &FoldCall, limits: &ComptimeLimits) -> Option<FoldValue> {
+    // The call borrows its string arguments: they are dropped after it, and
+    // so is the string it hands back.
+    let mut args = Vec::with_capacity(f.args.len());
+    let mut texts = Vec::new();
+    for a in &f.args {
+        args.push(match a {
+            FoldValue::Word(w) => *w,
+            FoldValue::Text(s) => {
+                let s = e.string(s).ok()?;
+                texts.push(s);
+                s
             }
-        }
+        });
     }
+    let word = e.call(f.entry, &args, limits).ok()?;
+    let value = if f.text { FoldValue::Text(e.text(word)?) } else { FoldValue::Word(word) };
+    if f.text {
+        texts.push(word);
+    }
+    for t in texts {
+        e.drop_word(t);
+    }
+    Some(value)
 }
 
-/// A new isolate holding the values computed so far.
-fn rebuild(
-    program: &CompiledExpansion,
-    consts: &[ConstEval],
-    done: &mut Vec<usize>,
-    skipped: &mut Vec<usize>,
-    old: Box<Isolate>,
-    captured: &Captured,
-) -> Result<Box<Isolate>, ConstEvalError> {
-    let snapshot = capture(&old, consts, done, skipped);
-    let mut old = old;
-    let _ = old.restore_output();
-    // A silent item that failed part way: its objects go with the isolate.
-    old.heap_mut().rc_leaks_abandon();
-    drop(old);
-    Ok(restored_isolate(program, &snapshot?, captured))
-}
-
-/// The failure text: the run's own reason, else what the call printed.
 /// What the run printed before it stopped. A native the host refused says
 /// what to grant, and where in a library it was called does not help.
-fn printed_text(captured: &Captured) -> String {
-    let printed = String::from_utf8_lossy(&captured.0.lock().expect("capture lock")).trim().to_string();
+fn printed_text(printed: &Printed) -> String {
+    let printed = printed.text();
     let (first, rest) = printed.split_once('\n').unwrap_or((&printed, ""));
     match first.strip_prefix("panic: ") {
         Some(msg) if msg.contains(" while compiling") || msg.contains("`--comptime-") => {
@@ -336,222 +270,46 @@ fn printed_text(captured: &Captured) -> String {
     }
 }
 
-fn failure_reason(reason: String, captured: &Captured) -> String {
-    let printed = printed_text(captured);
-    match reason {
-        r if r.is_empty() && !printed.is_empty() => printed,
-        r if r.is_empty() => "it panicked".to_string(),
-        r if r == "it aborted" && !printed.is_empty() => printed,
-        r => r,
+/// The text of a failure: the run's own reason, else what it printed.
+fn reason(why: Failure, printed: &Printed) -> String {
+    let (otherwise, printed) = match why {
+        Failure::Because(why) => return why,
+        Failure::Panicked => ("it panicked", printed_text(printed)),
+        Failure::Aborted => ("it aborted", printed_text(printed)),
+    };
+    if printed.is_empty() { otherwise.to_string() } else { printed }
+}
+
+/// Call macro `entry` with its input: the text it returns.
+fn expand(e: &mut Evaluator, entry: u32, input: &str, limits: &ComptimeLimits) -> Result<String, String> {
+    let out = e.string(input).and_then(|input| e.call(entry, &[input], limits));
+    match out {
+        Ok(word) => e.text(word).ok_or_else(|| "it did not return a string".to_string()),
+        Err(why) => Err(reason(why, &e.printed)),
     }
 }
 
-/// A thread's isolate for one expansion program. Holding the MIR `Arc`
+/// A thread's evaluator for one expansion program. Holding the MIR `Arc`
 /// keeps the program alive, so its address never names another one.
-struct WarmIsolate {
+struct Warm {
     program: Arc<Vec<compiler::native_mir::NativeBody>>,
-    isolate: Box<Isolate>,
+    evaluator: Evaluator,
 }
 
 thread_local! {
-    static WARM: RefCell<Vec<WarmIsolate>> = const { RefCell::new(Vec::new()) };
+    static WARM: RefCell<Vec<Warm>> = const { RefCell::new(Vec::new()) };
 }
 
-/// This thread's isolate for `program`, or a new one with it loaded.
-fn take_isolate(program: &CompiledExpansion) -> Box<Isolate> {
+/// This thread's evaluator for `program`, or a new one.
+fn take_evaluator(program: &CompiledExpansion) -> Result<Evaluator, String> {
     let warm = WARM.with(|warm| {
         let mut warm = warm.borrow_mut();
         let at = warm.iter().position(|w| Arc::ptr_eq(&w.program, &program.mir))?;
-        Some(warm.swap_remove(at).isolate)
+        Some(warm.swap_remove(at).evaluator)
     });
-    warm.unwrap_or_else(|| new_isolate(program))
+    warm.map_or_else(|| Evaluator::new(Program::of(program, None)?), Ok)
 }
 
-fn keep_isolate(program: &CompiledExpansion, isolate: Box<Isolate>) {
-    WARM.with(|warm| {
-        warm.borrow_mut().push(WarmIsolate { program: program.mir.clone(), isolate });
-    });
-}
-
-fn new_isolate(program: &CompiledExpansion) -> Box<Isolate> {
-    let mut isolate = Box::new(Isolate::new(IsolateProgram {
-        constants: program.constants.clone(),
-        strings: program.strings.clone(),
-        debug: program.program_debug.clone(),
-        native: interpreted(program),
-        static_slots: program.static_slot_count,
-    }));
-    for native in sandbox_natives() {
-        isolate.register_native(native.clone());
-    }
-    // Every isolate's heap knows the classes' word kinds: a job of a
-    // parallel loop shares it and does not install them (#2908).
-    isolate.heap_mut().set_class_word_kinds(machine::class_kind_table(&program.class_word_kinds));
-    isolate
-}
-
-/// `program`'s MIR made runnable, once for every thread.
-fn interpreted(program: &CompiledExpansion) -> Arc<NativeCode> {
-    let code = program.runnable.get_or_init(|| {
-        let pcs = program.program_debug.fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
-        let prepared = coil_mir_interp::prepare(program.mir.to_vec(), &pcs);
-        let complete = prepared.refused.is_empty();
-        // SAFETY: the compiler injected the reserved memory modules
-        // into this expansion, independently of macro host permissions.
-        let code = unsafe { prepared.into_code(complete) };
-        Arc::new(code)
-    });
-    Arc::clone(code).downcast::<NativeCode>().expect("this host made it")
-}
-
-/// Standard host table with every impure native replaced by a stub that
-/// fails the macro. Ids stay in ABI order. Built once per process.
-fn sandbox_natives() -> &'static [Arc<dyn NativeFn>] {
-    static NATIVES: OnceLock<Vec<Arc<dyn NativeFn>>> = OnceLock::new();
-    NATIVES.get_or_init(build_sandbox_natives)
-}
-
-fn build_sandbox_natives() -> Vec<Arc<dyn NativeFn>> {
-    let mut names = Vec::new();
-    let natives = machine::build_standard_host_natives(|name, _| names.push(name.to_string()));
-    natives
-        .into_iter()
-        .zip(names)
-        .map(|(native, name)| {
-            if native_allowed_at_compile_time(&name) {
-                native
-            } else if name == common::THREAD_SPAWN_SHARED_NATIVE {
-                // Only auto-par calls it, and a failed spawn is its way out.
-                machine::host_natives::refused_spawn_shared()
-            } else if let Some(gated) = io_gate::gated(&name, native.clone()) {
-                gated
-            } else {
-                let sig = native.signature().clone();
-                Arc::new(HostClosureFn::new(sig, move |_heap, _args| {
-                    Err(FfiError::Panic(format!(
-                        "`{name}` is not available while compiling"
-                    )))
-                })) as Arc<dyn NativeFn>
-            }
-        })
-        .collect()
-}
-
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Captured {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("capture lock").extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn run_entry(program: &CompiledExpansion, entry: u32, input: &str, limits: &ComptimeLimits) -> Result<String, String> {
-    let mut isolate = take_isolate(program);
-    let captured = Captured::default();
-    // `with_output` installs a thread-local redirect pointing into the
-    // isolate; put the caller's back before it is dropped.
-    let outer = machine::io::set_output_redirect(None);
-    let kinds = machine::swap_static_word_kinds(program.static_word_kinds.clone());
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = isolate.with_output(captured.clone());
-        let result = call_entry(&mut isolate, entry, input, limits);
-        let _ = isolate.restore_output();
-        result
-    }));
-    machine::swap_static_word_kinds(kinds);
-    machine::io::set_output_redirect(outer);
-    // Only a call that returned leaves the isolate reusable; any other
-    // outcome drops it.
-    if matches!(outcome, Ok(Ok(_))) {
-        isolate.reset();
-        keep_isolate(program, isolate);
-    }
-    let printed = printed_text(&captured);
-    match outcome {
-        Ok(Ok(text)) => Ok(text),
-        Ok(Err(reason)) if reason.is_empty() => Err(if printed.is_empty() {
-            "it panicked".to_string()
-        } else {
-            printed
-        }),
-        Ok(Err(reason)) => Err(reason),
-        Err(_) => Err(if printed.is_empty() {
-            "it aborted".to_string()
-        } else {
-            printed
-        }),
-    }
-}
-
-fn call_entry(isolate: &mut Isolate, entry: u32, input: &str, limits: &ComptimeLimits) -> Result<String, String> {
-    let input = isolate.heap_mut().intern(input.to_string());
-    let arg = Value::from(input.as_ptr() as *mut u8 as u64);
-    // The host owns the input across the call and the result once it
-    // returns (reference counts): both are released when read.
-    isolate.heap_mut().rc_retain(arg);
-    let ret = call_limited(isolate, entry, &[arg], limits);
-    let text = ret.and_then(|ret| {
-        let text = match isolate.heap().find_object_by_addr(ret.bits()) {
-            Some(Object::String(s)) => Ok(s.as_ref().data.to_string()),
-            _ => Err("it did not return a string".to_string()),
-        };
-        isolate.heap_mut().rc_drop(ret);
-        text
-    });
-    isolate.heap_mut().rc_drop(arg);
-    text
-}
-
-/// Call `entry` within `limits`. An empty error is a plain panic (its
-/// message went to the run's output).
-fn call_limited(isolate: &mut Isolate, entry: u32, args: &[Value], limits: &ComptimeLimits) -> Result<Value, String> {
-    isolate.set_step_budget(Some(limits.steps));
-    isolate.set_heap_cap(Some(usize::try_from(limits.heap_bytes).unwrap_or(usize::MAX)));
-    let Some(ret) = isolate.call(entry, args) else {
-        return Err("the MIR interpreter cannot run a body it calls".to_string());
-    };
-    if isolate.step_budget_exhausted() {
-        return Err(format!(
-            "it ran too long: {} steps (loop iterations + calls) is the limit; \
-             is there an infinite loop? Raise it with `--comptime-steps N`",
-            limits.steps
-        ));
-    }
-    if isolate.heap_cap_exceeded() {
-        return Err(format!(
-            "it used too much memory: {} MiB of live objects is the limit; \
-             raise it with `--comptime-mem MIB`",
-            limits.heap_bytes >> 20
-        ));
-    }
-    if isolate.panicked() {
-        return Err(String::new());
-    }
-    Ok(ret)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Native code calls a direct function without the table's stub in the
-    /// way, unless the table lists none (`coil_native_host`): a refused or
-    /// gated native must not list one.
-    #[test]
-    fn a_native_the_sandbox_refuses_has_no_direct_function() {
-        let natives = sandbox_natives();
-        assert!(natives.len() > 100, "the whole host table");
-        for native in natives {
-            if !native_allowed_at_compile_time(native.name()) {
-                assert!(native.direct().is_none(), "`{}` can be called past the sandbox", native.name());
-                assert!(native.guarded_direct().is_none(), "`{}` can be called past the sandbox", native.name());
-            }
-        }
-    }
+fn keep_evaluator(program: &CompiledExpansion, evaluator: Evaluator) {
+    WARM.with(|warm| warm.borrow_mut().push(Warm { program: program.mir.clone(), evaluator }));
 }

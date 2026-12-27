@@ -1,112 +1,98 @@
-//! IO natives on the compile-time code, checked against the grants of the
-//! evaluation running ([`set_active`]): `--comptime-read` / `-write` /
-//! `-env` / `-net` for the module of the const, `comptime` expression or
-//! macro. With no grants active (silent folding, `static let`) every one
-//! of them fails the evaluation. While recording ([`start_recording`]),
-//! each granted call is noted for the result cache.
+//! What compile-time code may ask of the outside, checked against the
+//! grants of the evaluation running: `--comptime-read` / `-write` / `-env` /
+//! `-net` for the module of the const, `comptime` expression or macro. With
+//! no grants (silent folding, `static let`) every IO native fails the
+//! evaluation. While recording, each granted call is noted for the result
+//! cache.
+//!
+//! [`Gate`] is the host of an evaluator's instance: the program's calls of
+//! host natives come through one function of the module, before which
+//! [`Gate::enter`] is asked. What it lets through does its work in the
+//! runtime written in Coil, whose system calls are WASI's.
 
-use std::cell::{Cell, RefCell};
-use std::sync::Arc;
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use common::Value;
-use compiler::macros::{ComptimeAccess, ComptimeIo};
-use machine::{FfiError, Heap, HostClosureFn, NativeFn, Object};
+use coil_wasm_interp::{Enter, Host, Memory, Trap, Wasi};
+use compiler::ComptimeLimits;
+use compiler::macros::{ComptimeAccess, ComptimeIo, native_allowed_at_compile_time};
 
-thread_local! {
-    static ACTIVE: RefCell<Option<Arc<ComptimeIo>>> = const { RefCell::new(None) };
-    static RECORD: RefCell<Option<Vec<ComptimeAccess>>> = const { RefCell::new(None) };
-    static DEADLINE: Cell<Option<(Instant, u64)>> = const { Cell::new(None) };
+use crate::view::View;
+
+/// The functions of the module the gate stands before.
+#[derive(Clone, Copy)]
+pub enum Hook {
+    /// Every host native the program calls.
+    Native,
+    /// The runtime's calls of the system's sockets, which WASI has not.
+    Dial,
+    Shutdown,
+    Option,
+    PeerName,
+    OwnName,
 }
 
-/// Start the clock of one evaluation: its IO calls fail once `secs` pass.
-pub fn start_clock(secs: u64) {
-    DEADLINE.with(|d| d.set(Some((Instant::now() + Duration::from_secs(secs), secs))));
-}
+impl Hook {
+    /// Those besides [`Self::Native`], with the runtime's body of each.
+    pub const SOCKETS: [(Self, &'static str); 5] = [
+        (Self::Dial, "coil_rt::wasi_tcp_dial"),
+        (Self::Shutdown, "coil_rt::wasi_shutdown"),
+        (Self::Option, "coil_rt::wasi_setsockopt"),
+        (Self::PeerName, "coil_rt::wasi_getpeername"),
+        (Self::OwnName, "coil_rt::wasi_getsockname"),
+    ];
 
-/// Milliseconds one network wait may take now: at most
-/// [`compiler::ComptimeLimits::NET_OP_SECS`], and a little past the end of
-/// the clock, so a wait cut short by it ends the evaluation late
-/// ([`clock_ran_out`]).
-fn net_wait_ms() -> i64 {
-    let op = Duration::from_secs(compiler::ComptimeLimits::NET_OP_SECS);
-    let left = DEADLINE
-        .with(|d| d.get())
-        .map_or(op, |(end, _)| end.saturating_duration_since(Instant::now()) + Duration::from_millis(100));
-    op.min(left).as_millis().max(1) as i64
-}
-
-/// The error of an evaluation that is past its clock.
-pub fn clock_ran_out() -> Option<String> {
-    match DEADLINE.with(|d| d.get()) {
-        Some((end, secs)) if Instant::now() >= end => Some(format!(
-            "it ran out of time: an evaluation may take {secs} s (`--comptime-timeout SECS` raises it)"
-        )),
-        _ => None,
+    fn of(n: u32) -> Self {
+        Self::SOCKETS.iter().map(|s| s.0).find(|h| *h as u32 == n).unwrap_or(Self::Native)
     }
 }
 
-fn check_clock() -> Result<(), String> {
-    clock_ran_out().map_or(Ok(()), Err)
-}
+/// What the program printed.
+#[derive(Clone, Default)]
+pub struct Printed(Arc<Mutex<Vec<u8>>>);
 
-/// Note the IO this thread's compile-time code does from now on.
-pub fn start_recording() {
-    RECORD.with(|r| *r.borrow_mut() = Some(Vec::new()));
-}
-
-/// The IO noted since [`start_recording`], each once; stops recording.
-pub fn take_recording() -> Vec<ComptimeAccess> {
-    RECORD.with(|r| r.borrow_mut().take().unwrap_or_default())
-}
-
-fn recording() -> bool {
-    RECORD.with(|r| r.borrow().is_some())
-}
-
-fn note(access: ComptimeAccess) {
-    RECORD.with(|r| {
-        if let Some(list) = r.borrow_mut().as_mut()
-            && !list.contains(&access)
-        {
-            list.push(access);
-        }
-    });
-}
-
-/// A read of `path`, with what it sees before the native runs.
-fn note_read(path: &str) {
-    if !recording() {
-        return;
+impl Printed {
+    fn bytes(&self) -> std::sync::MutexGuard<'_, Vec<u8>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
-    let path = compiler::macros::absolute_path(std::path::Path::new(path));
-    let seen = RECORD.with(|r| {
-        r.borrow()
-            .iter()
-            .flatten()
-            .any(|a| matches!(a, ComptimeAccess::Read { path: p, .. } if *p == path))
-    });
-    if !seen {
-        let digest = compiler::comptime_cache::path_digest(&path);
-        note(ComptimeAccess::Read { path, digest });
+
+    pub fn clear(&self) {
+        self.bytes().clear();
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes()).trim().to_string()
     }
 }
 
-fn note_write(path: &str) {
-    if recording() {
-        note(ComptimeAccess::Write(compiler::macros::absolute_path(std::path::Path::new(path))));
+impl std::io::Write for Printed {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
-/// Make `io` the grants of what this thread's compile-time code runs next;
-/// returns the previous ones.
-pub fn set_active(io: Option<Arc<ComptimeIo>>) -> Option<Arc<ComptimeIo>> {
-    ACTIVE.with(|a| a.replace(io))
+pub struct Gate {
+    pub wasi: Wasi,
+    /// Why each body without code has none.
+    refused: Vec<String>,
+    /// The grants of the evaluation running.
+    pub io: Option<Arc<ComptimeIo>>,
+    /// The IO it does, when that is noted.
+    record: Option<Vec<ComptimeAccess>>,
+    /// When its IO calls start to fail, and after how many seconds that is.
+    deadline: Option<(Instant, u64)>,
 }
 
 /// What a gated native checks before it runs.
 #[derive(Clone, Copy)]
-enum Gate {
+enum Check {
     /// Argument `0` is a path it reads.
     Read,
     /// Arguments `.0..` (all of them up to `.1`) are paths it writes.
@@ -123,115 +109,280 @@ enum Gate {
     Net,
 }
 
-fn gate_of(name: &str) -> Option<Gate> {
+fn check_of(name: &str) -> Option<Check> {
     Some(match name {
         "fs_exists" | "fs_is_file" | "fs_is_dir" | "fs_is_symlink" | "fs_metadata" | "fs_read_link" | "fs_list_dir"
-        | "fs_realpath" => Gate::Read,
+        | "fs_realpath" => Check::Read,
         "fs_create_dir" | "fs_create_dir_all" | "fs_remove_file" | "fs_remove_dir" | "fs_remove_dir_all" => {
-            Gate::Write(0, 1)
+            Check::Write(0, 1)
         }
-        "fs_rename" => Gate::Write(0, 2),
+        "fs_rename" => Check::Write(0, 2),
         // The link is what it creates; reading through it is checked again.
-        "fs_symlink" => Gate::Write(1, 2),
-        "fs_copy" => Gate::Copy,
-        "open" => Gate::Open,
-        "env_var" => Gate::Env,
+        "fs_symlink" => Check::Write(1, 2),
+        "fs_copy" => Check::Copy,
+        "open" => Check::Open,
+        "env_var" => Check::Env,
         "read" | "write" | "close" | "write_from" | "await_readable" | "await_writable" | "tcp_peer_addr"
-        | "tcp_local_addr" | "tcp_set_nodelay" | "tcp_shutdown" => Gate::Stream,
-        "tcp_connect" | "tcp_connect_timeout" => Gate::Net,
+        | "tcp_local_addr" | "tcp_set_nodelay" | "tcp_shutdown" => Check::Stream,
+        "tcp_connect" | "tcp_connect_timeout" => Check::Net,
         _ => return None,
     })
 }
 
-fn text(heap: &Heap, v: Value) -> Option<String> {
-    match heap.find_object_by_addr(v.bits()) {
-        Some(Object::String(s)) => Some(s.as_ref().data.to_string()),
-        _ => None,
-    }
+/// The host natives' names by id.
+fn native_name(id: u64) -> &'static str {
+    static NAMES: OnceLock<Vec<&'static str>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        let mut names = Vec::new();
+        for (name, id) in common::host_native_ids() {
+            names.resize(names.len().max(id + 1), "");
+            names[id] = name;
+        }
+        names
+    });
+    names.get(id as usize).copied().unwrap_or_default()
 }
 
-fn check(io: &ComptimeIo, gate: Gate, heap: &Heap, args: &[Value]) -> Result<(), String> {
-    let arg = |i: usize| args.get(i).and_then(|&v| text(heap, v)).ok_or_else(|| "a path argument is not a string".to_string());
-    let read = |path: &str| io.check_read(path).map(|()| note_read(path));
-    let write = |path: &str| io.check_write(path).map(|()| note_write(path));
-    match gate {
-        Gate::Read => read(&arg(0)?),
-        Gate::Write(from, to) => (from..to).try_for_each(|i| write(&arg(i)?)),
-        Gate::Copy => {
-            read(&arg(0)?)?;
-            write(&arg(1)?)
-        }
-        Gate::Open => {
-            let path = arg(0)?;
-            let mode = args.get(1).and_then(|&v| text(heap, v));
-            let caps = common::open_mode_caps(mode.as_deref());
-            if caps.contains(common::Caps::READ) {
-                read(&path)?;
-            }
-            if caps.contains(common::Caps::WRITE) {
-                write(&path)?;
-            }
-            Ok(())
-        }
-        Gate::Env => {
-            let name = arg(0)?;
-            io.check_env(&name)?;
-            note(ComptimeAccess::Env(name));
-            Ok(())
-        }
-        Gate::Stream => Ok(()),
-        Gate::Net => {
-            let host = arg(0)?;
-            let port = args.get(1).map_or(0, |v| v.as_int());
-            io.check_net(&host, port)?;
-            note(ComptimeAccess::Net(format!("{host}:{port}")));
-            Ok(())
+impl Gate {
+    pub fn new(wasi: Wasi, refused: Vec<String>) -> Self {
+        Self { wasi, refused, io: None, record: None, deadline: None }
+    }
+
+    /// Start one evaluation with `io`: its IO calls fail once `secs` pass.
+    pub fn begin(&mut self, io: Option<Arc<ComptimeIo>>, record: bool, secs: u64) {
+        self.io = io;
+        self.record = record.then(Vec::new);
+        self.deadline = Some((Instant::now() + Duration::from_secs(secs), secs));
+    }
+
+    /// Forget the clock: what is left is the report of how it failed.
+    pub fn stop_clock(&mut self) {
+        self.deadline = None;
+    }
+
+    /// The evaluation is over: the IO it did, each once, when that was
+    /// noted, and what is wrong when it ran past its clock.
+    pub fn end(&mut self) -> (Vec<ComptimeAccess>, Option<String>) {
+        let late = self.clock_ran_out();
+        self.io = None;
+        self.deadline = None;
+        (self.record.take().unwrap_or_default(), late)
+    }
+
+    /// Milliseconds one network wait may take now: at most
+    /// [`ComptimeLimits::NET_OP_SECS`], and a little past the end of the
+    /// clock, so a wait cut short by it ends the evaluation late
+    /// ([`Self::clock_ran_out`]).
+    fn net_wait(&self) -> Duration {
+        let op = Duration::from_secs(ComptimeLimits::NET_OP_SECS);
+        let left = |end: Instant| end.saturating_duration_since(Instant::now()) + Duration::from_millis(100);
+        self.deadline.map_or(op, |(end, _)| op.min(left(end))).max(Duration::from_millis(1))
+    }
+
+    /// The error of an evaluation that is past its clock.
+    fn clock_ran_out(&self) -> Option<String> {
+        let (end, secs) = self.deadline?;
+        (Instant::now() >= end)
+            .then(|| format!("it ran out of time: an evaluation may take {secs} s (`--comptime-timeout SECS` raises it)"))
+    }
+
+    fn check_clock(&self) -> Result<(), String> {
+        self.clock_ran_out().map_or(Ok(()), Err)
+    }
+
+    fn note(&mut self, access: ComptimeAccess) {
+        if let Some(list) = &mut self.record
+            && !list.contains(&access)
+        {
+            list.push(access);
         }
     }
-}
 
-/// `native` checked against the active grants, or `None` when `name` is
-/// not an IO native the grants cover.
-pub fn gated(name: &str, native: Arc<dyn NativeFn>) -> Option<Arc<dyn NativeFn>> {
-    let gate = gate_of(name)?;
-    let name = name.to_string();
-    let sig = native.signature().clone();
-    Some(Arc::new(HostClosureFn::new(sig, move |heap, args| {
-        let io = ACTIVE.with(|a| a.borrow().clone());
-        let Some(io) = io else {
-            return Err(FfiError::Panic(format!(
-                "`{name}` is not available here: only a `const`, a `comptime` expression or a macro may do IO while compiling"
-            )));
+    /// A read of `path`, with what it sees before the native runs.
+    fn note_read(&mut self, path: &str) {
+        let Some(list) = &mut self.record else { return };
+        let path = compiler::macros::absolute_path(Path::new(path));
+        if !list.iter().any(|a| matches!(a, ComptimeAccess::Read { path: p, .. } if *p == path)) {
+            let digest = compiler::comptime_cache::path_digest(&path);
+            list.push(ComptimeAccess::Read { path, digest });
+        }
+    }
+
+    fn note_write(&mut self, path: &str) {
+        if self.record.is_some() {
+            self.note(ComptimeAccess::Write(compiler::macros::absolute_path(Path::new(path))));
+        }
+    }
+
+    /// Whether the program may call native `id` with the argument words at
+    /// `args`.
+    fn native(&mut self, view: View, id: u64, args: &[u64]) -> Result<(), String> {
+        if id == u64::from(coil_wasm::coil_rt::REFUSED) {
+            return Err(self.refused.get(args.first().map_or(0, |i| *i as usize)).cloned().unwrap_or_default());
+        }
+        let name = native_name(id);
+        // Only auto-par calls `thread_spawn_shared`, and the runtime here
+        // starts no thread: it says so.
+        if native_allowed_at_compile_time(name) || name == common::THREAD_SPAWN_SHARED_NATIVE {
+            return Ok(());
+        }
+        let Some(check) = check_of(name) else {
+            return Err(format!("`{name}` is not available while compiling"));
         };
-        check_clock().map_err(FfiError::Panic)?;
-        check(&io, gate, heap, args).map_err(FfiError::Panic)?;
-        if matches!(gate, Gate::Net) {
-            return Ok(Some(connect(heap, args)));
+        let Some(io) = self.io.clone() else {
+            return Err(format!(
+                "`{name}` is not available here: only a `const`, a `comptime` expression or a macro may do IO while compiling"
+            ));
+        };
+        self.check_clock()?;
+        self.check(&io, check, view, args)
+    }
+
+    fn check(&mut self, io: &ComptimeIo, check: Check, view: View, args: &[u64]) -> Result<(), String> {
+        let text = |i: usize| args.get(i).and_then(|&v| view.string(v));
+        let arg = |i: usize| text(i).ok_or_else(|| "a path argument is not a string".to_string());
+        match check {
+            Check::Read => self.read(io, &arg(0)?),
+            Check::Write(from, to) => (from..to).try_for_each(|i| self.write(io, &arg(i)?)),
+            Check::Copy => {
+                self.read(io, &arg(0)?)?;
+                self.write(io, &arg(1)?)
+            }
+            Check::Open => {
+                let path = arg(0)?;
+                let caps = common::open_mode_caps(text(1).as_deref());
+                if caps.contains(common::Caps::READ) {
+                    self.read(io, &path)?;
+                }
+                if caps.contains(common::Caps::WRITE) {
+                    self.write(io, &path)?;
+                }
+                Ok(())
+            }
+            Check::Env => {
+                let name = arg(0)?;
+                io.check_env(&name)?;
+                self.note(ComptimeAccess::Env(name));
+                Ok(())
+            }
+            Check::Stream => Ok(()),
+            Check::Net => {
+                let host = arg(0)?;
+                let port = args.get(1).map_or(0, |v| *v as i64);
+                io.check_net(&host, port)?;
+                self.note(ComptimeAccess::Net(format!("{host}:{port}")));
+                Ok(())
+            }
         }
-        let out = native.invoke(heap, args);
-        // A wait that ran into the end of the clock ends the evaluation.
-        check_clock().map_err(FfiError::Panic)?;
-        out
-    })))
+    }
+
+    fn read(&mut self, io: &ComptimeIo, path: &str) -> Result<(), String> {
+        io.check_read(path)?;
+        self.note_read(path);
+        Ok(())
+    }
+
+    fn write(&mut self, io: &ComptimeIo, path: &str) -> Result<(), String> {
+        io.check_write(path)?;
+        self.note_write(path);
+        Ok(())
+    }
+
+    /// A granted connect, waiting at most [`Self::net_wait`] (less when the
+    /// call asked for less), with each read and write on the stream bounded
+    /// by what that is then: the descriptor, or `-1 -` WASI's error.
+    fn dial(&mut self, view: View, args: &[u64]) -> i64 {
+        let &[at, n, port, ms] = args else { return -1 - 28 };
+        let host = String::from_utf8_lossy(view.slice(at, n)).into_owned();
+        let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(&host);
+        let Ok(port) = u16::try_from(port as i64) else { return -1 - 28 };
+        let mut wait = self.net_wait();
+        if ms as i64 > 0 {
+            wait = wait.min(Duration::from_millis(ms));
+        }
+        let end = Instant::now() + wait;
+        let mut stream = Err(std::io::ErrorKind::NotFound.into());
+        for a in (host, port).to_socket_addrs().into_iter().flatten() {
+            let left = end.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+            stream = TcpStream::connect_timeout(&a, left);
+            if stream.is_ok() {
+                break;
+            }
+        }
+        match stream {
+            Ok(s) => {
+                let wait = Some(self.net_wait());
+                let _ = s.set_read_timeout(wait);
+                let _ = s.set_write_timeout(wait);
+                self.wasi.add_stream(s).into()
+            }
+            Err(e) => -1 - i64::from(coil_wasm_interp::errno(&e)),
+        }
+    }
+
+    /// A socket call of the runtime's on a stream [`Self::dial`] made: C's
+    /// result. `None` for one there is nothing to do for here.
+    fn socket(&mut self, memory: &mut Memory, hook: Hook, args: &[u64]) -> Option<()> {
+        let s = self.wasi.stream(*args.first()? as u32)?;
+        match (hook, args) {
+            (Hook::Shutdown, &[_, how]) => {
+                let how = match how {
+                    0 => Shutdown::Read,
+                    1 => Shutdown::Write,
+                    _ => Shutdown::Both,
+                };
+                s.shutdown(how).ok()
+            }
+            // `TCP_NODELAY`.
+            (Hook::Option, &[_, 6, 1, p, _]) => s.set_nodelay(View(memory).u32(p) != 0).ok(),
+            (Hook::PeerName, &[_, at, _]) => put_address(memory, at, &s.peer_addr().ok()?),
+            (Hook::OwnName, &[_, at, _]) => put_address(memory, at, &s.local_addr().ok()?),
+            _ => None,
+        }
+    }
 }
 
-/// A granted connect, waiting at most [`net_wait_ms`] (less when the call
-/// asked for less), with each read and write on the stream bounded by what
-/// [`net_wait_ms`] is then.
-fn connect(heap: &mut Heap, args: &[Value]) -> Value {
-    use machine::io::{as_result_value, stream_set_read_timeout, stream_set_write_timeout, tcp_connect_timeout, value_as_string};
-    let host = value_as_string(heap, args[0]).unwrap_or_default();
-    let port = args[1].as_int();
-    let wait = net_wait_ms();
-    let ms = match args.get(2).map(|v| v.as_int()) {
-        Some(asked) if asked > 0 => asked.min(wait),
-        _ => wait,
-    };
-    let stream = tcp_connect_timeout(heap, &host, port, ms);
-    if let Ok(s) = stream {
-        let wait = net_wait_ms();
-        let _ = stream_set_read_timeout(heap, s, wait);
-        let _ = stream_set_write_timeout(heap, s, wait);
+/// `a` at `at` as the runtime reads a `sockaddr` (`addr_host`, `addr_port`).
+fn put_address(memory: &mut Memory, at: u64, a: &SocketAddr) -> Option<()> {
+    let out = memory.get_mut(at as usize..at as usize + 24)?;
+    out[2..4].copy_from_slice(&a.port().to_be_bytes());
+    match a {
+        SocketAddr::V4(a) => {
+            out[..2].copy_from_slice(&2u16.to_le_bytes());
+            out[4..8].copy_from_slice(&a.ip().octets());
+        }
+        SocketAddr::V6(a) => {
+            out[..2].copy_from_slice(&10u16.to_le_bytes());
+            out[8..24].copy_from_slice(&a.ip().octets());
+        }
     }
-    as_result_value(heap, stream)
+    Some(())
+}
+
+impl Host for Gate {
+    fn call(&mut self, memory: &mut Memory, index: u32, args: &[u64]) -> Result<u64, Trap> {
+        let out = self.wasi.call(memory, index, args)?;
+        // A wait that ran into the end of the clock ends the evaluation.
+        if self.io.is_some() {
+            self.check_clock().map_err(Trap::Host)?;
+        }
+        Ok(out)
+    }
+
+    fn enter(&mut self, memory: &mut Memory, hook: u32, args: &[u64]) -> Result<Enter, Trap> {
+        match Hook::of(hook) {
+            Hook::Native => {
+                let &[_, id, _, at, n] = args else { return Err(Trap::Host("a native without arguments".to_string())) };
+                let view = View(memory);
+                self.native(view, id, &view.words(at, n)).map_err(Trap::Host)?;
+                Ok(Enter::Go)
+            }
+            Hook::Dial => {
+                let out = self.dial(View(memory), args);
+                self.check_clock().map_err(Trap::Host)?;
+                Ok(Enter::Return(out as u64))
+            }
+            hook => Ok(self.socket(memory, hook, args).map_or(Enter::Go, |()| Enter::Return(0))),
+        }
+    }
 }

@@ -8,7 +8,9 @@ common = { path = "../common" }
 compiler = { path = "../compiler", default-features = false }
 machine = { path = "../machine", default-features = false }
 coil-build-id = { path = "../coil-build-id" }
-coil-mir-interp = { path = "../coil-mir-interp" }
+coil-runtime = { path = "../coil-runtime" }
+coil-wasm = { path = "../coil-wasm" }
+coil-wasm-interp = { path = "../coil-wasm-interp" }
 
 [dev-dependencies]
 reporting = { path = "../reporting" }
