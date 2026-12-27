@@ -561,7 +561,7 @@ impl Lower<'_> {
     }
 
     /// `HostInvoke native_id(args)` through the runtime, its word in `t0`:
-    /// straight to the native's function when the runner names one
+    /// straight to the native's function when the runtime names one
     /// ([`super::Env::direct`]), else `coil_native_host`.
     pub(super) fn host_call(&mut self, native_id: u16, layout: u8, args: &[ValueId], site: u64) {
         let ws: Vec<_> = args.iter().map(|a| Some(*a)).collect();

@@ -22,6 +22,7 @@ mod cli;
 mod code_cache;
 mod completions;
 mod package_app;
+#[cfg(not(target_family = "wasm"))]
 mod package_wasm;
 mod target;
 

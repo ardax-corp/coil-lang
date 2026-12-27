@@ -4400,7 +4400,7 @@ comptime if target::os() == "wasi" {
         let _ = wasi_preopens();
         // Without threads no workers (`em_set_worker_threads(0)`): a wait runs the
         // queued `thread::spawn` jobs here, one after another
-        // (`run_queued`), as the runner's reactor does.
+        // (`run_queued`).
         comptime if target::env() != "threads" {
             store64(wrapping_add(coil_rt_global(), G_WORKERS), 1);
         }
@@ -5610,8 +5610,8 @@ comptime if target::os() == "wasi" {
     }
 
     // `pow(x, y)` on the bits: Arm's optimized-routines algorithm, as musl
-    // has it (Copyright (c) 2018, Arm Limited, MIT), so every result is the
-    // Rust runner's to the bit: within 0.52 ulp, and C99's special cases.
+    // has it (Copyright (c) 2018, Arm Limited, MIT): within 0.52 ulp, with
+    // C99's special cases.
     // `log(x)` as a double and its tail, times `y`, then `exp` of that.
     // The tables are the backend's (`coil-wasm/src/pow_data.rs`).
     const PW_SIGN = 262144;

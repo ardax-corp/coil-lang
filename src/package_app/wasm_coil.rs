@@ -1,8 +1,7 @@
-//! `coil package --target wasm32-wasip1 --runtime coil`: one standalone
-//! module of compiled code on the runtime written in Coil, with no Rust
-//! runtime and no interpreter in it (`docs/internals/wasm.md`, "On the
-//! runtime written in Coil"). What the program needs that the module
-//! cannot have stops the package with the list; nothing falls back.
+//! `coil package` for a wasm target: one module of compiled code on the
+//! runtime written in Coil (`docs/internals/wasm.md`, "How a module is
+//! built"). What the program needs that the module cannot have stops the
+//! package with the list.
 use std::collections::{BTreeSet, HashMap};
 
 use compiler::Pipeline;

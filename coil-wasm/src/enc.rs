@@ -318,6 +318,13 @@ pub mod simd {
     pub const F64X2_DIV: u32 = 0xf3;
 }
 
+/// A function type: parameter and result value types.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct FuncType {
+    pub params: Vec<u8>,
+    pub results: Vec<u8>,
+}
+
 // Opcodes used through `Code::raw`.
 pub const I32_EQ: u8 = 0x46;
 pub const I32_NE: u8 = 0x47;

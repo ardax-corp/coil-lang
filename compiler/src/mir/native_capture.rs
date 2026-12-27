@@ -46,7 +46,7 @@ thread_local! {
 /// ([`super::wide_ret`]), on by default. A wasm package turns them off:
 /// its runner has no entry id for a twin, and a body with none (and
 /// every caller of one) would run on the interpreter instead of compiled
-/// code (docs/internals/wasm.md, "Compiled code").
+/// code (docs/internals/wasm.md, "How a module is built").
 pub fn set_wide_twins(on: bool) {
     WIDE_TWINS.with(|c| c.set(on));
 }

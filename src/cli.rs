@@ -278,9 +278,8 @@ enum RawCommand {
         /// Runner template (default: `coil-embed` beside this binary)
         #[arg(long, value_name = "PATH")]
         runner: Option<PathBuf>,
-        /// With `--target wasm32-unknown-emscripten`: the runner with threads
-        /// (web workers), from the kit's `coil-embed-threads.wasm`. Its page
-        /// must be served cross-origin isolated. For WASI hosts the target
+        /// With `--target wasm32-unknown-emscripten`: threads as web
+        /// workers. The page must be served cross-origin isolated. For WASI hosts the target
         /// is `wasm32-wasip1-threads`
         #[arg(long)]
         threads: bool,
@@ -293,14 +292,10 @@ enum RawCommand {
         check_native: bool,
         /// Append the compiled program to the `coil-embed` runner, which
         /// maps it at start, instead of linking an executable (the default
-        /// links one with `cc`); with `--target wasm32-wasip1`, leave every
-        /// body on the interpreter
+        /// links one with `cc`)
         #[arg(long)]
         no_aot: bool,
-        /// For `--target wasm32-wasip1`: `coil` refuses a program the
-        /// runtime written in Coil cannot run yet, where the default
-        /// packages the wasm runner. Every other package is on that runtime
-        /// anyway
+        /// `coil`, the only runtime: every package is on it without this
         #[arg(long, value_name = "RUNTIME", value_parser = parse_runtime)]
         runtime: Option<CoilRuntime>,
         /// What to write: `exe` (default) an executable, `obj` a relocatable
@@ -333,8 +328,7 @@ enum RawCommand {
         target_cpu: common::TargetCpu,
         /// The target triple to build for (`coil targets` lists them), or
         /// `host` (default). Another target links with lld and that target's
-        /// kit; `wasm32-wasip1` is one `.wasm` that runs the program on the
-        /// MIR interpreter under a WASI host
+        /// kit; `wasm32-wasip1` is one `.wasm` for any WASI host
         #[arg(long, value_name = "TRIPLE", default_value = "host")]
         target: crate::target::Target,
         /// Entry `.coil` file
@@ -862,7 +856,7 @@ impl RawCli {
                 ffi_native,
                 check_native,
                 no_aot,
-                runtime,
+                runtime: _,
                 emit,
                 link_static,
                 link_arg,
@@ -888,27 +882,17 @@ impl RawCli {
                         crate::package_app::Emit::Shared => target.shared_lib_filename(stem),
                     }
                 });
-                if wasm && runtime.is_some() && (no_aot || runner.is_some()) {
-                    return Err("`--runtime` cannot be used with `--no-aot` or `--runner` for a wasm target: they package the wasm runner".into());
-                }
                 let aot = !no_aot && runner.is_none();
-                if threads {
-                    if target.os != crate::target::Os::Emscripten {
-                        return Err(format!("`--threads` is for `--target {}`; for WASI hosts with threads the target is `wasm32-wasip1-threads`", crate::package_wasm::EMSCRIPTEN));
-                    }
+                if threads && target.os != crate::target::Os::Emscripten {
+                    return Err("`--threads` is for `--target wasm32-unknown-emscripten`; for WASI hosts with threads the target is `wasm32-wasip1-threads`".to_string());
                 }
-                // A module is on the runtime written in Coil unless it takes
-                // the wasm runner by name.
-                let wasm_coil = wasm
-                    && (runtime.is_some()
-                        || aot && std::env::var_os("COIL_WASM_CODEGEN").is_none_or(|v| v != "0"));
                 let mut cli = CliArgs {
                     debug_level: opt.debug_level_or(debug.level(), BuildProfile::Release),
                     ..cli_from(
                         Command::Package {
                             filename,
                             output: out,
-                            link: LinkInputs { aot, no_aot, wasm_coil, wasm_coil_only: runtime.is_some(), threads, emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, target },
+                            link: LinkInputs { aot, threads, emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, target },
                             runner,
                             natives: ffi_native,
                             check_native,

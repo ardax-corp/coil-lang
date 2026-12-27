@@ -1,4 +1,4 @@
-//! Compiled parking (`docs/internals/wasm.md`, "Compiled code"): a body
+//! Compiled parking (`docs/internals/wasm.md`, "How a module is built"): a body
 //! whose call may park (a yield, a task's wait, or a call that may reach
 //! one) leaves its words in a park record and returns, and its resume
 //! re-enters the function, which reloads them and goes straight to the op

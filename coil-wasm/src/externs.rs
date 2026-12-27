@@ -162,7 +162,7 @@ impl Call {
     /// The C function's wasm type, and whether its result goes through a
     /// pointer passed first.
     pub fn c_type(&self) -> Result<(FuncType, bool), String> {
-        ccall::c_func_type(&CStub { key: "", params: &self.params, variadic: self.variadic.as_deref(), ret: self.ret_c.as_ref() })
+        ccall::c_func_type(&CStub { params: &self.params, variadic: self.variadic.as_deref(), ret: self.ret_c.as_ref() })
     }
 
     /// The function's own type: the context, the C function's address and

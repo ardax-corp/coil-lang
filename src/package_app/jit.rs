@@ -28,9 +28,6 @@ fn count_check() {
 pub(super) fn in_process() -> LinkInputs {
     LinkInputs {
         aot: false,
-        no_aot: false,
-        wasm_coil: false,
-        wasm_coil_only: false,
         threads: false,
         emit: Emit::Exe,
         statics: Vec::new(),

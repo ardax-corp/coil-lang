@@ -896,7 +896,7 @@ fn what_it_lacks_stops_the_package() {
     let made = roots(cmd.args(["package", "--allow-libc", "--target", "wasm32-wasip1-threads", "--runtime", "coil", "-o"]).arg(&out)).arg(&file).output().expect("run coil");
     assert!(!made.status.success(), "packaged");
     let err = text(&made.stderr);
-    assert!(err.contains("cannot run on the runtime written in Coil") && err.contains("C libraries"), "{err}");
+    assert!(err.contains("cannot be packaged for") && err.contains("C libraries"), "{err}");
     assert!(!out.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }

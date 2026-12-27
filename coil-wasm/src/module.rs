@@ -1,14 +1,13 @@
-//! Reading the runner module and merging compiled functions into it.
-//!
-//! The runner is a `coil-embed` built for `wasm32-wasip1`. Merging keeps
-//! every section and index it has and appends: function types, functions
+//! Reading a module another linker wrote (a program's C libraries, or
+//! Emscripten's own) and adding a compiled program to it. Adding keeps every
+//! section and index the module has and appends: function types, functions
 //! (after its own, so no index moves), entries in its function table (which
-//! grows to hold them), and one global, the call-depth budget.
+//! grows to hold them), globals and data.
 
 use std::collections::HashMap;
 use std::ops::Range;
 
-use crate::enc::{self, uleb};
+use crate::enc::{self, FuncType, uleb};
 
 const MAGIC: &[u8; 8] = b"\0asm\x01\0\0\0";
 const SEC_TYPE: u8 = 1;
@@ -18,20 +17,12 @@ const SEC_TABLE: u8 = 4;
 const SEC_MEMORY: u8 = 5;
 const SEC_GLOBAL: u8 = 6;
 const SEC_EXPORT: u8 = 7;
-const SEC_START: u8 = 8;
 const SEC_ELEMENT: u8 = 9;
 const SEC_CODE: u8 = 10;
 const SEC_DATA: u8 = 11;
 const SEC_DATA_COUNT: u8 = 12;
 
-/// A function type: parameter and result value types.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct FuncType {
-    pub params: Vec<u8>,
-    pub results: Vec<u8>,
-}
-
-pub struct Runner<'a> {
+pub struct Linked<'a> {
     bytes: &'a [u8],
     sections: Vec<(u8, Range<usize>)>,
     pub types: Vec<FuncType>,
@@ -46,12 +37,11 @@ pub struct Runner<'a> {
     /// Each global's `i32.const` initial value, where it has one.
     pub global_i32: Vec<Option<i32>>,
     pub table: (u64, Option<u64>),
-    /// The memory's initial size in pages: packaging puts the code table
-    /// there (`crate::code_table`).
+    /// The memory's initial size in pages: the program's data goes there.
     pub memory_pages: u64,
 }
 
-/// What [`Runner::absorb`] adds: each function's type is an index of
+/// What [`Linked::absorb`] adds: each function's type is an index of
 /// `types`, every other index one of the module made.
 pub struct Absorb<'a> {
     pub types: &'a [FuncType],
@@ -162,7 +152,7 @@ impl Reader<'_> {
     }
 }
 
-impl<'a> Runner<'a> {
+impl<'a> Linked<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, String> {
         if !bytes.starts_with(MAGIC) {
             return Err("not a WebAssembly module (version 1)".to_string());
@@ -176,7 +166,7 @@ impl<'a> Runner<'a> {
             sections.push((id, r.at..end));
             r.at = end;
         }
-        let mut m = Runner {
+        let mut m = Linked {
             bytes,
             sections,
             types: Vec::new(),
@@ -218,7 +208,7 @@ impl<'a> Runner<'a> {
                                 r.limits()?;
                                 tables += 1;
                             }
-                            // A memory the runner imports (shared, with
+                            // A memory the module imports (shared, with
                             // threads): the code table goes past its minimum
                             // as past a memory it defines.
                             2 => {
@@ -242,17 +232,17 @@ impl<'a> Runner<'a> {
                 SEC_TABLE => {
                     let n = r.u()?;
                     if n != 1 || tables != 0 {
-                        return Err("the runner does not have exactly one function table".to_string());
+                        return Err("the module does not have exactly one function table".to_string());
                     }
                     if r.byte()? != 0x70 {
-                        return Err("the runner's table is not a function table".to_string());
+                        return Err("the module's table is not a function table".to_string());
                     }
                     m.table = r.limits()?;
                     tables += 1;
                 }
                 SEC_MEMORY => {
                     if r.u()? != 1 {
-                        return Err("the runner does not have exactly one memory".to_string());
+                        return Err("the module does not have exactly one memory".to_string());
                     }
                     m.memory_pages = r.limits()?.0;
                 }
@@ -277,7 +267,7 @@ impl<'a> Runner<'a> {
             }
         }
         if tables != 1 {
-            return Err("the runner has no function table".to_string());
+            return Err("the module has no function table".to_string());
         }
         Ok(m)
     }
@@ -289,7 +279,7 @@ impl<'a> Runner<'a> {
                 let ty = self.func_types.get(idx as usize).and_then(|&t| self.types.get(t as usize)).ok_or("bad function index")?;
                 Ok((idx, ty))
             }
-            _ => Err(format!("the runner does not export `{name}` (build it again from this coil's sources)")),
+            _ => Err(format!("the module does not export `{name}` (build it again from this coil's sources)")),
         }
     }
 
@@ -297,118 +287,14 @@ impl<'a> Runner<'a> {
     pub fn global(&self, name: &str) -> Result<u32, String> {
         match self.exports.get(name) {
             Some(&(3, idx)) => Ok(idx),
-            _ => Err(format!("the runner does not export `{name}` (build it again from this coil's sources)")),
+            _ => Err(format!("the module does not export `{name}` (build it again from this coil's sources)")),
         }
     }
 
-    /// Each active data segment: its address and bytes.
-    fn segments(&self) -> Result<Vec<(u32, &[u8])>, String> {
-        let Some((_, range)) = self.sections.iter().find(|(id, _)| *id == SEC_DATA) else { return Ok(Vec::new()) };
-        let mut r = Reader { b: &self.bytes[range.clone()], at: 0 };
-        let mut out = Vec::new();
-        let mut passive = None;
-        for segment in 0..r.u()? {
-            let flags = r.u()?;
-            let at = match flags {
-                0 => r.const_expr()?,
-                // A passive segment (a shared memory's): where the start
-                // function copies it.
-                1 => {
-                    if passive.is_none() {
-                        passive = Some(self.passive_addresses()?);
-                    }
-                    passive.as_ref().and_then(|p| p.get(&(segment as u32))).copied()
-                }
-                2 => {
-                    r.u()?;
-                    r.const_expr()?
-                }
-                _ => return Err("unsupported data segment".to_string()),
-            };
-            let n = r.u()? as usize;
-            let bytes = r.b.get(r.at..r.at + n).ok_or("truncated module")?;
-            r.at += n;
-            if let Some(at) = at {
-                out.push((at as u32, bytes));
-            }
-        }
-        Ok(out)
-    }
-
-    /// Where the start function (a shared memory's `__wasm_init_memory`)
-    /// copies each passive data segment: each `i32.const at, i32.const 0,
-    /// i32.const len, memory.init segment` in its body.
-    fn passive_addresses(&self) -> Result<HashMap<u32, i32>, String> {
-        let mut out = HashMap::new();
-        let Some((_, start)) = self.sections.iter().find(|(id, _)| *id == SEC_START) else { return Ok(out) };
-        let f = Reader { b: &self.bytes[start.clone()], at: 0 }.u32()?;
-        let Some(defined) = f.checked_sub(self.n_func_imports) else { return Ok(out) };
-        let Some((_, code)) = self.sections.iter().find(|(id, _)| *id == SEC_CODE) else { return Ok(out) };
-        let mut r = Reader { b: &self.bytes[code.clone()], at: 0 };
-        r.u()?;
-        for _ in 0..defined {
-            let n = r.u()? as usize;
-            r.at += n;
-        }
-        let n = r.u()? as usize;
-        let body = self.bytes.get(code.start + r.at..code.start + r.at + n).ok_or("truncated module")?;
-        let mut b = Reader { b: body, at: 0 };
-        let mut consts: Vec<i64> = Vec::new();
-        while b.at < body.len() {
-            match b.byte()? {
-                0x41 => consts.push(b.s()?),
-                0xfc if b.b.get(b.at) == Some(&8) => {
-                    b.at += 1;
-                    let segment = b.u32()?;
-                    if let [.., at, 0, _] = consts[..] {
-                        out.insert(segment, at as i32);
-                    }
-                    consts.clear();
-                }
-                _ => consts.clear(),
-            }
-        }
-        Ok(out)
-    }
-
-    /// `len` bytes of the module's initial memory at `addr`, from its
-    /// active data segments: zero where none writes (an optimizer such as
-    /// Emscripten's drops runs of zeros, splitting a segment), and an error
-    /// when none writes any of them.
-    pub fn memory_at(&self, addr: u32, len: usize) -> Result<Vec<u8>, String> {
-        let mut out = vec![0u8; len];
-        let mut any = false;
-        let (lo, hi) = (u64::from(addr), u64::from(addr) + len as u64);
-        for (at, bytes) in self.segments()? {
-            let (start, end) = (u64::from(at), u64::from(at) + bytes.len() as u64);
-            let (from, to) = (start.max(lo), end.min(hi));
-            if from < to {
-                out[(from - lo) as usize..(to - lo) as usize].copy_from_slice(&bytes[(from - start) as usize..(to - start) as usize]);
-                any = true;
-            }
-        }
-        if any { Ok(out) } else { Err(format!("no data at {addr:#x}")) }
-    }
-
-    /// The address of `magic` in the module's initial memory, when one data
-    /// segment holds it once.
-    pub fn find_data(&self, magic: &[u8]) -> Option<u32> {
-        let mut found = None;
-        for (at, bytes) in self.segments().ok()? {
-            for (i, _) in bytes.windows(magic.len()).enumerate().filter(|(_, w)| *w == magic) {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(at + i as u32);
-            }
-        }
-        found
-    }
-
-    /// The runner with `funcs` appended (each `(type, body)`), `table_funcs`
+    /// The module with `funcs` appended (each `(type, body)`), `table_funcs`
     /// (indices) appended to its function table, and `globals` (`i32`,
     /// mutable, with these initial values) appended to its globals.
-    pub fn merge(&self, new_types: &[FuncType], funcs: &[(u32, Vec<u8>)], table_funcs: &[u32], globals: &[i32]) -> Result<Vec<u8>, String> {
+    fn merge(&self, new_types: &[FuncType], funcs: &[(u32, Vec<u8>)], table_funcs: &[u32], globals: &[i32]) -> Result<Vec<u8>, String> {
         let mut out = MAGIC.to_vec();
         let n_types = self.types.len() as u64;
         let table_base = self.table.0;
@@ -521,7 +407,7 @@ impl<'a> Runner<'a> {
     /// `keep` names.
     pub fn absorb(&self, a: &Absorb, keep: impl Fn(&str) -> bool) -> Result<Vec<u8>, String> {
         let merged = self.merge(a.types, a.funcs, a.table, a.globals)?;
-        let m = Runner::parse(&merged)?;
+        let m = Linked::parse(&merged)?;
         let mut out = MAGIC.to_vec();
         let segments = |b: &mut Vec<u8>| {
             for (at, bytes) in a.data {
@@ -624,29 +510,6 @@ impl<'a> Runner<'a> {
             enc::section(&mut out, SEC_DATA, &b);
         }
         Ok(out)
-    }
-
-    /// The function at function table index `index`, from the runner's
-    /// active element segments of function indices (what `wasm-ld`
-    /// writes); `None` when no such segment sets it.
-    pub fn table_func(&self, index: u32) -> Option<u32> {
-        let (_, range) = self.sections.iter().find(|(id, _)| *id == SEC_ELEMENT)?;
-        let mut r = Reader { b: &self.bytes[range.clone()], at: 0 };
-        for _ in 0..r.u().ok()? {
-            // Only flags 0 (table 0, an offset, function indices) is read.
-            if r.u().ok()? != 0 {
-                return None;
-            }
-            let at = r.const_expr().ok()?? as u32;
-            let n = r.u32().ok()?;
-            for i in 0..n {
-                let f = r.u32().ok()?;
-                if at.checked_add(i) == Some(index) {
-                    return Some(f);
-                }
-            }
-        }
-        None
     }
 
     /// How many data segments it has.

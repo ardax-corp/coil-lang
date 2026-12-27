@@ -14,7 +14,6 @@ use common::{
 use compiler::Pipeline;
 use machine::platform_shared_lib_filename;
 use reporting::ErrorCode;
-use rkyv::rancor::Error;
 use sha2::{Digest, Sha256};
 
 #[cfg(not(target_family = "wasm"))]
@@ -43,36 +42,6 @@ fn compile_program(pipeline: &mut Pipeline, filename: &str) -> Result<ArchivedPr
     // spans with the lines.
     Ok(pipeline.archive(constants, |_| Vec::new()))
 }
-
-/// The payload bytes of `program`.
-fn payload_bytes(pipeline: &mut Pipeline, program: &ArchivedProgram) -> Vec<u8> {
-    match rkyv::to_bytes::<Error>(program) {
-        Ok(b) => b.as_slice().to_vec(),
-        Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, format!("Unable to serialize archive: {e}")),
-    }
-}
-
-/// `program` with its MIR, for the wasm runner. A body it cannot run shows
-/// here and not on the target.
-#[cfg(not(target_family = "wasm"))]
-fn add_native_mir(pipeline: &mut Pipeline, program: &mut ArchivedProgram, bodies: &[compiler::native_mir::NativeBody], wasm_codegen: bool) {
-    let mut pcs = pipeline.program_debug_full().fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
-    // The inline scopes the `-g` level keeps.
-    let scopes = pipeline.program_debug().inline_scopes;
-    let refused = coil_mir_interp::prepare(bodies.to_vec(), &pcs).refused;
-    if !refused.is_empty() {
-        refused_exit(&refused);
-    }
-    if wasm_codegen {
-        let trace = program.main.is_some() && pipeline.memory() == common::MemoryStrategy::MarkSweep
-            && pipeline.registered_strategy().is_none();
-        crate::package_wasm::twin_entries(bodies, &mut pcs, trace);
-    }
-    program.native_mir = coil_native::section::encode(bodies, &pcs, &scopes);
-}
-
-#[cfg(target_family = "wasm")]
-fn add_native_mir(_: &mut Pipeline, _: &mut ArchivedProgram, _: &[compiler::native_mir::NativeBody], _: bool) {}
 
 /// A package has no interpreter: a body native code refuses is an error.
 #[cfg(not(target_family = "wasm"))]
@@ -865,15 +834,6 @@ pub struct LinkInputs {
     /// `--no-aot` or `--runner` (the runner maps the program's code), and
     /// for a program this process runs.
     pub aot: bool,
-    /// `--no-aot` itself: for `--target wasm32-wasip1`, a package with no
-    /// compiled code (every body on the interpreter).
-    pub no_aot: bool,
-    /// `--target wasm32-wasip1`: a module of compiled code on the runtime
-    /// written in Coil, not the wasm runner.
-    pub wasm_coil: bool,
-    /// `--runtime coil` itself: what that module lacks stops the package,
-    /// instead of packaging the runner.
-    pub wasm_coil_only: bool,
     /// `--threads`: Emscripten's web workers.
     pub threads: bool,
     /// What to write (`--emit`).
@@ -1492,202 +1452,27 @@ pub fn native_lock_from_ffi_natives(natives: &[FfiNative]) -> Result<NativeLock,
     })
 }
 
-/// `coil package --target wasm32-wasip1`: `program` with its MIR in the
-/// `coil-embed` built for that target, as one `.wasm`. For
-/// `wasm32-unknown-emscripten` the module comes with Emscripten's
-/// JavaScript, and a page when `output` names one.
-#[allow(clippy::too_many_arguments)]
-fn package_wasm(
-    pipeline: &mut Pipeline,
-    target: crate::target::Target,
-    mut program: ArchivedProgram,
-    bodies: &[compiler::native_mir::NativeBody],
-    flags: u32,
-    runner: Option<&Path>,
-    natives: &[FfiNative],
-    link: &LinkInputs,
-    output: &str,
-) {
-    let triple = target.triple;
+/// `coil package` for a wasm target: `program` as one `.wasm` of compiled
+/// code on the runtime written in Coil (`docs/internals/wasm.md`,
+/// "Packaged programs"). For `wasm32-unknown-emscripten` it comes with
+/// Emscripten's JavaScript, and a page when `output` names one.
+#[cfg(not(target_family = "wasm"))]
+fn package_wasm(pipeline: &mut Pipeline, program: &ArchivedProgram, bodies: &[compiler::native_mir::NativeBody], flags: u32, link: &LinkInputs, output: &str) {
+    let triple = link.target.triple;
     let emscripten = triple == crate::package_wasm::EMSCRIPTEN;
-    let refuse = |what: &str| format!("{what} cannot be used with `--target {triple}`: a WebAssembly module loads no native libraries");
-    if !natives.is_empty() {
-        fail_and_exit(pipeline, ErrorCode::IoError, refuse("`--ffi-native`"));
+    if flags & PACKAGE_FLAG_USES_FFI != 0 && link.statics.is_empty() && (link.args.is_empty() || !emscripten) && !pipeline.extern_symbols().iter().any(|(stem, _)| machine::is_libc_alias(stem) || stem == "m") {
+        eprintln!("note: this program uses FFI; on {triple} an FFI call fails unless `--link-static` links its library into the module{}", if emscripten { " (or a `--link-arg` names an Emscripten port, such as `-sUSE_SDL=3`)" } else { "" });
     }
-    if link.emit != Emit::Exe {
-        fail_and_exit(pipeline, ErrorCode::IoError, format!("`--emit` needs native code, which `--target {triple}` does not have"));
-    }
-    if flags & PACKAGE_FLAG_USES_FFI != 0 && link.statics.is_empty() && (link.args.is_empty() || triple != crate::package_wasm::EMSCRIPTEN) && !pipeline.extern_symbols().iter().any(|(stem, _)| machine::is_libc_alias(stem) || stem == "m") {
-        eprintln!("note: this program uses FFI; on {triple} an FFI call fails unless `--link-static` links its library into the module{}", if triple == crate::package_wasm::EMSCRIPTEN { " (or a `--link-arg` names an Emscripten port, such as `-sUSE_SDL=3`)" } else { "" });
-    }
-    let threads = triple == crate::package_wasm::THREADS;
-    #[cfg(not(target_family = "wasm"))]
-    if link.wasm_coil {
-        match wasm_coil::module(pipeline, bodies, &program, link) {
-            Ok(wasm_coil::Packaged { module, script, compiled, runtime }) => {
-                let written = match &script {
-                    None => fs::write(output, &module).map_err(|e| format!("cannot write packaged output `{output}`: {e}")),
-                    Some(script) => write_emscripten(Path::new(output), script, &module),
-                };
-                if let Err(msg) = written {
-                    fail_and_exit(pipeline, ErrorCode::IoError, msg);
-                }
-                let _ = pipeline.finish_reporting();
-                eprintln!("packaged `{output}` for {triple} on the runtime written in Coil ({} bytes; {compiled} program and {runtime} runtime functions)", module.len());
-                return;
-            }
-            Err(gaps) => {
-                let kind = if link.wasm_coil_only { "error" } else { "note" };
-                eprintln!("{kind}: the program cannot run on the runtime written in Coil for {triple}; it needs:");
-                for gap in gaps.lines() {
-                    eprintln!("  {gap}");
-                }
-                if link.wasm_coil_only {
-                    eprintln!("  help: leave out `--runtime coil` to package the wasm runner");
-                    exit(1);
-                }
-                eprintln!("note: packaging the wasm runner instead");
-            }
-        }
-    }
-    let found = if link.threads && runner.is_none() { crate::package_wasm::find_threads_runner() } else { crate::package_wasm::find_runner(triple, runner) };
-    let runner_path = match found {
-        Ok(p) => p,
-        Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
-    };
-    let runner_bytes = match crate::package_wasm::read_runner(triple, &runner_path) {
-        Ok(r) => r,
-        Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
-    };
-    // C libraries (`--link-static`, `--link-arg`): the runner linked again
-    // with them, exporting each C function the program declares (#3515).
-    // The C library (`extern "c"`, `extern "m"`) is wasi-libc, which every
-    // link has.
-    let c_library = |stem: &str| machine::is_libc_alias(stem) || stem == "m";
-    let externs = pipeline.extern_symbols();
-    let linked = !(link.statics.is_empty() && link.args.is_empty()) || externs.iter().any(|(stem, _)| c_library(stem));
-    let mut script = if emscripten {
-        match crate::package_wasm::runner_script(&runner_path).and_then(|p| fs::read_to_string(&p).map_err(|e| format!("cannot read `{}`: {e}", p.display()))) {
-            Ok(s) => Some(s),
-            Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
-        }
-    } else {
-        None
-    };
-    if threads && linked {
-        fail_and_exit(pipeline, ErrorCode::IoError, format!("C libraries cannot be linked into a `--target {triple}` program yet (#3519): package it for wasm32-wasip1"));
-    }
-    if emscripten && linked && crate::package_wasm::shares_memory(&runner_bytes) {
-        fail_and_exit(pipeline, ErrorCode::IoError, format!("C libraries cannot be linked into a `--target {triple} --threads` program yet (#3519): leave out `--threads`"));
-    }
-    let mut c_functions: Vec<(String, String)> = Vec::new();
-    let runner_bytes = if !linked {
-        runner_bytes
-    } else {
-        let libraries: Vec<PathBuf> = link.statics.iter().map(|s| s.path.clone()).collect();
-        let linked: std::collections::BTreeSet<&str> = link.statics.iter().map(|s| s.stem.as_str()).collect();
-        // On Emscripten a library can come from a `--link-arg` too (a port:
-        // `-sUSE_SDL=3`), so each C function the program calls is linked.
-        let called: std::collections::BTreeSet<&str> = if emscripten {
-            bodies
-                .iter()
-                .flat_map(|b| b.mir.blocks.iter().flat_map(|b| &b.insts))
-                .filter_map(|i| match i {
-                    compiler::native_mir::MirInst::ExternCall { sig, .. } => Some(sig.symbol.as_str()),
-                    _ => None,
-                })
-                .collect()
-        } else {
-            Default::default()
-        };
-        c_functions = externs.iter().filter(|(stem, sym)| linked.contains(stem.as_str()) || c_library(stem) || called.contains(sym.as_str())).cloned().collect();
-        let symbols: Vec<String> = c_functions.iter().map(|(_, sym)| sym.clone()).collect();
-        if emscripten {
-            // emcc links Emscripten's C library and its script with it.
-            match crate::package_wasm::link_runner_emscripten(&runner_path, &libraries, &link.args, &symbols) {
-                Ok((module, linked_script)) => {
-                    script = Some(linked_script);
-                    module
-                }
-                Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
-            }
-        } else {
-            let lld = match crate::target::find_lld() {
-                Ok(l) => l,
-                Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
-            };
-            match crate::package_wasm::link_runner(&runner_path, &runner_bytes, &lld, &libraries, &link.args, &symbols) {
-                Ok(r) => r,
-                Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
-            }
-        }
-    };
-    // Compiled code (`docs/internals/wasm.md`, "Compiled code"), the
-    // default; `--no-aot` or `COIL_WASM_CODEGEN=0` packages the interpreter
-    // alone.
-    let compile = !link.no_aot && std::env::var_os("COIL_WASM_CODEGEN").is_none_or(|v| v != "0");
-    add_native_mir(pipeline, &mut program, bodies, compile);
-    let (runner_bytes, code) = if compile {
-        let trace_main = program.main.filter(|_| pipeline.memory() == common::MemoryStrategy::MarkSweep);
-        match coil_wasm::compile_for_main(&runner_bytes, &program.native_mir, pipeline.registered_strategy().is_some(), trace_main) {
-            Ok(c) => {
-                if std::env::var_os("COIL_WASM_REFUSALS").is_some() {
-                    for (name, why) in &c.refused {
-                        eprintln!("note: `{name}` runs on the interpreter: {why}");
-                    }
-                }
-                eprintln!("compiled {} bodies to wasm; {} run on the interpreter", c.compiled, c.refused.len());
-                (c.module, c.table)
-            }
-            Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, format!("wasm code for the package failed ({e})")),
-        }
-    } else {
-        (runner_bytes, Vec::new())
-    };
-    // Each `extern fn` exported from the module by its C name (#3516).
-    let exports = pipeline.exports();
-    let runner_bytes = if exports.is_empty() {
-        runner_bytes
-    } else {
-        let pcs: std::collections::HashMap<String, u32> = pipeline.program_debug_full().fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
-        let mut wanted = Vec::with_capacity(exports.len());
-        for x in &exports {
-            let Some(&pc) = pcs.get(&x.function) else {
-                fail_and_exit(pipeline, ErrorCode::IoError, format!("`extern fn {}` has no body", x.symbol));
-            };
-            wanted.push(coil_wasm::WasmExport { symbol: &x.symbol, pc, sig: &x.sig });
-        }
-        match coil_wasm::add_exports(&runner_bytes, &wanted) {
-            Ok(m) => m,
-            Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, format!("runner `{}`: {e}", runner_path.display())),
-        }
-    };
-    // What C calls go through: a call stub per signature, and the linked
-    // functions in the table (#3515).
-    let (runner_bytes, link_table) = if linked {
-        match crate::package_wasm::add_c_calls(&runner_bytes, bodies, &pipeline.archived_struct_layouts(), &c_functions) {
-            Ok(r) => r,
-            Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, e),
-        }
-    } else {
-        (runner_bytes, Vec::new())
-    };
-    let archive = payload_bytes(pipeline, &program);
-    let package = append_package_payload_with_natives(&[], &archive, None, flags, ARCHIVE_VERSION);
-    let (runner_bytes, code) = if pipeline.memory() == common::MemoryStrategy::MarkSweep {
-        crate::package_wasm::with_proof(runner_bytes, code, &program.native_mir)
-    } else {
-        (runner_bytes, code)
-    };
-    let mut module = match crate::package_wasm::embed_package(&runner_bytes, &package, &code, &link_table) {
+    let wasm_coil::Packaged { module, script, compiled, runtime } = match wasm_coil::module(pipeline, bodies, program, link) {
         Ok(m) => m,
-        Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, format!("runner `{}`: {msg}", runner_path.display())),
+        Err(gaps) => {
+            eprintln!("error: the program cannot be packaged for {triple}; it needs:");
+            for gap in gaps.lines() {
+                eprintln!("  {gap}");
+            }
+            exit(1);
+        }
     };
-    if !exports.is_empty()
-        && let Err(msg) = crate::package_wasm::mark_exports(&mut module, exports.len() as u32)
-    {
-        fail_and_exit(pipeline, ErrorCode::IoError, format!("runner `{}`: {msg}", runner_path.display()));
-    }
     let written = match &script {
         None => fs::write(output, &module).map_err(|e| format!("cannot write packaged output `{output}`: {e}")),
         Some(script) => write_emscripten(Path::new(output), script, &module),
@@ -1695,24 +1480,42 @@ fn package_wasm(
     if let Err(msg) = written {
         fail_and_exit(pipeline, ErrorCode::IoError, msg);
     }
-    if let Err(e) = pipeline.finish_reporting() {
-        pipeline.emit_spanless_warning(ErrorCode::IoError, format!("failed to flush diagnostics: {e}"));
-        let _ = pipeline.finish_reporting();
+    let _ = pipeline.finish_reporting();
+    eprintln!("packaged `{output}` for {triple} ({} bytes; {compiled} program and {runtime} runtime functions)", module.len());
+}
+
+/// What a wasm package cannot be asked for: a module loads no native
+/// library, and it is neither linked nor run by a runner.
+fn wasm_refusal(target: Target, natives: &[FfiNative], runner: Option<&Path>, link: &LinkInputs) -> Option<String> {
+    let triple = target.triple;
+    let refuse = |what: &str, why: &str| Some(format!("{what} cannot be used with `--target {triple}`: {why}"));
+    if runner.is_some() || !link.aot {
+        return refuse("`--no-aot` and `--runner`", "a WebAssembly module is always the program's compiled code");
     }
-    eprintln!("packaged `{output}` for {triple} ({} bytes; runner {})", module.len(), runner_path.display());
+    if !natives.is_empty() {
+        return refuse("`--ffi-native`", "a WebAssembly module loads no native libraries");
+    }
+    if link.emit != Emit::Exe {
+        return Some(format!("`--emit` needs native code, which `--target {triple}` does not have"));
+    }
+    if link.target_cpu != common::TargetCpu::Baseline {
+        return Some("`--target-cpu` sets the CPU of native code; a wasm package has none".to_string());
+    }
+    None
 }
 
 /// Write an Emscripten package for `output` (`EmscriptenFiles`): the module,
 /// the `script` emcc wrote loading it by its new name, and the page.
+#[cfg(not(target_family = "wasm"))]
 fn write_emscripten(output: &Path, script: &str, module: &[u8]) -> Result<(), String> {
     let files = crate::package_wasm::EmscriptenFiles::of(output);
     let name = |p: &Path| p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
     // Emscripten's script names the module it was linked with.
-    let Some(linked) = ["coil_embed.wasm", "coil-embed.wasm", "coil-embed-threads.wasm", "coil-web.wasm", "coil-web-threads.wasm"].into_iter().find(|l| script.contains(l)) else {
+    let Some(linked) = ["coil-web.wasm", "coil-web-threads.wasm"].into_iter().find(|l| script.contains(l)) else {
         return Err("the Emscripten script does not load its module by a name `coil` knows".to_string());
     };
     let script = script.replace(linked, &name(&files.module));
-    // A threaded runner's script makes the shared memory the module
+    // The script of a program with threads makes the shared memory the module
     // imports (#3519): at least as large as packaging made it.
     let script = crate::package_wasm::fit_script_memory(&script, module)?;
     let write = |p: &Path, bytes: &[u8]| fs::write(p, bytes).map_err(|e| format!("cannot write packaged output `{}`: {e}", p.display()));
@@ -1749,12 +1552,12 @@ pub fn cmd_package(
     if link.emit != Emit::Exe && !aot {
         fail_and_exit(pipeline, ErrorCode::IoError, "`--emit` needs native code; it cannot be used with `--no-aot` or `--runner`".to_string());
     }
-    if !aot && wasi && link.target_cpu != common::TargetCpu::Baseline {
-        fail_and_exit(
-            pipeline,
-            ErrorCode::IoError,
-            "`--target-cpu` sets the CPU of native code; a wasm package has none".to_string(),
-        );
+    if wasi && let Some(why) = wasm_refusal(target, natives, runner, link) {
+        fail_and_exit(pipeline, ErrorCode::IoError, why);
+    }
+    #[cfg(target_family = "wasm")]
+    if wasi {
+        fail_and_exit(pipeline, ErrorCode::IoError, format!("a package for `{target}` needs a native host"));
     }
     #[cfg(not(target_family = "wasm"))]
     if !wasi
@@ -1768,7 +1571,7 @@ pub fn cmd_package(
     if link.emit == Emit::Shared && !matches!(target.os, crate::target::Os::Linux | crate::target::Os::Android) {
         fail_and_exit(pipeline, ErrorCode::IoError, format!("`--emit shared` links an ELF shared library, for Linux and Android; for `{target}` use `--emit lib` and link it yourself"));
     }
-    if !aot && !wasi && !link.statics.is_empty() {
+    if !aot && !link.statics.is_empty() {
         fail_and_exit(
             pipeline,
             ErrorCode::IoError,
@@ -1780,19 +1583,11 @@ pub fn cmd_package(
     {
         pipeline.set_runs_mir();
         compiler::native_mir::start_native_capture();
-        // A wasm package's compiled code calls only bodies with an entry
-        // id, which a `$words` twin has only as a MarkSweep managed pair
-        // (`package_wasm::twin_entries`): without twins every body there
-        // compiles, its tuples made as objects.
-        // A module on the runtime written in Coil has none under any strategy.
-        // `COIL_WASM_WIDE_TWINS=1` keeps them, for the scripts that test
-        // mixed packages (`scripts/wasm_package_smoke.sh`).
-        let keep = std::env::var_os("COIL_WASM_WIDE_TWINS").is_some_and(|v| v == "1");
-        compiler::native_mir::set_wide_twins(!wasi || keep || (pipeline.memory() == common::MemoryStrategy::MarkSweep && !link.wasm_coil));
+        // A wasm package's tuples are objects: it has no `$words` twins.
+        compiler::native_mir::set_wide_twins(!wasi);
     }
-    // A module on the runtime written in Coil has one thread: no loop is
-    // split across workers.
-    if link.wasm_coil {
+    // Nor is a loop split across workers there.
+    if wasi {
         pipeline.set_auto_par(false);
     }
     let program = compile_program(pipeline, filename);
@@ -1812,8 +1607,9 @@ pub fn cmd_package(
         flags |= PACKAGE_FLAG_USES_FFI;
     }
 
-    if target.is_wasm() {
-        package_wasm(pipeline, target, program, &bodies, flags, runner, natives, link, output);
+    #[cfg(not(target_family = "wasm"))]
+    if wasi {
+        package_wasm(pipeline, &program, &bodies, flags, link, output);
         return;
     }
 

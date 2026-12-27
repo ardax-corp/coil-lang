@@ -529,7 +529,7 @@ pub const NATIVE_CTX_TRAP: i32 = std::mem::offset_of!(NativeCtx, trap) as i32;
 /// ([`NativeCtx::yield_more`]); then [`WASM32_LAYOUT`].
 /// `coil package --target wasm32-wasip1` reads it from the runner, so
 /// the offsets are the wasm32 build's, not the packaging host's
-/// (`docs/internals/wasm.md`, "Compiled code").
+/// (`docs/internals/wasm.md`, "How a module is built").
 pub const WASM_ABI: [u32; WASM_ABI_HEAD + WASM_LAYOUT_LEN] = {
     let head = [
         WASM_ABI_VERSION,
@@ -3454,7 +3454,7 @@ pub unsafe extern "C" fn coil_native_call_value(ctx: *mut NativeCtx, callee: u64
 ///
 /// # Safety
 /// `ctx` is the call's live context and `args` holds `n` words
-/// (`docs/internals/wasm.md`, "Compiled code").
+/// (`docs/internals/wasm.md`, "How a module is built").
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coil_native_call_pc(ctx: *mut NativeCtx, pc: u64, args: *const u64, n: u64) -> u64 {
     // SAFETY: as the caller promises.

@@ -2,7 +2,7 @@
 //! wasm32-wasip1 --runtime coil` (`docs/internals/wasm.md`, "On the runtime
 //! written in Coil"): one standalone module with no Rust code in it.
 //!
-//! The program's bodies lower as they do for the Rust runner
+//! The program's bodies lower as they do for a running runtime
 //! ([`crate::emit`]), with the context and object offsets of the packaging
 //! host, which are the ones `compiler/src/prelude/rt.coil` reads on every
 //! target. Each `coil_native_*` helper they call is a thunk to the runtime's
@@ -29,7 +29,7 @@ use crate::hooks;
 use crate::roots::{self, Slots};
 use crate::ccall;
 use crate::externs::{self, Call};
-use crate::module::{Absorb, Runner};
+use crate::module::{Absorb, Linked};
 use crate::{FuncType, Globals, emit, env_from_abi, exports, lower_all};
 
 /// Where the shadow stack's top is: it grows down from here, and the data
@@ -39,7 +39,7 @@ const STACK_TOP: u32 = 1 << 20;
 /// The bytes of the host's stack the program's frames and those of the
 /// runtime's bodies between them may take, as each is estimated: a call
 /// past it panics. Below wasmtime's default 512 KiB, and more than the
-/// runner's ([`crate::STACK_BUDGET`]), whose Rust frames none counts.
+/// interpreter's ([`crate::STACK_BUDGET`]), whose Rust frames none counts.
 const STACK_BUDGET: i32 = 384 * 1024;
 
 /// The bytes of the WASI state block (`coil_wasm_state()`, rt.coil's
@@ -338,7 +338,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
     let rt_label: HashMap<Label, usize> = bodies.iter().enumerate().filter_map(|(i, b)| Some((b.entry?, i))).collect();
 
     // The C module's functions, types, table and memory come first.
-    let c_module = input.c.as_ref().map(|c| Runner::parse(c.module)).transpose()?;
+    let c_module = input.c.as_ref().map(|c| Linked::parse(c.module)).transpose()?;
     let web = input.c.as_ref().is_some_and(|c| c.web);
     let wasi_func: Vec<u32> = match &c_module {
         None => (0..WASI.len() as u32).collect(),
@@ -358,7 +358,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
         }
         Some(_) => return Err("C with threads (package it for wasm32-wasip1)".to_string()),
     };
-    let first = c_module.as_ref().map_or(WASI.len() as u32 + u32::from(threads.is_some()), Runner::next_func);
+    let first = c_module.as_ref().map_or(WASI.len() as u32 + u32::from(threads.is_some()), Linked::next_func);
     let (sp, depth) = match &c_module {
         None => (0, 1),
         Some(m) => (m.global("__stack_pointer")?, m.n_globals),
@@ -366,7 +366,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
     // With threads: the running one's block (`coil_wasm_state`).
     let own_state = depth + 1;
     let data_base = c_module.as_ref().map_or(STACK_TOP, |m| (m.memory_pages * 65536) as u32);
-    let table_base = c_module.as_ref().map_or(1, Runner::table_base);
+    let table_base = c_module.as_ref().map_or(1, Linked::table_base);
 
     // The C signatures the program calls with, each a function.
     let mut c_calls: Vec<(compiler::native_mir::MirExternSig, Call)> = Vec::new();
@@ -1126,7 +1126,7 @@ impl HostSide {
         [self.embed, self.export, self.release, self.malloc, self.free, self.ask, self.driven, self.drive, self.frame].into_iter().flatten()
     }
 
-    /// The exports with the C types the runner's have.
+    /// The exports with their C types.
     /// `flush` writes out what Emscripten's JavaScript holds of a last line.
     fn functions(&self, ctx: u32, rt_func: &HashMap<usize, u32>, flush: Option<u32>) -> Vec<(String, FuncType, Vec<u8>)> {
         use enc::{I32, I64};
@@ -1184,7 +1184,7 @@ const WEB_MAIN: &str = "__main_argc_argv";
 /// initial memory: the constructors run once the C library's heap starts
 /// past the program's data, and `main` is `start` with its arguments.
 /// `ctors` is what comes before all that.
-fn web_start(m: &Runner, pages: u64, start: u32, flush: u32, mut ctors: Code) -> Result<Vec<(String, FuncType, Vec<u8>)>, String> {
+fn web_start(m: &Linked, pages: u64, start: u32, flush: u32, mut ctors: Code) -> Result<Vec<(String, FuncType, Vec<u8>)>, String> {
     let end = u32::try_from(pages * 65536).map_err(|_| "the program does not fit in wasm32's memory")?;
     ctors.i32_const(end as i32).call(m.func("coil_web_reserve")?.0).call(m.func(CTORS)?.0).end();
     let mut main = Code::default();
@@ -1205,7 +1205,7 @@ fn program_exports(input: &Input, pcs: &HashMap<String, u32>, ctx: u32, run: Opt
         let &pc = pcs.get(&x.function).ok_or_else(|| format!("`extern fn {}` has no body", x.symbol))?;
         let word = x.sig.encode().ok_or_else(|| format!("`extern fn {}` has no C signature", x.symbol))?;
         let ty = exports::export_type(&x.sig);
-        let code = exports::body(&ty, &exports::WasmExport { symbol: &x.symbol, pc, sig: &x.sig }, word, exports::Entry::Coil { func, ctx }, 0);
+        let code = exports::body(&ty, &exports::WasmExport { pc, sig: &x.sig }, word, exports::Entry { func, ctx }, 0);
         out.push((x.symbol.clone(), ty, code));
     }
     Ok(out)
