@@ -206,7 +206,7 @@ def observe(coil, file, head, extra, timeout, cross):
             ends = [once(app, args, given, timeout) for app in apps]
             told = f"with {args}: " if args else ""
             if ends[0] is None:
-                return "skipped", f"{told}the first side timed out"
+                return "skipped", f"{told}{NAMES[cross.jit][0]} timed out"
             if ends[1] is None:
                 return "differs", f"{told}timed out"
             said = ends[compiles]["stderr"]
