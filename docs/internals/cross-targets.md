@@ -16,9 +16,9 @@ one table, `src/target.rs` (`Target`, `TARGETS`):
    ([native.md](native.md), "AOT `coil package`"). Another target links with
    lld, which `coil` runs itself (`target::lld_args`, `package_app::link_with_lld`):
    no C compiler, sysroot or SDK, only lld and the target's link kit.
-3. The runtime and the JIT runner. The runtime written in Coil is in the
-   program's object. The kit has the Rust one for `--runtime rust`, `libcoil.a`
-   among its `libs`, and `coil-embed[.exe]` beside `kit.toml` for `--no-aot`.
+3. The runtime and the JIT runner. The runtime is in the
+   program's object. The kit has `coil-embed[.exe]` beside `kit.toml` for
+   `--no-aot`.
 
 | Target | From another host | lld | Notes |
 |--------|-------------------|-----|-------|
@@ -45,9 +45,9 @@ the target's library files (`tls.dll`, `libtls.dylib`). `--check-native` is
 skipped for another target (it looks on this machine).
 
 As the object holds its runtime ([coil-runtime-aot.md](coil-runtime-aot.md)),
-the target's kit links it without the kit's `libcoil.a`, and with no kit any C
+with no kit any C
 compiler for the target does: set `CC` (`CC=aarch64-linux-gnu-gcc`, also for
-the glibc targets). `--runtime rust` needs the kit.
+the glibc targets).
 
 ## Where kits and lld are found
 
@@ -73,7 +73,7 @@ triple = "x86_64-unknown-linux-musl"
 coil_build_id = "0.1.0-<32 hex>"             # coil_build_id::BUILD_ID of the coil it goes with
 lld_flavor = "elf"                           # elf | mingw | macho
 pre = ["crt1.o", "crti.o", "crtbegin.o"]     # before the program's objects
-libs = ["libcoil.a", "libunwind.a", "libc.a"]  # after the program and --link-static libraries
+libs = ["libgcc.a", "libc.a"]  # after the program and --link-static libraries
 post = ["crtend.o", "crtn.o"]                # last
 system = []                                  # -l names found in the kit (-L <kit>)
 ```
@@ -99,8 +99,7 @@ lld -flavor darwin -arch arm64|x86_64 -platform_version macos 11.0|10.12 11.0|10
     -o EXE -L KIT PRE... program.o STATICS... LIBS... -lSystem POST...
 ```
 
-What a release kit holds per target (the plan's step 3): the runtime
-(`scripts/build_runtime.sh` for that triple), `coil-embed`, `libcoil_load.a`,
+What a release kit holds per target: `coil-embed`, `libcoil_load.a`,
 and musl's self-contained CRT objects and `libc.a` with `libunwind.a`; MinGW's
 `crt2.o`, `libmingw32.a`, `libmingwex.a`, the C runtime, `libgcc`/`libgcc_eh`
 and the import libraries the runtime calls (kernel32, ntdll, userenv, ws2_32,

@@ -37,10 +37,9 @@ coil/
 ├── common/          # Value, archive (ARCHIVE_MAJOR/MINOR), host native table, StartupOp
 ├── parser/          # Pratt parser, AST
 ├── compiler/        # HM typechecker, HIR (src/hir/), MIR (src/mir/), codegen plan (src/codegen/), pipeline
-├── machine/         # Runtime: driver, heap (counts, cycle collector), tasks, reactor, FFI, host natives, native ABI
+├── machine/         # The Rust runtime (interpreter, `coil test --engine`, wasm runner; programs run on compiler/src/prelude/rt.coil): driver, heap (counts, cycle collector), tasks, reactor, FFI, host natives, native ABI
 ├── coil-native/     # MIR to Cranelift: JIT, AOT objects
 ├── coil-mir-interp/ # MIR interpreter
-├── coil-rt/         # libcoil.a, the Rust runtime `coil package --runtime rust` links (the default runtime is Coil: compiler/src/prelude/rt.coil)
 ├── coil-wasm/       # MIR to wasm for `coil package --target wasm32-wasip1`
 ├── coil-load/       # Static library for a host application that loads a .ccoil's compiled code
 ├── comptime/        # Compile-time evaluation, macros and their IO gate
@@ -102,7 +101,7 @@ Full-suite commands (what CI runs) are listed in AGENTS.md "Commands".
 | Perf | `./scripts/poop_baseline.sh` (precompiled `coil run` on mandelbrot/tak/nsieve/binary_trees). Build flagships with `--fold-calls off`, or call folding turns `main` into a constant. If an opt does not fire on them, add `examples/perf` hit benches and prove those: an identical flagship `.ccoil` is not a skip. Prefer alloc reduction. **No PGO.** |
 | Debug info | `coil debug`, `coil dissect` |
 | Formatting | `coil fmt` |
-| Packaged apps | `coil package` links an AOT executable with the runtime written in Coil (`compiler/src/prelude/rt.coil`; `--runtime rust` links `libcoil.a`); `--no-aot` appends the compiled program to the `coil-embed` runner |
+| Packaged apps | `coil package` links an AOT executable with the runtime written in Coil (`compiler/src/prelude/rt.coil`); `--no-aot` appends the compiled program to the `coil-embed` runner |
 
 ## Feature work workflow
 

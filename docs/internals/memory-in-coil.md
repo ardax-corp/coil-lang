@@ -178,20 +178,14 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
      Stacks and backing classes stay in Rust. Installed embedding
      allocators still take priority.
    - To restore the previous desktop allocator and lifetime paths, build
-     with `COIL_DESKTOP_MEMORY=0 cargo build --release -p coil -p coil-rt`.
+     with `COIL_DESKTOP_MEMORY=0 cargo build --release -p coil`.
      Unset or `1` selects the default. Other values fail the build. This is
      a build setting, not a runtime switch. Use the same setting for the
-     CLI, runtime archive and every cross kit, even with a Linux build
+     CLI and every cross kit, even with a Linux build
      host. The fallback has a distinct build ID. Kits reject mismatches.
-     Mixing loose archives (including `COIL_RT_LIB`) or separately linked
-     objects from different modes is unsupported and may go undetected.
-     The desktop archive contains the matching `coil targets --build-id`.
      Linux and WASI provider choices are unchanged. Windows x64 MSVC
      retains its previous lifetime path and its separate experimental
      bytes-only setting `COIL_TEST_WINDOWS_BYTES=1`.
-   - After a default native release build, run
-     `python3 scripts/native_check.py path/to/coil-stdlib/src` to check
-     packaged root parity, snapshot fallback and cleanup.
    - 7b. Done: the backend compiles the program's `alloc` hook a second
      time as `coil_strategy_alloc(ctx, class, slot) -> addr` (C convention,
      context in an argument, carried through the JIT, code image and AOT

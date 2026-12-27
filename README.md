@@ -59,10 +59,9 @@ coil/
 ├── common/          # Values, archive format, host native table
 ├── parser/          # Pratt parser, AST
 ├── compiler/        # HM typechecker, HIR optimizations, HIR → MIR, MIR passes, pipeline
-├── machine/         # Runtime: driver, heap/GC, tasks, reactor, FFI, host natives
+├── machine/         # Runtime of the interpreter: driver, heap/GC, tasks, reactor, FFI, host natives
 ├── coil-native/     # MIR → Cranelift: JIT and AOT executables
 ├── coil-mir-interp/ # MIR interpreter (comptime, macros, debugger, wasm)
-├── coil-rt/         # Runtime library AOT executables link
 ├── coil-*/          # CLI helpers (debug, dissect, fmt, lsp, test) and coil-embed (runner for packaged apps)
 ├── examples/   # Runnable demos
 ├── tests/      # Integration tests (`coil test`)

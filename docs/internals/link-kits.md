@@ -42,10 +42,9 @@ the places [cross-targets.md](cross-targets.md) lists (`targets/` beside
 | File | Kits | What |
 |---|---|---|
 | `kit.toml` | all | see below |
-| `libcoil.a` | all | the Rust runtime, for `--runtime rust` (`scripts/build_runtime.sh`) |
 | `libcoil_load.a` | all | the embedding library that loads programs (`coil-load`) |
 | `coil-embed[.exe]` | all | the runner, for `--no-aot --target` |
-| `crt1.o crti.o crtbegin.o crtend.o crtn.o libc.a`, `libgcc.a` | musl | Rust's self-contained musl set; Alpine gcc's libgcc for the runtime's C code (aarch64 outline atomics) |
+| `crt1.o crti.o crtbegin.o crtend.o crtn.o libc.a`, `libgcc.a` | musl | Rust's self-contained musl set; Alpine gcc's libgcc for the C code of a static library (aarch64 outline atomics) |
 | `crt2.o crtbegin.o crtend.o`, `lib*.a` | windows-gnu | MinGW startup, the MinGW CRT and UCRT, `libgcc.a`, `libgcc_eh.a` (the unwinder), the import libraries |
 | `libSystem.tbd` (`libiconv.tbd`) | macOS | text stubs, see below |
 
@@ -53,28 +52,28 @@ the places [cross-targets.md](cross-targets.md) lists (`targets/` beside
 into: [cross-targets.md](cross-targets.md)) names the kit's triple, the
 `coil_build_id` of the coil it was built with, the lld flavour and the
 ordered link inputs. The build id covers the sources and the desktop memory
-setting. Use the same `COIL_DESKTOP_MEMORY` setting across runners. For
-macOS x86-64 and arm64 and Windows x86-64 GNU, kit assembly checks that
-`libcoil.a` contains the CLI's build id before writing the manifest.
+setting. Use the same `COIL_DESKTOP_MEMORY` setting across runners. Kit assembly checks that
+`libcoil_load.a` contains the CLI's build id before writing the manifest.
 `scripts/kit_link.py` is a small reference driver the release checks link with.
 
-**Unwinding.** Linux runtimes are built with std rebuilt, `panic = "abort"`,
-no unwind tables: the musl kits need no unwinder. windows-gnu still unwinds
-through `libgcc_eh.a`; macOS takes `_Unwind_*` from libSystem.
+**Unwinding.** A program needs none. For a static library that does, the
+windows-gnu kit has `libgcc_eh.a`, and macOS takes `_Unwind_*` from
+libSystem; the musl kits have no unwinder.
 
 **windows-gnu inputs** come from the runner's own MinGW gcc: the kit script
 links a test program with `gcc -v` plus the libraries `coil package` names
 (kernel32, ntdll, userenv, ws2_32, dbghelp, and advapi32, bcrypt, shell32,
-user32, ole32, oleaut32 the runtime's crates may import), reads the link line
+user32, ole32, oleaut32 a static library written in Rust may import), reads the link line
 and copies each object and resolved `-l` library in order. They are the
-MSYS2 UCRT64 files the runtime was compiled against.
+MSYS2 UCRT64 files of the release build.
 
 **macOS** needs no SDK. `libSystem.tbd` is a TAPI v4 text stub for
-`/usr/lib/libSystem.B.dylib` naming what the runtime imports (`nm` of
-`libcoil.a`: undefined minus defined), the C functions the runtime written in
-Coil declares (`rt.coil`), the C calls Cranelift may emit in a
+`/usr/lib/libSystem.B.dylib` naming the C functions the runtime
+declares (`rt.coil`), what `libcoil_load.a` imports (`nm`: undefined minus
+defined; that is Rust's standard library's, for a static library written in
+Rust), the C calls Cranelift may emit in a
 program object (`memcpy`, `floor`, `fma`...) and `dyld_stub_binder`. It is
-regenerated from the runtime on every build, so it cannot go stale, and no
+regenerated on every build, so it cannot go stale, and no
 Apple file is copied. iconv symbols go to `libiconv.tbd`
 (`/usr/lib/libiconv.2.dylib`). lld ad-hoc signs arm64 output; stripping a
 signed Mach-O breaks the signature, so strip before signing. A user's static
@@ -95,8 +94,8 @@ runner).
 ## Release flow
 
 `platform.yml`, once per platform (`release-binaries.yml` is the matrix):
-build coil, `coil-embed`, `coil-load`
-and the runtime; `scripts/build_target_kit.py` packs the kit; then
+build coil, `coil-embed` and
+`coil-load`; `scripts/build_target_kit.py` packs the kit; then
 `scripts/check_target_kit.sh` compiles `scripts/kit_hello.coil` to an
 object, links it with the kit and lld alone, runs it and compares the output.
 A kit that cannot link hello world fails its job. The toolkit archive gets

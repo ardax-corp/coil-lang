@@ -39,7 +39,6 @@ Each writes `game.h` beside the library: the embedding API
 - An executable, `--emit shared`: an app is linked and signed in Xcode.
 - `--no-aot` and `--runner`: an iOS app may not make executable memory, so
   the JIT cannot run there.
-- `--runtime rust`: the Rust runtime is not built for iOS.
 
 Running a child process fails at run time with the system's error: an iOS
 app may not start one.

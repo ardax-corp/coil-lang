@@ -3,23 +3,23 @@
 `coil package` links a program with a runtime written in Coil
 (`compiler/src/prelude/rt.coil`): no Rust code in the executable, only the C
 library (`kernel32`, `ws2_32` and `bcrypt` on Windows).
-`--runtime rust` links the Rust runtime (`libcoil.a`) instead: the same
-backend and the same object layouts. A program the Coil runtime cannot run
-(see [Limits](#limits)) fails to package, and the message names that flag;
-nothing changes the runtime on its own.
-`--runtime rust` is deprecated: `coil package` warns when it is passed, and
-the Rust runtime goes once the Coil runtime covers the remaining
-[Limits](#limits). New runtime work goes into `rt.coil`.
+A program it cannot run (see [Limits](#limits)) fails to package, and the
+message says what it lacks. New runtime work goes into `rt.coil`.
+
+The Rust runtime (the `machine` crate) is on its way out. No packaged program
+holds it: the library that linked it (`libcoil.a`, `coil-rt`) and `--runtime
+rust` are gone. It still runs the MIR interpreter and the engines inside
+`coil-test`, and the wasm runner.
 
 ## Shape
 
 - **One module.** `rt.coil` is an embedded module, as `mem/slab.coil` is.
-  It uses the raw memory primitives and the `LAYOUT_*` constants the Rust
-  runtime also reads (`common/src/memory.rs`), so both agree on every object
+  It uses the raw memory primitives and the `LAYOUT_*` constants `machine`
+  also reads (`common/src/memory.rs`), so both agree on every object
   layout. Each body is a plain function with the context first, `#[no_alloc]`
   and on whole words.
 - **How native code reaches it.** Each `coil_native_*` helper and host
-  group the Rust runtime exports resolves to the Coil body that
+  group native code names resolves to the Coil body that
   implements it, defined in the same object.
 - **The context.** Native code keeps `NativeCtx` in its pinned register.
   The runtime makes one per thread and fills the fields native code reads
@@ -35,7 +35,7 @@ the Rust runtime goes once the Coil runtime covers the remaining
   status.
 - **Fail closed.** After compiling, the packager reads the object's undefined
   symbols. Any runtime symbol without a Coil body stops the build with a list
-  of the symbols and the functions that use them. Nothing falls back to Rust.
+  of the symbols and the functions that use them.
 
 ## What it covers
 
@@ -185,7 +185,7 @@ the C call returns to Coil, with the whole trace; on a thread C started it
 ends the program.
 
 A library for a C host ([embedding.md](embedding.md)) holds its runtime in
-the same object: no `libcoil.a` to link. `RUNTIME_EMBED_ENTRIES` names the
+the same object. `RUNTIME_EMBED_ENTRIES` names the
 body of each C API function. `coil_runtime_new` copies the context the
 library was built with into a runtime of its own (heap, statics, pool,
 handles), runs the startup on that runtime's stack and attaches it to the
@@ -213,28 +213,18 @@ Windows it also moves the thread's stack bounds, which the system checks.
 ## On the JIT
 
 `coil FILE` and `coil run X.ccoil` run the program in process on the runtime
-written in Coil (`src/package_app/jit.rs`), the default; `--runtime coil`
-names it. `--runtime rust` takes the Rust runtime and warns that it is
-deprecated. The Rust runtime also runs the program, with no warning, under
-a flag only it serves (`--mir`, `--cow-report`, `--opt-stats`,
-`--early-free check`). When the runtime was not named
-and the Coil runtime refuses the program (the cases below), `coil` prints
-`note: running on the Rust runtime: <why>` and runs itself again on the Rust
-runtime (`jit::fall_back`, an `exec` of the same command line, a child process
-on Windows, with
-`COIL_JIT_FALLBACK` set). Nothing of the program ran before, and the second
-run shows no diagnostics (the first did) and neither reads nor fills the
-build cache. With `--runtime coil` a refusal is an error. `COIL_JIT_RUNTIME=rust` in
-the environment makes the Rust runtime the default, with no warning: the
-tests of the Rust runtime and its JIT set it (`tests/native_jit_cli.rs`,
-`code_cache_cli.rs`, `root_snapshot_cli.rs`); it also silences the warning
-`--runtime rust` gives, there and on `coil package`.
+written in Coil (`src/package_app/jit.rs`). A program it cannot run (the cases
+below) is an error before anything of it runs. `machine` still runs the program
+under a flag only it serves (`--mir`, `--cow-report`, `--opt-stats`,
+`--early-free check`), and with `COIL_JIT_RUNTIME=rust` in the environment,
+which its own tests set (`tests/native_jit_cli.rs`, `code_cache_cli.rs`,
+`root_snapshot_cli.rs`).
 
 A panic in a `drop` that a release or the collector runs, or in a `defer` a
-generator's close runs, ends the program at once on both runtimes: it is
+generator's close runs, ends the program at once: it is
 reported, the status is 1, and no `defer` of the program runs (`run_owed` in
 `rt.coil`; under an embedding host the panic stays for the caller). `-g` is
-honoured by the panic report as on the Rust runtime: under `-g0` it names
+honoured by the panic report: under `-g0` it names
 no location and no function.
 The program, its native start and the runtime's bodies make the module
 `coil package` makes (`coil_native::define_linked`, generic over the module),
@@ -242,7 +232,7 @@ here a `JITModule` (`coil_native::jit_coil`), and its `main` runs on the
 arguments after `--`, the file's path first. The process ends with the
 program's status; a panic is reported as the executable reports it.
 
-No helper of the Rust runtime is bound. The C functions come from the process
+No helper of `machine` is bound. The C functions come from the process
 (`dlsym`, and `atexit`, which glibc keeps in its static part, from the
 process's own copy). A runtime symbol (`coil_native_*`, `coil_host_group_*`,
 `coil_rt_*`) that no body defines, or a C function the process does not have,
@@ -279,7 +269,7 @@ function and data declaration in id order, each function's code and
 relocations, and each data object with its relocations. The key is the
 program's archive with the compiler build, the host's CPU and the `COIL_*`
 variables (`code_cache::coil_key`); the runtime's source and its constants
-are part of the build and the archive. `coil FILE --runtime coil` takes the
+are part of the build and the archive. `coil FILE` takes the
 archive from the build cache, so a second run of an unchanged program
 compiles nothing: it maps the image and looks the C functions up again. An
 image is kept only for a module that runs (nothing unbound or refused).
@@ -301,13 +291,13 @@ the last two away.
 ## coil test
 
 `coil test` (`coil-test/src/coil_runtime.rs`) runs each case as a program of
-its own on this JIT, unless `--engine` asks for the Rust runtime. The file compiles as for the Rust
+its own on this JIT, unless `--engine` asks for an engine in the harness's process. The file compiles as for the Rust
 runtime, with a body per case (`__coil_case_<n>`,
 `Pipeline::set_test_wrappers`) that calls the case and prints how it ended
 last on stdout: a marker for a return, or a marker and the `Err` text. The
 archive gets a start per case (`coil_native::case_starts`), and the
 module's `main` calls the start in the word `coil_test_start`, which
-`coil run ARCHIVE --runtime coil --test-case K` sets from the table
+`coil run ARCHIVE --test-case K` sets from the table
 `coil_test_starts` before `main` runs. Each case is a process of its own, so
 its statics, heap and output are its own; the first one compiles the module
 and the rest take it from the code cache. The harness strips the marker,
@@ -404,12 +394,11 @@ memory natives (`st_service`).
   ([native.md](native.md#shared-extern-libraries)), which on Windows does not
   look in the executable's `lib/`.
   A program that names a system library
-  of another system is refused, where the Rust runtime panics at start.
+  of another system is refused.
 - `coil_runtime_load` is `coil-load`'s and not in such a library.
-- Of the variables the Rust runtime reads it knows `COIL_HASH_SEED`,
-  `COIL_BACKTRACE` and `COIL_MAX_WORKER_THREADS`. The rest report on or check that runtime
-  (`COIL_NATIVE_STATS`, `COIL_RC_LEAKS`, `COIL_ROOT_PARITY`): package with
-  `--runtime rust` to use them.
+- Of the variables `machine` reads it knows `COIL_HASH_SEED`,
+  `COIL_BACKTRACE` and `COIL_MAX_WORKER_THREADS`. The rest report on or check
+  `machine` (`COIL_NATIVE_STATS`, `COIL_RC_LEAKS`, `COIL_ROOT_PARITY`).
 - A strategy's `alloc_old`, `free`, `scan` and `next_slot` are never called
   (the build says so): this heap has no old space and gives no pages back.
 - Garbage that owes a `drop` stays while a job is in flight when the thread
@@ -419,37 +408,36 @@ memory natives (`st_service`).
   512 KiB (and half of what lives).
 - AArch64 Linux has run under qemu only. On Windows only the MinGW target is
   tested.
-- The JIT runs on this runtime by default
+- The JIT runs on this runtime
   ([On the JIT](#on-the-jit)): it compiles the runtime functions the program
   reaches at a cold start (about 0.3 to 0.4 s on top of the program; a cached
   module starts at once) and runs one program per process. `coil package
   --no-aot` and `coil compile` keep that module in the package and the
   archive ([Runner](native.md#runner), [embedding.md](embedding.md), phase 4),
   where `coil-embed` and `coil-load` map it. The MIR
-  interpreter keeps the Rust runtime; `coil test` takes this one
+  interpreter keeps `machine`; `coil test` takes this one
   ([coil test](#coil-test)).
 - Object layouts are shared: a layout change is a separate, archive-versioned
-  change to both runtimes.
+  change to `rt.coil` and `machine`.
 
 ## Tests
 
 - `tests/coil_runtime_cli.rs`: regression tests, part of the workspace suite
   on every system. `tests/signal_handlers_cli.rs`, `tests/hir_ffi_cli.rs` and
-  the embedding tests of `tests/package_cli.rs` run their programs on both
-  runtimes. `tests/coil_runtime_jit_cli.rs` runs programs on the JIT on the
-  Coil runtime, a second run from the code cache and
-  `coil test`.
-- `scripts/coil_runtime_parity.py`: packages programs on both and compares
-  stdout, stderr, the exit status and the files left.
+  the embedding tests of `tests/package_cli.rs` package their programs too.
+  `tests/coil_runtime_jit_cli.rs` runs programs on the JIT, a second run from
+  the code cache and `coil test`.
+- `scripts/coil_runtime_parity.py`: packages programs and compares
+  stdout, stderr, the exit status and the files left with the MIR
+  interpreter's.
   `tests/coil_runtime/programs/` is its own corpus: small programs, with the
   arguments, files and environment of each run on `// @run` lines. With
-  `--jit` it compares `coil FILE --runtime coil` against the package on the
-  Coil runtime (cell `coil-runtime-jit`).
+  `--jit` it compares `coil FILE` against the package (cell `coil-runtime-jit`).
 - `harness coil-runtime` (opt-in CI, [test-runner.md](test-runner.md)): that
   script over `tests/` and `examples/`.
   With `--memory gc` (or `none`, `arena`) after its `--` it compares them
   under that strategy.
-- `scripts/coil_runtime_spool.py`: the whole of Spool, built and used on both.
+- `scripts/coil_runtime_spool.py`: the whole of Spool, built and used.
 - The `Coil runtime` workflow runs the first two and Spool on Linux and
   Windows (label `ci:extended`, nightly on main) and on both kinds of Mac
   (label `ci:macos` only).
