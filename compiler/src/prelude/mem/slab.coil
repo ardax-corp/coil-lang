@@ -290,4 +290,3 @@ fn cycle_cursor(int frame, int op) -> int {
     }
     return -3;
 }
-
