@@ -529,6 +529,7 @@ comptime if target::os() == "macos" || target::os() == "ios" {
         fn CreateFileW(int name, int access, int share, int sa, int how, int flags, int h) -> int;
         fn CopyFileW(int from, int to, int keep) -> int;
         fn DeleteFileW(int name) -> int;
+        fn GetFileAttributesW(int name) -> int;
         fn MoveFileExW(int from, int to, int flags) -> int;
         fn CreateDirectoryW(int name, int sa) -> int;
         fn RemoveDirectoryW(int name) -> int;
@@ -1751,10 +1752,17 @@ comptime if target::os() == "macos" || target::os() == "ios" {
         return r;
     }
 
+    // A link to a directory goes as directories do.
     #[no_alloc]
     fn unlink(int path) -> int {
         let w = win_path(path);
-        let r = win_done(DeleteFileW(w));
+        let what = c_int(GetFileAttributesW(w));
+        let r = 0;
+        if what != -1 && what & 1040 == 1040 {
+            r = win_done(RemoveDirectoryW(w));
+        } else {
+            r = win_done(DeleteFileW(w));
+        }
         free(w);
         return r;
     }
@@ -1765,19 +1773,6 @@ comptime if target::os() == "macos" || target::os() == "ios" {
         let r = win_done(RemoveDirectoryW(w));
         free(w);
         return r;
-    }
-
-    // Remove what is no directory: a link to one goes as directories do.
-    #[no_alloc]
-    fn unlink_any(int path) -> int {
-        if unlink(path) == 0 {
-            return 0;
-        }
-        let e = load32(errno_at());
-        if rmdir(path) == 0 {
-            return 0;
-        }
-        return win_error(e);
     }
 
     #[no_alloc]
@@ -2874,12 +2869,6 @@ comptime if target::os() != "windows" {
     #[no_alloc]
     fn path_root(int path) -> int {
         return 0;
-    }
-
-    // Remove what is no directory.
-    #[no_alloc]
-    fn unlink_any(int path) -> int {
-        return unlink(path);
     }
 
     // The target of link `path` as a C text to `free`, or 0.
@@ -15204,7 +15193,7 @@ fn remove_tree(int path) -> int {
         return errno_value();
     }
     if kind != MODE_DIR {
-        if c_int(unlink_any(path)) != 0 {
+        if c_int(unlink(path)) != 0 {
             return errno_value();
         }
         return 0;
