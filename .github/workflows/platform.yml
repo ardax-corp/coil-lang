@@ -40,11 +40,11 @@ jobs:
     # x86_64 toolchain under Rosetta 2. Every build step, the kit check and the
     # toolkit's own binaries then run as x86_64, as on an Intel Mac.
     #
-    # musl: a native build inside Alpine (libffi available as musl packages,
-    # which avoids fragile glibc to musl cross-linking).
+    # musl: a native build inside Alpine, which avoids fragile glibc to musl
+    # cross-linking.
     #
-    # Windows: a MinGW host, to link the MSYS2 libffi packages (MSVC + MinGW
-    # libs is an ABI mismatch).
+    # Windows: a MinGW host, to link MSYS2's libraries (MSVC + MinGW libs is an
+    # ABI mismatch).
     runs-on: >-
       ${{ fromJSON('{
         "x86_64-unknown-linux-gnu": "ubuntu-latest",
@@ -93,13 +93,7 @@ jobs:
         if: runner.os == 'Linux' && env.LIBC == 'gnu'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libffi-dev build-essential
-
-      - name: Install system deps (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install libffi
-          pkg-config --exists libffi
+          sudo apt-get install -y build-essential
 
       - name: Install system deps (Windows)
         if: runner.os == 'Windows'
@@ -107,11 +101,9 @@ jobs:
         with:
           msystem: UCRT64
           update: true
-          # base-devel: GNU make + cmp for vendored libffi-sys ./configure
           install: >-
             base-devel
             mingw-w64-ucrt-x86_64-toolchain
-            mingw-w64-ucrt-x86_64-libffi
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-python
 
@@ -122,7 +114,6 @@ jobs:
           echo "PKG_CONFIG=$MINGW_PREFIX/bin/pkgconf.exe" >> "$GITHUB_ENV"
           echo "PKG_CONFIG_PATH=$MINGW_PREFIX/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "$MINGW_PREFIX/bin" >> "$GITHUB_PATH"
-          pkgconf --exists libffi
 
       - uses: ./.github/actions/lld
         with:
@@ -135,7 +126,7 @@ jobs:
           toolchain: ${{ env.RUST }}
 
       # The x86_64 toolchain on the arm64 runner: rustc, cargo and the
-      # build scripts they start (cc, libffi's configure) run as x86_64.
+      # build scripts they start (cc) run as x86_64.
       - name: Install Rust toolchain (x86_64 under Rosetta 2)
         if: env.ROSETTA == 'true'
         run: |
@@ -190,7 +181,7 @@ jobs:
             rust:1-alpine \
             sh -c '
               set -eu
-              apk add --no-cache build-base libffi-dev pkgconf python3
+              apk add --no-cache build-base pkgconf python3
               host="$(rustc -vV | sed -n "s/^host: //p")"
               echo "rustc host=$host (expected ${{ inputs.triple }})"
               case "$host" in
@@ -233,8 +224,7 @@ jobs:
         shell: msys2 {0}
         run: |
           cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
-          # /usr/bin must be on PATH so vendored libffi-sys configure finds
-          # GNU make and cmp (base-devel). Keep MinGW + cargo ahead of it.
+          # /usr/bin holds the shell's tools. Keep MinGW + cargo ahead of it.
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
           rustc -vV
           command -v make

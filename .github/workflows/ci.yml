@@ -87,7 +87,7 @@ jobs:
       - name: Install system deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y libffi-dev build-essential
+          sudo apt-get install -y build-essential
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -165,7 +165,7 @@ jobs:
         name: Install system deps (Ubuntu)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libffi-dev build-essential z3
+          sudo apt-get install -y build-essential z3
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -268,7 +268,7 @@ jobs:
       - name: Install system deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y libffi-dev build-essential
+          sudo apt-get install -y build-essential
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -336,7 +336,7 @@ jobs:
       - name: Install system deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y libffi-dev build-essential
+          sudo apt-get install -y build-essential
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -560,9 +560,8 @@ jobs:
   #
   # On a pull request, only once it is ready for review. Nothing waits for
   # lint: a job that waits queues again behind the whole runner pool, and a
-  # change that does not build fails here too. MinGW host matches
-  # release-binaries (COI-100/102): MSVC cannot link the MSYS2 libffi
-  # package. The corpus-wide tests run on Windows in ci-extended.yml.
+  # change that does not build fails here too. A MinGW
+  # host, as release-binaries (COI-100/102). The corpus-wide tests run on Windows in ci-extended.yml.
 
   # `cfg(windows)` host code is only
   # linted here; then every corpus through `coil test`, built with the
@@ -588,7 +587,6 @@ jobs:
             base-devel
             mingw-w64-ucrt-x86_64-toolchain
             mingw-w64-ucrt-x86_64-lld
-            mingw-w64-ucrt-x86_64-libffi
             mingw-w64-ucrt-x86_64-pkgconf
 
       - &msys2-pkgconfig
@@ -598,7 +596,6 @@ jobs:
           echo "PKG_CONFIG=$MINGW_PREFIX/bin/pkgconf.exe" >> "$GITHUB_ENV"
           echo "PKG_CONFIG_PATH=$MINGW_PREFIX/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "$MINGW_PREFIX/bin" >> "$GITHUB_PATH"
-          pkgconf --exists libffi
 
       - &rust-windows-gnu
         name: Install Rust toolchain
@@ -627,7 +624,6 @@ jobs:
         shell: msys2 {0}
         run: |
           cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
-          # /usr/bin: GNU make + cmp for vendored libffi-sys ./configure.
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
           cargo clippy --workspace --lib --tests --bins -- -D warnings
 
@@ -636,7 +632,6 @@ jobs:
         shell: msys2 {0}
         run: |
           cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
-          # /usr/bin: GNU make + cmp for vendored libffi-sys ./configure.
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
           cargo build --profile ci-debug --bin coil --bin coil-test
 
@@ -680,7 +675,6 @@ jobs:
         shell: msys2 {0}
         run: |
           cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
-          # /usr/bin: GNU make + cmp for vendored libffi-sys ./configure.
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
           cargo build --profile "$CI_TEST_PROFILE"
 
