@@ -138,15 +138,15 @@ Unknown keys are refused, so a typo does not pass silently.
   needed.
 - **What the program sees.** `comptime if` and `target::` read
   `arch-unknown-<os_name>[-<env>]` (`Target::facts_triple`): `target::os()`
-  is `os_name`, `target::family()` is `windows` for `os_name = "windows"`
-  and `unix` otherwise. Names are lowercase letters, digits and `_`.
+  is `os_name`, `target::family()` is `windows` for `os_name = "windows"`,
+  `unix` for an OS the runtime written in Coil knows (linux, android, macos,
+  ios, freebsd) and `platform` for any other. Names are lowercase letters,
+  digits and `_`.
 - **Output.** `--emit obj` and `--emit lib` only; the platform's own tools
-  link them, with the header written beside. An `os_name` the runtime written
-  in Coil knows (linux, macos, windows, android, ios) uses that runtime, in
-  the object; another one has no system layer in it yet (#3518) and is
-  refused unless `--runtime rust`, whose `--emit lib` takes `libcoil.a` from a
-  kit the owner of the platform builds (`kit.toml` with `triple` set to the
-  file's `name`, `lld_flavor = "none"`, the usual build id check).
+  link them, with the header written beside. An `os_name` the runtime knows
+  uses its system layer, in the object. Any other reaches the system through
+  the C functions of `coil_platform.h`, written beside the output too, which
+  the port implements ([platform-layer.md](platform-layer.md)).
 - **Test.** `tests/cross_target_cli.rs` describes Linux on arm64 in a file
   and checks that its object and library are byte for byte those of
   `aarch64-unknown-linux-gnu`.
