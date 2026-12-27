@@ -279,6 +279,7 @@ When closing a limitation, link its regression test here and update any affected
 
 | Issue | Detail | Linear |
 |-------|--------|--------|
-| Bodies left to the interpreter | Packaged wasm programs and the playground run `coil-wasm`'s code mixed with the MIR interpreter, which runs what the emitter refuses: generators that return two words, results and lane elements of more than two words, bodies with no entry id and their callers, and calls of a `drop` (`docs/internals/wasm.md`, "Not compiled yet"). `COIL_WASM_REFUSALS=1` names them. | — |
+| What a package cannot have | Results of more than two words, a struct after `...` in a C call (#3709), and C libraries on `wasm32-wasip1-threads` stop `coil package` with a list of what is missing (`docs/internals/wasm.md`, "What it cannot have"). | — |
+| Bodies left to the interpreter | The playground runs `coil-wasm`'s code mixed with the MIR interpreter, which runs what the emitter refuses (`docs/internals/wasm.md`, "Compiled code in the playground"). | — |
 | Scalar element loops | A plain loop of element loads and stores (not a `VecLoop`) runs about 7x slower than native code under V8: its optimizing tier keeps the loop's values in stack slots. The code it is given is as tight as the native backend's; vector loops (SIMD128) run within about 2x of native. | — |
 | Hosts | Compiled code needs a host that runs SIMD128 (every current browser engine, Node, wasmtime). In `coil.wasm` it also needs the host to load the module (`/.coil-wasm-code`, wasm.md "Compiled code in the playground"); other WASI hosts interpret. | — |

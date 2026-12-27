@@ -140,14 +140,6 @@ Finalizable, weak-target and nonlocal parents, ambiguous layouts and
 unsupported edges keep the existing release path. This private bootstrap
 function needs no image or MIR schema changes.
 
-The wasm32 bootstrap links the same private planner for interpreted and
-compiled WASI programs. Its context is an unused 32-bit pointer. Width,
-packed kinds and the result are 64-bit integers. Eight pointer lanes and
-both terminal operations need 40 bits, so the plan never passes through
-a pointer-sized integer. The host reads the target's typed payload and
-applies the same validation and fallback as on native targets. The
-planner has no entry in the program strategy table.
-
 ## Independently allocated nominal instance buffers
 
 Counting uses the same Coil schedule for a complete class row of 9–13
@@ -164,10 +156,7 @@ thirteen pointers the host verifies one or two non-null local identities,
 ignoring niche bits. A bit per scheduled edge records the second identity.
 Both multiplicities must fit the live counts before any decrement. Each
 edge still executes separately in Coil schedule order. A third identity
-or null keeps the dynamic walk. Run `bash scripts/check_dense_pair.sh
-<standard-library-source-root>` to count alternating rows at last-owner
-release and fail on a missing or dynamic route. This probe covers only
-the test fixture's alternating rows.
+or null keeps the dynamic walk.
 
 Wider layouts
 need more field opcodes. Tagged or incomplete rows need a concrete active
@@ -232,12 +221,6 @@ while keeping their own pointer checks, count primitives and frame alias
 handling. The schedule is consumed at code generation and adds no archive
 fields.
 
-Run `scripts/check_map_retention.sh <standard-library-source-root>` for
-native, MIR and both WASI modes. Use `PROFILE=release` to exercise native
-inline emission. The opt-in probe counts the four held and four scalar
-tagged lanes plus both field replacements between the tenth removal and
-renumbering. These counts describe only that interval in the fixture.
-
 ## New map slots and value replacement
 
 For a one-word `map_put`, the table probe determines whether a slot
@@ -254,14 +237,6 @@ key modes. A generic word still needs host object lookup. The helper's
 existing word transfer handles a certified same-owner carry. The backends
 retain their count primitives and the host retains validation, allocation,
 synchronization and table mutation.
-
-`scripts/check_map_put.sh` checks four writes in a preallocated map with
-string keys and object values. The expected sequence is an append, a
-replacement, a tombstone reused for an append, and another append.
-`PROFILE=release` also requires inline native routes. Compiled WASI must
-execute all four inline with no interpreted bodies. Multi-lane and custom
-equality keys can take the standard library's independent vector pushes
-and are outside this probe.
 
 ## Map insertion with custom equality
 
@@ -295,23 +270,7 @@ alias adds an edge. No frame owner moves. The route tests check the
 decimal digits and spaces emitted by formatting separately from map
 owners. Native code can write packed bytes inline when capacity permits.
 
-Run `PROFILE=release scripts/check_custom_key.sh <standard-library-source-root>`.
-The first fixture isolates the two key appends with scalar values. The
-second records the same keys followed by boxed value operations. The
-trace uses K for an appended key, B for a boxed append and S for a boxed
-replacement. The two-word MIR value in this fixture uses one-word
-backing. Its boxing operations are observed separately and are outside
-the key policy count. An element wider than two words still needs Wasm
-lowering before a compiled wide-lane claim is possible.
-
 ## Value ownership after custom equality
-
-Run `scripts/check_map_values.sh <standard-library-source-root>`. Each
-map has two colliding keys. After inserting both, an equal key replaces
-the first value with itself, then with a scalar variant. A saved alias
-replaces the second value. The first key retains its identity. The
-comparison trace is 11112. The lifecycle test checks the displaced child
-drops first and the aliased child drops once after the map dies.
 
 * `map_alias` passes a payload and tag via LanePush and LaneStore. The
   generic backing stores one word per slot. Even a self-assignment can
@@ -358,12 +317,6 @@ the shape from `wide_lane_k`. The synchronous helper returns the array
 word. The emitter restores the stack before checking for a bail. Heap
 validation, allocation and counting stay in the existing host helper.
 
-Run `scripts/check_three_word_push.sh <standard-library-source-root>`.
-A compiled marker must precede each observed append. Two lanes naming
-one child add two owners to that child. Two distinct children gain one
-each. The test observes their finalizers and checks that an explicit
-panic after both appends runs the armed cleanup exactly once.
-
 ### Three-word indexed read
 
 The same flat shape can use the runner's typed
@@ -375,12 +328,6 @@ backing and writes three borrowed words. On success the caller copies
 them to MIR destinations before releasing scratch. On failure it
 releases scratch before unwinding without reading any result. Only
 explicit MIR operations acquire owners for the borrowed references.
-
-Run `scripts/check_three_word_index.sh <standard-library-source-root>`.
-The compiled fixture requires zero interpreted bodies and a compiled
-marker for each read. The helper observes unchanged owner counts
-for duplicate and distinct children. Reading at length or at −1 must
-run the deferred cleanup and report the bounds error at the read.
 
 ### Three-word indexed replacement
 
@@ -394,15 +341,6 @@ and retires the displaced edges in lane order. Equal lanes carry their
 owners. Two lanes naming the same child still represent two edges.
 The helper retains its existing paths for boxed backings and owners
 outside the local plan.
-
-Run `scripts/check_three_word_store.sh <standard-library-source-root>`.
-The fixture follows a single slot through a scalar change, one changed
-edge, a swap, a repeated owner and a new duplicate pair. It checks
-the published values, the first child's lifetime, the final drop total
-and the transfer counts without assuming order among independent drops.
-At length and −1 the final store must unwind once without publishing.
-The Rust helper test also checks the old slot, both owner counts and
-pending queue after those errors.
 
 Other masks, nested elements, larger elements,
 standalone modules and runners without the export retain the interpreter

@@ -8,8 +8,8 @@ message says what it lacks. New runtime work goes into `rt.coil`.
 
 The Rust runtime (the `machine` crate) is on its way out. No packaged program
 holds it: the library that linked it (`libcoil.a`, `coil-rt`) and `--runtime
-rust` are gone. It still runs the MIR interpreter and the engines inside
-`coil-test`, and the wasm runner.
+rust` are gone, and so is the wasm runner. It still runs the MIR interpreter
+and the engines inside `coil-test`.
 
 ## Shape
 
@@ -39,10 +39,9 @@ rust` are gone. It still runs the MIR interpreter and the engines inside
 
 ## What it covers
 
-On `wasm32-wasip1` the same bodies make a standalone module with
-`--runtime coil`, over a wasi block of `rt.coil` in place of the C library;
-it has every built-in memory strategy, and what it covers there is in
-[wasm.md](wasm.md), "On the runtime written in Coil".
+On wasm the same bodies make a standalone module, over a wasi block of
+`rt.coil` in place of the C library ([wasm.md](wasm.md), "How a module is
+built").
 
 On Linux, macOS (both x86-64 and AArch64) and Windows (x86-64, MinGW) it covers counts,
 copy on write, `drop` (also of what is still live when `main` ends),

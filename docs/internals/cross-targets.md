@@ -29,7 +29,8 @@ one table, `src/target.rs` (`Target`, `TARGETS`):
 | `aarch64-apple-ios`, `aarch64-apple-ios-sim` | no kit | none: Xcode links the app | `--emit lib` (or `obj`) only, from any host: a static library on the runtime written in Coil, marked for the device or the simulator and iOS 14.0 ([ios.md](ios.md)) |
 | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | no | (host `cc`) | glibc is the host's own; cross builds use musl |
 | `x86_64-pc-windows-msvc` | no | (host `cc`) | Microsoft's libraries are not ours to ship; cross builds use windows-gnu |
-| `wasm32-wasip1` | yes | none | the kit's `coil-embed.wasm` (MIR interpreter) with the program in one `.wasm` ([wasm.md](wasm.md), `src/package_wasm.rs`); `kit.toml` optional, `lld_flavor = "none"` |
+| `wasm32-wasip1`, `wasm32-wasip1-threads` | only for C | none (`-flavor wasm` for a program's C) | one `.wasm` with the program and the runtime written in Coil ([wasm.md](wasm.md)) |
+| `wasm32-unknown-emscripten` | yes | none (emcc for a program's C) | the same module on Emscripten's C library, with the script and the page that load it |
 
 `--emit shared` links a shared library (`lib<name>.so`) of the program and
 the runtime written in Coil, for Linux and Android: the program's `extern

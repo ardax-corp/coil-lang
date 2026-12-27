@@ -83,7 +83,7 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 |-------|------|
 | `parser` | Pratt parser and AST |
 | `compiler` | HM typechecker, HIR (optimizations, layout plan), MIR (HIR → SSA, passes, archive format), pipeline |
-| `machine` | The Rust runtime, of the MIR interpreter, `coil test --engine mir` and the wasm runner (programs run on `compiler/src/prelude/rt.coil`, [coil-runtime-aot.md](coil-runtime-aot.md)): driver, heap (counts, cycle collector), tasks, reactor, FFI (calls through the native engine's Cranelift stubs), host natives, the native ABI |
+| `machine` | The Rust runtime, of the MIR interpreter and `coil test --engine mir` (programs run on `compiler/src/prelude/rt.coil`, [coil-runtime-aot.md](coil-runtime-aot.md)): driver, heap (counts, cycle collector), tasks, reactor, FFI (calls through the native engine's Cranelift stubs), host natives, the native ABI |
 | `coil-native` | MIR to Cranelift, JIT and AOT objects |
 | `coil-mir-interp` | The MIR interpreter |
 | `common` | Values, archive format, host native table, startup ops, debug tables |

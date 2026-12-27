@@ -414,8 +414,8 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
       The compiler now binds optional [low-level methods](memory.md#optional-low-level-hooks)
       to the selected program's reserved entries. Custom nursery methods
       take precedence over built-in cursor and free-list shortcuts.
-      Native MIR and the debugger use the JIT table. The WASI runner and
-      test harness bind the same restricted MIR as interpreted packages.
+      Native MIR and the debugger use the JIT table. A wasm
+      package compiles the hooks with the program (`coil-wasm/src/hooks.rs`).
       An interpreter-only native host can also run guarded stack hooks
       through the restricted OS page services. WASI parks frames and has
       no native stack mappings. Compiled WASI bodies call the runtime

@@ -4,8 +4,7 @@ Coil runs programs as machine code that [Cranelift](https://cranelift.dev) makes
 from their MIR: JIT by default, AOT with `coil package`. Compile-time code, macros,
 `coil debug` and `--mir` (`--engine mir` under `coil test`) run the same MIR on the interpreter
 ([mir-interp.md](mir-interp.md)), which sits on the same ABI. On wasm a second
-backend, `coil-wasm`, compiles MIR to WebAssembly on the same ABI and runs
-mixed with the interpreter ([wasm.md](wasm.md), "Compiled code").
+backend, `coil-wasm`, compiles MIR to WebAssembly on the same ABI ([wasm.md](wasm.md), "How a module is built").
 
 ## Using it
 
@@ -543,8 +542,7 @@ zero. The area holds numbers only, so it is no root and needs no counts.
 Under the Rust runtime a generator runs on a context of its own: a yield
 moves the area to the thread's `YIELD_MORE` and the resume moves it into
 the resumer's context. The runtime written in Coil runs both on one
-context; so does compiled wasm code, which reads the area's offset from
-the runner's `WASM_ABI`. See [`gen_yield_tuples.coil`](../../tests/tasks/gen_yield_tuples.coil).
+context. See [`gen_yield_tuples.coil`](../../tests/tasks/gen_yield_tuples.coil).
 
 A `yield from` forwards each yielded word unchanged. The pass groups
 producers connected by delegation and checks every use before choosing
