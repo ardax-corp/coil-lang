@@ -14,7 +14,7 @@ use crate::thread_startup::{WorkerFacts, WorkerPlan};
 
 use parking_lot::lock_api::RawMutex as RawMutexOps;
 use parking_lot::lock_api::{RawRwLock as RawRwLockOps, RawRwLockTimed};
-use parking_lot::{RawMutex, RawRwLock};
+use crate::locks::{RawMutex, RawRwLock};
 use parking_lot::lock_api::RawMutexTimed as _;
 
 use crate::AddrHashBuilder;

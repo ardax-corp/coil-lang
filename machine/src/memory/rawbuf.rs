@@ -7,7 +7,7 @@ use super::slab::{Slab, SpareMapping};
 use crate::host_allocator::{coil_bootstrap_system_alloc, coil_bootstrap_system_free, coil_bootstrap_system_resize};
 use crate::native::NativeCode;
 use allocator_api2::alloc::{AllocError, Allocator};
-use parking_lot::Mutex;
+use crate::locks::Mutex;
 use std::alloc::{self, Layout};
 use std::cell::OnceCell;
 use std::ptr::NonNull;
