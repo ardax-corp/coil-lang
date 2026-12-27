@@ -358,8 +358,8 @@ jobs:
             --triple "${{ inputs.triple }}" --commit "$(git rev-parse HEAD)" dist
 
   # coil for wasm32-wasip1: what the website playground runs in the browser
-  # (no FFI, sockets or OS threads; see docs/internals/wasm.md), and the
-  # runner of programs packaged for it.
+  # (no FFI, sockets or OS threads; see docs/internals/wasm.md), and the kits
+  # of the wasm targets.
   wasm:
     name: build
     if: inputs.triple == 'wasm32-wasip1'
@@ -382,35 +382,17 @@ jobs:
         with:
           shared-key: release-binaries-wasm32-wasip1
 
-      # coil-embed-wasm32-wasip1.wasm: the runner `coil package --target
-      # wasm32-wasip1` puts a program into (targets/wasm32-wasip1/coil-embed.wasm).
-      - name: Build coil.wasm and coil-embed.wasm
+      - name: Build coil.wasm
         run: |
-          cargo build --release --target wasm32-wasip1 -p coil -p coil-embed
-          # The runner as an object, for programs that link C (#3515).
-          python3 scripts/wasm/build_runner_object.py
+          cargo build --release --target wasm32-wasip1 -p coil
           mkdir -p dist
           cp target/wasm32-wasip1/release/coil.wasm dist/coil-wasm32-wasip1.wasm
-          cp target/wasm32-wasip1/release/coil-embed.wasm dist/coil-embed-wasm32-wasip1.wasm
-          # The kit `spool target add wasm32-wasip1` installs: that runner and a
-          # kit.toml (lld_flavor "none") stamped with coil.wasm's build id.
-          python3 scripts/build_target_kit.py --triple wasm32-wasip1 \
-            --coil target/wasm32-wasip1/release/coil.wasm \
-            --embed target/wasm32-wasip1/release/coil-embed.wasm --out dist
 
-      # The wasm32-wasip1-threads kit (WASI hosts with wasi-threads, #3519):
-      # its runner runs `thread::spawn` jobs on worker threads.
-      - name: Build the threaded WASI runner
-        run: |
-          rustup target add wasm32-wasip1-threads
-          cargo build --release --target wasm32-wasip1-threads -p coil-embed
-          python3 scripts/build_target_kit.py --triple wasm32-wasip1-threads \
-            --coil target/wasm32-wasip1/release/coil.wasm \
-            --embed target/wasm32-wasip1-threads/release/coil-embed.wasm --out dist
-
-      # The wasm32-unknown-emscripten kit (the browser; docs/internals/wasm.md,
-      # "Emscripten"): the runner emcc links and its script, stamped as above.
-      - name: Build the Emscripten runner
+      # What `spool target add` installs, stamped with coil.wasm's build id.
+      # `coil package` writes a whole WASI module itself: these kits hold only
+      # the C library a program that calls C links with, and for the browser
+      # what a program is added to and the script that loads it.
+      - name: Build the wasm kits
         env:
           EMSDK_VERSION: 7.0.5
         run: |
@@ -418,18 +400,11 @@ jobs:
           ~/emsdk/emsdk install "$EMSDK_VERSION"
           ~/emsdk/emsdk activate "$EMSDK_VERSION"
           source ~/emsdk/emsdk_env.sh
-          rustup target add wasm32-unknown-emscripten
-          cargo build --release --target wasm32-unknown-emscripten -p coil-embed
-          # The runner as an object and its emcc flags, for programs that link C.
-          python3 scripts/wasm/build_runner_object.py --triple wasm32-unknown-emscripten
-          # The runner with threads (#3519, `coil package --threads`).
-          scripts/wasm/build_emscripten_threads.sh
-          # What programs on the runtime written in Coil are added to.
           scripts/wasm/build_web_base.sh
-          python3 scripts/build_target_kit.py --triple wasm32-unknown-emscripten \
-            --coil target/wasm32-wasip1/release/coil.wasm \
-            --embed target/wasm32-unknown-emscripten/release/coil_embed.wasm \
-            --embed-threads target/emthreads/coil-embed-threads.wasm --out dist
+          for triple in wasm32-wasip1 wasm32-wasip1-threads wasm32-unknown-emscripten; do
+            python3 scripts/build_target_kit.py --triple "$triple" \
+              --coil target/wasm32-wasip1/release/coil.wasm --out dist
+          done
           ls -la dist/
 
       - name: Upload binaries-wasm32-wasip1

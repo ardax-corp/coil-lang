@@ -420,8 +420,7 @@ jobs:
   # browser: clippy for that target, then every corpus under Node's WASI
   # (generators and tasks on parked frames). Programs packaged for it
   # (`coil package --target wasm32-wasip1`) run in `wasm codegen parity`,
-  # which builds the native coil and the wasm runner they need. Files that
-  # need sockets or symlinks say so (`// @needs`) and are skipped.
+  # which builds the native coil they need. Files that need sockets or symlinks say so (`// @needs`) and are skipped.
   wasm:
     name: wasm (wasm32-wasip1)
     runs-on: ubuntu-latest
@@ -447,7 +446,7 @@ jobs:
           key: wasm
 
       - name: Clippy (wasm32-wasip1)
-        run: cargo clippy --target wasm32-wasip1 -p coil -p coil-embed -- -D warnings
+        run: cargo clippy --target wasm32-wasip1 -p coil -- -D warnings
 
       - name: Build coil.wasm
         run: cargo build --release --target wasm32-wasip1 -p coil
@@ -478,16 +477,16 @@ jobs:
           path: target/corpora
           retention-days: 7
 
-  # Compiled wasm code (the default; docs/internals/wasm.md,
-  # "Compiled code") against the interpreter: every corpus file packaged
-  # with its tests both ways, run under Node, same stdout and exit code.
-  # First the packaged-program smoke test, which needs the same two builds.
+  # Programs packaged for wasm against native ones (docs/internals/wasm.md,
+  # "Packaged programs"): every corpus file packaged with its tests, run
+  # under Node, same stdout and exit code. First the packaged-program smoke
+  # test, then the same for the browser and for WASI with threads.
   wasm-codegen:
     name: wasm codegen parity
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      # The Emscripten release the browser runner is built with.
+      # The Emscripten release the browser's kit is built with.
       EMSDK_VERSION: 7.0.5
     steps:
       - uses: actions/checkout@v4
@@ -508,27 +507,22 @@ jobs:
         with:
           key: wasm-codegen
 
-      - name: Build coil and the wasm runner
-        run: |
-          cargo build --release -p coil
-          cargo build --release --target wasm32-wasip1 -p coil-embed
-          python3 scripts/wasm/build_runner_object.py
+      - name: Build coil
+        run: cargo build --release -p coil
 
-      # `coil package --target wasm32-wasip1`: examples packaged with the
-      # wasm32-wasip1 coil-embed run under Node as they do natively.
+      # `coil package --target wasm32-wasip1`: packaged examples run under
+      # Node as they do natively.
       - name: Package for wasm32-wasip1
-        run: |
-          scripts/wasm_package_smoke.sh target/release/coil \
-            target/wasm32-wasip1/release/coil-embed.wasm .deps/coil-stdlib/src
+        run: scripts/wasm_package_smoke.sh target/release/coil .deps/coil-stdlib/src
 
       - name: Corpus, packaged for wasm32-wasip1 against native
         if: ${{ !cancelled() }}
         run: |
-          python3 scripts/wasm_codegen_parity.py target/release/coil native tests \
+          python3 scripts/wasm_codegen_parity.py target/release/coil tests \
             --root examples/src --root .deps/coil-stdlib/src
 
       # `coil package --target wasm32-unknown-emscripten`, for the browser
-      # (docs/internals/wasm.md, "Emscripten"): the runner linked by emcc,
+      # (docs/internals/wasm.md, "Emscripten"):
       # examples run under Node as they do natively, a frame loop driven as
       # the packaged page drives it, and C linked in by emcc.
       - name: Cache emsdk
@@ -547,18 +541,9 @@ jobs:
           ~/emsdk/emsdk install "$EMSDK_VERSION"
           ~/emsdk/emsdk activate "$EMSDK_VERSION"
           source ~/emsdk/emsdk_env.sh
-          rustup target add wasm32-unknown-emscripten
-          cargo clippy --target wasm32-unknown-emscripten -p coil-embed -- -D warnings
-          cargo build --release --target wasm32-unknown-emscripten -p coil-embed
-          python3 scripts/wasm/build_runner_object.py --triple wasm32-unknown-emscripten
-          # The runner with threads (#3519, `coil package --threads`): built
-          # on nightly with atomics, run through the same smoke test.
-          scripts/wasm/build_emscripten_threads.sh
-          # What a program on the runtime written in Coil is added to.
+          # What a program is added to.
           scripts/wasm/build_web_base.sh targets/wasm32-unknown-emscripten
-          COIL_TARGETS_DIR=$PWD/targets scripts/wasm/emscripten_smoke.sh target/release/coil \
-            target/wasm32-unknown-emscripten/release/coil_embed.wasm .deps/coil-stdlib/src \
-            target/emthreads/coil-embed-threads.wasm
+          COIL_TARGETS_DIR=$PWD/targets scripts/wasm/emscripten_smoke.sh target/release/coil .deps/coil-stdlib/src
 
       # `coil package --target wasm32-wasip1-threads` (#3519): the tests that
       # use threads, run on worker threads, against the build without them.
@@ -568,13 +553,8 @@ jobs:
         env:
           WASMTIME_VERSION: v39.0.1
         run: |
-          rustup target add wasm32-wasip1-threads
-          cargo clippy --target wasm32-wasip1-threads -p coil-embed -- -D warnings
-          cargo build --release --target wasm32-wasip1-threads -p coil-embed
           curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/$WASMTIME_VERSION/wasmtime-$WASMTIME_VERSION-x86_64-linux.tar.xz" | tar xJ -C "$RUNNER_TEMP"
           python3 scripts/wasm/threads_parity.py target/release/coil \
-            target/wasm32-wasip1-threads/release/coil-embed.wasm \
-            target/wasm32-wasip1/release/coil-embed.wasm \
             "$RUNNER_TEMP/wasmtime-$WASMTIME_VERSION-x86_64-linux/wasmtime" tests \
             --root examples/src --root .deps/coil-stdlib/src
 
