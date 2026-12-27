@@ -147,10 +147,12 @@ fn thread_handle_tables() {
 }
 
 fn main() {
-    // wasm with threads (wasm32-wasip1-threads, #3519): rustc sets no
-    // `target_feature = "atomics"` on stable, so the triple says it.
+    // wasm with threads (#3519): wasm32-wasip1-threads, where stable rustc
+    // sets no `target_feature = "atomics"`, so the triple says it; and a
+    // runner built with atomics (Emscripten's threaded one, on nightly).
     println!("cargo:rustc-check-cfg=cfg(coil_wasm_threads)");
-    if std::env::var("TARGET").is_ok_and(|t| t == "wasm32-wasip1-threads") {
+    let atomics = std::env::var("CARGO_CFG_TARGET_FEATURE").is_ok_and(|f| f.split(',').any(|f| f == "atomics"));
+    if std::env::var("TARGET").is_ok_and(|t| t == "wasm32-wasip1-threads") || atomics {
         println!("cargo:rustc-cfg=coil_wasm_threads");
     }
     scope_candidate();
