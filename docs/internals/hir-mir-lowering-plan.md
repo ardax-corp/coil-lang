@@ -32,7 +32,7 @@ The facts below were measured on 20ab4b172. Each line says what it was taken fro
 ## Success criteria
 
 - **Code:** −3,500 lines or more across `compiler/src/codegen/`, `hir/refusal.rs` and `mir/from_hir.rs`. `HirMirInput`, `HirMirTables`, `HirMirFrame`, the emit cursor, phased emit and `context.variables` slot interning are all gone.
-- **Behaviour:** the corpus passes on `--engine native` and `--engine mir` (5527+), as do `COIL_NO_FIBERS=1 --engine mir`, `COIL_CODE_IMAGE_CHECK=1`, `tests/debug_cli.rs`, `coil-debug/tests/dap_integration.rs` and `compiler/tests/dissect.rs`. Compiling the same program twice gives byte-identical archives.
+- **Behaviour:** the corpus passes on both engines (5527+), as do `tests/debug_cli.rs`, `coil-debug/tests/dap_integration.rs` and `compiler/tests/dissect.rs`. Compiling the same program twice gives byte-identical archives.
 - **Run-time perf:** `instructions:u` on the flagships (`--fold-calls off`) and the `examples/perf` hit benches within ±1% at every step, or better.
 - **Compile time:** spool `coil compile`, uncached, no slower than 20ab4b172 at any step. After D4, at least 5% faster.
 

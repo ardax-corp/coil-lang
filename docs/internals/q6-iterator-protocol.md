@@ -1,6 +1,6 @@
 # Q6 — MIR-friendly iterator protocol (near-term)
 
-> **Status: historical.** Written while stack-lowered (fuse-IL) bodies were the default. The tiers it discusses (fuse-IL, dense, LIR) and the bytecode VM that ran them have been deleted: every body now lowers from HIR to MIR and runs as native code or on the MIR interpreter. Today's pipeline: [pipeline.md](pipeline.md).
+> **Status: historical.** Written while stack-lowered (fuse-IL) bodies were the default. The tiers it discusses (fuse-IL, dense, LIR) and the bytecode VM that ran them have been deleted: every body now lowers from HIR to MIR and runs as native code or WebAssembly. Today's pipeline: [pipeline.md](pipeline.md).
 
 Linear: COI-328.
 Not a permanent fuse-IL ceiling. Not a full `Iterator` trait rewrite.

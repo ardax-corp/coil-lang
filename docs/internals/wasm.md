@@ -18,14 +18,18 @@ API call (`path_open`) and segfault walking the frames.
 
 Release builds publish it as `coil-wasm32-wasip1.wasm` (edge and `v*` tags).
 
+A release's `coil.wasm` carries the compiled runtime: a page has no cache to
+keep it in, and compiling it takes seconds. `scripts/wasm/embed_runtime.sh
+coil.wasm` puts it there (a data segment, `scripts/embed_runtime.py`); one built
+from source without it says so on each run.
+
 ## What differs from a native build
 
 | Area | On wasm |
 |------|---------|
-| Engine | The MIR interpreter runs comptime, and programs and `coil test` unless the host loads compiled code ("Compiled code in the playground" below): no native code, and no fibers, so generators and tasks park their frames on the heap ([mir-interp.md](mir-interp.md), step 7). A `.ccoil` holds every body's MIR. |
-| `Value` | The word is a `u64`, not a pointer: wasm32 pointers are 32 bits, and ints and floats need all 64. `Value::bits()` reads the whole word on every target; build a `Value` from a `u64` with `Value::from(u64)`, never through `as *mut u8`. |
-| FFI | No dynamic libraries (`machine/src/ffi/nolib.rs` stands in for libloading). A packaged program calls C linked into its module: the C library and `--link-static` libraries ("Linking C" below). Loading any other library fails. |
-| Threads | No OS threads, except in a program packaged with them ("Threads" below). The reactor starts no workers (`host_threads::TARGET_NO_THREADS`): `join`, a `recv` on an empty channel and the end of `main` run queued `thread::spawn` jobs on the current thread. A spawned thread therefore runs when something waits for it, not at once; output interleaving differs from native. A wait nothing can satisfy fails (`JoinFailed`, `Disconnected`) instead of hanging. Auto-par runs sequentially. |
+| Engine | No native code. A program or test becomes a WebAssembly module with the runtime in it, the one `coil package --target wasm32-wasip1` writes, and runs on the page's engine ("Programs in the playground" below) or on `coil`'s own ([wasm-interp.md](wasm-interp.md)), which also runs what is computed while compiling. A `.ccoil` holds every body's MIR. |
+| FFI | No dynamic libraries. A packaged program calls C linked into its module: the C library and `--link-static` libraries ("Linking C" below). Loading any other library fails. |
+| Threads | No OS threads, except in a program packaged with them ("Threads" below). The runtime starts no workers: `join`, a `recv` on an empty channel and the end of `main` run queued `thread::spawn` jobs on the current thread. A spawned thread therefore runs when something waits for it, not at once; output interleaving differs from native. A wait nothing can satisfy fails (`JoinFailed`, `Disconnected`) instead of hanging. Auto-par runs sequentially. |
 | Tasks | Work as natively: tasks share one thread anyway. A task cannot wait under a native callback (an `extern` callback, say): it panics. |
 | Sockets | `io::net` calls fail with `IoError::Other` (WASI preview 1 has no sockets). |
 | Files | Work against whatever the WASI host preopens. Symlinks are not supported. |
@@ -437,42 +441,26 @@ memory and imports WASI preview 1 alone. A hello world is about 250 kB
   frames, generators, tasks and closures hold while the garbage goes, and
   that what the module lacks stops the package.
 
-## Compiled code in the playground
+## Programs in the playground
 
-`coil` built for wasm compiles a program's bodies too (`coil FILE`, `coil
-run`, and `coil test`, whose default engine there is then native), into a
-module of their own (`coil_wasm::compile_standalone`), and runs them mixed
-with the MIR interpreter on its own Rust runtime.
+`coil.wasm` compiles a program (`coil FILE`, `coil run`, each case of `coil
+test`) to a module of its own, as above. A host whose engine makes machine
+code of it runs it many times faster than `coil`'s own engine does, so `coil`
+hands the module over when the host provides the file `/.coil-wasm-run`
+(`coil-host/src/engine/page.rs`). Each opening of the file is one run. `coil`
+writes, with every number a little-endian `u32`:
 
-- **The handshake.** The module imports what it needs from the running `coil`
-  instance: `env.memory`, `env.__indirect_function_table`, the globals
-  `env.__stack_pointer` and `env.table_base`, every `coil_native_*` helper
-  by name, and each host native it calls straight as `direct.<table index>`
-  (the function at that index of `coil`'s table). `coil.wasm` exports a
-  growable table and its stack pointer for this (`build.rs`). Its data sits
-  in a buffer `coil` allocates (and keeps), so its address is known when the
-  code is compiled. It goes through a file only such a host
-  provides, `/.coil-wasm-code` (`coil_wasm::loader`): `coil` writes the
-  number of entry functions (a little-endian `u32`) and the module, the host
-  grows the table, instantiates the module with its entries at the old end
-  and answers with that index (an `i32`, `-1` when it did not load). A host
-  without the file, or `COIL_WASM_CODEGEN=0`, interprets. The website's
-  `run-coil.mjs` is such a host; it compiles the module synchronously,
-  which browsers allow in a Web Worker.
-- **Offsets.** Context offsets are `machine::native::WASM_ABI`'s
-  (`WASM_ABI_VERSION` 5) and object offsets `machine::native::wasm_layout`'s,
-  which probes real objects.
-- **Mixed with the interpreter.** A body the emitter refuses (generators that
-  return two words, results of more than two words, wide lane operations,
-  bodies with no entry id and their callers, irreducible flow) runs on the
-  interpreter: compiled code calls it through `coil_native_call_pc`, and the
-  interpreter's direct `Call` of a compiled body enters its code. A panic in a
-  compiled body with `defer`s hands its homes to the body's cleanup pad, which
-  runs on the interpreter (`coil_native_defer_pc`). A call past the stack
-  budget (`coil_wasm::STACK_BUDGET`, 256 KiB) runs on the interpreter with
-  every call it makes (`coil_native_interp_pc`), whose frames are on the heap.
-- **Parking.** Compiled frames park as the interpreter's do
-  (`machine::native::parks`): each on the way out stores its values and homes
-  in a park record (`coil_native_park_frame`), which takes its callee's state,
-  and a resume enters the outermost frame again (`coil_native_park_take`,
-  `coil_native_park_how`).
+1. `1` when what the program prints comes back in the reply, else `0`;
+2. the number of arguments, and of each its length and its UTF-8 bytes;
+3. an address and the word to write there before the start (address 0: none),
+   which is how a test case is chosen;
+4. the address and the length of the memory to send back (coverage counters);
+5. the module.
+
+The host instantiates it over its own WASI imports, calls `_start` and answers
+with `0` and the exit status, `1` and `0` after a trap, or `2` and `0` when the
+module did not load (`coil`'s engine then runs it). Three blocks follow, each a
+length and its bytes: the standard output, the standard error and the memory.
+
+The website's `run-coil.mjs` is such a host; it compiles the module
+synchronously, which browsers allow in a Web Worker.

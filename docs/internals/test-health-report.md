@@ -78,5 +78,4 @@ Target band was 60–80% average; suites now sit at the high end / slightly abov
 ## Out of scope (still known)
 
 - Documented `examples/strlen.coil` CLI segfault path (pipeline golden passes)
-- Commented-out allocator unit tests in `machine/src/memory/allocator.rs`
 - Overnight `cargo-fuzz` / libFuzzer corpus

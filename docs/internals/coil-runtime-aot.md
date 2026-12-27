@@ -1,22 +1,18 @@
-# The runtime written in Coil
+# The runtime
 
-`coil package` links a program with a runtime written in Coil
-(`compiler/src/prelude/rt.coil`): no Rust code in the executable, only the C
-library (`kernel32`, `ws2_32` and `bcrypt` on Windows).
+Coil's runtime is written in Coil (`compiler/src/prelude/rt.coil`). Every
+program runs on it: under `coil FILE`, `coil test` and `coil debug`, packaged,
+in a host application, and as WebAssembly. A packaged executable has no Rust
+code in it, only the C library (`kernel32`, `ws2_32` and `bcrypt` on Windows).
 A program it cannot run (see [Limits](#limits)) fails to package, and the
 message says what it lacks. New runtime work goes into `rt.coil`.
-
-The Rust runtime (the `machine` crate) is on its way out. No packaged program
-holds it: the library that linked it (`libcoil.a`, `coil-rt`) and `--runtime
-rust` are gone, and so is the wasm runner. It still runs the MIR interpreter
-and the engines inside `coil-test`.
 
 ## Shape
 
 - **One module.** `rt.coil` is an embedded module, as `mem/slab.coil` is.
-  It uses the raw memory primitives and the `LAYOUT_*` constants `machine`
-  also reads (`common/src/memory.rs`), so both agree on every object
-  layout. Each body is a plain function with the context first, `#[no_alloc]`
+  It uses the raw memory primitives and the `LAYOUT_*` constants
+  (`common/src/memory.rs`, `common/src/rt_layout.rs`) the native and wasm
+  backends also read, so all agree on every object layout. Each body is a plain function with the context first, `#[no_alloc]`
   and on whole words.
 - **How native code reaches it.** Each `coil_native_*` helper and host
   group native code names resolves to the Coil body that
@@ -67,7 +63,7 @@ no file code. `RUNTIME_TEXTS` holds the runtime's own messages, which
 `rt.coil` names as `MSG_<name>`.
 
 The runtime compiles as a program of its own
-(`src/package_app/coil_runtime.rs`), always optimized, and its MIR joins the
+(`coil-runtime/src/bodies.rs`), always optimized, and its MIR joins the
 program's when the object is made. None of the program's flags reaches it,
 so its MIR is kept in `~/.cache/coil/runtime`, named by the compiler build,
 the constants its strategy turns on and the target. The first package for a
@@ -90,8 +86,7 @@ reaches is marked (`LAYOUT_FLAG_XHEAP`: counted atomically, copied before a
 write), or as a copy when it holds an object written in place. A slot freed
 on another thread than the one that made it joins the freeing thread's
 free list; a worker hands its lists to the pool between jobs. `main`, tasks
-and threads run on 256 MiB of reserved stack, so recursion goes as deep as
-on the Rust runtime.
+and threads run on 256 MiB of reserved stack, so recursion goes deep.
 
 In a library (`--emit lib`, `HOST_CHUNKS`) whose host called
 `coil_set_chunk_allocator`, the chunks are the host's and lie anywhere
@@ -135,7 +130,7 @@ object's buffer. The sweep clears weak handles, takes the owner a dead
 object was off each resource it held, and runs their `drop`s once the other
 threads go on.
 
-Strings share buffers as in `machine::memory::strbuf`: an append at the end of
+Strings share buffers: an append at the end of
 a buffer's taken bytes claims the next ones (`concat`), a slice is a view
 (`string_part`), and a small view that would keep a large buffer alive is
 copied where it is stored (`string_keep`).
@@ -144,7 +139,7 @@ Under `--memory none` nothing is counted, freed or collected: the count
 operations are left out of the runtime (`KEEPS_ALL`), a write to a shared
 value always copies it, and native code's own frees stay off
 (`LAYOUT_HEAP_FREE_GATE`). A scope's end still runs the `drop`s its value
-owes, by the Rust runtime's rule (`early_drops`): all of them, or none
+owes (`early_drops`): all of them, or none
 when one may keep a part of what it drops. `gc::collect()` does nothing there
 and under `--memory arena` (`NO_COLLECT`).
 
@@ -157,7 +152,7 @@ jobs of a `task::scope` or of auto-par, whose caller waits, lend their values
 by pointer (`x_lend`). A strategy with slot hooks of its own has one heap for
 all threads.
 
-A few operations take the Rust runtime's shortcuts. `RcReuse` leaves a
+A few operations take shortcuts. `RcReuse` leaves a
 last owner's slot for the allocation that follows (`take`). `vec_fill` and
 `vec_extend_range` copy in one step, and equal words next to each other gain
 or lose their owners at once (`own_words`, `drop_elements`). A `Vec<float32>`
@@ -196,8 +191,7 @@ host's byte allocator when it gave one.
 
 Functions and tables get a section each, so the link drops what a program
 does not reach. The executable carries no archive, only the native lock
-`coil natives dump` reads: a stripped hello world is 190 KB, against 1.5 MB
-on the Rust runtime.
+`coil natives dump` reads: a stripped hello world is 190 KB.
 
 What differs between systems is in one part of `rt.coil`, "The target
 system", as top-level `comptime if target::os()` blocks: the C functions
@@ -211,11 +205,9 @@ Windows it also moves the thread's stack bounds, which the system checks.
 
 ## On the JIT
 
-`coil FILE` and `coil run X.ccoil` run the program in process on the runtime
-written in Coil (`src/package_app/jit.rs`). A program it cannot run (the cases
-below) is an error before anything of it runs. The MIR interpreter, on
-`machine`, runs it under a flag only it serves (`--mir`, `--cow-report`,
-`--early-free check`).
+`coil FILE` and `coil run X.ccoil` run the program in process
+(`src/package_app/jit.rs`). A program it cannot run (the cases
+below) is an error before anything of it runs.
 
 A panic in a `drop` that a release or the collector runs, or in a `defer` a
 generator's close runs, ends the program at once: it is
@@ -229,7 +221,7 @@ here a `JITModule` (`coil_native::jit_coil`), and its `main` runs on the
 arguments after `--`, the file's path first. The process ends with the
 program's status; a panic is reported as the executable reports it.
 
-No helper of `machine` is bound. The C functions come from the process
+The C functions come from the process
 (`dlsym`, and `atexit`, which glibc keeps in its static part, from the
 process's own copy). A runtime symbol (`coil_native_*`, `coil_host_group_*`,
 `coil_rt_*`) that no body defines, or a C function the process does not have,
@@ -274,10 +266,10 @@ image is kept only for a module that runs (nothing unbound or refused).
 The module's state is its data, so a module runs once. `CoilJit::symbol` also
 finds a library's embedding API (`coil_runtime_new`, `coil_runtime_free`).
 
-| hello world (4 busy cores) | Rust runtime | Coil runtime |
-|---|---|---|
-| warm (build and code cache) | 0.007 s | 0.009 s |
-| cold (`--no-build-cache`) | 0.5 s | 0.9 s |
+| hello world (4 busy cores) | time |
+|---|---|
+| warm (build and code cache) | 0.009 s |
+| cold (`--no-build-cache`) | 0.9 s |
 
 The cold run is the front end (about 0.35 s), the runtime's MIR from its cache
 (0.05 s), lowering the runtime (0.1 s) and compiling the 650 functions it
@@ -287,9 +279,10 @@ the last two away.
 
 ## coil test
 
-`coil test` (`coil-test/src/coil_runtime.rs`) runs each case as a program of
-its own on this JIT, unless `--engine mir` asks for the interpreter in the harness's process. The file compiles as for the
-interpreter, with a body per case (`__coil_case_<n>`,
+`coil test` (`coil-test/src/cases.rs`) runs each case as a program of
+its own on this JIT, or with `--engine wasm` as WebAssembly in the harness's
+process ([wasm-interp.md](wasm-interp.md)). The file compiles with a body per
+case (`__coil_case_<n>`,
 `Pipeline::set_test_wrappers`) that calls the case and prints how it ended
 last on stdout: a marker for a return, or a marker and the `Err` text. The
 archive gets a start per case (`coil_runtime::case_starts`), and the
@@ -298,8 +291,8 @@ module's `main` calls the start in the word `coil_test_start`, which
 `coil_test_starts` before `main` runs. Each case is a process of its own, so
 its statics, heap and output are its own; the first one compiles the module
 and the rest take it from the code cache. The harness strips the marker,
-so the report, the `Err` text, the output, panics and the status are those of
-`coil test --engine mir`.
+so the report, the `Err` text, the output, panics and the status are the same on
+both engines.
 
 A file with no case and no `main` runs its static initializers: on the JIT the
 C `main` starts a start with nothing to call. A doc example is a program with a
@@ -316,16 +309,16 @@ in a file the harness sized, mapped shared (`--test-state FILE`,
 there too. The file's first word says that the case started, from when
 `--wall-timeout` counts. In any other program `coil_native_probe` is a trap nothing calls.
 
-Step budgets are the interpreter's and are not collected. `output` of a case is its stdout, then its stderr, not interleaved.
+`output` of a case is its stdout, then its stderr, not interleaved.
 
-Under the rc-check cells (`coil-test` built with `rc-check`) the runtime is
-compiled with `COUNT_CHECK` (`COIL_RT_COUNT_CHECK=1`): at the program's end
-every object still in a chunk must have a count of 1 or more or be immortal,
-or the program reports how many do not and exits 1. That is what this
-runtime can know without the Rust heap's bookkeeping: the Rust check of every
-count at each safepoint (`Heap::rc_check`, which counts the references it
-finds by a trace) and the live-object count of the leak cells have no
-counterpart, and a cycle nothing collected still has its counts.
+Two checks of the runtime's own run at a program's end. `COUNT_CHECK`
+(`COIL_RT_COUNT_CHECK=1`, the rc-check cells): every object still in a chunk
+must have a count of 1 or more or be immortal, or the program reports how many
+do not and exits 1; its cycle collector also runs every 64 KiB, so a count that
+is too low shows as an object freed while in use. `LEAK_CHECK`
+(`COIL_RC_LEAKS=1`, the leak-smoke cells): it reports the objects its counts
+left behind ([memory.md](memory.md)). The runtime is compiled with either, as a
+cache entry of its own.
 
 ## Runtime bodies in place
 
@@ -364,7 +357,7 @@ no `return` in it: the HIR inliner then gets its early exits wrong.
 
 A `#[memory_strategy(..)]` class may bring hooks of its own
 ([memory.md](memory.md)). The backend defines each as `coil_strategy_<name>`
-(`define_strategy_entries`), as it does for the Rust runtime, and
+(`define_strategy_entries`), and
 `rt.coil` calls it where a `HOOK_*` constant is `true`. All are `false` in
 the source. For a program with hooks the runtime is compiled with theirs on
 (`compiler::macros::set_rt_strategy`), as a cache entry of its own, so any other
@@ -378,7 +371,7 @@ program pays nothing.
 | `cycle_keep`, `cycle_walk` | the cycle pass, once the owners outside it are known (`cy_kept`, `cy_policy`) |
 
 `cycle_walk` drives the cursor of `mem::slab` (`cycle_cursor`) over rows and
-edges as the Rust runtime does. A walk that breaks its rules keeps
+edges. A walk that breaks its rules keeps
 everything. A hook that takes no context gets the function that runs its
 memory natives (`st_service`).
 
@@ -392,9 +385,8 @@ memory natives (`st_service`).
   A program that names a system library
   of another system is refused.
 - `coil_runtime_load` is `coil-load`'s and not in such a library.
-- Of the variables `machine` reads it knows `COIL_HASH_SEED`,
-  `COIL_BACKTRACE` and `COIL_MAX_WORKER_THREADS`. The rest report on or check
-  `machine` (`COIL_NATIVE_STATS`, `COIL_RC_LEAKS`, `COIL_ROOT_PARITY`).
+- The variables it reads are `COIL_HASH_SEED`, `COIL_BACKTRACE` and
+  `COIL_MAX_WORKER_THREADS`.
 - A strategy's `alloc_old`, `free`, `scan` and `next_slot` are never called
   (the build says so): this heap has no old space and gives no pages back.
 - Garbage that owes a `drop` stays while a job is in flight when the thread
@@ -404,17 +396,14 @@ memory natives (`st_service`).
   512 KiB (and half of what lives).
 - AArch64 Linux has run under qemu only. On Windows only the MinGW target is
   tested.
-- The JIT runs on this runtime
-  ([On the JIT](#on-the-jit)): it compiles the runtime functions the program
+- The JIT ([On the JIT](#on-the-jit)) compiles the runtime functions the program
   reaches at a cold start (about 0.3 to 0.4 s on top of the program; a cached
   module starts at once) and runs one program per process. `coil package
   --no-aot` and `coil compile` keep that module in the package and the
   archive ([Runner](native.md#runner), [embedding.md](embedding.md), phase 4),
-  where `coil-embed` and `coil-load` map it. The MIR
-  interpreter keeps `machine`; `coil test` takes this one
-  ([coil test](#coil-test)).
-- Object layouts are shared: a layout change is a separate, archive-versioned
-  change to `rt.coil` and `machine`.
+  where `coil-embed` and `coil-load` map it.
+- Object layouts are shared with the backends: a layout change is a separate
+  change to `rt.coil`, `common::rt_layout`, `coil-native` and `coil-wasm`.
 
 ## Tests
 
@@ -424,8 +413,8 @@ memory natives (`st_service`).
   `tests/coil_runtime_jit_cli.rs` runs programs on the JIT, a second run from
   the code cache and `coil test`.
 - `scripts/coil_runtime_parity.py`: packages programs and compares
-  stdout, stderr, the exit status and the files left with the MIR
-  interpreter's.
+  stdout, stderr, the exit status and the files left with the wasm
+  engine's.
   `tests/coil_runtime/programs/` is its own corpus: small programs, with the
   arguments, files and environment of each run on `// @run` lines. With
   `--jit` it compares `coil FILE` against the package (cell `coil-runtime-jit`).

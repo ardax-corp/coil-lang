@@ -1,5 +1,10 @@
 # Memory in Coil (plan)
 
+> **Status: historical.** The Rust runtime this page describes (the `machine` crate) and the MIR
+> interpreter are gone; programs run on the runtime written in Coil
+> ([coil-runtime-aot.md](coil-runtime-aot.md)). The hooks a strategy may bring are in
+> [memory.md](memory.md#optional-low-level-hooks).
+
 Work on `feature/memory-strategy`, after steps 0 to 6 of
 [memory-strategy.md](memory-strategy.md). Dimitar's ask (2026-12-15):
 
@@ -454,7 +459,7 @@ Estimate: 7: 4-6 d, 8: 6-9 d, 9: 8-12 d, 10: 8-12 d, 11: 2-3 d, 12: 6-9 d,
       edges, retained cycles, resurrection, allocation pressure and the
       depth boundary. Compare the classifications in debug builds.
 
-The [Linux AOT lifetime driver](memory.md#linux-aot-lifetime-driver)
+The Linux AOT lifetime driver
 uses the linked Coil bootstrap for typed frame capture, suspension
 generations, finalizer claims and cleanup sequencing. Runtime services
 still supply scheduler and heap facts, execute callbacks and perform

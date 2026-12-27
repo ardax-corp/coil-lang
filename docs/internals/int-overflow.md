@@ -54,15 +54,12 @@ the same `IntTrap` messages.
 
 - Native code (`coil-native`): overflow checks in line, branching to a trap
   (`TRAP_OVERFLOW`, `TRAP_DIV_ZERO`, `TRAP_SHIFT`); `**` calls `coil_native_ipow`.
-  `native::NativePanic` turns a trap code into the `IntTrap` message.
-- MIR interpreter (`coil-mir-interp/src/exec.rs`): checked Rust arithmetic,
-  with the same trap codes.
-- Vector lanes: `lanes.rs` and `simd.rs`. Int lanes are checked per lane, and a
+  The runtime turns a trap code into the `IntTrap` message.
+- WebAssembly (`coil-wasm`): the same checks and trap codes.
+- Vector lanes: the runtime's lane loop. Int lanes are checked per lane, and a
   reduce is a checked left fold in element order, so it panics on the
   first partial sum the scalar loop would.
-- Packed vector / matrix kernels: `packed_la.rs` return a `Result`, and the
-  host closure turns a trap into `FfiError::IntTrap`, which the host call
-  raises as a plain panic. Dot products and matmul cells sum in index order.
+- The linear algebra natives raise a trap as a plain panic. Dot products and matmul cells sum in index order.
 
 ## Compiler
 

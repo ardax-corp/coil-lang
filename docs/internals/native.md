@@ -1,16 +1,19 @@
 # Native code
 
 Coil runs programs as machine code that [Cranelift](https://cranelift.dev) makes
-from their MIR: JIT by default, AOT with `coil package`. Compile-time code, macros,
-`coil debug` and `--mir` (`--engine mir` under `coil test`) run the same MIR on the interpreter
-([mir-interp.md](mir-interp.md)), which sits on the same ABI. On wasm a second
-backend, `coil-wasm`, compiles MIR to WebAssembly on the same ABI ([wasm.md](wasm.md), "How a module is built").
+from their MIR: in process for `coil FILE`, `coil test` and `coil debug`, ahead of time
+with `coil package`. Every one of them runs on the runtime written in Coil
+([coil-runtime-aot.md](coil-runtime-aot.md)), which is compiled the same way. A second
+backend, `coil-wasm`, compiles MIR to WebAssembly on the same ABI ([wasm.md](wasm.md),
+"How a module is built"): packages for a wasm target, compile-time code, macros and
+`--engine wasm` use it, the last three on an interpreter of the module
+([wasm-interp.md](wasm-interp.md)).
 
 ## Using it
 
 ```
 coil prog.coil                       # compile, JIT, run
-coil prog.coil --mir                 # the same MIR on the interpreter
+coil prog.coil --engine wasm         # the same MIR as a wasm module, interpreted
 COIL_NATIVE_STATS=1 coil prog.coil   # counts on stderr
 COIL_NATIVE_STATS=2 coil prog.coil   # plus each body compiled or refused
 
@@ -19,21 +22,19 @@ coil run prog.ccoil                  # JITs the section, then runs
 ```
 
 `coil package` compiles ahead of time instead (see [AOT](#aot-coil-package)).
-`--cow-report` runs on the interpreter.
-
 `coil FILE`, `coil compile`, `coil run`, `coil test` and packages all run native
 code. When a body gets no native code (a refusal, or the JIT itself fails),
-`coil FILE` / `coil run` stops with the reason (exit 1) and points at `--mir`, in
+`coil FILE` / `coil run` stops with the reason (exit 1) and points at `--engine wasm`, in
 release and debug builds alike, so a backend gap is an error instead of a slow
 run. `coil test` and packages never fall back either.
 `COIL_NATIVE_REFUSE=a,b` makes the JIT refuse the named bodies, for testing that
-path. A wasm build has no Cranelift: it runs `coil-wasm`'s code where the host
-loads it and interprets the rest ([wasm.md](wasm.md)). Native code finds a panic's location
+path. A wasm build of `coil` has no Cranelift: the page or Node host loads
+`coil-wasm`'s module, or `coil` interprets it ([wasm.md](wasm.md)). Native code finds a panic's location
 by span, so an archive or package that runs it keeps byte spans at `-g1`
 (`Pipeline::set_runs_mir`), and so does a direct run.
 
 A run takes its archive from the build cache as any other does, with the MIR
-section in it. `--mir` skips the cache, since the section holds only what native
+section in it. `--engine wasm` skips the cache, since the section holds only what native
 code compiles.
 
 ## How long code lives
@@ -74,8 +75,8 @@ one `Restore`; one that cannot be computed keeps its step.
 `ArchivedProgram::native_mir` holds bytes in the MIR archive format
 (`compiler/src/mir/archive.rs`): the magic `CNMIR`, a format byte, then each body
 with its name, entry and entry label. A full body is stored whole, every field and
-instruction, and comes back equal; `COIL_MIR_ARCHIVE_CHECK=1` makes
-`coil_mir_interp::prepare` send every body through the format and run the copy. A
+instruction, and comes back equal; every engine runs what it
+reads from the format. A
 reader refuses any other format byte, a truncated section or trailing bytes. The
 section is compiled again on every run: the archive carries MIR, not machine code.
 
@@ -83,13 +84,12 @@ section is compiled again on every run: the archive carries MIR, not machine cod
 
 ```
 coil test [PATH]
-coil test --engine mir [PATH]
+coil test --engine wasm [PATH]
 ```
 
 Each file's MIR is captured and compiled, and its cases and the jobs they spawn run
-it. A suite must pass on both engines. CI's `harness-*` cells run every corpus on
-both, at more than one level, and `mir-parked` runs the interpreter under
-`COIL_NO_FIBERS=1`.
+it. A suite must pass on both engines. CI's `harness` cells run every corpus on
+both, at more than one level.
 
 A body native code refuses fails its file, with the reason.
 
@@ -128,11 +128,14 @@ through a stack slot (`quiet_cold_calls`). A string parameter whose bytes
 the body reads gets its byte view once on entry and keeps it, since a
 string's bytes never move.
 
-`machine::native` holds the table of entries. `NativeCtx` is the state native code
-and the runtime share, read at fixed offsets.
+The program's entry table is data the object or JIT module holds. The context
+(`NativeCtx`) is the state native code and the runtime share, read at fixed offsets;
+those, the object layouts and the trap codes are constants in
+`common/src/rt_layout.rs`, which `rt.coil` repeats and `coil-runtime/src/layout.rs`
+checks against it.
 
 Heap reads and writes (`Index`, `ArrayLen`, `StoreIndex`, `HeapFieldStore`) call
-helpers in `machine::native` (`coil_native_index`, `_len`, `_store_index`,
+the runtime's helpers (`coil_native_index`, `_len`, `_store_index`,
 `_set_field`) when they cannot work in place: see the views below and "Inline field
 access". `ProductLoad` and a boxed `MatchPayload` never call one.
 
@@ -147,9 +150,8 @@ call, except to a leaf native (`common::HostReach::Leaf`) that changes no array 
 is handed (no `HEAP_MUT` effect, not `from_bytes_take`): it collects nothing and
 moves no storage, so every view holds across it (`keeps_views`).
 
-A view has a state word (`machine::VIEW_PLAIN` = 1): a view stores and loads in
-place when it is set (`ok != 0`). The state is part of `layout_fingerprint`, so
-AOT code built for another protocol is refused.
+A view has a state word (`VIEW_PLAIN` = 1): a view stores and loads in
+place when it is set (`ok != 0`).
 
 Each view is five variables (`ViewVars`): the state, the pointer and one length per
 kind (`words`, `bytes`, `singles`), of which only the length of the current kind is
@@ -210,20 +212,18 @@ native code makes it and raises the message with `TRAP_MESSAGE`.
 ## Stack depth
 
 Native recursion runs on the machine stack. A native call made on a thread's own
-stack switches to that thread's deep stack (`stacks::on_deep_stack`,
-`FIBER_STACK_BYTES`: 256 MiB reserved on 64-bit, 32 MiB otherwise). A task fiber has
+stack switches to that thread's deep stack (256 MiB reserved on 64-bit, 32 MiB
+otherwise). A task fiber has
 the same size and a generator fiber 8 MiB. `NativeCtx::stack_limit` sits
 `NATIVE_STACK_GUARD` (128 KiB) above the stack's end; past it native code panics with
-`TRAP_STACK` and the stack overflow message (`stacks::STACK_OVERFLOW`). Every function
+`TRAP_STACK` and the stack overflow message. Every function
 entry makes the compare, which is how a speculative auto-par job is cancelled at no
-cost: the canceller stores `thread::CANCELLED_STACK_LIMIT` into the limit of each
+cost: the canceller stores the highest address into the limit of each
 native call the job is in, and its next call traps
 ([auto-par](auto-par.md#cancelling-a-failed-attempt)). In a body a speculative job
 may run (`speculative_reach`), the header of a loop that may run forever with no call
 in it (`mir::spin_headers`: no counter ends it) makes the compare too, with an atomic
-load of the limit. The
-interpreter's frames do not use the machine stack, and its limit is
-`frame::MAX_WORDS` words of registers per activation.
+load of the limit.
 
 ## Calls and collections
 
@@ -245,29 +245,28 @@ records or helper trampolines. Code is still compiled with frame pointers, for
 profilers and backtraces. A word dies at its last use (its owned count is dropped
 there); a `gc::root` handle keeps its value until `unroot`. A weak reference or a
 finalizer can therefore see an object die at its last use, not at the end of its
-scope. The interpreter follows the same rule ([mir-interp.md](mir-interp.md#how-it-runs)).
+scope.
 
 `compiler/src/mir/frame_words.rs` holds the word-kind analyses the count insertion uses.
 
 ## Host calls
 
-Host natives keep frozen ids: the `*_ID` consts in `common/src/host.rs`, with a table
-in `machine/src/host_natives.rs`. Retired ids stay as panic stubs, so later ids do not
-move. A `HostInvoke` carries a layout for `Option` / `Result` results (`0` boxed
+Host natives keep frozen ids: the `*_ID` consts in `common/src/host.rs`. The runtime
+has one body per family (`host_fs(ctx, id, how, args, n)`), and
+`common/src/memory.rs` (`RUNTIME_HOST_FAMILIES`) says which ids each serves. Retired
+ids keep their names, so later ids do not move. A `HostInvoke` carries a layout for `Option` / `Result` results (`0` boxed
 `ObjEnum`, `1` `Option` pointer niche or `Result<(), E>` with heap `E`, `2` heap-heap
-`Result`, `3` two words), and natives build that layout once through
-`machine::host_enum`. A boxed layout's higher bits give the word kinds of the
+`Result`, `3` two words), and a native builds that layout at once. A boxed layout's higher bits give the word kinds of the
 `Some` / `Ok` and `Err` payloads, from the call's type in a ground body
-(`common::host_layout_with_kinds`, read back with `host_enum::host_payload_kind`).
+(`common::host_layout_with_kinds`).
 Archived calls to `vec_pop` and `vec_remove` take their payload kinds from
 the array. New code constructs these results before draining the slot.
 
-A native with a plain function (`machine::native::direct_host_natives`, resolved at
-compile time since ids are frozen) is called straight from `coil_native_host`. One
-without (`write`, `await_writable`, `thread_*`, ...) runs through `NativeHost::invoke`
-on the driver, with its words rooted, and maps the result to a value, a panic
-(`TRAP_MESSAGE`) or an unwind already reported (`TRAP_PANICKED`). `gc_epoch` moves so
-native code reloads its words.
+Ids are frozen, so native code calls the family's body straight from the call site; one
+that is known at compile time to be small (`string` length, hashing, bit casts) is code in
+place. A failure comes back as a trap: a message to panic with (`TRAP_MESSAGE`) or an
+unwind already reported (`TRAP_PANICKED`). `gc_epoch` moves so native code reloads its
+words.
 
 - Waits (thread park, io retry, pending io) suspend the task the call runs on. With
   no scheduler the thread blocks. A clock sleep inside a scope adds a timer and
@@ -353,13 +352,11 @@ native code reloads its words.
   floating-point for x86-64 System V's classification (an eightbyte of two of them, or
   of one and padding, is one vector register loaded as its 8 bytes), and four or fewer
   of them are an AArch64 homogeneous aggregate of `s` registers, four bytes apart.
-  The runtime's call (the MIR interpreter's) passes it through the same
-  classifier in its Cranelift call stub. A struct field `[T; N]` is a C array of numbers or bools (`float
+  A struct field `[T; N]` is a C array of numbers or bools (`float
   m[16]` is `m: [float32; 16]`, FFI tag `ARRAY` with the element and length in its aux):
   its value is a coil `[T; N]`, laid out in place as `N` elements, and classified as
   `N` fields of the element type (`flat_c_struct_fields`), which is what both ABIs
-  do with an array member; the runtime's call stubs flatten it the same way
-  (`machine::ffi::stub::c_struct`). A C callback (an extern parameter of function type, `fn(int x) ->
+  do with an array member. A C callback (an extern parameter of function type, `fn(int x) ->
   int cb`, whose argument names a top-level function) goes direct as the address of
   a thunk the backend emits per callback function and signature,
   `coil_cb_thunk_<body>_<aux>`: a C-convention entry that stores its arguments as
@@ -396,9 +393,8 @@ native code reloads its words.
   with copies of its own (`own_ffi_copies`), so its extern calls leave the outer
   call's in place (#3021). C may also call a callback on a thread it started
   itself (a library's worker pool, an audio thread), outside any extern call on
-  that thread: `coil_native_callback` finds no context there, and the runtime's
-  callback thunk finds its driver bound to another thread (`driver_bound_here`). The
-  callback then runs on that thread's own runtime (`machine/src/foreign.rs`):
+  that thread: `coil_native_callback` finds no context there. The
+  callback then runs on that thread's own runtime (`RT_FOREIGN` in `rt.coil`):
   made on its first callback and kept, with its own heap, the program's code
   and copies of the program's statics as they were when the first C call that
   can call back began (`foreign::register`, from `CB_ENTER` and the runtime's
@@ -451,8 +447,7 @@ produced" below, so a generator whose receive type is open is refused there (E01
 
 ### Vector movement
 
-Insert and remove use the same [Coil storage operations](vector-runtime.md)
-on every engine. A single overlap-safe move shifts the suffix without a
+Insert and remove are operations of `rt.coil` ("Arrays"). A single overlap-safe move shifts the suffix without a
 safepoint or temporary element owners. The host ABI preserves the insert
 panic. Lane insert moves a whole group after push. The compiler builds
 the Option in its caller's layout and roots it before draining the group.
@@ -481,15 +476,10 @@ root task, the program's own call, never leaves its stack: where it waits the dr
 runs the scheduler there (`Driver::run_tasks`) until the root is ready again. A child
 that waits suspends its fiber back to that loop.
 
-- A switch fences its owner (`stacks::fiber_switch_fence`): what runs on the other
-  side reaches the same object through a raw pointer, which `&mut`'s `noalias` does
-  not account for.
 - A task that never resumes (its scope torn down after a root panic) drops its fiber
   with `force_reset`: native frames have no unwind tables, so what they own leaks.
-- wasm has no fibers: the interpreter parks its frames on the heap there
-  ([mir-interp.md](mir-interp.md)), and compiled wasm code parks its calls
-  through park records ([wasm.md](wasm.md), "Parking, compiled"). Native code
-  cannot park.
+- wasm has no fibers: compiled wasm code parks its calls through park records
+  ([wasm.md](wasm.md), "Parking, compiled"). Native code cannot park.
 
 [tasks.md](tasks.md) has the scheduler and the semantics.
 
@@ -498,7 +488,7 @@ that waits suspends its fiber back to that loop.
 Native code makes generators (`Alloc` of `MirAllocKind::Coro`: `ALLOC_CORO`), checks
 them (`coil_native_coro_done`) and resumes them (`coil_native_resume`). A generator's
 body compiles too (`NativeEntry::generator`, `AotEntry` byte `generator`); no call
-enters it. Its first resume makes a fiber for it (`machine/src/gen_fiber.rs`) and runs
+enters it. Its first resume makes a fiber for it and runs
 the body there on the generator's saved arguments. `Yield` calls `coil_native_yield`,
 which suspends the fiber with the value and its call's context, and the
 `ObjCoroutine` owns the fiber. The frame's words stay on the fiber's stack, owned by
@@ -539,10 +529,7 @@ item, travels in the resume word. Each other item goes into the
 context's yield area with `YieldWord` (`NativeCtx::yield_more`), and the
 resumer reads it back with `ResumeWord` right after its resume, leaving
 zero. The area holds numbers only, so it is no root and needs no counts.
-Under the Rust runtime a generator runs on a context of its own: a yield
-moves the area to the thread's `YIELD_MORE` and the resume moves it into
-the resumer's context. The runtime written in Coil runs both on one
-context. See [`gen_yield_tuples.coil`](../../tests/tasks/gen_yield_tuples.coil).
+A generator and its resumer run on one context. See [`gen_yield_tuples.coil`](../../tests/tasks/gen_yield_tuples.coil).
 
 A `yield from` forwards each yielded word unchanged. The pass groups
 producers connected by delegation and checks every use before choosing
@@ -591,7 +578,7 @@ suspended drops its fiber unwound.
 ## Vector loops
 
 A `ByteScan` or `VecLoop` ([mir.md](mir.md#loop-rewrites)) that native code cannot
-reduce to lane code runs the runtime's lane kernels (`machine/src/lanes.rs`) through
+reduce to lane code runs the runtime's lane loop in `rt.coil`, through
 `coil_native_vector`. `compiler::native_mir::vector_op` encodes the op's body over a
 frame of word slots (slot 0 the loop's `dest`, which a reduce's or push's start value
 fills first, slot 1 its block position, then each operand); native code stores the
@@ -690,7 +677,7 @@ loop's own back edge stays in its copy. The dispatch block takes a view again on
 when the loop's entry may have dropped it; a definition of the view's variables there
 would make them φs of every loop around this one, and cost those loops registers. A
 loop that starts where a vector loop stopped runs its last few lanes and gets no
-guard. The MIR interpreter is unchanged.
+guard.
 
 The guard also decides a range check of the body (`GuardLoop::checks`): a block
 ending in a branch on `c * iv + k < x` or `>= x` (signed or unsigned, `x` from
@@ -757,22 +744,18 @@ compare and branch at the bottom. A separate test block is where regalloc2 split
 loop-carried live range: it kept invariants in a stack slot in the header and in
 registers in the body, and stored each back on every trip.
 
-## The driver
+## Starting a program
 
-`machine::driver::Driver` runs every program, over a `Runtime`. It walks the startup,
-calls the entry and answers native code's host requests itself: calls of bodies and
-function values, host natives, collections over the native frames' records, early
-frees, finalizers, tasks, generators, threads and auto-par workers, and FFI callbacks.
-
-`machine::run_natively` (`machine/src/start.rs`) builds a `Runtime` for the program and
-runs the driver over it, and `coil_cli::execute_archived_program` calls it. When the
-code does not cover the program it returns `None`, and the host stops with an error
-("this archive's code does not cover the program"): no second engine takes over. The
-AOT link passes `--gc-sections` (`-dead_strip` on macOS), so code nothing references
-is left out of the executable. A reactor job (a thread, an auto-par body, a harness
-case) runs the same way: `machine/src/worker.rs` (`run_native_job`) sets up a `Runtime`
-of the worker's own (pooled per thread, reset between jobs) and calls the entry on the
-driver.
+`coil-host/src/native.rs` runs a program in this process: `coil_native`'s JIT compiles
+its bodies and the runtime's into one module (or takes both from the code cache), and
+the runtime's start function walks the startup and calls the entry. The runtime
+answers everything the code asks for: calls of function values, host natives,
+finalizers, tasks, generators, threads, auto-par workers and FFI callbacks. When the
+code does not cover the program, `coil` stops with the bodies that are missing: no
+second engine takes over. An AOT object holds the same, and the link passes
+`--gc-sections` (`-dead_strip` on macOS), so code nothing references is left out of the
+executable. A thread or an auto-par worker starts in `rt.coil` too, on a context and heap
+of its own.
 
 ## Inline allocation
 
@@ -785,8 +768,7 @@ is a spill whose pointer names that tail (written as the image is: `self_ptr`) a
 whose capacity is `0`, so field access takes the spill path and nothing is
 `malloc`ed or freed beside the slot. The runtime's allocation moves such an
 instance's words there too, so every wide instance takes a wide slot; a slot
-`RcReuse` kept (a narrow one) is never taken for one, nor a wide one kept. Native code loads the heap's gate (`HeapCounts::inline_gate`, closed in a steal
-epoch and under `rc-check`), and for an instance tests its type's bit in the
+`RcReuse` kept (a narrow one) is never taken for one, nor a wide one kept. Native code loads the heap's gate, and for an instance tests its type's bit in the
 finalizer types (a type with a `drop` stays old). It then bumps its size class's cursor
 (`Bump`, boxed in the slab, indexed by a class fixed for every heap), writes the slot's
 image with the payload words in place, and adds the object to `alloc_bytes` and
@@ -798,7 +780,7 @@ holds) is freed in place the same way, by `coil_rc_last`, a function each module
 once and every decrement site calls ([memory.md](memory.md), "The allocator").
 
 `string_slice_bytes` of a string whose bytes are in view (`str_views`) makes a result of
-up to 30 bytes in place (`slice_in_place`, `machine::native::string_alloc`): when
+up to 30 bytes in place (`slice_in_place`): when
 `0 <= a <= e <= len` and both ends are on character boundaries, it bumps or pops a
 string-class slot, writes a young empty inline string's image, the length byte and the
 bytes, and counts it. Anything else (an end the host clamps or reports, a longer result,
@@ -809,11 +791,8 @@ below 0x80, make their string the same way (`string_from_bytes_in_place`, sharin
 string's word is the result's `Ok` niche. A longer, non-ASCII or word-stored buffer
 takes the host call.
 
-The images come from `machine::memory::inline_object`, probed from real objects:
-`ObjEnum`, `ObjInstance` and their payloads are `repr(C)` / `repr(u8)`, so
-the compiler that writes the image and the runtime that reads the object agree. An AOT
-object records `layout_fingerprint` as `coil_aot_layout`; `install_aot` refuses an
-object made against other layouts. `COIL_NATIVE_INLINE_ALLOC=0` at compile time turns
+The images come from `common::rt_layout::inline_object`, the same constants
+the runtime reads the object by. `COIL_NATIVE_INLINE_ALLOC=0` at compile time turns
 the fast path off, for A/B runs. Arrays, closures, generators and `drop` enums always
 take the helper.
 
@@ -822,19 +801,15 @@ take the helper.
 `ProductLoad`, `MatchPayload` of a boxed enum (a `JumpIfMatch`'s payloads too) and
 `HeapFieldStore` work in place. An instance's fields and an enum's payload (a
 tuple's items) are one store at one offset (`EnumPayload`, at 8), so one read
-serves every product. The offsets come from `machine::memory::product_slots`,
-probed like the allocation images: where the header keeps the kind and generation
+serves every product. The offsets come from `common::rt_layout`: where the header keeps the kind and generation
 bytes, where the store sits, its `Inline` and `Spill` tags, the inline length byte
 and slots, and the `Vec` pointer and length words of a spilled store. Native code
 checks, in order, that the object is not null, that its kind is an instance or an
 enum (one test: the two kinds differ in one bit; a store takes instances only), for
 that the store is inline or spilled, and that the slot is under
 the length. It then loads or stores the slot word. A failed load check is a
-compiler bug and bails, a panic, with no helper call; the interpreter's
-`coil_native_product_load` bails on the same objects. A failed store check calls
+compiler bug and bails, a panic, with no helper call. A failed store check calls
 `_set_field`, which panics as before.
-`layout_fingerprint` covers these offsets, so an AOT object made against another
-layout is refused.
 
 ## Map table ops
 
@@ -873,12 +848,10 @@ strings. An upsert runs in place only where pushes may be written in place
   slot and have room, then writes the cell and appends both, counting
   object words. Growth takes the host call. The views are dropped after.
 - `hash_string` reads the hash cached in the string's header
-  (`string_slots`: the kind byte, `ObjString`'s hash word and its "set"
-  bit). When it is not cached yet (a string just built, lowered or split)
+  (the kind byte, the hash word and its "set" bit). When it is not cached yet (a string just built, lowered or split)
   it reads the bytes in place (`inline_str_view`, below), hashes them in place under the seed in `NativeCtx::hash_seed`,
-  8 bytes per folded multiply (`inline_hash_bytes`, as
-  `machine::hash_seed::hash_bytes` and so `ObjString::hash`), and caches
-  `HASH_SET | h` in the header as `ObjString::hash_code` does. Only a word that
+  8 bytes per folded multiply (`inline_hash_bytes`, as the runtime's
+  `hash_bytes`), and caches `HASH_SET | h` in the header. Only a word that
   is not a string object itself calls the native.
 - The probe's string key compare (on a hash match between two different
   words) reads two inline strings' 32 content bytes (tag, length, bytes,
@@ -886,19 +859,16 @@ strings. An upsert runs in place only where pushes may be written in place
   calls `coil_native_map_str_eq`.
 - `hash_combine` (a tuple's, record's or derived `Hash`'s parts) is two
   xors, a rotate, `imul` / `umulhi` and a shift in place, with the seed
-  from `NativeCtx::hash_seed` (`machine::hash_seed::combine`).
-
-`layout_fingerprint` covers `string_slots`.
+  from `NativeCtx::hash_seed` (as the runtime's `hash_combine`).
 
 A string's length and bytes are read in place too (`inline_str_len`,
-`inline_str_view`): `string_slots` also names the content's tag byte and,
-per `StrData` variant, where its pointer and length sit (inline: the length
+`inline_str_view`): the content's tag byte says where its pointer and length
+sit (inline: the length
 byte and the bytes in the object; owned: the `String`'s words; shared: the
 buffer pointer plus its header size and `start`, a 32-bit length). All three
 are loaded and the right one chosen with `select`, no branch. `ArrayLen` of a
 `heapref` that holds no array view, a `ByteScan` stream's view and
-`hash_string` use them; a word of another kind, or a debug or rc-check
-runtime, calls `coil_native_len` / `coil_native_str_view`. Filling an array
+`hash_string` use them; a word of another kind calls `coil_native_len` / `coil_native_str_view`. Filling an array
 view of a `heapref` that is not an array (a string, an instance) records
 "no view" without calling `coil_native_view`. Not at the definition of a
 value the body takes an element of (`Index`, `StoreIndex`, a `VecLoop` or lane
@@ -913,29 +883,15 @@ A copy-on-write share of a word (`Cow` with `unique` false and no field) sets
 the object's shared flag in place, with no call (#2506): the word with its low
 tag bit cleared, nothing for null, then the header's kind byte, and for a class
 instance or an array (`KIND_INSTANCE`, `KIND_ARRAY`) an or of `FLAG_SHARED`
-into the flags byte at `HEADER_FLAGS_OFFSET`. Those constants sit next to
-`GcHeader` (`machine/src/memory/heap.rs`), tied to it by `offset_of!` and
-size asserts, and `Object::set_shared` sets the same bit;
-`layout_fingerprint` covers them. Any other word is left as it is, as
-`Heap::cow_share` leaves it. A share allocates nothing (`OpProps` of a share
+into the flags byte at `HEADER_FLAGS_OFFSET`. Any other word is left as it is. A share allocates nothing (`OpProps` of a share
 `Cow`: no `allocates`, no `gc_edge`), so a body whose only copy-on-write op on
 a type parameter is a share behind its `kinds` test stays without a GC poll
-and with no helper call. The flags byte is a `Cell<u8>` the runtime sets from a
-shared reference, never through `GcData::as_mut`, so the inline store is the
-same in debug and `rc-check` builds. The interpreter keeps `coil_native_cow`,
-which also counts the share for `--cow-report`'s summary line; native code's
-inline shares are not in that count (the copies are).
+and with no helper call. `--cow-report` counts copies; inline shares are not in its summary line.
 
-The reference count ops `RcInc` / `RcDec` (archive 8.5, reference counts plan
-step 3) call `coil_native_rc` (`ctx`, the word, `1` for a decrement), behind a
-branch on the op's guard when it has one. The helper does nothing unless the heap
-keeps counts (`COIL_RC_CHECK` today) and the word names an object
-(`Heap::rc_retain` / `Heap::rc_drop`); a decrement of the last owner releases the
-object once `Heap::set_rc_frees` is on: what it names loses an owner in turn, and
-it is freed (strings, arrays, enums and instances; anything else, an object with
-a pending `drop`, and everything during a collection stays for the collector at
-count zero). The interpreter calls the same helper. An inline
-increment and decrement come with the insertion pass (steps 4 and 6).
+The reference count ops `RcInc` / `RcDec` change the count in place
+([memory.md](memory.md), "The allocator"), behind a branch on the op's guard when it has
+one. The last owner's decrement calls the release: what the object names loses an owner
+in turn, and it is freed.
 
 A pinned object (archive 8.2, [cow-calls.md](cow-calls.md), "Pinned objects") is
 never marked: after the kind byte the share tests `FLAG_PINNED` in the flags byte
@@ -985,8 +941,7 @@ by `y`, or by `int` max. A step by `c` is safe when the bound plus `c` is
 still an `int`, so `i + 1` under `while i < n` never needs the check. The
 fact holds in the blocks the edge's target dominates, where the target has
 that edge as its only way in. Native code adds these steps with no
-`sadd_overflow` and no bail branch (#2127). The MIR interpreter keeps its
-checked add.
+`sadd_overflow` and no bail branch (#2127).
 
 ## AOT `coil package`
 
@@ -1177,15 +1132,14 @@ lock keeps their rows, for `coil natives dump` and the tools that ship the files
 |---|---|
 | MIR capture for a backend | `compiler/src/mir/native_capture.rs`; exported as `compiler::native_mir` |
 | Lowering MIR to Cranelift, JIT | `coil-native/src/lib.rs` |
-| Native table, `NativeCtx`, helpers | `machine/src/native.rs` |
-| Engine choice | `--mir` in `coil-args` (`NurseryFlag`), `--engine` in `coil-test`, `src/main.rs` `install_bodies` |
+| `NativeCtx`, object layouts, trap codes | `common/src/rt_layout.rs` |
+| Helpers, host natives, start | `compiler/src/prelude/rt.coil`; compiled by `coil-runtime` |
+| Engine choice | `--engine` in `coil-args`, `coil-host` |
 | Archive section | `coil-native/src/section.rs`, `compiler/src/mir/archive.rs`, `ArchivedProgram::native_mir` |
 | AOT object | `coil_native::aot` (`coil-native/src/lib.rs`), `src/package_app.rs` `link_aot_executable` |
 | AOT runtime | `compiler/src/prelude/rt.coil`, `src/package_app/coil_runtime.rs` |
 | Module setup | `compiler/src/codegen/module_setup.rs` |
-| Driver, start | `machine/src/driver.rs`, `machine/src/start.rs` (`run_natively`), `machine/src/worker.rs` |
-| Machine stacks | `machine/src/stacks.rs` |
-| Count ops, safepoints | `compiler/src/mir/rc_insert.rs`, `coil-native` (`emit_hook` over `mem_rc`, `epoch_mark` / `epoch_check`), `machine/src/memory/rc.rs`, `machine/src/collect.rs` |
-| Inline allocation | `machine/src/memory/inline.rs` (`inline_object`, `layout_fingerprint`), `HeapCounts` |
-| Static and shared `extern` libraries | `--link-static` in `src/cli.rs`, `src/package_app.rs` (`LinkInputs`, `shared_links`), `machine/src/ffi/static_libs.rs` (wasm) |
+| Running in process | `coil-host/src/native.rs`, `coil-native/src/coil_jit.rs` |
+| Count ops, safepoints | `compiler/src/mir/rc_insert.rs`, `coil-native` (`emit_hook` over `mem_rc`, `epoch_mark` / `epoch_check`) |
+| Static and shared `extern` libraries | `--link-static` in `src/cli.rs`, `src/package_app.rs` (`LinkInputs`, `shared_links`) |
 | Tests | `tests/native_jit_cli.rs`, `tests/package_cli.rs` (`aot_package_links_extern_libraries_statically`) |

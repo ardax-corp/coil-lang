@@ -58,7 +58,7 @@ See [macros.md](macros.md).
 | Types are as written | `TypeDecl` / `TypeRef` describe annotations, not resolved types; a derive cannot ask whether a field type implements a trait. The typechecker reports it on the generated code (at the `#[derive]`). | — |
 | `macro` model shape | The syntax model uses [classes](../../compiler/src/prelude/macro.coil) with `.src()` for splices. Use `lit(...)` for a string literal and `raw(...)` for source text. | — |
 | Expansion caches | Compiled providers can be reused [on disk](macros.md#compiled-provider-cache) across processes. Expansion results have separate reuse rules. An evaluation that writes a file runs again. See [compile-time result cache](macros.md#compile-time-result-cache). | — |
-| Attribute-macro parameters | Parameters after the `FnDecl` / `TypeDecl` are `string`, `int` or `bool` (the input is decoded on the interpreter); other types are an error at the use site. | — |
+| Attribute-macro parameters | Parameters after the `FnDecl` / `TypeDecl` are `string`, `int` or `bool` (the input is decoded at compile time); other types are an error at the use site. | — |
 | Function-style macro arguments | `name!(…)` arguments are expressions as written (source text + coarse kind); a macro cannot take a type, a block or tokens. The name is bare: `m::name!(…)` does not parse. | — |
 | Provider statics | The expansion program has no `main`, so provider module statics are not initialised when macros run. | — |
 
@@ -280,6 +280,5 @@ When closing a limitation, link its regression test here and update any affected
 | Issue | Detail | Linear |
 |-------|--------|--------|
 | What a package cannot have | Results of more than two words, a struct after `...` in a C call (#3709), and C libraries on `wasm32-wasip1-threads` stop `coil package` with a list of what is missing (`docs/internals/wasm.md`, "What it cannot have"). | — |
-| Bodies left to the interpreter | The playground runs `coil-wasm`'s code mixed with the MIR interpreter, which runs what the emitter refuses (`docs/internals/wasm.md`, "Compiled code in the playground"). | — |
 | Scalar element loops | A plain loop of element loads and stores (not a `VecLoop`) runs about 7x slower than native code under V8: its optimizing tier keeps the loop's values in stack slots. The code it is given is as tight as the native backend's; vector loops (SIMD128) run within about 2x of native. | — |
-| Hosts | Compiled code needs a host that runs SIMD128 (every current browser engine, Node, wasmtime). In `coil.wasm` it also needs the host to load the module (`/.coil-wasm-code`, wasm.md "Compiled code in the playground"); other WASI hosts interpret. | — |
+| Hosts | Compiled code needs a host that runs SIMD128 (every current browser engine, Node, wasmtime). Programs `coil.wasm` runs become machine code only where the host runs the module (`/.coil-wasm-run`, [wasm.md](wasm.md#programs-in-the-playground)); in others `coil`'s own engine interprets it, several times slower. | — |

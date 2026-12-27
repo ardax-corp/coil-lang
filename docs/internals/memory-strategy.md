@@ -1,5 +1,10 @@
 # Memory strategies (plan)
 
+> **Status: historical.** The Rust runtime this page describes (the `machine` crate) and the MIR
+> interpreter are gone; programs run on the runtime written in Coil
+> ([coil-runtime-aot.md](coil-runtime-aot.md)). The decisions hold; what the steps say of Rust code does
+> not. The strategies as they are: [memory.md](memory.md).
+
 Work on `feature/memory-strategy`. A program's memory management becomes a
 *strategy* chosen at compile time: the compiler emits ownership events and type
 metadata, and the strategy decides what each event costs. The strategy owns the

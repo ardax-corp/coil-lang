@@ -3,7 +3,7 @@
 `coil test` runs the language harness. The main `coil` binary **re-execs** the
 sibling `coil-test` helper (git-style, like `coil debug` / `coil dissect`) and
 forwards every flag unchanged. `coil test` is the documented spelling;
-`coil-test` can also be invoked directly (CI's rc-check job does) and takes
+`coil-test` can also be invoked directly and takes
 the same flags with the same output.
 
 ```bash
@@ -19,28 +19,25 @@ coil-test --help         # same flags as `coil test --help`
 
 Each case is a process of its own on the runtime written in Coil:
 `coil-test` compiles the file, and `coil run ARCHIVE --test-case K` (hidden
-flags; `coil-test/src/coil_runtime.rs`) runs case `K`. The first case of a file
+flags; `coil-test/src/cases.rs`) runs case `K`. The first case of a file
 compiles its code, the others take it from the code cache
 ([coil test](coil-runtime-aot.md#coil-test)). So `coil` must lie beside
 `coil-test`, and a case that crashes, exits or is out of time ends only
 itself.
 
-`--engine mir` runs the cases as jobs in the harness's own process instead, on
-the MIR interpreter and the Rust runtime (`machine`). It is for work on the
-compiler, and what `coil mutate`, the heap check and the leak smoke need.
-What this document says about jobs, the step budget, the harness's crash
-report and `env::exit` is about it. (`--engine native` spells the default.)
+`--engine wasm` compiles the file to a WebAssembly module instead, and each
+case runs it from its start in the harness's own process
+([the wasm engine](wasm-interp.md)). It is the second engine the native one is
+compared against; it opens no C library. (`--engine native` spells the
+default.)
 
 ## Why a separate binary
 
 Test-only code (coverage, mutation testing, the harness itself) lives in `coil-test`,
-so `coil` and `coil-embed` never carry it. `coil-test` also forwards `rc-check`
-(the cycle collector and a check of every count at each safepoint). The step budget is the runtime's (`Runtime::set_step_budget`, which also
-bounds compile-time evaluation), and only the interpreter charges it; a test job sets
-it per case (`TestCase::step_budget`) and reports `steps` / `timed_out`.
+so `coil` and `coil-embed` never carry it.
 
-Host wiring (`Pipeline` → `Runtime`: FFI paths, dload gate, thread program)
-lives in the `coil-host` crate, shared by `coil` and `coil-test`.
+What runs a compiled program (the native engine's inputs, the wasm engine)
+lives in the `coil-host` crate, shared by `coil`, `coil-test` and `coil-debug`.
 `coil-embed` runs archives only and does not link it.
 
 ## What it runs
@@ -68,20 +65,6 @@ Call `helper()?;` to [propagate it to the case](../../tests/testing/helper_asser
 
 A case that calls `env::exit` ends its process and fails, with the code in the
 report, also for `exit(0)`; a `main` run as a case passes on `exit(0)`.
-
-With `--engine mir` every case runs inside the harness process, so `env::exit` (granted with
-`--allow-exit`) must not exit it: an `exit(0)` would end the run early with
-status 0 and green CI (#1401). `run_test_suite` calls
-`machine::env::trap_exit(true)`; from then on the `env_exit` native records
-its code on the thread and raises a panic
-(`env::exit(N) ends only this job under the test harness`), so the job's
-`defer`s run and the harness goes on with the next case.
-
-| Where `exit(N)` runs | Verdict |
-|----------------------|---------|
-| a `test` case (or its static init) | fails, whatever `N`: the rest of the body never ran |
-| a case-less file's `main` | passes when `N == 0` (a program's clean end), fails otherwise |
-| a `thread::spawn` job the case started | that job panics on its own runtime (its join fails); the case sees only the failed join |
 
 A test that needs a real exit status runs the program as a subprocess.
 
@@ -138,7 +121,7 @@ root, the `--root` directories and `src` that holds it (`src/io/sync.coil`
 **Isolation.** Each example compiles as its own program, with the run's
 roots, grants and `-O`, as an in-memory file next to the one it documents
 (`<stem>__doc_<line>.coil`, the name in its diagnostics and panic locations),
-and runs as a reactor job like a file's `main`. A compile error fails the
+and runs like a file's `main`. A compile error fails the
 case with the diagnostics as its output. Doc-tests are not counted for
 `--coverage` and `coil mutate` does not run them.
 
@@ -150,8 +133,7 @@ file imports them:
 coil test --doc-tests-only -A --root .deps/coil-stdlib/src compiler/src/builtin_docs
 ```
 
-An example that ends the process (`env::exit`) must be `no_run`: cases run
-inside the harness process.
+An example that ends the process (`env::exit`) must be `no_run`.
 
 ## Order
 
@@ -179,7 +161,7 @@ The shuffle is two-level: files first, then each file's cases with a seed
 derived from the run seed and the file's path under the test root. A file
 keeps its case order when rerun alone with the same seed. Files are shuffled
 rather than a flat list of all cases so only one compiled file is in memory at
-a time (the leak smoke caps each process's address space). splitmix64 +
+a time. splitmix64 +
 Fisher–Yates live in `coil-test/src/order.rs`; there is no `rand` dependency.
 
 ## Report
@@ -222,68 +204,24 @@ carry each shown case's `stdout` and `stderr` next to the combined `output`.
 
 ## Parallel runs
 
-Each case runs as a job on the CPU reactor (`machine/src/reactor.rs`,
-[IO reactor](io-reactor.md)): `Reactor::submit_test` queues it, a worker
-runs the file's startup (`StartupOp`s, not `main`), then
-calls the case; `TestHandle::wait` returns a `TestReport` (passed, and the
-`Err` text of a failing `assert`). `-j N` (default: available CPUs) sets the
-worker count and the number of compile threads.
-
-| `-j` | Compile | Cases |
-|------|---------|-------|
-| `1` | runner thread | inline on the runner thread (`Reactor::run_test_here`, the same job path) |
-| `N > 1` | `N` threads, at most `2N` files ahead of the report | reactor pool; the runner runs queued thread jobs while it waits |
+`-j N` (default: available CPUs) runs `N` files at once, each thread compiling
+a file and running its cases one after another, at most `2N` files ahead of the
+report.
 
 - **Output is deterministic.** Files are reported in start order whatever
-  `-j` is. Each case's stdout, and its stderr with its panic message, are
-  captured apart (`ThreadSpawnContext::shared_stdout` / `shared_stderr`, so
-  the threads a case spawns are captured too) and never reach the terminal
-  while the run goes. Passing cases' output and passing files' compiler
+  `-j` is. Each case's stdout and its stderr with its panic message are
+  captured apart, those of the threads it spawns too, and never reach the
+  terminal while the run goes. Passing cases' output and passing files' compiler
   warnings are hidden unless `--show-output` / `--verbose`.
-- **Isolation.** A worker's `Runtime` is reused across jobs. Statics are reset and
-  re-initialized per case, and the heap, finalizer registry, C
-  struct layouts and thread program are replaced per job, so a case never sees
-  another program's state.
+- **Isolation.** A case is a program of its own: statics, heap, threads and
+  environment are its process's.
 - **`--fail-fast`** stops at once with `-j 1`; with `-j N` files already
   started still finish and are reported.
 - **`--wall-timeout S`** (default 600; `0`: never): a case that has run for
   `S` seconds without finishing is killed and fails as timed out. The time
-  counts from the start of its program, after compiling it. With
-  `--engine mir` it ends the run instead. A watchdog thread
-  (`coil-test/src/watchdog.rs`) keeps the cases in flight (`TestHandle::probe`
-  says when a pool case is done; an inline case is on the list while it
-  runs) and, once one is past the limit, prints the stuck cases with their
-  file, elapsed time and output so far, plus the `--seed` that reruns the
-  order, then exits 124 (an `error` event under `--json`). A case that never
-  comes back to a safepoint cannot be stopped from outside, so the process
-  ends, not the case; in CI that fails the harness cell with a named
-  culprit instead of holding it until the job limit. Where no thread can be
-  spawned (wasm32-wasip1) the run goes unwatched, with a warning.
-- **A crash of the harness** (a fault in native code or the runtime) ends the
-  process as before, but first the log gets the signal and the address, the
-  cases not finished, the seed and the stack of the crashed thread
-  (`coil-test/src/crash.rs`; not on Windows and wasm, nor with
-  `--wall-timeout 0`: the watchdog thread prints it). The stack ends at the first
-  frame of generated code. CI's harness builds keep function names for it.
-- **Leak smoke** (CI's `harness` leak-smoke cell) runs `-j 1` with
-  `MALLOC_ARENA_MAX=1` under `scripts/test_corpora.py --limit-as-kb` (the
-  code size plus 320 MiB), on `--engine mir` with `COIL_NO_FIBERS=1`: one
-  malloc arena, and no fiber stacks reserving address space with nothing
-  behind it.
-- **Collection.** Cases run with the same class / static word maps and the
-  same runtime roots as `coil <file>` (`coil_host::thread_program`), so a
-  `collect()` in a test runs the production cycle collector.
-- Cases that call `thread::spawn` put their jobs on the same reactor.
-- **Cases never nest.** A queued case sits in the reactor's own case queue
-  (`Reactor::submit_test`), which only an idle worker drains, after every
-  thread job. A join, a task scheduler's idle help, a spare thread or the
-  runner's wait between files run thread jobs only: a case may block in a
-  host wait (`recv`, `lock`) for a thread it spawned, and one nested under
-  another executor's wait held that executor. Those waits also run queued
-  jobs on spare threads (`Reactor::help_off_stack`), since the thread a
-  worker waits for is queued on that worker's own deque. Before both, every
-  executor could end up waiting under a case whose thread nobody ran: the
-  GC-stress cells wedged past the 60-minute job limit (2026-10-27/28).
+  counts from the start of its program, after compiling it.
+- **A crash** (a fault in native code or the runtime) ends the case's process
+  only: the case fails with the signal, and the run goes on.
 
 ## Corpora in parallel
 
@@ -300,15 +238,13 @@ scripts/test_corpora.py --shard 2/3 --no-build -- …   # every 3rd corpus from 
 
 It builds `coil` / `coil-test` first (`--release` for the release build;
 cargo's cache makes that a no-op when nothing changed). `--bin DIR` uses
-binaries already built, `--harness PATH` runs a `coil-test` directly (the
-rc-check build), `--limit-as-kb N` caps each process's address space like
-`ulimit -v` (the leak smoke, `-j 1` per process). `--timeout S` (default
+binaries already built, `--wasm FILE` runs `coil.wasm` under Node. `--timeout S` (default
 1800) kills a corpus process still running after `S` seconds and reports it
 as timed out: the backstop behind `coil test --wall-timeout` for a wedge
 outside a case. Logs land in `target/corpora/<corpus>.log`; CI uploads them
 when a cell fails or is cut off by its job limit.
 
-CI builds the binaries once per build (`scripts/ci_harness_build.sh debug|release|rc-check`)
+CI builds the binaries once per build (`scripts/ci_harness_build.sh debug|release`)
 and runs each setting as its own `harness` cell (`scripts/ci_harness.sh VARIANT`, which
 also says what each cell runs; both scripts work locally once `harness-bin/` holds a build).
 The `debug` build is the `ci-debug` profile (`Cargo.toml`): debug assertions, overflow
@@ -318,12 +254,12 @@ release, so a build-mode difference (optimizer, overflow checks, debug assertion
 one of them.
 
 Every pull request runs `.github/workflows/ci.yml`: on Linux the `default` cell in debug
-and the `default`, `O0`, `leak-smoke`, `native` and `mir` cells in release; on Windows the
+and the `default`, `O0`, `leak-smoke` and `wasm` cells in release; on Windows the
 `default` cell (once the PR is out of draft). The specialised cells run from
 `.github/workflows/ci-extended.yml`, only when asked: the label `ci:extended` on a pull
 request, Actions > CI extended > Run workflow on any branch, or nightly on main. That is
-`rc-check` (Linux, and macOS with `ci:macos` too), `rc-check-gc`, `rc-check-arena`, `auto-par`, `mir-opt`, `mir-verify`,
-`mir-parked`, `clone-budget-0`, `memory-arena`, `memory-gc`, debug `O0` and `leak-smoke`, and the corpus-wide Rust
+`rc-check`, `rc-check-gc`, `rc-check-arena`, `auto-par`, `mir-opt`, `mir-verify`,
+`clone-budget-0`, `memory-arena`, `memory-gc`, debug `O0` and `leak-smoke`, and the corpus-wide Rust
 tests on Windows. macOS (the workspace suite and the `default` cell in debug and release)
 runs there too, only when asked: the label `ci:macos` or the `macos` input of Run workflow
 (macOS runners are capped, and queued jobs held runs for hours).
@@ -339,15 +275,15 @@ every name's `// @skip` lines apply, and the first name a file's
 
 | Cell | Flags (after `scripts/test_corpora.py --release --`) | What it reaches |
 |------|-------------------------------------------------------|-----------------|
-| `clone-budget-0` | `--engine native --clone-budget 0 --cell clone-budget-0 …`, then `--engine mir` | shared generic bodies: no per-type clone is made, so every generic call passes dictionaries and boxed words |
-| `mir-verify` | `COIL_MIR_VERIFY=1` with `--engine native --cell mir-verify …`, then `--engine mir` (and on the `mir-opt` cell's `-O 1 2 3 s` runs) | the MIR verifier on every body as lowered and after each pass, in a release build |
-| `leak-smoke` | `MALLOC_ARENA_MAX=1 COIL_NO_FIBERS=1`, `-j 1 --limit-as-kb <code size + 320 MiB> -- --engine mir --cell leak-smoke …` | a leak or runaway growth hits the address-space cap; a file that needs more on purpose says `// @skip leak-smoke <why>` |
+| `clone-budget-0` | `--engine native --clone-budget 0 --cell clone-budget-0 …`, then `--engine wasm` | shared generic bodies: no per-type clone is made, so every generic call passes dictionaries and boxed words |
+| `mir-verify` | `COIL_MIR_VERIFY=1` with `--cell mir-verify …`, at `-O 0` and `-O 2` (the `mir-opt` cell: 1, 3 and s) | the MIR verifier on every body as lowered and after each pass, in a release build |
+| `leak-smoke` | `COIL_RC_LEAKS=1`, `--cell leak-smoke …` | each case's program says what its counts left in the heap at the end (`LEAK_CHECK` in `rt.coil`), and a case that left something fails; a file that leaves some on purpose says `// @skip leak-smoke <why>` |
 | `auto-par` | `scripts/auto_par_diff.py --release -- …` (its own script, not `coil test`) | auto-par on against off: every program with a `main`, both ways, on 8 workers |
-| `rc-check` | the `rc-check` build of `coil-test` (`--harness`), `--cell rc-check …`, then `-O 0`, `--engine mir` and parked frames | on native code, every live object's count in its range at the case's end (`COUNT_CHECK` in `rt.coil`); on the interpreter the cycle collector at every safepoint, after `Heap::rc_check`: no heap word names a freed object, no count is below the heap words that own it |
-| `rc-check-gc`, `rc-check-arena` | the `rc-check` build of `coil-test`, `--engine mir --memory gc --cell rc-check,memory-gc …` (or `--memory arena --cell rc-check,memory-arena`) | `Heap::rc_check` after each tracing sweep (the collector after every 64 KiB allocated) and at each region's exit: no object names one the strategy freed; files skipped in `rc-check` or in the strategy's own cell are skipped here too |
-| `memory-arena` | `--engine native --memory arena --cell memory-arena …`, then `--engine mir` | a program of the `Arena` strategy: only resource objects counted, the rest freed at heap end; a file about counting (weaks, frees, the cycle collector) says why on `// @skip memory-arena <why>` |
-| `memory-gc` | `--engine native --memory gc --cell memory-gc …`, then `--engine mir` | a program of the `MarkSweep` strategy: only resource objects counted, the rest freed by the tracing collector, which reads stacks conservatively; a file about counting (weaks clearing at a given collect, memory given back at once, the cycle collector) says why on `// @skip memory-gc <why>` |
-| `coil-runtime` | `scripts/coil_runtime_parity.py target/release/coil tests examples -- …` (its own script; `coil-runtime-1` to `-4` in CI, a quarter each) | every program packaged, against the MIR interpreter: same output, exit status and files |
+| `rc-check` | `COIL_RT_COUNT_CHECK=1`, `--cell rc-check …`, then `-O 0` for `memory` and `generics` | every live object's count is in its range at the case's end (`COUNT_CHECK` in `rt.coil`), and the cycle collector runs every 64 KiB, so a count that is too low shows as an object freed while in use |
+| `rc-check-gc`, `rc-check-arena` | the same with `--memory gc --cell rc-check,memory-gc …` (or `--memory arena --cell rc-check,memory-arena`) | the same check under the strategies that count resource objects only; files skipped in `rc-check` or in the strategy's own cell are skipped here too |
+| `memory-arena` | `--engine native --memory arena --cell memory-arena …`, then `--engine wasm` | a program of the `Arena` strategy: only resource objects counted, the rest freed at heap end; a file about counting (weaks, frees, the cycle collector) says why on `// @skip memory-arena <why>` |
+| `memory-gc` | `--engine native --memory gc --cell memory-gc …`, then `--engine wasm` | a program of the `MarkSweep` strategy: only resource objects counted, the rest freed by the tracing collector, which reads stacks conservatively; a file about counting (weaks clearing at a given collect, memory given back at once, the cycle collector) says why on `// @skip memory-gc <why>` |
+| `coil-runtime` | `scripts/coil_runtime_parity.py target/release/coil tests examples -- …` (its own script; `coil-runtime-1` to `-4` in CI, a quarter each) | every program packaged, against the wasm engine: same output, exit status and files |
 
 ```bash
 scripts/test_corpora.py --release -- --clone-budget 0 --cell clone-budget-0 \
@@ -508,10 +444,11 @@ coverage: lcov written to target/coverage/lcov.info
 ```
 
 - **Probes.** A coverage build's captured bodies get a `Probe` per source location
-  in every block that runs it (`mir::coverage`), on either engine, and `coil_native_probe`
-  counts it. Test jobs (`TestJob::coverage`) return the counts in `TestReport::hits`.
-  Threads a case spawns count too, except with `--engine mir`. A build without coverage has no probes, so
-  it costs nothing.
+  in every block that runs it (`mir::coverage`), and `coil_native_probe`
+  counts it in memory the harness shares with the case's process
+  (`--test-state`), so a case that crashes still counts. Threads a case spawns
+  count too. On `--engine wasm` the counts are in the module's memory. A build
+  without coverage has no probes, so it costs nothing.
 - **Lines.** Each probe's `DebugLoc` start gives its line (a statement's first
   line). A line is coverable when some op carries it; counts are
   summed over every test program that contains it.
@@ -530,8 +467,7 @@ coverage: lcov written to target/coverage/lcov.info
 
 `coil mutate` (re-execs `coil-test mutate`) changes project sources one small
 edit at a time and checks that some test notices. It reuses the runner: same
-test root, `-O`, `--root`, grants, `--seed`, `-j`. It always runs on the interpreter
-(`Engine::Mir`, whatever the options say): only that engine charges the step budget.
+test root, `-O`, `--root`, grants, `--seed`, `-j`.
 
 ```text
 $ coil mutate --root src
@@ -555,7 +491,7 @@ the score. `-v` / `--verbose` prints every mutant (`killed … (tests/clamp.coil
 clamps low)`, `no coverage …`) as it finishes.
 
 1. **Baseline.** Run the suite once with line coverage, keeping each case's
-   covered lines and step count (`TestReport::steps`). Any failure stops
+   covered lines and time. Any failure stops
    here: mutants need a green suite.
 2. **Enumerate.** Parse each covered project source (not under the test
    root unless `--files` selects it) and list sites
@@ -582,8 +518,8 @@ clamps low)`, `no coverage …`) as it finishes.
    (`Pipeline::set_file_text`, keyed by every spelling of the path: debug
    info keeps it as resolved, reads join it onto the current directory).
    Only test files with a covering case are recompiled, and only covering
-   cases run, each with a step budget of `--timeout-factor` (10) × its
-   baseline steps + 10 000. First failure → `killed`; budget exhausted →
+   cases run, each for at most `--timeout-factor` (10) × its
+   baseline time + 2 s. First failure → `killed`; out of time →
    `timeout` (a kill); compile error → `unviable` (not scored).
    Before any mutant, each target file is compiled once with a broken
    overlay: if that still compiles, the overlay is not reaching the compiler
@@ -591,8 +527,7 @@ clamps low)`, `no coverage …`) as it finishes.
 5. **Isolation.** Each mutant runs in a child `coil-test __mutant-worker`
    (same flags; the job on stdin, the verdict on stdout), `-j` at a time.
    A mutant can crash the process (see the arithmetic row in
-   [limitations](limitations.md)) or block outside the step budget (threads,
-   host waits): a crash counts as `killed`, and `--wall-timeout` (60 s) kills
+   [limitations](limitations.md)) or block for good: a crash counts as `killed`, and `--wall-timeout` (60 s) kills
    a stuck worker as `timeout`.
 
 Score = (killed + timeout) / (killed + timeout + survived). Results print in
@@ -602,7 +537,7 @@ source order whatever `-j` is.
 |------|--------|
 | `--files GLOB` | only sources whose path (relative to the current directory) matches (`*`, `**`, `?`; repeatable) |
 | `--operators LIST` | subset of the operators above, comma-separated |
-| `--timeout-factor N` | step budget multiplier |
+| `--timeout-factor N` | multiple of its baseline time a case may take |
 | `--wall-timeout S` | per-mutant worker time limit |
 | `--min-score P` | exit 1 below P percent |
 | `--json` | NDJSON events on stdout instead of the text report (see [JSON events](#json-events)) |
@@ -650,14 +585,13 @@ serialized to `.ccoil`, so test-only data never touches the archive format.
 | File | Role |
 |------|------|
 | `coil-test/src/args.rs` | argv (`--fail-fast`, `--seed`, `--no-shuffle`, `-j`, `--wall-timeout`, `--show-output`, `--coverage*`, `--no-doc-tests`, `--doc-tests-only`, `--cell`, `-O`, `--root`, host grants, `--log-*`; `mutate` flags) |
-| `coil-test/src/watchdog.rs` | `--wall-timeout`: the cases in flight, the thread that ends a run with a stuck one |
 | `parser/src/doc_examples.rs` | doc example rules: fences, hidden lines, the doc-test program, documented items |
 | `coil-test/src/order.rs` | seeded file / case order |
-| `machine/src/reactor.rs` | `TestJob` (incl. `step_budget`), `submit_test` / `run_test_here`, `TestHandle` |
+| `coil-test/src/cases.rs` | running a case: its process or module, output, verdict, time limit |
 | `coil-test/src/coverage.rs` | Location → line maps, summing, lcov / summary / per-test JSON |
-| `coil-test/src/runner.rs` | discovery, per-file compile, per-case jobs, summary |
+| `coil-test/src/runner.rs` | discovery, per-file compile, summary |
 | `coil-test/src/mutate/` | `coil mutate`: sites, baseline / plan / report (`mod.rs`), per-mutant job and worker process (`job.rs`) |
-| `coil-host/src/lib.rs` | `native_start`, `thread_program`, `execute_pipeline` |
+| `coil-host/src/` | what runs a compiled program: `native.rs`, `engine.rs` |
 
 Plan for parallel runs, coverage and mutation testing: the *coil-test:
 Coverage, Parallel Runner & Mutation Testing* design doc.

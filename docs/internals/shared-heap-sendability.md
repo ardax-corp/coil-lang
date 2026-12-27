@@ -1,9 +1,7 @@
 # Shared-heap sendability
 
 What an auto-par fork may hand its jobs, and how threads read what they
-share. The type rules are in [send-sync.md](send-sync.md); the owner write
-check is in
-[shared-heap-guard.md](shared-heap-guard.md); the forks themselves are in
+share. The type rules are in [send-sync.md](send-sync.md); the forks themselves are in
 [auto-par.md](auto-par.md).
 
 ## Jobs

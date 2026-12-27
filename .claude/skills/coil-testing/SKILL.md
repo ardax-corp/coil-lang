@@ -51,7 +51,7 @@ replace the file with the reproducer and preserve any extra roots and grants.
 stdlib=../coil-stdlib/src
 file=tests/testing/helper_assert_propagation.coil
 coil test --root "$stdlib" "$file"
-coil test --root "$stdlib" --engine mir "$file"
+coil test --root "$stdlib" --engine wasm "$file"
 coil test --root "$stdlib" --engine native -O0 "$file"
 ```
 

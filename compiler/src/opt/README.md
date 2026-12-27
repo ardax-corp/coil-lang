@@ -9,7 +9,7 @@ and inlining).
 unchanged gets focused `examples/perf` benches, and is proved on those; do not
 skip a merge because `mandelbrot` / `tak` / `nsieve` / `binary_trees` / `fib`
 are identical. Skip only on a hit-bench wash or regression. See
-[optimization-roadmap.md](../../../../docs/internals/optimization-roadmap.md#hit-bench-prove-rule).
+[optimization-roadmap.md](../../../docs/internals/optimization-roadmap.md#hit-bench-prove-rule).
 
 ## Where each former IL pass went
 
@@ -35,4 +35,4 @@ convoys, `invert_guard_branch`, `slot_promote_tell`, `ssa_gvn` and per-body
 `cfg_gvn`. MIR instcombine / strength reduction / GVN are separate.
 
 The HIR passes run in `emit_hir` after inlining: unroll, fold,
-bounds, sink_return. MIR runs its own passes (CSE in `mir/cse.rs`, LICM in `mir/licm.rs`) ([mir.md](../../../../docs/internals/mir.md)).
+bounds, sink_return. MIR runs its own passes (CSE in `mir/cse.rs`, LICM in `mir/licm.rs`) ([mir.md](../../../docs/internals/mir.md)).

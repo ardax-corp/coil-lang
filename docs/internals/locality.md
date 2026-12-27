@@ -63,7 +63,7 @@ Numbers land here as each step merges.
   come after as many stores as the vector body runs before it
   (`vectorize::traps_in_store_order`). The lane code defers a block's stores
   until its other words ran; a block that traps restores its fold slots
-  and runs again one lane at a time (`machine::lanes::vloop_lanes`), so the
+  and runs again one lane at a time in `rt.coil`, so the
   stores before the panic are exactly the scalar loop's
   (`tests/collections/vec_loop_panic_stores.coil`).
   `fusion.coil` 4M x 5: fused loop 417 → 167 ms, equal to the two split loops

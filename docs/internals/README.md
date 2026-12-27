@@ -4,17 +4,17 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 
 | Document | Contents |
 |----------|----------|
-| [Pipeline](pipeline.md) | Parse → typecheck → HIR (inline, optimize) → MIR for every body → archive → native code or the MIR interpreter |
+| [Pipeline](pipeline.md) | Parse → typecheck → HIR (inline, optimize) → MIR for every body → archive → native code or a WebAssembly module |
 | [Packages and namespace prefixes](packages.md) | `--package` / `--dep`: each dependency resolves `use` through its own view, prefixes the project chooses (`use stdlib::io::sync`), one module name per module, clash errors |
 | [Archive history](archive-history.md) | Major 8 (the 2026-11 cleanup), major 7 (MIR and data only) and older minors (5–37) |
 | [Dictionary passing](dictionary-passing.md) | Calling convention for trait-bounded generics that are not monomorphized |
 | [Type unification](type-unification.md) | Unification rules of the checker, by type shape |
 | [Comptime](comptime.md) | Code that runs while compiling: consts, `comptime` expressions and blocks, macros, folding; stages, limits, IO grants, result cache, tooling |
 | [WebAssembly](wasm.md) | `coil` for wasm32-wasip1 (the website playground): 64-bit `Value` words, no FFI / sockets / OS threads, threads run when joined, `// @needs` test header, running the corpora under Node |
-| [The wasm engine](wasm-interp.md) | `coil-wasm-interp`: runs a module inside the compiler, with a step budget, a memory limit and hooked calls |
+| [The wasm engine](wasm-interp.md) | `coil-wasm-interp`: runs a module inside the compiler: `comptime`, macros, `--engine wasm`; the reference output native code is compared against |
 | [Compiler peak memory](compile-memory.md) | Where `coil compile`'s own peak RSS comes from per phase, how it was measured, what was cut (2026-10-27: spool 93 → 65 MiB) and what is left |
 | [Build cache](build-cache.md) | #1881: `coil FILE` / `coil compile` reuse the archive of an unchanged program from `~/.cache/coil/build`; key, inputs, what is not cached, `--no-build-cache` |
-| [Macros](macros.md) | User `derive` / attribute macros: `macro` model, `quote`, compile-time stage on the MIR interpreter, hygiene, sandbox |
+| [Macros](macros.md) | User `derive` / attribute macros: `macro` model, `quote`, compile-time stage on the wasm engine, hygiene, sandbox |
 | [HIR → MIR lowering plan](hir-mir-lowering-plan.md) | Done 2026-11 (plan and execution record): drop the emit cursor and phased emit, number frames from HIR, lowering asks for what it needs (no `HirMirInput` / `HirMirTables`), plan each body once |
 | [MIR](mir.md) | Every body lowers from HIR to typed SSA, which every engine runs; the passes by level; two-word values |
 | [MIR language islands](mir-islands.md) | Historical: COI-292 I0–I8 ladder that grew MIR coverage before every body went through MIR (M4/M5, 2026-10) |
@@ -38,30 +38,23 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 | [Value representation](layout.md) | `rep(T)` per static type: niches, the two-slot call convention, shared generic bodies, the representation matrix |
 | [Optimization roadmap](optimization-roadmap.md) | AOT/JIT plan; landed opts (#304–#318); hit-bench prove rule; PGO removed (#301). Extra benches: `gc_churn`, Option/Result churn, `iv_mul_sr` / `licm_nested_chains` / `tail_sibling` / `cse_*` / `dest_prop_field_alias` |
 | [`float32`](float32.md) | IEEE single next to `float`: literal typing by context, carried as an exact `f64` rounded after each op (`RoundF32`), printing |
-| [Coil vector storage](vector-runtime.md) | Descriptor, ownership, engine integration and standalone link tests |
 | [Packed byte arrays](packed-bytes.md) | #927: `Vec<byte>` / `Vec<bool>` one byte per element; lossless `Bytes` storage, `WORD_BYTE` construction stamp, byte copies for I/O / FFI / threads; measurements |
-| [Heap identity](heap-identity.md) | Mapped slab + header poison for `find_object_by_addr` (COI-200) |
 | [Memory](memory.md) | Reference counts the compiler inserts and mostly elides, the cycle collector for cyclic classes, the allocator, rc-check and `COIL_RC_LEAKS`, known gaps (replaced the tracing GC, #2889) |
-| [SIMD](simd.md) | `coil-simd`: packed LA and the lane kernels behind `VecLoop` and `ByteScan` |
+| [SIMD](simd.md) | The lane loops behind `VecLoop` and `ByteScan`, and matrix math |
 | [Auto-par](auto-par.md) | Purity + parameterized AlwaysPar IPA (COI-366 F1 hop/grain); F2 broader admission (COI-368); loop IPA (COI-362 E4); C1/C2 shared-heap spawn (E6/E7); [branch-miss notes](auto-par-branch-misses.md) |
 | [Optimizer hints](opt-hints.md) | `#[inline]` / `#[cold]` / `#[hot]`: surface, precedence, cold inference, `feature/opt-hints` steps (no PGO) |
 | [No-allocation functions](no-alloc.md) | `#[no_alloc]`: the compile refuses a function whose code allocates, counts, copies on write or frees (E0415) |
 | [Realtime functions](realtime.md) | `#[realtime]`: no auto-collect or auto-par waits in the call; allocation and blocking host calls reported |
 | [Native code](native.md) | MIR to Cranelift, JIT and AOT; program start, panics, stack depth, roots and collections, host calls, tasks, generators, the driver |
-| [C ABI layer](c-abi-layer.md) | Extern calls without libffi: where libffi is still reached, the shared classifier (`common::c_abi`), Cranelift for every shape and interpreter call stubs; steps and open decisions |
+| [C ABI layer](c-abi-layer.md) | Extern calls without libffi: the shared classifier (`common::c_abi`) and Cranelift for every shape |
 | [Cross targets](cross-targets.md) | `coil package --target`: the target table, ISA from the triple, link kits (`kit.toml`) and lld, `coil targets` |
 | [Link kits](link-kits.md) | What `coil package --target` links with: the per-target kits and lld in each release, how a release builds and checks them, the cross CI |
 | [Embedding](embedding.md) | A host application that owns `main` runs Coil: what works today (extern calls, callbacks), the C API and two loaders planned on `feature/embed`, phases |
-| [MIR interpreter](mir-interp.md) | `--mir`, `--engine mir`: raw MIR as the reference output; the native ABI with frames of its own; comptime, debugger and parking on it; the engine plan |
 | [Par lock hints](par-lock-hints.md) | F3 (COI-369): userland locks + E0805 call-bag escape hints (no compiler locks) |
 | [Shared-heap sendability](shared-heap-sendability.md) | What an auto-par fork shares: `Sync` arguments by pointer, read in place on the job's own heap; reads of a shared object |
 | [Send and Sync](send-sync.md) | Structural `Send` / `Sync` rules; `T: Send` / `T: Sync` marker bounds (no dictionary); the type-parameter requirement engine shared with `gc::weak` |
-| [Owner write check](shared-heap-guard.md) | Debug / rc-check check that a job writes no object another thread's heap owns (per-thread job scope, chunk directory); mutation-path inventory; what release relies on |
 | [Contracts](contracts.md) | `requires` / `ensures`: syntax, typing, effect-free clauses, HIR checks, caller blame (`contract_fail`, HostInvoke **159**), `--contracts` levels, generated tests, `coil verify` (SMT) |
 | [Tasks](tasks.md) | `task::scope` / `spawn` / `join` / `sleep` / `yield_now` / `cancel` / `timeout` / `shield` / `channel` / `blocking` on one runtime: scheduler, suspension points, child panics, cancellation, the `defer` unwinder, waits on other threads; HostInvoke **144–158** |
-| [Thread policy in Coil](thread-policy.md) | Whether the runtime has workers, where a host wait (`join`, `recv`, the joins after `main`) runs queued jobs and what it does after: `machine/src/thread/wait_policy.coil` folded at build time; whether workers start and how many (`machine/src/thread/startup.coil`, a bootstrap hook): host setting, `COIL_MAX_WORKER_THREADS`, available parallelism; a thread handle's lifecycle (`join` / `detach` / the runtime's joins) and pool room (`thread/handle.coil`, `thread/submit.coil`); what stays in Rust; the reactor seam |
-| [Parked-task policy in Coil](task-park.md) | Who owns a task parked on an I/O wait, whether its roots are lent and when they are retired, and which of readiness, close, timeout and cancel ends it: `machine/src/task/park.coil` (bootstrap hooks), `machine/src/task_park.rs`; what stays in Rust |
-| [IO reactor](io-reactor.md) | Sync adapter waits + `wait_readable` / `wait_writable` (task-aware) / CPU help-steal; HostInvoke **119**/`stream_attach`, **120**/`stream_park` (panic stubs); clocks **121–123**; M1 math **125–135** (archive minor 5: `atan`…`tanh`). `PI`/`E`/`TAU` → coil-stdlib `num` |
 | [Function keys](symbol-keys.md) | `symbol::fn_key()` (compile-time per-function, per-instantiation `int` key: what it hashes, inlining, generic clones, DCE, caches) and `symbol::next_id()` (process-wide counter, HostInvoke **179**) |
 | [Collections split](collections-runtime-split.md) | Userland collections vs runtime primitives |
 | [Key index](key-index.md) | `key_index::*` natives (HostInvoke 191–199): insertion-ordered hash index over `Vec`s for any `Hash + Eq` key; `find` / `eq_mode` for `int`, `string` and unit-variant enum keys |
@@ -69,7 +62,7 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 | [Dissect](dissect.md) | `coil dissect`: in-memory MIR / HIR / AST dump |
 | [Array pins](array-pin.md) | Array-handle pins: nothing of them survives at run time |
 | [Debugger](debugger.md) | `coil debug` — GDB-style REPL / batch debugger |
-| [Test runner](test-runner.md) | `coil test` — `coil-test` helper: discovery, `compile_fail/`, seeded order, reactor jobs (`-j`), line coverage (`--coverage`, lcov); `coil mutate` mutation testing |
+| [Test runner](test-runner.md) | `coil test` — `coil-test` helper: discovery, `compile_fail/`, seeded order, a process per case, `-j`, line coverage (`--coverage`, lcov); `coil mutate` mutation testing |
 | [Formatter](fmt.md) | `coil fmt` — AST pretty-printer for `.coil` |
 | [`coil doc`](coil-doc.md) | Documentation generator: extraction, link resolution, themes (minijinja), config, `show` / `search` |
 | [LSP](lsp.md) | `coil lsp` — language server |
@@ -84,11 +77,13 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 |-------|------|
 | `parser` | Pratt parser and AST |
 | `compiler` | HM typechecker, HIR (optimizations, layout plan), MIR (HIR → SSA, passes, archive format), pipeline |
-| `machine` | The Rust runtime, of the MIR interpreter and `coil test --engine mir` (programs run on `compiler/src/prelude/rt.coil`, [coil-runtime-aot.md](coil-runtime-aot.md)): driver, heap (counts, cycle collector), tasks, reactor, FFI (calls through the native engine's Cranelift stubs), host natives, the native ABI |
 | `coil-native` | MIR to Cranelift, JIT and AOT objects |
-| `coil-mir-interp` | The MIR interpreter |
+| `coil-wasm` | MIR to WebAssembly: packages for a wasm target and the wasm engine's modules |
+| `coil-wasm-interp` | The WebAssembly interpreter inside the compiler |
+| `coil-runtime` | The runtime written in Coil (`compiler/src/prelude/rt.coil`) as the backends take it: compiled bodies, state layout, a program's start |
+| `coil-host` | Runs a compiled program: native code in this process, or the wasm engine |
+| `comptime` | Compile-time evaluation on the wasm engine: consts, macros |
 | `common` | Values, archive format, host native table, startup ops, debug tables |
-| `coil-simd` | Stable SIMD helpers (`std::arch`) for numeric / byte kernels |
 | `coil-cli` | Shared CLI helpers: archive load, execute, git-style dispatch (`embedded_image` for packaged apps) |
 | `coil-args` | Shared clap flag groups (host grants, module roots, opt level) for `coil` and its helper binaries |
 | `reporting` | Diagnostics rendering (ariadne) |
