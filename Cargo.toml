@@ -53,6 +53,10 @@ clap = { version = "4.5", features = ["derive"] }
 rkyv = "0.8.12"
 sha2 = "0.10"
 
+# The coverage counts of a test case's process (`src/package_app/shared_counts.rs`).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # No processes on wasm: `coil test` and `coil dissect` run in this binary
 # instead of re-executing `coil-test` and `coil-dissect`.
 [target.'cfg(target_family = "wasm")'.dependencies]

@@ -24,6 +24,8 @@ pub use coil_runtime::write_carried as write_carried_runtime;
 #[cfg(not(target_family = "wasm"))]
 pub mod jit;
 #[cfg(not(target_family = "wasm"))]
+mod test_state;
+#[cfg(not(target_family = "wasm"))]
 mod wasm_coil;
 
 use crate::fail_and_exit;

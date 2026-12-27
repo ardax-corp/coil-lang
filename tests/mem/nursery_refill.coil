@@ -5,7 +5,7 @@
 // head of the class's used list. Each class's cursor heads its lists of
 // chunk records (`BUMP_USED` and `BUMP_SPARE` at layout 48 and 49; a
 // record's chunk, link, first slot and end at 50 to 53).
-// @needs word64
+// @needs word64 rust-runtime
 // @flags --allow-memory
 use tests::assert;
 use gc::collect;

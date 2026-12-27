@@ -300,8 +300,8 @@ the last two away.
 
 ## coil test
 
-`coil test --runtime coil` (`coil-test/src/coil_runtime.rs`) runs each case
-as a program of its own on this JIT. The file compiles as for the Rust
+`coil test` (`coil-test/src/coil_runtime.rs`) runs each case as a program of
+its own on this JIT, unless `--engine` asks for the Rust runtime. The file compiles as for the Rust
 runtime, with a body per case (`__coil_case_<n>`,
 `Pipeline::set_test_wrappers`) that calls the case and prints how it ended
 last on stdout: a marker for a return, or a marker and the `Err` text. The
@@ -314,11 +314,23 @@ and the rest take it from the code cache. The harness strips the marker,
 so the report, the `Err` text, the output, panics and the status are those of
 `coil test` on the Rust runtime.
 
-A file with no case and no `main` fails (there is nothing for the C `main`
-to start), and doc examples are not run (they stay on the Rust runtime's
-harness). Coverage, step budgets and spill counts are the Rust harness's and
-are not collected. `output` of a case is its stdout, then its stderr, not
-interleaved.
+A file with no case and no `main` runs its static initializers: on the JIT the
+C `main` starts a start with nothing to call. A doc example is a program with a
+`main`. What the archive does not hold goes on the command line: the source's
+path (`--test-source`), next to which a C library may be, and the flags that
+grant one (`--allow-dload`, `--dload-pin`, `--dload-trusted`,
+`--ffi-search-path`).
+
+With `--coverage` the MIR has probes (`mir::coverage`) and `coil_native_probe`
+counts them: `define_probe` in `coil-native` gives it a body that adds 1 to the
+probe's `u32` in the table the word `coil_test_probes` points at. The table is
+in a file the harness sized, mapped shared (`--test-state FILE`,
+`src/package_app/test_state.rs`), so the counts of a case that crashes are
+there too. The file's first word says that the case started, from when
+`--wall-timeout` counts. In any other program `coil_native_probe` is a trap nothing calls.
+
+Step budgets and spill counts are the in-process engines' and are not
+collected. `output` of a case is its stdout, then its stderr, not interleaved.
 
 Under the rc-check cells (`coil-test` built with `rc-check`) the runtime is
 compiled with `COUNT_CHECK` (`COIL_RT_COUNT_CHECK=1`): at the program's end
@@ -414,8 +426,8 @@ memory natives (`st_service`).
   --no-aot` and `coil compile` keep that module in the package and the
   archive ([Runner](native.md#runner), [embedding.md](embedding.md), phase 4),
   where `coil-embed` and `coil-load` map it. The MIR
-  interpreter keeps the Rust runtime; `coil test` takes this one with
-  `--runtime coil` ([coil test](#coil-test)).
+  interpreter keeps the Rust runtime; `coil test` takes this one
+  ([coil test](#coil-test)).
 - Object layouts are shared: a layout change is a separate, archive-versioned
   change to both runtimes.
 
@@ -426,7 +438,7 @@ memory natives (`st_service`).
   the embedding tests of `tests/package_cli.rs` run their programs on both
   runtimes. `tests/coil_runtime_jit_cli.rs` runs programs on the JIT on the
   Coil runtime, a second run from the code cache and
-  `coil test --runtime coil`.
+  `coil test`.
 - `scripts/coil_runtime_parity.py`: packages programs on both and compares
   stdout, stderr, the exit status and the files left.
   `tests/coil_runtime/programs/` is its own corpus: small programs, with the

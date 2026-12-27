@@ -1108,9 +1108,7 @@ fn main() {
                     CODE_CACHE.store(cli.build_cache, std::sync::atomic::Ordering::Relaxed);
                     set_program_args(&archive, &cli.program_args);
                     #[cfg(not(target_family = "wasm"))]
-                    if let Some(k) = cli.test_case {
-                        let _ = package_app::jit::TEST_CASE.set(k);
-                    }
+                    let _ = package_app::jit::TEST.set(cli.test.clone());
                     #[cfg(target_family = "wasm")]
                     let on_coil = false;
                     cmd_run(&mut pipeline, &archive, on_coil.then(|| std::iter::once(archive.clone()).chain(cli.program_args.iter().cloned()).collect()));

@@ -55,9 +55,11 @@ pub struct CoilJit {
     /// A test run's starts ([`crate::CASE_STARTS`]) and the word `main`
     /// calls through ([`crate::CASE_START`]).
     cases: Option<(&'static [usize], *mut usize)>,
+    /// The word with the table coverage probes count in ([`crate::PROBES`]).
+    probes: Option<*mut usize>,
 }
 
-// SAFETY: `cases` points into the module's data, which `module` keeps.
+// SAFETY: `cases` and `probes` point into the module's data, which `module` keeps.
 unsafe impl Send for CoilJit {}
 
 impl CoilJit {
@@ -99,6 +101,19 @@ impl CoilJit {
         // SAFETY: the word is the module's, writable, and nothing runs yet.
         unsafe { word.write(start) };
         Ok(())
+    }
+
+    /// Count the hits of the program's coverage probes in `table`, one `u32`
+    /// each, from now on. `false` when it has none.
+    ///
+    /// # Safety
+    /// `table` has a `u32` for every probe and stays valid while the
+    /// program runs.
+    pub unsafe fn count_probes(&self, table: *mut u32) -> bool {
+        let Some(word) = self.probes else { return false };
+        // SAFETY: the word is the module's, writable, and nothing runs yet.
+        unsafe { word.write(table as usize) };
+        true
     }
 
     /// Take the code's debug info back from a debugger.
@@ -543,12 +558,13 @@ fn finish(module: JITModule, compiled: Vec<String>, refused: Vec<(String, String
         (Some((table, n)), Some((word, _))) => Some((unsafe { std::slice::from_raw_parts(table as *const usize, n / 8) }, word as *mut usize)),
         _ => None,
     };
+    let probes = data(crate::PROBES).map(|(word, _)| word as *mut usize);
     let unbound = std::mem::take(&mut symbols_of.lock().unwrap_or_else(|e| e.into_inner()).unbound).into_iter().collect();
     let debug = match debug {
         Some(debug) => Some(crate::gdb_jit::register(debug.object(|f| module.get_finalized_function(FuncId::from_u32(f)) as u64)?)),
         None => None,
     };
-    Ok(CoilJit { compiled, refused, host_calls, unbound, unopened: Vec::new(), image: None, debug: Mutex::new(debug), module: Code::keep(module), symbols, cases })
+    Ok(CoilJit { compiled, refused, host_calls, unbound, unopened: Vec::new(), image: None, debug: Mutex::new(debug), module: Code::keep(module), symbols, cases, probes })
 }
 
 /// What a [`CoilJit::image`] starts with, and its layout's version: a reader

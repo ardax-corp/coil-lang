@@ -20,9 +20,8 @@ run="python3 scripts/test_corpora.py --bin harness-bin"
 cell() {
   set -e
   case "$variant" in
-    # Each function's register spills and reloads go to target/spills.tsv
-    # (`scripts/spill_report.py` compares them with main's, advisory).
-    default) mkdir -p target && rm -f target/spills.tsv && COIL_NATIVE_SPILLS="$PWD/target/spills.tsv" $run -- --engine native $FLAGS ;;
+    # As users run it: each case a process on the runtime written in Coil.
+    default) $run -- $FLAGS ;;
     # Optimizations hide codegen bugs (LICM materializes invariants,
     # inlining drops CALL targets); run the unoptimized pipeline too.
     O0) $run -- --engine native -O 0 $FLAGS ;;
@@ -68,12 +67,12 @@ cell() {
       $run --harness harness-bin/rc-check/coil-test -- --engine native --wall-timeout 1200 --memory gc --cell rc-check,memory-gc $FLAGS ;;
     rc-check-arena)
       $run --harness harness-bin/rc-check/coil-test -- --engine native --wall-timeout 1200 --memory arena --cell rc-check,memory-arena $FLAGS ;;
-    # Every corpus on native code (`docs/internals/native.md`). Each
-    # run also records the bodies native code refused
-    # (`scripts/native_inventory.py`, next step). Every program goes
-    # through a code image and runs from the copy, as a code cache
-    # hit would: the `default` cells run compiled code as it is.
-    native) mkdir -p target && COIL_CODE_IMAGE_CHECK=1 COIL_NATIVE_INVENTORY="$PWD/target/native-inventory.tsv" $run -- --engine native $FLAGS ;;
+    # Every corpus on native code in the harness's own process, on the
+    # Rust runtime (`docs/internals/native.md`). Each run also records the
+    # bodies native code refused (`scripts/native_inventory.py`, next step),
+    # and each function's register spills and reloads in target/spills.tsv
+    # (`scripts/spill_report.py` compares them with main's, advisory).
+    native) mkdir -p target && rm -f target/spills.tsv && COIL_NATIVE_SPILLS="$PWD/target/spills.tsv" COIL_NATIVE_INVENTORY="$PWD/target/native-inventory.tsv" $run -- --engine native $FLAGS ;;
     # Every corpus on the MIR interpreter: raw MIR at `-O 0`, the
     # reference the optimized engines are compared against
     # (`docs/internals/mir-interp.md`).

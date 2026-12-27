@@ -15,6 +15,23 @@ coil test --root examples/src --root .deps/coil-stdlib/src
 coil-test --help         # same flags as `coil test --help`
 ```
 
+## How the cases run
+
+By default each case is a process of its own on the runtime written in Coil:
+`coil-test` compiles the file, and `coil run ARCHIVE --test-case K` (hidden
+flags; `coil-test/src/coil_runtime.rs`) runs case `K`. The first case of a file
+compiles its code, the others take it from the code cache
+([coil test](coil-runtime-aot.md#coil-test)). So `coil` must lie beside
+`coil-test`, and a case that crashes, exits or is out of time ends only
+itself.
+
+`--engine native` and `--engine mir` run the cases as jobs in the harness's
+own process instead, on the Rust runtime: Cranelift's JIT or the MIR
+interpreter. They are for work on the compiler, and what `coil mutate`, the
+count checks and the leak smoke need; the Rust runtime is on its way out.
+What this document says about jobs, the step budget, the harness's crash
+report and `env::exit` is about them.
+
 ## Why a separate binary
 
 Test-only code (coverage, mutation testing, the harness itself) lives in `coil-test`,
@@ -38,7 +55,7 @@ its test root (doc-test names, project sources, case order) (#2731).
 | Path | Expectation |
 |------|-------------|
 | any `.coil` under a `compile_fail/` segment | the compiler must reject it with one of the error codes its header declares (`// @expected E0209 — why`; several: `E0410 or E0409`). A rejection for another reason, a missing declaration, or a compiler panic is a failure |
-| a file with `test("…") { … }` cases | each case is a reactor job: static init, then the case; it fails on `panic` or an `Err` return |
+| a file with `test("…") { … }` cases | each case runs on its own: static init, then the case; it fails on `panic` or an `Err` return |
 | a file without cases | `main` runs once as a single opaque case; with a `// @output TEXT` header line its stdout must be exactly `TEXT` (escapes `\n`, `\t`, `\e`, `\\`). Header directive names are case-insensitive; see [tests/README.md](../../tests/README.md) |
 | a function with `requires` / `ensures` (in a test file, or in a project source a test file imports) | a generated `contract: f` case calls it with random arguments (`--contract-runs N`, default 100, 0 off); see [contracts](contracts.md#generated-tests) |
 | a code example in the `///` docs of a test file, or of a project source a test file imports | a `doc: module::item (file:line)` case compiles and runs it as its own program; see [doc-tests](#doc-tests) |
@@ -50,7 +67,10 @@ Call `helper()?;` to [propagate it to the case](../../tests/testing/helper_asser
 
 ### `env::exit` in a case
 
-Every case runs inside the harness process, so `env::exit` (granted with
+A case that calls `env::exit` ends its process and fails, with the code in the
+report, also for `exit(0)`; a `main` run as a case passes on `exit(0)`.
+
+With `--engine` every case runs inside the harness process, so `env::exit` (granted with
 `--allow-exit`) must not exit it: an `exit(0)` would end the run early with
 status 0 and green CI (#1401). `run_test_suite` calls
 `machine::env::trap_exit(true)`; from then on the `env_exit` native records
@@ -228,7 +248,9 @@ worker count and the number of compile threads.
 - **`--fail-fast`** stops at once with `-j 1`; with `-j N` files already
   started still finish and are reported.
 - **`--wall-timeout S`** (default 600; `0`: never): a case that has run for
-  `S` seconds without finishing ends the run. A watchdog thread
+  `S` seconds without finishing is killed and fails as timed out. The time
+  counts from the start of its program, after compiling it. With
+  `--engine` it ends the run instead. A watchdog thread
   (`coil-test/src/watchdog.rs`) keeps the cases in flight (`TestHandle::probe`
   says when a pool case is done; an inline case is on the list while it
   runs) and, once one is past the limit, prints the stuck cases with their
@@ -466,7 +488,7 @@ ABI saves other registers across calls, so its counts differ.
   pin of the emitted code: give the most the loop may take.
 - **`COIL_NATIVE_SPILLS=<file>`** appends a line per function that spills
   (file, function, spills, reloads) for every file `coil test` compiles. CI's
-  release `default` harness cell writes `target/spills.tsv`, uploads it as
+  release `native` harness cell writes `target/spills.tsv`, uploads it as
   the `spills` artifact and runs `scripts/spill_report.py` against the last
   green main run's: totals and the functions that changed, in the job
   summary. The report is advisory; only `@spills` budgets fail. A run with
@@ -490,7 +512,7 @@ coverage: lcov written to target/coverage/lcov.info
 - **Probes.** A coverage build's captured bodies get a `Probe` per source location
   in every block that runs it (`mir::coverage`), on either engine, and `coil_native_probe`
   counts it. Test jobs (`TestJob::coverage`) return the counts in `TestReport::hits`.
-  Threads a case spawns are not counted. A build without coverage has no probes, so
+  Threads a case spawns count too, except with `--engine`. A build without coverage has no probes, so
   it costs nothing.
 - **Lines.** Each probe's `DebugLoc` start gives its line (a statement's first
   line). A line is coverable when some op carries it; counts are

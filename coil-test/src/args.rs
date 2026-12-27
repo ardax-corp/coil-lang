@@ -80,11 +80,11 @@ struct TestCli {
     /// Run files in sorted path order and cases in source order
     #[arg(long)]
     no_shuffle: bool,
-    /// Run cases on N reactor workers (default: available CPUs)
+    /// Run N files at once (default: available CPUs)
     #[arg(short = 'j', long = "jobs", value_name = "N", value_parser = parse_jobs)]
     jobs: Option<usize>,
-    /// Stop the run (exit 124) when a case has run for S seconds (default
-    /// 600; 0: never)
+    /// End a case that has run for S seconds, which fails it; with
+    /// --engine, end the run (exit 124) (default 600; 0: never)
     #[arg(long, value_name = "S", default_value_t = DEFAULT_CASE_WALL_TIMEOUT)]
     wall_timeout: u64,
     /// Also print passing cases' output (failures always show it)
@@ -116,12 +116,13 @@ struct TestCli {
     /// (the files are parsed, not compiled)
     #[arg(long)]
     doc_tests_only: bool,
-    /// What runs the compiled code: native (Cranelift, the default) or mir
-    /// (the MIR interpreter)
+    /// Run the cases inside this process, on the Rust runtime: native
+    /// (Cranelift) or mir (the MIR interpreter). For work on the compiler
     #[arg(long, value_name = "native|mir", value_parser = Engine::parse)]
     engine: Option<Engine>,
-    /// The runtime native code runs on: rust (the default) or coil, the
-    /// runtime written in Coil, each case a process of its own
+    /// The runtime native code runs on: coil (the default), the runtime
+    /// written in Coil, each case a process of its own; or rust, which is
+    /// deprecated
     #[arg(long, value_name = "rust|coil", value_parser = ["rust", "coil"], conflicts_with = "engine")]
     runtime: Option<String>,
     /// Name this run's configuration: a file whose header lists it
@@ -199,7 +200,7 @@ struct MutateCli {
     /// Run files in sorted path order and cases in source order
     #[arg(long)]
     no_shuffle: bool,
-    /// Run cases on N reactor workers (default: available CPUs)
+    /// Run N files at once (default: available CPUs)
     #[arg(short = 'j', long = "jobs", value_name = "N", value_parser = parse_jobs)]
     jobs: Option<usize>,
     /// Test root (default: ./tests)
@@ -271,6 +272,7 @@ fn parse_test(args: &[String]) -> Result<Parsed, String> {
         wall_timeout: cli.wall_timeout,
         engine: match cli.runtime.as_deref() {
             Some("coil") => Engine::Coil,
+            Some("rust") => Engine::Native,
             _ => cli.engine.unwrap_or_else(Engine::host_default),
         },
         cell: cli.cell,

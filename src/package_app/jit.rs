@@ -15,10 +15,10 @@ use common::{ARCHIVE_VERSION, PACKAGE_FLAG_USES_FFI, linked_package};
 use super::{AotInputs, Emit, Libraries, LinkInputs, RuntimeKind, StripSymbols, aot_inputs, compile_program, gap_report, has_byte_hooks, libraries, note_unused_hooks, start_id, with_coil_runtime, with_native_start};
 use crate::target::Target;
 
-/// `coil run X.ccoil --runtime coil --test-case K` (`coil test --runtime
-/// coil`): run the archive's test case `K` in place of `main`
-/// ([`coil_native::case_starts`]).
-pub static TEST_CASE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+/// What `coil test` asks of the run: a test case in place of `main`
+/// ([`coil_native::case_starts`]), where the program's source is, and
+/// where its coverage counts go.
+pub static TEST: std::sync::OnceLock<crate::cli::TestRunFlags> = std::sync::OnceLock::new();
 
 /// `COIL_RT_COUNT_CHECK` (set by `coil test --runtime coil` in the
 /// rc-check cells): the runtime checks the counts at the program's end
@@ -70,7 +70,8 @@ fn refuse(pipeline: &mut Pipeline, why: &str) -> ! {
 /// Opens the libraries of the program in `filename` for its code to call,
 /// as the grants on the command line allow.
 fn opener<'a>(pipeline: &'a Pipeline, filename: &'a str) -> impl FnMut(&str, &str) -> Result<usize, String> + 'a {
-    let base = std::path::Path::new(filename).parent().filter(|p| !p.as_os_str().is_empty()).map(std::path::Path::to_path_buf);
+    let filename = TEST.get().and_then(|t| t.test_source.as_deref()).unwrap_or(std::path::Path::new(filename));
+    let base = filename.parent().filter(|p| !p.as_os_str().is_empty()).map(std::path::Path::to_path_buf);
     let mut libraries = machine::OpenLibraries::new(super::library_gate(pipeline), base, pipeline.ffi_search_path_bufs());
     move |library, symbol| libraries.symbol(library, symbol)
 }
@@ -183,7 +184,7 @@ pub fn run_archive(pipeline: &mut Pipeline, archive: &str, loaded: &coil_cli::Lo
     bodies.push(start);
     let mut pcs = pcs;
     // An archive compiled with a body per test case starts each of them
-    // too ([`TEST_CASE`]), from the same module.
+    // too ([`TEST`]), from the same module.
     let cases = match coil_native::case_starts(&bodies, &pcs, &loaded.startup) {
         Ok(cases) => cases,
         Err(e) => refuse(pipeline, &format!("native start failed ({e})")),
@@ -207,7 +208,7 @@ pub fn run_archive(pipeline: &mut Pipeline, archive: &str, loaded: &coil_cli::Lo
     let mut debug = loaded.debug.clone();
     debug.fn_symbols.push(common::FnDebugSym { name: coil_native::START_NAME.to_string(), body_id: id });
     let entry = coil_native::AotEntryPoints {
-        main: loaded.main.is_some(),
+        main: true,
         exports,
         debug: None,
         target_cpu: link.target_cpu.clone(),
@@ -233,10 +234,10 @@ pub fn run_archive(pipeline: &mut Pipeline, archive: &str, loaded: &coil_cli::Lo
 /// goes to the code cache under `key`. `filename`: the program's
 /// source or archive, next to which its libraries may be.
 fn run(pipeline: &mut Pipeline, filename: &str, bodies: &[NativeBody], inputs: AotInputs, strings: &[String], argv: &[String], key: Option<String>) -> ! {
-    let AotInputs { pcs, linked, all_linked, opened, entry } = inputs;
-    if !entry.main {
-        refuse(pipeline, "the program has no `main` to run");
-    }
+    let AotInputs { pcs, linked, all_linked, opened, mut entry } = inputs;
+    // A file with no `main` still initializes its statics: its start runs
+    // them and nothing else.
+    entry.main = true;
     let (uses_ffi, _) = compiler::native_mir::ffi_use(bodies, strings);
     let package = linked_package(&[], None, if uses_ffi { PACKAGE_FLAG_USES_FFI } else { 0 }, ARCHIVE_VERSION);
     // The functions of earlier programs are as good as this one's code: kept
@@ -254,7 +255,10 @@ fn run(pipeline: &mut Pipeline, filename: &str, bodies: &[NativeBody], inputs: A
             eprintln!("native: {kept} functions from the function cache, {made} new");
         }
     }
-    if let (Some(functions), Some(dir)) = (&functions, crate::code_cache::dir()) {
+    // Writing them takes as long as compiling a test file's own, so a suite's
+    // hundreds of programs only read them once the runtime's are there.
+    let worth_keeping = TEST.get().is_none_or(|t| t.test_source.is_none()) || functions.as_ref().is_some_and(|f| f.counts().0 < f.counts().1);
+    if let (true, Some(functions), Some(dir)) = (worth_keeping, &functions, crate::code_cache::dir()) {
         let _ = crate::code_cache::store_functions(&dir, functions);
     }
     let image = jit.image.take();
@@ -282,10 +286,23 @@ fn start(pipeline: &mut Pipeline, jit: coil_native::CoilJit, argv: &[String]) ->
     if !jit.unopened.is_empty() {
         refuse(pipeline, &jit.unopened.join("; "));
     }
-    if let Some(&k) = TEST_CASE.get()
-        && let Err(e) = jit.select_case(k)
-    {
-        refuse(pipeline, &e);
+    if let Some(test) = TEST.get() {
+        if let Some(k) = test.test_case
+            && let Err(e) = jit.select_case(k)
+        {
+            refuse(pipeline, &e);
+        }
+        if let Some(file) = &test.test_state {
+            match super::test_state::map(file) {
+                // SAFETY: `coil test` sized the file for a word and the
+                // program's probes, and the mapping is never undone.
+                Ok(state) => unsafe {
+                    jit.count_probes(state.add(1));
+                    state.write_volatile(1);
+                },
+                Err(e) => refuse(pipeline, &format!("cannot map {} ({e})", file.display())),
+            }
+        }
     }
     if let Err(e) = pipeline.finish_reporting() {
         eprintln!("warning: failed to flush diagnostics: {e}");

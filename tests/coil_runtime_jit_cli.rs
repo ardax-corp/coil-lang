@@ -244,8 +244,14 @@ fn an_archive_with_a_c_library_runs() {
     assert!(cc.is_ok_and(|s| s.success()));
     let search = dir.to_str().unwrap();
     let out = run_compiled(&dir, &file, &["--allow-dload", "twice"], &["--dload-trusted", "twice", "--ffi-search-path", search]);
+    // `coil test` runs an archive too, from a directory of its own: the
+    // library is the one next to the source.
+    let test = dir.join("twice_test.coil");
+    std::fs::write(&test, "extern \"twice\" {\n    fn twice(int x) -> int;\n}\n\ntest(\"calls C\") {\n    if twice(21) != 42 { raise \"wrong\"; }\n}\n").unwrap();
+    let tested = coil().args(["test", "--allow-dload", "twice", "--dload-trusted", "twice"]).arg(&test).output().expect("run coil test");
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(out, "42\n");
+    assert!(tested.status.success(), "{}", stderr(&tested));
 }
 
 /// An archive keeps which hooks its own memory strategy brings, and the
@@ -376,7 +382,7 @@ fn a_new_program_takes_the_functions_of_earlier_ones() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `coil test --runtime coil` runs each case as a program on the Coil
+/// `coil test` runs each case as a program on the Coil
 /// runtime: the report (passes, an `Err`'s text, a panic, the output shown)
 /// is the Rust runtime's.
 #[test]
@@ -394,8 +400,8 @@ fn coil_test_reports_as_on_the_rust_runtime() {
         roots(&mut cmd).arg(&file).args(["--seed", "7", "--show-output"]).args(runtime);
         cmd.current_dir(&dir).output().expect("run coil test")
     };
-    let rust = go(&[]);
-    let coil = go(&["--runtime", "coil"]);
+    let rust = go(&["--runtime", "rust"]);
+    let coil = go(&[]);
     let _ = std::fs::remove_dir_all(&dir);
     // `coil test` reports on stderr; the time a run took is its own.
     let report = |out: &Output| stderr(out).lines().filter(|l| !l.starts_with("test result")).map(str::to_owned).collect::<Vec<_>>().join("\n");
@@ -403,6 +409,38 @@ fn coil_test_reports_as_on_the_rust_runtime() {
     assert_eq!(report(&coil), report(&rust));
     assert!(stderr(&coil).contains("failed: Assertion: 'add(1, 2) == 4' failed"), "{}", stderr(&coil));
     assert!(stderr(&coil).contains("test result: FAILED. 2 passed; 2 failed; 4 total"), "{}", stderr(&coil));
+}
+
+/// `coil test --coverage` counts the lines a case runs, also of a case that
+/// panics; a file with no case and no `main` runs its static initializers;
+/// a doc example passes, fails or panics as its fence says.
+#[test]
+fn coil_test_covers_lines_statics_and_doc_examples() {
+    let (dir, _) = source("coil_test_parts", "fn main() {}\n");
+    let project = dir.join("project");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::create_dir_all(project.join("tests")).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(project.join(name), text).unwrap();
+    write(
+        "src/m.coil",
+        "/// ```\n/// use m::part;\n/// let _ = part(4);\n/// ```\n/// ```should_panic\n/// use m::part;\n/// let _ = part(0);\n/// ```\n/// ```\n/// use m::part;\n/// let _ = part(0);\n/// ```\n\
+         #[inline(never)]\nfn part(int n) -> int {\n    if n > 100 {\n        return 1;\n    }\n    return 100 / n;\n}\n",
+    );
+    write("tests/ok.coil", "use m::part;\n\ntest(\"parts\") {\n    if part(4) != 25 { raise \"wrong\"; }\n}\n\ntest(\"panics\") {\n    let _ = part(0);\n}\n");
+    write("tests/statics.coil", "static let fine: int = 5;\n");
+    write("tests/bad_static.coil", "use m::part;\n\nstatic let bad: int = part(0);\n");
+    let mut cmd = coil();
+    cmd.arg("test");
+    let out = roots(&mut cmd).args(["--coverage", "--no-shuffle", "--root", "src", "tests"]).current_dir(&project).output().expect("run coil test");
+    let said = stderr(&out);
+    let lcov = std::fs::read_to_string(project.join("target/coverage/lcov.info")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    let hits = |line: u32| lcov.lines().find_map(|l| l.strip_prefix(&format!("DA:{line},"))?.parse::<u64>().ok());
+    // Both cases reach line 15 and 18, and none line 16.
+    assert!(hits(15) >= Some(2) && hits(16) == Some(0) && hits(18) >= Some(2), "{lcov}\n{said}");
+    // Passing: `parts`, `statics.coil`, the first two examples.
+    assert!(said.contains("4 passed; 3 failed; 7 total"), "{said}");
+    assert!(said.contains("bad_static.coil") && said.contains("division by zero"), "{said}");
 }
 
 /// A thread's copy of the statics runs no `drop` of the spawner's objects,
