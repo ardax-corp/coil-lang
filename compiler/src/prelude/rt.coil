@@ -3736,6 +3736,10 @@ comptime if target::os() == "wasi" {
         // The offset of the context's field that compiled parking reads
         // (`PK_*`), a constant.
         fn coil_wasm_park_at(int field) -> int;
+        // The shadow stack pointer.
+        fn coil_wasm_sp() -> int;
+        // The tables of `wasi_pow` (`coil-wasm/src/pow_data.rs`).
+        fn coil_wasm_pow_tables() -> int;
         #[symbol("coil_wasi_fd_write")]
         fn wasi_fd_write(int fd, int iovs, int n, int out) -> int;
         #[symbol("coil_wasi_fd_read")]
@@ -3807,6 +3811,10 @@ comptime if target::os() == "wasi" {
     const WS_CLASSES = 40;
 
     const WS_SCRATCH = 1024;
+
+    // The shadow stack is the memory below this (`coil-wasm`'s
+    // `STACK_TOP`).
+    const WS_STACK_TOP = 1048576;
 
     // A block of the C heap: its size class, then the bytes.
     const WS_HEAD = 16;
@@ -4227,7 +4235,11 @@ comptime if target::os() == "wasi" {
         // queued `thread::spawn` jobs here, one after another
         // (`run_queued`), as the runner's reactor does.
         store64(wrapping_add(coil_rt_global(), G_WORKERS), 1);
-        return init(ctx, argc, argv);
+        let ok = init(ctx, argc, argv);
+        if traces() {
+            let _ = stack_note(0, WS_STACK_TOP);
+        }
+        return ok;
     }
 
     // Readiness: WASI's descriptors block, so each is ready now.
@@ -4243,19 +4255,28 @@ comptime if target::os() == "wasi" {
         return n;
     }
 
-    // A wait on the monotonic clock (`poll_oneoff`, one subscription).
+    // A wait on the monotonic clock (`poll_oneoff`, one subscription). A
+    // host may end one a little early (Node's timer counts milliseconds):
+    // the clock says whether some of it is left to wait.
     #[no_alloc]
     fn wasi_nanosleep(int ts, int left) -> int {
         let sub = ws(WS_SCRATCH);
         let _ = coil_wasm_fill(sub, 0, 96);
         store8(wrapping_add(sub, 8), 0);
         store32(wrapping_add(sub, 16), 1);
-        store64(
-            wrapping_add(sub, 24),
-            wrapping_add(wrapping_mul(load64(ts), 1000000000), load64(wrapping_add(ts, 8))),
-        );
+        let rest = wrapping_add(wrapping_mul(load64(ts), 1000000000), load64(wrapping_add(ts, 8)));
         let ev = wrapping_add(sub, 48);
-        let e = wasi_poll_oneoff(sub, ev, 1, wrapping_add(sub, 88));
+        let now = wrapping_add(sub, 96);
+        let e = wasi_clock_time_get(1, 1, now);
+        let until = wrapping_add(load64(now), rest);
+        while e == 0 && rest > 0 {
+            store64(wrapping_add(sub, 24), rest);
+            e = wasi_poll_oneoff(sub, ev, 1, wrapping_add(sub, 88));
+            if e == 0 {
+                e = wasi_clock_time_get(1, 1, now);
+                rest = wrapping_sub(until, load64(now));
+            }
+        }
         if e != 0 {
             return wasi_errno(e);
         }
@@ -4380,9 +4401,15 @@ comptime if target::os() == "wasi" {
         return wasi_stuck(em_text(MSG_WASI_FIBERS));
     }
 
-    // No registers hold words: every value lives in the module's memory.
+    // Where this thread stands, for the tracing collector. No registers to
+    // save: what a wasm function's locals name is in its frame on the
+    // shadow stack (`coil-wasm/src/roots.rs`), and each stack the module's
+    // code runs on is that one.
     #[no_alloc]
     fn wasi_coil_rt_save(int at) -> int {
+        if traces() {
+            store64(at, coil_wasm_sp());
+        }
         return 0;
     }
 
@@ -4700,9 +4727,144 @@ comptime if target::os() == "wasi" {
         return 0;
     }
 
+    // The value of the hexadecimal digit `c`, or -1.
+    #[no_alloc]
+    fn wasi_hex(int c) -> int {
+        if c >= 48 && c <= 57 {
+            return wrapping_sub(c, 48);
+        }
+        c = c | 32;
+        if c >= 97 && c <= 102 {
+            return wrapping_sub(c, 87);
+        }
+        return -1;
+    }
+
+    // The dotted IPv4 address that is the rest of the text at `p`: its four
+    // bytes go to `to`. A number has no zeros before it.
+    #[no_alloc]
+    fn wasi_pton4(int p, int to) -> int {
+        let k = 0;
+        while k < 4 {
+            let n = 0;
+            let digits = 0;
+            let c = load8(p);
+            while c >= 48 && c <= 57 {
+                if digits == 3 || (digits != 0 && n == 0) {
+                    return 0;
+                }
+                n = wrapping_add(wrapping_mul(n, 10), wrapping_sub(c, 48));
+                digits = wrapping_add(digits, 1);
+                p = wrapping_add(p, 1);
+                c = load8(p);
+            }
+            if digits == 0 || n > 255 {
+                return 0;
+            }
+            store8(wrapping_add(to, k), n);
+            k = wrapping_add(k, 1);
+            if k < 4 {
+                if c != 46 {
+                    return 0;
+                }
+                p = wrapping_add(p, 1);
+            }
+        }
+        if load8(p) != 0 {
+            return 0;
+        }
+        return 1;
+    }
+
+    // The IPv6 address in the text at `p`: 16 bytes at `to`.
+    #[no_alloc]
+    fn wasi_pton6(int p, int to) -> int {
+        // The bytes so far, and how many of them come before the `::`.
+        let n = 0;
+        let gap = -1;
+        if load8(p) == 58 {
+            p = wrapping_add(p, 1);
+            if load8(p) != 58 {
+                return 0;
+            }
+            p = wrapping_add(p, 1);
+            gap = 0;
+        }
+        let more = load8(p) != 0 || gap < 0;
+        while more {
+            let from = p;
+            let v = 0;
+            let d = wasi_hex(load8(p));
+            while d >= 0 && wrapping_sub(p, from) < 4 {
+                v = v << 4 | d;
+                p = wrapping_add(p, 1);
+                d = wasi_hex(load8(p));
+            }
+            let c = load8(p);
+            if c == 46 {
+                // The last four bytes as an IPv4 address.
+                if n > 12 || wasi_pton4(from, wrapping_add(to, n)) == 0 {
+                    return 0;
+                }
+                n = wrapping_add(n, 4);
+                more = false;
+            } else {
+                if p == from || n > 14 {
+                    return 0;
+                }
+                store8(wrapping_add(to, n), v >> 8);
+                store8(wrapping_add(to, wrapping_add(n, 1)), v & 255);
+                n = wrapping_add(n, 2);
+                if c == 0 {
+                    more = false;
+                } else if c != 58 {
+                    return 0;
+                } else {
+                    p = wrapping_add(p, 1);
+                    c = load8(p);
+                    if c == 58 {
+                        if gap >= 0 {
+                            return 0;
+                        }
+                        gap = n;
+                        p = wrapping_add(p, 1);
+                        more = load8(p) != 0;
+                    } else if c == 0 {
+                        return 0;
+                    }
+                }
+            }
+        }
+        if gap < 0 {
+            if n != 16 {
+                return 0;
+            }
+            return 1;
+        }
+        // `::` stands for one group or more.
+        if n > 14 {
+            return 0;
+        }
+        let i = 15;
+        let tail = wrapping_sub(n, gap);
+        while i >= gap {
+            let b = 0;
+            if tail > 0 {
+                tail = wrapping_sub(tail, 1);
+                b = load8(wrapping_add(to, wrapping_add(gap, tail)));
+            }
+            store8(wrapping_add(to, i), b);
+            i = wrapping_sub(i, 1);
+        }
+        return 1;
+    }
+
     #[no_alloc]
     fn wasi_inet_pton(int family, int text, int to) -> int {
-        return 0;
+        if family == 2 {
+            return wasi_pton4(text, to);
+        }
+        return wasi_pton6(text, to);
     }
 
     #[no_alloc]
@@ -5175,6 +5337,274 @@ comptime if target::os() == "wasi" {
             mx = mx >> wrapping_sub(1, ex);
         }
         return mx | wrapping_sub(x, ax);
+    }
+
+    // `pow(x, y)` on the bits: Arm's optimized-routines algorithm, as musl
+    // has it (Copyright (c) 2018, Arm Limited, MIT), so every result is the
+    // Rust runner's to the bit: within 0.52 ulp, and C99's special cases.
+    // `log(x)` as a double and its tail, times `y`, then `exp` of that.
+    // The tables are the backend's (`coil-wasm/src/pow_data.rs`).
+    const PW_SIGN = 262144;
+
+    const PW_ONE = 4607182418800017408;
+
+    const PW_INF = 9218868437227405312;
+
+    const PW_MAGNITUDE = 9223372036854775807;
+
+    // Word `k` of the tables.
+    #[no_alloc]
+    fn pw(int k) -> int {
+        return load64(wrapping_add(coil_wasm_pow_tables(), k << 3));
+    }
+
+    // The double `y` (its bits, finite) is 0: no integer, 1: odd, 2: even.
+    #[no_alloc]
+    fn pw_checkint(int y) -> int {
+        let e = (y >> 52) & 2047;
+        if e < 1023 {
+            return 0;
+        }
+        if e > 1075 {
+            return 2;
+        }
+        let unit = 1 << wrapping_sub(1075, e);
+        if y & wrapping_sub(unit, 1) != 0 {
+            return 0;
+        }
+        if y & unit != 0 {
+            return 1;
+        }
+        return 2;
+    }
+
+    // Too large (`up` 1) or too small for a double: an infinity or a zero.
+    #[no_alloc]
+    fn pw_past(int up, int sign) -> int {
+        let r = 0;
+        if up != 0 {
+            r = PW_INF;
+        }
+        if sign != 0 {
+            r = coil_rt_fneg(r);
+        }
+        return r;
+    }
+
+    // `log(x)` of a positive normal `x` (its exponent may be below a
+    // double's); what the double lacks is stored at `tail`.
+    #[no_alloc]
+    fn pw_log(int x, int tail) -> int {
+        let tmp = wrapping_sub(x, 4604531861337669632);
+        let at = wrapping_add(17, wrapping_mul((tmp >> 45) & 127, 3));
+        let k = tmp >> 52;
+        let iz = wrapping_sub(x, k << 52);
+        let kd = coil_rt_i2f(k);
+        let invc = pw(at);
+        let logc = pw(wrapping_add(at, 1));
+        let logctail = pw(wrapping_add(at, 2));
+        // `z = zhi + zlo`, so that `rhi`, `rlo` and `rhi * rhi` are exact.
+        let zhi = wrapping_add(iz, 2147483648) & -4294967296;
+        let zlo = coil_rt_fsub(iz, zhi);
+        let rhi = coil_rt_fsub(coil_rt_fmul(zhi, invc), PW_ONE);
+        let rlo = coil_rt_fmul(zlo, invc);
+        let r = coil_rt_fadd(rhi, rlo);
+        // `k * ln2 + log(c) + r`.
+        let t1 = coil_rt_fadd(coil_rt_fmul(kd, pw(0)), logc);
+        let t2 = coil_rt_fadd(t1, r);
+        let lo1 = coil_rt_fadd(coil_rt_fmul(kd, pw(1)), logctail);
+        let lo2 = coil_rt_fadd(coil_rt_fsub(t1, t2), r);
+        let ar = coil_rt_fmul(pw(2), r);
+        let ar2 = coil_rt_fmul(r, ar);
+        let ar3 = coil_rt_fmul(r, ar2);
+        // With `-r * r / 2`.
+        let arhi = coil_rt_fmul(pw(2), rhi);
+        let arhi2 = coil_rt_fmul(rhi, arhi);
+        let hi = coil_rt_fadd(t2, arhi2);
+        let lo3 = coil_rt_fmul(rlo, coil_rt_fadd(ar, arhi));
+        let lo4 = coil_rt_fadd(coil_rt_fsub(t2, hi), arhi2);
+        // The rest of `log1p(r)`.
+        let p = coil_rt_fadd(pw(7), coil_rt_fmul(r, pw(8)));
+        p = coil_rt_fadd(coil_rt_fadd(pw(5), coil_rt_fmul(r, pw(6))), coil_rt_fmul(ar2, p));
+        p = coil_rt_fadd(coil_rt_fadd(pw(3), coil_rt_fmul(r, pw(4))), coil_rt_fmul(ar2, p));
+        p = coil_rt_fmul(ar3, p);
+        let lo = coil_rt_fadd(coil_rt_fadd(coil_rt_fadd(coil_rt_fadd(lo1, lo2), lo3), lo4), p);
+        let y = coil_rt_fadd(hi, lo);
+        store64(tail, coil_rt_fadd(coil_rt_fsub(hi, y), lo));
+        return y;
+    }
+
+    // `scale + scale * tmp` where `scale`, `2^(k/128)` with the bits
+    // `sbits`, may be past a double's exponents: `k` above 0 by up to 460,
+    // or into the subnormals, rounded once.
+    #[no_alloc]
+    fn pw_special(int tmp, int sbits, int ki) -> int {
+        if ki & 2147483648 == 0 {
+            let scale = wrapping_sub(sbits, 1009 << 52);
+            let y = coil_rt_fadd(scale, coil_rt_fmul(scale, tmp));
+            // 2^1009.
+            return coil_rt_fmul(9151314442816847872, y);
+        }
+        let scale = wrapping_add(sbits, 1022 << 52);
+        let part = coil_rt_fmul(scale, tmp);
+        let y = coil_rt_fadd(scale, part);
+        if y & PW_MAGNITUDE < PW_ONE {
+            let one = PW_ONE;
+            if y < 0 {
+                one = coil_rt_fneg(one);
+            }
+            let lo = coil_rt_fadd(coil_rt_fsub(scale, y), part);
+            let hi = coil_rt_fadd(one, y);
+            lo = coil_rt_fadd(coil_rt_fadd(coil_rt_fsub(one, hi), y), lo);
+            y = coil_rt_fsub(coil_rt_fadd(hi, lo), one);
+            if y & PW_MAGNITUDE == 0 {
+                y = scale ^ (scale & PW_MAGNITUDE);
+            }
+        }
+        // 2^-1022.
+        return coil_rt_fmul(4503599627370496, y);
+    }
+
+    // `exp(x + tail)`, negative with `sign` (`PW_SIGN`).
+    #[no_alloc]
+    fn pw_exp(int x, int tail, int sign) -> int {
+        let top = (x >> 52) & 2047;
+        if top < 969 {
+            let r = coil_rt_fadd(PW_ONE, x);
+            if sign != 0 {
+                r = coil_rt_fneg(r);
+            }
+            return r;
+        }
+        if top >= 1033 {
+            let up = 1;
+            if x < 0 {
+                up = 0;
+            }
+            return pw_past(up, sign);
+        }
+        // `x = k * ln2 / 128 + r`.
+        let kd = coil_rt_fadd(coil_rt_fmul(pw(9), x), pw(10));
+        let ki = kd;
+        kd = coil_rt_fsub(kd, pw(10));
+        let r = coil_rt_fadd(x, coil_rt_fmul(kd, pw(11)));
+        r = coil_rt_fadd(coil_rt_fadd(r, coil_rt_fmul(kd, pw(12))), tail);
+        let at = wrapping_add(401, (ki & 127) << 1);
+        let sbits = wrapping_add(pw(wrapping_add(at, 1)), wrapping_add(ki, sign) << 45);
+        let r2 = coil_rt_fmul(r, r);
+        let tmp = coil_rt_fadd(pw(at), r);
+        let c = coil_rt_fadd(pw(13), coil_rt_fmul(r, pw(14)));
+        tmp = coil_rt_fadd(tmp, coil_rt_fmul(r2, c));
+        c = coil_rt_fadd(pw(15), coil_rt_fmul(r, pw(16)));
+        tmp = coil_rt_fadd(tmp, coil_rt_fmul(coil_rt_fmul(r2, r2), c));
+        if top >= 1032 {
+            return pw_special(tmp, sbits, ki);
+        }
+        return coil_rt_fadd(sbits, coil_rt_fmul(sbits, tmp));
+    }
+
+    // Whether `ax`, not 1, to the large power `y` grows past all bounds.
+    #[no_alloc]
+    fn pw_grows(int ax, int y) -> int {
+        if y < 0 {
+            if ax < PW_ONE {
+                return 1;
+            }
+            return 0;
+        }
+        if ax > PW_ONE {
+            return 1;
+        }
+        return 0;
+    }
+
+    // `y` or `x` is zero, infinite or a NaN.
+    #[no_alloc]
+    fn pw_edge(int x, int y) -> int {
+        let ax = x & PW_MAGNITUDE;
+        let ay = y & PW_MAGNITUDE;
+        // A signaling NaN has the top bit of its fraction clear.
+        let quiet = 2251799813685248;
+        if ay == 0 {
+            if ax > PW_INF && x & quiet == 0 {
+                return coil_rt_fadd(x, y);
+            }
+            return PW_ONE;
+        }
+        if x == PW_ONE {
+            if ay > PW_INF && y & quiet == 0 {
+                return coil_rt_fadd(x, y);
+            }
+            return PW_ONE;
+        }
+        if ax > PW_INF || ay > PW_INF {
+            return coil_rt_fadd(x, y);
+        }
+        if ay == PW_INF {
+            if ax == PW_ONE {
+                return PW_ONE;
+            }
+            return pw_past(pw_grows(ax, y), 0);
+        }
+        // `x` is a zero or an infinity.
+        let r = ax;
+        if y < 0 {
+            r = wrapping_sub(PW_INF, ax);
+        }
+        if x < 0 && pw_checkint(y) == 1 {
+            r = coil_rt_fneg(r);
+        }
+        return r;
+    }
+
+    #[no_alloc]
+    fn wasi_pow(int x, int y) -> int {
+        let ax = x & PW_MAGNITUDE;
+        let ay = y & PW_MAGNITUDE;
+        if ax == 0 || ax >= PW_INF || ay == 0 || ay >= PW_INF {
+            return pw_edge(x, y);
+        }
+        let sign = 0;
+        if x < 0 {
+            let kind = pw_checkint(y);
+            if kind == 0 {
+                // No real result: a NaN.
+                return coil_rt_fdiv(0, 0);
+            }
+            if kind == 1 {
+                sign = PW_SIGN;
+            }
+        }
+        let topy = ay >> 52;
+        if topy < 958 || topy >= 1086 {
+            // `|y|` below 2^-65 or from 2^63 up (even, so no sign).
+            if ax == PW_ONE {
+                return PW_ONE;
+            }
+            if topy < 958 {
+                // About `1 + y * log(x)`.
+                if ax > PW_ONE {
+                    return coil_rt_fadd(PW_ONE, y);
+                }
+                return coil_rt_fsub(PW_ONE, y);
+            }
+            return pw_past(pw_grows(ax, y), 0);
+        }
+        if ax < 4503599627370496 {
+            // A subnormal, times 2^52.
+            ax = wrapping_sub(coil_rt_fmul(ax, 4841369599423283200), 52 << 52);
+        }
+        let at = ws(WS_SCRATCH);
+        let hi = pw_log(ax, at);
+        let lo = load64(at);
+        // `y * (hi + lo)`, the high halves' product exact.
+        let yhi = y & -134217728;
+        let ylo = coil_rt_fsub(y, yhi);
+        let lhi = hi & -134217728;
+        let llo = coil_rt_fadd(coil_rt_fsub(hi, lhi), lo);
+        let ehi = coil_rt_fmul(yhi, lhi);
+        let elo = coil_rt_fadd(coil_rt_fmul(ylo, lhi), coil_rt_fmul(y, llo));
+        return pw_exp(ehi, elo, sign);
     }
 
     // Generators on parked frames (`coil-wasm/src/park.rs`). With no
@@ -6068,7 +6498,10 @@ fn init(int ctx, int argc, int argv) -> int {
         side = wrapping_sub(side, wrapping_mul(lo >> 16, 8));
     }
     // Without one the program runs on the stack `main` has.
-    store64(wrapping_add(rt, RT_MAIN_STACK), stack_make(DEEP_STACK_BYTES));
+    // (A wasm module's code runs on the host's.)
+    comptime if target::os() != "wasi" {
+        store64(wrapping_add(rt, RT_MAIN_STACK), stack_make(DEEP_STACK_BYTES));
+    }
     store64(wrapping_add(rt, RT_LO), lo);
     store64(wrapping_add(rt, RT_HI), wrapping_add(lo, span));
     store64(wrapping_add(rt, RT_NEXT), next);
@@ -22063,22 +22496,9 @@ fn stack_place(int at) -> int {
     return lo;
 }
 
-// A stack of `n` bytes (`stack_new`), which the collector knows.
+// The collector knows stack `s` of `n` bytes from here on.
 #[no_alloc]
-fn stack_make(int n) -> int {
-    let s = 0;
-    if HOOK_STACK {
-        // The hook adds the page of its guard to the bytes asked for.
-        s = coil_strategy_stack(coil_rt_code_st_service(), wrapping_sub(n, sysconf(SC_PAGE)), 0);
-        if s != 0 {
-            stack_ready(s, n);
-        }
-    } else {
-        s = stack_new(n);
-    }
-    if s == 0 || !traces() {
-        return s;
-    }
+fn stack_note(int s, int n) -> int {
     let g = coil_rt_global();
     let _ = gc_lock(1);
     let count = load64(wrapping_add(g, G_NSTACKS));
@@ -22101,6 +22521,25 @@ fn stack_make(int n) -> int {
     store64(wrapping_add(g, G_NSTACKS), wrapping_add(count, 1));
     let _ = gc_lock(0);
     return s;
+}
+
+// A stack of `n` bytes (`stack_new`), which the collector knows.
+#[no_alloc]
+fn stack_make(int n) -> int {
+    let s = 0;
+    if HOOK_STACK {
+        // The hook adds the page of its guard to the bytes asked for.
+        s = coil_strategy_stack(coil_rt_code_st_service(), wrapping_sub(n, sysconf(SC_PAGE)), 0);
+        if s != 0 {
+            stack_ready(s, n);
+        }
+    } else {
+        s = stack_new(n);
+    }
+    if s == 0 || !traces() {
+        return s;
+    }
+    return stack_note(s, n);
 }
 
 // Give stack `s` of `n` bytes back.

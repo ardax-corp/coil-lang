@@ -26,6 +26,9 @@ mod exports;
 pub mod loader;
 mod module;
 mod park;
+#[cfg(not(target_family = "wasm"))]
+mod pow_data;
+mod roots;
 mod standalone;
 
 pub use ccall::{CFunction, CStub, LINK_MAGIC, add_c_calls};
@@ -499,6 +502,7 @@ fn env_from_abi(abi: &[u32], helpers: HashMap<&'static str, u32>, direct: HashMa
         collect_pair: None,
         chain: None,
         coil_rt: false,
+        traces: false,
         used: Default::default(),
         hosts: Default::default(),
         hash_seed: word(32),

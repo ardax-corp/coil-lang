@@ -41,8 +41,8 @@ the Rust runtime goes once the Coil runtime covers the remaining
 
 On `wasm32-wasip1` the same bodies make a standalone module with
 `--runtime coil`, over a wasi block of `rt.coil` in place of the C library;
-what it covers there is in [wasm.md](wasm.md), "On the runtime written in
-Coil".
+it has every built-in memory strategy, and what it covers there is in
+[wasm.md](wasm.md), "On the runtime written in Coil".
 
 On Linux, macOS (both x86-64 and AArch64) and Windows (x86-64, MinGW) it covers counts,
 copy on write, `drop` (also of what is still live when `main` ends),

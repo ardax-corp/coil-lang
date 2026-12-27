@@ -24,11 +24,18 @@ use machine::native::NativeSite;
 
 use crate::cfg::{self, Cfg};
 use crate::enc::{self, Code, uleb};
+use crate::roots::{self, Slots};
 use crate::{FuncType, Globals, emit, env_from_abi, lower_all};
 
 /// Where the shadow stack's top is: it grows down from here, and the data
 /// starts here.
 const STACK_TOP: u32 = 1 << 20;
+
+/// The bytes of the host's stack the program's frames and those of the
+/// runtime's bodies between them may take, as each is estimated: a call
+/// past it panics. Below wasmtime's default 512 KiB, and more than the
+/// runner's ([`crate::STACK_BUDGET`]), whose Rust frames none counts.
+const STACK_BUDGET: i32 = 384 * 1024;
 
 /// The bytes of the WASI state block (`coil_wasm_state()`, rt.coil's
 /// `WS_*`); its first word is where the C allocator's memory starts.
@@ -72,6 +79,8 @@ pub struct Input<'a> {
     pub options: common::MemoryOptions,
     pub debug: &'a common::ProgramDebug,
     pub custom_strategy: bool,
+    /// The program's memory strategy.
+    pub memory: common::MemoryStrategy,
     /// Whether a type of the program can close a cycle
     /// (`coil_native::may_cycle`): the module then carries the collector.
     pub cycles: bool,
@@ -253,6 +262,8 @@ pub fn build(input: &Input) -> Result<Output, String> {
     // Globals: the shadow stack pointer (0) and the stack budget (1).
     let mut env = env_from_abi(&abi, helper_idx.clone(), HashMap::new(), Globals { custom_strategy: input.custom_strategy, fold_mul, depth: 1, sp: 0, data_at: STACK_TOP })?;
     env.coil_rt = true;
+    let traces = input.memory.traces();
+    env.traces = traces;
     let l = lower_all(&mut env, program, &pcs);
     for (b, why) in program.iter().zip(&l.refused) {
         if let Some(why) = why {
@@ -322,9 +333,12 @@ pub fn build(input: &Input) -> Result<Output, String> {
     if let Some(i) = runtime.get("coil_rt::init").copied() {
         roots.push(i);
     }
-    // The cycle collector, in a program whose types can close a cycle: the
-    // runtime calls it through the table (`RT_CYCLES`).
-    let cycles = input.cycles.then(|| runtime.get(common::RUNTIME_BODIES[5]).copied()).flatten();
+    // The cycle collector, in a program whose types can close a cycle, or
+    // the tracing one: the runtime calls it through the table (`RT_CYCLES`).
+    let cycles = match traces {
+        true => named(common::RUNTIME_BODIES[6], &mut gaps),
+        false => input.cycles.then(|| runtime.get(common::RUNTIME_BODIES[5]).copied()).flatten(),
+    };
     roots.extend(cycles);
     // A program with threads: `thread_free` and `thread_main`, which the
     // runtime calls through the table (`RT_THREAD_FREE`, `RT_THREAD_MAIN`).
@@ -363,7 +377,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
                         gaps.insert(format!("`{}` calls outside the runtime", f.name));
                     }
                 },
-                MirInst::ExternCall { sig, .. } => match extern_kind(&sig.symbol, &runtime) {
+                MirInst::ExternCall { sig, .. } => match extern_kind(&f.name, &sig.symbol, &runtime, traces) {
                     Extern::Shim(j) => stack.push((j, i)),
                     Extern::Code(name) => match runtime.get(format!("coil_rt::{name}").as_str()) {
                         Some(&j) => {
@@ -456,6 +470,12 @@ pub fn build(input: &Input) -> Result<Output, String> {
     let environ = d.zeros(8, 8);
     let exports = d.zeros(8, 8);
     let messages = d.text_table(common::RUNTIME_TEXTS.iter().map(|(_, t)| Some(*t)));
+    // `pow`'s tables, when a body reached reads them.
+    let calls = |i: &usize, name: &str| input.runtime[*i].mir.blocks.iter().flat_map(|b| &b.insts).any(|x| matches!(x, MirInst::ExternCall { sig, .. } if sig.symbol == name));
+    let pow = match reached.iter().any(|i| calls(i, "coil_wasm_pow_tables")) {
+        true => d.put(8, &crate::pow_data::POW_TABLES.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()),
+        false => 0,
+    };
     // The program's strings as objects, and the table of their addresses.
     let mut string_addrs = Vec::with_capacity(input.strings.len());
     for text in input.strings {
@@ -535,6 +555,15 @@ pub fn build(input: &Input) -> Result<Output, String> {
     ] {
         d.word(ctx + field(name), v);
     }
+    // How objects are born (`RT_BORN`), as `define_coil_main` says: under
+    // the arena and with nothing freed no count change touches them, and
+    // the tracing collector's are also marked its own.
+    let born = match input.memory {
+        common::MemoryStrategy::Counting => 0,
+        common::MemoryStrategy::Arena | common::MemoryStrategy::NoFree => 1,
+        common::MemoryStrategy::MarkSweep => 2,
+    };
+    d.word(rt + lay.born_at as u32, born);
     if let Some(c) = cycles {
         d.word(rt + lay.cycles_at as u32, u64::from(code_index[&c]));
     }
@@ -559,12 +588,13 @@ pub fn build(input: &Input) -> Result<Output, String> {
     // The runtime's bodies.
     let mut types = Types::default();
     let wasi_types: Vec<u32> = WASI.iter().map(|&(_, p, errno)| types.of(p.to_vec(), if errno { vec![enc::I32] } else { vec![] })).collect();
-    let addrs = Addrs { global, state, environ, exports, messages, ctx };
-    let rt_env = RtEnv { runtime_idx: &runtime, rt_label: &rt_label, rt_func: &rt_func, code_index: &code_index, addrs, hash_func, umulh_func, sp: 0, park: env.park };
+    let addrs = Addrs { global, state, environ, exports, messages, pow, ctx };
+    let calls_out = calls_out(input.runtime, &reached, &runtime, &rt_label, traces);
+    let rt_env = RtEnv { runtime_idx: &runtime, rt_label: &rt_label, rt_func: &rt_func, code_index: &code_index, addrs, hash_func, umulh_func, sp: 0, depth: env.depth, park: env.park, traces, calls_out: &calls_out };
     let mut rt_code: Vec<(u32, Vec<u8>)> = Vec::new();
     for &i in &reached {
         let b = &input.runtime[i];
-        let code = RtLower::new(&rt_env, &b.mir, &mut types).and_then(RtLower::lower).map_err(|e| format!("runtime body `{}`: {e}", b.name))?;
+        let code = RtLower::new(&rt_env, i, &b.mir, &mut types).and_then(RtLower::lower).map_err(|e| format!("runtime body `{}`: {e}", b.name))?;
         rt_code.push((types.words(b.mir.params.len()), code));
     }
 
@@ -781,10 +811,23 @@ const RT_OPS: &[&str] = &[
     "coil_rt_sdiv", "coil_rt_srem", "coil_rt_udiv", "coil_rt_urem", "coil_rt_umulh", "coil_rt_fadd", "coil_rt_fsub", "coil_rt_fmul", "coil_rt_fdiv", "coil_rt_fneg", "coil_rt_fcmp", "coil_rt_i2f",
     "coil_rt_f2i", "coil_rt_round32", "coil_rt_widen32", "coil_rt_narrow32", "coil_rt_hash_bytes", "coil_rt_global", "coil_rt_environ", "coil_rt_exports", "coil_rt_messages",
     "coil_wasm_grow", "coil_wasm_pages", "coil_wasm_copy", "coil_wasm_fill", "coil_wasm_state", "coil_wasm_trap",
-    "coil_wasm_park_at",
+    "coil_wasm_park_at", "coil_wasm_pow_tables", "coil_wasm_sp",
 ];
 
-fn extern_kind(symbol: &str, runtime: &HashMap<&str, usize>) -> Extern {
+/// What the C function `symbol` is to runtime body `of`. In a program that
+/// `traces`, C's allocator is the collector's, whose blocks it reads
+/// ([`common::RUNTIME_TRACE_ALLOC`]), but for the bodies that call C's own.
+fn extern_kind(of: &str, symbol: &str, runtime: &HashMap<&str, usize>, traces: bool) -> Extern {
+    if traces
+        && let Some((_, body)) = common::RUNTIME_TRACE_ALLOC.iter().find(|(s, _)| *s == symbol)
+        && !["coil_rt::clib_", "coil_rt::host_alloc_"].iter().any(|p| of.starts_with(p))
+        && !common::RUNTIME_EMBED_ALLOC.iter().any(|(_, body)| *body == of)
+    {
+        return match runtime.get(body) {
+            Some(&i) => Extern::Shim(i),
+            None => Extern::Missing,
+        };
+    }
     if let Some(name) = symbol.strip_prefix(WASI_PREFIX) {
         return match WASI.iter().position(|(n, ..)| *n == name) {
             Some(i) => Extern::Wasi(i),
@@ -817,6 +860,8 @@ struct Addrs {
     environ: u32,
     exports: u32,
     messages: u32,
+    /// `pow`'s tables (0: the module has no `pow`).
+    pow: u32,
     #[allow(dead_code)]
     ctx: u32,
 }
@@ -831,8 +876,55 @@ struct RtEnv<'a> {
     hash_func: u32,
     umulh_func: u32,
     sp: u32,
+    /// The global with the stack budget left.
+    depth: u32,
     /// The context's offsets compiled parking reads ([`emit::Env::park`]).
     park: [u32; 7],
+    /// The program's strategy is the tracing collector ([`crate::roots`]).
+    traces: bool,
+    /// The bodies the program's code may run under ([`calls_out`]).
+    calls_out: &'a HashSet<usize>,
+}
+
+/// The runtime's bodies the program's code may run under, by index: the
+/// ones a call through the table is in (a function value, a `drop`, a
+/// task's or a thread's body, the collector), and those that call one of
+/// them. So recursion may go through them, and a collection may find them
+/// on the stack.
+fn calls_out(bodies: &[NativeBody], reached: &[usize], runtime: &HashMap<&str, usize>, rt_label: &HashMap<Label, usize>, traces: bool) -> HashSet<usize> {
+    let mut out: HashSet<usize> = HashSet::new();
+    loop {
+        let n = out.len();
+        for &i in reached {
+            let f = &bodies[i].mir;
+            if !out.contains(&i) && f.blocks.iter().flat_map(|b| &b.insts).any(|x| may_call_out(f, x, runtime, rt_label, traces, &out)) {
+                out.insert(i);
+            }
+        }
+        if out.len() == n {
+            return out;
+        }
+    }
+}
+
+/// Whether the program's code may run under op `i` of runtime body `f`,
+/// `known` the bodies found so far it may ([`calls_out`]).
+fn may_call_out(f: &MirFunc, i: &MirInst, runtime: &HashMap<&str, usize>, rt_label: &HashMap<Label, usize>, traces: bool, known: &HashSet<usize>) -> bool {
+    let body = |name: &str| runtime.get(name).is_some_and(|j| known.contains(j));
+    match i {
+        MirInst::Call { target, .. } => rt_label.get(target).is_some_and(|j| known.contains(j)),
+        MirInst::ExternCall { sig, .. } => match extern_kind(&f.name, &sig.symbol, runtime, traces) {
+            Extern::Shim(j) => known.contains(&j),
+            Extern::Own => sig.symbol.starts_with("coil_rt_call"),
+            _ => false,
+        },
+        MirInst::HostInvoke { native_id, .. } => match *native_id {
+            common::MEM_COUNT_SHARED_ID | common::MEM_RELEASE_WORD_ID => body("coil_rt::rc"),
+            common::MEM_REGION_REFILL_ID | common::MEM_OS_MAP_ID..=common::MEM_OS_PAGE_SIZE_ID => body("coil_rt::host_mem"),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -854,14 +946,24 @@ struct RtLower<'a> {
     /// The constants values hold, as far as they are known.
     known: HashMap<ValueId, i64>,
     n_params: u32,
+    /// Each value's local past the parameters ([`roots::share_locals`]).
+    shared: Vec<u32>,
     phi_tmp: Vec<u32>,
     t0: u32,
     u0: u32,
+    /// The words a collection must find, in a frame whose address is the
+    /// `i32` local `u0 + 1` ([`crate::roots`]).
+    roots: Option<Slots>,
+    /// What a frame of this body takes of the stack budget, when the
+    /// program's code may run under it: as a program body's does
+    /// (`emit::Lower::frame_cost`), so recursion through the runtime comes to
+    /// the check too, which the next program body makes.
+    cost: Option<i32>,
     n_locals: u32,
 }
 
 impl<'a> RtLower<'a> {
-    fn new(env: &'a RtEnv<'a>, f: &'a MirFunc, types: &'a mut Types) -> Result<Self, String> {
+    fn new(env: &'a RtEnv<'a>, body: usize, f: &'a MirFunc, types: &'a mut Types) -> Result<Self, String> {
         let max_id = f.blocks.iter().map(|b| b.id.0 as usize + 1).max().unwrap_or(0);
         let mut pos_of = vec![usize::MAX; max_id.max(f.entry.0 as usize + 1)];
         for (i, b) in f.blocks.iter().enumerate() {
@@ -869,7 +971,7 @@ impl<'a> RtLower<'a> {
         }
         let cfg = cfg::analyze(f, &pos_of, &[])?;
         let n_params = f.params.len() as u32;
-        let values = f.types.len() as u32;
+        let (shared, values) = roots::share_locals(f, &pos_of, &cfg);
         let max_phis = f.blocks.iter().map(|b| b.insts.iter().filter(|i| matches!(i, MirInst::Phi { .. })).count()).max().unwrap_or(0) as u32;
         let base = n_params + values;
         let phi_tmp = (base..base + max_phis).collect();
@@ -890,14 +992,20 @@ impl<'a> RtLower<'a> {
                 }
             }
         }
-        Ok(RtLower { env, f, types, pos_of, cfg, c: Code::default(), ctx: Vec::new(), known, n_params, phi_tmp, t0, u0: t0 + 2, n_locals: t0 + 2 })
+        let roots = match env.traces {
+            true => Slots::of_runtime(f, &pos_of, |i| may_call_out(f, i, env.runtime_idx, env.rt_label, true, env.calls_out)),
+            false => None,
+        };
+        let cost = env.calls_out.contains(&body).then_some(32 + 8 * (1 + t0 as i32 + 2));
+        Ok(RtLower { roots, cost, env, f, types, pos_of, cfg, c: Code::default(), ctx: Vec::new(), known, n_params, shared, phi_tmp, t0, u0: t0 + 2, n_locals: t0 + 2 })
     }
 
-    /// The local of value `v`: a parameter's own, else one past them.
+    /// The local of value `v`: a parameter's own, else one past them that
+    /// values which do not live at once share.
     fn l(&self, v: ValueId) -> u32 {
         match self.f.params.iter().position(|p| *p == v) {
             Some(k) => k as u32,
-            None => self.n_params + v.0,
+            None => self.n_params + self.shared[v.index()],
         }
     }
 
@@ -909,6 +1017,16 @@ impl<'a> RtLower<'a> {
     fn set(&mut self, v: ValueId) {
         let l = self.l(v);
         self.c.local_set(l);
+        self.keep(v);
+    }
+
+    /// Write `v`'s local to its slot of the collector's frame, if it has
+    /// one.
+    fn keep(&mut self, v: ValueId) {
+        if let Some(at) = self.roots.as_ref().and_then(|s| s.at(v)) {
+            let l = self.l(v);
+            self.c.local_get(self.u0 + 1).local_get(l).i64_store(at);
+        }
     }
 
     /// The context: a body's first parameter.
@@ -918,16 +1036,28 @@ impl<'a> RtLower<'a> {
 
     fn lower(mut self) -> Result<Vec<u8>, String> {
         // Parameters that are not the body's own words stay zero.
+        if let Some(cost) = self.cost {
+            let d = self.env.depth;
+            self.c.global_get(d).i32_const(cost).i32_sub().global_set(d);
+        }
+        if let Some(bytes) = self.roots.as_ref().map(Slots::bytes) {
+            let sp = self.env.sp;
+            self.c.global_get(sp).i32_const(bytes as i32).i32_sub().local_tee(self.u0 + 1).global_set(sp);
+            self.c.local_get(self.u0 + 1).i32_const(0).i32_const(bytes as i32).fc(11).raw(0);
+            for &p in &self.f.params {
+                self.keep(p);
+            }
+        }
         let entry = self.pos_of[self.f.entry.0 as usize];
         self.do_tree(entry)?;
         self.c.unreachable().end();
         let extra = self.n_locals + 1 - self.n_params;
         let mut out = Vec::new();
-        // `extra - 1` words, then one `i32`.
+        // `extra - 1` words, then two `i32`s.
         uleb(&mut out, 2);
         uleb(&mut out, u64::from(extra - 1));
         out.push(enc::I64);
-        uleb(&mut out, 1);
+        uleb(&mut out, 2);
         out.push(enc::I32);
         out.extend_from_slice(&self.c.b);
         Ok(out)
@@ -984,6 +1114,14 @@ impl<'a> RtLower<'a> {
                 }
             },
             Terminator::Return { lo, .. } => {
+                if let Some(cost) = self.cost {
+                    let d = self.env.depth;
+                    self.c.global_get(d).i32_const(cost).i32_add().global_set(d);
+                }
+                if let Some(bytes) = self.roots.as_ref().map(Slots::bytes) {
+                    let sp = self.env.sp;
+                    self.c.global_get(sp).i32_const(bytes as i32).i32_add().global_set(sp);
+                }
                 match lo {
                     Some(v) => self.get(*v),
                     None => {
@@ -1283,7 +1421,7 @@ impl<'a> RtLower<'a> {
                 this.get(*v);
             }
         };
-        match extern_kind(sym, self.env.runtime_idx) {
+        match extern_kind(&self.f.name, sym, self.env.runtime_idx, self.env.traces) {
             Extern::Shim(i) => {
                 push_args(self);
                 let f = *self.env.rt_func.get(&i).ok_or("a shim that is not reached")?;
@@ -1357,6 +1495,12 @@ impl<'a> RtLower<'a> {
                     let k = self.known.get(&args[0]).copied().ok_or("coil_wasm_park_at of a value not known")?;
                     let at = self.env.park.get(k as usize).ok_or("coil_wasm_park_at past the fields")?;
                     self.c.i64_const(i64::from(*at));
+                }
+                "coil_wasm_pow_tables" => {
+                    self.c.i64_const(i64::from(a.pow));
+                }
+                "coil_wasm_sp" => {
+                    self.c.global_get(self.env.sp).raw(enc::I64_EXTEND_I32_U);
                 }
                 "coil_wasm_trap" => {
                     self.c.unreachable();
@@ -1588,7 +1732,7 @@ fn assemble(types: &Types, wasi_types: &[u32], funcs: &[(u32, Vec<u8>)], elems: 
     let mut b = vec![2, enc::I32, 1, 0x41];
     enc::sleb(&mut b, i64::from(STACK_TOP));
     b.extend_from_slice(&[0x0b, enc::I32, 1, 0x41]);
-    enc::sleb(&mut b, i64::from(crate::STACK_BUDGET));
+    enc::sleb(&mut b, i64::from(STACK_BUDGET));
     b.push(0x0b);
     enc::section(&mut out, 6, &b);
     let mut b = Vec::new();
