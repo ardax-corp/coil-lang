@@ -11057,7 +11057,7 @@ fn report_alone(int ctx, int table) -> int {
 fn finish(int ctx, int table) -> int {
     let rt = state(ctx);
     if COUNT_CHECK {
-        store64(wrapping_add(rt, RT_PANICKED), 1);
+        store64(wrapping_add(home(rt), RT_PANICKED), 1);
     }
     if load64(wrapping_add(rt, RT_HOME)) == 0 && load64(wrapping_add(rt, RT_POOL)) != 0 {
         // Threads that wait for a message stop waiting.
@@ -11812,7 +11812,7 @@ fn run_owed(int ctx, int o, int what) -> int {
             return r;
         }
         if COUNT_CHECK {
-            store64(wrapping_add(rt, RT_PANICKED), 1);
+            store64(wrapping_add(home(rt), RT_PANICKED), 1);
         }
         if load64(wrapping_add(ctx, LAYOUT_CTX_TRAP)) != TRAP_CANCEL {
             let _ = report_alone(ctx, load64(wrapping_add(rt, RT_REPORT)));
@@ -17168,7 +17168,7 @@ fn task_message(int ctx, int code) -> int {
 #[no_alloc]
 fn clear_panic(int ctx) -> int {
     if COUNT_CHECK && load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == LAYOUT_BAIL_PANIC {
-        store64(wrapping_add(state(ctx), RT_PANICKED), 1);
+        store64(wrapping_add(home(state(ctx)), RT_PANICKED), 1);
     }
     store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
     store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 0);
