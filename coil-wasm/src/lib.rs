@@ -22,6 +22,8 @@ pub mod coil_rt;
 mod emit;
 mod enc;
 mod exports;
+#[cfg(not(target_family = "wasm"))]
+mod externs;
 #[cfg(target_family = "wasm")]
 pub mod loader;
 mod module;
@@ -506,6 +508,7 @@ fn env_from_abi(abi: &[u32], helpers: HashMap<&'static str, u32>, direct: HashMa
         traces: false,
         used: Default::default(),
         hosts: Default::default(),
+        externs: Default::default(),
         hash_seed: word(32),
         string: std::array::from_fn(|i| word(33 + i)),
         direct,

@@ -237,6 +237,37 @@ pub fn link_runner(runner: &Path, runner_bytes: &[u8], lld: &Path, libraries: &[
     Ok(linked)
 }
 
+/// `libraries` (`--link-static` paths, then `--link-arg`s) linked with
+/// wasi-libc into a module of C alone that exports `names`: what a program
+/// on the runtime written in Coil is added to (`coil_wasm::coil_rt::C`). The
+/// C library is the kit's.
+pub fn link_c(libraries: &[PathBuf], args: &[String], names: &[String]) -> Result<Vec<u8>, String> {
+    let has = |d: &Path| [C_LIBRARY, BUILTINS].iter().all(|f| d.join(f).is_file());
+    let Some(dir) = kit_dirs(TRIPLE).into_iter().find(|d| has(d)) else {
+        return Err(format!("`{C_LIBRARY}` and `{BUILTINS}` of the {TRIPLE} kit, to link C with (a coil release's kit has them; from sources, run scripts/wasm/build_runner_object.py)"));
+    };
+    let lld = crate::target::find_lld()?;
+    let work = std::env::temp_dir().join(format!("coil-wasm-c-{}", std::process::id()));
+    std::fs::create_dir_all(&work).map_err(|e| format!("cannot create `{}`: {e}", work.display()))?;
+    let out = work.join("c.wasm");
+    let mut cmd = std::process::Command::new(&lld);
+    cmd.args(["-flavor", "wasm", "-z"]).arg(format!("stack-size={RUNNER_STACK}")).args(["--stack-first", "--no-entry", "--export-table", "--gc-sections", "-O3", "--strip-all"]);
+    for n in names {
+        cmd.arg(format!("--export={n}"));
+    }
+    cmd.args(libraries).arg(dir.join(C_LIBRARY)).arg(dir.join(BUILTINS)).args(args).arg("-o").arg(&out);
+    let result = cmd.output().map_err(|e| format!("cannot run lld `{}`: {e}", lld.display()));
+    let linked = result.and_then(|o| {
+        if o.status.success() {
+            std::fs::read(&out).map_err(|e| format!("cannot read `{}`: {e}", out.display()))
+        } else {
+            Err(format!("lld failed linking the program's C libraries ({}):\n{}", lld.display(), String::from_utf8_lossy(&o.stderr).trim_end()))
+        }
+    });
+    let _ = std::fs::remove_dir_all(&work);
+    linked
+}
+
 /// What `scripts/wasm/build_runner_object.py --triple
 /// wasm32-unknown-emscripten` writes beside the Emscripten runner: the
 /// flags rustc linked it with, one a line.

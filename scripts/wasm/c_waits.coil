@@ -1,0 +1,29 @@
+// A callback C calls waits for another task (docs/internals/wasm.md,
+// "Generators and tasks park their frames"): C's frames stay on the stack
+// while the other task runs.
+use io::sync::println;
+use string::format;
+use task::{scope, Scope, Channel};
+
+extern "geo" {
+    fn each(fn(int x, userdata ud) -> int cb, userdata ud, int n) -> int;
+}
+
+fn main() {
+    let r = scope(fn (Scope s) {
+        let c: Channel<int> = task::channel(1);
+        let t = s.spawn(fn () use (c) {
+            each(fn (int x) use (c) {
+                c.recv().unwrap_or(-1) + x
+            }, 2)
+        });
+        s.spawn(fn () use (c) {
+            task::yield_now();
+            let _ = c.send(5);
+            let _ = c.send(6);
+            1
+        });
+        t.join().unwrap_or(-9)
+    });
+    let _ = println(format("%i", r.unwrap_or(-3)));
+}

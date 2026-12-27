@@ -49,12 +49,12 @@ fn callback_val(tag: u32) -> Option<u8> {
     }
 }
 
-/// The body of a callback thunk of `params` returning `ret`, in `slot`: its
-/// arguments as words in a buffer on the shadow stack (`sp`), as
+/// The body of a callback thunk of `params` returning `ret`: its arguments
+/// as words in a buffer on the shadow stack (`sp`), as
 /// `machine::ffi::coil_ffi_thunk_entry` takes them (a C `float` widened to
-/// a `double`, an `i32` zero-extended), then a call of `entry`
-/// (`coil_wasm_thunk(slot, words, n) -> word`), whose word is the result.
-fn thunk_body(params: &[u32], ret: u32, slot: u32, sp: u32, entry: u32) -> Vec<u8> {
+/// a `double`, an `i32` zero-extended), then `call` (of the buffer's local
+/// and the word count), whose word is the result.
+pub(crate) fn thunk_body(params: &[u32], ret: u32, sp: u32, call: impl FnOnce(&mut Code, u32, u32)) -> Vec<u8> {
     let n = params.len() as u32;
     let buf = n;
     let frame = (n * 8).next_multiple_of(16).max(16) as i32;
@@ -82,7 +82,7 @@ fn thunk_body(params: &[u32], ret: u32, slot: u32, sp: u32, entry: u32) -> Vec<u
             }
         }
     }
-    c.i32_const(slot as i32).local_get(buf).i32_const(n as i32).call(entry);
+    call(&mut c, buf, n);
     c.local_get(buf).i32_const(frame).i32_add().global_set(sp);
     match callback_val(ret) {
         None => {
@@ -109,7 +109,7 @@ fn thunk_body(params: &[u32], ret: u32, slot: u32, sp: u32, entry: u32) -> Vec<u
 }
 
 /// A callback signature's wasm type, from its tags.
-fn thunk_type(params: &[u32], ret: u32) -> FuncType {
+pub(crate) fn thunk_type(params: &[u32], ret: u32) -> FuncType {
     FuncType { params: params.iter().map(|&t| callback_val(t).unwrap_or(I64)).collect(), results: callback_val(ret).into_iter().collect() }
 }
 
@@ -136,7 +136,7 @@ pub struct CFunction<'a> {
 /// integer stands for a 32-bit one (cut to it), and a 32-bit result widens
 /// as a signed one: Coil's `int` for a C `int`, and a `userdata` (Coil
 /// passes the closure's word as an `int`) for a C `void *`.
-fn adapter_body(declared: &FuncType, actual: &FuncType, index: u32) -> Option<Vec<u8>> {
+pub(crate) fn adapter_body(declared: &FuncType, actual: &FuncType, index: u32) -> Option<Vec<u8>> {
     if declared.params.len() != actual.params.len() || declared.results.len() != actual.results.len() {
         return None;
     }
@@ -170,7 +170,7 @@ fn adapter_body(declared: &FuncType, actual: &FuncType, index: u32) -> Option<Ve
 
 /// How a C value travels on wasm32.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Pass {
+pub(crate) enum Pass {
     /// As one wasm value: the scalar, and its offset in the argument's bytes
     /// (a struct of one scalar).
     Value(Scalar, u32),
@@ -186,7 +186,7 @@ fn single(s: &CStruct) -> Option<(Scalar, u32)> {
     }
 }
 
-fn pass(t: &CType) -> Pass {
+pub(crate) fn pass(t: &CType) -> Pass {
     match t {
         CType::Scalar(s) => Pass::Value(*s, 0),
         CType::Struct(s) => single(s).map_or(Pass::Pointer, |(f, off)| Pass::Value(f, off)),
@@ -194,7 +194,7 @@ fn pass(t: &CType) -> Pass {
 }
 
 /// The wasm type of a scalar on wasm32.
-fn val(s: Scalar) -> u8 {
+pub(crate) fn val(s: Scalar) -> u8 {
     match s {
         Scalar::I64 | Scalar::U64 => I64,
         Scalar::F32 => F32,
@@ -204,7 +204,7 @@ fn val(s: Scalar) -> u8 {
 }
 
 /// A scalar's size on wasm32 (a pointer is 4 bytes).
-fn size(s: Scalar) -> u32 {
+pub(crate) fn size(s: Scalar) -> u32 {
     match s {
         Scalar::Ptr => 4,
         s => s.size(),
@@ -213,7 +213,7 @@ fn size(s: Scalar) -> u32 {
 
 /// The C function's wasm type, and whether its result goes through a
 /// pointer passed first.
-fn c_func_type(stub: &CStub<'_>) -> Result<(FuncType, bool), String> {
+pub(crate) fn c_func_type(stub: &CStub<'_>) -> Result<(FuncType, bool), String> {
     let mut params = Vec::new();
     let mut results = Vec::new();
     let mut sret = false;
@@ -246,7 +246,7 @@ fn stub_type() -> FuncType {
 }
 
 /// Push the load of scalar `s` at `offset` from the address on the stack.
-fn load(c: &mut Code, s: Scalar, offset: u32) {
+pub(crate) fn load(c: &mut Code, s: Scalar, offset: u32) {
     let op = match s {
         Scalar::I8 => 0x2c,
         Scalar::U8 => 0x2d,
@@ -263,7 +263,7 @@ fn load(c: &mut Code, s: Scalar, offset: u32) {
 
 /// Push the store of the scalar `s` value on the stack at `offset` from the
 /// address below it, at the scalar's own size.
-fn store(c: &mut Code, s: Scalar, offset: u32) {
+pub(crate) fn store(c: &mut Code, s: Scalar, offset: u32) {
     let op = match s {
         Scalar::I8 | Scalar::U8 => 0x3a,
         Scalar::I16 | Scalar::U16 => 0x3b,
@@ -426,7 +426,10 @@ pub fn add_c_calls(module: &[u8], stubs: &[CStub<'_>], functions: &[CFunction<'_
             };
             for _ in 0..THUNKS_PER_SIGNATURE {
                 let slot = thunks.len() as u32;
-                funcs.push((t as u32, thunk_body(&params, ret, slot, sp, entry)));
+                // `coil_wasm_thunk(slot, words, n) -> word`.
+                funcs.push((t as u32, thunk_body(&params, ret, sp, |c, buf, n| {
+                    c.i32_const(slot as i32).local_get(buf).i32_const(n as i32).call(entry);
+                })));
                 thunks.push((stubs.len() + functions.len() + slot as usize, aux));
                 table.push(runner.next_func() + funcs.len() as u32 - 1);
             }

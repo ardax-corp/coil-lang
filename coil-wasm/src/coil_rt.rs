@@ -25,6 +25,9 @@ use machine::native::NativeSite;
 use crate::cfg::{self, Cfg};
 use crate::enc::{self, Code, uleb};
 use crate::roots::{self, Slots};
+use crate::ccall;
+use crate::externs::{self, Call};
+use crate::module::{Absorb, Runner};
 use crate::{FuncType, Globals, emit, env_from_abi, exports, lower_all};
 
 /// Where the shadow stack's top is: it grows down from here, and the data
@@ -41,6 +44,9 @@ const STACK_BUDGET: i32 = 384 * 1024;
 /// `WS_*`); its first word is where the C allocator's memory starts.
 const STATE_BYTES: usize = 4096;
 
+/// Where that memory ends (`WS_END`).
+const STATE_END: u32 = 408;
+
 /// What `coil-native` keeps of the runtime's state, which this module
 /// fills as `main` does there (`define_coil_main`).
 #[derive(Clone, Debug)]
@@ -56,8 +62,10 @@ pub struct RtLayout {
     pub task_main: usize,
     pub cycles_at: usize,
     pub threads_at: usize,
-    /// `COIL_RT_STRUCTS`.
+    /// `COIL_RT_STRUCTS`, `COIL_RT_LINKED`, `COIL_RT_THUNKS`.
     pub structs_at: usize,
+    pub linked_at: usize,
+    pub thunks_at: usize,
     /// `COIL_RT_TRACE_SITES`, `RT_GLOBAL_BYTES`.
     pub trace_sites: u32,
     pub global_bytes: usize,
@@ -90,7 +98,25 @@ pub struct Input<'a> {
     pub exports: &'a [common::ExportedFn],
     /// Its `extern struct`s, laid out for wasm32.
     pub structs: &'a [common::CStructLayout],
+    /// The C the program links, if any.
+    pub c: Option<C<'a>>,
     pub layout: RtLayout,
+}
+
+/// What the module of a program's C exports besides the C functions the
+/// program calls: what the runtime is added to it with, and the C library's
+/// wrappers of the WASI functions the runtime calls, which import them.
+pub fn c_exports() -> Vec<String> {
+    let own = ["__stack_pointer", "__wasm_call_ctors", "malloc", "realloc", "free", "exit"];
+    own.into_iter().map(str::to_string).chain(WASI.iter().map(|w| format!("__wasi_{}", w.0))).collect()
+}
+
+/// The C libraries of a program, linked with the C library
+/// (`package_wasm::link_c`): the module the program is added to.
+pub struct C<'a> {
+    pub module: &'a [u8],
+    /// The C functions the program calls: each one's library and name.
+    pub functions: &'a [(String, String)],
 }
 
 /// What [`build`] made.
@@ -144,6 +170,7 @@ const WASI_PREFIX: &str = "coil_wasi_";
 fn helper_list() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     use enc::{I32 as P, I64 as W};
     let mut out: Vec<(&'static str, Vec<u8>, Vec<u8>)> = emit::HELPERS.iter().map(|&(n, p, r)| (n, p.to_vec(), r.to_vec())).collect();
+    out.push(("coil_native_ffi", vec![P, W, W, P, W], vec![W]));
     out.push((emit::WIDE_PUSH, vec![P, W, P, W], vec![W]));
     out.push((emit::WIDE_INDEX, vec![P, W, W, W, P], vec![W]));
     out.push((emit::WIDE_STORE, vec![P, W, W, P, W], vec![W]));
@@ -208,20 +235,47 @@ impl Data {
     }
 }
 
+impl Data {
+    /// Each stretch with something in it: the memory starts zeroed, so the
+    /// runs of zeros between (the heap's state, the tables) take no bytes.
+    fn runs(&self) -> Vec<(usize, usize)> {
+        let bytes = &self.bytes;
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == 0 {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            let mut end = i;
+            while i < bytes.len() && i - end < 32 {
+                if bytes[i] != 0 {
+                    end = i + 1;
+                }
+                i += 1;
+            }
+            runs.push((start, end));
+        }
+        runs
+    }
+}
+
 /// The function types of the module, deduplicated.
-#[derive(Default)]
-struct Types(Vec<FuncType>);
+struct Types {
+    /// The index of the first (those before it are the C module's).
+    base: u32,
+    list: Vec<FuncType>,
+}
 
 impl Types {
     fn of(&mut self, params: Vec<u8>, results: Vec<u8>) -> u32 {
         let t = FuncType { params, results };
-        match self.0.iter().position(|x| *x == t) {
-            Some(i) => i as u32,
-            None => {
-                self.0.push(t);
-                (self.0.len() - 1) as u32
-            }
-        }
+        let i = self.list.iter().position(|x| *x == t).unwrap_or_else(|| {
+            self.list.push(t);
+            self.list.len() - 1
+        });
+        self.base + i as u32
     }
 
     fn words(&mut self, n: usize) -> u32 {
@@ -261,16 +315,63 @@ pub fn build(input: &Input) -> Result<Output, String> {
     let runtime: HashMap<&str, usize> = input.runtime.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
     let rt_label: HashMap<Label, usize> = input.runtime.iter().enumerate().filter_map(|(i, b)| Some((b.entry?, i))).collect();
 
-    // Function indices: the WASI imports, a thunk per helper, then the
-    // program's functions from `fold_mul` on, then the runtime's.
-    let n_wasi = WASI.len() as u32;
+    // The C module's functions, types, table and memory come first.
+    let c_module = input.c.as_ref().map(|c| Runner::parse(c.module)).transpose()?;
+    let wasi_func: Vec<u32> = match &c_module {
+        None => (0..WASI.len() as u32).collect(),
+        Some(m) => WASI
+            .iter()
+            .map(|(name, ..)| m.imports.iter().find(|(from, n, _)| from == "wasi_snapshot_preview1" && n == name).map(|i| i.2).ok_or_else(|| format!("the linked C library does not import WASI's `{name}`")))
+            .collect::<Result<_, _>>()?,
+    };
+    let first = c_module.as_ref().map_or(WASI.len() as u32, Runner::next_func);
+    let (sp, depth) = match &c_module {
+        None => (0, 1),
+        Some(m) => (m.global("__stack_pointer")?, m.n_globals),
+    };
+    let data_base = c_module.as_ref().map_or(STACK_TOP, |m| (m.memory_pages * 65536) as u32);
+    let table_base = c_module.as_ref().map_or(1, Runner::table_base);
+
+    // The C signatures the program calls with, each a function.
+    let mut c_calls: Vec<(compiler::native_mir::MirExternSig, Call)> = Vec::new();
+    // Each C function's type, when every call of it has the same.
+    let mut c_types: HashMap<&str, Option<FuncType>> = HashMap::new();
+    for sig in program.iter().flat_map(|b| &b.mir.blocks).flat_map(|b| &b.insts).filter_map(|i| if let MirInst::ExternCall { sig, .. } = i { Some(sig) } else { None }) {
+        let key = emit::extern_key(sig);
+        let k = match c_calls.iter().position(|(s, _)| *s == key) {
+            Some(k) => k,
+            None => match Call::of(sig).and_then(|c| c.c_type().map(|_| c)) {
+                Ok(c) => {
+                    c_calls.push((key, c));
+                    c_calls.len() - 1
+                }
+                Err(why) => {
+                    gaps.insert(why);
+                    continue;
+                }
+            },
+        };
+        let ty = c_calls[k].1.c_type()?.0;
+        let one = c_types.entry(sig.symbol.as_str()).or_insert_with(|| Some(ty.clone()));
+        if one.as_ref() != Some(&ty) {
+            *one = None;
+        }
+    }
+    let ffi = program.iter().flat_map(|b| &b.mir.blocks).flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::ExternCall { .. } | MirInst::Ffi { .. }));
+    let callbacks: BTreeSet<u32> = c_calls.iter().flat_map(|(_, c)| c.callbacks()).collect();
+
+    // Function indices: the WASI imports, a thunk per helper, a function
+    // per C signature, then the program's functions from `fold_mul` on,
+    // then the runtime's.
     let helpers = helper_list();
-    let helper_idx: HashMap<&'static str, u32> = helpers.iter().enumerate().map(|(i, h)| (h.0, n_wasi + i as u32)).collect();
-    let fold_mul = n_wasi + helpers.len() as u32;
+    let helper_idx: HashMap<&'static str, u32> = helpers.iter().enumerate().map(|(i, h)| (h.0, first + i as u32)).collect();
+    let first_call = first + helpers.len() as u32;
+    let fold_mul = first_call + c_calls.len() as u32;
     let mut abi: Vec<u32> = machine::native::WASM_ABI[..machine::native::WASM_ABI_HEAD].to_vec();
     abi.extend(machine::native::wasm_layout());
-    // Globals: the shadow stack pointer (0) and the stack budget (1).
-    let mut env = env_from_abi(&abi, helper_idx.clone(), HashMap::new(), Globals { custom_strategy: input.custom_strategy, fold_mul, depth: 1, sp: 0, data_at: STACK_TOP })?;
+    // Globals: the shadow stack pointer and the stack budget.
+    let mut env = env_from_abi(&abi, helper_idx.clone(), HashMap::new(), Globals { custom_strategy: input.custom_strategy, fold_mul, depth, sp, data_at: data_base })?;
+    env.externs = c_calls.iter().enumerate().map(|(k, (sig, _))| (sig.clone(), first_call + k as u32)).collect();
     env.coil_rt = true;
     let traces = input.memory.traces();
     env.traces = traces;
@@ -375,6 +476,12 @@ pub fn build(input: &Input) -> Result<Output, String> {
     let thread_bodies = [common::RUNTIME_THREAD_BODIES[1], common::RUNTIME_THREAD_BODIES[0]].map(|b| runtime.get(b).copied().filter(|_| threaded));
     roots.extend(thread_bodies.iter().flatten());
 
+    if ffi {
+        for b in externs::BODIES.iter().chain(if callbacks.is_empty() { &[][..] } else { externs::CALLBACK_BODIES }) {
+            roots.extend(named(b, &mut gaps));
+        }
+    }
+
     // The bodies reached, through calls, the C functions the wasi block
     // stands in for, and the bodies whose address is taken.
     let mut reached: Vec<usize> = Vec::new();
@@ -388,6 +495,9 @@ pub fn build(input: &Input) -> Result<Output, String> {
         }
         from.insert(i, parent);
         reached.push(i);
+        if c_module.is_some() && externs::C_BODIES.contains(&input.runtime[i].name.as_str()) {
+            continue;
+        }
         let f = &input.runtime[i].mir;
         let path = || {
             let mut p = vec![input.runtime[i].name.as_str()];
@@ -452,17 +562,45 @@ pub fn build(input: &Input) -> Result<Output, String> {
     let mut entry_index: HashMap<usize, u32> = HashMap::new();
     for (i, _) in &l.funcs {
         let f = l.callees[*i].func.expect("a compiled body has a function");
-        entry_index.insert(*i, 1 + elems.len() as u32);
+        entry_index.insert(*i, table_base + elems.len() as u32);
         elems.push(f + 1);
     }
     let mut code_index: HashMap<usize, u32> = HashMap::new();
     for &j in &code_bodies {
-        code_index.insert(j, 1 + elems.len() as u32);
+        code_index.insert(j, table_base + elems.len() as u32);
         elems.push(rt_func[&j]);
+    }
+    // The C functions the program calls, through an adapter where its
+    // declaration has other types, and a C function per callback.
+    let mut adapters: Vec<(FuncType, Vec<u8>)> = Vec::new();
+    let mut linked: Vec<(&str, &str, u32)> = Vec::new();
+    let extra = host_func + host_side.count(input);
+    for (stem, symbol) in input.c.iter().flat_map(|c| c.functions) {
+        let m = c_module.as_ref().expect("its module");
+        let (index, actual) = m.func(symbol).map_err(|_| format!("the C function `{symbol}` of `{stem}` is not in the linked module (is it in the library `--link-static` names?)"))?;
+        let f = match c_types.get(symbol.as_str()) {
+            Some(Some(d)) if d != actual => {
+                let body = ccall::adapter_body(d, actual, index).ok_or_else(|| format!("the C function `{symbol}` of `{stem}` is `{actual:?}` on wasm32, which its declaration (`{d:?}`) cannot call: declare its C types"))?;
+                adapters.push((d.clone(), body));
+                extra + adapters.len() as u32 - 1
+            }
+            _ => index,
+        };
+        linked.push((stem, symbol, table_base + elems.len() as u32));
+        elems.push(f);
+    }
+    let mut thunks_of: Vec<(u32, u32, u32)> = Vec::new();
+    for &aux in &callbacks {
+        for pc in callback_functions(program, &pcs, aux) {
+            let (ty, body) = externs::thunk(pc, aux, sp, rt_func[&runtime["coil_rt::callback"]]).ok_or("a callback signature")?;
+            adapters.push((ty, body));
+            thunks_of.push((pc, aux, table_base + elems.len() as u32));
+            elems.push(extra + adapters.len() as u32 - 1);
+        }
     }
 
     // The data, past the emitter's own.
-    let mut d = Data { base: STACK_TOP, bytes: Vec::new() };
+    let mut d = Data { base: data_base, bytes: Vec::new() };
     for w in &l.data {
         d.bytes.extend_from_slice(&w.to_le_bytes());
     }
@@ -615,20 +753,43 @@ pub fn build(input: &Input) -> Result<Output, String> {
         let table = d.words(&rows);
         d.word(rt + lay.structs_at as u32, u64::from(table));
     }
-    // The C allocator's memory starts past the data.
+    if !linked.is_empty() {
+        let mut rows = Vec::with_capacity(linked.len() * 3);
+        for &(stem, symbol, index) in &linked {
+            rows.extend([u64::from(d.text(stem.as_bytes())), u64::from(d.text(symbol.as_bytes())), u64::from(index)]);
+        }
+        let table = d.words(&rows);
+        d.word(rt + lay.linked_at as u32, u64::from(table));
+        d.word(rt + lay.linked_at as u32 + 8, linked.len() as u64);
+    }
+    if !thunks_of.is_empty() {
+        let rows: Vec<u64> = thunks_of.iter().flat_map(|&(pc, aux, index)| [u64::from(pc), u64::from(aux), u64::from(index)]).collect();
+        let table = d.words(&rows);
+        d.word(rt + lay.thunks_at as u32, u64::from(table));
+        d.word(rt + lay.thunks_at as u32 + 8, thunks_of.len() as u64);
+    }
+    // The C allocator's memory starts past the data, and is its own up to
+    // the end of the first pages.
     let brk = d.end().next_multiple_of(64);
-    d.word(state, u64::from(brk));
     let pages = u64::from(brk).div_ceil(65536) + 1;
+    d.word(state, u64::from(brk));
+    d.word(state + STATE_END, pages * 65536);
 
     // The runtime's bodies.
-    let mut types = Types::default();
+    let mut types = Types { base: c_module.as_ref().map_or(0, |m| m.types.len() as u32), list: Vec::new() };
     let wasi_types: Vec<u32> = WASI.iter().map(|&(_, p, errno)| types.of(p.to_vec(), if errno { vec![enc::I32] } else { vec![] })).collect();
     let addrs = Addrs { global, state, environ, exports, messages, pow, ctx };
     let calls_out = calls_out(input.runtime, &reached, &runtime, &rt_label, traces);
-    let rt_env = RtEnv { runtime_idx: &runtime, rt_label: &rt_label, rt_func: &rt_func, code_index: &code_index, addrs, hash_func, umulh_func, sp: 0, depth: env.depth, park: env.park, traces, calls_out: &calls_out };
+    let rt_env = RtEnv { runtime_idx: &runtime, rt_label: &rt_label, rt_func: &rt_func, code_index: &code_index, addrs, hash_func, umulh_func, sp, wasi: &wasi_func, depth: env.depth, park: env.park, traces, calls_out: &calls_out };
     let mut rt_code: Vec<(u32, Vec<u8>)> = Vec::new();
     for &i in &reached {
         let b = &input.runtime[i];
+        if let Some(m) = &c_module
+            && let Some(code) = externs::own_body(&b.name, &|s| m.func(s).ok().map(|f| f.0))
+        {
+            rt_code.push((types.words(b.mir.params.len()), code));
+            continue;
+        }
         let code = RtLower::new(&rt_env, i, &b.mir, &mut types).and_then(RtLower::lower).map_err(|e| format!("runtime body `{}`: {e}", b.name))?;
         rt_code.push((types.words(b.mir.params.len()), code));
     }
@@ -704,9 +865,22 @@ pub fn build(input: &Input) -> Result<Output, String> {
         thunk_code.push((ty, locals));
     }
 
-    // `_start`: the runtime's setup, the program's start, the report of a
+    let around = externs::Calls { rt: &|name| rt_func[&runtime[name]], sp, bail: machine::native::NATIVE_CTX_BAIL as u32, calls_back: !callbacks.is_empty() };
+    for (_, call) in &c_calls {
+        let c_ty = call.c_type()?.0;
+        let c_ty = types.of(c_ty.params, c_ty.results);
+        let own = call.own_type();
+        thunk_code.push((types.of(own.params, own.results), call.body(&around, c_ty)?));
+    }
+
+    // `_start`: the C library's setup, the runtime's, the program's start, the report of a
     // panic, what is owed at the end, and the exit.
     let mut c = Code::default();
+    if let Some(m) = &c_module
+        && let Ok((f, _)) = m.func("__wasm_call_ctors")
+    {
+        c.call(f);
+    }
     let (ws, we) = (rt_func[&wasi_start.expect("checked")], rt_func[&wasi_exit.expect("checked")]);
     c.i64_const(i64::from(ctx)).call(ws).i64_eqz().if_();
     c.i64_const(1).call(we).drop_().end();
@@ -777,8 +951,22 @@ pub fn build(input: &Input) -> Result<Output, String> {
         names.push((name, host_func + names.len() as u32 - 1));
         funcs.push((types.of(ty.params, ty.results), code));
     }
+    if first + funcs.len() as u32 != extra {
+        return Err("the module's functions are not where they were counted".to_string());
+    }
+    for (ty, code) in adapters {
+        funcs.push((types.of(ty.params, ty.results), code));
+    }
 
-    let module = assemble(&types, &wasi_types, &funcs, &elems, pages, &d, &names);
+    let module = match &c_module {
+        None => assemble(&types, &wasi_types, &funcs, &elems, pages, &d, &names),
+        Some(m) => {
+            let funcs: Vec<(u32, Vec<u8>)> = funcs.into_iter().map(|(t, c)| (t - types.base, c)).collect();
+            let runs = d.runs();
+            let data: Vec<(u32, &[u8])> = runs.iter().map(|&(s, e)| (d.base + s as u32, &d.bytes[s..e])).collect();
+            m.absorb(&Absorb { types: &types.list, funcs: &funcs, table: &elems, globals: &[STACK_BUDGET], exports: &names, data: &data, pages }, |n| n == "memory")?
+        }
+    };
     Ok(Output { module, program: compiled, runtime: reached.len() })
 }
 
@@ -797,6 +985,12 @@ struct HostSide {
 }
 
 impl HostSide {
+    /// How many functions the host calls beside `_start`.
+    fn count(&self, input: &Input) -> u32 {
+        let own = [self.malloc, self.free, self.release, self.ask].iter().flatten().count() + 1;
+        (own + if self.export.is_some() { input.exports.len() } else { 0 }) as u32
+    }
+
     fn all(&self) -> impl Iterator<Item = usize> {
         [self.embed, self.export, self.release, self.malloc, self.free, self.ask, self.driven, self.drive, self.frame].into_iter().flatten()
     }
@@ -872,6 +1066,30 @@ fn widen(c: &mut Code, t: u8) {
         }
         _ => {}
     }
+}
+
+/// The functions a callback argument of signature `aux` may name, by body
+/// id: each the program uses as a value with nothing captured and of the
+/// signature's parameters, or none (`u32::MAX`) for a signature with a
+/// `userdata`, whose closure C passes back.
+fn callback_functions(bodies: &[NativeBody], pcs: &HashMap<String, u32>, aux: u32) -> BTreeSet<u32> {
+    let Some((params, _)) = common::decode_callback_sig(aux) else { return BTreeSet::new() };
+    if externs::takes_closure(aux) {
+        return BTreeSet::from([u32::MAX]);
+    }
+    let by_label: HashMap<Label, &NativeBody> = bodies.iter().filter_map(|b| Some((b.entry?, b))).collect();
+    bodies
+        .iter()
+        .flat_map(|b| b.mir.blocks.iter().flat_map(|b| &b.insts))
+        .filter_map(|i| match i {
+            MirInst::CodePtr { target, .. }
+            | MirInst::Alloc { kind: compiler::native_mir::MirAllocKind::Fn { target, .. } | compiler::native_mir::MirAllocKind::PolyFn { target }, .. } => by_label.get(target),
+            _ => None,
+        })
+        // A function of no parameter takes the unit word.
+        .filter(|b| b.mir.params.len() == params.len().max(1))
+        .filter_map(|b| pcs.get(&b.name).copied())
+        .collect()
 }
 
 /// The static slots `bodies` read or write: one past the last.
@@ -1017,6 +1235,8 @@ struct RtEnv<'a> {
     hash_func: u32,
     umulh_func: u32,
     sp: u32,
+    /// The WASI functions' indices, as [`WASI`] lists them.
+    wasi: &'a [u32],
     /// The global with the stack budget left.
     depth: u32,
     /// The context's offsets compiled parking reads ([`emit::Env::park`]).
@@ -1582,7 +1802,7 @@ impl<'a> RtLower<'a> {
                         self.c.raw(enc::I32_WRAP_I64);
                     }
                 }
-                self.c.call(i as u32);
+                self.c.call(self.env.wasi[i]);
                 if errno {
                     self.c.raw(I64_EXTEND_I32_S);
                 } else {
@@ -1839,8 +2059,8 @@ fn assemble(types: &Types, wasi_types: &[u32], funcs: &[(u32, Vec<u8>)], elems: 
     };
     let mut out = b"\0asm\x01\0\0\0".to_vec();
     let mut b = Vec::new();
-    uleb(&mut b, types.0.len() as u64);
-    for t in &types.0 {
+    uleb(&mut b, types.list.len() as u64);
+    for t in &types.list {
         b.push(0x60);
         uleb(&mut b, t.params.len() as u64);
         b.extend_from_slice(&t.params);
@@ -1899,26 +2119,7 @@ fn assemble(types: &Types, wasi_types: &[u32], funcs: &[(u32, Vec<u8>)], elems: 
         b.extend_from_slice(code);
     }
     enc::section(&mut out, 10, &b);
-    // A segment for each stretch with something in it: the memory starts
-    // zeroed, so the runs of zeros between (the heap's state, the tables)
-    // take no bytes.
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0;
-    while i < d.bytes.len() {
-        if d.bytes[i] == 0 {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        let mut end = i;
-        while i < d.bytes.len() && i - end < 32 {
-            if d.bytes[i] != 0 {
-                end = i + 1;
-            }
-            i += 1;
-        }
-        runs.push((start, end));
-    }
+    let runs = d.runs();
     let mut b = Vec::new();
     uleb(&mut b, runs.len() as u64);
     for &(start, end) in &runs {

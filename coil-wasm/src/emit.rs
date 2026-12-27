@@ -175,6 +175,9 @@ pub struct Env {
     pub used: std::cell::RefCell<std::collections::BTreeSet<String>>,
     /// The host natives the code calls through `coil_native_host`.
     pub hosts: std::cell::RefCell<std::collections::BTreeSet<u16>>,
+    /// The function that makes an extern call of each C signature
+    /// ([`extern_key`]), on the runtime written in Coil (`crate::externs`).
+    pub externs: HashMap<compiler::native_mir::MirExternSig, u32>,
     pub ctx_bail: u32,
     pub ctx_ret_hi: u32,
     pub ctx_gc_due: u32,
@@ -228,6 +231,11 @@ impl Env {
         }
         self.helpers[name]
     }
+}
+
+/// The C signature of `sig`, whichever function has it: [`Env::externs`]' key.
+pub fn extern_key(sig: &compiler::native_mir::MirExternSig) -> compiler::native_mir::MirExternSig {
+    compiler::native_mir::MirExternSig { symbol: String::new(), ..sig.clone() }
 }
 
 /// What a body's callers need of it.
@@ -378,6 +386,9 @@ fn inst_refusal(f: &MirFunc, i: &MirInst, any_lane: bool) -> Option<String> {
         | MirInst::YieldWord { .. }
         | MirInst::ResumeWord { .. }
         | MirInst::LanesToWords { .. } => return None,
+        // On the runtime written in Coil, but for what only a run knows.
+        MirInst::ExternCall { .. } if any_lane => return None,
+        MirInst::Ffi { op, .. } if any_lane && !matches!(op, compiler::native_mir::MirFfiOp::Invoke) => return None,
         MirInst::ByteScan { .. } | MirInst::VecLoop { .. } => {
             return compiler::native_mir::vector_op(i).is_none().then(|| "a vector op the runtime's encoding cannot hold".to_string());
         }
@@ -2394,6 +2405,37 @@ impl<'a> Lower<'a> {
                 }
                 self.set(*dest);
             }
+            // A C function's address, an index of the function table, and
+            // its arguments' words, to the function of its signature.
+            MirInst::ExternCall { dest, sig, args } => {
+                let site = self.site(loc);
+                let f = *self.env.externs.get(&extern_key(sig)).ok_or("an extern call of no known signature")?;
+                self.ctx();
+                self.get(args[2]);
+                self.c.raw(enc::I32_WRAP_I64);
+                for a in &args[3..] {
+                    self.get(*a);
+                }
+                self.push_call(site);
+                self.c.call(f);
+                self.drop_views();
+                self.set_word(*dest);
+                self.pop_call();
+                self.check(site);
+            }
+            MirInst::Ffi { dest, op, operand, args } => {
+                let site = self.site(loc);
+                let words: Vec<_> = args.iter().copied().map(Some).collect();
+                let bytes = self.words(&words, &[]);
+                let at = self.spt;
+                self.c.drop_();
+                self.ctx();
+                self.c.i64_const(op.code() as i64).i64_const(i64::from(*operand)).local_get(at).i64_const(args.len() as i64);
+                self.call_helper("coil_native_ffi");
+                self.set_word(*dest);
+                self.release(bytes);
+                self.check(site);
+            }
             // `mem::raw` on the runtime written in Coil (`crate::coil_rt`),
             // which has no host natives: the access itself, on one thread.
             MirInst::HostInvoke { dest, dest_hi: None, native_id, args, .. }
@@ -3212,7 +3254,6 @@ impl<'a> Lower<'a> {
                     self.zero(*dest);
                 }
             }
-            other => return Err(format!("{other:?} is not compiled")),
         }
         Ok(())
     }

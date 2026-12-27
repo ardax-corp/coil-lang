@@ -699,6 +699,23 @@ else
       echo "ok   c calls (codegen $codegen)"
     fi
   done
+  # On the runtime written in Coil, with the C library of the kit.
+  mkdir -p kits && ln -sfn "$(cd "$(dirname "$runner")" && pwd)" kits/wasm32-wasip1
+  for program in c_calls c_waits; do
+    want=$want_c
+    [[ $program == c_waits ]] && want=12
+    out="$program.coil"
+    if ! COIL_TARGETS_DIR=$PWD/kits "$coil" package --allow-libc --allow-dload geo --root "$stdlib" --target wasm32-wasip1 \
+      --runtime coil --link-static geo=libgeo.a -o "$out.wasm" "$root/scripts/wasm/$program.coil" 2>"$out.package.log"; then
+      echo "FAIL $program (Coil runtime): packaging failed"; cat "$out.package.log"; failed=1; continue
+    fi
+    got=$(node_run "$out.wasm" 2>&1) || true
+    if [[ $got != "$want" ]]; then
+      echo "FAIL $program (Coil runtime):"; echo "$got"; failed=1
+    else
+      echo "ok   $program (Coil runtime)"
+    fi
+  done
 fi
 
 # A runner that is not the wasm32-wasip1 coil-embed is refused.

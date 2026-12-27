@@ -1423,7 +1423,10 @@ pub struct CoilRtState {
     pub cycles_at: usize,
     /// `COIL_RT_THREADS`: `thread_free`, then `thread_main`.
     pub threads_at: usize,
+    /// The tables its calls of C functions read.
     pub structs_at: usize,
+    pub linked_at: usize,
+    pub thunks_at: usize,
     pub trace_sites: u32,
     pub global_bytes: usize,
     pub class_slots: Vec<u32>,
@@ -1440,6 +1443,8 @@ pub fn coil_rt_state() -> CoilRtState {
         cycles_at: COIL_RT_CYCLES as usize,
         threads_at: COIL_RT_THREADS as usize,
         structs_at: COIL_RT_STRUCTS as usize,
+        linked_at: COIL_RT_LINKED as usize,
+        thunks_at: COIL_RT_THUNKS as usize,
         trace_sites: COIL_RT_TRACE_SITES,
         global_bytes: RT_GLOBAL_BYTES,
         class_slots: coil_rt_class_slots(),

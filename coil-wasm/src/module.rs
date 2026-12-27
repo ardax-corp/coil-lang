@@ -22,6 +22,7 @@ const SEC_START: u8 = 8;
 const SEC_ELEMENT: u8 = 9;
 const SEC_CODE: u8 = 10;
 const SEC_DATA: u8 = 11;
+const SEC_DATA_COUNT: u8 = 12;
 
 /// A function type: parameter and result value types.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -40,12 +41,26 @@ pub struct Runner<'a> {
     pub n_globals: u32,
     /// Exported functions and globals by name: (kind, index).
     pub exports: HashMap<String, (u8, u32)>,
+    /// Imported functions: module, name and index.
+    pub imports: Vec<(String, String, u32)>,
     /// Each global's `i32.const` initial value, where it has one.
     pub global_i32: Vec<Option<i32>>,
     pub table: (u64, Option<u64>),
     /// The memory's initial size in pages: packaging puts the code table
     /// there (`crate::code_table`).
     pub memory_pages: u64,
+}
+
+/// What [`Runner::absorb`] adds: each function's type is an index of
+/// `types`, every other index one of the module made.
+pub struct Absorb<'a> {
+    pub types: &'a [FuncType],
+    pub funcs: &'a [(u32, Vec<u8>)],
+    pub table: &'a [u32],
+    pub globals: &'a [i32],
+    pub exports: &'a [(String, u32)],
+    pub data: &'a [(u32, &'a [u8])],
+    pub pages: u64,
 }
 
 pub struct Reader<'a> {
@@ -166,6 +181,7 @@ impl<'a> Runner<'a> {
             n_func_imports: 0,
             n_globals: 0,
             exports: HashMap::new(),
+            imports: Vec::new(),
             global_i32: Vec::new(),
             table: (0, None),
             memory_pages: 0,
@@ -186,10 +202,11 @@ impl<'a> Runner<'a> {
                 }
                 SEC_IMPORT => {
                     for _ in 0..r.u()? {
-                        r.name()?;
-                        r.name()?;
+                        let from = r.name()?;
+                        let name = r.name()?;
                         match r.byte()? {
                             0 => {
+                                m.imports.push((from, name, m.n_func_imports));
                                 m.func_types.push(r.u32()?);
                                 m.n_func_imports += 1;
                             }
@@ -392,9 +409,31 @@ impl<'a> Runner<'a> {
         let mut out = MAGIC.to_vec();
         let n_types = self.types.len() as u64;
         let table_base = self.table.0;
+        let elements = |out: &mut Vec<u8>, n: u64, own: &[u8]| {
+            let mut b = Vec::new();
+            uleb(&mut b, n + 1);
+            b.extend_from_slice(own);
+            // Active, table 0, at the old end of the table.
+            b.push(0);
+            b.push(0x41);
+            enc::sleb(&mut b, table_base as i64);
+            b.push(0x0b);
+            uleb(&mut b, table_funcs.len() as u64);
+            for &f in table_funcs {
+                uleb(&mut b, u64::from(f));
+            }
+            enc::section(out, SEC_ELEMENT, &b);
+        };
+        // A module that takes no function's address has no elements; they
+        // come before the code and the count of data ahead of it.
+        let mut no_elements = !self.sections.iter().any(|(id, _)| *id == SEC_ELEMENT);
         for (id, range) in &self.sections {
             let body = &self.bytes[range.clone()];
             let mut r = Reader { b: body, at: 0 };
+            if no_elements && matches!(*id, SEC_CODE | SEC_DATA_COUNT) {
+                no_elements = false;
+                elements(&mut out, 0, &[]);
+            }
             match *id {
                 SEC_TYPE => {
                     let n = r.u()?;
@@ -451,19 +490,7 @@ impl<'a> Runner<'a> {
                 }
                 SEC_ELEMENT => {
                     let n = r.u()?;
-                    let mut b = Vec::new();
-                    uleb(&mut b, n + 1);
-                    b.extend_from_slice(&body[r.at..]);
-                    // Active, table 0, at the old end of the table.
-                    b.push(0);
-                    b.push(0x41);
-                    enc::sleb(&mut b, table_base as i64);
-                    b.push(0x0b);
-                    uleb(&mut b, table_funcs.len() as u64);
-                    for &f in table_funcs {
-                        uleb(&mut b, u64::from(f));
-                    }
-                    enc::section(&mut out, SEC_ELEMENT, &b);
+                    elements(&mut out, n, &body[r.at..]);
                 }
                 SEC_CODE => {
                     let n = r.u()?;
@@ -479,8 +506,81 @@ impl<'a> Runner<'a> {
                 id => enc::section(&mut out, id, body),
             }
         }
-        if !self.sections.iter().any(|(id, _)| *id == SEC_ELEMENT) || !self.sections.iter().any(|(id, _)| *id == SEC_GLOBAL) {
-            return Err("the runner has no element or global section".to_string());
+        if !self.sections.iter().any(|(id, _)| *id == SEC_TABLE) || !self.sections.iter().any(|(id, _)| *id == SEC_GLOBAL) {
+            return Err("the module has no function table or global".to_string());
+        }
+        Ok(out)
+    }
+
+    /// The module with a compiled program added: types, functions, function
+    /// table entries, globals and data after its own, in a memory of at
+    /// least `pages`. Its exports are `exports` and those of its own that
+    /// `keep` names.
+    pub fn absorb(&self, a: &Absorb, keep: impl Fn(&str) -> bool) -> Result<Vec<u8>, String> {
+        let merged = self.merge(a.types, a.funcs, a.table, a.globals)?;
+        let m = Runner::parse(&merged)?;
+        let mut out = MAGIC.to_vec();
+        let segments = |b: &mut Vec<u8>| {
+            for (at, bytes) in a.data {
+                b.extend_from_slice(&[0x00, 0x41]);
+                enc::sleb(b, i64::from(*at as i32));
+                b.push(0x0b);
+                uleb(b, bytes.len() as u64);
+                b.extend_from_slice(bytes);
+            }
+        };
+        let mut data_done = false;
+        for (id, range) in &m.sections {
+            let body = &merged[range.clone()];
+            let mut r = Reader { b: body, at: 0 };
+            match *id {
+                SEC_MEMORY => {
+                    r.u()?;
+                    let (min, max) = r.limits()?;
+                    let min = min.max(a.pages);
+                    let mut b = vec![1, u8::from(max.is_some())];
+                    uleb(&mut b, min);
+                    if let Some(max) = max {
+                        uleb(&mut b, max.max(min));
+                    }
+                    enc::section(&mut out, SEC_MEMORY, &b);
+                }
+                SEC_EXPORT => {
+                    let mut kept: Vec<(&String, u8, u32)> = m.exports.iter().filter(|(n, _)| keep(n)).map(|(n, &(k, i))| (n, k, i)).collect();
+                    kept.sort();
+                    let mut b = Vec::new();
+                    uleb(&mut b, (kept.len() + a.exports.len()) as u64);
+                    for (n, k, i) in kept.into_iter().chain(a.exports.iter().map(|(n, f)| (n, 0, *f))) {
+                        uleb(&mut b, n.len() as u64);
+                        b.extend_from_slice(n.as_bytes());
+                        b.push(k);
+                        uleb(&mut b, u64::from(i));
+                    }
+                    enc::section(&mut out, SEC_EXPORT, &b);
+                }
+                SEC_DATA_COUNT => {
+                    let mut b = Vec::new();
+                    uleb(&mut b, r.u()? + a.data.len() as u64);
+                    enc::section(&mut out, SEC_DATA_COUNT, &b);
+                }
+                SEC_DATA => {
+                    let mut b = Vec::new();
+                    uleb(&mut b, r.u()? + a.data.len() as u64);
+                    b.extend_from_slice(&body[r.at..]);
+                    segments(&mut b);
+                    enc::section(&mut out, SEC_DATA, &b);
+                    data_done = true;
+                }
+                // Names of its functions alone would mislead.
+                0 => {}
+                id => enc::section(&mut out, id, body),
+            }
+        }
+        if !data_done {
+            let mut b = Vec::new();
+            uleb(&mut b, a.data.len() as u64);
+            segments(&mut b);
+            enc::section(&mut out, SEC_DATA, &b);
         }
         Ok(out)
     }
