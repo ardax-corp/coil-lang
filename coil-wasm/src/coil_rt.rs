@@ -803,6 +803,11 @@ pub fn build(input: &Input) -> Result<Output, String> {
     let environ = d.zeros(8, 8);
     let exports = d.zeros(8, 8);
     let messages = d.text_table(common::RUNTIME_TEXTS.iter().map(|(_, t)| Some(*t)));
+    // The host natives a `#[realtime]` call should not make, by id.
+    if program.iter().any(|b| b.mir.blocks.iter().flat_map(|bl| &bl.insts).any(|i| matches!(i, MirInst::HostInvoke { native_id, .. } if *native_id == common::REALTIME_ENTER_ID))) {
+        let names = d.text_table((0..common::HOST_NATIVES.len()).map(common::host_may_block));
+        d.word(rt + layout::COIL_RT_BLOCKING as u32, u64::from(names));
+    }
     // `pow`'s tables, when a body reached reads them.
     let calls = |i: &usize, name: &str| bodies[*i].mir.blocks.iter().flat_map(|b| &b.insts).any(|x| matches!(x, MirInst::ExternCall { sig, .. } if sig.symbol == name));
     let pow = match reached.iter().any(|i| calls(i, "coil_wasm_pow_tables")) {
