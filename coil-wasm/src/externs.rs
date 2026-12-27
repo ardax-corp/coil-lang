@@ -16,7 +16,7 @@ use machine::native as rt;
 
 use crate::ccall::{self, CStub, Pass};
 use crate::enc::{self, Code, F64, I32, I64};
-use crate::module::FuncType;
+use crate::enc::FuncType;
 
 /// `f32`.
 const F32: u8 = 0x7d;

@@ -11,7 +11,7 @@
 use common::{ExportSig, ExportType};
 
 use crate::enc::{self, Code, F64, I32, I64};
-use crate::module::FuncType;
+use crate::enc::FuncType;
 
 /// One `extern fn` to export: its body's id and its signature.
 pub struct WasmExport<'a> {
