@@ -113,45 +113,21 @@ pub struct TestOptions {
     pub cell: Option<String>,
 }
 
-/// `--engine`: what runs the cases (`crate::cases`). A suite that passes on
-/// both shows that the two code generators agree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Engine {
-    /// Native code (`docs/internals/native.md`), each case a process.
-    Native,
-    /// WebAssembly, as `coil package --target wasm32-wasip1` makes it, run
-    /// in this process (`docs/internals/wasm-interp.md`): what a wasm build
-    /// of `coil` has.
-    Wasm,
-}
+/// `--engine`: what runs the cases (`crate::cases`): native code, each case
+/// a process, or WebAssembly in this process (`docs/internals/wasm-interp.md`).
+/// A suite that passes on both shows that the two code generators agree.
+pub use coil_args::RunEngine as Engine;
 
-impl Default for Engine {
-    fn default() -> Self {
-        if cfg!(target_family = "wasm") { Self::Wasm } else { Self::Native }
-    }
-}
-
-impl Engine {
-    pub fn parse(text: &str) -> Result<Self, String> {
-        match text {
-            "native" if cfg!(target_family = "wasm") => Err("this build of coil has no `--engine native`".to_string()),
-            "native" => Ok(Self::Native),
-            "wasm" => Ok(Self::Wasm),
-            _ => Err(format!("invalid --engine `{text}` (expected native|wasm)")),
-        }
-    }
-
-    /// Open the capture this engine runs from at `level`: at `-O 0`
-    /// WebAssembly takes MIR as lowered, the reference the rest is compared
-    /// against; otherwise it takes what native code compiles.
-    fn start_capture(self, level: compiler::OptLevel) {
-        // WebAssembly takes calls of up to two result words.
-        compiler::native_mir::set_wide_twins(self == Self::Native);
-        if self == Self::Wasm && level == compiler::OptLevel::None {
-            compiler::native_mir::start_raw_capture();
-        } else {
-            compiler::native_mir::start_native_capture();
-        }
+/// Open the capture `engine` runs from at `level`: at `-O 0` WebAssembly takes
+/// MIR as lowered, the reference the rest is compared against; otherwise it
+/// takes what native code compiles.
+fn start_capture(engine: Engine, level: compiler::OptLevel) {
+    // WebAssembly takes calls of up to two result words.
+    compiler::native_mir::set_wide_twins(engine == Engine::Native);
+    if engine == Engine::Wasm && level == compiler::OptLevel::None {
+        compiler::native_mir::start_raw_capture();
+    } else {
+        compiler::native_mir::start_native_capture();
     }
 }
 
@@ -1107,7 +1083,7 @@ pub(crate) fn compile_test_file(
     // compile_fail fixtures must reject via Ok(Err(_)), not panic.
     let native = !expect_compile_fail;
     if native {
-        options.engine.start_capture(options.opt_level);
+        start_capture(options.engine, options.opt_level);
     }
     let budgets = match header.as_deref().map(declared_spill_budgets) {
         Some(Ok(b)) if native && spill_budgets_apply(options) => b,
@@ -1370,7 +1346,7 @@ fn doc_case(run: &Run<'_>, path: &Path, name: String, line: usize, mode: Example
     let diagnostics = Captured::default();
     let mut pipeline = run_pipeline(run.config, options, Box::new(diagnostics.clone()));
     pipeline.set_file_text(entry.clone(), program);
-    options.engine.start_capture(options.opt_level);
+    start_capture(options.engine, options.opt_level);
     let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         pipeline.compile_src_from_file(&entry.display().to_string())
     }));
