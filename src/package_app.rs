@@ -101,24 +101,20 @@ pub(crate) struct AotInputs {
     pub entry: coil_native::AotEntryPoints,
 }
 
-/// The [`AotInputs`] of the program `pipeline` compiled, for `link`.
+/// Where an executable or code in a process finds each C function a
+/// program declares: the `linked`, `all_linked` and `opened` of
+/// [`AotInputs`].
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn aot_inputs(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, program: &ArchivedProgram) -> Result<AotInputs, String> {
-    // The linked package carries only data. Check the code against its
-    // selected strategy here, while the hook bodies are still available.
-    let mut expected = compiler::macros::memory_hooks(pipeline.memory());
-    let mut hooks = bodies.iter().map(|b| b.name.as_str()).filter(|name| compiler::macros::is_count_hook(name)).collect::<Vec<_>>();
-    hooks.sort_unstable();
-    expected.sort_unstable();
-    if hooks != expected {
-        return Err("native count hooks disagree with the selected memory strategy".into());
-    }
-    let debug = pipeline.program_debug_full();
-    let mut pcs: std::collections::HashMap<String, u32> = debug.fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
-    if bodies.iter().any(|b| b.name == coil_native::START_NAME) {
-        pcs.insert(coil_native::START_NAME.to_string(), start_id(bodies));
-    }
-    let externs = pipeline.extern_symbols();
+struct Libraries {
+    linked: Vec<(String, String)>,
+    all_linked: bool,
+    opened: Vec<(String, String)>,
+}
+
+/// The [`Libraries`] of the C functions `externs` (library, symbol) for
+/// `link`.
+#[cfg(not(target_family = "wasm"))]
+fn libraries(externs: Vec<(String, String)>, link: &LinkInputs) -> Libraries {
     let declared = externs.len();
     let library = |lib: &str| common::system_library(lib).or_else(|| common::system_library(&machine::dload_request_stem(lib)));
     // Code that a process maps calls into libraries that process opens.
@@ -139,6 +135,34 @@ pub(crate) fn aot_inputs(pipeline: &Pipeline, bodies: &[compiler::native_mir::Na
             (system || opens(&lib) || link.statics.iter().any(|s| s.stem == stem) || link.shared.iter().any(|s| s.stem == stem)).then_some((stem, sym))
         })
         .collect();
+    let all_linked = linked.len() == declared;
+    Libraries { linked, all_linked, opened }
+}
+
+/// Whether a strategy's `hooks` hand out the program's buffers.
+#[cfg(not(target_family = "wasm"))]
+fn has_byte_hooks(hooks: &[&str]) -> bool {
+    hooks.iter().any(|h| h.ends_with("::alloc_bytes"))
+}
+
+/// The [`AotInputs`] of the program `pipeline` compiled, for `link`.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn aot_inputs(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, program: &ArchivedProgram) -> Result<AotInputs, String> {
+    // The linked package carries only data. Check the code against its
+    // selected strategy here, while the hook bodies are still available.
+    let mut expected = compiler::macros::memory_hooks(pipeline.memory());
+    let mut hooks = bodies.iter().map(|b| b.name.as_str()).filter(|name| compiler::macros::is_count_hook(name)).collect::<Vec<_>>();
+    hooks.sort_unstable();
+    expected.sort_unstable();
+    if hooks != expected {
+        return Err("native count hooks disagree with the selected memory strategy".into());
+    }
+    let debug = pipeline.program_debug_full();
+    let mut pcs: std::collections::HashMap<String, u32> = debug.fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
+    if bodies.iter().any(|b| b.name == coil_native::START_NAME) {
+        pcs.insert(coil_native::START_NAME.to_string(), start_id(bodies));
+    }
+    let Libraries { linked, all_linked, opened } = libraries(pipeline.extern_symbols(), link);
     for s in &link.statics {
         if !linked.iter().any(|(stem, _)| *stem == s.stem) {
             eprintln!("warning: `--link-static {}`: no `extern \"{}\"` block declares a function", s.path.display(), s.stem);
@@ -155,7 +179,7 @@ pub(crate) fn aot_inputs(pipeline: &Pipeline, bodies: &[compiler::native_mir::Na
         target_cpu: link.target_cpu.clone(),
         target: link.target.backend_triple(),
         coil_runtime: link.runtime == RuntimeKind::Coil,
-        byte_hooks: pipeline.strategy_overrides().iter().any(|h| h.ends_with("::alloc_bytes")),
+        byte_hooks: has_byte_hooks(pipeline.strategy_overrides()),
         memory_options: pipeline.memory_options(),
         strings: if link.runtime == RuntimeKind::Coil { program.strings.clone() } else { Vec::new() },
         structs: if link.runtime == RuntimeKind::Coil { pipeline.archived_struct_layouts() } else { Vec::new() },
@@ -174,7 +198,6 @@ pub(crate) fn aot_inputs(pipeline: &Pipeline, bodies: &[compiler::native_mir::Na
             debug
         }),
     };
-    let all_linked = linked.len() == declared;
     Ok(AotInputs { pcs, linked, all_linked, opened, entry })
 }
 
@@ -204,7 +227,7 @@ fn aot_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], 
 #[cfg(not(target_family = "wasm"))]
 fn runner_image(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, flags: u32, program: &ArchivedProgram) -> Vec<u8> {
     let (bodies, data) = with_native_start(pipeline, bodies, program);
-    note_unused_hooks(pipeline);
+    note_unused_hooks(pipeline.strategy_overrides());
     match compiled_image(pipeline, &bodies, link, flags, &data) {
         Ok(image) => image,
         Err(e) => {
@@ -414,7 +437,7 @@ fn link_aot_executable(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
 /// why the program cannot have it.
 #[cfg(not(target_family = "wasm"))]
 fn coil_runtime_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8], program: &ArchivedProgram) -> Result<coil_native::AotObject, String> {
-    note_unused_hooks(pipeline);
+    note_unused_hooks(pipeline.strategy_overrides());
     let all = with_coil_runtime(bodies, link, pipeline.memory(), pipeline.strategy_overrides())?;
     let bodies = &all[..];
     let object = aot_object(pipeline, bodies, link, package, program)?;
@@ -426,8 +449,7 @@ fn coil_runtime_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
 
 /// Say which of the strategy's hooks the runtime written in Coil never calls.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn note_unused_hooks(pipeline: &Pipeline) {
-    let hooks = pipeline.strategy_overrides();
+pub(crate) fn note_unused_hooks(hooks: &[&str]) {
     let none: Vec<String> = hooks.iter().filter(|h| !compiler::macros::RT_HOOKS.iter().any(|(name, _)| h.rsplit("::").next() == Some(name))).map(|h| format!("`{h}`")).collect();
     if !none.is_empty() {
         eprintln!("note: the Coil runtime never calls the strategy's {}: its heap has no old space and gives no pages back", none.join(", "));

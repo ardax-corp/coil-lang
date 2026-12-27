@@ -8,6 +8,13 @@ other: there are no legacy decoders. The format of the MIR section has a version
 its own, `FORMAT` in `compiler/src/mir/archive.rs` (35 today; a reader takes
 35 only and refuses any other).
 
+## Major 11
+
+Minor 0 adds `externs` and `strategy_hooks` to the archive's record: the
+library and symbol of each C function the program declares, and the hooks
+its own memory strategy brings, with which `coil run` runs the archive on
+the runtime written in Coil.
+
 ## Major 10
 
 Minor 0 adds `host_code` to the archive's record: the code of a program

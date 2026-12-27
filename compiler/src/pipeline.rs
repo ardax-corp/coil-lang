@@ -2581,6 +2581,8 @@ impl Pipeline {
             memory_options: self.memory_options,
             strategy_type: self.registered_strategy.as_ref().map(|(ty, _)| ty.clone()).unwrap_or_else(|| format!("mem::{}", self.memory.type_name())),
             host_code: Vec::new(),
+            externs: self.extern_symbols(),
+            strategy_hooks: self.strategy_overrides.iter().map(|h| h.to_string()).collect(),
         };
         program.set_debug(debug, self.debug_level());
         program

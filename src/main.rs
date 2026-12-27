@@ -762,9 +762,9 @@ fn cmd_run(pipeline: &mut Pipeline, archive: &str, coil_argv: Option<Vec<String>
     if let Some(argv) = coil_argv {
         let key = code_cache_on().then(|| std::fs::read(archive).ok().and_then(|bytes| code_cache::coil_key(&bytes))).flatten();
         if let Some(key) = &key {
-            package_app::jit::run_cached(pipeline, "", key, &argv, &[]);
+            package_app::jit::run_cached(pipeline, archive, key, &argv, &[]);
         }
-        package_app::jit::run_archive(pipeline, &loaded, decoded.0, decoded.1, &argv, key);
+        package_app::jit::run_archive(pipeline, archive, &loaded, decoded.0, decoded.1, &argv, key);
     }
     #[cfg(target_family = "wasm")]
     let _ = coil_argv;

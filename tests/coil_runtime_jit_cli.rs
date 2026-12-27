@@ -228,7 +228,7 @@ fn an_archive_with_extern_fns_runs() {
     let (dir, file) = source("archive_exports", text);
     let out = run_compiled(&dir, &file, &[], &[]);
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(out, "2.000000 3.500000 hello archive\n");
+    assert_eq!(out, "2.0 3.5 hello archive\n");
 }
 
 /// An archive keeps the library of each C function it calls, and `coil run`

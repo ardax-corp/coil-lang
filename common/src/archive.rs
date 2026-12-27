@@ -13,7 +13,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 use crate::debug::{DebugLine, ProgramDebug, SpanLoc};
 
 /// Archive ABI major. Bump (and reset minor to 0) on incompatible layout/opcode changes.
-pub const ARCHIVE_MAJOR: u16 = 10;
+pub const ARCHIVE_MAJOR: u16 = 11;
 
 /// Archive minor. Bump on an additive change to the format.
 pub const ARCHIVE_MINOR: u16 = 0;
@@ -528,6 +528,12 @@ pub struct ArchivedProgram {
     /// (docs/internals/embedding.md, phase 4). The bytes are
     /// `coil_native::coil_image`'s, opaque to this crate. Empty: none.
     pub host_code: Vec<u8>,
+    /// Each C function the program's `extern` blocks declare: its library's
+    /// name in the program, then its symbol.
+    pub externs: Vec<(String, String)>,
+    /// The hooks the strategy [`Self::strategy_type`] brings, by the
+    /// qualified names of the ones they replace. Empty: the built-in ones.
+    pub strategy_hooks: Vec<String>,
 }
 
 /// An `extern fn` as an archive keeps it ([`crate::ExportedFn`]).
@@ -707,6 +713,8 @@ mod tests {
             memory_options: Default::default(),
             strategy_type: "mem::Counting".into(),
             host_code: Vec::new(),
+            externs: Vec::new(),
+            strategy_hooks: Vec::new(),
         };
         rkyv::to_bytes::<rkyv::rancor::Error>(&p).unwrap().to_vec()
     }
