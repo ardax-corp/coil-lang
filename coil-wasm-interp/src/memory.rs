@@ -128,7 +128,8 @@ mod give {
 
     pub fn zeroed(n: usize) -> Option<*mut u8> {
         let mut kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(i) = kept.iter().position(|k| k.1 >= n) {
+        let fits = |(i, k): (usize, &(usize, usize))| (k.1 >= n).then_some((k.1, i));
+        if let Some((_, i)) = kept.iter().enumerate().filter_map(fits).min() {
             return Some(kept.swap_remove(i).0 as *mut u8);
         }
         let was = core::arch::wasm32::memory_grow(0, n.div_ceil(PAGE));

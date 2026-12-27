@@ -85,12 +85,19 @@ impl Program {
 }
 
 /// The region of an evaluator's heap: address space, of which it uses what
-/// the evaluation needs. Windows counts it against what the system has.
-const REGION: u64 = if cfg!(windows) { 256 << 20 } else { 1 << 30 };
+/// the evaluation needs. Windows counts it against what the system has, and
+/// a `coil` built for wasm has 4 GiB of it for everything.
+const REGION: u64 = if cfg!(target_family = "wasm") {
+    128 << 20
+} else if cfg!(windows) {
+    256 << 20
+} else {
+    1 << 30
+};
 
 /// What there is room for besides it: strings, arrays and the runtime's
 /// tables. Past it the memory moves as it grows.
-const REST: u64 = 128 << 20;
+const REST: u64 = if cfg!(target_family = "wasm") { 8 << 20 } else { 128 << 20 };
 
 /// How a call failed.
 pub enum Failure {
