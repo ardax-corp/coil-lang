@@ -1,0 +1,143 @@
+# The C functions an object of the runtime written in Coil imports, by
+# group (#3518; scripts/platform/runtime_imports.py checks the list).
+#
+# `core` groups are what every program needs: the platform table a port
+# implements (#3518 step 3) stands in for them. `optional` groups are what
+# a platform may not have: for an OS the runtime does not know they answer
+# "unsupported" (#3518 step 2). `helpers` come from a compiler's own
+# library (compiler-rt, libgcc, a freestanding libc), not from the OS.
+#
+# A new import fails the check: add it to the group it belongs to.
+
+[memory core]
+calloc
+free
+madvise
+malloc
+mmap
+mprotect
+munmap
+realloc
+sysconf
+
+[threads core]
+pthread_attr_destroy
+pthread_attr_getstack
+pthread_attr_init
+pthread_attr_setdetachstate
+pthread_attr_setstack
+pthread_attr_setstacksize
+pthread_cond_broadcast
+pthread_cond_destroy
+pthread_cond_init
+pthread_cond_signal
+pthread_cond_timedwait
+pthread_cond_wait
+pthread_create
+pthread_getattr_np
+pthread_getspecific
+pthread_join
+pthread_key_create
+pthread_key_delete
+pthread_mutex_destroy
+pthread_mutex_init
+pthread_mutex_lock
+pthread_mutex_unlock
+pthread_self
+pthread_setspecific
+sched_yield
+
+[time core]
+clock_gettime
+nanosleep
+
+[output-and-exit core]
+__errno_location
+abort
+atexit
+exit
+write
+
+[random core]
+getentropy
+
+[helpers]
+fmod
+memcmp
+memcpy
+memmem
+memmove
+memset
+pow
+strcmp
+
+[files optional]
+chdir
+close
+closedir
+fchmod
+fcntl
+getcwd
+mkdir
+open
+opendir
+pipe
+read
+readdir
+readlink
+realpath
+rename
+rmdir
+statx
+symlink
+unlink
+
+[sockets optional]
+accept
+bind
+connect
+freeaddrinfo
+getaddrinfo
+getpeername
+getsockname
+getsockopt
+inet_ntop
+inet_pton
+listen
+poll
+recvfrom
+send
+sendto
+setsockopt
+shutdown
+socket
+
+[processes-and-signals optional]
+kill
+posix_spawn
+posix_spawn_file_actions_addchdir_np
+posix_spawn_file_actions_adddup2
+posix_spawn_file_actions_addopen
+posix_spawn_file_actions_destroy
+posix_spawn_file_actions_init
+posix_spawnattr_destroy
+posix_spawnattr_init
+posix_spawnattr_setflags
+posix_spawnattr_setpgroup
+posix_spawnattr_setsigdefault
+posix_spawnattr_setsigmask
+pthread_kill
+pthread_sigmask
+sigaction
+waitid
+waitpid
+
+[terminal-and-environment optional]
+environ
+getenv
+ioctl
+isatty
+setenv
+tcgetattr
+tcsetattr
+unsetenv

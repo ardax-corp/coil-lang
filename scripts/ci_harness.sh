@@ -161,6 +161,9 @@ if [ "$variant" = native ]; then
     ls -l "target/native-hello/hello-$runtime" || status=1
   done
   python3 scripts/native_inventory.py target/native-inventory.tsv --max refused=0 --max failed=0 || status=1
+  # Every C function the runtime written in Coil imports is in a group of
+  # scripts/platform/runtime_imports.txt (#3518).
+  python3 scripts/platform/runtime_imports.py harness-bin/coil --check || status=1
 fi
 
 # The examples in the builtin doc stubs (compiler/src/builtin_docs/) and the
