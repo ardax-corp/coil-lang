@@ -55,6 +55,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 
@@ -286,14 +287,30 @@ ANDROID_PRIVATE_NODES = {"LIBC_PRIVATE", "LIBC_PLATFORM", "LIBC_DEPRECATED"}
 ANDROID_NOT_NDK = {"platform-only", "apex", "systemapi", "llndk"}
 
 
+def download(url: str, tries: int = 6) -> bytes:
+    """The bytes at `url`. A server's 5xx (or 429) and a lost connection
+    pass: up to `tries` tries, 2 s apart and then twice as long each time."""
+    for left in reversed(range(tries)):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as r:
+                return r.read()
+        except OSError as e:
+            code = getattr(e, "code", None)
+            if left == 0 or (code is not None and code < 500 and code != 429):
+                raise
+            wait = 2 ** (tries - left)
+            print(f"{url}: {e}; trying again in {wait} s", file=sys.stderr)
+            time.sleep(wait)
+    raise AssertionError("no tries")
+
+
 def bionic_map(lib: str, cache: Path | None) -> str:
     path, sha = BIONIC_MAPS[lib]
     if cache is not None and (cache / Path(path).name).is_file():
         data = (cache / Path(path).name).read_bytes()
     else:
         url = f"https://raw.githubusercontent.com/aosp-mirror/platform_bionic/{BIONIC_TAG}/{path}"
-        with urllib.request.urlopen(url, timeout=60) as r:
-            data = r.read()
+        data = download(url)
     if hashlib.sha256(data).hexdigest() != sha:
         sys.exit(f"error: {path} of {BIONIC_TAG} does not have the pinned hash")
     return data.decode()
