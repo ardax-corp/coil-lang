@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 
 use common::{ARCHIVE_VERSION, ArchiveDecodeError, ArchivedArchivedProgram, ProgramDebug, decode_archived_program, format_archive_version};
-use machine::DloadGate;
+
+pub mod libraries;
 
 #[cfg(not(target_family = "wasm"))]
 mod embedded;
@@ -100,56 +101,6 @@ pub fn try_load_archive(path: &str) -> Result<LoadedArchive, LoadErr> {
     let mut buffer = Vec::with_capacity(1024);
     f.read_to_end(&mut buffer).map_err(|_| LoadErr::Corrupt)?;
     load_archive_bytes(&buffer)
-}
-
-pub fn execute_archived_program(
-    loaded: &LoadedArchive,
-    entry: Option<&Path>,
-    ffi_search_paths: Vec<PathBuf>,
-    dload_gate: Option<DloadGate>,
-    host_natives: Vec<std::sync::Arc<dyn machine::NativeFn>>,
-    ffi: Option<machine::native::MachineHostFn>,
-) -> bool {
-    let (program, start) = program_start(loaded, entry, ffi_search_paths, dload_gate, host_natives, ffi);
-    if let Some(panicked) = machine::run_natively(program, start) {
-        return panicked;
-    }
-    eprintln!("coil: this archive's code does not cover the program");
-    true
-}
-
-/// What the driver takes to run `loaded`: the program and how it starts.
-fn program_start(
-    loaded: &LoadedArchive,
-    entry: Option<&Path>,
-    ffi_search_paths: Vec<PathBuf>,
-    dload_gate: Option<DloadGate>,
-    host_natives: Vec<std::sync::Arc<dyn machine::NativeFn>>,
-    ffi: Option<machine::native::MachineHostFn>,
-) -> (std::sync::Arc<machine::ThreadProgram>, machine::NativeStart) {
-    let base_dir = entry.and_then(|p| p.parent()).map(PathBuf::from);
-    let program = std::sync::Arc::new(machine::ThreadProgram {
-        startup: std::sync::Arc::new(loaded.startup.clone()),
-        main: loaded.main,
-        constants: std::sync::Arc::new(loaded.constants.clone()),
-        strings: std::sync::Arc::new(loaded.strings.clone()),
-        static_slot_count: loaded.static_slots,
-        debug: loaded.debug.clone(),
-        class_word_kinds: machine::class_kind_table(&loaded.class_word_kinds),
-        static_word_kinds: std::sync::Arc::new(loaded.static_word_kinds.clone()),
-        memory: loaded.memory,
-        memory_options: loaded.memory_options,
-    });
-    let start = machine::NativeStart {
-        base_dir,
-        ffi_search_paths,
-        dload_gate,
-        struct_layouts: loaded.struct_layouts.iter().map(machine::CStructLayout::from_archive).collect(),
-        shared_print: None,
-        host_natives,
-        ffi,
-    };
-    (program, start)
 }
 
 /// The code in the `.ccoil` at `path` for a host application that loads it

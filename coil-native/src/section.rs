@@ -10,7 +10,6 @@ pub use compiler::native_mir::archive::{decode, encode};
 mod tests {
     use super::*;
     use compiler::native_mir::{BlockId, Label, NativeBody, MirBinOp, MirBlock, MirConst, MirFunc, MirInst, MirTy, Terminator, ValueId};
-    use machine::native::{NATIVE_STACK_BUDGET, NativeCtx};
 
     /// `fn f(int a, int b) -> int { return a + b * 2; }`
     fn body() -> NativeBody {
@@ -29,7 +28,7 @@ mod tests {
     }
 
     #[test]
-    fn section_round_trips_and_runs() {
+    fn section_round_trips() {
         let pcs = HashMap::from([("f".to_string(), 42u32)]);
         let bytes = encode(&[body()], &pcs, &[]);
         let (bodies, back_pcs) = decode(&bytes).expect("decode");
@@ -38,18 +37,6 @@ mod tests {
         assert_eq!(bodies[0].entry, Some(Label(7)));
         assert_eq!(bodies[0].mir.blocks, body().mir.blocks);
         assert_eq!(bodies[0].mir.params, body().mir.params);
-
-        let program = crate::jit(&bodies, &back_pcs).expect("jit");
-        // The strategy's allocation entry comes last.
-        assert_eq!(program.entries.iter().filter(|e| !machine::native::is_strategy_pc(e.pc)).count(), 1);
-        assert_eq!(program.entries[0].pc, 42);
-        let mut ctx = NativeCtx::new(0);
-        let marker = 0u8;
-        ctx.stack_limit = (std::ptr::addr_of!(marker) as u64).saturating_sub(NATIVE_STACK_BUDGET);
-        let args = [5u64, 10];
-        // SAFETY: compiled for two argument words.
-        let out = unsafe { (program.entries[0].entry)(&mut ctx, args.as_ptr()) };
-        assert_eq!((ctx.bail, out), (0, 25));
     }
 
     #[test]

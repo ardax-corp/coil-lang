@@ -631,8 +631,6 @@ fn run_dissect_in_process() -> ! {
 
 fn main() {
     comptime::install();
-    #[cfg(not(target_family = "wasm"))]
-    coil_native::install_call_stubs();
     let raw_args: Vec<String> = std::env::args().collect();
     let cli = match parse_args(&raw_args) {
         Ok(c) => c,
@@ -658,7 +656,6 @@ fn main() {
         exit(0);
     }
     if let Command::Targets { json, build_id, write_runtime } = &cli.command {
-        #[cfg(not(target_family = "wasm"))]
         if let Some(out) = write_runtime {
             exit(match package_app::write_carried_runtime(out) {
                 Ok(()) => 0,
@@ -668,8 +665,6 @@ fn main() {
                 }
             });
         }
-        #[cfg(target_family = "wasm")]
-        let _ = write_runtime;
         exit(target::cmd_targets(*json, *build_id));
     }
     if let Command::Completions { shell, spec } = &cli.command {
@@ -684,6 +679,9 @@ fn main() {
             fail_and_exit(&mut pipeline, ErrorCode::InvalidCliFlags, msg);
         }
     };
+
+    #[cfg(target_family = "wasm")]
+    coil_runtime::prepare_inside();
 
     let cache_options = cache_options(&cli);
     // The program is WebAssembly's from its compile on.

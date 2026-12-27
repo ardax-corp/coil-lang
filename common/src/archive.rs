@@ -161,7 +161,7 @@ const KINDS_FROM_CALL_TAG: u64 = 1 << 62;
 /// A generic function value's captured word (`MakePolyFnCapture`) after
 /// its `kinds` word (#2506, #2621): set bit `to` of that word when the
 /// call's word has bit `from` and counts `n` type variables. The runtime
-/// (`machine::apply`) applies it and passes no word for it.
+/// applies it and passes no word for it.
 pub const fn kinds_from_call(n: u32, to: u32, from: u32) -> u64 {
     KINDS_FROM_CALL_TAG | (n as u64) << 12 | (to as u64) << 6 | from as u64
 }

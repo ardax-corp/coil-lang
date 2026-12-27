@@ -7,6 +7,5 @@ description = "The runtime written in Coil, as the backends take it: its bodies,
 [dependencies]
 compiler = { path = "../compiler", default-features = false }
 common = { path = "../common" }
-machine = { path = "../machine", default-features = false }
 coil-build-id = { path = "../coil-build-id" }
 sha2 = "0.10"

@@ -134,7 +134,7 @@ impl Evaluator {
         let ctx = out.ctx();
         out.runtime("coil_rt::wasi_start", &[ctx]).map_err(|trap| format!("the runtime does not start: {trap:?} {}", out.printed.text()))?;
         out.base = out.instance.save(out.unused());
-        let field = |which| out.view().u64(ctx + machine::layout_value(which) as u64);
+        let field = |which| out.view().u64(ctx + common::rt_layout::layout_value(which) as u64);
         let (table, n) = (field(common::memory_layout::CTX_STRING_CACHE), field(common::memory_layout::CTX_STRINGS_LEN));
         out.literals = out.view().words(table, n).into_iter().collect();
         Ok(out)
@@ -227,7 +227,7 @@ impl Evaluator {
             ))
         };
         match out {
-            Ok(_) if self.view().u64(ctx + machine::native::NATIVE_CTX_BAIL as u64) != 0 => {
+            Ok(_) if self.view().u64(ctx + common::rt_layout::NATIVE_CTX_BAIL as u64) != 0 => {
                 self.gate.stop_clock();
                 // Its report, and the pads it left.
                 let texts = self.program.inside.texts.into();

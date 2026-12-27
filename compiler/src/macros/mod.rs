@@ -179,7 +179,7 @@ fn with_layout(src: &str) -> String {
     src
 }
 
-/// Shared with the machine build's nursery and counted release tables.
+/// The choice of a counted string release's inline row.
 #[doc(hidden)]
 pub const STRING_RELEASE_SOURCE: &str = include_str!("../mir/string_release.coil");
 
@@ -280,7 +280,7 @@ fn plain_source() -> &'static str {
         }
         // `layout(which)` is a constant of the build, so an entry read by a
         // number only the program knows takes a function of them all; an
-        // unknown one is -1, as `machine::layout_value` says.
+        // unknown one is -1, as `common::rt_layout::layout_value` says.
         src.push_str("\n#[no_alloc]\nfn layout_value(int i) -> int {\n");
         for k in 0..common::memory_layout::ENTRIES {
             src.push_str(&format!("    if i == {k} {{ return layout({k}); }}\n"));

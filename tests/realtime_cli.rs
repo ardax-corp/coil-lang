@@ -1,4 +1,4 @@
-//! `#[realtime]` (machine/src/realtime.rs): from a function's second call on
+//! `#[realtime]`: from a function's second call on
 //! a thread, the runtime reports on stderr, once per function and kind,
 //! what a call did that a realtime function should not (allocate, free,
 //! grow an array, block). A function that does none of it says nothing.

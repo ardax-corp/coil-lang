@@ -168,7 +168,7 @@ jobs:
       - name: Build release binaries
         if: runner.os != 'Windows' && env.LIBC != 'musl'
         # Separate invocations: a workspace-wide build unifies helper-only
-        # `machine` features (`debugger`) into `coil`.
+        # `compiler` features (`dissect`) into `coil`.
         run: |
           cargo build --release -p coil
           cargo build --release -p coil-embed

@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use coil_native::CoilJit;
 use coil_native::stops::{EVENT_OP, NOT_BOUND};
 use common::{DEBUG_KINDS, DEBUG_OBJECT_WORDS, DEBUG_TASK_WORDS, MemoryStrategy, Value, memory_layout as layout};
-use machine::layout_value;
+use common::rt_layout::layout_value;
 
 use crate::control::{DebugController, StopReason};
 
@@ -298,8 +298,8 @@ impl Run {
     /// follows. The end of a cancelled task or a dropped generator unwinds
     /// too, and is no panic.
     fn panicking(&self, ctx: u64, code: u64) {
-        use machine::native::{TRAP_CLOSE, TRAP_PANICKED, TRAP_PARKED};
-        if matches!(code, TRAP_PANICKED | TRAP_CLOSE | TRAP_PARKED) {
+        use common::rt_layout::TRAP_CLOSE;
+        if code == TRAP_CLOSE {
             return;
         }
         let code = match code == layout_value(layout::TRAP_HELPER) as u64 {
@@ -307,10 +307,10 @@ impl Run {
             true => unsafe { read::<u64>(ctx, layout::CTX_TRAP) },
             false => code,
         };
-        if matches!(code, TRAP_CLOSE | TRAP_PARKED) {
+        if code == TRAP_CLOSE {
             return;
         }
-        let message = machine::native::trap_message(code).map(str::to_string).unwrap_or_else(|| {
+        let message = common::rt_layout::trap_message(code).map(str::to_string).unwrap_or_else(|| {
             // SAFETY: as above; its message is a string object or 0.
             match unsafe { (self.rt.message)(ctx) } {
                 0 => String::new(),

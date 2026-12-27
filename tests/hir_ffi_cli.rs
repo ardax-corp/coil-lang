@@ -95,7 +95,7 @@ fn hir_lowers_and_runs_ffi_calls() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
 
-    let so = tmp.join(machine::platform_shared_lib_filename("sum"));
+    let so = tmp.join(coil_cli::libraries::platform_shared_lib_filename("sum"));
     let mut cc = Command::new("cc");
     #[cfg(target_os = "macos")]
     {
@@ -426,7 +426,7 @@ fn extern_byte_buffer_params() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
 
-    let so = tmp.join(machine::platform_shared_lib_filename("sum"));
+    let so = tmp.join(coil_cli::libraries::platform_shared_lib_filename("sum"));
     let mut cc = Command::new("cc");
     #[cfg(target_os = "macos")]
     {
@@ -618,7 +618,7 @@ fn extern_owned_string_results() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
 
-    let so = tmp.join(machine::platform_shared_lib_filename("sum"));
+    let so = tmp.join(coil_cli::libraries::platform_shared_lib_filename("sum"));
     let mut cc = Command::new("cc");
     #[cfg(target_os = "macos")]
     {
@@ -685,7 +685,7 @@ fn extern_symbol_attribute_binds_one_c_function_twice() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
 
-    let so = tmp.join(machine::platform_shared_lib_filename("sum"));
+    let so = tmp.join(coil_cli::libraries::platform_shared_lib_filename("sum"));
     let mut cc = Command::new("cc");
     #[cfg(target_os = "macos")]
     {
@@ -742,7 +742,7 @@ fn extern_callback_named_in_a_module() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(tmp.join("lib/cbmod")).unwrap();
 
-    let so = tmp.join(machine::platform_shared_lib_filename("sum"));
+    let so = tmp.join(coil_cli::libraries::platform_shared_lib_filename("sum"));
     let mut cc = Command::new("cc");
     #[cfg(target_os = "macos")]
     {
@@ -820,7 +820,7 @@ fn callback_program_buffers_and_structs() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
 
-    let so = tmp.join(machine::platform_shared_lib_filename("sum"));
+    let so = tmp.join(coil_cli::libraries::platform_shared_lib_filename("sum"));
     let mut cc = Command::new("cc");
     #[cfg(target_os = "macos")]
     {
@@ -907,7 +907,7 @@ fn callback_eight_params_and_float32() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
 
-    let so = tmp.join(machine::platform_shared_lib_filename("sum"));
+    let so = tmp.join(coil_cli::libraries::platform_shared_lib_filename("sum"));
     let mut cc = Command::new("cc");
     #[cfg(target_os = "macos")]
     {
@@ -977,7 +977,7 @@ fn closure_callbacks_through_userdata() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
 
-    let so = tmp.join(machine::platform_shared_lib_filename("sum"));
+    let so = tmp.join(coil_cli::libraries::platform_shared_lib_filename("sum"));
     let mut cc = Command::new("cc");
     #[cfg(target_os = "macos")]
     {
@@ -1058,7 +1058,7 @@ fn foreign_thread_callbacks() {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
 
-    let so = tmp.join(machine::platform_shared_lib_filename("fthread"));
+    let so = tmp.join(coil_cli::libraries::platform_shared_lib_filename("fthread"));
     let mut cc = Command::new("cc");
     #[cfg(target_os = "macos")]
     {

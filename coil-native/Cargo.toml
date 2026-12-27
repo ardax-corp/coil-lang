@@ -2,15 +2,14 @@
 name = "coil-native"
 version = "0.1.0"
 edition = "2024"
-description = "Native code for Coil: MIR to Cranelift (JIT now, AOT objects later)"
+description = "Native code for Coil: MIR to Cranelift (JIT and AOT objects)"
 
 [dependencies]
 compiler = { path = "../compiler", default-features = false }
 common = { path = "../common" }
-machine = { path = "../machine", default-features = false }
 coil-runtime = { path = "../coil-runtime" }
 
-# No native code on wasm (the playground runs the MIR interpreter): the crate
+# No native code on wasm (it runs the wasm of coil-wasm): the crate
 # is empty there.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 sha2 = "0.10"

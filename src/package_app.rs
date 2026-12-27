@@ -12,7 +12,7 @@ use common::{
     NativeLock, NativeLockEntry, ARCHIVE_VERSION, PACKAGE_FLAG_USES_FFI,
 };
 use compiler::Pipeline;
-use machine::platform_shared_lib_filename;
+use coil_cli::libraries::platform_shared_lib_filename;
 use reporting::ErrorCode;
 use sha2::{Digest, Sha256};
 
@@ -28,8 +28,7 @@ use crate::target::Target;
 #[cfg(not(target_family = "wasm"))]
 use crate::target::Kit;
 
-/// Write the runtime this `coil` can carry ([`coil_runtime::write_carried`]).
-#[cfg(not(target_family = "wasm"))]
+/// Write the runtimes this `coil` can carry ([`coil_runtime::write_carried`]).
 pub fn write_carried_runtime(out: &Path) -> Result<(), String> {
     coil_runtime::write_carried(Target::host().ok_or("this host has no native target")?.runtime(), out)
 }
@@ -73,7 +72,7 @@ struct Libraries {
 #[cfg(not(target_family = "wasm"))]
 fn libraries(externs: Vec<(String, String)>, link: &LinkInputs) -> Libraries {
     let declared = externs.len();
-    let library = |lib: &str| common::system_library(lib).or_else(|| common::system_library(&machine::dload_request_stem(lib)));
+    let library = |lib: &str| common::system_library(lib).or_else(|| common::system_library(&coil_cli::libraries::dload_request_stem(lib)));
     // Code that a process maps calls into libraries that process opens.
     let opens = |lib: &str| !link.aot && match library(lib) {
         Some(common::SystemLibrary::C) => false,
@@ -84,7 +83,7 @@ fn libraries(externs: Vec<(String, String)>, link: &LinkInputs) -> Libraries {
     let linked: Vec<(String, String)> = externs
         .into_iter()
         .filter_map(|(lib, sym)| {
-            let stem = machine::dload_request_stem(&lib);
+            let stem = coil_cli::libraries::dload_request_stem(&lib);
             // `extern "c"`: every executable links the C library, so the
             // linker binds its functions like a linked library's; so are
             // the system libraries it links for the target.
@@ -241,7 +240,7 @@ fn runner_image(pipeline: &mut Pipeline, _: &[compiler::native_mir::NativeBody],
 /// when called on a system without it.
 fn links_system_library(target: Target, lib: &str) -> bool {
     use crate::target::Os;
-    let named = common::system_library(lib).or_else(|| common::system_library(&machine::dload_request_stem(lib)));
+    let named = common::system_library(lib).or_else(|| common::system_library(&coil_cli::libraries::dload_request_stem(lib)));
     match named {
         Some(common::SystemLibrary::C) => true,
         Some(common::SystemLibrary::WindowsDll(_)) => target.os == Os::Windows,
@@ -1376,7 +1375,7 @@ pub fn native_lock_from_ffi_natives(natives: &[FfiNative]) -> Result<NativeLock,
 fn package_wasm(pipeline: &mut Pipeline, program: &ArchivedProgram, bodies: &[compiler::native_mir::NativeBody], flags: u32, link: &LinkInputs, output: &str) {
     let triple = link.target.triple;
     let emscripten = triple == crate::package_wasm::EMSCRIPTEN;
-    if flags & PACKAGE_FLAG_USES_FFI != 0 && link.statics.is_empty() && (link.args.is_empty() || !emscripten) && !pipeline.extern_symbols().iter().any(|(stem, _)| machine::is_libc_alias(stem) || stem == "m") {
+    if flags & PACKAGE_FLAG_USES_FFI != 0 && link.statics.is_empty() && (link.args.is_empty() || !emscripten) && !pipeline.extern_symbols().iter().any(|(stem, _)| coil_cli::libraries::is_libc_alias(stem) || stem == "m") {
         eprintln!("note: this program uses FFI; on {triple} an FFI call fails unless `--link-static` links its library into the module{}", if emscripten { " (or a `--link-arg` names an Emscripten port, such as `-sUSE_SDL=3`)" } else { "" });
     }
     let wasm_coil::Packaged { module, script, compiled, runtime } = match wasm_coil::module(pipeline, bodies, program, link) {
@@ -1570,24 +1569,19 @@ pub fn cmd_package(
         );
     }
 
-    let base_dir = Path::new(filename)
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty());
     if check_native && uses_ffi && !target.is_host() {
         eprintln!("note: `--check-native` looks for libraries on this machine; skipped for `{target}`");
-    } else if check_native && uses_ffi {
-        let libs = libraries;
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if check_native && uses_ffi && target.is_host() {
+        let base_dir = Path::new(filename).parent().filter(|p| !p.as_os_str().is_empty());
         let gate = coil_host::pipeline_dload_gate(pipeline);
         let search = pipeline.ffi_search_path_bufs();
         // A library linked statically has no file to find on the target.
-        let linked = |name: &str| link.statics.iter().any(|l| l.stem == machine::dload_request_stem(name));
-        for name in libs.iter().filter(|n| !linked(n)) {
-            if let Err(e) = machine::resolve_library(name, base_dir, &search, &gate) {
-                fail_and_exit(
-                    pipeline,
-                    ErrorCode::IoError,
-                    format!("packaging check failed for `{name}`: {e}"),
-                );
+        let linked = |name: &str| link.statics.iter().any(|l| l.stem == coil_cli::libraries::dload_request_stem(name));
+        for name in libraries.iter().filter(|n| !linked(n)) {
+            if let Err(e) = coil_cli::libraries::resolve_library(name, base_dir, &search, &gate) {
+                fail_and_exit(pipeline, ErrorCode::IoError, format!("packaging check failed for `{name}`: {e}"));
             }
         }
     }

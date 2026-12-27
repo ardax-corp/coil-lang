@@ -5,7 +5,7 @@ use common::memory_layout as at;
 
 /// Offset or tag `which` of the runtime's object layout.
 fn layout(which: i64) -> u64 {
-    machine::layout_value(which) as u64
+    common::rt_layout::layout_value(which) as u64
 }
 
 /// An object's kind (its first byte; `KIND_*` in

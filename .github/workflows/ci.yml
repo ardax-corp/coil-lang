@@ -285,14 +285,6 @@ jobs:
           CARGO_PROFILE_RELEASE_PANIC=unwind \
             cargo test --release -p compiler --lib --no-run
 
-      - name: Release machine lib tests (#1686)
-        run: |
-          # Same profile as the step above, without debug_assertions.
-          CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8 \
-          CARGO_PROFILE_RELEASE_PANIC=unwind \
-            cargo test --release -p machine --lib
-
-
   # The `.coil` corpora under each compiler / engine setting and build mode
   # (scripts/ci_harness.sh says what each cell runs). One job per build
   # mode builds the harness binaries (scripts/ci_harness_build.sh) and runs
@@ -567,7 +559,7 @@ jobs:
   # release-binaries (COI-100/102): MSVC cannot link the MSYS2 libffi
   # package. The corpus-wide tests run on Windows in ci-extended.yml.
 
-  # `cfg(windows)` host code (machine io / fs / reactor / threads) is only
+  # `cfg(windows)` host code is only
   # linted here; then every corpus through `coil test`, built with the
   # `ci-debug` profile (debug assertions at opt-level 1, as the Linux debug
   # cell). One job, so the MSYS2 setup is paid once.

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use compiler::native_mir::{
     AllocCall, BlockId, Label, MirAllocKind, MirBinOp, MirCastKind, MirCmpOp, MirConst, MirFunc, MirInst, MirTy, MirUnaryOp, Terminator, ValueId, alloc_call, is_generator, is_tail_call_inst, ty_of, word_kind,
 };
-use machine::native::{NO_SITE, NOT_AN_ENUM, NativeSite, TRAP_HELPER, TRAP_OVERFLOW};
+use common::rt_layout::{NO_SITE, NOT_AN_ENUM, NativeSite, TRAP_HELPER, TRAP_OVERFLOW};
 
 use crate::cfg::{self, Cfg};
 use crate::enc::{self, Code};
@@ -99,6 +99,9 @@ pub const HELPERS: &[(&str, &[u8], &[u8])] = {
 /// Views a body drops one by one after a call ([`Lower::drop_views`]).
 const FEW_VIEWS: usize = 4;
 
+/// Image words `coil_native_inline_image` writes at most.
+const IMAGE_WORDS: usize = 8;
+
 /// The most code one body may have: V8 refuses a function of more than
 /// 7,654,321 bytes.
 const MAX_BODY_BYTES: usize = 6_000_000;
@@ -108,10 +111,6 @@ pub struct Env {
     /// Only built-in policies can use WASM's hard-coded nursery bump.
     pub custom_strategy: bool,
     pub helpers: HashMap<&'static str, u32>,
-    /// The module runs on the runtime written in Coil
-    /// (`crate::coil_rt`): no interpreter to fall back on and no parking,
-    /// and an entry takes its context and words as `i64`s.
-    pub coil_rt: bool,
     /// The module runs threads on a shared memory.
     pub threads: bool,
     /// The heap has a limit, which a loop looks at (`coil_rt::under_cap`):
@@ -160,20 +159,99 @@ pub struct Env {
     /// kind byte, a string's kind, its hash word and that word's
     /// `HASH_SET` bit.
     pub string: [u32; 4],
-    /// The host natives called straight, by id: their function indices
-    /// (`crate::direct_ok`).
-    pub direct: HashMap<u16, u32>,
     /// The module's `fold_mul` ([`fold_mul_body`]).
     pub fold_mul: u32,
-    /// The runtime's `machine::native::WASM32_LAYOUT`.
-    pub layout: [u32; machine::native::WASM_LAYOUT_LEN],
+    /// Where arrays and products keep their parts ([`lay`]).
+    pub layout: [u32; 19],
     pub depth: u32,
     pub sp: u32,
     /// Where the constant data compiled code reads is in memory.
     pub data_at: u32,
 }
 
+/// Where a module's own functions and globals are.
+pub struct Globals {
+    pub custom_strategy: bool,
+    pub fold_mul: u32,
+    pub depth: u32,
+    pub sp: u32,
+    pub data_at: u32,
+}
+
 impl Env {
+    /// The code of a program whose helpers are `helpers`, on the layout
+    /// every target has ([`common::rt_layout`]).
+    pub fn new(helpers: HashMap<&'static str, u32>, g: Globals) -> Self {
+        use common::rt_layout::*;
+        let (a, p) = (ARRAY_SLOTS, PRODUCT_SLOTS);
+        Self {
+            custom_strategy: g.custom_strategy,
+            threads: false,
+            capped: false,
+            traces: false,
+            used: Default::default(),
+            hosts: Default::default(),
+            externs: Default::default(),
+            hash_seed: NATIVE_CTX_HASH_SEED as u32,
+            string: [HEADER_KIND_OFFSET as u32, u32::from(KIND_STRING), STRING_SLOTS.hash_at, STRING_SLOTS.hash_set.trailing_zeros()],
+            fold_mul: g.fold_mul,
+            helpers,
+            ctx_bail: NATIVE_CTX_BAIL as u32,
+            ctx_ret_hi: NATIVE_CTX_RET_HI as u32,
+            ctx_gc_due: NATIVE_CTX_GC_DUE as u32,
+            ctx_statics: NATIVE_CTX_STATICS as u32,
+            ctx_statics_len: NATIVE_CTX_STATICS_LEN as u32,
+            ctx_heap: NATIVE_CTX_HEAP as u32,
+            heap_lo: HEAP_SLAB_LO_OFFSET as u32,
+            heap_hi: HEAP_SLAB_HI_OFFSET as u32,
+            header_count: HEADER_COUNT_OFFSET as u32,
+            unit_enums: HEAP_UNIT_ENUMS_OFFSET as u32,
+            header_flags: HEADER_FLAGS_OFFSET as u32,
+            alloc: [
+                NATIVE_CTX_ALLOC_COUNTS,
+                NATIVE_CTX_ALLOC_BUMPS,
+                COUNTS_INLINE_GATE,
+                COUNTS_FIN_WORDS,
+                COUNTS_FIN_LEN,
+                COUNTS_ALLOC_BYTES,
+                COUNTS_LIVE_COUNT,
+                BUMP_NEXT,
+                BUMP_END,
+                BUMP_FREE,
+                BUMP_FREE_LINK,
+                BUMP_BYTES,
+            ]
+            .map(|at| at as u32),
+            park: [NATIVE_CTX_PARK, NATIVE_CTX_PARKED, NATIVE_CTX_RESUME, NATIVE_CTX_RESUME_WORD, NATIVE_CTX_RESUME_HOW, NATIVE_CTX_GEN_HOMES, NATIVE_CTX_GEN_MASK].map(|at| at as u32),
+            ctx_calls: NATIVE_CTX_CALLS as u32,
+            ctx_yield_more: NATIVE_CTX_YIELD_MORE as u32,
+            layout: [
+                a.kind_at,
+                u32::from(a.kind),
+                a.data_at,
+                u32::from(a.words_tag),
+                a.ptr_at,
+                a.len_at,
+                a.cap_at,
+                a.refs_at,
+                p.kind_at,
+                u32::from(p.kind),
+                u32::from(p.enum_kind),
+                p.enum_tag_at,
+                p.storage_at,
+                u32::from(p.inline_tag),
+                p.inline_len_at,
+                p.inline_slots_at,
+                u32::from(p.spill_tag),
+                p.spill_ptr_at,
+                p.spill_len_at,
+            ],
+            depth: g.depth,
+            data_at: g.data_at,
+            sp: g.sp,
+        }
+    }
+
     /// Helper `name`'s function, noted as used.
     pub fn helper(&self, name: &str) -> u32 {
         if !self.used.borrow().contains(name) {
@@ -213,14 +291,7 @@ pub fn ret_words(f: &MirFunc) -> usize {
     if f.ret_hi_ty.is_some() { 2 } else { 1 }
 }
 
-/// Why `f` gets no wasm code, if it does not.
-pub fn refusal(f: &MirFunc) -> Option<String> {
-    refused(f, false)
-}
-
-/// [`refusal`], where `any_lane`s of a wide tuple compile, not only the
-/// shape the runtime's helpers are bound to ([`three_word_lane`]).
-fn refused(f: &MirFunc, any_lane: bool) -> Option<String> {
+fn refused(f: &MirFunc) -> Option<String> {
     if let Some(why) = f.emit_refusal {
         return Some(why.to_string());
     }
@@ -228,14 +299,14 @@ fn refused(f: &MirFunc, any_lane: bool) -> Option<String> {
         return Some("a generator returning two words".to_string());
     }
     if f.home_base.is_some() {
-        return Some("a cleanup pad (runs on the interpreter)".to_string());
+        return Some("a cleanup pad".to_string());
     }
     if !f.ret_more_tys.is_empty() {
         return Some("a result of more than two words".to_string());
     }
     for b in &f.blocks {
         for i in &b.insts {
-            if let Some(why) = inst_refusal(f, i, any_lane) {
+            if let Some(why) = inst_refusal(i) {
                 return Some(why);
             }
         }
@@ -251,9 +322,8 @@ fn refused(f: &MirFunc, any_lane: bool) -> Option<String> {
     None
 }
 
-/// [`refusal`] on the runtime written in Coil, where a generator's body
-/// parks its frame at a yield (`crate::park::plan_yields`).
-pub fn coil_rt_refusal(f: &MirFunc) -> Option<String> {
+/// Why `f` gets no wasm code, if it does not.
+pub fn refusal(f: &MirFunc) -> Option<String> {
     if f.home_base.is_some() {
         // A cleanup pad: its homes are the record the runtime keeps
         // (`coil_rt::defer`), whose address its entry passes in.
@@ -262,14 +332,14 @@ pub fn coil_rt_refusal(f: &MirFunc) -> Option<String> {
         }
         let mut f = f.clone();
         f.home_base = None;
-        return refused(&f, true);
+        return refused(&f);
     }
-    refused(f, true)
+    refused(f)
 }
 
-/// A cleanup pad on the runtime written in Coil ([`coil_rt_refusal`]).
-fn coil_rt_pad(env: &Env, f: &MirFunc) -> bool {
-    env.coil_rt && f.home_base.is_some()
+/// Whether `f` is a cleanup pad ([`refusal`]).
+fn is_pad(f: &MirFunc) -> bool {
+    f.home_base.is_some()
 }
 
 /// The words of a wide lane element, in order.
@@ -277,16 +347,7 @@ fn wide(lo: ValueId, hi: ValueId, more: &[ValueId]) -> Vec<ValueId> {
     [lo, hi].iter().chain(more).copied().collect()
 }
 
-// The mask is by lane for a wide tuple. Bind the same flat shape on
-// both sides of the helper boundary, including the integer word's type.
-fn three_word_lane(f: &MirFunc, shape: &compiler::native_mir::MirLaneShape, array: ValueId, lo: ValueId, hi: ValueId, more: &[ValueId]) -> bool {
-    let [last] = more else { return false };
-    (shape.tag_mask, shape.payload_mask, shape.unit_mask) == (3, 0, 0)
-        && [array, lo, hi].into_iter().all(|v| ty_of(f, v) == MirTy::HeapRef)
-        && ty_of(f, *last) == MirTy::I64
-}
-
-fn inst_refusal(f: &MirFunc, i: &MirInst, any_lane: bool) -> Option<String> {
+fn inst_refusal(i: &MirInst) -> Option<String> {
     let name = match i {
         MirInst::Const { .. }
         | MirInst::Cmp { .. }
@@ -332,37 +393,18 @@ fn inst_refusal(f: &MirFunc, i: &MirInst, any_lane: bool) -> Option<String> {
         | MirInst::DoneCoro { .. }
         | MirInst::YieldWord { .. }
         | MirInst::ResumeWord { .. }
-        | MirInst::LanesToWords { .. } => return None,
-        // On the runtime written in Coil, but for what only a run knows.
-        MirInst::ExternCall { .. } if any_lane => return None,
-        MirInst::Ffi { op, .. } if any_lane && !matches!(op, compiler::native_mir::MirFfiOp::Invoke) => return None,
+        | MirInst::LanesToWords { .. }
+        | MirInst::LanePush { .. }
+        | MirInst::LaneIndex { .. }
+        | MirInst::LaneStore { .. }
+        | MirInst::ExternCall { .. } => return None,
+        // All but a call of an address only a run knows.
+        MirInst::Ffi { op, .. } if !matches!(op, compiler::native_mir::MirFfiOp::Invoke) => return None,
         MirInst::ByteScan { .. } | MirInst::VecLoop { .. } => {
             return compiler::native_mir::vector_op(i).is_none().then(|| "a vector op the runtime's encoding cannot hold".to_string());
         }
         MirInst::CallIndirect { args, .. } => {
             return (args.len() > 64).then(|| "an indirect call of more than 64 words".to_string());
-        }
-        MirInst::LanePush { dest, array, lo, hi, more, shape } => {
-            if more.is_empty() {
-                return None;
-            }
-            let supported = any_lane || (ty_of(f, *dest) == MirTy::HeapRef && three_word_lane(f, shape, *array, *lo, *hi, more));
-            return (!supported).then(|| "unsupported wide lane push shape".to_string());
-        }
-        MirInst::LaneIndex { dest, dest_hi, dest_more, array, index, shape } => {
-            if dest_more.is_empty() {
-                return None;
-            }
-            let supported = any_lane || (ty_of(f, *index) == MirTy::I64 && three_word_lane(f, shape, *array, *dest, *dest_hi, dest_more));
-            return (!supported).then(|| "unsupported wide lane index shape".to_string());
-        }
-        MirInst::LaneStore { dest, array, index, lo, hi, more, shape } => {
-            if more.is_empty() {
-                return None;
-            }
-            let supported = any_lane || (ty_of(f, *dest) == MirTy::Bool && ty_of(f, *index) == MirTy::I64
-                && three_word_lane(f, shape, *array, *lo, *hi, more));
-            return (!supported).then(|| "unsupported wide lane store shape".to_string());
         }
         MirInst::Call { dest_more, .. } => {
             return (!dest_more.is_empty()).then(|| "a call of more than two result words".to_string());
@@ -436,7 +478,7 @@ pub struct Lower<'a> {
     maps: Option<maps::Locals>,
 }
 
-/// Indexes in [`Env::layout`] (`machine::native::wasm_layout`).
+/// Indexes in [`Env::layout`].
 mod lay {
     pub const A_KIND_AT: usize = 0;
     pub const A_KIND: usize = 1;
@@ -543,10 +585,10 @@ const VIEW_LOAD: i32 = 1;
 /// A store's view (a load's too): the runtime marked the array as a store
 /// does.
 const VIEW_STORE: i32 = 2;
-/// An array of bytes ([`machine::VIEW_BYTES`]): the pointer and length
+/// An array of bytes ([`common::rt_layout::VIEW_BYTES`]): the pointer and length
 /// are its bytes'. A byte goes in place in either direction.
 const VIEW_BYTES: i32 = 3;
-/// An array of `f32`s ([`machine::VIEW_SINGLES`]): a load widens a single
+/// An array of `f32`s ([`common::rt_layout::VIEW_SINGLES`]): a load widens a single
 /// in place, a store of a double that is exactly a single narrows it.
 const VIEW_SINGLES: i32 = 4;
 /// Not an array: every access takes the helper.
@@ -652,7 +694,7 @@ impl<'a> Lower<'a> {
         // the call counter, so a body with many arrays and calls does not
         // grow by their product.
         let calls = (views.len() > FEW_VIEWS).then(|| alloc(enc::I32, &mut locals));
-        let homes = match coil_rt_pad(env, f) {
+        let homes = match is_pad(f) {
             true => Some((alloc(enc::I32, &mut locals), 0)),
             false => (!f.homes.is_empty()).then(|| (alloc(enc::I32, &mut locals), (f.homes.len() * 8).next_multiple_of(16) as u32)),
         };
@@ -729,14 +771,14 @@ impl<'a> Lower<'a> {
         self.c.call(self.env.helper("coil_native_view"));
         // The helper's state as the view's: plain (`want`), bytes,
         // singles or none.
-        self.c.local_tee(self.t1).i64_const(machine::VIEW_PLAIN as i64).raw(enc::I64_EQ).if_();
+        self.c.local_tee(self.t1).i64_const(common::rt_layout::VIEW_PLAIN as i64).raw(enc::I64_EQ).if_();
         self.c.i32_const(want).local_set(view.state);
         self.c.else_();
         self.c.i32_const(VIEW_BYTES).i32_const(VIEW_SINGLES);
-        self.c.local_get(self.t1).i64_const(machine::VIEW_BYTES as i64).raw(enc::I64_EQ).raw(enc::SELECT);
+        self.c.local_get(self.t1).i64_const(common::rt_layout::VIEW_BYTES as i64).raw(enc::I64_EQ).raw(enc::SELECT);
         self.c.i32_const(VIEW_OTHER);
-        self.c.local_get(self.t1).i64_const(machine::VIEW_BYTES as i64).raw(enc::I64_EQ);
-        self.c.local_get(self.t1).i64_const(machine::VIEW_SINGLES as i64).raw(enc::I64_EQ).raw(enc::I32_OR).raw(enc::SELECT);
+        self.c.local_get(self.t1).i64_const(common::rt_layout::VIEW_BYTES as i64).raw(enc::I64_EQ);
+        self.c.local_get(self.t1).i64_const(common::rt_layout::VIEW_SINGLES as i64).raw(enc::I64_EQ).raw(enc::I32_OR).raw(enc::SELECT);
         self.c.local_set(view.state);
         self.c.end();
         self.c.local_get(self.spt).i64_load(0).raw(enc::I32_WRAP_I64).local_set(view.ptr);
@@ -959,7 +1001,7 @@ impl<'a> Lower<'a> {
         // `hp` is free again: it holds the count from here.
         let c = hp;
         self.c.local_get(w).raw(enc::I32_WRAP_I64).i32_const(-2).raw(enc::I32_AND).local_tee(o);
-        self.c.i32_load8_u(e.header_flags).i32_const(i32::from(machine::FLAG_XHEAP)).raw(enc::I32_AND).if_();
+        self.c.i32_load8_u(e.header_flags).i32_const(i32::from(common::rt_layout::FLAG_XHEAP)).raw(enc::I32_AND).if_();
         runtime(self, i64::from(dec));
         self.c.br(1).end();
         self.c.local_get(o).i32_load(e.header_count).local_tee(c).i32_const(-1).raw(enc::I32_EQ).br_if(0);
@@ -1053,7 +1095,7 @@ impl<'a> Lower<'a> {
         use alloc_at as a;
         let e = self.env;
         let rec = e.data_at + 8 * self.data.len() as u32;
-        self.data.extend(std::iter::repeat_n(0, 5 + machine::native::WASM_IMAGE_WORDS));
+        self.data.extend(std::iter::repeat_n(0, 5 + IMAGE_WORDS));
         let (at, ok, cnt, cur) = (self.u0, self.u1, self.u2, self.u3);
         // The site's first run asks the runtime.
         self.c.i32_const(rec as i32).i64_load(0).i64_eqz().if_();
@@ -1190,7 +1232,7 @@ impl<'a> Lower<'a> {
 
     /// Byte offset of value `i` in the park record.
     fn park_off(i: usize) -> u32 {
-        (8 * (machine::native::PARK_HEAD + i)) as u32
+        (8 * (common::rt_layout::PARK_HEAD + i)) as u32
     }
 
     /// A resumed frame (its record in [`Park::rec`]) takes its words and
@@ -1199,7 +1241,7 @@ impl<'a> Lower<'a> {
         let Some(p) = &self.park else { return };
         let (rec, rp) = (p.rec, p.rp);
         self.c.local_get(rec).if_();
-        self.c.local_get(rec).i64_load((8 * machine::native::PARK_SITE) as u32).raw(enc::I32_WRAP_I64).local_set(rp);
+        self.c.local_get(rec).i64_load((8 * common::rt_layout::PARK_SITE) as u32).raw(enc::I32_WRAP_I64).local_set(rp);
         for i in 0..self.f.types.len() {
             let l = self.loc[i];
             self.c.local_get(rec).i64_load(Self::park_off(i)).local_set(l);
@@ -1244,31 +1286,14 @@ impl<'a> Lower<'a> {
         self.c.ret();
     }
 
-    /// Run this call on the interpreter (with every call it makes) and
-    /// return what it returns.
-    fn interp_fallback(&mut self, pc: u32) {
-        if self.env.coil_rt {
-            // No interpreter: past the budget the call stops as native
-            // code's does at its stack limit.
-            self.ctx();
-            self.c.i64_const(machine::native::TRAP_STACK as i64).i64_const(NO_SITE as i64);
-            self.call_helper("coil_native_unwind");
-            for _ in 0..self.words {
-                self.c.i64_const(0);
-            }
-            self.c.ret();
-            return;
-        }
-        let params: Vec<_> = self.f.params.iter().map(|p| Some(*p)).collect();
+    /// Past the budget the call stops, as native code's does at its stack
+    /// limit.
+    fn too_deep(&mut self) {
         self.ctx();
-        self.c.i64_const(i64::from(pc));
-        let bytes = self.words(&params, &[]);
-        self.c.i64_const(params.len() as i64);
-        self.call_helper("coil_native_interp_pc");
-        self.release(bytes);
-        if self.words == 2 {
-            self.ctx();
-            self.c.i64_load(self.env.ctx_ret_hi);
+        self.c.i64_const(common::rt_layout::TRAP_STACK as i64).i64_const(NO_SITE as i64);
+        self.call_helper("coil_native_unwind");
+        for _ in 0..self.words {
+            self.c.i64_const(0);
         }
         self.c.ret();
     }
@@ -1279,9 +1304,8 @@ impl<'a> Lower<'a> {
         let d = self.env.depth;
         let cost = self.frame_cost() as i32;
         if let Some(rec) = self.park.as_ref().map(|p| p.rec) {
-            // A resume: this frame's park record, unless the call parked
-            // on the interpreter (past the stack budget), which goes on
-            // there. A resumed frame takes no budget test: its callers
+            // A resume: this frame's park record. A resumed frame takes no
+            // budget test: its callers
             // already stand where they stood when it parked.
             self.ctx();
             self.c.i32_load(self.env.park[park_at::RESUME]).if_();
@@ -1295,28 +1319,18 @@ impl<'a> Lower<'a> {
                 self.c.i64_const(0);
             }
             self.c.ret().end();
-            self.interp_fallback(pc);
+            self.too_deep();
             self.c.end().else_();
         }
-        // The stack check: past the budget, this call and every call it
-        // makes run on the interpreter, whose frames are on the heap.
         self.c.global_get(d).i32_const(cost).raw(enc::I32_LT_S).if_();
-        self.interp_fallback(pc);
+        self.too_deep();
         self.c.end();
         if self.park.is_some() {
             self.c.end();
         }
         self.c.global_get(d).i32_const(cost).i32_sub().global_set(d);
-        // After the stack check: an interpreter fallback must not count
-        // as a compiled call of the private entry.
-        if machine::native::PUSH_ROUTE_CHECK && self.site_pc.is_some_and(|source| source != pc) {
-            self.ctx();
-            self.c.i64_const(machine::native::TWIN_ROUTE_BASE + i64::from(pc));
-            self.call_helper("coil_native_probe");
-            self.c.drop_();
-        }
         // A pad's homes: where its entry left their address.
-        if let (Some((hp, _)), true) = (self.homes, coil_rt_pad(self.env, self.f)) {
+        if let (Some((hp, _)), true) = (self.homes, is_pad(self.f)) {
             self.ctx();
             self.c.i64_load(self.env.ctx_ret_hi).raw(enc::I32_WRAP_I64).local_set(hp);
         } else if let Some((hp, bytes)) = self.homes {
@@ -1650,7 +1664,7 @@ impl<'a> Lower<'a> {
     /// An op a frame may park at ([`crate::park::parks_at`]). A resume
     /// comes here with [`Park::rp`] set: a call runs again, and its callee
     /// goes on with the state it parked with; the op that parked itself
-    /// takes how the resume goes on ([`machine::native::coil_native_park_how`]):
+    /// takes how the resume goes on ([`common::rt_layout::coil_native_park_how`]):
     /// a word in its place, its run again, or the unwind of a close or a
     /// cancel.
     fn parked_op(&mut self, block: usize, k: usize, inst: &MirInst) -> Result<(), String> {
@@ -1721,7 +1735,7 @@ impl<'a> Lower<'a> {
         }
         // A close or a cancel unwinds from here.
         self.check(site);
-        self.c.local_get(self.t0).i64_const(machine::native::RESUME_VALUE as i64).raw(enc::I64_EQ).if_();
+        self.c.local_get(self.t0).i64_const(common::rt_layout::RESUME_VALUE as i64).raw(enc::I64_EQ).if_();
         self.ctx.push(Frame::If);
         if value(self) {
             // Past this `if`, the resume's, to the op's `block`'s end.
@@ -1734,13 +1748,13 @@ impl<'a> Lower<'a> {
     }
 
     /// A `yield from h` resumed with a close (`t0` is
-    /// [`machine::native::RESUME_CLOSE`]): close the delegate `h` first, so
+    /// [`common::rt_layout::RESUME_CLOSE`]): close the delegate `h` first, so
     /// its `defer`s run before this frame's, innermost first, as the MIR
     /// interpreter's parked frames unwind (#3529, coil-native's
     /// `close_delegate` for #3489). The close then goes on from this frame;
     /// a panic in a delegate's `defer` leaves as one.
     fn close_delegate(&mut self, h: ValueId, site: u64) {
-        let close = machine::native::RESUME_CLOSE as i64;
+        let close = common::rt_layout::RESUME_CLOSE as i64;
         self.c.local_get(self.t0).i64_const(close).raw(enc::I64_EQ).if_();
         self.ctx.push(Frame::If);
         self.ctx();
@@ -1757,7 +1771,7 @@ impl<'a> Lower<'a> {
     }
 
     /// Before a yield: name the frame's counted homes to the runtime
-    /// ([`machine::native::NativeCtx::gen_homes`]), so the cycle collector
+    /// ([`NativeCtx::gen_homes`]), so the cycle collector
     /// sees what the generator owns while it is suspended. They are copied
     /// into the park record the yield parks with, which outlives this
     /// frame's shadow stack.
@@ -1778,7 +1792,7 @@ impl<'a> Lower<'a> {
             }
             None if mask == 0 => {
                 self.ctx();
-                self.c.i64_const(machine::native::GEN_FRAME_EMPTY as i64).i64_store(e.park[park_at::GEN_HOMES]);
+                self.c.i64_const(common::rt_layout::GEN_FRAME_EMPTY as i64).i64_store(e.park[park_at::GEN_HOMES]);
             }
             None => return,
         }
@@ -2019,8 +2033,7 @@ impl<'a> Lower<'a> {
             // `mem::raw` on the runtime written in Coil (`crate::coil_rt`),
             // which has no host natives: the access itself, on one thread.
             MirInst::HostInvoke { dest, dest_hi: None, native_id, args, .. }
-                if self.env.coil_rt
-                    && matches!(
+                if matches!(
                         (*native_id, args.len()),
                         (common::MEM_HEAP_ID, 0)
                             | (common::MEM_LOAD8_ID | common::MEM_LOAD32_ID | common::MEM_LOAD64_ID, 1)
@@ -2036,7 +2049,7 @@ impl<'a> Lower<'a> {
                     // The context's heap, as native code reads it.
                     common::MEM_HEAP_ID => {
                         self.ctx();
-                        self.c.i64_load(machine::native::NATIVE_CTX_HEAP as u32);
+                        self.c.i64_load(common::rt_layout::NATIVE_CTX_HEAP as u32);
                     }
                     common::MEM_LOAD8_ID => {
                         addr(self);
@@ -2229,7 +2242,7 @@ impl<'a> Lower<'a> {
                         self.c.local_get(self.spt);
                         self.get(*value);
                         self.c.i64_store(0);
-                        let plan = machine::native::field_transfer(*value, *owned);
+                        let plan = common::rt_layout::field_transfer(*value, *owned);
                         if plan.acquire {
                             let l = self.l(*value);
                             self.rc_inline(l, false);
@@ -2239,12 +2252,6 @@ impl<'a> Lower<'a> {
                         }
                         if plan.retire {
                             self.rc_inline(self.t1, true);
-                        }
-                        if machine::native::PUSH_ROUTE_CHECK {
-                            self.ctx();
-                            self.c.i64_const(machine::native::INDEX_ROUTE_BASE + plan.route());
-                            self.call_helper("coil_native_probe");
-                            self.c.drop_();
                         }
                     }
                     self.c.else_();
@@ -2314,7 +2321,7 @@ impl<'a> Lower<'a> {
                         self.c.local_get(self.u0);
                         self.get(*value);
                         self.c.i64_store(8 * index);
-                        let plan = machine::native::field_transfer(*value, *owned);
+                        let plan = common::rt_layout::field_transfer(*value, *owned);
                         if plan.acquire {
                             let l = self.l(*value);
                             self.rc_inline(l, false);
@@ -2324,12 +2331,6 @@ impl<'a> Lower<'a> {
                         }
                         if plan.retire {
                             self.rc_inline(self.t1, true);
-                        }
-                        if machine::native::FIELD_ROUTE_CHECK {
-                            self.ctx();
-                            self.c.i64_const(machine::native::FIELD_ROUTE_BASE + i64::from(*index));
-                            self.call_helper("coil_native_probe");
-                            self.c.drop_();
                         }
                     } else {
                         self.c.local_get(self.u0);
@@ -2380,19 +2381,13 @@ impl<'a> Lower<'a> {
                 self.c.local_get(o).i32_const(1).i32_store8(l(lay::A_REFS_AT));
                 let vt = ty_of(f, *value);
                 if counted_inline(vt) {
-                    let plan = machine::native::push_transfer(*value, *owned);
+                    let plan = common::rt_layout::push_transfer(*value, *owned);
                     let v = self.l(*value);
                     if plan.acquire {
                         self.rc_inline(v, false);
                     }
                     if plan.discharge {
                         self.release_owned(*owned);
-                    }
-                    if machine::native::PUSH_ROUTE_CHECK {
-                        self.ctx();
-                        self.c.i64_const(machine::native::PUSH_ROUTE_BASE + i64::from(plan.acquire));
-                        self.call_helper("coil_native_probe");
-                        self.c.drop_();
                     }
                 } else if *owned != Some(*value) {
                     let v = self.l(*value);
@@ -2449,7 +2444,7 @@ impl<'a> Lower<'a> {
                 // A unit variant is one shared immortal object per tag: read
                 // from the heap's table once it is there, without a call.
                 let unit = match kind {
-                    MirAllocKind::Enum { tag } if elems.is_empty() && (*tag as usize) < machine::UNIT_ENUM_FAST && !matches!(inst, MirInst::AllocAt { slot: Some(_), .. }) => Some(*tag),
+                    MirAllocKind::Enum { tag } if elems.is_empty() && (*tag as usize) < common::rt_layout::UNIT_ENUM_FAST && !matches!(inst, MirInst::AllocAt { slot: Some(_), .. }) => Some(*tag),
                     _ => None,
                 };
                 // A fixed-size nursery object: bumped from its class's
@@ -2852,7 +2847,7 @@ impl<'a> Lower<'a> {
         self.c.global_get(sp).i32_const(15).raw(enc::I32_AND).raw(enc::I32_OR);
         self.c.global_get(sp).i32_const(1).i32_sub().i32_const(16).raw(enc::I32_SHR_U);
         self.c.memory_size().raw(enc::I32_GE_U).raw(enc::I32_OR).if_();
-        self.bail(machine::native::TRAP_STACK, site);
+        self.bail(common::rt_layout::TRAP_STACK, site);
         self.c.end();
     }
 
@@ -2863,14 +2858,8 @@ impl<'a> Lower<'a> {
             return Err("the runtime has no wide index helper".into());
         }
         let mut out = vec![0; dest.len()];
-        let k = machine::native::wide_lane_k(dest.len(), shape.tag_mask, shape.payload_mask, shape.unit_mask, &mut out, 0);
+        let k = common::rt_layout::wide_lane_k(dest.len(), shape.tag_mask, shape.payload_mask, shape.unit_mask, &mut out, 0);
         self.check_lane_scratch((8 * out.len()).next_multiple_of(16) as i32, site);
-        if machine::native::PUSH_ROUTE_CHECK && dest.len() == 3 {
-            self.ctx();
-            self.c.i64_const(machine::native::THREE_INDEX_ROUTE);
-            self.call_helper("coil_native_probe");
-            self.c.drop_();
-        }
         self.ctx();
         self.get(array);
         self.get(index);
@@ -2896,22 +2885,16 @@ impl<'a> Lower<'a> {
     /// One synchronous helper call. The buffer holds the element's words
     /// and the three-word trailer that wide_lane_k writes for this shape.
     fn write_wide(&mut self, array: ValueId, index: Option<ValueId>, values: &[ValueId], shape: &compiler::native_mir::MirLaneShape, site: u64) -> Result<(), String> {
-        let (helper, route) = match index {
-            Some(_) => (WIDE_STORE, machine::native::THREE_STORE_ROUTE),
-            None => (WIDE_PUSH, machine::native::THREE_PUSH_ROUTE),
+        let helper = match index {
+            Some(_) => WIDE_STORE,
+            None => WIDE_PUSH,
         };
         if !self.env.helpers.contains_key(helper) {
             return Err(format!("the runtime has no {helper} helper"));
         }
         let mut trailer = [0; 3];
-        let k = machine::native::wide_lane_k(values.len(), shape.tag_mask, shape.payload_mask, shape.unit_mask, &mut trailer, 0);
+        let k = common::rt_layout::wide_lane_k(values.len(), shape.tag_mask, shape.payload_mask, shape.unit_mask, &mut trailer, 0);
         self.check_lane_scratch((8 * (values.len() + trailer.len())).next_multiple_of(16) as i32, site);
-        if machine::native::PUSH_ROUTE_CHECK && values.len() == 3 {
-            self.ctx();
-            self.c.i64_const(route);
-            self.call_helper("coil_native_probe");
-            self.c.drop_();
-        }
         self.ctx();
         self.get(array);
         if let Some(i) = index {
@@ -3024,12 +3007,12 @@ impl<'a> Lower<'a> {
             }
             _ => {
                 let code = match op {
-                    MirBinOp::Mul => machine::native::WASM_INT_MUL,
-                    MirBinOp::Div => machine::native::WASM_INT_DIV,
-                    MirBinOp::Rem => machine::native::WASM_INT_REM,
-                    MirBinOp::Shl => machine::native::WASM_INT_SHL,
-                    MirBinOp::Shr => machine::native::WASM_INT_SHR,
-                    _ => machine::native::WASM_INT_POW,
+                    MirBinOp::Mul => common::rt_layout::WASM_INT_MUL,
+                    MirBinOp::Div => common::rt_layout::WASM_INT_DIV,
+                    MirBinOp::Rem => common::rt_layout::WASM_INT_REM,
+                    MirBinOp::Shl => common::rt_layout::WASM_INT_SHL,
+                    MirBinOp::Shr => common::rt_layout::WASM_INT_SHR,
+                    _ => common::rt_layout::WASM_INT_POW,
                 };
                 let site = self.site(loc);
                 self.ctx();
@@ -3158,20 +3141,16 @@ impl<'a> Lower<'a> {
     }
 }
 
-/// The entry the runtime calls: `(ctx, *const u64 words) -> u64`, which
+/// The entry the runtime calls: `(ctx, words) -> u64`, all of them `i64`s, which
 /// unpacks the words, calls body function `func` and leaves a second word
 /// in `ctx.ret_hi`.
 pub fn entry_body(env: &Env, f: &MirFunc, func: u32) -> Vec<u8> {
     let mut c = Code::default();
     let words = ret_words(f);
-    // On the runtime written in Coil an entry is `(i64, i64) -> i64`, as
-    // its calls through a pointer are.
     let wrap = |c: &mut Code| {
-        if env.coil_rt {
-            c.raw(enc::I32_WRAP_I64);
-        }
+        c.raw(enc::I32_WRAP_I64);
     };
-    if coil_rt_pad(env, f) {
+    if is_pad(f) {
         c.local_get(0);
         wrap(&mut c);
         c.local_get(1).i64_store(env.ctx_ret_hi);
@@ -3208,7 +3187,7 @@ fn counted_inline(t: MirTy) -> bool {
     matches!(t, MirTy::HeapRef | MirTy::NicheOpt | MirTy::NicheRes)
 }
 
-/// `fold_mul(a, b)`, `machine::hash_seed::fold_mul`: the low word of the
+/// `fold_mul(a, b)`, `common::hash_seed::fold_mul`: the low word of the
 /// 128-bit product of `a` and `b` xored with its high word, which wasm has
 /// no instruction for; the in-place map ops call it.
 pub fn fold_mul_body() -> Vec<u8> {

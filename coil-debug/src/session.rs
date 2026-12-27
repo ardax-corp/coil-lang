@@ -266,7 +266,7 @@ struct Launch {
     package: Vec<u8>,
     base_dir: Option<PathBuf>,
     search_paths: Vec<PathBuf>,
-    gate: machine::DloadGate,
+    gate: coil_cli::libraries::DloadGate,
 }
 
 impl Launch {

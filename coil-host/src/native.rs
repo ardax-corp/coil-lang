@@ -69,7 +69,7 @@ enum Library {
 }
 
 fn library(name: &str) -> Library {
-    let system = common::system_library(name).or_else(|| common::system_library(&machine::dload_request_stem(name)));
+    let system = common::system_library(name).or_else(|| common::system_library(&coil_cli::libraries::dload_request_stem(name)));
     match system {
         Some(common::SystemLibrary::C) => Library::Own,
         Some(common::SystemLibrary::WindowsDll(_)) if !cfg!(windows) => Library::Other,
@@ -126,7 +126,7 @@ pub fn prepare(mut bodies: Vec<NativeBody>, mut pcs: HashMap<String, u32>, progr
         .externs
         .iter()
         .filter(|(lib, _)| library(lib) != Library::Other)
-        .map(|(lib, symbol)| (machine::dload_request_stem(lib), symbol.clone()))
+        .map(|(lib, symbol)| (coil_cli::libraries::dload_request_stem(lib), symbol.clone()))
         .collect();
     let all_linked = linked.len() == program.externs.len();
     Ok((bodies, Inputs { pcs, linked, all_linked, opened, entry }))
@@ -134,8 +134,8 @@ pub fn prepare(mut bodies: Vec<NativeBody>, mut pcs: HashMap<String, u32>, progr
 
 /// Opens the libraries of a program next to `base` or in `search` for its
 /// code to call, as `gate` allows.
-pub fn opener(gate: machine::DloadGate, base: Option<PathBuf>, search: Vec<PathBuf>) -> impl FnMut(&str, &str) -> Result<usize, String> {
-    let mut libraries = machine::OpenLibraries::new(gate, base, search);
+pub fn opener(gate: coil_cli::libraries::DloadGate, base: Option<PathBuf>, search: Vec<PathBuf>) -> impl FnMut(&str, &str) -> Result<usize, String> {
+    let mut libraries = coil_cli::libraries::OpenLibraries::new(gate, base, search);
     move |library, symbol| libraries.symbol(library, symbol)
 }
 

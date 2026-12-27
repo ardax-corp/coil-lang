@@ -7,7 +7,7 @@ use common::{
     ARCHIVE_VERSION, NativeLock, PackageTrailer, archive_version_compatible, default_natives_root, embedded_archive_slice, format_archive_version,
     read_embedded_native_lock, read_package_trailer,
 };
-use machine::DloadGate;
+use crate::libraries::{DloadGate, OpenLibraries};
 
 /// Natives-cache directories that hold a lock entry's library (size checked).
 ///
@@ -65,7 +65,7 @@ pub struct EmbeddedImage {
     pub code: Vec<u8>,
     /// The C libraries its native lock pins, from the natives cache, beside
     /// the executable or in its `lib/`.
-    pub libraries: machine::OpenLibraries,
+    pub libraries: OpenLibraries,
 }
 
 /// The compiled program appended to this executable (`is_code` tells one
@@ -79,7 +79,7 @@ pub fn embedded_image(is_code: impl FnOnce(&[u8]) -> bool) -> Result<Option<Embe
     let mut search = Vec::new();
     let gate = native_lock_start(&data, trailer, &mut search).unwrap_or_else(DloadGate::deny_all);
     search.extend(beside(&exe));
-    Ok(Some(EmbeddedImage { code: code.to_vec(), libraries: machine::OpenLibraries::new(gate, None, search) }))
+    Ok(Some(EmbeddedImage { code: code.to_vec(), libraries: OpenLibraries::new(gate, None, search) }))
 }
 
 /// Where a packaged executable finds libraries that ship with it.

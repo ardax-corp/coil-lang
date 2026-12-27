@@ -8,6 +8,8 @@
 //! come from the process (the system loader's lookup). No Rust runtime
 //! helper is bound: a runtime symbol without a body in the module is
 //! recorded, and the program does not run ([`CoilJit::unbound`]).
+use std::any::Any;
+use std::mem::ManuallyDrop;
 use std::collections::BTreeSet;
 use std::ffi::{CString, c_char};
 use std::sync::{Arc, Mutex};
@@ -22,7 +24,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, DataId, Init, FuncId, FuncOrDataId, Linkage, Module, ModuleDeclarations, ModuleReloc, ModuleRelocTarget, ModuleResult, default_libcall_names};
 
 use crate::image::{Reader, Writer};
-use crate::{AotEntryPoints, Code, FuncCache, forced_refusals, Kept, HashMap, Job, StdHashMap, compile_threads, compile_while, define_linked, dwarf, func_cache, image, jit_isa, jit_reserve, linked_plan, runtime_surface};
+use crate::{AotEntryPoints, FuncCache, forced_refusals, Kept, HashMap, Job, StdHashMap, compile_threads, compile_while, define_linked, dwarf, func_cache, image, jit_isa, jit_reserve, linked_plan, runtime_surface};
 
 /// The C `main` [`define_coil_main`](crate::define_coil_main) defines.
 type CMain = unsafe extern "C" fn(i32, *const *const c_char) -> i32;
@@ -280,7 +282,7 @@ pub type BindExtern<'a> = &'a mut dyn FnMut(&str, &str) -> Result<usize, String>
 
 /// What the symbols of a module resolve to when it is finalized.
 #[derive(Default)]
-struct Symbols {
+pub(crate) struct Symbols {
     /// The functions of the program's own C libraries ([`bind_externs`]).
     externs: StdHashMap<String, usize>,
     /// The ones nothing binds, as finalizing finds them.
@@ -421,7 +423,7 @@ struct Built {
     /// its debug info.
     debug: Option<dwarf::DebugImage>,
     /// The sites a program that counts its copies names.
-    cow_sites: Option<Vec<machine::native::NativeSite>>,
+    cow_sites: Option<Vec<common::rt_layout::NativeSite>>,
 }
 
 /// Compile `bodies` for `isa` ([`jit_coil`]).
@@ -494,7 +496,7 @@ pub fn jit_coil(
     module.finalize_definitions().map_err(|e| e.to_string())?;
     let mut jit = finish(module, compiled, refused, host_calls, &symbols, debug)?;
     jit.cow = jit.symbols.get(crate::COW_COUNTS).zip(cow_sites).map(|(&word, sites)| {
-        let at = |site| entry.report_debug.as_ref().and_then(|debug| machine::native_site_report(debug, site).loc);
+        let at = |site| entry.report_debug.as_ref().and_then(|debug| common::native_site_report(debug, site).loc);
         (word as *mut usize, sites.into_iter().map(|site| at(site).unwrap_or_default()).collect())
     });
     jit.image = image;
@@ -561,9 +563,34 @@ fn missing_runtime(built: &Built, bodies: &[NativeBody]) -> runtime_surface::Sur
     surface
 }
 
+/// A program's code, freed with its last handle.
+struct Code {
+    module: ManuallyDrop<JITModule>,
+}
+
+// SAFETY: a handle only keeps the finished module mapped: nothing reads or
+// changes it until the last handle frees it.
+unsafe impl Send for Code {}
+// SAFETY: as for `Send`.
+unsafe impl Sync for Code {}
+
+impl Code {
+    fn keep(module: JITModule) -> Arc<dyn Any + Send + Sync> {
+        Arc::new(Self { module: ManuallyDrop::new(module) })
+    }
+}
+
+impl Drop for Code {
+    fn drop(&mut self) {
+        // SAFETY: this was the last handle, so nothing can enter the code,
+        // and `module` is not used again.
+        unsafe { ManuallyDrop::take(&mut self.module).free_memory() };
+    }
+}
+
 /// A module for code on the runtime written in Coil, and what its symbols
 /// resolve to.
-fn coil_module(isa: Arc<dyn TargetIsa>, reserve: usize) -> (JITModule, Arc<Mutex<Symbols>>) {
+pub(crate) fn coil_module(isa: Arc<dyn TargetIsa>, reserve: usize) -> (JITModule, Arc<Mutex<Symbols>>) {
     let symbols = Arc::new(Mutex::new(Symbols::default()));
     let mut jb = JITBuilder::with_isa(isa, default_libcall_names());
     let seen = symbols.clone();
@@ -572,14 +599,16 @@ fn coil_module(isa: Arc<dyn TargetIsa>, reserve: usize) -> (JITModule, Arc<Mutex
         if let Some(&at) = seen.externs.get(name) {
             return Some(at as *const u8);
         }
-        // Never the Rust runtime's, which this process also carries.
+        // Never a runtime function of this process's own.
         let found = (!runtime_surface::is_runtime_symbol(name)).then(|| process_symbol(name)).flatten();
         found.or_else(|| {
             seen.unbound.insert(name.to_string());
             Some(unbound_symbol as *const u8)
         })
     }));
-    // One reservation, as for the JIT on the Rust runtime ([`jit_module`]).
+    // One reservation: code reaches its read-only data by 32-bit offsets, and
+    // the default provider maps each section where the system puts it, which
+    // beside a process's big fiber stacks may be out of reach.
     if let Ok(arena) = cranelift_jit::ArenaMemoryProvider::new_with_size(reserve) {
         jb.memory_provider(Box::new(arena));
     }

@@ -1,7 +1,7 @@
 // Process signals: run a handler when the program gets Ctrl+C, `SIGTERM`
 // or another signal, and stop it cleanly, its `defer`s run. Embedded in
 // the compiler as module `signal`; the natives are in
-// `machine/src/signals.rs` (docs/internals/signals.md).
+// `rt.coil` (docs/internals/signals.md).
 use prelude::signal::{signal_on, signal_remove, signal_stopping, signal_number, signal_disposition};
 
 /// A signal a handler can be registered for. Windows has only

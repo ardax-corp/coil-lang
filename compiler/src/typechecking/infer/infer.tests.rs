@@ -2407,16 +2407,11 @@ fn is_thread_sendable_ty_rejects_stream_coroutine_and_functions() {
 
 #[test]
 fn host_fn_scheme_covers_all_wiring_registries() {
-    use machine::{CLOCK_WIRING, ENV_WIRING, FS_WIRING};
-    use machine::symbol::SYMBOL_WIRING;
-
     let mut c = Checker::new();
-    let names: Vec<&str> = FS_WIRING
+    let names: Vec<&str> = common::HOST_NATIVES
         .iter()
-        .chain(ENV_WIRING.iter())
-        .chain(CLOCK_WIRING.iter())
-        .chain(SYMBOL_WIRING.iter())
-        .map(|&(n, _, _)| n)
+        .map(|h| h.name)
+        .filter(|n| ["fs_", "env_", "clock_", "symbol_"].iter().any(|p| n.starts_with(p)))
         // Removed slot: `env::exec` moved to coil-process; nothing exports it.
         .filter(|&n| n != "env_exec")
         .collect();

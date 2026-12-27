@@ -1,5 +1,5 @@
 //! `COIL_HASH_SEED` fixes the process's hash seed, and every engine
-//! combines part hashes as `machine::hash_seed::combine` does under it:
+//! combines part hashes as `common::hash_seed::combine` does under it:
 //! native code inline (reading the seed from its context), the wasm
 //! engine through the host native. A tuple, a derived `Hash` and
 //! `prelude::hash::combine` all agree with the Rust function, and a
@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use machine::hash_seed::{combine, hash_bytes};
+use common::hash_seed::{combine, hash_bytes};
 
 /// `coil test` re-execs `coil-test`; `cargo test -p coil` alone does not build it.
 fn ensure_coil_test(coil: &str) {

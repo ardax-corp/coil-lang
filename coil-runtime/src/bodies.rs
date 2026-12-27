@@ -87,7 +87,7 @@ pub fn bodies(target: Target, first_label: u32, memory: common::MemoryStrategy, 
 /// The entry kept at `entry`, else the one this `coil` carries.
 fn read(entry: &Path) -> Option<Vec<NativeBody>> {
     let decode = |bytes: Vec<u8>| archive::decode(&bytes).ok().map(|(bodies, _)| bodies);
-    std::fs::read(entry).ok().and_then(decode).or_else(|| decode(carried(&std::env::current_exe().ok()?, &name_of(entry))?))
+    std::fs::read(entry).ok().and_then(decode).or_else(|| decode(carried(&name_of(entry))?))
 }
 
 /// The end of what [`write_carried`] makes, after its length.
@@ -98,35 +98,75 @@ fn name_of(entry: &Path) -> String {
     entry.file_stem().unwrap_or_default().to_string_lossy().into_owned()
 }
 
-/// Write the runtime a program of `target`, this host, takes to `out`, for
-/// `scripts/embed_runtime.py` to append to this `coil`: a release carries
-/// it, as compiling it is seconds of a first run.
-pub fn write_carried(target: Target, out: &Path) -> Result<(), String> {
-    compiler::macros::set_rt_strategy(common::MemoryStrategy::Counting, &[], false);
-    let name = entry_name(target);
-    let mut bytes = name.into_bytes();
-    bytes.extend_from_slice(&archive::encode(&compile(target)?, &Default::default(), &[]));
-    let len = bytes.len() as u64;
-    bytes.extend_from_slice(&len.to_le_bytes());
-    bytes.extend_from_slice(CARRIED_MAGIC);
+/// Write the runtimes programs take to `out`, for `scripts/embed_runtime.py`
+/// to put into this `coil`: a release carries them, as compiling one is
+/// seconds of a first run. A native `coil` carries `host`'s and the one it
+/// computes with at compile time; `coil` built for wasm, which has no
+/// cache, the one of each memory strategy.
+pub fn write_carried(host: Target, out: &Path) -> Result<(), String> {
+    use common::MemoryStrategy as M;
+    let entries: &[(Target, M)] = if cfg!(target_family = "wasm") {
+        &[(INSIDE, M::Counting), (INSIDE, M::Arena), (INSIDE, M::MarkSweep), (INSIDE, M::NoFree)]
+    } else {
+        &[(host, M::Counting), (INSIDE, M::Counting)]
+    };
+    let mut bytes = Vec::new();
+    for &(target, memory) in entries {
+        compiler::macros::set_rt_strategy(memory, &[], false);
+        let at = bytes.len();
+        bytes.extend_from_slice(entry_name(target).as_bytes());
+        bytes.extend_from_slice(&archive::encode(&compile(target)?, &Default::default(), &[]));
+        let len = (bytes.len() - at) as u64;
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(CARRIED_MAGIC);
+    }
     std::fs::write(out, bytes).map_err(|e| format!("cannot write `{}`: {e}", out.display()))
 }
 
-/// The entry `name` at the end of `exe`.
-fn carried(exe: &Path, name: &str) -> Option<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(exe).ok()?;
-    let end = f.metadata().ok()?.len();
-    let mut tail = [0u8; 16];
-    f.seek(SeekFrom::Start(end.checked_sub(16)?)).ok()?;
-    f.read_exact(&mut tail).ok()?;
-    (tail[8..] == *CARRIED_MAGIC).then_some(())?;
-    let len = u64::from_le_bytes(tail[..8].try_into().ok()?);
-    let start = (end - 16).checked_sub(len)?;
-    let mut bytes = vec![0; usize::try_from(len).ok()?];
-    f.seek(SeekFrom::Start(start)).ok()?;
-    f.read_exact(&mut bytes).ok()?;
-    bytes.starts_with(name.as_bytes()).then(|| bytes.split_off(name.len()))
+/// The entry `name` this `coil` carries: its file ends with them.
+#[cfg(not(target_family = "wasm"))]
+fn carried(name: &str) -> Option<Vec<u8>> {
+    find(std::fs::File::open(std::env::current_exe().ok()?).ok()?, name)
+}
+
+/// Where `scripts/embed_runtime.py` put them in a wasm `coil`, which cannot
+/// read its own file: the script finds the two marks, and writes an address
+/// and a length after them.
+#[cfg(target_family = "wasm")]
+#[used]
+static CARRIED: [u32; 4] = [0x4c49_4f43, 0x5a72_3152, 0, 0];
+
+#[cfg(target_family = "wasm")]
+fn carried(name: &str) -> Option<Vec<u8>> {
+    // SAFETY: a static; the script changes it after the compiler saw it.
+    let [_, _, at, len] = unsafe { std::ptr::read_volatile(&raw const CARRIED) };
+    (len != 0).then_some(())?;
+    // SAFETY: a data segment of the script's, which nothing else uses.
+    let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, len as usize) };
+    find(std::io::Cursor::new(bytes), name)
+}
+
+/// The entry `name` of those `f` ends with.
+fn find(mut f: impl std::io::Read + std::io::Seek, name: &str) -> Option<Vec<u8>> {
+    use std::io::SeekFrom;
+    let mut end = f.seek(SeekFrom::End(0)).ok()?;
+    loop {
+        let mut tail = [0u8; 16];
+        f.seek(SeekFrom::Start(end.checked_sub(16)?)).ok()?;
+        f.read_exact(&mut tail).ok()?;
+        (tail[8..] == *CARRIED_MAGIC).then_some(())?;
+        let len = u64::from_le_bytes(tail[..8].try_into().ok()?);
+        let start = (end - 16).checked_sub(len)?;
+        let mut entry = vec![0; name.len()];
+        f.seek(SeekFrom::Start(start)).ok()?;
+        f.read_exact(&mut entry).ok()?;
+        if entry == name.as_bytes() {
+            let mut bytes = vec![0; usize::try_from(len.checked_sub(name.len() as u64)?).ok()?];
+            f.read_exact(&mut bytes).ok()?;
+            return Some(bytes);
+        }
+        end = start;
+    }
 }
 
 /// What [`start_reading`] reads, and the entry it is.
@@ -156,19 +196,36 @@ fn read_ahead(entry: Option<&Path>) -> Option<Vec<NativeBody>> {
     thread.join().ok()?
 }
 
+/// What the WebAssembly engine's programs are compiled for.
+const INSIDE: Target = Target { triple: "wasm32-wasip1", host: false };
+
+/// Compile the runtime of [`inside`] now in a wasm `coil` that carries none:
+/// it cannot in the middle of a program's compile.
+#[cfg(target_family = "wasm")]
+pub fn prepare_inside() {
+    compiler::macros::set_rt_strategy(common::MemoryStrategy::Counting, &[], false);
+    if carried(&entry_name(INSIDE)).is_none() {
+        eprintln!("note: this build of coil carries no runtime (scripts/embed_runtime.py): compiling it");
+        let _ = inside();
+    }
+}
+
 /// The runtime for code the compiler runs itself, in the WebAssembly engine:
 /// once per process. Its labels are past any program's.
 pub fn inside() -> Result<&'static [NativeBody], String> {
     static BODIES: OnceLock<Result<Vec<NativeBody>, String>> = OnceLock::new();
-    let load = || {
-        let target = Target { triple: "wasm32-wasip1", host: false };
-        bodies(target, 1 << 30, common::MemoryStrategy::Counting, &[], false)
-    };
+    let load = || bodies(INSIDE, 1 << 30, common::MemoryStrategy::Counting, &[], false);
     // On a thread of its own: this one is in the middle of a compile, whose
-    // settings are the thread's.
-    let on_thread = || match std::thread::Builder::new().name("coil-runtime".into()).stack_size(STACK).spawn(load) {
-        Ok(thread) => thread.join().unwrap_or_else(|_| Err("the runtime written in Coil does not compile".to_string())),
-        Err(e) => Err(format!("cannot start a thread: {e}")),
+    // settings are the thread's. A wasm `coil` has one thread, and what it
+    // carries takes no compile.
+    let on_thread = || {
+        if cfg!(target_family = "wasm") {
+            return load();
+        }
+        match std::thread::Builder::new().name("coil-runtime".into()).stack_size(STACK).spawn(load) {
+            Ok(thread) => thread.join().unwrap_or_else(|_| Err("the runtime written in Coil does not compile".to_string())),
+            Err(e) => Err(format!("cannot start a thread: {e}")),
+        }
     };
     BODIES.get_or_init(on_thread).as_deref().map_err(Clone::clone)
 }
@@ -272,19 +329,15 @@ mod tests {
     /// A `coil` gives out the runtime it carries by its name only.
     #[test]
     fn a_carried_runtime_is_found_by_name() {
-        let exe = std::env::temp_dir().join(format!("coil_carried_{}", std::process::id()));
         let part = |bytes: &[u8], magic: &[u8; 8]| [bytes, &(bytes.len() as u64).to_le_bytes(), magic].concat();
-        let find = |bytes: &[u8], name: &str| {
-            std::fs::write(&exe, bytes).unwrap();
-            carried(&exe, name)
-        };
+        let find = |bytes: &[u8], name: &str| find(std::io::Cursor::new(bytes), name);
         let plain = b"the compiler, itself".to_vec();
-        let with = [plain.clone(), part(b"name1234mir", CARRIED_MAGIC)].concat();
+        let with = [plain.clone(), part(b"name5678more", CARRIED_MAGIC), part(b"name1234mir", CARRIED_MAGIC)].concat();
         assert_eq!(find(&with, "name1234").as_deref(), Some(&b"mir"[..]));
+        assert_eq!(find(&with, "name5678").as_deref(), Some(&b"more"[..]));
         assert_eq!(find(&with, "name9999"), None);
         for none in [&plain, &with[with.len() - 20..].to_vec(), &Vec::new()] {
             assert_eq!(find(none, "name1234"), None);
         }
-        let _ = std::fs::remove_file(&exe);
     }
 }

@@ -29,8 +29,7 @@ fn callback_val(tag: u32) -> Option<u8> {
 }
 
 /// The body of a callback thunk of `params` returning `ret`: its arguments
-/// as words in a buffer on the shadow stack (`sp`), as
-/// `machine::ffi::coil_ffi_thunk_entry` takes them (a C `float` widened to
+/// as words in a buffer on the shadow stack (`sp`), (a C `float` widened to
 /// a `double`, an `i32` zero-extended), then `call` (of the buffer's local
 /// and the word count), whose word is the result.
 pub(crate) fn thunk_body(params: &[u32], ret: u32, sp: u32, call: impl FnOnce(&mut Code, u32, u32)) -> Vec<u8> {

@@ -1,19 +1,17 @@
-//! Run a compiled [`Pipeline`] without `compiler` depending on `machine`.
-//!
-//! Shared by `coil` (default run) and `coil-test` (harness). Keeps the host wiring in one
-//! place so the two binaries cannot drift.
+//! What runs a compiled [`Pipeline`], shared by `coil`, `coil test` and
+//! `coil debug`: the native engine's inputs ([`native`]) and the WebAssembly
+//! engine ([`engine`]).
 
 pub mod engine;
 #[cfg(not(target_family = "wasm"))]
 pub mod native;
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::PathBuf;
 
 use compiler::Pipeline;
-use machine::{CStructLayout, DloadGate, NativeStart, ThreadProgram};
+use coil_cli::libraries::DloadGate;
 
-/// Fail-closed dload integrity for binaries that run a compiled Pipeline (compiler `machine` dep is optional).
+/// Fail-closed dload integrity for binaries that run a compiled Pipeline .
 ///
 /// Compile-time `--allow-dload` is not re-applied. Pins, trusted, and host
 /// extra grants remain locators / integrity.
@@ -30,76 +28,8 @@ pub fn pipeline_dload_gate(pipeline: &Pipeline) -> DloadGate {
     gate
 }
 
-/// How `pipeline`'s program starts: its FFI paths, dload gate and C layouts.
-pub fn native_start(pipeline: &Pipeline, structs: &[common::CStructLayout], entry: Option<&Path>) -> NativeStart {
-    NativeStart {
-        base_dir: entry.and_then(Path::parent).map(PathBuf::from),
-        ffi_search_paths: pipeline.ffi_search_path_bufs().iter().map(|p| pipeline.project_root().join(p)).collect(),
-        dload_gate: Some(pipeline_dload_gate(pipeline)),
-        struct_layouts: structs.iter().map(CStructLayout::from_archive).collect(),
-        shared_print: None,
-        host_natives: machine::standard_host_natives(),
-        ffi: Some(machine::FFI_HOOK),
-    }
-}
-
-/// What a pipeline hands the runtime after a compile.
-pub struct CompiledProgram<'a> {
-    pub constants: &'a [u64],
-    pub strings: &'a [String],
-    pub static_slots: u32,
-    pub debug: common::ProgramDebug,
-}
-
-/// `program` as jobs and the driver take it, with `pipeline`'s word maps.
-pub fn thread_program(pipeline: &Pipeline, program: CompiledProgram<'_>) -> ThreadProgram {
-    ThreadProgram {
-        startup: Arc::new(pipeline.startup()),
-        main: pipeline.main_offset(),
-        constants: Arc::new(program.constants.to_vec()),
-        strings: Arc::new(program.strings.to_vec()),
-        static_slot_count: program.static_slots,
-        debug: program.debug,
-        class_word_kinds: machine::class_kind_table(&pipeline.class_word_kinds()),
-        static_word_kinds: Arc::new(pipeline.static_word_kinds()),
-        memory: pipeline.memory(),
-        memory_options: pipeline.memory_options(),
-    }
-}
-
-/// Canonical entry path for FFI relative lookups (falls back to the path as given).
-pub fn ffi_entry_path(entry: &Path) -> PathBuf {
-    std::fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf())
-}
-
 /// Bind the default `src` root under cwd plus any extra `--root` directories.
 pub fn bind_cli_roots(pipeline: &mut Pipeline, extra: Vec<PathBuf>) {
     let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     pipeline.bind_project_roots_with_default(dir, extra);
-}
-
-/// Inputs for [`execute_pipeline`]: an in-memory compile, never a `.ccoil` round trip.
-pub struct ExecutePipelineArgs<'a> {
-    pub pipeline: &'a Pipeline,
-    pub constants: &'a [u64],
-    pub strings: &'a [String],
-    pub static_slots: u32,
-    pub debug: common::ProgramDebug,
-    pub entry: Option<&'a Path>,
-}
-
-/// Run a compiled program from `main`. Returns `true` when a language-level `panic` aborted.
-/// Uncaught `raise` from `main` is a `Result.Err` return and is not an abort (Q5).
-pub fn execute_pipeline(args: ExecutePipelineArgs<'_>) -> bool {
-    let ExecutePipelineArgs { pipeline, constants, strings, static_slots, debug, entry } = args;
-    let entry = entry.map(ffi_entry_path);
-    let program = thread_program(pipeline, CompiledProgram { constants, strings, static_slots, debug });
-    run(program, native_start(pipeline, &pipeline.archived_struct_layouts(), entry.as_deref()))
-}
-
-fn run(program: ThreadProgram, start: NativeStart) -> bool {
-    machine::run_natively(Arc::new(program), start).unwrap_or_else(|| {
-        eprintln!("coil: the code installed does not cover this program");
-        true
-    })
 }

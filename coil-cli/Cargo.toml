@@ -6,8 +6,11 @@ edition = "2024"
 [dependencies]
 coil-build-id = { path = "../coil-build-id" }
 common = { path = "../common" }
-machine = { path = "../machine", default-features = false }
 rkyv = "0.8.12"
+sha2 = "0.10"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+libloading = "0.9"
 
 [features]
 default = []

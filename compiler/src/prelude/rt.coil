@@ -13907,13 +13907,12 @@ const MAP_HEADER = 4;
 
 const MAP_TOMB_CELL = 4294967295;
 
-// `machine::hash_seed::MIX_K` and `COMBINE_K`.
+// `common::hash_seed::MIX_K` and `COMBINE_K`.
 const MIX_K = -7046029254386353131;
 
 const COMBINE_K = 5871781006564002453;
 
-// `MAP_LOAD_SHIFT` (`machine/src/memory/counting/container_limits.coil`):
-// a table rebuilds above half full, tombstones counted.
+// A table rebuilds above half full, tombstones counted.
 const MAP_LOAD_SHIFT = 1;
 
 // The low and high words of the 128-bit product of `a` and `b`, xored.
@@ -17020,13 +17019,10 @@ fn eq(int ctx, int a, int b) -> int {
 
 // ---------------------------------------------------------------------
 // Tasks (step 7 of the plan): `task::scope`, `spawn`, `join`, `sleep`,
-// `yield_now`, cancels, shields and conditions, scheduled as
-// `machine::task` and the driver schedule them. A child task runs on a
+// `yield_now`, cancels, shields and conditions. A child task runs on a
 // stack of its own; the root task never leaves its stack: where it waits,
 // it runs the other tasks until it is ready again, and a child task that
-// waits switches back to that loop. What a cancel does is the decision of
-// the cancellation state machine (`machine/coil/task_cancel.coil`),
-// spelled out here.
+// waits switches back to that loop.
 
 // Where the clock's `timespec` goes in the number scratch.
 const NUM_TS = 3840;

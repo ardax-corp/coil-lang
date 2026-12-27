@@ -7,6 +7,9 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+#[cfg(target_family = "wasm")]
+mod page;
+
 use coil_wasm::coil_rt::{self, Input, STATE_MOST, Stack, Test};
 use coil_wasm_interp::{Instance, Module, Trap, Wasi, Watch};
 use common::ArchivedProgram;
@@ -141,6 +144,9 @@ impl Write for Printed {
 
 /// A [`Program`] ready to run, any number of times.
 pub struct Runner {
+    /// The module where a page runs it itself ([`page`]).
+    #[cfg(target_family = "wasm")]
+    bytes: Vec<u8>,
     module: Arc<Module>,
     start: u32,
     state: u32,
@@ -149,17 +155,30 @@ pub struct Runner {
 
 impl Runner {
     pub fn new(program: Program, timed: bool) -> Result<Self, String> {
+        #[cfg(target_family = "wasm")]
+        let bytes = if page::there() { program.bytes.clone() } else { Vec::new() };
         let mut module = Module::read(program.bytes)?;
         if timed {
             module.watch_all(Watch { counts: true, hook: None });
         }
         let start = module.export("_start").ok_or("the module has no start")?;
-        Ok(Self { module: Arc::new(module), start, state: program.state, test: program.test })
+        Ok(Self {
+            #[cfg(target_family = "wasm")]
+            bytes,
+            module: Arc::new(module),
+            start,
+            state: program.state,
+            test: program.test,
+        })
     }
 
     /// Run `main`, or the test case with the number `case`, with `args`
     /// (the program's name first) until it ends or `until` passes.
     pub fn run(&self, case: Option<usize>, args: Vec<String>, output: Option<(Printed, Printed)>, until: Option<Instant>) -> Result<Ended, String> {
+        #[cfg(target_family = "wasm")]
+        if let Some(ended) = page::run(&self.bytes, &self.test, case, &args, output.as_ref())? {
+            return Ok(ended);
+        }
         let mut wasi = Wasi::new(&self.module);
         wasi.args = args;
         wasi.env = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();

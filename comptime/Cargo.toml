@@ -6,7 +6,6 @@ edition = "2024"
 [dependencies]
 common = { path = "../common" }
 compiler = { path = "../compiler", default-features = false }
-machine = { path = "../machine", default-features = false }
 coil-build-id = { path = "../coil-build-id" }
 coil-runtime = { path = "../coil-runtime" }
 coil-wasm = { path = "../coil-wasm" }

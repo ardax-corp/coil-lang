@@ -21,7 +21,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use compiler::native_mir::{BlockId, Label, MirBinOp, MirCmpOp, MirConst, MirFunc, MirInst, MirTy, MirUnaryOp, NativeBody, Terminator, ValueId};
-use machine::native::NativeSite;
+use common::rt_layout::{self, NativeSite};
 
 use crate::cfg::{self, Cfg};
 use crate::enc::{self, Code, uleb};
@@ -30,7 +30,7 @@ use crate::roots::{self, Slots};
 use crate::ccall;
 use crate::externs::{self, Call};
 use crate::module::{Absorb, Linked};
-use crate::{FuncType, Globals, emit, env_from_abi, exports, lower_all};
+use crate::{FuncType, emit, exports, lower_all};
 
 /// The bytes of the host's stack the program's frames and those of the
 /// runtime's bodies between them may take, as each is estimated: a call
@@ -495,12 +495,9 @@ pub fn build(input: &Input) -> Result<Output, String> {
     let helper_idx: HashMap<&'static str, u32> = helpers.iter().enumerate().map(|(i, h)| (h.0, first + i as u32)).collect();
     let first_call = first + helpers.len() as u32;
     let fold_mul = first_call + c_calls.len() as u32;
-    let mut abi: Vec<u32> = machine::native::WASM_ABI[..machine::native::WASM_ABI_HEAD].to_vec();
-    abi.extend(machine::native::wasm_layout());
     // Globals: the shadow stack pointer and the stack budget.
-    let mut env = env_from_abi(&abi, helper_idx.clone(), HashMap::new(), Globals { custom_strategy: input.custom_strategy, fold_mul, depth, sp, data_at: data_base })?;
+    let mut env = emit::Env::new(helper_idx.clone(), emit::Globals { custom_strategy: input.custom_strategy, fold_mul, depth, sp, data_at: data_base });
     env.externs = c_calls.iter().enumerate().map(|(k, (sig, _))| (sig.clone(), first_call + k as u32)).collect();
-    env.coil_rt = true;
     env.threads = input.threads;
     let traces = input.memory.traces();
     env.traces = traces;
@@ -774,8 +771,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
         d.bytes.extend_from_slice(&w.to_le_bytes());
     }
     use coil_runtime::layout;
-    use machine::native::NativeCtx;
-    let ctx = d.zeros(16, std::mem::size_of::<NativeCtx>());
+    let ctx = d.zeros(16, rt_layout::NATIVE_CTX_BYTES);
     let mut trace = vec![0u8; 8 + 4 * layout::COIL_RT_TRACE_SITES as usize];
     trace[4..8].copy_from_slice(&layout::COIL_RT_TRACE_SITES.to_le_bytes());
     let trace = d.put(16, &trace);
@@ -790,18 +786,18 @@ pub fn build(input: &Input) -> Result<Output, String> {
         rt[layout::COIL_RT_OPTIONS + 8 * i..][..8].copy_from_slice(&v.min(1 << 62).to_le_bytes());
     }
     let rt = d.put(16, &rt);
-    let heap = d.zeros(16, std::mem::size_of::<machine::Heap>());
-    let (plain, wide) = machine::class_plans(input.class_kinds);
+    let heap = d.zeros(16, rt_layout::HEAP_BYTES);
+    let (plain, wide) = common::rt_layout::class_plans(input.class_kinds);
     if !plain.is_empty() {
         let bytes: Vec<u8> = plain.iter().chain(&wide).flat_map(|w| w.to_le_bytes()).collect();
         let table = d.put(8, &bytes);
-        let [at, wide_at, len] = machine::HEAP_CLASS_TABLES.map(|o| o as u32);
+        let [at, wide_at, len] = common::rt_layout::HEAP_CLASS_TABLES.map(|o| o as u32);
         d.word(heap + len, plain.len() as u64);
         d.word(heap + at, u64::from(table));
         d.word(heap + wide_at, u64::from(table) + 4 * plain.len() as u64);
     }
-    let counts = d.zeros(16, std::mem::size_of::<machine::HeapCounts>());
-    let bumps = d.zeros(16, layout::COIL_RT_MAX_CLASSES * std::mem::size_of::<machine::Bump>());
+    let counts = d.zeros(16, rt_layout::COUNTS_BYTES);
+    let bumps = d.zeros(16, layout::COIL_RT_MAX_CLASSES * rt_layout::BUMP_BYTES as usize);
     let global = d.zeros(16, layout::RT_GLOBAL_BYTES);
     let state = d.zeros(16, STATE_BYTES);
     let environ = d.zeros(8, 8);
@@ -816,7 +812,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
     // The program's strings as objects, and the table of their addresses.
     let mut string_addrs = Vec::with_capacity(input.strings.len());
     for text in input.strings {
-        let (mut image, at) = machine::static_string_image(text);
+        let (mut image, at) = common::rt_layout::static_string_image(text);
         if let Some(at) = at {
             let bytes = d.put(1, text.as_bytes());
             image[at..at + 8].copy_from_slice(&u64::from(bytes).to_le_bytes());
@@ -835,8 +831,8 @@ pub fn build(input: &Input) -> Result<Output, String> {
         }
     }
     let pads = d.put(8, &pads);
-    // The entries, as `machine::native::AotEntry` records.
-    let entry_bytes = std::mem::size_of::<machine::native::AotEntry>();
+    // The entries, as `rt_layout::entry` lays them out.
+    let entry_bytes = rt_layout::entry::BYTES;
     let by_label: HashMap<Label, usize> = program.iter().enumerate().filter_map(|(i, b)| Some((b.entry?, i))).collect();
     let mut table = Vec::new();
     for (i, _) in &l.funcs {
@@ -849,16 +845,16 @@ pub fn build(input: &Input) -> Result<Output, String> {
         table[at + 4..at + 6].copy_from_slice(&n.to_le_bytes());
         table[at + 6..at + 8].copy_from_slice(&n.to_le_bytes());
         table[at + 8] = if b.mir.ret_hi_ty.is_some() { 2 } else { 1 };
-        table[at + std::mem::offset_of!(machine::native::AotEntry, generator)] = u8::from(compiler::native_mir::is_generator(&b.mir));
-        table[at + std::mem::offset_of!(machine::native::AotEntry, cleanup)] = u8::from(b.mir.cleanup.is_some());
+        table[at + rt_layout::entry::GENERATOR] = u8::from(compiler::native_mir::is_generator(&b.mir));
+        table[at + rt_layout::entry::CLEANUP] = u8::from(b.mir.cleanup.is_some());
         let twin = b.mir.pair_twin.and_then(|t| by_label.get(&t)).filter(|&&t| {
             let tb = &program[t];
             l.callees[t].func.is_some() && tb.mir.ret_hi_ty.is_some() && tb.mir.ret_more_tys.is_empty() && tb.mir.params.len() == b.mir.params.len()
         });
         let twin = twin.and_then(|&t| pcs.get(&program[t].name)).map_or(0, |&pc| pc + 1);
-        let off = std::mem::offset_of!(machine::native::AotEntry, twin);
+        let off = rt_layout::entry::TWIN;
         table[at + off..at + off + 4].copy_from_slice(&twin.to_le_bytes());
-        let off = std::mem::offset_of!(machine::native::AotEntry, entry);
+        let off = rt_layout::entry::CODE;
         table[at + off..at + off + 8].copy_from_slice(&u64::from(entry_index[i]).to_le_bytes());
     }
     let n_entries = table.len() / entry_bytes;
@@ -879,32 +875,18 @@ pub fn build(input: &Input) -> Result<Output, String> {
     }
 
     // The context and the runtime's state, filled as `main` fills them.
-    let field = |name: &str| -> u32 {
-        (match name {
-            "trace" => std::mem::offset_of!(NativeCtx, trace),
-            "statics" => std::mem::offset_of!(NativeCtx, statics),
-            "statics_len" => std::mem::offset_of!(NativeCtx, statics_len),
-            "string_cache" => std::mem::offset_of!(NativeCtx, string_cache),
-            "strings_len" => std::mem::offset_of!(NativeCtx, strings_len),
-            "rt" => std::mem::offset_of!(NativeCtx, rt),
-            "heap" => std::mem::offset_of!(NativeCtx, heap),
-            "alloc_counts" => std::mem::offset_of!(NativeCtx, alloc_counts),
-            "alloc_bumps" => std::mem::offset_of!(NativeCtx, alloc_bumps),
-            _ => unreachable!(),
-        }) as u32
-    };
-    for (name, v) in [
-        ("trace", u64::from(trace)),
-        ("statics", u64::from(statics)),
-        ("statics_len", statics_n as u64),
-        ("string_cache", u64::from(strings)),
-        ("strings_len", input.strings.len() as u64),
-        ("rt", u64::from(rt)),
-        ("heap", u64::from(heap)),
-        ("alloc_counts", u64::from(counts)),
-        ("alloc_bumps", u64::from(bumps)),
+    for (at, v) in [
+        (rt_layout::NATIVE_CTX_TRACE, u64::from(trace)),
+        (rt_layout::NATIVE_CTX_STATICS, u64::from(statics)),
+        (rt_layout::NATIVE_CTX_STATICS_LEN, statics_n as u64),
+        (rt_layout::NATIVE_CTX_STRING_CACHE, u64::from(strings)),
+        (rt_layout::NATIVE_CTX_STRINGS_LEN, input.strings.len() as u64),
+        (rt_layout::NATIVE_CTX_RT, u64::from(rt)),
+        (rt_layout::NATIVE_CTX_HEAP, u64::from(heap)),
+        (rt_layout::NATIVE_CTX_ALLOC_COUNTS, u64::from(counts)),
+        (rt_layout::NATIVE_CTX_ALLOC_BUMPS, u64::from(bumps)),
     ] {
-        d.word(ctx + field(name), v);
+        d.word(ctx + at as u32, v);
     }
     // How objects are born (`RT_BORN`), as `define_coil_main` says: under
     // the arena and with nothing freed no count change touches them, and
@@ -1057,7 +1039,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
         thunk_code.push((ty, locals));
     }
 
-    let around = externs::Calls { rt: &|name| rt_func[&runtime[name]], sp, bail: machine::native::NATIVE_CTX_BAIL as u32, calls_back: !callbacks.is_empty() };
+    let around = externs::Calls { rt: &|name| rt_func[&runtime[name]], sp, bail: common::rt_layout::NATIVE_CTX_BAIL as u32, calls_back: !callbacks.is_empty() };
     for (_, call) in &c_calls {
         let c_ty = call.c_type()?.0;
         let c_ty = types.of(c_ty.params, c_ty.results);
@@ -1110,7 +1092,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
         }
     }
     c.drop_();
-    c.i32_const(ctx as i32).i64_load(machine::native::NATIVE_CTX_BAIL as u32).i64_eqz().i32_eqz().local_set(0);
+    c.i32_const(ctx as i32).i64_load(common::rt_layout::NATIVE_CTX_BAIL as u32).i64_eqz().i32_eqz().local_set(0);
     if let Some(e) = host_side.embed {
         // The host calls the program's `extern fn`s from here on.
         c.local_get(0).i32_eqz().if_();
@@ -1446,17 +1428,17 @@ fn report_table(d: &mut Data, sites: &[NativeSite], debug: &common::ProgramDebug
     }
     let digits: Vec<u8> = (b'0'..=b'9').flat_map(|c| [c, 0]).collect();
     words.push(text(d, digits[..19].to_vec()));
-    words.push(machine::native::TRAP_EXPLICIT);
-    let traps = machine::native::TRAP_BUDGET + 1;
+    words.push(common::rt_layout::TRAP_EXPLICIT);
+    let traps = common::rt_layout::TRAP_BUDGET + 1;
     words.push(traps);
     for code in 0..traps {
-        words.push(match machine::native::trap_message(code) {
+        words.push(match common::rt_layout::trap_message(code) {
             Some(m) => text(d, m.as_bytes().to_vec()),
             None => 0,
         });
     }
     words.push(sites.len() as u64);
-    let rendered: Vec<_> = sites.iter().map(|&s| machine::native_site_report(debug, s)).collect();
+    let rendered: Vec<_> = sites.iter().map(|&s| common::native_site_report(debug, s)).collect();
     for r in &rendered {
         words.push(match &r.loc {
             Some(l) => text(d, l.as_bytes().to_vec()),
@@ -1980,7 +1962,7 @@ impl<'a> RtLower<'a> {
         match id {
             c::MEM_HEAP_ID => {
                 self.cx();
-                self.c.i64_load(machine::native::NATIVE_CTX_HEAP as u32);
+                self.c.i64_load(common::rt_layout::NATIVE_CTX_HEAP as u32);
             }
             c::MEM_SHARES_ID => unit(self),
             c::MEM_LOAD8_ID => {
@@ -2029,13 +2011,13 @@ impl<'a> RtLower<'a> {
                 self.c.mul_fits(a, b);
             }
             c::MEM_COUNTERS_ID | c::MEM_BUMPS_ID => {
-                let at = if id == c::MEM_COUNTERS_ID { machine::native::NATIVE_CTX_ALLOC_COUNTS } else { machine::native::NATIVE_CTX_ALLOC_BUMPS };
+                let at = if id == c::MEM_COUNTERS_ID { common::rt_layout::NATIVE_CTX_ALLOC_COUNTS } else { common::rt_layout::NATIVE_CTX_ALLOC_BUMPS };
                 self.cx();
                 self.c.i64_load(at as u32);
             }
             c::MEM_LAYOUT_ID => {
                 let k = *self.known.get(&args[0]).ok_or("`mem::raw::layout` of a value that is not a constant")?;
-                let x = machine::layout_value(k);
+                let x = common::rt_layout::layout_value(k);
                 self.known.insert(dest, x);
                 self.c.i64_const(x);
             }
@@ -2371,10 +2353,10 @@ const I64_EXTEND_I32_S: u8 = 0xac;
 const I32_REINTERPRET_F32: u8 = 0xbc;
 const F32_REINTERPRET_I32: u8 = 0xbe;
 
-/// `hash_bytes(p, n, seed)`: `machine::hash_seed::hash_bytes`, as
+/// `hash_bytes(p, n, seed)`: `common::hash_seed::hash_bytes`, as
 /// `coil_rt_hash_bytes` (and native code's inline string hash) computes it.
 fn hash_bytes_body(fold_mul: u32) -> Vec<u8> {
-    use machine::hash_seed::{COMBINE_K, MIX_K};
+    use common::hash_seed::{COMBINE_K, MIX_K};
     let (p, n, seed, key, a, i, tail, q) = (0, 1, 2, 3, 4, 5, 6, 7);
     let mut c = Code::default();
     c.local_get(seed).i64_const(32).raw(enc::I64_ROTL).i64_const(COMBINE_K as i64).raw(enc::I64_XOR).local_set(key);

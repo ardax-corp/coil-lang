@@ -3,7 +3,6 @@ resolver = "3"
 members = [
     "common",
     "compiler",
-    "machine",
     "parser",
     "reporting",
     "coil-args",
@@ -17,11 +16,9 @@ members = [
     "coil-dissect",
     "coil-fmt",
     "coil-lsp",
-    "coil-simd",
     "comptime",
     "coil-native",
     "coil-runtime",
-    "coil-mir-interp",
     "coil-wasm",
     "coil-wasm-interp",
     "coil-load",
@@ -38,7 +35,6 @@ edition = "2024"
 
 [dependencies]
 common = { path = "common" }
-machine = { path = "machine", default-features = false }
 parser = { path = "parser" }
 compiler = { path = "compiler", default-features = false }
 reporting = { path = "reporting" }

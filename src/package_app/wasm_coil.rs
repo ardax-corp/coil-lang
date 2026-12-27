@@ -46,7 +46,7 @@ pub(super) fn module(pipeline: &mut Pipeline, bodies: &[NativeBody], program: &A
         .collect();
     let (functions, others): (Vec<(String, String)>, Vec<_>) = externs
         .into_iter()
-        .partition(|(stem, symbol)| statics.contains(&stem.as_str()) || machine::is_libc_alias(stem) || stem == "m" || web && called.contains(symbol.as_str()));
+        .partition(|(stem, symbol)| statics.contains(&stem.as_str()) || coil_cli::libraries::is_libc_alias(stem) || stem == "m" || web && called.contains(symbol.as_str()));
     let mut script = None;
     // A library none of whose functions it calls adds nothing.
     let c_module = if web {

@@ -179,7 +179,7 @@ pub mod layout {
     //! Coil reads it (`docs/internals/memory-strategy.md`, steps 3a, 3d):
     //! each const names an entry the hooks ask for with
     //! `mem::raw::layout(which)`, and the doc on it says what the entry's
-    //! value is. The value is the runtime's own (`machine::layout_value`),
+    //! value is. The value is [`crate::rt_layout::layout_value`]'s,
     //! which native code writes in as a constant when it compiles the hook,
     //! so an archive compiled by one build runs on another's layout.
 
@@ -315,7 +315,7 @@ pub mod layout {
     pub const WIDE_SIZE: i64 = 70;
     /// Extra header flags that rule out a trailing release.
     pub const WIDE_EXCLUDED_FLAGS: i64 = 71;
-    /// Byte offsets in native code's context (`machine::native::NativeCtx`)
+    /// Byte offsets in native code's context (`NATIVE_CTX_*`)
     /// of its bail word, stack limit, trap code, unwind trace and statics,
     /// for the runtime written in Coil (docs/internals/coil-runtime-aot.md).
     pub const CTX_BAIL: i64 = 72;
@@ -596,16 +596,13 @@ pub mod layout {
 
 /// Slab entry order is part of the strategy ABI. Keep the nursery refill
 /// first (its context is the heap). Later entries may take page services.
-/// Append only so older archives keep their entry ids.
 #[macro_export]
 macro_rules! slab_entries {
     ($consumer:ident) => {
         $consumer! {
-            add_chunk, chunk_of, old_class, alloc_old, free, carve,
-            stock, absorb, scan, release_pages, region_switch, spare,
-            region_refill, span, next_slot, heap_id, publish, enqueue, drain,
-            alloc_bytes, realloc_bytes, free_bytes, cycle_pass, cycle_seeds, root_slots, stack_words, cycle_drops, free_young, take_young, unlink_chunk, trace_pass, owned_slots, discover_roots, cleanup_step, release_action, release_edges,
-            cycle_incoming, cycle_keep, release_due, cleanup_due, cycle_walk, cycle_cursor
+            alloc_old, free, scan, next_slot, alloc_bytes, realloc_bytes,
+            free_bytes, free_young, take_young, cycle_keep, cycle_walk,
+            cycle_cursor
         }
     };
 }
@@ -941,7 +938,7 @@ pub const RUNTIME_TEXTS: &[(&str, &str)] = &[
     ("WRITE_FROM", "write_from: "),
     ("STREAM_FD", "stream_fd: "),
     ("UNSENT", UNSENT_STREAM_PANIC),
-    // What a `#[realtime]` call did (`machine::realtime`).
+    // What a `#[realtime]` call did.
     ("RT_FN", "coil: realtime fn `"),
     ("RT_MADE", "allocated "),
     ("RT_FREED", "freed "),
@@ -1048,30 +1045,6 @@ pub const RUNTIME_INSIDE_BODIES: &[&str] = &[
 pub fn is_runtime_body(name: &str) -> bool {
     name.starts_with("coil_rt::")
 }
-
-/// Coil entries the runtime only ever runs from its build-time object
-/// (`machine/build.rs`): trusted host-side policy no strategy overrides
-/// and no program or archive carries, so they cost a program nothing and
-/// are not part of the archive format.
-pub const BOOTSTRAP_HOOKS: [&str; 17] = [
-    "mem::slab::root_set",
-    "mem::slab::next_threshold",
-    "mem::slab::count_free_slots",
-    "mem::slab::prepare_scan",
-    "mem::slab::filter_free_slots",
-    "mem::slab::prune_nursery_chunks",
-    "mem::slab::release_push",
-    "mem::slab::release_take",
-    "mem::slab::region_chunk",
-    "mem::slab::free_rows",
-    "mem::slab::chunk_register",
-    "mem::slab::slot_owner",
-    "mem::slab::adopt_list",
-    "mem::slab::adoptable",
-    "mem::slab::adoption_counts",
-    "mem::slab::stock_limits",
-    "mem::slab::stock_budget",
-];
 
 macro_rules! slab_names {
     ($($name:ident),*) => {

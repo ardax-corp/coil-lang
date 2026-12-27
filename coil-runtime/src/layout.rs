@@ -59,8 +59,8 @@ pub const COIL_RT_STACK_ROOM: i64 = 128 << 10;
 /// then an array's slot and the generic slots (`GENERIC_SLOTS` in
 /// `compiler/src/prelude/rt.coil`).
 pub fn class_slots() -> Vec<u32> {
-    let mut slots = machine::inline_class_slots();
-    let array = machine::layout_value(common::memory_layout::ARRAY_SIZE) as u32;
+    let mut slots = common::rt_layout::INLINE_CLASS_SLOTS.to_vec();
+    let array = common::rt_layout::layout_value(common::memory_layout::ARRAY_SIZE) as u32;
     slots.extend([array.next_multiple_of(16), 32, 64, 96, 128, 256]);
     slots
 }

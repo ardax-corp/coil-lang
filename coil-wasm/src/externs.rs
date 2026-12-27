@@ -12,7 +12,7 @@
 use common::c_abi::{CStruct, CType, Scalar};
 use common::tag;
 use compiler::native_mir::{MirCStruct, MirExternSig};
-use machine::native as rt;
+use common::rt_layout as rt;
 
 use crate::ccall::{self, CStub, Pass};
 use crate::enc::{self, Code, F64, I32, I64};

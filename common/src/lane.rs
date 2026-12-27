@@ -1,7 +1,7 @@
 //! Encoded lane bodies: what a `VecLoop` or `ByteScan` runs per step.
 //!
 //! A body is a short list of [`LaneWord`]s the runtime's lane code decodes
-//! once (`machine/src/lanes.rs`). In MIR and in an archive each word is a
+//! once. In MIR and in an archive each word is a
 //! `u64` ([`LaneWord::to_bits`]).
 
 /// What one lane word does.
