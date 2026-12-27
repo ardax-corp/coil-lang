@@ -89,8 +89,7 @@ extern "c" {
     fn coil_rt_umulh(int a, int b) -> int;
     fn coil_rt_fmod(int a, int b) -> int;
     fn coil_rt_pow(int a, int b) -> int;
-    // A string's hash of the `n` bytes at `p` under `seed`
-    // (`machine::hash_seed::hash_bytes`).
+    // A string's hash of the `n` bytes at `p` under `seed`.
     fn coil_rt_hash_bytes(int p, int n, int seed) -> int;
 }
 
@@ -3205,7 +3204,7 @@ const RF_BLOCKED = 40;
 const RF_BLOCKS = 48;
 
 // The stack the program's start, a task or a thread runs on: reserved, so
-// its pages are the ones used (`machine::stacks::FIBER_STACK_BYTES`).
+// its pages are the ones used.
 const DEEP_STACK_BYTES = 268435456;
 
 // The state's size (`COIL_RT_TAIL` in `coil-native` past its classes),
@@ -3531,7 +3530,7 @@ const HC_READY = 64;
 
 const HC_BYTES = 72;
 
-// Header kinds (`machine::memory::Object::kind`).
+// Header kinds.
 // The head of a listed block: the next, the one before, what it is (`BT_*`)
 // and its size plus 1. Any other has two words, the second one 0.
 const BL_PREV = 8;
@@ -3562,7 +3561,7 @@ const ST_BYTES = 24;
 const STOP_WAIT = 10000000;
 
 // The values of `RT_BORN`; the header byte with the tracing collector's mark
-// on the objects it frees (`machine::TRACED`), and that of one it reached.
+// on the objects it frees (`common::rt_layout::TRACED`), and that of one it reached.
 const BORN_IMMORTAL = 1;
 
 const BORN_TRACED = 2;
@@ -3646,7 +3645,7 @@ const ALLOC_CORO = 7;
 // slot, then slots of 32 to 256 bytes.
 const GENERIC_SLOTS = 6;
 
-// An entry of the program's table (`machine::native::AotEntry`): its
+// An entry of the program's table: its
 // entry id, arity, parameters read, result words, flags, twin and code.
 const ENTRY_BYTES = 24;
 
@@ -3663,7 +3662,7 @@ const ENTRY_TWIN = 12;
 const ENTRY_CODE = 16;
 
 // The words `coil_native_fn_entry` writes at most
-// (`machine::native::FN_ENTRY_WORDS`).
+// (`common::rt_layout::FN_ENTRY_WORDS`).
 const FN_ENTRY_WORDS = 16;
 
 // Entry ids the table indexes; the runtime's reserved ones, far above,
@@ -5923,7 +5922,7 @@ comptime if target::os() == "wasi" {
 
     const PK_HOW = 4;
 
-    // `machine::native`'s `BAIL_PARKED`, `RESUME_VALUE`, `RESUME_RETRY`,
+    // `common::rt_layout`'s `BAIL_PARKED`, `RESUME_VALUE`, `RESUME_RETRY`,
     // `RESUME_CLOSE`, `RESUME_CANCEL`,
     // `PARK_MAGIC` and `PARK_HEAD`'s words of a park record: the magic, its
     // count of words, the park site, the body's entry id, a callee's
@@ -6047,7 +6046,7 @@ comptime if target::os() == "wasi" {
     }
 
     // `coil_native_int_op(ctx, op, a, b)`: `*`, `/`, `%`, `<<`, `>>` and
-    // `**` that may trap (`machine::native::WASM_INT_*`), with the codes of
+    // `**` that may trap, with the codes of
     // `TRAP_OVERFLOW`, `TRAP_DIV_ZERO` and a shift's.
     #[no_alloc]
     fn wasm_int_op(int ctx, int op, int a, int b) -> int {
@@ -6145,7 +6144,7 @@ comptime if target::os() == "wasi" {
         return 0;
     }
 
-    // Copy-on-write reports are the Rust runtime's (`COIL_COW_REPORT`).
+    // Copy-on-write reports (`COIL_COW_REPORT`) are native code's.
     #[no_alloc]
     fn wasm_cow_mark(int ctx) -> int {
         return -1;
@@ -6158,7 +6157,7 @@ comptime if target::os() == "wasi" {
 }
 
 // ---------------------------------------------------------------------
-// Stopping (`machine::thread::stop_calls`): once a `signal` handler ends
+// Stopping: once a `signal` handler ends
 // the program, every thread's stack limit is -1 (`stop_request`), so
 // what it runs traps at its next call or loop header and unwinds, each
 // wait returns early, and the `defer`s run with the real limit back.
@@ -6498,7 +6497,7 @@ fn put_repeats(int table, int count) {
 // What a site's frame is: of a cold helper cut out of the function its
 // lines name, of an auto-par loop's body (its lines name the function the
 // loop is written in by the byte `SITE_CALLER`), of a recursive fork-join's
-// worker (`machine::SiteReport`).
+// worker (`common::site_report`).
 const SITE_COLD = 1;
 
 const SITE_WORKER = 2;
@@ -6533,7 +6532,7 @@ fn bt_name(int l, int n) -> int {
 }
 
 // Print the frame lines `text`, for `SITE_CALLER` the name the last of the
-// lines `of` has, as `machine::locate`'s `backtrace` does: the function a
+// lines `of` has: the function a
 // cold helper was cut out of is not shown again, a stub that calls the
 // shared body stands for that call, and a line that repeats is counted.
 #[no_alloc]
@@ -6896,7 +6895,7 @@ fn is_space(int c) -> bool {
 }
 
 // The unsigned number the C text at `c` spells, trimmed, in decimal or
-// after `0x` in hex (`machine::hash_seed::from_env`), to `out`; 0 when it
+// after `0x` in hex, to `out`; 0 when it
 // spells none.
 #[no_alloc]
 fn parse_seed(int c, int out) -> int {
@@ -6944,7 +6943,7 @@ fn parse_seed(int c, int out) -> int {
     return 1;
 }
 
-// The process's hash seed (`machine::hash_seed::seed`): `COIL_HASH_SEED`
+// The process's hash seed: `COIL_HASH_SEED`
 // when it spells a number, else random. `t` is scratch text.
 #[no_alloc]
 fn hash_seed(int ctx, int t) -> int {
@@ -8127,7 +8126,7 @@ const CHECK_ROOM = 65536;
 
 // The bytes this thread may allocate before a collection when the heap
 // holds `live`: what lets it grow by the program's factor, and no less than
-// its least (`mem::slab::next_threshold`).
+// its least.
 #[no_alloc]
 fn gc_room(int ctx, int live) -> int {
     if COUNT_CHECK {
@@ -8353,7 +8352,7 @@ fn plain_cell(int ctx, int entry) -> int {
 }
 
 // `coil_native_alloc(ctx, kind, words, n, extra)`: a new object of `kind`
-// from the `n` words at `words` (`machine::native::coil_native_alloc`).
+// from the `n` words at `words`.
 #[no_alloc]
 fn alloc(int ctx, int kind, int words, int n, int extra) -> int {
     if kind == ALLOC_ARRAY {
@@ -8536,7 +8535,7 @@ fn len(int addr) -> int {
 }
 
 // `coil_native_view(addr, for_store, out)`: an array's storage in place,
-// `(pointer, length)` to `out`, and its state (`machine::VIEW_*`); 0 for
+// `(pointer, length)` to `out`, and its state; 0 for
 // anything else.
 #[no_alloc]
 fn view(int addr, int for_store, int out) -> int {
@@ -8580,7 +8579,7 @@ fn str_view(int addr, int out) -> int {
 }
 
 // `coil_native_enum_tag(addr)`: an enum object's `tag | payload length <<
-// 32`, else `machine::native::NOT_AN_ENUM`.
+// 32`, else `common::rt_layout::NOT_AN_ENUM`.
 #[no_alloc]
 fn enum_tag(int addr) -> int {
     if addr == 0 || load8(addr) != KIND_ENUM {
@@ -8896,7 +8895,7 @@ fn index(int ctx, int addr, int at) -> int {
 // may stop where it starts, and the scalar loop after it takes the lanes,
 // so the scan here runs none: native code tests the bytes faster than
 // this runtime would decode them. A loop runs its lanes one at a time in
-// order, each whole or not at all (`machine::lanes::vloop_lanes`): its
+// order, each whole or not at all: its
 // registers hold the lane's value, its stores and appends wait until the
 // lane's other words ran, and a lane that traps restores the folds it
 // changed.
@@ -9098,7 +9097,7 @@ fn lane_idiv(int s, int a, int b) -> int {
     return coil_rt_sdiv(a, b);
 }
 
-// One `VBin` of lane `j` (`machine::simd::eval_vbin`): `x` and `y` its
+// One `VBin` of lane `j`: `x` and `y` its
 // registers, `scalar` the frame word a splat reads.
 #[no_alloc]
 fn lane_bin(int s, int kind, int x, int y, int scalar, int j) -> int {
@@ -9171,7 +9170,7 @@ fn lane_bin(int s, int kind, int x, int y, int scalar, int j) -> int {
     return 0;
 }
 
-// `acc` folded with lane value `x` (`machine::simd::eval_vreduce` of one
+// `acc` folded with lane value `x` (of one
 // lane, the rest its identity).
 #[no_alloc]
 fn lane_fold(int s, int ty, int acc, int x, int fold) -> int {
@@ -9218,7 +9217,7 @@ fn lane_fold(int s, int ty, int acc, int x, int fold) -> int {
     return acc;
 }
 
-// `dest = a * b + dest` (`machine::simd::eval_vfma`: two roundings; int
+// `dest = a * b + dest` (two roundings; int
 // lanes trap).
 #[no_alloc]
 fn lane_fma(int s, int ty, int a, int b, int d) -> int {
@@ -9494,7 +9493,7 @@ fn lane_body_ok(int body, int nbody, int slots) -> bool {
 
 // `coil_native_vector(ctx, kind, flags, body, nbody, slots, nslots, from,
 // bound)`: a `VScan` (`kind & 1` clear) or a `VLoop` over the frame
-// `slots` (`machine::native::coil_native_vector`). A loop returns where it
+// `slots`. A loop returns where it
 // stopped: `bound` when every lane ran, or with `LOOP_STOP` the lane that
 // would trap; a lane that traps without it panics.
 #[no_alloc]
@@ -9851,7 +9850,7 @@ fn new_string(int ctx, int src, int n) -> int {
     return owned_string(ctx, ptr, n);
 }
 
-// A buffer several strings share (`machine::memory::strbuf`): how many do,
+// A buffer several strings share: how many do,
 // how many of its bytes are taken and how many it holds, then the bytes.
 // Taken bytes are never written again.
 const SB_USED = 8;
@@ -10162,7 +10161,7 @@ fn text_float_bits(int s, int t, int n, int bits, bool single) -> int {
 }
 
 // `coil_native_stringify(ctx, word, tag)`: `word` as text, by the type
-// its `STRINGIFY` operand `tag` names (`machine::format`): 0 none, else
+// its `STRINGIFY` operand `tag` names: 0 none, else
 // one more than a `common::ValueTag`, or one more than 256 for a single.
 #[no_alloc]
 fn stringify(int ctx, int word, int tag) -> int {
@@ -11002,7 +11001,7 @@ fn fn_entry(int ctx, int callee, int args, int n, int out) -> int {
 }
 
 // Slots of the context's cache of function values, and where a cached
-// word keeps its arity (`machine::native::FN_CACHE_SLOTS`,
+// word keeps its arity (`common::rt_layout::FN_CACHE_SLOTS`,
 // `FAST_ARITY_SHIFT`).
 const FN_CACHE_SLOTS = 16;
 
@@ -11067,7 +11066,7 @@ fn fn_entry_pair(int ctx, int callee, int args, int n, int out) -> int {
     return load64(wrapping_add(e, ENTRY_CODE));
 }
 
-// What a call of a function value comes to (`machine::apply::Apply`), in a
+// What a call of a function value comes to, in a
 // block of the C heap: the body's entry id (-1: a value at once), the
 // count of its words, the words an over-application still owes and their
 // count, the rest array it made (or the value), then the words.
@@ -11282,8 +11281,8 @@ fn apply_run(int ctx, int a) -> int {
 }
 
 // `coil_native_call_value(ctx, callee, args, n, dicts)`: call `callee` on
-// the `n` words at `args`, the last `dicts` of them instance dictionaries
-// (`machine::apply`): a partial application makes a new function value, an
+// the `n` words at `args`, the last `dicts` of them instance
+// dictionaries: a partial application makes a new function value, an
 // over-application calls the result with the words left.
 #[no_alloc]
 fn call_value(int ctx, int callee, int args, int n, int dicts) -> int {
@@ -11417,7 +11416,8 @@ fn finish(int ctx, int table) -> int {
 
 // ---------------------------------------------------------------------
 // Host natives (`coil_native_host`): what the program calls through the
-// virtual modules. A result enum is made in the call's layout (`common::HOST_ENUM_LAYOUT_*`).
+// virtual modules. A result enum is made in the call's layout
+// (`common::HOST_ENUM_LAYOUT_*`).
 
 // Variant `tag` (0: `Ok` / `None`, 1: `Err` / `Some`) of a host result
 // with payload `word` (`has` 0: none), in `how`; `option` for an
@@ -11482,7 +11482,7 @@ fn io_result(int ctx, int how, int r) -> int {
     return host_enum(ctx, how, 1, unit_enum(ctx, io_error_tag(errno_value())), 1);
 }
 
-// The `IoError` variant of C `errno` value `e` (`machine::io::IoErrorTag`).
+// The `IoError` variant of C `errno` value `e`.
 #[no_alloc]
 fn io_error_tag(int e) -> int {
     if e == 11 || e == 35 {
@@ -11693,7 +11693,7 @@ fn to_bytes(int ctx, int s) -> int {
 }
 
 // ---------------------------------------------------------------------
-// Fields and copy-on-write (`machine::native`'s `SetField` and `Cow*`
+// Fields and copy-on-write (native code's `SetField` and `Cow*`
 // helpers): a class instance or an array a value share marked is copied
 // before a write while another owner still names it.
 
@@ -12118,8 +12118,7 @@ fn call_drop(int ctx, int o) -> int {
 
 // Run what object `o` owes as a release or the collector does (`what`,
 // `OWED_*`), with the caller's unwind state set aside. A panic in it ends
-// the program at once: it is reported and no `defer` runs (the Rust
-// runtime's `abort_after_finalizer_panic`). Under an embedding host the
+// the program at once: it is reported and no `defer` runs. Under an embedding host the
 // panic stays for the caller, as before.
 #[no_alloc]
 fn run_owed(int ctx, int o, int what) -> int {
@@ -12201,7 +12200,7 @@ fn run_due(int ctx) {
 
 // The `drop`s a scope's end owes as it lets go of `o`: `o`'s when that is
 // its last owner, then, breadth first, those of each object only a doomed
-// one owns (`Heap::rc_doomed_drops`). All are found before the first runs,
+// one owns. All are found before the first runs,
 // and stay until the last has.
 #[no_alloc]
 fn scope_drops(int ctx, int o) -> int {
@@ -12367,8 +12366,7 @@ fn put_slot(int ctx, int o, int slot, int value) {
 // `i`: word `i`) were moved out by the body: they gain the owner it did
 // not count, or, when this owner was the last, keep the one the object
 // held. Such an object of one slot is left there empty, a placeholder of
-// one owner for the allocation that follows, and its address returned
-// (`Heap::rc_take_slot`); any other gives 0.
+// one owner for the allocation that follows, and its address returned; any other gives 0.
 #[no_alloc]
 fn take(int ctx, int word, int o, int moved) -> int {
     let kind = load8(o);
@@ -12601,7 +12599,7 @@ fn cow_index(int ctx, int addr, int index) -> int {
 }
 
 // ---------------------------------------------------------------------
-// `Vec` natives (`machine::vec_ops`) on an array's packed storage: words,
+// `Vec` natives on an array's packed storage: words,
 // bytes or singles. Lane arrays bail.
 
 // Where an array of storage tag `tag` keeps its pointer, length and
@@ -12667,7 +12665,7 @@ fn arr_tag(int o) -> int {
 }
 
 // The word kind an element taken out of array `o` of tag `tag` gives a
-// boxed `Some` (`machine::vec_ops::pack_vec_element`): a byte or a single
+// boxed `Some`: a byte or a single
 // comes out a number; -1 keeps the call's own.
 #[no_alloc]
 fn element_kind(int o, int tag) -> int {
@@ -13180,7 +13178,7 @@ fn add_kinds(int o, int k) {
 }
 
 // `vec_stamp(v, kinds)`: the word kinds a shared generic body's object
-// takes from its type parameter (`machine::vec_ops::host_vec_stamp`): an
+// takes from its type parameter: an
 // array's element kind, a product's packed kinds added to its unknown
 // words (by its tag under `VEC_STAMP_BY_TAG`), a closure's captures'. This
 // runtime counts a word by whether it names an object, so no count moves.
@@ -13229,8 +13227,8 @@ fn vec_stamp(int ctx, int v, int kinds) -> int {
 // Lane arrays (`ObjArray::with_lanes`): `k` words per element. Of a
 // two-word element, word 0 names an object when its tag (word 1) is in
 // the array's tag mask; of a wide one, lane `j` when bit `j` of the mask
-// is set. An array of one word per element holds each element boxed
-// (`machine::native::lane_box`): the helpers box and unbox.
+// is set. An array of one word per element holds each element boxed:
+// the helpers box and unbox.
 
 // The empty tuple every boxed unit payload names (`RT_EMPTY_TUPLE`).
 const RT_EMPTY_TUPLE = 224;
@@ -13358,7 +13356,7 @@ fn new_enum(int ctx, int tag, int words, int n, int kinds) -> int {
     return o;
 }
 
-// A two-word element `[lo, hi]` as one word (`machine::native::lane_box`):
+// A two-word element `[lo, hi]` as one word:
 // a tuple of two numbers when `payload_mask` is 0, else the variant of
 // tag `hi`, with payload `lo` (the empty tuple under `unit_mask`) when it
 // has one.
@@ -13896,7 +13894,7 @@ fn lanes_to_words(int ctx, int addr, int tag_mask, int payload_mask, int unit_ma
 }
 
 // ---------------------------------------------------------------------
-// The map table natives (`machine::map_table`, `key_index::map_*`): a
+// The map table natives (`key_index::map_*`): a
 // table is a `Vec<int>` of words, `mask`, cells in use, live entries and
 // its seed, then `mask + 1` cells (`tag << 32 | slot + 1`; 0 empty,
 // `MAP_TOMB_CELL` removed), then a word per slot (its cell, -1 removed).
@@ -13925,8 +13923,7 @@ fn rotate32(int w) -> int {
     return (w << 32) | ((w >> 32) & 4294967295);
 }
 
-// The tag of hash `h` in a table seeded with `seed`
-// (`machine::map_table::tag`).
+// The tag of hash `h` in a table seeded with `seed`.
 #[no_alloc]
 fn map_tag(int h, int seed) -> int {
     let m = fold_mul(fold_mul(h ^ seed, MIX_K) ^ rotate32(seed), COMBINE_K);
@@ -14472,7 +14469,7 @@ fn host_map(int ctx, int id, int how, int args, int n) -> int {
 }
 
 // ---------------------------------------------------------------------
-// Files (`machine::io`): a stream object holds its descriptor, -1 once
+// Files: a stream object holds its descriptor, -1 once
 // closed. A stream's last owner letting go closes it.
 
 // A task's record, in the C heap: first what `coil_rt_fiber_start` keeps
@@ -14566,7 +14563,7 @@ const T_WORDS = 288;
 
 const T_BYTES = 416;
 
-// A task's state (`machine::task::TaskState`, as the state machine codes
+// A task's state (as the state machine codes
 // it).
 const TS_READY = 0;
 
@@ -14679,7 +14676,7 @@ const S_WAITS = 152;
 
 const S_BYTES = 160;
 
-// `IoError` variants (`machine::io::IoErrorTag`).
+// `IoError` variants.
 const IO_ALREADY_CLOSED = 3;
 
 const IO_INVALID_INPUT = 4;
@@ -15289,7 +15286,7 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
         store64(wrapping_add(a0, LAYOUT_ARRAY_BYTES_LEN_AT), 0);
         return host_enum(ctx, how, 0, s, 1);
     }
-    // `hash_combine(acc, h)` (`machine::hash_seed::combine`).
+    // `hash_combine(acc, h)`.
     if id == 246 {
         let seed = load64(wrapping_add(ctx, LAYOUT_CTX_HASH_SEED));
         let m = fold_mul(a0 ^ seed ^ MIX_K, a1 ^ rotate32(seed) ^ COMBINE_K);
@@ -15322,7 +15319,7 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
 }
 
 // ---------------------------------------------------------------------
-// The process's environment (`machine::env`).
+// The process's environment.
 
 const ENV_INVALID_INPUT = 0;
 
@@ -15457,7 +15454,7 @@ fn host_env(int ctx, int id, int how, int args, int n) -> int {
 }
 
 // ---------------------------------------------------------------------
-// The file system (`machine::fs`).
+// The file system.
 
 // What `path` names, a record to `free` (itself where it is a link and
 // `follow` is not set), or 0 (`errno` says why).
@@ -15896,7 +15893,7 @@ fn host_fs(int ctx, int id, int how, int args, int n) -> int {
 // Generators (step 6 of the plan): a generator's body runs on a stack of
 // its own. A resume moves to that stack (`coil_rt_fiber_start` the first
 // time, `coil_rt_fiber_switch` after); a yield moves back to the
-// resumer's; the body's return ends the fiber (`machine::gen_fiber`).
+// resumer's; the body's return ends the fiber.
 
 // A generator object: its kind byte, its body's entry id, its state, its
 // fiber record (0 until the first resume), the count of words its body
@@ -15956,7 +15953,7 @@ const FIBER_WORDS = 96;
 
 const FIBER_BYTES = 224;
 
-// A generator's stack (`machine::stacks::GEN_STACK_BYTES`), the guard at
+// A generator's stack, the guard at
 // its low end and the room native code's stack check keeps above it.
 const GEN_STACK_BYTES = 8388608;
 
@@ -16842,7 +16839,7 @@ fn is_string(int ctx, int w) -> int {
 }
 
 // ---------------------------------------------------------------------
-// Structural `==` (`coil_native_eq`, `machine::value_eq`): strings by
+// Structural `==` (`coil_native_eq`): strings by
 // content, arrays element by element, enum objects of one tag and records
 // slot by slot; anything else by its word. A cycle compares by the
 // pairing of addresses on the walk's path.
@@ -17299,7 +17296,6 @@ fn status_of(int st) -> int {
 }
 
 // Whether switching task `t` in delivers its cancel
-// (`task_cancel::on_switch_in`).
 #[no_alloc]
 fn cancel_due(int t) -> bool {
     return load64(wrapping_add(t, T_CANCEL)) == TC_REQUESTED &&
@@ -17491,8 +17487,7 @@ fn task_finalize(int ctx, int s, int t, int st) -> int {
     return 0;
 }
 
-// What a cancel request does to task `t`
-// (`task_cancel::on_request`): 0 nothing, 1 drop it, 2 mark it, 3 mark
+// What a cancel request does to task `t`: 0 nothing, 1 drop it, 2 mark it, 3 mark
 // it and take it out of its wait.
 #[no_alloc]
 fn cancel_action(int s, int t) -> int {
@@ -17511,7 +17506,7 @@ fn cancel_action(int s, int t) -> int {
     return 3;
 }
 
-// Cancel task `t` (`Runtime::task_request_cancel`).
+// Cancel task `t`.
 #[no_alloc]
 fn cancel_request(int ctx, int s, int t) -> int {
     let action = cancel_action(s, t);
@@ -17583,7 +17578,7 @@ fn owned_ids(int s, int t, int ids, bool close) -> int {
     return 0;
 }
 
-// Task `t` stopped running as `st` (`Runtime::task_end`): a panic fails
+// Task `t` stopped running as `st`: a panic fails
 // its scope and cancels its siblings; the tasks of the scopes it opened
 // are cancelled, and it finishes once they have.
 #[no_alloc]
@@ -17619,7 +17614,7 @@ fn task_end(int ctx, int s, int t, int st) -> int {
 
 // Task `t` is about to switch in with a cancel to deliver while the tasks
 // of its scopes still run: cancel them, and block until they have
-// stopped (`Runtime::task_cancel_waits_for_children`). 1 when it blocks.
+// stopped. 1 when it blocks.
 #[no_alloc]
 fn cancel_children_first(int ctx, int s, int t) -> int {
     if !cancel_due(t) || owned_finished(s, t) {
@@ -18477,8 +18472,8 @@ fn cond_wake(int s, int id) -> int {
 
 // ---------------------------------------------------------------------
 // Snapshots (`common::snapshot`): the values of `const`s computed at
-// compile time, which the startup rebuilds once
-// (`Heap::restore_snapshot`). Their objects live as long as the program.
+// compile time, which the startup rebuilds once.
+// Their objects live as long as the program.
 
 // `common::SNAPSHOT_MAGIC`.
 const SNAP_MAGIC = 6002807166313908556;
@@ -18719,7 +18714,7 @@ fn snap_restore(int ctx, int at) -> int {
 }
 
 // ---------------------------------------------------------------------
-// Threads (`machine::thread`): `thread::spawn`, channels, locks, atomics,
+// Threads: `thread::spawn`, channels, locks, atomics,
 // shared buffers and the fork-joins auto-par makes. Every thread has a
 // context, statics and nursery of its own and shares the one heap region.
 // A value crosses to another thread by pointer: every object it reaches is
@@ -18996,7 +18991,7 @@ fn th_pool(int ctx) -> int {
     let _ = w_init(p);
     let _ = pthread_cond_init(wrapping_add(p, P_DONE), 0);
     let _ = pthread_mutex_init(wrapping_add(p, P_REPORT), 0);
-    // `machine::thread_startup`: `COIL_MAX_WORKER_THREADS` when it is a
+    // As many workers as `COIL_MAX_WORKER_THREADS` says when it is a
     // number (1 to 512), else the processors (at least 2).
     let cap = 0;
     let given = false;
@@ -21285,7 +21280,7 @@ fn host_thread(int ctx, int id, int how, int args, int n) -> int {
 }
 
 // ---------------------------------------------------------------------
-// The linear algebra natives (`machine::packed_la`): elementwise and
+// The linear algebra natives: elementwise and
 // matrix kernels over arrays and tuples of numbers. The operands are
 // copied to buffers of words first, so the loops do not look at how each
 // is stored; a malformed one reads as zeros. Sums go in index order.
@@ -21755,7 +21750,7 @@ fn host_packed(int ctx, int id, int how, int args, int n) -> int {
 }
 
 // ---------------------------------------------------------------------
-// The key index natives (`machine::key_index`): an insertion-ordered hash
+// The key index natives: an insertion-ordered hash
 // index of three `Vec<int>`s, `table` (a power of two of cells, 0 empty,
 // -1 removed, else slot + 1, then the count of the ones in use), `hashes`
 // and `live`.
@@ -22069,7 +22064,7 @@ fn host_key_index(int ctx, int id, int how, int args, int n) -> int {
 }
 
 // ---------------------------------------------------------------------
-// `gc` handles (`machine::gc_handles`): a `Root` is `[header][value]` and
+// `gc` handles: a `Root` is `[header][value]` and
 // owns its value; a `Weak` is `[header][value][cleared][whether it owns
 // the value, an object of other threads]`.
 
@@ -22276,7 +22271,7 @@ fn unown(int ctx, int w) -> int {
 }
 
 // ---------------------------------------------------------------------
-// The cycle collector (`machine::memory::counting::cycles`). Counts free
+// The cycle collector. Counts free
 // every object but those that own each other, and a cycle always has an
 // object of a type the compiler marked (`TYPE_CYCLIC`). From each of those
 // it walks what they reach and takes the owners it finds off each object's
@@ -22301,7 +22296,7 @@ const CY_TABLE = 72;
 const CY_BYTES = 80;
 
 // What a yield gives for the words of a frame that has none
-// (`machine::native::GEN_FRAME_EMPTY`).
+// (`common::rt_layout::GEN_FRAME_EMPTY`).
 const GEN_NO_HOMES = 8;
 
 const CY_LIVES = 1152921504606846976;
@@ -23210,7 +23205,7 @@ fn cycles(int ctx, int ask) -> int {
 }
 
 // ---------------------------------------------------------------------
-// The tracing collector (`--memory gc`, `machine::memory::tracing`): mark
+// The tracing collector (`--memory gc`): mark
 // what the roots reach, then free the objects born its own (`born`) that
 // stayed without a mark. Every object it does not free is a root (a
 // resource, which its count frees, a constant, one C code holds), and so
@@ -23786,7 +23781,7 @@ fn trace_now(int ctx) -> int {
 }
 
 // ---------------------------------------------------------------------
-// `#[memory(Arena)] region { }` (`machine::memory::region`). Native code
+// `#[memory(Arena)] region { }`. Native code
 // bumps the cursors this thread's counters point to
 // (`LAYOUT_COUNTS_REGION_BUMPS`), one a size class, in chunks of the
 // region's own, and asks `region_slot` for a chunk when one is spent. A
@@ -24171,7 +24166,7 @@ fn region_exit(int ctx) {
 }
 
 // ---------------------------------------------------------------------
-// Memory natives (`machine::raw_mem`) a call in native code does not make
+// Memory natives a call in native code does not make
 // in place: `mem::raw::copy`, `mem::counting`, `mem::os`, `mem::host`.
 
 // `coil_native_host_mem`.
@@ -24328,7 +24323,7 @@ fn os_call(int id, int a0, int a1, int a2) -> int {
 }
 
 // ---------------------------------------------------------------------
-// `#[realtime]` functions (`machine::realtime`): what one did that it
+// `#[realtime]` functions: what one did that it
 // should not is reported once per function and kind.
 
 // Set `on` (1) or lift (0) native code's gate for allocating in place.
@@ -24585,7 +24580,7 @@ comptime if target::os() != "windows" {
 }
 
 // ---------------------------------------------------------------------
-// The terminal (`machine::tty`). Raw mode is the terminal device's: a slot
+// The terminal. Raw mode is the terminal device's: a slot
 // per device keeps its settings from before and a descriptor of its own to
 // put them back with.
 
@@ -25072,7 +25067,7 @@ fn host_tty(int ctx, int id, int how, int args, int n) -> int {
 }
 
 // ---------------------------------------------------------------------
-// Child processes (`machine::process`). A record per child, on the global
+// Child processes. A record per child, on the global
 // block's list from its start until it was both released and reaped.
 
 const CP_NEXT = 0;
@@ -26292,7 +26287,7 @@ fn host_process(int ctx, int id, int how, int args, int n) -> int {
 }
 
 // ---------------------------------------------------------------------
-// Signals (`machine::signals`, docs/internals/signals.md). The handler the
+// Signals (docs/internals/signals.md). The handler the
 // system calls only writes the signal's number to a pipe; one thread reads
 // it and runs the program's handlers, each as a job of its own.
 
@@ -27285,6 +27280,12 @@ fn net_connect(int ctx, int a, int deadline) -> int {
 #[no_alloc]
 fn tcp_connect(int ctx, int how, int host, int port, int ms) -> int {
     comptime if target::os() == "wasi" {
+        let c = c_text(host);
+        if c == 0 || port < 0 || port > 65535 {
+            free(c);
+            return net_err(ctx, how, IO_INVALID_INPUT);
+        }
+        free(c);
         let dialed = tcp_dial(string_bytes(host), string_len(host), port, ms);
         if dialed < 0 {
             let _ = wasi_errno(wrapping_sub(-1, dialed));
@@ -27768,7 +27769,7 @@ const FB_STRUCTS = 5;
 
 const FB_RECORD = 6;
 
-// How native code asks for an argument (`machine::native::FFI_ARG_*`).
+// How native code asks for an argument.
 const FA_CSTR = 0;
 
 const FA_CONST_BYTES = 1;
