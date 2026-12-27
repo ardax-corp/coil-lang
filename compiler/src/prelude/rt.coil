@@ -172,8 +172,10 @@ comptime if target::os() == "android" {
 // ---------------------------------------------------------------------
 // The target system. What POSIX has comes first, then what the systems'
 // C libraries differ in, and Windows with functions of the same names;
-// last what POSIX does in another way than Windows.
-comptime if target::os() != "windows" {
+// last what POSIX does in another way than Windows. A system this runtime
+// has no layer of its own for (family "platform") gets these functions
+// from Coil, further down.
+comptime if target::os() != "windows" && target::family() != "platform" {
     extern "c" {
         fn write(int fd, int buf, int n) -> int;
         fn getenv(int name) -> int;
@@ -274,7 +276,7 @@ comptime if target::os() == "android" {
     fn spawn_chdir(int actions, int path) -> int {
         return 38;
     }
-} else if target::os() != "windows" {
+} else if target::os() != "windows" && target::family() != "platform" {
     extern "c" {
         fn posix_spawn_file_actions_addchdir_np(int a, int path) -> int;
     }
@@ -2514,6 +2516,1155 @@ comptime if target::os() == "macos" || target::os() == "ios" {
             return 0;
         }
         return win_error(24);
+    }
+} else if target::family() == "platform" {
+    // An OS this runtime has no system layer of its own for (a target
+    // file's `os_name`, #3518): it reaches the system only through the
+    // functions of `coil_platform.h`, which the host implements, and the C
+    // basics every C library has (the allocator, `memcpy` and its kin,
+    // `exit`, `abort`, `atexit`). The POSIX functions the rest of this file
+    // calls are defined here on top of them, as Windows defines them on
+    // Win32; files, sockets, processes, signals and the terminal answer
+    // `ENOSYS`. Records the runtime keeps for the system (a lock, a
+    // condition, a thread's attributes) take Linux's sizes: a lock and a
+    // condition get 64 bytes each.
+    extern "c" {
+        fn coil_platform_map(int n) -> int;
+        fn coil_platform_unmap(int at, int n) -> int;
+        fn coil_platform_protect(int at, int n, int access) -> int;
+        fn coil_platform_page_size() -> int;
+        fn coil_platform_cpus() -> int;
+        fn coil_platform_thread_start(int start, int arg, int stack, int n, int detached, int id) -> int;
+        fn coil_platform_thread_join(int thread) -> int;
+        fn coil_platform_thread_self() -> int;
+        fn coil_platform_yield();
+        fn coil_platform_stack(int at, int n) -> int;
+        fn coil_platform_lock_init(int m) -> int;
+        fn coil_platform_lock(int m) -> int;
+        fn coil_platform_unlock(int m) -> int;
+        fn coil_platform_lock_destroy(int m) -> int;
+        fn coil_platform_cond_init(int c) -> int;
+        fn coil_platform_cond_wait(int c, int m, int until) -> int;
+        fn coil_platform_cond_signal(int c, int all) -> int;
+        fn coil_platform_cond_destroy(int c) -> int;
+        fn coil_platform_key_create(int key, int drop) -> int;
+        fn coil_platform_key_delete(int key) -> int;
+        fn coil_platform_key_get(int key) -> int;
+        fn coil_platform_key_set(int key, int value) -> int;
+        fn coil_platform_clock(int which) -> int;
+        fn coil_platform_sleep(int ns);
+        fn coil_platform_write(int fd, int p, int n) -> int;
+        fn coil_platform_random(int p, int n) -> int;
+        #[symbol("coil_platform_errno")]
+        fn errno_at() -> int;
+        #[symbol("coil_platform_environ")]
+        fn environ_at() -> int;
+    }
+
+    // Linux's numbers: the rest of this file reads them, and only the
+    // functions below take them.
+    const STAT_BYTES = 264;
+
+    const STAT_MODE = 28;
+
+    const STAT_INO = 32;
+
+    const STAT_SIZE = 40;
+
+    const STAT_MODIFIED = 112;
+
+    const SA_BYTES = 152;
+
+    const SA_FLAGS = 136;
+
+    const SA_HANDLER = 0;
+
+    const SA_MASK = 8;
+
+    const NET_INFO_ADDR = 24;
+
+    const NET_SYSTEM = -11;
+
+    const SC_PAGE = 30;
+
+    const SC_CPUS = 84;
+
+    const DIRENT_NAME = 19;
+
+    const SA_RESTART = 268435456;
+
+    const SIGNAL_UNBLOCK = 1;
+
+    const SIGNAL_STOP = 19;
+
+    const SIGNAL_BUS = 7;
+
+    const SIGNAL_NUMBERS = 1232873635132280578;
+
+    const SIGNAL_NUMBERS_MORE = 1183245;
+
+    const TIOS_BYTES = 128;
+
+    const TIOS_FLAG = 4;
+
+    const TIOS_IN_OFF = 1330;
+
+    const TIOS_BITS_OFF = 304;
+
+    const TIOS_BITS_ON = 48;
+
+    const TIOS_LOCAL_OFF = 32778;
+
+    const TIOS_SIGNALS = 1;
+
+    const TIOS_MIN = 23;
+
+    const TIOS_TIME = 22;
+
+    const TTY_GET_SIZE = 21523;
+
+    const FD_DUP_CLOEXEC = 1030;
+
+    const WAIT_ENDED = 16777220;
+
+    const THREAD_DETACHED = 1;
+
+    const MAP_FLAGS = 16418;
+
+    const NO_DUMP = 0;
+
+    const DUMP = 0;
+
+    const NO_HUGE = 0;
+
+    const OPEN_CREATE = 64;
+
+    const OPEN_TRUNCATE = 512;
+
+    const OPEN_APPEND = 1024;
+
+    const OPEN_CLOEXEC = 524288;
+
+    const FD_NO_WAIT = 2048;
+
+    const CLOCK_MONO = 1;
+
+    const NET_V6 = 10;
+
+    const NET_LEVEL = 1;
+
+    const NET_REUSE = 2;
+
+    const NET_ERROR = 4;
+
+    const NET_SEND = 16384;
+
+    const NET_UNDER_WAY = 115;
+
+    // `errno` of what the platform does not have, and -1.
+    #[no_alloc]
+    fn pf_none() -> int {
+        store32(errno_at(), 38);
+        return -1;
+    }
+
+    // -1 with `errno` `EBADF`: no such descriptor.
+    #[no_alloc]
+    fn pf_bad_fd() -> int {
+        store32(errno_at(), 9);
+        return -1;
+    }
+
+    // A C `int` result of the table: 0, or -1 with `errno` set to it.
+    #[no_alloc]
+    fn pf_result(int r) -> int {
+        r = c_int(r);
+        if r == 0 {
+            return 0;
+        }
+        store32(errno_at(), r);
+        return -1;
+    }
+
+    // The positive error number of a table result, for a pthread shim.
+    #[no_alloc]
+    fn pf_code(int r) -> int {
+        return c_int(r);
+    }
+
+    #[no_alloc]
+    fn addr_family(int a) -> int {
+        return load8(a);
+    }
+
+    #[no_alloc]
+    fn addr_set_family(int a, int family, int n) -> int {
+        store8(a, family);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn net_quiet(int fd) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn own_stack(int at) -> bool {
+        return c_int(coil_platform_stack(at, wrapping_add(at, 8))) == 0;
+    }
+
+    #[no_alloc]
+    fn path_stat(int path, bool follow, int st) -> int {
+        return pf_none();
+    }
+
+    #[no_alloc]
+    fn fd_stat(int fd, int st) -> int {
+        return pf_none();
+    }
+
+    #[no_alloc]
+    fn stat_dev(int st) -> int {
+        return load64(wrapping_add(st, 136));
+    }
+
+    // Pipes, which threads wake each other with, live in the runtime's
+    // memory: a table (`G_PF_PIPES`) of `PP_*` records under one lock and
+    // one condition, which a write or a close signals. A pipe's read end is
+    // descriptor `PF_FD + 2 * i`, its write end the one after.
+    const PF_FD = 1000;
+
+    // The global block's word for the table (past `G_SERVICES`).
+    const G_PF_PIPES = 1088;
+
+    const PT_LOCK = 0;
+
+    const PT_COND = 64;
+
+    const PT_SLOTS = 128;
+
+    const PT_CAP = 136;
+
+    const PT_BYTES = 144;
+
+    // A pipe: the bytes in it, where they start, which ends are open
+    // (1 read, 2 write), which do not wait (the same bits), and its ring.
+    const PP_COUNT = 0;
+
+    const PP_HEAD = 8;
+
+    const PP_OPEN = 16;
+
+    const PP_NO_WAIT = 24;
+
+    const PP_RING = 32;
+
+    const PP_RING_BYTES = 256;
+
+    const PP_BYTES = 288;
+
+    // The table, made by the first call.
+    #[no_alloc]
+    fn pf_pipes() -> int {
+        let at = wrapping_add(coil_rt_global(), G_PF_PIPES);
+        let t = load64(at);
+        if t != 0 {
+            return t;
+        }
+        t = calloc(1, PT_BYTES);
+        if t == 0 {
+            return 0;
+        }
+        let _ = coil_platform_lock_init(wrapping_add(t, PT_LOCK));
+        let _ = coil_platform_cond_init(wrapping_add(t, PT_COND));
+        let was = cas64(at, 0, t);
+        if was != 0 {
+            let _ = coil_platform_lock_destroy(wrapping_add(t, PT_LOCK));
+            let _ = coil_platform_cond_destroy(wrapping_add(t, PT_COND));
+            free(t);
+            return was;
+        }
+        return t;
+    }
+
+    // The pipe descriptor `fd` is an end of, or 0; the caller holds the
+    // table's lock.
+    #[no_alloc]
+    fn pf_pipe_of(int t, int fd) -> int {
+        if fd < PF_FD {
+            return 0;
+        }
+        let i = wrapping_sub(fd, PF_FD) >> 1;
+        if i >= load64(wrapping_add(t, PT_CAP)) {
+            return 0;
+        }
+        let p = load64(wrapping_add(load64(wrapping_add(t, PT_SLOTS)), wrapping_mul(i, 8)));
+        if p == 0 || load64(wrapping_add(p, PP_OPEN)) & pf_end(fd) == 0 {
+            return 0;
+        }
+        return p;
+    }
+
+    // Which end `fd` is: 1 the read end, 2 the write end.
+    #[no_alloc]
+    fn pf_end(int fd) -> int {
+        return wrapping_add(wrapping_sub(fd, PF_FD) & 1, 1);
+    }
+
+    // The table, locked, when `fd` may be a pipe's; 0 otherwise.
+    #[no_alloc]
+    fn pf_locked(int fd) -> int {
+        if fd < PF_FD || load64(wrapping_add(coil_rt_global(), G_PF_PIPES)) == 0 {
+            return 0;
+        }
+        let t = pf_pipes();
+        let _ = coil_platform_lock(wrapping_add(t, PT_LOCK));
+        return t;
+    }
+
+    #[no_alloc]
+    fn pf_unlock(int t) {
+        let _ = coil_platform_unlock(wrapping_add(t, PT_LOCK));
+    }
+
+    // Wait on the table's condition until something changes or `deadline`
+    // (wall clock nanoseconds, -1: none) passes: false when it passed.
+    #[no_alloc]
+    fn pf_wait(int t, int deadline) -> bool {
+        return c_int(
+            coil_platform_cond_wait(wrapping_add(t, PT_COND), wrapping_add(t, PT_LOCK), deadline),
+        ) != 110;
+    }
+
+    #[no_alloc]
+    fn pipe(int fds) -> int {
+        let t = pf_pipes();
+        let p = calloc(1, PP_BYTES);
+        if t == 0 || p == 0 {
+            free(p);
+            store32(errno_at(), 24);
+            return -1;
+        }
+        store64(wrapping_add(p, PP_OPEN), 3);
+        let _ = coil_platform_lock(wrapping_add(t, PT_LOCK));
+        let cap = load64(wrapping_add(t, PT_CAP));
+        let slots = load64(wrapping_add(t, PT_SLOTS));
+        let i = 0;
+        while i < cap && load64(wrapping_add(slots, wrapping_mul(i, 8))) != 0 {
+            i = wrapping_add(i, 1);
+        }
+        if i == cap {
+            let more = wrapping_add(wrapping_mul(cap, 2), 8);
+            let grown = realloc(slots, wrapping_mul(more, 8));
+            if grown == 0 {
+                pf_unlock(t);
+                free(p);
+                store32(errno_at(), 24);
+                return -1;
+            }
+            let _ = memset(
+                wrapping_add(grown, wrapping_mul(cap, 8)),
+                0,
+                wrapping_mul(wrapping_sub(more, cap), 8),
+            );
+            store64(wrapping_add(t, PT_SLOTS), grown);
+            store64(wrapping_add(t, PT_CAP), more);
+            slots = grown;
+        }
+        store64(wrapping_add(slots, wrapping_mul(i, 8)), p);
+        pf_unlock(t);
+        let fd = wrapping_add(PF_FD, wrapping_mul(i, 2));
+        store32(fds, fd);
+        store32(wrapping_add(fds, 4), wrapping_add(fd, 1));
+        return 0;
+    }
+
+    // Standard output and error go to the platform; a pipe's write end to
+    // its ring.
+    #[no_alloc]
+    fn write(int fd, int buf, int n) -> int {
+        fd = c_int(fd);
+        if fd == 1 || fd == 2 {
+            let r = coil_platform_write(fd, buf, n);
+            if r < 0 {
+                store32(errno_at(), 5);
+                return -1;
+            }
+            return r;
+        }
+        let t = pf_locked(fd);
+        let p = 0;
+        if t != 0 {
+            p = pf_pipe_of(t, fd);
+        }
+        if p == 0 || pf_end(fd) != 2 {
+            if t != 0 {
+                pf_unlock(t);
+            }
+            return pf_bad_fd();
+        }
+        let done = 0;
+        while done == 0 {
+            if load64(wrapping_add(p, PP_OPEN)) & 1 == 0 {
+                pf_unlock(t);
+                store32(errno_at(), 32);
+                return -1;
+            }
+            let count = load64(wrapping_add(p, PP_COUNT));
+            if count < PP_RING_BYTES {
+                let head = load64(wrapping_add(p, PP_HEAD));
+                while done < n && count < PP_RING_BYTES {
+                    let at = wrapping_add(head, count) & wrapping_sub(PP_RING_BYTES, 1);
+                    store8(
+                        wrapping_add(wrapping_add(p, PP_RING), at),
+                        load8(wrapping_add(buf, done)),
+                    );
+                    count = wrapping_add(count, 1);
+                    done = wrapping_add(done, 1);
+                }
+                store64(wrapping_add(p, PP_COUNT), count);
+                let _ = coil_platform_cond_signal(wrapping_add(t, PT_COND), 1);
+            } else if load64(wrapping_add(p, PP_NO_WAIT)) & 2 != 0 {
+                pf_unlock(t);
+                store32(errno_at(), 11);
+                return -1;
+            } else {
+                let _ = pf_wait(t, -1);
+            }
+        }
+        pf_unlock(t);
+        return done;
+    }
+
+    // Standard input is empty; a pipe's read end reads its ring.
+    #[no_alloc]
+    fn read(int fd, int buf, int n) -> int {
+        fd = c_int(fd);
+        if fd == 0 {
+            return 0;
+        }
+        let t = pf_locked(fd);
+        let p = 0;
+        if t != 0 {
+            p = pf_pipe_of(t, fd);
+        }
+        if p == 0 || pf_end(fd) != 1 {
+            if t != 0 {
+                pf_unlock(t);
+            }
+            return pf_bad_fd();
+        }
+        while load64(wrapping_add(p, PP_COUNT)) == 0 {
+            if load64(wrapping_add(p, PP_OPEN)) & 2 == 0 {
+                pf_unlock(t);
+                return 0;
+            }
+            if load64(wrapping_add(p, PP_NO_WAIT)) & 1 != 0 {
+                pf_unlock(t);
+                store32(errno_at(), 11);
+                return -1;
+            }
+            let _ = pf_wait(t, -1);
+        }
+        let count = load64(wrapping_add(p, PP_COUNT));
+        let head = load64(wrapping_add(p, PP_HEAD));
+        let done = 0;
+        while done < n && done < count {
+            let at = wrapping_add(head, done) & wrapping_sub(PP_RING_BYTES, 1);
+            store8(wrapping_add(buf, done), load8(wrapping_add(wrapping_add(p, PP_RING), at)));
+            done = wrapping_add(done, 1);
+        }
+        store64(
+            wrapping_add(p, PP_HEAD),
+            wrapping_add(head, done) & wrapping_sub(PP_RING_BYTES, 1),
+        );
+        store64(wrapping_add(p, PP_COUNT), wrapping_sub(count, done));
+        let _ = coil_platform_cond_signal(wrapping_add(t, PT_COND), 1);
+        pf_unlock(t);
+        return done;
+    }
+
+    #[no_alloc]
+    fn close(int fd) -> int {
+        fd = c_int(fd);
+        if fd >= 0 && fd <= 2 {
+            return 0;
+        }
+        let t = pf_locked(fd);
+        let p = 0;
+        if t != 0 {
+            p = pf_pipe_of(t, fd);
+        }
+        if p == 0 {
+            if t != 0 {
+                pf_unlock(t);
+            }
+            return pf_bad_fd();
+        }
+        let open = load64(wrapping_add(p, PP_OPEN)) & (3 ^ pf_end(fd));
+        store64(wrapping_add(p, PP_OPEN), open);
+        if open == 0 {
+            let i = wrapping_sub(fd, PF_FD) >> 1;
+            store64(wrapping_add(load64(wrapping_add(t, PT_SLOTS)), wrapping_mul(i, 8)), 0);
+            free(p);
+        }
+        let _ = coil_platform_cond_signal(wrapping_add(t, PT_COND), 1);
+        pf_unlock(t);
+        return 0;
+    }
+
+    // `poll`'s events of descriptor `fd` that `want` asks for, the table
+    // locked (`t`, or 0 when there is none).
+    #[no_alloc]
+    fn pf_events(int t, int fd, int want) -> int {
+        if fd == 1 || fd == 2 {
+            return want & 4;
+        }
+        if fd == 0 {
+            // Empty: a read returns at once.
+            return want & 1;
+        }
+        let p = 0;
+        if t != 0 {
+            p = pf_pipe_of(t, fd);
+        }
+        if p == 0 {
+            // `POLLNVAL`.
+            return 32;
+        }
+        let open = load64(wrapping_add(p, PP_OPEN));
+        if pf_end(fd) == 1 {
+            if load64(wrapping_add(p, PP_COUNT)) > 0 {
+                return want & 1;
+            }
+            if open & 2 == 0 {
+                // `POLLHUP`.
+                return 16;
+            }
+            return 0;
+        }
+        if open & 1 == 0 {
+            // `POLLERR`.
+            return 8;
+        }
+        if load64(wrapping_add(p, PP_COUNT)) < PP_RING_BYTES {
+            return want & 4;
+        }
+        return 0;
+    }
+
+    // The value of `name` in the environment the platform gives, or 0.
+    #[no_alloc]
+    fn getenv(int name) -> int {
+        let env = load64(environ_at());
+        if env == 0 {
+            return 0;
+        }
+        let n = c_len(name);
+        let i = 0;
+        while true {
+            let e = load64(wrapping_add(env, wrapping_mul(i, 8)));
+            if e == 0 {
+                return 0;
+            }
+            if memcmp(e, name, n) << 32 == 0 && load8(wrapping_add(e, n)) == 61 {
+                return wrapping_add(e, wrapping_add(n, 1));
+            }
+            i = wrapping_add(i, 1);
+        }
+    }
+
+    #[no_alloc]
+    fn setenv(int name, int value, int over) -> int {
+        return pf_none();
+    }
+
+    #[no_alloc]
+    fn unsetenv(int name) -> int {
+        return pf_none();
+    }
+
+    // Read and written, anonymous memory only: what this file asks for.
+    #[no_alloc]
+    fn mmap(int addr, int len, int prot, int flags, int fd, int off) -> int {
+        let at = coil_platform_map(len);
+        if at == 0 {
+            store32(errno_at(), 12);
+            return -1;
+        }
+        return at;
+    }
+
+    #[no_alloc]
+    fn munmap(int addr, int len) -> int {
+        return pf_result(coil_platform_unmap(addr, len));
+    }
+
+    // Only `MADV_DONTNEED` changes what the memory holds: it reads as zero.
+    #[no_alloc]
+    fn madvise(int addr, int len, int advice) -> int {
+        if advice == 4 {
+            let _ = memset(addr, 0, len);
+        }
+        return 0;
+    }
+
+    #[no_alloc]
+    fn mprotect(int addr, int len, int prot) -> int {
+        return pf_result(coil_platform_protect(addr, len, prot));
+    }
+
+    #[no_alloc]
+    fn getentropy(int buf, int n) -> int {
+        return pf_result(coil_platform_random(buf, n));
+    }
+
+    // Standard output and error are always ready, standard input at its
+    // end; pipes are ready as their rings and ends say. A wait for no
+    // descriptor is a sleep.
+    #[no_alloc]
+    fn poll(int fds, int n, int timeout) -> int {
+        timeout = c_int(timeout);
+        if n == 0 {
+            if timeout > 0 {
+                coil_platform_sleep(wrapping_mul(timeout, 1000000));
+            } else {
+                coil_platform_yield();
+            }
+            return 0;
+        }
+        let deadline = -1;
+        if timeout >= 0 {
+            deadline = wrapping_add(coil_platform_clock(1), wrapping_mul(timeout, 1000000));
+        }
+        let t = pf_pipes();
+        if t == 0 {
+            store32(errno_at(), 12);
+            return -1;
+        }
+        let _ = coil_platform_lock(wrapping_add(t, PT_LOCK));
+        while true {
+            let ready = 0;
+            let i = 0;
+            while i < n {
+                let at = wrapping_add(fds, wrapping_mul(i, 8));
+                let fd = c_int(load32(at));
+                let word = load32(wrapping_add(at, 4));
+                let got = 0;
+                if fd >= 0 {
+                    got = pf_events(t, fd, word & 65535);
+                }
+                store32(wrapping_add(at, 4), (word & 65535) | (got << 16));
+                if got != 0 {
+                    ready = wrapping_add(ready, 1);
+                }
+                i = wrapping_add(i, 1);
+            }
+            if ready > 0 || timeout == 0 || !pf_wait(t, deadline) {
+                pf_unlock(t);
+                return ready;
+            }
+        }
+    }
+
+    // `CLOCK_MONOTONIC` (1) or the wall clock, as a `timespec`.
+    #[no_alloc]
+    fn clock_gettime(int clock, int ts) -> int {
+        let which = 1;
+        if c_int(clock) == CLOCK_MONO {
+            which = 0;
+        }
+        let ns = coil_platform_clock(which);
+        store64(ts, coil_rt_udiv(ns, 1000000000));
+        store64(wrapping_add(ts, 8), coil_rt_urem(ns, 1000000000));
+        return 0;
+    }
+
+    #[no_alloc]
+    fn nanosleep(int req, int rem) -> int {
+        coil_platform_sleep(
+            wrapping_add(wrapping_mul(load64(req), 1000000000), load64(wrapping_add(req, 8))),
+        );
+        return 0;
+    }
+
+    // The first `k` bytes at `what` within the `n` at `at`, or 0.
+    #[no_alloc]
+    fn memmem(int at, int n, int what, int k) -> int {
+        if k == 0 {
+            return at;
+        }
+        let i = 0;
+        while wrapping_add(i, k) <= n {
+            if memcmp(wrapping_add(at, i), what, k) << 32 == 0 {
+                return wrapping_add(at, i);
+            }
+            i = wrapping_add(i, 1);
+        }
+        return 0;
+    }
+
+    #[no_alloc]
+    fn sysconf(int name) -> int {
+        name = c_int(name);
+        if name == SC_PAGE {
+            return coil_platform_page_size();
+        }
+        if name == SC_CPUS {
+            return coil_platform_cpus();
+        }
+        return pf_none();
+    }
+
+    #[no_alloc]
+    fn getcwd(int buf, int n) -> int {
+        let _ = pf_none();
+        return 0;
+    }
+
+    #[no_alloc]
+    fn chdir(int path) -> int {
+        return pf_none();
+    }
+
+    #[no_alloc]
+    fn mkdir(int path, int mode) -> int {
+        return pf_none();
+    }
+
+    #[no_alloc]
+    fn unlink(int path) -> int {
+        return pf_none();
+    }
+
+    #[no_alloc]
+    fn rmdir(int path) -> int {
+        return pf_none();
+    }
+
+    #[no_alloc]
+    fn rename(int from, int to) -> int {
+        return pf_none();
+    }
+
+    #[no_alloc]
+    fn readlink(int path, int buf, int n) -> int {
+        return pf_none();
+    }
+
+    #[no_alloc]
+    fn symlink(int target, int link) -> int {
+        return pf_none();
+    }
+
+    #[no_alloc]
+    fn open(int path, int flags, int mode) -> int {
+        return pf_none();
+    }
+
+    // A pipe's end takes `O_NONBLOCK` (`F_GETFL` 3, `F_SETFL` 4); the
+    // rest of `fcntl` does nothing there.
+    #[no_alloc]
+    fn fcntl(int fd, int cmd, int arg) -> int {
+        fd = c_int(fd);
+        if fd >= 0 && fd <= 2 {
+            return 0;
+        }
+        let t = pf_locked(fd);
+        let p = 0;
+        if t != 0 {
+            p = pf_pipe_of(t, fd);
+        }
+        if p == 0 {
+            if t != 0 {
+                pf_unlock(t);
+            }
+            return pf_bad_fd();
+        }
+        let end = pf_end(fd);
+        let r = 0;
+        let no_wait = load64(wrapping_add(p, PP_NO_WAIT));
+        if cmd == 3 && no_wait & end != 0 {
+            r = FD_NO_WAIT;
+        } else if cmd == 4 && arg & FD_NO_WAIT != 0 {
+            store64(wrapping_add(p, PP_NO_WAIT), no_wait | end);
+        } else if cmd == 4 {
+            store64(wrapping_add(p, PP_NO_WAIT), no_wait & (3 ^ end));
+        }
+        pf_unlock(t);
+        return r;
+    }
+
+    #[no_alloc]
+    fn ioctl(int fd, int request, int arg) -> int {
+        return pf_none();
+    }
+
+    #[no_alloc]
+    fn fchmod(int fd, int mode) -> int {
+        return pf_bad_fd();
+    }
+
+    #[no_alloc]
+    fn opendir(int path) -> int {
+        let _ = pf_none();
+        return 0;
+    }
+
+    #[no_alloc]
+    fn readdir(int dir) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn closedir(int dir) -> int {
+        return pf_bad_fd();
+    }
+
+    #[no_alloc]
+    fn realpath(int path, int buf) -> int {
+        let _ = pf_none();
+        return 0;
+    }
+
+    #[no_alloc]
+    fn isatty(int fd) -> int {
+        store32(errno_at(), 25);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn tcgetattr(int fd, int to) -> int {
+        store32(errno_at(), 25);
+        return -1;
+    }
+
+    #[no_alloc]
+    fn tcsetattr(int fd, int when, int from) -> int {
+        store32(errno_at(), 25);
+        return -1;
+    }
+
+    // No signals: a handler is taken and never runs, and nothing is sent.
+    #[no_alloc]
+    fn sigaction(int sig, int act, int old) -> int {
+        if old != 0 {
+            let _ = memset(old, 0, SA_BYTES);
+        }
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_sigmask(int how, int set, int old) -> int {
+        if old != 0 {
+            let _ = memset(old, 0, 128);
+        }
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_kill(int thread, int sig) -> int {
+        return 38;
+    }
+
+    #[no_alloc]
+    fn kill(int pid, int sig) -> int {
+        return pf_none();
+    }
+
+    #[no_alloc]
+    fn waitpid(int pid, int status, int flags) -> int {
+        store32(errno_at(), 10);
+        return -1;
+    }
+
+    #[no_alloc]
+    fn waitid(int which, int id, int info, int flags) -> int {
+        store32(errno_at(), 10);
+        return -1;
+    }
+
+    #[no_alloc]
+    fn spawn_chdir(int actions, int path) -> int {
+        return 38;
+    }
+
+    // A thread's attributes: the stack (0: the platform's), its size, and
+    // whether it is detached.
+    #[no_alloc]
+    fn pthread_attr_init(int attr) -> int {
+        let _ = memset(attr, 0, 64);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_attr_setstack(int attr, int at, int n) -> int {
+        store64(attr, at);
+        store64(wrapping_add(attr, 8), n);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_attr_setstacksize(int attr, int n) -> int {
+        store64(wrapping_add(attr, 8), n);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_attr_setdetachstate(int attr, int how) -> int {
+        store64(wrapping_add(attr, 16), how);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_attr_destroy(int attr) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_create(int id, int attr, int start, int arg) -> int {
+        let stack = 0;
+        let n = 0;
+        let detached = 0;
+        if attr != 0 {
+            stack = load64(attr);
+            n = load64(wrapping_add(attr, 8));
+            detached = load64(wrapping_add(attr, 16));
+        }
+        return pf_code(coil_platform_thread_start(start, arg, stack, n, detached, id));
+    }
+
+    #[no_alloc]
+    fn pthread_join(int thread, int out) -> int {
+        return pf_code(coil_platform_thread_join(thread));
+    }
+
+    #[no_alloc]
+    fn pthread_self() -> int {
+        return coil_platform_thread_self();
+    }
+
+    #[no_alloc]
+    fn sched_yield() -> int {
+        coil_platform_yield();
+        return 0;
+    }
+
+    #[no_alloc]
+    fn pthread_mutex_init(int m, int attr) -> int {
+        return pf_code(coil_platform_lock_init(m));
+    }
+
+    #[no_alloc]
+    fn pthread_mutex_lock(int m) -> int {
+        return pf_code(coil_platform_lock(m));
+    }
+
+    #[no_alloc]
+    fn pthread_mutex_unlock(int m) -> int {
+        return pf_code(coil_platform_unlock(m));
+    }
+
+    #[no_alloc]
+    fn pthread_mutex_destroy(int m) -> int {
+        return pf_code(coil_platform_lock_destroy(m));
+    }
+
+    #[no_alloc]
+    fn pthread_cond_init(int c, int attr) -> int {
+        return pf_code(coil_platform_cond_init(c));
+    }
+
+    #[no_alloc]
+    fn pthread_cond_wait(int c, int m) -> int {
+        return pf_code(coil_platform_cond_wait(c, m, -1));
+    }
+
+    // `until` is on the wall clock, as a `timespec`; the platform takes
+    // nanoseconds on it. 110 (`ETIMEDOUT`) when it passed.
+    #[no_alloc]
+    fn pthread_cond_timedwait(int c, int m, int until) -> int {
+        let ns = wrapping_add(
+            wrapping_mul(load64(until), 1000000000),
+            load64(wrapping_add(until, 8)),
+        );
+        return pf_code(coil_platform_cond_wait(c, m, ns));
+    }
+
+    #[no_alloc]
+    fn pthread_cond_signal(int c) -> int {
+        return pf_code(coil_platform_cond_signal(c, 0));
+    }
+
+    #[no_alloc]
+    fn pthread_cond_broadcast(int c) -> int {
+        return pf_code(coil_platform_cond_signal(c, 1));
+    }
+
+    #[no_alloc]
+    fn pthread_cond_destroy(int c) -> int {
+        return pf_code(coil_platform_cond_destroy(c));
+    }
+
+    #[no_alloc]
+    fn pthread_key_create(int key, int drop) -> int {
+        return pf_code(coil_platform_key_create(key, drop));
+    }
+
+    #[no_alloc]
+    fn pthread_key_delete(int key) -> int {
+        return pf_code(coil_platform_key_delete(key));
+    }
+
+    #[no_alloc]
+    fn pthread_getspecific(int key) -> int {
+        return coil_platform_key_get(key);
+    }
+
+    #[no_alloc]
+    fn pthread_setspecific(int key, int value) -> int {
+        return pf_code(coil_platform_key_set(key, value));
+    }
+
+    #[no_alloc]
+    fn socket(int family, int kind, int protocol) -> int {
+        return pf_none();
+    }
+
+    #[no_alloc]
+    fn connect(int fd, int a, int n) -> int {
+        return pf_bad_fd();
+    }
+
+    #[no_alloc]
+    fn bind(int fd, int a, int n) -> int {
+        return pf_bad_fd();
+    }
+
+    #[no_alloc]
+    fn listen(int fd, int backlog) -> int {
+        return pf_bad_fd();
+    }
+
+    #[no_alloc]
+    fn accept(int fd, int a, int n) -> int {
+        return pf_bad_fd();
+    }
+
+    #[no_alloc]
+    fn socket_shutdown(int fd, int how) -> int {
+        return pf_bad_fd();
+    }
+
+    #[no_alloc]
+    fn send(int fd, int p, int n, int flags) -> int {
+        return pf_bad_fd();
+    }
+
+    #[no_alloc]
+    fn sendto(int fd, int p, int n, int flags, int a, int len) -> int {
+        return pf_bad_fd();
+    }
+
+    #[no_alloc]
+    fn recvfrom(int fd, int p, int n, int flags, int a, int len) -> int {
+        return pf_bad_fd();
+    }
+
+    #[no_alloc]
+    fn setsockopt(int fd, int level, int name, int p, int n) -> int {
+        return pf_bad_fd();
+    }
+
+    #[no_alloc]
+    fn getsockopt(int fd, int level, int name, int p, int n) -> int {
+        return pf_bad_fd();
+    }
+
+    #[no_alloc]
+    fn getsockname(int fd, int a, int n) -> int {
+        return pf_bad_fd();
+    }
+
+    #[no_alloc]
+    fn getpeername(int fd, int a, int n) -> int {
+        return pf_bad_fd();
+    }
+
+    // `EAI_SYSTEM`, with `errno` saying why.
+    #[no_alloc]
+    fn getaddrinfo(int name, int service, int hints, int out) -> int {
+        let _ = pf_none();
+        return NET_SYSTEM;
+    }
+
+    #[no_alloc]
+    fn freeaddrinfo(int list) {}
+
+    #[no_alloc]
+    fn inet_pton(int family, int text, int to) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn inet_ntop(int family, int a, int to, int n) -> int {
+        let _ = pf_none();
+        return 0;
+    }
+
+    #[no_alloc]
+    fn posix_spawn(int pid, int path, int actions, int attr, int argv, int envp) -> int {
+        return 38;
+    }
+
+    #[no_alloc]
+    fn posix_spawn_file_actions_init(int a) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn posix_spawn_file_actions_destroy(int a) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn posix_spawn_file_actions_adddup2(int a, int fd, int to) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn posix_spawn_file_actions_addopen(int a, int fd, int path, int flags, int mode) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn posix_spawnattr_init(int a) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn posix_spawnattr_destroy(int a) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn posix_spawnattr_setflags(int a, int flags) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn posix_spawnattr_setpgroup(int a, int group) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn posix_spawnattr_setsigdefault(int a, int set) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn posix_spawnattr_setsigmask(int a, int set) -> int {
+        return 0;
     }
 } else {
     extern "c" {
