@@ -29,7 +29,7 @@ const REGION: u64 = if cfg!(target_family = "wasm") {
 };
 
 /// What there is room for besides it before the memory moves.
-const REST: u64 = if cfg!(target_family = "wasm") { 8 << 20 } else { 256 << 20 };
+const REST: u64 = if cfg!(target_family = "wasm") { 24 << 20 } else { 384 << 20 };
 
 /// Native code runs on a stack of 256 MiB, for deep recursions, and so
 /// does the module where memory it does not use costs nothing. A module a
@@ -39,9 +39,10 @@ fn stack() -> Stack {
     if page::there() {
         return Stack { budget: 384 << 10, top: 1 << 20 };
     }
-    if cfg!(unix) { Stack { budget: 64 << 20, top: 128 << 20 } } else { Stack { budget: 8 << 20, top: 16 << 20 } }
+    if cfg!(unix) { Stack { budget: 192 << 20, top: 256 << 20 } } else { Stack { budget: 8 << 20, top: 16 << 20 } }
 }
-/// The words of the engine's stack.
+/// The words of the engine's stack: a frame's cost to the budget is a byte
+/// for each byte of its words, and some.
 const WORDS: usize = if cfg!(unix) { 32 << 20 } else { 8 << 20 };
 
 /// The calls and loop rounds between two looks at the clock.
