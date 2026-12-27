@@ -547,6 +547,11 @@ mod tests {
         assert_eq!((musl.os.as_str(), musl.env.as_str(), musl.pointer_width), ("linux", "musl", 64));
         let wasm = TargetFacts::for_triple("wasm32-wasip1", BTreeMap::new());
         assert_eq!((wasm.os.as_str(), wasm.family.as_str(), wasm.pointer_width), ("wasi", "wasm", 32));
+        let android = TargetFacts::for_triple("aarch64-linux-android", BTreeMap::new());
+        assert_eq!((android.os.as_str(), android.family.as_str()), ("android", "unix"));
+        // A target file's OS the runtime has no layer for.
+        let board = TargetFacts::for_triple("x86_64-unknown-freestanding", BTreeMap::new());
+        assert_eq!((board.os.as_str(), board.family.as_str()), ("freestanding", "platform"));
     }
 
     #[test]
