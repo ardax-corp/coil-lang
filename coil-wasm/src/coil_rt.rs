@@ -34,8 +34,7 @@ use crate::{FuncType, emit, exports, lower_all};
 
 /// The bytes of the host's stack the program's frames and those of the
 /// runtime's bodies between them may take, as each is estimated: a call
-/// past it panics. Below wasmtime's default 512 KiB, and more than the
-/// interpreter's ([`crate::STACK_BUDGET`]), whose Rust frames none counts.
+/// past it panics. Below wasmtime's default 512 KiB.
 const STACK_BUDGET: i32 = 384 * 1024;
 
 /// The stacks of a module.

@@ -5084,10 +5084,6 @@ comptime if target::os() == "wasi" {
 
     const WS_SCRATCH = 1024;
 
-    // The shadow stack is the memory below this (`coil-wasm`'s
-    // `STACK_TOP`).
-    const WS_STACK_TOP = 1048576;
-
     // A block of the C heap: its size class, then the bytes.
     const WS_HEAD = 16;
 
@@ -5615,7 +5611,9 @@ comptime if target::os() == "wasi" {
         }
         let ok = init(ctx, argc, argv);
         if traces() {
-            let _ = stack_note(0, WS_STACK_TOP);
+            // The shadow stack is the memory below where it stands now. A
+            // word more, so that one with no frame on it is known too.
+            let _ = stack_note(0, wrapping_add(coil_wasm_sp(), 8));
         }
         return ok;
     }
