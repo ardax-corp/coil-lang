@@ -1,5 +1,4 @@
 // @output kept 3 7\ngen 15 1\ntask 6090\nguard 2 dropped\nring 3\nend 3 7\n
-// @needs fibers
 // Every root source the collector sees, at a collect: statics (pointer and
 // optional), generators whose fibers run now (nested, through `yield from`),
 // a task waiting on a channel and its generator while another collects,

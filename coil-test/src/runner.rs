@@ -314,10 +314,6 @@ pub fn missing_platform_feature(src: &str, engine: Engine) -> Result<(), String>
             // Room for a million calls: elsewhere the wasm engine's stack is
             // a smaller one.
             "deep-stack" => cfg!(unix) || !wasm,
-            // Generators and tasks on fibers, not parked on the heap: the
-            // tracing collector reads their stacks, and collects nothing
-            // where frames are parked.
-            "fibers" => !wasm,
             // The runtime's 64-bit layout (`common::memory_layout`), which a
             // memory strategy's hooks read; wasm32's differs.
             "word64" => cfg!(target_pointer_width = "64") && !wasm,

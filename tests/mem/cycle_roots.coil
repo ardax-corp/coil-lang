@@ -1,5 +1,4 @@
 // @output held 15\ndrops 7\n
-// @needs fibers
 // @skip memory-gc the cycle collector frees the lost rings at the collect
 // @skip memory-arena the cycle collector frees the lost rings at the collect
 // The counting cycle collector takes each pass's roots from a root snapshot
