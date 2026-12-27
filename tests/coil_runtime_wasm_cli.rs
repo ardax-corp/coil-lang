@@ -840,7 +840,7 @@ fn a_page_drives_the_frames() {
         assert!(made.status.success(), "{}", text(&made.stderr));
         run_host(&node, &host, &wasm)
     };
-    let ran = run("let _ = scope(fn (Scope s) {\n s.spawn(fn () { sleep(20); let _ = println(\"slept\"); });\n next_frame(); turns = turns + 1; next_frame();\n });");
+    let ran = run("let _ = scope(fn (Scope s) {\n s.spawn(fn () { sleep(500); let _ = println(\"slept\"); });\n next_frame(); turns = turns + 1; next_frame();\n });");
     let out = text(&ran.stdout);
     assert!(out.starts_with("page: started\npage: frame 1 -> 1 (turns 1)\n") && out.ends_with("-> 0 (turns 1)\n") && out.contains("slept\n"), "{out}{}", text(&ran.stderr));
     let ran = run("defer { let _ = println(\"deferred\"); }\nnext_frame();\npanic \"lost\";");
