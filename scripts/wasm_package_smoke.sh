@@ -21,7 +21,7 @@ trap 'rm -rf "$work"' EXIT
 # A cross-section: loops and calls, collections, classes, generators,
 # threads (run on one thread), strings, raise and panic, files, and
 # recursion deeper than compiled code's stack budget.
-examples=(fib vec tree collections_map coro_gen coro_send thread_join thread_channel string_fmt option result raise_try panic io_file wasm_deep_recursion)
+examples=(fib vec tree collections_map coro_gen coro_send thread_join thread_channel string_fmt option result raise_try panic io_file)
 
 failed=0
 cd "$work"

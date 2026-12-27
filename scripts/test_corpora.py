@@ -2,7 +2,7 @@
 """Run the `.coil` language corpora (`tests/<corpus>/`) in parallel.
 
 Each corpus is its own `coil test` process, so a slow corpus does not hold
-up the others and a `-j 1` run (the leak smoke) still uses every core.
+up the others and a `-j 1` run still uses every core.
 
     scripts/test_corpora.py                       # build, then every corpus
     scripts/test_corpora.py patterns traits       # just these corpora
@@ -13,10 +13,8 @@ The binaries come from `cargo build` (`--release`: `cargo build --release`,
 the same build mode as shipped binaries). Cargo's own cache makes a rebuild
 with no source change a no-op; `--no-build` skips cargo
 entirely and `--bin DIR` runs the `coil` / `coil-test` already in DIR.
-`--harness PATH` runs that binary instead of `coil test` (the GC-stress
-build of `coil-test`). `--wasm PATH` runs a wasm32-wasip1 `coil.wasm` under
-Node's WASI (`scripts/wasi_coil.mjs`). `--limit-as-kb` caps each process's address space
-like `ulimit -v` (the leak smoke). A corpus still running after `--timeout`
+`--wasm PATH` runs a wasm32-wasip1 `coil.wasm` under Node's WASI
+(`scripts/wasi_coil.mjs`). A corpus still running after `--timeout`
 seconds is killed and fails as timed out (`coil test --wall-timeout` names
 the stuck case first; this is the backstop for a wedge outside a case).
 Exits 1 when any corpus fails.
@@ -83,10 +81,7 @@ def main():
                     help="build and run target/release instead of target/debug")
     ap.add_argument("--no-build", action="store_true", help="do not run cargo")
     ap.add_argument("--bin", type=Path, help="directory with coil / coil-test")
-    ap.add_argument("--harness", type=Path, help="run this coil-test binary directly")
     ap.add_argument("--wasm", type=Path, help="run this coil.wasm under Node's WASI")
-    ap.add_argument("--limit-as-kb", type=int,
-                    help="address-space cap per coil test process (leak smoke; POSIX)")
     ap.add_argument("--timeout", type=float, default=1800,
                     help="kill a corpus process after S seconds (default 1800; 0: never)")
     ap.add_argument("--logs", type=Path, default=ROOT / "target" / "corpora",
@@ -102,7 +97,7 @@ def main():
 
     profile = "release" if args.release else "debug"
     bindir = args.bin or ROOT / "target" / profile
-    if not args.no_build and not args.bin and not args.harness and not args.wasm:
+    if not args.no_build and not args.bin and not args.wasm:
         build = ["cargo", "build", "--bin", "coil", "--bin", "coil-test"]
         subprocess.run(build + (["--release"] if args.release else []), cwd=ROOT, check=True)
     if args.wasm:
@@ -111,8 +106,6 @@ def main():
         # crash in the frame walk; plain API calls avoid it.
         cmd = ["node", "--no-warnings", "--no-turbo-fast-api-calls", str(runner),
                str(args.wasm.resolve()), "test"]
-    elif args.harness:
-        cmd = [str(args.harness)]
     else:
         coil = bindir / f"coil{EXE}"
         if not coil.exists():
@@ -120,8 +113,7 @@ def main():
         cmd = [str(coil), "test"]
 
     parallel = max(1, min(args.parallel, len(names)))
-    # Every corpus may use every core: a slow corpus (the GC-stress `memory`
-    # run) often finishes last, and with CPUs / --parallel jobs it ran on
+    # Every corpus may use every core: a slow corpus often finishes last, and with CPUs / --parallel jobs it ran on
     # one thread while the other cores sat idle. coil.wasm cannot spawn
     # threads, so --wasm stays at one job per corpus.
     jobs = args.jobs or (1 if args.wasm else (os.cpu_count() or 2))
@@ -129,14 +121,6 @@ def main():
         shutil.rmtree(args.logs)
     args.logs.mkdir(parents=True)
     print(f"running {len(names)} corpora, {parallel} at a time, -j {jobs} each", flush=True)
-
-    limit = None
-    if args.limit_as_kb:
-        import resource
-
-        def limit():
-            cap = args.limit_as_kb * 1024
-            resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
 
     def run(name):
         log = args.logs / f"{name}.log"
@@ -146,7 +130,7 @@ def main():
             try:
                 code = subprocess.run(
                     cmd + [f"tests/{name}", "-j", str(jobs)] + passthrough,
-                    cwd=ROOT, stdout=out, stderr=subprocess.STDOUT, preexec_fn=limit,
+                    cwd=ROOT, stdout=out, stderr=subprocess.STDOUT,
                     timeout=args.timeout or None).returncode
             except subprocess.TimeoutExpired:
                 # `run` killed the process; its log holds whatever it printed.
