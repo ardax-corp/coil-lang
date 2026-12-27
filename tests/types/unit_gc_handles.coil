@@ -1,3 +1,4 @@
+// @skip leak-smoke a root nothing unroots
 // `gc::root` takes a `()` value as the empty tuple object, as `format` and
 // plain calls do (#1428). `gc::weak(())` is refused (E0119): a `()` has no
 // object of its own to observe.
