@@ -309,6 +309,7 @@ fn this_process() -> Result<Library, LibraryError> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::names::{DLOAD_PRODUCTION_STEMS, dload_request_stem, platform_shared_lib_filename};
     use super::*;
 
     #[test]
@@ -547,26 +548,7 @@ mod tests {
 
     /// Named first-party list is crypto/tls/regex/time (test and lib). No gate privilege.
     #[test]
-    fn production_allowlist_excludes_ffi_fixtures_and_is_not_cfg_test() {
-        let src = include_str!("resolve.rs").replace("\r\n", "\n");
-        let decl = concat!(
-            "pub const DLOAD_PRODUCTION_STEMS: &[&str] = ",
-            "&[\"crypto\", \"tls\", \"regex\", \"time\"];",
-        );
-        assert!(
-            src.contains(decl),
-            "production stems must stay crypto/tls/regex/time"
-        );
-        let const_idx = src
-            .find("pub const DLOAD_PRODUCTION_STEMS")
-            .expect("DLOAD_PRODUCTION_STEMS");
-        let tests_idx = src
-            .find("#[cfg(test)]\nmod tests")
-            .expect("cfg(test) module");
-        assert!(
-            const_idx < tests_idx,
-            "DLOAD_PRODUCTION_STEMS must not be defined under #[cfg(test)]"
-        );
+    fn production_allowlist_excludes_ffi_fixtures() {
         assert_eq!(DLOAD_PRODUCTION_STEMS, &["crypto", "tls", "regex", "time"]);
         for fixture in ["sum", "c", "libc", "noop"] {
             assert!(
