@@ -1917,7 +1917,7 @@ fn a_run_comes_from_the_build_cache() {
     let cached = entries();
     assert!(cached > 0, "the run stored its archive");
     let second = run();
-    assert!(compiled(&second, "work"), "a cached run stays native: {second}");
+    assert!(second.contains("native: code from the cache"), "a cached run stays native: {second}");
     assert_eq!(entries(), cached, "the second run was a hit");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2297,7 +2297,7 @@ fn a_refused_body_fails_the_run() {
     let out = cmd.output().expect("spawn coil");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
-    assert!(stderr.contains("error: `twice` has no native code: refused by COIL_NATIVE_REFUSE"), "stderr: {stderr}");
+    assert!(stderr.contains("`twice` has no native code: refused by COIL_NATIVE_REFUSE"), "stderr: {stderr}");
     assert!(out.stdout.is_empty(), "nothing runs");
     let mir = run("refused_mir", &src, false);
     assert!(mir.status.success(), "stderr: {}", String::from_utf8_lossy(&mir.stderr));

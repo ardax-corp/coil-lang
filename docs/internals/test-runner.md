@@ -17,7 +17,7 @@ coil-test --help         # same flags as `coil test --help`
 
 ## How the cases run
 
-By default each case is a process of its own on the runtime written in Coil:
+Each case is a process of its own on the runtime written in Coil:
 `coil-test` compiles the file, and `coil run ARCHIVE --test-case K` (hidden
 flags; `coil-test/src/coil_runtime.rs`) runs case `K`. The first case of a file
 compiles its code, the others take it from the code cache
@@ -25,12 +25,11 @@ compiles its code, the others take it from the code cache
 `coil-test`, and a case that crashes, exits or is out of time ends only
 itself.
 
-`--engine native` and `--engine mir` run the cases as jobs in the harness's
-own process instead, on the Rust runtime (`machine`): Cranelift's JIT or the MIR
-interpreter. They are for work on the compiler, and what `coil mutate`, the
-count checks and the leak smoke need; the Rust runtime is on its way out.
+`--engine mir` runs the cases as jobs in the harness's own process instead, on
+the MIR interpreter and the Rust runtime (`machine`). It is for work on the
+compiler, and what `coil mutate`, the heap check and the leak smoke need.
 What this document says about jobs, the step budget, the harness's crash
-report and `env::exit` is about them.
+report and `env::exit` is about it. (`--engine native` spells the default.)
 
 ## Why a separate binary
 
@@ -70,7 +69,7 @@ Call `helper()?;` to [propagate it to the case](../../tests/testing/helper_asser
 A case that calls `env::exit` ends its process and fails, with the code in the
 report, also for `exit(0)`; a `main` run as a case passes on `exit(0)`.
 
-With `--engine` every case runs inside the harness process, so `env::exit` (granted with
+With `--engine mir` every case runs inside the harness process, so `env::exit` (granted with
 `--allow-exit`) must not exit it: an `exit(0)` would end the run early with
 status 0 and green CI (#1401). `run_test_suite` calls
 `machine::env::trap_exit(true)`; from then on the `env_exit` native records
@@ -250,7 +249,7 @@ worker count and the number of compile threads.
 - **`--wall-timeout S`** (default 600; `0`: never): a case that has run for
   `S` seconds without finishing is killed and fails as timed out. The time
   counts from the start of its program, after compiling it. With
-  `--engine` it ends the run instead. A watchdog thread
+  `--engine mir` it ends the run instead. A watchdog thread
   (`coil-test/src/watchdog.rs`) keeps the cases in flight (`TestHandle::probe`
   says when a pool case is done; an inline case is on the list while it
   runs) and, once one is past the limit, prints the stuck cases with their
@@ -344,14 +343,14 @@ every name's `// @skip` lines apply, and the first name a file's
 | `mir-verify` | `COIL_MIR_VERIFY=1` with `--engine native --cell mir-verify …`, then `--engine mir` (and on the `mir-opt` cell's `-O 1 2 3 s` runs) | the MIR verifier on every body as lowered and after each pass, in a release build |
 | `leak-smoke` | `MALLOC_ARENA_MAX=1 COIL_NO_FIBERS=1`, `-j 1 --limit-as-kb <code size + 320 MiB> -- --engine mir --cell leak-smoke …` | a leak or runaway growth hits the address-space cap; a file that needs more on purpose says `// @skip leak-smoke <why>` |
 | `auto-par` | `scripts/auto_par_diff.py --release -- …` (its own script, not `coil test`) | auto-par on against off: every program with a `main`, both ways, on 8 workers |
-| `rc-check` | the `rc-check` build of `coil-test` (`--harness`), `--engine native --cell rc-check …`, then `-O 0`, a code image, `--engine mir` and parked frames | the cycle collector at every safepoint, after `Heap::rc_check`: no heap word names a freed object, no count is below the heap words that own it |
-| `rc-check-gc`, `rc-check-arena` | the `rc-check` build of `coil-test`, `--engine native --memory gc --cell rc-check,memory-gc …` (or `--memory arena --cell rc-check,memory-arena`) | `Heap::rc_check` after each tracing sweep (the collector after every 64 KiB allocated) and at each region's exit: no object names one the strategy freed; files skipped in `rc-check` or in the strategy's own cell are skipped here too |
+| `rc-check` | the `rc-check` build of `coil-test` (`--harness`), `--cell rc-check …`, then `-O 0`, `--engine mir` and parked frames | on native code, every live object's count in its range at the case's end (`COUNT_CHECK` in `rt.coil`); on the interpreter the cycle collector at every safepoint, after `Heap::rc_check`: no heap word names a freed object, no count is below the heap words that own it |
+| `rc-check-gc`, `rc-check-arena` | the `rc-check` build of `coil-test`, `--engine mir --memory gc --cell rc-check,memory-gc …` (or `--memory arena --cell rc-check,memory-arena`) | `Heap::rc_check` after each tracing sweep (the collector after every 64 KiB allocated) and at each region's exit: no object names one the strategy freed; files skipped in `rc-check` or in the strategy's own cell are skipped here too |
 | `memory-arena` | `--engine native --memory arena --cell memory-arena …`, then `--engine mir` | a program of the `Arena` strategy: only resource objects counted, the rest freed at heap end; a file about counting (weaks, frees, the cycle collector) says why on `// @skip memory-arena <why>` |
 | `memory-gc` | `--engine native --memory gc --cell memory-gc …`, then `--engine mir` | a program of the `MarkSweep` strategy: only resource objects counted, the rest freed by the tracing collector, which reads stacks conservatively; a file about counting (weaks clearing at a given collect, memory given back at once, the cycle collector) says why on `// @skip memory-gc <why>` |
 | `coil-runtime` | `scripts/coil_runtime_parity.py target/release/coil tests examples -- …` (its own script; `coil-runtime-1` to `-4` in CI, a quarter each) | every program packaged, against the MIR interpreter: same output, exit status and files |
 
 ```bash
-scripts/test_corpora.py --release -- --engine native --clone-budget 0 --cell clone-budget-0 \
+scripts/test_corpora.py --release -- --clone-budget 0 --cell clone-budget-0 \
   --allow-read --allow-write --allow-net --allow-env --root examples/src --root .deps/coil-stdlib/src
 ```
 
@@ -369,7 +368,7 @@ only under the variable, at about 1% of the corpus time (95.3 s against
 compiles (`coil`, `coil compile`, `coil test`):
 
 ```bash
-COIL_MIR_VERIFY=1 scripts/test_corpora.py --release -- --engine native \
+COIL_MIR_VERIFY=1 scripts/test_corpora.py --release -- \
   --allow-read --allow-write --allow-net --allow-env --root examples/src --root .deps/coil-stdlib/src
 ```
 
@@ -469,7 +468,7 @@ several regressions were only this (#3115, #3290, #3293). The counts are
 static, one per instruction, so they are the same on any machine and need
 no benchmark host.
 
-`coil_native::jit_counting_spills` compiles with Cranelift's disassembly on
+`coil_native::spill_counts` compiles with Cranelift's disassembly on
 and counts, per function, the stores to and loads from spill slots
 (`count_spill_moves`: Cranelift prints a slot access as
 `<offset:1>+N(%rsp)`, and a spill slot's `N` is past the function's own
@@ -482,17 +481,16 @@ ABI saves other registers across calls, so its counts differ.
 - **`// @spills <fn> <most>`** in a test file's header fails the file when
   body `<fn>` has more than `<most>` spills and reloads together
   (`runner::declared_spill_budgets`, `spill_budget_failure`). It is checked
-  on `--engine native` at the default level and memory strategy and
+  on native code at the default level and memory strategy and
   without `--cell`, since those settings change the code. A budget is the
   absence check AGENTS.md allows where the optimization is the point, not a
   pin of the emitted code: give the most the loop may take.
 - **`COIL_NATIVE_SPILLS=<file>`** appends a line per function that spills
   (file, function, spills, reloads) for every file `coil test` compiles. CI's
-  release `native` harness cell writes `target/spills.tsv`, uploads it as
+  release `default` harness cell writes `target/spills.tsv`, uploads it as
   the `spills` artifact and runs `scripts/spill_report.py` against the last
   green main run's: totals and the functions that changed, in the job
-  summary. The report is advisory; only `@spills` budgets fail. A run with
-  `COIL_CODE_IMAGE_CHECK` counts nothing.
+  summary. The report is advisory; only `@spills` budgets fail.
 
 ## Coverage
 
@@ -512,7 +510,7 @@ coverage: lcov written to target/coverage/lcov.info
 - **Probes.** A coverage build's captured bodies get a `Probe` per source location
   in every block that runs it (`mir::coverage`), on either engine, and `coil_native_probe`
   counts it. Test jobs (`TestJob::coverage`) return the counts in `TestReport::hits`.
-  Threads a case spawns count too, except with `--engine`. A build without coverage has no probes, so
+  Threads a case spawns count too, except with `--engine mir`. A build without coverage has no probes, so
   it costs nothing.
 - **Lines.** Each probe's `DebugLoc` start gives its line (a statement's first
   line). A line is coverable when some op carries it; counts are

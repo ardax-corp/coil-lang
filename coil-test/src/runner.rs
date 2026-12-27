@@ -122,13 +122,12 @@ pub struct TestOptions {
 /// changes nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Engine {
+    /// Native code, each case a process of its own
+    /// (`crate::coil_runtime`); on wasm compiled code in this one.
     #[default]
     Native,
-    /// The MIR interpreter (`docs/internals/mir-interp.md`).
+    /// The MIR interpreter (`docs/internals/mir-interp.md`), in this process.
     Mir,
-    /// Native code on the runtime written in Coil, each case a process of
-    /// its own ([`crate::coil_runtime`]).
-    Coil,
 }
 
 impl Engine {
@@ -140,17 +139,21 @@ impl Engine {
         }
     }
 
-    /// What runs a suite unless asked otherwise: native code on the
-    /// runtime written in Coil; on wasm compiled code where the host loads
-    /// it (`coil_wasm::loader`), else the interpreter.
+    /// What runs a suite unless asked otherwise: native code; on wasm the
+    /// interpreter where the host loads no compiled code
+    /// (`coil_wasm::loader`).
     pub fn host_default() -> Self {
-        #[cfg(not(target_family = "wasm"))]
-        return Self::Coil;
         #[cfg(target_family = "wasm")]
-        match coil_wasm::loader::available() {
-            true => Self::Native,
-            false => Self::Mir,
+        if !coil_wasm::loader::available() {
+            return Self::Mir;
         }
+        Self::Native
+    }
+
+    /// Whether each case is a process of its own, on the runtime written in
+    /// Coil.
+    fn in_processes(self) -> bool {
+        self == Self::Native && !cfg!(target_family = "wasm")
     }
 
     /// Open the capture this engine runs from at `level`: at `-O 0` the
@@ -175,8 +178,11 @@ fn native_code(pipeline: &Pipeline, file: &str, engine: Engine, coverage: bool) 
     (code, probes)
 }
 
-/// Make `bodies` runnable on `engine`; a host with no native code interprets.
+/// Make `bodies` runnable in this process: interpreted, or on wasm compiled
+/// where `engine` asks and the host loads it.
 fn compiled_code(pipeline: &Pipeline, bodies: Vec<compiler::native_mir::NativeBody>, file: &str, engine: Engine) -> Option<Arc<machine::native::NativeCode>> {
+    #[cfg(not(target_family = "wasm"))]
+    let _ = engine;
     let debug = pipeline.program_debug_full();
     let pcs = debug.fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
     #[cfg(target_family = "wasm")]
@@ -185,84 +191,53 @@ fn compiled_code(pipeline: &Pipeline, bodies: Vec<compiler::native_mir::NativeBo
     {
         let program = coil_mir_interp::prepare_mixed(bodies, &pcs, &entries, sites);
         // A body the interpreter refuses runs compiled, if it is.
-        let refused: Vec<_> = program.refused.iter().filter(|(name, _)| pcs.get(name).is_none_or(|pc| !entries.contains_key(pc))).collect();
-        inventory(&format!("file\t{file}\t{}\t{}", entries.len(), refused.len()));
-        for (name, why) in &refused {
-            inventory(&format!("refused\t{file}\t{name}\t{why}"));
-        }
+        let refused: Vec<_> = program.refused.iter().filter(|(name, _)| pcs.get(name).is_none_or(|pc| !entries.contains_key(pc))).cloned().collect();
+        report_refused(file, &refused);
         let complete = refused.is_empty();
         // SAFETY: compiler-bound hooks, with process-lived JIT entries on native hosts.
         let code = unsafe { program.into_code(complete) };
         return (!code.is_empty()).then(|| Arc::new(code));
     }
-    if engine == Engine::Mir || cfg!(target_family = "wasm") {
-        // The strategy's hooks run compiled under the interpreter too.
-        #[cfg(not(target_family = "wasm"))]
-        let strategy = coil_native::strategy_entries(&bodies);
-        #[allow(unused_mut)]
-        let mut program = coil_mir_interp::prepare(bodies, &pcs);
-        #[cfg(not(target_family = "wasm"))]
-        program.entries.extend(strategy);
-        inventory(&format!("file\t{file}\t{}\t{}", program.compiled.len(), program.refused.len()));
-        for (name, why) in &program.refused {
-            inventory(&format!("refused\t{file}\t{name}\t{why}"));
-        }
-        let complete = program.refused.is_empty();
-        // SAFETY: compiler-bound hooks, with process-lived JIT entries on native hosts.
-        let code = unsafe { program.into_code(complete) };
-        return (!code.is_empty()).then(|| Arc::new(code));
-    }
-    jitted_code(&bodies, &pcs, file)
-}
-
-#[cfg(target_family = "wasm")]
-fn jitted_code(_: &[compiler::native_mir::NativeBody], _: &std::collections::HashMap<String, u32>, _: &str) -> Option<Arc<machine::native::NativeCode>> {
-    None
-}
-
-/// JIT `bodies`.
-#[cfg(not(target_family = "wasm"))]
-fn jitted_code(bodies: &[compiler::native_mir::NativeBody], pcs: &std::collections::HashMap<String, u32>, file: &str) -> Option<Arc<machine::native::NativeCode>> {
-    // A program that goes through a code image is not counted: the image
-    // check is the point of that run.
-    let image_check = std::env::var_os("COIL_CODE_IMAGE_CHECK").is_some();
-    let report = std::env::var_os("COIL_NATIVE_SPILLS").filter(|_| !image_check);
-    let count = !image_check && (report.is_some() || SPILLS.with(|s| s.borrow().is_some()));
-    let compiled = if count { coil_native::jit_counting_spills(bodies, pcs) } else { coil_native::jit(bodies, pcs) };
-    let mut program = match compiled {
-        Ok(p) => p,
-        Err(e) => {
-            inventory(&format!("failed\t{file}\t{e}"));
-            return None;
-        }
-    };
-    inventory(&format!("file\t{file}\t{}\t{}", program.compiled.len(), program.refused.len()));
-    for (name, why) in &program.refused {
-        inventory(&format!("refused\t{file}\t{name}\t{why}"));
-    }
-    if std::env::var_os("COIL_NATIVE_STATS").is_some() {
-        eprintln!("{} ({} bodies)", coil_native::describe(&program), bodies.len());
-        if std::env::var_os("COIL_NATIVE_STATS").is_some_and(|v| v == "2") {
-            for (name, why) in &program.refused {
-                eprintln!("  refused: {name}: {why}");
-            }
-        }
-    }
-    // A test that reaches one fails with no reason of its own (#3676).
-    for (name, why) in program.refused.iter().filter(|(_, why)| why != coil_native::CALLS_REFUSED) {
-        eprintln!("error: {file}: `{name}` has no native code: {why}");
-    }
-    if let Some(path) = report {
-        report_spills(&path, file, &program.spills);
-    }
-    SPILLS.with(|s| {
-        let mut wanted = s.borrow_mut();
-        // Not counted: no budget is checked.
-        *wanted = wanted.take().filter(|_| count).map(|_| std::mem::take(&mut program.spills));
-    });
+    // The strategy's hooks run compiled under the interpreter too.
+    #[cfg(not(target_family = "wasm"))]
+    let strategy = coil_native::strategy_entries(&bodies);
+    #[allow(unused_mut)]
+    let mut program = coil_mir_interp::prepare(bodies, &pcs);
+    #[cfg(not(target_family = "wasm"))]
+    program.entries.extend(strategy);
+    report_refused(file, &program.refused);
     let complete = program.refused.is_empty();
-    let code = machine::native::NativeCode::new(program.entries, program.sites).with_complete(complete).with_keep(program.keep);
+    // SAFETY: compiler-bound hooks, with process-lived JIT entries on native hosts.
+    let code = unsafe { program.into_code(complete) };
     (!code.is_empty()).then(|| Arc::new(code))
+}
+
+/// Name the bodies nothing here can run: a test that reaches one fails with
+/// no reason of its own (#3676).
+fn report_refused(file: &str, refused: &[(String, String)]) {
+    for (name, why) in refused {
+        eprintln!("error: {file}: `{name}` cannot run: {why}");
+    }
+}
+
+/// The spills of `bodies`' native code: checked against `budgets`
+/// ([`spill_budget_failure`]) and, where `COIL_NATIVE_SPILLS` names a file,
+/// reported in it.
+#[cfg(not(target_family = "wasm"))]
+fn check_spills(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], file: &str, budgets: &[(String, u32)]) -> Option<String> {
+    let report = std::env::var_os("COIL_NATIVE_SPILLS");
+    if budgets.is_empty() && report.is_none() {
+        return None;
+    }
+    let pcs = pipeline.program_debug_full().fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
+    let counts = match coil_native::spill_counts(bodies, &pcs) {
+        Ok(counts) => counts,
+        Err(why) => return Some(format!("its spills cannot be counted: {why}")),
+    };
+    if let Some(path) = report {
+        report_spills(&path, file, &counts);
+    }
+    spill_budget_failure(budgets, &counts)
 }
 
 /// Append each function's spills and reloads to the file
@@ -282,22 +257,6 @@ fn report_spills(path: &std::ffi::OsStr, file: &str, counts: &[SpillCount]) {
         && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path)
     {
         let _ = f.write_all(text.as_bytes());
-    }
-}
-
-/// Append one line to the native inventory file, `COIL_NATIVE_INVENTORY`
-/// (`scripts/native_inventory.py` sums them): what a `--engine native` run
-/// left on the runtime. Tab-separated: `file`, `refused`, `failed` per compile,
-/// `counts` once per run. No variable: nothing is written.
-fn inventory(line: &str) {
-    use std::io::Write;
-    let Some(path) = std::env::var_os("COIL_NATIVE_INVENTORY") else {
-        return;
-    };
-    // One `write` per line on an append-mode file, so the compile threads
-    // and the corpus processes sharing it never interleave a line.
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = f.write_all(format!("{}\n", line.replace('\n', " ")).as_bytes());
     }
 }
 
@@ -449,7 +408,7 @@ pub fn missing_platform_feature(src: &str, engine: Engine) -> Result<(), String>
             "word64" => cfg!(target_pointer_width = "64"),
             // The heap of the runtime written in Rust: a file that reads its
             // own lists.
-            "rust-runtime" => engine != Engine::Coil,
+            "rust-runtime" => !engine.in_processes(),
             // A file about the wasm build's own limits (its fixed stack).
             "wasm" => cfg!(target_family = "wasm"),
             other => return Err(format!("unknown `// @needs` feature `{other}`")),
@@ -1101,9 +1060,6 @@ fn probe_map(probes: &Probes, debug: &ProgramDebug, entries: impl Iterator<Item 
 thread_local! {
     /// The file this thread is compiling, for [`note_compiler_panics`].
     static COMPILING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-    /// Spill counts of the file this thread compiles, when its
-    /// `// @spills` lines ask ([`jitted_code`] fills them).
-    static SPILLS: std::cell::RefCell<Option<Vec<SpillCount>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Make a panic inside a compile name the file being compiled. A release
@@ -1250,7 +1206,7 @@ pub(crate) fn compile_test_file(
         }
     }
     pipeline.set_include_tests(true);
-    pipeline.set_test_wrappers(options.engine == Engine::Coil);
+    pipeline.set_test_wrappers(options.engine.in_processes());
     pipeline.set_contract_runs(options.contract_runs);
     if let Some(cov) = &options.coverage {
         // Keep never-called project functions so they report as uncovered.
@@ -1272,7 +1228,6 @@ pub(crate) fn compile_test_file(
         Some(Err(why)) => return Compiled::Decided(false, Some(format!("> Test \"{display}\" failed ({why})"))),
         _ => Vec::new(),
     };
-    SPILLS.with(|s| *s.borrow_mut() = (!budgets.is_empty()).then(Vec::new));
     note_compiler_panics();
     COMPILING.with(|c| *c.borrow_mut() = Some(display.clone()));
     let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1281,7 +1236,7 @@ pub(crate) fn compile_test_file(
     COMPILING.with(|c| *c.borrow_mut() = None);
     let mut coil_bodies = None;
     let native = match &compiled {
-        Ok(Ok(_)) if native && options.engine == Engine::Coil => {
+        Ok(Ok(_)) if native && options.engine.in_processes() => {
             coil_bodies = Some(compiler::native_mir::take_native_capture());
             (None, None)
         }
@@ -1292,12 +1247,14 @@ pub(crate) fn compile_test_file(
         }
     };
     let (native, probes) = native;
-    let counts = SPILLS.with(|s| s.borrow_mut().take());
-    if let (Some(counts), Some(_)) = (counts, &native)
-        && let Some(why) = spill_budget_failure(&budgets, &counts)
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(bodies) = &coil_bodies
+        && let Some(why) = check_spills(&pipeline, bodies, &display, &budgets)
     {
         return Compiled::Decided(false, Some(format!("> Test \"{display}\" failed ({why})")));
     }
+    #[cfg(target_family = "wasm")]
+    let _ = budgets;
     let mut cases: Vec<(String, u32)> = pipeline.test_cases().to_vec();
     if contract_source {
         cases.retain(|(name, _)| name.starts_with(compiler::CONTRACT_CASE_PREFIX));
@@ -1781,7 +1738,7 @@ fn start_doc_case(
     }));
     let mut coil_bodies = None;
     let native = match &compiled {
-        Ok(Ok(_)) if run.options.engine == Engine::Coil => {
+        Ok(Ok(_)) if run.options.engine.in_processes() => {
             coil_bodies = Some(compiler::native_mir::take_native_capture());
             None
         }

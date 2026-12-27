@@ -84,7 +84,7 @@ struct TestCli {
     #[arg(short = 'j', long = "jobs", value_name = "N", value_parser = parse_jobs)]
     jobs: Option<usize>,
     /// End a case that has run for S seconds, which fails it; with
-    /// --engine, end the run (exit 124) (default 600; 0: never)
+    /// --engine mir, end the run (exit 124) (default 600; 0: never)
     #[arg(long, value_name = "S", default_value_t = DEFAULT_CASE_WALL_TIMEOUT)]
     wall_timeout: u64,
     /// Also print passing cases' output (failures always show it)
@@ -116,8 +116,9 @@ struct TestCli {
     /// (the files are parsed, not compiled)
     #[arg(long)]
     doc_tests_only: bool,
-    /// Run the cases inside this process, on the Rust runtime: native
-    /// (Cranelift) or mir (the MIR interpreter). For work on the compiler
+    /// What runs the cases: native code (the default; each case is a
+    /// process), or the MIR interpreter inside this process, which
+    /// is for work on the compiler
     #[arg(long, value_name = "native|mir", value_parser = Engine::parse)]
     engine: Option<Engine>,
     /// Name this run's configuration: a file whose header lists it

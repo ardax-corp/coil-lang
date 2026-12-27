@@ -4,8 +4,10 @@
 //! goes to another body that compiles. A trap panics natively (see
 //! `machine::native`).
 //!
-//! [`jit`] compiles in memory for `coil FILE`. An object-file driver for
-//! `coil package` reuses the same lowering later.
+//! [`jit_coil`] compiles a program and the runtime written in Coil in memory
+//! (`coil FILE`), [`aot`] to an object (`coil package`).
+//! [`strategy_entries`] compiles a program's memory hooks alone, for the
+//! runtime the MIR interpreter uses.
 //!
 //! Empty on wasm: the playground has no native code and runs the MIR
 //! interpreter.
@@ -22,7 +24,6 @@ pub mod coil_jit;
 pub mod runtime_surface;
 pub mod section;
 
-pub use image::load as load_image;
 pub use coil_jit::{BindExtern, CoilImage, CoilJit, coil_image, is_coil_image, jit_coil, load_coil, process_function};
 pub use func_cache::FuncCache;
 use func_cache::Kept;
@@ -82,24 +83,10 @@ pub struct NativeProgram {
     pub refused: Vec<(String, String)>,
     /// The panic sites the code names (see `machine::native::NativeSite`).
     pub sites: Vec<NativeSite>,
-    /// The code as bytes for [`load_image`], when [`jit_keeping_image`] asked.
-    pub image: Option<Vec<u8>>,
-    /// Each compiled function's spills and reloads, when
-    /// [`jit_counting_spills`] asked (empty otherwise).
-    pub spills: Vec<SpillCount>,
     /// What `entries` point into. It goes with the last handle: hold one for
     /// as long as anything can run them (`NativeCode::with_keep`), or forget
     /// it to keep the code for the rest of the process.
     pub keep: Arc<dyn Any + Send + Sync>,
-}
-
-impl NativeProgram {
-    /// Install every body for the coming run. Its entries point into the code
-    /// for the rest of the process, so it stays.
-    pub fn install(self) {
-        std::mem::forget(self.keep);
-        machine::native::install_for_next_run(self.entries, self.sites, true);
-    }
 }
 
 /// A program's code in memory, freed with this. The module is only ever
@@ -127,35 +114,35 @@ impl Drop for Code {
     }
 }
 
-/// Compile every eligible body of `bodies` in memory. `body_ids` maps a
-/// body's name to its entry id. The code stays mapped for as long as
-/// [`NativeProgram::keep`].
-///
-/// Under `COIL_CODE_IMAGE_CHECK` the program goes through a code image and
-/// the run uses the copy, as a code cache's next run would.
-pub fn jit(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>) -> Result<NativeProgram, String> {
-    if std::env::var_os("COIL_CODE_IMAGE_CHECK").is_some() {
-        let program = jit_keeping_image(bodies, body_ids)?;
-        return match &program.image {
-            Some(image) => image::load(image),
-            // A refused body leaves native code incomplete, so no image.
-            None if !program.refused.is_empty() => Ok(program),
-            None => Err("the code did not fit a code image".to_string()),
-        };
+/// Each compiled function's spills and reloads in `bodies`' code on the
+/// runtime written in Coil (`// @spills` test headers, `COIL_NATIVE_SPILLS`,
+/// `coil dissect --spills`). The code is not run. Compiling takes longer:
+/// Cranelift prints each function to find them. On a target
+/// [`spills_counted`] rejects, nothing is counted.
+pub fn spill_counts(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>) -> Result<Vec<SpillCount>, String> {
+    if !spills_counted() {
+        return Ok(Vec::new());
     }
-    jit_with(bodies, body_ids, false, false)
+    let mut excluded = forced_refusals(bodies);
+    loop {
+        let mut plan = plan_without(bodies, &excluded, body_ids);
+        plan.coil_rt = true;
+        plan.count_spills = true;
+        let mut module = jit_module(jit_reserve(bodies, &plan))?;
+        let done = define_all(&mut module, bodies, body_ids, &plan, &*jit_isa()?, &DebugLocals::default());
+        // SAFETY: nothing ran the module's code, and it is not used again.
+        unsafe { module.free_memory() };
+        match done? {
+            Ok((ids, ..)) => {
+                let counts = ids.spills.take().into_iter();
+                return Ok(counts.map(|(i, part, spills, reloads)| SpillCount { name: bodies[i].name.clone(), part, spills, reloads }).collect());
+            }
+            Err(failed) => excluded.extend(failed),
+        }
+    }
 }
 
-/// [`jit`], counting each compiled function's spills and reloads into
-/// [`NativeProgram::spills`] (`// @spills` test headers,
-/// `COIL_NATIVE_SPILLS`). Compiling takes longer: Cranelift prints each
-/// function to find them. On a target [`spills_counted`] rejects, nothing is
-/// counted.
-pub fn jit_counting_spills(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>) -> Result<NativeProgram, String> {
-    jit_with(bodies, body_ids, false, spills_counted())
-}
-
-/// Whether [`jit_counting_spills`] counts on this host: x86-64 with the
+/// Whether [`spill_counts`] counts on this host: x86-64 with the
 /// System V convention, whose register file and caller-saved set the
 /// budgets in `// @spills` headers are written for (Windows saves other
 /// registers across calls, so its counts differ).
@@ -235,7 +222,7 @@ fn stackslots_size(func: &cranelift_codegen::ir::Function) -> u32 {
 
 /// Why a body that calls a refused one is refused: the callee's own reason
 /// is the one to report.
-pub const CALLS_REFUSED: &str = "calls a body native code cannot call";
+const CALLS_REFUSED: &str = "calls a body native code cannot call";
 
 /// Bodies `COIL_NATIVE_REFUSE` (comma-separated names) leaves out, so a
 /// test can reach what a refusal does.
@@ -253,18 +240,11 @@ fn forced_refusals(bodies: &[NativeBody]) -> HashMap<usize, String> {
         .collect()
 }
 
-/// [`jit`], with [`NativeProgram::image`] for [`load_image`] when every body
-/// compiled and the code fits an image.
-pub fn jit_keeping_image(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>) -> Result<NativeProgram, String> {
-    jit_with(bodies, body_ids, true, false)
-}
-
 /// The strategy's runtime entries for an engine that interprets `bodies`
 /// (`--engine mir`, `coil debug`; `docs/internals/memory-in-coil.md`, step
-/// 7c): the pseudo entries [`jit`] gives a program
-/// (`machine::native::STRATEGY_ALLOC_PC`), compiled from the program's own
+/// 7c): the pseudo entries of `machine::native::STRATEGY_PCS`, compiled from the program's own
 /// hooks, so the runtime takes its young slots from the same Coil code as
-/// under native code. Append them onto the interpreter's entries. Each
+/// native code does. Append them onto the interpreter's entries. Each
 /// distinct set of compiled hook bodies, including folded allocator fields,
 /// keeps its own entries for the life of the process. Empty on failure.
 pub fn strategy_entries(bodies: &[NativeBody]) -> Vec<NativeEntry> {
@@ -277,7 +257,7 @@ pub fn strategy_entries(bodies: &[NativeBody]) -> Vec<NativeEntry> {
     if let Some((_, entry)) = entries.iter().find(|(k, _)| *k == key) {
         return entry.clone();
     }
-    let entry = jit_with(&hooks, &StdHashMap::new(), false, false).ok().map(|program| {
+    let entry = jit(&hooks, &StdHashMap::new()).ok().map(|program| {
         let entry = program.entries.into_iter().filter(|e| machine::native::STRATEGY_PCS.contains(&e.pc)).collect::<Vec<_>>();
         // Its code runs for the rest of the process.
         std::mem::forget(program.keep);
@@ -287,36 +267,20 @@ pub fn strategy_entries(bodies: &[NativeBody]) -> Vec<NativeEntry> {
     entry
 }
 
-/// [`jit`], with the code image and the spill counts when asked for.
-fn jit_with(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, keep_image: bool, count_spills: bool) -> Result<NativeProgram, String> {
+/// Compile every eligible body of `bodies` in memory, for the Rust runtime.
+/// `body_ids` maps a body's name to its entry id. The code stays mapped for
+/// as long as [`NativeProgram::keep`].
+fn jit(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>) -> Result<NativeProgram, String> {
     // A body `plan` admits may still fail to lower; its callers already
     // name it, so leave it out and build the module again. Each attempt
     // reports every body that failed, so the attempts are few (#3180).
     let mut excluded = forced_refusals(bodies);
     loop {
-        match jit_once(bodies, body_ids, &excluded, keep_image, count_spills)? {
+        match jit_once(bodies, body_ids, &excluded)? {
             Attempt::Done(program) => return Ok(program),
             Attempt::Without(failed) => excluded.extend(failed),
         }
     }
-}
-
-/// JIT an archive's native MIR section for the coming run, for a host with
-/// no runtime to run what does not compile: every body must.
-pub fn install_section(bytes: &[u8], memory: common::MemoryStrategy) -> Result<(), String> {
-    if bytes.is_empty() {
-        return Err("the program carries no native MIR; build it again with `coil package`".to_string());
-    }
-    let (bodies, pcs) = compiler::native_mir::archive::decode_executable(bytes, memory)?;
-    let program = jit(&bodies, &pcs)?;
-    if let Some((name, why)) = program.refused.first() {
-        return Err(format!("`{name}` cannot compile to native code: {why}"));
-    }
-    if std::env::var_os("COIL_NATIVE_STATS").is_some() {
-        eprintln!("{}", describe(&program));
-    }
-    program.install();
-    Ok(())
 }
 
 /// The [`machine::native::InlineShape`] of an `Alloc` of `kind` with `n`
@@ -444,7 +408,7 @@ fn define_linked<M: Module>(
         // The runtime defines it as a body ([`define_runtime`]).
         declare_export_call(module)?;
     }
-    let (ids, defined, sites) = match define_all(module, bodies, body_ids, plan, compile_isa, None, &debug_locals(entry.debug.as_ref()))? {
+    let (ids, defined, sites) = match define_all(module, bodies, body_ids, plan, compile_isa, &debug_locals(entry.debug.as_ref()))? {
         Ok(done) => done,
         Err(failed) => return Ok(Err(failed)),
     };
@@ -580,6 +544,11 @@ fn define_linked<M: Module>(
     let ffi = coil_ffi_tables(module, entry, statics, bodies, plan, &ids)?;
     if plan.embed {
         define_embed_api(module, &ids)?;
+    }
+    if start.is_none() && !plan.refused.is_empty() {
+        // The start calls a body with no code, however far down.
+        let reasons = plan.refused.iter().filter(|(_, why)| why != CALLS_REFUSED);
+        return Err(reasons.map(|(name, why)| format!("`{name}` has no native code: {why}")).collect::<Vec<_>>().join("; "));
     }
     define_entry_points(module, entry, body_ids, start, CoilMain { classes: &entry.class_kinds, ffi, statics: static_slots(bodies), options: entry.memory_options, report: report.and(finish), embed: plan.embed.then(|| ids.rt_ids.borrow().get(common::RUNTIME_EMBED_NEW).copied()).flatten(), init, task_main, shutdown, cycles, born, threads, texts, messages, blocking, strings, constants, entries: (table_id, count), case_starts })?;
     Ok(Ok((ids, compiled)))
@@ -1898,35 +1867,30 @@ fn jit_once(
     bodies: &[NativeBody],
     body_ids: &StdHashMap<String, u32>,
     excluded: &HashMap<usize, String>,
-    keep_image: bool,
-    count_spills: bool,
 ) -> Result<Attempt, String> {
     let mut plan = plan_without(bodies, excluded, body_ids);
-    plan.count_spills = count_spills;
     // The extended call record is private to this JIT and runtime.
-    // Never bake it into an image or object file.
-    plan.wait_records = !keep_image;
+    // Never bake it into an object file.
+    plan.wait_records = true;
     let refused = plan.refused.clone();
     // With no body to compile, the strategy's entries still compile when
     // the program carries its hooks ([`strategy_entries`]).
     if plan.compile.is_empty() && !bodies.iter().any(|b| compiler::macros::is_memory_hook(&b.name)) {
-        let program = NativeProgram { entries: Vec::new(), compiled: Vec::new(), refused, sites: Vec::new(), image: None, spills: Vec::new(), keep: Arc::new(()) };
+        let program = NativeProgram { entries: Vec::new(), compiled: Vec::new(), refused, sites: Vec::new(), keep: Arc::new(()) };
         return Ok(Attempt::Done(program));
     }
 
     let reserve = jit_reserve(bodies, &plan);
     let mut module = jit_module(reserve)?;
     let isa = jit_isa()?;
-    let mut recorder = keep_image.then(image::Recorder::default);
 
-    let (ids, defined, sites) = match define_all(&mut module, bodies, body_ids, &plan, &*isa, recorder.as_mut(), &DebugLocals::default())? {
+    let (ids, defined, sites) = match define_all(&mut module, bodies, body_ids, &plan, &*isa, &DebugLocals::default())? {
         Ok(done) => done,
         Err(failed) => return Ok(Attempt::Without(failed)),
     };
     module.finalize_definitions().map_err(|e| e.to_string())?;
 
     let mut entries = Vec::new();
-    let mut entry_funcs = Vec::new();
     let mut compiled = Vec::new();
     for i in defined {
         let body = &bodies[i];
@@ -1944,20 +1908,13 @@ fn jit_once(
         let twin = twin_of(bodies, body_ids, &plan, i);
         let native = NativeEntry { pc, arity: body.mir.params.len() as u16, suspends: plan.runtime_reach.contains(&i), reads, ret_words, generator, cleanup, entry, data: 0, twin };
         entries.push(native);
-        entry_funcs.push(image::Entry { func: ids.entry[&i], entry: native });
     }
     for (pc, id) in machine::native::STRATEGY_PCS.into_iter().zip(&ids.strategy_ids) {
         let Some(id) = id.get() else { continue };
         let native = strategy_pseudo_entry(pc, module.get_finalized_function(id));
         entries.push(native);
-        entry_funcs.push(image::Entry { func: id, entry: native });
     }
-    // A program with refused bodies does not run on native code alone.
-    let image = recorder.filter(|_| refused.is_empty()).and_then(|recorder| {
-        image::encode(image::Parts { module: &module, reserve, recorder, entries: &entry_funcs, sites: &sites, compiled: &compiled })
-    });
-    let spills = ids.spills.take().into_iter().map(|(i, part, spills, reloads)| SpillCount { name: bodies[i].name.clone(), part, spills, reloads }).collect();
-    Ok(Attempt::Done(NativeProgram { entries, compiled, refused, sites, image, spills, keep: Code::keep(module) }))
+    Ok(Attempt::Done(NativeProgram { entries, compiled, refused, sites, keep: Code::keep(module) }))
 }
 
 /// [`NativeEntry::twin`] of body `i`: one past its two-word twin's entry
@@ -2005,7 +1962,7 @@ struct Plan {
     /// ([`AotEntryPoints::inline_runtime`]).
     rt_inline: bool,
     wait_records: bool,
-    /// Count each function's spills and reloads ([`jit_counting_spills`]).
+    /// Count each function's spills and reloads ([`spill_counts`]).
     count_spills: bool,
     active_records: bool,
     /// Indices into `bodies` that compile.
@@ -2181,22 +2138,21 @@ fn define_all<M: Module>(
     body_ids: &StdHashMap<String, u32>,
     plan: &Plan,
     isa: &dyn cranelift_codegen::isa::TargetIsa,
-    mut recorder: Option<&mut image::Recorder>,
     locals: &DebugLocals,
 ) -> Result<Result<Defined, Vec<(usize, String)>>, String> {
     let ids = declare(module, bodies, plan)?;
     if let Some(cb) = &ids.cb {
-        define_callbacks(module, cb, recorder.as_deref_mut())?;
+        define_callbacks(module, cb)?;
     }
     // On the runtime written in Coil, each generated helper is defined
     // only when some body calls it, so a program needs from the runtime
     // only what it uses.
     let coil_rt = !plan.rt_funcs.is_empty();
     if !coil_rt {
-        define_rc_last(module, &ids, plan, recorder.as_deref_mut())?;
+        define_rc_last(module, &ids, plan)?;
     }
-    define_strategy_entries(module, &ids, plan, recorder.as_deref_mut())?;
-    define_runtime(module, &ids, plan, isa, recorder.as_deref_mut())?;
+    define_strategy_entries(module, &ids, plan)?;
+    define_runtime(module, &ids, plan, isa)?;
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
@@ -2323,23 +2279,20 @@ fn define_all<M: Module>(
             ids.lines.borrow_mut().push(FuncDebug { id, len, lines: std::mem::take(&mut func.lines), frame: func.frame.take(), labels: std::mem::take(&mut func.labels) });
         }
         module.define_function_bytes(func.id, func.align, &func.bytes, &func.relocs).map_err(|e| format!("cranelift: {e:?}"))?;
-        if let Some(r) = recorder.as_deref_mut() {
-            r.add(func);
-        }
     }
     if rc_last {
-        define_rc_last(module, &ids, plan, recorder.as_deref_mut())?;
+        define_rc_last(module, &ids, plan)?;
     } else if coil_rt {
         define_unreached(module, &[ids.rc_last, ids.rc_tree])?;
     }
     // Last, so the program's functions keep the addresses (and alignment)
     // they have without the wrappers.
     if quiet {
-        define_quiet_helpers(module, &ids, recorder.as_deref_mut())?;
+        define_quiet_helpers(module, &ids)?;
     } else {
         define_unreached(module, &[ids.quiet_index, ids.quiet_store_index])?;
     }
-    define_quiet_wrappers(module, &ids, recorder)?;
+    define_quiet_wrappers(module, &ids)?;
     Ok(Ok((ids, defined, sites)))
 }
 
@@ -6473,7 +6426,7 @@ pub const STRATEGY_ALLOC_SYMBOL: &str = "coil_strategy_alloc";
 /// hook's body, which [`Lower`] emits as it does in place. The runtime's own
 /// allocations take their young slots there, so the strategy's Coil code
 /// is the one allocator of native code and of the runtime.
-fn define_strategy_entries<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorder: Option<&mut image::Recorder>) -> Result<(), String> {
+fn define_strategy_entries<M: Module>(module: &mut M, ids: &Ids, plan: &Plan) -> Result<(), String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
     let hook = &plan.hooks[ALLOC];
     if hook.params.len() != 4 {
@@ -6528,9 +6481,6 @@ fn define_strategy_entries<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mu
             lower.b.finalize(fcfg);
         }
         module.define_function(entry, &mut ctx).map_err(|e| format!("cranelift strategy entry: {e:?}"))?;
-        if let (Some(r), Some(func)) = (recorder.as_deref_mut(), image::Func::of(entry, &ctx)) {
-            r.add(func);
-        }
         module.clear_context(&mut ctx);
         ids.strategy_ids[index].set(Some(entry));
     }
@@ -6580,7 +6530,7 @@ fn own_alloc(plan: &Plan, of: &str, symbol: &str) -> Option<&'static str> {
 /// call's arguments (the context first) as its parameters; any other as
 /// `coil_rt_fn_N`, taking and returning words. They call each other and C
 /// functions directly. All stay local to the object.
-fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, isa: &dyn cranelift_codegen::isa::TargetIsa, mut recorder: Option<&mut image::Recorder>) -> Result<(), String> {
+fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, isa: &dyn cranelift_codegen::isa::TargetIsa) -> Result<(), String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
     let mut funcs = Vec::with_capacity(plan.rt_funcs.len());
     for (k, f) in plan.rt_funcs.iter().enumerate() {
@@ -6770,9 +6720,6 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, isa: &dyn c
     for done in done {
         let func = done.map_err(|(k, why)| format!("runtime function `{}`: {why}", plan.rt_funcs[k].name))?;
         module.define_function_bytes(func.id, func.align, &func.bytes, &func.relocs).map_err(|e| format!("cranelift: {e:?}"))?;
-        if let Some(r) = recorder.as_deref_mut() {
-            r.add(func);
-        }
     }
     if let Some(global) = global {
         let mut data = cranelift_module::DataDescription::new();
@@ -7150,7 +7097,7 @@ const FIBER_SWITCH_A64: [u8; 104] = [
 /// place and hands the rest to the runtime (`coil_native_rc`). Returns `0`.
 /// And `coil_rc_tree(ctx, object)`, the `tree` hook a last owner's young
 /// enum goes to, apart so that `last` saves no registers for its loop.
-fn define_rc_last<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorder: Option<&mut image::Recorder>) -> Result<(), String> {
+fn define_rc_last<M: Module>(module: &mut M, ids: &Ids, plan: &Plan) -> Result<(), String> {
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
@@ -7180,9 +7127,6 @@ fn define_rc_last<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
         lower.b.finalize(fcfg);
     }
     module.define_function(id, &mut ctx).map_err(|e| format!("cranelift {}: {e:?}", hook.name))?;
-    if let (Some(r), Some(func)) = (recorder.as_deref_mut(), image::Func::of(id, &ctx)) {
-        r.add(func);
-    }
     module.clear_context(&mut ctx);
     }
     Ok(())
@@ -7196,7 +7140,7 @@ fn define_rc_last<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, mut recorde
 /// even on a path that never runs, has the register allocator keep every
 /// value the loop holds across it on the stack (#3177). The index helper's
 /// word goes to `out`; the store helper's is not read.
-fn define_quiet_helpers<M: Module>(module: &mut M, ids: &Ids, mut recorder: Option<&mut image::Recorder>) -> Result<(), String> {
+fn define_quiet_helpers<M: Module>(module: &mut M, ids: &Ids) -> Result<(), String> {
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     for (id, helper, store_out) in [(ids.quiet_index, ids.index, true), (ids.quiet_store_index, ids.store_index, false)] {
@@ -7221,9 +7165,6 @@ fn define_quiet_helpers<M: Module>(module: &mut M, ids: &Ids, mut recorder: Opti
         b.seal_all_blocks();
         b.finalize(fcfg);
         module.define_function(id, &mut ctx).map_err(|e| format!("cranelift quiet helper: {e:?}"))?;
-        if let (Some(r), Some(func)) = (recorder.as_deref_mut(), image::Func::of(id, &ctx)) {
-            r.add(func);
-        }
         module.clear_context(&mut ctx);
     }
     Ok(())
@@ -7314,7 +7255,7 @@ fn quiet_wrapper<M: Module>(module: &mut M, ids: &Ids, helper: FuncId) -> Result
 
 /// Define each [`quiet_wrapper`] the program's bodies called: call the
 /// helper with its arguments, and store its word to the last parameter.
-fn define_quiet_wrappers<M: Module>(module: &mut M, ids: &Ids, mut recorder: Option<&mut image::Recorder>) -> Result<(), String> {
+fn define_quiet_wrappers<M: Module>(module: &mut M, ids: &Ids) -> Result<(), String> {
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let wrappers = ids.quiet.borrow().clone();
@@ -7340,25 +7281,19 @@ fn define_quiet_wrappers<M: Module>(module: &mut M, ids: &Ids, mut recorder: Opt
         b.seal_all_blocks();
         b.finalize(fcfg);
         module.define_function(id, &mut ctx).map_err(|e| format!("cranelift quiet wrapper: {e:?}"))?;
-        if let (Some(r), Some(func)) = (recorder.as_deref_mut(), image::Func::of(id, &ctx)) {
-            r.add(func);
-        }
         module.clear_context(&mut ctx);
     }
     Ok(())
 }
 
 /// Define [`CbIds`]' trampolines and thunks.
-fn define_callbacks<M: Module>(module: &mut M, cb: &CbIds, mut recorder: Option<&mut image::Recorder>) -> Result<(), String> {
+fn define_callbacks<M: Module>(module: &mut M, cb: &CbIds) -> Result<(), String> {
     let fcfg = module.isa().frontend_config();
     let conv = module.isa().default_call_conv();
     let mut fbc = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
-    let mut finish = |module: &mut M, id: FuncId, ctx: &mut cranelift_codegen::Context| -> Result<(), String> {
+    let finish = |module: &mut M, id: FuncId, ctx: &mut cranelift_codegen::Context| -> Result<(), String> {
         module.define_function(id, ctx).map_err(|e| format!("cranelift callback: {e:?}"))?;
-        if let (Some(r), Some(func)) = (recorder.as_deref_mut(), image::Func::of(id, ctx)) {
-            r.add(func);
-        }
         module.clear_context(ctx);
         Ok(())
     };
@@ -17574,19 +17509,6 @@ fn payload_scrutinees(f: &MirFunc) -> Vec<ValueId> {
     out
 }
 
-/// Body names compiled per call to [`jit`], for `COIL_NATIVE_STATS`.
-pub fn describe(p: &NativeProgram) -> String {
-    let refused: HashSet<&str> = p.refused.iter().map(|(n, _)| n.as_str()).collect();
-    let mut out = format!("native: {} compiled, {} installed, {} refused", p.compiled.len(), p.entries.len(), refused.len());
-    // `COIL_NATIVE_STATS=why`: each refusal's reason too.
-    if std::env::var_os("COIL_NATIVE_STATS").is_some_and(|v| v == "why") {
-        for (name, why) in &p.refused {
-            out.push_str(&format!("\n  refused {name}: {why}"));
-        }
-    }
-    out
-}
-
 /// Whether every operand of scan predicate `e` names one of `streams`
 /// streams or `scalars` scalars.
 fn lane_expr_fits(e: &compiler::native_mir::LaneExpr, streams: usize, scalars: usize) -> bool {
@@ -18642,13 +18564,13 @@ mod tests {
         g
     }
 
-    /// How many times [`jit_with`] would build the module for `bodies`.
+    /// How many times [`jit`] would build the module for `bodies`.
     fn attempts(bodies: &[NativeBody], pcs: &StdHashMap<String, u32>) -> usize {
         let mut excluded = HashMap::default();
         let mut n = 0;
         loop {
             n += 1;
-            match jit_once(bodies, pcs, &excluded, false, false).expect("jit") {
+            match jit_once(bodies, pcs, &excluded).expect("jit") {
                 Attempt::Done(p) => {
                     assert_eq!(p.refused.len(), 4, "refused: {:?}", p.refused);
                     return n;

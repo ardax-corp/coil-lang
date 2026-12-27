@@ -12,21 +12,6 @@ mod tests {
     use compiler::native_mir::{BlockId, Label, NativeBody, MirBinOp, MirBlock, MirConst, MirFunc, MirInst, MirTy, Terminator, ValueId};
     use machine::native::{NATIVE_STACK_BUDGET, NativeCtx};
 
-    /// A runner has no interpreter: a section with a body native code refuses stops
-    /// it, naming the body, and an empty one says what to do.
-    #[test]
-    fn a_runner_refuses_what_it_cannot_compile() {
-        let mut refused = body();
-        refused.mir.emit_refusal = Some("no native code");
-        let pcs = HashMap::from([("f".to_string(), 4u32)]);
-        let mut bodies = vec![refused];
-        bodies.extend(crate::embedded_hooks().iter().cloned().map(|mir| NativeBody { name: mir.name.clone(), entry: None, mir }));
-        let why = crate::install_section(&encode(&bodies, &pcs, &[]), common::MemoryStrategy::Counting).expect_err("a refused body");
-        assert!(why.contains("`f` cannot compile to native code"), "{why}");
-        let why = crate::install_section(&[], common::MemoryStrategy::Counting).expect_err("no section");
-        assert!(why.contains("no native MIR"), "{why}");
-    }
-
     /// `fn f(int a, int b) -> int { return a + b * 2; }`
     fn body() -> NativeBody {
         let mut f = MirFunc::new("f");

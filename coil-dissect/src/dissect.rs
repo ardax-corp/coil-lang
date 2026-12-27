@@ -76,11 +76,11 @@ fn spill_table(bodies: &[NativeBody], pat: Option<&str>) -> String {
     if !coil_native::spills_counted() {
         return ";; spills are counted on x86-64 System V hosts only\n".to_string();
     }
-    let program = match coil_native::jit_counting_spills(bodies, &Default::default()) {
-        Ok(program) => program,
+    let counts = match coil_native::spill_counts(bodies, &Default::default()) {
+        Ok(counts) => counts,
         Err(e) => return format!(";; native code failed: {e}\n"),
     };
-    let mut counts: Vec<_> = program.spills.into_iter().filter(|c| pat.is_none_or(|p| compiler::matches_fn_pat(&c.name, p))).collect();
+    let mut counts: Vec<_> = counts.into_iter().filter(|c| pat.is_none_or(|p| compiler::matches_fn_pat(&c.name, p))).collect();
     counts.sort_by(|a, b| b.moves().cmp(&a.moves()).then_with(|| a.name.cmp(&b.name)));
     let (spills, reloads) = counts.iter().fold((0, 0), |(s, r), c| (s + c.spills, r + c.reloads));
     let mut out = format!(";; {spills} spills, {reloads} reloads\n");

@@ -22,7 +22,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, DataId, Init, FuncId, FuncOrDataId, Linkage, Module, ModuleDeclarations, ModuleReloc, ModuleRelocTarget, ModuleResult, default_libcall_names};
 
 use crate::image::{Reader, Writer};
-use crate::{AotEntryPoints, Code, FuncCache, Kept, HashMap, Job, StdHashMap, compile_threads, compile_while, define_linked, dwarf, func_cache, image, jit_isa, jit_reserve, linked_plan, runtime_surface};
+use crate::{AotEntryPoints, Code, FuncCache, forced_refusals, Kept, HashMap, Job, StdHashMap, compile_threads, compile_while, define_linked, dwarf, func_cache, image, jit_isa, jit_reserve, linked_plan, runtime_surface};
 
 /// The C `main` [`define_coil_main`](crate::define_coil_main) defines.
 type CMain = unsafe extern "C" fn(i32, *const *const c_char) -> i32;

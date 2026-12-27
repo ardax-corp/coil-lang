@@ -240,18 +240,15 @@ the borrowed pointer before resuming the fiber and revokes outstanding
 permissions before tearing down its stacks. No generator close is
 authorized. A later stop on the same stack must independently qualify.
 
-Run `coil test tests/memory/rc_direct_wait.coil --engine native` for
-fresh JIT code. The two-stop case wakes at the first site, acquires
+Run `coil test tests/memory/rc_direct_wait.coil`. The two-stop case wakes at the first site, acquires
 another owner and cancels at the second site. A fresh first-site
 certificate cannot be reused there. The repeated helper case checks
 the same restriction at two calls to the same callee. A sibling panic
-also unwinds a waiting helper and its caller. Repeat with
-`COIL_CODE_IMAGE_CHECK=1` for the conservative image path.
+also unwinds a waiting helper and its caller.
 
-This private record is enabled only by `jit_once` without image capture,
-exports or archive debug metadata. Decoded MIR has no owner proof.
-`jit_keeping_image`, old and new images, AOT and WASI retain their
-existing layouts. The context, public entry ABI and archive versions
+This private record is enabled only by `jit_once` and by a linked program
+with a `main` and no exports (`linked_plan`). Decoded MIR has no owner proof.
+Other AOT objects and WASI retain their existing layouts. The context, public entry ABI and archive versions
 are unchanged. Files compiled for a persistent code cache therefore
 continue to rely on ordinary Counting ownership.
 

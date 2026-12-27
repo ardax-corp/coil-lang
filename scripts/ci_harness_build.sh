@@ -5,7 +5,7 @@
 #   scripts/ci_harness_build.sh debug     coil + coil-test, `ci-debug` profile
 #   scripts/ci_harness_build.sh release   coil + coil-test, release
 #   scripts/ci_harness_build.sh rc-check  release coil-test with the count check
-#                                         (harness-bin/rc-check/coil-test)
+#                                         and its coil (harness-bin/rc-check/)
 #
 # `ci-debug` (Cargo.toml) keeps what the debug cells are for, debug
 # assertions, overflow checks and the MIR verifier after every pass, at
@@ -27,10 +27,10 @@ case "$mode" in
     cp target/release/coil target/release/coil-test harness-bin/ ;;
   rc-check)
     # `coil test` re-execs `coil-test`; the rc-check cell runs this harness
-    # directly.
-    cargo build --release "${names[@]}" -p coil-test --features rc-check --target-dir target/rc-check
+    # directly, and it runs each native case with the `coil` beside it.
+    cargo build --release "${names[@]}" -p coil -p coil-test --features coil-test/rc-check --target-dir target/rc-check
     mkdir -p harness-bin/rc-check
-    cp target/rc-check/release/coil-test harness-bin/rc-check/ ;;
+    cp target/rc-check/release/coil target/rc-check/release/coil-test harness-bin/rc-check/ ;;
   *) echo "usage: scripts/ci_harness_build.sh debug|release|rc-check" >&2; exit 2 ;;
 esac
 ls -l harness-bin

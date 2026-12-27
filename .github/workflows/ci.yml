@@ -323,13 +323,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Native code runs in release only: a debug cell would test the
-        # same Cranelift output at a fraction of the speed.
+        # The other levels and engines run in release only: a debug cell
+        # would test the same code at a fraction of the speed.
         include:
           - mode: debug
             cells: default
           - mode: release
-            cells: default O0 leak-smoke native mir
+            cells: default O0 leak-smoke mir
     env:
       MODE: ${{ matrix.mode }}
       CELLS: ${{ matrix.cells }}
@@ -382,13 +382,6 @@ jobs:
             echo "::error::failed cells: ${failed[*]}"
             exit 1
           fi
-
-      - uses: actions/upload-artifact@v4
-        if: env.MODE == 'release' && always()
-        with:
-          name: native-inventory
-          path: target/native-inventory.tsv
-          retention-days: 14
 
       # Register spills of the corpus's native code against the last green
       # main run's (`scripts/spill_report.py`). Advisory: it never fails

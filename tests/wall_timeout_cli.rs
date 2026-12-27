@@ -1,6 +1,6 @@
 //! A case that never returns must not hold `coil test` forever: after
 //! `--wall-timeout S` its process is ended, the case fails as timed out and
-//! the run goes on. With `--engine` the cases run in the harness's own
+//! the run goes on. With `--engine mir` the cases run in the harness's own
 //! process, and one cannot be stopped alone: the run stops, names the case
 //! (and the seed to rerun it) and exits 124, so a hang in CI fails the job
 //! with a culprit instead of holding the runner until the job timeout.
@@ -96,7 +96,7 @@ fn a_case_past_the_wall_timeout_stops_the_run_and_names_itself() {
     std::fs::write(tests.join("quick.coil"), "test(\"quick\") {\n    let _x = 1;\n}\n").unwrap();
     std::fs::write(tests.join("spin.coil"), SPIN).unwrap();
 
-    let (code, stderr) = run_bounded(&cwd, &["--engine", "native", "--wall-timeout", "2", "-j", "2", "--seed", "7", "tests"], Duration::from_secs(60));
+    let (code, stderr) = run_bounded(&cwd, &["--engine", "mir", "--wall-timeout", "2", "-j", "2", "--seed", "7", "tests"], Duration::from_secs(60));
     assert_eq!(code, Some(124), "stderr={stderr}");
     assert!(stderr.contains("tests/spin.coil: spins"), "stderr={stderr}");
     assert!(stderr.contains("--wall-timeout"), "stderr={stderr}");
@@ -113,7 +113,7 @@ fn an_inline_case_past_the_wall_timeout_stops_the_run_too() {
     std::fs::write(tests.join("spin.coil"), SPIN).unwrap();
 
     // `-j 1` runs the case on the runner thread itself.
-    let (code, stderr) = run_bounded(&cwd, &["--engine", "native", "--wall-timeout", "2", "-j", "1", "tests"], Duration::from_secs(60));
+    let (code, stderr) = run_bounded(&cwd, &["--engine", "mir", "--wall-timeout", "2", "-j", "1", "tests"], Duration::from_secs(60));
     assert_eq!(code, Some(124), "stderr={stderr}");
     assert!(stderr.contains("tests/spin.coil: spins"), "stderr={stderr}");
     let _ = std::fs::remove_dir_all(&cwd);
@@ -129,7 +129,7 @@ fn the_wall_timeout_reports_as_a_json_error_event() {
 
     let mut child = Command::new(coil_bin())
         .current_dir(&cwd)
-        .args(["test", "--json", "--engine", "native", "--wall-timeout", "2", "-j", "1", "tests"])
+        .args(["test", "--json", "--engine", "mir", "--wall-timeout", "2", "-j", "1", "tests"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

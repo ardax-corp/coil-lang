@@ -90,13 +90,12 @@ each one more run of about what `native-O2` costs), `deep` (`checks`,
 |--------|------|--------|
 | `native-O1`, `native-noinline` | `-O1`; `--fold-calls off --auto-par off` | other pass pipelines |
 | `early-free-check` | `--early-free check` | a freed object still in use aborts |
-| `code-image` | `COIL_CODE_IMAGE_CHECK=1` | native code through a code image, run from the copy (a code cache hit) |
 | `mir-archive` | `--mir`, `COIL_MIR_ARCHIVE_CHECK=1` | every body through the MIR archive format comes back equal |
 | `mir-parked` | `--mir`, `COIL_NO_FIBERS=1` | generators on frames parked on the heap, as on wasm |
 | `clone-budget-0` | `--clone-budget 0` | generic calls through shared bodies |
 | `auto-par-on` | `--auto-par on`, `COIL_MAX_WORKER_THREADS=4` | automatic fork-join agrees with the model |
-| `rc-check`, `rc-check-O0`, `rc-check-mir` | the `rc-check` build of `coil-test` | the cycle collector and `Heap::rc_check` at every safepoint |
-| `rc-check-parked`, `rc-check-gc`, `rc-check-arena` | the same with `COIL_NO_FIBERS=1 --engine mir`, `--memory gc`, `--memory arena` | the count check under the other strategies |
+| `rc-check`, `rc-check-O0`, `rc-check-mir` | the `rc-check` build of `coil-test` | native code: `COUNT_CHECK` at the end; `-mir`: the cycle collector and `Heap::rc_check` at every safepoint |
+| `rc-check-parked`, `rc-check-gc`, `rc-check-arena` | the same with `--engine mir` and `COIL_NO_FIBERS=1`, `--memory gc`, `--memory arena` | the count check under the other strategies |
 | `aot` | `coil package`, then the executable | the AOT path |
 
 The `rc-check*` configs run `coil-test --json --show-output --cell rc-check
@@ -106,7 +105,7 @@ event carries its stdout and stderr. Build the harness first and pass it with
 exists):
 
 ```sh
-cargo build --release -p coil-test --features rc-check --target-dir target/rc-check
+cargo build --release -p coil -p coil-test --features coil-test/rc-check --target-dir target/rc-check
 ```
 
 On generated programs a count-check run costs about what a JIT run does: they

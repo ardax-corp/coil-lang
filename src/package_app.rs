@@ -52,25 +52,23 @@ fn payload_bytes(pipeline: &mut Pipeline, program: &ArchivedProgram) -> Vec<u8> 
     }
 }
 
-/// `program` with its native MIR, for the runner to JIT. The runner has no interpreter
-/// to run what does not compile, so that shows here and not on the target.
+/// `program` with its MIR, for the wasm runner. A body it cannot run shows
+/// here and not on the target.
 #[cfg(not(target_family = "wasm"))]
 fn add_native_mir(pipeline: &mut Pipeline, program: &mut ArchivedProgram, bodies: &[compiler::native_mir::NativeBody], wasm_codegen: bool) {
     let mut pcs = pipeline.program_debug_full().fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
     // The inline scopes the `-g` level keeps.
     let scopes = pipeline.program_debug().inline_scopes;
-    match coil_native::jit(bodies, &pcs) {
-        Ok(jitted) if jitted.refused.is_empty() => {
-            if wasm_codegen {
-                let trace = program.main.is_some() && pipeline.memory() == common::MemoryStrategy::MarkSweep
-                    && pipeline.registered_strategy().is_none();
-                crate::package_wasm::twin_entries(bodies, &mut pcs, trace);
-            }
-            program.native_mir = coil_native::section::encode(bodies, &pcs, &scopes);
-        }
-        Ok(jitted) => refused_exit(&jitted.refused),
-        Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, format!("native code for the package failed ({e})")),
+    let refused = coil_mir_interp::prepare(bodies.to_vec(), &pcs).refused;
+    if !refused.is_empty() {
+        refused_exit(&refused);
     }
+    if wasm_codegen {
+        let trace = program.main.is_some() && pipeline.memory() == common::MemoryStrategy::MarkSweep
+            && pipeline.registered_strategy().is_none();
+        crate::package_wasm::twin_entries(bodies, &mut pcs, trace);
+    }
+    program.native_mir = coil_native::section::encode(bodies, &pcs, &scopes);
 }
 
 #[cfg(target_family = "wasm")]

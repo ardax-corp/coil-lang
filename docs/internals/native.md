@@ -83,7 +83,7 @@ section is compiled again on every run: the archive carries MIR, not machine cod
 ## Testing
 
 ```
-coil test [PATH]                   # the same as --engine native
+coil test [PATH]
 coil test --engine mir [PATH]
 ```
 
@@ -92,10 +92,7 @@ it. A suite must pass on both engines. CI's `harness-*` cells run every corpus o
 both, at more than one level, and `mir-parked` runs the interpreter under
 `COIL_NO_FIBERS=1`.
 
-With `COIL_NATIVE_INVENTORY=FILE` a run appends per compiled file the bodies
-compiled and refused, with each reason. `scripts/native_inventory.py FILE [--exe
-PACKAGED] [--max KEY=N]` sums them, groups the refusals by reason and fails over a
-limit. The `harness native` cell writes the report to its job summary.
+A body native code refuses fails its file, with the reason.
 
 ## What a body holds
 
@@ -1083,8 +1080,8 @@ repeat run loads it: 482 ms becomes 9 ms there. `--no-build-cache` skips it. Nei
 
 - **Key:** sha256 of the MIR section, the build id, the host's target and CPU features
   (`coil_native::image_fingerprint`) and every `COIL_*` variable. A hit skips decoding.
-- **Entry:** a code image (`coil-native/src/image.rs`): each function's bytes and
-  relocations, entries and sites. `load_image` declares the same
+- **Entry:** a code image (`coil-native/src/coil_jit.rs`, `image.rs`): each function's bytes and
+  relocations, and the module's data objects. `load_coil` declares the same
   functions in the same order, so `FuncId`s match, and hands the bytes to
   `define_function_bytes`, which relocates them for this process. Code holds no
   addresses of its own: the AOT object relocates the same lowering.
@@ -1099,9 +1096,8 @@ repeat run loads it: 482 ms becomes 9 ms there. `--no-build-cache` skips it. Nei
   and an edit compiles what it changed. The front end and lowering still run. The file keeps
   what the last runs used, up to 24 MB. `COIL_NATIVE_STATS=1` says how many were found.
 
-`COIL_CODE_IMAGE_CHECK=1` sends every JIT through an image and runs the copy, and fails
-if the code does not fit one. CI's `native` cell runs the corpus so, and the rc-check cell runs
-`memory` so: any program a cache hit would break fails there.
+`coil test` runs every case of a file but the first from an image, so the corpus
+covers the path.
 
 ### Runner
 

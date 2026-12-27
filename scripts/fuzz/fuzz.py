@@ -78,8 +78,6 @@ CONFIGS = {
     "early-free-check": C(["--early-free", "check"]),
     "aot": C(runner="aot", slow=6, doc="`coil package`, then the executable"),
     # Cheap checkers: one more run each, about what native-O2 costs.
-    "code-image": C(env={"COIL_CODE_IMAGE_CHECK": "1"},
-                    doc="native code goes through a code image and runs from the copy"),
     "mir-archive": C(["--mir"], env={"COIL_MIR_ARCHIVE_CHECK": "1"},
                      doc="every body through the MIR archive format, which must give it back equal"),
     "mir-parked": C(["--mir"], env={"COIL_NO_FIBERS": "1"},
@@ -93,12 +91,12 @@ CONFIGS = {
     "rc-check-O0": C(["-O", "0"], runner="rc-check", slow=4),
     "rc-check-mir": C(["--engine", "mir"], runner="rc-check", slow=6),
     "rc-check-parked": C(["--engine", "mir"], env={"COIL_NO_FIBERS": "1"}, runner="rc-check", slow=6),
-    "rc-check-gc": C(["--memory", "gc"], runner="rc-check", slow=4),
-    "rc-check-arena": C(["--memory", "arena"], runner="rc-check", slow=4),
+    "rc-check-gc": C(["--engine", "mir", "--memory", "gc"], runner="rc-check", slow=4),
+    "rc-check-arena": C(["--engine", "mir", "--memory", "arena"], runner="rc-check", slow=4),
 }
 del C
 DEFAULT_CONFIGS = ["native-O2", "native-O0", "native-O3", "mir-O0", "mir-O2", "arena", "gc"]
-CHECK_CONFIGS = ["code-image", "mir-archive", "mir-parked", "clone-budget-0", "auto-par-on"]
+CHECK_CONFIGS = ["mir-archive", "mir-parked", "clone-budget-0", "auto-par-on"]
 RC_CHECK_CONFIGS = ["rc-check", "rc-check-O0", "rc-check-mir"]
 # `--configs NAME` for a preset.
 PRESETS = {
@@ -259,7 +257,7 @@ def run_rc_check(name, cfg, src_path, workdir, timeout, env, grants):
     binp = TOOLS["rc_check"]
     if not binp:
         raise SystemExit("config %s needs --rc-check-bin (cargo build --release -p coil-test "
-                         "--features rc-check --target-dir target/rc-check)" % name)
+                         "--features coil-test/rc-check --target-dir target/rc-check)" % name)
     cmd = [binp, "--json", "--show-output", "-j", "1", "--no-shuffle", "--wall-timeout", str(int(timeout) + 1),
            "--cell", "rc-check"] + cfg.flags + grants + [src_path]
     code, out, err = run_cmd(cmd, timeout + 5, cwd=workdir, env=env)
@@ -438,7 +436,7 @@ def main():
     TOOLS["run_checks"] = not a.no_run_checks
     need_rc = [c for c in configs if CONFIGS[c].runner == "rc-check"]
     if need_rc and not TOOLS["rc_check"]:
-        ap.error("%s need --rc-check-bin (cargo build --release -p coil-test --features rc-check "
+        ap.error("%s need --rc-check-bin (cargo build --release -p coil -p coil-test --features coil-test/rc-check "
                  "--target-dir target/rc-check)" % ", ".join(need_rc))
 
     if a.gen not in GENERATORS:

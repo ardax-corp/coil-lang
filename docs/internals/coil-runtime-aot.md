@@ -214,11 +214,9 @@ Windows it also moves the thread's stack bounds, which the system checks.
 
 `coil FILE` and `coil run X.ccoil` run the program in process on the runtime
 written in Coil (`src/package_app/jit.rs`). A program it cannot run (the cases
-below) is an error before anything of it runs. `machine` still runs the program
-under a flag only it serves (`--mir`, `--cow-report`, `--opt-stats`,
-`--early-free check`), and with `COIL_JIT_RUNTIME=rust` in the environment,
-which its own tests set (`tests/native_jit_cli.rs`, `code_cache_cli.rs`,
-`root_snapshot_cli.rs`).
+below) is an error before anything of it runs. The MIR interpreter, on
+`machine`, runs it under a flag only it serves (`--mir`, `--cow-report`,
+`--early-free check`).
 
 A panic in a `drop` that a release or the collector runs, or in a `defer` a
 generator's close runs, ends the program at once: it is
@@ -291,8 +289,8 @@ the last two away.
 ## coil test
 
 `coil test` (`coil-test/src/coil_runtime.rs`) runs each case as a program of
-its own on this JIT, unless `--engine` asks for an engine in the harness's process. The file compiles as for the Rust
-runtime, with a body per case (`__coil_case_<n>`,
+its own on this JIT, unless `--engine mir` asks for the interpreter in the harness's process. The file compiles as for the
+interpreter, with a body per case (`__coil_case_<n>`,
 `Pipeline::set_test_wrappers`) that calls the case and prints how it ended
 last on stdout: a marker for a return, or a marker and the `Err` text. The
 archive gets a start per case (`coil_native::case_starts`), and the
@@ -302,7 +300,7 @@ module's `main` calls the start in the word `coil_test_start`, which
 its statics, heap and output are its own; the first one compiles the module
 and the rest take it from the code cache. The harness strips the marker,
 so the report, the `Err` text, the output, panics and the status are those of
-`coil test` on the Rust runtime.
+`coil test --engine mir`.
 
 A file with no case and no `main` runs its static initializers: on the JIT the
 C `main` starts a start with nothing to call. A doc example is a program with a
@@ -319,8 +317,7 @@ in a file the harness sized, mapped shared (`--test-state FILE`,
 there too. The file's first word says that the case started, from when
 `--wall-timeout` counts. In any other program `coil_native_probe` is a trap nothing calls.
 
-Step budgets and spill counts are the in-process engines' and are not
-collected. `output` of a case is its stdout, then its stderr, not interleaved.
+Step budgets are the interpreter's and are not collected. `output` of a case is its stdout, then its stderr, not interleaved.
 
 Under the rc-check cells (`coil-test` built with `rc-check`) the runtime is
 compiled with `COUNT_CHECK` (`COIL_RT_COUNT_CHECK=1`): at the program's end

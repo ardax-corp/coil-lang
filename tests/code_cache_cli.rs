@@ -6,13 +6,11 @@ use std::process::{Command, Output};
 
 const HEADER: &str = "use io::sync::println;\nuse string::format;\n";
 
-/// `coil` with its caches under `cache`, running programs on the Rust
-/// runtime's JIT, whose code cache these tests are about
-/// (`COIL_JIT_RUNTIME=rust`; the runtime written in Coil keeps its module
-/// in the same cache, `tests/coil_runtime_jit_cli.rs`).
+/// `coil` with its caches under `cache`. These tests are about
+/// a program's module; the runtime's MIR and single functions are kept apart.
 fn coil(cache: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_coil"));
-    cmd.env("XDG_CACHE_HOME", cache).env("COIL_NATIVE_STATS", "1").env("COIL_JIT_RUNTIME", "rust");
+    cmd.env("XDG_CACHE_HOME", cache).env("COIL_NATIVE_STATS", "1");
     cmd
 }
 
@@ -50,8 +48,7 @@ impl Project {
     }
 
     fn entries(&self) -> Vec<PathBuf> {
-        let Ok(read) = std::fs::read_dir(self.cache.join("coil/code")) else { return Vec::new() };
-        read.filter_map(|e| e.ok()).map(|e| e.path()).collect()
+        modules(&self.cache)
     }
 }
 
@@ -61,8 +58,15 @@ impl Drop for Project {
     }
 }
 
+/// The program modules kept in `cache`, not the file of single functions
+/// beside them.
+fn modules(cache: &Path) -> Vec<PathBuf> {
+    let Ok(read) = std::fs::read_dir(cache.join("coil/code")) else { return Vec::new() };
+    read.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x != "funcs")).collect()
+}
+
 fn hit(out: &Output) -> bool {
-    String::from_utf8_lossy(&out.stderr).lines().any(|l| l == "native: code from the cache")
+    String::from_utf8_lossy(&out.stderr).lines().any(|l| l.starts_with("native: code from the cache"))
 }
 
 /// What a program shows, without the statistics.
@@ -204,8 +208,8 @@ fn the_code_is_the_same_on_any_number_of_threads() {
         let cache = p.dir.join(format!("cache-{threads}"));
         let out = coil(&cache).arg("run").arg(&p.archive).env("COIL_NATIVE_THREADS", threads).output().expect("spawn coil run");
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        let read = std::fs::read_dir(cache.join("coil/code")).expect("an entry").next().expect("an entry").unwrap();
-        (std::fs::read(read.path()).unwrap(), out.stdout)
+        let entry = modules(&cache).pop().expect("an entry");
+        (std::fs::read(entry).unwrap(), out.stdout)
     };
     let one = image("1");
     assert_eq!(one, image("2"));

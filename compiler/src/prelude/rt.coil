@@ -6333,16 +6333,22 @@ fn report(int ctx, int table) -> int {
     if msg != 0 && (code == 7 || code == 9) {
         put_bytes(string_bytes(msg), string_len(msg));
     }
+    // A call past the stack's end traps before its first statement: the
+    // innermost frame with a place is its caller's.
+    let first = 0;
+    if code == TRAP_STACK && n > 1 {
+        first = 1;
+    }
     // The innermost frame's location, if it has one (a helper's own
     // frame, such as `Vec::insert`'s, has none).
     if n > 0 && load64(wrapping_add(state(ctx), RT_PLACED)) == 0 {
-        let s = load32(wrapping_add(trace, 8));
+        let s = load32(wrapping_add(trace, wrapping_add(8, wrapping_mul(first, 4))));
         if s < count && load64(wrapping_add(locs, wrapping_mul(s, 8))) != 0 {
             put(load64(wrapping_add(table, 8)));
             put(load64(wrapping_add(locs, wrapping_mul(s, 8))));
         }
     }
-    let i = 0;
+    let i = first;
     put(load64(wrapping_add(table, 16)));
     let explicit = code == load64(wrapping_add(table, 56));
     if explicit {

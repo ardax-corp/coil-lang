@@ -1,7 +1,7 @@
 //! Root snapshots (docs/internals/memory.md, "Root snapshots"): at every
 //! collection of `tests/mem/root_snapshot.coil` the root set Coil enumerates
 //! from the host's validated snapshot (`mem::slab::root_set`) equals the
-//! collector's own, on each engine and strategy that collects, and a
+//! collector's own, on the interpreter and each strategy that collects, and a
 //! snapshot cut short keeps every object without changing the output. Both
 //! collectors require a complete snapshot for explicit roots. With
 //! the snapshot cut short `tests/mem/cycle_roots.coil` frees no cycle. A
@@ -25,9 +25,9 @@ fn run(program: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
-    // The snapshot is the Rust runtime's (`COIL_JIT_RUNTIME=rust`; the
-    // runtime written in Coil scans its own roots).
-    cmd.env("COIL_ROOT_PARITY", "report").env("COIL_JIT_RUNTIME", "rust");
+    // The snapshot is the interpreter's (the runtime written in Coil scans
+    // its own roots).
+    cmd.env("COIL_ROOT_PARITY", "report").arg("--mir");
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -57,15 +57,12 @@ fn reports(out: &Output, stdout: &str, what: &str) -> (Vec<String>, Vec<String>)
 
 #[test]
 fn coil_enumerates_the_collectors_roots() {
-    for (what, args, env) in [
-        ("native", &[][..], &[][..]),
-        ("mir", &["--mir"][..], &[][..]),
-        ("native O0", &["-O0"][..], &[][..]),
-        ("code image", &[][..], &[("COIL_CODE_IMAGE_CHECK", "1")][..]),
-        ("marksweep", &["--memory", "gc"][..], &[][..]),
-        ("marksweep mir", &["--memory", "gc", "--mir"][..], &[][..]),
+    for (what, args) in [
+        ("counting", &[][..]),
+        ("counting O2", &["-O2"][..]),
+        ("marksweep", &["--memory", "gc"][..]),
     ] {
-        let (lines, seen) = reports(&run(PROGRAM, args, env), &expected(PROGRAM), what);
+        let (lines, seen) = reports(&run(PROGRAM, args, &[]), &expected(PROGRAM), what);
         assert!(lines.len() >= 8, "{what}: too few collections: {lines:#?}");
         let source = " source=snapshot ";
         for line in &lines {
@@ -79,7 +76,7 @@ fn coil_enumerates_the_collectors_roots() {
 
 #[test]
 fn an_incomplete_snapshot_keeps_everything() {
-    for (what, args) in [("native", &[][..]), ("mir", &["--mir"][..])] {
+    for (what, args) in [("O0", &[][..]), ("O2", &["-O2"][..])] {
         let (lines, _) = reports(&run(PROGRAM, args, &[("COIL_ROOT_SNAPSHOT_MAX", "1")]), &expected(PROGRAM), what);
         assert!(!lines.is_empty());
         assert!(lines.iter().any(|l| l.contains(" incomplete ")), "{what}: {lines:#?}");
@@ -96,7 +93,7 @@ fn an_incomplete_snapshot_keeps_everything() {
 /// short keeps every object for the pass, so no ring's drops run.
 #[test]
 fn the_cycle_collector_frees_nothing_without_a_complete_snapshot() {
-    for (what, args) in [("native", &[][..]), ("mir", &["--mir"][..])] {
+    for (what, args) in [("O0", &[][..]), ("O2", &["-O2"][..])] {
         let (lines, _) = reports(&run(CYCLES, args, &[]), &expected(CYCLES), what);
         assert!(!lines.is_empty() && lines.iter().all(|l| l.contains(" complete source=snapshot ") && l.ends_with("parity=ok")), "{what}: {lines:#?}");
         let (lines, _) = reports(&run(CYCLES, args, &[("COIL_ROOT_SNAPSHOT_MAX", "0")]), "held 15\ndrops 0\n", what);
@@ -106,7 +103,7 @@ fn the_cycle_collector_frees_nothing_without_a_complete_snapshot() {
 
 #[test]
 fn marksweep_retains_everything_when_the_snapshot_is_incomplete() {
-    for args in [&["--memory", "gc"][..], &["--memory", "gc", "--mir"][..]] {
+    for args in [&["--memory", "gc"][..], &["--memory", "gc", "-O2"][..]] {
         let (lines, _) = reports(&run(PROGRAM, args, &[("COIL_ROOT_SNAPSHOT_MAX", "0")]), &expected(PROGRAM), "marksweep");
         assert!(lines.iter().any(|l| l.contains(" incomplete ")), "{lines:#?}");
         for line in lines {
@@ -178,8 +175,7 @@ fn main() {
     let dir = tmp.to_str().unwrap();
     let grants = ["--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path", dir];
     for (what, extra, stdout) in [
-        ("native", &[][..], "sum 43 drops 2\n"),
-        ("mir", &["--mir"][..], "sum 43 drops 2\n"),
+        ("counting", &[][..], "sum 43 drops 2\n"),
         ("marksweep", &["--memory", "gc"][..], ""),
     ] {
         let args: Vec<&str> = grants.iter().chain(extra).copied().collect();

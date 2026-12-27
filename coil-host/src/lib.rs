@@ -93,46 +93,6 @@ pub fn execute_pipeline(args: ExecutePipelineArgs<'_>) -> bool {
     run(program, native_start(pipeline, &pipeline.archived_struct_layouts(), entry.as_deref()))
 }
 
-/// A program read back from the build cache: what [`execute_pipeline`]
-/// takes from the pipeline after a compile. The run-time grants (dload pins,
-/// FFI search paths) still come from the pipeline's flags.
-pub struct CachedProgram<'a> {
-    pub startup: &'a [common::StartupOp],
-    pub main: Option<u32>,
-    pub constants: &'a [u64],
-    pub strings: &'a [String],
-    pub static_slots: u32,
-    pub debug: common::ProgramDebug,
-    pub struct_layouts: &'a [common::CStructLayout],
-    pub class_word_kinds: Vec<common::ClassWordKinds>,
-    pub static_word_kinds: Vec<u8>,
-    /// The strategy the archive's code was compiled for.
-    pub memory: common::MemoryStrategy,
-    pub memory_options: common::MemoryOptions,
-}
-
-/// Run a cached program from `main` as [`execute_pipeline`] runs a fresh
-/// compile. Returns `true` when a language-level `panic` aborted.
-pub fn execute_cached(pipeline: &Pipeline, program: CachedProgram<'_>, entry: Option<&Path>) -> bool {
-    let entry = entry.map(ffi_entry_path);
-    let start = native_start(pipeline, program.struct_layouts, entry.as_deref());
-    run(
-        ThreadProgram {
-                startup: Arc::new(program.startup.to_vec()),
-            main: program.main,
-            constants: Arc::new(program.constants.to_vec()),
-            strings: Arc::new(program.strings.to_vec()),
-            static_slot_count: program.static_slots,
-            debug: program.debug,
-            class_word_kinds: machine::class_kind_table(&program.class_word_kinds),
-            static_word_kinds: Arc::new(program.static_word_kinds),
-            memory: program.memory,
-            memory_options: program.memory_options,
-        },
-        start,
-    )
-}
-
 fn run(program: ThreadProgram, start: NativeStart) -> bool {
     machine::run_natively(Arc::new(program), start).unwrap_or_else(|| {
         eprintln!("coil: the code installed does not cover this program");

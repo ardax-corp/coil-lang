@@ -20,8 +20,16 @@ run="python3 scripts/test_corpora.py --bin harness-bin"
 cell() {
   set -e
   case "$variant" in
-    # As users run it: each case a process on the runtime written in Coil.
-    default) $run -- $FLAGS ;;
+    # As users run it: native code, each case a process of its own. In
+    # release each function's register spills and reloads also go to
+    # target/spills.tsv (`scripts/spill_report.py` compares them with
+    # main's, advisory).
+    default)
+      if [ "${MODE:-release}" = release ]; then
+        mkdir -p target && rm -f target/spills.tsv
+        export COIL_NATIVE_SPILLS="$PWD/target/spills.tsv"
+      fi
+      $run -- $FLAGS ;;
     # Optimizations hide codegen bugs (LICM materializes invariants,
     # inlining drops CALL targets); run the unoptimized pipeline too.
     O0) $run -- --engine native -O 0 $FLAGS ;;
@@ -39,23 +47,24 @@ cell() {
       # address space with nothing behind it.
       code_kb=$(( $(size -d harness-bin/coil-test | awk 'NR==2 {print $4}') / 1024 ))
       MALLOC_ARENA_MAX=1 COIL_NO_FIBERS=1 $run -j 1 --limit-as-kb $(( code_kb + 327680 )) -- --engine mir --cell leak-smoke $FLAGS ;;
-    # The cycle collector at every safepoint, after a check that
-    # no heap word names a freed object and no count is below the
-    # heap words that own it (`Heap::rc_check`). The memory corpus
-    # also at -O0: without inlining, a call's result reaches its
-    # consumer as a call result instead of a local, so the counts
-    # rc_insert places differ from the default level. Generics too:
-    # uninlined calls through `forall` parameters pass dictionaries
-    # the default level folds away. A walk of the heap per safepoint
+    # Native code with the runtime's own check at each case's end
+    # (`COUNT_CHECK` in `rt.coil`): every live object's count is in its
+    # range. The memory corpus also at -O0: without inlining, a call's
+    # result reaches its consumer as a call result instead of a local, so
+    # the counts rc_insert places differ from the default level. Generics
+    # too: uninlined calls through `forall` parameters pass dictionaries
+    # the default level folds away. Then the interpreter: the cycle
+    # collector at every safepoint, after a check that no heap word names a
+    # freed object and no count is below the heap words that own it
+    # (`Heap::rc_check`). A walk of the heap per safepoint
     # costs time quadratic in what a case keeps live, so a case holds
     # thousands of objects, not hundreds of thousands. The per-case
     # wall limit is wider than the default 600 s for slow runners.
     # `--cell rc-check` keeps out files whose `// @skip rc-check`
     # says why they cannot run there.
     rc-check)
-      $run --harness harness-bin/rc-check/coil-test -- --engine native --wall-timeout 1200 --cell rc-check $FLAGS
-      $run --harness harness-bin/rc-check/coil-test memory generics -- --engine native -O 0 --wall-timeout 1200 --cell rc-check $FLAGS
-      COIL_CODE_IMAGE_CHECK=1 $run --harness harness-bin/rc-check/coil-test memory -- --engine native --wall-timeout 1200 --cell rc-check $FLAGS
+      $run --harness harness-bin/rc-check/coil-test -- --wall-timeout 1200 --cell rc-check $FLAGS
+      $run --harness harness-bin/rc-check/coil-test memory generics -- -O 0 --wall-timeout 1200 --cell rc-check $FLAGS
       $run --harness harness-bin/rc-check/coil-test -- --engine mir --wall-timeout 1200 --cell rc-check $FLAGS
       # And the frames parked on the heap, as on wasm.
       COIL_NO_FIBERS=1 $run --harness harness-bin/rc-check/coil-test -- --engine mir --wall-timeout 1200 --cell rc-check $FLAGS ;;
@@ -64,15 +73,9 @@ cell() {
     # allocated) and at each region's exit, no object names one they freed.
     # Both cells' `// @skip` and `// @xfail` lines apply.
     rc-check-gc)
-      $run --harness harness-bin/rc-check/coil-test -- --engine native --wall-timeout 1200 --memory gc --cell rc-check,memory-gc $FLAGS ;;
+      $run --harness harness-bin/rc-check/coil-test -- --engine mir --wall-timeout 1200 --memory gc --cell rc-check,memory-gc $FLAGS ;;
     rc-check-arena)
-      $run --harness harness-bin/rc-check/coil-test -- --engine native --wall-timeout 1200 --memory arena --cell rc-check,memory-arena $FLAGS ;;
-    # Every corpus on native code in the harness's own process, on the
-    # Rust runtime (`docs/internals/native.md`). Each run also records the
-    # bodies native code refused (`scripts/native_inventory.py`, next step),
-    # and each function's register spills and reloads in target/spills.tsv
-    # (`scripts/spill_report.py` compares them with main's, advisory).
-    native) mkdir -p target && rm -f target/spills.tsv && COIL_NATIVE_SPILLS="$PWD/target/spills.tsv" COIL_NATIVE_INVENTORY="$PWD/target/native-inventory.tsv" $run -- --engine native $FLAGS ;;
+      $run --harness harness-bin/rc-check/coil-test -- --engine mir --wall-timeout 1200 --memory arena --cell rc-check,memory-arena $FLAGS ;;
     # Every corpus on the MIR interpreter: raw MIR at `-O 0`, the
     # reference the optimized engines are compared against
     # (`docs/internals/mir-interp.md`).
@@ -148,14 +151,12 @@ cell() {
 ( cell )
 status=$?
 
-# Native code takes every body, and a packaged program builds. Also after a
-# failed run: the inventory says which bodies native code refused.
-if [ "$variant" = native ]; then
+# A packaged program builds.
+if [ "$variant" = default ]; then
   mkdir -p target/native-hello
   printf 'use io::sync::println;\nfn main() {\n    let _ = println("hello");\n}\n' > target/native-hello/hello.coil
   harness-bin/coil package --root .deps/coil-stdlib/src target/native-hello/hello.coil -o target/native-hello/hello || status=1
   ls -l target/native-hello/hello || status=1
-  python3 scripts/native_inventory.py target/native-inventory.tsv --max refused=0 --max failed=0 || status=1
 fi
 
 # The examples in the builtin doc stubs (compiler/src/builtin_docs/) and the

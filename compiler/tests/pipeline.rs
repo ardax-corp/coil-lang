@@ -6291,22 +6291,16 @@ fn main() {{
     let compiled = compile(&mut pipeline, &src).expect("list program");
     let pcs = body_ids(&pipeline);
     let program = thread_program(&compiled.constants, &pipeline);
-    for engine in ["native", "mir", "interpreted hooks"] {
+    for engine in ["compiled hooks", "interpreted hooks"] {
         events.fill(0);
-        let code = if engine == "native" {
-            let p = coil_native::jit(&compiled.bodies, &pcs).unwrap();
-            assert!(p.refused.is_empty(), "{:?}", p.refused);
-            NativeCode::new(p.entries, p.sites).with_keep(p.keep)
-        } else {
-            let mut p = coil_mir_interp::prepare(compiled.bodies.clone(), &pcs);
-            assert!(p.refused.is_empty(), "{:?}", p.refused);
-            if engine == "mir" {
-                p.entries.extend(coil_native::strategy_entries(&compiled.bodies));
-            }
-            // SAFETY: the compiler validated the hooks above. The JIT
-            // entries, when present, live for the rest of the process.
-            unsafe { p.into_code(true) }
-        };
+        let mut p = coil_mir_interp::prepare(compiled.bodies.clone(), &pcs);
+        assert!(p.refused.is_empty(), "{:?}", p.refused);
+        if engine == "compiled hooks" {
+            p.entries.extend(coil_native::strategy_entries(&compiled.bodies));
+        }
+        // SAFETY: the compiler validated the hooks above. The JIT entries,
+        // when present, live for the rest of the process.
+        let code = unsafe { p.into_code(true) };
         let start = coil_host::native_start(&pipeline, &pipeline.archived_struct_layouts(), None);
         let run = run_with_code(program.clone(), Arc::new(code), start);
         assert!(!run.panicked, "{engine}: {}", run.output);

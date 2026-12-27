@@ -34,7 +34,9 @@ fn options(root: &Path, fail_fast: bool) -> TestOptions {
         report: Report::Human,
         doc_tests: DocTests::On,
         wall_timeout: None,
-        engine: Default::default(),
+        // Native code runs each case with the `coil` beside this binary,
+        // which a unit test has none of.
+        engine: Engine::Mir,
         cell: None,
     }
 }
@@ -71,7 +73,7 @@ fn needs_header_names_platform_features() {
     assert_eq!(missing_platform_feature("// @needs unix\nfn main() {}\n", Engine::Native).is_ok(), cfg!(unix));
     assert_eq!(missing_platform_feature("// @needs wasm\nfn main() {}\n", Engine::Native).is_ok(), cfg!(target_family = "wasm"));
     let rust = "// @needs rust-runtime\nfn main() {}\n";
-    assert!(missing_platform_feature(rust, Engine::Mir).is_ok() && missing_platform_feature(rust, Engine::Coil).is_err());
+    assert!(missing_platform_feature(rust, Engine::Mir).is_ok() && missing_platform_feature(rust, Engine::Native).is_err());
     let err = missing_platform_feature("// @needs gpu\nfn main() {}\n", Engine::Native).unwrap_err();
     assert!(err.starts_with("unknown `// @needs` feature `gpu`"), "{err}");
 }
@@ -377,10 +379,9 @@ fn coverage_reports_project_lines() {
         "use mathx::{clamp};\n\ntest(\"clamps low\") {\n    if !(clamp(-5, 0, 10) == 0) { raise \"assertion failed\"; }\n}\n\ntest(\"passes through\") {\n    if !(clamp(5, 0, 10) == 5) { raise \"assertion failed\"; }\n}\n",
     )
     .unwrap();
-    for (jobs, engine) in [(1, Engine::Native), (2, Engine::Native), (1, Engine::Mir), (2, Engine::Mir)] {
+    for jobs in [1, 2] {
         let opts = TestOptions {
             jobs,
-            engine,
             extra_roots: vec![root.join("src")],
             coverage: Some(CoverageOptions {
                 lcov_out: root.join("unused.info"),
@@ -395,7 +396,7 @@ fn coverage_reports_project_lines() {
         assert_eq!(
             cov.lcov(),
             "TN:\nSF:src/mathx.coil\nDA:2,2\nDA:3,1\nDA:5,1\nDA:6,0\nDA:8,1\nDA:12,0\nDA:13,0\nLF:7\nLH:4\nend_of_record\n",
-            "jobs={jobs} engine={engine:?}"
+            "jobs={jobs}"
         );
         let json = cov.per_test_json().unwrap();
         assert!(
@@ -799,7 +800,7 @@ fn spill_budgets_parse_and_fail_past_their_most() {
 
 /// A body that keeps eight call results live across later calls spills on x86-64
 /// (five callee-saved registers), so a budget of 0 fails the file, and one
-/// that allows it passes. Outside the default configuration the line is
+/// that allows it does not. Outside the default configuration the line is
 /// not checked.
 #[test]
 #[cfg(all(target_arch = "x86_64", not(windows)))]
@@ -810,14 +811,16 @@ fn a_spill_budget_fails_a_file_that_spills_past_it() {
     let body = format!("\n#[inline(never)]\nfn tick(int x) -> int {{\n  return x + 1;\n}}\n\n#[inline(never)]\nfn heavy(int a) -> int {{\n{calls}  return b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8;\n}}\n\ntest(\"heavy\") {{\n  if heavy(1) != 52 {{\n    raise \"wrong\";\n  }}\n}}\n");
     std::fs::write(root.join("tight.coil"), format!("// @spills heavy 0{body}")).unwrap();
     std::fs::write(root.join("loose.coil"), format!("// @spills heavy 1000{body}")).unwrap();
-    // Calls folded at compile time would leave `heavy` uncalled.
-    let base = TestOptions { fold_calls: Some(false), ..options(&root, false) };
-    let result = run_test_suite(ReportConfig::default(), &base).expect("suite runs");
-    let text = result.failures.join("\n");
-    assert_eq!(result.failed, 1, "{text}");
-    assert!(text.contains("tight.coil") && text.contains("`// @spills` allows 0"), "{text}");
+    // Calls folded at compile time would leave `heavy` uncalled. The cases
+    // themselves cannot start here (no `coil` beside a unit test).
+    let base = TestOptions { fold_calls: Some(false), engine: Engine::Native, ..options(&root, false) };
+    let over_budget = |options: &TestOptions| {
+        let result = run_test_suite(ReportConfig::default(), options).expect("suite runs");
+        result.failures.into_iter().filter(|f| f.contains("`// @spills`")).collect::<Vec<_>>()
+    };
+    let failures = over_budget(&base);
+    assert!(matches!(&failures[..], [f] if f.contains("tight.coil") && f.contains("allows 0")), "{failures:?}");
     let in_cell = TestOptions { cell: Some("other".to_string()), ..base };
-    let result = run_test_suite(ReportConfig::default(), &in_cell).expect("suite runs");
-    assert_eq!(result.failed, 0, "{}", result.failures.join("\n"));
+    assert_eq!(over_budget(&in_cell), Vec::<String>::new());
     let _ = std::fs::remove_dir_all(&root);
 }

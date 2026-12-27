@@ -1,5 +1,5 @@
 //! A crash in a case fails that case; one of the harness itself, where the
-//! cases run in it (`--engine native`), names the signal, the cases in flight
+//! cases run in it (`--engine mir`), names the signal, the cases in flight
 //! and the seed.
 #![cfg(unix)]
 
@@ -39,7 +39,7 @@ fn a_crash_names_the_signal_and_the_cases_in_flight() {
     .unwrap();
     for jobs in ["1", "2"] {
         let out = Command::new(env!("CARGO_BIN_EXE_coil-test"))
-            .args(["--engine", "native", "--seed", "0x7", "--allow-libc", "-j", jobs])
+            .args(["--engine", "mir", "--seed", "0x7", "--allow-libc", "-j", jobs])
             .arg(&root)
             .output()
             .expect("spawn coil-test");
