@@ -499,19 +499,13 @@ fn ios_refusal(emit: Emit, aot: bool, runtime: RuntimeKind) -> Option<String> {
 /// Why `coil package` cannot make what `emit` asks for a target described
 /// in a file, if it cannot: it writes objects and static libraries, which
 /// the platform's own tools link.
-fn custom_refusal(custom: &crate::target::Custom, emit: Emit, aot: bool, runtime: RuntimeKind, os: crate::target::Os) -> Option<String> {
+fn custom_refusal(custom: &crate::target::Custom, emit: Emit, aot: bool) -> Option<String> {
     let file = custom.path.display();
     if !aot {
         return Some(format!("`{file}` describes a target coil builds native code for: `--no-aot` and `--runner` cannot be used with it"));
     }
     if !matches!(emit, Emit::Lib | Emit::Obj) {
         return Some(format!("`{file}` has `link = \"none\"`: use `--emit obj` or `--emit lib`, and link with the platform's own tools"));
-    }
-    if runtime == RuntimeKind::Coil && os == crate::target::Os::Other {
-        return Some(format!(
-            "the runtime written in Coil has no system layer for `os_name = \"{}\"` (`{file}`) yet (#3518): package with `--runtime rust`, with a kit in `targets/{}/` whose `libcoil.a` was built for it, or give `os_name` an OS the runtime knows (linux, macos, windows, android, ios)",
-            custom.os_name, custom.name
-        ));
     }
     None
 }
@@ -669,6 +663,13 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
     if let Err(e) = fs::write(&header, c_header(&header, &exports, &structs)) {
         fail_and_exit(pipeline, ErrorCode::IoError, format!("cannot write `{}`: {e}", header.display()));
     }
+    // The runtime written in Coil reaches a system it has no layer of its
+    // own for through the functions this header declares.
+    let platform = own_runtime && link.target.os == crate::target::Os::Other;
+    let platform_header = header.with_file_name("coil_platform.h");
+    if platform && let Err(e) = fs::write(&platform_header, PLATFORM_HEADER) {
+        fail_and_exit(pipeline, ErrorCode::IoError, format!("cannot write `{}`: {e}", platform_header.display()));
+    }
     if let Err(e) = pipeline.finish_reporting() {
         pipeline.emit_spanless_warning(ErrorCode::IoError, format!("failed to flush diagnostics: {e}"));
         let _ = pipeline.finish_reporting();
@@ -691,6 +692,9 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
     }
     if custom && kit_missing.is_none() && (own_runtime || link.emit == Emit::Lib) {
         eprintln!("note: link `{output}` and `{}` with the platform's own tools", header.display());
+        if platform {
+            eprintln!("note: the runtime calls the functions `{}` declares: link an implementation of them for the platform with it", platform_header.display());
+        }
         return;
     }
     if let Some(why) = kit_missing {
@@ -808,6 +812,11 @@ fn shared_library(object: &[u8], kit: Option<&Kit>, link: &LinkInputs, name: &st
     let _ = fs::remove_dir_all(&dir);
     out
 }
+
+/// What the runtime written in Coil needs from a system it has no layer of
+/// its own for (`target::family() == "platform"`).
+#[cfg(not(target_family = "wasm"))]
+const PLATFORM_HEADER: &str = include_str!("coil_platform.h");
 
 /// Where `--emit` writes the header for `output`: beside it, named after it
 /// without the extension or a static library's `lib` prefix (`libgame.a`
@@ -1987,7 +1996,7 @@ pub fn cmd_package(
         fail_and_exit(pipeline, ErrorCode::IoError, why);
     }
     if let Some(custom) = target.custom
-        && let Some(why) = custom_refusal(custom, link.emit, aot, link.runtime, target.os)
+        && let Some(why) = custom_refusal(custom, link.emit, aot)
     {
         fail_and_exit(pipeline, ErrorCode::IoError, why);
     }
