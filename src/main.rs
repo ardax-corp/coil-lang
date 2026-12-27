@@ -170,6 +170,7 @@ fn write_archive(pipeline: &mut Pipeline, output: &str, bytes: &[u8]) {
 
 /// The `.ccoil` bytes of the program `pipeline` just compiled, with a native
 /// MIR section when it has `bodies`.
+#[cfg(not(target_family = "wasm"))]
 fn archive_bytes(pipeline: &mut Pipeline, constants: Vec<u64>, bodies: &[compiler::native_mir::NativeBody]) -> Vec<u8> {
     let program = program_archive(pipeline, constants, bodies);
     to_bytes(pipeline, &program)
