@@ -59,10 +59,6 @@ test("deeper than the initial stack") {
     assert!(depth(black_box(20000)) == 20000);
 }
 
-test("as deep as the frame limit allows") {
-    assert!(depth(black_box(900000)) == 900000);
-}
-
 test("non-tail mutual recursion") {
     assert!(ping(black_box(10001)) == 10001);
 }

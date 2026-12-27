@@ -1,0 +1,15 @@
+// @needs deep-stack
+// @skip wasm-codegen recurses deeper than a wasm package's stack
+// Close to a million calls deep, as far as the stack goes.
+use tests::assert;
+
+fn depth(int n) -> int {
+    if n <= 0 {
+        return 0;
+    }
+    return 1 + depth(n - 1);
+}
+
+test("as deep as the frame limit allows") {
+    assert!(depth(black_box(900000)) == 900000);
+}

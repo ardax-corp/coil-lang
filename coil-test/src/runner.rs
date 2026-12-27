@@ -335,6 +335,9 @@ pub fn missing_platform_feature(src: &str, engine: Engine) -> Result<(), String>
             // something waits for it, so two threads cannot take turns.
             "threads" => !wasm,
             "unix" => cfg!(unix) && !wasm,
+            // Room for a million calls: elsewhere the wasm engine's stack is
+            // a smaller one.
+            "deep-stack" => cfg!(unix) || !wasm,
             // Generators and tasks on fibers, not parked on the heap: the
             // tracing collector reads their stacks, and collects nothing
             // where frames are parked.

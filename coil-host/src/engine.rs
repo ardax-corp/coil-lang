@@ -21,7 +21,7 @@ pub const TRIPLE: &str = "wasm32-wasip1";
 /// The largest region of the program's heap: address space, of which it
 /// uses what it needs. A module's memory is all there.
 const REGION: u64 = if cfg!(target_family = "wasm") {
-    32 << 20
+    128 << 20
 } else if cfg!(windows) {
     256 << 20
 } else {
@@ -32,11 +32,17 @@ const REGION: u64 = if cfg!(target_family = "wasm") {
 const REST: u64 = if cfg!(target_family = "wasm") { 8 << 20 } else { 256 << 20 };
 
 /// Native code runs on a stack of 256 MiB, for deep recursions, and so
-/// does the module where memory it does not use costs nothing.
-const DEEP: bool = cfg!(unix);
-const STACK: Stack = Stack { budget: if DEEP { 64 << 20 } else { 384 << 10 }, top: if DEEP { 128 << 20 } else { 1 << 20 } };
+/// does the module where memory it does not use costs nothing. A module a
+/// page runs is on the stack of its worker, about 1 MiB.
+fn stack() -> Stack {
+    #[cfg(target_family = "wasm")]
+    if page::there() {
+        return Stack { budget: 384 << 10, top: 1 << 20 };
+    }
+    if cfg!(unix) { Stack { budget: 64 << 20, top: 128 << 20 } } else { Stack { budget: 8 << 20, top: 16 << 20 } }
+}
 /// The words of the engine's stack.
-const WORDS: usize = if DEEP { 32 << 20 } else { 4 << 20 };
+const WORDS: usize = if cfg!(unix) { 32 << 20 } else { 8 << 20 };
 
 /// The calls and loop rounds between two looks at the clock.
 const SLICE: u64 = 1 << 20;
@@ -104,7 +110,7 @@ pub fn compile(program: &ArchivedProgram) -> Result<Program, String> {
         structs: &program.struct_layouts,
         c: None,
         threads: false,
-        stack: STACK,
+        stack: stack(),
     })?;
     Ok(Program { bytes: out.module, state: out.state, test: out.test })
 }
