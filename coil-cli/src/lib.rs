@@ -48,6 +48,10 @@ pub struct LoadedArchive {
     pub strategy_type: String,
     /// The program compiled for a host to load ([`host_code`]).
     pub host_code: Vec<u8>,
+    /// The C functions it declares: library, symbol.
+    pub externs: Vec<(String, String)>,
+    /// The hooks its strategy brings.
+    pub strategy_hooks: Vec<String>,
 }
 
 /// Deserialize an `ArchivedProgram` blob (from `.ccoil` or an embedded slice).
@@ -74,6 +78,8 @@ fn decode_archive(buffer: &[u8]) -> Result<LoadedArchive, LoadErr> {
     Ok(LoadedArchive {
         strategy_type: program.strategy_type,
         host_code: program.host_code,
+        externs: program.externs,
+        strategy_hooks: program.strategy_hooks,
         memory_options: program.memory_options,
         memory,
         constants: program.constants,

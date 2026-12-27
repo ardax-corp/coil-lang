@@ -194,6 +194,70 @@ fn an_archive_runs() {
     assert!(stderr(&out).starts_with("panic: done at "), "{}", stderr(&out));
 }
 
+/// `text` compiled to an archive with `flags`, and `coil run` of it (no
+/// `--runtime`) with `run`, twice: compiled, then from the code cache. Both
+/// on the Coil runtime.
+fn run_compiled(dir: &std::path::Path, file: &std::path::Path, flags: &[&str], run: &[&str]) -> String {
+    let archive = dir.join("app.ccoil");
+    let built = roots(coil().arg("compile").arg(file)).args(["-A", "-o"]).arg(&archive).args(flags).output().expect("run coil compile");
+    assert!(built.status.success(), "{}", stderr(&built));
+    // The archive is all the run has.
+    std::fs::remove_file(file).unwrap();
+    let go = || {
+        let out = coil().arg("run").arg(&archive).args(run).env("XDG_CACHE_HOME", dir.join("cache")).env("COIL_NATIVE_STATS", "1").output().expect("run coil run");
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(!stderr(&out).contains("on the Rust runtime"), "{}", stderr(&out));
+        out
+    };
+    let (first, second) = (go(), go());
+    assert!(stderr(&first).contains("functions compiled on the Coil runtime"), "{}", stderr(&first));
+    assert!(stderr(&second).contains("code from the cache, on the Coil runtime"), "{}", stderr(&second));
+    assert_eq!(stdout(&first), stdout(&second));
+    stdout(&first)
+}
+
+/// An archive with `extern fn`s runs on the Coil runtime, which calls them as
+/// functions.
+#[test]
+fn an_archive_with_extern_fns_runs() {
+    let text = "use io::sync::println;\nuse string::format;\n\nextern struct Point {\n    x: float,\n    y: float,\n};\n\n\
+                extern fn scale(int x, float f) -> float {\n    return (x as float) * f;\n}\n\n\
+                extern fn sum(Point p) -> float {\n    return p.x + p.y;\n}\n\n\
+                extern fn greet(string name) -> string {\n    return \"hello \" + name;\n}\n\n\
+                fn main() {\n    let _ = println(format(\"%f %f %s\", scale(4, 0.5), sum({ x: 1.0, y: 2.5 }), greet(\"archive\")));\n}\n";
+    let (dir, file) = source("archive_exports", text);
+    let out = run_compiled(&dir, &file, &[], &[]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out, "2.0 3.5 hello archive\n");
+}
+
+/// An archive keeps the library of each C function it calls, and `coil run`
+/// opens it as the grants on its command line allow.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_archive_with_a_c_library_runs() {
+    let text = "use io::sync::println;\nuse string::format;\n\nextern \"twice\" {\n    fn twice(int x) -> int;\n}\n\n\
+                fn main() {\n    let _ = println(format(\"%i\", twice(21)));\n}\n";
+    let (dir, file) = source("archive_library", text);
+    std::fs::write(dir.join("twice.c"), "long long twice(long long x) { return 2 * x; }\n").unwrap();
+    let cc = Command::new("cc").args(["-shared", "-fPIC", "-o"]).arg(dir.join("libtwice.so")).arg(dir.join("twice.c")).status();
+    assert!(cc.is_ok_and(|s| s.success()));
+    let search = dir.to_str().unwrap();
+    let out = run_compiled(&dir, &file, &["--allow-dload", "twice"], &["--dload-trusted", "twice", "--ffi-search-path", search]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out, "42\n");
+}
+
+/// An archive keeps which hooks its own memory strategy brings, and the
+/// runtime calls them.
+#[test]
+fn an_archive_with_a_strategy_of_its_own_runs() {
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/mem/own_hooks.coil")).unwrap();
+    let (dir, file) = source("archive_strategy", &text);
+    let _ = run_compiled(&dir, &file, &["--allow-memory", "--memory", "own_hooks", "--include-tests"], &[]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What the Coil runtime cannot run stops before it starts, and says how to
 /// run it: a C library it would have to open.
 #[test]

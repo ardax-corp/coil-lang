@@ -247,12 +247,13 @@ No helper of the Rust runtime is bound. The C functions come from the process
 process's own copy). A runtime symbol (`coil_native_*`, `coil_host_group_*`,
 `coil_rt_*`) that no body defines, or a C function the process does not have,
 is recorded while the module finalizes, and the program does not start: the
-message lists what it needs, as a package's does. C libraries other than the
-system's are refused (nothing is linked in, and nothing opens them).
+message lists what it needs, as a package's does. A C library other than the
+system's is opened as the grants on the command line allow; one they do not
+allow, or that is not there, stops the program before it starts.
 
-From an archive the C functions are named without their library, so each is
-looked up in the process; an archive whose strategy has hooks of its own, or
-that has `extern fn`s, is refused (its source runs).
+An archive runs as its source does: it keeps its `extern fn`s, the library of
+each C function it declares and the hooks its memory strategy brings (archive
+major 11, `externs` and `strategy_hooks`).
 
 On Windows the C functions come from the C library `coil` itself links
 (`ucrtbase` or `msvcrt`, read from its import table), then from the DLLs a
