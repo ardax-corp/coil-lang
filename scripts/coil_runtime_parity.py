@@ -190,6 +190,8 @@ def observe(coil, file, head, extra, timeout, cross):
             text = out.stderr.decode(errors="replace") if out else "packaging timed out"
             if needs := MISSING.findall(text):
                 return "refused", sorted({a or b for a, b in needs})
+            if "has no `main`" in text:
+                return "skipped", "has no `main`"
             # What does not compile here (a file that needs module roots of
             # its own) is not for this comparison.
             check = run([coil, "compile", str(file), "--include-tests", *flags, *extra, "-o", os.path.join(tmp, "app.ccoil")], 600)
