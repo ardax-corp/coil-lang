@@ -133,8 +133,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.RUST }}
-          # scripts/build_runtime.sh rebuilds std for the AOT runtime.
-          components: rust-src
 
       # The x86_64 toolchain on the arm64 runner: rustc, cargo and the
       # build scripts they start (cc, libffi's configure) run as x86_64.
@@ -142,8 +140,7 @@ jobs:
         if: env.ROSETTA == 'true'
         run: |
           arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
-          rustup toolchain install "${{ env.RUST }}" --profile minimal \
-            --component rust-src --force-non-host
+          rustup toolchain install "${{ env.RUST }}" --profile minimal --force-non-host
           # `rustup default` refuses a non-host toolchain; the variable does not.
           echo "RUSTUP_TOOLCHAIN=${{ env.RUST }}" >> "$GITHUB_ENV"
           export RUSTUP_TOOLCHAIN="${{ env.RUST }}"
@@ -172,13 +169,10 @@ jobs:
         if: runner.os != 'Windows' && env.LIBC != 'musl'
         # Separate invocations: a workspace-wide build unifies helper-only
         # `machine` features (`debugger`) into `coil`.
-        # The AOT runtime links into every packaged program, so it is built
-        # with std trimmed for size (scripts/build_runtime.sh).
         run: |
           cargo build --release -p coil
           cargo build --release -p coil-embed
           cargo build --release -p coil-load
-          scripts/build_runtime.sh
           cargo build --release -p coil-debug -p coil-dissect -p coil-doc -p coil-fmt -p coil-lsp -p coil-test
 
       - name: Build release binaries (musl / Alpine)
@@ -209,15 +203,13 @@ jobs:
               cargo build --release -p coil
               cargo build --release -p coil-embed
               cargo build --release -p coil-load
-              rustup component add rust-src
-              scripts/build_runtime.sh
               cargo build --release -p coil-debug -p coil-dissect -p coil-doc -p coil-fmt -p coil-lsp -p coil-test
               # The link kit, and its check: hello world linked with the
               # kit and lld alone (Rust`s self-contained musl set is here).
               r=target-musl/release
               $r/coil targets --write-runtime $r/runtime.mir
               python3 scripts/build_target_kit.py --triple "$TRIPLE" --coil $r/coil \
-                --runtime $r/libcoil.a --load $r/libcoil_load.a --embed $r/coil-embed --out dist
+                --load $r/libcoil_load.a --embed $r/coil-embed --out dist
               sh scripts/check_target_kit.sh "$TRIPLE" $r/coil lld-bin/lld
             '
           # The container wrote these as root.
@@ -252,9 +244,6 @@ jobs:
           cargo build --release -p coil
           cargo build --release -p coil-embed
           cargo build --release -p coil-load
-          # A section per function, for `coil package` to drop what a
-          # program does not reach when it links with lld.
-          scripts/build_runtime.sh
           cargo build --release -p coil-debug -p coil-dissect -p coil-doc -p coil-fmt -p coil-lsp -p coil-test
 
       # The link kit `coil package --target` takes from any host, and its
@@ -265,12 +254,11 @@ jobs:
         run: |
           r=target/release
           python3 scripts/build_target_kit.py --triple "${{ inputs.triple }}" --coil $r/coil \
-            --runtime $r/libcoil.a --load $r/libcoil_load.a --embed $r/coil-embed --out dist
+            --load $r/libcoil_load.a --embed $r/coil-embed --out dist
           sh scripts/check_target_kit.sh "${{ inputs.triple }}" $r/coil lld-bin/lld
 
-      # Android's kits, packed on one Linux host: stub C libraries (no
-      # runtime: the program's object holds the one written in Coil, and no
-      # runner). The emulator check is in cross.yml.
+      # Android's kits, packed on one Linux host: stub C libraries, and
+      # no runner. The emulator check is in cross.yml.
       - name: Pack the Android link kits
         if: inputs.triple == 'x86_64-unknown-linux-gnu'
         run: |
@@ -284,7 +272,7 @@ jobs:
         run: |
           r=target/release
           python scripts/build_target_kit.py --triple "${{ inputs.triple }}" --cc gcc --coil $r/coil.exe \
-            --runtime $r/libcoil.a --load $r/libcoil_load.a --embed $r/coil-embed.exe --out dist
+            --load $r/libcoil_load.a --embed $r/coil-embed.exe --out dist
           sh scripts/check_target_kit.sh "${{ inputs.triple }}" $r/coil.exe lld-bin/lld.exe
 
       - name: Stage embed binary and toolkit archive
@@ -304,22 +292,8 @@ jobs:
             cp "$src" "staging/coil-${triple}/${b}${ext}"
           done
 
-          # The runtime `coil package` links native executables with:
-          # shipped beside `coil` (what `coil package`, spool and an
-          # embedding host find first), and embedded in `coil` too, so a
-          # `coil` copied on its own still links (written to its cache on
-          # first use).
-          src="target/release/libcoil.a"
-          if [[ "${{ env.LIBC }}" == "musl" ]]; then
-            src="target-musl/release/libcoil.a"
-          fi
-          if ! grep -qa 'coil-rt profile: release;' "$src"; then
-            echo "::error::$src is missing or not a release build of the runtime"
-            exit 1
-          fi
-          cp "$src" "staging/coil-${triple}/libcoil.a"
-          # And the one written in Coil, compiled: else the first run of
-          # every new `coil` compiles it, for seconds.
+          # The runtime, compiled: else the first run of every new `coil`
+          # compiles it, for seconds.
           carried="target/release/runtime.mir"
           if [[ "${{ env.LIBC }}" == "musl" ]]; then
             carried="target-musl/release/runtime.mir"
@@ -327,7 +301,7 @@ jobs:
             "target/release/coil${ext}" targets --write-runtime "$carried"
           fi
           python="$(command -v python3 || command -v python)"
-          "$python" scripts/embed_runtime.py "staging/coil-${triple}/coil${ext}" "$src" "$carried"
+          "$python" scripts/embed_runtime.py "staging/coil-${triple}/coil${ext}" "$carried"
 
           # Standalone packaging runner (same download name as before).
           cp "target/release/coil-embed${ext}" "dist/coil-embed-${triple}${ext}"
