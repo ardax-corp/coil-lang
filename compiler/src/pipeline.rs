@@ -620,7 +620,6 @@ impl Pipeline {
         self.host_grants.dload_pins.clone()
     }
 
-    /// Stems from `--dload-trusted` (no hash check).
     /// Each `extern` function's library (as its block names it) and C
     /// symbol, from the last compile.
     pub fn extern_symbols(&self) -> Vec<(String, String)> {

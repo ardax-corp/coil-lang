@@ -644,7 +644,7 @@ fn write_then_read(string path) -> Result<(), IoError> {
 }
 
 /// Soft-skip an FFI-dependent test outside CI. In CI (`CI` env set), skip is a
-/// hard failure so missing `cc` / libffi never silently greens the suite.
+/// hard failure so a missing `cc` never silently greens the suite.
 fn ffi_soft_skip(reason: &str) {
     if std::env::var_os("CI").is_some() {
         panic!("FFI soft-skip forbidden in CI: {reason}");

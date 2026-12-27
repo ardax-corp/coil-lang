@@ -90,7 +90,7 @@ impl SiteReport {
 /// start, which is no function of the program, and for the functions
 /// auto-par makes that a backtrace leaves out. An executable on the runtime
 /// written in Coil renders them when it is packaged, and puts them together
-/// as `Locator::backtrace` does (docs/internals/coil-runtime-aot.md).
+/// innermost first (docs/internals/coil-runtime-aot.md).
 pub fn native_site_report(debug: &ProgramDebug, site: NativeSite) -> SiteReport {
     let at = Locator { debug };
     let name = at.fn_symbol_at(site.body_id as usize).unwrap_or("<unknown>");
