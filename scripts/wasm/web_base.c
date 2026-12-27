@@ -51,6 +51,33 @@ int main(int argc, char **argv) {
   return 0;
 }
 
+#ifdef __EMSCRIPTEN_PTHREADS__
+#include <emscripten/threading.h>
+#include <math.h>
+#include <pthread.h>
+
+// A thread of the runtime's: `run`, the program's, switches to the stack in
+// block `b`, so this one is small. 0, or an error below 0.
+int EXPORT(coil_web_spawn)(void *(*run)(void *), void *b) {
+  pthread_t id;
+  pthread_attr_t a;
+  pthread_attr_init(&a);
+  pthread_attr_setstacksize(&a, 65536);
+  pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+  int e = pthread_create(&id, &a, run, b);
+  pthread_attr_destroy(&a);
+  return -e;
+}
+
+// `memory.atomic.wait32` and `notify`, which also do on the page's thread.
+int EXPORT(coil_web_wait)(volatile void *at, uint32_t was, int64_t ns) {
+  int r = emscripten_futex_wait(at, was, ns < 0 ? INFINITY : ns / 1e6);
+  return r == -ETIMEDOUT ? 2 : r == -EWOULDBLOCK;
+}
+
+int EXPORT(coil_web_notify)(volatile void *at, int n) { return emscripten_futex_wake(at, n); }
+#endif
+
 // The first byte past what was ever taken: from there memory is zero.
 static uintptr_t top;
 
@@ -71,6 +98,12 @@ void EXPORT(coil_web_reserve)(uintptr_t end) {
 // `n` fresh bytes of zeros aligned to `align`, or 0.
 uintptr_t EXPORT(coil_web_pages)(uint32_t n, uint32_t align) {
   if (n > INTPTR_MAX - align) return 0;
+#ifdef __EMSCRIPTEN_PTHREADS__
+  // Another thread may take some at the same time. The C library gives
+  // nothing back (`MORECORE_CANNOT_TRIM`), so this is fresh.
+  uintptr_t got = (uintptr_t)sbrk((intptr_t)(n + align));
+  return got == (uintptr_t)-1 ? 0 : got + (align - got % align) % align;
+#endif
   uintptr_t at = (uintptr_t)sbrk(0);
   uintptr_t skip = (align - at % align) % align;
   void *p = sbrk((intptr_t)(skip + n));
