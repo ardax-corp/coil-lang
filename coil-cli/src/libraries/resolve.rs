@@ -296,15 +296,9 @@ fn system_library(name: &str, lib: common::SystemLibrary) -> Result<Library, Lib
 }
 
 /// The running executable as a library handle.
+#[cfg(unix)]
 fn this_process() -> Result<Library, LibraryError> {
-    #[cfg(unix)]
-    return Ok(libloading::os::unix::Library::this().into());
-    #[cfg(windows)]
-    return libloading::os::windows::Library::this().map(Into::into).map_err(|e| LibraryError::NotFound {
-        name: "<this executable>".into(),
-        tried: Vec::new(),
-        detail: e.to_string(),
-    });
+    Ok(libloading::os::unix::Library::this().into())
 }
 
 #[cfg(test)]
