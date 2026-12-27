@@ -623,7 +623,9 @@ pub fn build(input: &Input) -> Result<Output, String> {
     // runtime calls through the table (`RT_THREAD_FREE`, `RT_THREAD_MAIN`).
     let threaded = runtime.get("coil_rt::host_thread").is_some_and(|i| families.contains_key(i));
     let thread_bodies = [common::RUNTIME_THREAD_BODIES[1], common::RUNTIME_THREAD_BODIES[0]].map(|b| runtime.get(b).copied().filter(|_| threaded));
-    roots.extend(thread_bodies.iter().flatten());
+    // The program's end runs or waits for the threads it left.
+    let thread_exit = runtime.get(common::RUNTIME_THREAD_BODIES[2]).copied().filter(|_| threaded);
+    roots.extend(thread_bodies.iter().chain([&thread_exit]).flatten());
 
     if ffi {
         for b in externs::BODIES.iter().chain(if callbacks.is_empty() { &[][..] } else { externs::CALLBACK_BODIES }) {
@@ -1110,6 +1112,9 @@ pub fn build(input: &Input) -> Result<Output, String> {
     }
     if let Some(s) = shutdown {
         c.i64_const(i64::from(ctx)).call(rt_func[&s]).drop_();
+    }
+    if let Some(e) = thread_exit {
+        c.i64_const(i64::from(ctx)).call(rt_func[&e]).drop_();
     }
     // The page that drives a program without frames calls on.
     c.local_get(0).i32_eqz().call(driven).i64_eqz().i32_eqz().raw(enc::I32_AND).if_().ret().end();

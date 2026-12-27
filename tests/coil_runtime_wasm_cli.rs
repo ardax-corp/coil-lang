@@ -246,6 +246,26 @@ fn a_closed_stream_is_already_closed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A thread `main` neither joins nor detaches still runs before the module
+/// ends, as before a native program does.
+#[test]
+fn a_thread_nobody_joins_runs_at_the_end() {
+    let Some(node) = node() else { return };
+    let dir = scratch("late");
+    let file = dir.join("app.coil");
+    std::fs::write(
+        &file,
+        "use io::sync::println;\nuse thread::spawn;\n\nfn late(int x) -> int {\n    let _ = println(\"late\");\n    return x;\n}\n\nfn main() {\n    let _ = spawn(late, 3)?;\n    let _ = println(\"done\");\n}\n",
+    )
+    .unwrap();
+    let module = dir.join("app.wasm");
+    let made = package(&file, &module);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let got = run_module(&node, &module, &dir);
+    assert_eq!(text(&got.stdout), "done\nlate\n", "{}", text(&got.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Doubles' powers, the C library's `pow` in Coil: within one unit in the
 /// last place of this machine's (whose algorithm it is, but for the fused
 /// multiply it may use), and the special cases exactly.
