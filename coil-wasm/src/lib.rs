@@ -304,9 +304,10 @@ fn lower_all(env: &mut emit::Env, bodies: &[compiler::native_mir::NativeBody], p
         }
         let mirs: Vec<&compiler::native_mir::MirFunc> = bodies.iter().map(|b| &b.mir).collect();
         // On the runtime written in Coil a generator's body parks at its
-        // yields; with tasks, frames park where they may wait, as here.
-        let spawn = common::host_native_id("task_spawn").map(|id| id as u16);
-        let tasks = env.coil_rt && mirs.iter().any(|f| f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, compiler::native_mir::MirInst::HostInvoke { native_id, .. } if Some(*native_id) == spawn)));
+        // yields; with tasks, or a `main` whose frames a page drives,
+        // frames park where they may wait, as here.
+        let waits = ["task_spawn", "task_next_frame"].map(|n| common::host_native_id(n).map(|id| id as u16));
+        let tasks = env.coil_rt && mirs.iter().any(|f| f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, compiler::native_mir::MirInst::HostInvoke { native_id, .. } if waits.contains(&Some(*native_id)))));
         if !env.coil_rt || tasks {
             park::may_park(&mirs, &mut callees, &by_label);
         }

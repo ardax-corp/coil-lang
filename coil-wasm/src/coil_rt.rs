@@ -25,7 +25,7 @@ use machine::native::NativeSite;
 use crate::cfg::{self, Cfg};
 use crate::enc::{self, Code, uleb};
 use crate::roots::{self, Slots};
-use crate::{FuncType, Globals, emit, env_from_abi, lower_all};
+use crate::{FuncType, Globals, emit, env_from_abi, exports, lower_all};
 
 /// Where the shadow stack's top is: it grows down from here, and the data
 /// starts here.
@@ -56,6 +56,8 @@ pub struct RtLayout {
     pub task_main: usize,
     pub cycles_at: usize,
     pub threads_at: usize,
+    /// `COIL_RT_STRUCTS`.
+    pub structs_at: usize,
     /// `COIL_RT_TRACE_SITES`, `RT_GLOBAL_BYTES`.
     pub trace_sites: u32,
     pub global_bytes: usize,
@@ -84,6 +86,10 @@ pub struct Input<'a> {
     /// Whether a type of the program can close a cycle
     /// (`coil_native::may_cycle`): the module then carries the collector.
     pub cycles: bool,
+    /// The program's `extern fn`s, exported by their C names (#3516).
+    pub exports: &'a [common::ExportedFn],
+    /// Its `extern struct`s, laid out for wasm32.
+    pub structs: &'a [common::CStructLayout],
     pub layout: RtLayout,
 }
 
@@ -172,6 +178,10 @@ impl Data {
 
     fn zeros(&mut self, align: u32, n: usize) -> u32 {
         self.put(align, &vec![0; n])
+    }
+
+    fn words(&mut self, words: &[u64]) -> u32 {
+        self.put(8, &words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())
     }
 
     fn word(&mut self, at: u32, v: u64) {
@@ -333,6 +343,25 @@ pub fn build(input: &Input) -> Result<Output, String> {
     if let Some(i) = runtime.get("coil_rt::init").copied() {
         roots.push(i);
     }
+    // What the host calls after `_start`: the exported `extern fn`s, with
+    // room for their strings, and a page's frames, which take the
+    // scheduler only in a program that waits for one.
+    let exported = !input.exports.is_empty();
+    let frames = common::host_native_id("task_next_frame").is_some_and(|id| env.hosts.borrow().contains(&(id as u16)));
+    let handles = input.exports.iter().any(|x| x.sig.params.iter().chain([&x.sig.ret]).any(|t| *t == common::ExportType::Handle));
+    let when = |on: bool, name: &str, gaps: &mut BTreeSet<String>| if on { named(name, gaps) } else { None };
+    let host_side = HostSide {
+        embed: when(exported, "coil_rt::wasi_embed", &mut gaps),
+        export: when(exported, "coil_rt::wasi_export", &mut gaps),
+        release: when(handles, "coil_rt::wasi_handle_release", &mut gaps),
+        malloc: when(exported, "coil_rt::wasi_malloc", &mut gaps),
+        free: when(exported, "coil_rt::wasi_free", &mut gaps),
+        ask: named("coil_rt::wasi_drive_ask", &mut gaps),
+        driven: named("coil_rt::wasi_driven", &mut gaps),
+        drive: when(frames, "coil_rt::wasi_drive", &mut gaps),
+        frame: when(frames, "coil_rt::wasi_frame", &mut gaps),
+    };
+    roots.extend(host_side.all());
     // The cycle collector, in a program whose types can close a cycle, or
     // the tracing one: the runtime calls it through the table (`RT_CYCLES`).
     let cycles = match traces {
@@ -415,6 +444,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
     let hash_func = next;
     let umulh_func = next + 1;
     let start_func = next + 2;
+    let host_func = next + 3;
 
     // The function table: 0 is no function; the program's entries, then the
     // runtime's bodies whose address is taken.
@@ -580,6 +610,11 @@ pub fn build(input: &Input) -> Result<Output, String> {
         d.word(rt + lay.task_main as u32 + 32, u64::from(c));
         d.word(rt + lay.task_main as u32 + 40, input.constants.len() as u64);
     }
+    if !input.structs.is_empty() {
+        let rows: Vec<u64> = input.structs.iter().map(|s| u64::from(d.words(&s.runtime_row()))).collect();
+        let table = d.words(&rows);
+        d.word(rt + lay.structs_at as u32, u64::from(table));
+    }
     // The C allocator's memory starts past the data.
     let brk = d.end().next_multiple_of(64);
     d.word(state, u64::from(brk));
@@ -677,8 +712,25 @@ pub fn build(input: &Input) -> Result<Output, String> {
     c.i64_const(1).call(we).drop_().end();
     let start = program.iter().position(|b| b.name == input.start).ok_or("the program has no native start")?;
     let start_entry = l.callees[start].func.ok_or("the program's start did not compile")? + 1;
+    let driven = rt_func[&host_side.driven.expect("checked")];
+    if let Some(drive) = host_side.drive {
+        // A page drives the frames: `main` is a task, and this its first.
+        c.call(driven).i64_eqz().i32_eqz().if_();
+        if let Some(e) = host_side.embed {
+            c.i64_const(i64::from(ctx)).call(rt_func[&e]).drop_();
+        }
+        c.i64_const(i64::from(ctx)).i64_const(i64::from(entry_index[&start])).call(rt_func[&drive]);
+        c.i64_const(0).raw(enc::I64_LT_S).if_();
+        c.i64_const(1).call(we).drop_().end();
+        c.ret().end();
+    }
     c.i64_const(i64::from(ctx)).i64_const(0).call(start_entry).drop_();
     c.i32_const(ctx as i32).i64_load(machine::native::NATIVE_CTX_BAIL as u32).i64_eqz().i32_eqz().local_set(0);
+    if let Some(e) = host_side.embed {
+        // The host calls the program's `extern fn`s from here on.
+        c.local_get(0).i32_eqz().if_();
+        c.i64_const(i64::from(ctx)).call(rt_func[&e]).drop_().ret().end();
+    }
     if let Some(r) = report {
         c.local_get(0).if_();
         c.i64_const(i64::from(ctx)).i64_const(i64::from(texts)).call(rt_func[&r]).drop_();
@@ -687,6 +739,8 @@ pub fn build(input: &Input) -> Result<Output, String> {
     if let Some(s) = shutdown {
         c.i64_const(i64::from(ctx)).call(rt_func[&s]).drop_();
     }
+    // The page that drives a program without frames calls on.
+    c.local_get(0).i32_eqz().call(driven).i64_eqz().i32_eqz().raw(enc::I32_AND).if_().ret().end();
     c.local_get(0).raw(enc::I64_EXTEND_I32_U).call(we).drop_().end();
     let mut start_code = vec![1, 1, enc::I32];
     start_code.extend_from_slice(&c.b);
@@ -715,9 +769,96 @@ pub fn build(input: &Input) -> Result<Output, String> {
     funcs.push((hash_ty, hash_bytes_body(fold_mul)));
     funcs.push((umulh_ty, umulh_body()));
     funcs.push((start_ty, start_code));
+    let mut names: Vec<(String, u32)> = vec![("_start".to_string(), start_func)];
+    for (name, ty, code) in host_side.functions(ctx, &rt_func).into_iter().chain(program_exports(input, &pcs, ctx, host_side.export.map(|e| rt_func[&e]))?) {
+        if names.iter().any(|(n, _)| *n == name) || name == "memory" {
+            return Err(format!("`extern fn {name}` has the name of one of the module's own exports; rename it"));
+        }
+        names.push((name, host_func + names.len() as u32 - 1));
+        funcs.push((types.of(ty.params, ty.results), code));
+    }
 
-    let module = assemble(&types, &wasi_types, &funcs, &elems, pages, &d, start_func);
+    let module = assemble(&types, &wasi_types, &funcs, &elems, pages, &d, &names);
     Ok(Output { module, program: compiled, runtime: reached.len() })
+}
+
+/// The runtime's bodies behind what the host calls besides `_start`
+/// (rt.coil's last wasi block).
+struct HostSide {
+    embed: Option<usize>,
+    export: Option<usize>,
+    release: Option<usize>,
+    malloc: Option<usize>,
+    free: Option<usize>,
+    ask: Option<usize>,
+    driven: Option<usize>,
+    drive: Option<usize>,
+    frame: Option<usize>,
+}
+
+impl HostSide {
+    fn all(&self) -> impl Iterator<Item = usize> {
+        [self.embed, self.export, self.release, self.malloc, self.free, self.ask, self.driven, self.drive, self.frame].into_iter().flatten()
+    }
+
+    /// The exports with the C types the runner's have.
+    fn functions(&self, ctx: u32, rt_func: &HashMap<usize, u32>) -> Vec<(String, FuncType, Vec<u8>)> {
+        use enc::{I32, I64};
+        let mut out = Vec::new();
+        let mut add = |name: &str, params: &[u8], results: &[u8], build: &dyn Fn(&mut Code)| {
+            let mut c = Code::default();
+            build(&mut c);
+            c.end();
+            let mut code = vec![0u8];
+            code.extend_from_slice(&c.b);
+            out.push((name.to_string(), FuncType { params: params.to_vec(), results: results.to_vec() }, code));
+        };
+        let ctx = i64::from(ctx);
+        if let Some(f) = self.malloc {
+            add("coil_wasm_alloc", &[I32], &[I32], &|c| {
+                c.local_get(0).raw(enc::I64_EXTEND_I32_U).call(rt_func[&f]).raw(enc::I32_WRAP_I64);
+            });
+        }
+        if let Some(f) = self.free {
+            add("coil_wasm_free", &[I32, I32], &[], &|c| {
+                c.local_get(0).raw(enc::I64_EXTEND_I32_U).call(rt_func[&f]).drop_();
+            });
+        }
+        if let Some(f) = self.release {
+            add("coil_handle_release", &[I64], &[I32], &|c| {
+                c.i64_const(ctx).local_get(0).call(rt_func[&f]).raw(enc::I32_WRAP_I64);
+            });
+        }
+        if let Some(f) = self.ask {
+            add("coil_wasm_drive_frames", &[], &[], &|c| {
+                c.call(rt_func[&f]).drop_();
+            });
+        }
+        add("coil_wasm_frame", &[], &[I32], &|c| match self.frame {
+            Some(f) => {
+                c.i64_const(ctx).call(rt_func[&f]).raw(enc::I32_WRAP_I64);
+            }
+            None => {
+                c.i32_const(0);
+            }
+        });
+        out
+    }
+}
+
+/// Each `extern fn` of the program as a function of its C type that runs its
+/// body through `coil_rt::wasi_export` (function `run`).
+fn program_exports(input: &Input, pcs: &HashMap<String, u32>, ctx: u32, run: Option<u32>) -> Result<Vec<(String, FuncType, Vec<u8>)>, String> {
+    let Some(func) = run else { return Ok(Vec::new()) };
+    let mut out = Vec::with_capacity(input.exports.len());
+    for x in input.exports {
+        let &pc = pcs.get(&x.function).ok_or_else(|| format!("`extern fn {}` has no body", x.symbol))?;
+        let word = x.sig.encode().ok_or_else(|| format!("`extern fn {}` has no C signature", x.symbol))?;
+        let ty = exports::export_type(&x.sig);
+        let code = exports::body(&ty, &exports::WasmExport { symbol: &x.symbol, pc, sig: &x.sig }, word, exports::Entry::Coil { func, ctx }, 0);
+        out.push((x.symbol.clone(), ty, code));
+    }
+    Ok(out)
 }
 
 /// A parameter of wasm type `t` as a word.
@@ -1689,9 +1830,9 @@ fn umulh_body() -> Vec<u8> {
 }
 
 /// The module: WASI imports, functions, the table, memory, the stack
-/// pointer and budget, `memory` and `_start` exported, the entries, the
-/// code and the data.
-fn assemble(types: &Types, wasi_types: &[u32], funcs: &[(u32, Vec<u8>)], elems: &[u32], pages: u64, d: &Data, start: u32) -> Vec<u8> {
+/// pointer and budget, `memory` and `names` exported, the entries, the code
+/// and the data.
+fn assemble(types: &Types, wasi_types: &[u32], funcs: &[(u32, Vec<u8>)], elems: &[u32], pages: u64, d: &Data, names: &[(String, u32)]) -> Vec<u8> {
     let name = |b: &mut Vec<u8>, s: &str| {
         uleb(b, s.len() as u64);
         b.extend_from_slice(s.as_bytes());
@@ -1736,12 +1877,14 @@ fn assemble(types: &Types, wasi_types: &[u32], funcs: &[(u32, Vec<u8>)], elems: 
     b.push(0x0b);
     enc::section(&mut out, 6, &b);
     let mut b = Vec::new();
-    uleb(&mut b, 2);
+    uleb(&mut b, 1 + names.len() as u64);
     name(&mut b, "memory");
     b.extend_from_slice(&[0x02, 0x00]);
-    name(&mut b, "_start");
-    b.push(0x00);
-    uleb(&mut b, u64::from(start));
+    for (n, f) in names {
+        name(&mut b, n);
+        b.push(0x00);
+        uleb(&mut b, u64::from(*f));
+    }
     enc::section(&mut out, 7, &b);
     let mut b = vec![1, 0x00, 0x41, 0x01, 0x0b];
     uleb(&mut b, elems.len() as u64);

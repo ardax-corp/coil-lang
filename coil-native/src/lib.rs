@@ -806,16 +806,7 @@ fn coil_ffi_tables<M: Module>(module: &mut M, entry: &AotEntryPoints, statics: &
         table.define(vec![0u8; 8 * entry.structs.len()].into_boxed_slice());
         table.set_align(8);
         for (i, s) in entry.structs.iter().enumerate() {
-            // A record keeps its fields by name.
-            let mut names: Vec<&str> = s.fields.iter().map(|(n, _)| n.as_str()).collect();
-            names.sort_unstable();
-            let mut row = vec![u64::from(s.size), s.fields.len() as u64];
-            for ((name, enc), &off) in s.fields.iter().zip(&s.offsets) {
-                let (tag, aux) = common::decode_tag_operand(*enc);
-                let slot = names.binary_search(&name.as_str()).expect("a field of the struct");
-                row.extend([u64::from(tag), u64::from(aux), u64::from(off), slot as u64]);
-            }
-            let id = words(module, &row)?;
+            let id = words(module, &s.runtime_row())?;
             let gv = module.declare_data_in_data(id, &mut table);
             table.write_data_addr((8 * i) as u32, gv, 0);
         }
@@ -1432,6 +1423,7 @@ pub struct CoilRtState {
     pub cycles_at: usize,
     /// `COIL_RT_THREADS`: `thread_free`, then `thread_main`.
     pub threads_at: usize,
+    pub structs_at: usize,
     pub trace_sites: u32,
     pub global_bytes: usize,
     pub class_slots: Vec<u32>,
@@ -1447,6 +1439,7 @@ pub fn coil_rt_state() -> CoilRtState {
         task_main: COIL_RT_TASK_MAIN as usize,
         cycles_at: COIL_RT_CYCLES as usize,
         threads_at: COIL_RT_THREADS as usize,
+        structs_at: COIL_RT_STRUCTS as usize,
         trace_sites: COIL_RT_TRACE_SITES,
         global_bytes: RT_GLOBAL_BYTES,
         class_slots: coil_rt_class_slots(),

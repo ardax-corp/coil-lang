@@ -3810,6 +3810,14 @@ comptime if target::os() == "wasi" {
 
     const WS_CLASSES = 40;
 
+    // The frames a page drives (`wasi_drive`): whether it asked to, the
+    // scope `main` is the task of (0: none), and whether `main` panicked.
+    const WS_DRIVE = 384;
+
+    const WS_FRAMES = 392;
+
+    const WS_FAILED = 400;
+
     const WS_SCRATCH = 1024;
 
     // The shadow stack is the memory below this (`coil-wasm`'s
@@ -14231,6 +14239,10 @@ const ST_CANCELLED = 2;
 
 const ST_DEADLOCK = 3;
 
+// Only frame waits are left (`task::next_frame`): the root, which is the
+// module's driver, returns to the page (`wasi_turn`).
+const ST_FRAME = 4;
+
 // A scope's record: the task that opened it, its count of unfinished
 // tasks, whether its body returned, its failure's message (0: none), its
 // first and last task.
@@ -15740,6 +15752,14 @@ comptime if target::os() == "wasi" {
             store64(wrapping_add(t, 8), load32(parked));
             store32(parked, 0);
         } else {
+            if load64(wrapping_add(t, T_CORO)) == 0 && load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != 0 {
+                // The program's `main` (`wasi_drive`): its panic is the
+                // program's.
+                let _ = finish(ctx, load64(wrapping_add(rt, RT_REPORT)));
+                let _ = clear_panic(ctx);
+                store64(ws(WS_FAILED), 1);
+                r = 0;
+            }
             store64(wrapping_add(t, FIBER_VALUE), task_ended(ctx, t, r));
             store64(wrapping_add(t, FIBER_DONE), 1);
         }
@@ -17389,6 +17409,26 @@ fn sched_events(int ctx, int s, bool wait) -> int {
     return 1;
 }
 
+comptime if target::os() == "wasi" {
+    // Whether the root waits as the driver of a page's frames, and a task
+    // for the next one (condition 0; the program's start at 1).
+    #[no_alloc]
+    fn wasm_frame_waits(int s) -> bool {
+        let scope = load64(ws(WS_FRAMES));
+        let root = load64(wrapping_add(s, S_ROOT));
+        if scope == 0 ||
+           load64(wrapping_add(root, T_BLOCK)) != TB_SCOPE ||
+           load64(wrapping_add(root, T_ARG)) != scope {
+            return false;
+        }
+        let t = load64(wrapping_add(s, S_CONDS));
+        while t != 0 && load64(wrapping_add(t, T_ARG)) != 0 {
+            t = load64(wrapping_add(t, T_NEXT_WAIT));
+        }
+        return t != 0;
+    }
+}
+
 // The root task waits: run the others until it is ready again; its wake.
 #[no_alloc]
 fn sched_loop(int ctx, int s) -> int {
@@ -17402,7 +17442,17 @@ fn sched_loop(int ctx, int s) -> int {
         }
         let t = run_pop(s);
         if t == 0 {
-            if sched_events(ctx, s, true) == 0 {
+            let frame = false;
+            comptime if target::os() == "wasi" {
+                frame = wasm_frame_waits(s);
+            }
+            if frame {
+                // What time or I/O made ready goes first, without a wait.
+                let _ = sched_events(ctx, s, false);
+                if load64(wrapping_add(s, S_RUN_HEAD)) == 0 {
+                    let _ = make_ready(s, root, ST_FRAME);
+                }
+            } else if sched_events(ctx, s, true) == 0 {
                 // Every task waits on another: the root's wait reports it.
                 let _ = make_ready(s, root, ST_DEADLOCK);
             }
@@ -17559,10 +17609,20 @@ fn task_spawn(int ctx, int s, int scope, int g) -> int {
     if t == 0 {
         out_of_memory();
     }
+    store64(wrapping_add(t, T_CORO), o);
+    let id = task_add(s, sc, scope, t);
+    // The record owns its generator until its scope goes.
+    let _ = rc(ctx, o, 0);
+    return id;
+}
+
+// The new record `t` is a task of scope `scope` (its record `sc`), ready
+// to run: its id.
+#[no_alloc]
+fn task_add(int s, int sc, int scope, int t) -> int {
     let _ = gc_tag(t, BT_FIBER);
     store64(wrapping_add(t, T_STATE), TS_READY);
     store64(wrapping_add(t, T_SCOPE), scope);
-    store64(wrapping_add(t, T_CORO), o);
     let id = sched_add(s, S_TASKS, t);
     store64(wrapping_add(t, T_ID), id);
     let last = load64(wrapping_add(sc, SC_LAST));
@@ -17578,8 +17638,6 @@ fn task_spawn(int ctx, int s, int scope, int g) -> int {
     );
     store64(wrapping_add(s, S_LIVE), wrapping_add(load64(wrapping_add(s, S_LIVE)), 1));
     let _ = run_push(s, t, false);
-    // The record owns its generator until its scope goes.
-    let _ = rc(ctx, o, 0);
     return id;
 }
 
@@ -17647,14 +17705,23 @@ fn host_task(int ctx, int id, int how, int args, int n) -> int {
     if n > 1 {
         a1 = load64(wrapping_add(args, 8));
     }
+    let s = sched(ctx);
     // `clock_sleep_ms(ms)`: inside a scope it suspends the task, as
     // `task::sleep` does.
     if id == 123 {
         return task_native(ctx, 150, a0, 0);
     }
-    // `task::next_frame()`: no page drives an executable's frames, so it
-    // yields, as `task::yield_now` does (#3516).
+    // `task::next_frame()`: a task of a page's frames waits for the next
+    // one (`wasi_turn`); elsewhere it yields, as `task::yield_now` does
+    // (#3516).
     if id == 302 {
+        comptime if target::os() == "wasi" {
+            if load64(ws(WS_FRAMES)) != 0 && s != 0 && load64(wrapping_add(s, S_LIVE)) > 0 &&
+               sched_current(s) != load64(wrapping_add(s, S_ROOT)) {
+                let _ = sched_block(ctx, s, TB_COND, 0);
+                return 0;
+            }
+        }
         return task_native(ctx, 151, 0, 0);
     }
     // `coro_close(g)`: a loop left generator `g` early.
@@ -17781,21 +17848,26 @@ fn task_native(int ctx, int id, int a0, int a1) -> int {
         if s == 0 {
             return 0;
         }
-        // Wake every task waiting on condition `a0`, first come first.
-        let p = wrapping_add(s, S_CONDS);
-        while load64(p) != 0 {
-            let t = load64(p);
-            if load64(wrapping_add(t, T_ARG)) == a0 {
-                store64(p, load64(wrapping_add(t, T_NEXT_WAIT)));
-                store64(wrapping_add(t, T_LINKED), 0);
-                let _ = make_ready(s, t, ST_OK);
-            } else {
-                p = wrapping_add(t, T_NEXT_WAIT);
-            }
-        }
-        return 0;
+        return cond_wake(s, a0);
     }
     return bail(ctx);
+}
+
+// Wake every task waiting on condition `id`, first come first.
+#[no_alloc]
+fn cond_wake(int s, int id) -> int {
+    let p = wrapping_add(s, S_CONDS);
+    while load64(p) != 0 {
+        let t = load64(p);
+        if load64(wrapping_add(t, T_ARG)) == id {
+            store64(p, load64(wrapping_add(t, T_NEXT_WAIT)));
+            store64(wrapping_add(t, T_LINKED), 0);
+            let _ = make_ready(s, t, ST_OK);
+        } else {
+            p = wrapping_add(t, T_NEXT_WAIT);
+        }
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------
@@ -27072,6 +27144,12 @@ fn ffi_int_size(int tag) -> int {
     if tag == FT_INT32 || tag == FT_UINT32 || tag == FT_FLOAT32 {
         return 4;
     }
+    comptime if target::os() == "wasi" {
+        // An address (`FT_ARRAY` and `FT_STRUCT` have sizes of their own).
+        if tag == FT_STRING || tag == FT_PTR || tag == FT_CALLBACK || tag >= FT_CONST_BYTES {
+            return 4;
+        }
+    }
     return 8;
 }
 
@@ -28365,25 +28443,33 @@ const TB_BYTES = 128;
 fn em_block() -> int {
     let g = coil_rt_global();
     let at = wrapping_add(g, G_EM_KEY);
-    if load64(at) == 0 {
-        let cell = clib_alloc(8);
-        let _ = g_lock(1);
+    comptime if target::os() == "wasi" {
+        // One thread, and no key: the cell holds the block.
         if load64(at) == 0 {
-            if c_int(pthread_key_create(cell, coil_rt_code_em_leave())) != 0 {
-                out_of_memory();
-            }
-            store64(at, wrapping_add(load32(cell), 1));
+            store64(at, clib_alloc(TB_BYTES));
         }
-        let _ = g_lock(0);
-        let _ = clib_free(cell);
+        return load64(at);
+    } else {
+        if load64(at) == 0 {
+            let cell = clib_alloc(8);
+            let _ = g_lock(1);
+            if load64(at) == 0 {
+                if c_int(pthread_key_create(cell, coil_rt_code_em_leave())) != 0 {
+                    out_of_memory();
+                }
+                store64(at, wrapping_add(load32(cell), 1));
+            }
+            let _ = g_lock(0);
+            let _ = clib_free(cell);
+        }
+        let key = wrapping_sub(load64(at), 1);
+        let b = pthread_getspecific(key);
+        if b == 0 {
+            b = clib_alloc(TB_BYTES);
+            let _ = pthread_setspecific(key, b);
+        }
+        return b;
     }
-    let key = wrapping_sub(load64(at), 1);
-    let b = pthread_getspecific(key);
-    if b == 0 {
-        b = clib_alloc(TB_BYTES);
-        let _ = pthread_setspecific(key, b);
-    }
-    return b;
 }
 
 // A thread with block `b` ends.
@@ -29820,4 +29906,136 @@ fn em_module_end() -> int {
         return 2;
     }
     return 1;
+}
+
+comptime if target::os() == "wasi" {
+    // The module's `main` returned, and the host calls on (`_start`
+    // returned): the exported `extern fn`s, and the frames a page drives.
+    // The runtime's block, which their handles are in.
+    #[no_alloc]
+    fn wasi_embed(int ctx) -> int {
+        let g = coil_rt_global();
+        let em = clib_alloc(EM_BYTES);
+        store64(wrapping_add(em, EM_ID), 1);
+        store64(wrapping_add(state(ctx), RT_EMBED), em);
+        store64(em_block(), ctx);
+        return 0;
+    }
+
+    // Run an exported `extern fn` (`export_run`), on the caller's stack: 0
+    // after a panic, of this call or an earlier one, and before `main` ran.
+    #[no_alloc]
+    fn wasi_export(int ctx, int pc, int sig, int words, int n) -> int {
+        let em = em_of(ctx);
+        if em == 0 {
+            return 0;
+        }
+        if load64(wrapping_add(em, EM_BUSY)) != 0 {
+            return em_fail(MSG_EM_BUSY);
+        }
+        if load64(wrapping_add(em, EM_PANICKED)) != 0 {
+            return em_fail(MSG_EM_EARLIER);
+        }
+        store64(wrapping_add(em, EM_BUSY), 1);
+        let r = export_run(ctx, pc, sig, words, n);
+        store64(wrapping_add(em, EM_BUSY), 0);
+        if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != 0 {
+            let _ = finish(ctx, load64(wrapping_add(state(ctx), RT_REPORT)));
+            let _ = clear_panic(ctx);
+            store64(wrapping_add(em, EM_PANICKED), 1);
+            return 0;
+        }
+        return r;
+    }
+
+    // `coil_handle_release(h)`: 1, or 0 when `h` is no live handle.
+    #[no_alloc]
+    fn wasi_handle_release(int ctx, int h) -> int {
+        if h == 0 {
+            return 1;
+        }
+        let em = em_of(ctx);
+        if em == 0 {
+            return 0;
+        }
+        let s = handle_slot(em, h);
+        if s == 0 {
+            return em_fail_handle(h);
+        }
+        let _ = handle_empty(em, s);
+        if load64(wrapping_add(em, EM_BUSY)) == 0 && load64(wrapping_add(em, EM_PANICKED)) == 0 {
+            let _ = handles_drop(ctx, em);
+        }
+        return 1;
+    }
+
+    // `coil_wasm_drive_frames()`, before `_start`: the page drives `main`'s
+    // frames (#3516).
+    #[no_alloc]
+    fn wasi_drive_ask() -> int {
+        store64(ws(WS_DRIVE), 1);
+        return 0;
+    }
+
+    // Whether the page asked to.
+    #[no_alloc]
+    fn wasi_driven() -> int {
+        return load64(ws(WS_DRIVE));
+    }
+
+    // Run the program's start `code` as a task of a scope the root, which is
+    // the driver, waits on, up to its first `task::next_frame()`: as
+    // `wasi_frame`.
+    #[no_alloc]
+    fn wasi_drive(int ctx, int code) -> int {
+        let s = sched(ctx);
+        let scope = task_native(ctx, 144, 0, 0);
+        s = sched(ctx);
+        let t = calloc(1, T_BYTES);
+        if t == 0 {
+            out_of_memory();
+        }
+        store64(wrapping_add(t, T_CODE), code);
+        let _ = task_add(s, sched_entry(s, S_SCOPES, scope), scope, t);
+        store64(ws(WS_FRAMES), scope);
+        return wasi_turn(ctx, s, scope);
+    }
+
+    // `coil_wasm_frame()`: run the next frame: 1 while `main` runs, 0 once
+    // it returned, -1 once it panicked.
+    #[no_alloc]
+    fn wasi_frame(int ctx) -> int {
+        let scope = load64(ws(WS_FRAMES));
+        if scope == 0 {
+            return wrapping_sub(0, load64(ws(WS_FAILED)));
+        }
+        let s = sched(ctx);
+        let _ = cond_wake(s, 0);
+        return wasi_turn(ctx, s, scope);
+    }
+
+    // Run the frame's tasks until they wait for the next one, or `main`'s
+    // scope ends: as `wasi_frame`.
+    #[no_alloc]
+    fn wasi_turn(int ctx, int s, int scope) -> int {
+        let st = task_scope_close(ctx, s, scope);
+        if st == ST_FRAME {
+            return 1;
+        }
+        store64(ws(WS_FRAMES), 0);
+        if st == ST_DEADLOCK {
+            let _ = fail_msg(ctx, MSG_WASI_DEADLOCK);
+        }
+        if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != 0 {
+            let _ = finish(ctx, load64(wrapping_add(state(ctx), RT_REPORT)));
+            let _ = clear_panic(ctx);
+            store64(ws(WS_FAILED), 1);
+        } else if st == ST_PANICKED {
+            // `main` reported its panic as it ended (`wasm_task_run`).
+            let _ = rc(ctx, task_native(ctx, 146, scope, 0), 1);
+        } else if load64(wrapping_add(state(ctx), RT_SCHED)) != 0 {
+            let _ = sched_drop_idle(ctx, s);
+        }
+        return wrapping_sub(0, load64(ws(WS_FAILED)));
+    }
 }

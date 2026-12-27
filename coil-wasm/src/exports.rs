@@ -35,7 +35,7 @@ fn c_type(t: ExportType) -> Option<u8> {
 
 /// The C function's wasm type: its parameters, a trailing `T *out` for a
 /// struct result (which then returns nothing), and its result.
-fn export_type(sig: &ExportSig) -> FuncType {
+pub(crate) fn export_type(sig: &ExportSig) -> FuncType {
     let mut params: Vec<u8> = sig.params.iter().filter_map(|&t| c_type(t)).collect();
     let results = match sig.ret {
         ExportType::Struct(_) => {
@@ -76,15 +76,25 @@ pub fn add_exports(module: &[u8], exports: &[WasmExport<'_>]) -> Result<Vec<u8>,
                 types.len() - 1
             }
         };
-        funcs.push((t as u32, body(&ty, x, word, call, sp)));
+        funcs.push((t as u32, body(&ty, x, word, Entry::Runner(call), sp)));
         names.push((x.symbol.to_string(), runner.next_func() + k as u32));
     }
     let merged = runner.merge(&types, &funcs, &[], &[])?;
     with_exports(&merged, &names)
 }
 
+/// The runtime's function an export calls: the runner's
+/// `coil_native_export(pc, signature, words, n)`, or the body of
+/// `coil_rt::wasi_export`, which takes the context (at this address) first
+/// and only words.
+#[derive(Clone, Copy)]
+pub(crate) enum Entry {
+    Runner(u32),
+    Coil { func: u32, ctx: u32 },
+}
+
 /// The body of export `x` of wasm type `ty`.
-fn body(ty: &FuncType, x: &WasmExport<'_>, word: u64, call: u32, sp: u32) -> Vec<u8> {
+pub(crate) fn body(ty: &FuncType, x: &WasmExport<'_>, word: u64, call: Entry, sp: u32) -> Vec<u8> {
     let n = ty.params.len() as u32;
     let ids = x.sig.struct_ids();
     // 16-byte aligned, as the shadow stack is.
@@ -111,7 +121,18 @@ fn body(ty: &FuncType, x: &WasmExport<'_>, word: u64, call: u32, sp: u32) -> Vec
     for (k, &id) in ids.iter().enumerate() {
         c.local_get(at).i64_const(i64::from(id)).i64_store((n as usize + k) as u32 * 8);
     }
-    c.i64_const(i64::from(x.pc)).i64_const(word as i64).local_get(at).i64_const(i64::from(n)).call(call).local_set(out);
+    if let Entry::Coil { ctx, .. } = call {
+        c.i64_const(i64::from(ctx));
+    }
+    c.i64_const(i64::from(x.pc)).i64_const(word as i64).local_get(at);
+    let func = match call {
+        Entry::Runner(f) => f,
+        Entry::Coil { func, .. } => {
+            c.raw(enc::I64_EXTEND_I32_U);
+            func
+        }
+    };
+    c.i64_const(i64::from(n)).call(func).local_set(out);
     c.local_get(at).i32_const(frame).i32_add().global_set(sp);
     match ty.results.first() {
         None => {}

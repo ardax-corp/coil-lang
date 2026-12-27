@@ -337,6 +337,23 @@ pub struct CStructLayout {
     pub align: u32,
 }
 
+impl CStructLayout {
+    /// The layout as the runtime written in Coil reads it (`rt.coil`,
+    /// `ffi_layout`): the size, the count of fields, then each field's tag,
+    /// aux, offset and slot in the record, which keeps its fields by name.
+    pub fn runtime_row(&self) -> Vec<u64> {
+        let mut names: Vec<&str> = self.fields.iter().map(|(n, _)| n.as_str()).collect();
+        names.sort_unstable();
+        let mut row = vec![u64::from(self.size), self.fields.len() as u64];
+        for ((name, enc), &off) in self.fields.iter().zip(&self.offsets) {
+            let (tag, aux) = crate::decode_tag_operand(*enc);
+            let slot = names.binary_search(&name.as_str()).expect("a field of the struct");
+            row.extend([u64::from(tag), u64::from(aux), u64::from(off), slot as u64]);
+        }
+        row
+    }
+}
+
 fn align_up(n: u32, align: u32) -> u32 {
     if align <= 1 {
         n
