@@ -440,8 +440,11 @@ jobs:
       - name: Clippy (wasm32-wasip1)
         run: cargo clippy --target wasm32-wasip1 -p coil -- -D warnings
 
+      # With the runtime compiled in it, as a release ships it.
       - name: Build coil.wasm
-        run: cargo build --release --target wasm32-wasip1 -p coil
+        run: |
+          cargo build --release --target wasm32-wasip1 -p coil
+          scripts/wasm/embed_runtime.sh target/wasm32-wasip1/release/coil.wasm
 
       # `coil dissect` runs in process on wasm (no coil-dissect to re-exec);
       # the playground's Inspect panel depends on it.

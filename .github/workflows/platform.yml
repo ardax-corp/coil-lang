@@ -382,9 +382,15 @@ jobs:
         with:
           shared-key: release-binaries-wasm32-wasip1
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # With the runtime compiled in it, as in every other `coil`.
       - name: Build coil.wasm
         run: |
           cargo build --release --target wasm32-wasip1 -p coil
+          scripts/wasm/embed_runtime.sh target/wasm32-wasip1/release/coil.wasm
           mkdir -p dist
           cp target/wasm32-wasip1/release/coil.wasm dist/coil-wasm32-wasip1.wasm
 
