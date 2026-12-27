@@ -1768,6 +1768,9 @@ fn package_wasm(
     if threads && linked {
         fail_and_exit(pipeline, ErrorCode::IoError, format!("C libraries cannot be linked into a `--target {triple}` program yet (#3519): package it for wasm32-wasip1"));
     }
+    if emscripten && linked && crate::package_wasm::shares_memory(&runner_bytes) {
+        fail_and_exit(pipeline, ErrorCode::IoError, format!("C libraries cannot be linked into a `--target {triple} --threads` program yet (#3519): leave out `--threads`"));
+    }
     let mut c_functions: Vec<(String, String)> = Vec::new();
     let runner_bytes = if !linked {
         runner_bytes
@@ -1902,12 +1905,15 @@ fn write_emscripten(output: &Path, runner: &Path, script: &str, module: &[u8]) -
         return Err(format!("the Emscripten script beside `{}` does not load `{linked}`", runner.display()));
     }
     let script = script.replace(&linked, &name(&files.module));
+    // A threaded runner's script makes the shared memory the module
+    // imports (#3519): at least as large as packaging made it.
+    let script = crate::package_wasm::fit_script_memory(&script, module)?;
     let write = |p: &Path, bytes: &[u8]| fs::write(p, bytes).map_err(|e| format!("cannot write packaged output `{}`: {e}", p.display()));
     write(&files.module, module)?;
     write(&files.script, script.as_bytes())?;
     if let Some(page) = &files.page {
         let title = output.file_stem().and_then(|s| s.to_str()).unwrap_or("coil");
-        write(page, crate::package_wasm::page(title, &name(&files.script)).as_bytes())?;
+        write(page, crate::package_wasm::page(title, &name(&files.script), crate::package_wasm::shares_memory(module)).as_bytes())?;
     }
     Ok(())
 }

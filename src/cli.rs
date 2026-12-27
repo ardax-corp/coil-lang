@@ -278,6 +278,12 @@ enum RawCommand {
         /// Runner template (default: `coil-embed` beside this binary)
         #[arg(long, value_name = "PATH")]
         runner: Option<PathBuf>,
+        /// With `--target wasm32-unknown-emscripten`: the runner with threads
+        /// (web workers), from the kit's `coil-embed-threads.wasm`. Its page
+        /// must be served cross-origin isolated. For WASI hosts the target
+        /// is `wasm32-wasip1-threads`
+        #[arg(long)]
+        threads: bool,
         /// Native library to embed in the native lock (repeatable):
         /// name=STEM,version=V,path=DIR[,package=P][,requires=a;b][,requires-hint=TEXT]
         #[arg(long = "ffi-native", value_name = "SPEC", value_parser = parse_ffi_native, action = clap::ArgAction::Append)]
@@ -861,6 +867,7 @@ impl RawCli {
                 include_tests,
                 output,
                 runner,
+                threads,
                 ffi_native,
                 check_native,
                 no_aot,
@@ -899,13 +906,28 @@ impl RawCli {
                 if runtime == Some(crate::package_app::RuntimeKind::Rust) {
                     warn_rust_runtime();
                 }
+                let aot = !no_aot && runner.is_none();
+                let runner = if threads {
+                    if target.os != crate::target::Os::Emscripten {
+                        return Err(format!("`--threads` is for `--target {}`; for WASI hosts with threads the target is `wasm32-wasip1-threads`", crate::package_wasm::EMSCRIPTEN));
+                    }
+                    if runtime.is_some() {
+                        return Err("`--threads` packages the wasm runner: leave out `--runtime`".into());
+                    }
+                    Some(match runner {
+                        Some(r) => r,
+                        None => crate::package_wasm::find_threads_runner()?,
+                    })
+                } else {
+                    runner
+                };
                 let mut cli = CliArgs {
                     debug_level: opt.debug_level_or(debug.level(), BuildProfile::Release),
                     ..cli_from(
                         Command::Package {
                             filename,
                             output: out,
-                            link: LinkInputs { aot: !no_aot && runner.is_none(), no_aot, runtime: runtime.unwrap_or_default(), wasm_coil: wasm && runtime == Some(crate::package_app::RuntimeKind::Coil), emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, target },
+                            link: LinkInputs { aot, no_aot, runtime: runtime.unwrap_or_default(), wasm_coil: wasm && runtime == Some(crate::package_app::RuntimeKind::Coil), emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, target },
                             runner,
                             natives: ffi_native,
                             check_native,
