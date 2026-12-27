@@ -167,6 +167,8 @@ pub struct Env {
     /// (`crate::coil_rt`): no interpreter to fall back on and no parking,
     /// and an entry takes its context and words as `i64`s.
     pub coil_rt: bool,
+    /// The module runs threads on a shared memory.
+    pub threads: bool,
     /// The program's objects are the tracing collector's (`MarkSweep` on
     /// the runtime written in Coil): each body keeps the words an object
     /// may be in a frame on the shadow stack ([`crate::roots`]).
@@ -476,6 +478,9 @@ pub struct Lower<'a> {
     data: &'a mut Vec<u64>,
     /// One synchronous spill shared by the outer main's eligible sites.
     main_scratch: Option<i32>,
+    /// The headers of the loops that poll for a collector on another thread
+    /// ([`Self::still_poll`]).
+    stills: std::collections::HashSet<BlockId>,
     c: Code,
     /// The structured context: each open `block` / `loop` / `if`, innermost last.
     ctx: Vec<Frame>,
@@ -741,7 +746,8 @@ impl<'a> Lower<'a> {
                 && callees.iter().any(|c| c.func.is_none()) && explicit_collect(f))
                 .then(|| (alloc(enc::I64, &mut locals), start, finish, cancel))
         });
-        Ok(Self { reverse, env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, calls, cost: 32 + 8 * (1 + f.params.len() + locals.len()) as u32, words: ret_words(f), site_pc, pc, homes, roots, sites, data, main_scratch: None, c: Code::default(), ctx: Vec::new(), park, park_site: None, locals, maps: None })
+        let stills = if env.threads { compiler::native_mir::long_headers(f).into_iter().collect() } else { Default::default() };
+        Ok(Self { stills, reverse, env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, calls, cost: 32 + 8 * (1 + f.params.len() + locals.len()) as u32, words: ret_words(f), site_pc, pc, homes, roots, sites, data, main_scratch: None, c: Code::default(), ctx: Vec::new(), park, park_site: None, locals, maps: None })
     }
 
     fn l(&self, v: ValueId) -> u32 {
@@ -1556,6 +1562,9 @@ impl<'a> Lower<'a> {
         self.dispatch(x)?;
         let f = self.f;
         let blk = &f.blocks[x];
+        if self.stills.contains(&blk.id) {
+            self.still_poll();
+        }
         // A `may_release` op's poll, owed until the count bookkeeping after
         // it is done ([`MirInst::defers_release_poll`]): a `drop` its release
         // left due runs where the last owner went (#3524, #3536, #3658).
@@ -1696,6 +1705,17 @@ impl<'a> Lower<'a> {
         self.ctx.pop();
         self.c.end();
         Ok(())
+    }
+
+    /// At the header of a long loop: while a collector on another thread
+    /// waits (`coil_rt::ask_still` marks every context), stand still for it.
+    fn still_poll(&mut self) {
+        self.ctx();
+        self.c.i32_const(self.env.ctx_gc_due as i32).i32_add().atomic(enc::ATOMIC_LOAD64, 3);
+        self.c.i64_eqz().i32_eqz().if_();
+        self.ctx();
+        self.call_helper("coil_native_still");
+        self.c.end();
     }
 
     /// After an op that may let go of an object's last owner: when the
@@ -2380,7 +2400,7 @@ impl<'a> Lower<'a> {
                 if matches!(
                     (*native_id, args.len()),
                     (common::NUM_SQRT_ID | common::NUM_WRAPPING_NEG_ID, 1)
-                        | (common::NUM_WRAPPING_ADD_ID | common::NUM_WRAPPING_SUB_ID | common::NUM_WRAPPING_MUL_ID, 2)
+                        | (common::NUM_WRAPPING_ADD_ID | common::NUM_WRAPPING_SUB_ID | common::NUM_WRAPPING_MUL_ID | common::NUM_MUL_FITS_ID, 2)
                 ) =>
             {
                 match *native_id {
@@ -2392,6 +2412,10 @@ impl<'a> Lower<'a> {
                         self.c.i64_const(0);
                         self.get(args[0]);
                         self.c.raw(enc::I64_SUB);
+                    }
+                    common::NUM_MUL_FITS_ID => {
+                        let (a, b) = (self.l(args[0]), self.l(args[1]));
+                        self.c.mul_fits(a, b);
                     }
                     id => {
                         self.get(args[0]);
@@ -2469,6 +2493,17 @@ impl<'a> Lower<'a> {
                     common::MEM_LOAD64_ID => {
                         addr(self);
                         self.c.i64_load_unaligned(0);
+                    }
+                    common::MEM_CAS64_ID if self.env.threads => {
+                        addr(self);
+                        self.get(args[1]);
+                        self.get(args[2]);
+                        self.c.atomic(enc::ATOMIC_CAS64, 3);
+                    }
+                    common::MEM_FETCH_ADD64_ID if self.env.threads => {
+                        addr(self);
+                        self.get(args[1]);
+                        self.c.atomic(enc::ATOMIC_ADD64, 3);
                     }
                     common::MEM_CAS64_ID => {
                         addr(self);

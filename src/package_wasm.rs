@@ -272,27 +272,26 @@ pub fn link_c(libraries: &[PathBuf], args: &[String], names: &[String]) -> Resul
 /// module a program on the runtime written in Coil is added to
 /// (scripts/wasm/web_base.c) with the script that loads it, and the same as
 /// an object for emcc to link with a program's C libraries.
-const WEB_MODULE: &str = "coil-web.wasm";
-const WEB_SCRIPT: &str = "coil-web.js";
-const WEB_OBJECT: &str = "coil-web.o";
-const WEB_FLAGS: &str = "coil-web-flags.txt";
+const WEB_BASE: [&str; 4] = ["coil-web.wasm", "coil-web.js", "coil-web.o", "coil-web-flags.txt"];
+const WEB_THREADS_BASE: [&str; 4] = ["coil-web-threads.wasm", "coil-web-threads.js", "coil-web-threads.o", "coil-web-threads-flags.txt"];
 
 /// The module for a program on the runtime written in Coil on Emscripten,
 /// and its script: the kit's, or one emcc links with `libraries`
 /// (`--link-static` paths, then `--link-arg`s) that exports each of
 /// `symbols`, the C functions the program calls.
-pub fn web_module(libraries: &[PathBuf], args: &[String], symbols: &[String]) -> Result<(Vec<u8>, String), String> {
+pub fn web_module(threads: bool, libraries: &[PathBuf], args: &[String], symbols: &[String]) -> Result<(Vec<u8>, String), String> {
+    let [module, script, object, flags] = if threads { WEB_THREADS_BASE } else { WEB_BASE };
     let plain = libraries.is_empty() && args.is_empty() && symbols.is_empty();
-    let needed: &[&str] = if plain { &[WEB_MODULE, WEB_SCRIPT] } else { &[WEB_OBJECT, WEB_FLAGS] };
+    let needed: &[&str] = if plain { &[module, script] } else { &[object, flags] };
     let Some(dir) = kit_dirs(EMSCRIPTEN).into_iter().find(|d| needed.iter().all(|f| d.join(f).is_file())) else {
         return Err(format!("`{}` and `{}` of the {EMSCRIPTEN} kit (a coil release's kit has them; from sources, run scripts/wasm/build_web_base.sh)", needed[0], needed[1]));
     };
     if !plain {
-        return emcc_link(&dir, WEB_FLAGS, &[WEB_OBJECT], libraries, args, symbols);
+        return emcc_link(&dir, flags, &[object], libraries, args, symbols);
     }
     let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("cannot read `{}`: {e}", dir.join(name).display()));
-    let script = String::from_utf8(read(WEB_SCRIPT)?).map_err(|_| format!("`{}` is not UTF-8", dir.join(WEB_SCRIPT).display()))?;
-    Ok((read(WEB_MODULE)?, script))
+    let text = String::from_utf8(read(script)?).map_err(|_| format!("`{}` is not UTF-8", dir.join(script).display()))?;
+    Ok((read(module)?, text))
 }
 
 /// What `scripts/wasm/build_runner_object.py --triple

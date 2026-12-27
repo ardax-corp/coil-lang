@@ -24,6 +24,8 @@ mod enc;
 mod exports;
 #[cfg(not(target_family = "wasm"))]
 mod externs;
+#[cfg(not(target_family = "wasm"))]
+mod hooks;
 #[cfg(target_family = "wasm")]
 pub mod loader;
 mod module;
@@ -505,6 +507,7 @@ fn env_from_abi(abi: &[u32], helpers: HashMap<&'static str, u32>, direct: HashMa
         collect_pair: None,
         chain: None,
         coil_rt: false,
+        threads: false,
         traces: false,
         used: Default::default(),
         hosts: Default::default(),

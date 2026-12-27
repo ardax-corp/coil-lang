@@ -17,6 +17,7 @@
 //! missing: nothing falls back to the interpreter, which the module does
 //! not have.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use compiler::native_mir::{BlockId, Label, MirBinOp, MirCmpOp, MirConst, MirFunc, MirInst, MirTy, MirUnaryOp, NativeBody, Terminator, ValueId};
@@ -24,6 +25,7 @@ use machine::native::NativeSite;
 
 use crate::cfg::{self, Cfg};
 use crate::enc::{self, Code, uleb};
+use crate::hooks;
 use crate::roots::{self, Slots};
 use crate::ccall;
 use crate::externs::{self, Call};
@@ -46,6 +48,13 @@ const STATE_BYTES: usize = 4096;
 
 /// Where that memory ends (`WS_END`).
 const STATE_END: u32 = 408;
+
+/// Whether the data was copied to its place (threads), in the state of the
+/// module's first thread.
+const DATA_IN: u32 = 504;
+
+/// A thread's block (rt.coil's `WS_THREAD`).
+const THREAD_BLOCK: i32 = 1048560;
 
 /// What `coil-native` keeps of the runtime's state, which this module
 /// fills as `main` does there (`define_coil_main`).
@@ -100,6 +109,9 @@ pub struct Input<'a> {
     pub structs: &'a [common::CStructLayout],
     /// The C the program links, if any.
     pub c: Option<C<'a>>,
+    /// Threads: instances of the module on a memory they share (WASI's
+    /// `thread-spawn`, or Emscripten's pthreads).
+    pub threads: bool,
     pub layout: RtLayout,
 }
 
@@ -177,6 +189,7 @@ const WASI_PREFIX: &str = "coil_wasi_";
 fn helper_list() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     use enc::{I32 as P, I64 as W};
     let mut out: Vec<(&'static str, Vec<u8>, Vec<u8>)> = emit::HELPERS.iter().map(|&(n, p, r)| (n, p.to_vec(), r.to_vec())).collect();
+    out.push(("coil_native_still", vec![P], vec![]));
     out.push(("coil_native_ffi", vec![P, W, W, P, W], vec![W]));
     out.push((emit::WIDE_PUSH, vec![P, W, P, W], vec![W]));
     out.push((emit::WIDE_INDEX, vec![P, W, W, W, P], vec![W]));
@@ -293,9 +306,6 @@ impl Types {
 /// Build the module, or say what it lacks.
 pub fn build(input: &Input) -> Result<Output, String> {
     let mut gaps: BTreeSet<String> = BTreeSet::new();
-    if input.custom_strategy {
-        gaps.insert("a memory strategy of the program's own".to_string());
-    }
     // Each `defer` pad a body of its own, after the program's: the
     // runtime calls it through the table (`coil_rt::defer`).
     let mut all: Vec<NativeBody> = input.program.to_vec();
@@ -319,8 +329,13 @@ pub fn build(input: &Input) -> Result<Output, String> {
             next_pc += 1;
         }
     }
-    let runtime: HashMap<&str, usize> = input.runtime.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
-    let rt_label: HashMap<Label, usize> = input.runtime.iter().enumerate().filter_map(|(i, b)| Some((b.entry?, i))).collect();
+    // The strategy's own hooks are bodies of the runtime's.
+    let bodies: Cow<[NativeBody]> = match input.custom_strategy {
+        true => input.runtime.iter().cloned().chain(hooks::bodies(input.program)).collect(),
+        false => input.runtime.into(),
+    };
+    let runtime: HashMap<&str, usize> = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    let rt_label: HashMap<Label, usize> = bodies.iter().enumerate().filter_map(|(i, b)| Some((b.entry?, i))).collect();
 
     // The C module's functions, types, table and memory come first.
     let c_module = input.c.as_ref().map(|c| Runner::parse(c.module)).transpose()?;
@@ -333,11 +348,23 @@ pub fn build(input: &Input) -> Result<Output, String> {
             .map(|(name, ..)| m.imports.iter().find(|(from, n, _)| from == "wasi_snapshot_preview1" && n == name).map(|i| i.2).ok_or_else(|| format!("the linked C library does not import WASI's `{name}`")))
             .collect::<Result<_, _>>()?,
     };
-    let first = c_module.as_ref().map_or(WASI.len() as u32, Runner::next_func);
+    // What starts a thread, and sleeps and wakes on a word.
+    let threads = match &c_module {
+        _ if !input.threads => None,
+        None => Some(ThreadOps { spawn: WASI.len() as u32, wait: None, notify: None }),
+        Some(m) if web => {
+            let f = |name: &str| m.func(name).map(|f| f.0);
+            Some(ThreadOps { spawn: f("coil_web_spawn")?, wait: Some(f("coil_web_wait")?), notify: Some(f("coil_web_notify")?) })
+        }
+        Some(_) => return Err("C with threads (package it for wasm32-wasip1)".to_string()),
+    };
+    let first = c_module.as_ref().map_or(WASI.len() as u32 + u32::from(threads.is_some()), Runner::next_func);
     let (sp, depth) = match &c_module {
         None => (0, 1),
         Some(m) => (m.global("__stack_pointer")?, m.n_globals),
     };
+    // With threads: the running one's block (`coil_wasm_state`).
+    let own_state = depth + 1;
     let data_base = c_module.as_ref().map_or(STACK_TOP, |m| (m.memory_pages * 65536) as u32);
     let table_base = c_module.as_ref().map_or(1, Runner::table_base);
 
@@ -382,8 +409,14 @@ pub fn build(input: &Input) -> Result<Output, String> {
     let mut env = env_from_abi(&abi, helper_idx.clone(), HashMap::new(), Globals { custom_strategy: input.custom_strategy, fold_mul, depth, sp, data_at: data_base })?;
     env.externs = c_calls.iter().enumerate().map(|(k, (sig, _))| (sig.clone(), first_call + k as u32)).collect();
     env.coil_rt = true;
+    env.threads = input.threads;
     let traces = input.memory.traces();
     env.traces = traces;
+    let blocks: Blocks = match traces {
+        true => &common::RUNTIME_TRACE_ALLOC,
+        false if runtime.contains_key("coil_rt::hook_alloc_bytes") => &common::RUNTIME_EMBED_ALLOC,
+        false => &[],
+    };
     let l = lower_all(&mut env, program, &pcs);
     for (b, why) in program.iter().zip(&l.refused) {
         if let Some(why) = why {
@@ -425,12 +458,9 @@ pub fn build(input: &Input) -> Result<Output, String> {
             // Tasks park their frames (`wasm_task_run`).
             // Threads run one after another where they are waited for
             // (`wasi_start`).
-            Some(i) if body != Some("coil_rt::host_signal") => {
+            Some(i) => {
                 families.entry(i).or_default().push(id);
                 roots.push(i);
-            }
-            Some(_) => {
-                gaps.insert(format!("host native `{name}` (signals are not on the Coil runtime for wasm)"));
             }
             None => {
                 gaps.insert(format!("host native `{name}`"));
@@ -490,6 +520,8 @@ pub fn build(input: &Input) -> Result<Output, String> {
             roots.extend(named(b, &mut gaps));
         }
     }
+    let thread_main = threads.as_ref().and_then(|_| named("coil_rt::wasm_thread", &mut gaps));
+    roots.extend(thread_main);
 
     // The bodies reached, through calls, the C functions the wasi block
     // stands in for, and the bodies whose address is taken.
@@ -504,15 +536,15 @@ pub fn build(input: &Input) -> Result<Output, String> {
         }
         from.insert(i, parent);
         reached.push(i);
-        if c_module.is_some() && externs::C_BODIES.contains(&input.runtime[i].name.as_str()) {
+        if c_module.is_some() && externs::C_BODIES.contains(&bodies[i].name.as_str()) {
             continue;
         }
-        let f = &input.runtime[i].mir;
+        let f = &bodies[i].mir;
         let path = || {
-            let mut p = vec![input.runtime[i].name.as_str()];
+            let mut p = vec![bodies[i].name.as_str()];
             let mut at = parent;
             while at != usize::MAX && p.len() < 32 {
-                p.push(input.runtime[at].name.as_str());
+                p.push(bodies[at].name.as_str());
                 at = from.get(&at).copied().unwrap_or(usize::MAX);
             }
             p.join(" <- ")
@@ -525,7 +557,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
                         gaps.insert(format!("`{}` calls outside the runtime", f.name));
                     }
                 },
-                MirInst::ExternCall { sig, .. } => match extern_kind(&f.name, &sig.symbol, &runtime, traces) {
+                MirInst::ExternCall { sig, .. } => match extern_kind(&bodies[i].name, &sig.symbol, &runtime, blocks) {
                     Extern::Shim(j) => stack.push((j, i)),
                     Extern::Code(name) => match runtime.get(format!("coil_rt::{name}").as_str()) {
                         Some(&j) => {
@@ -583,7 +615,15 @@ pub fn build(input: &Input) -> Result<Output, String> {
     // declaration has other types, and a C function per callback.
     let mut adapters: Vec<(FuncType, Vec<u8>)> = Vec::new();
     let mut linked: Vec<(&str, &str, u32)> = Vec::new();
-    let extra = host_func + host_side.count(input) + if web { 2 } else { 0 };
+    // With threads a function that runs one, and WASI's start function,
+    // which copies the data in.
+    let extra = host_func
+        + host_side.count(input)
+        + match (web, input.threads) {
+            (true, threads) => 2 + u32::from(threads),
+            (false, true) => 2,
+            (false, false) => 0,
+        };
     for (stem, symbol) in input.c.iter().flat_map(|c| c.functions) {
         let m = c_module.as_ref().expect("its module");
         let (index, actual) = m.func(symbol).map_err(|_| format!("the C function `{symbol}` of `{stem}` is not in the linked module (is it in the library `--link-static` names?)"))?;
@@ -600,6 +640,11 @@ pub fn build(input: &Input) -> Result<Output, String> {
     }
     // Slot 0 holds no function: a call would trap.
     linked.extend(input.c.iter().flat_map(|c| c.uncalled).map(|(stem, symbol)| (stem.as_str(), symbol.as_str(), 0)));
+    // Emscripten's C library calls it through the table.
+    let thread_slot = (web && input.threads).then(|| {
+        elems.push(host_func + host_side.own() + 2);
+        table_base + elems.len() as u32 - 1
+    });
     let mut thunks_of: Vec<(u32, u32, u32)> = Vec::new();
     for &aux in &callbacks {
         for pc in callback_functions(program, &pcs, aux) {
@@ -650,7 +695,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
     let exports = d.zeros(8, 8);
     let messages = d.text_table(common::RUNTIME_TEXTS.iter().map(|(_, t)| Some(*t)));
     // `pow`'s tables, when a body reached reads them.
-    let calls = |i: &usize, name: &str| input.runtime[*i].mir.blocks.iter().flat_map(|b| &b.insts).any(|x| matches!(x, MirInst::ExternCall { sig, .. } if sig.symbol == name));
+    let calls = |i: &usize, name: &str| bodies[*i].mir.blocks.iter().flat_map(|b| &b.insts).any(|x| matches!(x, MirInst::ExternCall { sig, .. } if sig.symbol == name));
     let pow = match reached.iter().any(|i| calls(i, "coil_wasm_pow_tables")) {
         true => d.put(8, &crate::pow_data::POW_TABLES.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()),
         false => 0,
@@ -788,13 +833,14 @@ pub fn build(input: &Input) -> Result<Output, String> {
 
     // The runtime's bodies.
     let mut types = Types { base: c_module.as_ref().map_or(0, |m| m.types.len() as u32), list: Vec::new() };
+    let spawn_type = types.of(vec![enc::I32], vec![enc::I32]);
     let wasi_types: Vec<u32> = WASI.iter().map(|&(_, p, errno)| types.of(p.to_vec(), if errno { vec![enc::I32] } else { vec![] })).collect();
     let addrs = Addrs { global, state, environ, exports, messages, pow, ctx };
-    let calls_out = calls_out(input.runtime, &reached, &runtime, &rt_label, traces);
-    let rt_env = RtEnv { runtime_idx: &runtime, rt_label: &rt_label, rt_func: &rt_func, code_index: &code_index, addrs, hash_func, umulh_func, sp, wasi: &wasi_func, depth: env.depth, park: env.park, traces, calls_out: &calls_out };
+    let calls_out = calls_out(&bodies, &reached, &runtime, &rt_label, blocks);
+    let rt_env = RtEnv { runtime_idx: &runtime, rt_label: &rt_label, rt_func: &rt_func, code_index: &code_index, addrs, hash_func, umulh_func, sp, wasi: &wasi_func, depth: env.depth, park: env.park, traces, blocks, calls_out: &calls_out, threads, own_state, thread_slot };
     let mut rt_code: Vec<(u32, Vec<u8>)> = Vec::new();
     for &i in &reached {
-        let b = &input.runtime[i];
+        let b = &bodies[i];
         if let Some(m) = &c_module
             && let Some(code) = externs::own_body(&b.name, &|s| m.func(s).ok().map(|f| f.0))
         {
@@ -844,9 +890,9 @@ pub fn build(input: &Input) -> Result<Output, String> {
             }
             _ => match thunks.get(name) {
                 Some(&i) => {
-                    let n = input.runtime[i].mir.params.len();
+                    let n = bodies[i].mir.params.len();
                     if n != params.len() {
-                        return Err(format!("helper `{name}` takes {} words, its body `{}` {n}", params.len(), input.runtime[i].name));
+                        return Err(format!("helper `{name}` takes {} words, its body `{}` {n}", params.len(), bodies[i].name));
                     }
                     for (k, p) in params.iter().enumerate() {
                         c.local_get(k as u32);
@@ -884,6 +930,9 @@ pub fn build(input: &Input) -> Result<Output, String> {
         thunk_code.push((types.of(own.params, own.results), call.body(&around, c_ty)?));
     }
 
+    let state_reset = |c: &mut Code| {
+        c.i32_const(state as i32).global_set(own_state);
+    };
     // `_start`: the C library's setup, the runtime's, the program's start, the report of a
     // panic, what is owed at the end, and the exit.
     let mut c = Code::default();
@@ -961,14 +1010,65 @@ pub fn build(input: &Input) -> Result<Output, String> {
         _ => None,
     };
     let mut host_functions = host_side.functions(ctx, &rt_func, flush);
+    let runs = d.runs();
+    let copy_in = |c: &mut Code, first: u32| {
+        for (k, &(s, e)) in runs.iter().enumerate() {
+            let segment = first + k as u32;
+            c.i32_const((d.base + s as u32) as i32).i32_const(0).i32_const((e - s) as i32);
+            c.fc(8);
+            uleb(&mut c.b, u64::from(segment));
+            c.raw(0).fc(9);
+            uleb(&mut c.b, u64::from(segment));
+        }
+    };
     if let (Some(m), Some(flush)) = (&c_module, flush) {
-        host_functions.extend(web_start(m, pages, start_func, flush)?);
+        let mut first = Code::default();
+        if input.threads {
+            // The page's thread is the only one that runs constructors.
+            copy_in(&mut first, m.data_segments()?);
+            state_reset(&mut first);
+        }
+        host_functions.extend(web_start(m, pages, start_func, flush, first)?);
+    }
+    if let Some(run) = thread_main {
+        // The thread of a block: on that block's stack, with the state in
+        // it. The C library's stack comes back after.
+        let mut c = Code::default();
+        let b = u32::from(!web);
+        c.global_get(sp).local_set(b + 1);
+        c.local_get(b).i32_const(THREAD_BLOCK).raw(enc::I32_ADD).i32_const(-16).raw(enc::I32_AND).global_set(sp);
+        c.local_get(b).global_set(own_state).i32_const(STACK_BUDGET).global_set(depth);
+        c.local_get(b).raw(enc::I64_EXTEND_I32_U).call(rt_func[&run]).drop_();
+        c.local_get(b + 1).global_set(sp);
+        let (name, params, results) = if web {
+            c.i32_const(0);
+            ("", vec![enc::I32], vec![enc::I32])
+        } else {
+            ("wasi_thread_start", vec![enc::I32; 2], vec![])
+        };
+        c.end();
+        let mut code = vec![1, 1, enc::I32];
+        code.extend_from_slice(&c.b);
+        let ty = FuncType { params, results };
+        host_functions.push((name.to_string(), ty, code));
+        if !web {
+            // Each instance runs this first: one copies the data in.
+            let mut c = Code::default();
+            c.i32_const((state + DATA_IN) as i32).i32_const(0).i32_const(1).atomic(enc::ATOMIC_CAS32, 2).i32_eqz().if_();
+            copy_in(&mut c, 0);
+            c.end();
+            state_reset(&mut c);
+            c.end();
+            let mut code = vec![0u8];
+            code.extend_from_slice(&c.b);
+            host_functions.push((String::new(), FuncType { params: vec![], results: vec![] }, code));
+        }
     }
     // What JavaScript calls of Emscripten's own stays.
     let keep = |n: &str| if web { !n.starts_with("coil_") && !matches!(n, "main" | WEB_MAIN | CTORS) } else { n == "memory" };
     let taken = |n: &str| n == "memory" || c_module.as_ref().is_some_and(|m| keep(n) && m.exports.contains_key(n));
     for (name, ty, code) in host_functions.into_iter().chain(program_exports(input, &pcs, ctx, host_side.export.map(|e| rt_func[&e]))?) {
-        if names.iter().any(|(n, _)| *n == name) || taken(&name) {
+        if !name.is_empty() && (names.iter().any(|(n, _)| *n == name) || taken(&name)) {
             return Err(format!("`extern fn {name}` has the name of one of the module's own exports; rename it"));
         }
         names.push((name, host_func + names.len() as u32 - 1));
@@ -985,13 +1085,13 @@ pub fn build(input: &Input) -> Result<Output, String> {
         // `main` is the start here.
         names.remove(0);
     }
+    let init = names.iter().position(|(n, _)| n.is_empty()).map(|i| names.remove(i).1).filter(|_| !web);
     let module = match &c_module {
-        None => assemble(&types, &wasi_types, &funcs, &elems, pages, &d, &names),
+        None => assemble(&types, &wasi_types, &funcs, &elems, pages, &d, &names, init.map(|f| (f, spawn_type))),
         Some(m) => {
             let funcs: Vec<(u32, Vec<u8>)> = funcs.into_iter().map(|(t, c)| (t - types.base, c)).collect();
-            let runs = d.runs();
             let data: Vec<(u32, &[u8])> = runs.iter().map(|&(s, e)| (d.base + s as u32, &d.bytes[s..e])).collect();
-            m.absorb(&Absorb { types: &types.list, funcs: &funcs, table: &elems, globals: &[STACK_BUDGET], exports: &names, data: &data, pages }, keep)?
+            m.absorb(&Absorb { types: &types.list, funcs: &funcs, table: &elems, globals: &[STACK_BUDGET, state as i32], exports: &names, data: &data, passive: input.threads, pages }, keep)?
         }
     };
     Ok(Output { module, program: compiled, runtime: reached.len() })
@@ -1014,8 +1114,12 @@ struct HostSide {
 impl HostSide {
     /// How many functions the host calls beside `_start`.
     fn count(&self, input: &Input) -> u32 {
-        let own = [self.malloc, self.free, self.release, self.ask].iter().flatten().count() + 1;
-        (own + if self.export.is_some() { input.exports.len() } else { 0 }) as u32
+        self.own() + if self.export.is_some() { input.exports.len() as u32 } else { 0 }
+    }
+
+    /// Those that are not the program's `extern fn`s ([`Self::functions`]).
+    fn own(&self) -> u32 {
+        [self.malloc, self.free, self.release, self.ask].iter().flatten().count() as u32 + 1
     }
 
     fn all(&self) -> impl Iterator<Item = usize> {
@@ -1079,8 +1183,8 @@ const WEB_MAIN: &str = "__main_argc_argv";
 /// Those two of a program added to Emscripten's module `m` with `pages` of
 /// initial memory: the constructors run once the C library's heap starts
 /// past the program's data, and `main` is `start` with its arguments.
-fn web_start(m: &Runner, pages: u64, start: u32, flush: u32) -> Result<Vec<(String, FuncType, Vec<u8>)>, String> {
-    let mut ctors = Code::default();
+/// `ctors` is what comes before all that.
+fn web_start(m: &Runner, pages: u64, start: u32, flush: u32, mut ctors: Code) -> Result<Vec<(String, FuncType, Vec<u8>)>, String> {
     let end = u32::try_from(pages * 65536).map_err(|_| "the program does not fit in wasm32's memory")?;
     ctors.i32_const(end as i32).call(m.func("coil_web_reserve")?.0).call(m.func(CTORS)?.0).end();
     let mut main = Code::default();
@@ -1222,15 +1326,19 @@ const RT_OPS: &[&str] = &[
     "coil_rt_sdiv", "coil_rt_srem", "coil_rt_udiv", "coil_rt_urem", "coil_rt_umulh", "coil_rt_fadd", "coil_rt_fsub", "coil_rt_fmul", "coil_rt_fdiv", "coil_rt_fneg", "coil_rt_fcmp", "coil_rt_i2f",
     "coil_rt_f2i", "coil_rt_round32", "coil_rt_widen32", "coil_rt_narrow32", "coil_rt_hash_bytes", "coil_rt_global", "coil_rt_environ", "coil_rt_exports", "coil_rt_messages",
     "coil_wasm_grow", "coil_wasm_pages", "coil_wasm_copy", "coil_wasm_fill", "coil_wasm_state", "coil_wasm_trap",
-    "coil_wasm_park_at", "coil_wasm_pow_tables", "coil_wasm_sp",
+    "coil_wasm_park_at", "coil_wasm_pow_tables", "coil_wasm_sp", "coil_wasm_shared", "coil_wasm_wait", "coil_wasm_notify", "coil_wasm_spawn",
 ];
 
-/// What the C function `symbol` is to runtime body `of`. In a program that
-/// `traces`, C's allocator is the collector's, whose blocks it reads
-/// ([`common::RUNTIME_TRACE_ALLOC`]), but for the bodies that call C's own.
-fn extern_kind(of: &str, symbol: &str, runtime: &HashMap<&str, usize>, traces: bool) -> Extern {
-    if traces
-        && let Some((_, body)) = common::RUNTIME_TRACE_ALLOC.iter().find(|(s, _)| *s == symbol)
+/// The runtime's bodies in place of C's allocator, where the runtime's own
+/// blocks are not C's: the tracing collector reads them
+/// ([`common::RUNTIME_TRACE_ALLOC`]), and a strategy with byte hooks makes
+/// them ([`common::RUNTIME_EMBED_ALLOC`]).
+type Blocks = &'static [(&'static str, &'static str)];
+
+/// What the C function `symbol` is to runtime body `of`, which takes its
+/// `blocks` there, unless it is one that calls C's own allocator.
+fn extern_kind(of: &str, symbol: &str, runtime: &HashMap<&str, usize>, blocks: Blocks) -> Extern {
+    if let Some((_, body)) = blocks.iter().find(|(s, _)| *s == symbol)
         && !["coil_rt::clib_", "coil_rt::host_alloc_"].iter().any(|p| of.starts_with(p))
         && !common::RUNTIME_EMBED_ALLOC.iter().any(|(_, body)| *body == of)
     {
@@ -1238,6 +1346,9 @@ fn extern_kind(of: &str, symbol: &str, runtime: &HashMap<&str, usize>, traces: b
             Some(&i) => Extern::Shim(i),
             None => Extern::Missing,
         };
+    }
+    if let Some(body) = hooks::body_of(symbol) {
+        return runtime.get(body.as_str()).map_or(Extern::Missing, |&i| Extern::Shim(i));
     }
     if let Some(name) = symbol.strip_prefix(WASI_PREFIX) {
         return match WASI.iter().position(|(n, ..)| *n == name) {
@@ -1277,6 +1388,16 @@ struct Addrs {
     ctx: u32,
 }
 
+/// The functions a threaded module calls to start a thread, and to sleep
+/// and wake on a word where the instructions do not do (a page's thread may
+/// not sleep).
+#[derive(Clone, Copy)]
+struct ThreadOps {
+    spawn: u32,
+    wait: Option<u32>,
+    notify: Option<u32>,
+}
+
 /// What lowering a runtime body needs of the module.
 struct RtEnv<'a> {
     runtime_idx: &'a HashMap<&'a str, usize>,
@@ -1295,8 +1416,15 @@ struct RtEnv<'a> {
     park: [u32; 7],
     /// The program's strategy is the tracing collector ([`crate::roots`]).
     traces: bool,
+    blocks: Blocks,
     /// The bodies the program's code may run under ([`calls_out`]).
     calls_out: &'a HashSet<usize>,
+    threads: Option<ThreadOps>,
+    /// The global with the running thread's block.
+    own_state: u32,
+    /// The table's index of the function that runs a thread, for a C
+    /// library that calls it.
+    thread_slot: Option<u32>,
 }
 
 /// The runtime's bodies the program's code may run under, by index: the
@@ -1304,13 +1432,13 @@ struct RtEnv<'a> {
 /// task's or a thread's body, the collector), and those that call one of
 /// them. So recursion may go through them, and a collection may find them
 /// on the stack.
-fn calls_out(bodies: &[NativeBody], reached: &[usize], runtime: &HashMap<&str, usize>, rt_label: &HashMap<Label, usize>, traces: bool) -> HashSet<usize> {
+fn calls_out(bodies: &[NativeBody], reached: &[usize], runtime: &HashMap<&str, usize>, rt_label: &HashMap<Label, usize>, blocks: Blocks) -> HashSet<usize> {
     let mut out: HashSet<usize> = HashSet::new();
     loop {
         let n = out.len();
         for &i in reached {
             let f = &bodies[i].mir;
-            if !out.contains(&i) && f.blocks.iter().flat_map(|b| &b.insts).any(|x| may_call_out(f, x, runtime, rt_label, traces, &out)) {
+            if !out.contains(&i) && f.blocks.iter().flat_map(|b| &b.insts).any(|x| may_call_out(f, x, runtime, rt_label, blocks, &out)) {
                 out.insert(i);
             }
         }
@@ -1322,11 +1450,11 @@ fn calls_out(bodies: &[NativeBody], reached: &[usize], runtime: &HashMap<&str, u
 
 /// Whether the program's code may run under op `i` of runtime body `f`,
 /// `known` the bodies found so far it may ([`calls_out`]).
-fn may_call_out(f: &MirFunc, i: &MirInst, runtime: &HashMap<&str, usize>, rt_label: &HashMap<Label, usize>, traces: bool, known: &HashSet<usize>) -> bool {
+fn may_call_out(f: &MirFunc, i: &MirInst, runtime: &HashMap<&str, usize>, rt_label: &HashMap<Label, usize>, blocks: Blocks, known: &HashSet<usize>) -> bool {
     let body = |name: &str| runtime.get(name).is_some_and(|j| known.contains(j));
     match i {
         MirInst::Call { target, .. } => rt_label.get(target).is_some_and(|j| known.contains(j)),
-        MirInst::ExternCall { sig, .. } => match extern_kind(&f.name, &sig.symbol, runtime, traces) {
+        MirInst::ExternCall { sig, .. } => match extern_kind(&f.name, &sig.symbol, runtime, blocks) {
             Extern::Shim(j) => known.contains(&j),
             Extern::Own => sig.symbol.starts_with("coil_rt_call"),
             _ => false,
@@ -1406,7 +1534,7 @@ impl<'a> RtLower<'a> {
             }
         }
         let roots = match env.traces {
-            true => Slots::of_runtime(f, &pos_of, |i| may_call_out(f, i, env.runtime_idx, env.rt_label, true, env.calls_out)),
+            true => Slots::of_runtime(f, &pos_of, |i| may_call_out(f, i, env.runtime_idx, env.rt_label, env.blocks, env.calls_out)),
             false => None,
         };
         let cost = env.calls_out.contains(&body).then_some(32 + 8 * (1 + t0 as i32 + 2));
@@ -1729,17 +1857,8 @@ impl<'a> RtLower<'a> {
                 self.c.raw(enc::I64_SUB);
             }
             c::NUM_MUL_FITS_ID => {
-                // a == 0, or (not -1 * MIN) and a * b / a == b.
                 let (a, b) = (self.l(args[0]), self.l(args[1]));
-                self.c.local_get(a).i64_eqz().if_with(enc::I64);
-                self.c.i64_const(1);
-                self.c.else_();
-                self.c.local_get(a).i64_const(-1).raw(enc::I64_EQ);
-                self.c.local_get(b).i64_const(i64::MIN).raw(enc::I64_EQ).raw(enc::I32_AND).if_with(enc::I64);
-                self.c.i64_const(0);
-                self.c.else_();
-                self.c.local_get(a).local_get(b).raw(enc::I64_MUL).local_get(a).raw(I64_DIV_S).local_get(b).raw(enc::I64_EQ).raw(enc::I64_EXTEND_I32_U);
-                self.c.end().end();
+                self.c.mul_fits(a, b);
             }
             c::MEM_COUNTERS_ID | c::MEM_BUMPS_ID => {
                 let at = if id == c::MEM_COUNTERS_ID { machine::native::NATIVE_CTX_ALLOC_COUNTS } else { machine::native::NATIVE_CTX_ALLOC_BUMPS };
@@ -1775,6 +1894,17 @@ impl<'a> RtLower<'a> {
                 }
                 self.c.call(f).drop_();
                 unit(self);
+            }
+            c::MEM_CAS64_ID if self.env.threads.is_some() => {
+                self.addr(args[0]);
+                self.get(args[1]);
+                self.get(args[2]);
+                self.c.atomic(enc::ATOMIC_CAS64, 3);
+            }
+            c::MEM_FETCH_ADD64_ID if self.env.threads.is_some() => {
+                self.addr(args[0]);
+                self.get(args[1]);
+                self.c.atomic(enc::ATOMIC_ADD64, 3);
             }
             c::MEM_CAS64_ID => {
                 // One thread: load, compare, store.
@@ -1834,7 +1964,7 @@ impl<'a> RtLower<'a> {
                 this.get(*v);
             }
         };
-        match extern_kind(&self.f.name, sym, self.env.runtime_idx, self.env.traces) {
+        match extern_kind(&self.f.name, sym, self.env.runtime_idx, self.env.blocks) {
             Extern::Shim(i) => {
                 push_args(self);
                 let f = *self.env.rt_func.get(&i).ok_or("a shim that is not reached")?;
@@ -1879,7 +2009,41 @@ impl<'a> RtLower<'a> {
                 "coil_rt_messages" => {
                     self.c.i64_const(i64::from(a.messages));
                 }
-                "coil_wasm_state" => {
+                "coil_wasm_state" if self.env.threads.is_some() => {
+                    self.c.global_get(self.env.own_state).raw(enc::I64_EXTEND_I32_U);
+                }
+                "coil_wasm_wait" => {
+                    let ops = self.env.threads.ok_or("a sleep in a module without threads")?;
+                    self.addr(args[0]);
+                    self.addr(args[1]);
+                    self.get(args[2]);
+                    match ops.wait {
+                        Some(f) => self.c.call(f),
+                        None => self.c.atomic(enc::ATOMIC_WAIT32, 2),
+                    };
+                    self.c.raw(enc::I64_EXTEND_I32_U);
+                }
+                "coil_wasm_notify" => {
+                    let ops = self.env.threads.ok_or("a wake in a module without threads")?;
+                    self.addr(args[0]);
+                    self.addr(args[1]);
+                    match ops.notify {
+                        Some(f) => self.c.call(f),
+                        None => self.c.atomic(enc::ATOMIC_NOTIFY, 2),
+                    };
+                    self.c.raw(enc::I64_EXTEND_I32_U);
+                }
+                "coil_wasm_spawn" => {
+                    // 0 when it started: WASI's gives its number, or less
+                    // than 0.
+                    let ops = self.env.threads.ok_or("a thread in a module without threads")?;
+                    if let Some(slot) = self.env.thread_slot {
+                        self.c.i32_const(slot as i32);
+                    }
+                    self.addr(args[0]);
+                    self.c.call(ops.spawn).i32_const(0).raw(enc::I32_LT_S).raw(enc::I64_EXTEND_I32_U);
+                }
+                "coil_wasm_state" | "coil_wasm_shared" => {
                     self.c.i64_const(i64::from(a.state));
                 }
                 "coil_wasm_pages" => {
@@ -2103,8 +2267,12 @@ fn umulh_body() -> Vec<u8> {
 
 /// The module: WASI imports, functions, the table, memory, the stack
 /// pointer and budget, `memory` and `names` exported, the entries, the code
-/// and the data.
-fn assemble(types: &Types, wasi_types: &[u32], funcs: &[(u32, Vec<u8>)], elems: &[u32], pages: u64, d: &Data, names: &[(String, u32)]) -> Vec<u8> {
+/// and the data. With threads (`threads`: the start function, which copies
+/// the data in, and the type of WASI's `thread-spawn`) the memory is shared:
+/// the host gives it to each instance, and each has its own of the globals,
+/// the last its thread's state.
+#[allow(clippy::too_many_arguments)]
+fn assemble(types: &Types, wasi_types: &[u32], funcs: &[(u32, Vec<u8>)], elems: &[u32], pages: u64, d: &Data, names: &[(String, u32)], threads: Option<(u32, u32)>) -> Vec<u8> {
     let name = |b: &mut Vec<u8>, s: &str| {
         uleb(b, s.len() as u64);
         b.extend_from_slice(s.as_bytes());
@@ -2121,12 +2289,24 @@ fn assemble(types: &Types, wasi_types: &[u32], funcs: &[(u32, Vec<u8>)], elems: 
     }
     enc::section(&mut out, 1, &b);
     let mut b = Vec::new();
-    uleb(&mut b, WASI.len() as u64);
+    uleb(&mut b, WASI.len() as u64 + if threads.is_some() { 2 } else { 0 });
     for (&(n, ..), &t) in WASI.iter().zip(wasi_types) {
         name(&mut b, "wasi_snapshot_preview1");
         name(&mut b, n);
         b.push(0x00);
         uleb(&mut b, u64::from(t));
+    }
+    if let Some((_, spawn)) = threads {
+        name(&mut b, "wasi");
+        name(&mut b, "thread-spawn");
+        b.push(0x00);
+        uleb(&mut b, u64::from(spawn));
+        name(&mut b, "env");
+        name(&mut b, "memory");
+        // Shared, with the most wasm32 has as its limit.
+        b.extend_from_slice(&[0x02, 0x03]);
+        uleb(&mut b, pages);
+        uleb(&mut b, 65536);
     }
     enc::section(&mut out, 2, &b);
     let mut b = Vec::new();
@@ -2139,14 +2319,19 @@ fn assemble(types: &Types, wasi_types: &[u32], funcs: &[(u32, Vec<u8>)], elems: 
     let mut b = vec![1, 0x70, 0x00];
     uleb(&mut b, elems.len() as u64 + 1);
     enc::section(&mut out, 4, &b);
-    let mut b = vec![1, 0x00];
-    uleb(&mut b, pages);
-    enc::section(&mut out, 5, &b);
-    let mut b = vec![2, enc::I32, 1, 0x41];
+    if threads.is_none() {
+        let mut b = vec![1, 0x00];
+        uleb(&mut b, pages);
+        enc::section(&mut out, 5, &b);
+    }
+    let mut b = vec![if threads.is_some() { 3 } else { 2 }, enc::I32, 1, 0x41];
     enc::sleb(&mut b, i64::from(STACK_TOP));
     b.extend_from_slice(&[0x0b, enc::I32, 1, 0x41]);
     enc::sleb(&mut b, i64::from(STACK_BUDGET));
     b.push(0x0b);
+    if threads.is_some() {
+        b.extend_from_slice(&[enc::I32, 1, 0x41, 0x00, 0x0b]);
+    }
     enc::section(&mut out, 6, &b);
     let mut b = Vec::new();
     uleb(&mut b, 1 + names.len() as u64);
@@ -2158,12 +2343,24 @@ fn assemble(types: &Types, wasi_types: &[u32], funcs: &[(u32, Vec<u8>)], elems: 
         uleb(&mut b, u64::from(*f));
     }
     enc::section(&mut out, 7, &b);
+    if let Some((init, _)) = threads {
+        let mut b = Vec::new();
+        uleb(&mut b, u64::from(init));
+        enc::section(&mut out, 8, &b);
+    }
     let mut b = vec![1, 0x00, 0x41, 0x01, 0x0b];
     uleb(&mut b, elems.len() as u64);
     for &f in elems {
         uleb(&mut b, u64::from(f));
     }
     enc::section(&mut out, 9, &b);
+    let runs = d.runs();
+    if threads.is_some() {
+        // The code names the segments: their count comes first.
+        let mut b = Vec::new();
+        uleb(&mut b, runs.len() as u64);
+        enc::section(&mut out, 12, &b);
+    }
     let mut b = Vec::new();
     uleb(&mut b, funcs.len() as u64);
     for (_, code) in funcs {
@@ -2171,13 +2368,16 @@ fn assemble(types: &Types, wasi_types: &[u32], funcs: &[(u32, Vec<u8>)], elems: 
         b.extend_from_slice(code);
     }
     enc::section(&mut out, 10, &b);
-    let runs = d.runs();
     let mut b = Vec::new();
     uleb(&mut b, runs.len() as u64);
     for &(start, end) in &runs {
-        b.extend_from_slice(&[0x00, 0x41]);
-        enc::sleb(&mut b, i64::from(d.base) + start as i64);
-        b.push(0x0b);
+        if threads.is_some() {
+            b.push(0x01);
+        } else {
+            b.extend_from_slice(&[0x00, 0x41]);
+            enc::sleb(&mut b, i64::from(d.base) + start as i64);
+            b.push(0x0b);
+        }
         uleb(&mut b, (end - start) as u64);
         b.extend_from_slice(&d.bytes[start..end]);
     }

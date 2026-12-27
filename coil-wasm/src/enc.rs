@@ -226,6 +226,26 @@ impl Code {
         self.op(0x3f).op(0)
     }
     /// `memory.copy` in memory 0: `(dest, src, bytes)`.
+    /// A full-width atomic instruction `op` (0xFE) on naturally aligned
+    /// memory, `align` its log2.
+    pub fn atomic(&mut self, op: u8, align: u8) -> &mut Self {
+        self.raw(0xfe).raw(op).raw(align).raw(0)
+    }
+
+    /// Whether the product of locals `a` and `b` fits, as a word:
+    /// a == 0, or (not -1 * MIN) and a * b / a == b.
+    pub fn mul_fits(&mut self, a: u32, b: u32) -> &mut Self {
+        self.local_get(a).i64_eqz().if_with(I64);
+        self.i64_const(1);
+        self.else_();
+        self.local_get(a).i64_const(-1).raw(I64_EQ);
+        self.local_get(b).i64_const(i64::MIN).raw(I64_EQ).raw(I32_AND).if_with(I64);
+        self.i64_const(0);
+        self.else_();
+        self.local_get(a).local_get(b).raw(I64_MUL).local_get(a).raw(0x7f).local_get(b).raw(I64_EQ).raw(I64_EXTEND_I32_U);
+        self.end().end()
+    }
+
     pub fn memory_copy(&mut self) -> &mut Self {
         self.fc(10);
         self.b.extend_from_slice(&[0, 0]);
@@ -301,10 +321,19 @@ pub mod simd {
 // Opcodes used through `Code::raw`.
 pub const I32_EQ: u8 = 0x46;
 pub const I32_NE: u8 = 0x47;
+/// Atomic instructions, after 0xFE.
+pub const ATOMIC_NOTIFY: u8 = 0x00;
+pub const ATOMIC_WAIT32: u8 = 0x01;
+pub const ATOMIC_LOAD64: u8 = 0x11;
+pub const ATOMIC_ADD64: u8 = 0x1f;
+pub const ATOMIC_CAS32: u8 = 0x48;
+pub const ATOMIC_CAS64: u8 = 0x49;
+
 pub const I32_LT_S: u8 = 0x48;
 pub const I32_LT_U: u8 = 0x49;
 pub const I32_GE_U: u8 = 0x4f;
 pub const I32_LE_U: u8 = 0x4d;
+pub const I32_ADD: u8 = 0x6a;
 pub const I32_AND: u8 = 0x71;
 pub const I32_OR: u8 = 0x72;
 pub const I32_MUL: u8 = 0x6c;

@@ -77,6 +77,15 @@ fn c_struct(st: &MirCStruct) -> Option<CStruct> {
     Some(CStruct { size: st.size, align: st.align.max(1), fields })
 }
 
+/// What stands for a value of C type `t` after `...`: a struct of one field
+/// is that field, and any other goes by the address of a copy.
+fn rest(t: &CType) -> Scalar {
+    match ccall::pass(t) {
+        Pass::Value(s, _) => s,
+        Pass::Pointer => Scalar::Ptr,
+    }
+}
+
 /// Whether a callback of signature `aux` runs the closure C passes back.
 pub fn takes_closure(aux: u32) -> bool {
     common::decode_callback_sig(aux).is_some_and(|(ps, _)| ps.contains(&tag::USERDATA))
@@ -206,8 +215,7 @@ impl Call {
         let mut va = Vec::new();
         let mut va_size = 0u32;
         for t in self.variadic.iter().flatten() {
-            let CType::Scalar(s) = t else { return Err("a struct passed after `...` cannot be called on wasm32".to_string()) };
-            let a = ccall::size(*s).max(4);
+            let a = ccall::size(rest(t)).max(4);
             va_size = va_size.next_multiple_of(a);
             va.push(va_size);
             va_size += a;
@@ -280,9 +288,9 @@ impl Call {
         }
         for (k, (&off, i)) in va.iter().zip(self.fixed..).enumerate() {
             place(&mut c, va_at);
-            let Some(CType::Scalar(s)) = self.variadic.as_ref().and_then(|v| v.get(k)) else { unreachable!("sized above") };
+            let t = self.variadic.as_ref().and_then(|v| v.get(k)).expect("sized above");
             self.push(&mut c, i, word(i), at, places[i]);
-            ccall::store(&mut c, *s, off);
+            ccall::store(&mut c, rest(t), off);
         }
         if calls.calls_back {
             ctx64(&mut c);
@@ -377,7 +385,8 @@ impl Call {
             Arg::Callback(_) => _ = c.local_get(w).raw(enc::I32_WRAP_I64),
             Arg::Struct { .. } => {
                 c.local_get(frame).i32_const(place as i32).i32_add();
-                let c_ty = if i < self.fixed { &self.params[i] } else { return };
+                let rest = self.variadic.as_deref().unwrap_or_default();
+                let c_ty = self.params.get(i).unwrap_or_else(|| &rest[i - self.fixed]);
                 if let Pass::Value(s, off) = ccall::pass(c_ty) {
                     ccall::load(c, s, off);
                 }

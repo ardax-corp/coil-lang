@@ -874,6 +874,8 @@ pub struct LinkInputs {
     /// `--runtime coil` itself: what that module lacks stops the package,
     /// instead of packaging the runner.
     pub wasm_coil_only: bool,
+    /// `--threads`: Emscripten's web workers.
+    pub threads: bool,
     /// What to write (`--emit`).
     pub emit: Emit,
     /// Static libraries for `extern` blocks (`--link-static`).
@@ -1519,9 +1521,6 @@ fn package_wasm(
         eprintln!("note: this program uses FFI; on {triple} an FFI call fails unless `--link-static` links its library into the module{}", if triple == crate::package_wasm::EMSCRIPTEN { " (or a `--link-arg` names an Emscripten port, such as `-sUSE_SDL=3`)" } else { "" });
     }
     let threads = triple == crate::package_wasm::THREADS;
-    if threads && link.wasm_coil {
-        fail_and_exit(pipeline, ErrorCode::IoError, format!("`--runtime coil` cannot be used with `--target {triple}` yet: leave it out to package the wasm runner"));
-    }
     #[cfg(not(target_family = "wasm"))]
     if link.wasm_coil {
         match wasm_coil::module(pipeline, bodies, &program, link) {
@@ -1551,7 +1550,8 @@ fn package_wasm(
             }
         }
     }
-    let runner_path = match crate::package_wasm::find_runner(triple, runner) {
+    let found = if link.threads && runner.is_none() { crate::package_wasm::find_threads_runner() } else { crate::package_wasm::find_runner(triple, runner) };
+    let runner_path = match found {
         Ok(p) => p,
         Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
     };
@@ -1708,7 +1708,7 @@ fn write_emscripten(output: &Path, script: &str, module: &[u8]) -> Result<(), St
     let files = crate::package_wasm::EmscriptenFiles::of(output);
     let name = |p: &Path| p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
     // Emscripten's script names the module it was linked with.
-    let Some(linked) = ["coil_embed.wasm", "coil-embed.wasm", "coil-embed-threads.wasm", "coil-web.wasm"].into_iter().find(|l| script.contains(l)) else {
+    let Some(linked) = ["coil_embed.wasm", "coil-embed.wasm", "coil-embed-threads.wasm", "coil-web.wasm", "coil-web-threads.wasm"].into_iter().find(|l| script.contains(l)) else {
         return Err("the Emscripten script does not load its module by a name `coil` knows".to_string());
     };
     let script = script.replace(linked, &name(&files.module));

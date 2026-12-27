@@ -24,7 +24,10 @@ pub(super) struct Packaged {
 pub(super) fn module(pipeline: &mut Pipeline, bodies: &[NativeBody], program: &ArchivedProgram, link: &LinkInputs) -> Result<Packaged, String> {
     let (all, _data) = with_native_start(pipeline, bodies, program);
     let hooks = pipeline.strategy_overrides();
-    let runtime = coil_runtime::bodies(link.target, start_id(bodies) + 1, pipeline.memory(), hooks, false)?;
+    let threads = link.threads || link.target.triple == crate::package_wasm::THREADS;
+    // Emscripten's module has the WASI functions (scripts/wasm/web_base.c).
+    let target = crate::target::Target::parse(if threads { crate::package_wasm::THREADS } else { crate::package_wasm::TRIPLE })?;
+    let runtime = coil_runtime::bodies(target, start_id(bodies) + 1, pipeline.memory(), hooks, false)?;
     let mut debug = pipeline.program_debug_full();
     let mut pcs: HashMap<String, u32> = debug.fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
     pcs.insert(coil_native::START_NAME.to_string(), start_id(bodies));
@@ -68,11 +71,13 @@ pub(super) fn module(pipeline: &mut Pipeline, bodies: &[NativeBody], program: &A
         // Emscripten's own is always there.
         let symbols: Vec<String> = functions.iter().map(|f| f.1.clone()).collect();
         let libraries: Vec<std::path::PathBuf> = link.statics.iter().map(|s| s.path.clone()).collect();
-        let (module, js) = crate::package_wasm::web_module(&libraries, &link.args, &symbols)?;
+        let (module, js) = crate::package_wasm::web_module(threads, &libraries, &link.args, &symbols)?;
         script = Some(js);
         Some(module)
     } else if functions.is_empty() {
         None
+    } else if threads {
+        return Err(format!("C libraries, which cannot be linked into a `--target {}` program yet (#3519): package it for wasm32-wasip1", link.target.triple));
     } else {
         let mut names = coil_wasm::coil_rt::c_exports();
         names.extend(functions.iter().map(|f| f.1.clone()));
@@ -95,6 +100,7 @@ pub(super) fn module(pipeline: &mut Pipeline, bodies: &[NativeBody], program: &A
         exports: &pipeline.exports(),
         structs: &pipeline.archived_struct_layouts(),
         c: c_module.as_ref().map(|module| coil_wasm::coil_rt::C { module, web, functions: &functions, uncalled: if web { &others } else { &[] } }),
+        threads,
         layout,
     };
     let out = coil_wasm::coil_rt::build(&input)?;

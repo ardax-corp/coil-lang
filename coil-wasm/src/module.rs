@@ -60,6 +60,9 @@ pub struct Absorb<'a> {
     pub globals: &'a [i32],
     pub exports: &'a [(String, u32)],
     pub data: &'a [(u32, &'a [u8])],
+    /// The data goes in passive segments, which the module's own code copies
+    /// to their places once: in a memory its threads share.
+    pub passive: bool,
     pub pages: u64,
 }
 
@@ -522,9 +525,13 @@ impl<'a> Runner<'a> {
         let mut out = MAGIC.to_vec();
         let segments = |b: &mut Vec<u8>| {
             for (at, bytes) in a.data {
-                b.extend_from_slice(&[0x00, 0x41]);
-                enc::sleb(b, i64::from(*at as i32));
-                b.push(0x0b);
+                if a.passive {
+                    b.push(0x01);
+                } else {
+                    b.extend_from_slice(&[0x00, 0x41]);
+                    enc::sleb(b, i64::from(*at as i32));
+                    b.push(0x0b);
+                }
                 uleb(b, bytes.len() as u64);
                 b.extend_from_slice(bytes);
             }
@@ -544,6 +551,40 @@ impl<'a> Runner<'a> {
                         uleb(&mut b, max.max(min));
                     }
                     enc::section(&mut out, SEC_MEMORY, &b);
+                }
+                // A memory it imports (threads share it) is as large.
+                SEC_IMPORT => {
+                    let mut b = Vec::new();
+                    let mut copied = 0;
+                    for _ in 0..r.u()? {
+                        r.name()?;
+                        r.name()?;
+                        match r.byte()? {
+                            0 => {
+                                r.u()?;
+                            }
+                            1 => {
+                                r.byte()?;
+                                r.limits()?;
+                            }
+                            2 => {
+                                let flags = body[r.at];
+                                b.extend_from_slice(&body[copied..=r.at]);
+                                let (min, max) = r.limits()?;
+                                uleb(&mut b, min.max(a.pages));
+                                if flags & 1 != 0 {
+                                    uleb(&mut b, max.unwrap_or(65536).max(a.pages));
+                                }
+                                copied = r.at;
+                            }
+                            _ => {
+                                r.byte()?;
+                                r.byte()?;
+                            }
+                        }
+                    }
+                    b.extend_from_slice(&body[copied..]);
+                    enc::section(&mut out, SEC_IMPORT, &b);
                 }
                 SEC_EXPORT => {
                     let mut kept: Vec<(&String, u8, u32)> = m.exports.iter().filter(|(n, _)| keep(n)).map(|(n, &(k, i))| (n, k, i)).collect();
@@ -606,6 +647,12 @@ impl<'a> Runner<'a> {
             }
         }
         None
+    }
+
+    /// How many data segments it has.
+    pub fn data_segments(&self) -> Result<u32, String> {
+        let Some((_, range)) = self.sections.iter().find(|(id, _)| *id == SEC_DATA) else { return Ok(0) };
+        Reader { b: &self.bytes[range.clone()], at: 0 }.u32()
     }
 
     /// The index the next appended function gets.

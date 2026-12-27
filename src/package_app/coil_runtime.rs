@@ -28,8 +28,6 @@ const MAX_ENTRIES: usize = 16;
 /// they join a program's under `memory`. They call its strategy's `hooks`.
 /// A `library`'s host may map the heap's chunks.
 pub(super) fn bodies(target: Target, first_label: u32, memory: common::MemoryStrategy, hooks: &[&str], library: bool) -> Result<Vec<NativeBody>, String> {
-    // Emscripten's module has the WASI functions (scripts/wasm/web_base.c).
-    let target = if target.os == crate::target::Os::Emscripten { Target::parse(crate::package_wasm::TRIPLE)? } else { target };
     compiler::macros::set_rt_strategy(memory, hooks, library);
     let cached = cache_file(target);
     let read = || cached.as_deref().and_then(read);

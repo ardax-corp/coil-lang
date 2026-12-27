@@ -231,10 +231,7 @@ pub(crate) fn c_func_type(stub: &CStub<'_>) -> Result<(FuncType, bool), String> 
             Pass::Pointer => I32,
         });
     }
-    if let Some(v) = stub.variadic {
-        if v.iter().any(|t| matches!(t, CType::Struct(_))) {
-            return Err("a struct passed after `...` cannot be called on wasm32".to_string());
-        }
+    if stub.variadic.is_some() {
         params.push(I32);
     }
     Ok((FuncType { params, results }, sret))
@@ -498,8 +495,6 @@ mod tests {
         let ret = CType::Scalar(Scalar::I32);
         let (ty, _) = c_func_type(&stub(&params, Some(&rest), Some(&ret))).unwrap();
         assert_eq!(ty, FuncType { params: vec![I32, I32], results: vec![I32] });
-        let st = [CType::Struct(CStruct::of(&[Scalar::I32, Scalar::I32]))];
-        assert!(c_func_type(&stub(&params, Some(&st), None)).is_err());
     }
 
     #[test]
