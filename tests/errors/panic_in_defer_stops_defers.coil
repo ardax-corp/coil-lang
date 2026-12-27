@@ -1,3 +1,4 @@
+// @skip leak-smoke a panic in a defer beside another panic stops the frame's releases too
 // A `panic` inside a `defer` stops the frame's remaining defers, on a
 // normal exit as well as while another panic unwinds (#2855). Defers of
 // frames above it, already unwinding, are not part of this rule.
