@@ -335,7 +335,9 @@ enum RawCommand {
         /// The target triple to build for (`coil targets` lists them), or
         /// `host` (default). Another target links with lld and that target's
         /// kit; `wasm32-wasip1` is one `.wasm` that runs the program on the
-        /// MIR interpreter under a WASI host
+        /// MIR interpreter under a WASI host. A path to a `target.toml`, or
+        /// the name of one in a kit directory, describes a target coil does
+        /// not list (`--emit obj` and `--emit lib` only)
         #[arg(long, value_name = "TRIPLE", default_value = "host")]
         target: crate::target::Target,
         /// Entry `.coil` file
@@ -907,6 +909,11 @@ impl RawCli {
                     warn_rust_runtime();
                 }
                 let aot = !no_aot && runner.is_none();
+                // A target file's `cpu`, unless `--target-cpu` names one.
+                let target_cpu = match target.custom.and_then(|c| c.target_cpu()) {
+                    Some(cpu) if target_cpu == common::TargetCpu::Baseline => cpu,
+                    _ => target_cpu,
+                };
                 let runner = if threads {
                     if target.os != crate::target::Os::Emscripten {
                         return Err(format!("`--threads` is for `--target {}`; for WASI hosts with threads the target is `wasm32-wasip1-threads`", crate::package_wasm::EMSCRIPTEN));
@@ -943,8 +950,8 @@ impl RawCli {
                     )
                 };
                 // `comptime if` decides for the target the package is for.
-                if !target.is_host() {
-                    cli.host_grants.target = Some(target.triple.to_string());
+                if let Some(facts) = target.facts_triple() {
+                    cli.host_grants.target = Some(facts);
                 }
                 cli
             }

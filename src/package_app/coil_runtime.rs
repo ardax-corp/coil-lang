@@ -140,7 +140,7 @@ fn compile(target: Target) -> Result<Vec<NativeBody>, String> {
     native_mir::without_native_capture(|| {
         let mut pipeline = compiler::Pipeline::new();
         let mut grants = compiler::HostGrants::deny_all();
-        grants.target = (!target.is_host()).then(|| target.triple.to_string());
+        grants.target = target.facts_triple();
         pipeline.set_host_grants(grants);
         pipeline.set_memory(common::MemoryStrategy::Counting);
         pipeline.set_runs_mir();
@@ -182,7 +182,7 @@ fn cache_file(target: Target) -> Option<PathBuf> {
 fn entry_name(target: Target) -> String {
     let mut h = Sha256::new();
     let flags = compiler::macros::rt_flags().join(" ");
-    for part in [&FORMAT.to_le_bytes(), coil_build_id::BUILD_ID.as_bytes(), flags.as_bytes(), target.triple.as_bytes()] {
+    for part in [&FORMAT.to_le_bytes(), coil_build_id::BUILD_ID.as_bytes(), flags.as_bytes(), target.facts_triple().unwrap_or_default().as_bytes(), target.backend_triple().unwrap_or_default().as_bytes()] {
         h.update((part.len() as u64).to_le_bytes());
         h.update(part);
     }

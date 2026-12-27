@@ -31,6 +31,9 @@ pub enum Os {
     /// Emscripten (`wasm32-unknown-emscripten`): a WebAssembly module and
     /// the JavaScript that loads it, for a browser or Node.
     Emscripten,
+    /// A target described in a file ([`Custom`]) whose OS is none of the
+    /// above.
+    Other,
 }
 
 /// A CPU architecture `coil package` can build for.
@@ -97,28 +100,31 @@ pub struct Target {
     /// of its own (glibc Linux: the glibc to link against is the host's;
     /// MSVC: its libraries are Microsoft's to ship).
     pub cross: Option<LldFlavor>,
+    /// A target described in a file (`--target ./device.toml`): `None` for
+    /// the rows of [`TARGETS`].
+    pub custom: Option<&'static Custom>,
 }
 
 /// Every target `--target` takes.
 pub const TARGETS: &[Target] = &[
-    Target { triple: "x86_64-unknown-linux-gnu", os: Os::Linux, arch: Arch::X86_64, env: Env::Gnu, cross: None },
-    Target { triple: "aarch64-unknown-linux-gnu", os: Os::Linux, arch: Arch::Aarch64, env: Env::Gnu, cross: None },
-    Target { triple: "x86_64-unknown-linux-musl", os: Os::Linux, arch: Arch::X86_64, env: Env::Musl, cross: Some(LldFlavor::Elf) },
-    Target { triple: "aarch64-unknown-linux-musl", os: Os::Linux, arch: Arch::Aarch64, env: Env::Musl, cross: Some(LldFlavor::Elf) },
-    Target { triple: "x86_64-apple-darwin", os: Os::Macos, arch: Arch::X86_64, env: Env::Apple, cross: Some(LldFlavor::Macho) },
-    Target { triple: "aarch64-apple-darwin", os: Os::Macos, arch: Arch::Aarch64, env: Env::Apple, cross: Some(LldFlavor::Macho) },
-    Target { triple: "x86_64-pc-windows-gnu", os: Os::Windows, arch: Arch::X86_64, env: Env::Gnu, cross: Some(LldFlavor::Mingw) },
-    Target { triple: "aarch64-linux-android", os: Os::Android, arch: Arch::Aarch64, env: Env::Bionic, cross: Some(LldFlavor::Elf) },
-    Target { triple: "x86_64-linux-android", os: Os::Android, arch: Arch::X86_64, env: Env::Bionic, cross: Some(LldFlavor::Elf) },
+    Target { triple: "x86_64-unknown-linux-gnu", os: Os::Linux, arch: Arch::X86_64, env: Env::Gnu, cross: None, custom: None },
+    Target { triple: "aarch64-unknown-linux-gnu", os: Os::Linux, arch: Arch::Aarch64, env: Env::Gnu, cross: None, custom: None },
+    Target { triple: "x86_64-unknown-linux-musl", os: Os::Linux, arch: Arch::X86_64, env: Env::Musl, cross: Some(LldFlavor::Elf), custom: None },
+    Target { triple: "aarch64-unknown-linux-musl", os: Os::Linux, arch: Arch::Aarch64, env: Env::Musl, cross: Some(LldFlavor::Elf), custom: None },
+    Target { triple: "x86_64-apple-darwin", os: Os::Macos, arch: Arch::X86_64, env: Env::Apple, cross: Some(LldFlavor::Macho), custom: None },
+    Target { triple: "aarch64-apple-darwin", os: Os::Macos, arch: Arch::Aarch64, env: Env::Apple, cross: Some(LldFlavor::Macho), custom: None },
+    Target { triple: "x86_64-pc-windows-gnu", os: Os::Windows, arch: Arch::X86_64, env: Env::Gnu, cross: Some(LldFlavor::Mingw), custom: None },
+    Target { triple: "aarch64-linux-android", os: Os::Android, arch: Arch::Aarch64, env: Env::Bionic, cross: Some(LldFlavor::Elf), custom: None },
+    Target { triple: "x86_64-linux-android", os: Os::Android, arch: Arch::X86_64, env: Env::Bionic, cross: Some(LldFlavor::Elf), custom: None },
     // iOS: no link here; `--emit lib`, which Xcode links into the app.
-    Target { triple: "aarch64-apple-ios", os: Os::Ios, arch: Arch::Aarch64, env: Env::Apple, cross: None },
-    Target { triple: "aarch64-apple-ios-sim", os: Os::Ios, arch: Arch::Aarch64, env: Env::AppleSim, cross: None },
-    Target { triple: "x86_64-pc-windows-msvc", os: Os::Windows, arch: Arch::X86_64, env: Env::Msvc, cross: None },
-    Target { triple: "wasm32-wasip1", os: Os::Wasi, arch: Arch::Wasm32, env: Env::Wasi, cross: None },
+    Target { triple: "aarch64-apple-ios", os: Os::Ios, arch: Arch::Aarch64, env: Env::Apple, cross: None, custom: None },
+    Target { triple: "aarch64-apple-ios-sim", os: Os::Ios, arch: Arch::Aarch64, env: Env::AppleSim, cross: None, custom: None },
+    Target { triple: "x86_64-pc-windows-msvc", os: Os::Windows, arch: Arch::X86_64, env: Env::Msvc, cross: None, custom: None },
+    Target { triple: "wasm32-wasip1", os: Os::Wasi, arch: Arch::Wasm32, env: Env::Wasi, cross: None, custom: None },
     // WASI with threads (wasi-threads): shared memory, `thread::spawn` on
     // the host's threads. Hosts without them take `wasm32-wasip1`.
-    Target { triple: "wasm32-wasip1-threads", os: Os::Wasi, arch: Arch::Wasm32, env: Env::Wasi, cross: None },
-    Target { triple: "wasm32-unknown-emscripten", os: Os::Emscripten, arch: Arch::Wasm32, env: Env::Emscripten, cross: None },
+    Target { triple: "wasm32-wasip1-threads", os: Os::Wasi, arch: Arch::Wasm32, env: Env::Wasi, cross: None, custom: None },
+    Target { triple: "wasm32-unknown-emscripten", os: Os::Emscripten, arch: Arch::Wasm32, env: Env::Emscripten, cross: None, custom: None },
 ];
 
 /// The triple `coil` itself was built for.
@@ -183,10 +189,22 @@ impl Target {
         if spec == "host" {
             return Ok(Self::default());
         }
-        Self::find(spec).ok_or_else(|| {
-            let known: Vec<&str> = TARGETS.iter().map(|t| t.triple).collect();
-            format!("unknown target `{spec}`; one of: {} (or `host`)", known.join(", "))
-        })
+        if let Some(t) = Self::find(spec) {
+            return Ok(t);
+        }
+        // A file (`--target ./device.toml`), or a name whose kit directory
+        // holds `target.toml`.
+        let file = Path::new(spec);
+        let path = if spec.ends_with(".toml") || file.is_file() {
+            Some(file.to_path_buf())
+        } else {
+            find_kit_file(spec, TARGET_FILE)
+        };
+        if let Some(path) = path {
+            return Custom::load(&path).map(Custom::target);
+        }
+        let known: Vec<&str> = TARGETS.iter().map(|t| t.triple).collect();
+        Err(format!("unknown target `{spec}`; one of: {} (or `host`, or a `{TARGET_FILE}` describing one)", known.join(", ")))
     }
 
     /// Whether this is the target `coil` runs on: it links with the host's
@@ -197,11 +215,31 @@ impl Target {
 
     /// The triple to hand the native backend: `None` for the host.
     pub fn backend_triple(self) -> Option<String> {
+        if let Some(c) = self.custom {
+            return Some(c.backend_triple().to_string());
+        }
+        (!self.is_host()).then(|| self.triple.to_string())
+    }
+
+    /// The triple `comptime if` and `target::` calls read their facts from
+    /// (`HostGrants::target`): `None` for the host. A described target's
+    /// spells its OS and environment.
+    pub fn facts_triple(self) -> Option<String> {
+        if let Some(c) = self.custom {
+            let arch = self.arch_name();
+            return Some(match c.env.as_str() {
+                "" => format!("{arch}-unknown-{}", c.os_name),
+                env => format!("{arch}-unknown-{}-{env}", c.os_name),
+            });
+        }
         (!self.is_host()).then(|| self.triple.to_string())
     }
 
     /// The OS name, as `std::env::consts::OS` spells it.
     pub fn os_name(self) -> &'static str {
+        if let Some(c) = self.custom {
+            return &c.os_name;
+        }
         match self.os {
             Os::Linux => "linux",
             Os::Macos => "macos",
@@ -210,6 +248,7 @@ impl Target {
             Os::Ios => "ios",
             Os::Wasi => "wasi",
             Os::Emscripten => "emscripten",
+            Os::Other => "unknown",
         }
     }
 
@@ -254,7 +293,7 @@ impl Target {
         match self.os {
             Os::Windows => format!("{stem}.dll"),
             Os::Macos | Os::Ios => format!("lib{stem}.dylib"),
-            Os::Linux | Os::Android => format!("lib{stem}.so"),
+            Os::Linux | Os::Android | Os::Other => format!("lib{stem}.so"),
             Os::Wasi | Os::Emscripten => format!("{stem}.wasm"),
         }
     }
@@ -342,6 +381,188 @@ fn coil_exe() -> Option<PathBuf> {
     Some(std::fs::canonicalize(&exe).unwrap_or(exe))
 }
 
+/// The file that describes a target `--target` does not list
+/// (`--target ./device.toml`, or `targets/<name>/target.toml` in a kit
+/// directory). Its format is in `docs/internals/cross-targets.md`.
+pub const TARGET_FILE: &str = "target.toml";
+
+/// The version of the target file format this `coil` reads.
+pub const TARGET_FORMAT: u32 = 1;
+
+/// An object file format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectFormat {
+    Elf,
+    Macho,
+    Coff,
+}
+
+/// A C calling convention and the layout rules that go with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CAbi {
+    /// The Arm 64-bit procedure call standard (Linux, Android, most others).
+    Aapcs64,
+    /// Apple's variant of it (macOS, iOS).
+    AppleArm64,
+    /// System V x86-64.
+    Sysv64,
+    /// Windows x64.
+    Win64,
+}
+
+/// A target described in a file, for a platform that cannot be a row of
+/// [`TARGETS`]: one under a non-disclosure agreement, an in-house board, a
+/// new OS. `coil package` builds objects (`--emit obj`) and static
+/// libraries (`--emit lib`) for it; the platform's own tools link them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Custom {
+    /// The file it was read from.
+    pub path: PathBuf,
+    /// Its name, which stands for the triple (output names, kit lookup).
+    pub name: String,
+    pub arch: Arch,
+    pub object: ObjectFormat,
+    pub c_abi: CAbi,
+    /// Cranelift CPU features or levels the code may use (`has_lse`,
+    /// `x86-64-v2`); empty: coil's default for the architecture.
+    pub cpu: Vec<String>,
+    /// What the program sees as its OS (`target::os()`).
+    pub os_name: String,
+    /// What it sees as its C environment (`target::env()`), or `""`.
+    pub env: String,
+}
+
+impl Custom {
+    /// Read and check the target file at `path`.
+    pub fn load(path: &Path) -> Result<Custom, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read target file `{}`: {e}", path.display()))?;
+        Custom::parse(path, &text).map_err(|e| format!("target file `{}`: {e}", path.display()))
+    }
+
+    /// Parse a target file's text (the TOML subset `kit.toml` uses).
+    pub fn parse(path: &Path, text: &str) -> Result<Custom, String> {
+        let fields = parse_flat_toml(text)?;
+        const KEYS: &[&str] = &["format", "name", "arch", "object", "c_abi", "cpu", "os_name", "env", "link"];
+        if let Some((key, _)) = fields.iter().find(|(k, _)| !KEYS.contains(&k.as_str())) {
+            return Err(format!("unknown key `{key}` (one of: {})", KEYS.join(", ")));
+        }
+        let get = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+        let string = |key: &str, default: Option<&str>| match (get(key), default) {
+            (Some(TomlValue::Str(s)), _) => Ok(s.clone()),
+            (Some(_), _) => Err(format!("`{key}` is not a string")),
+            (None, Some(d)) => Ok(d.to_string()),
+            (None, None) => Err(format!("missing `{key}`")),
+        };
+        match get("format") {
+            Some(TomlValue::Int(n)) if *n == i64::from(TARGET_FORMAT) => {}
+            Some(TomlValue::Int(n)) => return Err(format!("format {n}; this coil reads format {TARGET_FORMAT}")),
+            _ => return Err("missing `format`".to_string()),
+        }
+        // Names reach file names, a triple and `target::` facts.
+        let word = |key: &str, v: String, empty_ok: bool| {
+            let ok = (empty_ok || !v.is_empty()) && v.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || (c == '-' && key == "name"));
+            if ok { Ok(v) } else { Err(format!("`{key}` = \"{v}\": use lowercase letters, digits and `_`{}", if key == "name" { " or `-`" } else { "" })) }
+        };
+        let name = word("name", string("name", None)?, false)?;
+        if Target::find(&name).is_some() || name == "host" {
+            return Err(format!("`name` = \"{name}\" is a target coil already has: give it a name of its own"));
+        }
+        let arch = match string("arch", None)?.as_str() {
+            "aarch64" => Arch::Aarch64,
+            "x86_64" => Arch::X86_64,
+            other => return Err(format!("`arch` = \"{other}\": aarch64 or x86_64")),
+        };
+        let object = match string("object", None)?.as_str() {
+            "elf" => ObjectFormat::Elf,
+            "macho" => ObjectFormat::Macho,
+            "coff" => ObjectFormat::Coff,
+            other => return Err(format!("`object` = \"{other}\": elf, macho or coff")),
+        };
+        let c_abi = match string("c_abi", None)?.as_str() {
+            "aapcs64" => CAbi::Aapcs64,
+            "apple-arm64" => CAbi::AppleArm64,
+            "sysv64" => CAbi::Sysv64,
+            "win64" => CAbi::Win64,
+            other => return Err(format!("`c_abi` = \"{other}\": aapcs64, apple-arm64, sysv64 or win64")),
+        };
+        let cpu = match get("cpu") {
+            Some(TomlValue::List(l)) => l.clone(),
+            Some(_) => return Err("`cpu` is not a list of strings".to_string()),
+            None => Vec::new(),
+        };
+        if let Some(bad) = cpu.iter().find(|f| f.is_empty() || f.contains(',')) {
+            return Err(format!("`cpu`: `{bad}` is not a feature name"));
+        }
+        let os_name = word("os_name", string("os_name", None)?, false)?;
+        let env = word("env", string("env", Some(""))?, true)?;
+        match string("link", Some("none"))?.as_str() {
+            "none" => {}
+            other => return Err(format!("`link` = \"{other}\": only `none` (the platform's own tools link what `--emit obj` and `--emit lib` write)")),
+        }
+        let custom = Custom { path: path.to_path_buf(), name, arch, object, c_abi, cpu, os_name, env };
+        custom.backend_triple_checked()?;
+        Ok(custom)
+    }
+
+    /// The triple the native backend builds for: the one with this
+    /// architecture, object format and calling convention.
+    pub fn backend_triple(&self) -> &'static str {
+        self.backend_triple_checked().expect("checked when parsed")
+    }
+
+    fn backend_triple_checked(&self) -> Result<&'static str, String> {
+        match (self.arch, self.object, self.c_abi) {
+            (Arch::Aarch64, ObjectFormat::Elf, CAbi::Aapcs64) => Ok("aarch64-unknown-linux-gnu"),
+            (Arch::Aarch64, ObjectFormat::Macho, CAbi::AppleArm64) => Ok("aarch64-apple-darwin"),
+            (Arch::X86_64, ObjectFormat::Elf, CAbi::Sysv64) => Ok("x86_64-unknown-linux-gnu"),
+            (Arch::X86_64, ObjectFormat::Macho, CAbi::Sysv64) => Ok("x86_64-apple-darwin"),
+            (Arch::X86_64, ObjectFormat::Coff, CAbi::Win64) => Ok("x86_64-pc-windows-gnu"),
+            (arch, object, c_abi) => {
+                let object = match object {
+                    ObjectFormat::Elf => "elf",
+                    ObjectFormat::Macho => "macho",
+                    ObjectFormat::Coff => "coff",
+                };
+                let c_abi = match c_abi {
+                    CAbi::Aapcs64 => "aapcs64",
+                    CAbi::AppleArm64 => "apple-arm64",
+                    CAbi::Sysv64 => "sysv64",
+                    CAbi::Win64 => "win64",
+                };
+                let arch = if arch == Arch::Aarch64 { "aarch64" } else { "x86_64" };
+                Err(format!(
+                    "coil cannot build `{object}` objects with `{c_abi}` for `{arch}`: aarch64 takes elf with aapcs64 or macho with apple-arm64; x86_64 takes elf or macho with sysv64, or coff with win64"
+                ))
+            }
+        }
+    }
+
+    /// The CPU features as `--target-cpu` takes them, when the file names any.
+    pub fn target_cpu(&self) -> Option<common::TargetCpu> {
+        (!self.cpu.is_empty()).then(|| common::TargetCpu::Named(self.cpu.join(",")))
+    }
+
+    /// The [`Target`] it describes. A target lives as long as `coil` does,
+    /// so this one is kept for good.
+    pub fn target(self) -> Target {
+        let os = match self.os_name.as_str() {
+            "linux" => Os::Linux,
+            "macos" => Os::Macos,
+            "windows" => Os::Windows,
+            "android" => Os::Android,
+            "ios" => Os::Ios,
+            _ => Os::Other,
+        };
+        let env = match self.object {
+            ObjectFormat::Macho => Env::Apple,
+            _ if self.env == "musl" => Env::Musl,
+            _ => Env::Gnu,
+        };
+        let custom: &'static Custom = Box::leak(Box::new(self));
+        Target { triple: &custom.name, os, arch: custom.arch, env, cross: None, custom: Some(custom) }
+    }
+}
+
 /// The version of the `kit.toml` format this `coil` reads.
 pub const KIT_FORMAT: u32 = 1;
 
@@ -375,6 +596,13 @@ impl Kit {
         let dirs = target.kit_dirs();
         let Some(dir) = dirs.iter().find(|d| d.join("kit.toml").is_file()) else {
             let tried: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+            if target.custom.is_some() {
+                return Err(format!(
+                    "no link kit for `{}` (looked in {}): a target described in a file takes its kit from you, a `kit.toml` beside the runtime built for it (docs/internals/cross-targets.md)",
+                    target.triple,
+                    tried.join(", ")
+                ));
+            }
             return Err(format!(
                 "no link kit for `{}` (looked in {}); install it with `spool target add {}`, or unpack `coil-target-{}.tar.gz` from this coil's release into one of those",
                 target.triple,
@@ -913,6 +1141,38 @@ mod tests {
     #[test]
     fn json_strings_are_escaped() {
         assert_eq!(json_str("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
+    }
+
+    #[test]
+    fn a_target_file_describes_a_target() {
+        let text = "format = 1\nname = \"my-board\"\narch = \"aarch64\"\nobject = \"elf\"\nc_abi = \"aapcs64\"\ncpu = [\"has_lse\"]\nos_name = \"myos\"\n";
+        let custom = Custom::parse(Path::new("board.toml"), text).expect("parses");
+        assert_eq!(custom.backend_triple(), "aarch64-unknown-linux-gnu");
+        assert_eq!(custom.target_cpu(), Some(common::TargetCpu::Named("has_lse".to_string())));
+        let t = custom.target();
+        assert_eq!((t.triple, t.os, t.os_name(), t.arch_name()), ("my-board", Os::Other, "myos", "aarch64"));
+        assert_eq!(t.backend_triple().as_deref(), Some("aarch64-unknown-linux-gnu"));
+        // What `target::os()` reads, and the environment when one is given.
+        assert_eq!(t.facts_triple().as_deref(), Some("aarch64-unknown-myos"));
+        let with_env = Custom::parse(Path::new("b.toml"), &text.replace("cpu = [\"has_lse\"]\n", "env = \"gnu\"\n")).expect("parses");
+        assert_eq!(with_env.target().facts_triple().as_deref(), Some("aarch64-unknown-myos-gnu"));
+    }
+
+    #[test]
+    fn a_target_file_is_checked() {
+        let base = "format = 1\nname = \"b\"\narch = \"x86_64\"\nobject = \"coff\"\nc_abi = \"win64\"\nos_name = \"b\"\n";
+        assert!(Custom::parse(Path::new("b.toml"), base).is_ok());
+        for (bad, why) in [
+            (base.replace("win64", "sysv64"), "cannot build `coff` objects with `sysv64`"),
+            (base.replace("name = \"b\"", "name = \"wasm32-wasip1\""), "a target coil already has"),
+            (base.replace("os_name = \"b\"", "os_name = \"My OS\""), "lowercase"),
+            (base.replace("format = 1", "format = 2"), "format 2"),
+            (format!("{base}link = \"cc\"\n"), "only `none`"),
+            (format!("{base}page_size = 4096\n"), "unknown key `page_size`"),
+        ] {
+            let e = Custom::parse(Path::new("b.toml"), &bad).expect_err(&bad);
+            assert!(e.contains(why), "{e}");
+        }
     }
 
     #[test]

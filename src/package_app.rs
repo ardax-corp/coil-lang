@@ -494,6 +494,26 @@ fn ios_refusal(emit: Emit, aot: bool, runtime: RuntimeKind) -> Option<String> {
     None
 }
 
+/// Why `coil package` cannot make what `emit` asks for a target described
+/// in a file, if it cannot: it writes objects and static libraries, which
+/// the platform's own tools link.
+fn custom_refusal(custom: &crate::target::Custom, emit: Emit, aot: bool, runtime: RuntimeKind, os: crate::target::Os) -> Option<String> {
+    let file = custom.path.display();
+    if !aot {
+        return Some(format!("`{file}` describes a target coil builds native code for: `--no-aot` and `--runner` cannot be used with it"));
+    }
+    if !matches!(emit, Emit::Lib | Emit::Obj) {
+        return Some(format!("`{file}` has `link = \"none\"`: use `--emit obj` or `--emit lib`, and link with the platform's own tools"));
+    }
+    if runtime == RuntimeKind::Coil && os == crate::target::Os::Other {
+        return Some(format!(
+            "the runtime written in Coil has no system layer for `os_name = \"{}\"` (`{file}`) yet (#3518): package with `--runtime rust`, with a kit in `targets/{}/` whose `libcoil.a` was built for it, or give `os_name` an OS the runtime knows (linux, macos, windows, android, ios)",
+            custom.os_name, custom.name
+        ));
+    }
+    None
+}
+
 /// What links an object that holds its runtime for `target`: the target's
 /// kit without the Rust runtime in it, or a C compiler (`None`: the host's
 /// `cc`, or the one `CC` names for a target with no kit here).
@@ -595,9 +615,10 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
     // linked: without one, say where it comes from.
     let mut kit_missing = None;
     let ios = link.target.os == crate::target::Os::Ios;
+    let custom = link.target.custom.is_some();
     let kit = match (own_runtime, link.target.is_host()) {
-        // Xcode links it.
-        (true, _) if ios => Ok(None),
+        // Xcode, or the platform's own tools, link it.
+        (true, _) if ios || custom => Ok(None),
         (true, _) => coil_runtime_kit(link.target),
         (false, true) => Ok(None),
         (false, false) => Kit::find(link.target).map(Some),
@@ -664,6 +685,10 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
             "note: add `{output}` and `{}` to the Xcode project (Link Binary With Libraries), or pack the device and simulator libraries with `xcodebuild -create-xcframework -library LIB -headers DIR ...`",
             header.display()
         );
+        return;
+    }
+    if custom && kit_missing.is_none() && (own_runtime || link.emit == Emit::Lib) {
+        eprintln!("note: link `{output}` and `{}` with the platform's own tools", header.display());
         return;
     }
     if let Some(why) = kit_missing {
@@ -1959,7 +1984,12 @@ pub fn cmd_package(
     {
         fail_and_exit(pipeline, ErrorCode::IoError, why);
     }
-    if !own_runtime && !target.is_host() && target.cross.is_none() && !wasi {
+    if let Some(custom) = target.custom
+        && let Some(why) = custom_refusal(custom, link.emit, aot, link.runtime, target.os)
+    {
+        fail_and_exit(pipeline, ErrorCode::IoError, why);
+    }
+    if !own_runtime && !target.is_host() && target.cross.is_none() && !wasi && target.custom.is_none() {
         fail_and_exit(pipeline, ErrorCode::IoError, only_on_its_host(target));
     }
     if link.emit != Emit::Exe && !aot {
