@@ -256,7 +256,7 @@ def run_rc_check(name, cfg, src_path, workdir, timeout, env, grants):
     stderr apart from the harness's own output."""
     binp = TOOLS["rc_check"]
     if not binp:
-        raise SystemExit("config %s needs --rc-check-bin (cargo build --release -p coil-test "
+        raise SystemExit("config %s needs --rc-check-bin (cargo build --release -p coil -p coil-test "
                          "--features coil-test/rc-check --target-dir target/rc-check)" % name)
     cmd = [binp, "--json", "--show-output", "-j", "1", "--no-shuffle", "--wall-timeout", str(int(timeout) + 1),
            "--cell", "rc-check"] + cfg.flags + grants + [src_path]

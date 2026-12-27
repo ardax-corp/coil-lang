@@ -402,7 +402,6 @@ fn compiled_archive_carries_mir_and_runs_natively() {
     assert_eq!(jit.stdout, mir.stdout);
     assert_eq!(program_stderr(&jit), program_stderr(&mir));
     assert_eq!(jit.status.code(), mir.status.code());
-    let stats = String::from_utf8_lossy(&jit.stderr);
 }
 
 #[test]
@@ -578,7 +577,6 @@ fn an_archive_carries_closures_defers_and_drops() {
     assert_eq!(jit.stdout, mir.stdout);
     assert_eq!(program_stderr(&jit), program_stderr(&mir));
     assert_eq!(jit.status.code(), mir.status.code());
-    let stats = String::from_utf8_lossy(&jit.stderr);
 }
 
 #[test]
@@ -1622,7 +1620,6 @@ fn an_archive_carries_generators_and_vector_loops() {
     assert_eq!(jit.stdout, mir.stdout);
     assert_eq!(program_stderr(&jit), program_stderr(&mir));
     assert_eq!(jit.status.code(), mir.status.code());
-    let stats = String::from_utf8_lossy(&jit.stderr);
 }
 
 #[test]
