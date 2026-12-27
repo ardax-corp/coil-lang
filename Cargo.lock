@@ -373,6 +373,7 @@ dependencies = [
  "common",
  "compiler",
  "comptime",
+ "libc",
  "machine",
  "parser",
  "reporting",

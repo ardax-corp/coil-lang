@@ -126,8 +126,25 @@ pub(crate) struct CliArgs {
     /// written in Coil, falling back to the Rust runtime for what it
     /// refuses (`jit_runtime` in `main.rs`).
     pub runtime: Option<crate::package_app::RuntimeKind>,
-    /// `coil run --test-case K` (hidden, for `coil test --runtime coil`).
+    /// `coil run --test-case K` and its kin (hidden, for `coil test`).
+    pub test: TestRunFlags,
+}
+
+/// What `coil test` asks of `coil run ARCHIVE` on the runtime written in
+/// Coil (`coil-test/src/coil_runtime.rs`).
+#[derive(clap::Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct TestRunFlags {
+    /// Run the archive's test case K (from 0) in place of `main`
+    #[arg(long, value_name = "K", hide = true, requires = "runtime")]
     pub test_case: Option<usize>,
+    /// The source the archive was compiled from: its C libraries are looked
+    /// for next to it, not next to the archive
+    #[arg(long, value_name = "FILE", hide = true, requires = "runtime")]
+    pub test_source: Option<PathBuf>,
+    /// Write what the case does to FILE, in 32-bit words: 1 once it starts,
+    /// then the hits of each of the archive's coverage probes
+    #[arg(long, value_name = "FILE", hide = true, requires = "runtime")]
+    pub test_state: Option<PathBuf>,
 }
 
 #[derive(Parser, Debug)]
@@ -224,10 +241,8 @@ enum RawCommand {
         /// (deprecated), as for `coil FILE`
         #[arg(long, value_name = "RUNTIME", value_enum, conflicts_with = "mir")]
         runtime: Option<crate::package_app::RuntimeKind>,
-        /// Run the archive's test case K (from 0) in place of `main`, on
-        /// the runtime written in Coil (`coil test --runtime coil`)
-        #[arg(long, value_name = "K", hide = true, requires = "runtime")]
-        test_case: Option<usize>,
+        #[command(flatten)]
+        test: TestRunFlags,
         /// Archive path
         archive: String,
     },
@@ -547,7 +562,7 @@ fn parse_coil_args(args: &[String]) -> Result<CliArgs, String> {
             module_roots: Vec::new(),
             program_args: Vec::new(),
             runtime: None,
-            test_case: None,
+            test: TestRunFlags::default(),
         });
     }
 
@@ -620,7 +635,7 @@ fn cli_from(
         module_roots: roots,
         program_args: Vec::new(),
         runtime: None,
-        test_case: None,
+        test: TestRunFlags::default(),
     }
 }
 
@@ -837,13 +852,13 @@ impl RawCli {
                 run,
                 no_build_cache,
                 runtime,
-                test_case,
+                test,
                 archive,
             }) => CliArgs {
                 cow_report: run.cow_report,
                 mir: run.mir,
                 runtime,
-                test_case,
+                test,
                 build_cache: !no_build_cache,
                 ..cli_from(
                     Command::Run { archive },
