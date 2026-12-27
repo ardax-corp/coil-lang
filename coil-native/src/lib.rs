@@ -1329,7 +1329,7 @@ const RT_CODE: &str = "coil_rt_code_";
 /// The C function it declares for the address of its one global, a zeroed
 /// block of [`RT_GLOBAL_BYTES`]: all a signal handler can reach.
 const RT_GLOBAL: &str = "coil_rt_global";
-const RT_GLOBAL_BYTES: usize = 1088;
+const RT_GLOBAL_BYTES: usize = 1096;
 
 /// Where in it is how many collectors wait for other threads (`G_STILL`).
 const RT_GLOBAL_STILL: i32 = 976;

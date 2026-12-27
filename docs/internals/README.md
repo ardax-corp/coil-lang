@@ -49,6 +49,7 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 | [Native code](native.md) | MIR to Cranelift, JIT and AOT; program start, panics, stack depth, roots and collections, host calls, tasks, generators, the driver |
 | [C ABI layer](c-abi-layer.md) | Extern calls without libffi: where libffi is still reached, the shared classifier (`common::c_abi`), Cranelift for every shape and interpreter call stubs; steps and open decisions |
 | [Cross targets](cross-targets.md) | `coil package --target`: the target table, ISA from the triple, link kits (`kit.toml`) and lld, `coil targets` |
+| [Platform layer](platform-layer.md) | A target file's unknown `os_name`: the runtime written in Coil reaches it through `coil_platform.h`, a C table the port implements; what is left out; the freestanding test |
 | [Link kits](link-kits.md) | What `coil package --target` links with: the per-target kits and lld in each release, how a release builds and checks them, the cross CI |
 | [Embedding](embedding.md) | A host application that owns `main` runs Coil: what works today (extern calls, callbacks), the C API and two loaders planned on `feature/embed`, phases |
 | [MIR interpreter](mir-interp.md) | `--mir`, `--engine mir`: raw MIR as the reference output; the native ABI with frames of its own; comptime, debugger and parking on it; the engine plan |
