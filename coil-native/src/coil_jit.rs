@@ -150,8 +150,30 @@ fn process_symbol(name: &str) -> Option<*const u8> {
     let default = if cfg!(target_vendor = "apple") { -2isize as *mut std::ffi::c_void } else { std::ptr::null_mut() };
     let c = CString::new(name).ok()?;
     // SAFETY: `c` is a C string; `dlsym` only reads it.
-    let at = unsafe { dlsym(default, c.as_ptr()) };
-    (!at.is_null()).then_some(at as *const u8).or_else(|| linked_c_symbol(name))
+    let find = |handle| Some(unsafe { dlsym(handle, c.as_ptr()) } as *const u8).filter(|at| !at.is_null());
+    find(default).or_else(|| linked_c_symbol(name)).or_else(|| find(math_library()?))
+}
+
+/// The C library's math functions, where they are a library of their own:
+/// an executable that calls none of them itself (the packaged-app runner)
+/// is linked without it, and the program may still call them.
+#[cfg(unix)]
+fn math_library() -> Option<*mut std::ffi::c_void> {
+    #[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "android"))]
+    {
+        unsafe extern "C" {
+            fn dlopen(name: *const c_char, flags: std::ffi::c_int) -> *mut std::ffi::c_void;
+        }
+        /// `RTLD_NOW`.
+        const NOW: std::ffi::c_int = 2;
+        static HANDLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let name = if cfg!(target_os = "android") { c"libm.so" } else { c"libm.so.6" };
+        // SAFETY: the system's own library, by its name; it stays open.
+        let handle = *HANDLE.get_or_init(|| unsafe { dlopen(name.as_ptr(), NOW) } as usize);
+        (handle != 0).then_some(handle as *mut std::ffi::c_void)
+    }
+    #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "android")))]
+    None
 }
 
 /// A C symbol of the process: from the C library this executable links, then
