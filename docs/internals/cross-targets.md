@@ -33,9 +33,9 @@ one table, `src/target.rs` (`Target`, `TARGETS`):
 
 `--emit shared` links a shared library (`lib<name>.so`) of the program and
 the runtime written in Coil, for Linux and Android: the program's `extern
-fn`s, the embedding API (`coil_runtime_new`, …) and `main`, when the program
-has one, are exported through a version script, and every other symbol stays
-inside. On the host it links with `cc -shared`, for Android with the kit and
+fn`s and its `main`, or, for a program with no `main`, the embedding API
+(`coil_runtime_new`, …), which only such a library defines, are exported
+through a version script, and every other symbol stays inside. On the host it links with `cc -shared`, for Android with the kit and
 lld. `--link-arg` goes to that link.
 
 `--target host` (the default) is the host. `--emit obj --target T` needs no

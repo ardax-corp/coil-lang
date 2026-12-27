@@ -582,6 +582,9 @@ fn define_linked<M: Module>(
         define_embed_api(module, &ids)?;
     }
     define_entry_points(module, entry, body_ids, start, CoilMain { classes: &entry.class_kinds, ffi, statics: static_slots(bodies), options: entry.memory_options, report: report.and(finish), embed: plan.embed.then(|| ids.rt_ids.borrow().get(common::RUNTIME_EMBED_NEW).copied()).flatten(), init, task_main, shutdown, cycles, born, threads, texts, messages, blocking, strings, constants, entries: (table_id, count), case_starts })?;
+    if !plan.embed {
+        define_no_runtime_new(module)?;
+    }
     Ok(Ok((ids, compiled)))
 }
 
@@ -1561,6 +1564,32 @@ fn define_embed_api<M: Module>(module: &mut M, ids: &Ids) -> Result<(), String> 
         module.clear_context(&mut ctx);
     }
     Ok(())
+}
+
+/// In a library with a `main`, which starts the runtime itself: the
+/// runtime's first-call start (`export` in `rt.coil`) names
+/// `coil_runtime_new`, which only a library without one defines. Here it
+/// is a local function that starts nothing (0), so the library links.
+fn define_no_runtime_new<M: Module>(module: &mut M) -> Result<(), String> {
+    const NAME: &str = "coil_runtime_new";
+    if module.get_name(NAME).is_none() {
+        return Ok(());
+    }
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let mut sig = module.make_signature();
+    sig.returns.push(AbiParam::new(types::I64));
+    let f = module.declare_function(NAME, Linkage::Local, &sig).map_err(e)?;
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig;
+    let mut fbc = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+    let blk = b.create_block();
+    b.switch_to_block(blk);
+    let zero = b.ins().iconst(types::I64, 0);
+    b.ins().return_(&[zero]);
+    b.seal_all_blocks();
+    b.finalize(module.isa().frontend_config());
+    module.define_function(f, &mut ctx).map_err(|err| format!("cranelift `{NAME}`: {err:?}"))
 }
 
 /// Define each of `entry`'s exports, adding its name and id to `defined`.
