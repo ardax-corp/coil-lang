@@ -4140,8 +4140,8 @@ fn main() {
 "#,
     );
     let n: i64 = output.parse().expect("argv length");
-    let expect = std::env::args().count() as i64;
-    assert_eq!(n, expect, "match Ok len must match process argc");
+    // The program runs in a process of its own, with no arguments.
+    assert_eq!(n, 1, "argv0 alone");
 }
 
 /// Root / compiler / CLI default features are empty (no virtual time).
