@@ -1573,6 +1573,39 @@ int main(void) {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A platform's framework owns `main` and calls the program's entry by
+    /// the name it chooses (`SDL_main` here): the program defines that
+    /// entry behind `comptime if` and no `main`, and the first call starts
+    /// the runtime with no `coil_runtime_new()` before it.
+    #[test]
+    fn the_first_call_of_a_platform_entry_starts_the_runtime() {
+        let dir = temp_dir("embed_entry");
+        let lib = dir.join("libgame.a");
+        let src = "use io::sync::println;\nuse string::format;\nstatic let calls: int = 0;\n\
+                   fn run(int argc) -> int {\n    calls = calls + 1;\n    let _ = println(format(\"entry %i\", argc));\n    return calls;\n}\n\
+                   comptime if target::os() == \"android\" {\n    extern fn android_main(ptr app) {\n        let _ = run(0);\n    }\n\
+                   } else {\n    extern fn SDL_main(int argc, ptr argv) -> int {\n        return run(argc);\n    }\n}\n";
+        let o = package_to(&dir, &lib, src, &["--emit", "lib"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let c = dir.join("host.c");
+        std::fs::write(
+            &c,
+            "#include <stdio.h>\n#include \"game.h\"\n\
+             int main(int argc, char **argv) {\n    setvbuf(stdout, NULL, _IONBF, 0);\n\
+                 long long a = SDL_main(argc, argv);\n    long long b = SDL_main(argc, argv);\n\
+                 printf(\"calls %lld %lld\\n\", a, b);\n    return 0;\n}\n",
+        )
+        .unwrap();
+        let obj = dir.join("host.o");
+        let cc = Command::new("cc").arg("-c").arg(&c).arg("-I").arg(&dir).arg("-o").arg(&obj).output().expect("spawn cc");
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let exe = dir.join("host");
+        link(&[&obj, &lib], &exe);
+        let run = run_with_timeout(&exe, RUN_SECS);
+        assert_eq!(c_stdout(&run), "entry 1\nentry 1\ncalls 1 2\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A process may start several runtimes of the program: each has its own
     /// statics and handles, a freed one takes its objects with it, and a
     /// heap limit stops a call that outgrows it (docs/internals/embedding.md,
