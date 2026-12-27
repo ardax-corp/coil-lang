@@ -126,17 +126,16 @@ fn import_modules(wasm: &[u8]) -> Vec<String> {
 
 /// Examples across the language: calls, strings and formatting, vectors,
 /// maps, classes, enums, `Option` and `Result`, `defer`, panics (status
-/// and message), files under the preopened directory, recursion deeper
-/// than compiled code's stack budget, generators (sends, `yield from`, a
-/// loop that leaves one early), and threads, which run where they are
-/// waited for. Each prints and exits as it
-/// does under `coil`, and the module imports WASI alone.
+/// and message), files under the preopened directory, generators (sends,
+/// `yield from`, a loop that leaves one early), and threads, which run where
+/// they are waited for. Each prints and exits as it does under `coil`, and
+/// the module imports WASI alone.
 #[test]
 fn examples_run_as_they_do_natively() {
     let Some(node) = node() else { return };
     let examples = [
         "fizbuz", "vec", "tree", "collections_map", "dict", "string_fmt", "format_literal", "option", "result", "raise_try", "classes", "generic_enum", "generic_class",
-        "lambda", "defer", "panic", "panic_loc", "io_file", "io_text", "matrix_mask", "simd", "wasm_deep_recursion",
+        "lambda", "defer", "panic", "panic_loc", "io_file", "io_text", "matrix_mask", "simd",
         "coro_gen", "coro_send", "coro_yield_from", "for_in_coro", "generator_steps", "thread_join", "thread_channel", "thread_mutex", "thread_reply",
     ];
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -445,8 +444,7 @@ task stdin ok
 ";
 
 /// WASI preview 1 opens no socket: a program that asks for one packages,
-/// and reads the errors the Rust runner's package reads (`Other`, once the
-/// host, the port and the stream are looked at). The host's descriptors
+/// and reads `Other`, once the host, the port and the stream are looked at. The host's descriptors
 /// are ready at once.
 #[test]
 fn sockets_fail_and_descriptors_are_ready() {

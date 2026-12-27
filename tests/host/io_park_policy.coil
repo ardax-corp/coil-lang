@@ -1,6 +1,6 @@
 // @needs sockets
 // A task parked on an I/O wait with a deadline (`task::park`,
-// docs/internals/task-park.md): each wait ends once, by its readiness, its
+// `rt.coil`): each wait ends once, by its readiness, its
 // timeout, a close or a cancel, and a task that parks again is woken only
 // by its new wait, never by the deadline of an earlier one. What the
 // parked task's frames hold stays live while it waits.

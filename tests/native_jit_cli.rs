@@ -887,27 +887,17 @@ fn ffi_calls_run_from_native_code() {
         ),
     )
     .expect("write source");
-    let run = |jit: bool| {
-        let mut cmd = Command::new(coil_bin());
-        cmd.arg(&file).args(["--no-build-cache", "--fold-calls", "off", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir);
-        for root in compiler::Pipeline::workspace_language_extra_roots() {
-            cmd.arg("--root").arg(root);
-        }
-        if jit {
-            cmd.env("COIL_NATIVE_STATS", "2");
-        } else {
-            cmd.args(["--engine", "wasm", "-O", "2"]);
-        }
-        cmd.output().expect("spawn coil")
-    };
-    let (wasm, jit) = (run(false), run(true));
-    assert_eq!(String::from_utf8_lossy(&wasm.stdout), "4950\n");
-    assert_eq!(String::from_utf8_lossy(&wasm.stdout), String::from_utf8_lossy(&jit.stdout));
+    let mut cmd = Command::new(coil_bin());
+    cmd.arg(&file).args(["--no-build-cache", "--fold-calls", "off", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir);
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
+    }
+    let jit = cmd.env("COIL_NATIVE_STATS", "2").output().expect("spawn coil");
+    assert_eq!(String::from_utf8_lossy(&jit.stdout), "4950\n");
     let stats = String::from_utf8_lossy(&jit.stderr);
     assert!(compiled(&stats, "total"), "stats: {stats}");
     // The library loads and the declarations run in the native setup body.
     assert!(compiled(&stats, "__module_setup"), "stats: {stats}");
-    // The FFI ops run in Rust, no stubs.
 }
 
 /// A library of a few hundred `extern` functions compiles natively in
@@ -1009,7 +999,7 @@ fn a_struct_passed_on_the_stack_while_heap_words_are_live() {
 /// ones), with a struct result through `x8`; sized integers past the
 /// registers, which Apple arm64 packs at their own size; and an x86-64
 /// System V variadic call that takes every register. And a struct with a
-/// `string` field. Native and MIR engines both.
+/// `string` field.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn calls_placed_word_by_word_from_the_plan() {
@@ -1076,22 +1066,15 @@ fn calls_placed_word_by_word_from_the_plan() {
     // 36 - 200 - 3000 + 40000; 21 + (2 + .. + 10) + 7000 + 80000; 304;
     // 1 - 2 + 3 - .. - 40 (83 words: past the old 64-word limit).
     let want = "39828\n432128.0\n9 5 6\n36836\n87075.0\n304\n-20\n";
-    for native in [true, false] {
-        let mut cmd = Command::new(coil_bin());
-        cmd.arg(&file).args(["--no-build-cache", "--fold-calls", "off", "--allow-dload", "calls", "--dload-trusted", "calls", "--ffi-search-path"]).arg(&dir);
-        if !native {
-            cmd.args(["--engine", "wasm", "-O", "2"]);
-        }
-        for root in compiler::Pipeline::workspace_language_extra_roots() {
-            cmd.arg("--root").arg(root);
-        }
-        let out = cmd.env("COIL_NATIVE_STATS", "2").output().expect("spawn coil");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "native={native} stderr: {stderr}");
-        if native {
-            assert!(compiled(&stderr, "main"), "stats: {stderr}");
-        }
+    let mut cmd = Command::new(coil_bin());
+    cmd.arg(&file).args(["--no-build-cache", "--fold-calls", "off", "--allow-dload", "calls", "--dload-trusted", "calls", "--ffi-search-path"]).arg(&dir);
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
     }
+    let out = cmd.env("COIL_NATIVE_STATS", "2").output().expect("spawn coil");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want, "stderr: {stderr}");
+    assert!(compiled(&stderr, "main"), "stats: {stderr}");
 }
 
 #[cfg(target_os = "linux")]
@@ -1099,7 +1082,7 @@ fn calls_placed_word_by_word_from_the_plan() {
 fn a_nested_struct_result_owns_its_inner_record() {
     // `flag_flip` returns a `Flag` whose `at` is a record of its own: the
     // outer record owns it, so reading `g.at` and dropping that word frees
-    // nothing, and records made after it do not reuse it. Both engines.
+    // nothing, and records made after it do not reuse it.
     let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-nested", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -1122,15 +1105,13 @@ fn a_nested_struct_result_owns_its_inner_record() {
         ),
     )
     .expect("write source");
-    for engine in [&["--engine", "wasm"][..], &[]] {
-        let mut cmd = Command::new(coil_bin());
-        cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
-        for root in compiler::Pipeline::workspace_language_extra_roots() {
-            cmd.arg("--root").arg(root);
-        }
-        let out = cmd.output().expect("spawn coil");
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "8 8 100 300\n", "{engine:?}: {}", String::from_utf8_lossy(&out.stderr));
+    let mut cmd = Command::new(coil_bin());
+    cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir);
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
     }
+    let out = cmd.output().expect("spawn coil");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "8 8 100 300\n", "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[cfg(target_os = "linux")]
@@ -1138,7 +1119,7 @@ fn a_nested_struct_result_owns_its_inner_record() {
 fn a_struct_result_with_a_string_field_copies_the_text() {
     // #3533: a struct result's `string` field is C text, copied into a new
     // string (a null one is empty, as with the Coil runtime): the text C
-    // was given back, a literal of its own, and a null. Both engines.
+    // was given back, a literal of its own, and a null.
     let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-struct-string", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let c = "#include <stdint.h>\n\
@@ -1162,15 +1143,13 @@ fn a_struct_result_with_a_string_field_copies_the_text() {
         ),
     )
     .expect("write source");
-    for engine in [&["--engine", "wasm"][..], &[]] {
-        let mut cmd = Command::new(coil_bin());
-        cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "y", "--dload-trusted", "y", "--ffi-search-path"]).arg(&dir).args(engine);
-        for root in compiler::Pipeline::workspace_language_extra_roots() {
-            cmd.arg("--root").arg(root);
-        }
-        let out = cmd.output().expect("spawn coil");
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "4 abc 5 lit [] 0\n", "{engine:?}: {}", String::from_utf8_lossy(&out.stderr));
+    let mut cmd = Command::new(coil_bin());
+    cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "y", "--dload-trusted", "y", "--ffi-search-path"]).arg(&dir);
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
     }
+    let out = cmd.output().expect("spawn coil");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "4 abc 5 lit [] 0\n", "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[cfg(target_os = "linux")]
@@ -1179,7 +1158,7 @@ fn a_vec_of_extern_structs_passes_a_packed_c_array() {
     // #3271: a `Vec<Flag>` argument is a C `Flag *` of the records in C
     // layout (not their addresses), and the elements C changes come back
     // as new records, while a copy taken before the call keeps its value.
-    // Both engines.
+    //
     let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-struct-array", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -1203,15 +1182,13 @@ fn a_vec_of_extern_structs_passes_a_packed_c_array() {
         ),
     )
     .expect("write source");
-    for engine in [&["--engine", "wasm"][..], &[]] {
-        let mut cmd = Command::new(coil_bin());
-        cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
-        for root in compiler::Pipeline::workspace_language_extra_roots() {
-            cmd.arg("--root").arg(root);
-        }
-        let out = cmd.output().expect("spawn coil");
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "1021 1223 2 3 6 1 100 0\n", "{engine:?}: {}", String::from_utf8_lossy(&out.stderr));
+    let mut cmd = Command::new(coil_bin());
+    cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir);
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
     }
+    let out = cmd.output().expect("spawn coil");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1021 1223 2 3 6 1 100 0\n", "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[cfg(target_os = "linux")]
@@ -1220,7 +1197,7 @@ fn extern_structs_pass_by_pointer() {
     // #3272: `mut Flag` is a C `Flag *` whose bytes go back into the record
     // (its nested `at` record too, which `at` names), `readonly Flag` a
     // `const Flag *`, and `readonly Vec<Flag>` a packed `const Flag *`.
-    // Both engines.
+    //
     let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-struct-ptr", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -1243,15 +1220,13 @@ fn extern_structs_pass_by_pointer() {
         ),
     )
     .expect("write source");
-    for engine in [&["--engine", "wasm"][..], &[]] {
-        let mut cmd = Command::new(coil_bin());
-        cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
-        for root in compiler::Pipeline::workspace_language_extra_roots() {
-            cmd.arg("--root").arg(root);
-        }
-        let out = cmd.output().expect("spawn coil");
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "781 7 7 1562\n", "{engine:?}: {}", String::from_utf8_lossy(&out.stderr));
+    let mut cmd = Command::new(coil_bin());
+    cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir);
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
     }
+    let out = cmd.output().expect("spawn coil");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "781 7 7 1562\n", "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[cfg(target_os = "linux")]
@@ -1260,7 +1235,7 @@ fn extern_structs_are_named_from_another_module() {
     // A module's `extern struct` is a type in the modules that `use` it:
     // annotations, class fields, function signatures and their own `extern`
     // blocks name it, and its id means the same struct in every module.
-    // Both engines.
+    //
     let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-struct-modules", std::process::id()));
     std::fs::create_dir_all(dir.join("geom")).expect("temp dir");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -1293,15 +1268,13 @@ fn extern_structs_are_named_from_another_module() {
         ),
     )
     .expect("write source");
-    for engine in [&["--engine", "wasm"][..], &[]] {
-        let mut cmd = Command::new(coil_bin());
-        cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).arg("--root").arg(&dir).args(engine);
-        for root in compiler::Pipeline::workspace_language_extra_roots() {
-            cmd.arg("--root").arg(root);
-        }
-        let out = cmd.output().expect("spawn coil");
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "781 8 1562 2\n", "{engine:?}: {}", String::from_utf8_lossy(&out.stderr));
+    let mut cmd = Command::new(coil_bin());
+    cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).arg("--root").arg(&dir);
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
     }
+    let out = cmd.output().expect("spawn coil");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "781 8 1562 2\n", "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[cfg(target_os = "linux")]
@@ -1310,7 +1283,7 @@ fn callbacks_in_runtime_extern_calls_run_on_the_callers_driver() {
     // #3312: a C callback that C calls during an extern call the runtime
     // makes (its struct has a lent field, so it is not a direct call) runs
     // on the caller's driver: its writes to a static are the program's.
-    // Both engines.
+    //
     let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-runtime-callback", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let file = dir.join("main.coil");
@@ -1327,16 +1300,14 @@ fn callbacks_in_runtime_extern_calls_run_on_the_callers_driver() {
         ),
     )
     .expect("write source");
-    for engine in [&["--engine", "wasm"][..], &[]] {
-        let mut cmd = Command::new(coil_bin());
-        cmd.arg(&file).args(["--no-build-cache", "--allow-libc"]).args(engine);
-        for root in compiler::Pipeline::workspace_language_extra_roots() {
-            cmd.arg("--root").arg(root);
-        }
-        let out = cmd.output().expect("spawn coil");
-        let calls: i64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(-1);
-        assert!(calls > 0, "{engine:?}: callback writes lost: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let mut cmd = Command::new(coil_bin());
+    cmd.arg(&file).args(["--no-build-cache", "--allow-libc"]);
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
     }
+    let out = cmd.output().expect("spawn coil");
+    let calls: i64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(-1);
+    assert!(calls > 0, "callback writes lost: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }
 
 #[cfg(target_os = "linux")]
@@ -1344,7 +1315,7 @@ fn callbacks_in_runtime_extern_calls_run_on_the_callers_driver() {
 fn sized_int_vecs_pass_as_packed_c_arrays() {
     // #3272: `readonly Vec<uint32>` is a packed `const uint32_t *`;
     // `Vec<int16>` and `Vec<uint8>` packed arrays whose elements go back
-    // widened (sign or zero extended) after the call. Both engines.
+    // widened (sign or zero extended) after the call.
     let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-sized-ints", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -1365,15 +1336,13 @@ fn sized_int_vecs_pass_as_packed_c_arrays() {
         ),
     )
     .expect("write source");
-    for engine in [&["--engine", "wasm"][..], &[]] {
-        let mut cmd = Command::new(coil_bin());
-        cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
-        for root in compiler::Pipeline::workspace_language_extra_roots() {
-            cmd.arg("--root").arg(root);
-        }
-        let out = cmd.output().expect("spawn coil");
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "4000000006 -5 6 -7 0 2\n", "{engine:?}: {}", String::from_utf8_lossy(&out.stderr));
+    let mut cmd = Command::new(coil_bin());
+    cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir);
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
     }
+    let out = cmd.output().expect("spawn coil");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "4000000006 -5 6 -7 0 2\n", "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[cfg(target_os = "linux")]
@@ -1383,7 +1352,7 @@ fn readonly_struct_fields_lend_data_for_the_call() {
     // the call lends (a record, `Vec`s of structs, sized ints, bytes,
     // floats and strings; an empty `Vec` is `NULL`), passed by pointer, by
     // value and in a `readonly Vec`; `mut` writes back the other fields and
-    // keeps the lent ones. Both engines.
+    // keeps the lent ones.
     let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-lend-fields", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -1409,20 +1378,18 @@ fn readonly_struct_fields_lend_data_for_the_call() {
         ),
     )
     .expect("write source");
-    for engine in [&["--engine", "wasm"][..], &[]] {
-        let mut cmd = Command::new(coil_bin());
-        cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
-        for root in compiler::Pipeline::workspace_language_extra_roots() {
-            cmd.arg("--root").arg(root);
-        }
-        let out = cmd.output().expect("spawn coil");
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            "4000000131 4000000131 4000000182 8000000313 102 2\n",
-            "{engine:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    let mut cmd = Command::new(coil_bin());
+    cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir);
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
     }
+    let out = cmd.output().expect("spawn coil");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "4000000131 4000000131 4000000182 8000000313 102 2\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -1430,7 +1397,7 @@ fn readonly_struct_fields_lend_data_for_the_call() {
 fn c_function_pointers_are_called() {
     // #3272: `extern fn(...)` types: a `ptr` cast to one, an extern result
     // typed as one, an inline one; ints, a narrow int, a float, `void`, a
-    // struct by value and a `readonly Vec<string>`. Both engines.
+    // struct by value and a `readonly Vec<string>`.
     let dir = std::env::temp_dir().join(format!("coil-native-{}-ffi-fn-ptrs", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -1458,15 +1425,13 @@ fn c_function_pointers_are_called() {
         ),
     )
     .expect("write source");
-    for engine in [&["--engine", "wasm"][..], &[]] {
-        let mut cmd = Command::new(coil_bin());
-        cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
-        for root in compiler::Pipeline::workspace_language_extra_roots() {
-            cmd.arg("--root").arg(root);
-        }
-        let out = cmd.output().expect("spawn coil");
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "6 42 2.5 42 5 2\n", "{engine:?}: {}", String::from_utf8_lossy(&out.stderr));
+    let mut cmd = Command::new(coil_bin());
+    cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir);
+    for root in compiler::Pipeline::workspace_language_extra_roots() {
+        cmd.arg("--root").arg(root);
     }
+    let out = cmd.output().expect("spawn coil");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "6 42 2.5 42 5 2\n", "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]
