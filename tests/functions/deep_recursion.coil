@@ -1,4 +1,4 @@
-// @skip wasm-coil recurses deeper than a wasm package's stack
+// @skip wasm-codegen recurses deeper than a wasm package's stack
 // Deep recursion needs no attribute: the engine grows its stack whenever a
 // frame opens without room. `black_box` keeps the
 // calls here: with constant arguments they would run while compiling.

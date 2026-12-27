@@ -12,11 +12,11 @@ docs/internals/link-kits.md):
     TRIPLE/kit.toml          triple, coil build id, lld flavour, link inputs
     TRIPLE/libcoil_load.a    the JIT-loading embedding library
     TRIPLE/coil-embed[.exe]  the JIT runner (`--no-aot`)
-    (wasm32-wasip1: coil-embed.wasm, and coil-embed.o crt1-command.o libc.a
-    libcompiler_builtins.a beside it, which a program that calls C links
-    the runner again from; wasm32-unknown-emscripten: coil-embed.wasm and
-    the coil-embed.js emcc wrote with it, and coil-embed.o
-    libcompiler_builtins.a emcc-flags.txt, which emcc links it again from)
+    (wasm needs neither: `coil package` writes the whole module. The
+    wasm32-wasip1 kit holds libc.a and libcompiler_builtins.a, which a
+    program that calls C links with; wasm32-wasip1-threads only kit.toml;
+    wasm32-unknown-emscripten the module and script a program is added to,
+    and the object emcc links them again from, each without and with threads)
     + the target's own link inputs:
       *-linux-musl    crt1.o crti.o crtbegin.o crtend.o crtn.o libc.a, from
                       Rust's self-contained musl set, and the runner gcc's
@@ -59,17 +59,10 @@ from pathlib import Path
 
 KIT_FORMAT = 1
 
-# What the wasm32-wasip1 kit holds beside its runner, for a program that
-# links C (#3515): the runner as an object, wasi-libc's start file and C
-# library, and compiler_builtins.
-WASM_LINK_INPUTS = ["coil-embed.o", "crt1-command.o", "libc.a", "libcompiler_builtins.a"]
-# The same for wasm32-unknown-emscripten, which emcc links with its own C
-# library, with the flags rustc gave it.
-EMSCRIPTEN_LINK_INPUTS = ["coil-embed.o", "libcompiler_builtins.a", "emcc-flags.txt"]
-# What scripts/wasm/build_web_base.sh writes: the module and script a program
-# on the runtime written in Coil is added to for the browser, and the same as
-# an object with its emcc flags.
-EMSCRIPTEN_BASE = ["coil-web.wasm", "coil-web.js", "coil-web.o", "coil-web-flags.txt"]
+# What the wasm32-unknown-emscripten kit holds (scripts/wasm/build_web_base.sh
+# writes them): the module and script a program is added to for the browser,
+# and the same as an object with its emcc flags, without and with threads.
+WEB_BASE = [f"{name}{part}" for name in ("coil-web", "coil-web-threads") for part in (".wasm", ".js", ".o", "-flags.txt")]
 
 # The C library calls Cranelift may emit in a program's object on its own
 # (`ir::LibCall`): a program's object can import them even when the runtime
@@ -105,6 +98,17 @@ def rust_self_contained(triple: str) -> Path:
     if not d.is_dir():
         sys.exit(f"error: {d} is missing (rustup target add {triple})")
     return d
+
+
+def wasi_c_library(kit: Path) -> None:
+    """wasi-libc and the compiler's builtins, of the Rust toolchain."""
+    triple = "wasm32-wasip1"
+    sc = rust_self_contained(triple)
+    shutil.copy2(sc / "libc.a", kit / "libc.a")
+    builtins = sorted(sc.parent.glob("libcompiler_builtins-*.rlib"))
+    if len(builtins) != 1:
+        sys.exit(f"error: {len(builtins)} libcompiler_builtins-*.rlib in {sc.parent}")
+    shutil.copy2(builtins[0], kit / "libcompiler_builtins.a")
 
 
 def musl_inputs(triple: str, kit: Path) -> dict:
@@ -386,8 +390,8 @@ def main() -> None:
     ap.add_argument("--triple", required=True)
     ap.add_argument("--coil", required=True, type=Path, help="the coil binary these were built with")
     ap.add_argument("--load", type=Path, help="libcoil_load.a (not for wasm)")
-    ap.add_argument("--embed-threads", type=Path, help="wasm32-unknown-emscripten: the runner with threads, coil-embed-threads.wasm")
-    ap.add_argument("--embed", type=Path, help="the JIT runner (not for Android)")
+    ap.add_argument("--embed", type=Path, help="the JIT runner (not for Android or wasm)")
+    ap.add_argument("--web", type=Path, default=Path("target/wasm32-unknown-emscripten/web"), help="wasm32-unknown-emscripten: what scripts/wasm/build_web_base.sh wrote")
     ap.add_argument("--lld", default=os.environ.get("COIL_LLD", "ld.lld"), help="lld, for an Android kit's stubs")
     ap.add_argument("--bionic-maps", type=Path, help="a directory with bionic's libc/libm/libdl .map.txt (else downloaded)")
     ap.add_argument("--cc", default=os.environ.get("CC", "gcc"), help="MinGW gcc (windows-gnu)")
@@ -397,7 +401,7 @@ def main() -> None:
     bid = build_id(a.coil)
     android = a.triple.endswith("-linux-android")
     wasm = a.triple.startswith("wasm32-")
-    if not android and a.embed is None:
+    if not wasm and not android and a.embed is None:
         sys.exit("error: --embed is needed for this kit")
     if not wasm and not android:
         if a.load is None:
@@ -411,48 +415,14 @@ def main() -> None:
     kit = stage / a.triple
     kit.mkdir()
     if a.triple == "wasm32-wasip1":
-        # `coil package --target wasm32-wasip1` appends the program to this
-        # runner (docs/internals/wasm.md); a program that calls C links the
-        # runner again from its object with lld first ("Linking C"):
-        # scripts/wasm/build_runner_object.py writes those beside it.
-        shutil.copy2(a.embed, kit / "coil-embed.wasm")
-        for name in WASM_LINK_INPUTS:
-            src = a.embed.parent / name
-            if not src.is_file():
-                sys.exit(f"error: no {src}: run scripts/wasm/build_runner_object.py after building coil-embed.wasm")
-            shutil.copy2(src, kit / name)
-    elif a.triple == "wasm32-wasip1-threads":
-        # WASI with threads (#3519): the runner alone; C is not linked into
-        # this target yet.
-        shutil.copy2(a.embed, kit / "coil-embed.wasm")
+        wasi_c_library(kit)
     elif a.triple == "wasm32-unknown-emscripten":
-        # emcc writes the runner (coil_embed.wasm) and the script that loads
-        # it (coil-embed.js); packaging copies the script beside the program
-        # and points it at the program's module.
-        shutil.copy2(a.embed, kit / "coil-embed.wasm")
-        script = a.embed.with_name("coil-embed.js")
-        if not script.is_file():
-            sys.exit(f"error: no {script} beside {a.embed}")
-        shutil.copy2(script, kit / "coil-embed.js")
-        for name in EMSCRIPTEN_LINK_INPUTS:
-            src = a.embed.parent / name
-            if not src.is_file():
-                sys.exit(f"error: no {src}: run scripts/wasm/build_runner_object.py --triple wasm32-unknown-emscripten")
-            shutil.copy2(src, kit / name)
-        for name in EMSCRIPTEN_BASE:
-            src = a.embed.parent.parent / "web" / name
+        for name in WEB_BASE:
+            src = a.web / name
             if not src.is_file():
                 sys.exit(f"error: no {src}: run scripts/wasm/build_web_base.sh")
             shutil.copy2(src, kit / name)
-        # The runner with threads (`coil package --threads`, #3519) and its
-        # script, when built (scripts/wasm/build_emscripten_threads.sh).
-        if a.embed_threads is not None:
-            script = a.embed_threads.with_suffix(".js")
-            if not script.is_file():
-                sys.exit(f"error: no {script} beside {a.embed_threads}")
-            shutil.copy2(a.embed_threads, kit / "coil-embed-threads.wasm")
-            shutil.copy2(script, kit / "coil-embed-threads.js")
-    elif not android:
+    elif not wasm and not android:
         shutil.copy2(a.load, kit / "libcoil_load.a")
         exe = ".exe" if "windows" in a.triple else ""
         shutil.copy2(a.embed, kit / f"coil-embed{exe}")
@@ -493,7 +463,7 @@ def main() -> None:
     with tarfile.open(archive, "w:gz") as tar:
         for p in sorted(kit.iterdir()):
             info = tar.gettarinfo(str(p), f"{a.triple}/{p.name}")
-            info.mode = 0o755 if p.name.startswith("coil-embed") and p.suffix not in (".wasm", ".js") else 0o644
+            info.mode = 0o755 if p.name.startswith("coil-embed") else 0o644
             info.uid = info.gid = 0
             info.uname = info.gname = ""
             with open(p, "rb") as fh:
