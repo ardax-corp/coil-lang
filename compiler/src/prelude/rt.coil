@@ -47,6 +47,8 @@ extern "c" {
     fn coil_rt_code_em_leave() -> int;
     fn coil_rt_code_em_thread() -> int;
     fn coil_rt_code_st_service() -> int;
+    // A library's own (`HOST_CHUNKS`): a runtime of its own, started.
+    fn coil_runtime_new() -> int;
     // The strategy's own hooks (`HOOK_*`), defined by the backend from the
     // program's bodies (`define_strategy_entries`).
     fn coil_strategy_alloc(int ctx, int class, int slot) -> int;
@@ -29823,6 +29825,14 @@ fn em_attached() -> int {
     return load64(em_block());
 }
 
+// No runtime was made in this process, and no loader runs the program:
+// the first call of an `extern fn` may make one.
+#[no_alloc]
+fn em_first() -> bool {
+    let g = coil_rt_global();
+    return load64(wrapping_add(g, G_LOADER)) == 0 && load64(wrapping_add(g, G_EM_NEXT)) == 0;
+}
+
 // Its last error is the text `m`; 0, a failed call's result.
 #[no_alloc]
 fn em_fail(int m) -> int {
@@ -30223,6 +30233,12 @@ fn export(int pc, int sig, int words, int n) -> int {
         return r;
     }
     ctx = em_attached();
+    if ctx == 0 && HOST_CHUNKS && em_first() {
+        // A platform's framework that owns `main` calls the program's
+        // entry (`SDL_main`, `android_main`) with no runtime made: the
+        // first such call makes one, as `coil_runtime_new()` would.
+        ctx = coil_runtime_new();
+    }
     if ctx == 0 {
         return em_fail(MSG_EM_NO_RUNTIME);
     }
