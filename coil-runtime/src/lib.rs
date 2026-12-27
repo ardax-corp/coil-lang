@@ -1,0 +1,10 @@
+//! The runtime written in Coil (`compiler/src/prelude/rt.coil`), as the
+//! backends take it: its compiled bodies, the layout of its state, and a
+//! program's start as a body.
+
+mod bodies;
+pub mod layout;
+mod start;
+
+pub use bodies::{Target, bodies, start_reading, write_carried};
+pub use start::{may_cycle, start_body};

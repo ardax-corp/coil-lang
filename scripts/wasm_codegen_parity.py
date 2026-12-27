@@ -11,7 +11,9 @@ FILE`. See docs/internals/wasm.md, "Packaged programs".
 
 What packaging refuses (sockets, C libraries) is listed by reason;
 `--max-refused N` fails the run when there is more than N.
-`--target wasm32-unknown-emscripten` packages for Emscripten.
+`--target wasm32-unknown-emscripten` packages for Emscripten. `--host PROGRAM`
+runs the modules with it instead of Node: the interpreter's is
+`cargo build --release -p coil-wasm-interp --example run`.
 
 PATH defaults to `tests/`. A file whose `// @needs` names something WASI
 lacks is skipped, as `// @skip wasm-codegen <why>` in a file's header skips one;
@@ -84,6 +86,7 @@ def main():
     ap.add_argument("--target", default="wasm32-wasip1", choices=["wasm32-wasip1", EMSCRIPTEN], help="the target to package for")
     ap.add_argument("--root", action="append", default=[], help="module root (repeatable)")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 2)
+    ap.add_argument("--host", help="run the modules with this program instead of Node")
     ap.add_argument("--shard", help="I/N: every Nth file starting at I")
     ap.add_argument("--timeout", type=float, default=300, help="seconds per run")
     ap.add_argument("--max-refused", type=int, help="fail when packaging refuses more than this")
@@ -99,7 +102,7 @@ def main():
     env = dict(os.environ, COIL_HASH_SEED="1")
 
     def run(module):
-        cmd = ["node", "--no-warnings"] if module.suffix == ".js" else NODE
+        cmd = [args.host] if args.host else ["node", "--no-warnings"] if module.suffix == ".js" else NODE
         try:
             p = subprocess.run(cmd + [str(module)], env=env, capture_output=True, timeout=args.timeout, cwd=ROOT)
             return p.returncode, p.stdout

@@ -15,8 +15,13 @@ use std::sync::Mutex;
 use compiler::native_mir::{self, MirInst, NativeBody, archive};
 use sha2::{Digest, Sha256};
 
-use crate::build_cache::hex;
-use crate::target::Target;
+/// What the runtime is compiled for: a Rust triple, and whether it is the
+/// host's.
+#[derive(Clone, Copy, Debug)]
+pub struct Target {
+    pub triple: &'static str,
+    pub host: bool,
+}
 
 /// Bump when what a key covers changes.
 const FORMAT: u64 = 2;
@@ -27,7 +32,7 @@ const MAX_ENTRIES: usize = 16;
 /// The runtime's bodies for `target`, with labels from `first_label` up, so
 /// they join a program's under `memory`. They call its strategy's `hooks`.
 /// A `library`'s host may map the heap's chunks.
-pub(super) fn bodies(target: Target, first_label: u32, memory: common::MemoryStrategy, hooks: &[&str], library: bool) -> Result<Vec<NativeBody>, String> {
+pub fn bodies(target: Target, first_label: u32, memory: common::MemoryStrategy, hooks: &[&str], library: bool) -> Result<Vec<NativeBody>, String> {
     compiler::macros::set_rt_strategy(memory, hooks, library);
     let cached = cache_file(target);
     let read = || cached.as_deref().and_then(read);
@@ -70,11 +75,10 @@ fn name_of(entry: &Path) -> String {
     entry.file_stem().unwrap_or_default().to_string_lossy().into_owned()
 }
 
-/// Write the runtime a program of this host takes to `out`, for
+/// Write the runtime a program of `target`, this host, takes to `out`, for
 /// `scripts/embed_runtime.py` to append to this `coil`: a release carries
 /// it, as compiling it is seconds of a first run.
-pub fn write_carried(out: &Path) -> Result<(), String> {
-    let target = Target::host().ok_or("this host has no native target")?;
+pub fn write_carried(target: Target, out: &Path) -> Result<(), String> {
     compiler::macros::set_rt_strategy(common::MemoryStrategy::Counting, &[], false);
     let name = entry_name(target);
     let mut bytes = name.into_bytes();
@@ -109,7 +113,7 @@ static READING: Mutex<Option<Reading>> = Mutex::new(None);
 
 /// Read the runtime most programs of this host take while the program's
 /// front end runs: [`bodies`] waits for less.
-pub(super) fn start_reading(target: Target) {
+pub fn start_reading(target: Target) {
     compiler::macros::set_rt_strategy(common::MemoryStrategy::Counting, &[], false);
     let Some(entry) = cache_file(target) else { return };
     let path = entry.clone();
@@ -132,7 +136,7 @@ fn compile(target: Target) -> Result<Vec<NativeBody>, String> {
     native_mir::without_native_capture(|| {
         let mut pipeline = compiler::Pipeline::new();
         let mut grants = compiler::HostGrants::deny_all();
-        grants.target = (!target.is_host()).then(|| target.triple.to_string());
+        grants.target = (!target.host).then(|| target.triple.to_string());
         pipeline.set_host_grants(grants);
         pipeline.set_memory(common::MemoryStrategy::Counting);
         pipeline.set_runs_mir();
@@ -178,7 +182,7 @@ fn entry_name(target: Target) -> String {
         h.update((part.len() as u64).to_le_bytes());
         h.update(part);
     }
-    hex(&h.finalize())
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// An exclusive lock beside the entry at `path`, held until it is dropped.

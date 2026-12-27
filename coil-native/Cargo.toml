@@ -8,6 +8,7 @@ description = "Native code for Coil: MIR to Cranelift (JIT now, AOT objects late
 compiler = { path = "../compiler", default-features = false }
 common = { path = "../common" }
 machine = { path = "../machine", default-features = false }
+coil-runtime = { path = "../coil-runtime" }
 
 # No native code on wasm (the playground runs the MIR interpreter): the crate
 # is empty there.

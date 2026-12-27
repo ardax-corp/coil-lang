@@ -20,8 +20,10 @@ members = [
     "coil-simd",
     "comptime",
     "coil-native",
+    "coil-runtime",
     "coil-mir-interp",
     "coil-wasm",
+    "coil-wasm-interp",
     "coil-load",
     "coil-doc",
 ]
@@ -45,6 +47,7 @@ coil-args = { path = "coil-args" }
 comptime = { path = "comptime" }
 coil-host = { path = "coil-host" }
 coil-native = { path = "coil-native" }
+coil-runtime = { path = "coil-runtime" }
 coil-mir-interp = { path = "coil-mir-interp" }
 coil-wasm = { path = "coil-wasm" }
 coil-build-id = { path = "coil-build-id" }

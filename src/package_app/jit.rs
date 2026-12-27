@@ -64,7 +64,7 @@ pub type Store<'a> = &'a dyn Fn(&Pipeline, &[u8]);
 /// that archive's key ([`run_cached`]).
 pub fn run_source(pipeline: &mut Pipeline, filename: &str, argv: &[String], store: Option<Store>, code: bool, (opt_stats, opt_stats_json): (bool, bool)) -> ! {
     count_check();
-    super::coil_runtime::start_reading(in_process().target);
+    coil_runtime::start_reading(in_process().target.runtime());
     pipeline.set_runs_mir();
     compiler::native_mir::start_native_capture();
     let program = compile_program(pipeline, filename);
@@ -125,7 +125,7 @@ pub fn run_cached(pipeline: &mut Pipeline, filename: &str, key: &str, argv: &[St
 /// keeping the module in the code cache under `key`.
 pub fn run_archive(pipeline: &mut Pipeline, archive: &str, loaded: &coil_cli::LoadedArchive, bodies: Vec<NativeBody>, pcs: std::collections::HashMap<String, u32>, argv: &[String], key: Option<String>) -> ! {
     count_check();
-    let start = match coil_native::start_body(&bodies, &pcs, &loaded.startup, loaded.main) {
+    let start = match coil_runtime::start_body(&bodies, &pcs, &loaded.startup, loaded.main) {
         Ok(b) => b,
         Err(e) => refuse(pipeline, &format!("native start failed ({e})")),
     };

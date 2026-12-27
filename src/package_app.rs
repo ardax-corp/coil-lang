@@ -17,10 +17,6 @@ use reporting::ErrorCode;
 use sha2::{Digest, Sha256};
 
 #[cfg(not(target_family = "wasm"))]
-mod coil_runtime;
-#[cfg(not(target_family = "wasm"))]
-pub use coil_runtime::write_carried as write_carried_runtime;
-#[cfg(not(target_family = "wasm"))]
 pub mod jit;
 #[cfg(not(target_family = "wasm"))]
 mod test_state;
@@ -31,6 +27,12 @@ use crate::fail_and_exit;
 use crate::target::Target;
 #[cfg(not(target_family = "wasm"))]
 use crate::target::Kit;
+
+/// Write the runtime this `coil` can carry ([`coil_runtime::write_carried`]).
+#[cfg(not(target_family = "wasm"))]
+pub fn write_carried_runtime(out: &Path) -> Result<(), String> {
+    coil_runtime::write_carried(Target::host().ok_or("this host has no native target")?.runtime(), out)
+}
 
 /// Compile `filename` to an archive at the pipeline's `-g` level
 /// (`coil package` defaults to `-g1`; `--strip-debug` is `-g0`).
@@ -302,12 +304,12 @@ fn start_id(bodies: &[compiler::native_mir::NativeBody]) -> u32 {
 }
 
 /// What an AOT executable is made from: `bodies` with `__start`
-/// (`coil_native::start_body`), and `program` as data only, whose `main`
+/// (`coil_runtime::start_body`), and `program` as data only, whose `main`
 /// is `__start` and whose startup is empty.
 #[cfg(not(target_family = "wasm"))]
 fn with_native_start(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::NativeBody], program: &ArchivedProgram) -> (Vec<compiler::native_mir::NativeBody>, ArchivedProgram) {
     let ids = pipeline.program_debug_full().fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
-    let start = match coil_native::start_body(bodies, &ids, &program.startup, program.main) {
+    let start = match coil_runtime::start_body(bodies, &ids, &program.startup, program.main) {
         Ok(b) => b,
         Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, format!("native start for the package failed ({e})")),
     };
@@ -396,7 +398,7 @@ pub(crate) fn note_unused_hooks(hooks: &[&str]) {
 pub(crate) fn with_coil_runtime(bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, memory: common::MemoryStrategy, hooks: &[&str]) -> Result<Vec<compiler::native_mir::NativeBody>, String> {
     let mut all = bodies.to_vec();
     // Past the program's labels, and its start's id ([`start_id`]).
-    all.extend(coil_runtime::bodies(link.target, start_id(bodies) + 1, memory, hooks, link.emit != Emit::Exe)?);
+    all.extend(coil_runtime::bodies(link.target.runtime(), start_id(bodies) + 1, memory, hooks, link.emit != Emit::Exe)?);
     Ok(all)
 }
 

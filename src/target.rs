@@ -195,6 +195,11 @@ impl Target {
         self.triple == HOST_TRIPLE || (HOST_TRIPLE.is_empty() && self == Self::default())
     }
 
+    /// The runtime written in Coil for it.
+    pub fn runtime(self) -> coil_runtime::Target {
+        coil_runtime::Target { triple: self.triple, host: self.is_host() }
+    }
+
     /// The triple to hand the native backend: `None` for the host.
     pub fn backend_triple(self) -> Option<String> {
         (!self.is_host()).then(|| self.triple.to_string())

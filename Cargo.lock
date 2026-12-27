@@ -368,6 +368,7 @@ dependencies = [
  "coil-host",
  "coil-mir-interp",
  "coil-native",
+ "coil-runtime",
  "coil-test",
  "coil-wasm",
  "common",
@@ -523,6 +524,7 @@ dependencies = [
 name = "coil-native"
 version = "0.1.0"
 dependencies = [
+ "coil-runtime",
  "common",
  "compiler",
  "cranelift-codegen",
@@ -538,6 +540,17 @@ dependencies = [
  "rustc-hash",
  "sha2",
  "target-lexicon",
+]
+
+[[package]]
+name = "coil-runtime"
+version = "0.1.0"
+dependencies = [
+ "coil-build-id",
+ "common",
+ "compiler",
+ "machine",
+ "sha2",
 ]
 
 [[package]]
@@ -585,10 +598,15 @@ dependencies = [
 name = "coil-wasm"
 version = "0.1.0"
 dependencies = [
+ "coil-runtime",
  "common",
  "compiler",
  "machine",
 ]
+
+[[package]]
+name = "coil-wasm-interp"
+version = "0.1.0"
 
 [[package]]
 name = "colorchoice"

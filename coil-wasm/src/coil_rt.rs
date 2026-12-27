@@ -56,39 +56,13 @@ const DATA_IN: u32 = 504;
 /// A thread's block (rt.coil's `WS_THREAD`).
 const THREAD_BLOCK: i32 = 1048560;
 
-/// What `coil-native` keeps of the runtime's state, which this module
-/// fills as `main` does there (`define_coil_main`).
-#[derive(Clone, Debug)]
-pub struct RtLayout {
-    /// `COIL_RT_CLASSES`, `COIL_RT_MAX_CLASSES`, `COIL_RT_TAIL`.
-    pub classes_at: usize,
-    pub max_classes: usize,
-    pub tail: usize,
-    /// `COIL_RT_OPTIONS`, `COIL_RT_BORN`, `COIL_RT_TASK_MAIN`,
-    /// `COIL_RT_CYCLES`, `COIL_RT_THREADS`.
-    pub options_at: usize,
-    pub born_at: usize,
-    pub task_main: usize,
-    pub cycles_at: usize,
-    pub threads_at: usize,
-    /// `COIL_RT_STRUCTS`, `COIL_RT_LINKED`, `COIL_RT_THUNKS`.
-    pub structs_at: usize,
-    pub linked_at: usize,
-    pub thunks_at: usize,
-    /// `COIL_RT_TRACE_SITES`, `RT_GLOBAL_BYTES`.
-    pub trace_sites: u32,
-    pub global_bytes: usize,
-    /// `coil_rt_class_slots()`.
-    pub class_slots: Vec<u32>,
-}
-
 /// What [`build`] takes.
 pub struct Input<'a> {
     /// The program's bodies, with its native start.
     pub program: &'a [NativeBody],
     /// Their entry ids.
     pub pcs: &'a HashMap<String, u32>,
-    /// The start's name (`coil_native::START_NAME`).
+    /// The start's name (`common::NATIVE_START_NAME`).
     pub start: &'a str,
     /// The runtime's bodies, compiled for this target.
     pub runtime: &'a [NativeBody],
@@ -101,7 +75,7 @@ pub struct Input<'a> {
     /// The program's memory strategy.
     pub memory: common::MemoryStrategy,
     /// Whether a type of the program can close a cycle
-    /// (`coil_native::may_cycle`): the module then carries the collector.
+    /// (`coil_runtime::may_cycle`): the module then carries the collector.
     pub cycles: bool,
     /// The program's `extern fn`s, exported by their C names (#3516).
     pub exports: &'a [common::ExportedFn],
@@ -112,7 +86,6 @@ pub struct Input<'a> {
     /// Threads: instances of the module on a memory they share (WASI's
     /// `thread-spawn`, or Emscripten's pthreads).
     pub threads: bool,
-    pub layout: RtLayout,
 }
 
 /// What the module of a program's C exports besides the C functions the
@@ -660,21 +633,21 @@ pub fn build(input: &Input) -> Result<Output, String> {
     for w in &l.data {
         d.bytes.extend_from_slice(&w.to_le_bytes());
     }
-    let lay = &input.layout;
+    use coil_runtime::layout;
     use machine::native::NativeCtx;
     let ctx = d.zeros(16, std::mem::size_of::<NativeCtx>());
-    let mut trace = vec![0u8; 8 + 4 * lay.trace_sites as usize];
-    trace[4..8].copy_from_slice(&lay.trace_sites.to_le_bytes());
+    let mut trace = vec![0u8; 8 + 4 * layout::COIL_RT_TRACE_SITES as usize];
+    trace[4..8].copy_from_slice(&layout::COIL_RT_TRACE_SITES.to_le_bytes());
     let trace = d.put(16, &trace);
     let statics_n = static_slots(program);
     let statics = d.zeros(16, 8 * statics_n.max(1));
-    let mut rt = vec![0u8; lay.classes_at + 4 * lay.max_classes + lay.tail];
-    for (i, size) in lay.class_slots.iter().enumerate() {
-        rt[lay.classes_at + 4 * i..][..4].copy_from_slice(&size.to_le_bytes());
+    let mut rt = vec![0u8; layout::COIL_RT_CLASSES + 4 * layout::COIL_RT_MAX_CLASSES + layout::COIL_RT_TAIL];
+    for (i, size) in layout::class_slots().iter().enumerate() {
+        rt[layout::COIL_RT_CLASSES + 4 * i..][..4].copy_from_slice(&size.to_le_bytes());
     }
     let o = input.options;
     for (i, v) in [o.capacity, o.gc_threshold, o.growth_factor, o.max_depth].into_iter().enumerate() {
-        rt[lay.options_at + 8 * i..][..8].copy_from_slice(&v.min(1 << 62).to_le_bytes());
+        rt[layout::COIL_RT_OPTIONS + 8 * i..][..8].copy_from_slice(&v.min(1 << 62).to_le_bytes());
     }
     let rt = d.put(16, &rt);
     let heap = d.zeros(16, std::mem::size_of::<machine::Heap>());
@@ -688,8 +661,8 @@ pub fn build(input: &Input) -> Result<Output, String> {
         d.word(heap + wide_at, u64::from(table) + 4 * plain.len() as u64);
     }
     let counts = d.zeros(16, std::mem::size_of::<machine::HeapCounts>());
-    let bumps = d.zeros(16, lay.max_classes * std::mem::size_of::<machine::Bump>());
-    let global = d.zeros(16, lay.global_bytes);
+    let bumps = d.zeros(16, layout::COIL_RT_MAX_CLASSES * std::mem::size_of::<machine::Bump>());
+    let global = d.zeros(16, layout::RT_GLOBAL_BYTES);
     let state = d.zeros(16, STATE_BYTES);
     let environ = d.zeros(8, 8);
     let exports = d.zeros(8, 8);
@@ -787,11 +760,11 @@ pub fn build(input: &Input) -> Result<Output, String> {
         common::MemoryStrategy::Arena | common::MemoryStrategy::NoFree => 1,
         common::MemoryStrategy::MarkSweep => 2,
     };
-    d.word(rt + lay.born_at as u32, born);
+    d.word(rt + layout::COIL_RT_BORN as u32, born);
     if let Some(c) = cycles {
-        d.word(rt + lay.cycles_at as u32, u64::from(code_index[&c]));
+        d.word(rt + layout::COIL_RT_CYCLES as u32, u64::from(code_index[&c]));
     }
-    for (body, at) in thread_bodies.iter().zip([lay.threads_at, lay.threads_at + 8]) {
+    for (body, at) in thread_bodies.iter().zip([layout::COIL_RT_THREADS, layout::COIL_RT_THREADS + 8]) {
         if let Some(b) = body {
             d.word(rt + at as u32, u64::from(code_index[b]));
         }
@@ -799,15 +772,15 @@ pub fn build(input: &Input) -> Result<Output, String> {
     d.word(rt + 88, u64::from(entries));
     d.word(rt + 96, n_entries as u64);
     d.word(rt + 152, u64::from(texts));
-    d.word(rt + lay.task_main as u32 + 48, u64::from(messages));
+    d.word(rt + layout::COIL_RT_TASK_MAIN as u32 + 48, u64::from(messages));
     if let Some(c) = constants {
-        d.word(rt + lay.task_main as u32 + 32, u64::from(c));
-        d.word(rt + lay.task_main as u32 + 40, input.constants.len() as u64);
+        d.word(rt + layout::COIL_RT_TASK_MAIN as u32 + 32, u64::from(c));
+        d.word(rt + layout::COIL_RT_TASK_MAIN as u32 + 40, input.constants.len() as u64);
     }
     if !input.structs.is_empty() {
         let rows: Vec<u64> = input.structs.iter().map(|s| u64::from(d.words(&s.runtime_row()))).collect();
         let table = d.words(&rows);
-        d.word(rt + lay.structs_at as u32, u64::from(table));
+        d.word(rt + layout::COIL_RT_STRUCTS as u32, u64::from(table));
     }
     if !linked.is_empty() {
         let mut rows = Vec::with_capacity(linked.len() * 3);
@@ -815,14 +788,14 @@ pub fn build(input: &Input) -> Result<Output, String> {
             rows.extend([u64::from(d.text(stem.as_bytes())), u64::from(d.text(symbol.as_bytes())), u64::from(index)]);
         }
         let table = d.words(&rows);
-        d.word(rt + lay.linked_at as u32, u64::from(table));
-        d.word(rt + lay.linked_at as u32 + 8, linked.len() as u64);
+        d.word(rt + layout::COIL_RT_LINKED as u32, u64::from(table));
+        d.word(rt + layout::COIL_RT_LINKED as u32 + 8, linked.len() as u64);
     }
     if !thunks_of.is_empty() {
         let rows: Vec<u64> = thunks_of.iter().flat_map(|&(pc, aux, index)| [u64::from(pc), u64::from(aux), u64::from(index)]).collect();
         let table = d.words(&rows);
-        d.word(rt + lay.thunks_at as u32, u64::from(table));
-        d.word(rt + lay.thunks_at as u32 + 8, thunks_of.len() as u64);
+        d.word(rt + layout::COIL_RT_THUNKS as u32, u64::from(table));
+        d.word(rt + layout::COIL_RT_THUNKS as u32 + 8, thunks_of.len() as u64);
     }
     // The C allocator's memory starts past the data, and is its own up to
     // the end of the first pages.

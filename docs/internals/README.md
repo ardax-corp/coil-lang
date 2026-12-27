@@ -11,6 +11,7 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 | [Type unification](type-unification.md) | Unification rules of the checker, by type shape |
 | [Comptime](comptime.md) | Code that runs while compiling: consts, `comptime` expressions and blocks, macros, folding; stages, limits, IO grants, result cache, tooling |
 | [WebAssembly](wasm.md) | `coil` for wasm32-wasip1 (the website playground): 64-bit `Value` words, no FFI / sockets / OS threads, threads run when joined, `// @needs` test header, running the corpora under Node |
+| [The wasm engine](wasm-interp.md) | `coil-wasm-interp`: runs a module inside the compiler, with a step budget, a memory limit and hooked calls |
 | [Compiler peak memory](compile-memory.md) | Where `coil compile`'s own peak RSS comes from per phase, how it was measured, what was cut (2026-10-27: spool 93 → 65 MiB) and what is left |
 | [Build cache](build-cache.md) | #1881: `coil FILE` / `coil compile` reuse the archive of an unchanged program from `~/.cache/coil/build`; key, inputs, what is not cached, `--no-build-cache` |
 | [Macros](macros.md) | User `derive` / attribute macros: `macro` model, `quote`, compile-time stage on the MIR interpreter, hygiene, sandbox |

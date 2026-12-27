@@ -39,6 +39,8 @@ use std::sync::Arc;
 
 pub use common::TargetCpu;
 
+use coil_runtime::layout::*;
+use coil_runtime::{may_cycle, start_body};
 use compiler::native_mir::{
     AllocCall, BlockId, Label, MirAllocKind, alloc_call, MirBinOp, MirCastKind, MirCmpOp, MirConst, MirFunc, MirInst, MirTy, MirUnaryOp,
     NativeBody, Terminator, ValueId, allocates, barrier_pairs, heap_word, is_generator, numeric, scalar,
@@ -691,9 +693,6 @@ fn define_entry_points<M: Module>(module: &mut M, entry: &AotEntryPoints, body_i
     export_name_table(module, &defined)
 }
 
-/// How many trace sites the runtime written in Coil keeps for a panic.
-const COIL_RT_TRACE_SITES: u32 = 256;
-
 /// Byte offset in the state of the runtime written in Coil of its table of
 /// shared unit variants, and the table's length (`RT_UNITS` and
 /// `unit_enum` in `compiler/src/prelude/rt.coil`).
@@ -1032,7 +1031,7 @@ fn define_coil_main<M: Module>(module: &mut M, start: FuncId, coil: CoilMain) ->
     // the slot size of each size class, the heap the strategy hooks read,
     // its count block and the nursery cursors.
     let mut rt = vec![0u8; COIL_RT_CLASSES + 4 * COIL_RT_MAX_CLASSES + COIL_RT_TAIL];
-    for (i, size) in coil_rt_class_slots().into_iter().enumerate() {
+    for (i, size) in coil_runtime::layout::class_slots().into_iter().enumerate() {
         rt[COIL_RT_CLASSES + 4 * i..][..4].copy_from_slice(&size.to_le_bytes());
     }
     let o = coil.options;
@@ -1289,7 +1288,6 @@ const RT_CODE: &str = "coil_rt_code_";
 /// The C function it declares for the address of its one global, a zeroed
 /// block of [`RT_GLOBAL_BYTES`]: all a signal handler can reach.
 const RT_GLOBAL: &str = "coil_rt_global";
-const RT_GLOBAL_BYTES: usize = 1088;
 
 /// Where in it is how many collectors wait for other threads (`G_STILL`).
 const RT_GLOBAL_STILL: i32 = 976;
@@ -1354,101 +1352,6 @@ fn rt_libm(symbol: &str) -> Option<&'static str> {
 /// [`RT_GLOBAL`], [`RT_DATA`], [`RT_OPS`]).
 fn rt_builtin(symbol: &str) -> bool {
     symbol.starts_with(RT_INDIRECT) || symbol.starts_with(RT_CODE) || symbol == RT_GLOBAL || RT_DATA.iter().any(|(s, ..)| *s == symbol) || RT_OPS.iter().any(|(s, _)| *s == symbol)
-}
-
-/// Where the runtime written in Coil keeps its size classes' slot sizes
-/// in its state (`RT_CLASSES` in `compiler/src/prelude/rt.coil`), and how
-/// many there may be.
-const COIL_RT_CLASSES: usize = 2304;
-const COIL_RT_MAX_CLASSES: usize = 64;
-/// The bytes of the runtime's state past its size classes (`RT_GEN` on).
-const COIL_RT_TAIL: usize = 960;
-/// Where the runtime's state keeps `coil_rt::task_main`'s address
-/// (`RT_TASK_MAIN`).
-const COIL_RT_TASK_MAIN: i32 = 2632;
-/// Where it keeps the thread's number (`RT_NUMBER`), and the header byte of
-/// an object with a `drop` that names its thread (`HEADER_OWNER`).
-const COIL_RT_NUMBER: i32 = 3472;
-const COIL_HEADER_OWNER: i32 = 3;
-/// Where it keeps `coil_rt::thread_free`'s address, then `thread_main`'s
-/// (`RT_THREAD_FREE`, `RT_THREAD_MAIN`).
-const COIL_RT_THREADS: i32 = 2728;
-/// Where it keeps the stack `init` reserved for the program's start (0:
-/// none), that stack's size and what the stack check leaves at its low
-/// end (`RT_MAIN_STACK`, `DEEP_STACK_BYTES`, `GEN_GUARD` + `GEN_STACK_ROOM`).
-const COIL_RT_MAIN_STACK: i32 = 2920;
-/// Where it keeps the running stack's limit while a stop holds the
-/// context's at -1 (`RT_REAL`).
-const COIL_RT_REAL: i32 = 3168;
-/// Where the state names the natives a `#[realtime]` call should not make
-/// (`RT_BLOCKING`).
-const COIL_RT_BLOCKING: i32 = 3008;
-/// Where the state keeps `coil_rt::cycles`'s address (`RT_CYCLES`).
-const COIL_RT_CYCLES: i32 = 3112;
-/// Where the state says how objects are born (`RT_BORN`).
-const COIL_RT_BORN: usize = 3312;
-/// Where the state keeps the strategy's settings (`RT_CAPACITY`,
-/// `RT_GC_LEAST`, `RT_GROWTH`, `RT_MAX_DEPTH`).
-const COIL_RT_OPTIONS: usize = 3136;
-/// Where it keeps the tables its calls of C functions read ([`CoilFfi`];
-/// `RT_STRUCTS`, `RT_LINKED`, `RT_THUNKS`).
-const COIL_RT_STRUCTS: i32 = 3208;
-const COIL_RT_LINKED: i32 = 3216;
-const COIL_RT_THUNKS: i32 = 3248;
-const COIL_RT_DEEP_STACK: i64 = 256 << 20;
-const COIL_RT_STACK_ROOM: i64 = 128 << 10;
-
-/// The slot size of each size class of the runtime written in Coil: the
-/// inline shapes' nursery classes, whose indexes native code bakes in,
-/// then an array's slot and the generic slots (`GENERIC_SLOTS` in
-/// `compiler/src/prelude/rt.coil`).
-fn coil_rt_class_slots() -> Vec<u32> {
-    let mut slots = machine::inline_class_slots();
-    let array = machine::layout_value(common::memory_layout::ARRAY_SIZE) as u32;
-    slots.extend([array.next_multiple_of(16), 32, 64, 96, 128, 256]);
-    slots
-}
-
-/// Where `main` keeps the state of the runtime written in Coil, for a
-/// backend that fills it as [`define_coil_main`] does (`coil-wasm`'s
-/// standalone modules).
-#[derive(Clone, Debug)]
-pub struct CoilRtState {
-    pub classes_at: usize,
-    pub max_classes: usize,
-    pub tail: usize,
-    pub options_at: usize,
-    pub born_at: usize,
-    pub task_main: usize,
-    pub cycles_at: usize,
-    /// `COIL_RT_THREADS`: `thread_free`, then `thread_main`.
-    pub threads_at: usize,
-    /// The tables its calls of C functions read.
-    pub structs_at: usize,
-    pub linked_at: usize,
-    pub thunks_at: usize,
-    pub trace_sites: u32,
-    pub global_bytes: usize,
-    pub class_slots: Vec<u32>,
-}
-
-pub fn coil_rt_state() -> CoilRtState {
-    CoilRtState {
-        classes_at: COIL_RT_CLASSES,
-        max_classes: COIL_RT_MAX_CLASSES,
-        tail: COIL_RT_TAIL,
-        options_at: COIL_RT_OPTIONS,
-        born_at: COIL_RT_BORN,
-        task_main: COIL_RT_TASK_MAIN as usize,
-        cycles_at: COIL_RT_CYCLES as usize,
-        threads_at: COIL_RT_THREADS as usize,
-        structs_at: COIL_RT_STRUCTS as usize,
-        linked_at: COIL_RT_LINKED as usize,
-        thunks_at: COIL_RT_THUNKS as usize,
-        trace_sites: COIL_RT_TRACE_SITES,
-        global_bytes: RT_GLOBAL_BYTES,
-        class_slots: coil_rt_class_slots(),
-    }
 }
 
 /// The static slots `bodies` read or write: one past the last.
@@ -1590,59 +1493,6 @@ pub fn case_starts(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, st
             Ok(start)
         })
         .collect()
-}
-
-/// An AOT executable's start as a body (`__start`): the program's startup
-/// in order (each `Init`'s word stored in its static, each `Call` made,
-/// each `Restore` a `startup_restore` call), then `main`. Its payload then
-/// is data only: the driver calls this body as the program's `main` and
-/// walks no startup (`docs/internals/native.md`, "Native start").
-/// `body_ids` names each body's id; `Err` names a step no body has.
-pub fn start_body(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, startup: &[common::StartupOp], main: Option<u32>) -> Result<NativeBody, String> {
-    use compiler::native_mir::MirBlock;
-    let by_id: HashMap<u32, &NativeBody> = bodies.iter().filter_map(|b| Some((*body_ids.get(&b.name)?, b))).collect();
-    let mut f = MirFunc::new(START_NAME);
-    f.ret_ty = Some(MirTy::I64);
-    let mut b = MirBlock::new(BlockId(0));
-    let val = |f: &mut MirFunc, ty: MirTy| {
-        f.types.push(ty);
-        ValueId(f.types.len() as u32 - 1)
-    };
-    let call = |f: &mut MirFunc, b: &mut MirBlock, id: u32| -> Result<ValueId, String> {
-        let body = by_id.get(&id).ok_or_else(|| format!("no body {id} for the start"))?;
-        let target = body.entry.ok_or_else(|| format!("`{}` has no entry label", body.name))?;
-        let dest = val(f, body.mir.ret_ty.unwrap_or(MirTy::I64));
-        let dest_hi = body.mir.ret_hi_ty.map(|t| val(f, t));
-        let dest_more = body.mir.ret_more_tys.iter().map(|&t| val(f, t)).collect();
-        b.insts.push(MirInst::Call { dest, dest_hi, dest_more, target, args: Vec::new() });
-        Ok(dest)
-    };
-    for op in startup {
-        match *op {
-            common::StartupOp::Init { entry, slot } => {
-                let value = call(&mut f, &mut b, entry)?;
-                let dest = val(&mut f, MirTy::Bool);
-                b.insts.push(MirInst::StoreStatic { dest, slot, value });
-            }
-            common::StartupOp::Call { entry } => {
-                call(&mut f, &mut b, entry)?;
-            }
-            common::StartupOp::Restore { at } => {
-                let c = val(&mut f, MirTy::I64);
-                b.insts.push(MirInst::Const { dest: c, c: MirConst::I64(i64::from(at)) });
-                let dest = val(&mut f, MirTy::I64);
-                b.insts.push(MirInst::HostInvoke { dest, dest_hi: None, native_id: common::STARTUP_RESTORE_ID, layout: 0, args: vec![c] });
-            }
-        }
-    }
-    if let Some(m) = main {
-        call(&mut f, &mut b, m)?;
-    }
-    let zero = val(&mut f, MirTy::I64);
-    b.insts.push(MirInst::Const { dest: zero, c: MirConst::I64(0) });
-    b.term = Some(Terminator::Return { lo: Some(zero), hi: None, more: Vec::new() });
-    f.blocks = vec![b];
-    Ok(NativeBody { name: START_NAME.to_string(), entry: None, mir: f })
 }
 
 /// What extern call of `bodies` the runtime would make (`runtime`: a
@@ -3553,15 +3403,6 @@ fn pin_reach(bodies: &[NativeBody], by_label: &HashMap<Label, usize>) -> HashSet
         }
     }
     reach
-}
-
-/// Whether the program has a type that can close a reference cycle.
-pub fn may_cycle(bodies: &[NativeBody]) -> bool {
-    let register = common::host_native_id("gc_register_finalizer").map(|id| id as u16);
-    bodies.iter().any(|b| b.mir.blocks.iter().flat_map(|block| &block.insts).any(|inst| {
-        matches!(inst, MirInst::HostInvoke { native_id, args, .. } if Some(native_id) == register.as_ref()
-            && args.first().and_then(|&a| const_i64(&b.mir, a)).is_none_or(|w| w & i64::from(common::CYCLIC_TYPE_FLAG) != 0))
-    }))
 }
 
 /// The ids of the types registered with a `drop`.
