@@ -87,9 +87,10 @@ struct Frame {
 
 /// The words of the stack: 32 MiB, of which the system gives what is used.
 const STACK_WORDS: usize = 4 << 20;
-/// The words of the stack to each call it has room for: another engine's own
-/// stack holds about as many.
-const FRAME_WORDS: usize = 32;
+/// The words of the stack to each call it has room for: below what a compiled
+/// program's budget takes for its smallest frame (40 bytes), so that a deep
+/// recursion ends at the budget's check, with a report.
+const FRAME_WORDS: usize = 4;
 
 /// A type as a frame word.
 trait Word: Copy {
