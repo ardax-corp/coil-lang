@@ -185,7 +185,7 @@ fn a_link_without_a_kit_says_where_to_get_one() {
     let json = String::from_utf8(isolated(&dir, &none).args(["targets", "--json"]).output().unwrap().stdout).unwrap();
     // Another target than the host's.
     let triple = if json.contains("\"host\":\"aarch64-apple-darwin\"") { "x86_64-pc-windows-gnu" } else { "aarch64-apple-darwin" };
-    for extra in [&[][..], &["--no-aot"], &["--runtime", "rust"], &["--runtime", "rust", "--emit", "lib"]] {
+    for extra in [&[][..], &["--no-aot"]] {
         let args = [&["--target", triple][..], extra].concat();
         let o = package(&dir, &none, &dir.join("app"), &args);
         let stderr = String::from_utf8_lossy(&o.stderr);
@@ -211,11 +211,9 @@ fn targets_that_do_not_cross_build_are_refused() {
         if host.contains(&format!("\"host\":\"{triple}\"")) {
             continue;
         }
-        for runtime in ["coil", "rust"] {
-            let o = package(&dir, &none, &dir.join("app"), &["--target", triple, "--runtime", runtime]);
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            assert!(!o.status.success() && stderr.contains("builds only on"), "{triple}: {stderr}");
-        }
+        let o = package(&dir, &none, &dir.join("app"), &["--target", triple]);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && stderr.contains("builds only on"), "{triple}: {stderr}");
     }
     let other = if host.contains("\"host\":\"aarch64-") { "x86_64-pc-windows-gnu" } else { "aarch64-apple-darwin" };
     let o = package(&dir, &none, &dir.join("app.o"), &["--target", other, "--emit", "obj", "--target-cpu", "native"]);
@@ -249,7 +247,7 @@ fn a_kit_from_another_coil_is_refused() {
     let dir = temp_dir("stale_kit");
     let kits = dir.join("kits");
     let triple = "x86_64-unknown-linux-musl";
-    write_kit(&kits, triple, "elf", "0.0.0-another-build", &["libcoil.a"]);
+    write_kit(&kits, triple, "elf", "0.0.0-another-build", &["libc.a"]);
     let o = package(&dir, &kits, &dir.join("app"), &["--target", triple]);
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert!(!o.status.success() && stderr.contains("another coil"), "{stderr}");
@@ -265,7 +263,7 @@ fn a_kit_from_another_coil_is_refused() {
     let kit_dir = kits.join(triple).display().to_string().replace('\\', "\\\\");
     assert!(json.contains(&format!("{{\"triple\":\"{triple}\",\"dir\":\"{kit_dir}\",\"ok\":false,\"reason\":")), "{json}");
 
-    write_kit(&kits, triple, "elf", build_id, &["libcoil.a"]);
+    write_kit(&kits, triple, "elf", build_id, &["libc.a"]);
     let json = String::from_utf8(isolated(&dir, &kits).args(["targets", "--json"]).output().unwrap().stdout).unwrap();
     assert!(json.contains(&format!("{{\"triple\":\"{triple}\",\"dir\":\"{kit_dir}\",\"ok\":true,\"reason\":\"\"}}")), "{json}");
     let listing = String::from_utf8(isolated(&dir, &kits).arg("targets").output().unwrap().stdout).unwrap();
@@ -358,7 +356,7 @@ fn an_android_kit_links_a_shared_library() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `--emit shared` is an ELF library of the runtime written in Coil; an
+/// `--emit shared` is an ELF library; an
 /// Android kit links no executable.
 #[test]
 fn shared_libraries_and_android_executables_are_refused_where_they_cannot_link() {
@@ -367,7 +365,6 @@ fn shared_libraries_and_android_executables_are_refused_where_they_cannot_link()
     for (args, says) in [
         (&["--target", "x86_64-pc-windows-gnu", "--emit", "shared"][..], "Linux and Android"),
         (&["--target", "aarch64-apple-darwin", "--emit", "shared"][..], "Linux and Android"),
-        (&["--target", "aarch64-linux-android", "--emit", "shared", "--runtime", "rust"][..], "--runtime rust"),
     ] {
         let o = package(&dir, &kits, &dir.join("libapp.so"), args);
         let stderr = String::from_utf8_lossy(&o.stderr);
@@ -420,7 +417,6 @@ fn ios_objects_are_marked_for_their_platform_and_the_rest_is_refused() {
         (&["--target", "aarch64-apple-ios"][..], "--emit lib"),
         (&["--target", "aarch64-apple-ios-sim", "--emit", "shared"][..], "--emit lib"),
         (&["--target", "aarch64-apple-ios", "--no-aot"][..], "executable memory"),
-        (&["--target", "aarch64-apple-ios", "--emit", "lib", "--runtime", "rust"][..], "--runtime rust"),
     ] {
         let o = package(&dir, &none, &dir.join("app"), args);
         let stderr = String::from_utf8_lossy(&o.stderr);

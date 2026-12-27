@@ -3,7 +3,7 @@
 //! the exit code or by the signal itself (docs/internals/signals.md). Each
 //! case starts `coil`, waits for the program's `ready` line, signals it and
 //! checks what it printed and how it ended. Each program also runs
-//! packaged with the runtime written in Coil (`--runtime coil`), which must
+//! packaged with the runtime written in Coil, which must
 //! behave the same.
 #![cfg(unix)]
 
@@ -46,7 +46,7 @@ fn run(on: On, dir: &Path, src: &str, signals: &[&str], pause: Duration) -> (Str
     }
     let app = dir.join("app");
     let mut cmd = Command::new(bin());
-    cmd.arg("package").arg(&path).args(["--allow-exec", "--runtime", "coil", "-o"]).arg(&app);
+    cmd.arg("package").arg(&path).args(["--allow-exec", "-o"]).arg(&app);
     let out = with_roots(&mut cmd).output().expect("coil package");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     signalled(&mut Command::new(&app), signals, pause)

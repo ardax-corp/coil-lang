@@ -1,6 +1,6 @@
-//! `coil package --runtime coil`: the executable carries the runtime written
-//! in Coil (`compiler/src/prelude/rt.coil`) and no Rust runtime. Each program
-//! here must behave as it does on the ordinary runtime.
+//! `coil package`: the executable carries the runtime written
+//! in Coil (`compiler/src/prelude/rt.coil`) and nothing of `machine`. Each program
+//! here must behave as the interpreter runs it.
 #![cfg(any(target_os = "linux", target_os = "macos", all(windows, target_env = "gnu")))]
 
 use std::path::{Path, PathBuf};
@@ -43,7 +43,7 @@ fn run_flags(name: &str, file: &Path, flags: &[&str], start: impl Fn(&Path) -> C
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut cmd = Command::new(bin);
-    cmd.arg("package").arg(file).arg("--include-tests").args(["-A", "--contracts", "all", "--runtime", "coil", "-o"]).arg(exe(&dir, "app")).args(flags);
+    cmd.arg("package").arg(file).arg("--include-tests").args(["-A", "--contracts", "all", "-o"]).arg(exe(&dir, "app")).args(flags);
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
@@ -146,7 +146,7 @@ fn the_compiled_runtime_is_cached() {
     let package = || {
         let app = exe(&dir, "app");
         let mut cmd = Command::new(&bin);
-        cmd.arg("package").arg(dir.join("app.coil")).args(["--runtime", "coil", "-o"]).arg(&app);
+        cmd.arg("package").arg(dir.join("app.coil")).args(["-o"]).arg(&app);
         let made = cmd.env("XDG_CACHE_HOME", dir.join("cache")).output().expect("spawn coil package");
         assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
         let run = Command::new(&app).output().expect("run the packaged program");
@@ -185,7 +185,7 @@ fn programs_built_for_aarch64_run_the_same() {
         let (file, app) = (dir.join(format!("{name}.coil")), dir.join(name));
         std::fs::write(&file, source).unwrap();
         let mut cmd = Command::new(&bin);
-        cmd.arg("package").arg(&file).args(["-A", "--runtime", "coil", "--target", "aarch64-unknown-linux-gnu", "-o"]).arg(&app);
+        cmd.arg("package").arg(&file).args(["-A", "--target", "aarch64-unknown-linux-gnu", "-o"]).arg(&app);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
         }
@@ -233,7 +233,7 @@ fn a_hook_without_a_step_is_named() {
     let hook = "impl Bump {\n    #[no_alloc]\n    pub static fn next_slot(int at, int slot) -> int {\n        return 0;\n    }\n";
     std::fs::write(dir.join("app.coil"), custom.replacen("impl Bump {\n", hook, 1)).unwrap();
     let mut cmd = Command::new(&bin);
-    cmd.arg("package").arg(dir.join("app.coil")).args(["--runtime", "coil", "--memory", "bump", "--allow-memory", "--fold-calls", "off", "-o"]).arg(exe(&dir, "app"));
+    cmd.arg("package").arg(dir.join("app.coil")).args(["--memory", "bump", "--allow-memory", "--fold-calls", "off", "-o"]).arg(exe(&dir, "app"));
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
