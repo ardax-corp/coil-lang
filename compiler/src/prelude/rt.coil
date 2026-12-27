@@ -3074,14 +3074,67 @@ comptime if target::os() == "macos" || target::os() == "ios" {
         }
     }
 
+    // The environment the platform gives, without `name`, and with
+    // `entry` ("NAME=value") when it is not 0: a new array in its place.
+    // The old one stays, as another thread may be reading it.
+    #[no_alloc]
+    fn pf_env_put(int name, int entry) -> int {
+        let env = load64(environ_at());
+        let n = c_len(name);
+        let count = 0;
+        while env != 0 && load64(wrapping_add(env, wrapping_mul(count, 8))) != 0 {
+            count = wrapping_add(count, 1);
+        }
+        let fresh = malloc(wrapping_mul(wrapping_add(count, 2), 8));
+        if fresh == 0 {
+            store32(errno_at(), 12);
+            return -1;
+        }
+        let i = 0;
+        let kept = 0;
+        while i < count {
+            let e = load64(wrapping_add(env, wrapping_mul(i, 8)));
+            if memcmp(e, name, n) << 32 != 0 || load8(wrapping_add(e, n)) != 61 {
+                store64(wrapping_add(fresh, wrapping_mul(kept, 8)), e);
+                kept = wrapping_add(kept, 1);
+            }
+            i = wrapping_add(i, 1);
+        }
+        if entry != 0 {
+            store64(wrapping_add(fresh, wrapping_mul(kept, 8)), entry);
+            kept = wrapping_add(kept, 1);
+        }
+        store64(wrapping_add(fresh, wrapping_mul(kept, 8)), 0);
+        store64(environ_at(), fresh);
+        return 0;
+    }
+
     #[no_alloc]
     fn setenv(int name, int value, int over) -> int {
-        return pf_none();
+        if c_int(over) == 0 && getenv(name) != 0 {
+            return 0;
+        }
+        let n = c_len(name);
+        let k = c_len(value);
+        let entry = malloc(wrapping_add(wrapping_add(n, k), 2));
+        if entry == 0 {
+            store32(errno_at(), 12);
+            return -1;
+        }
+        let _ = memcpy(entry, name, n);
+        store8(wrapping_add(entry, n), 61);
+        let _ = memcpy(wrapping_add(entry, wrapping_add(n, 1)), value, k);
+        store8(wrapping_add(entry, wrapping_add(wrapping_add(n, k), 1)), 0);
+        let r = pf_env_put(name, entry);
+        if r != 0 {
+            free(entry);
+        }
+        return r;
     }
 
     #[no_alloc]
     fn unsetenv(int name) -> int {
-        return pf_none();
+        return pf_env_put(name, 0);
     }
 
     // Read and written, anonymous memory only: what this file asks for.
