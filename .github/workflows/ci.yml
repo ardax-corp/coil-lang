@@ -521,11 +521,10 @@ jobs:
           scripts/wasm_package_smoke.sh target/release/coil \
             target/wasm32-wasip1/release/coil-embed.wasm .deps/coil-stdlib/src
 
-      - name: Corpus, compiled against interpreted
+      - name: Corpus, packaged for wasm32-wasip1 against native
         if: ${{ !cancelled() }}
         run: |
-          python3 scripts/wasm_codegen_parity.py target/release/coil \
-            target/wasm32-wasip1/release/coil-embed.wasm tests \
+          python3 scripts/wasm_codegen_parity.py target/release/coil native tests \
             --root examples/src --root .deps/coil-stdlib/src
 
       # `coil package --target wasm32-unknown-emscripten`, for the browser

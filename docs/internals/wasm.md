@@ -54,12 +54,18 @@ Known features: `sockets`, `symlinks`, `ffi`, `processes`, `threads` (threads th
 `coil package --target wasm32-wasip1 app.coil` writes `app.wasm`: one
 module that runs the program under any WASI preview 1 host
 (`wasmtime app.wasm`, `node` with `node:wasi`, a browser shim). The module
-is `coil-embed` built for `wasm32-wasip1`, which runs the program's MIR on
-the interpreter, with the program inside it, and the program's bodies
-compiled to wasm functions ("Compiled code" below; `--no-aot` or
-`COIL_WASM_CODEGEN=0` packages the interpreter alone). With `--runtime
-coil` the module is compiled code on the runtime written in Coil instead,
-with no runner ("On the runtime written in Coil" below).
+is the program and the runtime written in Coil, compiled to wasm functions
+("On the runtime written in Coil" below), with no Rust in it.
+
+What that module cannot have yet (signals, a memory strategy of the
+program's own) is packaged with the **runner** instead, with a note that
+lists what is missing: `coil-embed` built for `wasm32-wasip1`, which runs the
+program's MIR on the interpreter, with the program inside it, and the
+program's bodies compiled to wasm functions ("Compiled code" below).
+`--runner PATH`, `--no-aot` and
+`COIL_WASM_CODEGEN=0` (the interpreter alone) ask for the runner; `--runtime
+coil` makes a missing part an error. The other wasm targets (threads,
+Emscripten) are the runner's.
 What differs from a native build is the table above (C only when linked
 into the module, no sockets, child processes or OS threads; files only
 where the host preopens them).
@@ -90,9 +96,11 @@ where the host preopens them).
   `--link-static` and `--link-arg` link C into the module ("Linking C"); a
   program that calls any other library packages with a note and fails at
   the call.
-- CI's `wasm` job packages a cross-section of `examples/` and compares each
-  module's output under Node with native `coil`, once interpreted and once
-  compiled (`scripts/wasm_package_smoke.sh`).
+- CI's `wasm codegen parity` job packages each file of `tests/` and compares
+  the module's output and status under Node with native `coil`
+  (`scripts/wasm_codegen_parity.py COIL native`), and packages a
+  cross-section of `examples/` with the runner, interpreted and compiled
+  (`scripts/wasm_package_smoke.sh`).
 
 ### Linking C
 
@@ -102,56 +110,50 @@ other library is a static library built for `wasm32-wasip1`
 (`clang --target=wasm32-wasip1`, the WASI SDK) that `--link-static
 NAME=libNAME.a` names.
 
-- **The link.** Packaging cannot add C to a finished runner, so it links the
-  runner again: `src/package_wasm.rs` (`link_runner`) runs lld (`find_lld`:
-  `COIL_LLD`, the release's `targets/lld`, or one on `PATH`) with
-  `crt1-command.o`, `coil-embed.o` (the runner's Rust code as one
-  relocatable object), the program's libraries, `libc.a` and
-  `libcompiler_builtins.a`, exporting what the finished runner exports and
-  each C function the program declares. The result is a runner like any
-  other, and the program merges into it as usual. The four files come with
-  the wasm32-wasip1 kit, or beside `--runner`;
-  `scripts/wasm/build_runner_object.py` makes them from sources (`-C
-  save-temps` keeps the objects rustc links coil-embed from, and `lld
-  -flavor wasm -r` joins them). The lld must be at least as new as the Rust
-  toolchain's: a newer wasi-libc needs symbols an older lld does not define.
-- **Calls.** The runtime calls C as it does natively, through a call stub of
-  the signature (`machine::ffi::CallStub`), with its packing of strings,
-  arrays and structs (`machine/src/ffi/call.rs`). Native code makes stubs as
-  it runs; a module cannot, so `coil_wasm::add_c_calls`
-  (`coil-wasm/src/ccall.rs`) appends one per signature the program's
-  `ExternCall`s have and puts each C function in the function table, whose
-  index is its address here. Their table (`CFF2`: each stub by
-  `StubSig::key`, each function by stem and symbol, each callback thunk by
-  signature) goes after the package, with its address in the runner's link
-  slot (`coil-wasm-ffi:v1`); `machine::install_wasm_link` installs it
-  before the program starts. Compiled and interpreted bodies call through
-  the runtime alike.
+- **The link.** `src/package_wasm.rs` (`link_c`) runs lld (`find_lld`:
+  `COIL_LLD`, the release's `targets/lld`, or one on `PATH`) over the
+  program's libraries, `libc.a` and `libcompiler_builtins.a` into a module
+  of C alone, which exports each C function the program calls and the few
+  the runtime takes from it (`coil_rt::c_exports`). The two archives come
+  with the wasm32-wasip1 kit. The program and the runtime go into that
+  module as they go into an empty one otherwise
+  (`coil-wasm/src/module.rs`, `Runner::absorb`): one memory, one shadow
+  stack and one function table. The C library's allocator and the
+  runtime's both take pages with `memory.grow`, and each tolerates the
+  other's between two of its own. The end of the program runs the C
+  library's exit handlers, so buffered `stdio` is written. A program that
+  calls no C function links nothing.
+- **Calls** are wasm calls. Compiled code gives the function its arguments
+  as native code does (`coil-wasm/src/externs.rs`): numbers from its
+  locals, and strings, arrays and structs packed by the runtime
+  (`coil_rt::ffi_*`).
 - **Callbacks.** A Coil function passed to C (a `fn` argument, with or
   without a `userdata`) is a thunk: a C function of the callback's type
-  that hands its arguments as words to `machine::ffi::coil_ffi_thunk_entry`.
-  Native code makes one per function as it runs; packaging appends
-  `THUNKS_PER_SIGNATURE` (16) of each callback signature the program's
-  calls take, each calling the runner's `coil_wasm_thunk` with its slot, and
-  the runtime gives a slot to each function it passes (`wasm_thunk`). A
-  program that passes more different functions of one signature gets an
-  error from the call that needs one more.
+  that hands its arguments as words to `coil_rt::cb_run`. Packaging makes
+  one for each function the program can pass, and one per signature for a
+  closure, which takes the closure from the `userdata`.
 - **The wasm32 C ABI** (clang's): integers of 32 bits or less, pointers and
   `bool` as `i32`, 64-bit integers as `i64`, `float` and `double` as
   themselves; a struct of one scalar as that scalar, any other struct by a
   pointer to a copy, and a struct result of more than one scalar through a
   pointer passed first. Arguments after `...` go in a buffer on the shadow
   stack, each at its own size and alignment, whose address is the last
-  argument: a Coil `int` is 64 bits, so `printf` takes it with `%lld`. A
-  call checks the C function's wasm type exactly. Where the declaration has
+  argument: a Coil `int` is 64 bits, so `printf` takes it with `%lld`. Where the declaration has
   a 64-bit integer for C's 32-bit one (`int` for a C `int`, or a
   `userdata`, which Coil passes as the closure's word, for a `void *`),
-  packaging puts an adapter in the table that cuts the argument and widens
-  a result as signed; any other difference is a packaging error. A callback
+  the call cuts the argument and widens a result as signed; any other difference is a packaging error. A callback
   takes and returns `int` as `int64_t`, as natively.
 - **Not yet:** a struct after `...`, and `extern struct` fields of type
   `ptr` or `string` (their layout is the 64-bit one). C on
   `wasm32-unknown-emscripten` is linked by emcc ("Emscripten" below).
+
+On the runner (`--runner PATH`, `--no-aot`) the link is of the runner
+itself: `link_runner` links `crt1-command.o`, `coil-embed.o` (its Rust code
+as one relocatable object, from `scripts/wasm/build_runner_object.py`), the
+libraries and the C library again, and `coil_wasm::add_c_calls` appends a
+call stub per signature and 16 thunks per callback signature, which
+`machine::install_wasm_link` finds through the runner's link slot
+(`coil-wasm-ffi:v1`).
 
 ### Exported `extern fn`s
 
@@ -159,11 +161,12 @@ A program's `extern fn`s are exports of its module, by their C names, so a
 page or another host calls them after startup (#3516). The host
 instantiates the module with its WASI imports and calls `_start`: the
 program's `main` runs (a program with no `main` runs only its startup),
-and the runner then returns instead of exiting, with the runtime attached
-for the calls. Each call runs the body on that runtime, compiled or
-interpreted, through `coil_native_export`, as a native library's C entry
-does (`coil-wasm/src/exports.rs`: the arguments as words on the shadow
-stack, the signature word, the body's id).
+and `_start` then returns instead of exiting, with the runtime attached
+for the calls. Each call runs the body on that runtime as a native
+library's C entry does (`coil-wasm/src/exports.rs`: the arguments as words
+on the shadow stack, the signature word, the body's id): through
+`coil_rt::wasi_export`, or `coil_native_export` in the runner. A class
+crosses as a handle, which `coil_handle_release` gives back.
 
 | Coil | wasm |
 |------|------|
@@ -178,24 +181,23 @@ with `coil_wasm_free(p, n)`. A string result is an address whose text
 stays valid until the next call returns one. A struct result is written
 through a trailing `T *out`, as in C. A call after a panic returns 0.
 `scripts/wasm/exports_host.mjs` is a Node host for
-`scripts/wasm/exports.coil`, and `scripts/wasm_package_smoke.sh` runs it
-compiled and interpreted.
+`scripts/wasm/exports.coil`; `tests/coil_runtime_wasm_cli.rs` runs it, and
+`scripts/wasm_package_smoke.sh` with the runner.
 
 ### Frames a page drives
 
 A browser draws only once the code returns, so a `while` loop in `main`
 ends each turn with `task::next_frame()` (#3516). The page calls the
-module's `coil_wasm_drive_frames()` before `_start`: the runner then
-starts `main` as a task of a scope the driver itself waits on (the root is
-the driver, not Coil code, `Driver::start_frames`), and `next_frame` waits
-on a condition of that run (`FrameRun`). When no task is ready and some
-wait for the frame, the scheduler takes what IO and timers have ready
-without blocking, then ends the frame (`STATUS_FRAME`): `_start` returns
-with the runtime attached. Each `coil_wasm_frame()` notifies the condition
+module's `coil_wasm_drive_frames()` before `_start`: `main` then starts as
+a task of a scope that `_start` itself waits on (`coil_rt::wasi_drive`; the
+runner's is `Driver::start_frames`), and `next_frame` waits on a condition
+of that run. When no task is ready and some wait for the frame, the
+scheduler takes what IO and timers have ready without blocking, then ends
+the frame (`ST_FRAME`, the runner's `STATUS_FRAME`): `_start` returns with
+the runtime attached. Each `coil_wasm_frame()` notifies the condition
 and runs to the next end of a frame: 1 while `main` runs, 0 once it
 returned, -1 once it panicked (printed as `main`'s panic). The tasks'
-parked calls stay with the runtime between frames (`Embedded::parked`),
-and exported `extern fn`s can be called between them. Tasks park their
+parked calls stay with the runtime between frames, and exported `extern fn`s can be called between them. Tasks park their
 frames here anyway, compiled or interpreted, so nothing new parks.
 
 Without `coil_wasm_drive_frames` (wasmtime, a plain WASI host), and in
@@ -345,11 +347,9 @@ the interpreter;
 `COIL_WASM_REFUSALS=1` lists the bodies left to the interpreter, and why.
 
 - **Parity.** CI's `wasm codegen parity` job
-  (`scripts/wasm_codegen_parity.py`) packages every corpus file with
-  `coil package --include-tests` (its generated `main` runs its `test`
-  cases) once interpreted and once compiled, runs both under Node and
-  compares stdout and the exit code. `// @skip wasm-codegen <why>` skips a
-  file; `// @xfail wasm-codegen #issue` marks a filed difference.
+  (`scripts/wasm_codegen_parity.py`) runs every corpus file natively and as
+  a package on the runtime written in Coil under Node, and compares stdout
+  and the exit code. `// @skip wasm-coil <why>` skips a file.
 
 - **One more backend of the native ABI.** Compiled code calls the runtime's
   `coil_native_*` helpers, which the runner exports, with the call's
@@ -596,13 +596,12 @@ the interpreter;
 
 ## On the runtime written in Coil
 
-`coil package --target wasm32-wasip1 --runtime coil app.coil` writes a
+`coil package --target wasm32-wasip1 app.coil` writes a
 module with no Rust code and no interpreter in it: the program's bodies and
 the bodies of the runtime written in Coil (`compiler/src/prelude/rt.coil`,
 [coil-runtime-aot.md](coil-runtime-aot.md)) that they reach, compiled to wasm
 functions in one module that has its own memory and imports WASI preview 1
-alone. The runner stays the default for this target; `--runtime coil` asks
-for this one. A hello world is about 250 kB (100 kB gzipped), against about
+alone. A hello world is about 250 kB (100 kB gzipped), against about
 2 MB for the runner's package.
 
 - **Building it** (`coil-wasm/src/coil_rt.rs`). The program's bodies lower
@@ -657,9 +656,17 @@ for this one. A hello world is about 250 kB (100 kB gzipped), against about
   `wasm_task_run` calls the task's entry again with the chain of records
   (each record holds the record of the callee that parked with it) and
   gives the waiting op its wake, or a cancel to unwind. The root runs the
-  loop in place, as natively. An I/O wait in a task blocks. A wait in a
-  generator's body or in a `defer` has no task frames to park with: it
-  stops the program with a message.
+  loop in place, as natively. An op of the
+  host's that waits (I/O, a channel) runs again when its task goes on. A
+  generator that waits on a task parks its own frames (`GEN_WAITS`, or
+  `GEN_INNER` when a generator it resumed waits) and lets its resumer's
+  park too; the resume then runs again with the task and enters the
+  generator where it waited. A `defer`, a `drop` or a function C calls has
+  the runtime's frames below it, which cannot park (`no_park` counts them):
+  a task that waits there keeps its frames, and the other tasks run above
+  it on the wasm stack (`sched_loop`, `T_HELD`) until it is ready. It goes
+  on once what runs above it has returned; two that wait for each other
+  that way stop the program with a message.
 - **The stack budget** is the runner's (`emit::Lower::frame_cost`), 384 KiB
   here. The runtime's bodies that the program's code may run under
   (`coil_rt::calls_out`: a call of a function value, a `drop`, a task) take
@@ -694,15 +701,15 @@ for this one. A hello world is about 250 kB (100 kB gzipped), against about
   Loops check for a due collection on their back edges. A slot keeps its
   last value until the next write or the return, so an object can stay
   longer than its last use, as natively.
-- **Fail closed.** What the module cannot have stops the package with the
-  list (as `coil_runtime_gaps` does natively): a C function with no wasi
+- **What it cannot have** is packaged with the runner and a note that lists
+  it, or stops the package under `--runtime coil`: a C function with no wasi
   body, a helper with no body, a body the emitter refuses (results of more
-  than two words, FFI), signals and a strategy of the
+  than two words), signals and a strategy of the
   program's own (its hooks are bodies the native backend compiles into each
   allocation, count and slab operation; nothing here does).
   `COIL_WASM_REACH=1` names the chain of runtime bodies that reaches a
-  missing C function. Nothing falls back to an interpreter.
-- **Not there yet.** FFI, signals, a memory strategy of the program's own,
+  missing C function.
+- **Not there yet.** Signals, a memory strategy of the program's own,
   and recursion past compiled code's stack budget (no interpreter
   to continue on: it panics with a stack overflow). Auto-par is off for
   this package.

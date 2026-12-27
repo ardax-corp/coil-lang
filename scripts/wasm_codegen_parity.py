@@ -157,9 +157,10 @@ def main():
         if marked(lines, "skip", "wasm-coil") or needs(lines) & LACKS:
             return "skip", src, "", []
         module = work / f"{index}.wasm"
-        flags = ["--include-tests", "-A", *roots]
+        memory = next((["--memory", m.group(1)] for line in lines if (m := re.match(r"^// @memory (\w+)", line))), [])
+        flags = ["--include-tests", "-A", *memory, *roots]
         try:
-            p = subprocess.run([str(args.coil), "package", *flags, "--target", "wasm32-wasip1", "--runtime", "coil", "-o", str(module), str(src)],
+            p = subprocess.run([str(args.coil), "package", *flags, "--profile", "dev", "--target", "wasm32-wasip1", "--runtime", "coil", "-o", str(module), str(src)],
                                env=env, capture_output=True, text=True, timeout=args.timeout, cwd=ROOT)
             if p.returncode != 0:
                 gaps = [l.strip() for l in p.stderr.splitlines() if l.startswith("  ") and "help:" not in l]
