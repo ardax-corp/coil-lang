@@ -13,3 +13,7 @@ fn depth(int n) -> int {
 test("as deep as the frame limit allows") {
     assert!(depth(black_box(900000)) == 900000);
 }
+
+test("deep non-tail recursion") {
+    assert!(depth(black_box(50000)) == 50000);
+}
