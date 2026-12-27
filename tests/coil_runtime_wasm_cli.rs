@@ -693,6 +693,162 @@ fn vectors_of_wide_tuples_run() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Run the Node program `host` (of `scripts/wasm/`, or written in `dir`) on
+/// `module`.
+fn run_host(node: &str, host: &Path, module: &Path) -> Output {
+    Command::new(node).args(["--no-warnings", "--no-turbo-fast-api-calls"]).arg(host).arg(module).output().expect("run node")
+}
+
+/// The program's `extern fn`s are exports the host calls after `_start`
+/// (#3516), with strings through the module's memory.
+#[test]
+fn a_host_calls_the_exports() {
+    let Some(node) = node() else { return };
+    let dir = scratch("exports");
+    let wasm = dir.join("app.wasm");
+    let made = package(&root().join("scripts/wasm/exports.coil"), &wasm);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let ran = run_host(&node, &root().join("scripts/wasm/exports_host.mjs"), &wasm);
+    assert_eq!(text(&ran.stdout), "started\ntotal 6\nscale 2.5 1.25\nhello, page\nsaid from coil\n", "{}", text(&ran.stderr));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Handles, structs and a panic across an export: a class stays live while
+/// the host holds its handle, a struct goes both ways by address, and a
+/// call after a panic returns 0.
+#[test]
+fn exports_take_handles_and_structs_and_end_with_a_panic() {
+    let Some(node) = node() else { return };
+    let dir = scratch("export_kinds");
+    let file = dir.join("app.coil");
+    std::fs::write(
+        &file,
+        r#"
+use io::sync::println;
+use string::format;
+
+extern struct Point {
+    x: int32,
+    y: float,
+};
+
+class Counter {
+    pub n: int,
+}
+
+impl Counter {
+    fn drop() {
+        let _ = println(format("dropped at %i", self.n));
+    }
+}
+
+extern fn counter(int from) -> Counter {
+    return new Counter(from);
+}
+
+extern fn hit(Counter c, int by) -> int {
+    c.n = c.n + by;
+    return c.n;
+}
+
+extern fn moved(Point p, float by) -> Point {
+    return { x: p.x + 1, y: p.y + by };
+}
+
+extern fn fail(int n) -> int {
+    if n > 2 {
+        panic "too many";
+    }
+    return n;
+}
+"#,
+    )
+    .unwrap();
+    let host = dir.join("host.mjs");
+    std::fs::write(
+        &host,
+        r#"
+import { readFile } from "node:fs/promises";
+import { WASI } from "node:wasi";
+const wasi = new WASI({ version: "preview1", args: ["app.wasm"], env: {} });
+const { instance } = await WebAssembly.instantiate(await readFile(process.argv[2]), wasi.getImportObject());
+const x = instance.exports;
+wasi.start(instance);
+const c = x.counter(5n);
+const other = x.counter(100n);
+console.log(`hit ${x.hit(c, 2n)} ${x.hit(c, 3n)} ${x.hit(other, 1n)}`);
+console.log(`release ${x.coil_handle_release(c)}`);
+console.log(`again ${x.coil_handle_release(c)} stale ${x.hit(c, 1n)} other ${x.hit(other, 1n)}`);
+const p = x.coil_wasm_alloc(32);
+let view = new DataView(x.memory.buffer);
+view.setInt32(p, -7, true);
+view.setFloat64(p + 8, 1.5, true);
+x.moved(p, 0.25, p + 16);
+view = new DataView(x.memory.buffer);
+console.log(`moved ${view.getInt32(p + 16, true)} ${view.getFloat64(p + 24, true)}`);
+x.coil_wasm_free(p, 32);
+console.log(`fail ${x.fail(1n)} ${x.fail(3n)} ${x.fail(1n)}`);
+"#,
+    )
+    .unwrap();
+    let wasm = dir.join("app.wasm");
+    let made = package(&file, &wasm);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let ran = run_host(&node, &host, &wasm);
+    assert_eq!(
+        text(&ran.stdout),
+        "hit 7 10 101\ndropped at 10\nrelease 1\nagain 0 stale 0 other 102\nmoved -6 1.75\nfail 1 0 0\n",
+        "{}",
+        text(&ran.stderr)
+    );
+    assert!(text(&ran.stderr).contains("too many"), "{}", text(&ran.stderr));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A page drives `main`'s frames (#3516): `task::next_frame()` returns to it
+/// until its next `coil_wasm_frame()`, with tasks beside `main` and calls of
+/// an `extern fn` between; the same module runs to its end without a page.
+#[test]
+fn a_page_drives_the_frames() {
+    let Some(node) = node() else { return };
+    let dir = scratch("frames");
+    let wasm = dir.join("app.wasm");
+    let made = package(&root().join("scripts/wasm/frames.coil"), &wasm);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let host = root().join("scripts/wasm/frames_host.mjs");
+    let ran = run_host(&node, &host, &wasm);
+    assert_eq!(
+        text(&ran.stdout),
+        "started\nturn 1\nhelper 0\npage: started\nturn 2\nhelper 1\npage: frame 1 -> 1 (turns 2)\nturn 3\npage: frame 2 -> 1 (turns 3)\ndone\npage: frame 3 -> 0 (turns 3)\n",
+        "{}",
+        text(&ran.stderr)
+    );
+    let ran = run_module(&node, &wasm, &dir);
+    assert_eq!(text(&ran.stdout), "started\nturn 1\nhelper 0\nturn 2\nhelper 1\nturn 3\ndone\n", "{}", text(&ran.stderr));
+
+    // A timer that is not due ends the frame, not the page's thread; a
+    // panic in `main` is reported once and ends the frames with -1.
+    let source = |body: &str| {
+        format!(
+            "use io::sync::println;\nuse task::{{next_frame, scope, sleep, Scope}};\nstatic let turns: int = 0;\nextern fn turns_so_far() -> int {{ return turns; }}\nfn main() {{\n{body}\n}}\n"
+        )
+    };
+    let file = dir.join("t.coil");
+    let run = |body: &str| {
+        std::fs::write(&file, source(body)).unwrap();
+        let made = package(&file, &wasm);
+        assert!(made.status.success(), "{}", text(&made.stderr));
+        run_host(&node, &host, &wasm)
+    };
+    let ran = run("let _ = scope(fn (Scope s) {\n s.spawn(fn () { sleep(20); let _ = println(\"slept\"); });\n next_frame(); turns = turns + 1; next_frame();\n });");
+    let out = text(&ran.stdout);
+    assert!(out.starts_with("page: started\npage: frame 1 -> 1 (turns 1)\n") && out.ends_with("-> 0 (turns 1)\n") && out.contains("slept\n"), "{out}{}", text(&ran.stderr));
+    let ran = run("defer { let _ = println(\"deferred\"); }\nnext_frame();\npanic \"lost\";");
+    assert_eq!(text(&ran.stdout), "page: started\ndeferred\npage: frame 1 -> -1 (turns 0)\n", "{}", text(&ran.stderr));
+    assert_eq!(text(&ran.stderr).matches("lost").count(), 1, "{}", text(&ran.stderr));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// What the module cannot run stops the package, with the list: nothing
 /// falls back to an interpreter it does not have.
 #[test]

@@ -297,9 +297,10 @@ enum RawCommand {
         /// body on the interpreter
         #[arg(long)]
         no_aot: bool,
-        /// For `--target wasm32-wasip1`: `coil` makes a module of compiled
-        /// code alone, on the runtime written in Coil, in place of the wasm
-        /// runner. Every other package is on that runtime anyway
+        /// For `--target wasm32-wasip1`: `coil` refuses a program the
+        /// runtime written in Coil cannot run yet, where the default
+        /// packages the wasm runner. Every other package is on that runtime
+        /// anyway
         #[arg(long, value_name = "RUNTIME", value_parser = parse_runtime)]
         runtime: Option<CoilRuntime>,
         /// What to write: `exe` (default) an executable, `obj` a relocatable
@@ -908,13 +909,18 @@ impl RawCli {
                 } else {
                     runner
                 };
+                // A WASI module is on the runtime written in Coil unless it
+                // takes the wasm runner by name or links C.
+                let wasm_coil = wasm
+                    && (runtime.is_some()
+                        || target.triple == crate::package_wasm::TRIPLE && aot && link_static.is_empty() && link_arg.is_empty() && std::env::var_os("COIL_WASM_CODEGEN").is_none_or(|v| v != "0"));
                 let mut cli = CliArgs {
                     debug_level: opt.debug_level_or(debug.level(), BuildProfile::Release),
                     ..cli_from(
                         Command::Package {
                             filename,
                             output: out,
-                            link: LinkInputs { aot, no_aot, wasm_coil: wasm && runtime.is_some(), emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, target },
+                            link: LinkInputs { aot, no_aot, wasm_coil, wasm_coil_only: runtime.is_some(), emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, target },
                             runner,
                             natives: ffi_native,
                             check_native,

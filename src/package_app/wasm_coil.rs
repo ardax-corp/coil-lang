@@ -29,6 +29,7 @@ pub(super) fn module(pipeline: &mut Pipeline, bodies: &[NativeBody], program: &A
         task_main: rt.task_main,
         cycles_at: rt.cycles_at,
         threads_at: rt.threads_at,
+        structs_at: rt.structs_at,
         trace_sites: rt.trace_sites,
         global_bytes: rt.global_bytes,
         class_slots: rt.class_slots,
@@ -46,6 +47,8 @@ pub(super) fn module(pipeline: &mut Pipeline, bodies: &[NativeBody], program: &A
         custom_strategy: pipeline.registered_strategy().is_some(),
         memory: pipeline.memory(),
         cycles: coil_native::may_cycle(&all),
+        exports: &pipeline.exports(),
+        structs: &pipeline.archived_struct_layouts(),
         layout,
     };
     let out = coil_wasm::coil_rt::build(&input)?;

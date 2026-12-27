@@ -30,6 +30,7 @@ pub(super) fn in_process() -> LinkInputs {
         aot: false,
         no_aot: false,
         wasm_coil: false,
+        wasm_coil_only: false,
         emit: Emit::Exe,
         statics: Vec::new(),
         shared: Vec::new(),

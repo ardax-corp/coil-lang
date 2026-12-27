@@ -868,9 +868,12 @@ pub struct LinkInputs {
     /// `--no-aot` itself: for `--target wasm32-wasip1`, a package with no
     /// compiled code (every body on the interpreter).
     pub no_aot: bool,
-    /// `--target wasm32-wasip1 --runtime coil`: a module of compiled code on
-    /// the runtime written in Coil, not the wasm runner.
+    /// `--target wasm32-wasip1`: a module of compiled code on the runtime
+    /// written in Coil, not the wasm runner.
     pub wasm_coil: bool,
+    /// `--runtime coil` itself: what that module lacks stops the package,
+    /// instead of packaging the runner.
+    pub wasm_coil_only: bool,
     /// What to write (`--emit`).
     pub emit: Emit,
     /// Static libraries for `extern` blocks (`--link-static`).
@@ -1521,23 +1524,28 @@ fn package_wasm(
     }
     #[cfg(not(target_family = "wasm"))]
     if link.wasm_coil {
-        let (module, compiled, runtime) = match wasm_coil::module(pipeline, bodies, &program, link) {
-            Ok(m) => m,
+        match wasm_coil::module(pipeline, bodies, &program, link) {
+            Ok((module, compiled, runtime)) => {
+                if let Err(e) = fs::write(output, &module) {
+                    fail_and_exit(pipeline, ErrorCode::IoError, format!("cannot write packaged output `{output}`: {e}"));
+                }
+                let _ = pipeline.finish_reporting();
+                eprintln!("packaged `{output}` for {triple} on the runtime written in Coil ({} bytes; {compiled} program and {runtime} runtime functions)", module.len());
+                return;
+            }
             Err(gaps) => {
-                eprintln!("error: the program cannot run on the runtime written in Coil for {triple}; it needs:");
+                let kind = if link.wasm_coil_only { "error" } else { "note" };
+                eprintln!("{kind}: the program cannot run on the runtime written in Coil for {triple}; it needs:");
                 for gap in gaps.lines() {
                     eprintln!("  {gap}");
                 }
-                eprintln!("  help: leave out `--runtime coil` to package the wasm runner");
-                exit(1);
+                if link.wasm_coil_only {
+                    eprintln!("  help: leave out `--runtime coil` to package the wasm runner");
+                    exit(1);
+                }
+                eprintln!("note: packaging the wasm runner instead");
             }
-        };
-        if let Err(e) = fs::write(output, &module) {
-            fail_and_exit(pipeline, ErrorCode::IoError, format!("cannot write packaged output `{output}`: {e}"));
         }
-        let _ = pipeline.finish_reporting();
-        eprintln!("packaged `{output}` for {triple} on the runtime written in Coil ({} bytes; {compiled} program and {runtime} runtime functions)", module.len());
-        return;
     }
     let runner_path = match crate::package_wasm::find_runner(triple, runner) {
         Ok(p) => p,
