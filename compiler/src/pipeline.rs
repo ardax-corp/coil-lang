@@ -2334,7 +2334,7 @@ impl Pipeline {
 
     /// With [`Self::set_include_tests`]: a body per test case,
     /// [`crate::TEST_CASE_WRAPPER`]`<n>`, that runs it as a program's `main`
-    /// and prints how it ended (`coil test --runtime coil`).
+    /// and prints how it ended (`coil test`).
     pub fn set_test_wrappers(&mut self, on: bool) {
         self.test_wrappers = on;
         self.compiler_lazy_mut().set_test_wrappers(on);

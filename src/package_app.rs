@@ -180,18 +180,17 @@ pub(crate) fn aot_inputs(pipeline: &Pipeline, bodies: &[compiler::native_mir::Na
         debug: dwarf.then(|| debug.clone()),
         target_cpu: link.target_cpu.clone(),
         target: link.target.backend_triple(),
-        coil_runtime: link.runtime == RuntimeKind::Coil,
         byte_hooks: has_byte_hooks(pipeline.strategy_overrides()),
         memory_options: pipeline.memory_options(),
-        strings: if link.runtime == RuntimeKind::Coil { program.strings.clone() } else { Vec::new() },
-        structs: if link.runtime == RuntimeKind::Coil { pipeline.archived_struct_layouts() } else { Vec::new() },
-        class_kinds: if link.runtime == RuntimeKind::Coil { pipeline.class_word_kinds() } else { Vec::new() },
-        constants: if link.runtime == RuntimeKind::Coil { program.constants.clone() } else { Vec::new() },
+        strings: program.strings.clone(),
+        structs: pipeline.archived_struct_layouts(),
+        class_kinds: pipeline.class_word_kinds(),
+        constants: program.constants.clone(),
         // `-O size` keeps every call; `-O 0` and `-O 1` keep code as written.
         inline_runtime: matches!(pipeline.opt_level(), compiler::OptLevel::Standard | compiler::OptLevel::Aggressive),
-        report_debug: (link.runtime == RuntimeKind::Coil).then(|| {
+        report_debug: Some({
             // What `-g` keeps (`-g0` nothing: a panic names no place and
-            // no function, as on the Rust runtime). The native start is a
+            // no function). The native start is a
             // function of its own, no program's.
             let mut debug = debug.clone().with_level(pipeline.debug_level());
             if let Some(&id) = pcs.get(coil_native::START_NAME) {
@@ -234,7 +233,6 @@ fn runner_image(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::NativeB
         Ok(image) => image,
         Err(e) => {
             eprintln!("error: {e}");
-            eprintln!("  help: {USE_RUST}");
             exit(1);
         }
     }
@@ -362,14 +360,13 @@ fn with_native_start(_: &mut Pipeline, bodies: &[compiler::native_mir::NativeBod
     (bodies.to_vec(), program.clone())
 }
 
-/// [`aot_object`], then `cc` with the runtime library ([`find_runtime`],
-/// or `COIL_RT_LIB`). Returns the image, how many functions
-/// compiled and the runtime used. A host that cannot link one fails the
-/// package: the JIT runner is several times larger, so it is packaged only
-/// when asked for (`--no-aot`).
+/// [`coil_runtime_object`], then `cc`, or lld with the target's kit. Returns
+/// the image and how many functions compiled. A host that cannot link one
+/// fails the package: the runner is several times larger, so it is packaged
+/// only when asked for (`--no-aot`).
 #[cfg(not(target_family = "wasm"))]
-fn link_aot_executable(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8], program: &ArchivedProgram) -> Option<(Vec<u8>, usize, PathBuf)> {
-    let fallback = |why: String| -> Option<(Vec<u8>, usize, PathBuf)> {
+fn link_aot_executable(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8], program: &ArchivedProgram) -> Option<(Vec<u8>, usize)> {
+    let fallback = |why: String| -> Option<(Vec<u8>, usize)> {
         // Static libraries link only into an AOT executable.
         if !link.statics.is_empty() {
             eprintln!("error: {why}; `--link-static` needs the AOT executable");
@@ -380,63 +377,31 @@ fn link_aot_executable(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
         }
         exit(1);
     };
-    if link.runtime == RuntimeKind::Coil {
-        let object = match coil_runtime_object(pipeline, bodies, link, package, program) {
-            Ok(o) => o,
-            // Nothing falls back: not the runtime library, not the JIT runner.
-            Err(e) => {
-                eprintln!("error: {e}");
-                eprintln!("  help: {USE_RUST}");
-                exit(1);
-            }
-        };
-        // An Android kit links shared libraries only: an executable (a
-        // test, a tool for `adb shell`) links with the NDK's clang in `CC`.
-        let android_cc = link.target.os == crate::target::Os::Android && std::env::var_os("CC").is_some_and(|cc| !cc.is_empty());
-        let linked = match coil_runtime_kit(link.target) {
-            _ if android_cc => link_with_cc(&object.bytes, None, link),
-            Ok(None) => link_with_cc(&object.bytes, None, link),
-            Ok(Some(kit)) => link_with_lld(&object.bytes, &kit, link),
-            Err(e) => Err(e),
-        };
-        return match linked {
-            Ok(exe) => Some((exe, object.compiled.len(), PathBuf::from("coil"))),
-            Err(e) => fallback(e),
-        };
-    }
-    let kit = match link.target.is_host() {
-        true => None,
-        false => match Kit::find(link.target) {
-            Ok(kit) => Some(kit),
-            Err(e) => return fallback(e),
-        },
-    };
-    let rt = match kit.as_ref().map_or_else(runtime_library, |kit| kit_runtime(kit, link.target)) {
-        Ok(p) => p,
-        Err(e) => return fallback(e),
-    };
-    let object = match aot_object(pipeline, bodies, link, package, program) {
+    let object = match coil_runtime_object(pipeline, bodies, link, package, program) {
         Ok(o) => o,
-        Err(e) => return fallback(e),
+        // Nothing falls back, to the JIT runner neither.
+        Err(e) => {
+            eprintln!("error: {e}");
+            exit(1);
+        }
     };
-    if runtime_is_debug_build(&rt) {
-        eprintln!(
-            "warning: `{}` is a debug build of the runtime: the executable is several times larger and slower (build it with `cargo build --release -p coil-rt`)",
-            rt.display()
-        );
-    }
-    let linked = match &kit {
-        Some(kit) => link_with_lld(&object.bytes, kit, link),
-        None => link_with_cc(&object.bytes, Some(&rt), link),
+    // An Android kit links shared libraries only: an executable (a
+    // test, a tool for `adb shell`) links with the NDK's clang in `CC`.
+    let android_cc = link.target.os == crate::target::Os::Android && std::env::var_os("CC").is_some_and(|cc| !cc.is_empty());
+    let linked = match coil_runtime_kit(link.target) {
+        _ if android_cc => link_with_cc(&object.bytes, link),
+        Ok(None) => link_with_cc(&object.bytes, link),
+        Ok(Some(kit)) => link_with_lld(&object.bytes, &kit, link),
+        Err(e) => Err(e),
     };
     match linked {
-        Ok(exe) => Some((exe, object.compiled.len(), rt)),
+        Ok(exe) => Some((exe, object.compiled.len())),
         Err(e) => fallback(e),
     }
 }
 
-/// [`aot_object`] with the runtime written in Coil (`--runtime coil`), or
-/// why the program cannot have it.
+/// [`aot_object`] with the runtime written in Coil, or why the program
+/// cannot have it.
 #[cfg(not(target_family = "wasm"))]
 fn coil_runtime_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8], program: &ArchivedProgram) -> Result<coil_native::AotObject, String> {
     note_unused_hooks(pipeline.strategy_overrides());
@@ -481,7 +446,7 @@ fn only_on_its_host(target: Target) -> String {
 /// an app links its code in Xcode, which signs it, and may not make
 /// executable memory, so it takes a static library of AOT code on the
 /// runtime written in Coil.
-fn ios_refusal(emit: Emit, aot: bool, runtime: RuntimeKind) -> Option<String> {
+fn ios_refusal(emit: Emit, aot: bool) -> Option<String> {
     if !aot {
         return Some("an iOS app may not make executable memory, so `--no-aot` and `--runner` (the JIT) cannot be used for iOS; use `--emit lib`".to_string());
     }
@@ -490,14 +455,11 @@ fn ios_refusal(emit: Emit, aot: bool, runtime: RuntimeKind) -> Option<String> {
             "an iOS app is linked and signed in Xcode: use `--emit lib` (`aarch64-apple-ios` for devices, `aarch64-apple-ios-sim` for the simulator) and add the library and its header to the Xcode project".to_string(),
         );
     }
-    if runtime != RuntimeKind::Coil {
-        return Some("iOS builds link the runtime written in Coil; `--runtime rust` cannot be used for iOS".to_string());
-    }
     None
 }
 
-/// What links an object that holds its runtime for `target`: the target's
-/// kit without the Rust runtime in it, or a C compiler (`None`: the host's
+/// What links an object for `target`, which holds its runtime: the target's
+/// kit, or a C compiler (`None`: the host's
 /// `cc`, or the one `CC` names for a target with no kit here).
 #[cfg(not(target_family = "wasm"))]
 fn coil_runtime_kit(target: Target) -> Result<Option<Kit>, String> {
@@ -509,24 +471,15 @@ fn coil_runtime_kit(target: Target) -> Result<Option<Kit>, String> {
         false => Err(only_on_its_host(target)),
     };
     match kit {
-        Ok(mut kit) => {
-            kit.libs.retain(|l| !is_runtime_lib(l, target));
-            Ok(Some(kit))
-        }
+        Ok(kit) => Ok(Some(kit)),
         Err(_) if std::env::var_os("CC").is_some_and(|cc| !cc.is_empty()) => Ok(None),
         Err(e) => Err(format!("{e}; or set `CC` to a C compiler for that target")),
     }
 }
 
-/// Whether a kit's library `name` is the Rust runtime.
-#[cfg(not(target_family = "wasm"))]
-fn is_runtime_lib(name: &str, target: Target) -> bool {
-    Path::new(name).file_name().is_some_and(|f| f == target.runtime_lib())
-}
-
-/// `--runtime coil`: what the object still needs from the Rust runtime,
-/// as the error that stops the package (`None`: nothing). Nothing falls
-/// back to Rust: a body left to the interpreter needs it too.
+/// What the object needs that the runtime written in Coil does not have, as
+/// the error that stops the package (`None`: nothing). A body with no
+/// native code stops it too.
 #[cfg(not(target_family = "wasm"))]
 fn coil_runtime_gaps(bodies: &[compiler::native_mir::NativeBody], object: &coil_native::AotObject) -> Option<String> {
     let names: Vec<&str> = bodies.iter().map(|b| b.name.as_str()).collect();
@@ -574,7 +527,7 @@ pub(crate) fn gap_report(surface: &coil_native::runtime_surface::Surface, host_c
 }
 
 #[cfg(target_family = "wasm")]
-fn link_aot_executable(_: &Pipeline, _: &[compiler::native_mir::NativeBody], _: &LinkInputs, _: &[u8], _: &ArchivedProgram) -> Option<(Vec<u8>, usize, PathBuf)> {
+fn link_aot_executable(_: &Pipeline, _: &[compiler::native_mir::NativeBody], _: &LinkInputs, _: &[u8], _: &ArchivedProgram) -> Option<(Vec<u8>, usize)> {
     None
 }
 
@@ -582,49 +535,22 @@ fn link_aot_executable(_: &Pipeline, _: &[compiler::native_mir::NativeBody], _: 
 /// and say how to link it.
 #[cfg(not(target_family = "wasm"))]
 fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::NativeBody], link: &LinkInputs, package: &[u8], program: &ArchivedProgram, output: &str) {
-    // The object holds its runtime: no library, no kit.
-    let own_runtime = link.runtime == RuntimeKind::Coil;
-    let object = match own_runtime {
-        true => coil_runtime_object(pipeline, bodies, link, package, program),
-        false => aot_object(pipeline, bodies, link, package, program),
-    };
-    let object = match object {
+    let object = match coil_runtime_object(pipeline, bodies, link, package, program) {
         Ok(o) => o,
-        Err(e) if own_runtime => fail_and_exit(pipeline, ErrorCode::IoError, format!("{e}\n  help: {USE_RUST}")),
         Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, e),
     };
     // Another target's object needs no kit to be written, only to be
     // linked: without one, say where it comes from.
     let mut kit_missing = None;
     let ios = link.target.os == crate::target::Os::Ios;
-    let kit = match (own_runtime, link.target.is_host()) {
-        // Xcode links it.
-        (true, _) if ios => Ok(None),
-        (true, _) => coil_runtime_kit(link.target),
-        (false, true) => Ok(None),
-        (false, false) => Kit::find(link.target).map(Some),
-    };
-    let kit = match kit {
-        Ok(kit) => kit,
-        // A library of the Rust runtime takes it from the kit.
-        Err(e) if own_runtime || link.emit == Emit::Obj => {
-            kit_missing = Some(e);
-            None
-        }
-        Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, e),
-    };
-    let rt = match (&kit, &kit_missing) {
-        _ if own_runtime => Ok(None),
-        (_, Some(_)) => Ok(None),
-        (Some(kit), None) => kit_runtime(kit, link.target).map(Some),
-        (None, None) => runtime_library().map(Some),
-    };
-    let rt = match rt {
-        Ok(p) => p,
-        Err(e) => fail_and_exit(pipeline, ErrorCode::IoError, e),
-    };
+    // Xcode links it.
+    let kit = if ios { Ok(None) } else { coil_runtime_kit(link.target) };
+    let kit = kit.unwrap_or_else(|e| {
+        kit_missing = Some(e);
+        None
+    });
     let bytes = match link.emit {
-        Emit::Lib => static_library(&object.bytes, rt.as_deref(), link.target),
+        Emit::Lib => static_library(&object.bytes, link.target),
         Emit::Shared => match &kit_missing {
             // A shared library is linked here: it needs the kit, or `CC`.
             Some(why) => Err(why.clone()),
@@ -673,23 +599,16 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
         return;
     }
     if let Some(kit) = &kit {
-        // The kit's own runtime comes in with its libraries; a library
-        // already holds it.
-        let mut kit = kit.clone();
-        if link.emit == Emit::Lib {
-            kit.libs.retain(|l| !is_runtime_lib(l, link.target));
-        }
         let objects: Vec<PathBuf> = std::iter::once(PathBuf::from(output)).chain(link.statics.iter().map(|s| s.path.clone())).chain(link.shared.iter().map(|s| s.path.clone())).collect();
         let lld = crate::target::find_lld().map_or_else(|_| "ld.lld".to_string(), |p| p.display().to_string());
-        let args = crate::target::lld_args(link.target, &kit, &objects, Path::new(&format!("app{}", link.target.exe_suffix())), crate::target::LldOutput::Exe, None, &[]);
+        let args = crate::target::lld_args(link.target, kit, &objects, Path::new(&format!("app{}", link.target.exe_suffix())), crate::target::LldOutput::Exe, None, &[]);
         eprintln!("link it with: {lld} {}", args.join(" "));
         return;
     }
     let statics: Vec<String> = link.statics.iter().map(|s| s.path.display().to_string()).collect();
-    let runtime = rt.filter(|_| link.emit != Emit::Lib).map(|rt| rt.display().to_string()).into_iter().collect();
     let files: Vec<PathBuf> = link.shared.iter().map(|s| s.path.clone()).collect();
     let shared = shared_cc_args(link.target, &link.shared, &files);
-    let line = [vec!["cc".to_string(), output.to_string()], statics, shared, runtime, vec!["-o".to_string(), "app".to_string()], link.target.cc_system_libs().iter().map(|l| (*l).to_string()).collect()].concat();
+    let line = [vec!["cc".to_string(), output.to_string()], statics, shared, vec!["-o".to_string(), "app".to_string()], link.target.cc_system_libs().iter().map(|l| (*l).to_string()).collect()].concat();
     eprintln!("link it with: {}", line.join(" "));
 }
 
@@ -947,8 +866,6 @@ pub struct LinkInputs {
     /// `--no-aot` itself: for `--target wasm32-wasip1`, a package with no
     /// compiled code (every body on the interpreter).
     pub no_aot: bool,
-    /// The runtime the package runs on (`--runtime`).
-    pub runtime: RuntimeKind,
     /// `--target wasm32-wasip1 --runtime coil`: a module of compiled code on
     /// the runtime written in Coil, not the wasm runner.
     pub wasm_coil: bool,
@@ -969,22 +886,6 @@ pub struct LinkInputs {
     /// with its kit.
     pub target: Target,
 }
-
-/// The runtime an AOT executable links (`--runtime`,
-/// docs/internals/coil-runtime-aot.md).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub enum RuntimeKind {
-    /// The runtime written in Coil, with no Rust code linked. A program that
-    /// needs something it does not have fails to package.
-    #[default]
-    Coil,
-    /// The runtime library (`libcoil.a`).
-    Rust,
-}
-
-/// What a program the runtime written in Coil cannot run is told.
-#[cfg(not(target_family = "wasm"))]
-const USE_RUST: &str = "pass `--runtime rust` to link the Rust runtime instead";
 
 /// What `coil package` writes (`--emit`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -1030,131 +931,6 @@ impl StripSymbols {
     }
 }
 
-/// What `rustc` names `coil-rt`'s static library (`[lib] name = "coil"`)
-/// for this target: Windows has two, and the GNU one, which releases build,
-/// is named as on Unix.
-#[cfg(not(target_family = "wasm"))]
-pub const RUNTIME_LIB: &str = if cfg!(target_env = "msvc") { "coil.lib" } else { "libcoil.a" };
-
-/// The runtime library's name before it was renamed to [`RUNTIME_LIB`]: a
-/// copy beside an older install is still used, after the embedded one.
-#[cfg(not(target_family = "wasm"))]
-const LEGACY_RUNTIME_LIB: &str = if cfg!(target_env = "msvc") { "coil_rt.lib" } else { "libcoil_rt.a" };
-
-/// The runtime `coil package` links with: `COIL_RT_LIB`, else
-/// [`find_runtime`] for this binary.
-#[cfg(not(target_family = "wasm"))]
-fn runtime_library() -> Result<PathBuf, String> {
-    if let Some(p) = std::env::var_os("COIL_RT_LIB") {
-        return Ok(PathBuf::from(p));
-    }
-    let exe = std::env::current_exe().map_err(|e| format!("cannot resolve current executable: {e}"))?;
-    let exe = fs::canonicalize(&exe).map(plain_path).unwrap_or(exe);
-    let cache = compiler::comptime_cache::user_cache_root().map(|c| c.join("runtime"));
-    find_runtime(&exe, cache.as_deref())
-}
-
-/// `path` without the `\\?\` verbatim prefix `fs::canonicalize` gives a
-/// drive path on Windows: the runtime path goes to `cc`, and GNU ld and
-/// lld behind MinGW gcc cannot open a verbatim path (#3250). Other paths
-/// (a `\\?\UNC\` share among them) are returned as they are.
-#[cfg(not(target_family = "wasm"))]
-fn plain_path(path: PathBuf) -> PathBuf {
-    let Some(s) = path.to_str() else { return path };
-    match s.strip_prefix(r"\\?\") {
-        Some(rest) if rest.len() >= 3 && rest.as_bytes()[0].is_ascii_alphabetic() && &rest[1..3] == r":\" => PathBuf::from(rest),
-        _ => path,
-    }
-}
-
-/// The runtime for the `coil` at `exe`: [`RUNTIME_LIB`] beside it (what a
-/// release archive ships), else the copy embedded in it (written to `cache`
-/// on first use), else [`LEGACY_RUNTIME_LIB`] beside it. The legacy name
-/// comes after the embedded copy, so a stale file a newer `coil` was
-/// installed over does not shadow the runtime it carries.
-#[cfg(not(target_family = "wasm"))]
-pub fn find_runtime(exe: &Path, cache: Option<&Path>) -> Result<PathBuf, String> {
-    let beside = exe.with_file_name(RUNTIME_LIB);
-    if beside.is_file() {
-        return Ok(beside);
-    }
-    if let Some(cache) = cache
-        && let Some(lib) = embedded_runtime(exe, cache)?
-    {
-        return Ok(lib);
-    }
-    let legacy = exe.with_file_name(LEGACY_RUNTIME_LIB);
-    if legacy.is_file() {
-        return Ok(legacy);
-    }
-    Err(format!(
-        "the native runtime `{}` is not installed (a coil release ships it beside `coil`; set COIL_RT_LIB to use another)",
-        beside.display()
-    ))
-}
-
-/// Whether the runtime library at `rt` is a debug build: it carries
-/// `PROFILE_MARK` (in `coil-rt`) with `debug`.
-#[cfg(not(target_family = "wasm"))]
-fn runtime_is_debug_build(rt: &Path) -> bool {
-    const MARK: &[u8] = b"coil-rt profile: debug;";
-    fs::read(rt).is_ok_and(|lib| lib.windows(MARK.len()).any(|w| w == MARK))
-}
-
-/// The trailer `scripts/embed_runtime.py` appends to `coil` after the
-/// runtime library: its length (u64 LE), then this magic.
-#[cfg(not(target_family = "wasm"))]
-pub const RUNTIME_MAGIC: &[u8; 8] = b"COILRT\x00\x01";
-
-/// The runtime library embedded at the end of `exe` (see
-/// [`RUNTIME_MAGIC`]), written once to `cache/<sha256 prefix>/` and reused
-/// from there; `None` when `exe` carries none.
-#[cfg(not(target_family = "wasm"))]
-pub fn embedded_runtime(exe: &Path, cache: &Path) -> Result<Option<PathBuf>, String> {
-    use std::io::{Seek, SeekFrom};
-    let read_err = |e: std::io::Error| format!("cannot read `{}`: {e}", exe.display());
-    let mut f = fs::File::open(exe).map_err(read_err)?;
-    let size = f.metadata().map_err(read_err)?.len();
-    if size < 16 {
-        return Ok(None);
-    }
-    let mut tail = [0u8; 16];
-    f.seek(SeekFrom::End(-16)).map_err(read_err)?;
-    f.read_exact(&mut tail).map_err(read_err)?;
-    if &tail[8..] != RUNTIME_MAGIC {
-        return Ok(None);
-    }
-    let len = u64::from_le_bytes(tail[..8].try_into().expect("8 bytes"));
-    if len > size - 16 {
-        return Err(format!("`{}`: the embedded runtime is truncated", exe.display()));
-    }
-    let mut lib = vec![0u8; len as usize];
-    f.seek(SeekFrom::Start(size - 16 - len)).map_err(read_err)?;
-    f.read_exact(&mut lib).map_err(read_err)?;
-    let digest = Sha256::digest(&lib);
-    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-    let dir = cache.join(hex);
-    let path = dir.join(RUNTIME_LIB);
-    if fs::metadata(&path).is_ok_and(|m| m.len() == len) {
-        return Ok(Some(path));
-    }
-    let write_err = |e: std::io::Error| format!("cannot write the runtime to `{}`: {e}", dir.display());
-    fs::create_dir_all(&dir).map_err(write_err)?;
-    // Another `coil package` may be writing the same file: write aside,
-    // then rename over.
-    let tmp = dir.join(format!(".tmp-{}", std::process::id()));
-    fs::write(&tmp, &lib).map_err(write_err)?;
-    fs::rename(&tmp, &path).map_err(write_err)?;
-    Ok(Some(path))
-}
-
-/// The runtime in `kit` for `target` (the kit lists it among its
-/// libraries).
-#[cfg(not(target_family = "wasm"))]
-fn kit_runtime(kit: &Kit, target: Target) -> Result<PathBuf, String> {
-    kit.runtime(target).ok_or_else(|| format!("the kit in `{}` lists no `{}` among its libs", kit.dir.display(), target.runtime_lib()))
-}
-
 /// A new directory for one link's files.
 #[cfg(not(target_family = "wasm"))]
 fn link_dir() -> Result<PathBuf, String> {
@@ -1182,11 +958,10 @@ fn keeps_bitcode(pe: &[u8]) -> bool {
     sections().is_some_and(|table| table.chunks(40).any(|s| s.starts_with(b".llvmbc\0")))
 }
 
-/// `cc OBJECT STATIC-LIBS RUNTIME -o EXE LINK-ARGS` with the system
-/// libraries the runtime needs. `rt`: `None` on the runtime written in
-/// Coil, which the object holds.
+/// `cc OBJECT STATIC-LIBS -o EXE LINK-ARGS` with the system libraries the
+/// runtime needs.
 #[cfg(not(target_family = "wasm"))]
-fn link_with_cc(object: &[u8], rt: Option<&Path>, link: &LinkInputs) -> Result<Vec<u8>, String> {
+fn link_with_cc(object: &[u8], link: &LinkInputs) -> Result<Vec<u8>, String> {
     let dir = link_dir()?;
     let obj = dir.join("program.o");
     // Named as the linker names it: gcc for Windows adds `.exe` to any other.
@@ -1200,7 +975,6 @@ fn link_with_cc(object: &[u8], rt: Option<&Path>, link: &LinkInputs) -> Result<V
                 .arg(&obj)
                 .args(link.statics.iter().map(|s| &s.path))
                 .args(&shared)
-                .args(rt)
                 .arg("-o")
                 .arg(&exe)
                 .args(linker)
@@ -1301,18 +1075,15 @@ fn archiver(target: Target) -> std::ffi::OsString {
     crate::target::find_lld().ok().and_then(|lld| Some(lld.parent()?.join(&name))).filter(|p| p.is_file()).map_or_else(|| name.into(), Into::into)
 }
 
-/// The runtime library `rt` with `object` added (`ar`, or `AR`; see
-/// [`archiver`]), or `object` alone when it holds its runtime.
+/// A static library of `object`, which holds its runtime (`ar`, or `AR`; see
+/// [`archiver`]).
 #[cfg(not(target_family = "wasm"))]
-fn static_library(object: &[u8], rt: Option<&Path>, target: Target) -> Result<Vec<u8>, String> {
+fn static_library(object: &[u8], target: Target) -> Result<Vec<u8>, String> {
     let dir = link_dir()?;
     let obj = dir.join("coil_program.o");
     let lib = dir.join("libprogram.a");
     let out = (|| {
         fs::write(&obj, object).map_err(|e| format!("cannot write `{}`: {e}", obj.display()))?;
-        if let Some(rt) = rt {
-            fs::copy(rt, &lib).map_err(|e| format!("cannot copy `{}`: {e}", rt.display()))?;
-        }
         let ar = archiver(target);
         let run = std::process::Command::new(&ar)
             .arg("rs")
@@ -1429,9 +1200,9 @@ pub struct SharedLink {
 /// error. At start the loader finds it by name (its soname, on macOS and
 /// Windows its file name) beside the executable, in its `lib/` (not on
 /// Windows) or on the system's path, and it is trusted.
-pub fn shared_links(target: Target, runtime: RuntimeKind, lock: &NativeLock, natives: &[FfiNative], externs: &[(String, String)], statics: &[StaticLink], pins: &[(String, String)]) -> Result<Vec<SharedLink>, String> {
+pub fn shared_links(target: Target, lock: &NativeLock, natives: &[FfiNative], externs: &[(String, String)], statics: &[StaticLink], pins: &[(String, String)]) -> Result<Vec<SharedLink>, String> {
     let mut out: Vec<SharedLink> = Vec::new();
-    if !target.links_shared_libraries(runtime == RuntimeKind::Coil) {
+    if !target.links_shared_libraries() {
         return Ok(out);
     }
     for (lib, _) in externs {
@@ -1954,24 +1725,23 @@ pub fn cmd_package(
     let aot = link.aot;
     let target = link.target;
     let wasi = target.is_wasm();
-    // An object that holds its runtime needs only a C compiler to link.
-    let own_runtime = aot && link.runtime == RuntimeKind::Coil;
     if target.os == crate::target::Os::Ios
-        && let Some(why) = ios_refusal(link.emit, aot, link.runtime)
+        && let Some(why) = ios_refusal(link.emit, aot)
     {
         fail_and_exit(pipeline, ErrorCode::IoError, why);
     }
-    if !own_runtime && !target.is_host() && target.cross.is_none() && !wasi {
+    // An object, which holds its runtime, needs only a C compiler to link.
+    if !aot && !target.is_host() && target.cross.is_none() && !wasi {
         fail_and_exit(pipeline, ErrorCode::IoError, only_on_its_host(target));
     }
     if link.emit != Emit::Exe && !aot {
         fail_and_exit(pipeline, ErrorCode::IoError, "`--emit` needs native code; it cannot be used with `--no-aot` or `--runner`".to_string());
     }
-    if !aot && (wasi || link.runtime == RuntimeKind::Rust) && link.target_cpu != common::TargetCpu::Baseline {
+    if !aot && wasi && link.target_cpu != common::TargetCpu::Baseline {
         fail_and_exit(
             pipeline,
             ErrorCode::IoError,
-            "`--target-cpu` sets the CPU of code compiled here; the runner of `--no-aot --runtime rust` compiles for the CPU it runs on".to_string(),
+            "`--target-cpu` sets the CPU of native code; a wasm package has none".to_string(),
         );
     }
     #[cfg(not(target_family = "wasm"))]
@@ -1986,9 +1756,6 @@ pub fn cmd_package(
     if link.emit == Emit::Shared {
         if !matches!(target.os, crate::target::Os::Linux | crate::target::Os::Android) {
             fail_and_exit(pipeline, ErrorCode::IoError, format!("`--emit shared` links an ELF shared library, for Linux and Android; for `{target}` use `--emit lib` and link it yourself"));
-        }
-        if link.runtime != RuntimeKind::Coil {
-            fail_and_exit(pipeline, ErrorCode::IoError, "`--emit shared` links the runtime written in Coil; it cannot be used with `--runtime rust`".to_string());
         }
     }
     if !aot && !wasi && !link.statics.is_empty() {
@@ -2021,7 +1788,7 @@ pub fn cmd_package(
     let program = compile_program(pipeline, filename);
     // Notes below and errors go to a clean line.
     crate::end_compile_progress();
-    let mut program = match program {
+    let program = match program {
         Ok(p) => p,
         Err(()) => {
             let _ = pipeline.finish_reporting();
@@ -2047,7 +1814,7 @@ pub fn cmd_package(
 
     let mut with_shared;
     let link = if aot {
-        let shared = match shared_links(target, link.runtime, &native_lock, natives, &pipeline.extern_symbols(), &link.statics, &pipeline.dload_native_pins()) {
+        let shared = match shared_links(target, &native_lock, natives, &pipeline.extern_symbols(), &link.statics, &pipeline.dload_native_pins()) {
             Ok(s) => s,
             Err(msg) => fail_and_exit(pipeline, ErrorCode::IoError, msg),
         };
@@ -2110,18 +1877,16 @@ pub fn cmd_package(
     // and `main`, and the payload is data only.
     let start = aot.then(|| with_native_start(pipeline, &bodies, &program));
     let aot_bodies = start.as_ref().map_or(&[][..], |(b, _)| b.as_slice());
-    let package = start.as_ref().map(|(_, data)| {
-        // The runtime written in Coil reads no archive.
-        let archive = if link.runtime == RuntimeKind::Coil { Vec::new() } else { payload_bytes(pipeline, data) };
+    let package = start.as_ref().map(|_| {
         let lock = (!native_lock.entries.is_empty()).then(|| native_lock.to_json());
-        linked_package(&archive, lock.as_deref().map(str::as_bytes), flags, ARCHIVE_VERSION)
+        linked_package(&[], lock.as_deref().map(str::as_bytes), flags, ARCHIVE_VERSION)
     });
     if link.emit != Emit::Exe {
         write_linkable(pipeline, aot_bodies, link, package.as_deref().unwrap_or_default(), &program, output);
         return;
     }
     let linked = package.as_deref().and_then(|p| link_aot_executable(pipeline, aot_bodies, link, p, &program));
-    if let Some((packaged, compiled, rt)) = linked {
+    if let Some((packaged, compiled)) = linked {
         if let Err(e) = fs::write(output, &packaged) {
             fail_and_exit(pipeline, ErrorCode::IoError, format!("cannot write packaged output `{}`: {e}", output));
         }
@@ -2131,12 +1896,11 @@ pub fn cmd_package(
             let _ = pipeline.finish_reporting();
         }
         eprintln!(
-            "packaged `{}` for {} ({} bytes; native code for {} functions, runtime {})",
+            "packaged `{}` for {} ({} bytes; native code for {} functions)",
             output,
             target.triple,
             packaged.len(),
-            compiled,
-            rt.display()
+            compiled
         );
         return;
     }
@@ -2176,15 +1940,8 @@ pub fn cmd_package(
         );
     }
 
-    // On the runtime written in Coil the runner maps code compiled here;
-    // the Rust runtime's compiles the program's MIR when it starts.
-    let archive_bytes = match link.runtime {
-        RuntimeKind::Coil => runner_image(pipeline, &bodies, link, flags, &program),
-        RuntimeKind::Rust => {
-            add_native_mir(pipeline, &mut program, &bodies, false);
-            payload_bytes(pipeline, &program)
-        }
-    };
+    // The runner maps code compiled here.
+    let archive_bytes = runner_image(pipeline, &bodies, link, flags, &program);
     let lock_json = if native_lock.entries.is_empty() {
         None
     } else {
@@ -2256,77 +2013,6 @@ mod tests {
         let l = parse_static_link("plugin=out/libplugin-x86.a").unwrap();
         assert_eq!((l.stem.as_str(), l.path.as_path()), ("plugin", Path::new("out/libplugin-x86.a")));
         assert!(parse_static_link("libsum.so").is_err());
-    }
-
-    /// The path `cc` gets for the runtime has no `\\?\` verbatim prefix
-    /// (what `fs::canonicalize` returns on Windows): GNU ld and lld behind
-    /// MinGW gcc cannot open one (#3250). UNC shares keep theirs.
-    #[test]
-    fn runtime_path_for_cc_drops_the_verbatim_prefix() {
-        assert_eq!(plain_path(PathBuf::from(r"\\?\D:\a\bin\libcoil.a")), PathBuf::from(r"D:\a\bin\libcoil.a"));
-        assert_eq!(plain_path(PathBuf::from(r"\\?\c:\x")), PathBuf::from(r"c:\x"));
-        assert_eq!(plain_path(PathBuf::from(r"\\?\UNC\host\share\x")), PathBuf::from(r"\\?\UNC\host\share\x"));
-        assert_eq!(plain_path(PathBuf::from("/usr/lib/libcoil.a")), PathBuf::from("/usr/lib/libcoil.a"));
-    }
-
-    /// A runtime appended to `coil` (`scripts/embed_runtime.py`'s layout) is
-    /// written to the cache once and found there after; a binary without
-    /// one has none, and a cut-off one is an error.
-    #[test]
-    fn embedded_runtime_is_cached_by_content() {
-        let dir = std::env::temp_dir().join(format!("coil_embedded_rt_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let (exe, cache) = (dir.join("coil"), dir.join("cache"));
-        let lib = b"!<arch>\nruntime objects".to_vec();
-        let mut image = b"\x7fELF the compiler".to_vec();
-        fs::write(&exe, &image).unwrap();
-        assert_eq!(embedded_runtime(&exe, &cache).unwrap(), None);
-        image.extend_from_slice(&lib);
-        image.extend_from_slice(&(lib.len() as u64).to_le_bytes());
-        image.extend_from_slice(RUNTIME_MAGIC);
-        fs::write(&exe, &image).unwrap();
-        let path = embedded_runtime(&exe, &cache).unwrap().expect("embedded runtime");
-        assert!(path.starts_with(&cache));
-        assert_eq!(fs::read(&path).unwrap(), lib);
-        let modified = fs::metadata(&path).unwrap().modified().unwrap();
-        assert_eq!(embedded_runtime(&exe, &cache).unwrap(), Some(path.clone()));
-        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified, "reused, not rewritten");
-        let mut cut = image[..4].to_vec();
-        cut.extend_from_slice(&image[image.len() - 16..]);
-        fs::write(&exe, &cut).unwrap();
-        assert!(embedded_runtime(&exe, &cache).is_err());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// The runtime beside `coil` under its current name wins, then the copy
-    /// embedded in `coil`, then a file under the old `libcoil_rt` name; with
-    /// none of them the error names the file a release ships.
-    #[test]
-    fn runtime_lookup_prefers_the_shipped_file() {
-        let dir = std::env::temp_dir().join(format!("coil_find_rt_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let (exe, cache) = (dir.join("coil"), dir.join("cache"));
-        fs::write(&exe, b"\x7fELF the compiler").unwrap();
-        let err = find_runtime(&exe, Some(&cache)).unwrap_err();
-        assert!(err.contains(RUNTIME_LIB), "{err}");
-
-        fs::write(dir.join(LEGACY_RUNTIME_LIB), b"!<arch>\nold").unwrap();
-        assert_eq!(find_runtime(&exe, Some(&cache)).unwrap(), dir.join(LEGACY_RUNTIME_LIB));
-
-        let lib = b"!<arch>\nembedded".to_vec();
-        let mut image = b"\x7fELF the compiler".to_vec();
-        image.extend_from_slice(&lib);
-        image.extend_from_slice(&(lib.len() as u64).to_le_bytes());
-        image.extend_from_slice(RUNTIME_MAGIC);
-        fs::write(&exe, &image).unwrap();
-        let embedded = find_runtime(&exe, Some(&cache)).unwrap();
-        assert!(embedded.starts_with(&cache) && embedded.ends_with(RUNTIME_LIB), "{}", embedded.display());
-
-        fs::write(dir.join(RUNTIME_LIB), b"!<arch>\nshipped").unwrap();
-        assert_eq!(find_runtime(&exe, Some(&cache)).unwrap(), dir.join(RUNTIME_LIB));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Project-mode `coil natives dump` lists a row whose local file is not

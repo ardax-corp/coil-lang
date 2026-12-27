@@ -1,5 +1,5 @@
 //! A program and the runtime written in Coil, compiled in memory
-//! (`coil FILE --runtime coil`, docs/internals/coil-runtime-aot.md, "On the
+//! (`coil FILE`, docs/internals/coil-runtime-aot.md, "On the
 //! JIT").
 //!
 //! The same module [`aot`](crate::aot) writes to an object: the program's
@@ -380,9 +380,6 @@ struct Built {
 /// Compile `bodies` for `isa` ([`jit_coil`]).
 #[allow(clippy::too_many_arguments)]
 fn build(isa: Arc<dyn TargetIsa>, bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &[(String, String)], all_linked: bool, package: &[u8], entry: &AotEntryPoints, cache: Option<&Arc<FuncCache>>) -> Result<Built, String> {
-    if !entry.coil_runtime {
-        return Err("this compiles a program on the runtime written in Coil".to_string());
-    }
     let mut excluded = HashMap::default();
     loop {
         let mut plan = linked_plan(bodies, &excluded, body_ids, entry, &isa.triple().to_string());
@@ -423,7 +420,7 @@ fn build(isa: Arc<dyn TargetIsa>, bodies: &[NativeBody], body_ids: &StdHashMap<S
 /// Compile `bodies`, which hold the runtime's (`coil_rt::*`), with the
 /// program's data and `main` as [`aot`](crate::aot) would for an executable
 /// on the runtime written in Coil, into memory. `entry` is what
-/// `coil package` passes; its `coil_runtime` must be set. Of the runtime,
+/// `coil package` passes. Of the runtime,
 /// only the functions the program reaches are compiled.
 /// `opened` are the functions among `statics` whose library `bind` opens;
 /// the others are the process's.

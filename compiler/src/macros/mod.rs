@@ -255,7 +255,7 @@ pub fn mem_slab_module_path() -> PathBuf {
 
 /// Module path of the embedded runtime written in Coil
 /// (docs/internals/coil-runtime-aot.md): the bodies of
-/// [`common::RUNTIME_ENTRIES`]. Only a program built with `--runtime coil`
+/// [`common::RUNTIME_ENTRIES`]. Only a program built to run on it
 /// takes it in ([`crate::mir::coil_runtime`]).
 pub const RT_MODULE: &str = "coil_rt";
 

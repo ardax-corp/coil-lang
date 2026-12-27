@@ -610,8 +610,8 @@ macro_rules! slab_entries {
     };
 }
 
-/// The runtime written in Coil (`coil package --runtime coil`,
-/// docs/internals/coil-runtime-aot.md): each `libcoil.a` entry native code
+/// The runtime written in Coil (`compiler/src/prelude/rt.coil`,
+/// docs/internals/coil-runtime-aot.md): each runtime entry native code
 /// calls that it implements, and the body of the embedded `coil_rt` module
 /// that implements it. The body takes the call's context first, then the
 /// entry's own arguments.

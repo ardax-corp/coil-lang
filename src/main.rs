@@ -704,8 +704,8 @@ fn cmd_compile(
     }
 }
 
-/// `coil run ARCHIVE`; `coil_argv`: on the runtime written in Coil
-/// (`--runtime coil`), with that `argv`.
+/// `coil run ARCHIVE`; `coil_argv`: on the runtime written in Coil,
+/// with that `argv`.
 fn cmd_run(pipeline: &mut Pipeline, archive: &str, coil_argv: Option<Vec<String>>) {
     if common::ext::is_source_path(Path::new(archive)) {
         fail_and_exit(
@@ -879,51 +879,23 @@ fn run_dissect_in_process() -> ! {
     exit(0)
 }
 
-/// The runtime `coil FILE` and `coil run` run the program on: the one
-/// written in Coil unless `--runtime rust` names the deprecated Rust
-/// runtime, a flag only the Rust runtime serves is given (`--mir`,
-/// `--cow-report`, `--opt-stats`, `--early-free check`), or the Coil runtime
-/// refused the program and this is the run on the Rust runtime
-/// (`fallen_back`). With the runtime not named, a program it refuses goes to
-/// the Rust runtime after a note (`package_app::jit::FALLBACK`). `COIL_JIT_RUNTIME=rust`
-/// ([`cli::rust_runtime_by_env`]) makes the Rust runtime the default, with
-/// no warning: for the tests of the Rust JIT itself.
+/// Whether `coil FILE` and `coil run` run the program on the runtime written
+/// in Coil: always, but for the flags only the in-process engines serve
+/// (`--mir`, `--cow-report`, `--opt-stats`, `--early-free check`) and
+/// `COIL_JIT_RUNTIME=rust`, for the tests of the native JIT of those engines
+/// ([`cli::rust_runtime_by_env`]).
 #[cfg(not(target_family = "wasm"))]
-fn jit_runtime(cli: &CliArgs, fallen_back: bool) -> package_app::RuntimeKind {
-    use package_app::RuntimeKind;
-    match cli.runtime {
-        Some(RuntimeKind::Rust) => {
-            if !fallen_back {
-                cli::warn_rust_runtime();
-            }
-            RuntimeKind::Rust
-        }
-        Some(RuntimeKind::Coil) => RuntimeKind::Coil,
-        None if fallen_back || cli::rust_runtime_by_env() || cli.mir || cli.cow_report || cli.opt_stats || cli.opt_stats_json || cli.early_free == Some(compiler::EarlyFree::Check) => RuntimeKind::Rust,
-        None => {
-            package_app::jit::FALLBACK.store(true, std::sync::atomic::Ordering::Relaxed);
-            RuntimeKind::Coil
-        }
-    }
+fn runs_on_coil(cli: &CliArgs) -> bool {
+    let in_process = cli::rust_runtime_by_env() || cli.mir || cli.cow_report || cli.opt_stats || cli.opt_stats_json || cli.early_free == Some(compiler::EarlyFree::Check);
+    matches!(cli.command, Command::BuildAndRun { .. } | Command::Run { .. }) && !in_process
 }
 
 fn main() {
     comptime::install();
     #[cfg(not(target_family = "wasm"))]
     coil_native::install_call_stubs();
-    // The `coil` a refused run on the Coil runtime started again
-    // (`package_app::jit::FALLBACK`); what the program starts does not
-    // inherit it.
-    #[cfg(not(target_family = "wasm"))]
-    let fallen_back = std::env::var_os(package_app::jit::FALLBACK_ENV).is_some();
-    #[cfg(not(target_family = "wasm"))]
-    if fallen_back {
-        // SAFETY: no thread has started yet.
-        unsafe { std::env::remove_var(package_app::jit::FALLBACK_ENV) };
-    }
     let raw_args: Vec<String> = std::env::args().collect();
-    #[cfg_attr(target_family = "wasm", allow(unused_mut))]
-    let mut cli = match parse_args(&raw_args) {
+    let cli = match parse_args(&raw_args) {
         Ok(c) => c,
         Err(msg) => {
             let config = ReportConfig::default();
@@ -974,16 +946,9 @@ fn main() {
         }
     };
 
-    // The run on the Rust runtime after a refusal compiles again, showing
-    // nothing: the refused run showed the diagnostics. It neither takes
-    // from the caches nor fills them.
-    #[cfg(not(target_family = "wasm"))]
-    if fallen_back {
-        cli.build_cache = false;
-    }
     let cache_options = cache_options(&cli);
     #[cfg(not(target_family = "wasm"))]
-    let on_coil = matches!(cli.command, Command::BuildAndRun { .. } | Command::Run { .. }) && jit_runtime(&cli, fallen_back) == package_app::RuntimeKind::Coil;
+    let on_coil = runs_on_coil(&cli);
     match cli.command {
         #[cfg(not(target_family = "wasm"))]
         Command::Test => dispatch_helper("test"),
@@ -1006,8 +971,6 @@ fn main() {
             let writer = if compiles { compile_progress(format) } else { writer_for(format) };
             let writer: Box<dyn std::io::Write + Send> =
                 if compiles && format == ReportFormat::Pretty { Box::new(build_cache::Reported(writer)) } else { writer };
-            #[cfg(not(target_family = "wasm"))]
-            let writer: Box<dyn std::io::Write + Send> = if fallen_back { Box::new(std::io::sink()) } else { writer };
             let mut pipeline = Pipeline::with_reporter(config, writer);
             wire_compile_progress(&mut pipeline);
             pipeline.set_host_grants(cli.host_grants.clone());

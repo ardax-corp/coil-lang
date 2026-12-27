@@ -544,15 +544,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "coil-rt"
-version = "0.1.0"
-dependencies = [
- "coil-build-id",
- "coil-cli",
- "machine",
-]
-
-[[package]]
 name = "coil-simd"
 version = "0.1.0"
 dependencies = [

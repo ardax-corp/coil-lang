@@ -1,10 +1,7 @@
-//! `coil FILE --runtime coil` and `coil run X.ccoil --runtime coil`: the
+//! `coil FILE` and `coil run X.ccoil`: the
 //! program and the runtime written in Coil compiled in memory, as
 //! `coil package` links them (docs/internals/coil-runtime-aot.md, "On the
-//! JIT"). Nothing of the Rust runtime runs the program. A program the Coil
-//! runtime cannot run stops before it starts: with `--runtime coil` it
-//! fails, and when the runtime was not named ([`FALLBACK`]) it runs on the
-//! Rust runtime, after a note that says why.
+//! JIT"). A program the Coil runtime cannot run fails before it starts.
 use std::process::exit;
 use std::sync::Arc;
 
@@ -12,7 +9,7 @@ use compiler::Pipeline;
 use compiler::native_mir::NativeBody;
 use common::{ARCHIVE_VERSION, PACKAGE_FLAG_USES_FFI, linked_package};
 
-use super::{AotInputs, Emit, Libraries, LinkInputs, RuntimeKind, StripSymbols, aot_inputs, compile_program, gap_report, has_byte_hooks, libraries, note_unused_hooks, start_id, with_coil_runtime, with_native_start};
+use super::{AotInputs, Emit, Libraries, LinkInputs, StripSymbols, aot_inputs, compile_program, gap_report, has_byte_hooks, libraries, note_unused_hooks, start_id, with_coil_runtime, with_native_start};
 use crate::target::Target;
 
 /// What `coil test` asks of the run: a test case in place of `main`
@@ -20,30 +17,18 @@ use crate::target::Target;
 /// where its coverage counts go.
 pub static TEST: std::sync::OnceLock<crate::cli::TestRunFlags> = std::sync::OnceLock::new();
 
-/// `COIL_RT_COUNT_CHECK` (set by `coil test --runtime coil` in the
+/// `COIL_RT_COUNT_CHECK` (set by `coil test` in the
 /// rc-check cells): the runtime checks the counts at the program's end
 /// (`COUNT_CHECK` in `rt.coil`).
 fn count_check() {
     compiler::macros::set_rt_count_check(std::env::var_os("COIL_RT_COUNT_CHECK").is_some_and(|v| v == "1"));
 }
 
-/// The runtime was not named on the command line: a program the Coil
-/// runtime cannot run goes to the Rust runtime ([`fall_back`]).
-pub static FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Set in the environment of the `coil` that [`fall_back`] starts: it runs
-/// the program on the Rust runtime, with no warning.
-pub const FALLBACK_ENV: &str = "COIL_JIT_FALLBACK";
-
-/// What a program the Coil runtime cannot run on the JIT is told.
-const USE_RUST: &str = "run it without `--runtime coil` to use the Rust runtime";
-
 /// The link of a program run in this process: the host, no library.
 pub(super) fn in_process() -> LinkInputs {
     LinkInputs {
         aot: false,
         no_aot: false,
-        runtime: RuntimeKind::Coil,
         wasm_coil: false,
         emit: Emit::Exe,
         statics: Vec::new(),
@@ -55,15 +40,10 @@ pub(super) fn in_process() -> LinkInputs {
     }
 }
 
-/// Stop with `why` and the way to the Rust runtime, or with [`FALLBACK`]
-/// go there.
+/// Stop with `why` the program does not run.
 fn refuse(pipeline: &mut Pipeline, why: &str) -> ! {
-    if FALLBACK.load(std::sync::atomic::Ordering::Relaxed) {
-        fall_back(why);
-    }
     let _ = pipeline.finish_reporting();
     eprintln!("error: {why}");
-    eprintln!("  help: {USE_RUST}");
     exit(1);
 }
 
@@ -79,37 +59,7 @@ fn opener<'a>(pipeline: &'a Pipeline, filename: &'a str) -> impl FnMut(&str, &st
 /// What keeps a program's archive in the build cache.
 pub type Store<'a> = &'a dyn Fn(&Pipeline, &[u8]);
 
-/// Run this command again on the Rust runtime, after a note with `why` the
-/// Coil runtime does not run it. Nothing of the program ran, and its
-/// diagnostics were not shown: the run on the Rust runtime shows them.
-fn fall_back(why: &str) -> ! {
-    eprintln!("note: running on the Rust runtime: {why}");
-    let mut args = std::env::args_os();
-    let Some(exe) = std::env::current_exe().ok() else {
-        eprintln!("error: cannot start `coil` again on the Rust runtime");
-        exit(1);
-    };
-    let _ = args.next();
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(args).env(FALLBACK_ENV, "1");
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let e = cmd.exec();
-        eprintln!("error: cannot start `coil` again on the Rust runtime ({e})");
-        exit(1);
-    }
-    #[cfg(not(unix))]
-    match cmd.status() {
-        Ok(status) => exit(status.code().unwrap_or(1)),
-        Err(e) => {
-            eprintln!("error: cannot start `coil` again on the Rust runtime ({e})");
-            exit(1);
-        }
-    }
-}
-
-/// `coil FILE --runtime coil`: compile `filename` and run it with `argv`
+/// `coil FILE`: compile `filename` and run it with `argv`
 /// (its path, then its arguments). `store` keeps the program's archive in
 /// the build cache; with `code`, the module goes to the code cache under
 /// that archive's key ([`run_cached`]).
@@ -171,7 +121,7 @@ pub fn run_cached(pipeline: &mut Pipeline, filename: &str, key: &str, argv: &[St
     start(pipeline, jit, argv)
 }
 
-/// `coil run X.ccoil --runtime coil`: run `loaded`, the `archive`, with `argv`,
+/// `coil run X.ccoil`: run `loaded`, the `archive`, with `argv`,
 /// keeping the module in the code cache under `key`.
 pub fn run_archive(pipeline: &mut Pipeline, archive: &str, loaded: &coil_cli::LoadedArchive, bodies: Vec<NativeBody>, pcs: std::collections::HashMap<String, u32>, argv: &[String], key: Option<String>) -> ! {
     count_check();
@@ -213,7 +163,6 @@ pub fn run_archive(pipeline: &mut Pipeline, archive: &str, loaded: &coil_cli::Lo
         debug: None,
         target_cpu: link.target_cpu.clone(),
         target: link.target.backend_triple(),
-        coil_runtime: true,
         byte_hooks: has_byte_hooks(&hooks),
         memory_options: loaded.memory_options,
         report_debug: Some(debug),
@@ -279,12 +228,14 @@ fn start(pipeline: &mut Pipeline, jit: coil_native::CoilJit, argv: &[String]) ->
     if let Some(why) = gap_report(&surface, &jit.host_calls, &jit.refused) {
         refuse(pipeline, &why);
     }
+    // First: a function of a library that is not there is also one this
+    // process does not have.
+    if !jit.unopened.is_empty() {
+        refuse(pipeline, &jit.unopened.join("; "));
+    }
     if !c.is_empty() {
         let names: Vec<&str> = c.iter().map(|s| s.as_str()).collect();
         refuse(pipeline, &format!("the program calls C functions this process does not have: {}", names.join(", ")));
-    }
-    if !jit.unopened.is_empty() {
-        refuse(pipeline, &jit.unopened.join("; "));
     }
     if let Some(test) = TEST.get() {
         if let Some(k) = test.test_case

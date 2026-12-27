@@ -12,8 +12,6 @@ use common::{
 };
 use machine::DloadGate;
 
-mod embed_api;
-
 /// Errors loading a `.ccoil` / embedded archive blob.
 #[derive(Debug)]
 pub enum LoadErr {
@@ -172,26 +170,8 @@ fn native_cache_dirs(lock: &NativeLock) -> Vec<PathBuf> {
     dirs
 }
 
-/// What an executable links for FFI: the runtime's hook and the start of
-/// a package's FFI (its native lock: search paths and `dload` gate). An AOT
-/// executable links it only when its program makes an FFI call
-/// (`coil_aot_ffi`), so the others leave out libffi, `dload` and the gate.
-pub struct FfiLink {
-    pub hook: machine::native::MachineHostFn,
-    /// The package's `dload` gate, with the natives-cache directories its
-    /// lock names pushed to `search`; exits on a lock for another host.
-    pub lock: fn(data: &[u8], trailer: PackageTrailer, search: &mut Vec<PathBuf>) -> Option<DloadGate>,
-}
-
-/// The full [`FfiLink`].
-pub const FFI_LINK: FfiLink = FfiLink { hook: machine::FFI_HOOK, lock: native_lock_start };
-
-/// The [`FfiLink`] of an AOT executable that links every library its
-/// program loads and calls them all directly: no libffi, `dload` gate or
-/// native lock at start (the libraries were checked when it linked).
-pub const FFI_LINK_LINKED: FfiLink = FfiLink { hook: machine::FFI_LINKED_HOOK, lock: |_, _, _| None };
-
-/// [`FfiLink::lock`].
+/// The package's `dload` gate, with the natives-cache directories its lock
+/// names pushed to `search`; exits on a lock for another host.
 fn native_lock_start(data: &[u8], trailer: PackageTrailer, search: &mut Vec<PathBuf>) -> Option<DloadGate> {
     match read_embedded_native_lock(data, trailer) {
         Ok(Some(lock)) if !lock.entries.is_empty() => {
@@ -219,14 +199,6 @@ fn native_lock_start(data: &[u8], trailer: PackageTrailer, search: &mut Vec<Path
             exit(1);
         }
     }
-}
-
-/// Run the package linked into this executable on the host natives its
-/// object links (`machine::native::aot_host_natives`) and the FFI it
-/// links, if any: `Some(panicked)`, `None` when it cannot be read.
-pub fn run_linked_package(package: &[u8], ffi: Option<&FfiLink>) -> Option<bool> {
-    let exe = std::env::current_exe().ok()?;
-    run_package(package, exe, machine::native::aot_host_natives(), ffi, |_, _| Ok(()))
 }
 
 /// A program on the runtime written in Coil that `coil package --no-aot`
@@ -272,47 +244,14 @@ fn check_package_version(trailer: PackageTrailer) -> Result<(), String> {
     ))
 }
 
-/// If this process is a packaged JIT runner, run the program appended to it,
-/// `Some(panicked)`. It makes its native code at start:
-/// `prepare` takes the archive's MIR and resolved policy and installs code for the
-/// run. Its error stops the program.
-pub fn try_run_embedded_with(prepare: impl FnOnce(&[u8], common::MemoryStrategy) -> Result<(), String>) -> Option<bool> {
-    let exe = std::env::current_exe().ok()?;
-    let data = std::fs::read(&exe).ok()?;
-    run_package(&data, exe, machine::standard_host_natives(), Some(&FFI_LINK), prepare)
-}
-
 /// Run the package `data` held in this process's memory (it ends with its
-/// trailer, as an appended one does): a runner on a host that cannot read
-/// its own image (`coil-embed` for `wasm32-wasip1`). `exe` stands for the
+/// trailer, as an appended one does): the wasm runner (`coil-embed` for
+/// `wasm32-wasip1`). `prepare` takes the archive's MIR and resolved policy
+/// and installs code for the run; its error stops the program. `exe` stands for the
 /// running program (its directory is where FFI would look). `Some(panicked)`;
 /// `None` when `data` holds no package.
 pub fn run_package_in_memory(data: &[u8], exe: PathBuf, prepare: impl FnOnce(&[u8], common::MemoryStrategy) -> Result<(), String>) -> Option<bool> {
-    run_package(data, exe, machine::standard_host_natives(), Some(&FFI_LINK), prepare)
-}
-
-/// Start the package in `data` for its host to call (the wasm runner of a
-/// program with `extern fn`s, #3516): its startup and `main` run, and its
-/// runtime stays for the calls. `Ok(None)`: `data` is not a package.
-/// With `frames`, `main` runs as a task whose frames the host drives
-/// ([`machine::Embedded::start_frames`], #3516).
-pub fn start_package_in_memory(data: &[u8], exe: PathBuf, frames: bool, prepare: impl FnOnce(&[u8], common::MemoryStrategy) -> Result<(), String>) -> Result<Option<Box<machine::Embedded>>, String> {
-    let Some((program, start)) = package_start(data, &exe, machine::standard_host_natives(), Some(&FFI_LINK), prepare)? else {
-        return Ok(None);
-    };
-    let started = if frames { machine::Embedded::start_frames(program, start) } else { machine::Embedded::start(program, start) };
-    started.map(Some).ok_or_else(|| "coil: this archive's code does not cover the program".to_string())
-}
-
-/// Run the package that ends `data`; `exe` is the running executable.
-fn run_package(
-    data: &[u8],
-    exe: PathBuf,
-    host_natives: Vec<std::sync::Arc<dyn machine::NativeFn>>,
-    ffi: Option<&FfiLink>,
-    prepare: impl FnOnce(&[u8], common::MemoryStrategy) -> Result<(), String>,
-) -> Option<bool> {
-    let (program, start) = match package_start(data, &exe, host_natives, ffi, prepare) {
+    let (program, start) = match package_start(data, &exe, prepare) {
         Ok(Some(ok)) => ok,
         Ok(None) => return None,
         Err(msg) => {
@@ -327,14 +266,17 @@ fn run_package(
     Some(true)
 }
 
-/// Start the package linked into this process for a host application to
-/// call (`coil_runtime_new`, docs/internals/embedding.md): its startup runs,
-/// and its `extern fn`s then run on the runtime returned.
-pub fn start_linked_package(package: &[u8], ffi: Option<&FfiLink>) -> Result<Box<machine::Embedded>, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find this executable: {e}"))?;
-    let (program, start) = package_start(package, &exe, machine::native::aot_host_natives(), ffi, |_, _| Ok(()))?
-        .ok_or_else(|| "the linked Coil package is corrupt".to_string())?;
-    machine::Embedded::start(program, start).ok_or_else(|| "the linked native code does not cover the Coil program".to_string())
+/// Start the package in `data` for its host to call (the wasm runner of a
+/// program with `extern fn`s, #3516): its startup and `main` run, and its
+/// runtime stays for the calls. `Ok(None)`: `data` is not a package.
+/// With `frames`, `main` runs as a task whose frames the host drives
+/// ([`machine::Embedded::start_frames`], #3516).
+pub fn start_package_in_memory(data: &[u8], exe: PathBuf, frames: bool, prepare: impl FnOnce(&[u8], common::MemoryStrategy) -> Result<(), String>) -> Result<Option<Box<machine::Embedded>>, String> {
+    let Some((program, start)) = package_start(data, &exe, prepare)? else {
+        return Ok(None);
+    };
+    let started = if frames { machine::Embedded::start_frames(program, start) } else { machine::Embedded::start(program, start) };
+    started.map(Some).ok_or_else(|| "coil: this archive's code does not cover the program".to_string())
 }
 
 /// The code in the `.ccoil` at `path` for a host application that loads it
@@ -360,8 +302,6 @@ pub fn host_code(path: &Path) -> Result<Vec<u8>, String> {
 fn package_start(
     data: &[u8],
     exe: &Path,
-    host_natives: Vec<std::sync::Arc<dyn machine::NativeFn>>,
-    ffi: Option<&FfiLink>,
     prepare: impl FnOnce(&[u8], common::MemoryStrategy) -> Result<(), String>,
 ) -> Result<Option<(std::sync::Arc<machine::ThreadProgram>, machine::NativeStart)>, String> {
     let Some(trailer) = read_package_trailer(data) else { return Ok(None) };
@@ -381,20 +321,13 @@ fn package_start(
     };
 
     let mut ffi_search_paths = Vec::new();
-    let dload_gate = match ffi {
-        Some(ffi) => (ffi.lock)(data, trailer, &mut ffi_search_paths),
-        // `coil package` links FFI whenever the program makes an FFI call.
-        None if trailer.uses_ffi() || trailer.has_native_lock() => {
-            return Err("error: this executable was linked without FFI, but its package uses FFI".to_string());
-        }
-        None => None,
-    };
+    let dload_gate = native_lock_start(data, trailer, &mut ffi_search_paths);
 
     // Prefer cache dirs, then $ORIGIN and $ORIGIN/lib.
     ffi_search_paths.extend(beside(exe));
 
     prepare(&loaded.native_mir, loaded.memory).map_err(|msg| format!("error: {msg}"))?;
-    Ok(Some(program_start(&loaded, Some(exe), ffi_search_paths, dload_gate, host_natives, ffi.map(|f| f.hook))))
+    Ok(Some(program_start(&loaded, Some(exe), ffi_search_paths, dload_gate, machine::standard_host_natives(), Some(machine::FFI_HOOK))))
 }
 
 /// Path of `name` beside `exe`, including the host suffix (`.exe` on Windows).
