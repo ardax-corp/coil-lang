@@ -47,6 +47,18 @@ lowers them as it lowers `mem::raw`. The address converts between the
 pointer and an `int` word only there (`HirKind::Cast` between a C pointer
 word and `int`). `ptr::null()` is the cast of `0`.
 
+`ffi::out()` takes its `ptr<T>` from the type its place expects (the
+checker's `expected_here`; with none it is an error, E0119) and needs the C
+grant `read` takes. HIR build (`out_cell`) gives each call site a hidden
+`int` local, the cell's address: the site allocates `C size of T` rounded up
+to whole words from `mem::host` the first time it runs in a call of the
+function, zeroes it with `mem_store64` each time, and hands it out cast to
+the `ptr<T>`. `free_out_cells` sets the locals to 0 on entry and adds a
+`defer` that frees each one handed out, so a cell lives as a C local does:
+one per call site and call, the same one each time round a loop, freed on
+every way out of the function (lambdas, tests, static initializers and
+top-level code too).
+
 `extern struct` layouts take the target's pointer width
 (`common::compute_c_struct_layouts_for`): 4 bytes on wasm32.
 

@@ -6315,6 +6315,26 @@ impl Checker {
             return Ty::Con(crate::typechecking::ty::FFI_PTR.into());
         }
 
+        // `ffi::out()`: a zeroed C cell for an out-parameter, typed by the
+        // `ptr<T>` its place expects (`let n: ptr<int32> = ffi::out();`).
+        if Self::is_ffi_out_call(name) {
+            if args.as_deref().is_some_and(|a| !a.is_empty()) {
+                let _ = self.error_with_help(ErrorCode::GenericTypeError, "`ffi::out()` takes no arguments".to_string(), range.clone(), None);
+            }
+            self.gate_c_memory(&range);
+            let expected = self.expected_here.clone().map(|e| apply_ty_prune(&self.subst, &e));
+            if let Some(ty) = expected.as_ref().map(strip_readonly).filter(|t| crate::typechecking::ty::ptr_pointee(t).is_some()) {
+                return ty.clone();
+            }
+            let _ = self.error_with_help(
+                ErrorCode::GenericTypeError,
+                "`ffi::out()` needs the type of what it points at".to_string(),
+                range.clone(),
+                Some("write the pointer's type where it goes: `let n: ptr<int32> = ffi::out();`".to_string()),
+            );
+            return Ty::Con(crate::typechecking::ty::FFI_PTR.into());
+        }
+
         // First-class callee (`lambda(...)`, nested fn value, etc.).
         if !matches!(
             name.1.as_ref(),
@@ -10458,6 +10478,12 @@ impl Checker {
     pub(crate) fn is_ptr_null_call(name: &Output) -> bool {
         matches!(name.1.as_ref(), Expression::QualifiedAccess { owner, member } if *owner == crate::typechecking::ty::FFI_PTR && *member == "null")
             || matches!(name.1.as_ref(), Expression::Identifier(n) if *n == "ptr::null")
+    }
+
+    /// Whether callee `name` is `ffi::out`.
+    pub(crate) fn is_ffi_out_call(name: &Output) -> bool {
+        matches!(name.1.as_ref(), Expression::QualifiedAccess { owner, member } if *owner == "ffi" && *member == "out")
+            || matches!(name.1.as_ref(), Expression::Identifier(n) if *n == "ffi::out")
     }
 
     /// Whether `ty` is the untyped C pointer `ptr` (`void *`).
