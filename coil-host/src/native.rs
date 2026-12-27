@@ -96,7 +96,7 @@ pub fn prepare(mut bodies: Vec<NativeBody>, mut pcs: HashMap<String, u32>, progr
     pcs.insert(coil_native::START_NAME.to_string(), id);
     let hooks = &program.strategy_hooks;
     note_unused_hooks(hooks);
-    let host = coil_runtime::Target { triple: coil_runtime::HOST_TRIPLE, host: true };
+    let host = coil_runtime::Target { triple: coil_runtime::HOST_TRIPLE, facts: None };
     // Past the program's labels, and its start's id.
     bodies.extend(coil_runtime::bodies(host, start_id(&bodies) + 1, program.memory, hooks, false)?);
     let mut debug = program.debug.clone();

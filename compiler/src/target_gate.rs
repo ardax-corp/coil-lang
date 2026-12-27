@@ -117,12 +117,16 @@ impl TargetFacts {
         } else {
             parts.get(2).copied().unwrap_or("unknown")
         };
+        // A system the runtime has no layer of its own for reaches it only
+        // through `coil_platform.h` (docs/internals/platform-layer.md).
         let family = if arch.starts_with("wasm") {
             "wasm"
         } else if os == "windows" {
             "windows"
-        } else {
+        } else if KNOWN_UNIX.contains(&os) {
             "unix"
+        } else {
+            "platform"
         };
         let env = ["musl", "gnu", "msvc", "threads"]
             .into_iter()
@@ -175,6 +179,9 @@ impl Value {
 }
 
 /// The `target::` functions, by name.
+/// The systems the runtime written in Coil reaches with their own C library.
+const KNOWN_UNIX: &[&str] = &["linux", "android", "macos", "ios", "freebsd"];
+
 const FUNCTIONS: &[&str] = &["os", "arch", "family", "env", "pointer_width", "endian", "defined", "value"];
 
 /// `&'static` text for a literal made here: one leak per distinct text.
@@ -541,6 +548,11 @@ mod tests {
         assert_eq!((musl.os.as_str(), musl.env.as_str(), musl.pointer_width), ("linux", "musl", 64));
         let wasm = TargetFacts::for_triple("wasm32-wasip1", BTreeMap::new());
         assert_eq!((wasm.os.as_str(), wasm.family.as_str(), wasm.pointer_width), ("wasi", "wasm", 32));
+        let android = TargetFacts::for_triple("aarch64-linux-android", BTreeMap::new());
+        assert_eq!((android.os.as_str(), android.family.as_str()), ("android", "unix"));
+        // A target file's OS the runtime has no layer for.
+        let board = TargetFacts::for_triple("x86_64-unknown-freestanding", BTreeMap::new());
+        assert_eq!((board.os.as_str(), board.family.as_str()), ("freestanding", "platform"));
     }
 
     #[test]

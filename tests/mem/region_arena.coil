@@ -1,3 +1,4 @@
+// @xfail memory-none #3708 regions keep their chunks under the interpreter
 // @skip memory-arena about regions of a Counting program; in an Arena program a region is a plain block
 // @skip memory-gc about regions and strategy checks of a Counting program
 // Arena regions in a counting program (memory strategies, step 4c): a

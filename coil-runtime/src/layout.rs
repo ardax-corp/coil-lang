@@ -5,7 +5,7 @@
 pub const COIL_RT_TRACE_SITES: u32 = 256;
 
 /// The bytes of the runtime's one global (`coil_rt_global`).
-pub const RT_GLOBAL_BYTES: usize = 1088;
+pub const RT_GLOBAL_BYTES: usize = 1096;
 
 /// Where the runtime's state keeps the end of its heap's region, and the
 /// end of what of it was ever used (`RT_HI`, `RT_NEXT`).

@@ -435,7 +435,7 @@ fn build(isa: Arc<dyn TargetIsa>, bodies: &[NativeBody], body_ids: &StdHashMap<S
         plan.func_cache = cache.cloned();
         let refused = plan.refused.clone();
         let reserve = jit_reserve(bodies, &plan);
-        let (mut module, symbols) = coil_module(isa.clone(), reserve);
+        let (mut module, symbols) = coil_module(isa.clone(), reserve)?;
         let mut rec = Recording { inner: &mut module, funcs: Vec::new(), data: Vec::new() };
         let (ids, compiled) = match define_linked(&mut rec, bodies, body_ids, statics, all_linked, package, entry, &plan, &*isa)? {
             Ok(done) => done,
@@ -587,9 +587,12 @@ impl Drop for Code {
     }
 }
 
+/// The smallest reservation [`coil_module`] tries for a larger `reserve`.
+const LEAST_RESERVE: usize = 64 << 20;
+
 /// A module for code on the runtime written in Coil, and what its symbols
 /// resolve to.
-pub(crate) fn coil_module(isa: Arc<dyn TargetIsa>, reserve: usize) -> (JITModule, Arc<Mutex<Symbols>>) {
+pub(crate) fn coil_module(isa: Arc<dyn TargetIsa>, reserve: usize) -> Result<(JITModule, Arc<Mutex<Symbols>>), String> {
     let symbols = Arc::new(Mutex::new(Symbols::default()));
     let mut jb = JITBuilder::with_isa(isa, default_libcall_names());
     let seen = symbols.clone();
@@ -605,13 +608,16 @@ pub(crate) fn coil_module(isa: Arc<dyn TargetIsa>, reserve: usize) -> (JITModule
             Some(unbound_symbol as *const u8)
         })
     }));
-    // One reservation: code reaches its read-only data by 32-bit offsets, and
-    // the default provider maps each section where the system puts it, which
-    // beside a process's big fiber stacks may be out of reach.
-    if let Ok(arena) = cranelift_jit::ArenaMemoryProvider::new_with_size(reserve) {
-        jb.memory_provider(Box::new(arena));
-    }
-    (JITModule::new(jb), symbols)
+    // One reservation: the code addresses its data and calls its functions
+    // with 32-bit offsets, which separate allocations may be too far apart
+    // for. Windows refuses one that does not fit the memory it has left; the
+    // code takes far less than `reserve`.
+    let least = reserve.min(LEAST_RESERVE);
+    let arena = std::iter::successors(Some(reserve), |r| (*r > least).then(|| (r / 2).max(least)))
+        .find_map(|r| cranelift_jit::ArenaMemoryProvider::new_with_size(r).ok())
+        .ok_or_else(|| format!("no {} MiB of memory in one piece for the program's code", least.div_ceil(1 << 20)))?;
+    jb.memory_provider(Box::new(arena));
+    Ok((JITModule::new(jb), symbols))
 }
 
 /// The [`CoilJit`] of `module`, finalized.
@@ -686,6 +692,20 @@ pub fn is_coil_image(bytes: &[u8]) -> bool {
     bytes.starts_with(MAGIC)
 }
 
+/// The address space a load of `built`'s image reserves: what its functions
+/// and data take, each at the start of a page, with room for the stubs and
+/// table entries of each relocation. Windows counts a reservation as used
+/// memory, so the first compile's generous one ([`jit_reserve`]) is not for
+/// every load.
+fn image_reserve(built: &Built) -> usize {
+    const PAGE: usize = 16 << 10;
+    const PER_RELOC: usize = 32;
+    let whole = |size: usize, align: u64, relocs: usize| (size + relocs * PER_RELOC + align as usize).next_multiple_of(PAGE);
+    let funcs: usize = built.funcs.iter().map(|f| whole(f.bytes.len(), f.align, f.relocs.len())).sum();
+    let data: usize = built.data.iter().map(|(_, d)| whole(d.init.size(), d.align.unwrap_or(0), d.function_relocs.len() + d.data_relocs.len())).sum();
+    (funcs + data + PAGE).min(built.reserve)
+}
+
 /// The image of the module `built`: every declaration in id order, so that a
 /// new module gives each the same id, then what each function and data
 /// object holds, the functions to open (`opened`) and the debug info.
@@ -693,7 +713,7 @@ pub fn is_coil_image(bytes: &[u8]) -> bool {
 fn encode(built: &Built, opened: &[(String, String)]) -> Option<Vec<u8>> {
     let mut w = Writer::default();
     w.bytes(built.module.isa().triple().to_string().as_bytes());
-    w.u64(built.reserve as u64);
+    w.u64(image_reserve(built) as u64);
     let decls = built.module.declarations();
     let funcs: Vec<_> = decls.get_functions().collect();
     w.len(funcs.len());
@@ -823,7 +843,7 @@ pub fn load_coil(image: &[u8], bind: BindExtern<'_>) -> Result<CoilJit, String> 
         return Err(format!("its code is for {target}, not for {}", target_lexicon::Triple::host()));
     }
     let reserve = r.u64()? as usize;
-    let (mut module, symbols) = coil_module(jit_isa()?, reserve);
+    let (mut module, symbols) = coil_module(jit_isa()?, reserve)?;
     let sig = module.make_signature();
     for k in 0..r.len()? {
         let name = read_name(&mut r)?;

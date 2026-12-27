@@ -26,6 +26,7 @@ Two header lines name this cell (`coil-runtime`), beside `coil test`'s own
                                            (under `--memory` it may match)
 
 With `--memory NAME` after the `--`, `// @skip memory-NAME` lines count too,
+as does `// @xfail memory-NAME #<issue> <why>`, which must differ there,
 and a file's own `// @memory` wins.
 
 A program with a `main` runs once with no argument, or as each of its `@run`
@@ -159,6 +160,10 @@ def compare(coil, file, extra, timeout, cross):
     if cross.jit and (why := for_cell(head.get("skip", []), JIT_CELL)) is not None:
         return ("skipped", why) if why else ("failed", f"`// @skip {JIT_CELL}` gives no reason")
     known = for_cell(head.get("xfail", []), cell)
+    # One of this strategy alone, which has to show under it.
+    under = memory and "memory" not in head and not cross.jit and for_cell(head.get("xfail", []), f"memory-{memory}")
+    if under:
+        cell, known, memory = f"memory-{memory}", under, None
     if known is None:
         return observe(coil, file, head, extra, timeout, cross)
     if not re.search(r"#\d+\b", known):

@@ -89,7 +89,7 @@ pub fn compile(program: &ArchivedProgram) -> Result<Program, String> {
     let runtime = if memory == common::MemoryStrategy::Counting && hooks.is_empty() && !checks {
         coil_runtime::inside()?
     } else {
-        own = coil_runtime::bodies(coil_runtime::Target { triple: TRIPLE, host: false }, label, memory, &hooks, false)?;
+        own = coil_runtime::bodies(coil_runtime::Target { triple: TRIPLE, facts: Some(TRIPLE) }, label, memory, &hooks, false)?;
         &own
     };
     let out = coil_rt::build(&Input {

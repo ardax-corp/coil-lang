@@ -413,6 +413,7 @@ dependencies = [
 name = "coil-load"
 version = "0.1.0"
 dependencies = [
+ "coil-build-id",
  "coil-cli",
  "coil-native",
  "libc",

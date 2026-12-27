@@ -38,12 +38,13 @@ pub const HOST_TRIPLE: &str = if cfg!(all(target_arch = "x86_64", target_os = "l
     ""
 };
 
-/// What the runtime is compiled for: a Rust triple, and whether it is the
-/// host's.
+/// What the runtime is compiled for: the triple of the backend, and the one
+/// `comptime if` and `target::` calls read their facts from (`None`: the
+/// host).
 #[derive(Clone, Copy, Debug)]
 pub struct Target {
     pub triple: &'static str,
-    pub host: bool,
+    pub facts: Option<&'static str>,
 }
 
 /// Bump when what a key covers changes.
@@ -192,7 +193,7 @@ fn read_ahead(entry: Option<&Path>) -> Option<Vec<NativeBody>> {
 }
 
 /// What the WebAssembly engine's programs are compiled for.
-const INSIDE: Target = Target { triple: "wasm32-wasip1", host: false };
+const INSIDE: Target = Target { triple: "wasm32-wasip1", facts: Some("wasm32-wasip1") };
 
 /// Compile the runtime of [`inside`] now in a wasm `coil` that carries none:
 /// it cannot in the middle of a program's compile.
@@ -236,7 +237,7 @@ fn compile(target: Target) -> Result<Vec<NativeBody>, String> {
         // the runtime first.
         pipeline.set_macro_host(None);
         let mut grants = compiler::HostGrants::deny_all();
-        grants.target = (!target.host).then(|| target.triple.to_string());
+        grants.target = target.facts.map(str::to_string);
         pipeline.set_host_grants(grants);
         pipeline.set_memory(common::MemoryStrategy::Counting);
         pipeline.set_runs_mir();
@@ -278,7 +279,7 @@ fn cache_file(target: Target) -> Option<PathBuf> {
 fn entry_name(target: Target) -> String {
     let mut h = Sha256::new();
     let flags = compiler::macros::rt_flags().join(" ");
-    for part in [&FORMAT.to_le_bytes(), coil_build_id::BUILD_ID.as_bytes(), flags.as_bytes(), target.triple.as_bytes()] {
+    for part in [&FORMAT.to_le_bytes(), coil_build_id::BUILD_ID.as_bytes(), flags.as_bytes(), target.facts.unwrap_or_default().as_bytes(), target.triple.as_bytes()] {
         h.update((part.len() as u64).to_le_bytes());
         h.update(part);
     }
