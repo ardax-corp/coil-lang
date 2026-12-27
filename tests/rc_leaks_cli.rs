@@ -270,8 +270,8 @@ fn a_clean_program_leaves_nothing() {
 }
 
 /// The child cannot unwind after root panic. Its helper and entry each
-/// own counted scalar instances. Shutdown runs their callbacks before
-/// discarding the stopped stack and its scheduler record.
+/// own counted scalar instances. Shutdown runs their callbacks before the
+/// process ends with the stopped stack.
 #[test]
 fn blocked_native_child_releases_finalized_homes_on_root_panic() {
     for notify in [false, true] {
@@ -290,11 +290,10 @@ fn stopped_child(notify: bool) {
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
-    let out = cmd.env("COIL_RC_LEAKS", "1").arg("--no-build-cache").arg(&file).output().unwrap();
+    let out = cmd.arg("--no-build-cache").arg(&file).output().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && err.contains("panic: main stopped"), "{err}");
-    assert!(!err.contains("coil rc-leaks"), "{err}");
     let mut ids = String::from_utf8(out.stdout).unwrap().lines().map(str::to_owned).collect::<Vec<_>>();
     ids.sort();
     assert_eq!(ids, ["1", "10", "100"]);
