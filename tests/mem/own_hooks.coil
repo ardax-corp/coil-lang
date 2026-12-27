@@ -4,6 +4,7 @@
 // @memory own_hooks
 // @skip memory-gc its own policy decides which cycles go
 // @skip memory-arena its own policy decides which cycles go
+// @skip leak-smoke its policy keeps a ring
 use mem::Strategy;
 use mem::counting::bumps;
 use mem::host::alloc;

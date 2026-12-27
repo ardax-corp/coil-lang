@@ -1,5 +1,5 @@
 //! `COIL_RC_LEAKS=1`: a heap that goes away names on stderr what counts left
-//! in it. These programs leave nothing, compile-time heaps included.
+//! in it. These programs leave nothing.
 
 use std::process::Command;
 
@@ -252,12 +252,9 @@ fn a_resumer_owns_what_a_generator_yields_and_returns() {
     assert!(!stderr.contains("coil rc-leaks"), "{stderr}");
 }
 
-/// A program of every strategy that collects or frees its heap at once
-/// leaves nothing: the arena gives its objects back with the heap, and the
-/// tracing collector's garbage is swept or goes with the heap. Only the
-/// counted (resource) objects could be left, and their `drop`s ran.
+/// A program with a resource, strings and rings of its own leaves nothing.
 #[test]
-fn every_strategy_leaves_nothing_of_a_clean_program() {
+fn a_clean_program_leaves_nothing() {
     let main = "use gc::collect;\n\nstatic let closed: int = 0;\n\n\
                 class File {\n    pub fd: int,\n}\n\n\
                 impl File {\n    fn drop() {\n        closed = closed + 1;\n    }\n}\n\n\
@@ -268,10 +265,8 @@ fn every_strategy_leaves_nothing_of_a_clean_program() {
                 let node = new Node(Option::Some(new Node(Option::None, i)), i);\n        \
                 total = total + h.file.fd + s.len() + node.n;\n        i += 1;\n    }\n    return total;\n}\n\n\
                 fn main() {\n    let t = litter(500);\n    collect();\n    let kept = [new Node(Option::None, t)];\n}\n";
-    for memory in ["rc", "arena", "gc"] {
-        let stderr = run_with_leak_report_flags(&format!("clean_{memory}"), &[("main.coil", main)], &["--memory", memory], &[]);
-        assert!(!stderr.contains("coil rc-leaks"), "--memory {memory}: {stderr}");
-    }
+    let stderr = run_with_leak_report("clean", &[("main.coil", main)]);
+    assert!(!stderr.contains("coil rc-leaks"), "{stderr}");
 }
 
 /// The child cannot unwind after root panic. Its helper and entry each
@@ -351,5 +346,52 @@ fn a_folded_call_that_panics_leaves_nothing_counted() {
                   fn main() {\n    for k in steps(0, 0) {\n        let v = f2([0]);\n    }\n}\n\n\
                   gen fn steps(int lo, int n) {\n    let i = 0;\n    while i < n {\n        yield lo + i;\n        i += 1;\n    }\n}\n";
     let stderr = run_with_leak_report("fold_panics", &[("main.coil", source)]);
+    assert!(!stderr.contains("coil rc-leaks"), "{stderr}");
+}
+
+/// Each program ends with nothing left: what an array drops with its
+/// elements, a caught panic's message, the objects beside a number in a
+/// result, and what a literal replaces in a static.
+#[test]
+fn what_a_program_let_go_is_freed() {
+    let cases: [(&str, &str); 4] = [
+        (
+            "array_elements",
+            "class Node {\n    pub v: int,\n}\n\nfn main() {\n    let xs: Vec<Node> = [];\n    let i = 0;\n    while i < 40 {\n        xs.push(new Node(i));\n        i += 1;\n    }\n    let _ = xs.pop();\n    let _ = xs.remove(3);\n    xs.clear();\n}\n",
+        ),
+        (
+            "panic_message",
+            "use task::{scope, Scope};\n\nfn at(int i) -> int {\n    let xs: Vec<int> = [1, 2];\n    xs.insert(i, 3);\n    return xs[0];\n}\n\nfn main() {\n    let n = [1, 2].len();\n    let _ = scope(fn (Scope s) use (n) {\n        let _ = s.spawn(fn () use (n) => at(n + 3));\n        0\n    });\n}\n",
+        ),
+        (
+            "number_and_objects",
+            "enum Tree {\n    Leaf,\n    Node(int, Tree, Tree),\n}\n\nfn sum(Tree t) -> int {\n    return match t {\n        Tree::Leaf => 0,\n        Tree::Node(v, l, r) => v + sum(l) + sum(r),\n    };\n}\n\nfn tree(int k) -> Tree {\n    return Tree::Node(k, Tree::Node(k + 1, Tree::Leaf, Tree::Leaf), Tree::Node(k * 2, Tree::Leaf, Tree::Leaf));\n}\n\nfn main() {\n    if sum(tree(5)) != 21 {\n        panic(\"bad\");\n    }\n}\n",
+        ),
+        (
+            "static_replaced",
+            "use string::format;\n\nenum State {\n    Idle,\n    Busy(string),\n}\n\nstatic let state: State = State::Idle;\n\nstatic let last: Result<int, string> = Ok(0);\n\nfn set(int i) {\n    state = State::Busy(format(\"b%i\", i));\n    last = Err(format(\"e%i\", i));\n}\n\nfn main() {\n    set(1);\n    state = State::Idle;\n    last = Ok(3);\n}\n",
+        ),
+    ];
+    for (name, text) in cases {
+        for flags in [&["-O0"][..], &["--fold-calls", "off"]] {
+            let stderr = run_with_leak_report_flags(name, &[("main.coil", text)], flags, &[]);
+            assert!(!stderr.contains("coil rc-leaks"), "{name} {flags:?}: {stderr}");
+        }
+    }
+}
+
+/// The tuple a generic body of another module hands back in one word goes
+/// once its two words are read.
+#[test]
+fn a_tuple_from_a_generic_call_is_freed() {
+    let stderr = run_with_leak_report_flags(
+        "generic_tuple",
+        &[
+            ("slots.coil", "class Slot<K, V> { pub keys: Vec<K>, pub vals: Vec<V>, }\nimpl Slot<K: Eq, V> {\n    pub fn find(K k) -> int { let i = 0; while i < self.keys.len() { if self.keys[i] == k { return i; } i += 1; } return -1; }\n    pub fn get_or(K k, V other) -> V {\n        let i = self.find(k);\n        if i >= 0 { return self.vals[i]; }\n        return other;\n    }\n}\n"),
+            ("main.coil", "use slots::Slot;\nfn kept((int, float) x) -> (int, float) {\n    let s: Slot<string, (int, float)> = new Slot([], []);\n    s.keys.push(\"k\"); s.vals.push(x);\n    return s.get_or(\"k\", x);\n}\nfn main() { let (a, _) = kept((1, 2.5)); if a != 1 { panic(\"bad\"); } }\n"),
+        ],
+        &["-O0"],
+        &[],
+    );
     assert!(!stderr.contains("coil rc-leaks"), "{stderr}");
 }

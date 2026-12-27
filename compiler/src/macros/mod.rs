@@ -323,6 +323,16 @@ pub fn set_rt_count_check(on: bool) {
     RT_COUNT_CHECK.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static RT_LEAK_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Compile the runtime with its report of the objects the counts left at
+/// the program's end (`LEAK_CHECK` in `rt.coil`), from the next
+/// [`set_rt_strategy`] on. A strategy that does not count every object
+/// frees them another way and has none.
+pub fn set_rt_leak_check(on: bool) {
+    RT_LEAK_CHECK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The runtime this thread compiles next is for a program under `memory`
 /// and calls its strategy's `hooks` (their qualified names, [`RT_HOOKS`]).
 /// A `library`'s heap may be the host's memory.
@@ -332,6 +342,9 @@ pub fn set_rt_strategy(memory: common::MemoryStrategy, hooks: &[&str], library: 
     on.dedup();
     if RT_COUNT_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
         on.push("COUNT_CHECK");
+    }
+    if policy.counts_all && RT_LEAK_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
+        on.push("LEAK_CHECK");
     }
     if !policy.counts {
         on.push("KEEPS_ALL");

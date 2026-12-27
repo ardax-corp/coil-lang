@@ -1,3 +1,4 @@
+// @skip leak-smoke a root nothing unroots
 // `gc::weak` and `gc::root` take a niche `Option` / `Result` (#1414) as a
 // generic argument does: its word, which `upgrade` / `get` / `unroot` hand
 // back. A two-word value (`Option<int>`, `(int, int)`) has no object to

@@ -19,9 +19,12 @@ pub static TEST: std::sync::OnceLock<crate::cli::TestRunFlags> = std::sync::Once
 
 /// `COIL_RT_COUNT_CHECK` (set by `coil test` in the
 /// rc-check cells): the runtime checks the counts at the program's end
-/// (`COUNT_CHECK` in `rt.coil`).
-fn count_check() {
-    compiler::macros::set_rt_count_check(std::env::var_os("COIL_RT_COUNT_CHECK").is_some_and(|v| v == "1"));
+/// (`COUNT_CHECK` in `rt.coil`). `COIL_RC_LEAKS=1`: it reports what they
+/// left (`LEAK_CHECK`).
+fn end_checks() {
+    let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+    compiler::macros::set_rt_count_check(on("COIL_RT_COUNT_CHECK"));
+    compiler::macros::set_rt_leak_check(on("COIL_RC_LEAKS"));
 }
 
 /// The link of a program run in this process: the host, no library.
@@ -63,7 +66,7 @@ pub type Store<'a> = &'a dyn Fn(&Pipeline, &[u8]);
 /// the build cache; with `code`, the module goes to the code cache under
 /// that archive's key ([`run_cached`]).
 pub fn run_source(pipeline: &mut Pipeline, filename: &str, argv: &[String], store: Option<Store>, code: bool, (opt_stats, opt_stats_json): (bool, bool)) -> ! {
-    count_check();
+    end_checks();
     super::coil_runtime::start_reading(in_process().target);
     pipeline.set_runs_mir();
     compiler::native_mir::start_native_capture();
@@ -124,7 +127,7 @@ pub fn run_cached(pipeline: &mut Pipeline, filename: &str, key: &str, argv: &[St
 /// `coil run X.ccoil`: run `loaded`, the `archive`, with `argv`,
 /// keeping the module in the code cache under `key`.
 pub fn run_archive(pipeline: &mut Pipeline, archive: &str, loaded: &coil_cli::LoadedArchive, bodies: Vec<NativeBody>, pcs: std::collections::HashMap<String, u32>, argv: &[String], key: Option<String>) -> ! {
-    count_check();
+    end_checks();
     let start = match coil_native::start_body(&bodies, &pcs, &loaded.startup, loaded.main) {
         Ok(b) => b,
         Err(e) => refuse(pipeline, &format!("native start failed ({e})")),
