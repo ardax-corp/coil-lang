@@ -22,6 +22,13 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=-Wl,--stack-first");
         println!("cargo:rustc-link-arg-bins=-sDECLARE_ASM_MODULE_EXPORTS=0");
         println!("cargo:rustc-link-arg-bins=-sALLOW_MEMORY_GROWTH=1");
+        // The threaded runner (#3519, built with atomics): web workers for
+        // threads, made before `main` so a thread can start while the page's
+        // thread waits for it.
+        if std::env::var("CARGO_CFG_TARGET_FEATURE").is_ok_and(|f| f.split(',').any(|f| f == "atomics")) {
+            println!("cargo:rustc-link-arg-bins=-pthread");
+            println!("cargo:rustc-link-arg-bins=-sPTHREAD_POOL_SIZE=8");
+        }
         // rustc already tells emcc to export every `#[no_mangle]` function
         // (`EXPORTED_FUNCTIONS`), and a second list would replace its.
         // Packaging finds the data compiled code reads (no data is

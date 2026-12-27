@@ -27,7 +27,7 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use parking_lot::Mutex;
+use crate::locks::Mutex;
 
 static ON: AtomicBool = AtomicBool::new(false);
 

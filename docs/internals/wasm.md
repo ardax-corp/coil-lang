@@ -225,11 +225,33 @@ function (its `__wasm_init_memory`). The code generator reads the runner's
 data from its passive segments through where that function copies them
 (`Runner::passive_addresses`).
 
-Not yet on this target: linking C (`--link-static`, `extern "c"`) and
+In the browser, `coil package --target wasm32-unknown-emscripten --threads`
+packages on the Emscripten runner built with threads
+(`coil-embed-threads.wasm` and its script in the Emscripten kit, from
+`scripts/wasm/build_emscripten_threads.sh`). Rust's prebuilt standard library
+for that triple has no atomics, so the script builds it again on a pinned
+nightly (`-Zbuild-std`) with atomics and links with `-pthread` and a pool of
+8 web workers made before `main`. The runner imports its shared memory, which
+the script creates at the size it was linked with: packaging raises that
+`initial` to what the package needs (`package_wasm::fit_script_memory`).
+`main` stays on the page's thread, so the page still drives frames; a join
+there waits as Emscripten waits on that thread, by spinning. A browser gives
+shared memory only to a page served cross-origin isolated
+(`Cross-Origin-Opener-Policy: same-origin`,
+`Cross-Origin-Embedder-Policy: require-corp`): without it the page prints
+those headers. V8 compiles a function first with its baseline compiler and
+switches only on the next call, so a thread that spends its whole run in one
+call of a long loop runs it unoptimized; work split into calls speeds up as
+expected (four threads, 3.7 s to 1.45 s in Chromium on four cores).
+
+Not yet on either target: linking C (`--link-static`, `extern "c"`) and
 `--runtime coil`, both refused. wasmtime runs it with `-W threads=y
 -S threads=y` up to version 39; the command line of 51 refuses `-S threads`.
 `scripts/wasm/threads_parity.py` (CI's `wasm codegen parity` job) runs the
-tests that use threads on it against the build without threads.
+tests that use threads on it against the build without threads;
+`scripts/wasm/emscripten_smoke.sh` with the threaded runner as its fourth
+argument runs the browser build's examples, the tests that need threads and
+the frame loop under Node.
 
 ### Emscripten
 

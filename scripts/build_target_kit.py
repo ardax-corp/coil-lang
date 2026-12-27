@@ -386,6 +386,7 @@ def main() -> None:
     ap.add_argument("--coil", required=True, type=Path, help="the coil binary these were built with")
     ap.add_argument("--runtime", type=Path, help="libcoil.a (not for wasm)")
     ap.add_argument("--load", type=Path, help="libcoil_load.a (not for wasm)")
+    ap.add_argument("--embed-threads", type=Path, help="wasm32-unknown-emscripten: the runner with threads, coil-embed-threads.wasm")
     ap.add_argument("--embed", type=Path, help="the JIT runner (not for Android)")
     ap.add_argument("--lld", default=os.environ.get("COIL_LLD", "ld.lld"), help="lld, for an Android kit's stubs")
     ap.add_argument("--bionic-maps", type=Path, help="a directory with bionic's libc/libm/libdl .map.txt (else downloaded)")
@@ -443,6 +444,14 @@ def main() -> None:
             if not src.is_file():
                 sys.exit(f"error: no {src}: run scripts/wasm/build_runner_object.py --triple wasm32-unknown-emscripten")
             shutil.copy2(src, kit / name)
+        # The runner with threads (`coil package --threads`, #3519) and its
+        # script, when built (scripts/wasm/build_emscripten_threads.sh).
+        if a.embed_threads is not None:
+            script = a.embed_threads.with_suffix(".js")
+            if not script.is_file():
+                sys.exit(f"error: no {script} beside {a.embed_threads}")
+            shutil.copy2(a.embed_threads, kit / "coil-embed-threads.wasm")
+            shutil.copy2(script, kit / "coil-embed-threads.js")
     elif not android:
         (kit / "libcoil.a").write_bytes(runtime)
         shutil.copystat(a.runtime, kit / "libcoil.a")

@@ -10,6 +10,7 @@ mod driver;
 pub mod embed;
 mod gen_fiber;
 mod isolate;
+mod locks;
 mod lanes;
 mod locate;
 pub use locate::{SiteReport, native_site_report};

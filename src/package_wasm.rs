@@ -360,6 +360,21 @@ pub fn find_runner(triple: &str, runner: Option<&Path>) -> Result<PathBuf, Strin
     ))
 }
 
+/// The Emscripten kit's runner with threads (`coil package --threads`,
+/// #3519): web workers for threads, on a shared memory.
+pub fn find_threads_runner() -> Result<PathBuf, String> {
+    let dirs = kit_dirs(EMSCRIPTEN);
+    if let Some(found) = dirs.iter().map(|d| d.join(THREADS_RUNNER)).find(|p| p.is_file()) {
+        return Ok(found);
+    }
+    let looked: Vec<String> = dirs.iter().map(|d| format!("  {}", d.join(THREADS_RUNNER).display())).collect();
+    Err(format!("no `{THREADS_RUNNER}` for {EMSCRIPTEN}; install the {EMSCRIPTEN} target or pass `--runner PATH`. Looked in:\n{}", looked.join("\n")))
+}
+
+/// The threaded runner's file name in the Emscripten kit, with its script
+/// (`coil-embed-threads.js`) beside it.
+const THREADS_RUNNER: &str = "coil-embed-threads.wasm";
+
 /// The runner at `runner_path`, checked to be an unpackaged `coil-embed`
 /// for `triple`: an Emscripten runner imports from its JavaScript, a WASI
 /// one does not.
@@ -463,7 +478,7 @@ impl EmscriptenFiles {
 /// loop. The page asks the runner to drive `main`'s frames
 /// (`coil_wasm_drive_frames`) before it starts, then runs one frame per
 /// `requestAnimationFrame` until `coil_wasm_frame` says `main` is done.
-pub fn page(title: &str, script: &str) -> String {
+pub fn page(title: &str, script: &str, threads: bool) -> String {
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
     format!(
         r#"<!DOCTYPE html>
@@ -498,14 +513,28 @@ var Module = {{
   }}],
 }};
 </script>
-<script async src="{script}"></script>
+{isolation}<script async src="{script}"></script>
 </body>
 </html>
 "#,
         title = esc(title),
         script = esc(script),
+        isolation = if threads { ISOLATION } else { "" },
     )
 }
+
+/// A threaded program's page (#3519): its threads share memory, which a
+/// browser gives only to a page served cross-origin isolated. Without it the
+/// page says which headers its server has to send.
+const ISOLATION: &str = r#"<script>
+if (!self.crossOriginIsolated) {
+  show("This program runs threads, which share memory: serve this page with the headers\n" +
+    "  Cross-Origin-Opener-Policy: same-origin\n" +
+    "  Cross-Origin-Embedder-Policy: require-corp\n" +
+    "(the browser gives shared memory only to a cross-origin isolated page).");
+}
+</script>
+"#;
 
 /// The start of `coil-embed`'s payload slot in its data: the magic, then the
 /// package's address and length as little-endian `u32`s. Kept reversed so
@@ -718,6 +747,33 @@ pub fn embed_package(runner: &[u8], package: &[u8], code: &[u8], link: &[u8]) ->
             .map_err(|_| "the runner cannot call C (use the `coil-embed.wasm` of this coil's release, or build it again from its sources)".to_string())?;
     }
     Ok(out)
+}
+
+/// Whether `module` imports a shared memory: a runner, or a program packaged
+/// with one, that runs threads (#3519).
+pub fn shares_memory(module: &[u8]) -> bool {
+    let Ok(sections) = read_sections(module) else { return false };
+    sections.iter().find(|s| s.id == SECTION_IMPORT).and_then(|s| read_imports(&module[s.body.clone()]).ok()).and_then(|i| i.memory).is_some_and(|m| m.limits.shared)
+}
+
+/// `script` (an Emscripten runner's) with the memory it makes for `module`
+/// as large as the module imports: a threaded runner (#3519) imports its
+/// shared memory, which the script creates (`new WebAssembly.Memory({initial:
+/// N, …})`) at the size the runner was linked with, and packaging grew it.
+/// Unchanged for a module that defines its memory.
+pub fn fit_script_memory(script: &str, module: &[u8]) -> Result<String, String> {
+    let sections = read_sections(module)?;
+    let Some(memory) = sections.iter().find(|s| s.id == SECTION_IMPORT).map(|s| read_imports(&module[s.body.clone()])).transpose()?.and_then(|i| i.memory) else {
+        return Ok(script.to_string());
+    };
+    const MAKE: &str = "new WebAssembly.Memory({initial:";
+    let mut found = script.match_indices(MAKE).map(|(i, _)| i + MAKE.len());
+    let (Some(at), None) = (found.next(), found.next()) else {
+        return Err("the Emscripten script does not make the module's memory in one place (`new WebAssembly.Memory({initial:`)".to_string());
+    };
+    let digits = script[at..].bytes().take_while(u8::is_ascii_digit).count();
+    let linked: u64 = script[at..at + digits].parse().map_err(|_| "the Emscripten script's initial memory is not a number of pages")?;
+    Ok(format!("{}{}{}", &script[..at], linked.max(memory.limits.min), &script[at + digits..]))
 }
 
 /// Mark packaged `module` as exporting `n` `extern fn`s: its runner keeps
@@ -1188,6 +1244,24 @@ mod tests {
         let magic = slot_magic();
         let i = out.windows(16).position(|w| w == magic).unwrap() + 16;
         assert_eq!(u32::from_le_bytes(out[i..i + 4].try_into().unwrap()), 17 * 65536);
+    }
+
+    #[test]
+    fn a_threaded_script_makes_the_memory_the_package_needs() {
+        let runner = threads_module();
+        let out = embed_package(&runner, &[7u8; 100], &[], &[]).unwrap();
+        assert!(shares_memory(&out));
+        let script = "a();wasmMemory=new WebAssembly.Memory({initial:12,maximum:32768,shared:true});b()";
+        let fitted = fit_script_memory(script, &out).unwrap();
+        assert_eq!(fitted, "a();wasmMemory=new WebAssembly.Memory({initial:18,maximum:32768,shared:true});b()");
+        // A larger linked size stays; a module that defines its memory leaves
+        // the script alone.
+        let big = script.replace("initial:12", "initial:300");
+        assert_eq!(fit_script_memory(&big, &out).unwrap(), big);
+        let plain = embed_package(&module(&[1, 0, 17], Some(1)), &[7u8; 100], &[], &[]).unwrap();
+        assert!(!shares_memory(&plain));
+        assert_eq!(fit_script_memory(script, &plain).unwrap(), script);
+        assert!(fit_script_memory("no memory here", &out).is_err());
     }
 
     fn read_runner_bytes(runner: &[u8], triple: &str) -> bool {
