@@ -559,8 +559,12 @@ jobs:
           cargo clippy --target wasm32-unknown-emscripten -p coil-embed -- -D warnings
           cargo build --release --target wasm32-unknown-emscripten -p coil-embed
           python3 scripts/wasm/build_runner_object.py --triple wasm32-unknown-emscripten
+          # The runner with threads (#3519, `coil package --threads`): built
+          # on nightly with atomics, run through the same smoke test.
+          scripts/wasm/build_emscripten_threads.sh
           scripts/wasm/emscripten_smoke.sh target/release/coil \
-            target/wasm32-unknown-emscripten/release/coil_embed.wasm .deps/coil-stdlib/src
+            target/wasm32-unknown-emscripten/release/coil_embed.wasm .deps/coil-stdlib/src \
+            target/emthreads/coil-embed-threads.wasm
 
       # `coil package --target wasm32-wasip1-threads` (#3519): the tests that
       # use threads, run on worker threads, against the build without them.
