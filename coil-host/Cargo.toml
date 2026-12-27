@@ -14,5 +14,8 @@ coil-wasm = { path = "../coil-wasm" }
 coil-wasm-interp = { path = "../coil-wasm-interp" }
 machine = { path = "../machine", default-features = false }
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+coil-native = { path = "../coil-native" }
+
 [features]
 default = []

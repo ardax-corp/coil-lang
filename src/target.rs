@@ -121,28 +121,7 @@ pub const TARGETS: &[Target] = &[
     Target { triple: "wasm32-unknown-emscripten", os: Os::Emscripten, arch: Arch::Wasm32, env: Env::Emscripten, cross: None },
 ];
 
-/// The triple `coil` itself was built for.
-pub const HOST_TRIPLE: &str = if cfg!(all(target_arch = "x86_64", target_os = "linux", target_env = "musl")) {
-    "x86_64-unknown-linux-musl"
-} else if cfg!(all(target_arch = "aarch64", target_os = "linux", target_env = "musl")) {
-    "aarch64-unknown-linux-musl"
-} else if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
-    "x86_64-unknown-linux-gnu"
-} else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
-    "aarch64-unknown-linux-gnu"
-} else if cfg!(all(target_arch = "x86_64", target_os = "macos")) {
-    "x86_64-apple-darwin"
-} else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
-    "aarch64-apple-darwin"
-} else if cfg!(all(target_arch = "x86_64", windows, target_env = "msvc")) {
-    "x86_64-pc-windows-msvc"
-} else if cfg!(all(target_arch = "x86_64", windows)) {
-    "x86_64-pc-windows-gnu"
-} else if cfg!(all(target_arch = "wasm32", target_os = "wasi")) {
-    "wasm32-wasip1"
-} else {
-    ""
-};
+pub use coil_runtime::HOST_TRIPLE;
 
 impl Default for Target {
     /// The host; a host `--target` does not list is taken as Linux x86-64

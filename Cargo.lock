@@ -382,7 +382,7 @@ dependencies = [
  "clap",
  "coil-args",
  "coil-build-id",
- "coil-mir-interp",
+ "coil-host",
  "coil-native",
  "common",
  "compiler",
@@ -448,6 +448,7 @@ dependencies = [
 name = "coil-host"
 version = "0.1.0"
 dependencies = [
+ "coil-native",
  "coil-runtime",
  "coil-wasm",
  "coil-wasm-interp",

@@ -4,6 +4,8 @@
 //! place so the two binaries cannot drift.
 
 pub mod engine;
+#[cfg(not(target_family = "wasm"))]
+pub mod native;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

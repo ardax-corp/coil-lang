@@ -7,9 +7,8 @@ use std::sync::Arc;
 
 use compiler::Pipeline;
 use compiler::native_mir::NativeBody;
-use common::{ARCHIVE_VERSION, PACKAGE_FLAG_USES_FFI, linked_package};
 
-use super::{AotInputs, Emit, Libraries, LinkInputs, StripSymbols, aot_inputs, compile_program, gap_report, has_byte_hooks, libraries, note_unused_hooks, start_id, with_coil_runtime, with_native_start};
+use super::{AotInputs, Emit, LinkInputs, StripSymbols, aot_inputs, compile_program, gap_report, note_unused_hooks, with_coil_runtime, with_native_start};
 use crate::target::Target;
 
 /// What `coil test` asks of the run: a test case in place of `main`
@@ -49,11 +48,10 @@ fn refuse(pipeline: &mut Pipeline, why: &str) -> ! {
 
 /// Opens the libraries of the program in `filename` for its code to call,
 /// as the grants on the command line allow.
-fn opener<'a>(pipeline: &'a Pipeline, filename: &'a str) -> impl FnMut(&str, &str) -> Result<usize, String> + 'a {
+fn opener(pipeline: &Pipeline, filename: &str) -> impl FnMut(&str, &str) -> Result<usize, String> + use<> {
     let filename = TEST.get().and_then(|t| t.test_source.as_deref()).unwrap_or(std::path::Path::new(filename));
     let base = filename.parent().filter(|p| !p.as_os_str().is_empty()).map(std::path::Path::to_path_buf);
-    let mut libraries = machine::OpenLibraries::new(super::library_gate(pipeline), base, pipeline.ffi_search_path_bufs());
-    move |library, symbol| libraries.symbol(library, symbol)
+    coil_host::native::opener(coil_host::pipeline_dload_gate(pipeline), base, pipeline.ffi_search_path_bufs())
 }
 
 /// What keeps a program's archive in the build cache.
@@ -129,57 +127,28 @@ pub fn run_cached(pipeline: &mut Pipeline, filename: &str, key: &str, argv: &[St
 /// keeping the module in the code cache under `key`.
 pub fn run_archive(pipeline: &mut Pipeline, archive: &str, loaded: &coil_cli::LoadedArchive, bodies: Vec<NativeBody>, pcs: std::collections::HashMap<String, u32>, argv: &[String], key: Option<String>) -> ! {
     coil_host::engine::end_checks();
-    let start = match coil_runtime::start_body(&bodies, &pcs, &loaded.startup, loaded.main) {
-        Ok(b) => b,
-        Err(e) => refuse(pipeline, &format!("native start failed ({e})")),
-    };
-    let id = start_id(&bodies);
-    let mut bodies = bodies;
-    bodies.push(start);
-    let mut pcs = pcs;
-    // An archive compiled with a body per test case starts each of them
-    // too ([`TEST`]), from the same module.
-    let cases = match coil_runtime::case_starts(&bodies, &pcs, &loaded.startup) {
-        Ok(cases) => cases,
-        Err(e) => refuse(pipeline, &format!("native start failed ({e})")),
-    };
-    let first = pcs.values().max().map_or(0, |&m| m + 1).max(id + 1);
-    for (case, pc) in cases.into_iter().zip(first..) {
-        pcs.insert(case.name.clone(), pc);
-        bodies.push(case);
-    }
-    pcs.insert(coil_native::START_NAME.to_string(), id);
-    let link = in_process();
-    let hooks: Vec<&str> = loaded.strategy_hooks.iter().map(String::as_str).collect();
-    note_unused_hooks(&hooks);
-    let all = match with_coil_runtime(&bodies, &link, loaded.memory, &hooks) {
-        Ok(all) => all,
-        Err(e) => refuse(pipeline, &e),
-    };
-    let Libraries { linked, all_linked, opened } = libraries(loaded.externs.clone(), &link);
     let exports: Option<Vec<_>> = loaded.exports.iter().map(common::ArchivedExport::exported).collect();
-    let Some(exports) = exports else { refuse(pipeline, "the archive has an `extern fn` whose C signature this `coil` cannot read") };
-    let mut debug = loaded.debug.clone();
-    debug.fn_symbols.push(common::FnDebugSym { name: coil_native::START_NAME.to_string(), body_id: id });
-    let entry = coil_native::AotEntryPoints {
-        main: true,
-        exports,
-        debug: None,
-        target_cpu: link.target_cpu.clone(),
-        target: link.target.backend_triple(),
-        byte_hooks: has_byte_hooks(&hooks),
-        memory_options: loaded.memory_options,
-        report_debug: Some(debug),
-        strings: loaded.strings.clone(),
-        constants: loaded.constants.clone(),
-        structs: loaded.struct_layouts.clone(),
-        class_kinds: loaded.class_word_kinds.clone(),
-        // An archive's MIR is optimized as it was built: take the runtime's
-        // small bodies in place, as an optimized package does.
-        inline_runtime: true,
-        cow_report: false,
+    let Some(exports) = exports else {
+        refuse(pipeline, "the archive has an `extern fn` whose C signature this `coil` cannot read")
     };
-    run(pipeline, archive, &all, AotInputs { pcs, linked, all_linked, opened, entry }, &loaded.strings, argv, key)
+    let program = coil_host::native::Program {
+        startup: &loaded.startup,
+        main: loaded.main,
+        memory: loaded.memory,
+        memory_options: loaded.memory_options,
+        strategy_hooks: loaded.strategy_hooks.iter().map(String::as_str).collect(),
+        externs: &loaded.externs,
+        exports,
+        debug: loaded.debug.clone(),
+        strings: &loaded.strings,
+        constants: &loaded.constants,
+        struct_layouts: &loaded.struct_layouts,
+        class_word_kinds: &loaded.class_word_kinds,
+    };
+    match coil_host::native::prepare(bodies, pcs, &program) {
+        Ok((all, inputs)) => run(pipeline, archive, &all, inputs, &loaded.strings, argv, key),
+        Err(e) => refuse(pipeline, &e),
+    }
 }
 
 /// Compile `bodies` (the program's, its start and the runtime's) with
@@ -195,8 +164,7 @@ fn run(pipeline: &mut Pipeline, filename: &str, bodies: &[NativeBody], inputs: A
     // A file with no `main` still initializes its statics: its start runs
     // them and nothing else.
     entry.main = true;
-    let (uses_ffi, _) = compiler::native_mir::ffi_use(bodies, strings);
-    let package = linked_package(&[], None, if uses_ffi { PACKAGE_FLAG_USES_FFI } else { 0 }, ARCHIVE_VERSION);
+    let package = coil_host::native::package(bodies, strings);
     // The functions of earlier programs are as good as this one's code: kept
     // only with it.
     let functions = key.as_ref().and_then(|_| crate::code_cache::dir()).map(|dir| Arc::new(crate::code_cache::load_functions(&dir)));
@@ -234,21 +202,8 @@ fn run(pipeline: &mut Pipeline, filename: &str, bodies: &[NativeBody], inputs: A
 
 /// Run `jit`'s `main` with `argv`, unless it names what it does not have.
 fn start(pipeline: &mut Pipeline, mut jit: coil_native::CoilJit, argv: &[String]) -> ! {
-    // A runtime entry with no Coil body, or a C function this process does
-    // not have.
-    let (runtime, c): (Vec<&String>, Vec<&String>) = jit.unbound.iter().partition(|s| coil_native::runtime_surface::is_runtime_symbol(s));
-    let surface: coil_native::runtime_surface::Surface = runtime.into_iter().map(|s| (s.clone(), std::iter::once("native code".to_string()).collect())).collect();
-    if let Some(why) = gap_report(&surface, &jit.host_calls, &jit.refused) {
+    if let Some(why) = coil_host::native::missing(&jit) {
         refuse(pipeline, &why);
-    }
-    // First: a function of a library that is not there is also one this
-    // process does not have.
-    if !jit.unopened.is_empty() {
-        refuse(pipeline, &jit.unopened.join("; "));
-    }
-    if !c.is_empty() {
-        let names: Vec<&str> = c.iter().map(|s| s.as_str()).collect();
-        refuse(pipeline, &format!("the program calls C functions this process does not have: {}", names.join(", ")));
     }
     if let Some(test) = TEST.get() {
         if let Some(k) = test.test_case

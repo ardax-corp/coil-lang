@@ -1,8 +1,8 @@
 //! Render frame words with their compile-time types.
 
 use compiler::debug_vars::{DebugClassTable, DebugEnumTable, DebugTy, DebugVar, DebugVarLoc};
-use coil_mir_interp::debug::Debugger;
-use machine::DebugObject;
+
+use crate::debugger::{DebugObject, Debugger};
 
 /// How deep nested objects are expanded, and how many elements are shown.
 const MAX_DEPTH: u32 = 3;
@@ -81,21 +81,17 @@ impl Renderer<'_> {
                 Some(DebugObject::Array(items)) => self.list("[", "]", &items, |w| {
                     self.value(w, elem, depth + 1)
                 }, depth),
+                Some(DebugObject::Rows(rows)) => {
+                    let tys: &[DebugTy] = match &**elem {
+                        DebugTy::Tuple(tys) => tys,
+                        _ => &[],
+                    };
+                    self.list("[", "]", &rows, |row| self.tuple(&row, tys, depth + 1), depth)
+                }
                 _ => self.untyped(word, depth),
             },
             DebugTy::Tuple(items) => match self.dbg.object(word) {
-                Some(DebugObject::Tuple(words)) => {
-                    let parts: Vec<String> = words
-                        .iter()
-                        .enumerate()
-                        .map(|(i, w)| {
-                            items
-                                .get(i)
-                                .map_or_else(|| self.untyped(*w, depth + 1), |t| self.value(*w, t, depth + 1))
-                        })
-                        .collect();
-                    format!("({})", parts.join(", "))
-                }
+                Some(DebugObject::Tuple(words)) => self.tuple(&words, items, depth),
                 _ => self.untyped(word, depth),
             },
             DebugTy::Enum(name, args) => self.enum_value(word, name, args, depth),
@@ -103,12 +99,21 @@ impl Renderer<'_> {
         }
     }
 
+    /// The words of a tuple of `tys`.
+    fn tuple(&self, words: &[common::Value], tys: &[DebugTy], depth: u32) -> String {
+        let part = |(i, w): (usize, &common::Value)| match tys.get(i) {
+            Some(t) => self.value(*w, t, depth + 1),
+            None => self.untyped(*w, depth + 1),
+        };
+        format!("({})", words.iter().enumerate().map(part).collect::<Vec<_>>().join(", "))
+    }
+
     fn class(&self, word: common::Value, name: &str, depth: u32) -> String {
         if word.is_zero() {
             return "null".into();
         }
         match self.dbg.object(word) {
-            Some(DebugObject::Instance { fields, .. }) => {
+            Some(DebugObject::Instance { fields }) => {
                 if depth >= MAX_DEPTH {
                     return format!("{name} {{ … }}");
                 }
@@ -168,6 +173,7 @@ impl Renderer<'_> {
             Some(DebugObject::Array(items)) => {
                 self.list("[", "]", &items, |w| self.untyped(w, depth + 1), depth)
             }
+            Some(DebugObject::Rows(rows)) => self.list("[", "]", &rows, |row| self.tuple(&row, &[], depth + 1), depth),
             Some(DebugObject::Tuple(items)) => {
                 self.list("(", ")", &items, |w| self.untyped(w, depth + 1), depth)
             }
@@ -176,7 +182,7 @@ impl Renderer<'_> {
                 "<variant {tag}>{}",
                 self.list("(", ")", &payload, |w| self.untyped(w, depth + 1), depth)
             ),
-            Some(DebugObject::Instance { fields, .. }) => {
+            Some(DebugObject::Instance { fields }) => {
                 self.list("{ ", " }", &fields, |w| self.untyped(w, depth + 1), depth)
             }
             Some(DebugObject::Other(kind)) => format!("<{kind}>"),
@@ -184,18 +190,18 @@ impl Renderer<'_> {
         }
     }
 
-    fn list(
+    fn list<T: Clone>(
         &self,
         open: &str,
         close: &str,
-        items: &[common::Value],
-        each: impl Fn(common::Value) -> String,
+        items: &[T],
+        each: impl Fn(T) -> String,
         depth: u32,
     ) -> String {
         if depth >= MAX_DEPTH {
             return format!("{open}…{close}");
         }
-        let mut parts: Vec<String> = items.iter().take(MAX_ELEMS).map(|w| each(*w)).collect();
+        let mut parts: Vec<String> = items.iter().take(MAX_ELEMS).map(|w| each(w.clone())).collect();
         if items.len() > MAX_ELEMS {
             parts.push(format!("… {} more", items.len() - MAX_ELEMS));
         }
@@ -266,9 +272,25 @@ pub fn eval_path(
         }
         _ => return Err(format!("cannot index into `{}` this way", var.name)),
     };
-    for step in steps {
+    while let Some(step) = steps.next() {
         (value, ty) = match (step, &ty, r.dbg.object(value)) {
-            (PathStep::Field(f), DebugTy::Class(name), Some(DebugObject::Instance { fields, .. })) => {
+            // An element that is a row has no word of its own.
+            (PathStep::Index(i), DebugTy::Array(elem), Some(DebugObject::Rows(rows))) => {
+                let row = rows.get(*i).ok_or_else(|| format!("index {i} out of bounds (len {})", rows.len()))?;
+                let tys: &[DebugTy] = match &**elem {
+                    DebugTy::Tuple(tys) => tys,
+                    _ => &[],
+                };
+                match steps.next() {
+                    None => return Ok(r.tuple(row, tys, 0)),
+                    Some(PathStep::Index(k)) => {
+                        let w = *row.get(*k).ok_or_else(|| format!("tuple has no element {k}"))?;
+                        (w, tys.get(*k).cloned().unwrap_or(DebugTy::Other("?".into())))
+                    }
+                    Some(step) => return Err(format!("cannot apply {step:?} to a value of type {}", elem.name())),
+                }
+            }
+            (PathStep::Field(f), DebugTy::Class(name), Some(DebugObject::Instance { fields })) => {
                 let layout = r.classes.get(name).ok_or_else(|| format!("unknown class `{name}`"))?;
                 let idx = layout
                     .iter()

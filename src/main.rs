@@ -390,6 +390,9 @@ fn maybe_warn_stale_default_out(pipeline: &mut Pipeline, entry: &str, debug: &Pr
 /// build), with `argv`: its path, then its arguments.
 fn run_source_on_wasm(pipeline: &mut Pipeline, filename: &str, argv: Vec<String>, opt_level: compiler::OptLevel, opt_stats: bool, opt_stats_json: bool) -> ! {
     pipeline.set_runs_mir();
+    // The engine takes calls of up to two result words, on one thread.
+    compiler::native_mir::set_wide_twins(false);
+    pipeline.set_auto_par(false);
     // `-O 0` is MIR as lowered; above it, what native code compiles.
     match opt_level {
         compiler::OptLevel::None => compiler::native_mir::start_raw_capture(),

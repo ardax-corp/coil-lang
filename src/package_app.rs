@@ -55,22 +55,8 @@ fn refused_exit(refused: &[(String, String)]) -> ! {
     exit(1);
 }
 
-/// What [`coil_native::aot`] takes for the program besides its bodies and
-/// package ([`aot_inputs`]).
 #[cfg(not(target_family = "wasm"))]
-pub(crate) struct AotInputs {
-    /// Function name to body id, with the native start's.
-    pub pcs: std::collections::HashMap<String, u32>,
-    /// The `extern` functions the executable links, as `(stem, symbol)`.
-    pub linked: Vec<(String, String)>,
-    /// They are every one the program declares.
-    pub all_linked: bool,
-    /// The ones among them whose library the process that maps the code
-    /// opens, by the library's name in the program: none in an executable
-    /// `coil package` links ([`LinkInputs::aot`]).
-    pub opened: Vec<(String, String)>,
-    pub entry: coil_native::AotEntryPoints,
-}
+pub(crate) use coil_host::native::{Inputs as AotInputs, gap_report, has_byte_hooks, note_unused_hooks, start_id};
 
 /// Where an executable or code in a process finds each C function a
 /// program declares: the `linked`, `all_linked` and `opened` of
@@ -108,12 +94,6 @@ fn libraries(externs: Vec<(String, String)>, link: &LinkInputs) -> Libraries {
         .collect();
     let all_linked = linked.len() == declared;
     Libraries { linked, all_linked, opened }
-}
-
-/// Whether a strategy's `hooks` hand out the program's buffers.
-#[cfg(not(target_family = "wasm"))]
-fn has_byte_hooks(hooks: &[&str]) -> bool {
-    hooks.iter().any(|h| h.ends_with("::alloc_bytes"))
 }
 
 /// The [`AotInputs`] of the program `pipeline` compiled, for `link`.
@@ -158,6 +138,7 @@ pub(crate) fn aot_inputs(pipeline: &Pipeline, bodies: &[compiler::native_mir::Na
         // `-O size` keeps every call; `-O 0` and `-O 1` keep code as written.
         inline_runtime: matches!(pipeline.opt_level(), compiler::OptLevel::Standard | compiler::OptLevel::Aggressive),
         cow_report: false,
+        stops: None,
         report_debug: Some({
             // What `-g` keeps (`-g0` nothing: a panic names no place and
             // no function). The native start is a
@@ -251,18 +232,6 @@ fn runner_image(pipeline: &mut Pipeline, _: &[compiler::native_mir::NativeBody],
     fail_and_exit(pipeline, ErrorCode::IoError, "`--no-aot` needs a native host".to_string())
 }
 
-/// What the grants on the command line let this process open.
-pub(crate) fn library_gate(pipeline: &Pipeline) -> machine::DloadGate {
-    let mut gate = machine::DloadGate::from_consumer_trusted(&pipeline.dload_native_pins(), pipeline.dload_trusted_stems());
-    for stem in pipeline.extra_dload_stems() {
-        gate.grant_stem(stem);
-    }
-    for (stem, path) in pipeline.extra_dload_grants() {
-        let _ = gate.grant_file(stem, path);
-    }
-    gate
-}
-
 /// Whether an executable for `target` links the system library an
 /// `extern "lib"` block names ([`common::SystemLibrary`]), so the linker
 /// binds its functions: the C library always; a Windows system DLL on
@@ -295,13 +264,6 @@ fn framework_link_args(target: Target, externs: &[(String, String)]) -> Vec<Stri
         }
     }
     args
-}
-
-/// The body id of an AOT executable's `__start`: past every body's of the
-/// program.
-#[cfg(not(target_family = "wasm"))]
-fn start_id(bodies: &[compiler::native_mir::NativeBody]) -> u32 {
-    bodies.iter().filter(|b| !common::is_runtime_body(&b.name)).filter_map(|b| b.entry).map(|l| l.0 + 1).max().unwrap_or(0) + 1
 }
 
 /// What an AOT executable is made from: `bodies` with `__start`
@@ -384,15 +346,6 @@ fn coil_runtime_object(pipeline: &Pipeline, bodies: &[compiler::native_mir::Nati
     Ok(object)
 }
 
-/// Say which of the strategy's hooks the runtime written in Coil never calls.
-#[cfg(not(target_family = "wasm"))]
-pub(crate) fn note_unused_hooks(hooks: &[&str]) {
-    let none: Vec<String> = hooks.iter().filter(|h| !compiler::macros::RT_HOOKS.iter().any(|(name, _)| h.rsplit("::").next() == Some(name))).map(|h| format!("`{h}`")).collect();
-    if !none.is_empty() {
-        eprintln!("note: the Coil runtime never calls the strategy's {}: its heap has no old space and gives no pages back", none.join(", "));
-    }
-}
-
 /// `bodies` with the runtime written in Coil's.
 #[cfg(not(target_family = "wasm"))]
 /// They run under `memory` and call its strategy's `hooks`.
@@ -458,46 +411,6 @@ fn coil_runtime_gaps(bodies: &[compiler::native_mir::NativeBody], object: &coil_
         Err(e) => return Some(e),
     };
     gap_report(&surface, &object.host_calls, &object.refused)
-}
-
-/// The error that stops a program on the runtime written in Coil, from the
-/// runtime symbols its code names with no Coil body (`surface`), the host
-/// natives it calls (`host_calls`, the ones with no body count) and the
-/// bodies native code refused. `None`: nothing stops it.
-#[cfg(not(target_family = "wasm"))]
-pub(crate) fn gap_report(surface: &coil_native::runtime_surface::Surface, host_calls: &[(u16, String)], refused: &[(String, String)]) -> Option<String> {
-    let names_of: std::collections::HashMap<usize, &str> = common::host_native_ids().map(|(n, id)| (id, n)).collect();
-    let hosts: Vec<(&str, &str)> = host_calls
-        .iter()
-        .filter_map(|(id, body)| {
-            let name = names_of.get(&usize::from(*id)).copied().unwrap_or("?");
-            common::runtime_host_entry(name).is_none().then_some((name, body.as_str()))
-        })
-        .collect();
-    if surface.is_empty() && refused.is_empty() && hosts.is_empty() {
-        return None;
-    }
-    if surface.is_empty() && hosts.is_empty() {
-        let lines: Vec<String> = refused.iter().map(|(name, reason)| format!("`{name}` has no native code: {reason}")).collect();
-        return Some(lines.join("\nerror: "));
-    }
-    let mut why = format!(
-        "the program needs {} runtime entries and {} host natives the Coil runtime does not have",
-        surface.len(),
-        hosts.len()
-    );
-    if !refused.is_empty() {
-        why += &format!(" and {} functions have no native code", refused.len());
-    }
-    why += ":\n";
-    why += &coil_native::runtime_surface::report(surface, 4);
-    for (name, body) in &hosts {
-        why += &format!("  host native `{name}` (in {body})\n");
-    }
-    for (name, reason) in refused {
-        why += &format!("  {name}: {reason}\n");
-    }
-    Some(why.trim_end().to_string())
 }
 
 #[cfg(target_family = "wasm")]
@@ -1664,7 +1577,7 @@ pub fn cmd_package(
         eprintln!("note: `--check-native` looks for libraries on this machine; skipped for `{target}`");
     } else if check_native && uses_ffi {
         let libs = libraries;
-        let gate = library_gate(pipeline);
+        let gate = coil_host::pipeline_dload_gate(pipeline);
         let search = pipeline.ffi_search_path_bufs();
         // A library linked statically has no file to find on the target.
         let linked = |name: &str| link.statics.iter().any(|l| l.stem == machine::dload_request_stem(name));

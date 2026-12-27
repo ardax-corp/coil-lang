@@ -9118,7 +9118,7 @@ impl Compiler {
                 if self.functions.contains_key("coil_rt::wasi_start") {
                     roots.extend(common::RUNTIME_INSIDE_BODIES.iter().map(|b| b.to_string()).filter(|h| self.functions.contains_key(h)));
                 }
-                let embed = common::RUNTIME_EMBED_ENTRIES.iter().chain(common::RUNTIME_LOADER_ENTRIES).map(|&(_, body, _)| body).chain(common::RUNTIME_EMBED_ALLOC.iter().chain(&common::RUNTIME_TRACE_ALLOC).map(|&(_, body)| body)).chain([common::RUNTIME_EMBED_NEW]);
+                let embed = common::RUNTIME_EMBED_ENTRIES.iter().chain(common::RUNTIME_LOADER_ENTRIES).chain(common::RUNTIME_DEBUG_ENTRIES).map(|&(_, body, _)| body).chain(common::RUNTIME_EMBED_ALLOC.iter().chain(&common::RUNTIME_TRACE_ALLOC).map(|&(_, body)| body)).chain([common::RUNTIME_EMBED_NEW]);
                 roots.extend(embed.filter(|h| self.functions.contains_key(*h)).map(str::to_owned));
                 roots
             } else {

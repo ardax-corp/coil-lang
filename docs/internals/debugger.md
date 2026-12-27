@@ -3,8 +3,8 @@
 `coil debug` is a GDB-style debugger for coil programs. The main `coil` binary
 **re-execs** the sibling `coil-debug` helper (git-style). That helper compiles the
 entry `.coil` (and module graph) **in memory** — never writes `out.ccoil` — and runs
-it on the MIR interpreter, through a stop engine gated behind an attached
-`DebugController`.
+it as native code on the runtime written in Coil, compiled with a stop before
+each op.
 
 ```bash
 cargo build   # coil + coil-debug (+ coil-dissect / coil-embed)
@@ -35,7 +35,8 @@ gated calls fail typecheck (`E0406`–`E0411`). The compiled in-memory program i
 the grant at run time, same as other compile-and-run paths.
 
 `coil debug` does **not** take a profile or `--opt-level`. The session always sets
-`Pipeline::set_debugger_attached(true)`, compiles at `-O 0` and runs raw MIR.
+`Pipeline::set_debugger_attached(true)`, compiles at `-O 0` and turns raw MIR
+into native code as it is.
 
 ## IDE debugging (DAP)
 
@@ -55,6 +56,10 @@ are not shipped in this repository.
 | `allowDload` | Optional string array of dload stems |
 | `ffiSearchPath` | Optional string array of FFI lookup dirs |
 | `memory` | Optional memory strategy (`rc`, `arena`, `gc`, `none`), as `--memory` |
+
+The program's standard output and error reach the client as `output` events: the
+adapter points its own at files and sends what they hold at each stop
+(`coil-debug/src/capture.rs`).
 
 **Supported (v1):** breakpoints (line + function), continue, step in/over/out,
 stack trace, locals, `stopOnEntry`, host grants. A panic is a `stopped` event
@@ -90,7 +95,7 @@ source you wrote.
 | `break` / `b` `<fn\|file:line\|line> [if <name\|$N> <op> <value>]` | Set breakpoint (function FQN or source line). With `if`, stop only when the condition holds: `op` is `==` `!=` `<` `<=` `>` `>=`, `value` an integer or `true` / `false`, compared with the local's slot as an integer |
 | `delete` / `d` `[n]` | Clear one / all breakpoints |
 | `info break` / `info registers` / `info locals` | List breakpoints, op number and depth, or named locals |
-| `info memory` / `info mem` | The selected strategy (for example `Batch (--memory batch, policy Arena)`), its live objects and bytes (by kind, and by what frees them: a count, the tracing collector, or nothing), the collections run and the regions open (`machine::debug::memory_view`) |
+| `info memory` / `info mem` | The selected strategy (for example `Batch (--memory batch, policy Arena)`), its live objects and bytes (by kind, and by what frees them: a count, the tracing collector, or nothing), the collections run and the regions open (`Debugger::memory`) |
 | `run` / `r` | Start or restart from prologue |
 | `continue` / `c` | Resume until next stop |
 | `stepi` / `si` | One MIR op |
@@ -109,14 +114,27 @@ source you wrote.
   and `info locals` show the panicking frame. It cannot resume; `run`
   restarts.
 
-- **It runs raw MIR on the interpreter.** `coil debug` compiles at `-O 0` with
-  a raw capture and runs on `coil-mir-interp` (`docs/internals/mir-interp.md`),
-  on a thread of its own. A release build can still differ from a debug run, as
-  in any compiled language.
-
-- **Locals.** `info locals` / `print` read a local from the registers: the word of
-  the value last bound to it (`MirFunc::local_binds`). Raw MIR keeps every value,
-  so a value is exact, and a local nothing has bound yet shows `<not set>`.
+- **It runs raw MIR as native code.** `coil debug` compiles at `-O 0` with a raw
+  capture and hands the bodies to `coil_native::jit_coil` with
+  `AotEntryPoints::stops` set (`coil-native/src/stops.rs`). A release build can
+  still differ from a debug run, as in any compiled language.
+- **Stops.** Each frame of a program body keeps a record on its stack: the number
+  of the op it stands at, then a word per local. Before each op the code stores
+  the number and calls the function the exported word `coil_debug_hook` points at,
+  with the runtime's context and the record's address; where a panic unwinds the
+  frame it calls it with the trap code. `coil-debug/src/debugger.rs` is that
+  function: it asks the `DebugController` (`control.rs`), and at a stop the
+  program's thread waits in the call while the session reads its stacks. The
+  runtime's own bodies have no stops.
+- **Frames** come from the addresses of the records. A stack grows down, so a
+  frame that runs an op has ended every frame of its stack that lies below it. Each
+  task and generator has a stack of its own: which one runs, what resumed a
+  generator, the tasks and the heap's objects are functions of `rt.coil`
+  (`common::RUNTIME_DEBUG_ENTRIES`), which only a program with stops exports.
+- **Threads.** Only the thread that runs `main` stops; the hook lets others run on.
+- **Locals.** `info locals` / `print` read a local from the frame's record: the
+  word of the value last bound to it (`MirFunc::local_binds`), stored as the value
+  is computed. A local nothing has bound yet shows `<not set>`.
   - Codegen records each binding (`let`, parameter, `for` variable, match
     binding) with its **source scope** and type (`compiler::debug_vars`). The
     locals visible at a stop are the ones whose scope contains the stop's
@@ -130,9 +148,6 @@ source you wrote.
   one. `break 12` on a line without code (or code the optimizer merged away)
   fails with `no code locations`. `bt` / DAP stack frames show `file:line`.
 - Function breakpoints use live compile symbols (same FQN rules as `coil dissect --fn`).
-- Hot path: the interpreter's loop is generic over a `const DEBUG: bool`, and
-  only the debugged program's thread takes the instantiation with the stop
-  check, so nothing else pays for it.
 - A panic stops before it unwinds, and that run goes no further. `run` starts a
   new one; the old thread stays parked until the session ends, because its
   frames cannot be unwound as they are.

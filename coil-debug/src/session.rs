@@ -3,13 +3,17 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use common::{ProgramDebug, byte_to_position};
 use compiler::{DissectArtifacts, FnSym, HostGrants, Pipeline, matches_fn_pat};
-use coil_mir_interp::debug::Debugger;
-use machine::StopReason;
+use compiler::native_mir::NativeBody;
+use coil_host::native::{Inputs, Program, missing, opener, package, prepare};
+use coil_native::CoilJit;
+use coil_native::stops::Stops;
 use reporting::ReportConfig;
+
+use crate::control::StopReason;
+use crate::debugger::{BodyOps, DebugMemory, DebugTask, DebugTaskFrames, Debugger, Ops};
 
 type SourceLine = (u32, bool, String);
 type ListedSource = (PathBuf, u32, Vec<SourceLine>);
@@ -253,75 +257,59 @@ fn number_ops(artifacts: &mut DissectArtifacts, locs: Vec<common::DebugLoc>, ent
     artifacts.debug.fn_symbols = entries.iter().map(|(name, pc)| common::FnDebugSym { name: name.clone(), body_id: *pc }).collect();
 }
 
-/// A program ready to run on the interpreter.
-#[derive(Clone)]
+/// A program ready to compile and run: each run is a module of its own.
 struct Launch {
     registered_strategy: Option<(String, String)>,
-    program: Arc<machine::ThreadProgram>,
-    code: Option<Arc<machine::native::NativeCode>>,
+    /// Its bodies, its start's and the runtime's.
+    bodies: Vec<NativeBody>,
+    inputs: Inputs,
+    package: Vec<u8>,
     base_dir: Option<PathBuf>,
     search_paths: Vec<PathBuf>,
     gate: machine::DloadGate,
-    struct_layouts: Vec<machine::CStructLayout>,
-    shared_print: Option<Arc<std::sync::Mutex<Vec<u8>>>>,
 }
 
 impl Launch {
-    fn new(pipeline: &Pipeline, artifacts: &DissectArtifacts, entry: &Path) -> Self {
-        let program = Arc::new(machine::ThreadProgram {
-            startup: Arc::new(pipeline.startup()),
+    fn new(pipeline: &Pipeline, artifacts: &DissectArtifacts, entry: &Path, bodies: Vec<NativeBody>, stops: Stops) -> Result<Self, String> {
+        let debug = pipeline.program_debug_full();
+        let pcs = debug.fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
+        let program = Program {
+            startup: &pipeline.startup(),
             main: pipeline.main_offset(),
-            constants: Arc::new(pipeline.constants().to_vec()),
-            strings: Arc::new(artifacts.strings.clone()),
-            static_slot_count: pipeline.static_slot_count(),
-            debug: pipeline.program_debug_full(),
-            class_word_kinds: machine::class_kind_table(&pipeline.class_word_kinds()),
-            static_word_kinds: Arc::new(pipeline.static_word_kinds()),
             memory: pipeline.memory(),
             memory_options: pipeline.memory_options(),
-        });
-        let mut gate = machine::DloadGate::from_consumer_trusted(&pipeline.dload_native_pins(), pipeline.dload_trusted_stems());
-        for stem in pipeline.extra_dload_stems() {
-            gate.grant_stem(stem);
-        }
-        for (stem, path) in pipeline.extra_dload_grants() {
-            let _ = gate.grant_file(stem, path);
-        }
-        Self {
+            strategy_hooks: pipeline.strategy_overrides().to_vec(),
+            externs: &pipeline.extern_symbols(),
+            exports: pipeline.exports(),
+            debug,
+            strings: &artifacts.strings,
+            constants: pipeline.constants(),
+            struct_layouts: &pipeline.archived_struct_layouts(),
+            class_word_kinds: &pipeline.class_word_kinds(),
+        };
+        let (bodies, mut inputs) = prepare(bodies, pcs, &program)?;
+        inputs.entry.stops = Some(stops);
+        inputs.entry.inline_runtime = false;
+        Ok(Self {
             registered_strategy: pipeline.registered_strategy().cloned(),
-            program,
-            code: None,
+            package: package(&bodies, &artifacts.strings),
+            bodies,
+            inputs,
             base_dir: entry.parent().map(Path::to_path_buf),
             search_paths: pipeline.ffi_search_path_bufs(),
-            gate,
-            struct_layouts: pipeline.archived_struct_layouts().iter().map(machine::CStructLayout::from_archive).collect(),
-            shared_print: None,
-        }
+            gate: coil_host::pipeline_dload_gate(pipeline),
+        })
     }
 
-    fn with_code(mut self, program: coil_mir_interp::InterpProgram, _code_len: usize) -> Self {
-        let complete = program.refused.is_empty();
-        // SAFETY: compiler-bound hooks, with process-lived JIT entries on native hosts.
-        let code = unsafe { program.into_code(complete) };
-        self.code = Some(Arc::new(code));
-        self
-    }
-
-    /// Run the program on this thread; whether it panicked.
-    fn run(self) -> bool {
-        if let Some(code) = self.code {
-            machine::native::install_shared_for_next_run(code);
+    /// The program's code, for one run.
+    fn code(&self) -> Result<CoilJit, String> {
+        let Inputs { pcs, linked, all_linked, opened, entry } = &self.inputs;
+        let mut open = opener(self.gate.clone(), self.base_dir.clone(), self.search_paths.clone());
+        let jit = coil_native::jit_coil(&self.bodies, pcs, linked, *all_linked, opened, &self.package, entry, false, None, &mut open)?;
+        match missing(&jit) {
+            Some(why) => Err(why),
+            None => Ok(jit),
         }
-        let start = machine::NativeStart {
-            base_dir: self.base_dir,
-            ffi_search_paths: self.search_paths,
-            dload_gate: Some(self.gate),
-            struct_layouts: self.struct_layouts,
-            shared_print: self.shared_print,
-            host_natives: machine::standard_host_natives(),
-            ffi: Some(machine::FFI_HOOK),
-        };
-        machine::run_natively(self.program, start).unwrap_or(true)
     }
 }
 
@@ -353,6 +341,8 @@ pub struct DebugSession {
     dbg: Debugger,
     /// The program as a run starts it.
     launch: Launch,
+    /// The code of the next run, when it is compiled already.
+    code: Option<CoilJit>,
     /// Each body's MIR, by name, for `disassemble`.
     mir_text: HashMap<String, String>,
     /// `(file, line, column)` of each op.
@@ -383,6 +373,7 @@ impl DebugSession {
         }
         pipeline.set_debugger_attached(true);
         pipeline.set_opt_level(compiler::OptLevel::None);
+        pipeline.set_auto_par(false);
         pipeline.set_host_grants(grants);
         let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         pipeline.bind_project_roots_with_default(dir, extra_roots);
@@ -401,22 +392,34 @@ impl DebugSession {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        let launch = Launch::new(&pipeline, &artifacts, &entry_path);
         let mir_text = bodies.iter().map(|b| (b.name.clone(), b.mir.to_string())).collect();
-        let pcs = launch.program.debug.fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
-        // The strategy's hooks run compiled under the debugger too.
-        #[cfg(not(target_family = "wasm"))]
-        let strategy = coil_native::strategy_entries(&bodies);
-        #[allow(unused_mut)]
-        let mut debug_program = coil_mir_interp::debug::prepare_debug(bodies, &pcs);
-        #[cfg(not(target_family = "wasm"))]
-        debug_program.program.entries.extend(strategy);
-        let launch = launch.with_code(debug_program.program, 0);
-        number_ops(&mut artifacts, debug_program.locs, &debug_program.entries);
+        let stops = Stops::number(&bodies);
+        let by_name: HashMap<&str, &NativeBody> = bodies.iter().map(|b| (b.name.as_str(), b)).collect();
+        let body_ops = stops
+            .entries
+            .iter()
+            .map(|(name, first)| {
+                let mir = &by_name[name.as_str()].mir;
+                BodyOps { first: *first, locals: coil_native::stops::locals(mir), generator: compiler::native_mir::is_generator(mir) }
+            })
+            .collect();
+        number_ops(&mut artifacts, stops.locs.clone(), &stops.entries);
+        let launch = Launch::new(&pipeline, &artifacts, &entry_path, bodies, stops);
+        let _ = pipeline.finish_reporting();
+        let (launch, code) = match launch.and_then(|l| l.code().map(|code| (l, code))) {
+            Ok(made) => made,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return Err(());
+            }
+        };
         let op_lines = op_lines(&artifacts.debug, Some(&base_dir));
         let line_index = LineIndex::build(&artifacts.debug, Some(&base_dir));
-        let dbg = Debugger::new(op_lines.iter().map(|l| l.map(|(f, l, _)| (f, l))).collect());
-        let _ = pipeline.finish_reporting();
+        let dbg = Debugger::new(Ops {
+            lines: op_lines.iter().map(|l| l.map(|(f, l, _)| (f, l))).collect(),
+            bodies: body_ops,
+            memory: pipeline.memory(),
+        });
 
         Ok(Self {
             entry: filename.to_string(),
@@ -424,6 +427,7 @@ impl DebugSession {
             line_index,
             dbg,
             launch,
+            code: Some(code),
             mir_text,
             op_lines,
             breakpoints: Vec::new(),
@@ -446,11 +450,6 @@ impl DebugSession {
 
     pub fn panicked(&self) -> bool {
         self.stopped_at_panic
-    }
-
-    /// Capture program stdout/stderr writes into `buf` (keeps DAP stdio clean).
-    pub fn set_print_capture(&mut self, buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
-        self.launch.shared_print = Some(buf);
     }
 
     pub fn breakpoints(&self) -> Vec<BreakpointInfo> {
@@ -596,8 +595,15 @@ impl DebugSession {
         });
         self.started = true;
         self.stopped_at_panic = false;
-        let launch = self.launch.clone();
-        let reason = self.dbg.start(move || launch.run());
+        let code = self.code.take().map_or_else(|| self.launch.code(), Ok);
+        // A name for `args()` to leave out, as for a program run from source.
+        let reason = match code.and_then(|code| self.dbg.start(code, vec![self.entry.clone()])) {
+            Ok(reason) => reason,
+            Err(e) => {
+                eprintln!("error: {e}");
+                StopReason::Halt
+            }
+        };
         let reason = self.past_false_conditions(reason);
         self.note_end(&reason);
         reason
@@ -666,7 +672,7 @@ impl DebugSession {
     }
 
     /// Show the user-facing selection separately from the effective heap policy.
-    pub fn strategy_label(&self, m: &machine::DebugMemory) -> String {
+    pub fn strategy_label(&self, m: &DebugMemory) -> String {
         match &self.launch.registered_strategy {
             Some((ty, flag)) => format!("{ty} (--memory {flag}, policy {})", m.strategy),
             None => format!("{} (--memory {})", m.strategy, m.flag),
@@ -675,7 +681,7 @@ impl DebugSession {
 
     /// The program's memory at the stop: its strategy, live objects and
     /// collections (`info memory`).
-    pub fn memory(&self) -> Result<machine::DebugMemory, String> {
+    pub fn memory(&self) -> Result<DebugMemory, String> {
         if !self.inspectable() {
             return Err("The program is not being run.".into());
         }
@@ -688,16 +694,16 @@ impl DebugSession {
 
     /// The scheduler's tasks (empty without child tasks): the running one
     /// and the suspended ones, which a DAP client shows as threads.
-    pub fn tasks(&self) -> Vec<machine::DebugTask> {
+    pub fn tasks(&self) -> Vec<DebugTask> {
         self.dbg.tasks()
     }
 
     /// Frames of `task`, top first. Live frames keep their machine index;
     /// a suspended task's saved frames get `saved_frame_id` ids (no locals).
-    pub fn task_frames(&self, task: &machine::DebugTask) -> Vec<StackFrameInfo> {
+    pub fn task_frames(&self, task: &DebugTask) -> Vec<StackFrameInfo> {
         match &task.frames {
-            machine::DebugTaskFrames::Live(range) => self.live_frames(range.clone()),
-            machine::DebugTaskFrames::Saved(pcs) => pcs
+            DebugTaskFrames::Live(range) => self.live_frames(range.clone()),
+            DebugTaskFrames::Saved(pcs) => pcs
                 .iter()
                 .enumerate()
                 .rev()
@@ -1264,7 +1270,6 @@ fn source_matches(stored: &Option<String>, requested: &str) -> bool {
 mod tests {
     use super::*;
     use common::DebugLoc;
-    use machine::StopReason;
 
     fn fib_path() -> String {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))

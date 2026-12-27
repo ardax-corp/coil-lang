@@ -30905,3 +30905,111 @@ comptime if target::os() == "wasi" {
         return wrapping_sub(0, load64(ws(WS_FAILED)));
     }
 }
+
+// ---------------------------------------------------------------------
+// What a debugger asks about a program stopped on `ctx`
+// (`RUNTIME_DEBUG_ENTRIES`): `coil debug` calls these from another thread,
+// so they write nothing but `out`.
+
+// Which stack `ctx` runs on: the running task's id at `out` (0 without
+// tasks, as for the root one), whether there are tasks, and the running
+// generator, or 0 on the task's own stack.
+#[no_alloc]
+fn dbg_place(int ctx, int out) -> int {
+    let s = sched(ctx);
+    let id = 0;
+    if s != 0 {
+        id = load64(wrapping_add(sched_current(s), T_ID));
+    }
+    wd_set(out, 0, id);
+    let some = 0;
+    if s != 0 {
+        some = 1;
+    }
+    wd_set(out, 1, some);
+    wd_set(out, 2, load64(wrapping_add(state(ctx), RT_GEN)));
+    return 0;
+}
+
+// The generator that ran when generator `f` was resumed, or 0.
+#[no_alloc]
+fn dbg_resumer(int f) -> int {
+    return load64(wrapping_add(f, FIBER_PREV));
+}
+
+// The tasks not finished, by id: `DEBUG_TASK_WORDS` words each at `out`, no
+// more than `most`. Returns how many there are.
+#[no_alloc]
+fn dbg_tasks(int ctx, int out, int most) -> int {
+    let s = sched(ctx);
+    if s == 0 {
+        return 0;
+    }
+    let found = 0;
+    let i = 0;
+    while i < load64(wrapping_add(s, wrapping_add(S_TASKS, 8))) {
+        let t = sched_entry(s, S_TASKS, i);
+        let st = 0;
+        if t != 0 {
+            st = load64(wrapping_add(t, T_STATE));
+        }
+        if t != 0 && st != TS_DONE && st != TS_FAILED && st != TS_DROPPED {
+            if found < most {
+                let row = wrapping_add(out, wrapping_mul(found, 40));
+                wd_set(row, 0, load64(wrapping_add(t, T_ID)));
+                wd_set(row, 1, st);
+                wd_set(row, 2, load64(wrapping_add(t, T_BLOCK)));
+                wd_set(row, 3, load64(wrapping_add(t, T_ARG)));
+                if t == sched_current(s) {
+                    wd_set(row, 4, load64(wrapping_add(state(ctx), RT_GEN)));
+                } else {
+                    wd_set(row, 4, load64(wrapping_add(t, T_GEN)));
+                }
+            }
+            found = wrapping_add(found, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    return found;
+}
+
+// The heap's objects, counted into the zeroed `DEBUG_OBJECT_WORDS` words at
+// `out`, with `kinds` rows for the kinds. Returns how many there are.
+#[no_alloc]
+fn dbg_objects(int ctx, int out, int kinds) -> int {
+    let rt = state(ctx);
+    let total = 0;
+    let k = 0;
+    while k < chunk_count(rt) {
+        let chunk = chunk_at(rt, k);
+        let size = chunk_entry(rt, chunk) & 65535;
+        let left = 0;
+        if size != 0 {
+            left = coil_rt_udiv(CHUNK, size);
+        }
+        let o = chunk;
+        while left > 0 {
+            let kind = load8(o);
+            if kind != 0 && kind < kinds {
+                let by = 0;
+                if load8(wrapping_add(o, HEADER_TRACED)) == TRACED {
+                    by = 1;
+                } else if load32(wrapping_add(o, LAYOUT_HEADER_COUNT)) == LAYOUT_COUNT_IMMORTAL {
+                    by = 2;
+                }
+                let freed = wrapping_add(out, wrapping_mul(by, 8));
+                store64(freed, wrapping_add(load64(freed), 1));
+                let row = wrapping_add(out, wrapping_add(40, wrapping_mul(kind, 16)));
+                store64(row, wrapping_add(load64(row), 1));
+                store64(wrapping_add(row, 8), wrapping_add(load64(wrapping_add(row, 8)), size));
+                total = wrapping_add(total, 1);
+            }
+            o = wrapping_add(o, size);
+            left = wrapping_sub(left, 1);
+        }
+        k = wrapping_add(k, 1);
+    }
+    wd_set(out, 3, load64(wrapping_add(home(rt), RT_COLLECTIONS)));
+    wd_set(out, 4, load64(wrapping_add(rt, RT_REGIONS)));
+    return total;
+}

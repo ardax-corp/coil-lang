@@ -19,6 +19,7 @@ mod gdb_jit;
 mod image;
 mod packed;
 mod stub;
+pub mod stops;
 pub use stub::install as install_call_stubs;
 pub mod coil_jit;
 pub mod runtime_surface;
@@ -387,6 +388,12 @@ fn linked_plan(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_id
     plan.coil_rt = true;
     plan.rt_inline = entry.inline_runtime;
     plan.cow_sites = entry.cow_report.then(Default::default);
+    if let Some(stops) = &entry.stops {
+        let first: StdHashMap<&str, u32> = stops.entries.iter().map(|(name, op)| (name.as_str(), *op)).collect();
+        plan.stops = Some(bodies.iter().enumerate().filter_map(|(i, b)| Some((i, *first.get(b.name.as_str())?))).collect());
+        // Every call keeps its frame.
+        plan.tail_sites.clear();
+    }
     plan.probes = bodies.iter().flat_map(|b| &b.mir.blocks).flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::Probe { .. }));
     plan
 }
@@ -549,7 +556,10 @@ fn define_linked<M: Module>(
     };
     let ffi = coil_ffi_tables(module, entry, statics, bodies, plan, &ids)?;
     if plan.embed {
-        define_embed_api(module, &ids)?;
+        define_api(module, &ids, common::RUNTIME_EMBED_ENTRIES.iter().chain(common::RUNTIME_LOADER_ENTRIES))?;
+    }
+    if plan.stops.is_some() {
+        define_api(module, &ids, common::RUNTIME_DEBUG_ENTRIES.iter())?;
     }
     if start.is_none() && !plan.refused.is_empty() {
         // The start calls a body with no code, however far down.
@@ -657,6 +667,8 @@ pub struct AotEntryPoints {
     /// Count the copies and shares of copy-on-write by the site that made
     /// them (`--cow-report`), in the table [`COW_COUNTS`] points at.
     pub cow_report: bool,
+    /// The program's ops, for a debugger that stops at them ([`stops`]).
+    pub stops: Option<stops::Stops>,
 }
 
 /// The heap the strategy hooks read, for the runtime written in Coil: zero
@@ -1409,14 +1421,14 @@ fn declare_export_call<M: Module>(module: &mut M) -> Result<FuncId, String> {
 }
 
 /// The C functions a host calls on the runtime written in Coil
-/// ([`common::RUNTIME_EMBED_ENTRIES`]) and those of the loader of programs:
-/// each calls its body on its words.
-fn define_embed_api<M: Module>(module: &mut M, ids: &Ids) -> Result<(), String> {
+/// ([`common::RUNTIME_EMBED_ENTRIES`]), those of the loader of programs and a
+/// debugger's: each calls its body on its words.
+fn define_api<M: Module>(module: &mut M, ids: &Ids, entries: impl Iterator<Item = &'static (&'static str, &'static str, usize)>) -> Result<(), String> {
     let e = |e: cranelift_module::ModuleError| e.to_string();
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
-    for &(symbol, body, n) in common::RUNTIME_EMBED_ENTRIES.iter().chain(common::RUNTIME_LOADER_ENTRIES) {
+    for &(symbol, body, n) in entries {
         let id = ids.rt_ids.borrow().get(body).copied().ok_or_else(|| format!("the runtime written in Coil has no `{body}`"))?;
         let mut sig = module.make_signature();
         sig.params.extend((0..n).map(|_| AbiParam::new(types::I64)));
@@ -1467,6 +1479,18 @@ fn define_exports<M: Module>(module: &mut M, entry: &AotEntryPoints, body_ids: &
         defined.push((x.symbol.clone(), id));
     }
     Ok(())
+}
+
+/// The record of a body with stops, whose first op is `first`.
+fn stops_frame<M: Module>(module: &mut M, func: &mut cranelift_codegen::ir::Function, f: &MirFunc, first: u32) -> stops::Frame {
+    let word = module.declare_data(stops::DEBUG_HOOK, Linkage::Export, true, false).expect("declared the same each time");
+    let hook = module.declare_data_in_func(word, func);
+    let mut sig = module.make_signature();
+    sig.params.extend([AbiParam::new(types::I64); 3]);
+    let sig = func.import_signature(sig);
+    let (blocks, binds, words) = stops::layout(f, first);
+    let slot = func.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(cranelift_codegen::ir::StackSlotKind::ExplicitSlot, (words as u32 + 1) * 8, 3));
+    stops::Frame { hook, sig, slot, words, blocks, binds }
 }
 
 /// The name of an AOT executable's native start ([`coil_runtime::start_body`]).
@@ -1803,6 +1827,9 @@ struct Plan {
     /// Copies and shares are counted ([`COW_COUNTS`]): the sites they are
     /// counted by.
     cow_sites: Option<std::cell::RefCell<Vec<NativeSite>>>,
+    /// With stops for a debugger ([`stops`]): the bodies that stop, and each
+    /// one's first op.
+    stops: Option<HashMap<usize, u32>>,
     active_records: bool,
     /// Indices into `bodies` that compile.
     compile: Vec<usize>,
@@ -2018,12 +2045,15 @@ fn define_all<M: Module>(
                 // Only this body's own pad: every body declaring every pad is
                 // quadratic in the program (#3572).
                 let pad = ids.pad.get(&i).map(|&id| module.declare_func_in_func(id, &mut ctx.func));
+                let first = plan.stops.as_ref().and_then(|s| s.get(&i));
+                let stops = first.map(|&first| stops_frame(module, &mut ctx.func, &body.mir, first));
                 let mut lower = Lower::new(module, &mut ctx.func, &mut fbc, &ids, plan, &mut sites, &body.mir);
                 lower.pad_ref = pad;
                 lower.labels = labels;
                 lower.body_id = common::site_body_id(body_ids, &body.name);
                 lower.body_index = Some(i);
                 lower.pins = plan.pins.contains(&i);
+                lower.stops = stops;
                 let r = lower.body(&body.mir);
                 if r.is_ok() {
                     lower.b.finalize(fcfg);
@@ -3205,7 +3235,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
             mir: b.mir.clone(),
         })
         .collect();
-    Plan { embed: false, byte_hooks: false, coil_rt: false, rt_inline: false, wait_records: false, count_spills: false, cow_sites: None, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc, defer_rt: false, probes: false, func_cache: None, frame_allocs }
+    Plan { embed: false, byte_hooks: false, coil_rt: false, rt_inline: false, wait_records: false, count_spills: false, cow_sites: None, stops: None, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc, defer_rt: false, probes: false, func_cache: None, frame_allocs }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -6548,7 +6578,7 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, isa: &dyn c
     if plan.rt_funcs.is_empty() {
         return Ok(());
     }
-    define_fibers(module, plan.probes, plan.cow_sites.is_some())
+    define_fibers(module, plan.probes, plan.cow_sites.is_some(), plan.stops.is_some())
 }
 
 /// The most CLIF instructions of a runtime body a call takes in place
@@ -6708,9 +6738,10 @@ fn inline_bodies(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelif
 /// callee-saved registers at `at`, for the tracing collector.
 ///
 /// `cow`: it counts its copies ([`COW_COUNTS`]).
+/// `stops`: a debugger stops it ([`stops::DEBUG_HOOK`]).
 /// `probes`: the program has coverage probes (`coil test --coverage`), so
 /// `coil_native_probe` counts ([`define_probe`]).
-fn define_fibers<M: Module>(module: &mut M, probes: bool, cow: bool) -> Result<(), String> {
+fn define_fibers<M: Module>(module: &mut M, probes: bool, cow: bool, stops: bool) -> Result<(), String> {
     let windows = module.isa().triple().operating_system == target_lexicon::OperatingSystem::Windows;
     let (start, switch, save): (&[u8], &[u8], &[u8]) = match module.isa().triple().architecture {
         target_lexicon::Architecture::X86_64 if windows => (&FIBER_START_WIN64, &FIBER_SWITCH_WIN64, &SAVE_WIN64),
@@ -6747,11 +6778,11 @@ fn define_fibers<M: Module>(module: &mut M, probes: bool, cow: bool) -> Result<(
     sig.params.extend([AbiParam::new(types::I64); 2]);
     sig.returns.push(AbiParam::new(types::I64));
     let id = module.declare_function("coil_native_probe", Linkage::Local, &sig).map_err(e)?;
-    if cow {
+    for name in [cow.then_some(COW_COUNTS), stops.then_some(stops::DEBUG_HOOK)].into_iter().flatten() {
         let mut word = cranelift_module::DataDescription::new();
         word.define_zeroinit(8);
         word.set_align(8);
-        let data = module.declare_data(COW_COUNTS, Linkage::Export, true, false).map_err(e)?;
+        let data = module.declare_data(name, Linkage::Export, true, false).map_err(e)?;
         module.define_data(data, &word).map_err(e)?;
     }
     match probes {
@@ -7545,6 +7576,8 @@ struct Lower<'a> {
     pinned: bool,
     /// The word [`COW_COUNTS`], in a program that counts its copies.
     cow_word: Option<cranelift_codegen::ir::GlobalValue>,
+    /// The body's record for a debugger, in a program with stops.
+    stops: Option<stops::Frame>,
     /// A pad's caller's pinned register, put back before it returns (a
     /// body's callers are coil code, which keeps the register itself).
     saved_pin: Option<cranelift_codegen::ir::Value>,
@@ -7846,6 +7879,7 @@ impl<'a> Lower<'a> {
             ctx,
             pinned: false,
             cow_word,
+            stops: None,
             saved_pin: None,
             bail,
             ret,
@@ -7902,6 +7936,13 @@ impl<'a> Lower<'a> {
         let var = self.var(f, v);
         let x = self.coerce(x, cl_ty(ty_of(f, v)));
         self.b.def_var(var, x);
+        if let Some(stops) = &self.stops
+            && let Some(words) = stops.binds.get(&v)
+        {
+            for &word in words {
+                self.b.ins().stack_store(types::I64, x, stops.slot, word as i32 * 8);
+            }
+        }
         if let Some(&label) = self.labels.get(&v) {
             self.b.set_val_label(x, cranelift_codegen::ir::ValueLabel::from_u32(label));
         }
@@ -10196,6 +10237,28 @@ impl<'a> Lower<'a> {
         self.b.ins().atomic_rmw(types::I64, flags, AtomicRmwOp::Add, cell, one);
     }
 
+    /// With stops, before op `at` of block `blk`: note it in the frame's
+    /// record and let the debugger stop there.
+    fn stop_at(&mut self, blk: BlockId, at: usize) {
+        let Some(stops) = &self.stops else { return };
+        let (slot, op) = (stops.slot, stops.blocks[blk.index()] as usize + at);
+        let op = self.b.ins().iconst(types::I64, op as i64);
+        self.b.ins().stack_store(types::I64, op, slot, 0);
+        let event = self.b.ins().iconst(types::I64, stops::EVENT_OP as i64);
+        self.debug_event(event);
+    }
+
+    /// Call the debugger's hook with `event`.
+    fn debug_event(&mut self, event: cranelift_codegen::ir::Value) {
+        let Some(stops) = &self.stops else { return };
+        let (hook, sig, slot) = (stops.hook, stops.sig, stops.slot);
+        let at = self.b.ins().symbol_value(types::I64, hook);
+        let hook = self.b.ins().load(types::I64, MemFlagsData::trusted(), at, 0);
+        let frame = self.b.ins().stack_addr(types::I64, slot, 0);
+        let cx = self.cx();
+        self.b.ins().call_indirect(sig, hook, &[cx, frame, event]);
+    }
+
     /// The current op's site: its index into `sites`, or [`NO_SITE`] when
     /// its location is unknown.
     fn site(&mut self) -> i64 {
@@ -10416,6 +10479,15 @@ impl<'a> Lower<'a> {
         if self.is_pad {
             self.homes_ptr = params.first().copied();
         } else {
+            if let Some(stops) = &self.stops {
+                let (slot, words) = (stops.slot, stops.words);
+                let first = self.b.ins().iconst(types::I64, i64::from(stops.blocks[f.entry.index()]));
+                self.b.ins().stack_store(types::I64, first, slot, 0);
+                let unbound = self.b.ins().iconst(types::I64, stops::NOT_BOUND as i64);
+                for k in 1..=words {
+                    self.b.ins().stack_store(types::I64, unbound, slot, k as i32 * 8);
+                }
+            }
             for (&p, &x) in f.params.iter().zip(&params) {
                 self.set(f, p, x);
                 self.view_of(f, p);
@@ -10476,8 +10548,12 @@ impl<'a> Lower<'a> {
         self.b.ins().jump(first, &[]);
         let viewed: HashSet<ValueId> = self.views.keys().copied().collect();
         self.byte_views = byte_views(f, &viewed, &self.byte_read);
-        self.singles = single_values(f);
-        self.declare_vector_phis(f, &preds);
+        // With stops each value is a word of its own, at its own op.
+        let plain = self.stops.is_some();
+        if !plain {
+            self.singles = single_values(f);
+            self.declare_vector_phis(f, &preds);
+        }
         self.loop_refills = loop_refills(f, refills, &viewed, &self.lazy_views);
         self.def_blocks = f.blocks.iter().flat_map(|b| b.insts.iter().map(move |i| (i.dest(), b.id))).collect();
         self.mir_dom = Some(compiler::native_mir::Dominators::new(f, &preds));
@@ -10486,7 +10562,7 @@ impl<'a> Lower<'a> {
         // Loops checked once on the way in ([`GuardLoop`]): an edge into
         // the header goes to a block that runs the check and picks the
         // loop or its copy with no per-access checks.
-        let guards = if array_slots().inline_view { guard_loops(f, &preds, &viewed, &self.singles, Some(self)) } else { Vec::new() };
+        let guards = if array_slots().inline_view && !plain { guard_loops(f, &preds, &viewed, &self.singles, Some(self)) } else { Vec::new() };
         let dispatch: Vec<Block> = guards.iter().map(|_| self.b.create_block()).collect();
         let slow_headers: Vec<Block> = guards.iter().map(|g| self.blocks[g.header.index()]).collect();
         let cx_blocks = BlockCx { bound_array: None, preds: &preds, headers: &headers, spins: &spins, stills: &stills, dropped_in: &dropped_in, viewed: &viewed };
@@ -10528,6 +10604,10 @@ impl<'a> Lower<'a> {
         // Bail or panic (`coil_native_unwind` decides), return a dummy word.
         self.b.switch_to_block(self.bail);
         let p = self.b.block_params(self.bail).to_vec();
+        if self.stops.is_some() {
+            let event = self.b.ins().iadd_imm_s(p[0], 1);
+            self.debug_event(event);
+        }
         let cx = self.cx();
         self.b.ins().call(self.unwind, &[cx, p[0], p[1]]);
         // After a panic, this frame's armed `defer`s run once the
@@ -10664,7 +10744,8 @@ impl<'a> Lower<'a> {
             _ => &[],
         };
         let tail = self.body_index.is_some_and(|i| self.plan.tail_sites.get(&i).is_some_and(|b| b.contains(&blk.id)));
-        let segments = if array_slots().inline_view { rmw_segments(f, blk, &self.singles, viewed) } else { HashMap::default() };
+        let plain = self.stops.is_some();
+        let segments = if array_slots().inline_view && !plain { rmw_segments(f, blk, &self.singles, viewed) } else { HashMap::default() };
         self.anchored.clear();
         self.vectors.clear();
         let mut ii = 0;
@@ -10672,10 +10753,11 @@ impl<'a> Lower<'a> {
         // A `may_release` op's poll, owed until the count bookkeeping after
         // it is done ([`MirInst::defers_release_poll`]).
         let mut owed = false;
-        let memory_join = self.pair_memory(f);
-        if self.packed_sum(f) {
+        let memory_join = if plain { None } else { self.pair_memory(f) };
+        if !plain && self.packed_sum(f) {
             ii = blk.insts.len();
-        } else if let Some(op) = pair_op(f)
+        } else if !plain
+            && let Some(op) = pair_op(f)
             && self.supports_pair(op)
             && let Some(Terminator::Return { lo: Some(lo), hi: Some(hi), .. }) = &blk.term
         {
@@ -10689,6 +10771,7 @@ impl<'a> Lower<'a> {
                 self.release_poll();
                 owed = false;
             }
+            self.stop_at(blk.id, ii);
             // An element update checks its element once: in view, both
             // the read and the store run unchecked; otherwise both as
             // they are.
@@ -10771,6 +10854,7 @@ impl<'a> Lower<'a> {
             self.b.switch_to_block(join);
         }
         self.at(None);
+        self.stop_at(blk.id, blk.insts.len());
         // A terminator has no site of its own, but its code is its line.
         self.src_at(f.term_loc(blk.id));
         if !tail {
@@ -16978,6 +17062,9 @@ impl<'a> Lower<'a> {
     /// compilers make one); an int or bool φ takes any (a `cmov`). Returns
     /// the join and its predecessor on the taken and on the other path.
     fn pick(&self, f: &MirFunc, preds: &[Vec<BlockId>], here: BlockId, cond: ValueId, taken: BlockId, not_taken: BlockId) -> Option<(BlockId, BlockId, BlockId)> {
+        if self.stops.is_some() {
+            return None;
+        }
         let block = |id: BlockId| f.blocks.get(id.index());
         // An empty block only `here` enters, and where it goes.
         let arm = |id: BlockId| {

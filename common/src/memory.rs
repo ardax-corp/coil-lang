@@ -719,6 +719,28 @@ pub const RUNTIME_LOADER_ENTRIES: &[(&str, &str, usize)] = &[
     ("coil_module_end", "coil_rt::em_module_end", 0),
 ];
 
+/// What a debugger reads a stopped program with, on its context: as
+/// [`RUNTIME_EMBED_ENTRIES`], in a program compiled with its stops.
+pub const RUNTIME_DEBUG_ENTRIES: &[(&str, &str, usize)] = &[
+    ("coil_debug_place", "coil_rt::dbg_place", 2),
+    ("coil_debug_resumer", "coil_rt::dbg_resumer", 1),
+    ("coil_debug_tasks", "coil_rt::dbg_tasks", 3),
+    ("coil_debug_object", "coil_rt::object_of", 2),
+    ("coil_debug_message", "coil_rt::message_of", 1),
+    ("coil_debug_objects", "coil_rt::dbg_objects", 3),
+];
+
+/// The words of a task in `coil_debug_tasks`: its id, its state, what it
+/// waits on and that wait's argument, and the generator it runs or waits in.
+pub const DEBUG_TASK_WORDS: usize = 5;
+
+/// The words `coil_debug_objects` fills: the live objects a count frees, the
+/// ones the tracing collector frees, those nothing frees, the collections
+/// run and the regions open, then per kind (its header's byte, up to
+/// [`DEBUG_KINDS`]) its objects and their bytes.
+pub const DEBUG_OBJECT_WORDS: usize = 5 + 2 * DEBUG_KINDS;
+pub const DEBUG_KINDS: usize = 32;
+
 /// The body `coil_runtime_new` calls.
 pub const RUNTIME_EMBED_NEW: &str = "coil_rt::em_new";
 

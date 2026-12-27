@@ -130,6 +130,15 @@ impl CoilJit {
         Some((counts, sites))
     }
 
+    /// Call `hook` at the program's stops from now on ([`crate::stops`]).
+    /// `false` when it was compiled without them.
+    pub fn stop_with(&self, hook: crate::stops::DebugHook) -> bool {
+        let Some(&word) = self.symbols.get(crate::stops::DEBUG_HOOK) else { return false };
+        // SAFETY: the word is the module's, writable, and nothing runs yet.
+        unsafe { (word as *mut usize).write(hook as usize) };
+        true
+    }
+
     /// Take the code's debug info back from a debugger.
     pub fn forget_debug(&self) {
         *self.debug.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -580,7 +589,7 @@ fn coil_module(isa: Arc<dyn TargetIsa>, reserve: usize) -> (JITModule, Arc<Mutex
 /// The [`CoilJit`] of `module`, finalized.
 fn finish(module: JITModule, compiled: Vec<String>, refused: Vec<(String, String)>, host_calls: Vec<(u16, String)>, symbols_of: &Mutex<Symbols>, debug: Option<dwarf::DebugImage>) -> Result<CoilJit, String> {
     let mut symbols = StdHashMap::new();
-    let api = common::RUNTIME_EMBED_ENTRIES.iter().chain(common::RUNTIME_LOADER_ENTRIES).map(|&(symbol, ..)| symbol);
+    let api = common::RUNTIME_EMBED_ENTRIES.iter().chain(common::RUNTIME_LOADER_ENTRIES).chain(common::RUNTIME_DEBUG_ENTRIES).map(|&(symbol, ..)| symbol);
     for name in ["main", "coil_runtime_new"].into_iter().chain(api) {
         if let Some(FuncOrDataId::Func(id)) = module.get_name(name)
             && module.declarations().get_function_decl(id).linkage.is_definable()
@@ -598,8 +607,10 @@ fn finish(module: JITModule, compiled: Vec<String>, refused: Vec<(String, String
         (Some((table, n)), Some((word, _))) => Some((unsafe { std::slice::from_raw_parts(table as *const usize, n / 8) }, word as *mut usize)),
         _ => None,
     };
-    if let Some((word, _)) = data(crate::COW_COUNTS) {
-        symbols.insert(crate::COW_COUNTS.to_string(), word as usize);
+    for name in [crate::COW_COUNTS, crate::stops::DEBUG_HOOK] {
+        if let Some((word, _)) = data(name) {
+            symbols.insert(name.to_string(), word as usize);
+        }
     }
     let probes = data(crate::PROBES).map(|(word, _)| word as *mut usize);
     let unbound = std::mem::take(&mut symbols_of.lock().unwrap_or_else(|e| e.into_inner()).unbound).into_iter().collect();

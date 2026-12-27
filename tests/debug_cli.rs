@@ -228,8 +228,8 @@ fn debug_batch_repl_surface_step_list_print_restart() {
          delete\n\
          stepi\n\
          step\n\
-         next\n\
          finish\n\
+         next\n\
          run\n\
          quit\n",
         "surface",
@@ -368,6 +368,21 @@ fn debug_stops_in_closures_and_generators() {
 }
 
 /// A run stopped at a panic stays there, and `run` starts over.
+/// An array whose elements lie in it as rows of words.
+#[test]
+fn debug_prints_an_array_of_tuples() {
+    let src = "fn main() {\n    let xs: Vec<(int, float)> = [(1, 1.5), (2, 2.5)];\n    let n = 0;\n    for x in xs {\n        n = n + x[0];\n    }\n}\n";
+    let prog = std::env::temp_dir().join(format!("coil_debug_rows_{}.coil", std::process::id()));
+    std::fs::write(&prog, src).unwrap();
+    let (out, cwd) = run_debug_script_on(&prog, "break 3\nrun\nprint xs\nprint xs[1]\nprint xs[1][1]\n", "rows", &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in ["= [(1, 1.5), (2, 2.5)]", "xs[1] ($0) = (2, 2.5)", "xs[1][1] ($0) = 2.5"] {
+        assert!(stdout.contains(line), "missing `{line}` in {stdout}{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = std::fs::remove_file(&prog);
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
 #[test]
 fn debug_restarts_after_a_panic() {
     let (_, stdout) = debug_program(PANICS, "run\nrun\nbt\nquit\n", "panic_restart");
