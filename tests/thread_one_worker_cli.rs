@@ -1,5 +1,5 @@
 //! The public spawn/join contract on one worker through `coil FILE`, on
-//! native code and on the MIR interpreter (`tests/thread_one_worker.coil.in`).
+//! native code and on the wasm engine (`tests/thread_one_worker.coil.in`).
 //! Also a `coil test` `main` case whose thread writes after `main` returns
 //! (`tests/thread_main_case_join.coil.in`, #3418), and joins that wait
 //! near the end of the stack (`tests/thread_join_near_stack_end.coil.in`, #3546).
@@ -16,7 +16,7 @@ fn one_worker_keeps_the_spawn_join_contract() {
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("one_worker.coil");
     std::fs::write(&file, include_str!("thread_one_worker.coil.in")).unwrap();
-    for engine in [&[][..], &["--mir"][..]] {
+    for engine in [&[][..], &["--engine", "wasm"][..]] {
         let out = Command::new(&bin)
             .args(engine)
             .arg(&file)
@@ -49,7 +49,7 @@ fn a_main_case_joins_its_threads_before_the_output_check() {
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("main_case_join.coil");
     std::fs::write(&file, include_str!("thread_main_case_join.coil.in")).unwrap();
-    for engine in ["native", "mir"] {
+    for engine in ["native", "wasm"] {
         let out = Command::new(&bin)
             .args(["test", "-j", "1", "--engine", engine])
             .arg(&file)

@@ -1,5 +1,5 @@
 //! `coil FILE`: functions the native backend compiles must behave
-//! exactly as the interpreter runs them (output, panic message and location, exit
+//! exactly as the wasm engine runs them (output, panic message and location, exit
 //! status), and they must actually run natively.
 
 use std::path::PathBuf;
@@ -22,7 +22,7 @@ fn run(name: &str, src: &str, native: bool) -> Output {
     if native {
         cmd.env("COIL_NATIVE_STATS", "2");
     } else {
-        cmd.args(["--mir", "-O", "2"]);
+        cmd.args(["--engine", "wasm", "-O", "2"]);
     }
     cmd.output().expect("spawn coil")
 }
@@ -52,17 +52,17 @@ fn compiled_generic(stats: &str, name: &str) -> bool {
         })
 }
 
-/// The native run matches the interpreter's; returns the native run's stderr.
-fn same_as_mir(name: &str, src: &str) -> String {
-    let mir = run(name, src, false);
+/// The native run matches the wasm engine's; returns the native run's stderr.
+fn same_as_wasm(name: &str, src: &str) -> String {
+    let wasm = run(name, src, false);
     let jit = run(name, src, true);
     assert_eq!(
-        String::from_utf8_lossy(&mir.stdout),
+        String::from_utf8_lossy(&wasm.stdout),
         String::from_utf8_lossy(&jit.stdout),
         "{name}: stdout differs"
     );
-    assert_eq!(program_stderr(&mir), program_stderr(&jit), "{name}: stderr differs");
-    assert_eq!(mir.status.code(), jit.status.code(), "{name}: exit status differs");
+    assert_eq!(program_stderr(&wasm), program_stderr(&jit), "{name}: stderr differs");
+    assert_eq!(wasm.status.code(), jit.status.code(), "{name}: exit status differs");
     String::from_utf8_lossy(&jit.stderr).into_owned()
 }
 
@@ -74,66 +74,66 @@ fn pure_recursion_runs_natively() {
         "{HEADER}#[inline(never)]\nfn fib(int n) -> int {{ if n <= 2 {{ return 1; }} return fib(n - 1) + fib(n - 2); }}\n\
          fn main() {{ let _ = println(format(\"%i\", fib(25))); }}\n"
     );
-    let stats = same_as_mir("fib", &src);
+    let stats = same_as_wasm("fib", &src);
     assert!(compiled(&stats, "fib"), "stats: {stats}");
 }
 
 #[test]
-fn int_traps_panic_as_the_interpreter_does() {
+fn int_traps_panic_as_the_wasm_engine_does() {
     let src = format!(
         "{HEADER}#[inline(never)]\nfn grow(int x, int n) -> int {{ let i = 0; while i < n {{ x = x * 3; i = i + 1; }} return x; }}\n\
          #[inline(never)]\nfn q(int a, int b) -> int {{ return a / b + a % b; }}\n\
          fn main() {{\n  let _ = println(format(\"%i %i\", grow(1, 10), q(-7, 2)));\n  let _ = println(format(\"%i\", q(7, 0)));\n}}\n"
     );
-    same_as_mir("traps", &src);
+    same_as_wasm("traps", &src);
     let src = format!(
         "{HEADER}#[inline(never)]\nfn grow(int x, int n) -> int {{ let i = 0; while i < n {{ x = x * 3; i = i + 1; }} return x; }}\n\
          fn main() {{ let _ = println(format(\"%i\", grow(1, 50))); }}\n"
     );
-    same_as_mir("overflow", &src);
+    same_as_wasm("overflow", &src);
     let src = format!(
         "{HEADER}#[inline(never)]\nfn q(int a, int b) -> int {{ return a / b; }}\n\
          fn main() {{ let _ = println(format(\"%i\", q(-9223372036854775807 - 1, -1))); }}\n"
     );
-    same_as_mir("min_div", &src);
+    same_as_wasm("min_div", &src);
     let src = format!(
         "{HEADER}#[inline(never)]\nfn sh(int a, int b) -> int {{ return (a << b) + (a >> b); }}\n\
          fn main() {{ let _ = println(format(\"%i\", sh(3, 4))); let _ = println(format(\"%i\", sh(1, 64))); }}\n"
     );
-    same_as_mir("shift", &src);
+    same_as_wasm("shift", &src);
 }
 
 #[test]
 fn deep_recursion_runs_natively() {
     // Native frames live on the machine stack: it holds recursion as deep
-    // as the interpreter's frame limit allows, with nothing handed back to the interpreter.
+    // as the wasm engine's.
     let src = format!(
         "{HEADER}#[inline(never)]\nfn down(int n) -> int {{ if n == 0 {{ return 0; }} return 1 + down(n - 1); }}\n\
          fn main() {{ let _ = println(format(\"%i\", down(900000))); }}\n"
     );
-    same_as_mir("deep", &src);
+    same_as_wasm("deep", &src);
 }
 
 #[test]
-fn unbounded_recursion_overflows_at_the_interpreter_location() {
-    // The interpreter's frame limit and the native stack end at different depths,
+fn unbounded_recursion_overflows_at_the_wasm_engine_location() {
+    // The wasm engine's frame limit and the native stack end at different depths,
     // so only the repeat count differs: message, location and frames match.
     let src = format!(
         "{HEADER}#[inline(never)]\nfn f(int n) -> int {{ return 1 + f(n + 1); }}\n\
          fn main() {{ let _ = println(format(\"%i\", f(0))); }}\n"
     );
-    let mir = run("overflow_loc", &src, false);
+    let wasm = run("overflow_loc", &src, false);
     let jit = run("overflow_loc", &src, true);
     let head = |o: &Output| program_stderr(o).lines().take(2).map(str::to_owned).collect::<Vec<_>>();
-    assert_eq!(head(&mir), head(&jit));
+    assert_eq!(head(&wasm), head(&jit));
     assert!(head(&jit)[0].starts_with("panic: stack overflow"), "{:?}", head(&jit));
-    assert_eq!(mir.status.code(), jit.status.code());
+    assert_eq!(wasm.status.code(), jit.status.code());
 }
 
 #[test]
 fn unbounded_recursion_through_a_function_value_panics() {
     // Each call nests a native entry on the thread's stack: past the stack's
-    // end it must panic as the interpreter does, not run off it.
+    // end it must panic as the wasm engine does, not run off it.
     let src = "fn apply(fn(int) -> int f, int n) -> int { return f(n) + 1; }\n\
          fn rec(int n) -> int { return apply(rec, n + 1); }\n\
          fn main() { let _ = rec(0); }\n";
@@ -144,14 +144,14 @@ fn unbounded_recursion_through_a_function_value_panics() {
 }
 
 #[test]
-fn floats_and_bools_match_the_interpreter() {
+fn floats_and_bools_match_the_wasm_engine() {
     let src = format!(
         "{HEADER}#[inline(never)]\nfn f(float a, float b) -> int {{\n  let r = 0;\n  if a != b {{ r = r + 1; }}\n  if a == b {{ r = r + 2; }}\n  if a < b {{ r = r + 4; }}\n  return r * 1000 + ((a / b) as int) % 1000;\n}}\n\
          #[inline(never)]\nfn g(float x) -> float {{ return -x * 2.5 % 7.0; }}\n\
          #[inline(never)]\nfn bits(bool p, bool q) -> bool {{ return p && !q; }}\n\
          fn main() {{\n  let nan = 0.0 / 0.0;\n  let _ = println(format(\"%i %i %i\", f(1.0, 2.0), f(nan, nan), f(-5.5, 0.0)));\n  let _ = println(format(\"%f %f\", g(3.0), g(nan)));\n  if bits(true, false) {{ let _ = println(\"yes\"); }}\n}}\n"
     );
-    same_as_mir("floats", &src);
+    same_as_wasm("floats", &src);
 }
 
 #[test]
@@ -168,7 +168,7 @@ fn heap_reads_run_natively() {
            if flag(b, 0) && !flag(b, 1) {{ let _ = println(\"flags\"); }}\n\
            let _ = println(format(\"%i\", at(a, 9)));\n}}\n"
     );
-    let stats = same_as_mir("heap", &src);
+    let stats = same_as_wasm("heap", &src);
     for f in ["vsum", "px", "at", "flag"] {
         assert!(compiled(&stats, f), "{f}: {stats}");
     }
@@ -177,7 +177,7 @@ fn heap_reads_run_natively() {
 #[test]
 fn heap_stores_stay_when_native_code_panics() {
     // `fill` writes a[0..n] and then indexes past the end: it panics
-    // natively, with the stores made, as the interpreter's run does.
+    // natively, with the stores made, as the wasm engine's run does.
     let src = format!(
         "{HEADER}class C {{ pub n: int, pub f: float }}\n\
          #[inline(never)]\nfn fill(Vec<int> a, int n) -> int {{ let i = 0; while i < n {{ a[i] = i * 10; i = i + 1; }} return a[n]; }}\n\
@@ -187,19 +187,19 @@ fn heap_stores_stay_when_native_code_panics() {
            let _ = println(format(\"%i %i %f\", bump(c, 2), c.n, c.f));\n\
            let _ = println(format(\"%i\", bump(c, 0)));\n}}\n"
     );
-    let stats = same_as_mir("stores", &src);
+    let stats = same_as_wasm("stores", &src);
     assert!(compiled(&stats, "fill") && compiled(&stats, "bump"), "stats: {stats}");
     let src = format!(
         "{HEADER}#[inline(never)]\nfn fill(Vec<int> a, int n) -> int {{ let i = 0; while i < n {{ a[i] = i + 7; i = i + 1; }} return a[n]; }}\n\
          fn main() {{ let a: Vec<int> = [0, 0, 0]; let _ = println(format(\"%i\", fill(a, 3))); }}\n"
     );
-    same_as_mir("stores_oob", &src);
+    same_as_wasm("stores_oob", &src);
     // Deep recursion that writes as it goes runs natively to the end.
     let src = format!(
         "{HEADER}#[inline(never)]\nfn rec(Vec<int> a, int d) -> int {{ if d == 0 {{ return 0; }} a[d % 4] = a[d % 4] + 1; return 1 + rec(a, d - 1); }}\n\
          fn main() {{ let a: Vec<int> = [0, 0, 0, 0]; let n = rec(a, 50000); let _ = println(format(\"%i %i %i %i %i\", n, a[0], a[1], a[2], a[3])); }}\n"
     );
-    same_as_mir("stores_deep", &src);
+    same_as_wasm("stores_deep", &src);
 }
 
 #[test]
@@ -213,14 +213,14 @@ fn copy_on_write_keeps_value_semantics_natively() {
            let keep = ps;\n  let s = 0.0;\n  let r = 0;\n  while r < 50 {{ s = step(ps, 0.01); r = r + 1; }}\n\
            let _ = println(format(\"%f %f %f\", s, ps[3].x, keep[3].x));\n}}\n"
     );
-    let stats = same_as_mir("cow", &src);
+    let stats = same_as_wasm("cow", &src);
     assert!(compiled(&stats, "step"), "stats: {stats}");
 }
 
 #[test]
-fn allocation_runs_natively_and_matches_the_interpreter() {
+fn allocation_runs_natively_and_matches_the_wasm_engine() {
     // Objects, tuples, enums and arrays made in native code, pushes, and a
-    // panic after pushes that stay made, as in the interpreter's run (each push
+    // panic after pushes that stay made, as in the wasm engine's run (each push
     // reads the length, so the loop stays one push at a time).
     let src = format!(
         "{HEADER}class Pt {{ pub x: int, pub y: int }}\n\
@@ -234,7 +234,7 @@ fn allocation_runs_natively_and_matches_the_interpreter() {
            let (a, b) = pair(4);\n  let _ = println(format(\"%i %i %i %i %i\", ps.len(), ps[4].y, s, a, b));\n\
            let v: Vec<int> = [9];\n  let _ = println(format(\"%i\", grow(v, 3)));\n}}\n"
     );
-    let stats = same_as_mir("alloc", &src);
+    let stats = same_as_wasm("alloc", &src);
     for f in ["make", "area", "shape", "pair", "grow"] {
         assert!(compiled(&stats, f), "{f}: {stats}");
     }
@@ -245,7 +245,7 @@ fn allocation_runs_natively_and_matches_the_interpreter() {
          #[inline(never)]\nfn churn(H h, int n) -> int {{ let s = 0; let i = 0; while i < n {{ h.last = new N(i); s = s + h.last.v; i = i + 1; }} return s; }}\n\
          fn main() {{ let h = new H(new N(0)); let _ = println(format(\"%i %i\", churn(h, 3000000), h.last.v)); }}\n"
     );
-    let stats = same_as_mir("alloc_churn", &src);
+    let stats = same_as_wasm("alloc_churn", &src);
     assert!(compiled(&stats, "churn"), "stats: {stats}");
 }
 
@@ -260,22 +260,22 @@ fn matches_on_option_result_and_enums_run_natively() {
          fn main() {{\n  let v: Vec<B> = [new B(1), new B(2), new B(3)];\n\
            let _ = println(format(\"%i %i %i %i\", get(v, 2), get(v, 7), score(v[0]), score(v[2])));\n}}\n"
     );
-    let stats = same_as_mir("matches", &src);
+    let stats = same_as_wasm("matches", &src);
     for f in ["find", "get", "check", "score"] {
         assert!(compiled(&stats, f), "{f}: {stats}");
     }
     // The same bodies through the archive's native MIR section.
     let archive = compile("matches_archive", &src);
     let jit = run_archive(&archive, &[]);
-    let mir = run("matches_archive", &src, false);
-    assert_eq!(jit.stdout, mir.stdout);
-    assert_eq!(program_stderr(&jit), program_stderr(&mir));
+    let wasm = run("matches_archive", &src, false);
+    assert_eq!(jit.stdout, wasm.stdout);
+    assert_eq!(program_stderr(&jit), program_stderr(&wasm));
 }
 
 #[test]
 fn two_word_returns_run_natively() {
     // A two-slot `Option<int>` and a pair, returned to native callers and
-    // to the interpreter (`main`), through the JIT and through an archive.
+    // to `main`, through the JIT and through an archive.
     let src = format!(
         "{HEADER}#[inline(never)]\nfn half(int n) -> Option<int> {{ if n % 2 == 0 {{ return Some(n / 2); }} return None; }}\n\
          #[inline(never)]\nfn halves(int n) -> int {{ let s = 0; let i = 0; while i < n {{ s = s + match half(i) {{ Some(h) => h, None => 1 }}; i = i + 1; }} return s; }}\n\
@@ -285,15 +285,15 @@ fn two_word_returns_run_natively() {
            let h = match half(8) {{ Some(x) => x, None => -1 }};\n\
            let _ = println(format(\"%i %i %i %i %i\", halves(11), spread(v), lo, hi, h));\n}}\n"
     );
-    let stats = same_as_mir("two_words", &src);
+    let stats = same_as_wasm("two_words", &src);
     for f in ["half", "halves", "minmax", "spread"] {
         assert!(compiled(&stats, f), "{f}: {stats}");
     }
     let archive = compile("two_words_archive", &src);
     let jit = run_archive(&archive, &[]);
-    let mir = run("two_words_archive", &src, false);
+    let wasm = run("two_words_archive", &src, false);
     assert_eq!(String::from_utf8_lossy(&jit.stdout), "20 11 -2 9 4\n");
-    assert_eq!(jit.stdout, mir.stdout);
+    assert_eq!(jit.stdout, wasm.stdout);
 }
 
 #[test]
@@ -303,14 +303,14 @@ fn string_literals_come_from_native_code() {
          #[inline(never)]\nfn signs(Vec<int> v) -> Vec<String> {{ let out: Vec<String> = Vec::new(); for x in v {{ out.push(sign(x)); }} return out; }}\n\
          fn main() {{\n  let v: Vec<int> = [3, -1, 0, 8];\n  for s in signs(v) {{ let _ = println(s); }}\n}}\n"
     );
-    let stats = same_as_mir("strings", &src);
+    let stats = same_as_wasm("strings", &src);
     assert!(compiled(&stats, "sign") && compiled(&stats, "signs"), "stats: {stats}");
     // Content equality of strings (and `!=`) in native code.
     let eq = format!(
         "{HEADER}#[inline(never)]\nfn count(Vec<String> v, String k) -> int {{ let n = 0; for s in v {{ if s == k {{ n = n + 1; }} if s != k {{ n = n + 100; }} }} return n; }}\n\
          fn main() {{\n  let v: Vec<String> = [\"ab\", \"cd\", \"ab\"];\n  let k = format(\"%s%s\", \"a\", \"b\");\n  let _ = println(format(\"%i\", count(v, k)));\n}}\n"
     );
-    let stats = same_as_mir("str_eq", &eq);
+    let stats = same_as_wasm("str_eq", &eq);
     assert!(compiled(&stats, "count"), "stats: {stats}");
     let archive = compile("strings_archive", &src);
     let jit = run_archive(&archive, &[]);
@@ -328,14 +328,14 @@ fn format_and_string_building_run_natively() {
          fn main() {{\n  let _ = println(show(-3, 2.25, true, \"hi\"));\n\
            let v: Vec<String> = [\"a\", \"bb\", \"ccc\"];\n  let j = join(v);\n  let _ = println(j);\n  let _ = println(join(v));\n  let _ = println(pct());\n}}\n"
     );
-    let stats = same_as_mir("format", &src);
+    let stats = same_as_wasm("format", &src);
     for f in ["show", "join", "pct"] {
         assert!(compiled(&stats, f), "{f}: {stats}");
     }
 }
 
 #[test]
-fn question_mark_err_of_a_string_result_matches_the_interpreter() {
+fn question_mark_err_of_a_string_result_matches_the_wasm_engine() {
     // `?` on the `Err` of a `Result<string, int>` crashed native code.
     let src = format!(
         "{HEADER}fn inner(int x) -> Result<string, int> {{ if x > 0 {{ return Result::Ok(\"abc\"); }} return Result::Err(x); }}\n\
@@ -343,13 +343,13 @@ fn question_mark_err_of_a_string_result_matches_the_interpreter() {
          fn main() {{\n  let b = match len_of_ok(-4) {{ Result::Ok(n) => n, Result::Err(e) => e }};\n  let a = match len_of_ok(2) {{ Result::Ok(n) => n, Result::Err(e) => e }};\n\
            let _ = println(format(\"%i %i\", a, b));\n}}\n"
     );
-    same_as_mir("question_err", &src);
+    same_as_wasm("question_err", &src);
 }
 
 #[test]
 fn statics_are_read_and_written_natively() {
     // `tick` bumps a static, then divides by its argument: with 0 it
-    // panics natively with the bump made, as the interpreter's run does.
+    // panics natively with the bump made, as the wasm engine's run does.
     let src = format!(
         "{HEADER}static let COUNT: int = 0;\nstatic let NAME: string = \"n\";\n\
          #[inline(never)]\nfn tick(int by) -> int {{ COUNT = COUNT + 1; return COUNT * 10 / by; }}\n\
@@ -357,7 +357,7 @@ fn statics_are_read_and_written_natively() {
          fn main() {{\n  let a = tick(1);\n  let b = tick(2);\n  let n = rename(\"abc\");\n\
            let _ = println(format(\"%i %i %i %i %s\", a, b, n, COUNT, NAME));\n  let _ = println(format(\"%i\", tick(0)));\n}}\n"
     );
-    let stats = same_as_mir("statics", &src);
+    let stats = same_as_wasm("statics", &src);
     assert!(compiled(&stats, "tick") && compiled(&stats, "rename"), "stats: {stats}");
 }
 
@@ -397,15 +397,15 @@ fn compiled_archive_carries_mir_and_runs_natively() {
     );
     let archive = compile("archive", &src);
     let jit = run_archive(&archive, &[]);
-    let mir = run("archive", &src, false);
+    let wasm = run("archive", &src, false);
     assert_eq!(String::from_utf8_lossy(&jit.stdout), "6765\n");
-    assert_eq!(jit.stdout, mir.stdout);
-    assert_eq!(program_stderr(&jit), program_stderr(&mir));
-    assert_eq!(jit.status.code(), mir.status.code());
+    assert_eq!(jit.stdout, wasm.stdout);
+    assert_eq!(program_stderr(&jit), program_stderr(&wasm));
+    assert_eq!(jit.status.code(), wasm.status.code());
 }
 
 #[test]
-fn a_trap_after_a_print_panics_natively_as_the_interpreter_does() {
+fn a_trap_after_a_print_panics_natively_as_the_wasm_engine_does() {
     let src = format!(
         "{HEADER}#[inline(never)]\nfn step(int a, int b) -> int {{ let _ = println(\"step\"); return a * b; }}\n\
          #[inline(never)]\nfn deep(int n, int x) -> int {{ if n == 0 {{ return step(x, x); }} return deep(n - 1, x) + 1; }}\n\
@@ -413,9 +413,9 @@ fn a_trap_after_a_print_panics_natively_as_the_interpreter_does() {
          fn main() {{\n  let _ = println(format(\"%i\", deep(3, 5)));\n  let a: Vec<int> = [1, 2];\n  let _ = println(format(\"%i\", at(a, 1)));\n\
            if a.len() == 2 {{ let _ = println(format(\"%i\", deep(3, 4000000000))); }}\n  let _ = println(format(\"%i\", at(a, 5)));\n}}\n"
     );
-    let stats = same_as_mir("trap_after_print", &src);
+    let stats = same_as_wasm("trap_after_print", &src);
     assert!(compiled(&stats, "step") && compiled(&stats, "deep"), "stats: {stats}");
-    // The panic is raised in native code, with the interpreter's backtrace.
+    // The panic is raised in native code, with the wasm engine's backtrace.
     let jit = run("trap_after_print", &src, true);
     let err = program_stderr(&jit);
     assert!(err.contains("panic: integer overflow at"), "stderr: {err}");
@@ -424,8 +424,7 @@ fn a_trap_after_a_print_panics_natively_as_the_interpreter_does() {
 
 #[test]
 fn native_code_calls_bodies_and_collects() {
-    // `println` stays on the interpreter (its writes may park); `run` calls it and
-    // allocates in a loop long enough for collections at its safepoints.
+    // `run` calls `println` (its writes may park) and allocates in a loop long enough for collections at its safepoints.
     let src = format!(
         "{HEADER}class B {{ pub v: int, pub s: string }}\n\
          #[inline(never)]\nfn churn(int i) -> B {{ let parts: Vec<string> = []; let k = 0; while k < 20 {{ parts.push(format(\"%i-%i\", i, k)); k = k + 1; }} return new B(i, parts[19]); }}\n\
@@ -434,18 +433,18 @@ fn native_code_calls_bodies_and_collects() {
            let _ = println(first.s);\n  let j = 0;\n  while j < keep.len() {{ total = total + keep[j].v + keep[j].s.len(); j = j + 1; }}\n  return total;\n}}\n\
          fn main() {{ let _ = println(format(\"%i\", run(30000))); }}\n"
     );
-    let stats = same_as_mir("calls_and_gc", &src);
+    let stats = same_as_wasm("calls_and_gc", &src);
     assert!(compiled(&stats, "run") && compiled(&stats, "churn"), "stats: {stats}");
 }
 
 #[test]
-fn an_explicit_panic_after_a_print_matches_the_interpreter() {
+fn an_explicit_panic_after_a_print_matches_the_wasm_engine() {
     let src = format!(
         "{HEADER}#[inline(never)]\nfn check(int x) -> int {{ let _ = println(format(\"check %i\", x)); if x > 2 {{ panic(format(\"too big: %i\", x)); }} return x * 2; }}\n\
          #[inline(never)]\nfn loop_it(int n) -> int {{ let i = 0; let t = 0; while i < n {{ t = t + check(i); i = i + 1; }} return t; }}\n\
          fn main() {{ let _ = println(format(\"%i\", loop_it(5))); }}\n"
     );
-    let stats = same_as_mir("explicit_panic", &src);
+    let stats = same_as_wasm("explicit_panic", &src);
     assert!(compiled(&stats, "check") && compiled(&stats, "loop_it"), "stats: {stats}");
     let err = program_stderr(&run("explicit_panic", &src, true));
     assert!(err.starts_with("panic: too big: 3 at "), "stderr: {err}");
@@ -460,7 +459,7 @@ fn stores_after_a_commit_outgrow_the_undo_log() {
            let r = 0;\n  while r < reps {{ let k = 0; while k < n {{ a[k] = r; k = k + 1; }} r = r + 1; }}\n  return a[0] + a[n - 1];\n}}\n\
          fn main() {{ let _ = println(format(\"%i\", fill(4096, 50))); }}\n"
     );
-    let stats = same_as_mir("undo_after_commit", &src);
+    let stats = same_as_wasm("undo_after_commit", &src);
     assert!(compiled(&stats, "fill"), "stats: {stats}");
 }
 
@@ -476,12 +475,12 @@ fn tasks_that_wait_under_native_code_still_switch() {
              while !done {{ match ch.recv() {{ Result::Ok(v) => {{ t = t + v; }}, Result::Err(_) => {{ done = true; }}, }} }} return t; }});\n\
            let _ = println(format(\"%i\", match r {{ Result::Ok(v) => v, Result::Err(_) => -1 }}));\n}}\n"
     );
-    let stats = same_as_mir("tasks_under_native", &src);
+    let stats = same_as_wasm("tasks_under_native", &src);
     assert!(compiled(&stats, "put"), "stats: {stats}");
 }
 
 #[test]
-fn closures_run_from_native_code_as_on_the_interpreter() {
+fn closures_run_from_native_code_as_on_the_wasm_engine() {
     // Function values made and called in native code after a commit:
     // captures, partial and over-application, named and generic function
     // values, and a panic inside a closure.
@@ -495,7 +494,7 @@ fn closures_run_from_native_code_as_on_the_interpreter() {
            let bad = fn (int x) => 10 / x;\n  return t + bad(k - 3);\n}}\n\
          fn main() {{ let _ = println(format(\"%i\", run(2))); let _ = println(format(\"%i\", run(3))); }}\n"
     );
-    let stats = same_as_mir("closures", &src);
+    let stats = same_as_wasm("closures", &src);
     assert!(compiled(&stats, "run") && compiled(&stats, "twice"), "stats: {stats}");
     let err = program_stderr(&run("closures", &src, true));
     assert!(err.contains("panic: division by zero"), "stderr: {err}");
@@ -509,13 +508,13 @@ fn an_early_freed_drop_object_drops_once() {
                class Handle { pub fd: int }\nimpl Handle { fn drop() { drops = drops + 1; } }\n\
                #[inline(never)]\nfn make() { let h = new Handle(1); }\n\
                fn main() { make(); collect(); let _ = println(format(\"%i\", drops)); }\n";
-    same_as_mir("bailed_drop", src);
+    same_as_wasm("bailed_drop", src);
 }
 
 #[test]
 fn a_scope_native_code_ran_leaves_no_scheduler_behind() {
-    // `first` compiles and runs a scope on the interpreter whose child suspends it;
-    // `main` stays on the interpreter (its `defer`) and opens its own scope after.
+    // `first` runs a scope whose child suspends it; `main`, with a `defer`,
+    // opens its own scope after.
     let src = format!(
         "{HEADER}use task::{{scope, Scope, yield_now}};\n\
          fn ok(Result<int, task::TaskError> r) -> int {{ return match r {{ Result::Ok(v) => v, Result::Err(_) => -1 }}; }}\n\
@@ -524,7 +523,7 @@ fn a_scope_native_code_ran_leaves_no_scheduler_behind() {
            let b = ok(scope(fn (Scope s) {{ let _ = s.spawn(fn () {{ yield_now(); return 1; }}); return 3; }}));\n\
            let _ = println(format(\"%i %i\", a, b));\n}}\n"
     );
-    let stats = same_as_mir("scope_after_native", &src);
+    let stats = same_as_wasm("scope_after_native", &src);
     assert!(compiled(&stats, "first"), "stats: {stats}");
 }
 
@@ -532,7 +531,7 @@ fn a_scope_native_code_ran_leaves_no_scheduler_behind() {
 fn defers_run_from_native_frames_on_return_and_panic() {
     // `step` arms defers capturing heap values in a loop that allocates
     // (collections move them); `outer` panics through `inner` after a
-    // print: the interpreter reports the panic, then the native frames' defers run.
+    // print: the panic is reported, then the frames' defers run.
     let src = format!(
         "{HEADER}#[inline(never)]\nfn step(int n) -> int {{\n  let tag = format(\"n%i\", n);\n  defer use (tag) {{ let _ = println(\"step done \" + tag); }}\n\
            let parts: Vec<string> = [];\n  let i = 0;\n  while i < n {{ parts.push(format(\"%i-%i\", n, i)); i = i + 1; }}\n\
@@ -542,7 +541,7 @@ fn defers_run_from_native_frames_on_return_and_panic() {
          fn main() {{\n  let t = 0;\n  let k = 1;\n  while k < 6 {{ t = t + step(k * 4000); k = k + 1; }}\n  let _ = println(format(\"%i\", t));\n\
            let _ = println(format(\"%i\", outer(2)));\n  let _ = println(format(\"%i\", outer(0)));\n}}\n"
     );
-    let stats = same_as_mir("defers", &src);
+    let stats = same_as_wasm("defers", &src);
     assert!(compiled(&stats, "step") && compiled(&stats, "inner") && compiled(&stats, "outer"), "stats: {stats}");
     let err = program_stderr(&run("defers", &src, true));
     assert!(err.contains("panic: division by zero") && err.contains("  in inner at"), "stderr: {err}");
@@ -556,7 +555,7 @@ fn an_explicit_drop_from_native_code_claims_the_finalizer() {
                impl Handle { fn drop() { drops = drops + 1; kept = Option::Some(self); } }\n\
                #[inline(never)]\nfn explicit() { let h = new Handle(7); h.drop(); }\n\
                fn main() { explicit(); collect(); kept = Option::None; collect(); let _ = println(format(\"%i\", drops)); }\n";
-    let stats = same_as_mir("explicit_drop", src);
+    let stats = same_as_wasm("explicit_drop", src);
     assert!(compiled(&stats, "explicit"), "stats: {stats}");
 }
 
@@ -573,10 +572,10 @@ fn an_archive_carries_closures_defers_and_drops() {
     );
     let archive = compile("archive_step5", &src);
     let jit = run_archive(&archive, &[]);
-    let mir = run("archive_step5", &src, false);
-    assert_eq!(jit.stdout, mir.stdout);
-    assert_eq!(program_stderr(&jit), program_stderr(&mir));
-    assert_eq!(jit.status.code(), mir.status.code());
+    let wasm = run("archive_step5", &src, false);
+    assert_eq!(jit.stdout, wasm.stdout);
+    assert_eq!(program_stderr(&jit), program_stderr(&wasm));
+    assert_eq!(jit.status.code(), wasm.status.code());
 }
 
 #[test]
@@ -598,7 +597,7 @@ fn generic_bodies_keep_their_opaque_words_across_collections() {
            while j < 2001 {{ p = swap(p); t = t + deep(p.a, j % 12); j = j + 1; }}\n\
            let _ = println(format(\"%i %i %i \", m.len(), m.get(\"k42\").unwrap_or(-1), t) + p.a);\n}}\n"
     );
-    let stats = same_as_mir("opaque_words", &src);
+    let stats = same_as_wasm("opaque_words", &src);
     assert!(compiled(&stats, "deep"), "stats: {stats}");
 }
 
@@ -607,7 +606,7 @@ fn gc_collect_runs_from_native_code_with_its_words_rooted() {
     // `churn` holds heap words across `collect()`; the collection must
     // keep (and may move) them, and run the drops it owes. The handles are
     // made in `drop_one`, so no frame holds one at the collection (native
-    // frames free a local at its last use, the interpreter's frame when rebound).
+    // frames free a local at its last use, the wasm engine's frame when rebound).
     let src = format!(
         "{HEADER}use gc::collect;\nstatic let drops: int = 0;\nclass Handle {{ pub fd: int }}\nimpl Handle {{ fn drop() {{ drops = drops + 1; }} }}\n\
          #[inline(never)]\nfn drop_one(int i) {{ let _h = new Handle(i); }}\n\
@@ -616,14 +615,14 @@ fn gc_collect_runs_from_native_code_with_its_words_rooted() {
            let freed = collect();\n  return parts.len() + keep.len() + (if freed >= 0 {{ 1 }} else {{ 0 }});\n}}\n\
          fn main() {{ let t = 0; let k = 0; while k < 4 {{ t = t + churn(3000); k = k + 1; }} let _ = println(format(\"%i %i\", t, drops)); }}\n"
     );
-    let stats = same_as_mir("gc_collect", &src);
+    let stats = same_as_wasm("gc_collect", &src);
     assert!(compiled(&stats, "churn"), "stats: {stats}");
 }
 
 #[test]
-fn int_powers_trap_as_on_the_interpreter() {
+fn int_powers_trap_as_on_the_wasm_engine() {
     // `**` on ints: exact powers, then overflow and a negative exponent
-    // panic with the interpreter's messages (after a print: committed).
+    // panic with the wasm engine's messages (after a print: committed).
     let src = format!(
         "{HEADER}#[inline(never)]\nfn power(int a, int b) -> int {{ return a ** b; }}\n\
          #[inline(never)]\nfn table(int n) -> int {{ let t = 0; let i = 0; while i < n {{ t = t + power(3, i % 20) + power(-1, i) + power(0, i % 2); i = i + 1; }} return t; }}\n\
@@ -631,15 +630,14 @@ fn int_powers_trap_as_on_the_interpreter() {
          fn main() {{ let _ = println(format(\"%i\", table(1000))); let _ = println(format(\"%i\", loud(2, 62)));\n\
            if table(1) == 1 {{ let _ = println(format(\"%i\", loud(3, -1))); }}\n  let _ = println(format(\"%i\", loud(2, 64)));\n}}\n"
     );
-    let stats = same_as_mir("int_pow", &src);
+    let stats = same_as_wasm("int_pow", &src);
     assert!(compiled(&stats, "power") && compiled(&stats, "table") && compiled(&stats, "loud"), "stats: {stats}");
 }
 
 #[test]
 fn a_panic_under_native_frames_names_them_in_its_backtrace() {
-    // `vmside` runs on the interpreter (a host call native code leaves there) and
-    // panics under two native frames, directly and through a closure: the
-    // backtrace lists them as the interpreter run does.
+    // `vmside` panics after a host call, under two native frames, directly and
+    // through a closure: the backtrace lists them as the wasm engine's does.
     let src = format!(
         "{HEADER}use clock::sleep_ms;\n\
          #[inline(never)]\nfn vmside(int x) -> int {{ sleep_ms(0); let v: Vec<int> = [1, 2]; return v[x]; }}\n\
@@ -647,7 +645,7 @@ fn a_panic_under_native_frames_names_them_in_its_backtrace() {
          #[inline(never)]\nfn outer(int x) -> int {{ let f = fn (int y) => mid(y); return f(x) + mid(0); }}\n\
          fn main() {{ let _ = println(format(\"%i\", outer(1))); let _ = println(format(\"%i\", outer(5))); }}\n"
     );
-    let stats = same_as_mir("panic_trace", &src);
+    let stats = same_as_wasm("panic_trace", &src);
     assert!(compiled(&stats, "mid") && compiled(&stats, "outer"), "stats: {stats}");
     let err = program_stderr(&run("panic_trace", &src, true));
     assert!(err.contains("  in mid at") && err.contains("  in outer at"), "stderr: {err}");
@@ -662,7 +660,7 @@ fn trait_methods_with_unread_parameters_run_natively() {
          #[inline(never)]\nfn first(int x) -> int {{ let m: HashMap<string, int> = HashMap::new(); m.insert(\"k\", x); for e in m {{ return e.value; }} return -1; }}\n\
          fn main() {{ let t = 0; let i = 0; while i < 200 {{ t = t + first(i); i = i + 1; }} let _ = println(format(\"%i\", t)); }}\n"
     );
-    let stats = same_as_mir("unread_params", &src);
+    let stats = same_as_wasm("unread_params", &src);
     assert!(compiled(&stats, "first"), "stats: {stats}");
 }
 
@@ -680,13 +678,12 @@ fn bodies_that_cannot_suspend_run_natively_inside_tasks() {
              while !done {{ match ch.recv() {{ Result::Ok(v) => {{ t = t + v; }}, Result::Err(_) => {{ done = true; }}, }} }} return t; }});\n\
            let _ = println(format(\"%i\", match r {{ Result::Ok(v) => v, Result::Err(_) => -1 }}));\n}}\n"
     );
-    let stats = same_as_mir("no_suspend_in_tasks", &src);
+    let stats = same_as_wasm("no_suspend_in_tasks", &src);
     assert!(compiled(&stats, "work"), "stats: {stats}");
 }
 
 /// Tasks that suspend under native frames, for the fiber tests: `nap`
-/// stays on the interpreter (a task host call), the `#[inline(never)]` callers
-/// around it compile.
+/// parks, under its `#[inline(never)]` callers.
 const TASK_SUSPENDERS: &str = "use task::{scope, Scope, Task, TaskError, timeout};\n\
      static let LOG: int = 0;\n\
      fn push(int d) { LOG = LOG * 10 + d; }\n\
@@ -708,7 +705,7 @@ fn bodies_that_suspend_run_natively_on_task_stacks() {
              while !done {{ match ch.recv() {{ Result::Ok(v) => {{ t = t + v; }}, Result::Err(_) => {{ done = true; }}, }} }} return t; }});\n\
            let _ = println(format(\"%i\", match r {{ Result::Ok(v) => v, Result::Err(_) => -1 }}));\n}}\n"
     );
-    let stats = same_as_mir("suspend_on_fibers", &src);
+    let stats = same_as_wasm("suspend_on_fibers", &src);
     assert!(compiled(&stats, "put"), "stats: {stats}");
 }
 
@@ -725,12 +722,12 @@ fn tasks_cancelled_under_native_frames_unwind_them() {
            let q = scope(fn (Scope s) {{ let a = s.spawn(fn () => sleeper(2, 10000)); let b = s.spawn(fn () => sleeper(3, 10000)); task::yield_now(); a.cancel(); b.cancel(); format(\"%s %s\", show(a.join()), show(b.join())) }});\n\
            let _ = println(format(\"%s %i\", match q {{ Result::Ok(m) => m, Result::Err(_) => \"scope failed\" }}, LOG));\n}}\n"
     );
-    let stats = same_as_mir("cancel_on_fibers", &src);
+    let stats = same_as_wasm("cancel_on_fibers", &src);
     assert!(compiled(&stats, "sleeper"), "stats: {stats}");
 }
 
 #[test]
-fn timeouts_panics_and_joins_under_native_frames_match_the_interpreter() {
+fn timeouts_panics_and_joins_under_native_frames_match_the_wasm_engine() {
     // A timeout cancels a body waiting under native frames; a child task
     // panics after it resumed in native code; a native body joins.
     let src = format!(
@@ -744,14 +741,13 @@ fn timeouts_panics_and_joins_under_native_frames_match_the_interpreter() {
            let _ = println(show(j));\n\
            let _ = println(format(\"%i\", LOG));\n}}\n"
     );
-    let stats = same_as_mir("timeout_on_fibers", &src);
+    let stats = same_as_wasm("timeout_on_fibers", &src);
     assert!(compiled(&stats, "sleeper") && compiled(&stats, "waits"), "stats: {stats}");
 }
 
 #[test]
-fn native_code_resumes_generators_as_the_interpreter_does() {
-    // `drain`, `talk`, `nest` and `boom` compile and resume generators whose
-    // bodies run on the interpreter: yields, sends, `yield from`, completion, a
+fn native_code_resumes_generators_as_the_wasm_engine_does() {
+    // `drain`, `talk`, `nest` and `boom` resume generators: yields, sends, `yield from`, completion, a
     // generator that panics, and a resume after it finished.
     let defs = format!(
         "{HEADER}gen fn count(int n) {{ let i = 0; while i < n {{ yield i * i; i = i + 1; }} return 1000; }}\n\
@@ -766,22 +762,22 @@ fn native_code_resumes_generators_as_the_interpreter_does() {
          #[inline(never)]\nfn boom() -> int {{ let g = bad(); let a = (resume g).expect_yield(); let _ = println(\"first\"); return a + (resume g).expect_yield(); }}\n"
     );
     let ok = format!("{defs}fn main() {{ let _ = println(format(\"%i %i %i\", drain(10), talk(), nest())); }}\n");
-    let stats = same_as_mir("native_resume", &ok);
+    let stats = same_as_wasm("native_resume", &ok);
     for f in ["drain", "talk", "nest"] {
         assert!(compiled(&stats, f), "{f}: {stats}");
     }
     let boom = format!("{defs}fn main() {{ let _ = println(format(\"%i\", drain(3) + boom())); }}\n");
-    let stats = same_as_mir("native_resume_panic", &boom);
+    let stats = same_as_wasm("native_resume_panic", &boom);
     assert!(compiled(&stats, "boom"), "stats: {stats}");
     assert!(program_stderr(&run("native_resume_panic", &boom, true)).contains("division by zero"));
     let twice = format!("{defs}fn main() {{ let _ = println(format(\"%i\", twice())); }}\n");
-    same_as_mir("native_resume_done", &twice);
+    same_as_wasm("native_resume_done", &twice);
 }
 
 #[test]
 fn a_contract_failing_under_a_task_fiber_blames_the_caller() {
-    // `blame` runs on its task's fiber and calls `half` on the interpreter: the
-    // failed `requires` names the call site, as on the interpreter.
+    // `blame` runs on its task's fiber and calls `half`: the
+    // failed `requires` names the call site, as on the wasm engine.
     let src = format!(
         "{HEADER}use task::{{scope, Scope, TaskError}};\n\
          fn half(int n) -> int\n    requires n >= 0, \"negative\"\n{{\n    return n / 2;\n}}\n\
@@ -789,18 +785,18 @@ fn a_contract_failing_under_a_task_fiber_blames_the_caller() {
          fn main() {{\n  let r = scope(fn (Scope s) {{ let _ = s.spawn(fn () => blame(-4)); 0 }});\n\
            let _ = println(match r {{ Result::Ok(_) => \"ok\", Result::Err(TaskError::Panicked(m)) => m, Result::Err(_) => \"other\" }});\n}}\n"
     );
-    let stats = same_as_mir("contract_on_fiber", &src);
+    let stats = same_as_wasm("contract_on_fiber", &src);
     assert!(compiled(&stats, "blame"), "stats: {stats}");
 }
 
 #[test]
 fn host_calls_on_the_machine_run_from_native_code() {
     // `write_all` waits for the stream (`await_writable`) and `write` goes
-    // through the interpreter's host call: both bodies still compile.
+    // through a host call: both bodies compile.
     let src = "use io::stdout;\nuse io::sync::write_all;\nuse io::sync::println;\nuse string::to_bytes;\nuse string::format;\n\
          #[inline(never)]\nfn emit(int i) -> int { let _ = write_all(stdout(), to_bytes(format(\"line %i\\n\", i))); return i; }\n\
          fn main() { let t = 0; let i = 0; while i < 5 { t = t + emit(i); i = i + 1; } let _ = println(format(\"%i\", t)); }\n";
-    let stats = same_as_mir("machine_host", src);
+    let stats = same_as_wasm("machine_host", src);
     assert!(compiled_generic(&stats, "io::sync::write_all"), "stats: {stats}");
     assert!(compiled(&stats, "emit"), "stats: {stats}");
     // `main` enters natively and calls `emit` natively in turn.
@@ -813,15 +809,15 @@ fn a_machine_host_call_panics_at_its_native_call_site() {
          #[inline(never)]\nfn outer(int i) -> int {{ return insert_at(i) + 1; }}\n\
          fn main() {{ let _ = println(format(\"%i\", outer(1))); let _ = println(format(\"%i\", outer(5))); }}\n"
     );
-    let stats = same_as_mir("machine_host_panic", &src);
+    let stats = same_as_wasm("machine_host_panic", &src);
     assert!(compiled(&stats, "insert_at"), "stats: {stats}");
 }
 
 #[test]
 fn generator_bodies_run_natively() {
     // The generators' own bodies compile: yields, sends, strings held
-    // across yields while the resumer collects, an early `for` exit, an interpreter
-    // generator delegating to one, and a panic after a yield.
+    // across yields while the resumer collects, an early `for` exit, a
+    // generator delegating to another, and a panic after a yield.
     let defs = format!(
         "{HEADER}gen fn count(int n) {{ let i = 0; while i < n {{ yield i * i; i = i + 1; }} return 1000; }}\n\
          gen fn echo() {{ let x = (yield 0).unwrap_or(0); let y = (yield x * 2).unwrap_or(0); return x + y; }}\n\
@@ -836,12 +832,12 @@ fn generator_bodies_run_natively() {
          #[inline(never)]\nfn boom() -> int {{ let g = bad(); let a = (resume g).expect_yield(); let _ = println(\"first\"); return a + (resume g).expect_yield(); }}\n"
     );
     let ok = format!("{defs}fn main() {{ let _ = println(format(\"%i %i %i %i %i\", drain(10), talk(), churn(), early(), nest())); }}\n");
-    let stats = same_as_mir("native_gen", &ok);
+    let stats = same_as_wasm("native_gen", &ok);
     for f in ["count", "echo", "words"] {
         assert!(compiled(&stats, f), "{f}: {stats}");
     }
     let boom = format!("{defs}fn main() {{ let _ = println(format(\"%i\", drain(3) + boom())); }}\n");
-    let stats = same_as_mir("native_gen_panic", &boom);
+    let stats = same_as_wasm("native_gen_panic", &boom);
     assert!(compiled(&stats, "bad"), "stats: {stats}");
     assert!(program_stderr(&run("native_gen_panic", &boom, true)).contains("division by zero"));
 }
@@ -850,7 +846,7 @@ fn generator_bodies_run_natively() {
 fn task_ops_and_contracts_run_from_native_code() {
     // `scope` itself (scope open, spawn, join) and `half` (its failed
     // `requires`) compile: tasks still switch and the failure names the
-    // caller, as on the interpreter.
+    // caller, as on the wasm engine.
     let src = format!(
         "{HEADER}use task::{{scope, Scope, TaskError, yield_now}};\n\
          fn half(int n) -> int\n    requires n >= 0, \"negative\"\n{{\n    return n / 2;\n}}\n\
@@ -860,7 +856,7 @@ fn task_ops_and_contracts_run_from_native_code() {
          #[inline(never)]\nfn blame(int n) -> int {{ return half(n) + 1; }}\n\
          fn main() {{ let _ = println(format(\"%i\", run())); let _ = println(format(\"%i\", blame(-2))); }}\n"
     );
-    let stats = same_as_mir("task_ops_native", &src);
+    let stats = same_as_wasm("task_ops_native", &src);
     assert!(compiled_generic(&stats, "task::scope"), "task::scope: {stats}");
     for f in ["half", "work"] {
         assert!(compiled(&stats, f), "{f}: {stats}");
@@ -900,13 +896,13 @@ fn ffi_calls_run_from_native_code() {
         if jit {
             cmd.env("COIL_NATIVE_STATS", "2");
         } else {
-            cmd.args(["--mir", "-O", "2"]);
+            cmd.args(["--engine", "wasm", "-O", "2"]);
         }
         cmd.output().expect("spawn coil")
     };
-    let (mir, jit) = (run(false), run(true));
-    assert_eq!(String::from_utf8_lossy(&mir.stdout), "4950\n");
-    assert_eq!(String::from_utf8_lossy(&mir.stdout), String::from_utf8_lossy(&jit.stdout));
+    let (wasm, jit) = (run(false), run(true));
+    assert_eq!(String::from_utf8_lossy(&wasm.stdout), "4950\n");
+    assert_eq!(String::from_utf8_lossy(&wasm.stdout), String::from_utf8_lossy(&jit.stdout));
     let stats = String::from_utf8_lossy(&jit.stderr);
     assert!(compiled(&stats, "total"), "stats: {stats}");
     // The library loads and the declarations run in the native setup body.
@@ -1084,7 +1080,7 @@ fn calls_placed_word_by_word_from_the_plan() {
         let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--fold-calls", "off", "--allow-dload", "calls", "--dload-trusted", "calls", "--ffi-search-path"]).arg(&dir);
         if !native {
-            cmd.args(["--mir", "-O", "2"]);
+            cmd.args(["--engine", "wasm", "-O", "2"]);
         }
         for root in compiler::Pipeline::workspace_language_extra_roots() {
             cmd.arg("--root").arg(root);
@@ -1126,7 +1122,7 @@ fn a_nested_struct_result_owns_its_inner_record() {
         ),
     )
     .expect("write source");
-    for engine in [&["--mir"][..], &[]] {
+    for engine in [&["--engine", "wasm"][..], &[]] {
         let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
@@ -1166,7 +1162,7 @@ fn a_struct_result_with_a_string_field_copies_the_text() {
         ),
     )
     .expect("write source");
-    for engine in [&["--mir"][..], &[]] {
+    for engine in [&["--engine", "wasm"][..], &[]] {
         let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "y", "--dload-trusted", "y", "--ffi-search-path"]).arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
@@ -1207,7 +1203,7 @@ fn a_vec_of_extern_structs_passes_a_packed_c_array() {
         ),
     )
     .expect("write source");
-    for engine in [&["--mir"][..], &[]] {
+    for engine in [&["--engine", "wasm"][..], &[]] {
         let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
@@ -1247,7 +1243,7 @@ fn extern_structs_pass_by_pointer() {
         ),
     )
     .expect("write source");
-    for engine in [&["--mir"][..], &[]] {
+    for engine in [&["--engine", "wasm"][..], &[]] {
         let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
@@ -1297,7 +1293,7 @@ fn extern_structs_are_named_from_another_module() {
         ),
     )
     .expect("write source");
-    for engine in [&["--mir"][..], &[]] {
+    for engine in [&["--engine", "wasm"][..], &[]] {
         let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).arg("--root").arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
@@ -1331,7 +1327,7 @@ fn callbacks_in_runtime_extern_calls_run_on_the_callers_driver() {
         ),
     )
     .expect("write source");
-    for engine in [&["--mir"][..], &[]] {
+    for engine in [&["--engine", "wasm"][..], &[]] {
         let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--allow-libc"]).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
@@ -1369,7 +1365,7 @@ fn sized_int_vecs_pass_as_packed_c_arrays() {
         ),
     )
     .expect("write source");
-    for engine in [&["--mir"][..], &[]] {
+    for engine in [&["--engine", "wasm"][..], &[]] {
         let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
@@ -1413,7 +1409,7 @@ fn readonly_struct_fields_lend_data_for_the_call() {
         ),
     )
     .expect("write source");
-    for engine in [&["--mir"][..], &[]] {
+    for engine in [&["--engine", "wasm"][..], &[]] {
         let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
@@ -1462,7 +1458,7 @@ fn c_function_pointers_are_called() {
         ),
     )
     .expect("write source");
-    for engine in [&["--mir"][..], &[]] {
+    for engine in [&["--engine", "wasm"][..], &[]] {
         let mut cmd = Command::new(coil_bin());
         cmd.arg(&file).args(["--no-build-cache", "--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"]).arg(&dir).args(engine);
         for root in compiler::Pipeline::workspace_language_extra_roots() {
@@ -1476,7 +1472,7 @@ fn c_function_pointers_are_called() {
 #[test]
 fn yield_from_runs_in_native_generator_bodies() {
     // `outer`, `relay` and `talk` delegate natively: values, sends passed
-    // through, a delegate that runs on the interpreter (`slow` has a `defer`), and
+    // through, a delegate with a `defer` (`slow`), and
     // nesting.
     let src = format!(
         "{HEADER}gen fn count(int n) {{ let i = 0; while i < n {{ yield i; i = i + 1; }} return 99; }}\n\
@@ -1489,7 +1485,7 @@ fn yield_from_runs_in_native_generator_bodies() {
          #[inline(never)]\nfn chat() -> int {{ let g = talk(); let a = (resume g).expect_yield(); let b = (resume g with 10).expect_yield(); let c = (resume g with 2).expect_return(); return a * 10000 + b * 100 + c; }}\n\
          fn main() {{ let _ = println(format(\"%i %i\", walk(), chat())); }}\n"
     );
-    let stats = same_as_mir("native_yield_from", &src);
+    let stats = same_as_wasm("native_yield_from", &src);
     for f in ["outer", "relay", "talk"] {
         assert!(compiled(&stats, f), "{f}: {stats}");
     }
@@ -1509,7 +1505,7 @@ fn vector_loops_and_byte_scans_run_from_native_code() {
          #[inline(never)]\nfn copy(Vec<byte> src, int from) -> Vec<byte> {{ let out: Vec<byte> = Vec::new(); let i = from; while i < src.len() {{ out.push(src[i]); i = i + 1; }} return out; }}\n\
          fn main() {{\n  let xs: Vec<int> = Vec::new(); let fs: Vec<float> = Vec::new(); let bs: Vec<byte> = Vec::new();\n  let j = 0;\n  while j < 1000 {{ xs.push(j * 7 % 101); fs.push((j % 13) as float); bs.push((97 + j % 26) as byte); j = j + 1; }}\n  bs[777] = 59 as byte;\n  scale(xs, 3);\n  let c = copy(bs, 5);\n  let _ = println(format(\"%i %i %i %i %i\", sum(xs, 1), dot(fs, fs) as int, find(bs, 59 as byte, 3), find(bs, 33 as byte, 0), c.len() + c[0] as int));\n}}\n"
     );
-    let stats = same_as_mir("native_vector_loops", &src);
+    let stats = same_as_wasm("native_vector_loops", &src);
     for f in ["sum", "dot", "scale", "find", "copy"] {
         assert!(compiled(&stats, f), "{f}: {stats}");
     }
@@ -1518,13 +1514,13 @@ fn vector_loops_and_byte_scans_run_from_native_code() {
 }
 
 #[test]
-fn a_vector_loop_trap_matches_the_interpreter() {
+fn a_vector_loop_trap_matches_the_wasm_engine() {
     // The lanes overflow after a print: the panic is native code's own.
     let src = format!(
         "{HEADER}#[inline(never)]\nfn sum(Vec<int> xs) -> int {{ let s = 0; let i = 0; while i < xs.len() {{ s = s + xs[i]; i = i + 1; }} return s; }}\n\
          fn main() {{\n  let xs: Vec<int> = Vec::new(); let j = 0;\n  while j < 64 {{ xs.push(9223372036854775807 - j); j = j + 1; }}\n  let _ = println(\"start\");\n  let _ = println(format(\"%i\", sum(xs)));\n}}\n"
     );
-    let stats = same_as_mir("native_vector_trap", &src);
+    let stats = same_as_wasm("native_vector_trap", &src);
     assert!(compiled(&stats, "sum"), "stats: {stats}");
 }
 
@@ -1539,7 +1535,7 @@ fn a_vector_loop_trap_names_the_trapping_op() {
          fn run(int a, int b) -> int {{\n    let total = 0;\n    for i in a..b {{\n        total = total ^ boom(i);\n    }}\n    return total;\n}}\n\
          fn main() {{ let _ = println(format(\"%i\", run(0, 5000))); }}\n"
     );
-    let stderr = same_as_mir("vector_trap_loc", &src);
+    let stderr = same_as_wasm("vector_trap_loc", &src);
     let report: Vec<&str> = stderr.lines().filter(|l| !l.starts_with("native:") && !l.starts_with("  native: ")).collect();
     let at = |line: Option<&&str>, head: &str| line.is_some_and(|l| l.starts_with(head) && l.ends_with("vector_trap_loc.coil:4:11"));
     assert!(at(report.first(), "panic: division by zero at "), "stderr: {stderr}");
@@ -1580,7 +1576,7 @@ fn a_vector_loop_trap_in_the_callers_op_reports_the_caller() {
     let (_, want) = run_with("vector_trap_caller", &src, &["-O", "0"]);
     assert!(want.contains("panic: integer overflow at ") && want.contains("  in run at "), "-O 0: {want}");
     assert!(!want.contains("  in f at "), "-O 0: {want}");
-    for args in [&[][..], &["-O", "3"], &["--mir", "-O", "2"], &["--clone-budget", "0"]] {
+    for args in [&[][..], &["-O", "3"], &["--engine", "wasm", "-O", "2"], &["--clone-budget", "0"]] {
         let (_, got) = run_with("vector_trap_caller", &src, args);
         assert_eq!(got, want, "{args:?}");
     }
@@ -1596,7 +1592,7 @@ fn a_vector_loop_that_traps_stores_and_folds_as_the_scalar_loop() {
          fn main() {{\n    let xs: Vec<int> = Vec::new();\n    for j in 0..3000 {{\n        xs.push(j);\n    }}\n    defer use (xs) {{\n        let t = 0;\n        for x in xs {{\n            t = t + x;\n        }}\n        let _ = println(format(\"%i %i %i\", t, xs[999], xs[1000]));\n    }}\n    let _ = println(format(\"%i\", step(xs, 1000)));\n}}\n"
     );
     let want = run_with("vector_trap_stores", &src, &["-O", "0"]);
-    for args in [&[][..], &["--mir", "-O", "2"]] {
+    for args in [&[][..], &["--engine", "wasm", "-O", "2"]] {
         assert_eq!(run_with("vector_trap_stores", &src, args), want, "{args:?}");
     }
 }
@@ -1616,18 +1612,18 @@ fn an_archive_carries_generators_and_vector_loops() {
     );
     let archive = compile("archive_step8", &src);
     let jit = run_archive(&archive, &[]);
-    let mir = run("archive_step8", &src, false);
-    assert_eq!(jit.stdout, mir.stdout);
-    assert_eq!(program_stderr(&jit), program_stderr(&mir));
-    assert_eq!(jit.status.code(), mir.status.code());
+    let wasm = run("archive_step8", &src, false);
+    assert_eq!(jit.stdout, wasm.stdout);
+    assert_eq!(program_stderr(&jit), program_stderr(&wasm));
+    assert_eq!(jit.status.code(), wasm.status.code());
 }
 
 #[test]
 fn reduce_loops_compile_to_native_loops() {
     // Counted reduces (a sum over an index expression as spectral_norm's,
     // a float dot, an int max, a xor, a NaN-aware float max) run as native
-    // loops: no vector op goes through the interpreter's lane code. Results match
-    // the interpreter's left-to-right folds bit for bit.
+    // loops. Results match
+    // the wasm engine's left-to-right folds bit for bit.
     let src = format!(
         "{HEADER}#[inline(never)]\nfn row(Vec<float> v, int i) -> float {{ let s = 0.0; let j = 0; while j < v.len() {{ let ij = i + j; s = s + 1.0 / (((ij * (ij + 1)) / 2 + i + 1) as float) * v[j]; j = j + 1; }} return s; }}\n\
          #[inline(never)]\nfn dot(Vec<float> a, Vec<float> b) -> float {{ let s = 0.0; let i = 0; while i < a.len() {{ s = s + a[i] * b[i]; i = i + 1; }} return s; }}\n\
@@ -1636,7 +1632,7 @@ fn reduce_loops_compile_to_native_loops() {
          #[inline(never)]\nfn fmax(Vec<float> xs) -> float {{ let m = xs[0]; let i = 1; while i < xs.len() {{ if xs[i] > m {{ m = xs[i]; }} i = i + 1; }} return m; }}\n\
          fn main() {{\n  let v: Vec<float> = Vec::new(); let xs: Vec<int> = Vec::new(); let j = 0;\n  while j < 203 {{ v.push((j % 7) as float * 0.1 + 0.3); xs.push(j * 7919 % 1009 - 500); j = j + 1; }}\n  let w: Vec<float> = Vec::new(); j = 0;\n  while j < 37 {{ if j == 11 {{ w.push(0.0 / 0.0); }} else {{ w.push((j * 13 % 17) as float); }} j = j + 1; }}\n  let _ = println(format(\"%f %f %i %i %f\", row(v, 3), dot(v, v), vmax(xs), xor(xs), fmax(w)));\n}}\n"
     );
-    let stats = same_as_mir("native_reduce_loops", &src);
+    let stats = same_as_wasm("native_reduce_loops", &src);
     for f in ["row", "dot", "vmax", "xor", "fmax"] {
         assert!(compiled(&stats, f), "{f}: {stats}");
     }
@@ -1645,26 +1641,24 @@ fn reduce_loops_compile_to_native_loops() {
 #[test]
 fn a_trap_in_a_native_reduce_reports_the_lane_trap() {
     // A lane's term divides by zero after an earlier partial sum would
-    // overflow: the interpreter evaluates a block's terms before it folds, so the
-    // panic is the division's. Native code re-runs the op on the interpreter's
-    // lanes when anything traps.
+    // overflow: a block's terms are evaluated before the fold, so the panic is
+    // the division's.
     let src = format!(
         "{HEADER}#[inline(never)]\nfn sum(Vec<int> xs, Vec<int> ds) -> int {{ let s = 0; let i = 0; while i < xs.len() {{ s = s + xs[i] / ds[i]; i = i + 1; }} return s; }}\n\
          fn main() {{\n  let xs: Vec<int> = Vec::new(); let ds: Vec<int> = Vec::new(); let j = 0;\n  while j < 16 {{ xs.push(9223372036854775807); if j == 5 {{ ds.push(0); }} else {{ ds.push(1); }} j = j + 1; }}\n  let _ = println(\"start\");\n  let _ = println(format(\"%i\", sum(xs, ds)));\n}}\n"
     );
-    let stats = same_as_mir("native_reduce_trap", &src);
+    let stats = same_as_wasm("native_reduce_trap", &src);
     assert!(compiled(&stats, "sum"), "stats: {stats}");
 }
 
 #[test]
 fn a_reduce_over_bytes_takes_the_lanes_result() {
-    // A byte array has no word view: the native loop leaves for the interpreter's
-    // lanes on its first load, and the reduce's result is theirs.
+    // A byte array has no word view: the loop reads bytes.
     let src = format!(
         "{HEADER}#[inline(never)]\nfn byte_sum(Vec<byte> bytes, int n) -> int {{ let total = 0; for i in 0..n {{ total = total + (bytes[i] as int); }} return total; }}\n\
          fn main() {{ let v: Vec<byte> = Vec::new(); let j = 0; while j < 21 {{ v.push((j * 3) as byte); j = j + 1; }} let _ = println(format(\"%i\", byte_sum(v, v.len()))); }}\n"
     );
-    let stats = same_as_mir("native_byte_reduce", &src);
+    let stats = same_as_wasm("native_byte_reduce", &src);
     assert!(compiled(&stats, "byte_sum"), "stats: {stats}");
 }
 
@@ -1677,17 +1671,17 @@ fn ordinary_host_natives_run_natively() {
          #[inline(never)]\nfn show(int i) {{ let v: Vec<int> = [1, 2]; v.insert(1, i); sleep_ms(0); let _ = println(format(\"%i %i\", v[1], v.len())); }}\n\
          fn main() {{ let i = 0; while i < 3 {{ show(i); i = i + 1; }} }}\n"
     );
-    let stats = same_as_mir("ordinary_hosts", &src);
+    let stats = same_as_wasm("ordinary_hosts", &src);
     assert!(compiled(&stats, "show"), "stats: {stats}");
 }
 
 #[test]
-fn an_ordinary_host_native_panic_matches_the_interpreter() {
+fn an_ordinary_host_native_panic_matches_the_wasm_engine() {
     let src = format!(
         "{HEADER}#[inline(never)]\nfn put(int i) -> int {{ let v: Vec<int> = [1, 2]; v.insert(i, 7); return v.len(); }}\n\
          fn main() {{ let _ = println(format(\"%i\", put(1))); let _ = println(format(\"%i\", put(5))); }}\n"
     );
-    let stats = same_as_mir("ordinary_host_panic", &src);
+    let stats = same_as_wasm("ordinary_host_panic", &src);
     assert!(compiled(&stats, "put"), "stats: {stats}");
 }
 
@@ -1700,7 +1694,7 @@ fn a_call_that_allocates_past_the_cap_collects_natively() {
          #[inline(never)]\nfn build(int n) -> int {{ let head: Option<Node> = Option::None; let i = 0; while i < n {{ head = Option::Some(new Node(i, head)); if i % 1000 == 999 {{ head = Option::None; }} i = i + 1; }} return n; }}\n\
          fn main() {{ let t = 0; let r = 0; while r < 4 {{ t = t + build(300000); r = r + 1; }} let _ = println(format(\"%i\", t)); }}\n"
     );
-    let stats = same_as_mir("alloc_cap", &src);
+    let stats = same_as_wasm("alloc_cap", &src);
     assert!(compiled(&stats, "build"), "stats: {stats}");
 }
 
@@ -1714,7 +1708,7 @@ fn a_scope_opened_by_native_main_runs_natively() {
          fn main() {{\n  let r = scope(fn (Scope s) {{ let a = s.spawn(fn () => step(1)); let b = s.spawn(fn () => step(2)); let x = match a.join() {{ Result::Ok(v) => v, Result::Err(_) => -1 }}; let y = match b.join() {{ Result::Ok(v) => v, Result::Err(_) => -1 }}; return x + y; }});\n\
            let _ = println(format(\"%i\", match r {{ Result::Ok(v) => v, Result::Err(_) => -1 }}));\n}}\n"
     );
-    let stats = same_as_mir("root_scope", &src);
+    let stats = same_as_wasm("root_scope", &src);
     assert!(compiled(&stats, "step"), "stats: {stats}");
 }
 
@@ -1729,7 +1723,7 @@ fn auto_par_forks_from_native_code_keep_their_trees() {
          #[inline(never)]\nfn work() -> int {{ let t = 0; let i = 0; while i < 12 {{ t = t + count(grow(14)); i = i + 1; }} return t; }}\n\
          fn main() {{ let _ = println(format(\"%i\", work())); }}\n"
     );
-    let stats = same_as_mir("auto_par_trees", &src);
+    let stats = same_as_wasm("auto_par_trees", &src);
     assert!(compiled(&stats, "work"), "stats: {stats}");
 }
 
@@ -1743,7 +1737,7 @@ fn a_drop_the_collector_runs_enters_native_code() {
          #[inline(never)]\nfn leak(int fd) {{ let h = new Handle(fd); }}\n\
          fn main() {{ leak(3); leak(4); collect(); let _ = println(format(\"%i\", LOG)); }}\n"
     );
-    same_as_mir("native_drop", &src);
+    same_as_wasm("native_drop", &src);
 }
 
 #[test]
@@ -1751,8 +1745,7 @@ fn generators_with_defers_run_natively_and_close() {
     // `nums` has a `defer`: a loop that leaves early closes it (the defer
     // runs natively), one that runs it out runs the defer on return, and
     // the collector closes one nothing reaches. `loud`'s defer panics in
-    // the close: the panic goes on to the loop's caller (inside a task, so
-    // the interpreter's double report of it, #2261, stays out of stderr).
+    // the close: the panic goes on to the loop's caller (inside a task).
     let src = format!(
         "{HEADER}use gc::collect;\nuse task::{{scope, Scope, TaskError}};\nstatic let LOG: string = \"\";\nfn say(string s) {{ LOG = LOG + s; }}\n\
          gen fn nums(int n) {{ defer {{ say(\"[d]\"); }} let i = 0; while i < n {{ say(format(\"%i\", i)); yield i; i = i + 1; }} return 0; }}\n\
@@ -1765,7 +1758,7 @@ fn generators_with_defers_run_natively_and_close() {
            let r = scope(fn (Scope s) {{ let _ = s.spawn(fn () => closes_loud()); 0 }});\n\
            let _ = println(match r {{ Result::Err(TaskError::Panicked(m)) => m, default => \"no panic\" }}); }}\n"
     );
-    let stats = same_as_mir("gen_defers", &src);
+    let stats = same_as_wasm("gen_defers", &src);
     for f in ["nums", "loud"] {
         assert!(compiled(&stats, f), "{f}: {stats}");
     }
@@ -1775,9 +1768,9 @@ fn generators_with_defers_run_natively_and_close() {
 fn main_itself_runs_natively() {
     // The prologue enters `main` by a jump after a `CALL` with no target:
     // native code runs `main`'s own loop (a recurrence, so no auto-par
-    // body is called), not the interpreter.
+    // body is called).
     let src = "fn main() { let t = 1; let n = 0; while t < 100000 { t = t * 2 + n; n = n + 1; } if t < 100000 { panic \"wrong\"; } }\n";
-    let stats = same_as_mir("native_main", src);
+    let stats = same_as_wasm("native_main", src);
     assert!(compiled(&stats, "main"), "stats: {stats}");
 }
 
@@ -1792,7 +1785,7 @@ fn a_scope_inside_a_generator_body_runs_natively() {
          gen fn pairs(int n) {{ let i = 0; while i < n {{ yield pair(i); i = i + 1; }} }}\n\
          fn main() {{ let t = 0; for v in pairs(3) {{ t = t + v; }} let _ = println(format(\"%i\", t)); }}\n"
     );
-    let stats = same_as_mir("gen_scope", &src);
+    let stats = same_as_wasm("gen_scope", &src);
     assert!(compiled(&stats, "pairs"), "stats: {stats}");
 }
 
@@ -1828,7 +1821,7 @@ fn module_setup_runs_natively() {
          class Res {{\n    pub id: int,\n}}\nimpl Res {{\n    fn drop() {{ let _ = println(format(\"drop %i\", self.id)); }}\n}}\n\
          fn main() {{ let r = new Res(7); let _ = println(format(\"%i %i %i\", base + 2, words.len(), r.id)); }}\n"
     );
-    let stats = same_as_mir("module_setup", &src);
+    let stats = same_as_wasm("module_setup", &src);
     assert!(compiled(&stats, "__module_setup"), "stats: {stats}");
     assert!(compiled(&stats, "__finalizer_setup"), "stats: {stats}");
 }
@@ -1853,15 +1846,14 @@ fn many_parameters_run_natively() {
         names = names.join(", "),
         sum = sum.join(" + "),
     );
-    let stats = same_as_mir("many_parameters", &src);
+    let stats = same_as_wasm("many_parameters", &src);
     assert!(compiled(&stats, "wide"), "stats: {stats}");
     assert!(compiled(&stats, "relay"), "stats: {stats}");
     assert!(compiled(&stats, "ints"), "stats: {stats}");
 }
 
-/// The interpreter holds 127 call arguments and 255 frame words; native code holds
-/// any number. A body past those runs natively, and on the interpreter it panics
-/// saying so, where it used to take the arity mod 128 or stop the compile.
+/// A call holds any number of arguments and a frame any number of words, on
+/// both engines.
 #[test]
 fn a_body_with_hundreds_of_words_runs_on_both_engines() {
     let names = |n: usize| (0..n).map(|i| format!("a{i}")).collect::<Vec<_>>();
@@ -1882,8 +1874,8 @@ fn a_body_with_hundreds_of_words_runs_on_both_engines() {
         let src = format!("{head}{body}");
         let jit = run(name, &src, true);
         assert_eq!(String::from_utf8_lossy(&jit.stdout).trim(), want.to_string(), "{name}: {}", String::from_utf8_lossy(&jit.stderr));
-        let mir = run(name, &src, false);
-        assert_eq!(String::from_utf8_lossy(&mir.stdout).trim(), want.to_string(), "{name}: {}", String::from_utf8_lossy(&mir.stderr));
+        let wasm = run(name, &src, false);
+        assert_eq!(String::from_utf8_lossy(&wasm.stdout).trim(), want.to_string(), "{name}: {}", String::from_utf8_lossy(&wasm.stderr));
     }
 }
 
@@ -2107,18 +2099,18 @@ fn native_frames_root_only_what_they_still_hold() {
          fn main() {{\n  let _ = println(yes(temp_dropped()));\n  let _ = println(yes(local_kept()));\n  let _ = println(yes(rebound_dropped()));\n\
            let _ = println(yes(boxed_arm_dropped()));\n  let _ = println(yes(payload_kept()));\n  let _ = println(yes(pair_dropped()));\n}}\n"
     );
-    let stats = same_as_mir("frame_roots", &src);
+    let stats = same_as_wasm("frame_roots", &src);
     for f in ["temp_dropped", "local_kept", "rebound_dropped", "boxed_arm_dropped", "payload_kept", "pair_dropped"] {
         assert!(compiled(&stats, f), "{f} not native; stats: {stats}");
     }
-    let mir = run("frame_roots_mir", &src, false);
-    assert_eq!(String::from_utf8_lossy(&mir.stdout), "true\n".repeat(6));
+    let wasm = run("frame_roots_mir", &src, false);
+    assert_eq!(String::from_utf8_lossy(&wasm.stdout), "true\n".repeat(6));
 }
 
 #[test]
 fn byte_array_literals_are_packed_natively() {
     // A `Vec<byte>` literal native code builds is packed one byte per
-    // element, and the heap counts it so, as the interpreter's `MakeArrayK` does.
+    // element, and the heap counts it so, as the wasm engine's does.
     let src = format!(
         "{HEADER}use gc::{{collect, heap_bytes}};\n\
          #[inline(never)]\nfn row(int i) -> Vec<byte> {{ return [(i % 256) as byte, 1 as byte, 2 as byte, 3 as byte, 4 as byte, 5 as byte, 6 as byte, 7 as byte, \
@@ -2127,7 +2119,7 @@ fn byte_array_literals_are_packed_natively() {
            while i < 10000 {{ rows.push(row(i)); i = i + 1; }}\n  return heap_bytes() - before;\n}}\n\
          fn main() {{ let g = grown(); let _ = println(if g < 1400000 {{ \"packed\" }} else {{ format(\"%i bytes\", g) }}); }}\n"
     );
-    let stats = same_as_mir("packed_bytes", &src);
+    let stats = same_as_wasm("packed_bytes", &src);
     assert!(compiled(&stats, "row") && compiled(&stats, "grown"), "stats: {stats}");
 }
 
@@ -2182,7 +2174,7 @@ fn heap_words_survive_collections_across_tail_calls() {
 }
 
 #[test]
-fn a_panic_through_tail_calls_matches_the_interpreter() {
+fn a_panic_through_tail_calls_matches_the_wasm_engine() {
     // The frames the calls took are not in the trace, on either engine.
     let src = format!(
         "{HEADER}#[inline(never)]\nfn down(int n) -> int {{ if n == 0 {{ panic \"bottom\"; }} return up(n - 1); }}\n\
@@ -2190,7 +2182,7 @@ fn a_panic_through_tail_calls_matches_the_interpreter() {
          #[inline(never)]\nfn top() -> int {{ let r = down(5); return r + 1; }}\n\
          fn main() {{ let _ = println(format(\"%i\", top())); }}\n"
     );
-    same_as_mir("tail_panic", &src);
+    same_as_wasm("tail_panic", &src);
 }
 
 #[test]
@@ -2199,7 +2191,7 @@ fn a_body_with_a_defer_keeps_its_frame() {
         "{HEADER}#[inline(never)]\nfn step(int n) -> int {{ defer {{ let _ = println(\"out\"); }} if n == 0 {{ return 0; }} return step(n - 1); }}\n\
          fn main() {{ let _ = println(format(\"%i\", step(3))); }}\n"
     );
-    same_as_mir("tail_defer", &src);
+    same_as_wasm("tail_defer", &src);
 }
 
 /// A test run gives each file's code back when the file is done. A JIT
@@ -2276,9 +2268,8 @@ fn coil_test_names_a_refused_body() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A body native code refuses: the run stops with the reason and points
-/// at `--mir`, in a release build as in a debug one; `--mir` runs the
-/// program.
+/// A body native code refuses: the run stops with the reason, in
+/// a release build as in a debug one; `--engine wasm` runs the program.
 #[test]
 fn a_refused_body_fails_the_run() {
     let src = format!("{HEADER}#[inline(never)]\nfn twice(int n) -> int {{ return n * 2; }}\nfn main() {{ let _ = println(format(\"%i\", twice(21))); }}\n");
@@ -2296,13 +2287,13 @@ fn a_refused_body_fails_the_run() {
     assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
     assert!(stderr.contains("`twice` has no native code: refused by COIL_NATIVE_REFUSE"), "stderr: {stderr}");
     assert!(out.stdout.is_empty(), "nothing runs");
-    let mir = run("refused_mir", &src, false);
-    assert!(mir.status.success(), "stderr: {}", String::from_utf8_lossy(&mir.stderr));
-    assert_eq!(String::from_utf8_lossy(&mir.stdout), "42\n");
+    let wasm = run("refused_mir", &src, false);
+    assert!(wasm.status.success(), "stderr: {}", String::from_utf8_lossy(&wasm.stderr));
+    assert_eq!(String::from_utf8_lossy(&wasm.stdout), "42\n");
 }
 
 /// A body with more than 64 defer homes compiles natively, and its normal
-/// exit and its panic behave as the interpreter's (#2307).
+/// exit and its panic behave as the wasm engine's (#2307).
 #[test]
 fn more_than_64_defer_homes_compile() {
     let mut body = String::new();
@@ -2313,7 +2304,7 @@ fn more_than_64_defer_homes_compile() {
         "{HEADER}use gc::collect;\n#[inline(never)]\nfn many(int n) -> int {{\n{body}  if n > 0 {{ panic(\"boom\"); }}\n  return n;\n}}\n\
          fn main() {{ let _ = println(format(\"%i\", many(0))); let _ = many(1); }}\n"
     );
-    let stats = same_as_mir("many_homes", &src);
+    let stats = same_as_wasm("many_homes", &src);
     assert!(compiled(&stats, "many"), "stats: {stats}");
 }
 
@@ -2371,17 +2362,17 @@ fn main() {
 }
 "#;
     std::fs::write(&file, src).unwrap();
-    for mir in [false, true] {
+    for wasm in [false, true] {
         let mut cmd = Command::new(coil_bin());
-        if mir {
-            cmd.arg("--mir");
+        if wasm {
+            cmd.args(["--engine", "wasm"]);
         }
         let mut child = cmd.arg(&file).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(60);
         while child.try_wait().unwrap().is_none() {
             if Instant::now() >= deadline {
                 let _ = child.kill();
-                panic!("hung after main panic (mir={mir}): {:?}", child.wait_with_output().unwrap());
+                panic!("hung after main panic (wasm={wasm}): {:?}", child.wait_with_output().unwrap());
             }
             std::thread::sleep(Duration::from_millis(20));
         }

@@ -40,7 +40,7 @@ use std::sync::Arc;
 pub use common::TargetCpu;
 
 use coil_runtime::layout::*;
-use coil_runtime::{may_cycle, named_labels, start_body};
+use coil_runtime::{may_cycle, named_labels};
 use compiler::native_mir::{
     AllocCall, BlockId, Label, MirAllocKind, alloc_call, MirBinOp, MirCastKind, MirCmpOp, MirConst, MirFunc, MirInst, MirTy, MirUnaryOp,
     NativeBody, Terminator, ValueId, allocates, barrier_pairs, heap_word, is_generator, numeric, scalar,
@@ -386,6 +386,7 @@ fn linked_plan(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_id
     plan.byte_hooks = entry.byte_hooks;
     plan.coil_rt = true;
     plan.rt_inline = entry.inline_runtime;
+    plan.cow_sites = entry.cow_report.then(Default::default);
     plan.probes = bodies.iter().flat_map(|b| &b.mir.blocks).flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::Probe { .. }));
     plan
 }
@@ -492,10 +493,13 @@ fn define_linked<M: Module>(
     }
     let entry_of = |name: &str| bodies.iter().position(|b| b.name == name).and_then(|i| ids.entry.get(&i).copied());
     let start = entry_of(START_NAME);
-    // A test run's starts ([`case_starts`]), by their case's number.
+    if let Some(counted) = &plan.cow_sites {
+        counted.borrow_mut().clone_from(&sites);
+    }
+    // A test run's starts ([`coil_runtime::case_starts`]), by their case's number.
     let mut case_starts: Vec<Option<FuncId>> = Vec::new();
     for (i, b) in bodies.iter().enumerate() {
-        let (Some(k), Some(&f)) = (b.name.strip_prefix(CASE_START_PREFIX).and_then(|k| k.parse::<usize>().ok()), ids.entry.get(&i)) else { continue };
+        let (Some(k), Some(&f)) = (coil_runtime::case_number(&b.name), ids.entry.get(&i)) else { continue };
         if case_starts.len() <= k {
             case_starts.resize(k + 1, None);
         }
@@ -650,6 +654,9 @@ pub struct AotEntryPoints {
     /// the runtime's small bodies takes the body in place
     /// ([`inline_runtime_calls`]): the program is optimized.
     pub inline_runtime: bool,
+    /// Count the copies and shares of copy-on-write by the site that made
+    /// them (`--cow-report`), in the table [`COW_COUNTS`] points at.
+    pub cow_report: bool,
 }
 
 /// The heap the strategy hooks read, for the runtime written in Coil: zero
@@ -681,7 +688,7 @@ fn coil_heap<M: Module>(module: &mut M, classes: &[common::ClassWordKinds]) -> R
 }
 
 /// Define `entry`'s `main` and exports in `module`.
-/// `start` is the entry of the program's native start ([`start_body`]).
+/// `start` is the entry of the program's native start ([`coil_runtime::start_body`]).
 fn define_entry_points<M: Module>(module: &mut M, entry: &AotEntryPoints, body_ids: &StdHashMap<String, u32>, start: Option<FuncId>, coil: CoilMain) -> Result<(), String> {
     if entry.main || coil.embed.is_some() {
         define_coil_main(module, start.ok_or("the program has no native start")?, coil)?;
@@ -751,7 +758,7 @@ struct CoilMain<'a> {
     constants: Option<(cranelift_module::DataId, usize)>,
     /// What its calls of C functions read.
     ffi: CoilFfi,
-    /// In a test run, each case's start ([`case_starts`]), by its number
+    /// In a test run, each case's start ([`coil_runtime::case_starts`]), by its number
     /// (`None`: a case the compile dropped): `main` then
     /// calls the start the word `coil_test_start` holds, which a run sets to
     /// one of `coil_test_starts` (`main`'s own start until then).
@@ -1462,11 +1469,9 @@ fn define_exports<M: Module>(module: &mut M, entry: &AotEntryPoints, body_ids: &
     Ok(())
 }
 
-/// The name of an AOT executable's native start ([`start_body`]).
+/// The name of an AOT executable's native start ([`coil_runtime::start_body`]).
 pub const START_NAME: &str = common::NATIVE_START_NAME;
 
-/// The name of test case `n`'s start, with `n` after it ([`case_starts`]).
-pub const CASE_START_PREFIX: &str = "__coil_case_start_";
 /// The exported table of a test run's starts, one word per case.
 pub const CASE_STARTS: &str = "coil_test_starts";
 /// The exported word with the start `main` calls in a test run.
@@ -1474,26 +1479,9 @@ pub const CASE_START: &str = "coil_test_start";
 /// The exported word with the table of coverage counts, in a program with
 /// probes (`compiler::native_mir::coverage`).
 pub const PROBES: &str = "coil_test_probes";
-
-/// In a program compiled with a body per test case
-/// ([`compiler::TEST_CASE_WRAPPER`]): a start per case, numbered as the
-/// case's body (`__zs_test_<n>`, whose number a run selects), as
-/// [`start_body`] makes the program's, that runs the case's body in place
-/// of `main`. `coil test` runs each case as a program of
-/// its own this way, from one module.
-pub fn case_starts(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, startup: &[common::StartupOp]) -> Result<Vec<NativeBody>, String> {
-    let mut cases: Vec<(usize, u32)> = body_ids.iter().filter_map(|(name, &pc)| Some((name.strip_prefix(compiler::TEST_CASE_WRAPPER)?.parse().ok()?, pc))).collect();
-    cases.sort_unstable();
-    cases
-        .into_iter()
-        .map(|(k, pc)| {
-            let mut start = start_body(bodies, body_ids, startup, Some(pc))?;
-            start.name = format!("{CASE_START_PREFIX}{k}");
-            start.mir.name = start.name.clone();
-            Ok(start)
-        })
-        .collect()
-}
+/// The word that points at the counts of a program compiled with
+/// [`AotEntryPoints::cow_report`]: its shares, then the copies of each site.
+pub const COW_COUNTS: &str = "coil_cow_counts";
 
 /// What extern call of `bodies` the runtime would make (`runtime`: a
 /// compiled body calls through [`Lower::runtime_extern_call`]): a call on
@@ -1812,6 +1800,9 @@ struct Plan {
     wait_records: bool,
     /// Count each function's spills and reloads ([`spill_counts`]).
     count_spills: bool,
+    /// Copies and shares are counted ([`COW_COUNTS`]): the sites they are
+    /// counted by.
+    cow_sites: Option<std::cell::RefCell<Vec<NativeSite>>>,
     active_records: bool,
     /// Indices into `bodies` that compile.
     compile: Vec<usize>,
@@ -3214,7 +3205,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
             mir: b.mir.clone(),
         })
         .collect();
-    Plan { embed: false, byte_hooks: false, coil_rt: false, rt_inline: false, wait_records: false, count_spills: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc, defer_rt: false, probes: false, func_cache: None, frame_allocs }
+    Plan { embed: false, byte_hooks: false, coil_rt: false, rt_inline: false, wait_records: false, count_spills: false, cow_sites: None, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc, defer_rt: false, probes: false, func_cache: None, frame_allocs }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -6557,7 +6548,7 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, isa: &dyn c
     if plan.rt_funcs.is_empty() {
         return Ok(());
     }
-    define_fibers(module, plan.probes)
+    define_fibers(module, plan.probes, plan.cow_sites.is_some())
 }
 
 /// The most CLIF instructions of a runtime body a call takes in place
@@ -6716,9 +6707,10 @@ fn inline_bodies(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelif
 /// stack at `sp`. `coil_rt_save(at)` leaves the stack pointer and the
 /// callee-saved registers at `at`, for the tracing collector.
 ///
+/// `cow`: it counts its copies ([`COW_COUNTS`]).
 /// `probes`: the program has coverage probes (`coil test --coverage`), so
 /// `coil_native_probe` counts ([`define_probe`]).
-fn define_fibers<M: Module>(module: &mut M, probes: bool) -> Result<(), String> {
+fn define_fibers<M: Module>(module: &mut M, probes: bool, cow: bool) -> Result<(), String> {
     let windows = module.isa().triple().operating_system == target_lexicon::OperatingSystem::Windows;
     let (start, switch, save): (&[u8], &[u8], &[u8]) = match module.isa().triple().architecture {
         target_lexicon::Architecture::X86_64 if windows => (&FIBER_START_WIN64, &FIBER_SWITCH_WIN64, &SAVE_WIN64),
@@ -6755,6 +6747,13 @@ fn define_fibers<M: Module>(module: &mut M, probes: bool) -> Result<(), String> 
     sig.params.extend([AbiParam::new(types::I64); 2]);
     sig.returns.push(AbiParam::new(types::I64));
     let id = module.declare_function("coil_native_probe", Linkage::Local, &sig).map_err(e)?;
+    if cow {
+        let mut word = cranelift_module::DataDescription::new();
+        word.define_zeroinit(8);
+        word.set_align(8);
+        let data = module.declare_data(COW_COUNTS, Linkage::Export, true, false).map_err(e)?;
+        module.define_data(data, &word).map_err(e)?;
+    }
     match probes {
         true => define_probe(module, id, sig),
         false => module.define_function_bytes(id, 16, trap, &[]).map_err(e),
@@ -7544,6 +7543,8 @@ struct Lower<'a> {
     ctx: cranelift_codegen::ir::Value,
     /// The pinned register holds `ctx`.
     pinned: bool,
+    /// The word [`COW_COUNTS`], in a program that counts its copies.
+    cow_word: Option<cranelift_codegen::ir::GlobalValue>,
     /// A pad's caller's pinned register, put back before it returns (a
     /// body's callers are coil code, which keeps the register itself).
     saved_pin: Option<cranelift_codegen::ir::Value>,
@@ -7593,6 +7594,10 @@ impl<'a> Lower<'a> {
         let fn_entry = module.declare_func_in_func(ids.fn_entry, func);
         let fn_entry_pair = module.declare_func_in_func(ids.fn_entry_pair, func);
         let entry_sig = func.import_signature(entry_signature(module));
+        let cow_word = plan.cow_sites.is_some().then(|| {
+            let id = module.declare_data(COW_COUNTS, Linkage::Export, true, false).expect("declared the same each time");
+            module.declare_data_in_func(id, func)
+        });
         let cow = module.declare_func_in_func(ids.cow, func);
         let cow_field = module.declare_func_in_func(ids.cow_field, func);
         let cow_index = module.declare_func_in_func(ids.cow_index, func);
@@ -7840,6 +7845,7 @@ impl<'a> Lower<'a> {
             blocks: Vec::new(),
             ctx,
             pinned: false,
+            cow_word,
             saved_pin: None,
             bail,
             ret,
@@ -10166,6 +10172,28 @@ impl<'a> Lower<'a> {
         let code = self.b.ins().iconst(types::I64, code as i64);
         let site = self.b.ins().iconst(types::I64, site);
         [code.into(), site.into()]
+    }
+
+    /// With [`COW_COUNTS`]: count a share, or the copy that made `now` of
+    /// the word `was` (none when they are the same).
+    fn count_cow(&mut self, copy: Option<(cranelift_codegen::ir::Value, cranelift_codegen::ir::Value)>) {
+        let Some(word) = self.cow_word else { return };
+        let site = self.site();
+        if site == NO_SITE as i64 {
+            return;
+        }
+        let one = match copy {
+            Some((was, now)) => {
+                let copied = self.b.ins().icmp(IntCC::NotEqual, was, now);
+                self.b.ins().uextend(types::I64, copied)
+            }
+            None => self.b.ins().iconst(types::I64, 1),
+        };
+        let flags = MemFlagsData::trusted();
+        let at = self.b.ins().symbol_value(types::I64, word);
+        let table = self.b.ins().load(types::I64, flags, at, 0);
+        let cell = self.b.ins().iadd_imm_s(table, copy.map_or(0, |_| 8 * (site + 1)));
+        self.b.ins().atomic_rmw(types::I64, flags, AtomicRmwOp::Add, cell, one);
     }
 
     /// The current op's site: its index into `sites`, or [`NO_SITE`] when
@@ -12516,6 +12544,7 @@ impl<'a> Lower<'a> {
             // object (archive 8.2) is never marked: the cold path calls the
             // helper, which hands back a copy of it for the new name.
             MirInst::Cow { dest, src, unique: false, field: None } => {
+                self.count_cow(None);
                 let s = self.get(f, *src);
                 let s = self.coerce(s, types::I64);
                 let flags = MemFlagsData::trusted();
@@ -12651,13 +12680,20 @@ impl<'a> Lower<'a> {
                 let t = MemFlagsData::trusted();
                 let (call_b, done) = (self.b.create_block(), self.b.create_block());
                 let word = self.b.append_block_param(done, types::I64);
+                // For the count: where the field's word is (0: not in place),
+                // and the word before the call.
+                let counted = self.cow_word.map(|_| [self.b.append_block_param(call_b, types::I64), self.b.append_block_param(call_b, types::I64)]);
+                let mut place = None;
                 let tested = match field {
                     Some(i) => {
                         let (fast, slow) = self.field_slot(*src, s, *i, true);
                         self.b.switch_to_block(slow);
-                        self.b.ins().jump(call_b, &[]);
+                        let none = counted.map(|_| self.b.ins().iconst(types::I64, 0));
+                        let args: Vec<_> = none.into_iter().flat_map(|z| [z.into(); 2]).collect();
+                        self.b.ins().jump(call_b, &args);
                         self.b.switch_to_block(fast);
                         let at = self.b.block_params(fast)[0];
+                        place = Some(at);
                         self.b.ins().load(types::I64, t, at, 0)
                     }
                     None => s,
@@ -12690,7 +12726,14 @@ impl<'a> Lower<'a> {
                 };
                 let bits = self.b.ins().uload8(types::I64, t, o, machine::HEADER_FLAGS_OFFSET);
                 let shared = self.b.ins().band_imm_u(bits, i64::from(machine::FLAG_SHARED));
-                self.b.ins().brif(shared, call_b, &[], done, &[s.into()]);
+                let args = match counted {
+                    Some(_) => {
+                        let at = place.unwrap_or_else(|| self.b.ins().iconst(types::I64, 0));
+                        vec![at.into(), tested.into()]
+                    }
+                    None => Vec::new(),
+                };
+                self.b.ins().brif(shared, call_b, &args, done, &[s.into()]);
                 self.b.set_cold_block(call_b);
                 self.b.switch_to_block(call_b);
                 let call = match field {
@@ -12707,6 +12750,20 @@ impl<'a> Lower<'a> {
                 };
                 let w = self.b.inst_results(call)[0];
                 self.bail_on_helper();
+                if let Some([at, was]) = counted {
+                    match field {
+                        Some(_) => {
+                            let (read, next) = (self.b.create_block(), self.b.create_block());
+                            self.b.ins().brif(at, read, &[], next, &[]);
+                            self.b.switch_to_block(read);
+                            let now = self.b.ins().load(types::I64, t, at, 0);
+                            self.count_cow(Some((was, now)));
+                            self.b.ins().jump(next, &[]);
+                            self.b.switch_to_block(next);
+                        }
+                        None => self.count_cow(Some((was, w))),
+                    }
+                }
                 // A moved source: the copy gains the frame's owner and the
                 // source loses it here; the same object keeps it as it is.
                 if self.cow_moved.contains(dest) {
@@ -12769,6 +12826,7 @@ impl<'a> Lower<'a> {
                 let call = self.b.ins().call(self.cow_index, &[cx, a, i]);
                 let w = self.b.inst_results(call)[0];
                 self.bail_on_helper();
+                self.count_cow(Some((elem, w)));
                 self.b.ins().jump(done, &[w.into()]);
                 self.b.switch_to_block(done);
                 let elem = self.b.block_params(done)[0];

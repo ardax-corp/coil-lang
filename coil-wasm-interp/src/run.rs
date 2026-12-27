@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::code::{Code, FC, Op, SIMD, own};
 use crate::memory::{Image, Memory};
@@ -70,6 +71,8 @@ pub struct Instance {
     frames: Vec<Frame>,
     /// What calls and loops of the functions that count may still take.
     pub fuel: u64,
+    /// When the fuel runs out before this time, there is as much again.
+    pub until: Option<(Instant, u64)>,
     /// The most bytes the memory may grow to.
     pub max_bytes: usize,
 }
@@ -84,8 +87,9 @@ struct Frame {
 
 /// The words of the stack: 32 MiB, of which the system gives what is used.
 const STACK_WORDS: usize = 4 << 20;
-/// The depth of calls: an engine's own stack holds about as many.
-const MAX_FRAMES: usize = 1 << 17;
+/// The words of the stack to each call it has room for: another engine's own
+/// stack holds about as many.
+const FRAME_WORDS: usize = 32;
 
 /// A type as a frame word.
 trait Word: Copy {
@@ -116,13 +120,19 @@ impl Instance {
     /// An instance whose memory has room for `room` bytes: it moves when it
     /// grows past them.
     pub fn new(module: Arc<Module>, room: usize) -> Result<Self, String> {
+        Self::with_stack(module, room, STACK_WORDS)
+    }
+
+    /// As [`Self::new`], with a stack of `words` words.
+    pub fn with_stack(module: Arc<Module>, room: usize, words: usize) -> Result<Self, String> {
         Ok(Self {
             memory: module.memory(room)?,
             globals: module.globals.iter().map(|g| g.1).collect(),
             table: module.table.clone(),
-            stack: vec![0; STACK_WORDS],
+            stack: vec![0; words],
             frames: Vec::new(),
             fuel: u64::MAX,
+            until: None,
             max_bytes: module.max_pages.saturating_mul(PAGE),
             module,
         })
@@ -210,7 +220,7 @@ impl Instance {
                     Err(why) => return Err(Trap::Invalid(why.to_string())),
                 };
                 let base: usize = $base;
-                if base + new.words as usize > self.stack.len() || self.frames.len() > MAX_FRAMES {
+                if base + new.words as usize > self.stack.len() || self.frames.len() > self.stack.len() / FRAME_WORDS {
                     return Err(Trap::Stack);
                 }
                 at = base;
@@ -584,7 +594,10 @@ impl Instance {
                     }
                     own::GLOBAL_GET => w!(op.d, self.globals[op.a as usize]),
                     own::GLOBAL_SET => self.globals[op.d as usize] = r!(op.a),
-                    own::FUEL => self.fuel = self.fuel.checked_sub(1).ok_or(Trap::Fuel)?,
+                    own::FUEL => match self.fuel.checked_sub(1) {
+                        Some(left) => self.fuel = left,
+                        None => self.fuel = self.until.filter(|(until, _)| Instant::now() < *until).ok_or(Trap::Fuel)?.1,
+                    },
                     own::HOOK => {
                         let params = unsafe { (*code).params } as usize;
                         let entered = host.enter(&mut self.memory, op.d, &self.stack[at..at + params])?;

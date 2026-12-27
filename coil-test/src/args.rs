@@ -83,8 +83,8 @@ struct TestCli {
     /// Run N files at once (default: available CPUs)
     #[arg(short = 'j', long = "jobs", value_name = "N", value_parser = parse_jobs)]
     jobs: Option<usize>,
-    /// End a case that has run for S seconds, which fails it; with
-    /// --engine mir, end the run (exit 124) (default 600; 0: never)
+    /// End a case that has run for S seconds, which fails it (default 600;
+    /// 0: never)
     #[arg(long, value_name = "S", default_value_t = DEFAULT_CASE_WALL_TIMEOUT)]
     wall_timeout: u64,
     /// Also print passing cases' output (failures always show it)
@@ -117,9 +117,9 @@ struct TestCli {
     #[arg(long)]
     doc_tests_only: bool,
     /// What runs the cases: native code (the default; each case is a
-    /// process), or the MIR interpreter inside this process, which
-    /// is for work on the compiler
-    #[arg(long, value_name = "native|mir", value_parser = Engine::parse)]
+    /// process), or WebAssembly inside this process, which is for work on
+    /// the compiler
+    #[arg(long, value_name = "native|wasm", value_parser = Engine::parse)]
     engine: Option<Engine>,
     /// Name this run's configuration: a file whose header lists it
     /// (`// @xfail NAME #issue`) must fail, and fails the run if it passes;
@@ -161,7 +161,7 @@ struct MutateCli {
     /// Comma-separated subset of boundary, negate, arith, logic, cond, bool, int
     #[arg(long, value_name = "LIST")]
     operators: Option<String>,
-    /// Step budget per case = N x its baseline steps (default 10)
+    /// A case may take N x its baseline time, and 2 seconds (default 10)
     #[arg(
         long,
         value_name = "N",
@@ -169,7 +169,7 @@ struct MutateCli {
         value_parser = parse_timeout_factor
     )]
     timeout_factor: u64,
-    /// Kill a mutant's worker process after S seconds (default 60)
+    /// End a mutant's run after S seconds (default 60)
     #[arg(
         long,
         value_name = "S",
@@ -266,7 +266,7 @@ fn parse_test(args: &[String]) -> Result<Parsed, String> {
             DocTests::On
         },
         wall_timeout: cli.wall_timeout,
-        engine: cli.engine.unwrap_or_else(Engine::host_default),
+        engine: cli.engine.unwrap_or_default(),
         cell: cli.cell,
     })?;
     Ok(Parsed::Run(config, test))
@@ -303,10 +303,9 @@ fn parse_mutate(expanded: &[String], original: &[String]) -> Result<Parsed, Stri
         contract_runs: cli.contract_runs,
         // Mutants are scored against test cases; doc examples are not run.
         doc_tests: DocTests::Off,
-        // The parent kills a mutant's worker after `--wall-timeout`.
+        // For the baseline; a mutant has its own limits.
         wall_timeout: 0,
-        // Only the interpreter charges steps, which the budget counts.
-        engine: Engine::Mir,
+        engine: Engine::default(),
         cell: None,
     })?;
     let forwarded = original.get(2..).unwrap_or(&[]).to_vec();
@@ -393,8 +392,8 @@ fn assemble(parts: RunParts) -> Result<(ReportConfig, Box<TestOptions>), String>
                 per_test_out: parts.per_test_out,
                 project_root: std::env::current_dir().unwrap_or_default(),
             }),
-            // The interpreter is the raw reference unless `-O` says otherwise.
-            opt_level: if parts.engine == Engine::Mir && !parts.opt.is_set() { compiler::OptLevel::None } else { parts.opt.level() },
+            // WebAssembly is the raw reference unless `-O` says otherwise.
+            opt_level: if !cfg!(target_family = "wasm") && parts.engine == Engine::Wasm && !parts.opt.is_set() { compiler::OptLevel::None } else { parts.opt.level() },
             // Coverage needs the full spans, whatever the profile.
             debug_level: if coverage { parts.debug } else { parts.opt.debug_level_or(parts.debug, compiler::BuildProfile::Dev) },
             contracts: parts.opt.contracts_or(compiler::BuildProfile::Dev),

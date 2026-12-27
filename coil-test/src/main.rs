@@ -25,7 +25,7 @@ fn main() {
         let mut argv = vec![raw[0].clone(), MUTATE.to_string()];
         argv.extend_from_slice(&raw[2..]);
         match parse_args(&argv) {
-            Ok(Parsed::Mutate(config, options)) => worker_main(config, &options.test),
+            Ok(Parsed::Mutate(config, options)) => worker_main(config, &options.test, &options.isolation),
             _ => exit(2),
         }
     }

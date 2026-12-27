@@ -2,9 +2,8 @@
 """Differential fuzzing of the Coil compiler and engines.
 
 Generates random programs with `gen.py`, runs each one under several
-configurations (native code at several -O levels, the MIR interpreter, other
-memory strategies, the runtime's self-checks, the count check of the
-rc-check build, an AOT executable) and compares every run with the reference
+configurations (native code at several -O levels, the wasm engine, other
+memory strategies, the runtime's own count check, an AOT executable) and compares every run with the reference
 model's stdout and panic. A disagreement, a compiler crash, a failed count
 check, a leak, a crash of the program or a hang is a finding: it is written
 to the output directory with the program, what was expected and what each
@@ -14,8 +13,7 @@ shows it.
     python3 scripts/fuzz/fuzz.py --coil target/release/coil --seeds 0:200
     python3 scripts/fuzz/fuzz.py --coil target/release/coil --time 600 -j 4
     python3 scripts/fuzz/fuzz.py --coil target/release/coil --replay 1234
-    python3 scripts/fuzz/fuzz.py --coil target/release/coil --configs deep \
-        --rc-check-bin target/rc-check/release/coil-test
+    python3 scripts/fuzz/fuzz.py --coil target/release/coil --configs deep
 
 Exit status 1 when there are findings, so a CI job can run it on a budget.
 """
@@ -51,10 +49,8 @@ class Config:
     """How one configuration runs a program.
 
     `flags` go before the file, `env` is added to the environment. `runner`
-    is "coil" (`coil FILE` on the JIT or `--mir`), "aot" (`coil package`,
-    then the executable) or "rc-check" (the `rc-check` build of `coil-test`
-    on the file: its `main` as one case, with the cycle collector and
-    `Heap::rc_check` at every safepoint). `slow` scales the timeout."""
+    is "coil" (`coil FILE`) or "aot" (`coil package`, then the executable).
+    `slow` scales the timeout."""
 
     def __init__(self, flags=(), env=None, runner="coil", slow=1.0, doc=""):
         self.flags = list(flags)
@@ -65,45 +61,39 @@ class Config:
 
 
 C = Config
+COUNT_CHECK = {"COIL_RT_COUNT_CHECK": "1"}
 CONFIGS = {
     "native-O2": C(doc="the JIT at the default level"),
     "native-O0": C(["-O0"]),
     "native-O3": C(["-O3"]),
     "native-O1": C(["-O1"]),
     "native-noinline": C(["-O2", "--fold-calls", "off", "--auto-par", "off"]),
-    "mir-O0": C(["--mir"]),
-    "mir-O2": C(["--mir", "-O2"]),
+    "wasm-O0": C(["--engine", "wasm"], slow=2),
+    "wasm-O2": C(["--engine", "wasm", "-O2"], slow=2),
     "arena": C(["--memory", "arena"]),
     "gc": C(["--memory", "gc"]),
-    "early-free-check": C(["--early-free", "check"]),
     "aot": C(runner="aot", slow=6, doc="`coil package`, then the executable"),
     # Cheap checkers: one more run each, about what native-O2 costs.
-    "mir-archive": C(["--mir"], env={"COIL_MIR_ARCHIVE_CHECK": "1"},
-                     doc="every body through the MIR archive format, which must give it back equal"),
-    "mir-parked": C(["--mir"], env={"COIL_NO_FIBERS": "1"},
-                    doc="generators and tasks on frames parked on the heap, as on wasm"),
     "clone-budget-0": C(["--clone-budget", "0"], doc="no per-type clones: generic calls take shared bodies"),
     "auto-par-on": C(["--auto-par", "on"], env={"COIL_MAX_WORKER_THREADS": "4"},
                      doc="automatic fork-join on four workers"),
-    # The count check (`--rc-check-bin`): a heap walk per safepoint, cheap on
-    # generated programs (few live objects); the timeout allows for more.
-    "rc-check": C(runner="rc-check", slow=4, doc="native, -O2"),
-    "rc-check-O0": C(["-O", "0"], runner="rc-check", slow=4),
-    "rc-check-mir": C(["--engine", "mir"], runner="rc-check", slow=6),
-    "rc-check-parked": C(["--engine", "mir"], env={"COIL_NO_FIBERS": "1"}, runner="rc-check", slow=6),
-    "rc-check-gc": C(["--engine", "mir", "--memory", "gc"], runner="rc-check", slow=4),
-    "rc-check-arena": C(["--engine", "mir", "--memory", "arena"], runner="rc-check", slow=4),
+    # The runtime's count check: it collects cycles often, and at the end
+    # each live object's count must be in range.
+    "rc-check": C(env=COUNT_CHECK, slow=4, doc="native, -O2"),
+    "rc-check-O0": C(["-O0"], env=COUNT_CHECK, slow=4),
+    "rc-check-wasm": C(["--engine", "wasm"], env=COUNT_CHECK, slow=6),
+    "rc-check-gc": C(["--memory", "gc"], env=COUNT_CHECK, slow=4),
+    "rc-check-arena": C(["--memory", "arena"], env=COUNT_CHECK, slow=4),
 }
 del C
-DEFAULT_CONFIGS = ["native-O2", "native-O0", "native-O3", "mir-O0", "mir-O2", "arena", "gc"]
-CHECK_CONFIGS = ["mir-archive", "mir-parked", "clone-budget-0", "auto-par-on"]
-RC_CHECK_CONFIGS = ["rc-check", "rc-check-O0", "rc-check-mir"]
+DEFAULT_CONFIGS = ["native-O2", "native-O0", "native-O3", "wasm-O0", "wasm-O2", "arena", "gc"]
+CHECK_CONFIGS = ["clone-budget-0", "auto-par-on"]
+RC_CHECK_CONFIGS = ["rc-check", "rc-check-O0", "rc-check-wasm"]
 # `--configs NAME` for a preset.
 PRESETS = {
     "default": DEFAULT_CONFIGS,
     "checks": DEFAULT_CONFIGS + CHECK_CONFIGS,
-    "deep": DEFAULT_CONFIGS + CHECK_CONFIGS + ["native-O1", "native-noinline", "early-free-check"]
-    + RC_CHECK_CONFIGS,
+    "deep": DEFAULT_CONFIGS + CHECK_CONFIGS + ["native-O1", "native-noinline"] + RC_CHECK_CONFIGS,
     "all": list(CONFIGS),
 }
 
@@ -115,7 +105,7 @@ RUN_CHECK_ENV = {"COIL_MIR_VERIFY": "1", "COIL_RC_LEAKS": "1"}
 
 # Paths and switches main() sets; worker processes get them through
 # `fuzz_one`'s arguments, the reducer (same process) through this dict.
-TOOLS = {"rc_check": None, "run_checks": True}
+TOOLS = {"run_checks": True}
 
 LEAK_LINE = re.compile(r"(?m)^coil rc-leaks[^:\n]*: (.*)$")
 RC_CHECK_LINE = re.compile(r"rc-check: (.*)")
@@ -184,8 +174,7 @@ def classify_run(code, out, err, compile_phase):
         return Outcome("timeout", out, err, code)
     m = RC_CHECK_LINE.search(err)
     if m:
-        # The count check failed: a word names a freed object, or a count is
-        # below its owners. Group by what kind of object, not by addresses.
+        # The count check failed: a live object's count is out of range.
         return Outcome("rc-check", out, err, code, re.sub(r"0x[0-9a-f]+|\d+", "N", m.group(1))[:160])
     for pat in ICE_PATTERNS:
         if pat.search(err):
@@ -243,56 +232,9 @@ def run_config(coil, name, src_path, workdir, timeout, grants=()):
             return o
         code, out, err = run_cmd([exe], timeout, cwd=workdir, env=env)
         return classify(code, out, err)
-    if cfg.runner == "rc-check":
-        return run_rc_check(name, cfg, src_path, workdir, t, env, grants)
     code, out, err = run_cmd([coil, "--no-build-cache"] + cfg.flags + grants + [src_path], t,
                              cwd=workdir, env=env)
     return classify(code, out, err)
-
-
-def run_rc_check(name, cfg, src_path, workdir, timeout, env, grants):
-    """The file under the `rc-check` build of `coil-test`: a file without
-    cases runs its `main` as one case. `--json` gives that case's stdout and
-    stderr apart from the harness's own output."""
-    binp = TOOLS["rc_check"]
-    if not binp:
-        raise SystemExit("config %s needs --rc-check-bin (cargo build --release -p coil -p coil-test "
-                         "--features coil-test/rc-check --target-dir target/rc-check)" % name)
-    cmd = [binp, "--json", "--show-output", "-j", "1", "--no-shuffle", "--wall-timeout", str(int(timeout) + 1),
-           "--cell", "rc-check"] + cfg.flags + grants + [src_path]
-    code, out, err = run_cmd(cmd, timeout + 5, cwd=workdir, env=env)
-    if code is None:
-        return Outcome("timeout", "", err, code)
-    case, file_ev = None, None
-    for line in out.splitlines():
-        try:
-            ev = json.loads(line)
-        except ValueError:
-            continue
-        if ev.get("event") == "file":
-            file_ev = ev
-            if ev.get("cases"):
-                case = ev["cases"][0]
-    if case is not None:
-        cout, cerr = case.get("stdout") or "", case.get("stderr") or ""
-        if case.get("timed_out"):
-            return Outcome("timeout", cout, cerr, None)
-        # The harness's own stderr carries a heap check's Rust panic and the
-        # leak report; the case's stderr carries the program's panic.
-        o = classify(0 if case.get("ok") else 1, cout, cerr + "\n" + err)
-        if o.kind == "panic" and not cerr.strip() and case.get("reason"):
-            o.detail = case["reason"][:200]
-            o.stderr += "\n" + case["reason"]
-        return o
-    # No case: a compile error, a harness crash, or a file the cell skipped.
-    msg = ""
-    if file_ev is not None:
-        diags = file_ev.get("diagnostics") or ""
-        msg = (file_ev.get("message") or "") + "\n" + (diags if isinstance(diags, str) else json.dumps(diags))
-    o = classify(code if code < 0 or code >= 128 else 1, out, msg + "\n" + err, compile_phase=True)
-    if o.kind in ("ok", "panic"):
-        o = Outcome("ice", out, msg + "\n" + err, code, "rc-check harness ran no case")
-    return o
 
 
 def expected_kind(exp):
@@ -412,9 +354,6 @@ def main():
     ap.add_argument("--configs", default="default",
                     help="comma list of configs and presets; presets: %s; configs: %s" % (
                         ", ".join(PRESETS), ", ".join(CONFIGS)))
-    ap.add_argument("--rc-check-bin", default=None,
-                    help="the rc-check build of coil-test, for the rc-check* configs (default: "
-                         "target/rc-check/release/coil-test when it exists)")
     ap.add_argument("--no-run-checks", action="store_true",
                     help="run without COIL_MIR_VERIFY=1 and the leak report (COIL_RC_LEAKS=1)")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 2)
@@ -429,16 +368,7 @@ def main():
     for c in configs:
         if c not in CONFIGS:
             ap.error("unknown config %s" % c)
-    rc_bin = a.rc_check_bin
-    if rc_bin is None and os.path.exists("target/rc-check/release/coil-test"):
-        rc_bin = "target/rc-check/release/coil-test"
-    TOOLS["rc_check"] = os.path.abspath(rc_bin) if rc_bin else None
     TOOLS["run_checks"] = not a.no_run_checks
-    need_rc = [c for c in configs if CONFIGS[c].runner == "rc-check"]
-    if need_rc and not TOOLS["rc_check"]:
-        ap.error("%s need --rc-check-bin (cargo build --release -p coil -p coil-test --features coil-test/rc-check "
-                 "--target-dir target/rc-check)" % ", ".join(need_rc))
-
     if a.gen not in GENERATORS:
         ap.error("unknown generator %s" % a.gen)
     g = generator(a.gen)

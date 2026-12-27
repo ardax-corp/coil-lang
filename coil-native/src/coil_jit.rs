@@ -57,6 +57,9 @@ pub struct CoilJit {
     cases: Option<(&'static [usize], *mut usize)>,
     /// The word with the table coverage probes count in ([`crate::PROBES`]).
     probes: Option<*mut usize>,
+    /// The word with the table of copies and shares ([`crate::COW_COUNTS`]),
+    /// and where each site it counts by is (`path:line:col`).
+    cow: Option<(*mut usize, Vec<String>)>,
 }
 
 // SAFETY: `cases` and `probes` point into the module's data, which `module` keeps.
@@ -114,6 +117,17 @@ impl CoilJit {
         // SAFETY: the word is the module's, writable, and nothing runs yet.
         unsafe { word.write(table as usize) };
         true
+    }
+
+    /// Count the program's copies from now on, and where they are made. The
+    /// counts: the shares, then the copies of each site. `None` when it was
+    /// not compiled to count them ([`AotEntryPoints::cow_report`]).
+    pub fn count_copies(&mut self) -> Option<(&'static [std::sync::atomic::AtomicU64], Vec<String>)> {
+        let (word, sites) = self.cow.take()?;
+        let counts: &'static [std::sync::atomic::AtomicU64] = Box::leak((0..=sites.len()).map(|_| Default::default()).collect());
+        // SAFETY: the word is the module's, writable, and nothing runs yet.
+        unsafe { word.write(counts.as_ptr() as usize) };
+        Some((counts, sites))
     }
 
     /// Take the code's debug info back from a debugger.
@@ -397,6 +411,8 @@ struct Built {
     /// The program's functions and lines, for a debugger, when `entry` has
     /// its debug info.
     debug: Option<dwarf::DebugImage>,
+    /// The sites a program that counts its copies names.
+    cow_sites: Option<Vec<machine::native::NativeSite>>,
 }
 
 /// Compile `bodies` for `isa` ([`jit_coil`]).
@@ -429,13 +445,14 @@ fn build(isa: Arc<dyn TargetIsa>, bodies: &[NativeBody], body_ids: &StdHashMap<S
             rec.define_function_bytes(func.id, func.align, &func.bytes, &func.relocs).map_err(|e| format!("cranelift: {e:?}"))?;
         }
         let host_calls: Vec<(u16, String)> = plan.rt_host_calls.take().into_iter().collect();
+        let cow_sites = plan.cow_sites.take().map(std::cell::RefCell::into_inner);
         let Recording { funcs, data, .. } = rec;
         // A debugger reads it as ELF, on the platforms whose objects are.
         let debug = match entry.debug.as_ref().filter(|_| isa.triple().binary_format == target_lexicon::BinaryFormat::Elf) {
             Some(debug) => dwarf::debug_image(&crate::debug_funcs(bodies, &ids, debug), debug, isa.create_systemv_cie())?,
             None => None,
         };
-        return Ok(Built { module, symbols, reserve, funcs, data, compiled, refused, host_calls, debug });
+        return Ok(Built { module, symbols, reserve, funcs, data, compiled, refused, host_calls, debug, cow_sites });
     }
 }
 
@@ -463,10 +480,14 @@ pub fn jit_coil(
 ) -> Result<CoilJit, String> {
     let built = build(jit_isa()?, bodies, body_ids, statics, all_linked, package, entry, cache)?;
     let image = keep_image.then(|| encode(&built, opened)).flatten();
-    let Built { mut module, symbols, compiled, refused, host_calls, debug, .. } = built;
+    let Built { mut module, symbols, compiled, refused, host_calls, debug, cow_sites, .. } = built;
     let unopened = bind_externs(&module, &symbols, opened, bind);
     module.finalize_definitions().map_err(|e| e.to_string())?;
     let mut jit = finish(module, compiled, refused, host_calls, &symbols, debug)?;
+    jit.cow = jit.symbols.get(crate::COW_COUNTS).zip(cow_sites).map(|(&word, sites)| {
+        let at = |site| entry.report_debug.as_ref().and_then(|debug| machine::native_site_report(debug, site).loc);
+        (word as *mut usize, sites.into_iter().map(|site| at(site).unwrap_or_default()).collect())
+    });
     jit.image = image;
     jit.unopened = unopened;
     Ok(jit)
@@ -577,13 +598,16 @@ fn finish(module: JITModule, compiled: Vec<String>, refused: Vec<(String, String
         (Some((table, n)), Some((word, _))) => Some((unsafe { std::slice::from_raw_parts(table as *const usize, n / 8) }, word as *mut usize)),
         _ => None,
     };
+    if let Some((word, _)) = data(crate::COW_COUNTS) {
+        symbols.insert(crate::COW_COUNTS.to_string(), word as usize);
+    }
     let probes = data(crate::PROBES).map(|(word, _)| word as *mut usize);
     let unbound = std::mem::take(&mut symbols_of.lock().unwrap_or_else(|e| e.into_inner()).unbound).into_iter().collect();
     let debug = match debug {
         Some(debug) => Some(crate::gdb_jit::register(debug.object(|f| module.get_finalized_function(FuncId::from_u32(f)) as u64)?)),
         None => None,
     };
-    Ok(CoilJit { compiled, refused, host_calls, unbound, unopened: Vec::new(), image: None, debug: Mutex::new(debug), module: Code::keep(module), symbols, cases, probes })
+    Ok(CoilJit { compiled, refused, host_calls, unbound, unopened: Vec::new(), image: None, debug: Mutex::new(debug), module: Code::keep(module), symbols, cases, probes, cow: None })
 }
 
 /// What a [`CoilJit::image`] starts with, and its layout's version: a reader

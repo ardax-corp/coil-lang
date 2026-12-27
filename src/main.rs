@@ -3,13 +3,10 @@ use std::path::Path;
 use std::process::exit;
 
 use coil_cli::{
-    LoadErr, dispatch_helper, dispatch_helper_as, execute_archived_program,
-    load_archive_bytes, try_load_archive,
+    LoadErr, dispatch_helper, dispatch_helper_as, load_archive_bytes, try_load_archive,
 };
-use coil_host::{
-    ExecutePipelineArgs, bind_cli_roots, execute_pipeline,
-    ffi_entry_path, pipeline_dload_gate,
-};
+use coil_args::RunEngine;
+use coil_host::{bind_cli_roots, engine};
 use common::{ARCHIVE_VERSION, ProgramDebug, format_archive_version};
 use compiler::{CompileStep, Pipeline};
 use reporting::progress::{ClearingWriter, Progress};
@@ -97,15 +94,6 @@ fn resolve_entry_filename(filename: &str) -> Result<String, String> {
     } else {
         Ok(filename.to_string())
     }
-}
-
-/// `env::args()` for the program `coil` runs: its path, then the arguments
-/// after `--`. coil's own argv (flags, `--root`, …) stays invisible to it.
-fn set_program_args(program: &str, args: &[String]) {
-    let argv = std::iter::once(program.to_string())
-        .chain(args.iter().cloned())
-        .collect();
-    machine::env::set_program_args(argv);
 }
 
 fn print_opt_stats(text: bool, json: bool) {
@@ -247,7 +235,7 @@ fn cache_options(cli: &CliArgs) -> Option<String> {
             cli.debug_level,
             cli.contracts,
             cli.fold_calls,
-            cli.early_free.map(compiler::EarlyFree::compiles),
+            cli.early_free,
             cli.auto_par,
             &cli.memory,
             &cli.host_grants,
@@ -398,98 +386,47 @@ fn maybe_warn_stale_default_out(pipeline: &mut Pipeline, entry: &str, debug: &Pr
     }
 }
 
-/// `coil FILE` on the interpreter (`--mir`, `--cow-report`, `--early-free
-/// check`), and every run of a wasm build.
-fn cmd_build_and_run(pipeline: &mut Pipeline, filename: &str, opt_stats: bool, opt_stats_json: bool) {
+/// `coil FILE` on WebAssembly (`--engine wasm`, and every run of a wasm
+/// build), with `argv`: its path, then its arguments.
+fn run_source_on_wasm(pipeline: &mut Pipeline, filename: &str, argv: Vec<String>, opt_level: compiler::OptLevel, opt_stats: bool, opt_stats_json: bool) -> ! {
     pipeline.set_runs_mir();
-    if RAW_MIR.load(std::sync::atomic::Ordering::Relaxed) {
-        compiler::native_mir::start_raw_capture();
-    } else {
-        compiler::native_mir::start_native_capture();
+    // `-O 0` is MIR as lowered; above it, what native code compiles.
+    match opt_level {
+        compiler::OptLevel::None => compiler::native_mir::start_raw_capture(),
+        _ => compiler::native_mir::start_native_capture(),
     }
     let compiled = pipeline.compile_src_from_file(filename);
     end_compile_progress();
-    let constants = match compiled {
-        Ok(ok) => ok,
-        Err(_) => {
-            let _ = pipeline.finish_reporting();
-            exit(1);
-        }
+    let Ok(constants) = compiled else {
+        let _ = pipeline.finish_reporting();
+        exit(1);
     };
     print_opt_stats(opt_stats, opt_stats_json);
     let bodies = compiler::native_mir::take_native_capture();
-    if let Err(why) = compiler::native_mir::archive::validate_memory_hooks(&bodies, pipeline.memory()) {
-        fail_and_exit(pipeline, ErrorCode::IoError, format!("cannot install compiled code ({why})"));
-    }
-    let strings = pipeline.strings().to_vec();
-    let static_slots = pipeline.static_slot_count();
-    // Staleness reads every source path, whatever `-g` drops from the run.
-    let full = pipeline.program_debug_full();
-    let debug = full.clone().with_level(pipeline.debug_level());
-
-    if let Err(e) = pipeline.finish_reporting() {
-        pipeline.emit_spanless_warning(
-            ErrorCode::IoError,
-            format!("failed to flush diagnostics: {e}"),
-        );
-        let _ = pipeline.finish_reporting();
-    }
-
-    maybe_warn_stale_default_out(pipeline, filename, &full);
-    install_bodies(bodies, &body_ids(&full), pipeline.registered_strategy().is_some());
-    let entry = ffi_entry_path(Path::new(filename));
-    let panicked = execute_pipeline(ExecutePipelineArgs {
-        pipeline,
-        constants: &constants,
-        strings: &strings,
-        static_slots,
-        debug,
-        entry: Some(entry.as_path()),
-    });
-    if panicked {
-        exit(1);
-    }
+    let program = program_archive(pipeline, constants, &bodies);
+    maybe_warn_stale_default_out(pipeline, filename, &pipeline.program_debug_full());
+    run_on_wasm(pipeline, &program, argv)
 }
 
-/// `coil FILE --mir -O 0`: capture MIR with no MIR pass run on it.
-static RAW_MIR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// `--mir`, `--cow-report` or `--early-free check`: a wasm build compiles
-/// nothing.
-static RUN_ON_MIR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Hand `bodies` to the interpreter for the coming run. A wasm build runs
-/// `coil-wasm`'s code where the host loads it and interprets the rest.
-fn install_bodies(bodies: Vec<compiler::native_mir::NativeBody>, pcs: &std::collections::HashMap<String, u32>, _custom_strategy: bool) {
-    #[cfg(target_family = "wasm")]
-    if !RUN_ON_MIR.load(std::sync::atomic::Ordering::Relaxed)
-        && let Some((entries, sites)) = coil_wasm::loader::compile(&bodies, pcs, _custom_strategy)
-    {
-        let program = coil_mir_interp::prepare_mixed(bodies, pcs, &entries, sites);
-        // A body the interpreter refuses runs compiled, if it is.
-        let mut complete = true;
-        for (name, why) in program.refused.iter().filter(|(name, _)| pcs.get(name).is_none_or(|pc| !entries.contains_key(pc))) {
-            eprintln!("error: `{name}` cannot run: {why}");
-            complete = false;
+/// Run `program` in the engine with `argv`: the process ends with its
+/// status.
+fn run_on_wasm(pipeline: &mut Pipeline, program: &common::ArchivedProgram, argv: Vec<String>) -> ! {
+    if let Err(e) = pipeline.finish_reporting() {
+        eprintln!("warning: failed to flush diagnostics: {e}");
+    }
+    let ended = engine::compile(program).and_then(|p| engine::Runner::new(p, false)).and_then(|r| r.run(None, argv, None, None));
+    match ended {
+        Ok(ended) => {
+            if let Some(why) = ended.fault {
+                eprintln!("error: {why}");
+            }
+            exit(ended.status)
         }
-        // SAFETY: the compiler binds the reserved memory entries before capture.
-        let code = unsafe { program.into_code(complete) };
-        machine::native::install_shared_for_next_run(std::sync::Arc::new(code));
-        return;
+        Err(why) => {
+            eprintln!("error: this program does not run on WebAssembly: {why}");
+            exit(1)
+        }
     }
-    // The strategy's hooks run compiled under the interpreter too.
-    #[cfg(not(target_family = "wasm"))]
-    let strategy = coil_native::strategy_entries(&bodies);
-    #[allow(unused_mut)]
-    let mut program = coil_mir_interp::prepare(bodies, pcs);
-    #[cfg(not(target_family = "wasm"))]
-    program.entries.extend(strategy);
-    for (name, why) in &program.refused {
-        eprintln!("error: `{name}` cannot run: {why}");
-    }
-    let complete = program.refused.is_empty();
-    // SAFETY: compiler-bound hooks, with process-lived JIT entries on native hosts.
-    let code = unsafe { program.into_code(complete) };
-    machine::native::install_shared_for_next_run(std::sync::Arc::new(code));
 }
 
 /// Function name to body entry.
@@ -519,9 +456,9 @@ fn cmd_compile(
     }
 }
 
-/// `coil run ARCHIVE`; `coil_argv`: on the runtime written in Coil,
-/// with that `argv`, keeping its code with `code_cache`.
-fn cmd_run(pipeline: &mut Pipeline, archive: &str, coil_argv: Option<Vec<String>>, code_cache: bool) {
+/// `coil run ARCHIVE` with `argv` on `engine`, keeping its native code with
+/// `code_cache`.
+fn cmd_run(pipeline: &mut Pipeline, archive: &str, argv: Vec<String>, engine: RunEngine, code_cache: bool) {
     if common::ext::is_source_path(Path::new(archive)) {
         fail_and_exit(
             pipeline,
@@ -569,36 +506,30 @@ fn cmd_run(pipeline: &mut Pipeline, archive: &str, coil_argv: Option<Vec<String>
         let _ = pipeline.finish_reporting();
     }
 
+    if engine == RunEngine::Wasm {
+        let program = std::fs::read(archive).map_err(|e| e.to_string()).and_then(|bytes| common::decode_archived_program(&bytes).map_err(|_| "it changed while it was read".to_string()));
+        match program {
+            Ok(program) => run_on_wasm(pipeline, &program, argv),
+            Err(why) => fail_and_exit(pipeline, ErrorCode::IoError, format!("cannot read archive `{archive}`: {why}")),
+        }
+    }
+    #[cfg(target_family = "wasm")]
+    let _ = code_cache;
+    #[cfg(not(target_family = "wasm"))]
+    run_archive_natively(pipeline, archive, &loaded, &argv, code_cache)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn run_archive_natively(pipeline: &mut Pipeline, archive: &str, loaded: &coil_cli::LoadedArchive, argv: &[String], code_cache: bool) -> ! {
     let decoded = compiler::native_mir::archive::decode_executable(&loaded.native_mir, loaded.memory).unwrap_or_else(|e| {
         eprintln!("error: `{archive}`: {e}");
         exit(1);
     });
-    #[cfg(not(target_family = "wasm"))]
-    if let Some(argv) = coil_argv {
-        let key = code_cache.then(|| std::fs::read(archive).ok().and_then(|bytes| code_cache::key(&bytes))).flatten();
-        if let Some(key) = &key {
-            package_app::jit::run_cached(pipeline, archive, key, &argv, &[]);
-        }
-        package_app::jit::run_archive(pipeline, archive, &loaded, decoded.0, decoded.1, &argv, key);
+    let key = code_cache.then(|| std::fs::read(archive).ok().and_then(|bytes| code_cache::key(&bytes))).flatten();
+    if let Some(key) = &key {
+        package_app::jit::run_cached(pipeline, archive, key, argv, &[]);
     }
-    #[cfg(target_family = "wasm")]
-    let _ = (coil_argv, code_cache);
-    let custom_strategy = loaded.strategy_type.strip_prefix("mem::") != Some(loaded.memory.type_name());
-    install_bodies(decoded.0, &decoded.1, custom_strategy);
-
-    // Weak base_dir: archive parent, for relative FFI dload paths.
-    // Allow flags are compile-time only; the artifact is the grant.
-    let entry = Path::new(archive);
-    if execute_archived_program(
-        &loaded,
-        Some(entry),
-        pipeline.ffi_search_path_bufs(),
-        Some(pipeline_dload_gate(pipeline)),
-        machine::standard_host_natives(),
-        Some(machine::FFI_HOOK),
-    ) {
-        exit(1);
-    }
+    package_app::jit::run_archive(pipeline, archive, loaded, decoded.0, decoded.1, argv, key)
 }
 
 fn cmd_natives_dump(pipeline: &mut Pipeline, exe: Option<&str>, natives: &[FfiNative], tsv: bool) {
@@ -695,18 +626,6 @@ fn run_dissect_in_process() -> ! {
     exit(0)
 }
 
-/// Whether `coil FILE` and `coil run` run the program on the runtime written
-/// in Coil: always, but for the flags that need the interpreter (`--mir`,
-/// `--cow-report` and `--early-free check`).
-#[cfg(not(target_family = "wasm"))]
-fn runs_on_coil(cli: &CliArgs) -> bool {
-    matches!(cli.command, Command::BuildAndRun { .. } | Command::Run { .. }) && !interprets(cli)
-}
-
-fn interprets(cli: &CliArgs) -> bool {
-    cli.mir || cli.cow_report || cli.early_free == Some(compiler::EarlyFree::Check)
-}
-
 fn main() {
     comptime::install();
     #[cfg(not(target_family = "wasm"))]
@@ -764,9 +683,11 @@ fn main() {
     };
 
     let cache_options = cache_options(&cli);
-    #[cfg(not(target_family = "wasm"))]
-    let on_coil = runs_on_coil(&cli);
-    let on_mir = interprets(&cli);
+    // The program is WebAssembly's from its compile on.
+    let mut host_grants = cli.host_grants.clone();
+    if matches!(cli.command, Command::BuildAndRun { .. }) && cli.engine == RunEngine::Wasm {
+        host_grants.target = Some(engine::TRIPLE.to_string());
+    }
     match cli.command {
         #[cfg(not(target_family = "wasm"))]
         Command::Test => dispatch_helper("test"),
@@ -791,7 +712,7 @@ fn main() {
                 if compiles && format == ReportFormat::Pretty { Box::new(build_cache::Reported(writer)) } else { writer };
             let mut pipeline = Pipeline::with_reporter(config, writer);
             wire_compile_progress(&mut pipeline);
-            pipeline.set_host_grants(cli.host_grants.clone());
+            pipeline.set_host_grants(host_grants);
             bind_cli_roots(&mut pipeline, cli.module_roots.clone());
             if cli.include_tests {
                 pipeline.set_include_tests(true);
@@ -808,15 +729,10 @@ fn main() {
             if let Some(on) = cli.fold_calls {
                 pipeline.set_call_fold(on);
             }
-            if let Some(mode) = cli.early_free {
-                pipeline.set_early_free(mode.compiles());
-                if mode == compiler::EarlyFree::Check {
-                    machine::set_early_free_mode(machine::EarlyFreeMode::Check);
-                }
-            }
-            if cli.cow_report {
-                // SAFETY: set before any thread starts.
-                unsafe { std::env::set_var("COIL_COW_REPORT", "1") };
+            #[cfg(not(target_family = "wasm"))]
+            package_app::jit::COW_REPORT.store(cli.cow_report, std::sync::atomic::Ordering::Relaxed);
+            if let Some(on) = cli.early_free {
+                pipeline.set_early_free(on);
             }
             if let Some(on) = cli.auto_par {
                 pipeline.set_auto_par(on);
@@ -833,9 +749,15 @@ fn main() {
                         Ok(f) => f,
                         Err(msg) => fail_and_exit(&mut pipeline, ErrorCode::MissingInputFile, msg),
                     };
+                    let argv: Vec<String> = std::iter::once(filename.clone()).chain(cli.program_args.iter().cloned()).collect();
+                    if cli.engine == RunEngine::Wasm {
+                        if cli.cow_report {
+                            fail_and_exit(&mut pipeline, ErrorCode::InvalidCliFlags, "`--cow-report` counts the copies native code makes: leave out `--engine wasm`");
+                        }
+                        run_source_on_wasm(&mut pipeline, &filename, argv, cli.opt_level, cli.opt_stats, cli.opt_stats_json);
+                    }
                     #[cfg(not(target_family = "wasm"))]
-                    if on_coil {
-                        let argv: Vec<String> = std::iter::once(filename.clone()).chain(cli.program_args.iter().cloned()).collect();
+                    {
                         let cache = BuildCache::new(cache_options.as_deref(), &filename);
                         // A build cache hit with its module in the code cache
                         // runs with nothing compiled.
@@ -852,12 +774,6 @@ fn main() {
                         };
                         package_app::jit::run_source(&mut pipeline, &filename, &argv, cache.is_some().then_some(&store as &dyn Fn(&Pipeline, &[u8])), cli.build_cache, (cli.opt_stats, cli.opt_stats_json));
                     }
-                    set_program_args(&filename, &cli.program_args);
-                    RUN_ON_MIR.store(on_mir, std::sync::atomic::Ordering::Relaxed);
-                    // Only `-O 0` is raw: above it the interpreter runs what
-                    // native code compiles.
-                    RAW_MIR.store(cli.mir && cli.opt_level == compiler::OptLevel::None, std::sync::atomic::Ordering::Relaxed);
-                    cmd_build_and_run(&mut pipeline, &filename, cli.opt_stats, cli.opt_stats_json);
                 }
                 Command::Compile { filename, output } => {
                     let filename = match resolve_entry_filename(&filename) {
@@ -875,13 +791,10 @@ fn main() {
                     );
                 }
                 Command::Run { archive } => {
-                    RUN_ON_MIR.store(on_mir, std::sync::atomic::Ordering::Relaxed);
-                    set_program_args(&archive, &cli.program_args);
                     #[cfg(not(target_family = "wasm"))]
                     let _ = package_app::jit::TEST.set(cli.test.clone());
-                    #[cfg(target_family = "wasm")]
-                    let on_coil = false;
-                    cmd_run(&mut pipeline, &archive, on_coil.then(|| std::iter::once(archive.clone()).chain(cli.program_args.iter().cloned()).collect()), cli.build_cache);
+                    let argv = std::iter::once(archive.clone()).chain(cli.program_args.iter().cloned()).collect();
+                    cmd_run(&mut pipeline, &archive, argv, cli.engine, cli.build_cache);
                 }
                 Command::Package {
                     filename,

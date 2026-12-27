@@ -157,6 +157,7 @@ pub(crate) fn aot_inputs(pipeline: &Pipeline, bodies: &[compiler::native_mir::Na
         constants: program.constants.clone(),
         // `-O size` keeps every call; `-O 0` and `-O 1` keep code as written.
         inline_runtime: matches!(pipeline.opt_level(), compiler::OptLevel::Standard | compiler::OptLevel::Aggressive),
+        cow_report: false,
         report_debug: Some({
             // What `-g` keeps (`-g0` nothing: a panic names no place and
             // no function). The native start is a

@@ -36,7 +36,7 @@ fn options(root: &Path, fail_fast: bool) -> TestOptions {
         wall_timeout: None,
         // Native code runs each case with the `coil` beside this binary,
         // which a unit test has none of.
-        engine: Engine::Mir,
+        engine: Engine::Wasm,
         cell: None,
     }
 }
@@ -72,8 +72,6 @@ fn needs_header_names_platform_features() {
     assert_eq!(missing_platform_feature("// @needs sockets symlinks\n// @needs ffi processes\nfn main() {}\n", Engine::Native), Ok(()));
     assert_eq!(missing_platform_feature("// @needs unix\nfn main() {}\n", Engine::Native).is_ok(), cfg!(unix));
     assert_eq!(missing_platform_feature("// @needs wasm\nfn main() {}\n", Engine::Native).is_ok(), cfg!(target_family = "wasm"));
-    let rust = "// @needs rust-runtime\nfn main() {}\n";
-    assert!(missing_platform_feature(rust, Engine::Mir).is_ok() && missing_platform_feature(rust, Engine::Native).is_err());
     let err = missing_platform_feature("// @needs gpu\nfn main() {}\n", Engine::Native).unwrap_err();
     assert!(err.starts_with("unknown `// @needs` feature `gpu`"), "{err}");
 }
@@ -231,97 +229,6 @@ fn every_case_gets_fresh_static_init() {
     let SuiteResult { passed, failed, .. } =
         run_test_suite(ReportConfig::default(), &opts).expect("suite runs");
     assert_eq!((passed, failed), (8, 0));
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// A case that spawns a thread joins it on the same reactor its job runs on.
-#[test]
-fn cases_can_spawn_threads_on_the_harness_reactor() {
-    let root = unique_tmp("spawn_in_case");
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(
-        root.join("spawn.coil"),
-        r#"
-use thread::{join, spawn, ThreadError};
-fn work() -> int {
-    return 41 + 1;
-}
-fn spawned() -> Result<int, ThreadError> {
-    let t = spawn(work)?;
-    return Result::Ok(join(t)?);
-}
-test("spawn and join") {
-    let v = match spawned() {
-        Result::Ok(v) => v,
-        Result::Err(_) => -1,
-    };
-    if !(v == 42) { raise "assertion failed"; }
-}
-"#,
-    )
-    .unwrap();
-    for jobs in [1, 2] {
-        let opts = TestOptions {
-            jobs,
-            ..options(&root, false)
-        };
-        let r = run_test_suite(ReportConfig::default(), &opts).expect("suite runs");
-        assert_eq!((r.passed, r.failed), (1, 0), "jobs={jobs}");
-    }
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// A case on a pool worker queues the thread it spawns on that worker's own
-/// deque. When every worker (and the runner thread, helping between files)
-/// then blocks in a host wait for its own thread, nothing runs the threads:
-/// the suite wedged (the GC-stress CI cells past their 60-minute limit,
-/// 2026-10-27/28). A host wait must run queued jobs off its stack instead.
-#[test]
-fn cases_blocking_on_their_own_spawned_threads_do_not_wedge_the_pool() {
-    let root = unique_tmp("recv_own_thread");
-    std::fs::create_dir_all(&root).unwrap();
-    // The busy loop lines the cases up: every executor is inside a case
-    // before any of them spawns, so no idle worker steals a sender early.
-    let program = r#"
-use thread::{spawn, join, send, recv, channel};
-fn produce(Sender tx) -> int {
-    let _ = send(tx, 5);
-    return 0;
-}
-fn busy(int n) -> int {
-    let i = 0;
-    let acc = 0;
-    while i < n {
-        acc = (acc + i) % 1000003;
-        i = i + 1;
-    }
-    return acc;
-}
-test("recv before join") {
-    let _ = busy(3000000);
-    let (tx, rx) = channel()?;
-    let worker = spawn(produce, tx)?;
-    let v = recv(rx)?;
-    let _ = join(worker)?;
-    if !(v == 5) { raise "assertion failed"; }
-}
-"#;
-    for i in 0..6 {
-        std::fs::write(root.join(format!("recv{i}.coil")), program).unwrap();
-    }
-    let opts = TestOptions {
-        jobs: 2,
-        ..options(&root, false)
-    };
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let r = run_test_suite(ReportConfig::default(), &opts).expect("suite runs");
-        let _ = tx.send((r.passed, r.failed));
-    });
-    match rx.recv_timeout(std::time::Duration::from_secs(120)) {
-        Ok(counts) => assert_eq!(counts, (6, 0)),
-        Err(_) => panic!("the suite wedged: every executor blocked in `recv` with its sender queued on its own deque"),
-    }
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -610,21 +517,17 @@ fn a_source_outside_the_test_root_runs_only_its_contract_tests() {
     .unwrap();
     let mut opts = options(&tests, false);
     opts.contract_runs = 10;
-    let reactor = Reactor::new(1);
     let names = |compiled: Compiled| match compiled {
         Compiled::Ready(p) => p.cases.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
         Compiled::Nothing => Vec::new(),
         Compiled::Decided(ok, m) => panic!("decided {ok} {m:?}"),
-        #[cfg(not(target_family = "wasm"))]
-        Compiled::Coil(_) => panic!("not on the Coil runtime"),
     };
-    let compiled = compile_test_file(&ReportConfig::default(), &opts, &reactor, &file, None, &[], None);
+    let compiled = compile_test_file(&ReportConfig::default(), &opts, &file, None, &[], None);
     assert_eq!(names(compiled), ["contract: twice"]);
     // Without contract tests there is nothing to run there.
     opts.contract_runs = 0;
-    let compiled = compile_test_file(&ReportConfig::default(), &opts, &reactor, &file, None, &[], None);
+    let compiled = compile_test_file(&ReportConfig::default(), &opts, &file, None, &[], None);
     assert!(names(compiled).is_empty());
-    reactor.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
 

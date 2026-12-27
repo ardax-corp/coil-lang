@@ -1,6 +1,6 @@
 //! `coil package`: the executable carries the runtime written
 //! in Coil (`compiler/src/prelude/rt.coil`) and nothing of `machine`. Each program
-//! here must behave as the interpreter runs it.
+//! here must behave as the wasm engine runs it.
 #![cfg(any(target_os = "linux", target_os = "macos", all(windows, target_env = "gnu")))]
 
 use std::path::{Path, PathBuf};

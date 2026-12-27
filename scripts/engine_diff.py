@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Compare every level and engine against the raw reference, program by program.
 
-    scripts/mir_diff.py [--bin DIR] [--root DIR ...] [--levels 0,1,2,3,s,g] [PATH ...]
+    scripts/engine_diff.py [--bin DIR] [--root DIR ...] [--levels 0,1,2,3,s,g] [PATH ...]
 
-`coil FILE --mir` runs MIR as lowered at `-O 0` (docs/internals/mir-interp.md).
+`coil FILE --engine wasm` runs MIR as lowered at `-O 0`
+(docs/internals/wasm-interp.md).
 Each `.coil` with a `main` under PATH (default: examples) runs that way, then
-at each level on the interpreter and as native code. Timings in the
+at each level on the wasm engine and as native code. Timings in the
 output (`1234 ns`) are masked. A difference in stdout or exit status from the
-reference on the interpreter is a MIR or HIR pass's; on native code alone, at a level
-where the interpreter agrees, the backend's; on every engine at once it may be a
+reference on the wasm engine is a MIR or HIR pass's; on native code alone, at a level
+where the wasm engine agrees, the backend's; on every engine at once it may be a
 program whose output is not deterministic. Exits 1 when any program differs.
 """
 
@@ -20,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 TIMING = re.compile(rb"\d+(\.\d+)? ?(ns|us|ms|s)\b")
-ENGINES = {"mir": ["--mir"], "jit": []}
+ENGINES = {"wasm": ["--engine", "wasm"], "jit": []}
 
 
 def run(bin_dir, roots, path, flags, timeout):
@@ -35,7 +36,7 @@ def run(bin_dir, roots, path, flags, timeout):
 
 
 def compare(args, path):
-    raw = run(args.bin, args.root, path, ["--mir", "-O", "0"], args.timeout)
+    raw = run(args.bin, args.root, path, ["--engine", "wasm", "-O", "0"], args.timeout)
     if raw[0] == "timeout":
         return (path, "skipped", ["raw run timed out"])
     if b"" == raw[1] and raw[0] not in (0, 1):
@@ -43,7 +44,7 @@ def compare(args, path):
     out = []
     for level in args.levels.split(","):
         for name, flags in ENGINES.items():
-            if name == "mir" and level == "0":
+            if name == "wasm" and level == "0":
                 continue
             got = run(args.bin, args.root, path, flags + ["-O", level], args.timeout)
             if got != raw:

@@ -11,7 +11,7 @@ fn coil_bin() -> String {
     std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)")
 }
 
-fn run(name: &str, src: &str, mir: bool) -> Output {
+fn run(name: &str, src: &str, wasm: bool) -> Output {
     let dir = std::env::temp_dir().join(format!("coil-nesting-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let file = dir.join(format!("{name}.coil"));
@@ -21,8 +21,8 @@ fn run(name: &str, src: &str, mir: bool) -> Output {
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
-    if mir {
-        cmd.arg("--mir");
+    if wasm {
+        cmd.args(["--engine", "wasm"]);
     }
     cmd.output().expect("spawn coil")
 }
@@ -87,10 +87,10 @@ fn program() -> (String, String) {
     (src, expected)
 }
 
-fn check(mir: bool) {
+fn check(wasm: bool) {
     let (src, expected) = program();
-    let name = if mir { "mir" } else { "native" };
-    let out = run(name, &src, mir);
+    let name = if wasm { "wasm" } else { "native" };
+    let out = run(name, &src, wasm);
     assert!(
         out.status.success(),
         "{name}: exit {:?}\nstderr:\n{}",
@@ -106,7 +106,7 @@ fn deep_nesting_runs_natively() {
 }
 
 #[test]
-fn deep_nesting_runs_on_the_mir_interpreter() {
+fn deep_nesting_runs_on_the_wasm_engine() {
     check(true);
 }
 
@@ -166,9 +166,9 @@ fn deeply_nested_values_compile() {
         nest(depth, "a", |s, _| format!("({s},)")),
         nest(depth, "a", |s, _| format!("{{x: {s}}}")),
     );
-    for mir in [false, true] {
-        let out = run(if mir { "values_mir" } else { "values" }, &src, mir);
-        assert!(out.status.success(), "mir={mir}: {}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n399\ntrue\n1\n", "mir={mir}");
+    for wasm in [false, true] {
+        let out = run(if wasm { "values_mir" } else { "values" }, &src, wasm);
+        assert!(out.status.success(), "wasm={wasm}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n399\ntrue\n1\n", "wasm={wasm}");
     }
 }

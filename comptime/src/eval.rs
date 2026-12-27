@@ -61,6 +61,7 @@ impl Program {
             structs: &[],
             c: None,
             threads: false,
+            stack: Default::default(),
         })?;
         let inside = built.inside.ok_or("the module has no functions to call")?;
         let mut module = Module::read(built.module)?;

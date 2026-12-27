@@ -313,6 +313,11 @@ impl Module {
         }
     }
 
+    /// Watch every function; before anything ran.
+    pub fn watch_all(&mut self, watch: Watch) {
+        self.watch.fill(watch);
+    }
+
     pub(crate) fn func_ty(&self, f: u32) -> Result<u32, String> {
         let n = self.imports.len();
         let f = f as usize;

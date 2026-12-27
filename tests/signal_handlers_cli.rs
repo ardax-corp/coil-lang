@@ -165,7 +165,7 @@ fn main() {
 }
 
 #[test]
-fn the_mir_interpreter_unwinds_loops_and_calls_on_a_stop() {
+fn the_wasm_engine_unwinds_loops_and_calls_on_a_stop() {
     let dir = scratch("mir");
     let src = r#"use signal::{Signal, Action};
 use io::sync::println;
@@ -208,7 +208,7 @@ fn main() {
 "#;
     let path = dir.join("main.coil");
     std::fs::write(&path, src).unwrap();
-    let (out, status) = signalled(coil().arg("--mir").arg(&path), &["TERM"], Duration::ZERO);
+    let (out, status) = signalled(coil().args(["--engine", "wasm"]).arg(&path), &["TERM"], Duration::ZERO);
     assert_eq!(out, "spin defer\nwork defer\nouter defer\n");
     assert_eq!(status.code(), Some(7), "{status:?}");
 }

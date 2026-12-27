@@ -1,7 +1,7 @@
-//! `coil FILE --mir`: the interpreter runs MIR as lowered, at `-O 0` unless
-//! told otherwise. That output is the reference: every level, on the
-//! interpreter and native code, must give the same stdout, panic and
-//! exit status.
+//! `coil FILE --engine wasm`: the program compiled to wasm and run by coil's
+//! own wasm engine, at `-O 0` unless told otherwise. That output is the
+//! reference: every level, on that engine and on native code, must give the
+//! same stdout, panic and exit status.
 
 use std::process::{Command, Output};
 
@@ -10,7 +10,7 @@ fn coil_bin() -> String {
 }
 
 fn run(name: &str, src: &str, engine: &[&str]) -> Output {
-    let dir = std::env::temp_dir().join(format!("coil-mir-{}-{name}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("coil-wasm-engine-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let file = dir.join(format!("{name}.coil"));
     std::fs::write(&file, src).expect("write source");
@@ -30,9 +30,9 @@ fn program_stderr(out: &Output) -> String {
 /// Every level on every engine matches the raw run; returns the raw run's
 /// output.
 fn same_as_raw(name: &str, src: &str) -> Output {
-    let raw = run(name, src, &["--mir"]);
+    let raw = run(name, src, &["--engine", "wasm"]);
     for level in ["0", "1", "2", "3", "s", "g"] {
-        for engine in [&["--mir"][..], &[]] {
+        for engine in [&["--engine", "wasm"][..], &[]] {
             let args = [&["-O", level], engine].concat();
             let other = run(name, src, &args);
             assert_eq!(String::from_utf8_lossy(&raw.stdout), String::from_utf8_lossy(&other.stdout), "{name} {args:?}: stdout differs");
@@ -99,30 +99,6 @@ fn explicit_generator_failures_panic_alike() {
 }
 
 #[test]
-fn only_the_levels_with_loop_passes_vectorize_on_the_interpreter() {
-    // The point of the raw run: no MIR pass has touched it. From `-O 2` the
-    // interpreter runs the loop as the vector op native code gets.
-    let src = format!(
-        "{HEADER}#[inline(never)]\nfn sum(Vec<int> xs, int from) -> int {{ let s = 0; let i = from; while i < xs.len() {{ s = s + xs[i]; i = i + 1; }} return s; }}\n\
-         fn main() {{\n\
-           let xs: Vec<int> = Vec::new();\n\
-           let i = 0;\n\
-           while i < 4096 {{ xs.push(i); i = i + 1; }}\n\
-           let _ = println(format(\"%i\", sum(xs, 0)));\n\
-         }}\n"
-    );
-    let vector_ops = |out: &Output| {
-        String::from_utf8_lossy(&out.stderr).lines().find_map(|l| l.strip_prefix("native: ")?.strip_suffix(" vector ops ran natively")?.parse::<u64>().ok()).unwrap_or(0)
-    };
-    for (level, vectorized) in [("0", false), ("1", false), ("g", false), ("2", true), ("3", true), ("s", true)] {
-        let out = run("vector", &src, &["--mir", "-O", level]);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "8386560", "-O{level}: {stderr}");
-        assert_eq!(vector_ops(&out) > 0, vectorized, "-O{level}: {stderr}");
-    }
-}
-
-#[test]
 fn an_inlined_results_low_word_survives_a_question_mark() {
     // With `parse` inlined, the low word of `Result<int, string>` merges
     // `Ok`'s int with `Err`'s string: the `?` keeps the string.
@@ -148,15 +124,15 @@ fn an_inlined_results_low_word_survives_a_question_mark() {
 #[test]
 fn an_explicit_level_overrides_the_raw_default() {
     let src = format!("{HEADER}fn main() {{ let _ = println(format(\"%i\", 6 * 7)); }}\n");
-    let out = run("level", &src, &["--mir", "-O", "2"]);
+    let out = run("level", &src, &["--engine", "wasm", "-O", "2"]);
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
 }
 
-/// `coil run --mir` runs an archive on the interpreter, as `coil FILE --mir`
-/// runs a source: native code compiles nothing.
+/// `coil run --engine wasm` runs an archive on the wasm engine, as
+/// `coil FILE --engine wasm` runs a source: native code compiles nothing.
 #[test]
-fn run_mir_takes_an_archive_to_the_interpreter() {
-    let dir = std::env::temp_dir().join(format!("coil-run-mir-{}", std::process::id()));
+fn run_takes_an_archive_to_the_wasm_engine() {
+    let dir = std::env::temp_dir().join(format!("coil-run-wasm-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let file = dir.join("seven.coil");
     std::fs::write(&file, "use io::sync::println;\nfn main() { let _ = println(\"7\"); }\n").expect("write source");
@@ -174,10 +150,8 @@ fn run_mir_takes_an_archive_to_the_interpreter() {
         String::from_utf8_lossy(&out.stderr).into_owned()
     };
     let plain = run(&[]);
-    // Either runtime's JIT says what it compiled; the interpreter compiles
-    // nothing.
     assert!(plain.contains(" compiled"), "the plain run is native: {plain}");
-    let mir = run(&["--mir"]);
-    assert!(!mir.contains(" compiled"), "{mir}");
+    let wasm = run(&["--engine", "wasm"]);
+    assert!(!wasm.contains(" compiled"), "{wasm}");
     let _ = std::fs::remove_dir_all(&dir);
 }

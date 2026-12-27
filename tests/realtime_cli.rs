@@ -72,7 +72,7 @@ fn run(engine: &[&str]) -> (bool, String) {
 
 #[test]
 fn realtime_reports_what_a_call_should_not_do() {
-    for engine in [&[][..], &["--mir"][..]] {
+    for engine in [&[][..], &["--engine", "wasm"][..]] {
         let (ok, stderr) = run(engine);
         assert!(ok, "{engine:?}: {stderr}");
         let lines: Vec<&str> = stderr.lines().filter(|l| l.contains("realtime fn")).collect();

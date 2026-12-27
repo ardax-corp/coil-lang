@@ -56,6 +56,34 @@ pub fn start_body(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, startu
     Ok(NativeBody { name: common::NATIVE_START_NAME.to_string(), entry: None, mir: f })
 }
 
+/// The name of test case `n`'s start, with `n` after it ([`case_starts`]).
+pub const CASE_START_PREFIX: &str = "__coil_case_start_";
+
+/// In a program compiled with a body per test case
+/// ([`compiler::TEST_CASE_WRAPPER`]): a start per case, numbered as the
+/// case's body (`__zs_test_<n>`, whose number a run selects), as
+/// [`start_body`] makes the program's, that runs the case's body in place
+/// of `main`. `coil test` runs each case as a program of
+/// its own this way, from one module.
+pub fn case_starts(bodies: &[NativeBody], body_ids: &HashMap<String, u32>, startup: &[common::StartupOp]) -> Result<Vec<NativeBody>, String> {
+    let mut cases: Vec<(usize, u32)> = body_ids.iter().filter_map(|(name, &pc)| Some((name.strip_prefix(compiler::TEST_CASE_WRAPPER)?.parse().ok()?, pc))).collect();
+    cases.sort_unstable();
+    cases
+        .into_iter()
+        .map(|(k, pc)| {
+            let mut start = start_body(bodies, body_ids, startup, Some(pc))?;
+            start.name = format!("{CASE_START_PREFIX}{k}");
+            start.mir.name = start.name.clone();
+            Ok(start)
+        })
+        .collect()
+}
+
+/// The number of the case a body starts, by its name.
+pub fn case_number(name: &str) -> Option<usize> {
+    name.strip_prefix(CASE_START_PREFIX)?.parse().ok()
+}
+
 /// Whether the program has a type that can close a reference cycle.
 pub fn may_cycle(bodies: &[NativeBody]) -> bool {
     let register = common::host_native_id("gc_register_finalizer").map(|id| id as u16);

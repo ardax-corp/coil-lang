@@ -83,7 +83,7 @@ fn none_prints_what_rc_prints() {
     let file = file.as_os_str();
     let rc = ok(coil(&[file]), "rc");
     assert!(rc.contains("open 1\ndrop 1\nopen 2\ndrop 2\ndrops 2\n"), "{rc}");
-    for flags in [&["--memory", "none"][..], &["--memory", "none", "-O0"], &["--memory", "none", "--mir"]] {
+    for flags in [&["--memory", "none"][..], &["--memory", "none", "-O0"], &["--memory", "none", "--engine", "wasm"]] {
         let mut args: Vec<&std::ffi::OsStr> = flags.iter().map(std::ffi::OsStr::new).collect();
         args.push(file);
         assert_eq!(ok(coil(&args), &format!("{flags:?}")), rc, "{flags:?}");
@@ -97,7 +97,7 @@ fn arena_prints_what_rc_prints() {
     assert!(count_ops(&file, &["--memory", "arena"]) > 0, "the arena counts resource objects");
     let file = file.as_os_str();
     let rc = ok(coil(&[file]), "rc");
-    for flags in [&["--memory", "arena"][..], &["--memory", "arena", "-O0"], &["--memory", "arena", "--mir"]] {
+    for flags in [&["--memory", "arena"][..], &["--memory", "arena", "-O0"], &["--memory", "arena", "--engine", "wasm"]] {
         let mut args: Vec<&std::ffi::OsStr> = flags.iter().map(std::ffi::OsStr::new).collect();
         args.push(file);
         assert_eq!(ok(coil(&args), &format!("{flags:?}")), rc, "{flags:?}");
@@ -113,7 +113,7 @@ fn gc_prints_what_rc_prints() {
     assert!(count_ops(&file, &["--memory", "gc"]) > 0, "the tracing collector counts resource objects");
     let file = file.as_os_str();
     let rc = ok(coil(&[file]), "rc");
-    for flags in [&["--memory", "gc"][..], &["--memory", "gc", "-O0"], &["--memory", "gc", "--mir"]] {
+    for flags in [&["--memory", "gc"][..], &["--memory", "gc", "-O0"], &["--memory", "gc", "--engine", "wasm"]] {
         let mut args: Vec<&std::ffi::OsStr> = flags.iter().map(std::ffi::OsStr::new).collect();
         args.push(file);
         assert_eq!(ok(coil(&args), &format!("{flags:?}")), rc, "{flags:?}");

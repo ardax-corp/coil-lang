@@ -1,7 +1,7 @@
 //! `COIL_HASH_SEED` fixes the process's hash seed, and every engine
 //! combines part hashes as `machine::hash_seed::combine` does under it:
-//! native code inline (reading the seed from its context), the MIR
-//! interpreter through the host native. A tuple, a derived `Hash` and
+//! native code inline (reading the seed from its context), the wasm
+//! engine through the host native. A tuple, a derived `Hash` and
 //! `prelude::hash::combine` all agree with the Rust function, and a
 //! string's `hash()` with `hash_bytes`.
 
@@ -63,7 +63,7 @@ test("the seeded string hash") {{
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("hash_seed.coil"), src).unwrap();
     ensure_coil_test(&bin);
-    for engine in ["native", "mir"] {
+    for engine in ["native", "wasm"] {
         let out = Command::new(&bin)
             .env("COIL_HASH_SEED", format!("{seed:#x}"))
             .args(["test", "--engine", engine])

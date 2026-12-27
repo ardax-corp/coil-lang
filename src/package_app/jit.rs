@@ -13,15 +13,16 @@ use super::{AotInputs, Emit, Libraries, LinkInputs, StripSymbols, aot_inputs, co
 use crate::target::Target;
 
 /// What `coil test` asks of the run: a test case in place of `main`
-/// ([`coil_native::case_starts`]), where the program's source is, and
+/// ([`coil_runtime::case_starts`]), where the program's source is, and
 /// where its coverage counts go.
 pub static TEST: std::sync::OnceLock<crate::cli::TestRunFlags> = std::sync::OnceLock::new();
 
-/// `COIL_RT_COUNT_CHECK` (set by `coil test` in the
-/// rc-check cells): the runtime checks the counts at the program's end
-/// (`COUNT_CHECK` in `rt.coil`).
-fn count_check() {
-    compiler::macros::set_rt_count_check(std::env::var_os("COIL_RT_COUNT_CHECK").is_some_and(|v| v == "1"));
+/// `--cow-report`: count the program's copies, and print where they were
+/// made as it ends.
+pub static COW_REPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn cow_report() -> bool {
+    COW_REPORT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The link of a program run in this process: the host, no library.
@@ -63,7 +64,7 @@ pub type Store<'a> = &'a dyn Fn(&Pipeline, &[u8]);
 /// the build cache; with `code`, the module goes to the code cache under
 /// that archive's key ([`run_cached`]).
 pub fn run_source(pipeline: &mut Pipeline, filename: &str, argv: &[String], store: Option<Store>, code: bool, (opt_stats, opt_stats_json): (bool, bool)) -> ! {
-    count_check();
+    coil_host::engine::end_checks();
     coil_runtime::start_reading(in_process().target.runtime());
     pipeline.set_runs_mir();
     compiler::native_mir::start_native_capture();
@@ -102,6 +103,9 @@ pub fn run_source(pipeline: &mut Pipeline, filename: &str, argv: &[String], stor
 /// when there is none that loads (a damaged entry goes): the caller
 /// compiles.
 pub fn run_cached(pipeline: &mut Pipeline, filename: &str, key: &str, argv: &[String], report: &[u8]) -> bool {
+    if cow_report() {
+        return false;
+    }
     let Some(dir) = crate::code_cache::dir() else { return false };
     let Some(image) = crate::code_cache::load(&dir, key) else { return false };
     let jit = match coil_native::load_coil(&image, &mut opener(pipeline, filename)) {
@@ -124,7 +128,7 @@ pub fn run_cached(pipeline: &mut Pipeline, filename: &str, key: &str, argv: &[St
 /// `coil run X.ccoil`: run `loaded`, the `archive`, with `argv`,
 /// keeping the module in the code cache under `key`.
 pub fn run_archive(pipeline: &mut Pipeline, archive: &str, loaded: &coil_cli::LoadedArchive, bodies: Vec<NativeBody>, pcs: std::collections::HashMap<String, u32>, argv: &[String], key: Option<String>) -> ! {
-    count_check();
+    coil_host::engine::end_checks();
     let start = match coil_runtime::start_body(&bodies, &pcs, &loaded.startup, loaded.main) {
         Ok(b) => b,
         Err(e) => refuse(pipeline, &format!("native start failed ({e})")),
@@ -135,7 +139,7 @@ pub fn run_archive(pipeline: &mut Pipeline, archive: &str, loaded: &coil_cli::Lo
     let mut pcs = pcs;
     // An archive compiled with a body per test case starts each of them
     // too ([`TEST`]), from the same module.
-    let cases = match coil_native::case_starts(&bodies, &pcs, &loaded.startup) {
+    let cases = match coil_runtime::case_starts(&bodies, &pcs, &loaded.startup) {
         Ok(cases) => cases,
         Err(e) => refuse(pipeline, &format!("native start failed ({e})")),
     };
@@ -173,6 +177,7 @@ pub fn run_archive(pipeline: &mut Pipeline, archive: &str, loaded: &coil_cli::Lo
         // An archive's MIR is optimized as it was built: take the runtime's
         // small bodies in place, as an optimized package does.
         inline_runtime: true,
+        cow_report: false,
     };
     run(pipeline, archive, &all, AotInputs { pcs, linked, all_linked, opened, entry }, &loaded.strings, argv, key)
 }
@@ -184,6 +189,9 @@ pub fn run_archive(pipeline: &mut Pipeline, archive: &str, loaded: &coil_cli::Lo
 /// source or archive, next to which its libraries may be.
 fn run(pipeline: &mut Pipeline, filename: &str, bodies: &[NativeBody], inputs: AotInputs, strings: &[String], argv: &[String], key: Option<String>) -> ! {
     let AotInputs { pcs, linked, all_linked, opened, mut entry } = inputs;
+    entry.cow_report = cow_report();
+    // Kept code is for runs that count nothing.
+    let key = key.filter(|_| !entry.cow_report);
     // A file with no `main` still initializes its statics: its start runs
     // them and nothing else.
     entry.main = true;
@@ -225,7 +233,7 @@ fn run(pipeline: &mut Pipeline, filename: &str, bodies: &[NativeBody], inputs: A
 }
 
 /// Run `jit`'s `main` with `argv`, unless it names what it does not have.
-fn start(pipeline: &mut Pipeline, jit: coil_native::CoilJit, argv: &[String]) -> ! {
+fn start(pipeline: &mut Pipeline, mut jit: coil_native::CoilJit, argv: &[String]) -> ! {
     // A runtime entry with no Coil body, or a C function this process does
     // not have.
     let (runtime, c): (Vec<&String>, Vec<&String>) = jit.unbound.iter().partition(|s| coil_native::runtime_surface::is_runtime_symbol(s));
@@ -263,6 +271,12 @@ fn start(pipeline: &mut Pipeline, jit: coil_native::CoilJit, argv: &[String]) ->
     if let Err(e) = pipeline.finish_reporting() {
         eprintln!("warning: failed to flush diagnostics: {e}");
     }
+    if let Some(counts) = jit.count_copies() {
+        let _ = COPIES.set(counts);
+        // The program may end the process itself.
+        // SAFETY: C's own `atexit`, with a function of its type.
+        unsafe { atexit(print_copies) };
+    }
     // SAFETY: the one run of this module in the process.
     let status = unsafe { jit.run_main(argv) };
     // A thread the program left may still run its code until the exit.
@@ -274,4 +288,37 @@ fn start(pipeline: &mut Pipeline, jit: coil_native::CoilJit, argv: &[String]) ->
             exit(1);
         }
     }
+}
+
+unsafe extern "C" {
+    fn atexit(f: extern "C" fn()) -> std::ffi::c_int;
+}
+
+/// What [`coil_native::CoilJit::count_copies`] gave.
+static COPIES: std::sync::OnceLock<(&'static [std::sync::atomic::AtomicU64], Vec<String>)> = std::sync::OnceLock::new();
+
+/// `--cow-report`: the copies copy-on-write made, by source line, most
+/// first, on stderr.
+extern "C" fn print_copies() {
+    let Some((counts, sites)) = COPIES.get() else { return };
+    let mut counts = counts.iter().map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
+    let shares = counts.next().unwrap_or(0);
+    let mut by_line: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+    for (at, n) in sites.iter().zip(counts).filter(|&(_, n)| n != 0) {
+        let line = at.rsplit_once(':').map_or("in code with no source line", |(line, _)| line);
+        *by_line.entry(line).or_insert(0) += n;
+    }
+    let mut rows: Vec<(&str, u64)> = by_line.into_iter().collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let total: u64 = rows.iter().map(|r| r.1).sum();
+    let mut text = format!("cow-report: {total} copies for {shares} shares (each share is a copy a copy-on-assign design makes)\n");
+    // A line that copies over and over (a write in a loop to a value
+    // something else shares) is worth a borrow or a `Ref<T>`.
+    const HOT: u64 = 100;
+    for (at, n) in rows {
+        let hint = if n >= HOT { "  <- copied repeatedly: borrow with `let x = mut …` or share through a `Ref<T>`" } else { "" };
+        text += &format!("  {n:>10}  {at}{hint}\n");
+    }
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(text.as_bytes());
 }

@@ -3,6 +3,8 @@
 //! Shared by `coil` (default run) and `coil-test` (harness). Keeps the host wiring in one
 //! place so the two binaries cannot drift.
 
+pub mod engine;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

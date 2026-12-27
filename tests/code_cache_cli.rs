@@ -161,11 +161,11 @@ fn another_environment_gets_its_own_code() {
     assert_eq!(p.entries().len(), 2);
 }
 
-/// The interpreter makes no machine code, so it neither reads nor keeps any.
+/// The wasm engine makes no machine code, so it neither reads nor keeps any.
 #[test]
-fn the_interpreter_leaves_the_cache_alone() {
+fn the_wasm_engine_leaves_the_cache_alone() {
     let p = Project::new("mir", &format!("{HEADER}{WORK}"));
-    let out = coil(&p.cache).args(["run", "--mir"]).arg(&p.archive).output().expect("spawn coil run");
+    let out = coil(&p.cache).args(["run", "--engine", "wasm"]).arg(&p.archive).output().expect("spawn coil run");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n");
     assert!(p.entries().is_empty());
 }

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Compare a packaged program with the MIR interpreter's run of it.
+"""Compare a packaged program with the wasm engine's run of it.
 
 Each program is packaged (`coil package`, with its `test`s, when it has no
-`main`) and run, and `coil --mir FILE` runs it too: stdout, stderr and the
+`main`) and run, and `coil --engine wasm FILE` runs it too: stdout, stderr and the
 exit status must match. A
 program the runtime refuses for a missing body is counted, with what it
 needs. Give the roots and grants the programs need after `--`:
@@ -11,7 +11,7 @@ needs. Give the roots and grants the programs need after `--`:
         -A --root examples/src --root ../coil-stdlib/src
 
 `--target` packages for another target, linked by `--cc` and run by
-`--runner`; the interpreter stays the host's.
+`--runner`; the wasm engine stays the host's.
 
 `--jit` compares `coil FILE` against the executable: the same counts, with
 the packaged executable on the first side. Its cell is `coil-runtime-jit`, whose
@@ -64,7 +64,7 @@ DIRECTIVE = re.compile(r"^//\s*@([A-Za-z0-9_-]+):?\s?(.*)$")
 NEEDS = {"threads", "fibers", "word64", "sockets", "symlinks", "ffi", "processes", *(["unix"] if os.name == "posix" else [])}
 EXE = ".exe" if os.name == "nt" else ""
 # The two sides, without and with `--jit`.
-NAMES = (("interpreter", "package"), ("package", "jit"))
+NAMES = (("wasm engine", "package"), ("package", "jit"))
 
 
 def sources(paths):
@@ -201,7 +201,7 @@ def observe(coil, file, head, extra, timeout, cross):
         # messages name, and as it runs: the package's warnings came out when
         # it was made.
         direct = [coil, str(file.resolve()), "--include-tests", "--contracts", "all", *flags, *absolute(extra)]
-        apps = [package, [*direct, "--"]] if cross.jit else [[*direct, "--mir", "--"], package]
+        apps = [package, [*direct, "--"]] if cross.jit else [[*direct, "--engine", "wasm", "--"], package]
         compiles = 1 if cross.jit else 0
         for args, given in runs(head.get("run", [])):
             given["dir"] = os.path.join(tmp, "work") if "run" in head else None

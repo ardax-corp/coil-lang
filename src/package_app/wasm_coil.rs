@@ -84,6 +84,7 @@ pub(super) fn module(pipeline: &mut Pipeline, bodies: &[NativeBody], program: &A
         structs: &pipeline.archived_struct_layouts(),
         c: c_module.as_ref().map(|module| coil_wasm::coil_rt::C { module, web, functions: &functions, uncalled: if web { &others } else { &[] } }),
         threads,
+        stack: Default::default(),
     };
     let out = coil_wasm::coil_rt::build(&input)?;
     Ok(Packaged { module: out.module, script, compiled: out.program, runtime: out.runtime })

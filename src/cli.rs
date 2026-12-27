@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use coil_args::{
+use coil_args::{RunEngine, 
     CompileProfileFlags, DebugLevelFlags, EntryFlag, HostGrantFlags, LogFlags, RunFlags,
     OptLevelFlags, RootFlags, expand_o_shorts, merge_entry,
 };
-use compiler::{BuildProfile, DebugLevel, EarlyFree, HostGrants, OptLevel};
+use compiler::{BuildProfile, DebugLevel, HostGrants, OptLevel};
 use coil_args::completion::Shell;
 use crate::package_app::{FfiNative, LinkInputs, parse_ffi_native, parse_static_link};
 
@@ -102,12 +102,12 @@ pub(crate) struct CliArgs {
     pub contracts: Option<compiler::ContractLevel>,
     /// `--fold-calls on|off`; `None` keeps the pipeline default.
     pub fold_calls: Option<bool>,
-    /// `--early-free on|off|check`; `None` follows the opt level.
-    pub early_free: Option<EarlyFree>,
+    /// `--early-free on|off`; `None` follows the opt level.
+    pub early_free: Option<bool>,
     /// `--cow-report`: copies per source line at exit.
     pub cow_report: bool,
-    /// `--mir`: `coil FILE` and `coil run` run on the MIR interpreter.
-    pub mir: bool,
+    /// `--engine`: what `coil FILE` and `coil run` run the program on.
+    pub engine: RunEngine,
     /// `--auto-par on|off`; `None` keeps the pipeline default.
     pub auto_par: Option<bool>,
     /// `--memory NAME`; `None` counts.
@@ -530,7 +530,7 @@ fn parse_coil_args(args: &[String]) -> Result<CliArgs, String> {
             fold_calls: None,
             early_free: None,
             cow_report: false,
-            mir: false,
+            engine: RunEngine::default(),
             auto_par: None,
             memory: None,
             opt_stats: false,
@@ -602,7 +602,7 @@ fn cli_from(
         fold_calls: opt.fold_calls,
         early_free: opt.early_free,
         cow_report: false,
-        mir: false,
+        engine: RunEngine::default(),
         auto_par: opt.auto_par,
         memory: opt.memory,
         opt_stats: profile.opt_stats,
@@ -646,7 +646,7 @@ impl RawCli {
         self.log.is_set()
             || self.opt.is_set()
             || self.run.cow_report
-            || self.run.mir
+            || self.run.engine.is_some()
             || self.debug.is_set()
             || self.profile.is_set()
             || self.include_tests
@@ -669,13 +669,13 @@ impl RawCli {
                 if is_reserved(&filename) {
                     return Err("missing input file (pass a .coil file or `--entry`)".into());
                 }
-                // `--mir` is the raw reference unless a profile or `-O`
-                // says otherwise.
-                let mir_level = (self.run.mir && !self.opt.is_set()).then_some(OptLevel::None);
+                // `--engine wasm` is the raw reference unless a profile or
+                // `-O` says otherwise.
+                let raw = (self.run.engine == Some(RunEngine::Wasm) && !self.opt.is_set()).then_some(OptLevel::None);
                 let cli = CliArgs {
                     debug_level: self.opt.debug_level_or(self.debug.level(), BuildProfile::Dev),
                     cow_report: self.run.cow_report,
-                    mir: self.run.mir,
+                    engine: self.run.engine.unwrap_or_default(),
                     ..cli_from(
                         Command::BuildAndRun { filename },
                         self.log,
@@ -687,7 +687,7 @@ impl RawCli {
                         take_roots(self.roots)?,
                     )
                 };
-                CliArgs { opt_level: mir_level.unwrap_or(cli.opt_level), ..cli }
+                CliArgs { opt_level: raw.unwrap_or(cli.opt_level), ..cli }
             }
             Some(RawCommand::Targets { json, build_id, write_runtime }) => cli_from(
                 Command::Targets { json, build_id, write_runtime },
@@ -827,7 +827,7 @@ impl RawCli {
                 archive,
             }) => CliArgs {
                 cow_report: run.cow_report,
-                mir: run.mir,
+                engine: run.engine.unwrap_or_default(),
                 test,
                 build_cache: !no_build_cache,
                 ..cli_from(
@@ -1641,10 +1641,10 @@ mod tests {
         // A flag beside the profile wins.
         let cli = parse_args(&args(&["--release", "--contracts", "all", "-g2", "a.coil"])).unwrap();
         assert_eq!((cli.contracts, cli.debug_level), (Some(ContractLevel::All), Some(DebugLevel::Full)));
-        // `--mir` keeps raw MIR unless a profile is named.
-        let cli = parse_args(&args(&["--mir", "a.coil"])).unwrap();
+        // `--engine wasm` runs raw MIR unless a profile is named.
+        let cli = parse_args(&args(&["--engine", "wasm", "a.coil"])).unwrap();
         assert_eq!(cli.opt_level, OptLevel::None);
-        let cli = parse_args(&args(&["--mir", "--release", "a.coil"])).unwrap();
+        let cli = parse_args(&args(&["--engine", "wasm", "--release", "a.coil"])).unwrap();
         assert_eq!(cli.opt_level, OptLevel::Standard);
         // A profile and a raw level, or two profiles, conflict.
         assert!(parse_args(&args(&["--release", "-O0", "a.coil"])).is_err());

@@ -44,15 +44,15 @@ run takes too long (a fuel limit) and draws another from the same seed.
 
 `fuzz.py` runs every program under a set of configurations and compares
 each with the model. The default set is `native-O2`, `native-O0`,
-`native-O3`, `mir-O0` (`--mir`), `mir-O2`, `arena` (`--memory arena`) and
+`native-O3`, `wasm-O0` (`--engine wasm`), `wasm-O2`, `arena` (`--memory arena`) and
 `gc` (`--memory gc`). Every `coil` run also has `COIL_MIR_VERIFY=1` (the MIR
 verifier after each pass, about 1% slower) and `COIL_RC_LEAKS=1` (the leak
 report at exit); `--no-run-checks` turns both off. A finding is any of:
 
 - `ice`: a Rust panic, `internal compiler error`, `body without MIR`,
   `has no native code`, a MIR verifier violation;
-- `rc-check`: the count check failed (a heap word names a freed object, or a
-  count is below the heap words that own it);
+- `rc-check`: the count check failed (a live object at the end whose count is
+  0 or past its range);
 - `leak`: the program ended cleanly and the leak report named objects no
   static reaches (grouped by kind). Not checked when the model panics: a
   panic may leave what it unwound past (a known gap, `memory.md`);
@@ -83,33 +83,19 @@ not reduced (`reduce.py` works on the `core` AST).
 `--configs` takes configuration names and presets, comma separated:
 `default` (the set above), `checks` (`default` and the checkers below,
 each one more run of about what `native-O2` costs), `deep` (`checks`,
-`native-O1`, `native-noinline`, `early-free-check` and the three main
+`native-O1`, `native-noinline` and the three main
 `rc-check` configs) and `all`.
 
 | Config | Runs | Checks |
 |--------|------|--------|
 | `native-O1`, `native-noinline` | `-O1`; `--fold-calls off --auto-par off` | other pass pipelines |
-| `early-free-check` | `--early-free check` | a freed object still in use aborts |
-| `mir-archive` | `--mir`, `COIL_MIR_ARCHIVE_CHECK=1` | every body through the MIR archive format comes back equal |
-| `mir-parked` | `--mir`, `COIL_NO_FIBERS=1` | generators on frames parked on the heap, as on wasm |
 | `clone-budget-0` | `--clone-budget 0` | generic calls through shared bodies |
 | `auto-par-on` | `--auto-par on`, `COIL_MAX_WORKER_THREADS=4` | automatic fork-join agrees with the model |
-| `rc-check`, `rc-check-O0`, `rc-check-mir` | the `rc-check` build of `coil-test` | native code: `COUNT_CHECK` at the end; `-mir`: the cycle collector and `Heap::rc_check` at every safepoint |
-| `rc-check-parked`, `rc-check-gc`, `rc-check-arena` | the same with `--engine mir` and `COIL_NO_FIBERS=1`, `--memory gc`, `--memory arena` | the count check under the other strategies |
+| `rc-check`, `rc-check-O0`, `rc-check-wasm` | `COIL_RT_COUNT_CHECK=1` at `-O2`, `-O0` and on the wasm engine | the cycle collector runs often, and `COUNT_CHECK` at the end |
+| `rc-check-gc`, `rc-check-arena` | the same with `--memory gc`, `--memory arena` | the count check under the other strategies |
 | `aot` | `coil package`, then the executable | the AOT path |
 
-The `rc-check*` configs run `coil-test --json --show-output --cell rc-check
-prog.coil`: a file without cases runs its `main` as one case, and the JSON
-event carries its stdout and stderr. Build the harness first and pass it with
-`--rc-check-bin` (the default is `target/rc-check/release/coil-test` when it
-exists):
-
-```sh
-cargo build --release -p coil -p coil-test --features coil-test/rc-check --target-dir target/rc-check
-```
-
-On generated programs a count-check run costs about what a JIT run does: they
-keep few objects live, so the heap walk per safepoint is short. A config
+A config
 holds its flags, its environment and its runner in `CONFIGS`; a generator
 whose programs need host access gives `grants` (such as `["--allow-read"]`)
 on the program or as `GRANTS` on its module, and only those runs get them.

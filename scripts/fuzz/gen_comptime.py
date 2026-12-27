@@ -4,7 +4,7 @@
 Takes a program from `gen.py` and makes it call some of its own int
 functions while compiling, with constant arguments: as `comptime f(1, 2)`
 in `main` and as a module `const` that `main` prints. Those calls run on the
-MIR interpreter inside the compiler, the rest of the program on the engine
+wasm engine inside the compiler, the rest of the program on the engine
 under test, and the reference model says what both must give. Only calls
 the model shows are pure (they print nothing) and finish without a panic
 are chosen, so each one must fold; a compile error is a finding.

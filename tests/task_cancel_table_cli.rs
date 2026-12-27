@@ -1,13 +1,13 @@
 //! The scheduler's cancellation tables (`machine/src/task_cancel_table.rs`)
 //! are what the Coil state machine in `machine/coil/task_cancel.coil`
 //! decides: its generator writes them the same way on native code and on
-//! the MIR interpreter, and its decision-table tests pass on both.
+//! the wasm engine, and its decision-table tests pass on both.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Each engine's `coil` run flags and `coil test` flags.
-const ENGINES: [(&str, &[&str], &[&str]); 2] = [("native", &[], &["--engine", "native"]), ("mir", &["--mir"], &["--engine", "mir"])];
+const ENGINES: [(&str, &[&str], &[&str]); 2] = [("native", &[], &["--engine", "native"]), ("wasm", &["--engine", "wasm"], &["--engine", "wasm"])];
 
 fn coil() -> String {
     std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)")

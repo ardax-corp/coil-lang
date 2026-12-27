@@ -48,7 +48,6 @@ comptime = { path = "comptime" }
 coil-host = { path = "coil-host" }
 coil-native = { path = "coil-native" }
 coil-runtime = { path = "coil-runtime" }
-coil-mir-interp = { path = "coil-mir-interp" }
 coil-wasm = { path = "coil-wasm" }
 coil-build-id = { path = "coil-build-id" }
 clap = { version = "4.5", features = ["derive"] }

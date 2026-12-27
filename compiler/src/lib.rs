@@ -18,7 +18,7 @@ pub(crate) mod opt;
 pub(crate) mod pure_call;
 pub(crate) mod mir;
 pub use opt::{OptStats, last_opt_stats};
-pub use opt::{BuildProfile, EarlyFree, OptLevel};
+pub use opt::{BuildProfile, OptLevel};
 pub use common::DebugLevel;
 
 /// The name of the body that runs test case `n` as a program's `main`,

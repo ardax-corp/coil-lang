@@ -329,7 +329,7 @@ jobs:
           - mode: debug
             cells: default
           - mode: release
-            cells: default O0 leak-smoke mir
+            cells: default O0 leak-smoke wasm
     env:
       MODE: ${{ matrix.mode }}
       CELLS: ${{ matrix.cells }}

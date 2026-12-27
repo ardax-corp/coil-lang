@@ -1,6 +1,6 @@
 //! A panic in a callee that HIR inlining spliced into its caller still has
 //! a frame of its own (#2578): every opt level prints the `-O0` backtrace,
-//! on native code and on the MIR interpreter, from source and from a
+//! on native code and on the wasm engine, from source and from a
 //! `.ccoil` archive. Each op's location names the inline scope it came
 //! from (callee, call site, parent scope), and the report expands it.
 
@@ -39,15 +39,15 @@ fn report(stderr: &[u8]) -> String {
     text[start..].lines().take_while(|l| l.starts_with("panic:") || l.starts_with("  ")).collect::<Vec<_>>().join("\n")
 }
 
-/// `file` run from source at `-O opt`, on the interpreter when `mir`.
-fn run_source(file: &Path, opt: &str, mir: bool) -> String {
+/// `file` run from source at `-O opt`, on the wasm engine when `wasm`.
+fn run_source(file: &Path, opt: &str, wasm: bool) -> String {
     let mut cmd = coil();
     cmd.args(["-O", opt, "--fold-calls", "off", "--auto-par", "off", "--no-build-cache"]);
-    if mir {
-        cmd.arg("--mir");
+    if wasm {
+        cmd.args(["--engine", "wasm"]);
     }
     let out = with_roots(&mut cmd).arg(file).output().expect("spawn coil");
-    assert!(!out.status.success(), "{} -O{opt} mir={mir}: expected a panic", file.display());
+    assert!(!out.status.success(), "{} -O{opt} wasm={wasm}: expected a panic", file.display());
     report(&out.stderr)
 }
 
@@ -74,8 +74,8 @@ fn same_trace_everywhere(name: &str, src: &str, frames: &[&str]) {
     assert_eq!(names, frames, "{name} -O0:\n{want}");
     assert!(want.lines().skip(1).all(|l| l.contains(" at ")), "{name} -O0 has a frame with no location:\n{want}");
     for opt in ["0", "1", "2", "3"] {
-        for mir in [false, true] {
-            assert_eq!(run_source(&file, opt, mir), want, "{name} -O{opt} mir={mir}");
+        for wasm in [false, true] {
+            assert_eq!(run_source(&file, opt, wasm), want, "{name} -O{opt} wasm={wasm}");
         }
     }
     for opt in ["0", "2"] {
@@ -116,9 +116,9 @@ fn an_inlined_callee_has_its_frame() {
   in run at lanetrap.coil:11:24
   in main at lanetrap.coil:17:12";
     for opt in ["0", "1", "2", "3"] {
-        for mir in [false, true] {
-            let got = run_source(&file, opt, mir);
-            assert_eq!(got.replace(&format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR), ""), want, "-O{opt} mir={mir}");
+        for wasm in [false, true] {
+            let got = run_source(&file, opt, wasm);
+            assert_eq!(got.replace(&format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR), ""), want, "-O{opt} wasm={wasm}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -276,7 +276,7 @@ fn main() {
 }
 
 /// Two splices of one method at two calls: the panic names the call that
-/// panicked, not the first one (#2868; the interpreter shared one site per
+/// panicked, not the first one (#2868; the wasm engine shared one site per
 /// span and lost the second splice's scope).
 #[test]
 fn a_method_inlined_at_two_calls_names_the_second_call() {
@@ -312,9 +312,9 @@ fn an_index_in_a_call_argument_reports_its_own_column() {
     let file = dir.join("oobcol.coil");
     std::fs::write(&file, "use io::sync::println;\nuse string::format;\n\nfn main() {\n    let v = [1, 2, 3];\n    let k = v.len();\n    let _ = println(format(\"%i\", v[k]));\n}\n").expect("write source");
     for opt in ["0", "2"] {
-        for mir in [false, true] {
-            let got = run_source(&file, opt, mir);
-            assert!(got.starts_with("panic: index out of bounds at ") && got.lines().next().unwrap().ends_with("oobcol.coil:7:33"), "-O{opt} mir={mir}:\n{got}");
+        for wasm in [false, true] {
+            let got = run_source(&file, opt, wasm);
+            assert!(got.starts_with("panic: index out of bounds at ") && got.lines().next().unwrap().ends_with("oobcol.coil:7:33"), "-O{opt} wasm={wasm}:\n{got}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -328,9 +328,9 @@ fn a_resume_in_a_call_argument_reports_its_own_column() {
     let file = dir.join("resumecol.coil");
     std::fs::write(&file, "use io::sync::println;\nuse string::format;\n\ngen fn g(int n) -> coroutine<int> {\n    yield n;\n}\n\nfn main() {\n    let h = g(3);\n    let _ = println(format(\"%i\", (resume h).expect_yield()));\n    let _ = resume h;\n    let _ = println(format(\"%i\", (resume h).expect_yield()));\n}\n").expect("write source");
     for opt in ["0", "2"] {
-        for mir in [false, true] {
-            let got = run_source(&file, opt, mir);
-            assert!(got.lines().next().unwrap().ends_with("resumecol.coil:12:34"), "-O{opt} mir={mir}:\n{got}");
+        for wasm in [false, true] {
+            let got = run_source(&file, opt, wasm);
+            assert!(got.lines().next().unwrap().ends_with("resumecol.coil:12:34"), "-O{opt} wasm={wasm}:\n{got}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -407,7 +407,7 @@ fn main() {
     };
     let want = run(&["--clone-budget", "0"]);
     assert_eq!(want.lines().skip(1).map(|l| l.trim_start().split(" at ").next().unwrap_or("")).collect::<Vec<_>>(), ["in s3m_r::Ring::strict", "in main"], "{want}");
-    for extra in [&[][..], &["--mir"], &["-O", "0"]] {
+    for extra in [&[][..], &["--engine", "wasm"], &["-O", "0"]] {
         assert_eq!(run(extra), want, "{extra:?}");
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -528,11 +528,11 @@ fn main() {{
 "
         )
     };
-    let run = |file: &Path, opt: &str, mir: bool| {
+    let run = |file: &Path, opt: &str, wasm: bool| {
         let mut cmd = coil();
         cmd.args(["-O", opt, "--fold-calls", "off", "--auto-par", "off", "--no-build-cache", "--root"]).arg(&dir);
-        if mir {
-            cmd.arg("--mir");
+        if wasm {
+            cmd.args(["--engine", "wasm"]);
         }
         let out = with_roots(&mut cmd).arg(file).output().expect("spawn coil");
         report(&out.stderr).replace(&format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR), "")
@@ -547,8 +547,8 @@ fn main() {{
         let want = run(&file, "0", false);
         assert_eq!(want.lines().nth(1), Some(format!("  {callee}").as_str()), "{name} -O0:\n{want}");
         for opt in ["1", "2", "3"] {
-            for mir in [false, true] {
-                assert_eq!(run(&file, opt, mir), want, "{name} -O{opt} mir={mir}");
+            for wasm in [false, true] {
+                assert_eq!(run(&file, opt, wasm), want, "{name} -O{opt} wasm={wasm}");
             }
         }
     }

@@ -32,15 +32,27 @@ use crate::externs::{self, Call};
 use crate::module::{Absorb, Linked};
 use crate::{FuncType, Globals, emit, env_from_abi, exports, lower_all};
 
-/// Where the shadow stack's top is: it grows down from here, and the data
-/// starts here.
-const STACK_TOP: u32 = 1 << 20;
-
 /// The bytes of the host's stack the program's frames and those of the
 /// runtime's bodies between them may take, as each is estimated: a call
 /// past it panics. Below wasmtime's default 512 KiB, and more than the
 /// interpreter's ([`crate::STACK_BUDGET`]), whose Rust frames none counts.
 const STACK_BUDGET: i32 = 384 * 1024;
+
+/// The stacks of a module.
+#[derive(Clone, Copy)]
+pub struct Stack {
+    /// The bytes of the host's stack its calls may take ([`STACK_BUDGET`]).
+    pub budget: i32,
+    /// Where the shadow stack's top is, a multiple of 64 KiB: it grows down
+    /// from here, and the data starts here.
+    pub top: u32,
+}
+
+impl Default for Stack {
+    fn default() -> Self {
+        Self { budget: STACK_BUDGET, top: 1 << 20 }
+    }
+}
 
 /// The bytes of the WASI state block (`coil_wasm_state()`, rt.coil's
 /// `WS_*`); its first word is where the C allocator's memory starts.
@@ -92,6 +104,9 @@ pub struct Input<'a> {
     /// Threads: instances of the module on a memory they share (WASI's
     /// `thread-spawn`, or Emscripten's pthreads).
     pub threads: bool,
+    /// Its stacks, but for a module with C libraries or threads, which has
+    /// the default ones.
+    pub stack: Stack,
 }
 
 /// What the module of a program's C exports besides the C functions the
@@ -125,6 +140,26 @@ pub struct Output {
     pub runtime: usize,
     /// What a host needs that calls the program's bodies itself.
     pub inside: Option<Inside>,
+    /// The WASI block's state ([`STATE_MOST`]).
+    pub state: u32,
+    /// What `coil test` needs that runs a case of the program.
+    pub test: Test,
+}
+
+/// How a host picks a test case and reads its coverage: words of the
+/// memory, as it is before `_start`.
+#[derive(Default)]
+pub struct Test {
+    /// Where the program's start is written ([`Self::starts`]): `main`'s
+    /// until the host writes another. 0 without cases.
+    pub start: u32,
+    /// What starts each case, by its number
+    /// (`coil_runtime::case_starts`).
+    pub starts: HashMap<usize, u32>,
+    /// A 32-bit count of hits for each coverage probe of the program
+    /// (`compiler::native_mir::coverage`), and how many there are.
+    pub probes: u32,
+    pub probes_len: usize,
 }
 
 /// Where things are in a module without a start.
@@ -411,7 +446,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
     };
     // With threads: the running one's block (`coil_wasm_state`).
     let own_state = depth + 1;
-    let data_base = c_module.as_ref().map_or(STACK_TOP, |m| (m.memory_pages * 65536) as u32);
+    let data_base = c_module.as_ref().map_or(input.stack.top, |m| (m.memory_pages * 65536) as u32);
     let table_base = c_module.as_ref().map_or(1, Linked::table_base);
 
     let mut refused: Vec<String> = Vec::new();
@@ -499,7 +534,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
     let mut thunks: BTreeMap<&str, usize> = BTreeMap::new();
     for name in env.used.borrow().iter() {
         match name.as_str() {
-            "coil_native_host" | "coil_native_inline_image" => {}
+            "coil_native_host" | "coil_native_inline_image" | "coil_native_probe" => {}
             "coil_native_defer_pc" => match runtime.get("coil_rt::defer") {
                 Some(&i) => roots.push(i),
                 None => {
@@ -829,6 +864,20 @@ pub fn build(input: &Input) -> Result<Output, String> {
     let n_entries = table.len() / entry_bytes;
     let entries = d.put(8, if table.is_empty() { &[0; 8] } else { &table });
 
+    // What a test run writes and reads.
+    let mut test = Test {
+        starts: program.iter().enumerate().filter_map(|(i, b)| Some((coil_runtime::case_number(&b.name)?, *entry_index.get(&i)?))).collect(),
+        probes_len: program.iter().flat_map(|b| &b.mir.blocks).flat_map(|b| &b.insts).filter_map(|i| if let MirInst::Probe { id, .. } = i { Some(*id as usize + 1) } else { None }).max().unwrap_or(0),
+        ..Test::default()
+    };
+    if test.probes_len != 0 {
+        test.probes = d.zeros(16, 4 * test.probes_len);
+    }
+    if let (false, Some(start)) = (test.starts.is_empty(), input.start) {
+        let main = program.iter().position(|b| b.name == start).and_then(|i| entry_index.get(&i));
+        test.start = d.put(8, &main.copied().unwrap_or(0).to_le_bytes());
+    }
+
     // The context and the runtime's state, filled as `main` fills them.
     let field = |name: &str| -> u32 {
         (match name {
@@ -962,6 +1011,14 @@ pub fn build(input: &Input) -> Result<Output, String> {
                 c.local_get(2).raw(enc::I64_EXTEND_I32_U).local_get(3);
                 c.call(rt_func[&defer]).drop_();
             }
+            // `(ctx, id)`: one more hit.
+            "coil_native_probe" if test.probes_len != 0 => {
+                for _ in 0..2 {
+                    c.local_get(1).raw(enc::I32_WRAP_I64).i32_const(2).raw(enc::I32_SHL);
+                }
+                c.i32_load(test.probes).i32_const(1).raw(enc::I32_ADD).i32_store(test.probes);
+                c.i64_const(0);
+            }
             // No shape is allocated in place: each goes to `alloc`.
             "coil_native_inline_image" => {
                 c.i64_const(0);
@@ -1041,7 +1098,18 @@ pub fn build(input: &Input) -> Result<Output, String> {
         c.i64_const(1).call(we).drop_().end();
         c.ret().end();
     }
-    c.i64_const(i64::from(ctx)).i64_const(0).call(start_entry).drop_();
+    c.i64_const(i64::from(ctx)).i64_const(0);
+    match test.start {
+        0 => {
+            c.call(start_entry);
+        }
+        word => {
+            c.i32_const(word as i32).i32_load(0).raw(0x11);
+            uleb(&mut c.b, u64::from(types.words(2)));
+            c.b.push(0);
+        }
+    }
+    c.drop_();
     c.i32_const(ctx as i32).i64_load(machine::native::NATIVE_CTX_BAIL as u32).i64_eqz().i32_eqz().local_set(0);
     if let Some(e) = host_side.embed {
         // The host calls the program's `extern fn`s from here on.
@@ -1175,7 +1243,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
     }
     let init = names.iter().position(|(n, _)| n.is_empty()).map(|i| names.remove(i).1).filter(|_| !web);
     let module = match &c_module {
-        None => assemble(&types, &wasi_types, &funcs, &elems, pages, &d, &names, init.map(|f| (f, spawn_type))),
+        None => assemble(&types, &wasi_types, &funcs, &elems, pages, &d, &names, init.map(|f| (f, spawn_type)), input.stack),
         Some(m) => {
             let funcs: Vec<(u32, Vec<u8>)> = funcs.into_iter().map(|(t, c)| (t - types.base, c)).collect();
             let data: Vec<(u32, &[u8])> = runs.iter().map(|&(s, e)| (d.base + s as u32, &d.bytes[s..e])).collect();
@@ -1194,7 +1262,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
         host: helper_idx["coil_native_host"],
         refused,
     });
-    Ok(Output { module, program: compiled, runtime: reached.len(), inside })
+    Ok(Output { module, program: compiled, runtime: reached.len(), inside, state, test })
 }
 
 /// The runtime's bodies behind what the host calls besides `_start`
@@ -2372,7 +2440,7 @@ fn umulh_body() -> Vec<u8> {
 /// the host gives it to each instance, and each has its own of the globals,
 /// the last its thread's state.
 #[allow(clippy::too_many_arguments)]
-fn assemble(types: &Types, wasi_types: &[u32], funcs: &[(u32, Vec<u8>)], elems: &[u32], pages: u64, d: &Data, names: &[(String, u32)], threads: Option<(u32, u32)>) -> Vec<u8> {
+fn assemble(types: &Types, wasi_types: &[u32], funcs: &[(u32, Vec<u8>)], elems: &[u32], pages: u64, d: &Data, names: &[(String, u32)], threads: Option<(u32, u32)>, stack: Stack) -> Vec<u8> {
     let name = |b: &mut Vec<u8>, s: &str| {
         uleb(b, s.len() as u64);
         b.extend_from_slice(s.as_bytes());
@@ -2425,9 +2493,9 @@ fn assemble(types: &Types, wasi_types: &[u32], funcs: &[(u32, Vec<u8>)], elems: 
         enc::section(&mut out, 5, &b);
     }
     let mut b = vec![if threads.is_some() { 3 } else { 2 }, enc::I32, 1, 0x41];
-    enc::sleb(&mut b, i64::from(STACK_TOP));
+    enc::sleb(&mut b, i64::from(stack.top));
     b.extend_from_slice(&[0x0b, enc::I32, 1, 0x41]);
-    enc::sleb(&mut b, i64::from(STACK_BUDGET));
+    enc::sleb(&mut b, i64::from(stack.budget));
     b.push(0x0b);
     if threads.is_some() {
         b.extend_from_slice(&[enc::I32, 1, 0x41, 0x00, 0x0b]);

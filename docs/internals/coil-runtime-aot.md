@@ -292,7 +292,7 @@ its own on this JIT, unless `--engine mir` asks for the interpreter in the harne
 interpreter, with a body per case (`__coil_case_<n>`,
 `Pipeline::set_test_wrappers`) that calls the case and prints how it ended
 last on stdout: a marker for a return, or a marker and the `Err` text. The
-archive gets a start per case (`coil_native::case_starts`), and the
+archive gets a start per case (`coil_runtime::case_starts`), and the
 module's `main` calls the start in the word `coil_test_start`, which
 `coil run ARCHIVE --test-case K` sets from the table
 `coil_test_starts` before `main` runs. Each case is a process of its own, so

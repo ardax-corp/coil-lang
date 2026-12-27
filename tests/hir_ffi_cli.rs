@@ -1,5 +1,5 @@
 //! `extern` calls: the HIR lowering
-//! emits them and they run at every opt level and on the MIR interpreter.
+//! emits them and they run at every opt level and on the wasm engine.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -41,7 +41,7 @@ fn check(bin: &str, tmp: &Path, src: &Path) {
         .collect();
     assert!(refused.is_empty(), "FFI bodies refused direct MIR: {refused:#?}");
 
-    for mode in [&[][..], &["-O", "0"][..], &["--mir"][..]] {
+    for mode in [&[][..], &["-O", "0"][..], &["--engine", "wasm"][..]] {
         let run = Command::new(bin)
             .args(mode)
             .args(["--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"])
@@ -563,7 +563,7 @@ fn main() {
 "#,
     )
     .unwrap();
-    for mode in [&[][..], &["-O", "0"][..], &["--mir"][..]] {
+    for mode in [&[][..], &["-O", "0"][..], &["--engine", "wasm"][..]] {
         let run = Command::new(&bin)
             .args(mode)
             .args(["--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-search-path"])
@@ -1133,7 +1133,7 @@ fn main() {
 "#,
     )
     .unwrap();
-    for mode in [&[][..], &["-O", "0"][..], &["--mir"][..]] {
+    for mode in [&[][..], &["-O", "0"][..], &["--engine", "wasm"][..]] {
         let out = run(&ok, mode);
         assert!(
             out.status.success(),
