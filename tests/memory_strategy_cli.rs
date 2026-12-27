@@ -43,7 +43,10 @@ fn program(name: &str) -> PathBuf {
 }
 
 fn coil(args: &[&std::ffi::OsStr]) -> Output {
-    let mut cmd = Command::new(coil_bin());
+    coil_in(&mut Command::new(coil_bin()), args)
+}
+
+fn coil_in(cmd: &mut Command, args: &[&std::ffi::OsStr]) -> Output {
     cmd.args(args).arg("--no-build-cache");
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
@@ -370,13 +373,17 @@ fn native_code_bumps_a_regions_objects_into_its_chunks() {
     std::fs::create_dir_all(&dir).expect("temp dir");
     let file = dir.join("region.coil");
     std::fs::write(&file, REGION_CURSORS).expect("write source");
-    let rust = |args: &[&std::ffi::OsStr]| Command::new(coil_bin()).args(args).env("COIL_JIT_RUNTIME", "rust").output().expect("spawn coil");
-    let out = ok(rust(&["--allow-memory".as_ref(), "--no-build-cache".as_ref(), file.as_os_str()]), "run");
+    let rust = || {
+        let mut cmd = Command::new(coil_bin());
+        cmd.env("COIL_JIT_RUNTIME", "rust");
+        cmd
+    };
+    let out = ok(coil_in(&mut rust(), &["--allow-memory".as_ref(), file.as_os_str()]), "run");
     assert_eq!(out.trim(), "4950 true 0");
     let archive = file.with_extension("ccoil");
     let compile: [&std::ffi::OsStr; 5] = ["compile".as_ref(), "--allow-memory".as_ref(), file.as_os_str(), "-o".as_ref(), archive.as_os_str()];
     ok(coil(&compile), "compile");
-    let run = rust(&["run".as_ref(), archive.as_os_str()]);
+    let run = rust().arg("run").arg(&archive).output().expect("spawn coil run");
     assert_eq!(ok(run, "run").trim(), "4950 true 0");
 }
 
