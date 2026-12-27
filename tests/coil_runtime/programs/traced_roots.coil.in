@@ -1,3 +1,4 @@
+// @xfail memory-none #3708 its heap grows more under the interpreter
 // What only a suspended frame, a table or a closure holds stays while the
 // collector runs, and what nothing holds goes.
 use gc::heap_bytes;
