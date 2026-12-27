@@ -1883,6 +1883,9 @@ pub fn cmd_package(
         write_linkable(pipeline, aot_bodies, link, package.as_deref().unwrap_or_default(), &program, output);
         return;
     }
+    if aot && program.main.is_none() {
+        fail_and_exit(pipeline, ErrorCode::IoError, format!("`{filename}` has no `main`, which an executable starts with; `--emit lib` makes a library"));
+    }
     let linked = package.as_deref().and_then(|p| link_aot_executable(pipeline, aot_bodies, link, p, &program));
     if let Some((packaged, compiled)) = linked {
         if let Err(e) = fs::write(output, &packaged) {

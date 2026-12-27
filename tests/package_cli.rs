@@ -261,6 +261,18 @@ fn package_fib_embedded_run_prints_55() {
     let _ = std::fs::remove_file(&out);
 }
 
+#[test]
+fn an_executable_needs_a_main() {
+    let dir = std::env::temp_dir().join(format!("coil_pack_no_main_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("shapes.coil");
+    std::fs::write(&file, "fn side() -> int {\n    return 4;\n}\n").expect("write source");
+    let out = Command::new(env!("CARGO_BIN_EXE_coil")).arg("package").arg(&file).arg("-o").arg(dir.join("app")).output().expect("spawn coil");
+    let _ = std::fs::remove_dir_all(&dir);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("has no `main`"), "{err}");
+}
+
 /// Only `coil-embed` can run a package: the full `coil` never reads an
 /// embedded program, so packaging with it as the runner must fail.
 #[test]
