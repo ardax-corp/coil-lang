@@ -1606,6 +1606,25 @@ int main(void) {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A library with a `main` (an app whose platform calls `main`, such as
+    /// iOS) defines no embedding API: the first-call start in the runtime
+    /// leaves no undefined `coil_runtime_new` behind, and `main` runs.
+    #[test]
+    fn a_library_with_a_main_links_on_its_own() {
+        let dir = temp_dir("embed_lib_main");
+        let lib = dir.join("libgame.a");
+        let src = "use io::sync::println;\n\
+                   extern fn twice(int n) -> int {\n    return n * 2;\n}\n\
+                   fn main() {\n    let _ = println(\"main ran\");\n}\n";
+        let o = package_to(&dir, &lib, src, &["--emit", "lib"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let exe = dir.join("app");
+        link(&[&lib], &exe);
+        let run = run_with_timeout(&exe, RUN_SECS);
+        assert_eq!(c_stdout(&run), "main ran\n", "stderr: {}", String::from_utf8_lossy(&run.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A process may start several runtimes of the program: each has its own
     /// statics and handles, a freed one takes its objects with it, and a
     /// heap limit stops a call that outgrows it (docs/internals/embedding.md,
