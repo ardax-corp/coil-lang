@@ -116,12 +116,16 @@ impl TargetFacts {
         } else {
             parts.get(2).copied().unwrap_or("unknown")
         };
+        // A system the runtime has no layer of its own for reaches it only
+        // through `coil_platform.h` (docs/internals/platform-layer.md).
         let family = if arch.starts_with("wasm") {
             "wasm"
         } else if os == "windows" {
             "windows"
-        } else {
+        } else if KNOWN_UNIX.contains(&os) {
             "unix"
+        } else {
+            "platform"
         };
         let env = ["musl", "gnu", "msvc"]
             .into_iter()
@@ -174,6 +178,9 @@ impl Value {
 }
 
 /// The `target::` functions, by name.
+/// The systems the runtime written in Coil reaches with their own C library.
+const KNOWN_UNIX: &[&str] = &["linux", "android", "macos", "ios", "freebsd"];
+
 const FUNCTIONS: &[&str] = &["os", "arch", "family", "env", "pointer_width", "endian", "defined", "value"];
 
 /// `&'static` text for a literal made here: one leak per distinct text.
