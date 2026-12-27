@@ -135,7 +135,16 @@ fn run_compiled(compiled: Compiled, pipeline: &Pipeline) -> String {
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&program).expect("serialize");
     let file = std::env::temp_dir().join(format!("coil_namespace_{}_{}.ccoil", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     std::fs::write(&file, &bytes).expect("write the archive");
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_coil")).arg("run").arg(&file).output();
+    // The libraries the program was compiled to open.
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_coil"));
+    cmd.arg("run");
+    for (stem, _) in pipeline.extra_dload_grants() {
+        cmd.args(["--allow-dload", stem, "--dload-trusted", stem]);
+    }
+    for dir in pipeline.ffi_search_path_bufs() {
+        cmd.arg("--ffi-search-path").arg(dir);
+    }
+    let out = cmd.arg(&file).output();
     let _ = std::fs::remove_file(&file);
     let out = out.expect("coil run");
     String::from_utf8(out.stdout).expect("captured output should be valid UTF-8") + &String::from_utf8_lossy(&out.stderr)
