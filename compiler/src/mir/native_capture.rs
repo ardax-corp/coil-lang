@@ -43,10 +43,8 @@ thread_local! {
 
 
 /// Whether the captured bodies get `$words` call twins
-/// ([`super::wide_ret`]), on by default. A wasm package turns them off:
-/// its runner has no entry id for a twin, and a body with none (and
-/// every caller of one) would run on the interpreter instead of compiled
-/// code (docs/internals/wasm.md, "How a module is built").
+/// ([`super::wide_ret`]), on by default. A WebAssembly module takes calls of
+/// up to two result words (docs/internals/wasm.md, "How a module is built").
 pub fn set_wide_twins(on: bool) {
     WIDE_TWINS.with(|c| c.set(on));
 }
@@ -83,8 +81,8 @@ pub fn start_native_capture() {
 }
 
 /// Start capturing bodies as lowered from HIR, with no MIR pass run on them
-/// (drops an earlier capture): what the MIR interpreter runs, so that its
-/// output is the reference the optimized engines are compared against. A
+/// (drops an earlier capture): what the WebAssembly engine runs at `-O 0`, so that
+/// its output is the reference the optimized engines are compared against. A
 /// bug in a pass cannot then hide on both sides of the comparison.
 pub fn start_raw_capture() {
     NATIVE_CAPTURE.with(|c| *c.borrow_mut() = Some(Capture { bodies: Vec::new(), raw: true }));
@@ -96,7 +94,7 @@ pub fn start_raw_capture() {
 pub fn without_native_capture<R>(f: impl FnOnce() -> R) -> R {
     // A nested compiler (for example a user macro) chooses its own
     // strategy. Restore both parts of the parent even on unwind.
-    // It runs on `machine`.
+    // It runs as WebAssembly.
     struct Restore(Option<Capture>, common::MemoryStrategy, bool);
     impl Drop for Restore {
         fn drop(&mut self) {

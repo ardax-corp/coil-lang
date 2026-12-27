@@ -145,6 +145,8 @@ impl Engine {
     /// WebAssembly takes MIR as lowered, the reference the rest is compared
     /// against; otherwise it takes what native code compiles.
     fn start_capture(self, level: compiler::OptLevel) {
+        // WebAssembly takes calls of up to two result words.
+        compiler::native_mir::set_wide_twins(self == Self::Native);
         if self == Self::Wasm && level == compiler::OptLevel::None {
             compiler::native_mir::start_raw_capture();
         } else {

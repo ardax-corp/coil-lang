@@ -58,7 +58,7 @@ const MAX_ENTRIES: usize = 16;
 pub fn bodies(target: Target, first_label: u32, memory: common::MemoryStrategy, hooks: &[&str], library: bool) -> Result<Vec<NativeBody>, String> {
     compiler::macros::set_rt_strategy(memory, hooks, library);
     let cached = cache_file(target);
-    let read = || cached.as_deref().and_then(read);
+    let read = || read(cached.as_deref(), &entry_name(target));
     let mut bodies = match read_ahead(cached.as_deref()).or_else(read) {
         Some(bodies) => bodies,
         None => {
@@ -84,19 +84,14 @@ pub fn bodies(target: Target, first_label: u32, memory: common::MemoryStrategy, 
     Ok(bodies)
 }
 
-/// The entry kept at `entry`, else the one this `coil` carries.
-fn read(entry: &Path) -> Option<Vec<NativeBody>> {
+/// The entry `name` kept at `path`, else the one this `coil` carries.
+fn read(path: Option<&Path>, name: &str) -> Option<Vec<NativeBody>> {
     let decode = |bytes: Vec<u8>| archive::decode(&bytes).ok().map(|(bodies, _)| bodies);
-    std::fs::read(entry).ok().and_then(decode).or_else(|| decode(carried(&name_of(entry))?))
+    path.and_then(|p| std::fs::read(p).ok()).and_then(decode).or_else(|| decode(carried(name)?))
 }
 
 /// The end of what [`write_carried`] makes, after its length.
 const CARRIED_MAGIC: &[u8; 8] = b"COILMIR\x01";
-
-/// An entry's name in what a `coil` carries, which is of one length.
-fn name_of(entry: &Path) -> String {
-    entry.file_stem().unwrap_or_default().to_string_lossy().into_owned()
-}
 
 /// Write the runtimes programs take to `out`, for `scripts/embed_runtime.py`
 /// to put into this `coil`: a release carries them, as compiling one is
@@ -179,8 +174,8 @@ static READING: Mutex<Option<Reading>> = Mutex::new(None);
 pub fn start_reading(target: Target) {
     compiler::macros::set_rt_strategy(common::MemoryStrategy::Counting, &[], false);
     let Some(entry) = cache_file(target) else { return };
-    let path = entry.clone();
-    if let Ok(thread) = std::thread::Builder::new().name("coil-runtime".into()).spawn(move || read(&path)) {
+    let (path, name) = (entry.clone(), entry_name(target));
+    if let Ok(thread) = std::thread::Builder::new().name("coil-runtime".into()).spawn(move || read(Some(&path), &name)) {
         *READING.lock().unwrap_or_else(|e| e.into_inner()) = Some((entry, thread));
     }
 }
