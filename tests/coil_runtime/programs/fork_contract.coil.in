@@ -1,3 +1,4 @@
+// @xfail coil-runtime #3715 WebAssembly's message does not name the call to blame
 
 use io::{stdout, write};
 use string::to_bytes;

@@ -2,10 +2,12 @@
 """Compare a packaged program with the wasm engine's run of it.
 
 Each program is packaged (`coil package`, with its `test`s, when it has no
-`main`) and run, and `coil --engine wasm FILE` runs it too: stdout, stderr and the
-exit status must match. A
-program the runtime refuses for a missing body is counted, with what it
-needs. Give the roots and grants the programs need after `--`:
+`main`) and run, and `coil --engine wasm FILE` runs it too: stdout, stderr and
+the exit status must match. A program that needs what the wasm engine lacks
+(a `// @needs` line), or that takes that engine too long, is
+compared with `coil FILE`. A program the runtime refuses for a missing body is
+counted, with what it needs. Give the roots and grants the programs need after
+`--`:
 
     scripts/coil_runtime_parity.py target/release/coil tests examples -- \\
         -A --root examples/src --root ../coil-stdlib/src
@@ -61,11 +63,11 @@ MISSING = re.compile(r"^\s+(?:host native `(\w+)`|(coil_\w+)) \(in ", re.M)
 CELL = "coil-runtime"
 JIT_CELL = "coil-runtime-jit"
 DIRECTIVE = re.compile(r"^//\s*@([A-Za-z0-9_-]+):?\s?(.*)$")
-# What `// @needs` may ask for here.
-NEEDS = {"threads", "fibers", "word64", "sockets", "symlinks", "ffi", "processes", *(["unix"] if os.name == "posix" else [])}
+# What `// @needs` may ask for here: all of it what the wasm engine lacks
+# (`missing_platform_feature` in `coil-test/src/runner.rs`). `cwd`, a working
+# directory with a path of its own, is a need only this script knows.
+NEEDS = {"threads", "word64", "sockets", "symlinks", "ffi", "processes", "deep-stack", "cwd", *(["unix"] if os.name == "posix" else [])}
 EXE = ".exe" if os.name == "nt" else ""
-# The two sides, without and with `--jit`.
-NAMES = (("wasm engine", "package"), ("package", "jit"))
 
 
 def sources(paths):
@@ -206,14 +208,18 @@ def observe(coil, file, head, extra, timeout, cross):
         # messages name, and as it runs: the package's warnings came out when
         # it was made.
         direct = [coil, str(file.resolve()), "--include-tests", "--contracts", "all", *flags, *absolute(extra)]
-        apps = [package, [*direct, "--"]] if cross.jit else [[*direct, "--engine", "wasm", "--"], package]
+        jit, engine = ("jit", [*direct, "--"]), ("wasm engine", [*direct, "--engine", "wasm", "--"])
+        apps = [("package", package), jit] if cross.jit else [jit if "needs" in head else engine, ("package", package)]
         compiles = 1 if cross.jit else 0
         for args, given in runs(head.get("run", [])):
             given["dir"] = os.path.join(tmp, "work") if "run" in head else None
-            ends = [once(app, args, given, timeout) for app in apps]
+            ends = [once(app, args, given, timeout) for _, app in apps]
+            if ends[0] is None and apps[0] is engine:
+                apps[0] = jit
+                ends[0] = once(jit[1], args, given, timeout)
             told = f"with {args}: " if args else ""
             if ends[0] is None:
-                return "skipped", f"{told}{NAMES[cross.jit][0]} timed out"
+                return "skipped", f"{told}{apps[0][0]} timed out"
             if ends[1] is None:
                 return "differs", f"{told}timed out"
             said = ends[compiles]["stderr"]
@@ -223,7 +229,7 @@ def observe(coil, file, head, extra, timeout, cross):
             for what in ends[0]:
                 a, b = (e[what] for e in ends)
                 if a != b and not (what == "stderr" and same_panic(a, b)):
-                    return "differs", f"{told}{what}: {NAMES[cross.jit][0]} {a!r:.300}, {NAMES[cross.jit][1]} {b!r:.300}"
+                    return "differs", f"{told}{what}: {apps[0][0]} {a!r:.300}, {apps[1][0]} {b!r:.300}"
         return "same", ""
 
 
@@ -260,7 +266,8 @@ def once(cmd, args, given, timeout):
                 path.mkdir(parents=True, exist_ok=True)
             else:
                 path.write_text(text, encoding="utf-8")
-        kept = ("PATH", "SYSTEMROOT", "TEMP", "TMP", "COIL_HASH_SEED")
+        # `HOME` (and Windows's) finds the cache of the compiled runtime.
+        kept = ("PATH", "SYSTEMROOT", "TEMP", "TMP", "HOME", "LOCALAPPDATA", "USERPROFILE", "COIL_HASH_SEED")
         env = {**{k: v for k, v in os.environ.items() if k.upper() in kept}, **given.get("env", {})}
     given_in = {"input": given["stdin"].encode()} if "stdin" in given else {"stdin": subprocess.DEVNULL}
     try:
