@@ -3213,7 +3213,8 @@ const RT_REGION_MASK = 3488;
 
 const RT_REGION_SPARE = 3496;
 
-// `COUNT_CHECK`: 1 once a panic was reported (`finish`).
+// `COUNT_CHECK`: 1 once a panic was reported (`finish`) or caught
+// (`clear_panic`).
 const RT_PANICKED = 3504;
 
 // The number of this thread (`HEADER_OWNER`; 0: one past the last), and how
@@ -17166,6 +17167,9 @@ fn task_message(int ctx, int code) -> int {
 // Clear the context's panic: its flag, trap, message and trace.
 #[no_alloc]
 fn clear_panic(int ctx) -> int {
+    if COUNT_CHECK && load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == LAYOUT_BAIL_PANIC {
+        store64(wrapping_add(state(ctx), RT_PANICKED), 1);
+    }
     store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
     store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 0);
     store64(wrapping_add(state(ctx), RT_MESSAGE), 0);
