@@ -425,6 +425,7 @@ fn linked_plan(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_id
     plan.byte_hooks = entry.coil_runtime && entry.byte_hooks;
     plan.coil_rt = entry.coil_runtime;
     plan.rt_inline = entry.coil_runtime && entry.inline_runtime;
+    plan.probes = entry.coil_runtime && bodies.iter().flat_map(|b| &b.mir.blocks).flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::Probe { .. }));
     plan
 }
 
@@ -1681,6 +1682,9 @@ pub const CASE_START_PREFIX: &str = "__coil_case_start_";
 pub const CASE_STARTS: &str = "coil_test_starts";
 /// The exported word with the start `main` calls in a test run.
 pub const CASE_START: &str = "coil_test_start";
+/// The exported word with the table of coverage counts, in a program with
+/// probes (`compiler::native_mir::coverage`).
+pub const PROBES: &str = "coil_test_probes";
 
 /// In a program compiled with a body per test case
 /// ([`compiler::TEST_CASE_WRAPPER`]): a start per case, numbered as the
@@ -2314,6 +2318,8 @@ struct Plan {
     /// ([`Ids::rt_pending`]): a module in memory compiles only what it
     /// reaches, where a link would drop the rest.
     defer_rt: bool,
+    /// The bodies have coverage probes to count ([`define_probe`]).
+    probes: bool,
     /// Compiled functions of earlier programs to take, and to add to.
     func_cache: Option<Arc<FuncCache>>,
     /// The allocations each body makes in its own frame (escape plan step
@@ -3618,7 +3624,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
             mir: b.mir.clone(),
         })
         .collect();
-    Plan { embed: false, byte_hooks: false, coil_rt: false, rt_inline: false, wait_records: false, count_spills: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc, defer_rt: false, func_cache: None, frame_allocs }
+    Plan { embed: false, byte_hooks: false, coil_rt: false, rt_inline: false, wait_records: false, count_spills: false, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc, defer_rt: false, probes: false, func_cache: None, frame_allocs }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -6988,7 +6994,7 @@ fn define_runtime<M: Module>(module: &mut M, ids: &Ids, plan: &Plan, isa: &dyn c
     if plan.rt_funcs.is_empty() {
         return Ok(());
     }
-    define_fibers(module)
+    define_fibers(module, plan.probes)
 }
 
 /// The most CLIF instructions of a runtime body a call takes in place
@@ -7146,7 +7152,10 @@ fn inline_bodies(isa: &dyn cranelift_codegen::isa::TargetIsa, ctx: &mut cranelif
 /// the registers, keeps the stack pointer in `*slot`, and goes on with the
 /// stack at `sp`. `coil_rt_save(at)` leaves the stack pointer and the
 /// callee-saved registers at `at`, for the tracing collector.
-fn define_fibers<M: Module>(module: &mut M) -> Result<(), String> {
+///
+/// `probes`: the program has coverage probes (`coil test --coverage`), so
+/// `coil_native_probe` counts ([`define_probe`]).
+fn define_fibers<M: Module>(module: &mut M, probes: bool) -> Result<(), String> {
     let windows = module.isa().triple().operating_system == target_lexicon::OperatingSystem::Windows;
     let (start, switch, save): (&[u8], &[u8], &[u8]) = match module.isa().triple().architecture {
         target_lexicon::Architecture::X86_64 if windows => (&FIBER_START_WIN64, &FIBER_SWITCH_WIN64, &SAVE_WIN64),
@@ -7183,8 +7192,47 @@ fn define_fibers<M: Module>(module: &mut M) -> Result<(), String> {
     sig.params.extend([AbiParam::new(types::I64); 2]);
     sig.returns.push(AbiParam::new(types::I64));
     let id = module.declare_function("coil_native_probe", Linkage::Local, &sig).map_err(e)?;
-    module.define_function_bytes(id, 16, trap, &[]).map_err(e)?;
-    Ok(())
+    match probes {
+        true => define_probe(module, id, sig),
+        false => module.define_function_bytes(id, 16, trap, &[]).map_err(e),
+    }
+}
+
+/// `coil_native_probe(ctx, id)`: one more hit in the `u32` of probe `id`, in
+/// the table the word [`PROBES`] points at (0: nobody counts).
+fn define_probe<M: Module>(module: &mut M, id: FuncId, sig: cranelift_codegen::ir::Signature) -> Result<(), String> {
+    let e = |e: cranelift_module::ModuleError| e.to_string();
+    let mut word = cranelift_module::DataDescription::new();
+    word.define_zeroinit(8);
+    word.set_align(8);
+    let data = module.declare_data(PROBES, Linkage::Export, true, false).map_err(e)?;
+    module.define_data(data, &word).map_err(e)?;
+    let frontend = module.target_config();
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig;
+    let word = module.declare_data_in_func(data, &mut ctx.func);
+    let mut fbc = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+    let [entry, count, done] = [b.create_block(), b.create_block(), b.create_block()];
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let probe = b.block_params(entry)[1];
+    let at = b.ins().symbol_value(types::I64, word);
+    let table = b.ins().load(types::I64, MemFlagsData::trusted(), at, 0);
+    b.ins().brif(table, count, &[], done, &[]);
+    b.switch_to_block(count);
+    let offset = b.ins().ishl_imm_u(probe, 2);
+    let cell = b.ins().iadd(table, offset);
+    let one = b.ins().iconst(types::I32, 1);
+    // Threads and tasks of the case count too.
+    b.ins().atomic_rmw(types::I32, MemFlagsData::trusted(), AtomicRmwOp::Add, cell, one);
+    b.ins().jump(done, &[]);
+    b.switch_to_block(done);
+    let zero = b.ins().iconst(types::I64, 0);
+    b.ins().return_(&[zero]);
+    b.seal_all_blocks();
+    b.finalize(frontend);
+    module.define_function(id, &mut ctx).map_err(|e| format!("cranelift: {e:?}"))
 }
 
 // Assembled from (x86-64, System V):
