@@ -7383,6 +7383,10 @@ struct Lower<'a> {
     /// ([`views_dropped_in`]): only their element accesses take a dropped
     /// view again.
     maybe_dropped: HashSet<ValueId>,
+    /// Arrays defined in the MIR block being lowered whose word view has not
+    /// been taken since: their first `len` asks no view ([`Self::first_len`]).
+    /// Only a saving: a value left out, or one with a view, reads the same.
+    fresh_views: HashSet<ValueId>,
     /// The arrays each loop takes its views of on entry ([`loop_refills`]).
     loop_refills: LoopRefills,
     /// The blocks of the body's loops, and whether the block being lowered
@@ -7855,6 +7859,7 @@ impl<'a> Lower<'a> {
             vec_bytes: HashMap::default(),
             lane_singles: HashMap::default(),
             maybe_dropped: HashSet::default(),
+            fresh_views: HashSet::default(),
             loop_refills: HashMap::default(),
             loop_blocks: HashSet::default(),
             mir_block: None,
@@ -7996,6 +8001,7 @@ impl<'a> Lower<'a> {
             for var in [view.ptr, view.words, view.bytes, view.singles] {
                 self.b.def_var(var, zero);
             }
+            self.fresh_views.insert(v);
         }
         if let Some(&(ok, ptr, len)) = self.lane_views.get(&v) {
             let zero = self.b.ins().iconst(types::I64, 0);
@@ -10780,6 +10786,7 @@ impl<'a> Lower<'a> {
         self.block_views.clear();
         self.fixed_now = self.fixed_proven(f, blk.id);
         self.maybe_dropped = dropped_in.get(&blk.id).cloned().unwrap_or_default();
+        self.fresh_views.clear();
         if spins.contains(&blk.id) {
             let sp = self.b.ins().get_stack_pointer(types::I64);
             // An atomic load: another thread writes the limit, and a
@@ -11520,6 +11527,14 @@ impl<'a> Lower<'a> {
                 let w = self.b.block_params(join)[0];
                 self.set_word(f, *dest, w);
                 self.view_of(f, *dest);
+            }
+            MirInst::ArrayLen { dest, array }
+                if self.fresh_views.contains(array)
+                    && ty_of(f, *array) == MirTy::HeapRef
+                    && !self.stored.contains(array)
+                    && !self.lane_views.contains_key(array) =>
+            {
+                self.first_len(f, *dest, *array);
             }
             MirInst::ArrayLen { dest, array } => {
                 let a = self.get(f, *array);
@@ -14165,6 +14180,58 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(have);
     }
 
+    /// The length of `array`, a string or an array whose word view has not
+    /// been taken yet ([`Self::fresh_views`]): what kind of object it is
+    /// decides, with no test of a view first. An array's view is taken here.
+    fn first_len(&mut self, f: &MirFunc, dest: ValueId, array: ValueId) {
+        let a = self.get(f, array);
+        let word = self.coerce(a, types::I64);
+        let [kind_b, tag_b, words_b, other_b, test_b, str_b, helper, join] = std::array::from_fn(|_| self.b.create_block());
+        self.b.append_block_param(join, types::I64);
+        let (l, sl, t) = (ARRAY_SLOTS, STRING_SLOTS, MemFlagsData::trusted());
+        self.b.ins().brif(word, kind_b, &[], helper, &[]);
+        self.b.switch_to_block(kind_b);
+        let kind = self.b.ins().uload8(types::I64, t, word, l.kind_at as i32);
+        let is_array = self.b.ins().icmp_imm_s(IntCC::Equal, kind, i64::from(l.kind));
+        self.b.ins().brif(is_array, tag_b, &[], test_b, &[]);
+        self.b.switch_to_block(tag_b);
+        let tag = self.b.ins().uload8(types::I64, t, word, l.data_at as i32);
+        let is_words = self.b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(l.words_tag));
+        self.b.ins().brif(is_words, words_b, &[], other_b, &[]);
+        // Arrays of words, most of them.
+        self.b.switch_to_block(words_b);
+        let n = self.b.ins().load(types::I64, t, word, l.len_at as i32);
+        let view = self.views[&array];
+        let ptr = self.b.ins().load(types::I64, t, word, l.ptr_at as i32);
+        let plain = self.b.ins().iconst(types::I64, VIEW_PLAIN as i64);
+        self.b.def_var(view.ok, plain);
+        self.b.def_var(view.ptr, ptr);
+        self.b.def_var(view.words, n);
+        self.b.ins().jump(join, &[n.into()]);
+        // Bytes, singles and what only the runtime knows.
+        self.b.switch_to_block(other_b);
+        self.fill_view(f, array, false);
+        let view = self.views[&array];
+        let state = self.b.use_var(view.ok);
+        let known = self.view_has_len(state);
+        let n = self.view_len(view);
+        self.b.ins().brif(known, join, &[n.into()], helper, &[]);
+        self.b.switch_to_block(test_b);
+        let is_string = self.b.ins().icmp_imm_s(IntCC::Equal, kind, i64::from(sl.kind));
+        self.b.ins().brif(is_string, str_b, &[], helper, &[]);
+        self.b.switch_to_block(str_b);
+        let n = self.inline_str_len(word);
+        self.b.ins().jump(join, &[n.into()]);
+        self.b.set_cold_block(helper);
+        self.b.switch_to_block(helper);
+        let call = self.b.ins().call(self.len, &[a]);
+        let n = self.b.inst_results(call)[0];
+        self.b.ins().jump(join, &[n.into()]);
+        self.b.switch_to_block(join);
+        let n = self.b.block_params(join)[0];
+        self.set(f, dest, n);
+    }
+
     /// `v`'s word view, from the runtime ([`coil_native_view`]),
     /// or read in place for a load's view ([`Self::inline_view`]).
     /// At `v`'s definition (`at_def`) an eager word view of an array a
@@ -14175,6 +14242,7 @@ impl<'a> Lower<'a> {
         let Some(&vars) = self.views.get(&v) else {
             return;
         };
+        self.fresh_views.remove(&v);
         if !self.stored.contains(&v) && (!at_def || self.byte_read.contains(&v) || self.lazy_views.contains(&v)) {
             let a = self.get(f, v);
             let a = self.coerce(a, types::I64);

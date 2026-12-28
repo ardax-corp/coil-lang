@@ -109,3 +109,55 @@ test("arrays of pairs, and arrays inside pairs") {
     let long: Vec<int> = [1, 2, 3];
     assert!(in_pairs([(1, short), (2, long)], [7, 0, 1, 0]) == 112311);
 }
+
+fn text_len(Vec<string> words, int at) -> int {
+    let found: Option<string> = Option::None;
+    if at < words.len() {
+        found = Option::Some(words[at]);
+    }
+    if let Option::Some(word) = found {
+        return word.len();
+    }
+    return -1;
+}
+
+fn byte_len(Vec<Vec<byte>> lists, int at) -> int {
+    let found: Option<Vec<byte>> = Option::None;
+    if at < lists.len() {
+        found = Option::Some(lists[at]);
+    }
+    if let Option::Some(list) = found {
+        return list.len() * 100 + list.len();
+    }
+    return -1;
+}
+
+fn single_len(Vec<Vec<float32>> lists, int at) -> int {
+    let found: Option<Vec<float32>> = Option::None;
+    if at < lists.len() {
+        found = Option::Some(lists[at]);
+    }
+    if let Option::Some(list) = found {
+        return list.len();
+    }
+    return -1;
+}
+
+test("a first length, of strings, bytes and singles") {
+    assert!(text_len(["", "abc"], 0) == 0);
+    assert!(text_len(["", "abc"], 1) == 3);
+    assert!(text_len(["", "abc"], 2) == -1);
+    let bytes: Vec<byte> = [];
+    let i = 0;
+    while i < 5 {
+        bytes.push(65 as byte);
+        i += 1;
+    }
+    let no_bytes: Vec<byte> = [];
+    assert!(byte_len([bytes, no_bytes], 0) == 505);
+    assert!(byte_len([bytes, no_bytes], 1) == 0);
+    let singles: Vec<float32> = [];
+    singles.push(1.5 as float32);
+    singles.push(2.5 as float32);
+    assert!(single_len([singles], 0) == 2);
+}
