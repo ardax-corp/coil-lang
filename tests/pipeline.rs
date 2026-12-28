@@ -904,6 +904,50 @@ fn main() {
     assert!(counted.is_empty(), "get counts an int payload: {counted:?}\n{body}");
 }
 
+/// A trait instance's method with a type parameter of its own runs a copy
+/// for the types the call knows, and one that passes `int` elements to a
+/// function makes no array writable for it (#3727).
+#[test]
+fn a_method_with_its_own_type_parameter_is_cloned_at_a_calls_types() {
+    let src = r#"
+trait Walk<V> {
+    type Item;
+    fn folded<A>(V xs, A init, A -> Item -> A f) -> A {}
+}
+impl Walk for Vec<T> {
+    type Item = T;
+    #[inline(never)]
+    pub fn folded<A>(Vec<T> xs, A init, A -> T -> A f) -> A {
+        let acc = init;
+        let i = 0;
+        while i < xs.len() {
+            acc = f(acc, xs[i]);
+            i = i + 1;
+        }
+        return acc;
+    }
+}
+fn main() -> int {
+    let xs: Vec<int> = [1, 2, 3];
+    return xs.folded(0, fn (int a, int x) => a + x);
+}
+"#;
+    let mut pipeline = test_pipeline();
+    pipeline.set_auto_par(false);
+    let compiled = compile(&mut pipeline, src).expect("a fold compiles");
+    let folds: Vec<_> = compiled.bodies.iter().filter(|b| b.name.contains("folded")).collect();
+    assert_eq!(folds.len(), 1, "more than the clone is compiled: {:?}", folds.iter().map(|b| &b.name).collect::<Vec<_>>());
+    let ops: Vec<String> = folds[0]
+        .mir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| matches!(i, MirInst::Cow { unique: true, .. } | MirInst::StoreIndex { .. }))
+        .map(|i| format!("{i:?}"))
+        .collect();
+    assert!(ops.is_empty(), "the clone makes its int vector writable: {ops:?}\n{}", folds[0].mir);
+}
+
 /// A unit variant is the tag's shared immortal object: a loop that makes
 /// one per trip to pass it along counts and roots none of them (#3217).
 #[test]
