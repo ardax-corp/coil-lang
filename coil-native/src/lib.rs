@@ -7190,6 +7190,10 @@ struct Lower<'a> {
     host: FuncRef,
     /// [`Ids::host_families`] in this body.
     host_families: HashMap<u16, FuncRef>,
+    /// Host natives this body calls that go straight to their routine in
+    /// the runtime written in Coil ([`DIRECT_HOSTS`]): the routine, and
+    /// whether it takes the context first.
+    host_direct: HashMap<u16, (FuncRef, bool)>,
     ffi: FuncRef,
     vector: FuncRef,
     call_value: FuncRef,
@@ -7425,6 +7429,64 @@ struct Lower<'a> {
     wide_compare: bool,
 }
 
+/// Host natives native code calls straight at their routine in the
+/// runtime written in Coil, with the words in registers, in place of the
+/// dispatcher's chain of ids (#3722): `(native, routine, takes the
+/// context)`. Each routine is the one `coil_rt::host` runs for the native
+/// on the same words, and none needs what the dispatcher does first: none
+/// is a stream native (`unsent`) or one that may block (`note_host`), and
+/// none reads the result layout (`how`).
+const DIRECT_HOSTS: &[(&str, &str, bool)] = &[
+    ("vec_drain", "vec_drain", true),
+    ("vec_rotate_in", "vec_rotate_in", true),
+    ("vec_clear", "vec_clear", true),
+    ("vec_insert", "vec_insert", true),
+    ("vec_capacity", "vec_capacity", true),
+    ("vec_from_array", "vec_from_array", true),
+    ("vec_stamp", "vec_stamp", true),
+    ("vec_fill", "vec_fill", true),
+    ("vec_extend_range", "extend_range", true),
+    ("string_concat", "concat", true),
+    ("hash_string", "hash_string", true),
+    ("string_keep", "string_keep", true),
+    ("string_find_from", "string_find", false),
+    ("string_rfind", "string_rfind", false),
+    ("string_match_at", "string_match", false),
+    ("string_compare", "string_order", false),
+];
+
+/// The [`DIRECT_HOSTS`] routines `body` calls, declared in `func`: those
+/// the runtime written in Coil defines with one word per argument (and
+/// the context) and a result.
+fn direct_hosts(module: &mut impl Module, func: &mut cranelift_codegen::ir::Function, ids: &Ids, body: &MirFunc) -> HashMap<u16, (FuncRef, bool)> {
+    let mut out = HashMap::default();
+    let rt = ids.rt_ids.borrow();
+    if rt.is_empty() {
+        return out;
+    }
+    for inst in body.blocks.iter().flat_map(|b| &b.insts) {
+        let MirInst::HostInvoke { native_id, args, dest_hi: None, .. } = inst else {
+            continue;
+        };
+        if out.contains_key(native_id) {
+            continue;
+        }
+        let Some(&(name, routine, takes_ctx)) = DIRECT_HOSTS.iter().find(|(n, ..)| common::host_native_id(n) == Some(usize::from(*native_id))) else {
+            continue;
+        };
+        debug_assert!(common::host_may_block(usize::from(*native_id)).is_none(), "{name} may block");
+        let Some(&id) = rt.get(&format!("coil_rt::{routine}")) else {
+            continue;
+        };
+        let sig = &module.declarations().get_function_decl(id).signature;
+        if sig.params.len() != args.len() + usize::from(takes_ctx) || sig.returns.len() != 1 {
+            continue;
+        }
+        out.insert(*native_id, (module.declare_func_in_func(id, func), takes_ctx));
+    }
+    out
+}
+
 impl<'a> Lower<'a> {
     fn new(
         module: &mut impl Module,
@@ -7502,6 +7564,7 @@ impl<'a> Lower<'a> {
             .iter()
             .map(|(&native, &id)| (native, *family_refs.entry(id).or_insert_with(|| module.declare_func_in_func(id, func))))
             .collect();
+        let host_direct = direct_hosts(module, func, ids, body);
         let ffi = module.declare_func_in_func(ids.ffi, func);
         let vector = module.declare_func_in_func(ids.vector, func);
         let call_value = module.declare_func_in_func(ids.call_value, func);
@@ -7625,6 +7688,7 @@ impl<'a> Lower<'a> {
             print,
             host,
             host_families,
+            host_direct,
             ffi,
             vector,
             call_value,
@@ -14969,8 +15033,8 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// A host call through the runtime's dispatcher (`coil_native_host`):
-    /// its result word. The second word of a pair result is left in the
+    /// A host call through the runtime's dispatcher (`coil_native_host`),
+    /// or straight to its routine ([`DIRECT_HOSTS`]): its result word. The second word of a pair result is left in the
     /// context for the caller to read.
     fn host_call(&mut self, f: &MirFunc, native_id: u16, layout: u8, args: &[ValueId]) -> cranelift_codegen::ir::Value {
         self.host_call_with_wait(f, native_id, layout, args, None)
@@ -14981,18 +15045,31 @@ impl<'a> Lower<'a> {
         if !self.plan.rt_funcs.is_empty() {
             self.plan.rt_host_calls.borrow_mut().entry(native_id).or_insert_with(|| f.name.clone());
         }
-        let fp = self.b.ins().iconst(types::I64, i64::from(native_id));
-        let lay = self.b.ins().iconst(types::I64, i64::from(layout));
-        let p = self.words_slot(f, args);
-        let n = self.b.ins().iconst(types::I64, args.len() as i64);
         // `gc_collect` collects, and a host call through the runtime may:
         // this frame's words are roots.
         let collect = common::host_enters_runtime(u64::from(native_id));
         let roots = if collect { self.epoch_mark() } else { None };
         let prev = if collect { Some(self.push_record(wait)) } else { None };
         let cx = self.cx();
-        let host = self.host_families.get(&native_id).copied().unwrap_or(self.host);
-        let call = self.b.ins().call(host, &[cx, fp, lay, p, n]);
+        let call = match self.host_direct.get(&native_id).copied() {
+            // Its routine, the words in registers (#3722).
+            Some((direct, takes_ctx)) => {
+                let mut words: Vec<_> = takes_ctx.then_some(cx).into_iter().collect();
+                for &v in args {
+                    let x = self.get(f, v);
+                    words.push(self.coerce(x, types::I64));
+                }
+                self.b.ins().call(direct, &words)
+            }
+            None => {
+                let fp = self.b.ins().iconst(types::I64, i64::from(native_id));
+                let lay = self.b.ins().iconst(types::I64, i64::from(layout));
+                let p = self.words_slot(f, args);
+                let n = self.b.ins().iconst(types::I64, args.len() as i64);
+                let host = self.host_families.get(&native_id).copied().unwrap_or(self.host);
+                self.b.ins().call(host, &[cx, fp, lay, p, n])
+            }
+        };
         let w = self.b.inst_results(call)[0];
         if let Some(prev) = prev {
             self.pop_call(prev);

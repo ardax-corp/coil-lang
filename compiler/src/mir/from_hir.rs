@@ -2547,7 +2547,11 @@ impl Lower<'_> {
         };
         for (i, local) in self.hir.locals.iter().enumerate() {
             let id = HirLocal(i as u32);
+            // A compiler temp (a staged operand, an inlined argument) is
+            // no binding of the program's: what it holds is dropped after
+            // its last use, as at `-O 0`, not kept to the body's end (#3734).
             if !local.ty.as_ref().is_some_and(|t| self.cx.pinned(t))
+                || local.kind == crate::hir::LocalKind::Temp
                 || self.frame.slot(id).is_none()
                 || self.pair_local_tys(id).is_some()
             {
@@ -5213,10 +5217,14 @@ impl Lower<'_> {
         }
         let one = if float { MirConst::F64(1.0_f64.to_bits()) } else { MirConst::I64(1) };
         // An inclusive `int` range leaves at its end before stepping past
-        // it, which would overflow at `int` max (#1171). A literal end
-        // below that needs no test of its own.
-        let steps_past = bounds.is_some_and(|[_, hi]| matches!(self.hir.expr(hi).kind, HirKind::Lit(Lit::Int(n)) if n < i64::MAX));
-        let last = (inclusive && !float && !steps_past).then_some(end);
+        // it, which would overflow at `int` max (#1171). One that starts at
+        // a constant far below that takes more trips than can run to get
+        // there, so it is the loop of `while x <= end`, with one exit, and
+        // the loop passes read it as that (#3731). So is one with a literal
+        // end below it.
+        let far = self.b.func().const_i64(start).is_some_and(|s| s <= 1 << 62);
+        let below = bounds.is_some_and(|[_, hi]| matches!(self.hir.expr(hi).kind, HirKind::Lit(Lit::Int(n)) if n < i64::MAX));
+        let last = (inclusive && !float && !far && !below).then_some(end);
         self.counted_body(body, head, exit, counter, ty, one, last)
     }
 
@@ -9959,6 +9967,11 @@ impl Lower<'_> {
             (MirTy::I64, MirTy::F64) => self.fit(v, ty)?,
             _ => return Err("binding type".into()),
         };
+        // A binding of a ground number type holds no object, whatever
+        // read it (a payload returned as is, #3726).
+        if matches!(ty, MirTy::I64 | MirTy::F64 | MirTy::Bool) && self.number_ty(self.hir.local(local).ty.as_ref()) {
+            self.b.mark_scalar_word(v);
+        }
         if self.frame.slot(local).is_none() {
             let assigned = self.hir.exprs.iter().any(|e| {
                 matches!(e.kind, HirKind::Assign { place, .. } if matches!(self.hir.expr(place).kind, HirKind::Local(l) if l == local))

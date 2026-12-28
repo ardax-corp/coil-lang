@@ -111,8 +111,6 @@ A rule sees the syntax tree only, so it fires where that alone shows the
 program does the same: an operand with a call is not evaluated more or less
 often, a loop's bound is not written in its body, a name does not go out of
 scope that is read later. A rewrite that would drop a comment is not made.
-When a temporary's `drop` runs is not part of that: a `for` over eight or
-fewer literal rounds is unrolled and may hold its last one longer (#3734).
 
 No rule may cost run time. Where the short form compiled to more than the
 long one, the compiler was changed (`??` lowers as the written `match`, a
