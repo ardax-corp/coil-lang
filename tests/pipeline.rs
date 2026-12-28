@@ -825,6 +825,62 @@ fn main() {
     assert!(counted.is_empty(), "eval counts its numbers: {counted:?}\n{}", compiled.body("eval"));
 }
 
+/// An `int` payload bound in a loop's `match` and returned as it is holds
+/// no object: no count op names it (#3726). The node words still are.
+#[test]
+fn an_int_payload_returned_from_a_loop_match_is_not_counted() {
+    let src = r#"
+enum Tree {
+    Leaf,
+    Node(Tree, int, int, Tree),
+}
+fn get(Tree t, int k) -> int {
+    let cur = t;
+    while true {
+        match cur {
+            Tree::Leaf => {
+                return 0 - 1;
+            },
+            Tree::Node(l, key, val, r) => {
+                if k < key {
+                    cur = l;
+                } else if k > key {
+                    cur = r;
+                } else {
+                    return val;
+                }
+            },
+        }
+    }
+    return 0 - 1;
+}
+fn main() {
+    let t = Tree::Node(Tree::Node(Tree::Leaf, 1, 10, Tree::Leaf), 2, 20, Tree::Leaf);
+    let _ = get(t, 1);
+}
+"#;
+    let mut pipeline = test_pipeline();
+    pipeline.set_auto_par(false);
+    let compiled = compile(&mut pipeline, src).expect("tree lookup compiles");
+    let body = compiled.body("get");
+    let ints: std::collections::HashSet<_> = body
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| match i {
+            MirInst::MatchPayload { dest, index: 1 | 2, .. } => Some(*dest),
+            _ => None,
+        })
+        .collect();
+    assert!(!ints.is_empty(), "no int payloads read:\n{body}");
+    let counted: Vec<String> = compiled
+        .insts("get")
+        .filter(|i| matches!(i, MirInst::RcInc { src, .. } | MirInst::RcDec { src, .. } if ints.contains(src)))
+        .map(|i| format!("{i:?}"))
+        .collect();
+    assert!(counted.is_empty(), "get counts an int payload: {counted:?}\n{body}");
+}
+
 /// A unit variant is the tag's shared immortal object: a loop that makes
 /// one per trip to pass it along counts and roots none of them (#3217).
 #[test]
