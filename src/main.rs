@@ -236,6 +236,7 @@ fn cache_options(cli: &CliArgs) -> Option<String> {
             cli.contracts,
             cli.fold_calls,
             cli.early_free,
+            cli.deny_warnings,
             cli.auto_par,
             &cli.memory,
             &cli.host_grants,
@@ -732,6 +733,7 @@ fn main() {
             }
             #[cfg(not(target_family = "wasm"))]
             package_app::jit::COW_REPORT.store(cli.cow_report, std::sync::atomic::Ordering::Relaxed);
+            pipeline.set_deny_warnings(cli.deny_warnings);
             if let Some(on) = cli.early_free {
                 pipeline.set_early_free(on);
             }

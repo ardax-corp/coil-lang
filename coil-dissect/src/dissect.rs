@@ -32,6 +32,7 @@ pub struct DissectArgs {
     pub fold_calls: Option<bool>,
     /// `--early-free`; `None` follows the opt level.
     pub early_free: Option<bool>,
+    pub deny_warnings: bool,
     /// `--auto-par on|off`; `None` keeps the pipeline default.
     pub auto_par: Option<bool>,
     /// `--memory NAME`; `None` counts.
@@ -104,6 +105,7 @@ pub fn cmd_dissect(config: ReportConfig, args: DissectArgs) {
     if let Some(on) = args.fold_calls {
         pipeline.set_call_fold(on);
     }
+    pipeline.set_deny_warnings(args.deny_warnings);
     if let Some(mode) = args.early_free {
         pipeline.set_early_free(mode);
     }

@@ -190,6 +190,11 @@ impl Packages {
         self.packages.iter().any(|p| p.canon.as_deref() == Some(first))
     }
 
+    /// Whether `file` is in no package directory.
+    pub(crate) fn is_project_file(&self, file: &Path) -> bool {
+        self.owner(file) == Owner::Project
+    }
+
     /// The package `file` is in: the one whose directory holds it most
     /// closely. Files in no package directory are the project's.
     fn owner(&self, file: &Path) -> Owner {
