@@ -9,7 +9,9 @@ use collections::map::HashMap;
 use collections::set::HashSet;
 use collections::tree::TreeMap;
 use collections::vec::VecOps;
-use collections::{reverse, sort, sort_by};
+use collections::reverse;
+use collections::sort;
+use collections::sort_by;
 use string::format;
 use tests::assert;
 
