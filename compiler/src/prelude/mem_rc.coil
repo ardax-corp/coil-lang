@@ -188,9 +188,10 @@ fn free_stack(int addr, int size) {
 // The last owner of object word `s` let go (`release` read its count as
 // 1): native code calls this out of line (memory in Coil, step 8). With
 // the heap's free gate open it frees in place a young string (held inline
-// or as a view of a buffer another string still holds), and hands a young
-// enum with an inline payload of known word kinds and no `drop` to
-// `tree`. Anything else goes to the runtime.
+// or as a view of a buffer another string still holds) and a young enum
+// or instance whose inline slots own no pointer, and hands any other young
+// enum with an inline payload of known word kinds and no `drop` to `tree`.
+// Anything else goes to the runtime.
 #[no_alloc]
 fn last(int s) {
     let o = s & -2;
@@ -246,6 +247,73 @@ fn last(int s) {
     }
     if (head & LAYOUT_STRING_HEADER_MASK) == LAYOUT_ENUM_HEADER_WANT ||
        (head & LAYOUT_STRING_HEADER_MASK) == LAYOUT_INSTANCE_HEADER_WANT {
+        // A leaf (#3725): an inline store in the slab whose slots own no
+        // pointer goes back to its free list here, as `tree` would put it
+        // there, without its worklist.
+        let a = o;
+        if (s & 6) == 0 &&
+           a != 0 &&
+           a >= load64(wrapping_add(h, LAYOUT_HEAP_SLAB_LO)) &&
+           a < load64(wrapping_add(h, LAYOUT_HEAP_SLAB_HI)) &&
+           (load8(wrapping_add(a, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP) == 0 &&
+           load8(wrapping_add(a, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_INLINE_TAG {
+            let amh = head & LAYOUT_STRING_HEADER_MASK;
+            let ak = 0;
+            let leaf_class = LAYOUT_ENUM_CLASS;
+            let leaf_size = LAYOUT_ENUM_SIZE;
+            if amh == LAYOUT_ENUM_HEADER_WANT {
+                if load32(wrapping_add(a, LAYOUT_ENUM_TYPE_ID_AT)) == 0 {
+                    ak = load32(wrapping_add(a, LAYOUT_STORE_KINDS_AT));
+                }
+            } else if amh == LAYOUT_INSTANCE_HEADER_WANT {
+                let t = load32(wrapping_add(a, LAYOUT_INSTANCE_TYPE_ID_AT));
+                let x = wrapping_mul(t, 2);
+                if t >= LAYOUT_RECORD_TYPE_BASE && t < LAYOUT_RECORD_TYPE_END {
+                    x = wrapping_add(wrapping_mul(wrapping_sub(t, LAYOUT_RECORD_TYPE_BASE), 2), 1);
+                }
+                if x < load64(wrapping_add(h, LAYOUT_HEAP_CLASS_PLAIN_LEN)) {
+                    ak = load32(
+                        wrapping_add(
+                            load64(wrapping_add(h, LAYOUT_HEAP_CLASS_PLAIN)),
+                            wrapping_mul(x, 4),
+                        ),
+                    );
+                }
+                leaf_class = LAYOUT_INSTANCE_CLASS;
+                leaf_size = LAYOUT_INSTANCE_SIZE;
+            }
+            let an = load8(wrapping_add(a, LAYOUT_STORE_LEN_AT));
+            let lens = wrapping_add(1 << wrapping_mul(2, an), -1);
+            let am = 0x55 & lens;
+            let kinds = ak & lens;
+            if ak != 0 &&
+               an != 0 &&
+               an <= 4 &&
+               ((ak | (ak >> 1)) & am) == am &&
+               (kinds & 0xaaaaaaaa & ((kinds << 1) ^ -1)) == 0 {
+                store32(wrapping_add(a, LAYOUT_STORE_KINDS_AT), ak);
+                store32(wrapping_add(a, LAYOUT_HEADER_COUNT), 0);
+                store32(wrapping_add(a, LAYOUT_ENUM_TYPE_ID_AT), 0);
+                store64(a, head & LAYOUT_HEADER_KEEP);
+                let cursor = wrapping_add(bumps(), wrapping_mul(leaf_class, LAYOUT_BUMP_BYTES));
+                store64(
+                    wrapping_add(a, LAYOUT_BUMP_FREE_LINK),
+                    load64(wrapping_add(cursor, LAYOUT_BUMP_FREE)),
+                );
+                store64(wrapping_add(cursor, LAYOUT_BUMP_FREE), a);
+                let counts = counters();
+                store64(
+                    wrapping_add(counts, LAYOUT_COUNTS_ALLOC_BYTES),
+                    wrapping_sub(load64(wrapping_add(counts, LAYOUT_COUNTS_ALLOC_BYTES)), leaf_size),
+                );
+                store64(
+                    wrapping_add(counts, LAYOUT_COUNTS_LIVE),
+                    wrapping_sub(load64(wrapping_add(counts, LAYOUT_COUNTS_LIVE)), 1),
+                );
+                store8(wrapping_add(h, LAYOUT_HEAP_FREED_EARLY), 1);
+                return;
+            }
+        }
         release_tree(s);
     } else {
         release_word(s, 1);

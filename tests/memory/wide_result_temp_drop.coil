@@ -1,0 +1,54 @@
+// @output 11 2 6
+// @skip memory-arena a drop class held by an uncounted object drops at heap end in an Arena program
+// @skip memory-gc a drop class held by an uncounted object drops at the next collection in a MarkSweep program
+// An argument's temporary that comes back in a wide `Result` is dropped
+// once its call is done, not kept to the end of the function (#3734):
+// in straight-line code, and in a `for` over a few literal rounds, which
+// unrolls into straight-line code.
+use io::sync::print;
+use string::format;
+
+static let drops: int = 0;
+
+class Handle {
+    pub fd: int,
+}
+
+impl Handle {
+    fn drop() {
+        drops += 1;
+    }
+}
+
+#[inline(never)]
+fn open(int a) -> Result<(Handle, int), Handle> {
+    if a % 2 == 0 {
+        return Err(new Handle(a * 100));
+    }
+    return Ok((new Handle(a), a));
+}
+
+#[inline(never)]
+fn fds(Result<(Handle, int), Handle> r) -> int {
+    return match r {
+        Ok(t) => t[0].fd * 10 + t[1],
+        Err(h) => h.fd,
+    };
+}
+
+#[inline(never)]
+fn rounds() -> int {
+    let before = drops;
+    for i in 0..6 {
+        let _ = fds(open(i));
+    }
+    return drops - before;
+}
+
+fn main() {
+    let s = 0;
+    s += fds(open(0));
+    s += fds(open(1));
+    let seen = drops;
+    let _ = print(format("%i %i %i", s, seen, rounds()));
+}
