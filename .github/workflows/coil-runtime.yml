@@ -1,6 +1,6 @@
 name: Coil runtime
 # `coil package` on each system the runtime has a layer for: its tests, the
-# programs of tests/coil_runtime/programs against the MIR interpreter, and
+# programs of tests/coil_runtime/programs against the wasm engine, and
 # the whole of Spool built and used. `harness coil-runtime`
 # (ci-extended.yml) compares the corpus, on Linux.
 #

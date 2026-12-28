@@ -6,13 +6,9 @@ use std::path::{Path, PathBuf};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
-use coil_host::{
-    ExecutePipelineArgs, bind_cli_roots, execute_pipeline,
-};
+use coil_host::bind_cli_roots;
 use common::ProgramDebug;
 use compiler::{HostGrants, OptLevel, Pipeline};
-use machine::reactor::{Reactor, TestCase, TestHandle, TestReport};
-use machine::thread::ThreadSpawnContext;
 use parser::doc_examples::{self, ExampleMode};
 use parser::test_headers;
 use reporting::progress::{Progress, paint};
@@ -47,10 +43,10 @@ mod wasm_spills {
     }
 }
 
-use crate::coverage::{Coverage, CoverageOptions, ProgramLines, project_filter, test_fn_ranges};
+use crate::cases::{CaseProbes, CaseRun, Limits, Prepared, library_flags, program, run_cases};
+use crate::coverage::{Coverage, CoverageOptions, ProgramLines, project_filter};
 use crate::events::{self, Event};
 use crate::order::{Order, format_seed};
-use crate::watchdog::{WatchId, Watchdog};
 
 /// How a run reports its progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -74,7 +70,7 @@ pub struct TestOptions {
     pub fail_fast: bool,
     /// File and case order (`--seed` / `--no-shuffle`).
     pub order: Order,
-    /// Reactor workers running cases in parallel (`--jobs`, at least 1).
+    /// Files compiled and run at once (`--jobs`, at least 1).
     pub jobs: usize,
     /// Also print passing cases' captured output (`--show-output`).
     pub show_output: bool,
@@ -90,7 +86,7 @@ pub struct TestOptions {
     /// `--fold-calls on|off`; `None` keeps the pipeline default.
     pub fold_calls: Option<bool>,
     /// `--early-free on|off|check`; `None` follows the opt level.
-    pub early_free: Option<compiler::EarlyFree>,
+    pub early_free: Option<bool>,
     /// `--auto-par on|off`; `None` keeps the pipeline default.
     pub auto_par: Option<bool>,
     /// `--memory NAME`; `None` counts.
@@ -104,8 +100,8 @@ pub struct TestOptions {
     pub report: Report,
     /// Run the examples in `///` docs (`--no-doc-tests`, `--doc-tests-only`).
     pub doc_tests: DocTests,
-    /// `--wall-timeout`: a case that runs this long ends the run
-    /// (`crate::watchdog`); `None` never does.
+    /// `--wall-timeout`: a case that runs this long is ended, and fails;
+    /// `None` never is.
     pub wall_timeout: Option<std::time::Duration>,
     /// What runs the compiled code (`--engine`).
     pub engine: Engine,
@@ -117,152 +113,42 @@ pub struct TestOptions {
     pub cell: Option<String>,
 }
 
-/// `--engine`: native code (`docs/internals/native.md`) or the MIR
-/// interpreter. A suite that passes on both shows a pass or the backend
-/// changes nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Engine {
-    #[default]
-    Native,
-    /// The MIR interpreter (`docs/internals/mir-interp.md`).
-    Mir,
-    /// Native code on the runtime written in Coil, each case a process of
-    /// its own ([`crate::coil_runtime`]).
-    Coil,
-}
+/// `--engine`: what runs the cases (`crate::cases`): native code, each case
+/// a process, or WebAssembly in this process (`docs/internals/wasm-interp.md`).
+/// A suite that passes on both shows that the two code generators agree.
+pub use coil_args::RunEngine as Engine;
 
-impl Engine {
-    pub fn parse(text: &str) -> Result<Self, String> {
-        match text {
-            "native" => Ok(Self::Native),
-            "mir" => Ok(Self::Mir),
-            _ => Err(format!("invalid --engine `{text}` (expected native|mir)")),
-        }
-    }
-
-    /// What runs a suite unless asked otherwise: native code on the
-    /// runtime written in Coil; on wasm compiled code where the host loads
-    /// it (`coil_wasm::loader`), else the interpreter.
-    pub fn host_default() -> Self {
-        #[cfg(not(target_family = "wasm"))]
-        return Self::Coil;
-        #[cfg(target_family = "wasm")]
-        match coil_wasm::loader::available() {
-            true => Self::Native,
-            false => Self::Mir,
-        }
-    }
-
-    /// Open the capture this engine runs from at `level`: at `-O 0` the
-    /// interpreter takes MIR as lowered, the reference the rest is compared
-    /// against; otherwise it takes what native code compiles.
-    fn start_capture(self, level: compiler::OptLevel) {
-        if self == Self::Mir && level == compiler::OptLevel::None {
-            compiler::native_mir::start_raw_capture();
-        } else {
-            compiler::native_mir::start_native_capture();
-        }
+/// Open the capture `engine` runs from at `level`: at `-O 0` WebAssembly takes
+/// MIR as lowered, the reference the rest is compared against; otherwise it
+/// takes what native code compiles.
+fn start_capture(engine: Engine, level: compiler::OptLevel) {
+    // WebAssembly takes calls of up to two result words.
+    compiler::native_mir::set_wide_twins(engine == Engine::Native);
+    if engine == Engine::Wasm && level == compiler::OptLevel::None {
+        compiler::native_mir::start_raw_capture();
+    } else {
+        compiler::native_mir::start_native_capture();
     }
 }
 
-/// Make what this compile captured runnable. `None` when nothing compiles
-/// or the backend fails (the file then fails to run).
-fn native_code(pipeline: &Pipeline, file: &str, engine: Engine, coverage: bool) -> (Option<Arc<machine::native::NativeCode>>, Option<Probes>) {
-    let mut bodies = compiler::native_mir::take_native_capture();
-    let probes = coverage.then(|| compiler::native_mir::coverage::instrument(&mut bodies));
-    let code = compiled_code(pipeline, bodies, file, engine);
-    let probes = probes.filter(|_| code.is_some());
-    (code, probes)
-}
-
-/// Make `bodies` runnable on `engine`; a host with no native code interprets.
-fn compiled_code(pipeline: &Pipeline, bodies: Vec<compiler::native_mir::NativeBody>, file: &str, engine: Engine) -> Option<Arc<machine::native::NativeCode>> {
-    let debug = pipeline.program_debug_full();
-    let pcs = debug.fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
-    #[cfg(target_family = "wasm")]
-    if engine != Engine::Mir
-        && let Some((entries, sites)) = coil_wasm::loader::compile(&bodies, &pcs, pipeline.registered_strategy().is_some())
-    {
-        let program = coil_mir_interp::prepare_mixed(bodies, &pcs, &entries, sites);
-        // A body the interpreter refuses runs compiled, if it is.
-        let refused: Vec<_> = program.refused.iter().filter(|(name, _)| pcs.get(name).is_none_or(|pc| !entries.contains_key(pc))).collect();
-        inventory(&format!("file\t{file}\t{}\t{}", entries.len(), refused.len()));
-        for (name, why) in &refused {
-            inventory(&format!("refused\t{file}\t{name}\t{why}"));
-        }
-        let complete = refused.is_empty();
-        // SAFETY: compiler-bound hooks, with process-lived JIT entries on native hosts.
-        let code = unsafe { program.into_code(complete) };
-        return (!code.is_empty()).then(|| Arc::new(code));
-    }
-    if engine == Engine::Mir || cfg!(target_family = "wasm") {
-        // The strategy's hooks run compiled under the interpreter too.
-        #[cfg(not(target_family = "wasm"))]
-        let strategy = coil_native::strategy_entries(&bodies);
-        #[allow(unused_mut)]
-        let mut program = coil_mir_interp::prepare(bodies, &pcs);
-        #[cfg(not(target_family = "wasm"))]
-        program.entries.extend(strategy);
-        inventory(&format!("file\t{file}\t{}\t{}", program.compiled.len(), program.refused.len()));
-        for (name, why) in &program.refused {
-            inventory(&format!("refused\t{file}\t{name}\t{why}"));
-        }
-        let complete = program.refused.is_empty();
-        // SAFETY: compiler-bound hooks, with process-lived JIT entries on native hosts.
-        let code = unsafe { program.into_code(complete) };
-        return (!code.is_empty()).then(|| Arc::new(code));
-    }
-    jitted_code(&bodies, &pcs, file)
-}
-
-#[cfg(target_family = "wasm")]
-fn jitted_code(_: &[compiler::native_mir::NativeBody], _: &std::collections::HashMap<String, u32>, _: &str) -> Option<Arc<machine::native::NativeCode>> {
-    None
-}
-
-/// JIT `bodies`.
+/// The spills of `bodies`' native code: checked against `budgets`
+/// ([`spill_budget_failure`]) and, where `COIL_NATIVE_SPILLS` names a file,
+/// reported in it.
 #[cfg(not(target_family = "wasm"))]
-fn jitted_code(bodies: &[compiler::native_mir::NativeBody], pcs: &std::collections::HashMap<String, u32>, file: &str) -> Option<Arc<machine::native::NativeCode>> {
-    // A program that goes through a code image is not counted: the image
-    // check is the point of that run.
-    let image_check = std::env::var_os("COIL_CODE_IMAGE_CHECK").is_some();
-    let report = std::env::var_os("COIL_NATIVE_SPILLS").filter(|_| !image_check);
-    let count = !image_check && (report.is_some() || SPILLS.with(|s| s.borrow().is_some()));
-    let compiled = if count { coil_native::jit_counting_spills(bodies, pcs) } else { coil_native::jit(bodies, pcs) };
-    let mut program = match compiled {
-        Ok(p) => p,
-        Err(e) => {
-            inventory(&format!("failed\t{file}\t{e}"));
-            return None;
-        }
+fn check_spills(pipeline: &Pipeline, bodies: &[compiler::native_mir::NativeBody], file: &str, budgets: &[(String, u32)]) -> Option<String> {
+    let report = std::env::var_os("COIL_NATIVE_SPILLS");
+    if budgets.is_empty() && report.is_none() {
+        return None;
+    }
+    let pcs = pipeline.program_debug_full().fn_symbols.iter().map(|s| (s.name.clone(), s.body_id)).collect();
+    let counts = match coil_native::spill_counts(bodies, &pcs) {
+        Ok(counts) => counts,
+        Err(why) => return Some(format!("its spills cannot be counted: {why}")),
     };
-    inventory(&format!("file\t{file}\t{}\t{}", program.compiled.len(), program.refused.len()));
-    for (name, why) in &program.refused {
-        inventory(&format!("refused\t{file}\t{name}\t{why}"));
-    }
-    if std::env::var_os("COIL_NATIVE_STATS").is_some() {
-        eprintln!("{} ({} bodies)", coil_native::describe(&program), bodies.len());
-        if std::env::var_os("COIL_NATIVE_STATS").is_some_and(|v| v == "2") {
-            for (name, why) in &program.refused {
-                eprintln!("  refused: {name}: {why}");
-            }
-        }
-    }
-    // A test that reaches one fails with no reason of its own (#3676).
-    for (name, why) in program.refused.iter().filter(|(_, why)| why != coil_native::CALLS_REFUSED) {
-        eprintln!("error: {file}: `{name}` has no native code: {why}");
-    }
     if let Some(path) = report {
-        report_spills(&path, file, &program.spills);
+        report_spills(&path, file, &counts);
     }
-    SPILLS.with(|s| {
-        let mut wanted = s.borrow_mut();
-        // Not counted: no budget is checked.
-        *wanted = wanted.take().filter(|_| count).map(|_| std::mem::take(&mut program.spills));
-    });
-    let complete = program.refused.is_empty();
-    let code = machine::native::NativeCode::new(program.entries, program.sites).with_complete(complete).with_keep(program.keep);
-    (!code.is_empty()).then(|| Arc::new(code))
+    spill_budget_failure(budgets, &counts)
 }
 
 /// Append each function's spills and reloads to the file
@@ -282,22 +168,6 @@ fn report_spills(path: &std::ffi::OsStr, file: &str, counts: &[SpillCount]) {
         && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path)
     {
         let _ = f.write_all(text.as_bytes());
-    }
-}
-
-/// Append one line to the native inventory file, `COIL_NATIVE_INVENTORY`
-/// (`scripts/native_inventory.py` sums them): what a `--engine native` run
-/// left on the runtime. Tab-separated: `file`, `refused`, `failed` per compile,
-/// `counts` once per run. No variable: nothing is written.
-fn inventory(line: &str) {
-    use std::io::Write;
-    let Some(path) = std::env::var_os("COIL_NATIVE_INVENTORY") else {
-        return;
-    };
-    // One `write` per line on an append-mode file, so the compile threads
-    // and the corpus processes sharing it never interleave a line.
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = f.write_all(format!("{}\n", line.replace('\n', " ")).as_bytes());
     }
 }
 
@@ -430,27 +300,25 @@ pub fn declared_memory(src: &str) -> Result<Option<String>, String> {
 /// (`// @needs sockets`). `Err` names one this platform, or a run on
 /// `engine`, lacks, or one that is not a known feature.
 pub fn missing_platform_feature(src: &str, engine: Engine) -> Result<(), String> {
+    let wasm = engine == Engine::Wasm;
     for name in test_headers::values(src, "needs").flat_map(str::split_whitespace) {
         let has = match name {
-            // wasm (the website playground) has no sockets, no symlinks,
-            // no dynamic libraries and no child processes. `unix` is for
-            // behaviour only Unix has (signals, Unix paths).
-            "sockets" | "symlinks" | "ffi" | "processes" => !cfg!(target_family = "wasm"),
+            // WASI has no sockets, no dynamic libraries and no child
+            // processes, and here no symlinks. `unix` is for behaviour only
+            // Unix has (signals, Unix paths).
+            "sockets" | "symlinks" | "ffi" | "processes" => !wasm,
             // wasm has no OS threads: a spawned thread runs only when
             // something waits for it, so two threads cannot take turns.
-            "threads" => !cfg!(target_family = "wasm"),
-            "unix" => cfg!(unix),
-            // Generators and tasks on fibers, not parked on the heap
-            // (wasm, `COIL_NO_FIBERS`): the tracing collector reads their
-            // stacks, and collects nothing where frames are parked.
-            "fibers" => !cfg!(target_family = "wasm") && std::env::var_os("COIL_NO_FIBERS").is_none(),
+            "threads" => !wasm,
+            "unix" => cfg!(unix) && !wasm,
+            // Room for a million calls: elsewhere the wasm engine's stack is
+            // a smaller one.
+            "deep-stack" => cfg!(unix) || !wasm,
             // The runtime's 64-bit layout (`common::memory_layout`), which a
             // memory strategy's hooks read; wasm32's differs.
-            "word64" => cfg!(target_pointer_width = "64"),
-            // The heap of the runtime written in Rust: a file that reads its
-            // own lists.
-            "rust-runtime" => engine != Engine::Coil,
-            // A file about the wasm build's own limits (its fixed stack).
+            "word64" => cfg!(target_pointer_width = "64") && !wasm,
+            // A file about the limits of `coil` built for wasm (its fixed
+            // stack).
             "wasm" => cfg!(target_family = "wasm"),
             other => return Err(format!("unknown `// @needs` feature `{other}`")),
         };
@@ -656,8 +524,8 @@ pub struct CaseOutcome {
     pub file: PathBuf,
     pub name: String,
     pub passed: bool,
-    /// Step-budget charges (see `Isolate::set_step_budget`).
-    pub steps: u64,
+    /// How long it ran.
+    pub time: std::time::Duration,
     /// Covered project lines per canonical source path (with `--coverage`).
     pub covered: Vec<(PathBuf, Vec<u32>)>,
 }
@@ -666,14 +534,11 @@ pub struct CaseOutcome {
 struct Run<'a> {
     config: &'a ReportConfig,
     options: &'a TestOptions,
-    reactor: &'a Arc<Reactor>,
     coverage: Option<&'a Mutex<Coverage>>,
     /// Project sources found while compiling tests.
     sources: Discovered,
     /// The text report's progress bar.
     progress: Option<Progress>,
-    /// The cases in flight, for `--wall-timeout`.
-    watchdog: Watchdog,
 }
 
 /// Project sources (under the current directory, outside the test root and
@@ -695,25 +560,29 @@ struct Target {
     docs: bool,
 }
 
-/// A case's verdict, or the handle to wait on for it.
-enum CaseState {
-    Running(TestHandle),
-    Done(TestReport),
+/// One case that ran.
+struct FinishedCase {
+    name: String,
+    run: CaseRun,
+    kind: CaseKind,
 }
 
-/// One case with its captured output.
-struct PendingCase {
-    name: String,
-    state: CaseState,
-    /// Everything the case printed, panic messages and stderr included.
-    output: Arc<Mutex<Vec<u8>>>,
-    /// Its stdout alone, which `// @output` checks (#1828).
-    stdout: Arc<Mutex<Vec<u8>>>,
-    /// Its stderr writes and panic message.
-    stderr: Arc<Mutex<Vec<u8>>>,
-    kind: CaseKind,
-    /// Its entry on the `--wall-timeout` list, until it is waited on.
-    watch: Option<WatchId>,
+impl FinishedCase {
+    /// One that did not start fails as it is, not as `kind` would have it.
+    fn new(name: String, run: CaseRun, kind: CaseKind) -> Self {
+        let kind = match kind {
+            CaseKind::Doc { .. } if !run.started => CaseKind::Doc { should_panic: false },
+            _ => kind,
+        };
+        Self { name, run, kind }
+    }
+
+    /// A doc example decided without running it; `shown`: what the compiler
+    /// said of it.
+    fn decided(name: String, passed: bool, reason: Option<&str>, shown: Vec<u8>) -> Self {
+        let run = CaseRun { stderr: shown, ..CaseRun::decided(passed, reason.map(str::to_string)) };
+        Self::new(name, run, CaseKind::Doc { should_panic: false })
+    }
 }
 
 /// A file's own case, or one of its doc examples.
@@ -726,7 +595,7 @@ enum CaseKind {
 
 /// A file as the runner reports it. Files print in start order, so output
 /// is the same for a given seed whatever `--jobs` is.
-struct PendingFile {
+struct FinishedFile {
     path: PathBuf,
     display: String,
     /// Compiler diagnostics, captured so parallel compiles do not interleave.
@@ -734,16 +603,16 @@ struct PendingFile {
     /// File-level verdict (compile outcome, `compile_fail/`); `None` when
     /// the verdict is its cases'.
     verdict: Option<(bool, Option<String>)>,
-    cases: Vec<PendingCase>,
+    cases: Vec<FinishedCase>,
     /// PC → source line map for recording this program's coverage.
     lines: Option<ProgramLines>,
     /// What the file's single case must print (`// @output` header).
     expected_output: Option<String>,
 }
 
-impl PendingFile {
+impl FinishedFile {
     fn decided(path: &Path, diagnostics: Captured, verdict: (bool, Option<String>)) -> Self {
-        PendingFile {
+        FinishedFile {
             path: path.to_path_buf(),
             display: path.display().to_string(),
             diagnostics,
@@ -752,6 +621,11 @@ impl PendingFile {
             lines: None,
             expected_output: None,
         }
+    }
+
+    /// One nothing of which runs.
+    fn empty(path: &Path, diagnostics: Captured) -> Self {
+        Self { verdict: None, ..Self::decided(path, diagnostics, (true, None)) }
     }
 }
 
@@ -778,15 +652,14 @@ impl Captured {
     }
 }
 
-/// Wait for a file's cases, report it, and add it to `result`. Returns the
-/// file's failed count.
+/// Report a file, and add it to `result`. Returns its failed count.
 ///
 /// As text, a file's outcome moves the progress bar; a failure prints a
 /// `FAILED` line at once, and its details (reason, the case's stdout and
 /// stderr, the file's diagnostics) are kept in `result.failures` for the
 /// report at the end. Passing files print nothing unless `--verbose` or
 /// `--show-output`.
-fn finish_file(run: &Run<'_>, file: PendingFile, result: &mut SuiteResult) -> usize {
+fn finish_file(run: &Run<'_>, file: FinishedFile, result: &mut SuiteResult) -> usize {
     let report = run.options.report;
     let diagnostics = file.diagnostics.take();
     // SARIF / LSP diagnostics are machine-read: they go out as they come.
@@ -813,26 +686,13 @@ fn finish_file(run: &Run<'_>, file: PendingFile, result: &mut SuiteResult) -> us
     let mut case_events = Vec::new();
     let single_case = file.cases.iter().filter(|c| c.kind == CaseKind::Test).count() == 1;
     for case in file.cases {
-        let TestReport {
-            passed: report_ok,
-            reason,
-            hits,
-            steps,
-            timed_out,
-        } = match case.state {
-            CaseState::Running(handle) => handle.wait(),
-            CaseState::Done(report) => report,
-        };
-        run.watchdog.done(case.watch);
+        let CaseRun { passed: report_ok, mut reason, hits, time, timed_out, stdout, stderr, .. } = case.run;
         let mut ok = report_ok && !timed_out;
-        let mut reason = reason;
         if case.kind == (CaseKind::Doc { should_panic: true }) && !timed_out {
             ok = !report_ok;
             reason = report_ok.then(|| "example did not panic (`should_panic`)".to_string());
         }
-        let output = std::mem::take(&mut *case.output.lock().unwrap_or_else(|e| e.into_inner()));
-        let stdout = std::mem::take(&mut *case.stdout.lock().unwrap_or_else(|e| e.into_inner()));
-        let stderr = std::mem::take(&mut *case.stderr.lock().unwrap_or_else(|e| e.into_inner()));
+        let output = [stdout.as_slice(), &stderr].concat();
         // A `// @output` header checks a passing case's prints; it names
         // one program, so a file with `test` blocks cannot use it.
         let expected_output = file.expected_output.as_ref().filter(|_| case.kind == CaseKind::Test);
@@ -861,7 +721,7 @@ fn finish_file(run: &Run<'_>, file: PendingFile, result: &mut SuiteResult) -> us
             file: file.path.clone(),
             name: case.name.clone(),
             passed: ok,
-            steps,
+            time,
             covered,
         });
         let show = !ok || run.options.show_output;
@@ -1042,51 +902,6 @@ fn push_stream(block: &mut String, name: &str, bytes: &[u8]) {
     block.push_str(&format!("\n{name}:\n{}", text.trim_end_matches('\n')));
 }
 
-/// Queue cases on the pool, or run them right here (`--jobs 1`).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Dispatch {
-    Pool,
-    Inline,
-}
-
-/// A test file compiled and wired, ready to run its cases.
-pub(crate) struct Prepared {
-    pub ctx: ThreadSpawnContext,
-    /// `(name, entry)` in run order. A file without cases runs `main` once
-    /// as a single case named after the file.
-    pub cases: Vec<(String, u32)>,
-    /// See [`TestCase::expect_ok_result`].
-    pub expect_ok_result: bool,
-    pub debug: ProgramDebug,
-    /// Native code's coverage probes; `None` counts PCs on the runtime.
-    pub probes: Option<Probes>,
-}
-
-impl Prepared {
-    pub fn case(&self, entry: u32, coverage: bool, step_budget: Option<u64>) -> TestCase {
-        TestCase {
-            entry,
-            expect_ok_result: self.expect_ok_result,
-            coverage: coverage && self.probes.is_none(),
-            probes: self.probes.as_ref().filter(|_| coverage).map_or(0, |p| p.locs.len() as u32),
-            step_budget,
-        }
-    }
-
-    /// What this file's coverage counts by: its probes' locations and the
-    /// ranges of them in test bodies, else its PCs'.
-    fn coverage_map(&self) -> (std::borrow::Cow<'_, ProgramDebug>, Vec<std::ops::Range<usize>>) {
-        let entries = self.cases.iter().map(|(_, entry)| *entry);
-        match &self.probes {
-            None => (std::borrow::Cow::Borrowed(&self.debug), test_fn_ranges(&self.debug, entries)),
-            Some(probes) => {
-                let (debug, tests) = probe_map(probes, &self.debug, entries);
-                (std::borrow::Cow::Owned(debug), tests)
-            }
-        }
-    }
-}
-
 /// `probes`' locations as a program's, and the ranges of them in the test
 /// bodies `entries`; `debug` is the program's own.
 fn probe_map(probes: &Probes, debug: &ProgramDebug, entries: impl Iterator<Item = u32>) -> (ProgramDebug, Vec<std::ops::Range<usize>>) {
@@ -1101,9 +916,6 @@ fn probe_map(probes: &Probes, debug: &ProgramDebug, entries: impl Iterator<Item 
 thread_local! {
     /// The file this thread is compiling, for [`note_compiler_panics`].
     static COMPILING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-    /// Spill counts of the file this thread compiles, when its
-    /// `// @spills` lines ask ([`jitted_code`] fills them).
-    static SPILLS: std::cell::RefCell<Option<Vec<SpillCount>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Make a panic inside a compile name the file being compiled. A release
@@ -1127,16 +939,14 @@ fn note_compiler_panics() {
     });
 }
 
-/// A file's cases on the runtime written in Coil ([`crate::coil_runtime`]):
-/// `cases` in run order, each by its entry; `main`: the program's, if any.
-/// A file with neither is run for its static initializers.
-#[cfg(not(target_family = "wasm"))]
+/// `pipeline`'s program with its cases, ready to run: `cases` in run order,
+/// each by its entry; `main`: the program's, if any. A file with neither is
+/// run for its static initializers.
 #[allow(clippy::too_many_arguments)]
-fn coil_prepared(pipeline: &Pipeline, constants: Vec<u64>, mut bodies: Vec<compiler::native_mir::NativeBody>, source: &Path, display: &str, cases: Vec<(String, u32)>, main: Option<u32>, options: &TestOptions) -> Compiled {
-    use crate::coil_runtime::{CoilPrepared, CoilProbes, archive, library_flags, run_cases};
+fn prepare(pipeline: &Pipeline, constants: Vec<u64>, mut bodies: Vec<compiler::native_mir::NativeBody>, source: &Path, display: &str, cases: Vec<(String, u32)>, main: Option<u32>, options: &TestOptions) -> Compiled {
     let probes = options.coverage.is_some().then(|| compiler::native_mir::coverage::instrument(&mut bodies));
-    let archive = match archive(pipeline, constants, &bodies) {
-        Ok(a) => a,
+    let program = match program(pipeline, constants, &bodies, options.engine) {
+        Ok(p) => p,
         Err(why) => return Compiled::Decided(false, Some(format!("> Test \"{display}\" failed ({why})"))),
     };
     // A case's wrapper has the number of its body, `__zs_test_<n>`.
@@ -1150,35 +960,40 @@ fn coil_prepared(pipeline: &Pipeline, constants: Vec<u64>, mut bodies: Vec<compi
         true => cases.iter().map(|&(_, entry)| entry).collect(),
         false => main.into_iter().collect(),
     };
+    // A file without cases runs `main` once as a single case. An `Err` that
+    // reaches the end of `main` panics (#1353), so a panic is what fails it.
     let cases = match has_cases {
         true => cases.into_iter().map(|(name, entry)| (name, number(entry))).collect(),
         false => vec![(display.to_string(), None)],
     };
-    let prepared = CoilPrepared {
-        archive,
+    let prepared = Prepared {
+        program,
         cases,
         expect_ok_result: has_cases,
         source: source.to_path_buf(),
         libraries: library_flags(pipeline),
-        probes: probes.map(|probes| CoilProbes { probes, debug: pipeline.program_debug(), entries }),
+        probes: probes.map(|probes| CaseProbes { probes, debug: pipeline.program_debug(), entries }),
     };
     if !has_cases && main.is_none() {
-        let Some(run) = run_cases(&prepared, options.wall_timeout).pop() else { return Compiled::Nothing };
+        let Some(run) = run_cases(&prepared, case_limits(options)).pop() else { return Compiled::Nothing };
         let why = run.reason.unwrap_or_else(|| String::from_utf8_lossy(&run.stderr).trim_end().to_string());
         return Compiled::Decided(run.passed, (!run.passed).then(|| format!("> Test \"{display}\" failed ({why})")));
     }
-    Compiled::Coil(Box::new(prepared))
+    Compiled::Ready(Box::new(prepared))
+}
+
+/// How long a case of this run may take.
+fn case_limits(options: &TestOptions) -> Limits {
+    Limits { case: options.wall_timeout, until: None }
 }
 
 /// A test file's compile result.
 pub(crate) enum Compiled {
-    /// Its cases, to run on the runtime written in Coil.
-    #[cfg(not(target_family = "wasm"))]
-    Coil(Box<crate::coil_runtime::CoilPrepared>),
+    /// Its cases, to run.
+    Ready(Box<Prepared>),
     /// The file's verdict is its compile (`compile_fail/`, errors, a file
     /// without cases or `main` run from the top): `(ok, message)`.
     Decided(bool, Option<String>),
-    Ready(Box<Prepared>),
     /// A project source compiled for its contract tests has none to run.
     Nothing,
 }
@@ -1188,7 +1003,6 @@ pub(crate) enum Compiled {
 pub(crate) fn compile_test_file(
     config: &ReportConfig,
     options: &TestOptions,
-    reactor: &Arc<Reactor>,
     path: &Path,
     diagnostics: Option<&Captured>,
     overlays: &[(PathBuf, String)],
@@ -1227,7 +1041,7 @@ pub(crate) fn compile_test_file(
     }
     match header.as_deref().map(declared_flags) {
         Some(Ok(Some(flags))) => {
-            let mut grants = options.grants.clone();
+            let mut grants = grants(options);
             flags.apply_to(&mut grants);
             pipeline.set_host_grants(grants);
         }
@@ -1250,7 +1064,7 @@ pub(crate) fn compile_test_file(
         }
     }
     pipeline.set_include_tests(true);
-    pipeline.set_test_wrappers(options.engine == Engine::Coil);
+    pipeline.set_test_wrappers(true);
     pipeline.set_contract_runs(options.contract_runs);
     if let Some(cov) = &options.coverage {
         // Keep never-called project functions so they report as uncovered.
@@ -1265,39 +1079,30 @@ pub(crate) fn compile_test_file(
     // compile_fail fixtures must reject via Ok(Err(_)), not panic.
     let native = !expect_compile_fail;
     if native {
-        options.engine.start_capture(options.opt_level);
+        start_capture(options.engine, options.opt_level);
     }
     let budgets = match header.as_deref().map(declared_spill_budgets) {
         Some(Ok(b)) if native && spill_budgets_apply(options) => b,
         Some(Err(why)) => return Compiled::Decided(false, Some(format!("> Test \"{display}\" failed ({why})"))),
         _ => Vec::new(),
     };
-    SPILLS.with(|s| *s.borrow_mut() = (!budgets.is_empty()).then(Vec::new));
     note_compiler_panics();
     COMPILING.with(|c| *c.borrow_mut() = Some(display.clone()));
     let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         pipeline.compile_src_from_file(&display)
     }));
     COMPILING.with(|c| *c.borrow_mut() = None);
-    let mut coil_bodies = None;
-    let native = match &compiled {
-        Ok(Ok(_)) if native && options.engine == Engine::Coil => {
-            coil_bodies = Some(compiler::native_mir::take_native_capture());
-            (None, None)
-        }
-        Ok(Ok(_)) if native => native_code(&pipeline, &display, options.engine, options.coverage.is_some()),
-        _ => {
-            let _ = compiler::native_mir::take_native_capture();
-            (None, None)
-        }
-    };
-    let (native, probes) = native;
-    let counts = SPILLS.with(|s| s.borrow_mut().take());
-    if let (Some(counts), Some(_)) = (counts, &native)
-        && let Some(why) = spill_budget_failure(&budgets, &counts)
+    let bodies = compiler::native_mir::take_native_capture();
+    #[cfg(not(target_family = "wasm"))]
+    if native
+        && options.engine == Engine::Native
+        && matches!(compiled, Ok(Ok(_)))
+        && let Some(why) = check_spills(&pipeline, &bodies, &display, &budgets)
     {
         return Compiled::Decided(false, Some(format!("> Test \"{display}\" failed ({why})")));
     }
+    #[cfg(target_family = "wasm")]
+    let _ = budgets;
     let mut cases: Vec<(String, u32)> = pipeline.test_cases().to_vec();
     if contract_source {
         cases.retain(|(name, _)| name.starts_with(compiler::CONTRACT_CASE_PREFIX));
@@ -1341,54 +1146,17 @@ pub(crate) fn compile_test_file(
         return Compiled::Nothing;
     }
     let main = pipeline.main_offset();
+    prepare(&pipeline, constants, bodies, path, &display, cases, main, options)
+}
 
-    #[cfg(not(target_family = "wasm"))]
-    if let Some(bodies) = coil_bodies {
-        return coil_prepared(&pipeline, constants, bodies, path, &display, cases, main, options);
+/// The grants of a run: a program for the WebAssembly engine is compiled
+/// for WASI.
+fn grants(options: &TestOptions) -> HostGrants {
+    let mut grants = options.grants.clone();
+    if options.engine == Engine::Wasm {
+        grants.target = Some(coil_host::engine::TRIPLE.to_string());
     }
-    #[cfg(target_family = "wasm")]
-    let _ = coil_bodies;
-
-    if cases.is_empty() && main.is_none() {
-        let strings = pipeline.strings().to_vec();
-        // No cases and no `main` entry: run the program from the top, as
-        // `coil <file>` would, on this thread.
-        if let Some(code) = &native {
-            machine::native::install_shared_for_next_run(Arc::clone(code));
-        }
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            execute_pipeline(ExecutePipelineArgs {
-                pipeline: &pipeline,
-                constants: &constants,
-                strings: &strings,
-                static_slots: pipeline.static_slot_count(),
-                debug: pipeline.program_debug(),
-                entry: Some(path),
-                })
-        }));
-        let ok = matches!(result, Ok(false));
-        return Compiled::Decided(ok, (!ok).then(|| format!("> Test \"{display}\" failed")));
-    }
-
-    let Some((ctx, debug)) = wire_program(pipeline, constants, path, reactor, native) else {
-        let m = format!("> Test \"{display}\" failed (no thread program)");
-        return Compiled::Decided(false, Some(m));
-    };
-
-    // A file without cases runs `main` once as a single case. An `Err` that
-    // reaches the end of `main` panics (#1353), so a panic is what fails it.
-    let (cases, expect_ok_result) = if cases.is_empty() {
-        (vec![(display, main.unwrap_or(0))], false)
-    } else {
-        (cases, true)
-    };
-    Compiled::Ready(Box::new(Prepared {
-        probes,
-        ctx,
-        cases,
-        expect_ok_result,
-        debug,
-    }))
+    grants
 }
 
 /// A pipeline set up as the run asks: `-O`, contracts, grants and the
@@ -1405,7 +1173,7 @@ fn run_pipeline(config: &ReportConfig, options: &TestOptions, reporter: Box<dyn 
     }
     pipeline.set_contracts(options.contracts.unwrap_or(compiler::ContractLevel::All));
     if let Some(mode) = options.early_free {
-        pipeline.set_early_free(mode.compiles());
+        pipeline.set_early_free(mode);
     }
     if let Some(on) = options.fold_calls {
         pipeline.set_call_fold(on);
@@ -1422,7 +1190,7 @@ fn run_pipeline(config: &ReportConfig, options: &TestOptions, reporter: Box<dyn 
     if let Some(memory) = options.memory.as_deref() {
         pipeline.set_memory_name(memory);
     }
-    pipeline.set_host_grants(options.grants.clone());
+    pipeline.set_host_grants(grants(options));
     // Same search path CI passes with `--root`: examples and a sibling
     // coil-stdlib checkout, when those directories exist.
     bind_cli_roots(&mut pipeline, search_roots(options));
@@ -1439,35 +1207,6 @@ fn search_roots(options: &TestOptions) -> Vec<PathBuf> {
         }
     }
     roots
-}
-
-/// Wire a compiled program for test jobs: the thread context every case
-/// starts from, where static init starts (when it must stop before `main`),
-/// and the debug info. `None` when the program has no thread context.
-fn wire_program(
-    pipeline: Pipeline,
-    constants: Vec<u64>,
-    path: &Path,
-    reactor: &Arc<Reactor>,
-    native: Option<Arc<machine::native::NativeCode>>,
-) -> Option<(ThreadSpawnContext, ProgramDebug)> {
-    let strings = pipeline.strings().to_vec();
-    let debug = pipeline.program_debug();
-    let start = coil_host::native_start(&pipeline, &pipeline.archived_struct_layouts(), Some(path));
-    // The same word maps as `coil <file>`, so a case's `collect()` exercises
-    // production GC roots (#555).
-    let program = coil_host::thread_program(
-        &pipeline,
-        coil_host::CompiledProgram {
-            constants: &constants,
-            strings: &strings,
-            static_slots: pipeline.static_slot_count(),
-            debug: debug.clone(),
-        },
-    );
-    let ctx = machine::spawn_context(Arc::new(program), start, Arc::clone(reactor), native);
-    drop(pipeline);
-    Some((ctx?, debug))
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1495,203 +1234,43 @@ fn project_sources(options: &TestOptions, found: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Compile one file, then decide it or start its cases; then start its
-/// doc examples.
-fn start_file(run: &Run<'_>, dispatch: Dispatch, target: &Target) -> PendingFile {
+/// Compile one file and run its cases, then its doc examples.
+fn run_file(run: &Run<'_>, target: &Target) -> FinishedFile {
     let path = target.path.as_path();
     // `// @skip <cell>`: nothing of the file runs in this cell.
     match cell_skip(run.options, path) {
-        Some(Ok(_)) => {
-            return PendingFile {
-                path: path.to_path_buf(),
-                display: path.display().to_string(),
-                diagnostics: Captured::default(),
-                verdict: None,
-                cases: Vec::new(),
-                lines: None,
-                expected_output: None,
-            };
-        }
-        Some(Err(why)) => return PendingFile::decided(path, Captured::default(), (false, Some(why))),
+        Some(Ok(_)) => return FinishedFile::empty(path, Captured::default()),
+        Some(Err(why)) => return FinishedFile::decided(path, Captured::default(), (false, Some(why))),
         None => {}
     }
-    let mut file = if target.compile {
-        compile_and_start(run, dispatch, path)
-    } else {
-        PendingFile {
-            path: path.to_path_buf(),
-            display: path.display().to_string(),
-            diagnostics: Captured::default(),
-            verdict: None,
-            cases: Vec::new(),
-            lines: None,
-            expected_output: None,
-        }
+    let mut file = match target.compile {
+        true => compile_and_run(run, path),
+        false => FinishedFile::empty(path, Captured::default()),
     };
     if target.docs && !is_compile_fail(path) {
-        file.cases.extend(doc_cases(run, dispatch, path, !target.compile));
+        file.cases.extend(doc_cases(run, path, !target.compile));
     }
     file
 }
 
-fn compile_and_start(run: &Run<'_>, dispatch: Dispatch, path: &Path) -> PendingFile {
-    let display = path.display().to_string();
+fn compile_and_run(run: &Run<'_>, path: &Path) -> FinishedFile {
     let diagnostics = Captured::default();
-    let compiled = compile_test_file(
-        run.config,
-        run.options,
-        run.reactor,
-        path,
-        Some(&diagnostics),
-        &[],
-        Some(&run.sources),
-    );
-    let prepared = match compiled {
-        Compiled::Decided(ok, message) => {
-            return PendingFile::decided(path, diagnostics, (ok, message));
-        }
-        Compiled::Nothing => {
-            return PendingFile {
-                path: path.to_path_buf(),
-                display: path.display().to_string(),
-                diagnostics,
-                verdict: None,
-                cases: Vec::new(),
-                lines: None,
-                expected_output: None,
-            };
-        }
-        #[cfg(not(target_family = "wasm"))]
-        Compiled::Coil(prepared) => return coil_file(run, path, diagnostics, &prepared),
+    let prepared = match compile_test_file(run.config, run.options, path, Some(&diagnostics), &[], Some(&run.sources)) {
+        Compiled::Decided(ok, message) => return FinishedFile::decided(path, diagnostics, (ok, message)),
+        Compiled::Nothing => return FinishedFile::empty(path, diagnostics),
         Compiled::Ready(prepared) => prepared,
     };
-    let lines = run.coverage.map(|cov| {
-        let (debug, tests) = prepared.coverage_map();
-        cov.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .register_program(&debug, &tests)
-    });
-    let cases = prepared
-        .cases
-        .iter()
-        .map(|(name, entry)| {
-            let case = prepared.case(*entry, run.coverage.is_some(), None);
-            let ctx = prepared.ctx.clone();
-            start_case(run, dispatch, &display, name.clone(), ctx, case, CaseKind::Test)
-        })
-        .collect::<Vec<_>>();
-    let expected_output = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|src| declared_output(&src));
-    PendingFile {
-        path: path.to_path_buf(),
-        display: path.display().to_string(),
-        diagnostics,
-        verdict: None,
-        cases,
-        lines,
-        expected_output,
-    }
-}
-
-/// A file's cases run on the runtime written in Coil, one process each.
-#[cfg(not(target_family = "wasm"))]
-fn coil_file(run: &Run<'_>, path: &Path, diagnostics: Captured, prepared: &crate::coil_runtime::CoilPrepared) -> PendingFile {
     let lines = run.coverage.zip(prepared.probes.as_ref()).map(|(cov, p)| {
         let (debug, tests) = probe_map(&p.probes, &p.debug, p.entries.iter().copied());
         lock(cov).register_program(&debug, &tests)
     });
-    let runs = crate::coil_runtime::run_cases(prepared, run.options.wall_timeout);
-    let cases = prepared.cases.iter().zip(runs).map(|((name, _), r)| coil_case(name.clone(), r, CaseKind::Test)).collect();
-    PendingFile {
-        path: path.to_path_buf(),
-        display: path.display().to_string(),
-        diagnostics,
-        verdict: None,
+    let runs = run_cases(&prepared, case_limits(run.options));
+    let cases = prepared.cases.iter().zip(runs).map(|((name, _), r)| FinishedCase::new(name.clone(), r, CaseKind::Test)).collect();
+    FinishedFile {
         cases,
         lines,
         expected_output: std::fs::read_to_string(path).ok().and_then(|src| declared_output(&src)),
-    }
-}
-
-/// A case its process ended. One that did not start fails as it is, not
-/// as `kind` would have it.
-#[cfg(not(target_family = "wasm"))]
-fn coil_case(name: String, r: crate::coil_runtime::CaseRun, kind: CaseKind) -> PendingCase {
-    let mut output = r.stdout.clone();
-    output.extend_from_slice(&r.stderr);
-    PendingCase {
-        name,
-        state: CaseState::Done(TestReport { passed: r.passed, reason: r.reason, hits: r.hits, steps: 0, timed_out: r.timed_out }),
-        output: Arc::new(Mutex::new(output)),
-        stdout: Arc::new(Mutex::new(r.stdout)),
-        stderr: Arc::new(Mutex::new(r.stderr)),
-        kind: match kind {
-            CaseKind::Doc { .. } if !r.started => CaseKind::Doc { should_panic: false },
-            _ => kind,
-        },
-        watch: None,
-    }
-}
-
-/// Queue (or run) one case of `file`, capturing its output.
-fn start_case(
-    run: &Run<'_>,
-    dispatch: Dispatch,
-    file: &str,
-    name: String,
-    mut ctx: ThreadSpawnContext,
-    case: TestCase,
-    kind: CaseKind,
-) -> PendingCase {
-    let output = Arc::new(Mutex::new(Vec::new()));
-    let print = Arc::clone(&output);
-    // The case and the threads it spawns copy their stdout here too.
-    let stdout = Arc::new(Mutex::new(Vec::new()));
-    ctx.shared_stdout = Some(Arc::clone(&stdout));
-    let stderr = Arc::new(Mutex::new(Vec::new()));
-    ctx.shared_stderr = Some(Arc::clone(&stderr));
-    let (state, watch) = match dispatch {
-        Dispatch::Pool => {
-            let handle = run.reactor.submit_test(ctx, case, print);
-            let watch = run.watchdog.watch(file, &name, Some(handle.probe()), Arc::clone(&output));
-            (CaseState::Running(handle), watch)
-        }
-        Dispatch::Inline => {
-            // On this thread: the watch ends when the case returns.
-            let watch = run.watchdog.watch(file, &name, None, Arc::clone(&output));
-            let report = run.reactor.run_test_here(ctx, case, print);
-            run.watchdog.done(watch);
-            (CaseState::Done(report), None)
-        }
-    };
-    PendingCase {
-        name,
-        state,
-        output,
-        stdout,
-        stderr,
-        kind,
-        watch,
-    }
-}
-
-/// A case decided without running anything.
-fn decided_case(name: String, passed: bool, reason: Option<String>, output: Vec<u8>, kind: CaseKind) -> PendingCase {
-    PendingCase {
-        name,
-        state: CaseState::Done(TestReport {
-            passed,
-            reason,
-            hits: None,
-            steps: 0,
-            timed_out: false,
-        }),
-        output: Arc::new(Mutex::new(output.clone())),
-        stdout: Arc::default(),
-        stderr: Arc::new(Mutex::new(output)),
-        kind,
-        watch: None,
+        ..FinishedFile::empty(path, diagnostics)
     }
 }
 
@@ -1709,10 +1288,10 @@ fn has_examples(path: &Path) -> bool {
 }
 
 /// One doc-test per coil example in the `///` docs of `path`, each compiled
-/// as its own program with the run's roots and grants, then started. A file
+/// as its own program with the run's roots and grants, then run. A file
 /// that does not parse yields no doc-tests (its compile reports the error)
 /// unless it is not compiled (`report_parse_error`).
-fn doc_cases(run: &Run<'_>, dispatch: Dispatch, path: &Path, report_parse_error: bool) -> Vec<PendingCase> {
+fn doc_cases(run: &Run<'_>, path: &Path, report_parse_error: bool) -> Vec<FinishedCase> {
     let Ok(source) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -1725,7 +1304,7 @@ fn doc_cases(run: &Run<'_>, dispatch: Dispatch, path: &Path, report_parse_error:
         Err(e) if report_parse_error => {
             let name = format!("doc: {display}");
             let reason = format!("cannot read its doc examples: {e:?}");
-            return vec![decided_case(name, false, Some(reason), Vec::new(), CaseKind::Doc { should_panic: false })];
+            return vec![FinishedCase::decided(name, false, Some(&reason), Vec::new())];
         }
         Err(_) => return Vec::new(),
     };
@@ -1749,110 +1328,57 @@ fn doc_cases(run: &Run<'_>, dispatch: Dispatch, path: &Path, report_parse_error:
     run.options.order.order_cases(&run.options.root_of(path), path, &mut found);
     found
         .into_iter()
-        .map(|(name, line, mode, program)| start_doc_case(run, dispatch, path, name, line, mode, program))
+        .map(|(name, line, mode, program)| doc_case(run, path, name, line, mode, program))
         .collect()
 }
 
 /// Compile one doc example as its own program next to the file it documents
-/// (so relative paths and `--root` imports resolve the same), then start it.
-fn start_doc_case(
-    run: &Run<'_>,
-    dispatch: Dispatch,
-    path: &Path,
-    name: String,
-    line: usize,
-    mode: ExampleMode,
-    program: String,
-) -> PendingCase {
-    let kind = CaseKind::Doc {
-        should_panic: mode == ExampleMode::ShouldPanic,
-    };
-    // A program that did not get to run fails even under `should_panic`.
-    let kind_failed = CaseKind::Doc { should_panic: false };
-    let display = path.display().to_string();
+/// (so relative paths and `--root` imports resolve the same), then run it.
+/// One that did not get to run fails even under `should_panic`.
+fn doc_case(run: &Run<'_>, path: &Path, name: String, line: usize, mode: ExampleMode, program: String) -> FinishedCase {
+    let options = &TestOptions { coverage: None, ..run.options.clone() };
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("doc");
     let entry = path.with_file_name(format!("{stem}__doc_{line}.coil"));
     let diagnostics = Captured::default();
-    let mut pipeline = run_pipeline(run.config, run.options, Box::new(diagnostics.clone()));
+    let mut pipeline = run_pipeline(run.config, options, Box::new(diagnostics.clone()));
     pipeline.set_file_text(entry.clone(), program);
-    run.options.engine.start_capture(run.options.opt_level);
+    start_capture(options.engine, options.opt_level);
     let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         pipeline.compile_src_from_file(&entry.display().to_string())
     }));
-    let mut coil_bodies = None;
-    let native = match &compiled {
-        Ok(Ok(_)) if run.options.engine == Engine::Coil => {
-            coil_bodies = Some(compiler::native_mir::take_native_capture());
-            None
-        }
-        Ok(Ok(_)) => native_code(&pipeline, &entry.display().to_string(), run.options.engine, false).0,
-        _ => {
-            let _ = compiler::native_mir::take_native_capture();
-            None
-        }
-    };
+    let bodies = compiler::native_mir::take_native_capture();
     let _ = pipeline.finish_reporting();
     if mode == ExampleMode::CompileFail {
         // Passes when the compiler rejects the example (a compiler panic
         // still fails it).
         return match compiled {
-            Ok(Ok(_)) => {
-                let why = "`compile_fail` example compiled".to_string();
-                decided_case(name, false, Some(why), Vec::new(), kind_failed)
-            }
-            Ok(Err(_)) => decided_case(name, true, None, Vec::new(), kind),
-            Err(_) => {
-                let why = "compiler panicked on the example".to_string();
-                decided_case(name, false, Some(why), diagnostics.take(), kind_failed)
-            }
+            Ok(Ok(_)) => FinishedCase::decided(name, false, Some("`compile_fail` example compiled"), Vec::new()),
+            Ok(Err(_)) => FinishedCase::decided(name, true, None, Vec::new()),
+            Err(_) => FinishedCase::decided(name, false, Some("compiler panicked on the example"), diagnostics.take()),
         };
     }
     let constants = match compiled {
         Ok(Ok(ok)) => ok,
-        Ok(Err(_)) => {
-            let why = "example does not compile".to_string();
-            return decided_case(name, false, Some(why), diagnostics.take(), kind_failed);
-        }
-        Err(_) => {
-            let why = "compiler panicked on the example".to_string();
-            return decided_case(name, false, Some(why), diagnostics.take(), kind_failed);
-        }
+        Ok(Err(_)) => return FinishedCase::decided(name, false, Some("example does not compile"), diagnostics.take()),
+        Err(_) => return FinishedCase::decided(name, false, Some("compiler panicked on the example"), diagnostics.take()),
     };
     if mode == ExampleMode::NoRun {
-        return decided_case(name, true, None, Vec::new(), kind);
+        return FinishedCase::decided(name, true, None, Vec::new());
     }
     let Some(main) = pipeline.main_offset() else {
-        let why = "example has no `main` to run".to_string();
-        return decided_case(name, false, Some(why), Vec::new(), kind_failed);
-    };
-    #[cfg(not(target_family = "wasm"))]
-    if let Some(bodies) = coil_bodies {
-        let options = TestOptions { coverage: None, ..run.options.clone() };
-        return match coil_prepared(&pipeline, constants, bodies, &entry, &name, Vec::new(), Some(main), &options) {
-            Compiled::Coil(prepared) => match crate::coil_runtime::run_cases(&prepared, options.wall_timeout).pop() {
-                Some(r) => coil_case(name, r, kind),
-                None => decided_case(name, false, None, Vec::new(), kind_failed),
-            },
-            Compiled::Decided(_, why) => decided_case(name, false, why, Vec::new(), kind_failed),
-            _ => decided_case(name, false, None, Vec::new(), kind_failed),
-        };
-    }
-    #[cfg(target_family = "wasm")]
-    let _ = coil_bodies;
-    let Some((ctx, _debug)) = wire_program(pipeline, constants, &entry, run.reactor, native) else {
-        let why = "no thread program".to_string();
-        return decided_case(name, false, Some(why), Vec::new(), kind_failed);
+        return FinishedCase::decided(name, false, Some("example has no `main` to run"), Vec::new());
     };
     // An `Err` that reaches the end of `main` panics (#1353), so a failed
     // `assert!` in the example fails it.
-    let case = TestCase {
-        entry: main,
-        expect_ok_result: false,
-        coverage: false,
-        probes: 0,
-        step_budget: None,
-    };
-    start_case(run, dispatch, &display, name, ctx, case, kind)
+    let kind = CaseKind::Doc { should_panic: mode == ExampleMode::ShouldPanic };
+    match prepare(&pipeline, constants, bodies, &entry, &name, Vec::new(), Some(main), options) {
+        Compiled::Ready(prepared) => match run_cases(&prepared, case_limits(options)).pop() {
+            Some(r) => FinishedCase::new(name, r, kind),
+            None => FinishedCase::decided(name, false, None, Vec::new()),
+        },
+        Compiled::Decided(_, why) => FinishedCase::decided(name, false, why.as_deref(), Vec::new()),
+        Compiled::Nothing => FinishedCase::decided(name, false, None, Vec::new()),
+    }
 }
 
 /// The module path of `path` for doc-test names: its path without `.coil`
@@ -1880,8 +1406,6 @@ fn module_path(options: &TestOptions, path: &Path) -> String {
 
 /// Run the harness over `options.paths` without exiting.
 pub fn run_test_suite(config: ReportConfig, options: &TestOptions) -> Result<SuiteResult, String> {
-    // Every case runs in this process: `env::exit` ends its case, not the run (#1401).
-    machine::env::trap_exit(true);
     let mut files = collect_test_files(&options.paths)?;
     options.order.order_files(&mut files);
     let jobs = options.jobs.max(1);
@@ -1902,7 +1426,6 @@ pub fn run_test_suite(config: ReportConfig, options: &TestOptions) -> Result<Sui
         Report::Silent => {}
     }
 
-    let reactor = Reactor::new(jobs);
     let coverage = options.coverage.as_ref().map(|c| {
         Mutex::new(Coverage::new(
             canonical(&c.project_root),
@@ -1912,15 +1435,10 @@ pub fn run_test_suite(config: ReportConfig, options: &TestOptions) -> Result<Sui
     let run = Run {
         config: &config,
         options,
-        reactor: &reactor,
         coverage: coverage.as_ref(),
         sources: Discovered::default(),
         progress: (options.report == Report::Human)
             .then(|| Progress::new("test", "files", files.len())),
-        watchdog: match options.wall_timeout {
-            Some(limit) => Watchdog::start(limit, seed_of(options.order), options.report == Report::Json),
-            None => Watchdog::off(),
-        },
     };
     let targets: Vec<Target> = files
         .into_iter()
@@ -1968,7 +1486,6 @@ pub fn run_test_suite(config: ReportConfig, options: &TestOptions) -> Result<Sui
         result.known_failures += more.known_failures;
         result.skipped += more.skipped;
     }
-    reactor.shutdown();
     result.coverage = coverage.map(|c| c.into_inner().unwrap_or_else(|e| e.into_inner()));
     Ok(result)
 }
@@ -1981,13 +1498,12 @@ fn run_targets(run: &Run<'_>, targets: &[Target], jobs: usize) -> SuiteResult {
     }
 }
 
-/// `--jobs 1`: compile and run each file on this thread, one at a time. No
-/// pool worker starts unless a case spawns threads.
+/// `--jobs 1`: compile and run each file on this thread, one at a time.
 fn run_serial(run: &Run<'_>, files: &[Target]) -> SuiteResult {
     let mut result = SuiteResult::default();
     for target in files {
         result.files_run.push(target.path.clone());
-        let file = start_file(run, Dispatch::Inline, target);
+        let file = run_file(run, target);
         let failed = finish_file(run, file, &mut result);
         if failed != 0 && run.options.fail_fast {
             break;
@@ -1996,20 +1512,20 @@ fn run_serial(run: &Run<'_>, files: &[Target]) -> SuiteResult {
     result
 }
 
-/// Compile threads claim files in order and queue their cases on the pool;
-/// this thread reports files in order, helping run cases while it waits.
+/// Threads claim files in order, and compile and run them; this one reports
+/// them in order.
 fn run_parallel(run: &Run<'_>, files: &[Target], jobs: usize) -> SuiteResult {
     use std::sync::Condvar;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 
-    // A compile thread may start file `i` only once `i < reported + window`,
-    // so a bounded number of compiled programs is alive at a time.
+    // A thread may start file `i` only once `i < reported + window`, so the
+    // output of a bounded number of files waits for a slow one.
     let window = jobs * 2;
     let progress = Mutex::new((0usize, 0usize)); // (next to claim, reported)
     let advanced = Condvar::new();
     let stop = AtomicBool::new(false);
-    let (tx, rx) = mpsc::channel::<(usize, PendingFile)>();
+    let (tx, rx) = mpsc::channel::<(usize, FinishedFile)>();
     let mut result = SuiteResult::default();
 
     std::thread::scope(|scope| {
@@ -2017,12 +1533,10 @@ fn run_parallel(run: &Run<'_>, files: &[Target], jobs: usize) -> SuiteResult {
             let tx = tx.clone();
             let (progress, advanced, stop) = (&progress, &advanced, &stop);
             std::thread::Builder::new()
-                .name("coil-test-compile".into())
+                .name("coil-test-file".into())
                 // Deep ASTs recurse in the front end; match the main thread.
                 .stack_size(8 * 1024 * 1024)
                 .spawn_scoped(scope, move || {
-                    #[cfg(unix)]
-                    crate::crash::signal_stack();
                     loop {
                         let index = {
                             let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
@@ -2038,7 +1552,7 @@ fn run_parallel(run: &Run<'_>, files: &[Target], jobs: usize) -> SuiteResult {
                             p.0 += 1;
                             p.0 - 1
                         };
-                        let file = start_file(run, Dispatch::Pool, &files[index]);
+                        let file = run_file(run, &files[index]);
                         if tx.send((index, file)).is_err() {
                             return;
                         }
@@ -2048,7 +1562,7 @@ fn run_parallel(run: &Run<'_>, files: &[Target], jobs: usize) -> SuiteResult {
         }
         drop(tx);
 
-        let mut ready: std::collections::BTreeMap<usize, PendingFile> = Default::default();
+        let mut ready: std::collections::BTreeMap<usize, FinishedFile> = Default::default();
         let mut next = 0usize;
         for (index, file) in rx.iter() {
             ready.insert(index, file);
@@ -2095,17 +1609,9 @@ pub fn suite_exit_code(failed: usize) -> i32 {
 
 /// `coil test` entry: run the suite, print the summary, return the process status.
 ///
-/// What `--early-free check` asks of the runs in this process.
-pub fn set_memory_options(options: &TestOptions) {
-    if options.early_free == Some(compiler::EarlyFree::Check) {
-        machine::set_early_free_mode(machine::EarlyFreeMode::Check);
-    }
-}
-
 /// A `test result: FAILED` summary always returns 1. Callers must `exit` that
 /// value — falling off `main` after a red summary would green CI.
 pub fn cmd_test(config: ReportConfig, options: TestOptions) -> i32 {
-    set_memory_options(&options);
     let json = options.report == Report::Json;
     let started = std::time::Instant::now();
     let SuiteResult {

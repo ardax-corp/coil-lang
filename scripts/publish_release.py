@@ -55,7 +55,7 @@ Rolling pre-release of coil, rebuilt from main after every green CI run. Each pl
 {table}
 
 Not a stable release: the binaries and this tag are replaced on every build. A toolkit and a link kit work together only when they are from the same commit.
-`coil-<triple>.tar.gz` (on Windows also as `.zip`) holds the whole toolkit (coil, coil-test, coil-fmt, coil-doc, coil-lsp, coil-debug, coil-dissect, coil-embed, and `targets/lld/lld`, the linker `coil package --target` runs) under one directory; `coil-target-<triple>.tar.gz` is the kit for building that target from any host (`spool target add <triple>`, or unpack it into `targets/` beside coil; the wasm32-wasip1 one holds the runner coil-embed.wasm and what a program that calls C links it again from, the wasm32-unknown-emscripten one (for the browser) and the wasm32-wasip1-threads one (WASI hosts with wasi-threads) come with the wasm32-wasip1 build, and the Android ones with the x86_64-unknown-linux-gnu build); `coil-embed-<triple>` is the standalone packaging runner. `coil-wasm32-wasip1.wasm` is coil for WASI (the website playground). `coil-embed-wasm32-wasip1.wasm` is the runner `coil package --target wasm32-wasip1` uses (the same file as in its kit). `SHA256SUMS` lists their checksums."""
+`coil-<triple>.tar.gz` (on Windows also as `.zip`) holds the whole toolkit (coil, coil-test, coil-fmt, coil-doc, coil-lsp, coil-debug, coil-dissect, coil-embed, and `targets/lld/lld`, the linker `coil package --target` runs) under one directory; `coil-target-<triple>.tar.gz` is the kit for building that target from any host (`spool target add <triple>`, or unpack it into `targets/` beside coil; the wasm32-wasip1 one holds the C library a program that calls C links with; it, the wasm32-unknown-emscripten one (for the browser) and the wasm32-wasip1-threads one (WASI hosts with wasi-threads) come with the wasm32-wasip1 build, and the Android ones with the x86_64-unknown-linux-gnu build); `coil-embed-<triple>` is the standalone packaging runner. `coil-wasm32-wasip1.wasm` is coil for WASI (the website playground). `SHA256SUMS` lists their checksums."""
 
 
 class GitHub:
@@ -154,7 +154,7 @@ def missing(dist, triple):
         elif f"{target}/kit.toml" not in names_in(kit):
             problems.append(f"{kit.name} has no {target}/kit.toml")
     if triple == "wasm32-wasip1":
-        return problems + [f"no {n}" for n in (f"coil-{triple}.wasm", f"coil-embed-{triple}.wasm") if not (dist / n).is_file()]
+        return problems + [f"no {n}" for n in [f"coil-{triple}.wasm"] if not (dist / n).is_file()]
     windows = "-windows-" in triple
     # lld for `coil package --target`.
     want = [f"coil-{triple}/targets/lld/lld{'.exe' if windows else ''}"]

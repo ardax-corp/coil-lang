@@ -5,9 +5,10 @@
 //! The same module [`aot`](crate::aot) writes to an object: the program's
 //! bodies with the runtime's, the data tables and the generated `main`,
 //! here in a [`JITModule`]. The C functions the runtime and the program call
-//! come from the process (the system loader's lookup). No Rust runtime
-//! helper is bound: a runtime symbol without a body in the module is
-//! recorded, and the program does not run ([`CoilJit::unbound`]).
+//! come from the process (the system loader's lookup). A
+//! runtime symbol without a body in the module is recorded, and the program does not run ([`CoilJit::unbound`]).
+use std::any::Any;
+use std::mem::ManuallyDrop;
 use std::collections::BTreeSet;
 use std::ffi::{CString, c_char};
 use std::sync::{Arc, Mutex};
@@ -22,7 +23,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, DataId, Init, FuncId, FuncOrDataId, Linkage, Module, ModuleDeclarations, ModuleReloc, ModuleRelocTarget, ModuleResult, default_libcall_names};
 
 use crate::image::{Reader, Writer};
-use crate::{AotEntryPoints, Code, FuncCache, Kept, HashMap, Job, StdHashMap, compile_threads, compile_while, define_linked, dwarf, func_cache, image, jit_isa, jit_reserve, linked_plan, runtime_surface};
+use crate::{AotEntryPoints, FuncCache, forced_refusals, Kept, HashMap, Job, StdHashMap, compile_threads, compile_while, define_linked, dwarf, func_cache, image, jit_isa, jit_reserve, linked_plan, runtime_surface};
 
 /// The C `main` [`define_coil_main`](crate::define_coil_main) defines.
 type CMain = unsafe extern "C" fn(i32, *const *const c_char) -> i32;
@@ -57,6 +58,9 @@ pub struct CoilJit {
     cases: Option<(&'static [usize], *mut usize)>,
     /// The word with the table coverage probes count in ([`crate::PROBES`]).
     probes: Option<*mut usize>,
+    /// The word with the table of copies and shares ([`crate::COW_COUNTS`]),
+    /// and where each site it counts by is (`path:line:col`).
+    cow: Option<(*mut usize, Vec<String>)>,
 }
 
 // SAFETY: `cases` and `probes` point into the module's data, which `module` keeps.
@@ -113,6 +117,26 @@ impl CoilJit {
         let Some(word) = self.probes else { return false };
         // SAFETY: the word is the module's, writable, and nothing runs yet.
         unsafe { word.write(table as usize) };
+        true
+    }
+
+    /// Count the program's copies from now on, and where they are made. The
+    /// counts: the shares, then the copies of each site. `None` when it was
+    /// not compiled to count them ([`AotEntryPoints::cow_report`]).
+    pub fn count_copies(&mut self) -> Option<(&'static [std::sync::atomic::AtomicU64], Vec<String>)> {
+        let (word, sites) = self.cow.take()?;
+        let counts: &'static [std::sync::atomic::AtomicU64] = Box::leak((0..=sites.len()).map(|_| Default::default()).collect());
+        // SAFETY: the word is the module's, writable, and nothing runs yet.
+        unsafe { word.write(counts.as_ptr() as usize) };
+        Some((counts, sites))
+    }
+
+    /// Call `hook` at the program's stops from now on ([`crate::stops`]).
+    /// `false` when it was compiled without them.
+    pub fn stop_with(&self, hook: crate::stops::DebugHook) -> bool {
+        let Some(&word) = self.symbols.get(crate::stops::DEBUG_HOOK) else { return false };
+        // SAFETY: the word is the module's, writable, and nothing runs yet.
+        unsafe { (word as *mut usize).write(hook as usize) };
         true
     }
 
@@ -238,6 +262,19 @@ fn links_ucrt() -> bool {
     }
 }
 
+/// End the process with a program's `status` as its own executable does,
+/// through C's `exit`: `std::process::exit` leaves out on Windows what the
+/// program or its runtime registered with `atexit` (a terminal's mode to
+/// restore, say).
+pub fn exit_process(status: i32) -> ! {
+    unsafe extern "C" {
+        fn exit(status: std::ffi::c_int) -> !;
+    }
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    // SAFETY: C's own `exit`.
+    unsafe { exit(status) }
+}
+
 /// A C library function the system's loader does not export, which an
 /// executable gets from the C library's static part, as this process did:
 /// `atexit` (glibc's `libc_nonshared.a`, MinGW's startup code).
@@ -257,7 +294,7 @@ pub type BindExtern<'a> = &'a mut dyn FnMut(&str, &str) -> Result<usize, String>
 
 /// What the symbols of a module resolve to when it is finalized.
 #[derive(Default)]
-struct Symbols {
+pub(crate) struct Symbols {
     /// The functions of the program's own C libraries ([`bind_externs`]).
     externs: StdHashMap<String, usize>,
     /// The ones nothing binds, as finalizing finds them.
@@ -397,12 +434,14 @@ struct Built {
     /// The program's functions and lines, for a debugger, when `entry` has
     /// its debug info.
     debug: Option<dwarf::DebugImage>,
+    /// The sites a program that counts its copies names.
+    cow_sites: Option<Vec<common::rt_layout::NativeSite>>,
 }
 
 /// Compile `bodies` for `isa` ([`jit_coil`]).
 #[allow(clippy::too_many_arguments)]
 fn build(isa: Arc<dyn TargetIsa>, bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, statics: &[(String, String)], all_linked: bool, package: &[u8], entry: &AotEntryPoints, cache: Option<&Arc<FuncCache>>) -> Result<Built, String> {
-    let mut excluded = HashMap::default();
+    let mut excluded = forced_refusals(bodies);
     loop {
         let mut plan = linked_plan(bodies, &excluded, body_ids, entry, &isa.triple().to_string());
         plan.defer_rt = true;
@@ -429,13 +468,14 @@ fn build(isa: Arc<dyn TargetIsa>, bodies: &[NativeBody], body_ids: &StdHashMap<S
             rec.define_function_bytes(func.id, func.align, &func.bytes, &func.relocs).map_err(|e| format!("cranelift: {e:?}"))?;
         }
         let host_calls: Vec<(u16, String)> = plan.rt_host_calls.take().into_iter().collect();
+        let cow_sites = plan.cow_sites.take().map(std::cell::RefCell::into_inner);
         let Recording { funcs, data, .. } = rec;
         // A debugger reads it as ELF, on the platforms whose objects are.
         let debug = match entry.debug.as_ref().filter(|_| isa.triple().binary_format == target_lexicon::BinaryFormat::Elf) {
             Some(debug) => dwarf::debug_image(&crate::debug_funcs(bodies, &ids, debug), debug, isa.create_systemv_cie())?,
             None => None,
         };
-        return Ok(Built { module, symbols, reserve, funcs, data, compiled, refused, host_calls, debug });
+        return Ok(Built { module, symbols, reserve, funcs, data, compiled, refused, host_calls, debug, cow_sites });
     }
 }
 
@@ -463,10 +503,14 @@ pub fn jit_coil(
 ) -> Result<CoilJit, String> {
     let built = build(jit_isa()?, bodies, body_ids, statics, all_linked, package, entry, cache)?;
     let image = keep_image.then(|| encode(&built, opened)).flatten();
-    let Built { mut module, symbols, compiled, refused, host_calls, debug, .. } = built;
+    let Built { mut module, symbols, compiled, refused, host_calls, debug, cow_sites, .. } = built;
     let unopened = bind_externs(&module, &symbols, opened, bind);
     module.finalize_definitions().map_err(|e| e.to_string())?;
     let mut jit = finish(module, compiled, refused, host_calls, &symbols, debug)?;
+    jit.cow = jit.symbols.get(crate::COW_COUNTS).zip(cow_sites).map(|(&word, sites)| {
+        let at = |site| entry.report_debug.as_ref().and_then(|debug| common::native_site_report(debug, site).loc);
+        (word as *mut usize, sites.into_iter().map(|site| at(site).unwrap_or_default()).collect())
+    });
     jit.image = image;
     jit.unopened = unopened;
     Ok(jit)
@@ -531,12 +575,37 @@ fn missing_runtime(built: &Built, bodies: &[NativeBody]) -> runtime_surface::Sur
     surface
 }
 
+/// A program's code, freed with its last handle.
+struct Code {
+    module: ManuallyDrop<JITModule>,
+}
+
+// SAFETY: a handle only keeps the finished module mapped: nothing reads or
+// changes it until the last handle frees it.
+unsafe impl Send for Code {}
+// SAFETY: as for `Send`.
+unsafe impl Sync for Code {}
+
+impl Code {
+    fn keep(module: JITModule) -> Arc<dyn Any + Send + Sync> {
+        Arc::new(Self { module: ManuallyDrop::new(module) })
+    }
+}
+
+impl Drop for Code {
+    fn drop(&mut self) {
+        // SAFETY: this was the last handle, so nothing can enter the code,
+        // and `module` is not used again.
+        unsafe { ManuallyDrop::take(&mut self.module).free_memory() };
+    }
+}
+
 /// The smallest reservation [`coil_module`] tries for a larger `reserve`.
 const LEAST_RESERVE: usize = 64 << 20;
 
 /// A module for code on the runtime written in Coil, and what its symbols
 /// resolve to.
-fn coil_module(isa: Arc<dyn TargetIsa>, reserve: usize) -> Result<(JITModule, Arc<Mutex<Symbols>>), String> {
+pub(crate) fn coil_module(isa: Arc<dyn TargetIsa>, reserve: usize) -> Result<(JITModule, Arc<Mutex<Symbols>>), String> {
     let symbols = Arc::new(Mutex::new(Symbols::default()));
     let mut jb = JITBuilder::with_isa(isa, default_libcall_names());
     let seen = symbols.clone();
@@ -545,7 +614,7 @@ fn coil_module(isa: Arc<dyn TargetIsa>, reserve: usize) -> Result<(JITModule, Ar
         if let Some(&at) = seen.externs.get(name) {
             return Some(at as *const u8);
         }
-        // Never the Rust runtime's, which this process also carries.
+        // Never a runtime function of this process's own.
         let found = (!runtime_surface::is_runtime_symbol(name)).then(|| process_symbol(name)).flatten();
         found.or_else(|| {
             seen.unbound.insert(name.to_string());
@@ -567,7 +636,7 @@ fn coil_module(isa: Arc<dyn TargetIsa>, reserve: usize) -> Result<(JITModule, Ar
 /// The [`CoilJit`] of `module`, finalized.
 fn finish(module: JITModule, compiled: Vec<String>, refused: Vec<(String, String)>, host_calls: Vec<(u16, String)>, symbols_of: &Mutex<Symbols>, debug: Option<dwarf::DebugImage>) -> Result<CoilJit, String> {
     let mut symbols = StdHashMap::new();
-    let api = common::RUNTIME_EMBED_ENTRIES.iter().chain(common::RUNTIME_LOADER_ENTRIES).map(|&(symbol, ..)| symbol);
+    let api = common::RUNTIME_EMBED_ENTRIES.iter().chain(common::RUNTIME_LOADER_ENTRIES).chain(common::RUNTIME_DEBUG_ENTRIES).map(|&(symbol, ..)| symbol);
     for name in ["main", "coil_runtime_new"].into_iter().chain(api) {
         if let Some(FuncOrDataId::Func(id)) = module.get_name(name)
             && module.declarations().get_function_decl(id).linkage.is_definable()
@@ -585,13 +654,18 @@ fn finish(module: JITModule, compiled: Vec<String>, refused: Vec<(String, String
         (Some((table, n)), Some((word, _))) => Some((unsafe { std::slice::from_raw_parts(table as *const usize, n / 8) }, word as *mut usize)),
         _ => None,
     };
+    for name in [crate::COW_COUNTS, crate::stops::DEBUG_HOOK] {
+        if let Some((word, _)) = data(name) {
+            symbols.insert(name.to_string(), word as usize);
+        }
+    }
     let probes = data(crate::PROBES).map(|(word, _)| word as *mut usize);
     let unbound = std::mem::take(&mut symbols_of.lock().unwrap_or_else(|e| e.into_inner()).unbound).into_iter().collect();
     let debug = match debug {
         Some(debug) => Some(crate::gdb_jit::register(debug.object(|f| module.get_finalized_function(FuncId::from_u32(f)) as u64)?)),
         None => None,
     };
-    Ok(CoilJit { compiled, refused, host_calls, unbound, unopened: Vec::new(), image: None, debug: Mutex::new(debug), module: Code::keep(module), symbols, cases, probes })
+    Ok(CoilJit { compiled, refused, host_calls, unbound, unopened: Vec::new(), image: None, debug: Mutex::new(debug), module: Code::keep(module), symbols, cases, probes, cow: None })
 }
 
 /// What a [`CoilJit::image`] starts with, and its layout's version: a reader

@@ -27,5 +27,10 @@ const wasi = new WASI({
   returnOnExit: true,
 });
 const module = await WebAssembly.compile(readFileSync(wasm));
-const instance = await WebAssembly.instantiate(module, wasi.getImportObject());
+const imports = wasi.getImportObject();
+// A pointer past 2 GiB comes as a negative number, which Node's WASI refuses.
+for (const [name, call] of Object.entries(imports.wasi_snapshot_preview1)) {
+  imports.wasi_snapshot_preview1[name] = (...args) => call(...args.map((a) => (typeof a === "number" ? a >>> 0 : a)));
+}
+const instance = await WebAssembly.instantiate(module, imports);
 process.exitCode = wasi.start(instance);

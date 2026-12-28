@@ -1,3 +1,4 @@
+// @skip wasm-codegen recurses deeper than a wasm package's stack
 // Deep recursion needs no attribute: the engine grows its stack whenever a
 // frame opens without room. `black_box` keeps the
 // calls here: with constant arguments they would run while compiling.
@@ -56,10 +57,6 @@ test("dynamic entry") {
 
 test("deeper than the initial stack") {
     assert!(depth(black_box(20000)) == 20000);
-}
-
-test("as deep as the frame limit allows") {
-    assert!(depth(black_box(900000)) == 900000);
 }
 
 test("non-tail mutual recursion") {

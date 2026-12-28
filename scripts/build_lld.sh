@@ -37,7 +37,7 @@ if [ ! -d "$work/llvm-project/llvm" ]; then
 fi
 
 # zlib, static where the binary is: a C compiler may compress debug sections
-# with it (Alpine's gcc does, in libffi's objects in libcoil.a), and lld
+# with it (Alpine's gcc does), and lld
 # refuses compressed input it cannot read.
 exe=""
 static_flags=""

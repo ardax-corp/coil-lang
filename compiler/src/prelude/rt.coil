@@ -28,6 +28,7 @@ extern "c" {
     fn coil_rt_save(int at);
     fn abort();
     fn strcmp(int a, int b) -> int;
+    fn coil_rt_call1(int f, int a) -> int;
     fn coil_rt_call2(int f, int a, int b) -> int;
     fn exit(int code);
     // Compiled in place by the backend: the runtime's one global block
@@ -88,8 +89,7 @@ extern "c" {
     fn coil_rt_umulh(int a, int b) -> int;
     fn coil_rt_fmod(int a, int b) -> int;
     fn coil_rt_pow(int a, int b) -> int;
-    // A string's hash of the `n` bytes at `p` under `seed`
-    // (`machine::hash_seed::hash_bytes`).
+    // A string's hash of the `n` bytes at `p` under `seed`.
     fn coil_rt_hash_bytes(int p, int n, int seed) -> int;
 }
 
@@ -4397,7 +4397,7 @@ const RF_BLOCKED = 40;
 const RF_BLOCKS = 48;
 
 // The stack the program's start, a task or a thread runs on: reserved, so
-// its pages are the ones used (`machine::stacks::FIBER_STACK_BYTES`).
+// its pages are the ones used.
 const DEEP_STACK_BYTES = 268435456;
 
 // The state's size (`COIL_RT_TAIL` in `coil-native` past its classes),
@@ -4410,7 +4410,8 @@ const RT_REGION_MASK = 3488;
 
 const RT_REGION_SPARE = 3496;
 
-// `COUNT_CHECK`: 1 once a panic was reported (`finish`).
+// `COUNT_CHECK`: 1 once a panic was reported (`finish`) or caught
+// (`clear_panic`).
 const RT_PANICKED = 3504;
 
 // The number of this thread (`HEADER_OWNER`; 0: one past the last), and how
@@ -4722,7 +4723,7 @@ const HC_READY = 64;
 
 const HC_BYTES = 72;
 
-// Header kinds (`machine::memory::Object::kind`).
+// Header kinds.
 // The head of a listed block: the next, the one before, what it is (`BT_*`)
 // and its size plus 1. Any other has two words, the second one 0.
 const BL_PREV = 8;
@@ -4753,7 +4754,7 @@ const ST_BYTES = 24;
 const STOP_WAIT = 10000000;
 
 // The values of `RT_BORN`; the header byte with the tracing collector's mark
-// on the objects it frees (`machine::TRACED`), and that of one it reached.
+// on the objects it frees (`common::rt_layout::TRACED`), and that of one it reached.
 const BORN_IMMORTAL = 1;
 
 const BORN_TRACED = 2;
@@ -4837,7 +4838,7 @@ const ALLOC_CORO = 7;
 // slot, then slots of 32 to 256 bytes.
 const GENERIC_SLOTS = 6;
 
-// An entry of the program's table (`machine::native::AotEntry`): its
+// An entry of the program's table: its
 // entry id, arity, parameters read, result words, flags, twin and code.
 const ENTRY_BYTES = 24;
 
@@ -4854,7 +4855,7 @@ const ENTRY_TWIN = 12;
 const ENTRY_CODE = 16;
 
 // The words `coil_native_fn_entry` writes at most
-// (`machine::native::FN_ENTRY_WORDS`).
+// (`common::rt_layout::FN_ENTRY_WORDS`).
 const FN_ENTRY_WORDS = 16;
 
 // Entry ids the table indexes; the runtime's reserved ones, far above,
@@ -4915,7 +4916,9 @@ const FN_POLY = 512;
 // records and flags, which the parts above take). They run on the WASI
 // imports (`coil_wasi_<name>`) and on what the backend does in place
 // (`coil_wasm_*`). The heap grows with `memory.grow`; nothing is
-// reserved. One thread, and no stacks to switch: no threads or fibers.
+// reserved. No stacks to switch: no fibers. One thread, unless the target
+// is one with threads (`target::env()` "threads"), which are instances of
+// the module on one memory.
 // The helpers compiled wasm code calls that native code does not are
 // the `wasm_<name>` bodies.
 comptime if target::os() == "wasi" {
@@ -4934,8 +4937,20 @@ comptime if target::os() == "wasi" {
         fn coil_wasm_park_at(int field) -> int;
         // The shadow stack pointer.
         fn coil_wasm_sp() -> int;
+        // The threads' common block: `coil_wasm_state` of the first one.
+        fn coil_wasm_shared() -> int;
+        // With threads: sleep while the 32-bit word at `at` is `was`, at
+        // most `ns` nanoseconds (negative: no limit), 2 when that was up;
+        // wake up to `n` that sleep on it; and start a thread that runs
+        // `wasm_thread` on block `b`, 0 when it started.
+        fn coil_wasm_wait(int at, int was, int ns) -> int;
+        fn coil_wasm_notify(int at, int n) -> int;
+        fn coil_wasm_spawn(int b) -> int;
         // The tables of `wasi_pow` (`coil-wasm/src/pow_data.rs`).
         fn coil_wasm_pow_tables() -> int;
+        // `wasi_tcp_dial`, called as C is: it is a function of its own,
+        // which a host that has sockets stands in for (`comptime`).
+        fn tcp_dial(int at, int n, int port, int ms) -> int;
         #[symbol("coil_wasi_fd_write")]
         fn wasi_fd_write(int fd, int iovs, int n, int out) -> int;
         #[symbol("coil_wasi_fd_read")]
@@ -5006,11 +5021,68 @@ comptime if target::os() == "wasi" {
 
     const WS_CLASSES = 40;
 
-    const WS_SCRATCH = 1024;
+    // The frames a page drives (`wasi_drive`): whether it asked to, the
+    // scope `main` is the task of (0: none), and whether `main` panicked.
+    const WS_DRIVE = 384;
 
-    // The shadow stack is the memory below this (`coil-wasm`'s
-    // `STACK_TOP`).
-    const WS_STACK_TOP = 1048576;
+    const WS_FRAMES = 392;
+
+    const WS_FAILED = 400;
+
+    // Where the pages this heap took end (`coil-wasm`'s `STATE_END`), and
+    // the context C calls back into.
+    const WS_END = 408;
+
+    const WS_KEY = 416;
+
+    // How many calls of the runtime's (a `defer`, a `drop`, C) are between
+    // the running task's own frames and here: with any, a wait cannot park
+    // them (`sched_block`). Then whether something woke what tasks wait on
+    // (`w_wait`), and whether the I/O wait to come may run its op again.
+    const WS_NO_PARK = 424;
+
+    const WS_WOKE = 432;
+
+    const WS_AGAIN = 440;
+
+    // Whether the wait that parks, or goes on, is a generator's under the
+    // frames here (`wasm_gen_run`): 1, then 2 for its `resume`.
+    const WS_GEN = 448;
+
+    // A thread's own, in a block of its own (`wasi_pthread_create`): what it
+    // runs with which argument, and its runtime texts (`em_block`).
+    const WS_CODE = 456;
+
+    const WS_ARG = 464;
+
+    const WS_TEXTS = 472;
+
+    // In the threads' common block: the lock of the C heap, and how many
+    // times something woke what tasks may wait on. Then what this thread
+    // saw of that (`wasm_waits`).
+    const WS_LOCK = 480;
+
+    const WS_WAKES = 488;
+
+    const WS_SEEN = 496;
+
+    // The largest block `mmap` gives (0: `WS_MAP_MOST`), which a host that
+    // runs the module itself may set (`coil-wasm`'s `STATE_MOST`).
+    const WS_MOST = 896;
+
+    // A thread's block: the state, then its shadow stack.
+    const WS_BYTES = 4096;
+
+    const WS_THREAD = 1048560;
+
+    // A call the frames below which cannot park starts (`by` 1) or ends (-1).
+    #[no_alloc]
+    fn no_park(int by) -> int {
+        store64(ws(WS_NO_PARK), wrapping_add(load64(ws(WS_NO_PARK)), by));
+        return 0;
+    }
+
+    const WS_SCRATCH = 1024;
 
     // A block of the C heap: its size class, then the bytes.
     const WS_HEAD = 16;
@@ -5023,24 +5095,84 @@ comptime if target::os() == "wasi" {
         return wrapping_add(coil_wasm_state(), at);
     }
 
+    // The word at `at` of what the threads share.
+    #[no_alloc]
+    fn wh(int at) -> int {
+        return wrapping_add(coil_wasm_shared(), at);
+    }
+
+    // Make `v` the value of the word at `at`; the value before.
+    #[no_alloc]
+    fn wasm_swap(int at, int v) -> int {
+        let was = load64(at);
+        while true {
+            let now = cas64(at, was, v);
+            if now == was {
+                return was;
+            }
+            was = now;
+        }
+    }
+
+    // Take or let go the lock at `at`: 0 free, 1 held, 2 held with threads
+    // that sleep for it. A module without threads has none to take.
+    #[no_alloc]
+    fn wasm_lock(int at) -> int {
+        comptime if target::env() == "threads" {
+            let was = cas64(at, 0, 1);
+            if was != 0 {
+                if was != 2 {
+                    was = wasm_swap(at, 2);
+                }
+                while was != 0 {
+                    let _ = coil_wasm_wait(at, 2, -1);
+                    was = wasm_swap(at, 2);
+                }
+            }
+        }
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasm_unlock(int at) -> int {
+        comptime if target::env() == "threads" {
+            if wasm_swap(at, 0) == 2 {
+                let _ = coil_wasm_notify(at, 1);
+            }
+        }
+        return 0;
+    }
+
     // `n` more bytes past the C heap's end (64 KiB pages grown as needed),
-    // or 0.
+    // or 0. The caller holds the heap's lock.
     #[no_alloc]
     fn wasi_sbrk(int n, int align) -> int {
-        let at = wrapping_add(load64(ws(WS_BRK)), wrapping_sub(align, 1)) & wrapping_neg(align);
+        let at = wrapping_add(load64(wh(WS_BRK)), wrapping_sub(align, 1)) & wrapping_neg(align);
         let end = wrapping_add(at, n);
         if n < 0 || end > 4294901760 {
             return 0;
         }
-        let have = coil_wasm_pages() << 16;
+        let have = load64(wh(WS_END));
         if end > have {
+            // The C library a program links takes pages of its own: past
+            // them this goes on in new ones.
+            let top = coil_wasm_pages() << 16;
+            if top != have {
+                at = wrapping_add(top, wrapping_sub(align, 1)) & wrapping_neg(align);
+                end = wrapping_add(at, n);
+                if end > 4294901760 {
+                    return 0;
+                }
+                have = top;
+            }
             let pages = wrapping_sub(end, have);
             pages = wrapping_add(pages, 65535) >> 16;
             if coil_wasm_grow(pages) < 0 {
                 return 0;
             }
+            store64(wh(WS_END), wrapping_add(have, pages << 16));
         }
-        store64(ws(WS_BRK), end);
+        store64(wh(WS_BRK), end);
         return at;
     }
 
@@ -5055,15 +5187,17 @@ comptime if target::os() == "wasi" {
         while (16 << k) < wrapping_add(n, WS_HEAD) {
             k = wrapping_add(k, 1);
         }
-        let list = ws(wrapping_add(WS_FREE, wrapping_mul(k, 8)));
+        let list = wh(wrapping_add(WS_FREE, wrapping_mul(k, 8)));
+        let _ = wasm_lock(wh(WS_LOCK));
         let b = load64(list);
         if b != 0 {
             store64(list, load64(b));
         } else {
             b = wasi_sbrk(16 << k, 16);
-            if b == 0 {
-                return 0;
-            }
+        }
+        let _ = wasm_unlock(wh(WS_LOCK));
+        if b == 0 {
+            return 0;
         }
         store64(b, k);
         return wrapping_add(b, WS_HEAD);
@@ -5075,9 +5209,11 @@ comptime if target::os() == "wasi" {
             return 0;
         }
         let b = wrapping_sub(p, WS_HEAD);
-        let list = ws(wrapping_add(WS_FREE, wrapping_mul(load64(b), 8)));
+        let list = wh(wrapping_add(WS_FREE, wrapping_mul(load64(b), 8)));
+        let _ = wasm_lock(wh(WS_LOCK));
         store64(b, load64(list));
         store64(list, b);
+        let _ = wasm_unlock(wh(WS_LOCK));
         return 0;
     }
 
@@ -5175,11 +5311,17 @@ comptime if target::os() == "wasi" {
     // as `memory.grow` gives them. Nothing is given back.
     #[no_alloc]
     fn wasi_mmap(int addr, int len, int prot, int flags, int fd, int off) -> int {
-        if len <= 0 || len > WS_MAP_MOST {
+        let most = load64(ws(WS_MOST));
+        if most == 0 {
+            most = WS_MAP_MOST;
+        }
+        if len <= 0 || len > most {
             store32(ws(WS_ERRNO), 12);
             return -1;
         }
+        let _ = wasm_lock(wh(WS_LOCK));
         let at = wasi_sbrk(wrapping_add(len, 65535) & -65536, 65536);
+        let _ = wasm_unlock(wh(WS_LOCK));
         if at == 0 {
             store32(ws(WS_ERRNO), 12);
             return -1;
@@ -5239,6 +5381,8 @@ comptime if target::os() == "wasi" {
             n = 95;
         } else if e == 64 {
             n = 32;
+        } else if e == 73 {
+            n = 110;
         }
         store32(ws(WS_ERRNO), n);
         return -1;
@@ -5305,6 +5449,37 @@ comptime if target::os() == "wasi" {
         return 0;
     }
 
+    // WASI has no terminal modes and no signals.
+    #[no_alloc]
+    fn wasi_ioctl(int fd, int request, int arg) -> int {
+        return wasi_errno(52);
+    }
+
+    #[no_alloc]
+    fn wasi_tcgetattr(int fd, int to) -> int {
+        return wasi_errno(52);
+    }
+
+    #[no_alloc]
+    fn wasi_tcsetattr(int fd, int when, int from) -> int {
+        return wasi_errno(52);
+    }
+
+    #[no_alloc]
+    fn wasi_sigaction(int sig, int act, int old) -> int {
+        return wasi_errno(52);
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_sigmask(int how, int set, int old) -> int {
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_kill(int thread, int sig) -> int {
+        return 0;
+    }
+
     #[no_alloc]
     fn wasi_getentropy(int buf, int n) -> int {
         if wasi_random_get(buf, n) != 0 {
@@ -5333,6 +5508,7 @@ comptime if target::os() == "wasi" {
         if name == SC_PAGE {
             return 65536;
         }
+        // WASI does not say how many processors there are.
         return 1;
     }
 
@@ -5427,13 +5603,17 @@ comptime if target::os() == "wasi" {
             store64(environ_at(), wasi_list(load32(s), load32(wrapping_add(s, 4)), true));
         }
         let _ = wasi_preopens();
-        // No worker threads (`em_set_worker_threads(0)`): a wait runs the
+        // Without threads no workers (`em_set_worker_threads(0)`): a wait runs the
         // queued `thread::spawn` jobs here, one after another
-        // (`run_queued`), as the runner's reactor does.
-        store64(wrapping_add(coil_rt_global(), G_WORKERS), 1);
+        // (`run_queued`).
+        comptime if target::env() != "threads" {
+            store64(wrapping_add(coil_rt_global(), G_WORKERS), 1);
+        }
         let ok = init(ctx, argc, argv);
         if traces() {
-            let _ = stack_note(0, WS_STACK_TOP);
+            // The shadow stack is the memory below where it stands now. A
+            // word more, so that one with no frame on it is known too.
+            let _ = stack_note(0, wrapping_add(coil_wasm_sp(), 8));
         }
         return ok;
     }
@@ -5492,34 +5672,46 @@ comptime if target::os() == "wasi" {
         return -1;
     }
 
-    // One thread: a lock is always free, and nothing else may signal.
+    // Locks and conditions in their first word, a condition's how often it
+    // was signalled. Without threads a lock is always free, and nothing else
+    // may signal.
     #[no_alloc]
     fn wasi_pthread_mutex_init(int m, int attr) -> int {
+        store64(m, 0);
         return 0;
     }
 
     #[no_alloc]
     fn wasi_pthread_mutex_lock(int m) -> int {
-        return 0;
+        return wasm_lock(m);
     }
 
     #[no_alloc]
     fn wasi_pthread_mutex_unlock(int m) -> int {
-        return 0;
+        return wasm_unlock(m);
     }
 
     #[no_alloc]
     fn wasi_pthread_cond_init(int c, int attr) -> int {
+        store64(c, 0);
         return 0;
     }
 
     #[no_alloc]
     fn wasi_pthread_cond_signal(int c) -> int {
+        comptime if target::env() == "threads" {
+            let _ = fetch_add64(c, 1);
+            let _ = coil_wasm_notify(c, 1);
+        }
         return 0;
     }
 
     #[no_alloc]
     fn wasi_pthread_cond_broadcast(int c) -> int {
+        comptime if target::env() == "threads" {
+            let _ = fetch_add64(c, 1);
+            let _ = coil_wasm_notify(c, 2147483647);
+        }
         return 0;
     }
 
@@ -5533,29 +5725,80 @@ comptime if target::os() == "wasi" {
         return 0;
     }
 
-    // A wait no other thread can end: the queued jobs, which a wait runs
-    // first (`run_queued`), did not.
+    // Without threads, a wait no other thread can end: the queued jobs,
+    // which a wait runs first (`run_queued`), did not.
     #[no_alloc]
     fn wasi_pthread_cond_wait(int c, int m) -> int {
-        return wasi_stuck(em_text(MSG_WASI_THREADS));
+        comptime if target::env() == "threads" {
+            let was = fetch_add64(c, 0);
+            let _ = wasm_unlock(m);
+            let _ = coil_wasm_wait(c, was, -1);
+            return wasm_lock(m);
+        } else {
+            return wasi_stuck(em_text(MSG_WASI_THREADS));
+        }
     }
 
-    // Nothing ends it but the time: it is up (`ETIMEDOUT`), and the
-    // caller looks again.
+    // Without threads nothing ends it but the time: it is up (`ETIMEDOUT`),
+    // and the caller looks again.
     #[no_alloc]
     fn wasi_pthread_cond_timedwait(int c, int m, int until) -> int {
+        comptime if target::env() == "threads" {
+            let was = fetch_add64(c, 0);
+            let now = ws(WS_SCRATCH);
+            let _ = wasi_clock_time_get(0, 1, now);
+            let ns = wrapping_mul(load64(until), 1000000000);
+            ns = wrapping_sub(wrapping_add(ns, load64(wrapping_add(until, 8))), load64(now));
+            if ns <= 0 {
+                return 110;
+            }
+            let _ = wasm_unlock(m);
+            let r = coil_wasm_wait(c, was, ns);
+            let _ = wasm_lock(m);
+            if r != 2 {
+                return 0;
+            }
+        }
         return 110;
     }
 
-    // One thread: the callback's context `run_queued` looks for is never
-    // set.
     #[no_alloc]
-    fn wasi_pthread_getspecific(int key) -> int {
+    fn wasi_pthread_self() -> int {
+        return coil_wasm_state();
+    }
+
+    // `own_stack` is asked of a thread of C's, which there is none of.
+    #[no_alloc]
+    fn wasi_pthread_getattr_np(int thread, int a) -> int {
+        return 1;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_attr_getstack(int a, int at, int n) -> int {
+        return 1;
+    }
+
+    // One key: the context C calls back into.
+    #[no_alloc]
+    fn wasi_pthread_key_create(int key, int drop) -> int {
+        store32(key, 0);
         return 0;
     }
 
     #[no_alloc]
+    fn wasi_pthread_key_delete(int key) -> int {
+        store64(ws(WS_KEY), 0);
+        return 0;
+    }
+
+    #[no_alloc]
+    fn wasi_pthread_getspecific(int key) -> int {
+        return load64(ws(WS_KEY));
+    }
+
+    #[no_alloc]
     fn wasi_pthread_setspecific(int key, int v) -> int {
+        store64(ws(WS_KEY), v);
         return 0;
     }
 
@@ -5579,10 +5822,43 @@ comptime if target::os() == "wasi" {
         return 0;
     }
 
-    // No threads: the caller reports a thread it could not start.
+    // A thread is an instance of the module on the same memory, with a block
+    // of its own: its state here (`ws`), then its shadow stack. Without
+    // threads the caller reports one it could not start.
     #[no_alloc]
     fn wasi_pthread_create(int id, int attr, int start, int arg) -> int {
+        comptime if target::env() == "threads" {
+            let b = wasi_malloc(WS_THREAD);
+            if b != 0 {
+                let _ = coil_wasm_fill(b, 0, WS_BYTES);
+                store64(wrapping_add(b, WS_CODE), start);
+                store64(wrapping_add(b, WS_ARG), arg);
+                if coil_wasm_spawn(b) == 0 {
+                    return 0;
+                }
+                let _ = wasi_free(b);
+            }
+        }
         return 11;
+    }
+
+    // Thread block `b`'s thread, on that block (`coil-wasm`'s
+    // `thread_start`): the block goes last, when nothing more is on its
+    // stack.
+    #[no_alloc]
+    fn wasm_thread(int b) -> int {
+        if traces() {
+            let _ = stack_note(b, WS_THREAD);
+        }
+        let _ = coil_rt_call1(load64(wrapping_add(b, WS_CODE)), load64(wrapping_add(b, WS_ARG)));
+        let texts = load64(wrapping_add(b, WS_TEXTS));
+        if texts != 0 {
+            let _ = em_leave(texts);
+        }
+        if traces() {
+            let _ = stack_forget(b);
+        }
+        return wasi_free(b);
     }
 
     // No stacks to switch: generators and tasks park their frames
@@ -5620,11 +5896,18 @@ comptime if target::os() == "wasi" {
         return wasi_proc_exit(134);
     }
 
-    // No current directory: WASI names paths by the directories it gives.
+    // WASI names paths by the directories it gives and has no current one:
+    // as with wasi-libc that is `/`, which a path the host gives no other
+    // directory for takes from the one named `.` (`wasi_dir_of`).
     #[no_alloc]
     fn wasi_getcwd(int buf, int n) -> int {
-        store32(ws(WS_ERRNO), 38);
-        return 0;
+        if n < 2 {
+            store32(ws(WS_ERRNO), 34);
+            return 0;
+        }
+        store8(buf, 47);
+        store8(wrapping_add(buf, 1), 0);
+        return buf;
     }
 
     #[no_alloc]
@@ -5731,7 +6014,7 @@ comptime if target::os() == "wasi" {
                     break;
                 }
                 store8(wrapping_add(name, len), 0);
-                let e = ws(wrapping_add(wrapping_add(WS_PRE, 8), wrapping_mul(n, 24)));
+                let e = wh(wrapping_add(wrapping_add(WS_PRE, 8), wrapping_mul(n, 24)));
                 store64(e, fd);
                 store64(wrapping_add(e, 8), name);
                 store64(wrapping_add(e, 16), len);
@@ -5739,7 +6022,7 @@ comptime if target::os() == "wasi" {
             }
             fd = wrapping_add(fd, 1);
         }
-        store64(ws(WS_PRE), n);
+        store64(wh(WS_PRE), n);
         return n;
     }
 
@@ -5750,20 +6033,18 @@ comptime if target::os() == "wasi" {
         let best = 0;
         let best_len = -1;
         let i = 0;
-        while i < load64(ws(WS_PRE)) {
-            let e = ws(wrapping_add(wrapping_add(WS_PRE, 8), wrapping_mul(i, 24)));
+        while i < load64(wh(WS_PRE)) {
+            let e = wh(wrapping_add(wrapping_add(WS_PRE, 8), wrapping_mul(i, 24)));
             let name = load64(wrapping_add(e, 8));
             let len = load64(wrapping_add(e, 16));
             while len > 1 && load8(wrapping_add(name, wrapping_sub(len, 1))) == 47 {
                 len = wrapping_sub(len, 1);
             }
             let m = -1;
-            if load8(path) != 47 {
-                // A relative path: under the one named `.`.
-                if len == 1 && load8(name) == 46 {
-                    m = 0;
-                }
-            } else if wasi_memcmp(name, path, len) == 0 {
+            if len == 1 && load8(name) == 46 {
+                // What no other one holds.
+                m = 0;
+            } else if load8(path) == 47 && wasi_memcmp(name, path, len) == 0 {
                 let c = load8(wrapping_add(path, len));
                 if c == 0 || c == 47 || (len == 1 && load8(name) == 47) {
                     m = len;
@@ -5854,6 +6135,13 @@ comptime if target::os() == "wasi" {
     #[no_alloc]
     fn wasi_socket(int family, int kind, int protocol) -> int {
         return wasi_nosys();
+    }
+
+    // A connection to the host whose name is the `n` bytes at `at`: its
+    // descriptor, or -1 - WASI's error.
+    #[no_alloc]
+    fn wasi_tcp_dial(int at, int n, int port, int ms) -> int {
+        return -53;
     }
 
     #[no_alloc]
@@ -6536,8 +6824,8 @@ comptime if target::os() == "wasi" {
     }
 
     // `pow(x, y)` on the bits: Arm's optimized-routines algorithm, as musl
-    // has it (Copyright (c) 2018, Arm Limited, MIT), so every result is the
-    // Rust runner's to the bit: within 0.52 ulp, and C99's special cases.
+    // has it (Copyright (c) 2018, Arm Limited, MIT): within 0.52 ulp, with
+    // C99's special cases.
     // `log(x)` as a double and its tail, times `y`, then `exp` of that.
     // The tables are the backend's (`coil-wasm/src/pow_data.rs`).
     const PW_SIGN = 262144;
@@ -6825,13 +7113,16 @@ comptime if target::os() == "wasi" {
 
     const PK_HOW = 4;
 
-    // `machine::native`'s `BAIL_PARKED`, `RESUME_VALUE`, `RESUME_CLOSE`,
+    // `common::rt_layout`'s `BAIL_PARKED`, `RESUME_VALUE`, `RESUME_RETRY`,
+    // `RESUME_CLOSE`, `RESUME_CANCEL`,
     // `PARK_MAGIC` and `PARK_HEAD`'s words of a park record: the magic, its
     // count of words, the park site, the body's entry id, a callee's
     // state and the function that frees it.
     const PK_BAILED = 3;
 
     const PK_VALUE = 1;
+
+    const PK_RETRY = 2;
 
     const PK_CLOSE = 3;
 
@@ -6915,6 +7206,11 @@ comptime if target::os() == "wasi" {
     // it parked at; a close or a cancel unwinds from there.
     #[no_alloc]
     fn wasm_park_how(int ctx) -> int {
+        if load64(ws(WS_GEN)) == 1 {
+            // The wait is a generator's, which this frame resumes again.
+            store64(ws(WS_GEN), 2);
+            return PK_RETRY;
+        }
         let how = load64(wrapping_add(ctx, coil_wasm_park_at(PK_HOW)));
         if how == PK_CLOSE || how == PK_CANCEL {
             store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 11);
@@ -6941,7 +7237,7 @@ comptime if target::os() == "wasi" {
     }
 
     // `coil_native_int_op(ctx, op, a, b)`: `*`, `/`, `%`, `<<`, `>>` and
-    // `**` that may trap (`machine::native::WASM_INT_*`), with the codes of
+    // `**` that may trap, with the codes of
     // `TRAP_OVERFLOW`, `TRAP_DIV_ZERO` and a shift's.
     #[no_alloc]
     fn wasm_int_op(int ctx, int op, int a, int b) -> int {
@@ -7039,7 +7335,7 @@ comptime if target::os() == "wasi" {
         return 0;
     }
 
-    // Copy-on-write reports are the Rust runtime's (`COIL_COW_REPORT`).
+    // Copy-on-write reports (`COIL_COW_REPORT`) are native code's.
     #[no_alloc]
     fn wasm_cow_mark(int ctx) -> int {
         return -1;
@@ -7052,7 +7348,7 @@ comptime if target::os() == "wasi" {
 }
 
 // ---------------------------------------------------------------------
-// Stopping (`machine::thread::stop_calls`): once a `signal` handler ends
+// Stopping: once a `signal` handler ends
 // the program, every thread's stack limit is -1 (`stop_request`), so
 // what it runs traps at its next call or loop header and unwinds, each
 // wait returns early, and the `defer`s run with the real limit back.
@@ -7377,8 +7673,7 @@ fn put_count(int digits, int n) {
     }
 }
 
-// The `count` repeats of the frame line before, as the Rust runtime
-// reports them.
+// The `count` repeats of the frame line before.
 #[no_alloc]
 fn put_repeats(int table, int count) {
     if count == 0 {
@@ -7393,7 +7688,7 @@ fn put_repeats(int table, int count) {
 // What a site's frame is: of a cold helper cut out of the function its
 // lines name, of an auto-par loop's body (its lines name the function the
 // loop is written in by the byte `SITE_CALLER`), of a recursive fork-join's
-// worker (`machine::SiteReport`).
+// worker (`common::site_report`).
 const SITE_COLD = 1;
 
 const SITE_WORKER = 2;
@@ -7428,7 +7723,7 @@ fn bt_name(int l, int n) -> int {
 }
 
 // Print the frame lines `text`, for `SITE_CALLER` the name the last of the
-// lines `of` has, as `machine::locate`'s `backtrace` does: the function a
+// lines `of` has: the function a
 // cold helper was cut out of is not shown again, a stub that calls the
 // shared body stands for that call, and a line that repeats is counted.
 #[no_alloc]
@@ -7502,8 +7797,8 @@ fn bt_frame(int table, int bt, int text, int of, int cold) -> int {
 }
 
 // A panic unwound out of the program's start (`ctx`'s trace holds its
-// native frames' sites, innermost first): report it on standard error as
-// the Rust runtime does, `panic: message at path:line:col`, then a line
+// native frames' sites, innermost first): report it on standard error,
+// `panic: message at path:line:col`, then a line
 // per frame. An explicit `panic` shows its frames only under
 // `COIL_BACKTRACE`. `table`, which the packager writes, holds the texts:
 // words 0-4 the fixed pieces (`panic: `, ` at `, a newline, `  ... repeated
@@ -7530,16 +7825,22 @@ fn report(int ctx, int table) -> int {
     if msg != 0 && (code == 7 || code == 9) {
         put_bytes(string_bytes(msg), string_len(msg));
     }
+    // A call past the stack's end traps before its first statement: the
+    // innermost frame with a place is its caller's.
+    let first = 0;
+    if code == TRAP_STACK && n > 1 {
+        first = 1;
+    }
     // The innermost frame's location, if it has one (a helper's own
     // frame, such as `Vec::insert`'s, has none).
     if n > 0 && load64(wrapping_add(state(ctx), RT_PLACED)) == 0 {
-        let s = load32(wrapping_add(trace, 8));
+        let s = load32(wrapping_add(trace, wrapping_add(8, wrapping_mul(first, 4))));
         if s < count && load64(wrapping_add(locs, wrapping_mul(s, 8))) != 0 {
             put(load64(wrapping_add(table, 8)));
             put(load64(wrapping_add(locs, wrapping_mul(s, 8))));
         }
     }
-    let i = 0;
+    let i = first;
     put(load64(wrapping_add(table, 16)));
     let explicit = code == load64(wrapping_add(table, 56));
     if explicit {
@@ -7587,8 +7888,8 @@ fn report(int ctx, int table) -> int {
 }
 
 // ---------------------------------------------------------------------
-// The heap (docs/internals/coil-runtime-aot.md, step 2). Objects keep the
-// Rust runtime's layouts, which native code reads in place. Every object
+// The heap (docs/internals/coil-runtime-aot.md, step 2). Native code reads
+// objects in place, in the layouts of `common::rt_layout`. Every object
 // lives in one reserved region, carved into chunks of one size class
 // each; a class's nursery cursor (`ctx.alloc_bumps`) is the one native
 // code's inline allocation bumps, so both allocate from the same chunks.
@@ -7785,7 +8086,7 @@ fn is_space(int c) -> bool {
 }
 
 // The unsigned number the C text at `c` spells, trimmed, in decimal or
-// after `0x` in hex (`machine::hash_seed::from_env`), to `out`; 0 when it
+// after `0x` in hex, to `out`; 0 when it
 // spells none.
 #[no_alloc]
 fn parse_seed(int c, int out) -> int {
@@ -7833,7 +8134,7 @@ fn parse_seed(int c, int out) -> int {
     return 1;
 }
 
-// The process's hash seed (`machine::hash_seed::seed`): `COIL_HASH_SEED`
+// The process's hash seed: `COIL_HASH_SEED`
 // when it spells a number, else random. `t` is scratch text.
 #[no_alloc]
 fn hash_seed(int ctx, int t) -> int {
@@ -9016,7 +9317,7 @@ const CHECK_ROOM = 65536;
 
 // The bytes this thread may allocate before a collection when the heap
 // holds `live`: what lets it grow by the program's factor, and no less than
-// its least (`mem::slab::next_threshold`).
+// its least.
 #[no_alloc]
 fn gc_room(int ctx, int live) -> int {
     if COUNT_CHECK {
@@ -9242,7 +9543,7 @@ fn plain_cell(int ctx, int entry) -> int {
 }
 
 // `coil_native_alloc(ctx, kind, words, n, extra)`: a new object of `kind`
-// from the `n` words at `words` (`machine::native::coil_native_alloc`).
+// from the `n` words at `words`.
 #[no_alloc]
 fn alloc(int ctx, int kind, int words, int n, int extra) -> int {
     if kind == ALLOC_ARRAY {
@@ -9425,7 +9726,7 @@ fn len(int addr) -> int {
 }
 
 // `coil_native_view(addr, for_store, out)`: an array's storage in place,
-// `(pointer, length)` to `out`, and its state (`machine::VIEW_*`); 0 for
+// `(pointer, length)` to `out`, and its state; 0 for
 // anything else.
 #[no_alloc]
 fn view(int addr, int for_store, int out) -> int {
@@ -9469,7 +9770,7 @@ fn str_view(int addr, int out) -> int {
 }
 
 // `coil_native_enum_tag(addr)`: an enum object's `tag | payload length <<
-// 32`, else `machine::native::NOT_AN_ENUM`.
+// 32`, else `common::rt_layout::NOT_AN_ENUM`.
 #[no_alloc]
 fn enum_tag(int addr) -> int {
     if addr == 0 || load8(addr) != KIND_ENUM {
@@ -9785,7 +10086,7 @@ fn index(int ctx, int addr, int at) -> int {
 // may stop where it starts, and the scalar loop after it takes the lanes,
 // so the scan here runs none: native code tests the bytes faster than
 // this runtime would decode them. A loop runs its lanes one at a time in
-// order, each whole or not at all (`machine::lanes::vloop_lanes`): its
+// order, each whole or not at all: its
 // registers hold the lane's value, its stores and appends wait until the
 // lane's other words ran, and a lane that traps restores the folds it
 // changed.
@@ -9987,7 +10288,7 @@ fn lane_idiv(int s, int a, int b) -> int {
     return coil_rt_sdiv(a, b);
 }
 
-// One `VBin` of lane `j` (`machine::simd::eval_vbin`): `x` and `y` its
+// One `VBin` of lane `j`: `x` and `y` its
 // registers, `scalar` the frame word a splat reads.
 #[no_alloc]
 fn lane_bin(int s, int kind, int x, int y, int scalar, int j) -> int {
@@ -10060,7 +10361,7 @@ fn lane_bin(int s, int kind, int x, int y, int scalar, int j) -> int {
     return 0;
 }
 
-// `acc` folded with lane value `x` (`machine::simd::eval_vreduce` of one
+// `acc` folded with lane value `x` (of one
 // lane, the rest its identity).
 #[no_alloc]
 fn lane_fold(int s, int ty, int acc, int x, int fold) -> int {
@@ -10107,7 +10408,7 @@ fn lane_fold(int s, int ty, int acc, int x, int fold) -> int {
     return acc;
 }
 
-// `dest = a * b + dest` (`machine::simd::eval_vfma`: two roundings; int
+// `dest = a * b + dest` (two roundings; int
 // lanes trap).
 #[no_alloc]
 fn lane_fma(int s, int ty, int a, int b, int d) -> int {
@@ -10383,7 +10684,7 @@ fn lane_body_ok(int body, int nbody, int slots) -> bool {
 
 // `coil_native_vector(ctx, kind, flags, body, nbody, slots, nslots, from,
 // bound)`: a `VScan` (`kind & 1` clear) or a `VLoop` over the frame
-// `slots` (`machine::native::coil_native_vector`). A loop returns where it
+// `slots`. A loop returns where it
 // stopped: `bound` when every lane ran, or with `LOOP_STOP` the lane that
 // would trap; a lane that traps without it panics.
 #[no_alloc]
@@ -10740,7 +11041,7 @@ fn new_string(int ctx, int src, int n) -> int {
     return owned_string(ctx, ptr, n);
 }
 
-// A buffer several strings share (`machine::memory::strbuf`): how many do,
+// A buffer several strings share: how many do,
 // how many of its bytes are taken and how many it holds, then the bytes.
 // Taken bytes are never written again.
 const SB_USED = 8;
@@ -11051,7 +11352,7 @@ fn text_float_bits(int s, int t, int n, int bits, bool single) -> int {
 }
 
 // `coil_native_stringify(ctx, word, tag)`: `word` as text, by the type
-// its `STRINGIFY` operand `tag` names (`machine::format`): 0 none, else
+// its `STRINGIFY` operand `tag` names: 0 none, else
 // one more than a `common::ValueTag`, or one more than 256 for a single.
 #[no_alloc]
 fn stringify(int ctx, int word, int tag) -> int {
@@ -11891,7 +12192,7 @@ fn fn_entry(int ctx, int callee, int args, int n, int out) -> int {
 }
 
 // Slots of the context's cache of function values, and where a cached
-// word keeps its arity (`machine::native::FN_CACHE_SLOTS`,
+// word keeps its arity (`common::rt_layout::FN_CACHE_SLOTS`,
 // `FAST_ARITY_SHIFT`).
 const FN_CACHE_SLOTS = 16;
 
@@ -11900,7 +12201,7 @@ const FAST_ARITY_SHIFT = 56;
 // Function value `f`, which captures nothing and lives as long as the
 // program, entered on the `n` words given at body `e`, goes in the
 // context's cache when its body takes exactly those words: native code
-// then enters it with no runtime call, as it does under the Rust runtime.
+// then enters it with no runtime call.
 #[no_alloc]
 fn cache_fn(int ctx, int f, int e, int n) -> int {
     // The arena's and the tracing collector's slots may be reused
@@ -11956,7 +12257,7 @@ fn fn_entry_pair(int ctx, int callee, int args, int n, int out) -> int {
     return load64(wrapping_add(e, ENTRY_CODE));
 }
 
-// What a call of a function value comes to (`machine::apply::Apply`), in a
+// What a call of a function value comes to, in a
 // block of the C heap: the body's entry id (-1: a value at once), the
 // count of its words, the words an over-application still owes and their
 // count, the rest array it made (or the value), then the words.
@@ -12171,8 +12472,8 @@ fn apply_run(int ctx, int a) -> int {
 }
 
 // `coil_native_call_value(ctx, callee, args, n, dicts)`: call `callee` on
-// the `n` words at `args`, the last `dicts` of them instance dictionaries
-// (`machine::apply`): a partial application makes a new function value, an
+// the `n` words at `args`, the last `dicts` of them instance
+// dictionaries: a partial application makes a new function value, an
 // over-application calls the result with the words left.
 #[no_alloc]
 fn call_value(int ctx, int callee, int args, int n, int dicts) -> int {
@@ -12273,7 +12574,7 @@ fn report_alone(int ctx, int table) -> int {
 fn finish(int ctx, int table) -> int {
     let rt = state(ctx);
     if COUNT_CHECK {
-        store64(wrapping_add(rt, RT_PANICKED), 1);
+        store64(wrapping_add(home(rt), RT_PANICKED), 1);
     }
     if load64(wrapping_add(rt, RT_HOME)) == 0 && load64(wrapping_add(rt, RT_POOL)) != 0 {
         // Threads that wait for a message stop waiting.
@@ -12306,8 +12607,8 @@ fn finish(int ctx, int table) -> int {
 
 // ---------------------------------------------------------------------
 // Host natives (`coil_native_host`): what the program calls through the
-// virtual modules, as the Rust runtime's host groups do. A result enum is
-// made in the call's layout (`common::HOST_ENUM_LAYOUT_*`).
+// virtual modules. A result enum is made in the call's layout
+// (`common::HOST_ENUM_LAYOUT_*`).
 
 // Variant `tag` (0: `Ok` / `None`, 1: `Err` / `Some`) of a host result
 // with payload `word` (`has` 0: none), in `how`; `option` for an
@@ -12372,7 +12673,7 @@ fn io_result(int ctx, int how, int r) -> int {
     return host_enum(ctx, how, 1, unit_enum(ctx, io_error_tag(errno_value())), 1);
 }
 
-// The `IoError` variant of C `errno` value `e` (`machine::io::IoErrorTag`).
+// The `IoError` variant of C `errno` value `e`.
 #[no_alloc]
 fn io_error_tag(int e) -> int {
     if e == 11 || e == 35 {
@@ -12583,7 +12884,7 @@ fn to_bytes(int ctx, int s) -> int {
 }
 
 // ---------------------------------------------------------------------
-// Fields and copy-on-write (`machine::native`'s `SetField` and `Cow*`
+// Fields and copy-on-write (native code's `SetField` and `Cow*`
 // helpers): a class instance or an array a value share marked is copied
 // before a write while another owner still names it.
 
@@ -12988,7 +13289,16 @@ fn call_drop(int ctx, int o) -> int {
     store32(wrapping_add(o, LAYOUT_HEADER_COUNT), wrapping_add(c, 1));
     let words = stack_words(ctx);
     store64(words, o);
+    comptime if target::os() == "wasi" {
+        let _ = no_park(1);
+    }
     let _ = coil_rt_call2(load64(wrapping_add(e, ENTRY_CODE)), ctx, words);
+    comptime if target::os() == "wasi" {
+        let _ = no_park(-1);
+        if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == PK_BAILED {
+            return wasi_stuck(em_text(MSG_WASI_FIBERS));
+        }
+    }
     free(words);
     store32(
         wrapping_add(o, LAYOUT_HEADER_COUNT),
@@ -12999,8 +13309,7 @@ fn call_drop(int ctx, int o) -> int {
 
 // Run what object `o` owes as a release or the collector does (`what`,
 // `OWED_*`), with the caller's unwind state set aside. A panic in it ends
-// the program at once: it is reported and no `defer` runs (the Rust
-// runtime's `abort_after_finalizer_panic`). Under an embedding host the
+// the program at once: it is reported and no `defer` runs. Under an embedding host the
 // panic stays for the caller, as before.
 #[no_alloc]
 fn run_owed(int ctx, int o, int what) -> int {
@@ -13029,7 +13338,7 @@ fn run_owed(int ctx, int o, int what) -> int {
             return r;
         }
         if COUNT_CHECK {
-            store64(wrapping_add(rt, RT_PANICKED), 1);
+            store64(wrapping_add(home(rt), RT_PANICKED), 1);
         }
         if load64(wrapping_add(ctx, LAYOUT_CTX_TRAP)) != TRAP_CANCEL {
             let _ = report_alone(ctx, load64(wrapping_add(rt, RT_REPORT)));
@@ -13082,7 +13391,7 @@ fn run_due(int ctx) {
 
 // The `drop`s a scope's end owes as it lets go of `o`: `o`'s when that is
 // its last owner, then, breadth first, those of each object only a doomed
-// one owns (`Heap::rc_doomed_drops`). All are found before the first runs,
+// one owns. All are found before the first runs,
 // and stay until the last has.
 #[no_alloc]
 fn scope_drops(int ctx, int o) -> int {
@@ -13248,8 +13557,7 @@ fn put_slot(int ctx, int o, int slot, int value) {
 // `i`: word `i`) were moved out by the body: they gain the owner it did
 // not count, or, when this owner was the last, keep the one the object
 // held. Such an object of one slot is left there empty, a placeholder of
-// one owner for the allocation that follows, and its address returned
-// (`Heap::rc_take_slot`); any other gives 0.
+// one owner for the allocation that follows, and its address returned; any other gives 0.
 #[no_alloc]
 fn take(int ctx, int word, int o, int moved) -> int {
     let kind = load8(o);
@@ -13482,7 +13790,7 @@ fn cow_index(int ctx, int addr, int index) -> int {
 }
 
 // ---------------------------------------------------------------------
-// `Vec` natives (`machine::vec_ops`) on an array's packed storage: words,
+// `Vec` natives on an array's packed storage: words,
 // bytes or singles. Lane arrays bail.
 
 // Where an array of storage tag `tag` keeps its pointer, length and
@@ -13548,7 +13856,7 @@ fn arr_tag(int o) -> int {
 }
 
 // The word kind an element taken out of array `o` of tag `tag` gives a
-// boxed `Some` (`machine::vec_ops::pack_vec_element`): a byte or a single
+// boxed `Some`: a byte or a single
 // comes out a number; -1 keeps the call's own.
 #[no_alloc]
 fn element_kind(int o, int tag) -> int {
@@ -13609,8 +13917,8 @@ fn vec_capacity(int ctx, int o) -> int {
     return load64(wrapping_add(o, arr_cap_at(tag)));
 }
 
-// `v.clear()`: the elements go, the buffer stays (as `machine`'s, which
-// leaves their counts to the collector, no `drop` runs here).
+// `v.clear()`: the elements go, the buffer stays (their counts are
+// left to the collector: no `drop` runs here).
 #[no_alloc]
 fn vec_clear(int ctx, int o) -> int {
     let base = load64(wrapping_add(state(ctx), RT_WORK_LEN));
@@ -14061,7 +14369,7 @@ fn add_kinds(int o, int k) {
 }
 
 // `vec_stamp(v, kinds)`: the word kinds a shared generic body's object
-// takes from its type parameter (`machine::vec_ops::host_vec_stamp`): an
+// takes from its type parameter: an
 // array's element kind, a product's packed kinds added to its unknown
 // words (by its tag under `VEC_STAMP_BY_TAG`), a closure's captures'. This
 // runtime counts a word by whether it names an object, so no count moves.
@@ -14110,8 +14418,8 @@ fn vec_stamp(int ctx, int v, int kinds) -> int {
 // Lane arrays (`ObjArray::with_lanes`): `k` words per element. Of a
 // two-word element, word 0 names an object when its tag (word 1) is in
 // the array's tag mask; of a wide one, lane `j` when bit `j` of the mask
-// is set. An array of one word per element holds each element boxed
-// (`machine::native::lane_box`): the helpers box and unbox.
+// is set. An array of one word per element holds each element boxed:
+// the helpers box and unbox.
 
 // The empty tuple every boxed unit payload names (`RT_EMPTY_TUPLE`).
 const RT_EMPTY_TUPLE = 224;
@@ -14239,7 +14547,7 @@ fn new_enum(int ctx, int tag, int words, int n, int kinds) -> int {
     return o;
 }
 
-// A two-word element `[lo, hi]` as one word (`machine::native::lane_box`):
+// A two-word element `[lo, hi]` as one word:
 // a tuple of two numbers when `payload_mask` is 0, else the variant of
 // tag `hi`, with payload `lo` (the empty tuple under `unit_mask`) when it
 // has one.
@@ -14777,7 +15085,7 @@ fn lanes_to_words(int ctx, int addr, int tag_mask, int payload_mask, int unit_ma
 }
 
 // ---------------------------------------------------------------------
-// The map table natives (`machine::map_table`, `key_index::map_*`): a
+// The map table natives (`key_index::map_*`): a
 // table is a `Vec<int>` of words, `mask`, cells in use, live entries and
 // its seed, then `mask + 1` cells (`tag << 32 | slot + 1`; 0 empty,
 // `MAP_TOMB_CELL` removed), then a word per slot (its cell, -1 removed).
@@ -14786,13 +15094,12 @@ const MAP_HEADER = 4;
 
 const MAP_TOMB_CELL = 4294967295;
 
-// `machine::hash_seed::MIX_K` and `COMBINE_K`.
+// `common::hash_seed::MIX_K` and `COMBINE_K`.
 const MIX_K = -7046029254386353131;
 
 const COMBINE_K = 5871781006564002453;
 
-// `MAP_LOAD_SHIFT` (`machine/src/memory/counting/container_limits.coil`):
-// a table rebuilds above half full, tombstones counted.
+// A table rebuilds above half full, tombstones counted.
 const MAP_LOAD_SHIFT = 1;
 
 // The low and high words of the 128-bit product of `a` and `b`, xored.
@@ -14807,8 +15114,7 @@ fn rotate32(int w) -> int {
     return (w << 32) | ((w >> 32) & 4294967295);
 }
 
-// The tag of hash `h` in a table seeded with `seed`
-// (`machine::map_table::tag`).
+// The tag of hash `h` in a table seeded with `seed`.
 #[no_alloc]
 fn map_tag(int h, int seed) -> int {
     let m = fold_mul(fold_mul(h ^ seed, MIX_K) ^ rotate32(seed), COMBINE_K);
@@ -15354,7 +15660,7 @@ fn host_map(int ctx, int id, int how, int args, int n) -> int {
 }
 
 // ---------------------------------------------------------------------
-// Files (`machine::io`): a stream object holds its descriptor, -1 once
+// Files: a stream object holds its descriptor, -1 once
 // closed. A stream's last owner letting go closes it.
 
 // A task's record, in the C heap: first what `coil_rt_fiber_start` keeps
@@ -15415,7 +15721,19 @@ const T_TIMER = 200;
 
 const T_GEN = 208;
 
+// On wasm `T_GEN` is whether it waits in a generator (`WS_GEN`), and this
+// what a wait on the wasm stack is (`sched_block`).
+const T_HELD = 280;
+
+const TH_WAITS = 1;
+
+const TH_READY = 2;
+
 const T_LIMIT = 216;
+
+// On wasm, which has no such limit: a wait's op is to run again once the
+// task goes on (1; 2 for an I/O wait, 3 once that one timed out).
+const T_RETRY = 272;
 
 const T_CODE = 224;
 
@@ -15432,11 +15750,11 @@ const T_REAL = 256;
 
 const T_STOPPED = 264;
 
-const T_WORDS = 272;
+const T_WORDS = 288;
 
-const T_BYTES = 400;
+const T_BYTES = 416;
 
-// A task's state (`machine::task::TaskState`, as the state machine codes
+// A task's state (as the state machine codes
 // it).
 const TS_READY = 0;
 
@@ -15474,6 +15792,9 @@ const TB_CANCEL = 5;
 
 const TB_COND = 6;
 
+// On wasm: what another thread would end (`w_wait`).
+const TB_WAIT = 7;
+
 // The status words the scheduler natives return (`task::status_*`).
 const ST_OK = 0;
 
@@ -15482,6 +15803,10 @@ const ST_PANICKED = 1;
 const ST_CANCELLED = 2;
 
 const ST_DEADLOCK = 3;
+
+// Only frame waits are left (`task::next_frame`): the root, which is the
+// module's driver, returns to the page (`wasi_turn`).
+const ST_FRAME = 4;
 
 // A scope's record: the task that opened it, its count of unfinished
 // tasks, whether its body returned, its failure's message (0: none), its
@@ -15537,9 +15862,12 @@ const S_TURNS = 136;
 // Whether a `signal` stop cancelled the tasks.
 const S_STOPPED = 144;
 
-const S_BYTES = 152;
+// On wasm: the tasks on `TB_WAIT`.
+const S_WAITS = 152;
 
-// `IoError` variants (`machine::io::IoErrorTag`).
+const S_BYTES = 160;
+
+// `IoError` variants.
 const IO_ALREADY_CLOSED = 3;
 
 const IO_INVALID_INPUT = 4;
@@ -15817,11 +16145,28 @@ fn io_wait(int ctx, int fd, int events, int ms) -> int {
         }
         let s = sched(ctx);
         comptime if target::os() == "wasi" {
-            // A task's frames park only at the scheduler's own waits: on
-            // wasm an I/O wait blocks.
-            s = 0;
+            if s != 0 {
+                // A task's frames park where the op may run again after:
+                // any other I/O wait blocks.
+                let t = sched_current(s);
+                if load64(wrapping_add(t, T_RETRY)) == 3 {
+                    store64(wrapping_add(t, T_RETRY), 0);
+                    return IW_TIMED_OUT;
+                }
+                if t != load64(wrapping_add(s, S_ROOT)) && load64(ws(WS_NO_PARK)) == 0 {
+                    if load64(ws(WS_AGAIN)) == 0 {
+                        s = 0;
+                    } else {
+                        store64(wrapping_add(t, T_RETRY), 2);
+                    }
+                }
+            }
         }
         if s != 0 {
+            comptime if target::os() == "wasi" {
+                // This op's alone: the others run meanwhile.
+                store64(ws(WS_AGAIN), 0);
+            }
             let t = sched_current(s);
             store64(wrapping_add(t, T_EVENTS), events);
             store64(wrapping_add(t, T_UNTIL), deadline);
@@ -15842,6 +16187,19 @@ fn io_wait(int ctx, int fd, int events, int ms) -> int {
         if stop_armed() && (limit < 0 || limit > STOP_MILLIS) {
             limit = STOP_MILLIS;
         }
+    }
+}
+
+// `io_wait` for an op that did nothing before it and may run again.
+#[no_alloc]
+fn io_wait_again(int ctx, int fd, int events, int ms) -> int {
+    comptime if target::os() == "wasi" {
+        store64(ws(WS_AGAIN), 1);
+        let end = io_wait(ctx, fd, events, ms);
+        store64(ws(WS_AGAIN), 0);
+        return end;
+    } else {
+        return io_wait(ctx, fd, events, ms);
     }
 }
 
@@ -15874,7 +16232,7 @@ fn host_await(int ctx, int how, int s, int events) -> int {
     if fd < 0 {
         return host_enum(ctx, how, 1, unit_enum(ctx, IO_ALREADY_CLOSED), 1);
     }
-    return io_waited(ctx, how, io_wait(ctx, fd, events, -1));
+    return io_waited(ctx, how, io_wait_again(ctx, fd, events, -1));
 }
 
 // Panic when native `id` is one on a stream and `s` is another thread's
@@ -15973,7 +16331,7 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
         if a0 < 0 || a0 > 2147483647 {
             return host_enum(ctx, how, 1, unit_enum(ctx, IO_INVALID_INPUT), 1);
         }
-        return io_waited(ctx, how, io_wait(ctx, a0, 1, a1));
+        return io_waited(ctx, how, io_wait_again(ctx, a0, 1, a1));
     }
     if id == 11 {
         return to_bytes(ctx, a0);
@@ -16119,7 +16477,7 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
         store64(wrapping_add(a0, LAYOUT_ARRAY_BYTES_LEN_AT), 0);
         return host_enum(ctx, how, 0, s, 1);
     }
-    // `hash_combine(acc, h)` (`machine::hash_seed::combine`).
+    // `hash_combine(acc, h)`.
     if id == 246 {
         let seed = load64(wrapping_add(ctx, LAYOUT_CTX_HASH_SEED));
         let m = fold_mul(a0 ^ seed ^ MIX_K, a1 ^ rotate32(seed) ^ COMBINE_K);
@@ -16152,7 +16510,7 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
 }
 
 // ---------------------------------------------------------------------
-// The process's environment (`machine::env`).
+// The process's environment.
 
 const ENV_INVALID_INPUT = 0;
 
@@ -16287,7 +16645,7 @@ fn host_env(int ctx, int id, int how, int args, int n) -> int {
 }
 
 // ---------------------------------------------------------------------
-// The file system (`machine::fs`).
+// The file system.
 
 // What `path` names, a record to `free` (itself where it is a link and
 // `follow` is not set), or 0 (`errno` says why).
@@ -16726,7 +17084,7 @@ fn host_fs(int ctx, int id, int how, int args, int n) -> int {
 // Generators (step 6 of the plan): a generator's body runs on a stack of
 // its own. A resume moves to that stack (`coil_rt_fiber_start` the first
 // time, `coil_rt_fiber_switch` after); a yield moves back to the
-// resumer's; the body's return ends the fiber (`machine::gen_fiber`).
+// resumer's; the body's return ends the fiber.
 
 // A generator object: its kind byte, its body's entry id, its state, its
 // fiber record (0 until the first resume), the count of words its body
@@ -16768,6 +17126,12 @@ const FIBER_MISSING = 48;
 
 const FIBER_CLOSING = 56;
 
+// On wasm, with it: the generator's own frames wait on a task, or those of
+// a generator it resumed.
+const GEN_WAITS = 2;
+
+const GEN_INNER = 4;
+
 const FIBER_PREV = 64;
 
 const FIBER_CLEANUP = 72;
@@ -16780,7 +17144,7 @@ const FIBER_WORDS = 96;
 
 const FIBER_BYTES = 224;
 
-// A generator's stack (`machine::stacks::GEN_STACK_BYTES`), the guard at
+// A generator's stack, the guard at
 // its low end and the room native code's stack check keeps above it.
 const GEN_STACK_BYTES = 8388608;
 
@@ -16922,15 +17286,29 @@ comptime if target::os() == "wasi" {
     #[no_alloc]
     fn wasm_gen_run(int ctx, int o, int f) -> int {
         let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
-        let how = PK_VALUE;
-        if load64(wrapping_add(f, FIBER_CLOSING)) != 0 {
-            how = PK_CLOSE;
-        }
         store32(wrapping_add(ctx, coil_wasm_park_at(PK_RESUME)), load64(wrapping_add(f, 8)));
         store64(wrapping_add(f, 8), 0);
-        store64(wrapping_add(ctx, coil_wasm_park_at(PK_WORD)), load64(wrapping_add(f, FIBER_SEND)));
-        store64(wrapping_add(ctx, coil_wasm_park_at(PK_HOW)), how);
-        store64(wrapping_add(ctx, LAYOUT_CTX_RET_HI), load64(wrapping_add(f, FIBER_MISSING)));
+        let mode = load64(wrapping_add(f, FIBER_CLOSING));
+        if mode & (GEN_WAITS | GEN_INNER) != 0 {
+            // Its task goes on: at a wait of its own, or of a generator it
+            // resumed, how is `wasm_task_run`'s to say.
+            store64(wrapping_add(f, FIBER_CLOSING), mode & 1);
+            store64(ws(WS_GEN), 0);
+            if mode & GEN_INNER != 0 {
+                store64(ws(WS_GEN), 1);
+            }
+        } else {
+            let how = PK_VALUE;
+            if mode != 0 {
+                how = PK_CLOSE;
+            }
+            store64(
+                wrapping_add(ctx, coil_wasm_park_at(PK_WORD)),
+                load64(wrapping_add(f, FIBER_SEND)),
+            );
+            store64(wrapping_add(ctx, coil_wasm_park_at(PK_HOW)), how);
+            store64(wrapping_add(ctx, LAYOUT_CTX_RET_HI), load64(wrapping_add(f, FIBER_MISSING)));
+        }
         store64(f, 0);
         let v = coil_rt_call2(
             load64(wrapping_add(e, ENTRY_CODE)),
@@ -16940,14 +17318,21 @@ comptime if target::os() == "wasi" {
         store32(wrapping_add(ctx, coil_wasm_park_at(PK_RESUME)), 0);
         let parked = wrapping_add(ctx, coil_wasm_park_at(PK_PARKED));
         if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == PK_BAILED {
-            if load64(f) == 0 {
-                // It waits on a task: only a task's own frames park, and
-                // its resumer's call would have to.
-                return wasi_stuck(em_text(MSG_WASI_FIBERS));
-            }
-            store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
             store64(wrapping_add(f, 8), load32(parked));
             store32(parked, 0);
+            if load64(f) != 0 {
+                store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
+                return 0;
+            }
+            // It waits on a task: its resumer's frames park too, and the
+            // resume runs again once the task goes on.
+            mode = GEN_WAITS;
+            if load64(ws(WS_GEN)) != 0 {
+                mode = GEN_INNER;
+            }
+            store64(wrapping_add(f, FIBER_CLOSING), load64(wrapping_add(f, FIBER_CLOSING)) | mode);
+            store64(ws(WS_GEN), 1);
+            store64(wrapping_add(ctx, coil_wasm_park_at(PK_PARK)), 1);
         } else {
             store64(wrapping_add(f, FIBER_VALUE), v);
             store64(wrapping_add(f, FIBER_DONE), 1);
@@ -16972,26 +17357,50 @@ comptime if target::os() == "wasi" {
             store64(wrapping_add(rt, RT_GEN), 0);
         } else {
             // What `sched_block` gives its waiter.
-            store64(wrapping_add(rt, RT_GEN), load64(wrapping_add(t, T_GEN)));
+            store64(wrapping_add(rt, RT_GEN), 0);
+            store64(ws(WS_GEN), load64(wrapping_add(t, T_GEN)));
             if load64(wrapping_add(t, T_DELIVER)) != 0 {
                 store64(wrapping_add(t, T_DELIVER), 0);
                 how = PK_CANCEL;
+                store64(wrapping_add(t, T_RETRY), 0);
             } else if !stop_due(ctx) {
                 word = load64(wrapping_add(t, T_WAKE));
+                let again = load64(wrapping_add(t, T_RETRY));
+                if again != 0 {
+                    how = PK_RETRY;
+                    store64(wrapping_add(t, T_RETRY), 0);
+                    if again == 2 && word == IW_TIMED_OUT {
+                        store64(wrapping_add(t, T_RETRY), 3);
+                    }
+                }
             }
         }
+        let outer = load64(ws(WS_NO_PARK));
+        store64(ws(WS_NO_PARK), 0);
         store32(wrapping_add(ctx, coil_wasm_park_at(PK_RESUME)), load64(wrapping_add(t, 8)));
         store64(wrapping_add(t, 8), 0);
         store64(wrapping_add(ctx, coil_wasm_park_at(PK_WORD)), word);
         store64(wrapping_add(ctx, coil_wasm_park_at(PK_HOW)), how);
         let r = coil_rt_call2(load64(wrapping_add(t, T_CODE)), ctx, wrapping_add(t, T_WORDS));
+        store64(ws(WS_NO_PARK), outer);
         store32(wrapping_add(ctx, coil_wasm_park_at(PK_RESUME)), 0);
         let parked = wrapping_add(ctx, coil_wasm_park_at(PK_PARKED));
         if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == PK_BAILED {
             store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
             store64(wrapping_add(t, 8), load32(parked));
             store32(parked, 0);
+            store64(wrapping_add(t, T_GEN), load64(ws(WS_GEN)));
+            store64(ws(WS_GEN), 0);
         } else {
+            if load64(wrapping_add(t, T_CORO)) == 0 &&
+               load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != 0 {
+                // The program's `main` (`wasi_drive`): its panic is the
+                // program's.
+                let _ = finish(ctx, load64(wrapping_add(rt, RT_REPORT)));
+                let _ = clear_panic(ctx);
+                store64(ws(WS_FAILED), 1);
+                r = 0;
+            }
             store64(wrapping_add(t, FIBER_VALUE), task_ended(ctx, t, r));
             store64(wrapping_add(t, FIBER_DONE), 1);
         }
@@ -17005,7 +17414,7 @@ comptime if target::os() == "wasi" {
     // scheduler's loop (`wasm_task_run` takes their records).
     #[no_alloc]
     fn wasm_task_park(int ctx, int t) -> int {
-        store64(wrapping_add(t, T_GEN), load64(wrapping_add(state(ctx), RT_GEN)));
+        store64(ws(WS_GEN), 0);
         store64(wrapping_add(ctx, coil_wasm_park_at(PK_PARK)), 1);
         store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), PK_BAILED);
         return 0;
@@ -17064,6 +17473,12 @@ fn fiber_run(int ctx, int o, int f, int first) -> int {
     store64(wrapping_add(rt, RT_GEN), load64(wrapping_add(f, FIBER_PREV)));
     let epoch = wrapping_add(ctx, LAYOUT_CTX_GC_EPOCH);
     store64(epoch, wrapping_add(load64(epoch), 1));
+    comptime if target::os() == "wasi" {
+        if load64(wrapping_add(f, FIBER_CLOSING)) > 1 {
+            // It waits on a task, and still runs.
+            return 0;
+        }
+    }
     let v = load64(wrapping_add(f, FIBER_VALUE));
     if load64(wrapping_add(f, FIBER_DONE)) != 0 {
         coro_set(o, CORO_DONE);
@@ -17081,6 +17496,12 @@ fn fiber_run(int ctx, int o, int f, int first) -> int {
 #[no_alloc]
 fn resume(int ctx, int handle, int send, int has_send) -> int {
     let o = coro_of(ctx, handle);
+    comptime if target::os() == "wasi" {
+        if o != 0 && load64(ws(WS_GEN)) == 2 {
+            // Its task went on (`wasm_park_how`), and it with it.
+            return fiber_run(ctx, o, load64(wrapping_add(o, CORO_FIBER)), 0);
+        }
+    }
     if o == 0 || load32(wrapping_add(o, CORO_STATE)) == CORO_RUNNING {
         return fail_msg(ctx, MSG_BAD_HANDLE);
     }
@@ -17208,8 +17629,12 @@ fn run_pads_after(int ctx, int mark) -> int {
         store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
         store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 0);
         message_drop(ctx);
+        comptime if target::os() == "wasi" {
+            let _ = no_park(1);
+        }
         let _ = coil_rt_call2(load64(wrapping_add(pad, 8)), ctx, wrapping_add(pad, 24));
         comptime if target::os() == "wasi" {
+            let _ = no_park(-1);
             if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == PK_BAILED {
                 // The `defer` waited on a task: no frame of a task's own
                 // to park with.
@@ -17282,7 +17707,13 @@ fn coro_close(int ctx, int o) -> int {
     }
     let mark = load64(wrapping_add(rt, RT_PADS_END));
     store64(wrapping_add(f, FIBER_CLOSING), 1);
+    comptime if target::os() == "wasi" {
+        let _ = no_park(1);
+    }
     let _ = fiber_run(ctx, o, f, 0);
+    comptime if target::os() == "wasi" {
+        let _ = no_park(-1);
+    }
     let panicked = run_pads_after(ctx, mark);
     if panicked == 0 {
         store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), bail_was);
@@ -17599,7 +18030,7 @@ fn is_string(int ctx, int w) -> int {
 }
 
 // ---------------------------------------------------------------------
-// Structural `==` (`coil_native_eq`, `machine::value_eq`): strings by
+// Structural `==` (`coil_native_eq`): strings by
 // content, arrays element by element, enum objects of one tag and records
 // slot by slot; anything else by its word. A cycle compares by the
 // pairing of addresses on the walk's path.
@@ -17774,13 +18205,10 @@ fn eq(int ctx, int a, int b) -> int {
 
 // ---------------------------------------------------------------------
 // Tasks (step 7 of the plan): `task::scope`, `spawn`, `join`, `sleep`,
-// `yield_now`, cancels, shields and conditions, scheduled as
-// `machine::task` and the driver schedule them. A child task runs on a
+// `yield_now`, cancels, shields and conditions. A child task runs on a
 // stack of its own; the root task never leaves its stack: where it waits,
 // it runs the other tasks until it is ready again, and a child task that
-// waits switches back to that loop. What a cancel does is the decision of
-// the cancellation state machine (`machine/coil/task_cancel.coil`),
-// spelled out here.
+// waits switches back to that loop.
 
 // Where the clock's `timespec` goes in the number scratch.
 const NUM_TS = 3840;
@@ -18059,7 +18487,6 @@ fn status_of(int st) -> int {
 }
 
 // Whether switching task `t` in delivers its cancel
-// (`task_cancel::on_switch_in`).
 #[no_alloc]
 fn cancel_due(int t) -> bool {
     return load64(wrapping_add(t, T_CANCEL)) == TC_REQUESTED &&
@@ -18251,8 +18678,7 @@ fn task_finalize(int ctx, int s, int t, int st) -> int {
     return 0;
 }
 
-// What a cancel request does to task `t`
-// (`task_cancel::on_request`): 0 nothing, 1 drop it, 2 mark it, 3 mark
+// What a cancel request does to task `t`: 0 nothing, 1 drop it, 2 mark it, 3 mark
 // it and take it out of its wait.
 #[no_alloc]
 fn cancel_action(int s, int t) -> int {
@@ -18271,7 +18697,7 @@ fn cancel_action(int s, int t) -> int {
     return 3;
 }
 
-// Cancel task `t` (`Runtime::task_request_cancel`).
+// Cancel task `t`.
 #[no_alloc]
 fn cancel_request(int ctx, int s, int t) -> int {
     let action = cancel_action(s, t);
@@ -18343,7 +18769,7 @@ fn owned_ids(int s, int t, int ids, bool close) -> int {
     return 0;
 }
 
-// Task `t` stopped running as `st` (`Runtime::task_end`): a panic fails
+// Task `t` stopped running as `st`: a panic fails
 // its scope and cancels its siblings; the tasks of the scopes it opened
 // are cancelled, and it finishes once they have.
 #[no_alloc]
@@ -18379,7 +18805,7 @@ fn task_end(int ctx, int s, int t, int st) -> int {
 
 // Task `t` is about to switch in with a cancel to deliver while the tasks
 // of its scopes still run: cancel them, and block until they have
-// stopped (`Runtime::task_cancel_waits_for_children`). 1 when it blocks.
+// stopped. 1 when it blocks.
 #[no_alloc]
 fn cancel_children_first(int ctx, int s, int t) -> int {
     if !cancel_due(t) || owned_finished(s, t) {
@@ -18431,6 +18857,9 @@ fn task_message(int ctx, int code) -> int {
 // Clear the context's panic: its flag, trap, message and trace.
 #[no_alloc]
 fn clear_panic(int ctx) -> int {
+    if COUNT_CHECK && load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == LAYOUT_BAIL_PANIC {
+        store64(wrapping_add(home(state(ctx)), RT_PANICKED), 1);
+    }
     store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), 0);
     store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 0);
     message_drop(ctx);
@@ -18650,21 +19079,153 @@ fn sched_events(int ctx, int s, bool wait) -> int {
     return 1;
 }
 
+comptime if target::os() == "wasi" {
+    // Whether the root waits as the driver of a page's frames, and a task
+    // for the next one (condition 0; the program's start at 1).
+    #[no_alloc]
+    fn wasm_frame_waits(int s) -> bool {
+        let scope = load64(ws(WS_FRAMES));
+        let root = load64(wrapping_add(s, S_ROOT));
+        if scope == 0 ||
+           load64(wrapping_add(root, T_BLOCK)) != TB_SCOPE ||
+           load64(wrapping_add(root, T_ARG)) != scope {
+            return false;
+        }
+        let t = load64(wrapping_add(s, S_CONDS));
+        while t != 0 && load64(wrapping_add(t, T_ARG)) != 0 {
+            t = load64(wrapping_add(t, T_NEXT_WAIT));
+        }
+        return t != 0;
+    }
+}
+
+comptime if target::os() == "wasi" {
+    // The tasks that wait on what another thread would end (`TB_WAIT`) look
+    // again, when something was woken since they last did or a queued job
+    // ran here: 0 when neither.
+    #[no_alloc]
+    fn wasm_waits(int ctx, int s) -> int {
+        if load64(wrapping_add(s, S_WAITS)) == 0 {
+            return 0;
+        }
+        comptime if target::env() == "threads" {
+            let wakes = fetch_add64(wh(WS_WAKES), 0);
+            if wakes == load64(ws(WS_SEEN)) {
+                return 0;
+            }
+            store64(ws(WS_SEEN), wakes);
+        } else {
+            if load64(ws(WS_WOKE)) == 0 && run_queued(ctx) == 0 {
+                return 0;
+            }
+            store64(ws(WS_WOKE), 0);
+        }
+        while load64(wrapping_add(s, S_WAITS)) != 0 {
+            let _ = make_ready(s, load64(wrapping_add(s, S_WAITS)), ST_OK);
+        }
+        return 1;
+    }
+}
+
+comptime if target::env() == "threads" {
+    // Every task waits, some on another thread: sleep until one wakes
+    // something (`w_wake`), or the first timer is up. The I/O of WASI
+    // blocks, so none waits on that.
+    #[no_alloc]
+    fn wasm_idle(int ctx, int s) -> int {
+        let ns = -1;
+        let first = load64(wrapping_add(s, S_TIMERS));
+        if first != 0 {
+            ns = wrapping_sub(load64(wrapping_add(first, T_DEADLINE)), clock_nanos(ctx, 1));
+            if ns <= 0 {
+                return 0;
+            }
+        }
+        if load64(wrapping_add(s, S_IO)) != 0 {
+            return 0;
+        }
+        if stop_armed() && (ns < 0 || ns > STOP_SLICE) {
+            ns = STOP_SLICE;
+        }
+        coil_rt_save(wrapping_add(state(ctx), RT_SAVED));
+        let _ = pool_blocked(ctx, 1);
+        let _ = coil_wasm_wait(wh(WS_WAKES), load64(ws(WS_SEEN)), ns);
+        let _ = pool_blocked(ctx, 0);
+        return 0;
+    }
+}
+
 // The root task waits: run the others until it is ready again; its wake.
 #[no_alloc]
 fn sched_loop(int ctx, int s) -> int {
     let root = load64(wrapping_add(s, S_ROOT));
+    let me = root;
+    let gen = load64(wrapping_add(state(ctx), RT_GEN));
+    comptime if target::os() == "wasi" {
+        me = sched_current(s);
+        store64(wrapping_add(me, T_HELD), TH_WAITS);
+    }
     while true {
         // Tasks that keep yielding do not hold up timers and I/O.
         let turns = wrapping_add(load64(wrapping_add(s, S_TURNS)), 1);
         store64(wrapping_add(s, S_TURNS), turns);
         if turns & 31 == 0 {
             let _ = sched_events(ctx, s, false);
+            comptime if target::os() == "wasi" {
+                let _ = wasm_waits(ctx, s);
+            }
         }
         let t = run_pop(s);
+        comptime if target::os() == "wasi" {
+            if t == 0 && wasm_waits(ctx, s) != 0 {
+                t = run_pop(s);
+            }
+            // One that waits below on the wasm stack goes on once what is
+            // above it has.
+            if t != 0 && load64(wrapping_add(t, T_HELD)) != 0 {
+                store64(wrapping_add(t, T_HELD), TH_READY);
+            }
+            if load64(wrapping_add(me, T_HELD)) == TH_READY {
+                if t != 0 && load64(wrapping_add(t, T_HELD)) == 0 {
+                    let _ = run_push(s, t, true);
+                }
+                store64(wrapping_add(me, T_HELD), 0);
+                store64(wrapping_add(state(ctx), RT_GEN), gen);
+                store64(wrapping_add(s, S_CURRENT), me);
+                store64(wrapping_add(me, T_STATE), TS_RUNNING);
+                return load64(wrapping_add(me, T_WAKE));
+            }
+            if t != 0 && load64(wrapping_add(t, T_HELD)) != 0 {
+                continue;
+            }
+        }
         if t == 0 {
-            if sched_events(ctx, s, true) == 0 {
+            let frame = false;
+            comptime if target::os() == "wasi" {
+                frame = wasm_frame_waits(s);
+            }
+            let threads = false;
+            comptime if target::env() == "threads" {
+                threads = load64(wrapping_add(s, S_WAITS)) != 0;
+                if threads && !frame {
+                    let _ = wasm_idle(ctx, s);
+                }
+            }
+            if frame {
+                // What time or I/O made ready goes first, without a wait.
+                let _ = sched_events(ctx, s, false);
+                if load64(wrapping_add(s, S_RUN_HEAD)) == 0 {
+                    let _ = make_ready(s, root, ST_FRAME);
+                }
+            } else if threads {
+                let _ = sched_events(ctx, s, false);
+            } else if sched_events(ctx, s, true) == 0 {
                 // Every task waits on another: the root's wait reports it.
+                comptime if target::os() == "wasi" {
+                    if me != root {
+                        return wasi_stuck(em_text(MSG_WASI_FIBERS));
+                    }
+                }
                 let _ = make_ready(s, root, ST_DEADLOCK);
             }
         } else if t == root {
@@ -18680,7 +19241,7 @@ fn sched_loop(int ctx, int s) -> int {
                 store64(wrapping_add(t, T_DELIVER), 1);
             }
             let _ = task_run(ctx, s, t);
-            store64(wrapping_add(s, S_CURRENT), root);
+            store64(wrapping_add(s, S_CURRENT), me);
             if load64(wrapping_add(t, FIBER_DONE)) != 0 {
                 // Its body returned, or unwound a panic or a cancel.
                 let _ = stack_free(ctx, load64(wrapping_add(t, T_STACK)));
@@ -18729,6 +19290,8 @@ fn sched_block(int ctx, int s, int kind, int arg) -> int {
             let _ = wait_append(wrapping_add(sched_entry(s, S_TASKS, arg), T_JOINERS), t);
         } else if kind == TB_COND {
             let _ = wait_append(wrapping_add(s, S_CONDS), t);
+        } else if kind == TB_WAIT {
+            let _ = wait_append(wrapping_add(s, S_WAITS), t);
         } else if kind == TB_SLEEP {
             let _ = timer_add(s, t, arg);
         } else if kind == TB_IO {
@@ -18746,9 +19309,24 @@ fn sched_block(int ctx, int s, int kind, int arg) -> int {
         return wake;
     }
     comptime if target::os() == "wasi" {
-        // Its frames park; `wasm_task_run` gives the waiting op what
-        // follows here.
-        return wasm_task_park(ctx, t);
+        if load64(ws(WS_NO_PARK)) == 0 {
+            // Its frames park; `wasm_task_run` gives the waiting op what
+            // follows here.
+            return wasm_task_park(ctx, t);
+        }
+        // Its frames stay on the wasm stack, and the others run above.
+        store64(wrapping_add(t, T_RETRY), 0);
+        let wake = sched_loop(ctx, s);
+        if cancel_due(t) {
+            store64(wrapping_add(t, T_CANCEL), TC_UNWINDING);
+            store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 11);
+            store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), LAYOUT_BAIL_PANIC);
+            return 0;
+        }
+        if stop_due(ctx) {
+            return 0;
+        }
+        return wake;
     } else {
         let rt = state(ctx);
         store64(wrapping_add(t, T_GEN), load64(wrapping_add(rt, RT_GEN)));
@@ -18820,10 +19398,20 @@ fn task_spawn(int ctx, int s, int scope, int g) -> int {
     if t == 0 {
         out_of_memory();
     }
+    store64(wrapping_add(t, T_CORO), o);
+    let id = task_add(s, sc, scope, t);
+    // The record owns its generator until its scope goes.
+    let _ = rc(ctx, o, 0);
+    return id;
+}
+
+// The new record `t` is a task of scope `scope` (its record `sc`), ready
+// to run: its id.
+#[no_alloc]
+fn task_add(int s, int sc, int scope, int t) -> int {
     let _ = gc_tag(t, BT_FIBER);
     store64(wrapping_add(t, T_STATE), TS_READY);
     store64(wrapping_add(t, T_SCOPE), scope);
-    store64(wrapping_add(t, T_CORO), o);
     let id = sched_add(s, S_TASKS, t);
     store64(wrapping_add(t, T_ID), id);
     let last = load64(wrapping_add(sc, SC_LAST));
@@ -18839,8 +19427,6 @@ fn task_spawn(int ctx, int s, int scope, int g) -> int {
     );
     store64(wrapping_add(s, S_LIVE), wrapping_add(load64(wrapping_add(s, S_LIVE)), 1));
     let _ = run_push(s, t, false);
-    // The record owns its generator until its scope goes.
-    let _ = rc(ctx, o, 0);
     return id;
 }
 
@@ -18908,14 +19494,25 @@ fn host_task(int ctx, int id, int how, int args, int n) -> int {
     if n > 1 {
         a1 = load64(wrapping_add(args, 8));
     }
+    let s = sched(ctx);
     // `clock_sleep_ms(ms)`: inside a scope it suspends the task, as
     // `task::sleep` does.
     if id == 123 {
         return task_native(ctx, 150, a0, 0);
     }
-    // `task::next_frame()`: no page drives an executable's frames, so it
-    // yields, as `task::yield_now` does (#3516).
+    // `task::next_frame()`: a task of a page's frames waits for the next
+    // one (`wasi_turn`); elsewhere it yields, as `task::yield_now` does
+    // (#3516).
     if id == 302 {
+        comptime if target::os() == "wasi" {
+            if load64(ws(WS_FRAMES)) != 0 &&
+               s != 0 &&
+               load64(wrapping_add(s, S_LIVE)) > 0 &&
+               sched_current(s) != load64(wrapping_add(s, S_ROOT)) {
+                let _ = sched_block(ctx, s, TB_COND, 0);
+                return 0;
+            }
+        }
         return task_native(ctx, 151, 0, 0);
     }
     // `coro_close(g)`: a loop left generator `g` early.
@@ -19042,27 +19639,32 @@ fn task_native(int ctx, int id, int a0, int a1) -> int {
         if s == 0 {
             return 0;
         }
-        // Wake every task waiting on condition `a0`, first come first.
-        let p = wrapping_add(s, S_CONDS);
-        while load64(p) != 0 {
-            let t = load64(p);
-            if load64(wrapping_add(t, T_ARG)) == a0 {
-                store64(p, load64(wrapping_add(t, T_NEXT_WAIT)));
-                store64(wrapping_add(t, T_LINKED), 0);
-                let _ = make_ready(s, t, ST_OK);
-            } else {
-                p = wrapping_add(t, T_NEXT_WAIT);
-            }
-        }
-        return 0;
+        return cond_wake(s, a0);
     }
     return bail(ctx);
 }
 
+// Wake every task waiting on condition `id`, first come first.
+#[no_alloc]
+fn cond_wake(int s, int id) -> int {
+    let p = wrapping_add(s, S_CONDS);
+    while load64(p) != 0 {
+        let t = load64(p);
+        if load64(wrapping_add(t, T_ARG)) == id {
+            store64(p, load64(wrapping_add(t, T_NEXT_WAIT)));
+            store64(wrapping_add(t, T_LINKED), 0);
+            let _ = make_ready(s, t, ST_OK);
+        } else {
+            p = wrapping_add(t, T_NEXT_WAIT);
+        }
+    }
+    return 0;
+}
+
 // ---------------------------------------------------------------------
 // Snapshots (`common::snapshot`): the values of `const`s computed at
-// compile time, which the startup rebuilds once
-// (`Heap::restore_snapshot`). Their objects live as long as the program.
+// compile time, which the startup rebuilds once.
+// Their objects live as long as the program.
 
 // `common::SNAPSHOT_MAGIC`.
 const SNAP_MAGIC = 6002807166313908556;
@@ -19241,18 +19843,10 @@ fn snap_fill(int ctx, int objs, int p, int o) -> int {
     return 0;
 }
 
-// `startup_restore(at)`: rebuild the snapshot at pool index `at` and store
-// its roots in their static slots.
+// Rebuild the snapshot at address `p` and store its roots in their static
+// slots.
 #[no_alloc]
-fn snap_restore(int ctx, int at) -> int {
-    let rt = state(ctx);
-    if at < 0 || at >= load64(wrapping_add(rt, RT_NCONSTANTS)) {
-        return bail(ctx);
-    }
-    let p = wrapping_add(load64(wrapping_add(rt, RT_CONSTANTS)), wrapping_mul(at, 8));
-    if load64(p) != SNAP_MAGIC {
-        return bail(ctx);
-    }
+fn snap_restore_at(int ctx, int p) -> int {
     let count = load64(wrapping_add(p, 16));
     let nstatics = load64(wrapping_add(p, 24));
     let slots = wrapping_add(p, 32);
@@ -19295,8 +19889,23 @@ fn snap_restore(int ctx, int at) -> int {
     return 0;
 }
 
+// `startup_restore(at)`: rebuild the snapshot at pool index `at` and store
+// its roots in their static slots.
+#[no_alloc]
+fn snap_restore(int ctx, int at) -> int {
+    let rt = state(ctx);
+    if at < 0 || at >= load64(wrapping_add(rt, RT_NCONSTANTS)) {
+        return bail(ctx);
+    }
+    let p = wrapping_add(load64(wrapping_add(rt, RT_CONSTANTS)), wrapping_mul(at, 8));
+    if load64(p) != SNAP_MAGIC {
+        return bail(ctx);
+    }
+    return snap_restore_at(ctx, p);
+}
+
 // ---------------------------------------------------------------------
-// Threads (`machine::thread`): `thread::spawn`, channels, locks, atomics,
+// Threads: `thread::spawn`, channels, locks, atomics,
 // shared buffers and the fork-joins auto-par makes. Every thread has a
 // context, statics and nursery of its own and shares the one heap region.
 // A value crosses to another thread by pointer: every object it reaches is
@@ -19528,6 +20137,13 @@ fn w_wake(int w, int all) -> int {
     } else {
         let _ = pthread_cond_signal(wrapping_add(w, W_COND));
     }
+    comptime if target::os() == "wasi" {
+        store64(ws(WS_WOKE), 1);
+    }
+    comptime if target::env() == "threads" {
+        let _ = fetch_add64(wh(WS_WAKES), 1);
+        let _ = coil_wasm_notify(wh(WS_WAKES), 2147483647);
+    }
     let t = load64(wrapping_add(w, W_TASKS));
     while t != 0 {
         if load64(wrapping_add(t, TW_WOKEN)) == 0 {
@@ -19537,6 +20153,18 @@ fn w_wake(int w, int all) -> int {
         t = load64(wrapping_add(t, TW_NEXT));
     }
     return 0;
+}
+
+// `w_wake` by one that gave up its wait on `w` (`w_wait` 0): on wasm not one
+// whose frames park, which looks again itself.
+#[no_alloc]
+fn w_pass(int ctx, int w, int all) -> int {
+    comptime if target::os() == "wasi" {
+        if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == PK_BAILED {
+            return 0;
+        }
+    }
+    return w_wake(w, all);
 }
 
 // The pool block (`P_*`), made on first use, which `main`'s thread is the
@@ -19554,7 +20182,7 @@ fn th_pool(int ctx) -> int {
     let _ = w_init(p);
     let _ = pthread_cond_init(wrapping_add(p, P_DONE), 0);
     let _ = pthread_mutex_init(wrapping_add(p, P_REPORT), 0);
-    // `machine::thread_startup`: `COIL_MAX_WORKER_THREADS` when it is a
+    // As many workers as `COIL_MAX_WORKER_THREADS` says when it is a
     // number (1 to 512), else the processors (at least 2).
     let cap = 0;
     let given = false;
@@ -19761,7 +20389,18 @@ fn th_start(int ctx) -> int {
 #[no_alloc]
 fn th_launch(int ctx, int code, int worker) -> int {
     comptime if target::os() == "wasi" {
-        // One thread: the jobs run where they are waited for
+        comptime if target::env() == "threads" {
+            // On a stack of its own (`wasi_pthread_create`).
+            let c = th_context(ctx);
+            if c_int(pthread_create(0, 0, code, c)) == 0 {
+                return c;
+            }
+            let crt = load64(wrapping_add(c, LAYOUT_CTX_RT));
+            free(load64(wrapping_add(crt, RT_LANES)));
+            free(load64(wrapping_add(crt, RT_NUMS)));
+            free(c);
+        }
+        // Without threads the jobs run where they are waited for
         // (`run_queued`).
         return 0;
     } else {
@@ -19864,8 +20503,24 @@ fn w_wait(int ctx, int w, int ns) -> int {
     }
     let tasks = sched(ctx) != 0;
     comptime if target::os() == "wasi" {
-        // No other thread writes a task's pipe: the queued jobs run here
-        // (`run_queued`, below).
+        // No thread writes a task's pipe here: the scheduler runs the
+        // other tasks, then the queued jobs, until something is woken
+        // (`wasm_waits`), and this op again. Where the task's frames cannot
+        // park only the jobs run (`run_queued`, below).
+        let s = sched(ctx);
+        if tasks {
+            store64(wrapping_add(sched_current(s), T_RETRY), 1);
+            let _ = pthread_mutex_unlock(w);
+            let wake = sched_block(ctx, s, TB_WAIT, w);
+            let _ = pthread_mutex_lock(w);
+            if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != 0 {
+                return 0;
+            }
+            if wake == ST_DEADLOCK {
+                return wasi_stuck(em_text(MSG_WASI_THREADS));
+            }
+            return 1;
+        }
         tasks = false;
     }
     if tasks {
@@ -21315,7 +21970,7 @@ fn mutex_lock(int ctx, int m) -> int {
         if seen == 2 || cas64(at, 1, 2) == 1 {
             if w_wait(ctx, m, 0) == 0 {
                 // A wake it took is another's.
-                let _ = w_wake(m, 0);
+                let _ = w_pass(ctx, m, 0);
                 let _ = pthread_mutex_unlock(m);
                 return 0;
             }
@@ -21410,7 +22065,7 @@ fn rw_take(int ctx, int x, int exclusive, int wait) -> int {
             store64(writer, 1);
         } else {
             // The readers it held up.
-            let _ = w_wake(x, 1);
+            let _ = w_pass(ctx, x, 1);
         }
     } else {
         store64(readers, wrapping_add(load64(readers), got));
@@ -21816,7 +22471,7 @@ fn host_thread(int ctx, int id, int how, int args, int n) -> int {
 }
 
 // ---------------------------------------------------------------------
-// The linear algebra natives (`machine::packed_la`): elementwise and
+// The linear algebra natives: elementwise and
 // matrix kernels over arrays and tuples of numbers. The operands are
 // copied to buffers of words first, so the loops do not look at how each
 // is stored; a malformed one reads as zeros. Sums go in index order.
@@ -22286,7 +22941,7 @@ fn host_packed(int ctx, int id, int how, int args, int n) -> int {
 }
 
 // ---------------------------------------------------------------------
-// The key index natives (`machine::key_index`): an insertion-ordered hash
+// The key index natives: an insertion-ordered hash
 // index of three `Vec<int>`s, `table` (a power of two of cells, 0 empty,
 // -1 removed, else slot + 1, then the count of the ones in use), `hashes`
 // and `live`.
@@ -22600,7 +23255,7 @@ fn host_key_index(int ctx, int id, int how, int args, int n) -> int {
 }
 
 // ---------------------------------------------------------------------
-// `gc` handles (`machine::gc_handles`): a `Root` is `[header][value]` and
+// `gc` handles: a `Root` is `[header][value]` and
 // owns its value; a `Weak` is `[header][value][cleared][whether it owns
 // the value, an object of other threads]`.
 
@@ -22807,7 +23462,7 @@ fn unown(int ctx, int w) -> int {
 }
 
 // ---------------------------------------------------------------------
-// The cycle collector (`machine::memory::counting::cycles`). Counts free
+// The cycle collector. Counts free
 // every object but those that own each other, and a cycle always has an
 // object of a type the compiler marked (`TYPE_CYCLIC`). From each of those
 // it walks what they reach and takes the owners it finds off each object's
@@ -22832,7 +23487,7 @@ const CY_TABLE = 72;
 const CY_BYTES = 80;
 
 // What a yield gives for the words of a frame that has none
-// (`machine::native::GEN_FRAME_EMPTY`).
+// (`common::rt_layout::GEN_FRAME_EMPTY`).
 const GEN_NO_HOMES = 8;
 
 const CY_LIVES = 1152921504606846976;
@@ -23741,7 +24396,7 @@ fn cycles(int ctx, int ask) -> int {
 }
 
 // ---------------------------------------------------------------------
-// The tracing collector (`--memory gc`, `machine::memory::tracing`): mark
+// The tracing collector (`--memory gc`): mark
 // what the roots reach, then free the objects born its own (`born`) that
 // stayed without a mark. Every object it does not free is a root (a
 // resource, which its count frees, a constant, one C code holds), and so
@@ -23951,6 +24606,23 @@ fn stack_make(int n) -> int {
     return stack_note(s, n);
 }
 
+// The collector's `stack_note` of stack `s` undone.
+#[no_alloc]
+fn stack_forget(int s) -> int {
+    let g = coil_rt_global();
+    let _ = gc_lock(1);
+    let count = load64(wrapping_add(g, G_NSTACKS));
+    let i = stack_place(s);
+    let e = wrapping_add(load64(wrapping_add(g, G_STACKS)), wrapping_mul(i, ST_BYTES));
+    if i < count && load64(e) == s {
+        count = wrapping_sub(count, 1);
+        memmove(e, wrapping_add(e, ST_BYTES), wrapping_mul(wrapping_sub(count, i), ST_BYTES));
+        store64(wrapping_add(g, G_NSTACKS), count);
+    }
+    let _ = gc_lock(0);
+    return 0;
+}
+
 // Give stack `s` of `n` bytes back.
 #[no_alloc]
 fn stack_drop(int s, int n) -> int {
@@ -23958,17 +24630,7 @@ fn stack_drop(int s, int n) -> int {
         return 0;
     }
     if traces() {
-        let g = coil_rt_global();
-        let _ = gc_lock(1);
-        let count = load64(wrapping_add(g, G_NSTACKS));
-        let i = stack_place(s);
-        let e = wrapping_add(load64(wrapping_add(g, G_STACKS)), wrapping_mul(i, ST_BYTES));
-        if i < count && load64(e) == s {
-            count = wrapping_sub(count, 1);
-            memmove(e, wrapping_add(e, ST_BYTES), wrapping_mul(wrapping_sub(count, i), ST_BYTES));
-            store64(wrapping_add(g, G_NSTACKS), count);
-        }
-        let _ = gc_lock(0);
+        let _ = stack_forget(s);
     }
     if HOOK_STACK {
         let _ = coil_strategy_free_stack(
@@ -24310,7 +24972,7 @@ fn trace_now(int ctx) -> int {
 }
 
 // ---------------------------------------------------------------------
-// `#[memory(Arena)] region { }` (`machine::memory::region`). Native code
+// `#[memory(Arena)] region { }`. Native code
 // bumps the cursors this thread's counters point to
 // (`LAYOUT_COUNTS_REGION_BUMPS`), one a size class, in chunks of the
 // region's own, and asks `region_slot` for a chunk when one is spent. A
@@ -24695,7 +25357,7 @@ fn region_exit(int ctx) {
 }
 
 // ---------------------------------------------------------------------
-// Memory natives (`machine::raw_mem`) a call in native code does not make
+// Memory natives a call in native code does not make
 // in place: `mem::raw::copy`, `mem::counting`, `mem::os`, `mem::host`.
 
 // `coil_native_host_mem`.
@@ -24852,7 +25514,7 @@ fn os_call(int id, int a0, int a1, int a2) -> int {
 }
 
 // ---------------------------------------------------------------------
-// `#[realtime]` functions (`machine::realtime`): what one did that it
+// `#[realtime]` functions: what one did that it
 // should not is reported once per function and kind.
 
 // Set `on` (1) or lift (0) native code's gate for allocating in place.
@@ -25109,7 +25771,7 @@ comptime if target::os() != "windows" {
 }
 
 // ---------------------------------------------------------------------
-// The terminal (`machine::tty`). Raw mode is the terminal device's: a slot
+// The terminal. Raw mode is the terminal device's: a slot
 // per device keeps its settings from before and a descriptor of its own to
 // put them back with.
 
@@ -25596,7 +26258,7 @@ fn host_tty(int ctx, int id, int how, int args, int n) -> int {
 }
 
 // ---------------------------------------------------------------------
-// Child processes (`machine::process`). A record per child, on the global
+// Child processes. A record per child, on the global
 // block's list from its start until it was both released and reaped.
 
 const CP_NEXT = 0;
@@ -26816,7 +27478,7 @@ fn host_process(int ctx, int id, int how, int args, int n) -> int {
 }
 
 // ---------------------------------------------------------------------
-// Signals (`machine::signals`, docs/internals/signals.md). The handler the
+// Signals (docs/internals/signals.md). The handler the
 // system calls only writes the signal's number to a pipe; one thread reads
 // it and runs the program's handlers, each as a job of its own.
 
@@ -27375,10 +28037,9 @@ fn sig_disposition(int ctx, int sig, int ignore) -> int {
     return 0;
 }
 
-// `coil_native_host_signal`: ids 250 to 254.
+// Native `id` of `signal`, with the words at `args`.
 #[no_alloc]
-fn host_signal(int ctx, int id, int how, int args, int n) -> int {
-    let _ = note_host(ctx, id);
+fn sig_native(int ctx, int id, int args) -> int {
     if id == 252 {
         if stopping() {
             return 1;
@@ -27393,7 +28054,7 @@ fn host_signal(int ctx, int id, int how, int args, int n) -> int {
         return 0;
     }
     if id == 253 {
-        n = 0;
+        let n = 0;
         // `SIGINT`, `TERM`, `HUP`, `QUIT`, `USR1`, `USR2`, `WINCH`, `CHLD`,
         // then `PIPE`, `ALRM`, `CONT`, a byte each.
         if a0 >= 0 && a0 < 8 {
@@ -27413,6 +28074,25 @@ fn host_signal(int ctx, int id, int how, int args, int n) -> int {
         return sig_disposition(ctx, a0, a1);
     }
     return sig_on(ctx, a0, a1);
+}
+
+// `coil_native_host_signal`: ids 250 to 254.
+#[no_alloc]
+fn host_signal(int ctx, int id, int how, int args, int n) -> int {
+    let _ = note_host(ctx, id);
+    comptime if target::os() == "wasi" {
+        // No process gets signals there: a signal has no number, and a
+        // program that would handle one is told so.
+        if id == 253 {
+            return -1;
+        }
+        if id == 250 || id == 254 {
+            return SIG_UNSUPPORTED;
+        }
+        return 0;
+    } else {
+        return sig_native(ctx, id, args);
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -27790,6 +28470,27 @@ fn net_connect(int ctx, int a, int deadline) -> int {
 // deadline.
 #[no_alloc]
 fn tcp_connect(int ctx, int how, int host, int port, int ms) -> int {
+    comptime if target::os() == "wasi" {
+        let c = c_text(host);
+        if c == 0 || port < 0 || port > 65535 {
+            free(c);
+            return net_err(ctx, how, IO_INVALID_INPUT);
+        }
+        free(c);
+        let dialed = tcp_dial(string_bytes(host), string_len(host), port, ms);
+        if dialed < 0 {
+            let _ = wasi_errno(wrapping_sub(-1, dialed));
+            return net_errno(ctx, how);
+        }
+        return net_stream(ctx, how, dialed, SOCK_TCP);
+    } else {
+        return tcp_connect_each(ctx, how, host, port, ms);
+    }
+}
+
+// `tcp_connect` on the system's sockets.
+#[no_alloc]
+fn tcp_connect_each(int ctx, int how, int host, int port, int ms) -> int {
     let deadline = 0;
     if ms > 0 && ms < 9000000000000 {
         deadline = wrapping_add(clock_nanos(ctx, 1), wrapping_mul(ms, 1000000));
@@ -28259,7 +28960,7 @@ const FB_STRUCTS = 5;
 
 const FB_RECORD = 6;
 
-// How native code asks for an argument (`machine::native::FFI_ARG_*`).
+// How native code asks for an argument.
 const FA_CSTR = 0;
 
 const FA_CONST_BYTES = 1;
@@ -28472,6 +29173,12 @@ fn ffi_int_size(int tag) -> int {
     if tag == FT_INT32 || tag == FT_UINT32 || tag == FT_FLOAT32 {
         return 4;
     }
+    comptime if target::os() == "wasi" {
+        // An address (`FT_ARRAY` and `FT_STRUCT` have sizes of their own).
+        if tag == FT_STRING || tag == FT_PTR || tag == FT_CALLBACK || tag >= FT_CONST_BYTES {
+            return 4;
+        }
+    }
     return 8;
 }
 
@@ -28630,14 +29337,15 @@ fn ffi_strings(int ctx, int word) -> int {
         return 0;
     }
     let n = len(o);
-    let p = ffi_keep(ctx, FB_NONE, 0, n, 8, ffi_room(wrapping_mul(n, 8)), 0);
+    let size = ffi_int_size(FT_STRING);
+    let p = ffi_keep(ctx, FB_NONE, 0, n, size, ffi_room(wrapping_mul(n, size)), 0);
     let i = 0;
     while i < n {
         let text = ffi_text(ctx, array_get(o, i));
         if text == 0 {
             return -1;
         }
-        store64(wrapping_add(p, wrapping_mul(i, 8)), text);
+        let _ = ffi_put(wrapping_add(p, wrapping_mul(i, size)), size, text);
         i = wrapping_add(i, 1);
     }
     return p;
@@ -28818,7 +29526,7 @@ fn ffi_value(int ctx, int tag, int aux, int at) -> int {
         return ffi_record(ctx, aux, at);
     }
     if tag == FT_STRING {
-        let c = load64(at);
+        let c = ffi_take(FT_STRING, at);
         if c == 0 {
             c = wrapping_add(state(ctx), RT_ZERO);
         }
@@ -29388,12 +30096,22 @@ fn cb_run(int ctx, int pc, int aux, int words, int n) -> int {
     store64(wrapping_add(rt, RT_FFI), 0);
     let r = 0;
     let e = entry_of(ctx, pc);
+    comptime if target::os() == "wasi" {
+        let _ = no_park(1);
+    }
     if e != 0 &&
        load32(wrapping_add(e, ENTRY_ARITY)) & 65535 == given &&
        load8(wrapping_add(e, ENTRY_GENERATOR)) == 0 {
         r = coil_rt_call2(load64(wrapping_add(e, ENTRY_CODE)), ctx, words);
     } else {
         r = call_value(ctx, pc, words, given, 0);
+    }
+    comptime if target::os() == "wasi" {
+        let _ = no_park(-1);
+        if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) == PK_BAILED {
+            // It waits on a task: C's frames cannot park with it.
+            return wasi_stuck(em_text(MSG_WASI_FIBERS));
+        }
     }
     if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != 0 {
         // No frame of C unwinds: it goes on once C returned.
@@ -29765,25 +30483,38 @@ const TB_BYTES = 128;
 fn em_block() -> int {
     let g = coil_rt_global();
     let at = wrapping_add(g, G_EM_KEY);
-    if load64(at) == 0 {
-        let cell = clib_alloc(8);
-        let _ = g_lock(1);
-        if load64(at) == 0 {
-            if c_int(pthread_key_create(cell, coil_rt_code_em_leave())) != 0 {
-                out_of_memory();
+    comptime if target::os() == "wasi" {
+        // No key: the thread's state holds the block, and the cell the
+        // first thread's.
+        let own = ws(WS_TEXTS);
+        if load64(own) == 0 {
+            store64(own, clib_alloc(TB_BYTES));
+            if coil_wasm_state() == coil_wasm_shared() {
+                store64(at, load64(own));
             }
-            store64(at, wrapping_add(load32(cell), 1));
         }
-        let _ = g_lock(0);
-        let _ = clib_free(cell);
+        return load64(own);
+    } else {
+        if load64(at) == 0 {
+            let cell = clib_alloc(8);
+            let _ = g_lock(1);
+            if load64(at) == 0 {
+                if c_int(pthread_key_create(cell, coil_rt_code_em_leave())) != 0 {
+                    out_of_memory();
+                }
+                store64(at, wrapping_add(load32(cell), 1));
+            }
+            let _ = g_lock(0);
+            let _ = clib_free(cell);
+        }
+        let key = wrapping_sub(load64(at), 1);
+        let b = pthread_getspecific(key);
+        if b == 0 {
+            b = clib_alloc(TB_BYTES);
+            let _ = pthread_setspecific(key, b);
+        }
+        return b;
     }
-    let key = wrapping_sub(load64(at), 1);
-    let b = pthread_getspecific(key);
-    if b == 0 {
-        b = clib_alloc(TB_BYTES);
-        let _ = pthread_setspecific(key, b);
-    }
-    return b;
 }
 
 // A thread with block `b` ends.
@@ -30791,7 +31522,14 @@ fn run_queued(int ctx) -> int {
     coil_rt_save(wrapping_add(state(ctx), RT_SAVED));
     let _ = pool_blocked(ctx, 1);
     let _ = pool_blocked(c, 0);
-    let _ = job_run(c, j);
+    comptime if target::os() == "wasi" {
+        let outer = load64(ws(WS_NO_PARK));
+        store64(ws(WS_NO_PARK), 0);
+        let _ = job_run(c, j);
+        store64(ws(WS_NO_PARK), outer);
+    } else {
+        let _ = job_run(c, j);
+    }
     let _ = pthread_mutex_lock(p);
     let _ = job_uncount(p, j);
     store64(inflight, wrapping_sub(load64(inflight), 1));
@@ -31220,4 +31958,244 @@ fn em_module_end() -> int {
         return 2;
     }
     return 1;
+}
+
+comptime if target::os() == "wasi" {
+    // The module's `main` returned, and the host calls on (`_start`
+    // returned): the exported `extern fn`s, and the frames a page drives.
+    // The runtime's block, which their handles are in.
+    #[no_alloc]
+    fn wasi_embed(int ctx) -> int {
+        let g = coil_rt_global();
+        let em = clib_alloc(EM_BYTES);
+        store64(wrapping_add(em, EM_ID), 1);
+        store64(wrapping_add(state(ctx), RT_EMBED), em);
+        store64(em_block(), ctx);
+        return 0;
+    }
+
+    // Run an exported `extern fn` (`export_run`), on the caller's stack: 0
+    // after a panic, of this call or an earlier one, and before `main` ran.
+    #[no_alloc]
+    fn wasi_export(int ctx, int pc, int sig, int words, int n) -> int {
+        let em = em_of(ctx);
+        if em == 0 {
+            return 0;
+        }
+        if load64(wrapping_add(em, EM_BUSY)) != 0 {
+            return em_fail(MSG_EM_BUSY);
+        }
+        if load64(wrapping_add(em, EM_PANICKED)) != 0 {
+            return em_fail(MSG_EM_EARLIER);
+        }
+        store64(wrapping_add(em, EM_BUSY), 1);
+        let r = export_run(ctx, pc, sig, words, n);
+        store64(wrapping_add(em, EM_BUSY), 0);
+        if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != 0 {
+            let _ = finish(ctx, load64(wrapping_add(state(ctx), RT_REPORT)));
+            let _ = clear_panic(ctx);
+            store64(wrapping_add(em, EM_PANICKED), 1);
+            return 0;
+        }
+        return r;
+    }
+
+    // `coil_handle_release(h)`: 1, or 0 when `h` is no live handle.
+    #[no_alloc]
+    fn wasi_handle_release(int ctx, int h) -> int {
+        if h == 0 {
+            return 1;
+        }
+        let em = em_of(ctx);
+        if em == 0 {
+            return 0;
+        }
+        let s = handle_slot(em, h);
+        if s == 0 {
+            return em_fail_handle(h);
+        }
+        let _ = handle_empty(em, s);
+        if load64(wrapping_add(em, EM_BUSY)) == 0 && load64(wrapping_add(em, EM_PANICKED)) == 0 {
+            let _ = handles_drop(ctx, em);
+        }
+        return 1;
+    }
+
+    // `coil_wasm_drive_frames()`, before `_start`: the page drives `main`'s
+    // frames (#3516).
+    #[no_alloc]
+    fn wasi_drive_ask() -> int {
+        store64(ws(WS_DRIVE), 1);
+        return 0;
+    }
+
+    // Whether the page asked to.
+    #[no_alloc]
+    fn wasi_driven() -> int {
+        return load64(ws(WS_DRIVE));
+    }
+
+    // Run the program's start `code` as a task of a scope the root, which is
+    // the driver, waits on, up to its first `task::next_frame()`: as
+    // `wasi_frame`.
+    #[no_alloc]
+    fn wasi_drive(int ctx, int code) -> int {
+        let s = sched(ctx);
+        let scope = task_native(ctx, 144, 0, 0);
+        s = sched(ctx);
+        let t = calloc(1, T_BYTES);
+        if t == 0 {
+            out_of_memory();
+        }
+        store64(wrapping_add(t, T_CODE), code);
+        let _ = task_add(s, sched_entry(s, S_SCOPES, scope), scope, t);
+        store64(ws(WS_FRAMES), scope);
+        return wasi_turn(ctx, s, scope);
+    }
+
+    // `coil_wasm_frame()`: run the next frame: 1 while `main` runs, 0 once
+    // it returned, -1 once it panicked.
+    #[no_alloc]
+    fn wasi_frame(int ctx) -> int {
+        let scope = load64(ws(WS_FRAMES));
+        if scope == 0 {
+            return wrapping_sub(0, load64(ws(WS_FAILED)));
+        }
+        let s = sched(ctx);
+        let _ = cond_wake(s, 0);
+        return wasi_turn(ctx, s, scope);
+    }
+
+    // Run the frame's tasks until they wait for the next one, or `main`'s
+    // scope ends: as `wasi_frame`.
+    #[no_alloc]
+    fn wasi_turn(int ctx, int s, int scope) -> int {
+        let st = task_scope_close(ctx, s, scope);
+        if st == ST_FRAME {
+            return 1;
+        }
+        store64(ws(WS_FRAMES), 0);
+        if st == ST_DEADLOCK {
+            let _ = fail_msg(ctx, MSG_WASI_DEADLOCK);
+        }
+        if load64(wrapping_add(ctx, LAYOUT_CTX_BAIL)) != 0 {
+            let _ = finish(ctx, load64(wrapping_add(state(ctx), RT_REPORT)));
+            let _ = clear_panic(ctx);
+            store64(ws(WS_FAILED), 1);
+        } else if st == ST_PANICKED {
+            // `main` reported its panic as it ended (`wasm_task_run`).
+            let _ = rc(ctx, task_native(ctx, 146, scope, 0), 1);
+        } else if load64(wrapping_add(state(ctx), RT_SCHED)) != 0 {
+            let _ = sched_drop_idle(ctx, s);
+        }
+        return wrapping_sub(0, load64(ws(WS_FAILED)));
+    }
+}
+
+// ---------------------------------------------------------------------
+// What a debugger asks about a program stopped on `ctx`
+// (`RUNTIME_DEBUG_ENTRIES`): `coil debug` calls these from another thread,
+// so they write nothing but `out`.
+
+// Which stack `ctx` runs on: the running task's id at `out` (0 without
+// tasks, as for the root one), whether there are tasks, and the running
+// generator, or 0 on the task's own stack.
+#[no_alloc]
+fn dbg_place(int ctx, int out) -> int {
+    let s = sched(ctx);
+    let id = 0;
+    if s != 0 {
+        id = load64(wrapping_add(sched_current(s), T_ID));
+    }
+    wd_set(out, 0, id);
+    let some = 0;
+    if s != 0 {
+        some = 1;
+    }
+    wd_set(out, 1, some);
+    wd_set(out, 2, load64(wrapping_add(state(ctx), RT_GEN)));
+    return 0;
+}
+
+// The generator that ran when generator `f` was resumed, or 0.
+#[no_alloc]
+fn dbg_resumer(int f) -> int {
+    return load64(wrapping_add(f, FIBER_PREV));
+}
+
+// The tasks not finished, by id: `DEBUG_TASK_WORDS` words each at `out`, no
+// more than `most`. Returns how many there are.
+#[no_alloc]
+fn dbg_tasks(int ctx, int out, int most) -> int {
+    let s = sched(ctx);
+    if s == 0 {
+        return 0;
+    }
+    let found = 0;
+    let i = 0;
+    while i < load64(wrapping_add(s, wrapping_add(S_TASKS, 8))) {
+        let t = sched_entry(s, S_TASKS, i);
+        let st = 0;
+        if t != 0 {
+            st = load64(wrapping_add(t, T_STATE));
+        }
+        if t != 0 && st != TS_DONE && st != TS_FAILED && st != TS_DROPPED {
+            if found < most {
+                let row = wrapping_add(out, wrapping_mul(found, 40));
+                wd_set(row, 0, load64(wrapping_add(t, T_ID)));
+                wd_set(row, 1, st);
+                wd_set(row, 2, load64(wrapping_add(t, T_BLOCK)));
+                wd_set(row, 3, load64(wrapping_add(t, T_ARG)));
+                if t == sched_current(s) {
+                    wd_set(row, 4, load64(wrapping_add(state(ctx), RT_GEN)));
+                } else {
+                    wd_set(row, 4, load64(wrapping_add(t, T_GEN)));
+                }
+            }
+            found = wrapping_add(found, 1);
+        }
+        i = wrapping_add(i, 1);
+    }
+    return found;
+}
+
+// The heap's objects, counted into the zeroed `DEBUG_OBJECT_WORDS` words at
+// `out`, with `kinds` rows for the kinds. Returns how many there are.
+#[no_alloc]
+fn dbg_objects(int ctx, int out, int kinds) -> int {
+    let rt = state(ctx);
+    let total = 0;
+    let k = 0;
+    while k < chunk_count(rt) {
+        let chunk = chunk_at(rt, k);
+        let size = chunk_entry(rt, chunk) & 65535;
+        let left = 0;
+        if size != 0 {
+            left = coil_rt_udiv(CHUNK, size);
+        }
+        let o = chunk;
+        while left > 0 {
+            let kind = load8(o);
+            if kind != 0 && kind < kinds {
+                let by = 0;
+                if load8(wrapping_add(o, HEADER_TRACED)) == TRACED {
+                    by = 1;
+                } else if load32(wrapping_add(o, LAYOUT_HEADER_COUNT)) == LAYOUT_COUNT_IMMORTAL {
+                    by = 2;
+                }
+                let freed = wrapping_add(out, wrapping_mul(by, 8));
+                store64(freed, wrapping_add(load64(freed), 1));
+                let row = wrapping_add(out, wrapping_add(40, wrapping_mul(kind, 16)));
+                store64(row, wrapping_add(load64(row), 1));
+                store64(wrapping_add(row, 8), wrapping_add(load64(wrapping_add(row, 8)), size));
+                total = wrapping_add(total, 1);
+            }
+            o = wrapping_add(o, size);
+            left = wrapping_sub(left, 1);
+        }
+        k = wrapping_add(k, 1);
+    }
+    wd_set(out, 3, load64(wrapping_add(home(rt), RT_COLLECTIONS)));
+    wd_set(out, 4, load64(wrapping_add(rt, RT_REGIONS)));
+    return total;
 }

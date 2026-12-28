@@ -65,7 +65,7 @@ def main():
             else:
                 need.update(seen)
             print(f"{src.name}: {'ok' if seen is None else seen}", file=sys.stderr, flush=True)
-    print(f"{len(clean)} of {len(srcs)} programs need nothing from the Rust runtime")
+    print(f"{len(clean)} of {len(srcs)} programs need nothing the runtime lacks")
     if failed:
         print(f"{len(failed)} did not compile: {', '.join(failed)}")
     for name, count in need.most_common():

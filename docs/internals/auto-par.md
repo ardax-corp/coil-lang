@@ -431,7 +431,7 @@ A dynamic range's trip count is the fork-join's own arithmetic, which the
 sequential loop never does. `hi - lo` is tested before it is taken, and so
 is its rounding up to whole strides: a range longer than an `int` holds
 runs on the calling thread, as one worker call. The runtime's lane
-loops (`machine/src/lanes.rs`) count what is left of such a range as an
+loops count what is left of such a range as an
 unsigned difference, so a vector loop runs it too
 ([coil-lang#2522](https://github.com/ardax-corp/coil-lang/issues/2522)).
 
@@ -539,13 +539,13 @@ A parallel attempt is speculative: what the program prints and how it exits
 are the sequential program's ([coil-lang#2419](https://github.com/ardax-corp/coil-lang/issues/2419)).
 
 - A job spawned with `thread_spawn_shared` (only fork-joins call it) is
-  marked `Job::speculative`, also when it falls back to an isolate job. Its
-  driver runs quiet (`Driver::set_quiet`): a panic, a failed contract
+  marked `Job::speculative`, also when it falls back to an isolate job. It
+  runs quiet: a panic, a failed contract
   included, stops the job and fails its join without a report. A thread the
   program spawns itself (`thread::spawn`) is not speculative and reports as
   before.
 - The rerun's panic is the program's. Its backtrace
-  (`Locator::backtrace`, `machine/src/locate.rs`) leaves out the loop's two
+  leaves out the loop's two
   compiler-made functions, named by `common::par_loop_fn`: the chunk
   worker's frame is printed as a frame of the function the loop is written
   in, at the worker's location, in place of that function's call into the
@@ -555,8 +555,7 @@ Expression IPA follows the same rule; its worker is described above. An
 arm the worker runs on its own thread can panic while later arms are still
 jobs, which unwinds the worker past its joins. The run that panicked
 cancels and joins those jobs itself, once the panic is reported
-(`Driver::settle_speculative` over `Runtime::speculative_out`, which every
-speculative spawn is added to): no job runs on while what it reads is used
+(each context lists the forks it has out): no job runs on while what it reads is used
 or dropped under it. That holds for a panic a
 task scope catches and for a quiet job's panic too.
 
@@ -568,39 +567,29 @@ when an arm or chunk fails, the work after it is cancelled, so the
 program reports about when the sequential one does, and not never when a
 later arm does not terminate.
 
-- **What is cancelled.** A job that fails (`worker::run_on`, before it
-  stores its result, so before its fork-join can go past the join)
+- **What is cancelled.** A job that fails (before its result is stored, so
+  before its fork-join can go past the join)
   cancels the speculative jobs its spawner added after it and has not
-  joined (`JoinState::cancel_later`): the later arms or chunks of the same
+  joined: the later arms or chunks of the same
   fork-join, and whatever the spawner forked since in the self-arms it
   runs itself. A fork-join joins every job it spawns before it returns,
   so none of those belongs to another, and the sequential rerun replaces
   all of them. Until the failed job is joined, a job its spawner adds is
   cancelled as it is added (the spawner may not be done spawning that
   fork-join's arms). The jobs ahead of it are an enclosing fork-join's and
-  run on. A panic on the spawner's own thread cancels every job it has out
-  (`settle_speculative`). Cancelling a job cancels the jobs it spawned
-  (`Cancel::children`).
-- **Only speculative jobs.** A `JoinState` made by `thread_spawn_shared`
-  (and its isolate fallback) has a `Cancel`; one made for `thread::spawn`
-  has none, and nothing cancels it.
+  run on. A panic on the spawner's own thread cancels every job it has out.
+  Cancelling a job cancels the jobs it spawned.
+- **Only speculative jobs.** Nothing cancels a job `thread::spawn` made.
 - **How it stops, at no cost to its code.** A job not started yet does not
   start. Native code compares the stack pointer with
-  `NativeCtx::stack_limit` at every function entry: each native call a
-  speculative job runs (`native::run_call`) is listed under the job
-  (`CallGuard`), and a cancel stores `CANCELLED_STACK_LIMIT` into each
-  listed limit, so the job traps at its next call. The interpreter
-  charges fuel at every call and taken back-edge: a speculative job runs
-  on slices of `FUEL_SLICE` (4096) steps, and when a slice runs out
-  (`coil_native_refuel`) it gets another unless it was cancelled. The
-  store comes from another thread, so it is atomic, and the job reads it
-  where it already reads the limit or the fuel.
+  `NativeCtx::stack_limit` at every function entry, and a cancel stores
+  the highest address into the job's limit, so the job traps at its next call.
+  The store comes from another thread, so it is atomic, and the job reads it
+  where it already reads the limit.
 - **What it leaves.** A cancelled job unwinds as a quiet panic does and
   fails its join with no message. A speculative job runs a pure body (and
   the compiler-made fork-joins in it), which takes no lock and has no
-  `defer`; its frames' heap words are stack-map roots that go with the
-  frames, and its allocations are on its own heap like those of a job
-  that panics. A job it had out is cancelled and joined by its own
+  `defer`; what its frames own goes with them, as for a job that panics. A job it had out is cancelled and joined by its own
   settle.
 
 - **A loop with no call.** A native loop may run without a function
@@ -670,46 +659,23 @@ Still refuses (and why):
 
 ## Work-stealing reactor
 
-[`machine/src/reactor.rs`](../../machine/src/reactor.rs) owns a fixed pool of OS
-threads (size = [`WorkerCap`](../../machine/src/thread.rs), default
-`available_parallelism`). Jobs land on a crossbeam injector / local deques;
-idle workers steal. `thread::spawn` / auto-par share this pool — no per-call
-`std::thread::spawn`. Join help-steals, then parks on the reactor condvar until
-the `JoinState` result is ready **or** `submit` / job-complete `notify` (COI-390);
-there is no 1 ms poll. Idle workers park on the same `sleep_cvar` until `notify`
-(submit / job-complete / shutdown) — no 2 ms empty-steal poll (COI-391).
+The pool is in `rt.coil` ("Threads", `P_*`): OS threads started when jobs wait and
+none is idle, up to the cap, and one queue of jobs. `thread::spawn` and auto-par share
+it. A join runs queued jobs until its own is done, then waits on that job's condition;
+an idle worker waits on the pool's. Nothing polls.
 
 | Switch | Effect |
 |--------|--------|
-| `COIL_MAX_WORKER_THREADS` | Pool size (1..=512). Default `available_parallelism` (min 2). `.cargo/config.toml` sets this to `1` (`force = false`) for cargo test runs. Export a higher value to profile parallelism. |
+| `COIL_MAX_WORKER_THREADS` | Pool size (1..=512). Default: the processors (at least 2). `.cargo/config.toml` sets this to `1` (`force = false`) for cargo test runs. Export a higher value to profile parallelism. |
 | `--auto-par on\|off` | `off` compiles no auto fork-join (default `on`). A program prints, reports and exits the same either way: `scripts/auto_par_diff.py` checks that on every program with a `main` ([test-runner](test-runner.md#configuration-cells-and-known-failures)). |
-| `COIL_PAR_STATS` | Unit tests of `machine` only: `1` / `true` / `on` / `yes` prints reactor steal/idle/join counters on shutdown (see [auto-par-branch-misses.md](auto-par-branch-misses.md)). Other builds never count. |
 
-Shared-heap spawn is always on. An argument outside the whitelist falls back to isolate `PortableValue` spawn.
-
-Pool workers pin a TLS local deque tagged with the owning reactor identity.
-`submit` / join-help only push or pop that deque when it belongs to the same
-reactor; otherwise work goes through the shared injector. That keeps concurrent
-runtimes (parallel tests) and nested reactors from cross-feeding jobs.
-
-Isolate-per-job tax (COI-360 E2): workers execute from the `Arc`
-`ThreadProgram` image; join-help checks out a TLS `Runtime`
-(`machine/src/worker.rs`); after an **isolate** job the private heap is reset
-(`Runtime::reset_isolate`). User `thread::spawn` stays on this path.
-
-C1 shared-heap loop steal (COI-365 E6): counted-loop chunks submit
-`SpawnArg::Shared` `Value` bits onto one Heap (helpers **bind** that Heap;
-they do not reset it). Layer A epoch STW: no collect
-during the steal; a stolen chunk that outgrows the epoch GC ceiling aborts to sequential /
-isolate fallback; the joiner collects after `end_steal`. Counts change
-atomically in place in the epoch; see
-[shared-heap-sendability.md](shared-heap-sendability.md).
+Every job has a context, statics and allocation cursors of its own on the shared heap
+([send-sync.md](send-sync.md), "How a value crosses"). A fork's arguments are marked and
+passed by pointer.
 
 C2 expression IPA (COI-364 E7 / COI-366 F1): parameterized AlwaysPar
 workers emit the same `thread_spawn_shared`. Fib/tak args are immediates.
-EnumCtor/Tuple arms allocate on the shared
-Heap and publish the pointer at join (rooted through Layer A collect). User
-`thread::spawn` stays isolate.
+EnumCtor/Tuple arms hand the pointer over at the join.
 
 ## F3 — userland locks + hints (call-bag escapes)
 

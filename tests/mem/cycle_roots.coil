@@ -1,14 +1,11 @@
 // @output held 15\ndrops 7\n
-// @needs fibers
 // @skip memory-gc the cycle collector frees the lost rings at the collect
 // @skip memory-arena the cycle collector frees the lost rings at the collect
 // The counting cycle collector takes each pass's roots from a root snapshot
 // (docs/internals/memory.md, "Root snapshots"). A ring that only a task's
 // suspended generator names survives the collects another task runs while
 // that task waits; once no one names it, and a second ring, a collect runs
-// their drops. With the snapshot cut short (`COIL_ROOT_SNAPSHOT_MAX=0`,
-// tests/root_snapshot_cli.rs) every pass keeps every object: the output
-// reads `drops 0`.
+// their drops.
 use gc::collect;
 use io::sync::println;
 use string::format;

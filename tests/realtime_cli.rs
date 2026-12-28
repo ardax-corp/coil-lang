@@ -1,4 +1,4 @@
-//! `#[realtime]` (machine/src/realtime.rs): from a function's second call on
+//! `#[realtime]`: from a function's second call on
 //! a thread, the runtime reports on stderr, once per function and kind,
 //! what a call did that a realtime function should not (allocate, free,
 //! grow an array, block). A function that does none of it says nothing.
@@ -72,7 +72,7 @@ fn run(engine: &[&str]) -> (bool, String) {
 
 #[test]
 fn realtime_reports_what_a_call_should_not_do() {
-    for engine in [&[][..], &["--mir"][..]] {
+    for engine in [&[][..], &["--engine", "wasm"][..]] {
         let (ok, stderr) = run(engine);
         assert!(ok, "{engine:?}: {stderr}");
         let lines: Vec<&str> = stderr.lines().filter(|l| l.contains("realtime fn")).collect();

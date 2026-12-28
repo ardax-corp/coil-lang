@@ -1,8 +1,7 @@
-# SIMD (`coil-simd`)
+# SIMD
 
-Stable-Rust helpers over [`std::arch`](https://doc.rust-lang.org/stable/std/arch/)
-for dense numeric and byte kernels. Coil does **not** use nightly
-`portable_simd`.
+What a program can write with vectors, and the loops the compiler turns into
+vector code.
 
 ## Using SIMD from Coil
 
@@ -163,7 +162,7 @@ executing the generated objects. Use `--objdump` to select a cross tool.
 The embedded [simd module](../../compiler/src/prelude/simd.coil) implements
 both APIs in Coil. The pair functions keep a separate MIR body with
 `#[inline(never)]` so their two arithmetic expressions stay together.
-The MIR interpreter and wasm can run these expressions as written.
+WebAssembly code can run these expressions as written.
 
 The native backend recognizes a single-block function taking four
 unboxed 64-bit floats or integers and returning exactly
@@ -206,75 +205,20 @@ views covering the entire range through `n - 1`. Its body may only advance
 the index, define constants and run recognized block operations. Other
 calls could invalidate the views. A failed guard runs the original loop,
 so an unused partial block can still be shorter than the limit. The
-caller handles the scalar tail. See the [bulk benchmarks](../../scripts/bench_simd/README.md).
+caller handles the scalar tail.
 
-The interpreter uses the existing scalar `prelude::num` wrapping
+`--engine wasm` runs the scalar `prelude::num` wrapping
 primitives. Native code lowers these primitives directly and uses
 Cranelift splats for broadcasts. This API introduces no new
-runtime calls or vector type. The Rust kernels below serve existing
-compiler and runtime paths independently of this module.
+runtime calls or vector type.
 
-## Why a workspace crate
+## Vector loops
 
-HostInvoke packed linear algebra (`machine/src/packed_la.rs`) batches matrix
-work into one host call. Contiguous `f64` / `i64` loops are the right place
-for SIMD.
-
-`coil-simd` keeps the unsafe ISA details out of the runtime and exposes a
-small safe API:
-
-| API | Role |
-|-----|------|
-| `detect()` / `SimdLevel` | Cached runtime probe (`SSE2` / `AVX2` / `AVX-512` / `NEON` / scalar) |
-| `dot_f64` / `dot_i64` | Dot products |
-| `matmul_f64` / `matmul_i64` | Row-major GEMM (`C = A·B`) |
-| `zip_{add,sub,mul,neg}_{f64,i64}` | Element-wise zip / negate (`zip_div_f64` too) |
-| `scale_f64` / `scale_i64` | Broadcast multiply (`out[i] = a[i] * s`) |
-| `axpy_reduce_f64` | Counted `s = (s + a*x) + y; x += dx` (the `simd_axpy_reduce` native) |
-| `lanes::fold_add_*` / `fmadd_*` | V1 horizontal left-fold add; conservative mul-then-add FMA |
-| `bytes::eq` / `bytes::xor` | Byte equality and XOR |
-| `zip_i64_op` / `zip_i64_not` / `zip_f64_mask` | Matrix cell compares, bitwise ops, intersect, and diff |
-
-## Dispatch
-
-- **x86_64:** SSE2 is ABI baseline; AVX2 (+FMA when present) and AVX-512
-  (`avx512f` + `avx512dq` + `avx512bw`) are selected at runtime via
-  `is_x86_feature_detected!` — no `RUSTFLAGS=-C target-cpu=…` required for
-  correctness. Partial AVX-512 (missing DQ/BW) falls back to AVX2.
-- **aarch64:** NEON.
-- Tiny inputs fall back to scalar to avoid call overhead.
-
-`i64` multiply stays scalar on SSE2/AVX2 (no general 64-bit `mullo`); AVX-512DQ
-enables vectorized `i64` dot / matmul. Zip add/sub/neg vectorize on all levels.
-
-## Measuring SIMD vs scalar
-
-```bash
-cargo run -p coil-simd --release --example simd_report
-cargo bench -p coil-simd --bench simd_vs_scalar
-```
-
-`simd_report` compares public runtime-dispatched kernels against `coil_simd::scalar`
-on the host ISA (`SimdLevel`). Release builds often auto-vectorize the scalar
-loops; for a stricter non-SIMD baseline:
-
-```bash
-RUSTFLAGS="-C llvm-args=-vectorize-loops=false -C llvm-args=-vectorize-slp=false" \
-  cargo run -p coil-simd --release --example simd_report
-```
-
-On an AVX-512 host (Ryzen 7 7700), representative speedups with auto-vec
-**disabled** were roughly: `dot_f64` **~4–8×**, `matmul_f64` **~1.6–3.7×**,
-`matmul_i64` **~2.4–3.8×**, `zip_add_f64` **~1.5–3.4×**. `bytes::eq` does not
-beat Rust/`memcmp` slice equality.
-
-## Callers today
-
-The MIR rewrites below run on the runtime's lane code (`machine/src/lanes.rs`)
-or call a host native. Their timings were taken on the bytecode VM, since
+The MIR rewrites below run as lane code of the backend, on the runtime's lane
+loop (`rt.coil`), or call a host native. Their timings were taken on the bytecode VM, since
 deleted.
 
-- `machine::packed_la` — `packed_dot` / `packed_matmul` / `packed_matrix_zip` /
+- The linear algebra natives in `rt.coil`: `packed_dot` / `packed_matmul` / `packed_matrix_zip` /
   `packed_matrix_neg` / **`packed_vec_arith`** (1-D aggregate `+ - * /` zip,
   broadcast, and unary `-` when static length ≥ 8; smaller shapes still unroll)
 - `simd_axpy_reduce` host native (**136**). No MIR pass emits it now.
@@ -288,18 +232,18 @@ deleted.
   or packed bytes to loops of their own, on 128-bit vectors
   ([native.md](native.md#vector-loops)); every other `VecLoop` goes
   through `coil_native_vector` to
-  `machine::lanes::vloop`, as it does on the MIR interpreter. `vectorize.rs` matches the loop and reads its body as a
+  the runtime's lane loop (`coil-wasm` runs them the same way). `vectorize.rs` matches the loop and reads its body as a
   tree: loads `a[i + k]`, splats of invariants, the index, `+ - * /`,
   negation, casts between int and float lanes (`VBin` `I2F` / `F2I`,
   archive 6.11; a cast of an invariant is done once in front), selects
   (`VBin` `SELECT`, archive 6.11, below), and `VFma`
   (mul-then-add, two IEEE roundings). A guard in front of the loop checks
-  every read and write of lanes `i0 .. n` is in range; `vloop` runs the
+  every read and write of lanes `i0 .. n` is in range; the loop runs the
   8-lane blocks with its body words (`VLoad` / `VStore` / `VBin` /
   `VFma` / `VReduce`) decoded once, and the last lanes too (a block cut
   short at `n`). A body of
   lane-wise words only (no `VFma` / `VReduce`) runs up to 64 lanes per
-  block (`machine::lanes::VloopWide`, `simd::eval_vbin_wide`), so each body
+  block so each body
   word is decoded once per 64 lanes instead of per 8; a
   wide block that traps stores nothing and runs again 8 lanes at a time.
   Word count's `to_lower` (lines of ~42 bytes): 20.2k → 12.3k
@@ -320,8 +264,7 @@ deleted.
   op's location, `vec_loop::trap_loc`'s outermost op that can trap.
   Store loops keep the
   scalar order however the arrays alias: every read before the first
-  store, one store offset `S`, no read at an offset below `S`. Runtime glue
-  in `machine/src/simd.rs` calls `coil_simd::lanes` only.
+  store, one store offset `S`, no read at an offset below `S`.
   `examples/perf/vec_reduce.coil`, 8192 elements, release, ns per call
   (main `435021f` → after): `sum` (the function is only the loop, which
   the old whole-function vectoriser took) 22 300 → 5 150, the same sum
@@ -418,9 +361,3 @@ deleted.
 
 Matrix `*` remains matmul; Hadamard `*` on bare tuples/arrays uses
 `packed_vec_arith`.
-
-## Extending
-
-Add ISA-specific modules under `coil-simd/src/{x86_64,aarch64}/`, keep a scalar
-reference in `scalar.rs`, and dispatch from `kernels.rs` / `bytes.rs`. Prefer
-runtime feature checks over forcing wider ISAs at compile time.

@@ -901,8 +901,7 @@ pub enum MirInst {
     },
     /// Copy-on-write pin (archive 8.2): `dest` (a `bool`) is whether
     /// `src`'s object was pinned, and the op pins it, so a share of it
-    /// hands out a copy instead of marking it shared until [`Self::CowUnpin`]
-    /// (`machine::Object::is_pinned`). `false` and no effect for a word that
+    /// hands out a copy instead of marking it shared until [`Self::CowUnpin`]. `false` and no effect for a word that
     /// is no class instance or array. Allocates nothing; a header byte.
     CowPin {
         dest: ValueId,
@@ -929,8 +928,7 @@ pub enum MirInst {
         guard: Option<ValueId>,
     },
     /// Reference count decrement: `src`'s object loses an owner, and when
-    /// that was its last, the runtime releases it (`machine::Heap::rc_drop`:
-    /// what it names loses an owner in turn, then it is freed). The same
+    /// that was its last, the runtime releases it (what it names loses an owner in turn, then it is freed). The same
     /// words and `guard` as [`Self::RcInc`]. Dest is a `bool` unit token.
     RcDec {
         dest: ValueId,
@@ -941,7 +939,7 @@ pub enum MirInst {
     /// When that was its last and it is a plain enum or instance (no
     /// `drop`, no weak handle), its words are released but its slot is
     /// kept: dest (`i64`) is the slot's address for the [`Self::AllocAt`]
-    /// that follows in the block, else `0` (`machine::Heap::rc_take_slot`).
+    /// that follows in the block, else `0`.
     ///
     /// `moved`: payload words (bit `i`: word `i`) the body took from the
     /// object without counting them: a kept slot hands its owner to them,

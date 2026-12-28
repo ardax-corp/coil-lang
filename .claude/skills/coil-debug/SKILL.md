@@ -17,9 +17,9 @@ case, start with [coil-testing](../coil-testing/SKILL.md). Reduce it to a
 standalone `main` before using the debugger. For missing helpers or modules
 see [coil-project](../coil-project/SKILL.md).
 
-`coil debug` compiles source in memory at `-O0` and interprets raw MIR.
+`coil debug` compiles source in memory at `-O0` and runs raw MIR as native code.
 It cannot reproduce every optimized or native failure. For a standalone
-program, compare the original run with `coil -O0` and `coil --mir` using
+program, compare the original run with `coil -O0` and `coil --engine wasm` using
 the same arguments. If only optimized code fails, inspect the failing
 level with `coil dissect` before drawing conclusions from stepping.
 
@@ -39,7 +39,7 @@ quit
 CMDS
 ```
 
-Confirm a stop in `fib` and a value for `n`. Auto-par splits recursion even at `-O0`, so `bt` can show `__coil_par_fib` frames between the `fib` calls. Quoting the delimiter preserves
+Confirm a stop in `fib` and a value for `n`. Quoting the delimiter preserves
 slot names like `$0`. Use `-x path/to/commands --batch` to replay a file.
 A failed command leaves the rest of the script running but makes the final
 status nonzero. A script ending in `quit` at a breakpoint only proves that

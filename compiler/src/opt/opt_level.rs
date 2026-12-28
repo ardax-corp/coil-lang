@@ -173,34 +173,6 @@ impl fmt::Display for BuildProfile {
     }
 }
 
-/// `--early-free`: free what the escape facts prove dead (`on`), compile
-/// no frees (`off`), or compile them and have the run check instead of
-/// free (`check`, which aborts at the next collection if a freed object
-/// was still reachable). Unset, it follows the level: on at `-O1` and
-/// above, off at `-O0`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EarlyFree {
-    On,
-    Off,
-    Check,
-}
-
-impl EarlyFree {
-    pub fn parse(s: &str) -> Result<Self, String> {
-        match s {
-            "on" => Ok(Self::On),
-            "off" => Ok(Self::Off),
-            "check" => Ok(Self::Check),
-            _ => Err(format!("invalid --early-free `{s}` (expected on|off|check)")),
-        }
-    }
-
-    /// Whether the compile emits the frees.
-    pub fn compiles(self) -> bool {
-        self != Self::Off
-    }
-}
-
 /// `OptLevel::parse` rejected the token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BadOptLevel;
@@ -409,8 +381,6 @@ mod tests {
             assert!(level.options().early_free, "{level}");
         }
         assert!(!OptLevel::None.options().early_free);
-        assert_eq!(EarlyFree::parse("check"), Ok(EarlyFree::Check));
-        assert!(EarlyFree::parse("1").is_err());
     }
 
     #[test]

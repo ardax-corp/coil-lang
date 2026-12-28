@@ -61,7 +61,7 @@ fn tree(label: &str) -> PathBuf {
 #[test]
 fn a_file_runs_only_its_own_cases_on_each_engine() {
     let dir = tree("one");
-    for engine in ["native", "mir"] {
+    for engine in ["native", "wasm"] {
         let (all, code) = run(&dir, &["--engine", engine, "--root", "lib"], &[Path::new("t/a.coil")]);
         assert!(all.contains("running 1 file"), "{engine}: {all}");
         assert!(all.contains("test result: ok. 2 passed; 0 failed; 2 total"), "{engine}: its module resolves: {all}");

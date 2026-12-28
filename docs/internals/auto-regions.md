@@ -6,7 +6,7 @@ Started 2026-12-23 on main `0f4a80d`.
 
 ## Where the allocations are
 
-`COIL_ALLOC_CENSUS=1` (with `coil --mir`) sorts every allocation the MIR
+`COIL_ALLOC_CENSUS=1` sorts every allocation the MIR
 makes by where its object goes (`compiler/src/mir/alloc_census.rs`);
 `COIL_ALLOC_CENSUS_WHY=1` names the use that let it escape. Runs on the
 dashboard benchmarks and the realistic workloads (`-O aggressive`,
@@ -32,14 +32,13 @@ Freeing those trees is the cost: `coil_rc_tree` is 41% of binary_trees'
 instructions (AOT, depth 16, callgrind). Putting its trees in an arena
 region by hand (a region clone of `bottom_up` called inside
 `#[memory(Arena)] region { }`) removes that, but costs more than it saves
-today: +73% instructions, 2.2x the time. Both runtimes walk every region
-object at the region's end (the Rust runtime's `Heap::region_exit`, the
-Coil runtime's per-object list in `rt.coil`), so a region is as dear per
+today: +73% instructions, 2.2x the time. The runtime walks every region
+object at the region's end, so a region is as dear per
 object as freeing it, plus its own bookkeeping.
 
 ## Steps
 
-### 1. Cheap region exit (both runtimes)
+### 1. Cheap region exit
 
 - A *closed* region's end gives its chunks back without visiting its
   objects. A region is closed when nothing in it holds a counted heap
@@ -50,8 +49,8 @@ object as freeing it, plus its own bookkeeping.
   a shape native code does not bump) or makes an object with a buffer. A
   dirty region takes the full walk, so a wrong guess costs time, never
   memory.
-- The Coil runtime bumps region objects into chunks of the region's own,
-  as the Rust runtime does, instead of listing heap slots.
+- The Coil runtime bumps region objects into chunks of the region's own
+  instead of listing heap slots.
 - Closing the outermost region clears the region cursors, so no later
   allocation bumps into chunks it gave back.
 - An unwind past a region's frame closes the region (full walk).
@@ -87,8 +86,7 @@ Region end: native code marks the region *dirty*
 (`COUNTS_REGION_DIRTY`) for an object that is not an enum, or an enum
 with a word that is not a number or an immortal object, and `gc_weak`
 marks it for a weak target. A clean region's end skips the walk that lets
-go of children: its chunks are cleared and kept. The runtime in Coil reads
-the mark; the Rust runtime's end walks its objects as before.
+go of children: its chunks are cleared and kept. 
 
 Binary trees (depth 16, `bottom_up` inside `#[memory(Arena)] region`,
 AOT on the runtime in Coil, callgrind): 4.21 billion instructions on the
@@ -158,7 +156,7 @@ The MIR does not change. Native code writes the object's image into the
 slot with the immortal count (`Plan::frame_allocs`, `Place::Frame`), so
 every count op leaves it alone and its early free is skipped; when the
 inline allocation refuses (the gate shut) the helper makes it in the heap,
-and the same counts free it there. The interpreter and wasm keep it in the
+and the same counts free it there. WebAssembly code keeps it in the
 heap. A runtime that checks every store (debug, GC stress) gets none, nor
 do the arena and the tracing collector. `COIL_FRAME_SLOTS=0` turns them
 off; `COIL_FRAME_SLOTS=report` names each body's count.

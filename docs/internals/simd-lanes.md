@@ -2,7 +2,7 @@
 
 > **Status: landed.** The timings here were taken on the bytecode VM, since
 > deleted. `VLoop` and `VScan` were its ops; today MIR's `VecLoop` and
-> `ByteScan` run on `machine/src/lanes.rs`. See [simd.md](simd.md).
+> `ByteScan` take their place. See [simd.md](simd.md).
 
 Plan for the next round of loop vectorisation after `byte_scan` on
 `Vec<byte>` (#2075), `bulk_push` (#2077), `VLoop` anywhere (#2078) and the

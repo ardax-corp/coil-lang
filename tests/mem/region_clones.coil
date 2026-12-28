@@ -1,5 +1,5 @@
-// @xfail memory-none #3708 regions keep their chunks under the interpreter
 // @skip memory-arena about regions of a Counting program; in an Arena program a region is a plain block
+// @skip memory-none about regions of a Counting program
 // @skip memory-gc about regions of a Counting program
 // Region clones (docs/internals/auto-regions.md): a call in a
 // `#[memory(Arena)] region { }` whose fresh result the region keeps calls

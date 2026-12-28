@@ -47,19 +47,18 @@ does not stop.
   `let realtime$token = realtime_enter("name")` and a `defer` that calls
   `realtime_exit(token)`, so every return path and a `?` leave through it.
 - `realtime_enter` / `realtime_exit` are HostInvoke natives 248 / 249
-  (`machine/src/realtime.rs`). Enter saves the heap's counts
-  (`Heap::watch_counts`) and its auto-collect flag, turns collection off and
-  watching on, and pushes a frame; exit pops the frames from its token,
+  ("`#[realtime]` functions" in `rt.coil`). Enter saves the counts of what the
+  thread allocated and freed, turns collection off and watching on, and pushes
+  a frame; exit pops the frames from its token,
   compares the counts and reports, and restores the flag. Nested realtime calls
   share the watch; the outermost exit turns it off.
-- While the heap watches, its inline allocation gate is closed
-  (`Heap::sync_inline_gate`), so native code allocates through `Heap::alloc`
-  and every object is counted; `coil_native_host` passes each host id to
+- While it watches, the inline allocation gate is closed (`allocates_inline`), so
+  native code allocates through the runtime and every object is counted; `coil_native_host` passes each host id to
   `note_host`. A program without `#[realtime]` pays nothing.
 
 ## Limits
 
-- Only the thread's own heap is watched. A callback that reaches the main
+- Only the thread's own allocations are watched. A callback that reaches the main
   program's state does so through `thread::Atomic` and `thread::SharedBuffer`
   (by pointer, lock-free), which are neither allocations nor blocking calls.
 - Watching costs the inline allocation path inside the call; a realtime

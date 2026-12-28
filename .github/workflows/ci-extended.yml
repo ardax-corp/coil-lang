@@ -3,12 +3,12 @@ name: CI extended
 # The specialised and slow checks, run only when asked. ci.yml is what every
 # pull request and every push to main runs; this file adds:
 #
-#   extended   Linux: rc-check (the cycle collector and a check of every
-#              count at each safepoint, `Heap::rc_check`; rc-check-gc and
+#   extended   Linux: rc-check (the runtime collects cycles often and checks
+#              every count at a program's end; rc-check-gc and
 #              rc-check-arena under those strategies), auto-par, mir-opt,
-#              mir-verify, mir-parked, clone-budget-0, memory-arena, memory-gc,
-#              coil-runtime (packaged programs against the interpreter), and the
-#              debug O0 and leak-smoke cells. Windows: the corpus-wide tests
+#              mir-verify, clone-budget-0, memory-arena, memory-gc,
+#              coil-runtime (packaged programs against the wasm engine), and
+#              the debug O0 cell. Windows: the corpus-wide tests
 #              (HIR and the `coil fmt` round trip). macOS: rc-check (only with `macos`).
 #   macos      macOS (aarch64): the workspace suite with the corpus-wide
 #              tests, and the default harness cell in debug and release.
@@ -32,7 +32,7 @@ on:
   workflow_dispatch:
     inputs:
       extended:
-        description: "rc-check, auto-par, MIR cells, debug O0 / leak-smoke, Windows corpus tests"
+        description: "rc-check, auto-par, MIR cells, debug O0, Windows corpus tests"
         type: boolean
         default: true
       macos:
@@ -67,7 +67,7 @@ jobs:
     timeout-minutes: 45
     strategy:
       matrix:
-        mode: [debug, release, rc-check]
+        mode: [debug, release]
     env:
       MODE: ${{ matrix.mode }}
     steps: &harness-build-steps
@@ -78,12 +78,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libffi-dev build-essential
-
-      - &deps-macos
-        name: Install system deps (macOS)
-        if: runner.os == 'macOS'
-        run: brew install libffi
+          sudo apt-get install -y build-essential
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -92,7 +87,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: harness-build-${{ env.MODE }}
-          cache-directories: ${{ env.MODE == 'rc-check' && 'target/rc-check' || '' }}
 
       - name: Build
         run: scripts/ci_harness_build.sh "$MODE"
@@ -108,17 +102,13 @@ jobs:
     name: harness ${{ matrix.variant }} (${{ matrix.mode }}, ubuntu-latest)
     needs: harness-build
     runs-on: ubuntu-latest
-    # rc-check walks the heap at every safepoint: its cases get a 1200 s
-    # wall limit instead of 600 s.
-    timeout-minutes: 90
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - { mode: debug, variant: O0 }
-          - { mode: debug, variant: leak-smoke }
           - { mode: release, variant: mir-opt }
-          - { mode: release, variant: mir-parked }
           - { mode: release, variant: mir-verify }
           - { mode: release, variant: clone-budget-0 }
           - { mode: release, variant: memory-arena }
@@ -128,10 +118,9 @@ jobs:
           - { mode: release, variant: coil-runtime-2 }
           - { mode: release, variant: coil-runtime-3 }
           - { mode: release, variant: coil-runtime-4 }
-          # The rc-check build's coil-test (harness-bin/rc-check/).
-          - { mode: rc-check, variant: rc-check }
-          - { mode: rc-check, variant: rc-check-gc }
-          - { mode: rc-check, variant: rc-check-arena }
+          - { mode: release, variant: rc-check }
+          - { mode: release, variant: rc-check-gc }
+          - { mode: release, variant: rc-check-arena }
     env: &harness-env
       MODE: ${{ matrix.mode }}
       RUST_BACKTRACE: "1"
@@ -163,7 +152,6 @@ jobs:
           ref: ${{ steps.stdlib.outputs.ref }}
 
       - *deps-ubuntu
-      - *deps-macos
 
       - uses: actions/download-artifact@v4
         with:
@@ -199,7 +187,6 @@ jobs:
             base-devel
             mingw-w64-ucrt-x86_64-toolchain
             mingw-w64-ucrt-x86_64-lld
-            mingw-w64-ucrt-x86_64-libffi
             mingw-w64-ucrt-x86_64-pkgconf
 
       - name: Configure pkg-config (Windows)
@@ -208,7 +195,6 @@ jobs:
           echo "PKG_CONFIG=$MINGW_PREFIX/bin/pkgconf.exe" >> "$GITHUB_ENV"
           echo "PKG_CONFIG_PATH=$MINGW_PREFIX/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "$MINGW_PREFIX/bin" >> "$GITHUB_PATH"
-          pkgconf --exists libffi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -225,7 +211,6 @@ jobs:
         shell: msys2 {0}
         run: |
           cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
-          # /usr/bin: GNU make + cmp for vendored libffi-sys ./configure.
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
           cargo test -p compiler --test hir_corpus
           cargo test -p parser --test fmt_round_trip
@@ -246,7 +231,6 @@ jobs:
       - uses: actions/checkout@v4
       - *pick-stdlib
       - *checkout-stdlib
-      - *deps-macos
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -300,27 +284,19 @@ jobs:
 
   # rc-check on aarch64, when both groups are asked for (both labels, or
   # both inputs).
-  harness-build-macos-rc-check:
-    name: harness build (rc-check, macos-latest)
+  harness-macos-rc-check:
+    name: harness rc-check (release, macos-latest)
     if: >-
       (github.event_name == 'workflow_dispatch' && inputs.extended && inputs.macos) ||
       (github.event_name == 'pull_request' &&
        contains(github.event.pull_request.labels.*.name, 'ci:extended') &&
        contains(github.event.pull_request.labels.*.name, 'ci:macos'))
-    runs-on: macos-latest
-    timeout-minutes: 45
-    env:
-      MODE: rc-check
-    steps: *harness-build-steps
-
-  harness-macos-rc-check:
-    name: harness rc-check (release, macos-latest)
-    needs: harness-build-macos-rc-check
+    needs: harness-build-macos
     runs-on: macos-latest
     timeout-minutes: 60
     strategy:
       matrix:
-        mode: [rc-check]
+        mode: [release]
         variant: [rc-check]
     env: *harness-env
     steps: *harness-steps

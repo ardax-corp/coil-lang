@@ -1,20 +1,13 @@
-//! A program's compiled code as bytes, for the code cache: what each function
-//! compiled to, with its relocations, and what the runtime needs beside it.
-//! [`load`] hands the bytes back to a new module, so nothing is compiled, and
-//! the module relocates them for this process as it would fresh code.
+//! Compiled functions as bytes: what each compiled to, with its
+//! relocations. [`crate::coil_jit`]'s images hold a module of them, and
+//! [`crate::func_cache`] keeps them one by one; a new module relocates them
+//! for its process as it would fresh code.
 
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::ir::LibCall;
-use cranelift_jit::JITModule;
-use cranelift_module::{FuncId, Linkage, Module, ModuleReloc, ModuleRelocTarget};
-use machine::native::{NativeEntry, NativeEntryFn, NativeSite};
+use cranelift_module::{FuncId, Linkage, ModuleReloc, ModuleRelocTarget};
 use sha2::{Digest, Sha256};
 
-use crate::NativeProgram;
-
-/// Bump when the layout changes; a reader refuses any other format.
-const FORMAT: u32 = 4;
-const MAGIC: &[u8; 8] = b"COILCODE";
 const DIGEST: usize = 32;
 
 /// The relocations native code uses, by their index here in the image.
@@ -55,7 +48,7 @@ pub(crate) struct Func {
     /// Where its labelled values are, for DWARF's variables.
     pub(crate) labels: crate::dwarf::LabelRanges,
     /// Its `(body, part, spills, reloads)`, when counted
-    /// ([`crate::jit_counting_spills`]); never in an image.
+    /// ([`crate::spill_counts`]); never in an image.
     pub(crate) spills: Option<(usize, &'static str, u32, u32)>,
 }
 
@@ -74,18 +67,6 @@ impl Func {
     /// Function `id`: `bytes` at `align`, with `relocs`.
     pub(crate) fn raw(id: FuncId, align: u64, bytes: Vec<u8>, relocs: Vec<ModuleReloc>) -> Self {
         Self { id, align, bytes, relocs, lines: Vec::new(), frame: None, labels: Vec::new(), spills: None }
-    }
-}
-
-/// The compiled functions of a module, as it defines them.
-#[derive(Default)]
-pub(crate) struct Recorder {
-    funcs: Vec<Func>,
-}
-
-impl Recorder {
-    pub(crate) fn add(&mut self, func: Func) {
-        self.funcs.push(func);
     }
 }
 
@@ -202,66 +183,6 @@ pub(crate) fn read_target(r: &mut Reader<'_>, data: bool) -> Result<ModuleRelocT
     })
 }
 
-/// What [`encode`] stores of an entry, beside its function.
-pub(crate) struct Entry {
-    pub(crate) func: FuncId,
-    pub(crate) entry: NativeEntry,
-}
-
-/// What a compile produced, as a module and its program describe it.
-pub(crate) struct Parts<'a> {
-    pub(crate) module: &'a JITModule,
-    pub(crate) reserve: usize,
-    pub(crate) recorder: Recorder,
-    pub(crate) entries: &'a [Entry],
-    pub(crate) sites: &'a [NativeSite],
-    pub(crate) compiled: &'a [String],
-}
-
-/// The image of `parts`; `None` for code it has no way to hold.
-pub(crate) fn encode(parts: Parts<'_>) -> Option<Vec<u8>> {
-    let mut w = Writer::default();
-    w.u64(parts.reserve as u64);
-    let decls: Vec<_> = parts.module.declarations().get_functions().collect();
-    w.len(decls.len());
-    for (_, decl) in decls {
-        w.bytes(decl.name.as_deref()?.as_bytes());
-        w.u8(LINKAGES.iter().position(|l| *l == decl.linkage)? as u8);
-    }
-    w.len(parts.recorder.funcs.len());
-    for f in &parts.recorder.funcs {
-        w.u32(f.id.as_u32());
-        w.u64(f.align);
-        w.bytes(&f.bytes);
-        w.len(f.relocs.len());
-        for r in &f.relocs {
-            write_reloc(&mut w, r, false)?;
-        }
-    }
-    w.len(parts.entries.len());
-    for e in parts.entries {
-        let n = &e.entry;
-        w.u32(e.func.as_u32());
-        w.u32(n.pc);
-        w.u16(n.arity);
-        w.u16(n.reads);
-        w.u8(n.ret_words);
-        w.u8(u8::from(n.suspends) | u8::from(n.generator) << 1 | u8::from(n.cleanup) << 2);
-        w.u32(n.twin);
-    }
-    w.len(parts.sites.len());
-    for s in parts.sites {
-        w.u32(s.body_id);
-        w.u32(s.loc.file);
-        w.u32(s.loc.start_byte);
-        w.u32(s.loc.end_byte);
-        w.u32(s.loc.scope);
-    }
-    w.len(parts.compiled.len());
-    parts.compiled.iter().for_each(|name| w.bytes(name.as_bytes()));
-    Some(seal(MAGIC, FORMAT, &w.0))
-}
-
 /// `payload` behind its kind (`magic`, `format`) and digest.
 pub(crate) fn seal(magic: &[u8; 8], format: u32, payload: &[u8]) -> Vec<u8> {
     let mut out = magic.to_vec();
@@ -283,43 +204,4 @@ pub(crate) fn unseal<'a>(magic: &[u8; 8], format: u32, image: &'a [u8]) -> Resul
         return Err("code image is damaged".to_string());
     }
     Ok(payload)
-}
-
-/// The program in `image`, mapped and relocated for this process
-/// ([`unseal`]).
-pub fn load(image: &[u8]) -> Result<NativeProgram, String> {
-    let payload = unseal(MAGIC, FORMAT, image)?;
-    let mut r = Reader { bytes: payload, at: 0 };
-    let reserve = r.u64()? as usize;
-    let mut module = crate::jit_module(reserve)?;
-    let sig = module.make_signature();
-    for _ in 0..r.len()? {
-        let name = r.text()?;
-        let linkage = *LINKAGES.get(usize::from(r.u8()?)).ok_or("code image: bad linkage")?;
-        module.declare_function(&name, linkage, &sig).map_err(|e| e.to_string())?;
-    }
-    for _ in 0..r.len()? {
-        let id = FuncId::from_u32(r.u32()?);
-        let align = r.u64()?;
-        let bytes = r.bytes()?;
-        let relocs = (0..r.len()?).map(|_| read_reloc(&mut r, false)).collect::<Result<Vec<_>, _>>()?;
-        module.define_function_bytes(id, align, bytes, &relocs).map_err(|e| e.to_string())?;
-    }
-    module.finalize_definitions().map_err(|e| e.to_string())?;
-    let mut entries = Vec::new();
-    for _ in 0..r.len()? {
-        let func = FuncId::from_u32(r.u32()?);
-        let (pc, arity, reads, ret_words, flags, twin) = (r.u32()?, r.u16()?, r.u16()?, r.u8()?, r.u8()?, r.u32()?);
-        // SAFETY: `build_entry` gave this function the `NativeEntryFn` ABI.
-        let entry: NativeEntryFn = unsafe { std::mem::transmute::<*const u8, NativeEntryFn>(module.get_finalized_function(func)) };
-        entries.push(NativeEntry { pc, arity, suspends: flags & 1 != 0, reads, ret_words, generator: flags & 2 != 0, cleanup: flags & 4 != 0, entry, data: 0, twin });
-    }
-    let mut sites = Vec::new();
-    for _ in 0..r.len()? {
-        let body_id = r.u32()?;
-        let (file, start_byte, end_byte, scope) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
-        sites.push(NativeSite { body_id, loc: common::DebugLoc { file, start_byte, end_byte, scope } });
-    }
-    let compiled = (0..r.len()?).map(|_| r.text()).collect::<Result<Vec<_>, _>>()?;
-    Ok(NativeProgram { entries, compiled, refused: Vec::new(), sites, image: None, spills: Vec::new(), keep: crate::Code::keep(module) })
 }

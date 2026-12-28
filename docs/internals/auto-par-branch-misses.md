@@ -2,8 +2,8 @@
 
 Past investigation, run on the bytecode VM, since deleted: its dispatch
 (`execute_dense`, `COIL_THREADED_DISPATCH`, peeks, byte sizes) no longer exists,
-and `COIL_SHARED_HEAP` is gone. The reactor findings still describe
-`machine/src/reactor.rs`.
+and `COIL_SHARED_HEAP` is gone. The reactor is
+gone too, with the Rust runtime (`machine`): the pool is in `rt.coil`.
 
 Report-only investigation on main `f35b3ea4` G3 (no ISA / codegen change), plus
 **COI-390** join wait (drop 1 ms poll) and **COI-391** idle park (drop 2 ms
@@ -26,7 +26,7 @@ per-thread counts, not raw process-wide misses. Auto-par starts extra OS
 threads; `inherit` counters **sum** every worker.
 
 Optional reactor dump (measured when `COIL_PAR_STATS` was read by release
-builds; it is now read only by `machine`'s unit tests):
+builds; it is gone):
 
 ```bash
 COIL_PAR_STATS=1 COIL_MAX_WORKER_THREADS=4 ./target/release/coil run fib.par.ccoil

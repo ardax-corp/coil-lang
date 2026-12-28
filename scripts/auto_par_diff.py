@@ -3,13 +3,13 @@
 
 The rule (`docs/internals/auto-par.md`): a program's stdout, stderr and exit
 code with automatic fork-join are those of `--auto-par off`. Each program
-runs as its own `coil <file>` process, once each way per engine, with
+runs as its own `coil <file>` process, once each way, with
 `COIL_MAX_WORKER_THREADS` set (default 8) so the forks really run on
 several workers: under cargo the pool has one.
 
     scripts/auto_par_diff.py --release -- --root examples/src --root .deps/coil-stdlib/src
     scripts/auto_par_diff.py --release tests/numeric examples/perf/fib.coil -- …
-    scripts/auto_par_diff.py --bin harness-bin --engine native -- …
+    scripts/auto_par_diff.py --bin harness-bin -- …
 
 The programs are the files with a `fn main` under `tests/` (not
 `compile_fail/`), `examples/*.coil` and `examples/perf/*.coil`, or under the
@@ -43,7 +43,7 @@ MAIN = re.compile(r"^(?:pub\s+)?fn\s+main\s*\(", re.M)
 DIRECTIVE = re.compile(r"^//\s*@([A-Za-z0-9_-]+):?\s?(.*)$")
 # Features every platform this script runs on has (`coil test` knows the list).
 NEEDS = {"sockets", "symlinks", "ffi", "processes"}
-ENGINES = {"native": [], "mir": ["--mir"]}
+ENGINES = {"native": [], "wasm": ["--engine", "wasm"]}
 # Every clause checked, as `coil test` does, and no call computed at compile
 # time: a folded call never forks.
 FLAGS = ["--no-build-cache", "--contracts", "all", "--fold-calls", "off"]
@@ -98,7 +98,7 @@ def main():
                     help="programs run at once (default: half the CPUs)")
     ap.add_argument("--workers", type=int, default=8, help="COIL_MAX_WORKER_THREADS of every run (default 8)")
     ap.add_argument("--engine", action="append", choices=sorted(ENGINES),
-                    help="engine to run on (repeatable; default: both)")
+                    help="engine to run on (repeatable; default: native; the wasm engine runs one thread)")
     ap.add_argument("--release", action="store_true",
                     help="build and run target/release instead of target/debug")
     ap.add_argument("--no-build", action="store_true", help="do not run cargo")
@@ -114,7 +114,7 @@ def main():
     coil = (bindir / f"coil{EXE}").resolve()
     if not coil.exists():
         sys.exit(f"{coil} not found (build it or pass --bin)")
-    engines = args.engine or ["native", "mir"]
+    engines = args.engine or ["native"]
     env = dict(os.environ, COIL_MAX_WORKER_THREADS=str(args.workers))
     # One hash seed for every run: a program that prints a sum of hashes
     # (`examples/perf/structural_pair_hash.coil`) prints the same each time.

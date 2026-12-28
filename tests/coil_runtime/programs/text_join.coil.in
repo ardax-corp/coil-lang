@@ -1,3 +1,4 @@
+// @needs cwd
 // @run ["π b", ""]
 // @run ["π b", "x"]
 // @run ["π b", "xx"]

@@ -5,7 +5,7 @@ use std::io::{self, BufRead, Write};
 use std::process::exit;
 
 use compiler::{matches_fn_pat, HostGrants};
-use machine::StopReason;
+use crate::control::StopReason;
 use reporting::{ReportConfig, ReportFormat};
 
 use crate::session::{Condition, DebugSession, symbol_at_pc};

@@ -1,3 +1,4 @@
+// @needs ffi
 // @flags --allow-libc
 // Two different workers, both handles live before either join.
 use thread::{spawn, join};

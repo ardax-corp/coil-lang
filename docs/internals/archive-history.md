@@ -105,7 +105,7 @@ current version, 8.45 with MIR section `FORMAT` 31). A runtime refuses a major
   their count at bit 56 (`common::KINDS_CALL_COUNT_SHIFT`). A
   `MakePolyFnCapture` word after the `kinds` word with bit 62 set and bit
   63 clear (`common::kinds_from_call`) sets one bit of that `kinds` word
-  from the call's (`machine::apply`) and is no argument (#2506, #2621; it
+  from the call's (the runtime's `apply`) and is no argument (#2506, #2621; it
   replaces #2602's word `1`, `KINDS_FROM_CALL`). A shared generic entry
   takes at most 63 type parameters, so its `kinds` word has bit 63 set.
   `FORMAT` stays 16.
@@ -137,7 +137,7 @@ whether the object was pinned, and the op pins it) and `CowUnpin` (tag 50: dest,
 src, saved; clears the pin when `saved` is `false`). Its layout is format 17's
 otherwise, and the reader takes 17 and 16 too; a format 17 or 16 section that holds
 tag 49 or 50 is refused. The pin is a byte of the heap header beside the shared flag
-(`machine::COW_PINNED_OFFSET`), in what was padding: no slot grows. A share of a
+(`common::rt_layout`), in what was padding: no slot grows. A share of a
 pinned object hands out a copy instead of setting the shared flag, and a copy's
 pinned children are copied for it ([cow-calls.md](cow-calls.md), "Pinned objects").
 The AOT layout fingerprint covers the pin's offset, so an object built against the
@@ -309,7 +309,7 @@ per lane), and `payload_mask` / `unit_mask` hold its nesting
 `LaneIndex` carries a shape too, written after its index. `ALLOC_WIDE_LANES`
 takes the heap lanes above the word count in `extra`, and the wide lane
 helpers take a shape other than a flat tuple of numbers' as three words in
-their buffer, flagged in `k` (`machine::native::WIDE_SHAPED`), so a flat
+their buffer, flagged in `k` (`common::rt_layout::WIDE_SHAPED`), so a flat
 element of numbers calls them as before. The MIR section is a new
 `FORMAT`, 29 (`common::MIR_SECTION_NESTED_LANES_FORMAT`), and the reader
 refuses 28, whose `LaneIndex` has no shape: an 8.19 archive's code is
@@ -610,7 +610,7 @@ names neither.
 Minor 38 (seeded hashing, #3119) appends HostInvoke native **246**
 (`hash_combine`, `prelude::hash::combine`): the running hash of a tuple,
 record, array, derived `Hash` or `Option` / `Result` with the next part's
-hash mixed in under the process's hash seed (`machine/src/hash_seed.rs`).
+hash mixed in under the process's hash seed.
 Native code computes it in place from the seed in its context
 (`NativeCtx::hash_seed`). An 8.37 archive loads unchanged: it never names
 it, and its own bodies keep the old `((h & M) * 31) ^ x` combiner.
@@ -716,8 +716,7 @@ archive loads unchanged: it never names them.
 
 ## Major 7
 
-Major 7 minor 0 came with the deletion of the bytecode VM (step 8 of
-[mir-interp.md](mir-interp.md)). An archive holds MIR and data only:
+Major 7 minor 0 came with the deletion of the bytecode VM. An archive holds MIR and data only:
 
 - `version`, `static_slot_count`, `constants` (the snapshots startup restores) and
   `strings`.

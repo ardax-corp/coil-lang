@@ -4,7 +4,6 @@
 // only the task's frames name survives a collection meanwhile, and the
 // thread that collects scans its own stack, not the task's.
 // @memory gc
-// @needs fibers
 use tests::assert;
 use gc::collect;
 use task::{scope, Scope, Channel};

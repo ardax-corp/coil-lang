@@ -1,4 +1,4 @@
-//! `--early-free on|off|check` (feature/escape-memory): early frees follow
+//! `--early-free on|off`: early frees follow
 //! the opt level (none at `-O0` / `-Og`) unless the flag says otherwise,
 //! and the flag rejects other values.
 
@@ -66,14 +66,13 @@ fn early_free_flag_overrides_the_level() {
     ensure_coil_dissect();
     assert_eq!(frees(&["--early-free", "off"]), 0);
     assert!(frees(&["-O0", "--early-free", "on"]) > 0);
-    assert!(frees(&["--early-free", "check"]) > 0, "check compiles the frees");
 }
 
 #[test]
-fn check_and_o0_run_to_the_same_result() {
+fn every_setting_runs_to_the_same_result() {
     let plain = coil(&[], &["--", "10"]);
     assert!(plain.status.success(), "{}", String::from_utf8_lossy(&plain.stderr));
-    for flags in [&["--early-free", "check"][..], &["-O0"]] {
+    for flags in [&["--early-free", "off"][..], &["-O0"]] {
         let out = coil(flags, &["--", "10"]);
         assert!(out.status.success(), "{flags:?}: {}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(out.stdout, plain.stdout, "{flags:?}");
@@ -82,8 +81,10 @@ fn check_and_o0_run_to_the_same_result() {
 
 #[test]
 fn early_free_rejects_other_values() {
-    let out = coil(&["--early-free", "1"], &[]);
-    assert!(!out.status.success(), "--early-free 1 must fail");
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("--early-free"), "stderr={err}");
+    for value in ["1", "check"] {
+        let out = coil(&["--early-free", value], &[]);
+        assert!(!out.status.success(), "--early-free {value} must fail");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("--early-free"), "stderr={err}");
+    }
 }

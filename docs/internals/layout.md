@@ -711,7 +711,7 @@ A small object of words, a tuple, an `Option` of a tuple (a niche word
 over the tuple object) or any nesting of those, is an object in every
 layout, but a direct call can still pass and return its words in
 registers. `mir::wide_ret` runs on the captured bodies before counts are
-inserted (not on the interpreter's raw capture), over the whole program at
+inserted (not on the raw capture), over the whole program at
 once. A body gets a twin, `name$words`, that takes such a parameter as its
 words (one MIR parameter per word) and returns such a result as its words
 (`Return { lo, hi, more }`); a direct call that can hand over and take the
@@ -817,7 +817,7 @@ Hit benches: `examples/perf/wide_ret_option_tuple`,
 ## Host calls
 
 Host natives pack their result into one word at the `HostInvoke` edge
-(`machine::host_enum`, operand bits `[17:16]`), with layout bits derived
+(operand bits `[17:16]`), with layout bits derived
 from `value_layout` of the invoke's result type: `1` for
 `NicheOption` / `NicheUnitResult` (`Ok` = `0`), `2` for `NicheResult`,
 `3` (pair) for a two-word `Option` / `Result` with a scalar payload
@@ -826,10 +826,9 @@ otherwise and whenever the type is unsure. `Vec::pop` and `remove` build
 their Option directly in MIR. The host calls `gc::get`, `unroot` and
 `upgrade` pack once. Under the pair
 layout a native returns the payload word (`0` for a variant without one)
-and the runtime leaves the tag in `NativeCtx::ret_hi`, which native code
-and the MIR interpreter read into `HostInvoke`'s `dest_hi`; no enum object
-is made (`host_enum::pack_option` / `pack_result`; a native that builds its
-object anyway is read off it at the edge). A position that wants the boxed
+and the runtime leaves the tag in `NativeCtx::ret_hi`, which the caller's
+code reads into `HostInvoke`'s `dest_hi`; no enum object
+is made. A position that wants the boxed
 word (a generic thunk's result) still asks for layout `0`. Cross-module `Result<Path, IoError>` keeps
 virtual-error tags for layout (COI-404).
 

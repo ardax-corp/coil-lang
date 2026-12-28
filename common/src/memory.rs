@@ -179,7 +179,7 @@ pub mod layout {
     //! Coil reads it (`docs/internals/memory-strategy.md`, steps 3a, 3d):
     //! each const names an entry the hooks ask for with
     //! `mem::raw::layout(which)`, and the doc on it says what the entry's
-    //! value is. The value is the runtime's own (`machine::layout_value`),
+    //! value is. The value is [`crate::rt_layout::layout_value`]'s,
     //! which native code writes in as a constant when it compiles the hook,
     //! so an archive compiled by one build runs on another's layout.
 
@@ -315,7 +315,7 @@ pub mod layout {
     pub const WIDE_SIZE: i64 = 70;
     /// Extra header flags that rule out a trailing release.
     pub const WIDE_EXCLUDED_FLAGS: i64 = 71;
-    /// Byte offsets in native code's context (`machine::native::NativeCtx`)
+    /// Byte offsets in native code's context (`NATIVE_CTX_*`)
     /// of its bail word, stack limit, trap code, unwind trace and statics,
     /// for the runtime written in Coil (docs/internals/coil-runtime-aot.md).
     pub const CTX_BAIL: i64 = 72;
@@ -596,16 +596,13 @@ pub mod layout {
 
 /// Slab entry order is part of the strategy ABI. Keep the nursery refill
 /// first (its context is the heap). Later entries may take page services.
-/// Append only so older archives keep their entry ids.
 #[macro_export]
 macro_rules! slab_entries {
     ($consumer:ident) => {
         $consumer! {
-            add_chunk, chunk_of, old_class, alloc_old, free, carve,
-            stock, absorb, scan, release_pages, region_switch, spare,
-            region_refill, span, next_slot, heap_id, publish, enqueue, drain,
-            alloc_bytes, realloc_bytes, free_bytes, cycle_pass, cycle_seeds, root_slots, stack_words, cycle_drops, free_young, take_young, unlink_chunk, trace_pass, owned_slots, discover_roots, cleanup_step, release_action, release_edges,
-            cycle_incoming, cycle_keep, release_due, cleanup_due, cycle_walk, cycle_cursor
+            alloc_old, free, scan, next_slot, alloc_bytes, realloc_bytes,
+            free_bytes, free_young, take_young, cycle_keep, cycle_walk,
+            cycle_cursor
         }
     };
 }
@@ -718,6 +715,28 @@ pub const RUNTIME_LOADER_ENTRIES: &[(&str, &str, usize)] = &[
     ("coil_module_init", "coil_rt::em_module_init", 2),
     ("coil_module_end", "coil_rt::em_module_end", 0),
 ];
+
+/// What a debugger reads a stopped program with, on its context: as
+/// [`RUNTIME_EMBED_ENTRIES`], in a program compiled with its stops.
+pub const RUNTIME_DEBUG_ENTRIES: &[(&str, &str, usize)] = &[
+    ("coil_debug_place", "coil_rt::dbg_place", 2),
+    ("coil_debug_resumer", "coil_rt::dbg_resumer", 1),
+    ("coil_debug_tasks", "coil_rt::dbg_tasks", 3),
+    ("coil_debug_object", "coil_rt::object_of", 2),
+    ("coil_debug_message", "coil_rt::message_of", 1),
+    ("coil_debug_objects", "coil_rt::dbg_objects", 3),
+];
+
+/// The words of a task in `coil_debug_tasks`: its id, its state, what it
+/// waits on and that wait's argument, and the generator it runs or waits in.
+pub const DEBUG_TASK_WORDS: usize = 5;
+
+/// The words `coil_debug_objects` fills: the live objects a count frees, the
+/// ones the tracing collector frees, those nothing frees, the collections
+/// run and the regions open, then per kind (its header's byte, up to
+/// [`DEBUG_KINDS`]) its objects and their bytes.
+pub const DEBUG_OBJECT_WORDS: usize = 5 + 2 * DEBUG_KINDS;
+pub const DEBUG_KINDS: usize = 32;
 
 /// The body `coil_runtime_new` calls.
 pub const RUNTIME_EMBED_NEW: &str = "coil_rt::em_new";
@@ -919,7 +938,7 @@ pub const RUNTIME_TEXTS: &[(&str, &str)] = &[
     ("WRITE_FROM", "write_from: "),
     ("STREAM_FD", "stream_fd: "),
     ("UNSENT", UNSENT_STREAM_PANIC),
-    // What a `#[realtime]` call did (`machine::realtime`).
+    // What a `#[realtime]` call did.
     ("RT_FN", "coil: realtime fn `"),
     ("RT_MADE", "allocated "),
     ("RT_FREED", "freed "),
@@ -955,8 +974,9 @@ pub const RUNTIME_TEXTS: &[(&str, &str)] = &[
     ("EM_CMDLINE", "/proc/self/cmdline"),
     // wasm32-wasip1 (rt.coil's wasi block).
     ("WASI_THREADS", "coil: a wait no other thread can end (no threads on wasm32-wasip1)\n"),
-    ("WASI_FIBERS", "coil: a wait outside a task's own frames (in a generator's body or a `defer`) on the runtime written in Coil for wasm32-wasip1\n"),
+    ("WASI_FIBERS", "coil: no task can go on: one waits in a `defer`, a `drop` or a function C calls, and what it waits for is below it on the wasm stack\n"),
     ("WASI_DOT", "."),
+    ("WASI_DEADLOCK", "task deadlock: every task is waiting on another task"),
     ("COUNT_CHECK", "coil: rc-check: live objects at the program's end with a count of 0 or past its range: "),
     ("NEWLINE_TEXT", "\n"),
     ("LEAK_OF", "coil rc-leaks: "),
@@ -1003,36 +1023,28 @@ pub const RUNTIME_CODE_BODIES: &[&str] = &[
     "coil_rt::st_service",
 ];
 
+/// Bodies the compiler calls when it runs a program's code itself, on the
+/// runtime compiled to WebAssembly (`coil-wasm`'s `coil_rt::Inside`).
+pub const RUNTIME_INSIDE_BODIES: &[&str] = &[
+    "coil_rt::wasi_start",
+    "coil_rt::finish",
+    "coil_rt::new_string",
+    "coil_rt::string_len",
+    "coil_rt::string_bytes",
+    "coil_rt::object_of",
+    "coil_rt::wasi_malloc",
+    "coil_rt::wasi_free",
+    "coil_rt::em_set_heap_limit",
+    "coil_rt::snap_restore_at",
+    "coil_rt::rc",
+];
+
 /// Whether `name` is a body of the embedded `coil_rt` module: native code
 /// compiles each as a plain C function of its own (an entry's under the
 /// entry's symbol), never as a program body.
 pub fn is_runtime_body(name: &str) -> bool {
     name.starts_with("coil_rt::")
 }
-
-/// Coil entries the runtime only ever runs from its build-time object
-/// (`machine/build.rs`): trusted host-side policy no strategy overrides
-/// and no program or archive carries, so they cost a program nothing and
-/// are not part of the archive format.
-pub const BOOTSTRAP_HOOKS: [&str; 17] = [
-    "mem::slab::root_set",
-    "mem::slab::next_threshold",
-    "mem::slab::count_free_slots",
-    "mem::slab::prepare_scan",
-    "mem::slab::filter_free_slots",
-    "mem::slab::prune_nursery_chunks",
-    "mem::slab::release_push",
-    "mem::slab::release_take",
-    "mem::slab::region_chunk",
-    "mem::slab::free_rows",
-    "mem::slab::chunk_register",
-    "mem::slab::slot_owner",
-    "mem::slab::adopt_list",
-    "mem::slab::adoptable",
-    "mem::slab::adoption_counts",
-    "mem::slab::stock_limits",
-    "mem::slab::stock_budget",
-];
 
 macro_rules! slab_names {
     ($($name:ident),*) => {

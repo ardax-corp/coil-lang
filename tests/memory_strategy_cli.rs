@@ -83,7 +83,7 @@ fn none_prints_what_rc_prints() {
     let file = file.as_os_str();
     let rc = ok(coil(&[file]), "rc");
     assert!(rc.contains("open 1\ndrop 1\nopen 2\ndrop 2\ndrops 2\n"), "{rc}");
-    for flags in [&["--memory", "none"][..], &["--memory", "none", "-O0"], &["--memory", "none", "--mir"]] {
+    for flags in [&["--memory", "none"][..], &["--memory", "none", "-O0"], &["--memory", "none", "--engine", "wasm"]] {
         let mut args: Vec<&std::ffi::OsStr> = flags.iter().map(std::ffi::OsStr::new).collect();
         args.push(file);
         assert_eq!(ok(coil(&args), &format!("{flags:?}")), rc, "{flags:?}");
@@ -97,7 +97,7 @@ fn arena_prints_what_rc_prints() {
     assert!(count_ops(&file, &["--memory", "arena"]) > 0, "the arena counts resource objects");
     let file = file.as_os_str();
     let rc = ok(coil(&[file]), "rc");
-    for flags in [&["--memory", "arena"][..], &["--memory", "arena", "-O0"], &["--memory", "arena", "--mir"]] {
+    for flags in [&["--memory", "arena"][..], &["--memory", "arena", "-O0"], &["--memory", "arena", "--engine", "wasm"]] {
         let mut args: Vec<&std::ffi::OsStr> = flags.iter().map(std::ffi::OsStr::new).collect();
         args.push(file);
         assert_eq!(ok(coil(&args), &format!("{flags:?}")), rc, "{flags:?}");
@@ -113,7 +113,7 @@ fn gc_prints_what_rc_prints() {
     assert!(count_ops(&file, &["--memory", "gc"]) > 0, "the tracing collector counts resource objects");
     let file = file.as_os_str();
     let rc = ok(coil(&[file]), "rc");
-    for flags in [&["--memory", "gc"][..], &["--memory", "gc", "-O0"], &["--memory", "gc", "--mir"]] {
+    for flags in [&["--memory", "gc"][..], &["--memory", "gc", "-O0"], &["--memory", "gc", "--engine", "wasm"]] {
         let mut args: Vec<&std::ffi::OsStr> = flags.iter().map(std::ffi::OsStr::new).collect();
         args.push(file);
         assert_eq!(ok(coil(&args), &format!("{flags:?}")), rc, "{flags:?}");
@@ -305,86 +305,6 @@ fn an_archive_carries_the_counting_hooks() {
     }
     let run = Command::new(coil_bin()).arg("run").arg(&archive).output().expect("spawn coil run");
     assert_eq!(ok(run, "run"), source);
-}
-
-/// A program whose arena region reports how many of the heap's region
-/// cursors have a chunk to bump, inside the region and after it.
-const REGION_CURSORS: &str = r#"
-use mem::raw::heap;
-use mem::raw::layout;
-use mem::raw::load64;
-use io::sync::print;
-
-class Node {
-    pub v: int,
-    pub next: Option<Node>,
-}
-
-fn sum(Option<Node> n) -> int {
-    let s = 0;
-    let cur = n;
-    while let Option::Some(x) = cur {
-        s = s + x.v;
-        cur = x.next;
-    }
-    return s;
-}
-
-// Layout 17 is the heap's region cursors, 15 a cursor's size, 12 its next
-// slot.
-fn cursors() -> int {
-    let bumps = load64(heap() + layout(17));
-    let n = 0;
-    for c in 0..32 {
-        if load64(bumps + c * layout(15) + layout(12)) != 0 {
-            n = n + 1;
-        }
-    }
-    return n;
-}
-
-fn main() {
-    let seen = 0;
-    let t = 0;
-    #[memory(Arena)]
-    region {
-        let list: Option<Node> = Option::None;
-        for k in 0..100 {
-            list = Option::Some(new Node(k, list));
-        }
-        t = sum(list);
-        seen = cursors();
-    }
-    let _ = print(t.show() + " " + (seen > 0).show() + " " + cursors().show() + "\n");
-}
-"#;
-
-/// Native code makes an arena region's objects in the region's chunks,
-/// from source and from an archive (which records the region's
-/// allocations in its MIR section, step 4c).
-/// The cursors are the Rust runtime's: the runtime written in Coil makes a
-/// region's objects in its own chunks (`region_slot` in `rt.coil`) and
-/// leaves the heap's cursors spent, so this runs on the Rust side of the JIT
-/// (`COIL_JIT_RUNTIME=rust`).
-#[test]
-fn native_code_bumps_a_regions_objects_into_its_chunks() {
-    let dir = std::env::temp_dir().join(format!("coil-memory-{}-region", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let file = dir.join("region.coil");
-    std::fs::write(&file, REGION_CURSORS).expect("write source");
-    let rust = || {
-        let mut cmd = Command::new(coil_bin());
-        cmd.env("COIL_JIT_RUNTIME", "rust");
-        cmd
-    };
-    let out = ok(coil_in(&mut rust(), &["--allow-memory".as_ref(), file.as_os_str()]), "run");
-    assert_eq!(out.trim(), "4950 true 0");
-    let archive = file.with_extension("ccoil");
-    let compile: [&std::ffi::OsStr; 5] = ["compile".as_ref(), "--allow-memory".as_ref(), file.as_os_str(), "-o".as_ref(), archive.as_os_str()];
-    ok(coil(&compile), "compile");
-    let run = rust().arg("run").arg(&archive).output().expect("spawn coil run");
-    assert_eq!(ok(run, "run").trim(), "4950 true 0");
 }
 
 // The generic example runner deliberately lacks the memory grant.

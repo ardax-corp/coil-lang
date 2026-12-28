@@ -34,8 +34,8 @@ listed under the prove rule below.
 
 `specialize::optimize_mir` (`compiler/src/mir/specialize.rs`) runs these in
 order on each body native code takes (`native_capture`). A generator, a
-debugger's or a coverage build's body keeps its MIR as lowered, and the MIR
-interpreter's reference capture runs no pass. A body with a `defer` takes them
+debugger's or a coverage build's body keeps its MIR as lowered, and the wasm
+engine's reference capture runs no pass. A body with a `defer` takes them
 (#3201).
 
 | Pass | Module | Runs when |
@@ -77,7 +77,7 @@ default). This is what ships, not a textbook pass list.
 | **Opt levels** | `-O0`…`-O3`, `-Os`, `-Og` via CLI / `Pipeline::set_opt_level` | `None ⊂ Basic ⊂ Standard ⊂ Aggressive`. `Size` drops unroll + `sink_return`; `Debug` = HIR constant folding only (no scalar replacement, unroll or inlining). |
 | **CSE** (`mir/cse.rs`) | SSA numbering on MIR: a repeated pure operator / cast, and in one block a repeated field / element / length / pure-call read, reads the first value | Heap reads are killed by a store, an append or a call that may write the heap or resize. Hit: `cse_index_recompute`, `cse_cast_recompute`. |
 | **LICM** (`mir/licm.rs`) | Hoists invariant values out of natural loops; an op that may trap (int arithmetic, an element read, a pure call) moves only where the loop is sure to compute it, behind a copy of the loop test | Hit: `licm_nested_chains`, `licm_lir_pure_call`. |
-| **Tail calls** | A call in return position with a matching ABI is planned as a tail call (`MirFunc::tail_targets`) | The MIR interpreter takes the frame. Native code compiles it as a plain call. Hit: `tail_sibling`. |
+| **Tail calls** | A call in return position with a matching ABI is planned as a tail call (`MirFunc::tail_targets`) | A call of the function itself is a loop; another is a tail call in native code where the ABI allows it. Hit: `tail_sibling`. |
 | **`loop_bounds`** | Proven sites lower to an unchecked `Index` / `StoreIndex`. The checker's `index_facts` sidecar proves them on source; `hir::bounds` proves the shapes inlining and unrolling leave; `mir/licm.rs` hoists `a.len()` | **`<=` / `>=` headers are not length proofs** (COI-85 / COI-98). Unproven, yield, growing-array and resizing-call loops stay checked. |
 | **`loop_unroll`** (`hir/unroll.rs`) | Full unroll of counted loops, trip ≤ 8, after inlining; each copy reads the counter as a literal, then `hir::fold` folds the copies (merging `x = x + a; x = x + b`) | Calls, exits, closures and inner loops that do not unroll themselves refuse; nests flatten over up to 3 rounds; ≤ 512 added nodes per loop. `<=` accepted for **trip count** only, separate from bounds proofs (COI-98). |
 | **`escape_analysis`** | The option gates HIR enum, tuple and readonly-class scalar replacement | Off at `-O0`, `-O1`, `-Og`, and in a debugger build. |
@@ -132,8 +132,8 @@ array may grow, stays checked. Refusals: [limitations](limitations.md).
 
 Aggregate construction is not copy-bound: making the builders one `memcpy`
 measured neutral on `binary_trees` (on the bytecode VM, since deleted). What
-is left is payload layout, not identity: `find_object_by_addr` is a slab probe
-([heap-identity.md](heap-identity.md)), and memory is freed by counts
+is left is payload layout, not identity: `find_object_by_addr` is a look in the
+chunk table, and memory is freed by counts
 ([memory.md](memory.md)).
 
 ### Calls

@@ -251,7 +251,7 @@ fn an_out_of_range_read_after_hidden_user_code_panics() {
     for route in ROUTES {
         for counted_for in [true, false] {
             let src = program(route, counted_for);
-            for mode in [&[][..], &["-O", "0"][..], &["--mir"][..]] {
+            for mode in [&[][..], &["-O", "0"][..], &["--engine", "wasm"][..]] {
                 let (panicked, stderr) = panics_out_of_bounds(&bin, &dir, &src, mode);
                 if !panicked {
                     let shape = if counted_for { "for" } else { "while" };
@@ -303,7 +303,7 @@ fn a_fact_carried_into_a_loop_dies_at_a_call_on_its_back_edge() {
     let dir = std::env::temp_dir().join(format!("coil_bounds_proof_carried_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    for mode in [&[][..], &["-O", "0"][..], &["--mir"][..]] {
+    for mode in [&[][..], &["-O", "0"][..], &["--engine", "wasm"][..]] {
         let (panicked, stderr) = panics_out_of_bounds(&bin, &dir, CARRIED, mode);
         assert!(panicked, "{mode:?}: no out-of-bounds panic on the second trip; stderr: {stderr}");
     }

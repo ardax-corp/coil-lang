@@ -2,8 +2,7 @@
 // `ffi_buffers`; a `use ffi::types::Float32Buf` imports from here
 // (`macros::forward_thread_uses`). Its elements are C `float`s, four bytes
 // each, little-endian (the byte order of every target coil builds for),
-// stored with the `prelude::ffi` float-bit natives
-// (`machine/src/float_bits.rs`).
+// stored with the `prelude::ffi` float-bit natives.
 use prelude::ffi::{f32_bits, f32_from_bits};
 
 /// A buffer of 32-bit C `float`s that C reads and writes as a `float *`.

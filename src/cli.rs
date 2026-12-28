@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use coil_args::{
+use coil_args::{RunEngine, 
     CompileProfileFlags, DebugLevelFlags, EntryFlag, HostGrantFlags, LogFlags, RunFlags,
     OptLevelFlags, RootFlags, expand_o_shorts, merge_entry,
 };
-use compiler::{BuildProfile, DebugLevel, EarlyFree, HostGrants, OptLevel};
+use compiler::{BuildProfile, DebugLevel, HostGrants, OptLevel};
 use coil_args::completion::Shell;
 use crate::package_app::{FfiNative, LinkInputs, parse_ffi_native, parse_static_link};
 
@@ -102,12 +102,12 @@ pub(crate) struct CliArgs {
     pub contracts: Option<compiler::ContractLevel>,
     /// `--fold-calls on|off`; `None` keeps the pipeline default.
     pub fold_calls: Option<bool>,
-    /// `--early-free on|off|check`; `None` follows the opt level.
-    pub early_free: Option<EarlyFree>,
+    /// `--early-free on|off`; `None` follows the opt level.
+    pub early_free: Option<bool>,
     /// `--cow-report`: copies per source line at exit.
     pub cow_report: bool,
-    /// `--mir`: `coil FILE` and `coil run` run on the MIR interpreter.
-    pub mir: bool,
+    /// `--engine`: what `coil FILE` and `coil run` run the program on.
+    pub engine: RunEngine,
     /// `--auto-par on|off`; `None` keeps the pipeline default.
     pub auto_par: Option<bool>,
     /// `--memory NAME`; `None` counts.
@@ -278,9 +278,8 @@ enum RawCommand {
         /// Runner template (default: `coil-embed` beside this binary)
         #[arg(long, value_name = "PATH")]
         runner: Option<PathBuf>,
-        /// With `--target wasm32-unknown-emscripten`: the runner with threads
-        /// (web workers), from the kit's `coil-embed-threads.wasm`. Its page
-        /// must be served cross-origin isolated. For WASI hosts the target
+        /// With `--target wasm32-unknown-emscripten`: threads as web
+        /// workers. The page must be served cross-origin isolated. For WASI hosts the target
         /// is `wasm32-wasip1-threads`
         #[arg(long)]
         threads: bool,
@@ -293,13 +292,10 @@ enum RawCommand {
         check_native: bool,
         /// Append the compiled program to the `coil-embed` runner, which
         /// maps it at start, instead of linking an executable (the default
-        /// links one with `cc`); with `--target wasm32-wasip1`, leave every
-        /// body on the interpreter
+        /// links one with `cc`)
         #[arg(long)]
         no_aot: bool,
-        /// For `--target wasm32-wasip1`: `coil` makes a module of compiled
-        /// code alone, on the runtime written in Coil, in place of the wasm
-        /// runner. Every other package is on that runtime anyway
+        /// `coil`, the only runtime: every package is on it without this
         #[arg(long, value_name = "RUNTIME", value_parser = parse_runtime)]
         runtime: Option<CoilRuntime>,
         /// What to write: `exe` (default) an executable, `obj` a relocatable
@@ -332,10 +328,9 @@ enum RawCommand {
         target_cpu: common::TargetCpu,
         /// The target triple to build for (`coil targets` lists them), or
         /// `host` (default). Another target links with lld and that target's
-        /// kit; `wasm32-wasip1` is one `.wasm` that runs the program on the
-        /// MIR interpreter under a WASI host. A path to a `target.toml`, or
-        /// the name of one in a kit directory, describes a target coil does
-        /// not list (`--emit obj` and `--emit lib` only)
+        /// kit; `wasm32-wasip1` is one `.wasm` for any WASI host. A path to a
+        /// `target.toml`, or the name of one in a kit directory, describes a
+        /// target coil does not list (`--emit obj` and `--emit lib` only)
         #[arg(long, value_name = "TRIPLE", default_value = "host")]
         target: crate::target::Target,
         /// Entry `.coil` file
@@ -537,7 +532,7 @@ fn parse_coil_args(args: &[String]) -> Result<CliArgs, String> {
             fold_calls: None,
             early_free: None,
             cow_report: false,
-            mir: false,
+            engine: RunEngine::default(),
             auto_par: None,
             memory: None,
             opt_stats: false,
@@ -609,7 +604,7 @@ fn cli_from(
         fold_calls: opt.fold_calls,
         early_free: opt.early_free,
         cow_report: false,
-        mir: false,
+        engine: RunEngine::default(),
         auto_par: opt.auto_par,
         memory: opt.memory,
         opt_stats: profile.opt_stats,
@@ -636,13 +631,6 @@ fn require_hy_entry(filename: &str) -> Result<(), String> {
     }
 }
 
-/// `COIL_JIT_RUNTIME=rust`: the tests of the native JIT of the in-process
-/// engines (`coil test --engine native`) run `coil FILE` on it.
-#[cfg(not(target_family = "wasm"))]
-pub(crate) fn rust_runtime_by_env() -> bool {
-    std::env::var_os("COIL_JIT_RUNTIME").is_some_and(|v| v == "rust")
-}
-
 /// `coil package --runtime coil`, the one runtime there is.
 #[derive(Debug, Clone, Copy)]
 struct CoilRuntime;
@@ -660,7 +648,7 @@ impl RawCli {
         self.log.is_set()
             || self.opt.is_set()
             || self.run.cow_report
-            || self.run.mir
+            || self.run.engine.is_some()
             || self.debug.is_set()
             || self.profile.is_set()
             || self.include_tests
@@ -683,13 +671,13 @@ impl RawCli {
                 if is_reserved(&filename) {
                     return Err("missing input file (pass a .coil file or `--entry`)".into());
                 }
-                // `--mir` is the raw reference unless a profile or `-O`
-                // says otherwise.
-                let mir_level = (self.run.mir && !self.opt.is_set()).then_some(OptLevel::None);
+                // `--engine wasm` is the raw reference unless a profile or
+                // `-O` says otherwise.
+                let raw = (self.run.engine == Some(RunEngine::Wasm) && !self.opt.is_set()).then_some(OptLevel::None);
                 let cli = CliArgs {
                     debug_level: self.opt.debug_level_or(self.debug.level(), BuildProfile::Dev),
                     cow_report: self.run.cow_report,
-                    mir: self.run.mir,
+                    engine: self.run.engine.unwrap_or_default(),
                     ..cli_from(
                         Command::BuildAndRun { filename },
                         self.log,
@@ -701,7 +689,7 @@ impl RawCli {
                         take_roots(self.roots)?,
                     )
                 };
-                CliArgs { opt_level: mir_level.unwrap_or(cli.opt_level), ..cli }
+                CliArgs { opt_level: raw.unwrap_or(cli.opt_level), ..cli }
             }
             Some(RawCommand::Targets { json, build_id, write_runtime }) => cli_from(
                 Command::Targets { json, build_id, write_runtime },
@@ -841,7 +829,7 @@ impl RawCli {
                 archive,
             }) => CliArgs {
                 cow_report: run.cow_report,
-                mir: run.mir,
+                engine: run.engine.unwrap_or_default(),
                 test,
                 build_cache: !no_build_cache,
                 ..cli_from(
@@ -870,7 +858,7 @@ impl RawCli {
                 ffi_native,
                 check_native,
                 no_aot,
-                runtime,
+                runtime: _,
                 emit,
                 link_static,
                 link_arg,
@@ -896,39 +884,22 @@ impl RawCli {
                         crate::package_app::Emit::Shared => target.shared_lib_filename(stem),
                     }
                 });
-                if target.os == crate::target::Os::Emscripten && runtime.is_some() {
-                    return Err("`--runtime coil` builds a WASI module; for wasm32-unknown-emscripten leave it out to package the wasm runner".into());
-                }
-                if wasm && runtime.is_some() && (no_aot || runner.is_some()) {
-                    return Err("`--runtime` cannot be used with `--no-aot` or `--runner` for a wasm target: they package the wasm runner".into());
-                }
                 let aot = !no_aot && runner.is_none();
                 // A target file's `cpu`, unless `--target-cpu` names one.
                 let target_cpu = match target.custom.and_then(|c| c.target_cpu()) {
                     Some(cpu) if target_cpu == common::TargetCpu::Baseline => cpu,
                     _ => target_cpu,
                 };
-                let runner = if threads {
-                    if target.os != crate::target::Os::Emscripten {
-                        return Err(format!("`--threads` is for `--target {}`; for WASI hosts with threads the target is `wasm32-wasip1-threads`", crate::package_wasm::EMSCRIPTEN));
-                    }
-                    if runtime.is_some() {
-                        return Err("`--threads` packages the wasm runner: leave out `--runtime`".into());
-                    }
-                    Some(match runner {
-                        Some(r) => r,
-                        None => crate::package_wasm::find_threads_runner()?,
-                    })
-                } else {
-                    runner
-                };
+                if threads && target.os != crate::target::Os::Emscripten {
+                    return Err("`--threads` is for `--target wasm32-unknown-emscripten`; for WASI hosts with threads the target is `wasm32-wasip1-threads`".to_string());
+                }
                 let mut cli = CliArgs {
                     debug_level: opt.debug_level_or(debug.level(), BuildProfile::Release),
                     ..cli_from(
                         Command::Package {
                             filename,
                             output: out,
-                            link: LinkInputs { aot, no_aot, wasm_coil: wasm && runtime.is_some(), emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, target },
+                            link: LinkInputs { aot, threads, emit, statics: link_static, shared: Vec::new(), args: link_arg, strip: strip_symbols, target_cpu, target },
                             runner,
                             natives: ffi_native,
                             check_native,
@@ -1677,10 +1648,10 @@ mod tests {
         // A flag beside the profile wins.
         let cli = parse_args(&args(&["--release", "--contracts", "all", "-g2", "a.coil"])).unwrap();
         assert_eq!((cli.contracts, cli.debug_level), (Some(ContractLevel::All), Some(DebugLevel::Full)));
-        // `--mir` keeps raw MIR unless a profile is named.
-        let cli = parse_args(&args(&["--mir", "a.coil"])).unwrap();
+        // `--engine wasm` runs raw MIR unless a profile is named.
+        let cli = parse_args(&args(&["--engine", "wasm", "a.coil"])).unwrap();
         assert_eq!(cli.opt_level, OptLevel::None);
-        let cli = parse_args(&args(&["--mir", "--release", "a.coil"])).unwrap();
+        let cli = parse_args(&args(&["--engine", "wasm", "--release", "a.coil"])).unwrap();
         assert_eq!(cli.opt_level, OptLevel::Standard);
         // A profile and a raw level, or two profiles, conflict.
         assert!(parse_args(&args(&["--release", "-O0", "a.coil"])).is_err());

@@ -44,8 +44,7 @@ instance comes first, and the operator calls its thunk once per element
 A dictionary made only of method pointers (and such dictionaries) is built
 once, on first use, into a synthetic static `__dict$N` (one per distinct
 dictionary) and loaded after that: load, compare with 0, build and store.
-It is built lazily because a worker can start with zeroed statics
-(`machine/src/worker.rs`).
+It is built lazily because a worker can start with zeroed statics.
 
 `intern_dict_ops` (`codegen/emit_hir_mir.rs`) replaces each maximal ground
 `Tuple` subtree with `HirDictOp::Interned`, and `interned_dict`
@@ -137,7 +136,7 @@ their own layout and bounds resolve statically.
   lower natively yet: a bound's operator (`<` in `insertion_range` at
   `(int, int)`, E0801 `operator`) and a bound method call on the class's
   parameter (`k.hash()` in `HashMap<(int, int), V>::insert`, E0801
-  `callee-trait`) are refused, though the MIR interpreter runs both; at a
+  `callee-trait`) are refused; at a
   tuple the clone is still a thunk.
 
 Tests: `namespace::foreign_option_result_method_clone_compiles_from_its_body`,
@@ -209,7 +208,7 @@ took 1.7 s and 346 MB to compile (without the counts, forever).
 2026-10-17, on the bytecode VM (since deleted), one run each,
 `--auto-par off`, `vm_profile` builds (counting
 allocations slows both): `d1688ee` (before #1416) vs the branch with all of
-the above. Managed allocations from `machine::alloc_count`.
+the above. Managed allocations counted by the runtime of the time.
 
 | bench | before | after |
 |---|---:|---:|

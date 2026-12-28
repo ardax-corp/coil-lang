@@ -16,9 +16,8 @@ check() {
 check rc builtin $'sum 8128\nheap bytes reclaimed'
 check arena builtin $'sum 8128\nheap bytes still charged'
 if [[ ${1:-} == --builtin-only ]]; then exit 0; fi
-for engine in native mir; do
-    args=(--allow-memory)
-    if [[ $engine == mir ]]; then args+=(--mir); fi
+for engine in native wasm; do
+    args=(--allow-memory --engine "$engine")
     check bump custom $'sum 16129\nreleased slots available\nsecond list advanced cursor' "${args[@]}"
     check recycle custom $'sum 16129\nreleased slots available\nsecond list reused slots' "${args[@]}"
 done

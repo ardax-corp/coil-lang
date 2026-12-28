@@ -4,13 +4,14 @@ mod protocol;
 
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 use compiler::HostGrants;
-use machine::StopReason;
 use reporting::ReportConfig;
 use serde_json::{Value, json};
 
+use crate::capture::{Capture, Stream};
+use crate::control::StopReason;
+use crate::debugger::DebugTask;
 use crate::session::DebugSession;
 
 use protocol::{Message, read_message, write_message};
@@ -19,7 +20,7 @@ const THREAD_ID: i64 = 1;
 
 /// DAP thread id of a task: the running task is [`THREAD_ID`] (the thread
 /// that stops); others are `1000 + task id`.
-fn task_thread_id(task: &machine::DebugTask) -> i64 {
+fn task_thread_id(task: &DebugTask) -> i64 {
     if matches!(task.state.as_str(), "running") {
         THREAD_ID
     } else {
@@ -37,16 +38,16 @@ struct DapServer {
     /// The program panicked and is stopped for inspection; the next resume
     /// ends the session.
     panic_stopped: bool,
-    /// Captures inferior stdout so it does not corrupt the DAP stdio stream.
-    print_buf: Arc<Mutex<Vec<u8>>>,
+    /// The program's standard output and, once it is compiled, its standard
+    /// error: neither goes into the protocol's stream.
+    out: Capture,
+    err: Option<Capture>,
     extra_roots: Vec<PathBuf>,
     grants: HostGrants,
 }
 
 impl DapServer {
-    fn new(extra_roots: Vec<PathBuf>, grants: HostGrants) -> Self {
-        let print_buf = Arc::new(Mutex::new(Vec::new()));
-        machine::io::set_shared_print_redirect(Some(Arc::clone(&print_buf)));
+    fn new(extra_roots: Vec<PathBuf>, grants: HostGrants, out: Capture) -> Self {
         Self {
             seq: 1,
             session: None,
@@ -55,7 +56,8 @@ impl DapServer {
             pending_start: false,
             exited: false,
             panic_stopped: false,
-            print_buf,
+            out,
+            err: None,
             extra_roots,
             grants,
         }
@@ -159,8 +161,8 @@ impl DapServer {
                     self.extra_roots.clone(),
                     memory,
                 ) {
-                    Ok(mut session) => {
-                        session.set_print_capture(Arc::clone(&self.print_buf));
+                    Ok(session) => {
+                        self.err = Some(Capture::new(Stream::Err)?);
                         self.session = Some(session);
                     }
                     Err(()) => {
@@ -441,25 +443,14 @@ impl DapServer {
     }
 
     fn flush_captured_output<W: Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        let bytes = {
-            let mut guard = self
-                .print_buf
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if guard.is_empty() {
-                return Ok(());
+        let err = self.err.as_mut().map(Capture::take).unwrap_or_default();
+        for (category, bytes) in [("stdout", self.out.take()), ("stderr", err)] {
+            if !bytes.is_empty() {
+                let text = String::from_utf8_lossy(&bytes);
+                self.send_event(writer, "output", Some(json!({ "category": category, "output": text })))?;
             }
-            std::mem::take(&mut *guard)
-        };
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        self.send_event(
-            writer,
-            "output",
-            Some(json!({
-                "category": "stdout",
-                "output": text,
-            })),
-        )
+        }
+        Ok(())
     }
 
     fn start_or_stop_on_entry<W: Write>(&mut self, writer: &mut W) -> io::Result<()> {
@@ -627,9 +618,11 @@ fn resolve_program_path(program: &str, cwd: Option<&Path>) -> PathBuf {
 /// Run the DAP adapter on stdio until disconnect/terminate.
 pub fn run_dap_server(extra_roots: Vec<PathBuf>, grants: HostGrants) -> io::Result<()> {
     let stdin = io::stdin();
-    let mut stdout = io::stdout();
+    // The program writes to this process's own.
+    let out = Capture::new(Stream::Out)?;
+    let mut stdout = out.before()?;
     let mut reader = BufReader::new(stdin.lock());
-    let mut server = DapServer::new(extra_roots, grants);
+    let mut server = DapServer::new(extra_roots, grants, out);
 
     while let Some(msg) = read_message(&mut reader)? {
         if msg.msg_type == "request" {

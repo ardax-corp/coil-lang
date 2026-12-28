@@ -9,7 +9,7 @@ pub mod completion;
 use std::path::PathBuf;
 
 use clap::{ArgMatches, Args, Command, FromArgMatches};
-use compiler::{BuildProfile, ComptimeGrants, ComptimeLimits, ContractLevel, DebugLevel, EarlyFree, HostGrants, OptLevel, Scoped};
+use compiler::{BuildProfile, ComptimeGrants, ComptimeLimits, ContractLevel, DebugLevel, HostGrants, OptLevel, Scoped};
 
 /// SARIF / LSP diagnostic stream (commands that report through the compiler).
 #[derive(Args, Clone, Debug, Default)]
@@ -54,11 +54,9 @@ pub struct OptLevelFlags {
     /// (default) or off
     #[arg(long, value_name = "on|off", value_parser = parse_fold_calls, action = clap::ArgAction::Set)]
     pub fold_calls: Option<bool>,
-    /// Free objects the compiler proves dead: on (default), off, or check
-    /// (compile the frees; a run frees nothing and aborts if a freed
-    /// object was still in use)
-    #[arg(long, value_name = "on|off|check", value_parser = EarlyFree::parse, action = clap::ArgAction::Set)]
-    pub early_free: Option<EarlyFree>,
+    /// Free objects the compiler proves dead: on (default) or off
+    #[arg(long, value_name = "on|off", value_parser = parse_early_free, action = clap::ArgAction::Set)]
+    pub early_free: Option<bool>,
     /// Automatic fork-join of pure recursive calls and counted loops: on
     /// (default) or off
     #[arg(long, value_name = "on|off", value_parser = parse_auto_par, action = clap::ArgAction::Set)]
@@ -131,9 +129,43 @@ pub struct RunFlags {
     /// At exit, print how many copy-on-write copies each source line made
     #[arg(long)]
     pub cow_report: bool,
-    /// Run on the MIR interpreter instead of native code
-    #[arg(long)]
-    pub mir: bool,
+    /// Run native code, or WebAssembly in `coil`'s own engine
+    #[arg(long, value_name = "native|wasm", value_parser = RunEngine::parse)]
+    pub engine: Option<RunEngine>,
+}
+
+/// What `coil FILE` and `coil run` run a program on (`--engine`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunEngine {
+    Native,
+    /// The module `coil package --target wasm32-wasip1` writes
+    /// (`coil_host::engine`). All that `coil` built for wasm has.
+    Wasm,
+}
+
+impl Default for RunEngine {
+    fn default() -> Self {
+        if cfg!(target_family = "wasm") { Self::Wasm } else { Self::Native }
+    }
+}
+
+impl RunEngine {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "native" if cfg!(target_family = "wasm") => Err("this build of coil has no `--engine native`".to_string()),
+            "native" => Ok(Self::Native),
+            "wasm" => Ok(Self::Wasm),
+            _ => Err(format!("invalid --engine `{text}` (expected native|wasm)")),
+        }
+    }
+}
+
+fn parse_early_free(s: &str) -> Result<bool, String> {
+    match s {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("invalid --early-free `{s}` (expected on|off)")),
+    }
 }
 
 fn parse_fold_calls(s: &str) -> Result<bool, String> {

@@ -1,4 +1,4 @@
-// `VLoop` bodies run up to 64 lanes per block (`machine::vm::VloopWide`)
+// `VLoop` bodies run up to 64 lanes per block
 // and the loop's last lanes, a block cut short (archive 6.16). Maps,
 // map-pushes and sums over lengths around the 8- and 64-lane edges match
 // the scalar loop, and a block that panics stores what the scalar loop

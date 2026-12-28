@@ -376,7 +376,7 @@ impl Access {
         let bytes = (64..=160).contains(&block.insts.len());
         let (x, y, store) = if bytes {
             let result = Pattern::new(f).bytes(&block.insts, *lo, *hi)?;
-            if ty_of(f, result.0) != MirTy::I64 || (result.2 && !array_slots().inline_view) {
+            if ty_of(f, result.0) != MirTy::I64 {
                 return None;
             }
             result
@@ -543,7 +543,7 @@ impl Lower<'_> {
             // bytes_store_guard, derive the writable pointer from the array.
             let ptr = if store {
                 let a = self.get(f, *array);
-                self.b.ins().load(types::I64, MemFlagsData::trusted(), a, array_slots().bytes_ptr_at as i32)
+                self.b.ins().load(types::I64, MemFlagsData::trusted(), a, ARRAY_SLOTS.bytes_ptr_at as i32)
             } else {
                 self.b.use_var(view.ptr)
             };

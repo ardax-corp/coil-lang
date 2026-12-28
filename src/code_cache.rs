@@ -4,7 +4,7 @@
 //! `docs/internals/native.md`, "Code cache"). The bytes are
 //! `coil_native`'s code images.
 //!
-//! An entry's name is a sha256 of the MIR section, the compiler build, this
+//! An entry's name is a sha256 of the archive, the compiler build, this
 //! host's target and CPU features, and every `COIL_*` variable, so a hit is
 //! exactly the code a compile would make here. Entries are written to a
 //! temporary file and renamed, so a concurrent run sees a whole entry or none.
@@ -38,32 +38,19 @@ pub fn dir() -> Option<PathBuf> {
     Some(user_cache_root()?.join("code"))
 }
 
-/// The key of the code for `section`, a program's MIR section.
-pub fn key(section: &[u8]) -> Option<String> {
-    key_of(b"", section)
-}
-
-/// The key of the module that runs the archive `archive` on the runtime
-/// written in Coil, in this process: the runtime's source
-/// is part of the compiler build, the memory strategy and its hooks part of
-/// the archive.
-pub fn coil_key(archive: &[u8]) -> Option<String> {
-    key_of(b"coil-runtime", archive)
-}
-
-fn key_of(kind: &[u8], section: &[u8]) -> Option<String> {
+/// The key of the module that runs the archive `archive`: the runtime's
+/// source is part of the compiler build, the memory strategy and its hooks
+/// part of the archive.
+pub fn key(archive: &[u8]) -> Option<String> {
     let mut h = Sha256::new();
     let mut part = |bytes: &[u8]| {
         h.update((bytes.len() as u64).to_le_bytes());
         h.update(bytes);
     };
     part(&FORMAT.to_le_bytes());
-    if !kind.is_empty() {
-        part(kind);
-    }
     part(coil_build_id::BUILD_ID.as_bytes());
     part(coil_native::image_fingerprint().ok()?.as_bytes());
-    part(section);
+    part(archive);
     let mut vars: Vec<(String, String)> = std::env::vars().filter(|(k, _)| k.starts_with("COIL_")).collect();
     vars.sort();
     for (k, v) in vars {

@@ -41,7 +41,8 @@ pub struct TargetFacts {
     pub arch: String,
     /// `unix`, `windows` or `wasm`.
     pub family: String,
-    /// The C environment: `gnu`, `musl`, `msvc`, or `""`.
+    /// The C environment: `gnu`, `musl`, `msvc`, or `""`; `threads` for
+    /// wasm32-wasip1-threads.
     pub env: String,
     pub pointer_width: i64,
     /// `little` or `big`.
@@ -127,9 +128,9 @@ impl TargetFacts {
         } else {
             "platform"
         };
-        let env = ["musl", "gnu", "msvc"]
+        let env = ["musl", "gnu", "msvc", "threads"]
             .into_iter()
-            .find(|e| parts.last().is_some_and(|p| p.starts_with(e)) && parts.len() > 3)
+            .find(|e| parts.last().is_some_and(|p| p.starts_with(e)) && (parts.len() > 3 || *e == "threads"))
             .unwrap_or("");
         let pointer_width = if arch.starts_with("wasm32") || arch.starts_with("i686") || arch.starts_with("arm") && !arch.starts_with("arm64") {
             32

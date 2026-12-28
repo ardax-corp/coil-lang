@@ -10,11 +10,10 @@ path = "src/main.rs"
 [dependencies]
 coil-build-id = { path = "../coil-build-id" }
 comptime = { path = "../comptime" }
-coil-mir-interp = { path = "../coil-mir-interp" }
-# Cranelift call stubs for the program's extern calls (`install_call_stubs`).
+coil-cli = { path = "../coil-cli", default-features = false }
+coil-host = { path = "../coil-host" }
 coil-native = { path = "../coil-native" }
 common = { path = "../common" }
-machine = { path = "../machine", default-features = false }
 compiler = { path = "../compiler", default-features = false, features = ["dissect"] }
 reporting = { path = "../reporting" }
 coil-args = { path = "../coil-args" }

@@ -11,46 +11,15 @@ use std::collections::HashMap;
 use compiler::native_mir::{
     AllocCall, BlockId, Label, MirAllocKind, MirBinOp, MirCastKind, MirCmpOp, MirConst, MirFunc, MirInst, MirTy, MirUnaryOp, Terminator, ValueId, alloc_call, is_generator, is_tail_call_inst, ty_of, word_kind,
 };
-use machine::native::{NO_SITE, NOT_AN_ENUM, NativeSite, TRAP_HELPER, TRAP_OVERFLOW};
+use common::rt_layout::{NO_SITE, NOT_AN_ENUM, NativeSite, TRAP_HELPER, TRAP_OVERFLOW};
 
 use crate::cfg::{self, Cfg};
 use crate::enc::{self, Code};
-use crate::module::FuncType;
+use crate::enc::FuncType;
 use crate::roots;
 
 mod lanes;
 mod maps;
-
-pub const POLL_CHAIN: &str = "coil_wasi_poll_chain_v1";
-pub const WIDE_SPILL: &str = "coil_wasi_wide_spill_v1";
-pub const CALL_MIR_EMPTY: &str = "coil_wasi_call_mir_empty_v1";
-pub const CALL_MIR_ARGS: &str = "coil_wasi_call_mir_v2";
-pub const MIR_ENTER_ARGS: &str = "coil_wasi_mir_enter_v2";
-pub const MIR_ENTER: &str = "coil_wasi_mir_enter_v1";
-pub const MIR_COLLECT: &str = "coil_wasi_mir_collect_v1";
-pub const MIR_CANCEL: &str = "coil_wasi_mir_cancel_v1";
-pub const CALL_MIR: &str = "coil_wasi_call_mir_v1";
-pub const APPLY: &str = "coil_wasi_apply_v1";
-pub const ROOTS_ENTER: &str = "coil_wasi_roots_enter_v1";
-pub const ROOTS_LEAVE: &str = "coil_wasi_roots_leave_v1";
-pub const ACTIVE_CHAIN: &str = "coil_wasi_collect_chain_v2";
-pub const COLLECT_CHAIN: &str = "coil_wasi_collect_chain_v1";
-
-#[derive(Clone, Copy)]
-pub struct Chain {
-    pub apply: Option<u32>,
-    pub mixed_apply: bool,
-    pub wide: Option<u32>,
-    pub enter: u32,
-    pub leave: u32,
-    pub collect: u32,
-    pub active_chain: bool,
-    pub poll: Option<u32>,
-    pub mixed: Option<u32>,
-    pub empty: Option<u32>,
-    pub arrays: Option<(u32, u32)>,
-    pub reverse: Option<(u32, u32, u32)>,
-}
 
 fn positions(f: &MirFunc) -> Vec<usize> {
     let max_id = f.blocks.iter().map(|b| b.id.0 as usize + 1).max().unwrap_or(0);
@@ -61,27 +30,11 @@ fn positions(f: &MirFunc) -> Vec<usize> {
     pos_of
 }
 
-pub fn has_loop(f: &MirFunc) -> bool {
-    cfg::analyze(f, &positions(f), &[]).is_ok_and(|cfg| cfg.loop_header.contains(&true))
-}
-
-pub fn explicit_collect(f: &MirFunc) -> bool {
-    let id = common::host_native_id(common::GC_COLLECT_NATIVE);
-    f.blocks.iter().flat_map(|b| &b.insts).any(|op| matches!(op,
-        MirInst::HostInvoke { native_id, args, dest_hi: None, .. }
-            if args.is_empty() && Some(usize::from(*native_id)) == id))
-}
-
-pub const COLLECT_PAIR: &str = "coil_wasi_collect_pair_v1";
-pub const OFFER_DELEGATE: &str = "coil_wasi_offer_delegate_v1";
-pub const OFFER_PARK: &str = "coil_wasi_offer_park_v1";
-pub const POLL_MAIN: &str = "coil_wasi_poll_main_v1";
-pub const COLLECT_MAIN: &str = "coil_wasi_collect_main_v1";
 pub const WIDE_INDEX: &str = "coil_native_lane_index_wide";
 pub const WIDE_STORE: &str = "coil_native_lane_store_wide";
 pub const WIDE_PUSH: &str = "coil_native_lane_push_wide";
 
-/// The runner's helpers a body may call, by name, with their wasm types.
+/// The runtime's helpers a body may call, by name, with their wasm types.
 pub const HELPERS: &[(&str, &[u8], &[u8])] = {
     use enc::{F64 as F, I32 as P, I64 as W};
     &[
@@ -146,6 +99,9 @@ pub const HELPERS: &[(&str, &[u8], &[u8])] = {
 /// Views a body drops one by one after a call ([`Lower::drop_views`]).
 const FEW_VIEWS: usize = 4;
 
+/// Image words `coil_native_inline_image` writes at most.
+const IMAGE_WORDS: usize = 8;
+
 /// The most code one body may have: V8 refuses a function of more than
 /// 7,654,321 bytes.
 const MAX_BODY_BYTES: usize = 6_000_000;
@@ -154,19 +110,12 @@ const MAX_BODY_BYTES: usize = 6_000_000;
 pub struct Env {
     /// Only built-in policies can use WASM's hard-coded nursery bump.
     pub custom_strategy: bool,
-    /// Packaged program's main entry and optional runner helper.
-    pub collect_main: Option<(u32, u32)>,
-    pub offer_park: Option<u32>,
-    pub offer_delegate: Option<u32>,
-    pub poll_main: Option<u32>,
-    /// Total word count and optional runner helper for one direct caller.
-    pub collect_pair: Option<(usize, u32)>,
-    pub chain: Option<Chain>,
     pub helpers: HashMap<&'static str, u32>,
-    /// The module runs on the runtime written in Coil
-    /// (`crate::coil_rt`): no interpreter to fall back on and no parking,
-    /// and an entry takes its context and words as `i64`s.
-    pub coil_rt: bool,
+    /// The module runs threads on a shared memory.
+    pub threads: bool,
+    /// The heap has a limit, which a loop looks at (`coil_rt::under_cap`):
+    /// a call's return and a release do anyway.
+    pub capped: bool,
     /// The program's objects are the tracing collector's (`MarkSweep` on
     /// the runtime written in Coil): each body keeps the words an object
     /// may be in a frame on the shadow stack ([`crate::roots`]).
@@ -175,6 +124,9 @@ pub struct Env {
     pub used: std::cell::RefCell<std::collections::BTreeSet<String>>,
     /// The host natives the code calls through `coil_native_host`.
     pub hosts: std::cell::RefCell<std::collections::BTreeSet<u16>>,
+    /// The function that makes an extern call of each C signature
+    /// ([`extern_key`]), on the runtime written in Coil (`crate::externs`).
+    pub externs: HashMap<compiler::native_mir::MirExternSig, u32>,
     pub ctx_bail: u32,
     pub ctx_ret_hi: u32,
     pub ctx_gc_due: u32,
@@ -207,20 +159,99 @@ pub struct Env {
     /// kind byte, a string's kind, its hash word and that word's
     /// `HASH_SET` bit.
     pub string: [u32; 4],
-    /// The host natives called straight, by id: their function indices
-    /// (`crate::direct_natives`).
-    pub direct: HashMap<u16, u32>,
     /// The module's `fold_mul` ([`fold_mul_body`]).
     pub fold_mul: u32,
-    /// The runner's `machine::native::WASM32_LAYOUT`.
-    pub layout: [u32; machine::native::WASM_LAYOUT_LEN],
+    /// Where arrays and products keep their parts ([`lay`]).
+    pub layout: [u32; 19],
     pub depth: u32,
     pub sp: u32,
-    /// Where the code table's data is in memory (`crate::TABLE_DATA`).
+    /// Where the constant data compiled code reads is in memory.
+    pub data_at: u32,
+}
+
+/// Where a module's own functions and globals are.
+pub struct Globals {
+    pub custom_strategy: bool,
+    pub fold_mul: u32,
+    pub depth: u32,
+    pub sp: u32,
     pub data_at: u32,
 }
 
 impl Env {
+    /// The code of a program whose helpers are `helpers`, on the layout
+    /// every target has ([`common::rt_layout`]).
+    pub fn new(helpers: HashMap<&'static str, u32>, g: Globals) -> Self {
+        use common::rt_layout::*;
+        let (a, p) = (ARRAY_SLOTS, PRODUCT_SLOTS);
+        Self {
+            custom_strategy: g.custom_strategy,
+            threads: false,
+            capped: false,
+            traces: false,
+            used: Default::default(),
+            hosts: Default::default(),
+            externs: Default::default(),
+            hash_seed: NATIVE_CTX_HASH_SEED as u32,
+            string: [HEADER_KIND_OFFSET as u32, u32::from(KIND_STRING), STRING_SLOTS.hash_at, STRING_SLOTS.hash_set.trailing_zeros()],
+            fold_mul: g.fold_mul,
+            helpers,
+            ctx_bail: NATIVE_CTX_BAIL as u32,
+            ctx_ret_hi: NATIVE_CTX_RET_HI as u32,
+            ctx_gc_due: NATIVE_CTX_GC_DUE as u32,
+            ctx_statics: NATIVE_CTX_STATICS as u32,
+            ctx_statics_len: NATIVE_CTX_STATICS_LEN as u32,
+            ctx_heap: NATIVE_CTX_HEAP as u32,
+            heap_lo: HEAP_SLAB_LO_OFFSET as u32,
+            heap_hi: HEAP_SLAB_HI_OFFSET as u32,
+            header_count: HEADER_COUNT_OFFSET as u32,
+            unit_enums: HEAP_UNIT_ENUMS_OFFSET as u32,
+            header_flags: HEADER_FLAGS_OFFSET as u32,
+            alloc: [
+                NATIVE_CTX_ALLOC_COUNTS,
+                NATIVE_CTX_ALLOC_BUMPS,
+                COUNTS_INLINE_GATE,
+                COUNTS_FIN_WORDS,
+                COUNTS_FIN_LEN,
+                COUNTS_ALLOC_BYTES,
+                COUNTS_LIVE_COUNT,
+                BUMP_NEXT,
+                BUMP_END,
+                BUMP_FREE,
+                BUMP_FREE_LINK,
+                BUMP_BYTES,
+            ]
+            .map(|at| at as u32),
+            park: [NATIVE_CTX_PARK, NATIVE_CTX_PARKED, NATIVE_CTX_RESUME, NATIVE_CTX_RESUME_WORD, NATIVE_CTX_RESUME_HOW, NATIVE_CTX_GEN_HOMES, NATIVE_CTX_GEN_MASK].map(|at| at as u32),
+            ctx_calls: NATIVE_CTX_CALLS as u32,
+            ctx_yield_more: NATIVE_CTX_YIELD_MORE as u32,
+            layout: [
+                a.kind_at,
+                u32::from(a.kind),
+                a.data_at,
+                u32::from(a.words_tag),
+                a.ptr_at,
+                a.len_at,
+                a.cap_at,
+                a.refs_at,
+                p.kind_at,
+                u32::from(p.kind),
+                u32::from(p.enum_kind),
+                p.enum_tag_at,
+                p.storage_at,
+                u32::from(p.inline_tag),
+                p.inline_len_at,
+                p.inline_slots_at,
+                u32::from(p.spill_tag),
+                p.spill_ptr_at,
+                p.spill_len_at,
+            ],
+            depth: g.depth,
+            data_at: g.data_at,
+            sp: g.sp,
+        }
+    }
+
     /// Helper `name`'s function, noted as used.
     pub fn helper(&self, name: &str) -> u32 {
         if !self.used.borrow().contains(name) {
@@ -228,6 +259,11 @@ impl Env {
         }
         self.helpers[name]
     }
+}
+
+/// The C signature of `sig`, whichever function has it: [`Env::externs`]' key.
+pub fn extern_key(sig: &compiler::native_mir::MirExternSig) -> compiler::native_mir::MirExternSig {
+    compiler::native_mir::MirExternSig { symbol: String::new(), ..sig.clone() }
 }
 
 /// What a body's callers need of it.
@@ -241,9 +277,6 @@ pub struct Callee {
     pub is_drop: bool,
     /// A call of it may park ([`crate::park::may_park`]).
     pub may_park: bool,
-    pub collect_leaf: bool,
-    pub collects: bool,
-    pub mixed_call: bool,
 }
 
 /// A body's wasm type: `ctx`, then its parameters; one result per word.
@@ -258,14 +291,7 @@ pub fn ret_words(f: &MirFunc) -> usize {
     if f.ret_hi_ty.is_some() { 2 } else { 1 }
 }
 
-/// Why `f` gets no wasm code, if it does not.
-pub fn refusal(f: &MirFunc) -> Option<String> {
-    refused(f, false)
-}
-
-/// [`refusal`], where `any_lane`s of a wide tuple compile, not only the
-/// shape the runner's helpers are bound to ([`three_word_lane`]).
-fn refused(f: &MirFunc, any_lane: bool) -> Option<String> {
+fn refused(f: &MirFunc) -> Option<String> {
     if let Some(why) = f.emit_refusal {
         return Some(why.to_string());
     }
@@ -273,14 +299,14 @@ fn refused(f: &MirFunc, any_lane: bool) -> Option<String> {
         return Some("a generator returning two words".to_string());
     }
     if f.home_base.is_some() {
-        return Some("a cleanup pad (runs on the interpreter)".to_string());
+        return Some("a cleanup pad".to_string());
     }
     if !f.ret_more_tys.is_empty() {
         return Some("a result of more than two words".to_string());
     }
     for b in &f.blocks {
         for i in &b.insts {
-            if let Some(why) = inst_refusal(f, i, any_lane) {
+            if let Some(why) = inst_refusal(i) {
                 return Some(why);
             }
         }
@@ -296,9 +322,8 @@ fn refused(f: &MirFunc, any_lane: bool) -> Option<String> {
     None
 }
 
-/// [`refusal`] on the runtime written in Coil, where a generator's body
-/// parks its frame at a yield (`crate::park::plan_yields`).
-pub fn coil_rt_refusal(f: &MirFunc) -> Option<String> {
+/// Why `f` gets no wasm code, if it does not.
+pub fn refusal(f: &MirFunc) -> Option<String> {
     if f.home_base.is_some() {
         // A cleanup pad: its homes are the record the runtime keeps
         // (`coil_rt::defer`), whose address its entry passes in.
@@ -307,14 +332,14 @@ pub fn coil_rt_refusal(f: &MirFunc) -> Option<String> {
         }
         let mut f = f.clone();
         f.home_base = None;
-        return refused(&f, true);
+        return refused(&f);
     }
-    refused(f, true)
+    refused(f)
 }
 
-/// A cleanup pad on the runtime written in Coil ([`coil_rt_refusal`]).
-fn coil_rt_pad(env: &Env, f: &MirFunc) -> bool {
-    env.coil_rt && f.home_base.is_some()
+/// Whether `f` is a cleanup pad ([`refusal`]).
+fn is_pad(f: &MirFunc) -> bool {
+    f.home_base.is_some()
 }
 
 /// The words of a wide lane element, in order.
@@ -322,16 +347,7 @@ fn wide(lo: ValueId, hi: ValueId, more: &[ValueId]) -> Vec<ValueId> {
     [lo, hi].iter().chain(more).copied().collect()
 }
 
-// The mask is by lane for a wide tuple. Bind the same flat shape on
-// both sides of the helper boundary, including the integer word's type.
-fn three_word_lane(f: &MirFunc, shape: &compiler::native_mir::MirLaneShape, array: ValueId, lo: ValueId, hi: ValueId, more: &[ValueId]) -> bool {
-    let [last] = more else { return false };
-    (shape.tag_mask, shape.payload_mask, shape.unit_mask) == (3, 0, 0)
-        && [array, lo, hi].into_iter().all(|v| ty_of(f, v) == MirTy::HeapRef)
-        && ty_of(f, *last) == MirTy::I64
-}
-
-fn inst_refusal(f: &MirFunc, i: &MirInst, any_lane: bool) -> Option<String> {
+fn inst_refusal(i: &MirInst) -> Option<String> {
     let name = match i {
         MirInst::Const { .. }
         | MirInst::Cmp { .. }
@@ -377,34 +393,18 @@ fn inst_refusal(f: &MirFunc, i: &MirInst, any_lane: bool) -> Option<String> {
         | MirInst::DoneCoro { .. }
         | MirInst::YieldWord { .. }
         | MirInst::ResumeWord { .. }
-        | MirInst::LanesToWords { .. } => return None,
+        | MirInst::LanesToWords { .. }
+        | MirInst::LanePush { .. }
+        | MirInst::LaneIndex { .. }
+        | MirInst::LaneStore { .. }
+        | MirInst::ExternCall { .. } => return None,
+        // All but a call of an address only a run knows.
+        MirInst::Ffi { op, .. } if !matches!(op, compiler::native_mir::MirFfiOp::Invoke) => return None,
         MirInst::ByteScan { .. } | MirInst::VecLoop { .. } => {
             return compiler::native_mir::vector_op(i).is_none().then(|| "a vector op the runtime's encoding cannot hold".to_string());
         }
         MirInst::CallIndirect { args, .. } => {
             return (args.len() > 64).then(|| "an indirect call of more than 64 words".to_string());
-        }
-        MirInst::LanePush { dest, array, lo, hi, more, shape } => {
-            if more.is_empty() {
-                return None;
-            }
-            let supported = any_lane || (ty_of(f, *dest) == MirTy::HeapRef && three_word_lane(f, shape, *array, *lo, *hi, more));
-            return (!supported).then(|| "unsupported wide lane push shape".to_string());
-        }
-        MirInst::LaneIndex { dest, dest_hi, dest_more, array, index, shape } => {
-            if dest_more.is_empty() {
-                return None;
-            }
-            let supported = any_lane || (ty_of(f, *index) == MirTy::I64 && three_word_lane(f, shape, *array, *dest, *dest_hi, dest_more));
-            return (!supported).then(|| "unsupported wide lane index shape".to_string());
-        }
-        MirInst::LaneStore { dest, array, index, lo, hi, more, shape } => {
-            if more.is_empty() {
-                return None;
-            }
-            let supported = any_lane || (ty_of(f, *dest) == MirTy::Bool && ty_of(f, *index) == MirTy::I64
-                && three_word_lane(f, shape, *array, *lo, *hi, more));
-            return (!supported).then(|| "unsupported wide lane store shape".to_string());
         }
         MirInst::Call { dest_more, .. } => {
             return (!dest_more.is_empty()).then(|| "a call of more than two result words".to_string());
@@ -461,26 +461,24 @@ pub struct Lower<'a> {
     /// reads, and its slots ([`Env::traces`]).
     roots: Option<(u32, roots::Slots)>,
     pub sites: &'a mut Vec<NativeSite>,
-    /// The code table's data (`crate::TABLE_DATA`).
+    /// The constant data its code reads.
     data: &'a mut Vec<u64>,
-    /// One synchronous spill shared by the outer main's eligible sites.
-    main_scratch: Option<i32>,
+    /// The headers of the loops that poll for a collector on another thread
+    /// ([`Self::still_poll`]).
+    stills: std::collections::HashSet<BlockId>,
     c: Code,
     /// The structured context: each open `block` / `loop` / `if`, innermost last.
     ctx: Vec<Frame>,
     park: Option<Park>,
     /// The park site of the op being lowered: a bail there may be a park.
     park_site: Option<u32>,
-    // The token is local to a fresh compiled invocation. Never save it
-    // in a park record or restore it from shared spill storage.
-    reverse: Option<(u32, u32, u32, u32)>,
     /// Locals past the parameters, by type.
     locals: Vec<u8>,
     /// The in-place host ops' locals, once one needs them.
     maps: Option<maps::Locals>,
 }
 
-/// Indexes in [`Env::layout`] (`machine::native::wasm_layout`).
+/// Indexes in [`Env::layout`].
 mod lay {
     pub const A_KIND_AT: usize = 0;
     pub const A_KIND: usize = 1;
@@ -531,8 +529,6 @@ struct Park {
     rec: u32,
     ps: u32,
     prec: u32,
-    // The incoming caller generation, never a managed word.
-    token: Option<u32>,
     /// An `i64` local: what `yield from` sends.
     send: u32,
     has_send: u32,
@@ -589,10 +585,10 @@ const VIEW_LOAD: i32 = 1;
 /// A store's view (a load's too): the runtime marked the array as a store
 /// does.
 const VIEW_STORE: i32 = 2;
-/// An array of bytes ([`machine::VIEW_BYTES`]): the pointer and length
+/// An array of bytes ([`common::rt_layout::VIEW_BYTES`]): the pointer and length
 /// are its bytes'. A byte goes in place in either direction.
 const VIEW_BYTES: i32 = 3;
-/// An array of `f32`s ([`machine::VIEW_SINGLES`]): a load widens a single
+/// An array of `f32`s ([`common::rt_layout::VIEW_SINGLES`]): a load widens a single
 /// in place, a store of a double that is exactly a single narrows it.
 const VIEW_SINGLES: i32 = 4;
 /// Not an array: every access takes the helper.
@@ -698,7 +694,7 @@ impl<'a> Lower<'a> {
         // the call counter, so a body with many arrays and calls does not
         // grow by their product.
         let calls = (views.len() > FEW_VIEWS).then(|| alloc(enc::I32, &mut locals));
-        let homes = match coil_rt_pad(env, f) {
+        let homes = match is_pad(f) {
             true => Some((alloc(enc::I32, &mut locals), 0)),
             false => (!f.homes.is_empty()).then(|| (alloc(enc::I32, &mut locals), (f.homes.len() * 8).next_multiple_of(16) as u32)),
         };
@@ -711,7 +707,6 @@ impl<'a> Lower<'a> {
             rec: alloc(enc::I32, &mut locals),
             ps: alloc(enc::I32, &mut locals),
             prec: alloc(enc::I32, &mut locals),
-            token: env.chain.and_then(|c| c.poll).map(|_| alloc(enc::I64, &mut locals)),
             send: alloc(enc::I64, &mut locals),
             has_send: alloc(enc::I64, &mut locals),
             calls: alloc(enc::I32, &mut locals),
@@ -719,18 +714,8 @@ impl<'a> Lower<'a> {
             site_of,
             routes,
         });
-        let reverse = env.chain.and_then(|chain| {
-            let (single, finish, cancel) = chain.reverse?;
-            let start = if f.params.len() == 1 { single } else { chain.arrays?.1 };
-            (park.is_some() && (1..=512).contains(&f.params.len())
-                && f.params.iter().any(|&p| ty_of(f, p) == MirTy::HeapRef)
-                && f.params.iter().all(|&p| matches!(ty_of(f, p), MirTy::HeapRef | MirTy::I64 | MirTy::Bool | MirTy::F64))
-                && f.ret_ty == Some(MirTy::I64) && ret_words(f) == 1 && f.home_base.is_none()
-                && !f.opaque_words && f.types.len() + f.homes.len() <= 512
-                && callees.iter().any(|c| c.func.is_none()) && explicit_collect(f))
-                .then(|| (alloc(enc::I64, &mut locals), start, finish, cancel))
-        });
-        Ok(Self { reverse, env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, calls, cost: 32 + 8 * (1 + f.params.len() + locals.len()) as u32, words: ret_words(f), site_pc, pc, homes, roots, sites, data, main_scratch: None, c: Code::default(), ctx: Vec::new(), park, park_site: None, locals, maps: None })
+        let stills = if env.threads { compiler::native_mir::long_headers(f).into_iter().collect() } else { Default::default() };
+        Ok(Self { stills, env, f, callees, by_label, pos_of, cfg, loc, t0, t1, spt, u0, u1, u2, u3, phi_tmp, views, calls, cost: 32 + 8 * (1 + f.params.len() + locals.len()) as u32, words: ret_words(f), site_pc, pc, homes, roots, sites, data, c: Code::default(), ctx: Vec::new(), park, park_site: None, locals, maps: None })
     }
 
     fn l(&self, v: ValueId) -> u32 {
@@ -786,14 +771,14 @@ impl<'a> Lower<'a> {
         self.c.call(self.env.helper("coil_native_view"));
         // The helper's state as the view's: plain (`want`), bytes,
         // singles or none.
-        self.c.local_tee(self.t1).i64_const(machine::VIEW_PLAIN as i64).raw(enc::I64_EQ).if_();
+        self.c.local_tee(self.t1).i64_const(common::rt_layout::VIEW_PLAIN as i64).raw(enc::I64_EQ).if_();
         self.c.i32_const(want).local_set(view.state);
         self.c.else_();
         self.c.i32_const(VIEW_BYTES).i32_const(VIEW_SINGLES);
-        self.c.local_get(self.t1).i64_const(machine::VIEW_BYTES as i64).raw(enc::I64_EQ).raw(enc::SELECT);
+        self.c.local_get(self.t1).i64_const(common::rt_layout::VIEW_BYTES as i64).raw(enc::I64_EQ).raw(enc::SELECT);
         self.c.i32_const(VIEW_OTHER);
-        self.c.local_get(self.t1).i64_const(machine::VIEW_BYTES as i64).raw(enc::I64_EQ);
-        self.c.local_get(self.t1).i64_const(machine::VIEW_SINGLES as i64).raw(enc::I64_EQ).raw(enc::I32_OR).raw(enc::SELECT);
+        self.c.local_get(self.t1).i64_const(common::rt_layout::VIEW_BYTES as i64).raw(enc::I64_EQ);
+        self.c.local_get(self.t1).i64_const(common::rt_layout::VIEW_SINGLES as i64).raw(enc::I64_EQ).raw(enc::I32_OR).raw(enc::SELECT);
         self.c.local_set(view.state);
         self.c.end();
         self.c.local_get(self.spt).i64_load(0).raw(enc::I32_WRAP_I64).local_set(view.ptr);
@@ -915,9 +900,10 @@ impl<'a> Lower<'a> {
     }
 
     /// At a loop's back edge, when this thread allocated its room: collect,
-    /// as native code's safepoints do. Every live word is in its slot.
+    /// as native code's safepoints do, or see whether the heap holds too
+    /// much. Every live word a tracing collector reads is in its slot.
     fn loop_poll(&mut self, from: BlockId) {
-        if !self.env.traces {
+        if !self.env.traces && !self.env.capped {
             return;
         }
         self.release_poll(Some(self.f.term_loc(from)));
@@ -949,7 +935,6 @@ impl<'a> Lower<'a> {
     /// Leave through the bail exit: record `code` at `site`, give the
     /// frame's depth back and return zeros.
     fn bail(&mut self, code: u64, site: u64) {
-        self.cancel_reverse();
         self.ctx();
         self.c.i64_const(code as i64).i64_const(site as i64).call(self.env.helper("coil_native_unwind"));
         // The armed `defer`s run on the interpreter, from the homes.
@@ -1016,7 +1001,7 @@ impl<'a> Lower<'a> {
         // `hp` is free again: it holds the count from here.
         let c = hp;
         self.c.local_get(w).raw(enc::I32_WRAP_I64).i32_const(-2).raw(enc::I32_AND).local_tee(o);
-        self.c.i32_load8_u(e.header_flags).i32_const(i32::from(machine::FLAG_XHEAP)).raw(enc::I32_AND).if_();
+        self.c.i32_load8_u(e.header_flags).i32_const(i32::from(common::rt_layout::FLAG_XHEAP)).raw(enc::I32_AND).if_();
         runtime(self, i64::from(dec));
         self.c.br(1).end();
         self.c.local_get(o).i32_load(e.header_count).local_tee(c).i32_const(-1).raw(enc::I32_EQ).br_if(0);
@@ -1110,7 +1095,7 @@ impl<'a> Lower<'a> {
         use alloc_at as a;
         let e = self.env;
         let rec = e.data_at + 8 * self.data.len() as u32;
-        self.data.extend(std::iter::repeat_n(0, 5 + machine::native::WASM_IMAGE_WORDS));
+        self.data.extend(std::iter::repeat_n(0, 5 + IMAGE_WORDS));
         let (at, ok, cnt, cur) = (self.u0, self.u1, self.u2, self.u3);
         // The site's first run asks the runtime.
         self.c.i32_const(rec as i32).i64_load(0).i64_eqz().if_();
@@ -1247,7 +1232,7 @@ impl<'a> Lower<'a> {
 
     /// Byte offset of value `i` in the park record.
     fn park_off(i: usize) -> u32 {
-        (8 * (machine::native::PARK_HEAD + i)) as u32
+        (8 * (common::rt_layout::PARK_HEAD + i)) as u32
     }
 
     /// A resumed frame (its record in [`Park::rec`]) takes its words and
@@ -1256,7 +1241,7 @@ impl<'a> Lower<'a> {
         let Some(p) = &self.park else { return };
         let (rec, rp) = (p.rec, p.rp);
         self.c.local_get(rec).if_();
-        self.c.local_get(rec).i64_load((8 * machine::native::PARK_SITE) as u32).raw(enc::I32_WRAP_I64).local_set(rp);
+        self.c.local_get(rec).i64_load((8 * common::rt_layout::PARK_SITE) as u32).raw(enc::I32_WRAP_I64).local_set(rp);
         for i in 0..self.f.types.len() {
             let l = self.loc[i];
             self.c.local_get(rec).i64_load(Self::park_off(i)).local_set(l);
@@ -1278,7 +1263,6 @@ impl<'a> Lower<'a> {
     /// into a park record that takes its callee's state, then out with the
     /// flag still set, so its caller parks too.
     fn park_exit(&mut self, pc: u32) {
-        self.cancel_reverse();
         let Some(p) = &self.park else { return };
         let (rec, ps, prec) = (p.rec, p.ps, p.prec);
         let words = self.park_words();
@@ -1295,64 +1279,6 @@ impl<'a> Lower<'a> {
             self.c.local_get(rec).i32_const(Self::park_off(self.f.types.len()) as i32).i32_add().local_get(hp);
             self.c.i32_const((self.f.homes.len() * 8) as i32).memory_copy();
         }
-        // Only after every local and home has reached the record.
-        // Direct waits still require a fully compiled package.
-        // PARK_BELOW only describes a potential task segment.
-        if let (Some(offer), Some(p)) = (self.env.offer_park, &self.park) {
-            let direct = words <= 512 && self.callees.iter().all(|c| c.func.is_some());
-            for (i, b) in self.f.blocks.iter().enumerate() {
-                let Some(&site) = p.site_of.get(&i) else { continue };
-                let mut nested_wait = false;
-                let mut helper = offer;
-                let mut wrapper = false;
-                let kind = match b.insts.first() {
-                    Some(MirInst::ResumeCoro { handle, send: None, .. })
-                        if !self.f.opaque_words && ty_of(self.f, *handle) == MirTy::HeapRef => machine::native::PARK_BELOW,
-                    Some(MirInst::CallIndirect { args, dicts: 0, pair: None, .. })
-                        if args.is_empty() => machine::native::PARK_BELOW,
-                    Some(MirInst::Call { target, args, dest_hi, .. }) if self.by_label.get(target)
-                        .is_some_and(|&i| {
-                            let c = &self.callees[i];
-                            c.func.is_some() || (c.pc.is_some() && c.words == 2 && dest_hi.is_some()
-                                && c.params == 1 && args.len() == 1 && ty_of(self.f, args[0]) == MirTy::HeapRef)
-                        }) => {
-                        wrapper = true;
-                        machine::native::PARK_WAIT
-                    }
-                    // The direct yield record is self-contained even when an
-                    // unrelated callee needs MIR. The runner still has to
-                    // certify the active stack and every parked owner.
-                    Some(MirInst::Yield { from: false, .. }) if words <= 512 => machine::native::PARK_YIELD,
-                    Some(MirInst::Yield { from: true, value, .. })
-                        if words <= 512 && !self.f.opaque_words && ty_of(self.f, *value) == MirTy::HeapRef => {
-                        let Some(delegate) = self.env.offer_delegate else { continue };
-                        helper = delegate;
-                        value.index() as u64
-                    }
-                    Some(MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID | common::TASK_JOIN_ID, args, dest_hi: None, .. })
-                        if direct && self.f.params.len() == 1 && args.as_slice() == self.f.params.as_slice()
-                            && ty_of(self.f, self.f.params[0]) == MirTy::I64 && !self.f.opaque_words => machine::native::PARK_WAIT,
-                    Some(MirInst::HostInvoke { native_id: common::TASK_COND_WAIT_ID, args, dest_hi: None, .. })
-                        if args.len() == 1 && ty_of(self.f, args[0]) == MirTy::I64 && !self.f.opaque_words => {
-                        nested_wait = true;
-                        machine::native::PARK_WAIT
-                    }
-                    _ => continue,
-                };
-                self.c.local_get(ps).i32_const(site as i32).raw(enc::I32_EQ);
-                // Older runners reject these offers because they have
-                // either a linked caller or an owned child record.
-                if nested_wait {
-                    self.c.local_get(0).i64_load(self.env.ctx_calls).i64_eqz().i32_eqz().raw(enc::I32_AND);
-                }
-                if wrapper {
-                    self.c.local_get(rec).i64_load(4 * 8).i64_eqz().i32_eqz().raw(enc::I32_AND);
-                }
-                self.c.if_();
-                self.c.local_get(0).local_get(rec).i32_const(pc as i32).i32_const(site as i32);
-                self.c.i32_const(kind as i32).call(helper).end();
-            }
-        }
         self.leave();
         for _ in 0..self.words {
             self.c.i64_const(0);
@@ -1360,31 +1286,14 @@ impl<'a> Lower<'a> {
         self.c.ret();
     }
 
-    /// Run this call on the interpreter (with every call it makes) and
-    /// return what it returns.
-    fn interp_fallback(&mut self, pc: u32) {
-        if self.env.coil_rt {
-            // No interpreter: past the budget the call stops as native
-            // code's does at its stack limit.
-            self.ctx();
-            self.c.i64_const(machine::native::TRAP_STACK as i64).i64_const(NO_SITE as i64);
-            self.call_helper("coil_native_unwind");
-            for _ in 0..self.words {
-                self.c.i64_const(0);
-            }
-            self.c.ret();
-            return;
-        }
-        let params: Vec<_> = self.f.params.iter().map(|p| Some(*p)).collect();
+    /// Past the budget the call stops, as native code's does at its stack
+    /// limit.
+    fn too_deep(&mut self) {
         self.ctx();
-        self.c.i64_const(i64::from(pc));
-        let bytes = self.words(&params, &[]);
-        self.c.i64_const(params.len() as i64);
-        self.call_helper("coil_native_interp_pc");
-        self.release(bytes);
-        if self.words == 2 {
-            self.ctx();
-            self.c.i64_load(self.env.ctx_ret_hi);
+        self.c.i64_const(common::rt_layout::TRAP_STACK as i64).i64_const(NO_SITE as i64);
+        self.call_helper("coil_native_unwind");
+        for _ in 0..self.words {
+            self.c.i64_const(0);
         }
         self.c.ret();
     }
@@ -1395,9 +1304,8 @@ impl<'a> Lower<'a> {
         let d = self.env.depth;
         let cost = self.frame_cost() as i32;
         if let Some(rec) = self.park.as_ref().map(|p| p.rec) {
-            // A resume: this frame's park record, unless the call parked
-            // on the interpreter (past the stack budget), which goes on
-            // there. A resumed frame takes no budget test: its callers
+            // A resume: this frame's park record. A resumed frame takes no
+            // budget test: its callers
             // already stand where they stood when it parked.
             self.ctx();
             self.c.i32_load(self.env.park[park_at::RESUME]).if_();
@@ -1411,28 +1319,18 @@ impl<'a> Lower<'a> {
                 self.c.i64_const(0);
             }
             self.c.ret().end();
-            self.interp_fallback(pc);
+            self.too_deep();
             self.c.end().else_();
         }
-        // The stack check: past the budget, this call and every call it
-        // makes run on the interpreter, whose frames are on the heap.
         self.c.global_get(d).i32_const(cost).raw(enc::I32_LT_S).if_();
-        self.interp_fallback(pc);
+        self.too_deep();
         self.c.end();
         if self.park.is_some() {
             self.c.end();
         }
         self.c.global_get(d).i32_const(cost).i32_sub().global_set(d);
-        // After the stack check: an interpreter fallback must not count
-        // as a compiled call of the private entry.
-        if machine::native::PUSH_ROUTE_CHECK && self.site_pc.is_some_and(|source| source != pc) {
-            self.ctx();
-            self.c.i64_const(machine::native::TWIN_ROUTE_BASE + i64::from(pc));
-            self.call_helper("coil_native_probe");
-            self.c.drop_();
-        }
         // A pad's homes: where its entry left their address.
-        if let (Some((hp, _)), true) = (self.homes, coil_rt_pad(self.env, self.f)) {
+        if let (Some((hp, _)), true) = (self.homes, is_pad(self.f)) {
             self.ctx();
             self.c.i64_load(self.env.ctx_ret_hi).raw(enc::I32_WRAP_I64).local_set(hp);
         } else if let Some((hp, bytes)) = self.homes {
@@ -1455,29 +1353,8 @@ impl<'a> Lower<'a> {
             let sp = self.env.sp;
             self.c.global_get(sp).i32_const(16).i32_sub().local_tee(cs).global_set(sp);
         }
-        if let (Some((token, start, _, _)), Some(record)) = (self.reverse, self.park.as_ref().map(|p| p.calls)) {
-            self.c.global_get(d).i32_const(crate::STACK_BUDGET - cost).raw(enc::I32_EQ).if_();
-            self.ctx();
-            self.c.i32_const(pc as i32).local_get(record);
-            if self.f.params.len() == 1 {
-                self.get(self.f.params[0]);
-            } else {
-                // Publish every parameter local in order, including aliases.
-                let at = self.env.data_at as i32;
-                for (i, &p) in self.f.params.iter().enumerate() {
-                    self.c.i32_const(at);
-                    self.get(p);
-                    self.c.i64_store((8 * i) as u32);
-                }
-                self.c.i32_const(at).i32_const(self.f.params.len() as i32);
-            }
-            self.c.call(start).local_set(token).end();
-        }
         let entry = self.pos_of[self.f.entry.0 as usize];
         if self.park.is_some() {
-            if let Some(token) = self.park.as_ref().and_then(|p| p.token) {
-                self.c.i32_const(self.env.data_at as i32).i64_load(512 * 8).local_set(token);
-            }
             self.restore();
             self.c.block();
             self.ctx.push(Frame::Park);
@@ -1545,6 +1422,9 @@ impl<'a> Lower<'a> {
         self.dispatch(x)?;
         let f = self.f;
         let blk = &f.blocks[x];
+        if self.stills.contains(&blk.id) {
+            self.still_poll();
+        }
         // A `may_release` op's poll, owed until the count bookkeeping after
         // it is done ([`MirInst::defers_release_poll`]): a `drop` its release
         // left due runs where the last owner went (#3524, #3536, #3658).
@@ -1687,6 +1567,17 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// At the header of a long loop: while a collector on another thread
+    /// waits (`coil_rt::ask_still` marks every context), stand still for it.
+    fn still_poll(&mut self) {
+        self.ctx();
+        self.c.i32_const(self.env.ctx_gc_due as i32).i32_add().atomic(enc::ATOMIC_LOAD64, 3);
+        self.c.i64_eqz().i32_eqz().if_();
+        self.ctx();
+        self.call_helper("coil_native_still");
+        self.c.end();
+    }
+
     /// After an op that may let go of an object's last owner: when the
     /// `drop` it owes is due (or a collection), run it here. Its code may
     /// resize an array, so the views go ([`Self::call_helper`]).
@@ -1750,10 +1641,6 @@ impl<'a> Lower<'a> {
         let back = self.cfg.rpo[to] <= self.cfg.rpo[from];
         if back {
             self.loop_poll(from_id);
-            // All phi destinations now own their values. No operation
-            // scratch, call operand or temporary is live across this jump.
-            self.poll_main(from_id);
-            self.poll_chain(from_id);
         }
         if back || self.cfg.merge[to] {
             let want = if back { Frame::Loop(to) } else { Frame::BlockBefore(to) };
@@ -1763,292 +1650,6 @@ impl<'a> Lower<'a> {
         } else {
             self.do_tree(to)
         }
-    }
-
-    fn spill_words(&mut self, at: i32) {
-        self.write_spill(Some(at));
-    }
-
-    // Both transports write the same locals followed by the same homes.
-    // A dynamic base in u0 has already passed the non-null check.
-    fn write_spill(&mut self, at: Option<i32>) {
-        let base = |c: &mut enc::Code| {
-            if let Some(addr) = at { c.i32_const(addr); } else { c.local_get(self.u0); }
-        };
-        for (i, &local) in self.loc.iter().enumerate() {
-            base(&mut self.c);
-            self.c.local_get(local).i64_store(i as u32 * 8);
-        }
-        if let Some((hp, _)) = self.homes {
-            base(&mut self.c);
-            self.c.i32_const((self.loc.len() * 8) as i32).i32_add().local_get(hp);
-            self.c.i32_const((self.f.homes.len() * 8) as i32).memory_copy();
-        }
-    }
-
-    fn active_spill_fits(&self, n: usize) -> bool {
-        n > 0 && (n <= 512 || (self.env.chain.and_then(|c| c.wide).is_some()
-            && n <= (i32::MAX as usize) / 8))
-    }
-
-    // Leave the address in u0. A failed reservation writes nothing and
-    // passes null to the normal helper, which cannot publish a prefix.
-    // The generation slot and package data stay at their v1 offsets.
-    fn spill_active(&mut self, at: i32) {
-        let n = self.park_words();
-        if n <= 512 {
-            self.spill_words(at);
-            self.c.i32_const(at).local_set(self.u0);
-            return;
-        }
-        let helper = self.env.chain.and_then(|c| c.wide).expect("checked wide spill");
-        self.ctx();
-        self.c.i32_const(self.pc.expect("compiled entry") as i32).i32_const(n as i32)
-            .call(helper).local_tee(self.u0).if_();
-        self.write_spill(None);
-        self.c.end();
-    }
-
-    // Only an ordinary, fully compiled direct edge with a linked call
-    // site can extend the chain. The outgoing operand words are copies
-    // of locals. The same scratch can be reused as soon as enter returns.
-    fn chain_site(&self) -> Option<(Chain, u32, u32, u32)> {
-        let chain = self.env.chain?;
-        let (main, _) = self.env.collect_main?;
-        self.park_site?;
-        let n = self.park_words();
-        if !self.active_spill_fits(n) || (!chain.active_chain && self.callees.iter().any(|c| c.func.is_none())) { return None }
-        Some((chain, main, self.pc?, self.park.as_ref()?.calls))
-    }
-
-    fn chain_enter(&mut self, child: u32) -> Option<Chain> {
-        let (chain, main, pc, record) = self.chain_site()?;
-        if child == main { return None }
-        self.spill_caller(chain, main, pc, record, child);
-        if chain.poll.is_some() {
-            // Publish zero on refusal, including a recursive main.
-            self.c.i32_const(self.env.data_at as i32).local_get(self.t1).i64_store(512 * 8);
-        }
-        Some(chain)
-    }
-
-    fn leave_chain(&mut self, chain: Chain) {
-        // The result stays on the operand stack. Withdraw this
-        // exact generation before unlink, bail or park handling.
-        self.ctx();
-        self.c.local_get(self.t1).call(chain.leave);
-        if let Some(token) = self.park.as_ref().and_then(|p| p.token) {
-            self.c.i32_const(self.env.data_at as i32).local_get(token).i64_store(512 * 8);
-        }
-    }
-
-    // Only direct typed arguments from main. The runner checks the
-    // source of each integer before excluding it from the root copy. A receiver
-    // without the optional helper keeps the ordinary call_pc path.
-    fn mixed_enter(&mut self, child: u32, n: usize) -> Option<u32> {
-        let chain = self.env.chain?;
-        let helper = match n { 0 => chain.empty?, 1 => chain.mixed?, _ => chain.arrays?.0 };
-        let (main, _) = self.env.collect_main?;
-        self.park_site?;
-        if self.pc != Some(main) || child == main || self.f.opaque_words
-            || self.f.home_base.is_some() || !(1..=512).contains(&self.park_words())
-        {
-            return None;
-        }
-        self.spill_caller(chain, main, main, self.park.as_ref()?.calls, child);
-        Some(helper)
-    }
-
-    fn spill_caller(&mut self, chain: Chain, main: u32, pc: u32, record: u32, child: u32) {
-        if pc == main {
-            let budget = crate::STACK_BUDGET - self.frame_cost() as i32;
-            self.c.i64_const(0).local_set(self.t1);
-            self.c.global_get(self.env.depth).i32_const(budget).raw(enc::I32_EQ);
-            self.c.local_get(record).i64_load(0).i64_eqz().raw(enc::I32_AND).if_();
-        }
-        self.spill_active(self.env.data_at as i32);
-        self.ctx();
-        let n = self.park_words() as i32;
-        self.c.i32_const(pc as i32).i32_const(child as i32).local_get(record);
-        self.c.local_get(self.u0).i32_const(n).call(chain.enter).local_set(self.t1);
-        if pc == main { self.c.end(); }
-    }
-
-    fn cancel_reverse(&mut self) {
-        if let Some((token, _, _, cancel)) = self.reverse {
-            self.c.local_get(token).i64_eqz().i32_eqz().if_();
-            self.ctx();
-            self.c.local_get(token).call(cancel).i64_const(0).local_set(token).end();
-        }
-    }
-
-    fn collect_reverse(&mut self, layout: u8, site: u64) -> bool {
-        let (Some((token, _, finish, _)), Some(p), Some(_), Some(pc)) =
-            (self.reverse, &self.park, self.park_site, self.pc) else { return false };
-        let record = p.calls;
-        self.spill_words(self.env.data_at as i32);
-        self.push_call(site);
-        self.ctx();
-        let n = self.park_words() as i32;
-        self.c.i32_const(pc as i32).i64_const(i64::from(layout)).local_get(record);
-        self.c.i32_const(self.env.data_at as i32).i32_const(n).local_get(token);
-        self.c.i64_const(0).local_set(token).call(finish).local_set(self.t0);
-        self.drop_views();
-        self.pop_call();
-        self.check(site);
-        true
-    }
-
-    fn collect_chain(&mut self, layout: u8, site: u64) -> bool {
-        let Some((chain, main, pc, record)) = self.chain_site() else { return false };
-        if pc == main { return false }
-        self.spill_active(self.env.data_at as i32);
-        self.push_call(site);
-        self.ctx();
-        let n = self.park_words() as i32;
-        self.c.i32_const(pc as i32).i64_const(i64::from(layout)).local_get(record);
-        self.c.local_get(self.u0).i32_const(n).call(chain.collect).local_set(self.t0);
-        self.drop_views();
-        self.pop_call();
-        self.check(site);
-        true
-    }
-
-    /// A normal push_call already saved the previous link. Only the
-    /// outermost main may substitute a record with a complete spill.
-    /// pop_call still restores from the original record before any bail.
-    fn publish_caller(&mut self, site: u64) {
-        let (Some((main, _)), Some((n, _)), Some(p), Some(_)) =
-            (self.env.collect_main, self.env.collect_pair, &self.park, self.park_site) else { return };
-        if self.pc != Some(main) || self.park_words() + 1 != n
-            || self.callees.iter().any(|c| c.func.is_none()) { return }
-        let at = self.env.data_at as i32;
-        let budget = crate::STACK_BUDGET - self.frame_cost() as i32;
-        self.c.global_get(self.env.depth).i32_const(budget).raw(enc::I32_EQ);
-        self.c.local_get(p.calls).i64_load(0).i64_eqz().raw(enc::I32_AND).if_();
-        self.c.i32_const(at).i64_const(0).i64_store(0);
-        self.c.i32_const(at).i64_const(site as i64).i64_store(8);
-        self.spill_words(at.wrapping_add(16));
-        self.ctx();
-        self.c.i64_const(i64::from(self.env.data_at)).i64_store(self.env.ctx_calls);
-        self.c.end();
-    }
-
-    /// Only this zero-argument, single-instruction leaf can borrow the
-    /// caller record. Its result local is still zero. The runner matches
-    /// both links before reading any published words.
-    fn collect_pair(&mut self, layout: u8, site: u64) -> bool {
-        let (Some((main, _)), Some((n, helper)), Some(pc), Some(p), Some(_)) =
-            (self.env.collect_main, self.env.collect_pair, self.pc, &self.park, self.park_site) else { return false };
-        if pc == main || !self.f.is_collect_leaf() || self.callees.iter().any(|c| c.func.is_none()) {
-            return false;
-        }
-        let record = p.calls;
-        self.push_call(site);
-        self.ctx();
-        self.c.i64_const(i64::from(main)).i64_const(i64::from(layout));
-        self.c.i32_const(self.env.data_at as i32).i32_const(n as i32).local_get(record).i64_const(i64::from(pc));
-        self.c.call(helper).local_set(self.t0);
-        self.drop_views();
-        self.pop_call();
-        self.check(site);
-        true
-    }
-
-    /// Explicit main collection and automatic back edges use the same
-    /// words. Each runner copies them synchronously before calling out.
-    fn main_spill(&mut self) -> Option<(u32, u32, usize, i32)> {
-        let (pc, helper) = self.env.collect_main?;
-        let n = self.park_words();
-        if self.pc != Some(pc) || !self.f.params.is_empty() || !self.active_spill_fits(n)
-            || (!self.env.chain.is_some_and(|c| c.active_chain) && self.callees.iter().any(|c| c.func.is_none()))
-        {
-            return None;
-        }
-        if n > 512 { return Some((pc, helper, n, 0)) }
-        if let Some(at) = self.main_scratch { return Some((pc, helper, n, at)) }
-        // Fixed, aligned scratch in this package's data, like an inline
-        // image. No shadow stack growth. Nested calls never write it.
-        let end = self.data.len().checked_add(n).and_then(|i| u32::try_from(i).ok())
-            .and_then(|i| i.checked_mul(8)).and_then(|bytes| self.env.data_at.checked_add(bytes))?;
-        let at = (end - n as u32 * 8) as i32;
-        self.data.try_reserve_exact(n).ok()?;
-        self.data.resize(self.data.len() + n, 0);
-        self.main_scratch = Some(at);
-        Some((pc, helper, n, at))
-    }
-
-    fn outer_main(&mut self) {
-        let budget = crate::STACK_BUDGET - self.frame_cost() as i32;
-        self.c.global_get(self.env.depth).i32_const(budget).raw(enc::I32_EQ);
-        self.ctx();
-        self.c.i64_load(self.env.ctx_calls).i64_eqz().raw(enc::I32_AND);
-    }
-
-    // Only frames with real linked incoming calls can participate.
-    // No synthetic host call record or live operand at this boundary.
-    fn poll_chain(&mut self, from: BlockId) {
-        let (Some(poll), Some((main, _)), Some(pc), Some(p)) =
-            (self.env.chain.and_then(|c| c.poll), self.env.collect_main, self.pc, &self.park) else { return };
-        let Some(token) = p.token else { return };
-        let n = self.park_words();
-        if pc == main || !self.active_spill_fits(n) || self.callees.iter().any(|c| c.func.is_none()) { return }
-        let at = self.env.data_at as i32;
-        let rec = p.rec;
-        self.ctx();
-        self.c.i64_load(self.env.ctx_gc_due).i64_eqz().i32_eqz();
-        self.c.local_get(rec).i32_eqz().raw(enc::I32_AND);
-        self.c.local_get(token).i64_eqz().i32_eqz().raw(enc::I32_AND).if_();
-        self.spill_active(at);
-        self.ctx();
-        self.c.i32_const(pc as i32).local_get(self.u0).i32_const(n as i32).local_get(token).call(poll);
-        self.drop_views();
-        let site = self.site(Some(self.f.term_loc(from)));
-        self.check(site);
-        self.c.end();
-    }
-
-    fn poll_main(&mut self, from: BlockId) {
-        let Some(poll) = self.env.poll_main else { return };
-        if self.callees.iter().any(|c| c.func.is_none()) { return }
-        let Some((pc, _, n, at)) = self.main_spill() else { return };
-        self.ctx();
-        self.c.i64_load(self.env.ctx_gc_due).i64_eqz().i32_eqz().if_();
-        self.outer_main();
-        if let Some(p) = &self.park {
-            // A resumed frame may have skipped the stack budget check.
-            self.c.local_get(p.rec).i32_eqz().raw(enc::I32_AND);
-        }
-        self.c.if_();
-        self.spill_active(at);
-        self.ctx();
-        self.c.i64_const(i64::from(pc)).local_get(self.u0).i32_const(n as i32).call(poll);
-        self.drop_views();
-        let site = self.site(Some(self.f.term_loc(from)));
-        self.check(site);
-        self.c.end().end();
-    }
-
-    fn collect_main(&mut self, layout: u8, site: u64) -> bool {
-        let Some((pc, helper, n, at)) = self.main_spill() else { return false };
-        self.c.i32_const(0).local_set(self.u0);
-        self.outer_main();
-        self.c.if_();
-        self.spill_active(at);
-        self.c.end();
-        self.push_call(site);
-        self.ctx();
-        self.c.i64_const(i64::from(pc)).i64_const(i64::from(layout)).local_get(self.u0).i32_const(n as i32);
-        if let (Some(p), Some(_)) = (&self.park, self.park_site) {
-            self.c.local_get(p.calls);
-        } else {
-            self.c.i32_const(0);
-        }
-        self.c.call(helper).local_set(self.t0);
-        self.drop_views();
-        self.pop_call();
-        self.check(site);
-        true
     }
 
     fn inst(&mut self, block: usize, k: usize, inst: &MirInst) -> Result<(), String> {
@@ -2063,7 +1664,7 @@ impl<'a> Lower<'a> {
     /// An op a frame may park at ([`crate::park::parks_at`]). A resume
     /// comes here with [`Park::rp`] set: a call runs again, and its callee
     /// goes on with the state it parked with; the op that parked itself
-    /// takes how the resume goes on ([`machine::native::coil_native_park_how`]):
+    /// takes how the resume goes on ([`common::rt_layout::coil_native_park_how`]):
     /// a word in its place, its run again, or the unwind of a close or a
     /// cancel.
     fn parked_op(&mut self, block: usize, k: usize, inst: &MirInst) -> Result<(), String> {
@@ -2134,7 +1735,7 @@ impl<'a> Lower<'a> {
         }
         // A close or a cancel unwinds from here.
         self.check(site);
-        self.c.local_get(self.t0).i64_const(machine::native::RESUME_VALUE as i64).raw(enc::I64_EQ).if_();
+        self.c.local_get(self.t0).i64_const(common::rt_layout::RESUME_VALUE as i64).raw(enc::I64_EQ).if_();
         self.ctx.push(Frame::If);
         if value(self) {
             // Past this `if`, the resume's, to the op's `block`'s end.
@@ -2147,13 +1748,13 @@ impl<'a> Lower<'a> {
     }
 
     /// A `yield from h` resumed with a close (`t0` is
-    /// [`machine::native::RESUME_CLOSE`]): close the delegate `h` first, so
+    /// [`common::rt_layout::RESUME_CLOSE`]): close the delegate `h` first, so
     /// its `defer`s run before this frame's, innermost first, as the MIR
     /// interpreter's parked frames unwind (#3529, coil-native's
     /// `close_delegate` for #3489). The close then goes on from this frame;
     /// a panic in a delegate's `defer` leaves as one.
     fn close_delegate(&mut self, h: ValueId, site: u64) {
-        let close = machine::native::RESUME_CLOSE as i64;
+        let close = common::rt_layout::RESUME_CLOSE as i64;
         self.c.local_get(self.t0).i64_const(close).raw(enc::I64_EQ).if_();
         self.ctx.push(Frame::If);
         self.ctx();
@@ -2170,7 +1771,7 @@ impl<'a> Lower<'a> {
     }
 
     /// Before a yield: name the frame's counted homes to the runtime
-    /// ([`machine::native::NativeCtx::gen_homes`]), so the cycle collector
+    /// ([`NativeCtx::gen_homes`]), so the cycle collector
     /// sees what the generator owns while it is suspended. They are copied
     /// into the park record the yield parks with, which outlives this
     /// frame's shadow stack.
@@ -2191,7 +1792,7 @@ impl<'a> Lower<'a> {
             }
             None if mask == 0 => {
                 self.ctx();
-                self.c.i64_const(machine::native::GEN_FRAME_EMPTY as i64).i64_store(e.park[park_at::GEN_HOMES]);
+                self.c.i64_const(common::rt_layout::GEN_FRAME_EMPTY as i64).i64_store(e.park[park_at::GEN_HOMES]);
             }
             None => return,
         }
@@ -2369,7 +1970,7 @@ impl<'a> Lower<'a> {
                 if matches!(
                     (*native_id, args.len()),
                     (common::NUM_SQRT_ID | common::NUM_WRAPPING_NEG_ID, 1)
-                        | (common::NUM_WRAPPING_ADD_ID | common::NUM_WRAPPING_SUB_ID | common::NUM_WRAPPING_MUL_ID, 2)
+                        | (common::NUM_WRAPPING_ADD_ID | common::NUM_WRAPPING_SUB_ID | common::NUM_WRAPPING_MUL_ID | common::NUM_MUL_FITS_ID, 2)
                 ) =>
             {
                 match *native_id {
@@ -2381,6 +1982,10 @@ impl<'a> Lower<'a> {
                         self.c.i64_const(0);
                         self.get(args[0]);
                         self.c.raw(enc::I64_SUB);
+                    }
+                    common::NUM_MUL_FITS_ID => {
+                        let (a, b) = (self.l(args[0]), self.l(args[1]));
+                        self.c.mul_fits(a, b);
                     }
                     id => {
                         self.get(args[0]);
@@ -2394,11 +1999,41 @@ impl<'a> Lower<'a> {
                 }
                 self.set(*dest);
             }
+            // A C function's address, an index of the function table, and
+            // its arguments' words, to the function of its signature.
+            MirInst::ExternCall { dest, sig, args } => {
+                let site = self.site(loc);
+                let f = *self.env.externs.get(&extern_key(sig)).ok_or("an extern call of no known signature")?;
+                self.ctx();
+                self.get(args[2]);
+                self.c.raw(enc::I32_WRAP_I64);
+                for a in &args[3..] {
+                    self.get(*a);
+                }
+                self.push_call(site);
+                self.c.call(f);
+                self.drop_views();
+                self.set_word(*dest);
+                self.pop_call();
+                self.check(site);
+            }
+            MirInst::Ffi { dest, op, operand, args } => {
+                let site = self.site(loc);
+                let words: Vec<_> = args.iter().copied().map(Some).collect();
+                let bytes = self.words(&words, &[]);
+                let at = self.spt;
+                self.c.drop_();
+                self.ctx();
+                self.c.i64_const(op.code() as i64).i64_const(i64::from(*operand)).local_get(at).i64_const(args.len() as i64);
+                self.call_helper("coil_native_ffi");
+                self.set_word(*dest);
+                self.release(bytes);
+                self.check(site);
+            }
             // `mem::raw` on the runtime written in Coil (`crate::coil_rt`),
             // which has no host natives: the access itself, on one thread.
             MirInst::HostInvoke { dest, dest_hi: None, native_id, args, .. }
-                if self.env.coil_rt
-                    && matches!(
+                if matches!(
                         (*native_id, args.len()),
                         (common::MEM_HEAP_ID, 0)
                             | (common::MEM_LOAD8_ID | common::MEM_LOAD32_ID | common::MEM_LOAD64_ID, 1)
@@ -2414,7 +2049,7 @@ impl<'a> Lower<'a> {
                     // The context's heap, as native code reads it.
                     common::MEM_HEAP_ID => {
                         self.ctx();
-                        self.c.i64_load(machine::native::NATIVE_CTX_HEAP as u32);
+                        self.c.i64_load(common::rt_layout::NATIVE_CTX_HEAP as u32);
                     }
                     common::MEM_LOAD8_ID => {
                         addr(self);
@@ -2427,6 +2062,17 @@ impl<'a> Lower<'a> {
                     common::MEM_LOAD64_ID => {
                         addr(self);
                         self.c.i64_load_unaligned(0);
+                    }
+                    common::MEM_CAS64_ID if self.env.threads => {
+                        addr(self);
+                        self.get(args[1]);
+                        self.get(args[2]);
+                        self.c.atomic(enc::ATOMIC_CAS64, 3);
+                    }
+                    common::MEM_FETCH_ADD64_ID if self.env.threads => {
+                        addr(self);
+                        self.get(args[1]);
+                        self.c.atomic(enc::ATOMIC_ADD64, 3);
                     }
                     common::MEM_CAS64_ID => {
                         addr(self);
@@ -2464,12 +2110,7 @@ impl<'a> Lower<'a> {
                     self.map_op(op, *dest, *native_id, *layout, args, site);
                     return Ok(());
                 }
-                if !(args.is_empty() && dest_hi.is_none()
-                    && common::host_native_id(common::GC_COLLECT_NATIVE) == Some(usize::from(*native_id))
-                    && (self.collect_main(*layout, site) || self.collect_reverse(*layout, site) || self.collect_chain(*layout, site) || self.collect_pair(*layout, site)))
-                {
-                    self.host_call(*native_id, *layout, args, site);
-                }
+                self.host_call(*native_id, *layout, args, site);
                 self.c.local_get(self.t0);
                 self.set(*dest);
                 if let Some(h) = dest_hi {
@@ -2601,7 +2242,7 @@ impl<'a> Lower<'a> {
                         self.c.local_get(self.spt);
                         self.get(*value);
                         self.c.i64_store(0);
-                        let plan = machine::native::field_transfer(*value, *owned);
+                        let plan = common::rt_layout::field_transfer(*value, *owned);
                         if plan.acquire {
                             let l = self.l(*value);
                             self.rc_inline(l, false);
@@ -2611,12 +2252,6 @@ impl<'a> Lower<'a> {
                         }
                         if plan.retire {
                             self.rc_inline(self.t1, true);
-                        }
-                        if machine::native::PUSH_ROUTE_CHECK {
-                            self.ctx();
-                            self.c.i64_const(machine::native::INDEX_ROUTE_BASE + plan.route());
-                            self.call_helper("coil_native_probe");
-                            self.c.drop_();
                         }
                     }
                     self.c.else_();
@@ -2686,7 +2321,7 @@ impl<'a> Lower<'a> {
                         self.c.local_get(self.u0);
                         self.get(*value);
                         self.c.i64_store(8 * index);
-                        let plan = machine::native::field_transfer(*value, *owned);
+                        let plan = common::rt_layout::field_transfer(*value, *owned);
                         if plan.acquire {
                             let l = self.l(*value);
                             self.rc_inline(l, false);
@@ -2696,12 +2331,6 @@ impl<'a> Lower<'a> {
                         }
                         if plan.retire {
                             self.rc_inline(self.t1, true);
-                        }
-                        if machine::native::FIELD_ROUTE_CHECK {
-                            self.ctx();
-                            self.c.i64_const(machine::native::FIELD_ROUTE_BASE + i64::from(*index));
-                            self.call_helper("coil_native_probe");
-                            self.c.drop_();
                         }
                     } else {
                         self.c.local_get(self.u0);
@@ -2752,19 +2381,13 @@ impl<'a> Lower<'a> {
                 self.c.local_get(o).i32_const(1).i32_store8(l(lay::A_REFS_AT));
                 let vt = ty_of(f, *value);
                 if counted_inline(vt) {
-                    let plan = machine::native::push_transfer(*value, *owned);
+                    let plan = common::rt_layout::push_transfer(*value, *owned);
                     let v = self.l(*value);
                     if plan.acquire {
                         self.rc_inline(v, false);
                     }
                     if plan.discharge {
                         self.release_owned(*owned);
-                    }
-                    if machine::native::PUSH_ROUTE_CHECK {
-                        self.ctx();
-                        self.c.i64_const(machine::native::PUSH_ROUTE_BASE + i64::from(plan.acquire));
-                        self.call_helper("coil_native_probe");
-                        self.c.drop_();
                     }
                 } else if *owned != Some(*value) {
                     let v = self.l(*value);
@@ -2821,7 +2444,7 @@ impl<'a> Lower<'a> {
                 // A unit variant is one shared immortal object per tag: read
                 // from the heap's table once it is there, without a call.
                 let unit = match kind {
-                    MirAllocKind::Enum { tag } if elems.is_empty() && (*tag as usize) < machine::UNIT_ENUM_FAST && !matches!(inst, MirInst::AllocAt { slot: Some(_), .. }) => Some(*tag),
+                    MirAllocKind::Enum { tag } if elems.is_empty() && (*tag as usize) < common::rt_layout::UNIT_ENUM_FAST && !matches!(inst, MirInst::AllocAt { slot: Some(_), .. }) => Some(*tag),
                     _ => None,
                 };
                 // A fixed-size nursery object: bumped from its class's
@@ -3118,22 +2741,7 @@ impl<'a> Lower<'a> {
                 let bytes = self.words(&ws, &[]);
                 self.c.i64_const(args.len() as i64).i64_const(i64::from(*dicts));
                 self.push_call(site);
-                // An unresolved link cannot name a real child. Only the
-                // runner's exact-arity resolver can bind this generation.
-                let helper = self.env.chain.and_then(|chain| chain.apply);
-                if pair.is_none() && *dicts == 0 && let Some(helper) = helper
-                    && (self.callees.iter().all(|c| c.func.is_some())
-                        || (self.env.chain.is_some_and(|c| c.mixed_apply)
-                            && !self.f.opaque_words && self.f.home_base.is_none()
-                            && self.env.collect_main.is_some_and(|(main, _)| self.pc != Some(main))))
-                    && let Some(chain) = self.chain_enter(u32::MAX)
-                {
-                    self.c.local_get(self.t1).call(helper);
-                    self.drop_views();
-                    self.leave_chain(chain);
-                } else {
-                    self.call_helper("coil_native_call_apply");
-                }
+                self.call_helper("coil_native_call_apply");
                 self.pop_call();
                 self.c.local_set(self.t0);
                 self.release(bytes);
@@ -3212,7 +2820,6 @@ impl<'a> Lower<'a> {
                     self.zero(*dest);
                 }
             }
-            other => return Err(format!("{other:?} is not compiled")),
         }
         Ok(())
     }
@@ -3240,7 +2847,7 @@ impl<'a> Lower<'a> {
         self.c.global_get(sp).i32_const(15).raw(enc::I32_AND).raw(enc::I32_OR);
         self.c.global_get(sp).i32_const(1).i32_sub().i32_const(16).raw(enc::I32_SHR_U);
         self.c.memory_size().raw(enc::I32_GE_U).raw(enc::I32_OR).if_();
-        self.bail(machine::native::TRAP_STACK, site);
+        self.bail(common::rt_layout::TRAP_STACK, site);
         self.c.end();
     }
 
@@ -3248,17 +2855,11 @@ impl<'a> Lower<'a> {
     /// Only a successful call replaces it with the element's borrowed words.
     fn index_wide(&mut self, array: ValueId, index: ValueId, dest: &[ValueId], shape: &compiler::native_mir::MirLaneShape, site: u64) -> Result<(), String> {
         if !self.env.helpers.contains_key(WIDE_INDEX) {
-            return Err("runner has no wide index helper".into());
+            return Err("the runtime has no wide index helper".into());
         }
         let mut out = vec![0; dest.len()];
-        let k = machine::native::wide_lane_k(dest.len(), shape.tag_mask, shape.payload_mask, shape.unit_mask, &mut out, 0);
+        let k = common::rt_layout::wide_lane_k(dest.len(), shape.tag_mask, shape.payload_mask, shape.unit_mask, &mut out, 0);
         self.check_lane_scratch((8 * out.len()).next_multiple_of(16) as i32, site);
-        if machine::native::PUSH_ROUTE_CHECK && dest.len() == 3 {
-            self.ctx();
-            self.c.i64_const(machine::native::THREE_INDEX_ROUTE);
-            self.call_helper("coil_native_probe");
-            self.c.drop_();
-        }
         self.ctx();
         self.get(array);
         self.get(index);
@@ -3284,22 +2885,16 @@ impl<'a> Lower<'a> {
     /// One synchronous helper call. The buffer holds the element's words
     /// and the three-word trailer that wide_lane_k writes for this shape.
     fn write_wide(&mut self, array: ValueId, index: Option<ValueId>, values: &[ValueId], shape: &compiler::native_mir::MirLaneShape, site: u64) -> Result<(), String> {
-        let (helper, route) = match index {
-            Some(_) => (WIDE_STORE, machine::native::THREE_STORE_ROUTE),
-            None => (WIDE_PUSH, machine::native::THREE_PUSH_ROUTE),
+        let helper = match index {
+            Some(_) => WIDE_STORE,
+            None => WIDE_PUSH,
         };
         if !self.env.helpers.contains_key(helper) {
-            return Err(format!("runner has no {helper} helper"));
+            return Err(format!("the runtime has no {helper} helper"));
         }
         let mut trailer = [0; 3];
-        let k = machine::native::wide_lane_k(values.len(), shape.tag_mask, shape.payload_mask, shape.unit_mask, &mut trailer, 0);
+        let k = common::rt_layout::wide_lane_k(values.len(), shape.tag_mask, shape.payload_mask, shape.unit_mask, &mut trailer, 0);
         self.check_lane_scratch((8 * (values.len() + trailer.len())).next_multiple_of(16) as i32, site);
-        if machine::native::PUSH_ROUTE_CHECK && values.len() == 3 {
-            self.ctx();
-            self.c.i64_const(route);
-            self.call_helper("coil_native_probe");
-            self.c.drop_();
-        }
         self.ctx();
         self.get(array);
         if let Some(i) = index {
@@ -3412,12 +3007,12 @@ impl<'a> Lower<'a> {
             }
             _ => {
                 let code = match op {
-                    MirBinOp::Mul => machine::native::WASM_INT_MUL,
-                    MirBinOp::Div => machine::native::WASM_INT_DIV,
-                    MirBinOp::Rem => machine::native::WASM_INT_REM,
-                    MirBinOp::Shl => machine::native::WASM_INT_SHL,
-                    MirBinOp::Shr => machine::native::WASM_INT_SHR,
-                    _ => machine::native::WASM_INT_POW,
+                    MirBinOp::Mul => common::rt_layout::WASM_INT_MUL,
+                    MirBinOp::Div => common::rt_layout::WASM_INT_DIV,
+                    MirBinOp::Rem => common::rt_layout::WASM_INT_REM,
+                    MirBinOp::Shl => common::rt_layout::WASM_INT_SHL,
+                    MirBinOp::Shr => common::rt_layout::WASM_INT_SHR,
+                    _ => common::rt_layout::WASM_INT_POW,
                 };
                 let site = self.site(loc);
                 self.ctx();
@@ -3498,17 +3093,8 @@ impl<'a> Lower<'a> {
                 let record = callee.may_park;
                 if record {
                     self.push_call(site);
-                    if callee.collect_leaf && args.is_empty() {
-                        self.publish_caller(site);
-                    }
                 }
-                let chain = if record && callee.collects && args.iter().all(|a| matches!(a, Word::Value(_))) {
-                    callee.pc.and_then(|pc| self.chain_enter(pc))
-                } else { None };
                 self.c.call(func);
-                if let Some(chain) = chain {
-                    self.leave_chain(chain);
-                }
                 if record {
                     self.pop_call();
                 }
@@ -3539,30 +3125,7 @@ impl<'a> Lower<'a> {
                 }
                 self.c.local_get(self.spt).i64_const(n as i64);
                 self.push_call(site);
-                if site != NO_SITE && callee.mixed_call && callee.params == args.len() && n <= 512
-                    && callee.words == 1 && dest_hi.is_none()
-                    && (n == 0 || args.iter().any(|w| matches!(w, Word::Value(v) if ty_of(self.f, *v) == MirTy::HeapRef)))
-                    && args.iter().all(|w| matches!(w, Word::Value(v)
-                        if matches!(ty_of(self.f, *v), MirTy::HeapRef | MirTy::I64 | MirTy::Bool | MirTy::F64)))
-                    && let Some(helper) = self.mixed_enter(pc, n)
-                {
-                    self.c.local_get(self.t1);
-                    if let [Word::Value(v)] = args {
-                        self.c.i32_const(v.index() as i32);
-                    } else if n != 0 {
-                        // enter copied the caller. Reuse its scratch for
-                        // the ordered MIR source slots, never a deduped set.
-                        let at = self.env.data_at as i32;
-                        for (i, word) in args.iter().enumerate() {
-                            let Word::Value(v) = word else { unreachable!() };
-                            self.c.i32_const(at).i32_const(v.index() as i32).i32_store((4 * i) as u32);
-                        }
-                        self.c.i32_const(at).i32_const(n as i32);
-                    }
-                    self.c.call(helper);
-                } else {
-                    self.call_helper("coil_native_call_pc");
-                }
+                self.call_helper("coil_native_call_pc");
                 self.pop_call();
                 self.set_word(dest);
                 self.release(bytes as u32);
@@ -3578,20 +3141,16 @@ impl<'a> Lower<'a> {
     }
 }
 
-/// The entry the runtime calls: `(ctx, *const u64 words) -> u64`, which
+/// The entry the runtime calls: `(ctx, words) -> u64`, all of them `i64`s, which
 /// unpacks the words, calls body function `func` and leaves a second word
 /// in `ctx.ret_hi`.
 pub fn entry_body(env: &Env, f: &MirFunc, func: u32) -> Vec<u8> {
     let mut c = Code::default();
     let words = ret_words(f);
-    // On the runtime written in Coil an entry is `(i64, i64) -> i64`, as
-    // its calls through a pointer are.
     let wrap = |c: &mut Code| {
-        if env.coil_rt {
-            c.raw(enc::I32_WRAP_I64);
-        }
+        c.raw(enc::I32_WRAP_I64);
     };
-    if coil_rt_pad(env, f) {
+    if is_pad(f) {
         c.local_get(0);
         wrap(&mut c);
         c.local_get(1).i64_store(env.ctx_ret_hi);
@@ -3628,7 +3187,7 @@ fn counted_inline(t: MirTy) -> bool {
     matches!(t, MirTy::HeapRef | MirTy::NicheOpt | MirTy::NicheRes)
 }
 
-/// `fold_mul(a, b)`, `machine::hash_seed::fold_mul`: the low word of the
+/// `fold_mul(a, b)`, `common::hash_seed::fold_mul`: the low word of the
 /// 128-bit product of `a` and `b` xored with its high word, which wasm has
 /// no instruction for; the in-place map ops call it.
 pub fn fold_mul_body() -> Vec<u8> {

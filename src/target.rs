@@ -26,7 +26,7 @@ pub enum Os {
     Android,
     /// iOS: an app links a static library in Xcode.
     Ios,
-    /// WASI (`wasm32-wasip1`): no native code, the MIR interpreter.
+    /// WASI (`wasm32-wasip1`): a WebAssembly module.
     Wasi,
     /// Emscripten (`wasm32-unknown-emscripten`): a WebAssembly module and
     /// the JavaScript that loads it, for a browser or Node.
@@ -127,28 +127,7 @@ pub const TARGETS: &[Target] = &[
     Target { triple: "wasm32-unknown-emscripten", os: Os::Emscripten, arch: Arch::Wasm32, env: Env::Emscripten, cross: None, custom: None },
 ];
 
-/// The triple `coil` itself was built for.
-pub const HOST_TRIPLE: &str = if cfg!(all(target_arch = "x86_64", target_os = "linux", target_env = "musl")) {
-    "x86_64-unknown-linux-musl"
-} else if cfg!(all(target_arch = "aarch64", target_os = "linux", target_env = "musl")) {
-    "aarch64-unknown-linux-musl"
-} else if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
-    "x86_64-unknown-linux-gnu"
-} else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
-    "aarch64-unknown-linux-gnu"
-} else if cfg!(all(target_arch = "x86_64", target_os = "macos")) {
-    "x86_64-apple-darwin"
-} else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
-    "aarch64-apple-darwin"
-} else if cfg!(all(target_arch = "x86_64", windows, target_env = "msvc")) {
-    "x86_64-pc-windows-msvc"
-} else if cfg!(all(target_arch = "x86_64", windows)) {
-    "x86_64-pc-windows-gnu"
-} else if cfg!(all(target_arch = "wasm32", target_os = "wasi")) {
-    "wasm32-wasip1"
-} else {
-    ""
-};
+pub use coil_runtime::HOST_TRIPLE;
 
 impl Default for Target {
     /// The host; a host `--target` does not list is taken as Linux x86-64
@@ -213,6 +192,16 @@ impl Target {
         self.triple == HOST_TRIPLE || (HOST_TRIPLE.is_empty() && self == Self::default())
     }
 
+    /// The runtime written in Coil for it.
+    pub fn runtime(self) -> coil_runtime::Target {
+        let (triple, facts) = match self.custom {
+            // Kept for good: a build is for one described target.
+            Some(c) => (c.backend_triple(), self.facts_triple().map(|t| &*t.leak())),
+            None => (self.triple, (!self.is_host()).then_some(self.triple)),
+        };
+        coil_runtime::Target { triple, facts }
+    }
+
     /// The triple to hand the native backend: `None` for the host.
     pub fn backend_triple(self) -> Option<String> {
         if let Some(c) = self.custom {
@@ -261,8 +250,8 @@ impl Target {
         }
     }
 
-    /// Whether a program for it is a WebAssembly module, which runs MIR on
-    /// the interpreter and code `coil_wasm` compiles, not native code.
+    /// Whether a program for it is a WebAssembly module (`coil_wasm`
+    /// compiles it), not native code.
     pub fn is_wasm(self) -> bool {
         self.arch == Arch::Wasm32
     }
@@ -564,8 +553,9 @@ pub struct Kit {
     /// The build of `coil` the kit's runtime goes with
     /// (`coil_build_id::BUILD_ID`).
     pub build_id: String,
-    /// How lld links it; `None` (`"none"`): nothing to link (wasm32-wasip1,
-    /// whose kit holds only its runner).
+    /// How lld links it; `None` (`"none"`): `coil` writes the module itself
+    /// (wasm, whose kits hold what a program that calls C is linked with and,
+    /// for Emscripten, the script that loads it).
     pub flavor: Option<LldFlavor>,
     /// Startup objects, before the program's objects.
     pub pre: Vec<String>,
@@ -904,12 +894,19 @@ fn target_state(target: Target) -> TargetState {
         return state(String::new(), false, "builds only on its own host");
     }
     let dirs = target.kit_dirs();
+    // Only the C a WASI program calls comes from a kit.
+    if target.os == Os::Wasi {
+        let dir = dirs.iter().find(|d| d.join("kit.toml").is_file()).map(|d| d.display().to_string());
+        let why = if target.triple == "wasm32-wasip1" { "needs no kit (one only to link C)" } else { "needs no kit" };
+        return state(dir.unwrap_or_default(), true, why);
+    }
     let Some(dir) = dirs.iter().find(|d| d.join("kit.toml").is_file()) else {
-        // A wasm kit is its runner; `kit.toml` is optional there.
-        if target.is_wasm()
-            && let Some(runner) = find_kit_file(target.triple, &target.runner())
+        // An Emscripten kit is what a program is added to; `kit.toml` is
+        // optional there.
+        if target.os == Os::Emscripten
+            && let Some(module) = find_kit_file(target.triple, "coil-web.wasm")
         {
-            return state(runner.parent().map(|d| d.display().to_string()).unwrap_or_default(), true, "");
+            return state(module.parent().map(|d| d.display().to_string()).unwrap_or_default(), true, "");
         }
         return state(String::new(), false, "no kit installed");
     };

@@ -53,7 +53,7 @@ Closures passed to `spawn` share the heap: they capture locals, classes and
 (HostInvoke **144–151**, archive minor 32, **153–155** `task_cancel` /
 `task_shield_enter` / `task_shield_exit`, archive minor 33, and **156–158**
 `task_cond_new` / `task_cond_wait` / `task_cond_notify`, archive minor 34),
-which the driver runs itself (`HostOp::Task`) because they can switch tasks.
+which the driver runs itself (`host_task` in `rt.coil`) because they can switch tasks.
 
 ## Suspension points
 
@@ -68,16 +68,13 @@ A task switch happens only at:
 6. a wait on another OS thread: `thread::recv`, `thread::join`,
    `thread::with_lock` / `thread::lock` on a held mutex, and so
    `task::blocking`;
-7. `io::net::tcp::connect` / `connect_timeout` (`connect_in_task` in
-   `machine/src/task.rs`). A host name (not an IP literal) is looked up on
-   a resolver thread (at most four, started on demand, kept for the
-   process) while the task waits like a thread wait. Each address then gets
-   a non-blocking connect (`io::connect_start`: libc on Unix, Winsock on
-   Windows): the task waits on the reactor until
-   the socket is writable (`Block::IoRetry`), then the native runs again
-   and reads `SO_ERROR`. A slow lookup or a backlogged connect stalls only
-   its own task (coil-lang#832). A `connect_timeout` deadline starts after
-   the lookup. Outside a scope both block in place as before.
+7. `io::net::tcp::connect` / `connect_timeout` . A host
+   name (not an IP literal) is looked up on a resolver thread while the task
+   waits like a thread wait. Each address then gets a non-blocking connect:
+   the task waits until the socket is writable, then reads `SO_ERROR`. A slow
+   lookup or a backlogged connect stalls only its own task (coil-lang#832). A
+   `connect_timeout` deadline starts after the lookup. Outside a scope both
+   block in place.
 
 Nothing else switches: no preemption. A CPU loop without a suspension point
 runs until it ends.
@@ -88,32 +85,26 @@ blocks the thread, also inside a generator.
 
 ## Runtime
 
-[`machine/src/task.rs`](../../machine/src/task.rs) holds the scheduler state;
-[`machine/src/driver.rs`](../../machine/src/driver.rs) the switching.
+The scheduler is in `rt.coil` ("Tasks", `S_*` its state, `T_*` a task's).
 
 - `spawn` wraps the closure in the module's `gen fn __task_body`, which stores
   the result in the `Task` object. Only the scheduler runs it.
 - A child task runs on a fiber of its own; a wait suspends the fiber back to
-  the scheduler. Where there are no fibers (wasm, or `COIL_NO_FIBERS=1
-  --engine mir`) the interpreter parks the task's frames on the heap
-  ([mir-interp.md](mir-interp.md), step 7).
+  the scheduler. On wasm, which has no fibers, the task's calls park
+  through park records ([wasm.md](wasm.md), "Parking, compiled").
 - The **root task** is the code that opened the first scope. It never leaves
-  its stack: where it waits, the driver runs the scheduler there until the
+  its stack: where it waits, the scheduler runs there until the
   root is ready again.
-- One FIFO run queue, a timer heap, and IO waits on the scheduler's own
-  `IoReactor` (pool workers running test cases share the runtime's reactor, so
-  tasks must not take each other's tokens). With nothing ready, the scheduler
-  blocks in `wait_any` until a handle is ready or the next timer is due.
-  Which task owns an I/O wait and which of readiness, close, timeout or
-  cancel ends it is Coil's ([task-park.md](task-park.md)).
+- One FIFO run queue, the sleeping tasks by deadline, and the tasks waiting
+  on I/O. With nothing ready, the scheduler blocks in `poll` until a handle is
+  ready or the next timer is due.
 - Zero cost when unused: the scheduler exists only while a scope is open, and
   a suspension point with no other task blocks in place (IO and sleep block
   the thread, a join of a finished task returns at once).
 - Switches happen only at the nesting level that opened the scheduler
   (`nested_depth`); a wait inside a native callback (FFI) blocks in place.
-- Task results never sit in Rust: the task body writes them into its `Task`
-  object, so the GC sees them like any field. Suspended tasks' coroutines
-  are GC roots through the scheduler.
+- The task body writes its result into its `Task` object. The scheduler owns
+  suspended tasks' coroutines.
 
 ## Failure
 
@@ -141,27 +132,10 @@ as `Cancelled`. Code cannot catch it.
   shield of the task returns.
 - A task that does not reach a suspension point is not interrupted.
 
-What a cancel does is decided by a pure Coil state machine,
-`machine/coil/task_cancel.coil`: `on_request` takes a task's state, its
-cancellation progress and whether it is the root, has started, is shielded or
-is the current task, and returns an action (ignore, drop, mark, or mark and
-wake); `wake_on_cancel` says how a woken task resumes (a thread or retried IO
-wait runs its native again); `on_switch_in` says whether a task switched in,
-or about to suspend, unwinds now; `on_shield_exit` whether leaving a shield
-delivers a waiting cancel; `on_children` whether a cancelled task first
-cancels the tasks of its scopes and waits for them; `on_stop` and
-`on_stop_wake` what a `signal` stop cancels and wakes; `on_body_end` whether a
-task whose body stopped ends done, dropped or failed. The runtime does not run
-that Coil: its generator, `machine/coil/task_cancel_table.coil`, writes every
-decision into `machine/src/task_cancel_table.rs`, and the scheduler
-(`task_request_cancel`, `task_take_cancel`, `task_cancel_waits_for_children`,
-`task_wait_events`, and the driver's shield exit, `suspend` and task end)
-reads those tables and does the effects (task records, the run queue,
-reactor waits, coroutine teardown). `tests/task_cancel_table_cli.rs`
-fails when the tables and the Coil differ, on native code and on the MIR
-interpreter, and runs the decision-table cases in
-`machine/coil/task_cancel_test.coil`. Regenerate with
-`coil --root machine/coil machine/coil/task_cancel_table.coil > machine/src/task_cancel_table.rs`.
+`cancel_action` in `rt.coil` decides what a request does: nothing for the
+root, a finished task or one being cancelled; one that never ran is dropped;
+one that runs, is ready or is shielded is marked; one that waits is marked and
+woken. `cancel_due` says at each switch whether the mark is delivered.
 
 ## Unwinding
 
@@ -169,10 +143,9 @@ A function with a `defer` has a cleanup pad, a body of its own
 (`MirFunc::cleanup`). Each `defer` statement arms a flag local when it runs,
 so a pad only calls the thunks of `defer`s that were reached. A panic hands
 each unwound frame's pad and a copy of its homes to `coil_native_defer`. Once
-the panic is reported, `Driver::run_pads` runs the pads, innermost first. A
+the panic is reported, the runtime runs the pads, innermost first. A
 pad calls the armed thunks (LIFO) and ends in `unwind_resume` (HostInvoke
-**152**), which does nothing there. Code:
-[`machine/src/native.rs`](../../machine/src/native.rs) `run_pads`.
+**152**), which does nothing there.
 
 A `defer` belongs to its block (RAII plan, `feature/raii`). MIR lowering
 (`compiler/src/mir/from_hir.rs`) keeps a stack of open cleanups per body:
@@ -183,18 +156,16 @@ whose flag is still armed. Captures are copied into locals where the
 `defer` statement runs (`use (mut x)` names the local itself).
 
 A `for` loop over a generator it made itself (not a local, field or index)
-closes it when it leaves early: `coro_close` (HostInvoke **189**,
-`HostOp::Task`, archive 6.14) unwinds the suspended coroutine from its
+closes it when it leaves early: `coro_close` (HostInvoke **189**) unwinds the suspended coroutine from its
 `yield`, running its armed defers, and marks it done. The loop's `break`
 and `return` paths call it; a cleanup pad does not, so a panic that leaves the
 loop leaves the generator to what follows. A suspended generator with an armed defer
-is also put on the heap's finalizable list (`Heap::note_closeable`): the
-collector, and teardown at exit, close the ones nothing reaches
-(`Driver::close_generator`). As with a `drop`, a panic there aborts the program.
+is closed too when its last owner goes, by the cycle collector, or at exit.
+As with a `drop`, a panic there aborts the program.
 
 Leaked streams: an `open` or `accept` that fails with `TooManyOpenFiles`
 roots its arguments, collects (which closes the unreachable
-streams) and calls the native once more (`machine/src/runtime.rs`). The
+streams) and calls the native once more. The
 compiler's `E0148` (`compiler/src/hir/stream_lint.rs`)
 warns about a local stream that is never closed or handed on.
 
@@ -214,28 +185,14 @@ and the waiter checks again. `close` notifies both sides. Waiting with no
 other task that could notify (outside a scope, or every task blocked) is a
 `task deadlock` panic.
 
-Waits on another OS thread suspend only the waiting task. Under a scheduler
-that can switch, the runtime arms a thread-local *waiter* (the scheduler's
-`TaskWaker` and a fresh key) around every native call. A `thread` native
-that would block registers that waiter with the object it waits on (a
-channel's queue, a `JoinState`, a mutex) under the lock the other side
-takes to release it, and returns without a result; the driver then suspends
-the task at that host call (`Block::Thread`, `Wake::Retry`). The releasing thread (a `send`, a
-`close`, the end of a spawned thread, an unlock) posts every registered
-key; the scheduler takes posted keys when it looks for work and the host
-call runs again, which now finds its value, or registers again.
-
-While only threads can wake a task, the scheduler first runs queued jobs of
-the CPU pool itself (`Reactor::help_local_once`): with one worker
-(`CI=1`), the spawned thread may be a job queued on the very worker that
-waits. With nothing to run it sleeps on the waker; with IO waits too, it
-polls IO in 2 ms slices to notice posted keys.
+Waits on another OS thread suspend only the waiting task. A channel, a lock
+and a thread's end each keep a list of the tasks waiting on them (`w_wait` in
+`rt.coil`); the other side wakes them when it releases the thing, and the
+call looks again.
 
 `task::blocking(work)` is `thread::spawn(work)` followed by that
-task-aware `thread::join`. `thread::spawn` copies a closure's `use`
-captures to the new thread like its argument (the same sendability rules:
-immediates, strings, aggregates of them, channel and lock handles,
-functions); a partial application is not sendable.
+task-aware `thread::join`. A closure's `use` captures cross to the
+new thread like its argument ([send-sync.md](send-sync.md)).
 
 ## Limitations
 

@@ -45,7 +45,7 @@ Inside a corpus:
   of body `<fn>` has more than `<most>` register spills and reloads together
   (`coil dissect --spills` lists them). It is for a loop whose point is to
   keep its values in registers; give the most it may take, not today's
-  count. Checked on x86-64 System V hosts, `--engine native` at the default
+  count. Checked on x86-64 System V hosts, native code at the default
   level and strategy, and outside any `--cell`
   ([test-runner](../docs/internals/test-runner.md#register-spills));
 - a `// @xfail <cell> #<issue> <why>` header line lists the file as a known

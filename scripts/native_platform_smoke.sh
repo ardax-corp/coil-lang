@@ -64,8 +64,8 @@ fn main() {
     }));
 }
 COIL
-want="$("$coil" --no-build-cache --mir --root "$stdlib" "$work/app.coil")"
-echo "MIR interpreter: $want"
+want="$("$coil" --no-build-cache --engine wasm --root "$stdlib" "$work/app.coil")"
+echo "wasm engine: $want"
 
 check() {
     local what="$1" got
@@ -86,21 +86,29 @@ check "archive run" "$coil" run "$work/app.ccoil"
 check "JIT runner" "$work/runner$ext"
 
 # A direct extern call follows this host's C calling convention (registers,
-# stack, structs by value): each FFI example must print what the MIR
-# interpreter's libffi call prints.
+# stack, structs by value): each FFI example must print what its line in
+# ffi_expected says.
 case "$(uname)" in
     Darwin) so="libsum.dylib" so_flags=(-dynamiclib) ;;
     MINGW* | MSYS* | CYGWIN*) so="sum.dll" so_flags=(-shared) ;;
     *) so="libsum.so" so_flags=(-shared -fPIC) ;;
 esac
 "$(command -v cc || command -v gcc)" "${so_flags[@]}" -O2 -o "$work/$so" examples/sum.c
+ffi_expected() {
+    case "$1" in
+        ffi_scalars) echo "6.0 true false 21 0 false -1 1 255 65535 3996999993 1.5 0.10000000149011612" ;;
+        ffi_strings) echo "5 round trip hello from C 0|294 6 27 104 105" ;;
+        ffi_structs) echo "2.0 3.0 42 5.0 231 12 43 8 9 true 891 203.0 56 70 3.75 4.5 -6.0 10.0 1.5 2.25 3.125 17.0 1.0 8.0 2 5 10 2.5 1.5" ;;
+        ffi_varargs) echo "60 91.0 30.0 55.0 144.0 31.0 3.0" ;;
+        ffi_callbacks) echo "42 3.5 5 8 8 <1><2><3> kept 1 kept 2 152.25" ;;
+    esac
+}
 for ex in ffi_scalars ffi_strings ffi_structs ffi_varargs ffi_callbacks; do
     ffi=(--no-build-cache --root "$stdlib" --ffi-search-path "$work" --allow-dload sum --dload-trusted sum)
-    want="$("$coil" "${ffi[@]}" --mir "examples/$ex.coil")"
-    echo "MIR interpreter, $ex: $want"
+    want="$(ffi_expected "$ex")"
     check "$ex, direct extern calls" "$coil" "${ffi[@]}" "examples/$ex.coil"
 done
-want="$("$coil" --no-build-cache --mir --root "$stdlib" "$work/app.coil")"
+want="$("$coil" --no-build-cache --engine wasm --root "$stdlib" "$work/app.coil")"
 
 aot() {
     local out="$1" said

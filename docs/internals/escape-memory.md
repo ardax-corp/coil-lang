@@ -329,7 +329,7 @@ Design (copying nursery, decided 2026-10-27):
   young object is copied bitwise into an old slot of its size class, and
   precise words naming it are rewritten: native frames' precise words, pointer
   statics, the remembered objects, and the survivors themselves. This is
-  the evacuation machinery of [gc-evacuation.md](gc-evacuation.md),
+  the evacuation machinery of the old generational design (deleted),
   limited to the nursery.
 - **Reset.** A young chunk without pinned objects is reused whole: each
   dead object only has its payload dropped (a no-op for inline payloads)
@@ -342,7 +342,7 @@ Design (copying nursery, decided 2026-10-27):
   young object). The chunk is reused once a major empties it; enough held
   chunks ask for a major: a nursery's worth more than the last major
   found live, and at least twice that (#2350; pacing in
-  [gc-incremental.md](gc-incremental.md#pacing)). (Promoting such a chunk to the old space
+  the incremental collector (deleted)). (Promoting such a chunk to the old space
   instead left a 64 KiB chunk per stale stack word: result_heap_churn
   grew from 11 to 69 MB over 30M iterations.)
 - **Early frees** of young objects (step 2) put the slot on a per-class

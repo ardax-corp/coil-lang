@@ -1,7 +1,7 @@
 // A task that waits deep in its calls, and a generator that yields inside
 // nested loops, keep every value their frames hold across the wait: the
 // loop counters, the sums so far, objects and strings, and the `defer`s
-// armed. Where calls park their frames (wasm, `COIL_NO_FIBERS`), each
+// armed. Where calls park their frames (WebAssembly), each
 // frame leaves its words and comes back to the op it waited at
 // (docs/internals/wasm.md, "Compiled code").
 use tests::assert;
