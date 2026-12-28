@@ -1614,7 +1614,7 @@ impl Compiler {
     /// for a default body's clone, a generator's, or types left open.
     pub(super) fn instance_clone_param_tys(&self, name: &str) -> Option<Vec<Ty>> {
         let (fqn, lookup) = self.inst_clone_of.get(name)?;
-        let src = self.inst_clone_srcs.get(fqn)?;
+        let src = self.clone_src_at(fqn, lookup)?;
         if Self::is_default_method_fqn(&src.class, &src.method, fqn) || self.coroutine_fns.contains(name) {
             return None;
         }
@@ -1681,6 +1681,10 @@ impl Compiler {
         }
         let mut head = instance.args.clone();
         let own_bounds = own.as_ref().map_or(0, Vec::len);
+        let own_free = match own {
+            None => self.instance_method_free_var(class, method, fqn, &head),
+            Some(_) => None,
+        };
         head.extend(own.unwrap_or_default());
         self.inst_clone_srcs.insert(
             fqn.to_string(),
@@ -1693,6 +1697,7 @@ impl Compiler {
                 program: self.program_seq,
                 trait_params: None,
                 own_bounds,
+                own_free,
                 method_of: None,
             },
         );
@@ -1708,6 +1713,30 @@ impl Compiler {
         if bounds.is_empty() || self.own_kinds_vars(class, method).is_some_and(|v| v.len() != bounds.len()) {
             return None;
         }
+        let vars = bounds
+            .iter()
+            .map(|c| match c.args.as_slice() {
+                [Ty::Var(v)] => Some(*v),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        self.instance_method_vars(class, method, fqn, head, &vars)
+    }
+
+    /// The type variable instance method `fqn` has for its one type
+    /// parameter, when that has no bound (`fn map<U>`).
+    fn instance_method_free_var(&self, class: &str, method: &str, fqn: &str, head: &[Ty]) -> Option<Ty> {
+        if !self.trait_method_own_bounds(class, method).is_empty() || Self::is_default_method_fqn(class, method, fqn) {
+            return None;
+        }
+        let vars = self.own_kinds_vars(class, method).filter(|v| v.len() == 1)?;
+        self.instance_method_vars(class, method, fqn, head, &vars)?.pop()
+    }
+
+    /// What `vars` of trait method `class::method`'s scheme are in the
+    /// signature of instance method `fqn` (of an instance at `head`): each
+    /// a variable of the method's own, all distinct.
+    fn instance_method_vars(&self, class: &str, method: &str, fqn: &str, head: &[Ty], vars: &[crate::typechecking::ty::TyVarId]) -> Option<Vec<Ty>> {
         let scheme = self.checker.typeclass_method_scheme(class, method)?;
         let (open, _) = Self::fun_param_and_ret_tys(&scheme.ty);
         let own = self.checker.fn_param_tys(fqn)?;
@@ -1719,13 +1748,8 @@ impl Compiler {
             Self::bind_scheme_vars(o, t, &mut map);
         }
         let head_vars: HashSet<_> = head.iter().flat_map(crate::typechecking::ty::ftv_ty).collect();
-        let vars: Vec<Ty> = bounds
-            .iter()
-            .map(|c| match c.args.as_slice() {
-                [Ty::Var(v)] => map.get(v).filter(|t| matches!(t, Ty::Var(w) if !head_vars.contains(w))).cloned(),
-                _ => None,
-            })
-            .collect::<Option<_>>()?;
+        let vars: Vec<Ty> =
+            vars.iter().map(|v| map.get(v).filter(|t| matches!(t, Ty::Var(w) if !head_vars.contains(w))).cloned()).collect::<Option<_>>()?;
         let distinct = vars.iter().enumerate().all(|(i, v)| !vars[..i].contains(v));
         distinct.then_some(vars)
     }
@@ -1773,6 +1797,7 @@ impl Compiler {
                 program: self.program_seq,
                 trait_params: Some(params),
                 own_bounds: n_own,
+                own_free: None,
                 method_of: None,
             },
         );
@@ -1823,6 +1848,7 @@ impl Compiler {
                 program: self.program_seq,
                 trait_params: None,
                 own_bounds: 0,
+                own_free: None,
                 method_of: Some(super::MethodCloneSrc {
                     is_static: *is_static,
                     free: false,
@@ -1867,6 +1893,7 @@ impl Compiler {
                 program: self.program_seq,
                 trait_params: None,
                 own_bounds: 0,
+                own_free: None,
                 method_of: Some(super::MethodCloneSrc {
                     is_static: true,
                     free: true,
@@ -1874,6 +1901,21 @@ impl Compiler {
                 }),
             },
         );
+    }
+
+    /// Clone source `fqn` for a clone at `lookup`: where that names the type
+    /// of the method's own unbounded parameter too
+    /// ([`InstCloneSrc::own_free`]), the source with it among the own
+    /// bounds' types at the end of its head.
+    pub(super) fn clone_src_at(&self, fqn: &str, lookup: &[Ty]) -> Option<InstCloneSrc> {
+        let mut src = self.inst_clone_srcs.get(fqn)?.clone();
+        if lookup.len() == src.head.len() + 1
+            && let Some(own) = src.own_free.take()
+        {
+            src.head.push(own);
+            src.own_bounds = 1;
+        }
+        Some(src)
     }
 
     /// Mark `fqn`'s shared body compiled: its clones can now be compiled
@@ -1913,7 +1955,7 @@ impl Compiler {
     /// at its own bounds' types has no `$dict` adapter: only ground call
     /// sites reach it, with its own types' layouts.
     fn boundary_clone(&self, fqn: &str, lookup: &[Ty]) -> bool {
-        let Some(src) = self.inst_clone_srcs.get(fqn) else {
+        let Some(src) = self.clone_src_at(fqn, lookup) else {
             return false;
         };
         if src.method_of.is_some() || lookup.len() < src.own_bounds {
@@ -1953,7 +1995,7 @@ impl Compiler {
     /// a boundary signature's result in the clone's layout
     /// ([`Self::boundary_clone`]).
     fn instance_clone_at(&mut self, fqn: &str, lookup: &[Ty], needed: bool, own_layout: bool) -> Option<String> {
-        let src = self.inst_clone_srcs.get(fqn)?;
+        let src = self.clone_src_at(fqn, lookup)?;
         // Keyed without `readonly`, which has no runtime form (#1806).
         let lookup = &lookup.iter().map(crate::typechecking::ty::strip_readonly_deep).collect::<Vec<_>>()[..];
         if lookup.len() != src.head.len() || lookup.iter().any(Ty::has_var) {
@@ -2003,13 +2045,15 @@ impl Compiler {
         let (class, method) = (src.class.clone(), src.method.clone());
         let inherent = src.method_of.is_some();
         let own_bounds = src.own_bounds;
+        // An own type parameter with no bound takes no dictionary.
+        let free = usize::from(self.inst_clone_srcs[fqn].head.len() < src.head.len());
         let vars = self.inst_clone_vars(&src.head, lookup)?;
         let _ = vars;
         // A method with bounds of its own takes their dictionaries, which a
         // clone (no dictionary) has no room for (#1471).
         if !inherent
             && (self.checker.typeclass_method_scheme(&class, &method).is_none()
-                || self.trait_method_own_bounds(&class, &method).len() != own_bounds)
+                || self.trait_method_own_bounds(&class, &method).len() != own_bounds - free)
         {
             return None;
         }
@@ -2066,14 +2110,14 @@ impl Compiler {
     /// signature is clone-only (#2547). This program's own clone is taken
     /// to lower (its HIR module is out while a body plans).
     pub(super) fn inst_clone_has_body(&self, fqn: &str, lookup: &[Ty]) -> bool {
-        let Some(src) = self.inst_clone_srcs.get(fqn) else {
+        let Some(src) = self.clone_src_at(fqn, lookup) else {
             return false;
         };
         src.program == self.program_seq
             || self.module_ctxs.get(&src.program).is_some_and(|ctx| {
                 self.ctx_knows_tys(ctx, lookup)
                     && (ctx.layout_safe(src.span)
-                        || self.inst_clone_over_enum(src)
+                        || self.inst_clone_over_enum(&src)
                         || self.fn_sig_split(fqn)
                         || self.fn_flat_split(fqn, lookup))
             })
@@ -2256,7 +2300,7 @@ impl Compiler {
         // of one of them is emitted.
         let mut method_fns = None;
         while let Some(req) = self.inst_clone_queue.pop_front() {
-            let src = self.inst_clone_srcs[&req.src].clone();
+            let src = self.clone_src_at(&req.src, &req.lookup).expect("a clone's source");
             // Another module's method: compiled later under that module's
             // context ([`Self::emit_foreign_clones`]).
             if src.program != self.program_seq
@@ -2574,7 +2618,7 @@ impl Compiler {
                 });
                 let (Some(children), Some(mut ctx)) = (children, self.module_ctxs.remove(&seq)) else {
                     for req in reqs {
-                        let src = self.inst_clone_srcs[&req.src].clone();
+                        let src = self.clone_src_at(&req.src, &req.lookup).expect("a clone's source");
                         self.emit_instance_clone_thunk(&src, &req);
                     }
                     continue;
@@ -2743,7 +2787,7 @@ impl Compiler {
     /// the thunks calling their shared bodies.
     fn emit_foreign_clone_thunks(&mut self) {
         for req in std::mem::take(&mut self.foreign_clone_queue) {
-            let src = self.inst_clone_srcs[&req.src].clone();
+            let src = self.clone_src_at(&req.src, &req.lookup).expect("a clone's source");
             self.emit_instance_clone_thunk(&src, &req);
         }
     }

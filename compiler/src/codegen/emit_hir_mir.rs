@@ -1187,11 +1187,18 @@ impl Compiler {
         for own in &call.own_dicts {
             match own {
                 super::HirOwnDict::Ground { lookup: l, .. } if l.len() == 1 => lookup.push(l[0].clone()),
-                super::HirOwnDict::Kinds(_) => {}
+                super::HirOwnDict::Kinds(..) => {}
                 _ => {
                     lookup.truncate(inst_args.len());
                     break;
                 }
+            }
+        }
+        // Its own type parameter's type too, where it has one with no bound.
+        if let [super::HirOwnDict::Kinds(_, Some(ty))] = call.own_dicts.as_slice() {
+            let at: Vec<Ty> = inst_args.iter().chain([ty]).cloned().collect();
+            if let Some(clone) = self.instance_clone(&call.key, &at) {
+                return Some(clone);
             }
         }
         if own_layout {
@@ -1256,7 +1263,7 @@ impl Compiler {
             });
             // A clone at the own bounds' types takes none of their
             // dictionaries, only the own `kinds` word (#2506).
-            let own_kept: Vec<super::HirOwnDict> = call.own_dicts.iter().filter(|d| matches!(d, super::HirOwnDict::Kinds(_))).cloned().collect();
+            let own_kept: Vec<super::HirOwnDict> = call.own_dicts.iter().filter(|d| matches!(d, super::HirOwnDict::Kinds(..))).cloned().collect();
             let own_dicts: &[super::HirOwnDict] = if key != call.key || !self.trait_entry_shared(&key) { &own_kept } else { &call.own_dicts };
             let dicts = self.hir_mir_dict_program(&steps).and_then(|mut d| {
                 d.extend(self.hir_mir_own_dicts(own_dicts)?);
@@ -1380,8 +1387,8 @@ impl Compiler {
             }
             // A trait method's own bounds' dictionaries follow the
             // instance's (#1471); its clone at their types takes none.
-            let shared_key = key == call.key && (self.trait_entry_shared(&key) || !call.own_dicts.iter().any(|d| matches!(d, super::HirOwnDict::Kinds(_))));
-            let own_kept: Vec<super::HirOwnDict> = call.own_dicts.iter().filter(|d| shared_key || matches!(d, super::HirOwnDict::Kinds(_))).cloned().collect();
+            let shared_key = key == call.key && (self.trait_entry_shared(&key) || !call.own_dicts.iter().any(|d| matches!(d, super::HirOwnDict::Kinds(..))));
+            let own_kept: Vec<super::HirOwnDict> = call.own_dicts.iter().filter(|d| shared_key || matches!(d, super::HirOwnDict::Kinds(..))).cloned().collect();
             if let Some(d) = dicts.as_mut()
                 && !own_kept.is_empty()
             {
@@ -2050,7 +2057,7 @@ impl Compiler {
         let mut kinds = Vec::new();
         for dict in own {
             match dict {
-                super::HirOwnDict::Kinds(ops) => kinds.extend(ops.iter().cloned()),
+                super::HirOwnDict::Kinds(ops, _) => kinds.extend(ops.iter().cloned()),
                 super::HirOwnDict::Frame(slot) => {
                     if !self.hir_mir_dict_param(*slot) {
                         return None;

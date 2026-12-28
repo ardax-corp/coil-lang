@@ -1069,6 +1069,12 @@ pub(crate) struct InstCloneSrc {
     /// arguments (`fn split<P: Pattern>`): a clone at them takes no
     /// dictionary for those bounds and has no `$dict` adapter.
     own_bounds: usize,
+    /// The variable of a trait instance method's one type parameter with no
+    /// bound (`U` of `fn map<U>`): a call that knows its type takes a clone
+    /// at that type too, whose `lookup` is one longer than `head` and which
+    /// is, from there on, a clone at an own bound's type
+    /// ([`Compiler::clone_src_at`], #3727).
+    own_free: Option<Ty>,
     /// An inherent method of a generic class, or one with its own type
     /// parameters: cloned per call site's ground type arguments.
     method_of: Option<MethodCloneSrc>,
