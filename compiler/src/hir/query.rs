@@ -77,7 +77,11 @@ pub struct StackArrays {
 /// spread, and whose escape (a `for` over it among them), if any, is a
 /// later statement of the block that binds it. `a = b` between two stack arrays of one length and
 /// `a = [..]` of that many items store into the slots; a stack array that
-/// takes part in a copy or such a store never escapes.
+/// takes part in a copy or such a store never escapes. An array of objects
+/// written at an index only known at run time stays the array object: each
+/// step of `a[i].f = v` (read, copy test, store back) would pick its slot
+/// with a chain of compares, and count the object in every arm (#3729). So
+/// does one a loop reads that way.
 pub fn stack_arrays(body: &HirBody, checker: &Checker) -> StackArrays {
     use rustc_hash::FxHashSet as HashSet;
     // `a.len()` of a fixed-length array folds to a constant (`hir_len_call`),
@@ -197,6 +201,13 @@ pub fn stack_arrays(body: &HirBody, checker: &Checker) -> StackArrays {
             t => crate::typechecking::ty::vec_element_ty(t).is_some_and(no_slot),
         })
     });
+    let holds_objects = |local: LocalId| {
+        let pointer = |e: &Ty| crate::layout::word_kind(checker, e) == common::WORD_POINTER;
+        body.local(local).ty.as_ref().is_some_and(|t| match crate::typechecking::ty::strip_readonly(&apply_ty_prune(checker.subst(), t)) {
+            Ty::Array { element, .. } => pointer(element),
+            t => crate::typechecking::ty::vec_element_ty(t).is_some_and(pointer),
+        })
+    };
     // Stores into a local: `dst = value`.
     let mut stores: Vec<(u32, HirId, HirId)> = Vec::new();
     let mut refused: HashSet<u32> = HashSet::default();
@@ -209,6 +220,13 @@ pub fn stack_arrays(body: &HirBody, checker: &Checker) -> StackArrays {
                     } else {
                         stores.push((local.0, place, value));
                     }
+                }
+                if let HirKind::Index { base, index, kind: IndexKind::Array } = body.expr(place).kind
+                    && let HirKind::Local(local) = body.expr(base).kind
+                    && !matches!(body.expr(index).kind, HirKind::Lit(Lit::Int(_)))
+                    && holds_objects(local)
+                {
+                    refused.insert(local.0);
                 }
             }
             HirKind::LetPat { init, .. } | HirKind::Spread(init) => {
@@ -223,6 +241,39 @@ pub fn stack_arrays(body: &HirBody, checker: &Checker) -> StackArrays {
                 }
             }
             _ => {}
+        }
+    }
+    // So does one a loop reads at such an index, when the array outlives
+    // the loop: a read outside one is cheaper than making the array.
+    let picked: HashMap<u32, u32> = body
+        .exprs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| match e.kind {
+            HirKind::Index { base, index, kind: IndexKind::Array } if !matches!(body.expr(index).kind, HirKind::Lit(Lit::Int(_))) => match body.expr(base).kind {
+                HirKind::Local(local) if cands.contains_key(&local.0) && holds_objects(local) => Some((i as u32, local.0)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    if !picked.is_empty() {
+        for e in &body.exprs {
+            let (HirKind::Loop { body: at } | HirKind::ForIn { body: at, .. }) = e.kind else {
+                continue;
+            };
+            let read = std::cell::RefCell::new(HashSet::default());
+            let bound = std::cell::RefCell::new(HashSet::default());
+            body.any(at, &|id| {
+                if let Some(&local) = picked.get(&id.0) {
+                    read.borrow_mut().insert(local);
+                }
+                if let HirKind::Let { local, .. } = body.expr(id).kind {
+                    bound.borrow_mut().insert(local.0);
+                }
+                false
+            });
+            refused.extend(read.into_inner().difference(&bound.into_inner()));
         }
     }
     // A dynamic-length (`Vec`) element-wise operand is read by the loop
