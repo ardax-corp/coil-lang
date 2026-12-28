@@ -9957,6 +9957,11 @@ impl Lower<'_> {
             (MirTy::I64, MirTy::F64) => self.fit(v, ty)?,
             _ => return Err("binding type".into()),
         };
+        // A binding of a ground number type holds no object, whatever
+        // read it (a payload returned as is, #3726).
+        if matches!(ty, MirTy::I64 | MirTy::F64 | MirTy::Bool) && self.number_ty(self.hir.local(local).ty.as_ref()) {
+            self.b.mark_scalar_word(v);
+        }
         if self.frame.slot(local).is_none() {
             let assigned = self.hir.exprs.iter().any(|e| {
                 matches!(e.kind, HirKind::Assign { place, .. } if matches!(self.hir.expr(place).kind, HirKind::Local(l) if l == local))
