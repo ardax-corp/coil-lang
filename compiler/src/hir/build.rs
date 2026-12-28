@@ -2699,6 +2699,20 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
                     stmts.insert(0, init);
                     recv = self.synth(b, span, HirKind::Local(t), ty);
                 }
+                // `opt.unwrap_or(0)`: a literal can run in the arm it is for.
+                // Passes see the `match`, not a call that hides one.
+                if *method == "unwrap_or"
+                    && let [fallback] = args.as_slice()
+                    && match b.body.expr(*fallback).kind {
+                        HirKind::Lit(_) => true,
+                        HirKind::Un { op: UnOp::Neg, operand } => matches!(b.body.expr(operand).kind, HirKind::Lit(_)),
+                        _ => false,
+                    }
+                    && self.ok_ty(b, recv).is_some_and(|ty| self.ty_at(b, *fallback).as_ref() == Some(&ty))
+                {
+                    let call = self.value_or(b, node, recv, *fallback);
+                    return self.after(b, span_of(node), stmts, call);
+                }
                 let mut all = vec![recv];
                 all.extend(args);
                 let call = self.emit(b, node, HirKind::Call { callee: Callee::Method { name: method.to_string() }, args: all });
@@ -3609,27 +3623,40 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         self.emit(b, node, HirKind::Match { scrutinee, arms })
     }
 
-    /// `a ?? b`: `match a { Some(x) / Ok(x) => x, _ => b }`.
+    /// `a ?? b`: `match a { Some(x) => x, None => b }`.
     fn coalesce(&mut self, b: &mut BodyBuilder, node: &Output<'_>, lhs: &Output<'_>, rhs: &Output<'_>) -> HirId {
-        let span = span_of(node);
         let scrutinee = self.expr(b, lhs);
-        let sty = self.ty_at(b, scrutinee);
-        let (enum_name, hit, inner) = match sty.as_ref().map(strip_readonly) {
-            Some(t) if is_option_ty(t) => (common::BUILTIN_OPTION_ENUM, "Some", option_inner(t)),
-            Some(t) if result_ok_err(t).is_some() => {
-                (common::BUILTIN_RESULT_ENUM, "Ok", result_ok_err(t).map(|(ok, _)| ok))
-            }
-            _ => return self.unsupported(b, node, "`??` on an unresolved type"),
-        };
-        let x = b.temp("val", inner.clone());
-        let hit_pat = self.variant_pat(enum_name, hit, HirPatFields::Tuple(vec![HirPat::Bind(x)]));
-        let hit_body = self.synth(b, span, HirKind::Local(x), inner);
+        if self.ok_ty(b, scrutinee).is_none() {
+            return self.unsupported(b, node, "`??` on an unresolved type");
+        }
         let default = self.expr(b, rhs);
-        let arms = vec![
-            HirArm { pat: hit_pat, body: hit_body },
-            HirArm { pat: HirPat::Wild, body: default },
-        ];
-        self.emit(b, node, HirKind::Match { scrutinee, arms })
+        self.value_or(b, node, scrutinee, default)
+    }
+
+    /// The type `opt` holds when it has a value: `T` of an `Option<T>` or a
+    /// `Result<T, E>`.
+    fn ok_ty(&self, b: &BodyBuilder, opt: HirId) -> Option<Ty> {
+        let ty = self.ty_at(b, opt)?;
+        let ty = strip_readonly(&ty);
+        if is_option_ty(ty) { option_inner(ty) } else { result_ok_err(ty).map(|(ok, _)| ok) }
+    }
+
+    /// `opt`'s value, or `default` run when it has none: the `match` a
+    /// program would write, so that both compile to the same code.
+    fn value_or(&mut self, b: &mut BodyBuilder, node: &Output<'_>, opt: HirId, default: HirId) -> HirId {
+        let inner = self.ok_ty(b, opt);
+        let x = b.temp("val", inner.clone());
+        let hit_body = self.synth(b, span_of(node), HirKind::Local(x), inner);
+        let bind = HirPatFields::Tuple(vec![HirPat::Bind(x)]);
+        let (hit, miss) = if self.ty_at(b, opt).as_ref().map(strip_readonly).is_some_and(is_option_ty) {
+            let of = common::BUILTIN_OPTION_ENUM;
+            (self.variant_pat(of, "Some", bind), self.variant_pat(of, "None", HirPatFields::Unit))
+        } else {
+            let of = common::BUILTIN_RESULT_ENUM;
+            (self.variant_pat(of, "Ok", bind), self.variant_pat(of, "Err", HirPatFields::Tuple(vec![HirPat::Wild])))
+        };
+        let arms = vec![HirArm { pat: hit, body: hit_body }, HirArm { pat: miss, body: default }];
+        self.emit(b, node, HirKind::Match { scrutinee: opt, arms })
     }
 
     /// `e?.f`: `match e { Some(x) => Some(x.f), _ => None }`.

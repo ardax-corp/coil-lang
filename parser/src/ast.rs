@@ -472,9 +472,14 @@ pub enum Expression<'expr> {
     /// `#[memory(Strategy)] region { … }`: a block whose allocations a
     /// strategy of its own makes (`docs/internals/memory-strategy.md`).
     /// Without an attribute it uses the program's strategy and is a scope.
+    ///
+    /// Also a plain block with attributes, `#[allow(E0141)] { … }`
+    /// (`bare`): the block it holds, and nothing about memory.
     Region {
         attrs: Vec<Attribute<'expr>>,
         body: Output<'expr>,
+        /// Written without the word `region`.
+        bare: bool,
     },
 
     Assignment(Output<'expr>, Output<'expr>),
@@ -909,7 +914,7 @@ impl Clone for Expression<'_> {
                 borrows: Clone::clone(borrows),
                 body: Clone::clone(body),
             },
-            E::Region { attrs, body } => E::Region { attrs: Clone::clone(attrs), body: Clone::clone(body) },
+            E::Region { attrs, body, bare } => E::Region { attrs: Clone::clone(attrs), body: Clone::clone(body), bare: *bare },
             E::Assignment(a0, a1) => E::Assignment(Clone::clone(a0), Clone::clone(a1)),
             E::Tuple(a0) => E::Tuple(Clone::clone(a0)),
             E::Dict(a0) => E::Dict(Clone::clone(a0)),
@@ -1692,7 +1697,9 @@ impl<'a> Display for Expression<'a> {
                 }
                 write!(f, " {}", body.1)
             }
-            Self::Region { attrs, body } => write!(f, "{}region {}", fmt_attrs(attrs), body.1),
+            Self::Region { attrs, body, bare } => {
+                write!(f, "{}{}{}", fmt_attrs(attrs), if *bare { "" } else { "region " }, body.1)
+            }
             Self::TestCase { name, body } => {
                 write!(f, "test({}) {{\n{}}}", name.1, body.1)
             }

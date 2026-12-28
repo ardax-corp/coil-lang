@@ -1,3 +1,4 @@
+mod allow;
 mod ast_cache;
 mod attrs;
 mod strategy;
@@ -31,6 +32,7 @@ pub const TEST_CASE_OK: &str = "\u{1}coil-test-ok\n";
 /// What it prints before the `Err` text of a case that failed.
 pub const TEST_CASE_ERR: &str = "\u{1}coil-test-err:";
 pub use common::MemoryStrategy;
+pub use allow::drop_allowed;
 pub use hir::effects::{
     EffectsCapture, describe_fns, effect_declaration_errors, start_effects_capture, take_effects_capture,
 };

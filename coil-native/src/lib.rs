@@ -2000,13 +2000,40 @@ fn define_unreached<M: Module>(module: &mut M, funcs: &[FuncId]) -> Result<(), S
     Ok(())
 }
 
-/// Native loop heuristics use edges back in block order. MIR block ids
-/// are their positions in the body, including after relayout.
-fn back_edges(preds: &[Vec<BlockId>]) -> impl Iterator<Item = (BlockId, BlockId)> + '_ {
-    preds.iter().enumerate().flat_map(|(i, sources)| {
+/// The edges `src` -> `header` that close a loop, as `(header, src)`: the
+/// edges back in block order (MIR block ids are their positions in the
+/// body), but for one out of a cold block. Layout puts those last, so their
+/// way back to where they join is an edge back too, one that closes nothing.
+/// Its target does not dominate it; it still counts where a cycle has no
+/// other back edge, so that every cycle has one.
+fn back_edges(f: &MirFunc, preds: &[Vec<BlockId>]) -> Vec<(BlockId, BlockId)> {
+    let backward = preds.iter().enumerate().flat_map(|(i, sources)| {
         let header = BlockId(i as u32);
         sources.iter().copied().filter(move |&src| src >= header).map(move |src| (header, src))
-    })
+    });
+    // The entry reaches `src` around a `header` that does not dominate it.
+    let (loops, joins): (Vec<_>, Vec<_>) =
+        backward.partition(|&(header, src)| header == f.entry || !loop_body(preds, header, src).contains(&f.entry));
+    if joins.is_empty() {
+        return loops;
+    }
+    let closing: HashSet<(BlockId, BlockId)> = loops.iter().copied().collect();
+    // Whether `header` reaches `src` along edges that close no loop.
+    let cycles = |&(header, src): &(BlockId, BlockId)| {
+        let mut seen: HashSet<BlockId> = HashSet::from_iter([src]);
+        let mut work = vec![src];
+        while let Some(b) = work.pop() {
+            if b == header {
+                return true;
+            }
+            work.extend(preds[b.index()].iter().copied().filter(|&p| !closing.contains(&(b, p)) && seen.insert(p)));
+        }
+        false
+    };
+    let mut out = loops;
+    out.extend(joins.into_iter().filter(cycles));
+    out.sort_unstable();
+    out
 }
 
 /// Walk each back edge once for view placement, GC polls and loop membership.
@@ -2022,7 +2049,7 @@ struct LoopFacts {
 
 fn loop_facts(f: &MirFunc, preds: &[Vec<BlockId>], gc: bool, views: bool) -> LoopFacts {
     let mut facts = LoopFacts::default();
-    for (header, src) in back_edges(preds) {
+    for (header, src) in back_edges(f, preds) {
         let body = loop_body(preds, header, src);
         facts.blocks.extend(body.iter().copied());
         if gc && loop_allocates(f, &body) {
@@ -3785,7 +3812,7 @@ fn guard_loops(f: &MirFunc, preds: &[Vec<BlockId>], viewed: &HashSet<ValueId>, s
     const MAX_OFF: i64 = 1 << 20;
     const MAX_TERMS: usize = 4;
     let mut back: HashMap<BlockId, Vec<BlockId>> = HashMap::default();
-    for (header, src) in back_edges(preds) {
+    for (header, src) in back_edges(f, preds) {
         back.entry(header).or_default().push(src);
     }
     if back.is_empty() || viewed.is_empty() {
@@ -18130,6 +18157,26 @@ mod tests {
             dest: v(9), array: v(1), index: v(5), value: v(2), unchecked: false, scalar: true, owned: None,
         });
         assert!(!guarded(&f));
+    }
+
+    /// The way back from a cold block laid out last closes no loop: it gets
+    /// no poll of its own. A cycle entered in two places keeps one.
+    #[test]
+    fn a_cold_blocks_way_back_is_no_loop() {
+        let b = BlockId;
+        let body = |edges: &[(u32, u32)]| {
+            let mut f = MirFunc::new("edges");
+            f.blocks = (0..5).map(|id| MirBlock::new(b(id))).collect();
+            let mut preds = vec![Vec::new(); 5];
+            for &(from, to) in edges {
+                preds[to as usize].push(b(from));
+            }
+            back_edges(&f, &preds)
+        };
+        // 0 -> 1 (header) -> 2 -> 3 -> 1, with 2 -> 4 (cold) -> 3.
+        assert_eq!(body(&[(0, 1), (1, 2), (2, 3), (2, 4), (4, 3), (3, 1)]), [(b(1), b(3))]);
+        // 0 enters the cycle 2 -> 3 -> 2 at both blocks.
+        assert_eq!(body(&[(0, 2), (0, 3), (2, 3), (3, 2)]), [(b(2), b(3))]);
     }
 
     #[test]

@@ -78,6 +78,11 @@ impl Facts {
         }
     }
 
+    fn forget(&mut self, name: &str) {
+        self.nonneg.remove(name);
+        self.lt_len.retain(|(i, a)| i != name && a != name);
+    }
+
     fn put(self, env: &mut Env) {
         env.nonneg = self.nonneg;
         env.lt_len = self.lt_len;
@@ -97,6 +102,12 @@ impl Env {
 
     fn kill_index(&mut self, name: &str) {
         self.lt_len.retain(|(i, _)| i != name);
+    }
+
+    /// `name` is another variable from here on.
+    fn forget(&mut self, name: &str) {
+        self.nonneg.remove(name);
+        self.lt_len.retain(|(i, a)| i != name && a != name);
     }
 
     fn arr_ok(&self, arr: &str) -> bool {
@@ -448,6 +459,15 @@ fn walk_tree_level(
     env: &mut Env,
     calls: &mut Vec<CallSite>,
 ) {
+    // A pattern's names are new variables: what is known of outer ones of
+    // the same names does not hold for them. (A `for`'s are `walk_loop`'s.)
+    if matches!(ast.1.as_ref(), Expression::Match { .. } | Expression::IfLet { .. } | Expression::WhileLet { .. } | Expression::LetDestructure { .. }) {
+        let mut names = HashSet::default();
+        super::purity::own_binders(ast, checker.bare_cases(), &mut names);
+        for name in &names {
+            env.forget(name);
+        }
+    }
     match ast.1.as_ref() {
         // `let x = v` parses as `[Variable(x, type), v]`: `x` takes `v`.
         Expression::Fragment(items)
@@ -871,7 +891,24 @@ fn walk_loop(args: WalkLoopArgs<'_>) {
         if !builtin {
             env.poison_all();
         }
-        let (mut body_env, at_top) = loop_invariant(checker, body, pure, env, None);
+        // The binding is a variable of its own, set anew at every trip's top:
+        // a fact of an outer one of its name is not its, and a range that
+        // starts at no less than zero gives it no less.
+        let mut entry = env.clone();
+        let mut names = HashSet::default();
+        super::purity::own_binders(loop_node, checker.bare_cases(), &mut names);
+        for name in &names {
+            entry.forget(name);
+        }
+        if let (Some(name), Expression::Range { start, .. }) = (ident_name(binding), peel(iterable).1.as_ref())
+            && (is_nonneg_const(start) || len_of_array(start).is_some() || ident_name(start).is_some_and(|s| env.nonneg.contains(&s)))
+        {
+            entry.nonneg.insert(name);
+        }
+        let (mut body_env, mut at_top) = loop_invariant(checker, body, pure, &entry, None);
+        for name in &names {
+            at_top.forget(name);
+        }
         let jumps = std::rc::Rc::new(std::cell::RefCell::new(Jumps::default()));
         body_env.jumps = Some(jumps.clone());
         let arr_name = ident_name(iterable);
@@ -900,9 +937,9 @@ fn walk_loop(args: WalkLoopArgs<'_>) {
                 .insert((loop_node.0.start, loop_node.0.end));
         }
         // The loop ends at a trip's top (no element left) or at a `break`.
-        at_top.meet(jumps.borrow_mut().brk.take()).put(env);
+        let left = jumps.borrow_mut().brk.take();
+        at_top.meet(left).put(env);
         env.finish_nested_region(&body_env);
-        let _ = binding;
         return;
     }
 
@@ -1402,6 +1439,33 @@ fn main() -> int {
             !s.in_bounds_index_ids().is_empty(),
             "b[j] under j < b.len() should be in-bounds"
         );
+    }
+
+    /// How many of `src`'s reads of `i` are known to be non-negative.
+    fn nonneg_reads(body: &str) -> usize {
+        let count = |body: &str| sidecar(&format!("fn f(Vec<int> xs, Option<int> o, int n) -> int {{ let t = 0; {body} return t; }}")).nonneg_expr_ids().len();
+        count(body) - count(&body.replace("+ i", "+ n"))
+    }
+
+    #[test]
+    fn a_range_from_zero_gives_no_negative() {
+        assert_eq!(nonneg_reads("for i in 0..n { t = t + i; }"), 1);
+        assert_eq!(nonneg_reads("for i in 3..=n { t = t + i; }"), 1);
+        assert_eq!(nonneg_reads("for i in n..9 { t = t + i; }"), 0);
+        assert_eq!(nonneg_reads("for i in 0..n { i = i - 5; t = t + i; }"), 0);
+    }
+
+    // The inner `i` is another variable than the one known to be 3.
+    #[test]
+    fn a_fact_does_not_pass_to_a_variable_of_the_same_name() {
+        for body in [
+            "let i = 3; for i in xs { t = t + i; }",
+            "let i = 3; match o { Some(i) => { t = t + i; }, None => {} }",
+            "let i = 3; if let Some(i) = o { t = t + i; }",
+            "let i = 3; let (i, k) = (n, n); t = t + i;",
+        ] {
+            assert_eq!(nonneg_reads(body), 0, "{body}");
+        }
     }
 
     #[test]

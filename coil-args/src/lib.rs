@@ -68,6 +68,10 @@ pub struct OptLevelFlags {
     /// counted or freed; experimental), or a registered name or qualified strategy type
     #[arg(long, value_name = "NAME")]
     pub memory: Option<String>,
+    /// Treat warnings as errors, but for those in dependencies. `#[allow(CODE)]`
+    /// on a block, function or class allows one
+    #[arg(long)]
+    pub deny_warnings: bool,
 }
 
 impl OptLevelFlags {

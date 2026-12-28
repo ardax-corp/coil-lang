@@ -570,6 +570,21 @@ fn code_action_adds_inferred_type_annotation() {
 }
 
 #[test]
+fn code_action_makes_an_idiomatic_rewrite() {
+    let text = "fn main() {\n    let n = 1;\n    n = n + 2;\n    #[allow(rewrites)] {\n        n = n + 3;\n    }\n    let _ = n;\n}\n";
+    let dir = project("action-rewrite", &[("src/main.coil", text)]);
+    let main = uri(&dir.join("src/main.coil"));
+    let mut client = Client::spawn(&dir);
+    open(&mut client, &main, text);
+    let actions = code_actions(&mut client, &main, position_of(text, "n = n + 2", 0));
+    assert_eq!(actions.len(), 1, "{actions:?}");
+    assert_eq!(actions[0]["title"], "Use a compound assignment");
+    assert_eq!(apply_action(text, &main, &actions[0]), text.replace("n = n + 2;", "n += 2;"));
+    let allowed = code_actions(&mut client, &main, position_of(text, "n = n + 3", 0));
+    assert!(allowed.is_empty(), "{allowed:?}");
+}
+
+#[test]
 fn incremental_edits_are_applied_and_rechecked() {
     let text = "fn main() {\n    let a: int = 1;\n    let _ = a;\n}\n";
     let dir = project("incremental", &[("src/main.coil", text)]);

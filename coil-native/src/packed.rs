@@ -568,7 +568,7 @@ impl Lower<'_> {
     // operation. Only unconditional incoming edges use edge_phis on every
     // path. Scalar uses and exits still read the ordinary MIR variables.
     pub(super) fn declare_vector_phis(&mut self, f: &MirFunc, preds: &[Vec<BlockId>]) {
-        for (header, latch) in back_edges(preds) {
+        for (header, latch) in back_edges(f, preds) {
             if header == f.entry
                 || preds[header.index()].len() != 2
                 || !preds[header.index()].iter().all(|&b| matches!(f.block(b).term, Some(Terminator::Jump { dest }) if dest == header))

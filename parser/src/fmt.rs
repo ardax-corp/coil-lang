@@ -1169,13 +1169,15 @@ impl<'s> Formatter<'s> {
                 self.fmt_block_or_inline(body);
             }
 
-            Expression::Region { attrs, body } => {
+            Expression::Region { attrs, body, bare } => {
                 for attr in attrs {
                     self.push_str(&attr.to_string());
                     self.newline();
                     self.write_indent();
                 }
-                self.push_str("region ");
+                if !bare {
+                    self.push_str("region ");
+                }
                 self.fmt_block_or_inline(body);
             }
 

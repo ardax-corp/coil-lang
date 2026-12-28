@@ -5220,9 +5220,11 @@ impl Lower<'_> {
         // it, which would overflow at `int` max (#1171). One that starts at
         // a constant far below that takes more trips than can run to get
         // there, so it is the loop of `while x <= end`, with one exit, and
-        // the loop passes read it as that (#3731).
+        // the loop passes read it as that (#3731). So is one with a literal
+        // end below it.
         let far = self.b.func().const_i64(start).is_some_and(|s| s <= 1 << 62);
-        let last = (inclusive && !float && !far).then_some(end);
+        let below = bounds.is_some_and(|[_, hi]| matches!(self.hir.expr(hi).kind, HirKind::Lit(Lit::Int(n)) if n < i64::MAX));
+        let last = (inclusive && !float && !far && !below).then_some(end);
         self.counted_body(body, head, exit, counter, ty, one, last)
     }
 

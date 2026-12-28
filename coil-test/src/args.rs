@@ -394,6 +394,7 @@ fn assemble(parts: RunParts) -> Result<(ReportConfig, Box<TestOptions>), String>
             contracts: parts.opt.contracts_or(compiler::BuildProfile::Dev),
             fold_calls: parts.opt.fold_calls,
             early_free: parts.opt.early_free,
+            deny_warnings: parts.opt.deny_warnings,
             auto_par: parts.opt.auto_par,
             memory: parts.opt.memory,
             contract_runs: parts.contract_runs,

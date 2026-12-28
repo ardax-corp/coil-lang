@@ -6678,10 +6678,17 @@ impl Compiler {
     /// Append a diagnostic produced outside the typechecker/codegen
     /// path (e.g. pipeline discovery parse errors). Callers that also
     /// emit via the reporting sink must bump their own
-    /// `messages_emitted` cursor so [`Pipeline::emit_new_messages`]
+    /// `messages_emitted` cursor so [`Pipeline::emit_new_messages_for`]
     /// does not re-forward the same message.
     pub fn push_message(&mut self, message: Message) {
         self.messages.push(message);
+    }
+
+    /// Put `reported` in place of the messages from `from` on: what the
+    /// pipeline made of them when it reported them.
+    pub(crate) fn replace_messages(&mut self, from: usize, reported: Vec<Message>) {
+        self.messages.truncate(from);
+        self.messages.extend(reported);
     }
 
     /// The C layout of each `extern struct` the tags `words` pass by

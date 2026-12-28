@@ -87,6 +87,8 @@ pub struct TestOptions {
     pub fold_calls: Option<bool>,
     /// `--early-free on|off|check`; `None` follows the opt level.
     pub early_free: Option<bool>,
+    /// `--deny-warnings`: a file with a warning fails.
+    pub deny_warnings: bool,
     /// `--auto-par on|off`; `None` keeps the pipeline default.
     pub auto_par: Option<bool>,
     /// `--memory NAME`; `None` counts.
@@ -1172,6 +1174,7 @@ fn run_pipeline(config: &ReportConfig, options: &TestOptions, reporter: Box<dyn 
         pipeline.set_debug_level(compiler::DebugLevel::Full);
     }
     pipeline.set_contracts(options.contracts.unwrap_or(compiler::ContractLevel::All));
+    pipeline.set_deny_warnings(options.deny_warnings);
     if let Some(mode) = options.early_free {
         pipeline.set_early_free(mode);
     }

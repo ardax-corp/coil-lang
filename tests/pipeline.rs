@@ -5400,6 +5400,88 @@ fn main() {
     assert_eq!(run_example_src(src), "1.75 4.0");
 }
 
+/// What `coil fmt --fix` writes makes no call, object or count that the
+/// longhand it replaces does without, in `f` and in `main`, which calls it.
+#[test]
+fn idiomatic_spellings_compile_like_the_longhand() {
+    let program = |params: &str, body: &str, args: &str| {
+        format!(
+            r#"
+use io::{{stdout, write}};
+use string::{{format, slice_bytes, to_bytes}};
+class Sum {{
+    pub total: int,
+}}
+fn at(Vec<int> v, int i) -> int {{
+    let x = v[i];
+    return x + x;
+}}
+fn f({params}) -> int {{
+{body}
+}}
+fn main() {{
+    let xs: Vec<int> = [5, 7, 9, 11, 13];
+    let ys: Vec<int> = [1, 2, 3, 4, 5];
+    write(stdout(), to_bytes(format("%i", f({args}))));
+}}
+"#
+        )
+    };
+    let costly = |src: &str| {
+        let mut pipeline = test_pipeline();
+        let compiled = compile(&mut pipeline, src).expect("compile");
+        ["f", "main"]
+            .iter()
+            .filter(|n| compiled.bodies.iter().any(|b| b.name == **n))
+            .flat_map(|n| compiled.insts(n))
+            .filter(|i| matches!(i, MirInst::Call { .. } | MirInst::HostInvoke { .. } | MirInst::Alloc { .. } | MirInst::RcInc { .. }))
+            .count()
+    };
+    let cases = [
+        // The fallback of an `Option`.
+        (
+            "Option<int> o, int n",
+            "let t = 0; let i = 0; while i < n { t += match o { Some(v) => v, None => i }; i += 1; } return t;",
+            "let t = 0; let i = 0; while i < n { t += o ?? i; i += 1; } return t;",
+            "Some(3), 1000",
+        ),
+        // And that of a `Result`, where a slice shows it is no call: a
+        // string that is only read is never made.
+        (
+            "string s, int n",
+            "let t = 0; for i in 0..n { let p = match slice_bytes(s, i, i + 2) { Ok(x) => x, Err(_) => \"\" }; t += p.len(); } return t;",
+            "let t = 0; for i in 0..n { let p = slice_bytes(s, i, i + 2).unwrap_or(\"\"); t += p.len(); } return t;",
+            "\"some text\", 9",
+        ),
+        // A call in the value of an element's or a field's own update.
+        (
+            "Vec<int> v, Vec<int> o",
+            "let i = 0; while i < v.len() { o[i] = o[i] + at(v, i); i += 1; } return o[1];",
+            "let i = 0; while i < v.len() { o[i] += at(v, i); i += 1; } return o[1];",
+            "xs, ys",
+        ),
+        (
+            "Vec<int> v, Sum s",
+            "let i = 0; while i < v.len() { s.total = s.total + at(v, i); i += 1; } return s.total;",
+            "let i = 0; while i < v.len() { s.total += at(v, i); i += 1; } return s.total;",
+            "xs, new Sum(1)",
+        ),
+        // What a counter from zero gives: a dividend that is not negative,
+        // and a short loop that its caller takes in.
+        (
+            "Vec<int> v, int n",
+            "let t = 0; let i = 0; while i < n { t += v[i % 4] * (i / 2); i += 1; } return t;",
+            "let t = 0; for i in 0..n { t += v[i % 4] * (i / 2); } return t;",
+            "xs, 1000",
+        ),
+    ];
+    for (params, long, short, args) in cases {
+        let (long, short) = (program(params, long, args), program(params, short, args));
+        assert_eq!(run_example_src(&long), run_example_src(&short), "{short}");
+        assert!(costly(&short) <= costly(&long), "{short}");
+    }
+}
+
 /// The MIR calls `caller` still makes to bodies whose name ends in `callee`.
 fn calls_left(pipeline: &Pipeline, compiled: &Compiled, caller: &str, callee: &str) -> usize {
     let ids = body_ids(&pipeline.program_debug());

@@ -16,7 +16,8 @@ description: >-
    for setup, missing modules, grants and archive builds. With a sibling
    stdlib, run `coil --root ../coil-stdlib/src examples/fib.coil` (2178309).
 3. Verify the smallest changed behavior with [coil-testing](../coil-testing/SKILL.md)
-   and `coil fmt --check path/to/file.coil`. Use [coil-debug](../coil-debug/SKILL.md)
+   and `coil fmt --fix --check path/to/file.coil` (`--fix` also rewrites
+   longhand code into idiomatic Coil; plain `coil fmt` only lays it out). Use [coil-debug](../coil-debug/SKILL.md)
    for runtime failures and [coil-concurrency](../coil-concurrency/SKILL.md)
    for tasks, threads and Send errors.
 
@@ -64,8 +65,9 @@ test("copy versus borrow") {
 }
 ```
 
-The write to `b` copies it and warns `E0141`; a borrow would change the
-result. Use `for mut item in items` to update the objects of a `Vec` in
+The write to `b` copies it. Nothing uses `b` afterwards, so the write is lost
+and warns `E0141`; a copy that is used is not reported. `#[allow(E0141)]` on a
+block or function silences it. Use `for mut item in items` to update the objects of a `Vec` in
 place (`mut` over `int` or another copied value is `E0150`: assign back with
 `items[i] = …`). A lambda names its
 captures explicitly (`fn (int n) use (k) => n + k`). Use `use (mut xs)`

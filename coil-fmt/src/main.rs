@@ -2,6 +2,8 @@
 //!
 //! Preserves `//` comments and `///` docs attached to declarations. Default
 //! rewrites in place; `--check` exits non-zero when reformatting would change a file.
+//! `--fix` first rewrites longhand code into the construct the language has for
+//! it ([`parser::idiom`]).
 //! A legacy `.hy` source is written to its `.coil` name and the `.hy` removed.
 
 use std::fs;
@@ -10,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
-use parser::format_source;
+use parser::{format_source, idiom};
 use reporting::{Message, ReportConfig, SourceMap, create_sink};
 
 #[derive(Parser, Debug)]
@@ -21,12 +23,21 @@ use reporting::{Message, ReportConfig, SourceMap, create_sink};
     after_help = "Directories are walked recursively for `*.coil` (and legacy `*.hy`).\n\
 A legacy `.hy` file is written to the `.coil` name beside it and the old file removed;\n\
 `--check` reports it as a change.\n\
-Preserves `//` comments and `///` doc comments on declarations."
+Preserves `//` comments and `///` doc comments on declarations.\n\
+\n\
+`--fix` rewrites code that spells out what Coil has a construct for, such as a\n\
+counting `while` into `for i in a..b`. A rewrite keeps what the program does and\n\
+costs no run time. `--fix --check` lists the rewrites and writes nothing.\n\
+`#[allow(rewrites)] { … }` keeps a block as written, `#[allow(range_loop)]` from\n\
+one rewrite; both also go on a function, class or enum."
 )]
 struct FmtArgs {
     /// Exit 1 if any file would change (no writes)
     #[arg(long)]
     check: bool,
+    /// Also rewrite longhand code into idiomatic Coil
+    #[arg(long)]
+    fix: bool,
     /// Files or directories to format
     #[arg(required = true, value_name = "PATH")]
     paths: Vec<PathBuf>,
@@ -95,9 +106,21 @@ fn target_path(path: &Path) -> PathBuf {
     }
 }
 
+/// The rewrites `src` has room for, one `file:line:column` line each. One
+/// that only another makes room for is not among them.
+fn list_rewrites(path: &Path, src: &str) {
+    for r in idiom::suggestions(src).unwrap_or_default() {
+        let before = &src[..r.range.start];
+        let line = before.matches('\n').count() + 1;
+        let column = before.chars().rev().take_while(|&c| c != '\n').count() + 1;
+        eprintln!("{}:{line}:{column}: {} ({})", path.display(), r.rule.advice(), r.rule.name());
+    }
+}
+
 /// Format `path`; a legacy `.hy` file is written to its `.coil` name and the
-/// old file removed. Returns whether anything changed (or would, with `check`).
-fn format_one(path: &Path, check: bool) -> Result<bool, String> {
+/// old file removed. With `fix`, idiomatic rewrites come first. Returns whether
+/// anything changed (or would, with `check`).
+fn format_one(path: &Path, check: bool, fix: bool) -> Result<bool, String> {
     let target = target_path(path);
     let moving = target != path;
     if moving && target.exists() {
@@ -108,8 +131,9 @@ fn format_one(path: &Path, check: bool) -> Result<bool, String> {
         ));
     }
     let src = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let formatted = match format_source(&src) {
-        Ok(s) => s,
+    let fixed = if fix { idiom::fix_source(&src) } else { Ok((src.clone(), Vec::new())) };
+    let (formatted, rules) = match fixed.and_then(|(text, rules)| Ok((format_source(&text)?, rules))) {
+        Ok(done) => done,
         Err(msg) => {
             emit_parse_error(path, &src, &msg);
             return Err(format!("{}: parse error", path.display()));
@@ -122,6 +146,9 @@ fn format_one(path: &Path, check: bool) -> Result<bool, String> {
     if check {
         if moving {
             eprintln!("would rename {} -> {}", path.display(), target.display());
+        }
+        if !rules.is_empty() {
+            list_rewrites(path, &src);
         }
         if reformat {
             eprintln!("would reformat {}", path.display());
@@ -188,7 +215,7 @@ fn main() {
     let mut changed = 0usize;
     let mut failed = 0usize;
     for path in &files {
-        match format_one(path, args.check) {
+        match format_one(path, args.check, args.fix) {
             Ok(true) => changed += 1,
             Ok(false) => {}
             Err(e) => {
@@ -226,7 +253,7 @@ mod tests {
         let dir = scratch("move");
         let old = dir.join("a").with_extension(LEGACY_SOURCE_EXT);
         fs::write(&old, MESSY).unwrap();
-        assert!(format_one(&old, false).unwrap());
+        assert!(format_one(&old, false, false).unwrap());
         let new = dir.join("a").with_extension(SOURCE_EXT);
         assert!(!old.exists(), "legacy file should be gone");
         let out = fs::read_to_string(&new).unwrap();
@@ -240,7 +267,7 @@ mod tests {
         let old = dir.join("b").with_extension(LEGACY_SOURCE_EXT);
         let clean = format_source(MESSY).unwrap();
         fs::write(&old, &clean).unwrap();
-        assert!(format_one(&old, false).unwrap());
+        assert!(format_one(&old, false, false).unwrap());
         assert!(!old.exists());
         assert_eq!(fs::read_to_string(dir.join("b.coil")).unwrap(), clean);
         let _ = fs::remove_dir_all(&dir);
@@ -252,7 +279,7 @@ mod tests {
         let old = dir.join("c").with_extension(LEGACY_SOURCE_EXT);
         fs::write(&old, format_source(MESSY).unwrap()).unwrap();
         assert!(
-            format_one(&old, true).unwrap(),
+            format_one(&old, true, false).unwrap(),
             "a legacy name needs a change"
         );
         assert!(old.exists());
@@ -267,7 +294,7 @@ mod tests {
         let new = dir.join("d.coil");
         fs::write(&old, MESSY).unwrap();
         fs::write(&new, "fn kept() {}\n").unwrap();
-        assert!(format_one(&old, false).is_err());
+        assert!(format_one(&old, false, false).is_err());
         assert_eq!(fs::read_to_string(&old).unwrap(), MESSY);
         assert_eq!(fs::read_to_string(&new).unwrap(), "fn kept() {}\n");
         let _ = fs::remove_dir_all(&dir);
@@ -278,12 +305,12 @@ mod tests {
         let dir = scratch("inplace");
         let path = dir.join("e.coil");
         fs::write(&path, MESSY).unwrap();
-        assert!(format_one(&path, false).unwrap());
+        assert!(format_one(&path, false, false).unwrap());
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             format_source(MESSY).unwrap()
         );
-        assert!(!format_one(&path, false).unwrap());
+        assert!(!format_one(&path, false, false).unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
 }

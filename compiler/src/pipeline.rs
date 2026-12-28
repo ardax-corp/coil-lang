@@ -184,6 +184,8 @@ pub struct Pipeline {
     hir_inline: Option<bool>,
     /// `--early-free on|off`; `None` follows the opt level.
     early_free: Option<bool>,
+    /// [`Self::set_deny_warnings`].
+    deny_warnings: bool,
     /// `--memory`: the strategy the program's bodies are compiled for.
     memory: common::MemoryStrategy,
     /// Qualified strategy type, independent of the runtime policy it uses.
@@ -424,10 +426,13 @@ impl Pipeline {
                 continue;
             }
             let raw = self.compiler_lazy_mut().get_messages()[before..].to_vec();
-            let messages = raw
+            let mut messages: Vec<Message> = raw
                 .iter()
                 .map(|m| self.remap_generated(&item.file, m))
                 .collect();
+            if let Some(source) = self.ast_cache.get(&item.file).map(|c| c.source().to_string()) {
+                crate::allow::drop_allowed(&source, &mut messages);
+            }
             results.push((item.file, messages));
         }
         for (path, error) in selection_errors {
@@ -703,6 +708,7 @@ impl Pipeline {
             par_loop_grain_cap: None,
             hir_inline: None,
             early_free: None,
+            deny_warnings: false,
             memory: common::MemoryStrategy::Counting,
             registered_strategy: None,
             allocator_hooks: Vec::new(),
@@ -741,7 +747,7 @@ impl Pipeline {
     /// Also records the message on the compiler so [`Self::messages`]
     /// includes discovery-time parse / module-not-found errors (not only
     /// typecheck diagnostics). Advances `messages_emitted` so a later
-    /// [`Self::emit_new_messages`] does not re-forward the same text.
+    /// [`Self::emit_new_messages_for`] does not re-forward the same text.
     fn emit_message(&mut self, path: &Path, source: &str, message: &Message) {
         self.compiler_lazy_mut().push_message(message.clone());
         self.messages_emitted = self.compiler_lazy_mut().get_messages().len();
@@ -752,25 +758,46 @@ impl Pipeline {
         }
     }
 
-    /// [`Self::emit_new_messages`] for `file`, moving diagnostics in
-    /// macro-generated code to the macro's use site.
+    /// Report the compiler's new messages, about `file` as it is on disk:
+    /// diagnostics in macro-generated code move to the macro's use site, what
+    /// an `#[allow(…)]` covers is dropped, and a warning in the program's own
+    /// code is an error under `--deny-warnings`.
     fn emit_new_messages_for(&mut self, file_id: SourceId, file: &Path) {
-        if self.generated_ranges.is_empty() {
-            return self.emit_new_messages(file_id);
-        }
         let already = self.messages_emitted;
-        let all = self.compiler_lazy().get_messages();
-        let pending: Vec<Message> = all[already..]
+        let mut pending: Vec<Message> = self.compiler_lazy().get_messages()[already..]
             .iter()
             .map(|m| self.remap_generated(file, m))
             .collect();
-        self.messages_emitted = all.len();
+        if pending.is_empty() {
+            return;
+        }
+        if let Some(source) = self.ast_cache.get(file).map(|c| c.source().to_string()) {
+            crate::allow::drop_allowed(&source, &mut pending);
+        }
+        if self.deny_warnings && self.is_own_file(file) {
+            pending = pending.into_iter().map(crate::allow::deny).collect();
+        }
         for msg in &pending {
             self.sink.emit(Diagnostic::from_message(msg, file_id));
         }
+        self.compiler_lazy_mut().replace_messages(already, pending);
+        self.messages_emitted = self.compiler_lazy().get_messages().len();
         if self.sink.had_errors() {
             self.failed = true;
         }
+    }
+
+    /// Whether `file` is the program's: not a dependency's (a `--package`
+    /// directory, or under `.deps`) and not built into the compiler.
+    fn is_own_file(&self, file: &Path) -> bool {
+        crate::macros::embedded_module(file).is_none()
+            && !file.components().any(|c| c.as_os_str() == ".deps")
+            && self.packages.as_ref().is_none_or(|p| p.is_project_file(file))
+    }
+
+    /// Treat warnings in the program's own files as errors (`--deny-warnings`).
+    pub fn set_deny_warnings(&mut self, deny: bool) {
+        self.deny_warnings = deny;
     }
 
     /// E4: report each host call reachable from `main` / the tests that
@@ -947,20 +974,6 @@ impl Pipeline {
             let file_id = self.sink.register_source(&path, &src);
             self.compiler_lazy_mut().push_message(message);
             self.emit_new_messages_for(file_id, &path);
-        }
-    }
-
-    /// Emit compiler messages that have not yet been forwarded to the sink.
-    fn emit_new_messages(&mut self, file_id: SourceId) {
-        let already = self.messages_emitted;
-        let all = self.compiler_lazy().get_messages();
-        let pending: Vec<Message> = all[already..].to_vec();
-        self.messages_emitted = all.len();
-        for msg in &pending {
-            self.sink.emit(Diagnostic::from_message(msg, file_id));
-        }
-        if self.sink.had_errors() {
-            self.failed = true;
         }
     }
 

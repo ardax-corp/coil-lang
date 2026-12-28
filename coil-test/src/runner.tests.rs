@@ -26,6 +26,7 @@ fn options(root: &Path, fail_fast: bool) -> TestOptions {
         contracts: None,
         fold_calls: None,
         early_free: None,
+        deny_warnings: false,
         auto_par: None,
         memory: None,
         contract_runs: 0,

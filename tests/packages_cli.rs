@@ -144,3 +144,26 @@ fn an_unprefixed_package_answers_to_its_name() {
     assert!(!out.status.success());
     assert!(stderr.contains("use g::hello::hi"), "{stderr}");
 }
+
+/// `--deny-warnings` is about the project's own code: a warning in a
+/// package it depends on stays one.
+#[test]
+fn a_packages_warnings_are_not_denied() {
+    let dir = project("deny_warnings");
+    let lossy = |name: &str| format!("fn {name}(pkg::shapes::Point p) -> int {{\n    let q = p;\n    q.x = 9;\n    return p.x;\n}}\n");
+    write(&dir, "shapes/lossy.coil", &lossy("lose").replace("pkg::", ""));
+    let deps = ["--dep", "stdlib:stdlib", "--dep", "shapes:pkg", "--deny-warnings"];
+
+    let main = "use pkg::shapes;\nuse pkg::lossy::{lose};\n\nfn main() {\n    let p = new pkg::shapes::Point(1, 2);\n    let _ = lose(p) + p.x;\n}\n";
+    let out = run(&dir, main, &deps);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("E0141"), "{stderr}");
+
+    let own = main.replace("use pkg::lossy::{lose};\n", "") + &lossy("lose");
+    let out = run(&dir, &own, &deps);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("E0141"), "{stderr}");
+    assert!(run(&dir, &own, &deps[..4]).status.success());
+}

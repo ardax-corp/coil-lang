@@ -173,7 +173,15 @@ pub(super) fn collect_binders(ast: &Output<'_>, cases: &BareCases, out: &mut Has
 /// Call `f` once per binding site in `ast` (see [`collect_binders`]).
 fn each_binder(ast: &Output<'_>, cases: &BareCases, f: &mut dyn FnMut(&str)) {
     let mut here: HashSet<String> = HashSet::default();
-    let out = &mut here;
+    own_binders(ast, cases, &mut here);
+    for n in &here {
+        f(n);
+    }
+    walk_children(ast, &mut |c| each_binder(c, cases, f));
+}
+
+/// The names `ast` itself binds, not what the nodes under it do.
+pub(super) fn own_binders(ast: &Output<'_>, cases: &BareCases, out: &mut HashSet<String>) {
     match ast.1.as_ref() {
         Expression::Variable(n, _) | Expression::Argument { name: n, .. } => {
             out.insert((*n).to_string());
@@ -217,10 +225,6 @@ fn each_binder(ast: &Output<'_>, cases: &BareCases, f: &mut dyn FnMut(&str)) {
         }
         _ => {}
     }
-    for n in &here {
-        f(n);
-    }
-    walk_children(ast, &mut |c| each_binder(c, cases, f));
 }
 
 fn let_pattern_binders(p: &LetPattern<'_>, out: &mut HashSet<String>) {

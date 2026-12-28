@@ -18,7 +18,7 @@ use reporting::{ErrorCode, Message};
 
 use crate::macros::{CallPosition, MacroDecl, MacroKind, PendingMacro};
 
-const KNOWN_ATTRS: &[&str] = &["derive", "ffi", "extern", "test", "repr", "lang", "noescape", "fresh", "shared", "view", "inline", "cold", "hot", "realtime", "no_alloc", "memory", "allocator", "memory_strategy", "doc"];
+const KNOWN_ATTRS: &[&str] = &["derive", "ffi", "extern", "test", "repr", "lang", "noescape", "fresh", "shared", "view", "inline", "cold", "hot", "realtime", "no_alloc", "memory", "allocator", "memory_strategy", "doc", "allow"];
 
 /// Optimizer hints: speed only, never behaviour (`docs/internals/opt-hints.md`).
 const OPT_HINTS: &[&str] = &["inline", "cold", "hot"];
@@ -559,13 +559,33 @@ fn disc_lit_kind(expr: &Expression<'_>) -> Option<&'static str> {
 /// The lang item an enum declares with `#[lang(name)]` (`option`,
 /// `result`): the core prelude's hook for the enums the compiler builds on.
 /// Turn each `region { … }` under `node` into its block, keeping the
-/// strategy a `#[memory(Strategy)]` on it names in `regions`. A region takes
-/// no other attribute.
+/// strategy a `#[memory(Strategy)]` on it names in `regions`, and each
+/// `#[allow(…)] { … }` into its block. Neither takes another attribute.
+/// Checks what every `#[allow(…)]` under `node` names.
 fn lower_regions(node: &mut Output<'_>, regions: &mut Vec<RegionAttr>, messages: &mut Vec<Message>) {
     common::deep_stack(|| {
-        if let Expression::Region { attrs, body } = node.1.as_mut() {
+        if let Expression::Function { attrs, .. } | Expression::Class { attrs, .. } | Expression::EnumDecl { attrs, .. } | Expression::Region { attrs, .. } = node.1.as_ref() {
+            for attr in attrs.iter().filter(|a| a.name == "allow") {
+                if let Some((text, help)) = crate::allow::check(attr) {
+                    let mut msg = Message::error(ErrorCode::GenericTypeError, text, node.0.into_range());
+                    msg.with_help(help);
+                    messages.push(msg);
+                }
+            }
+        }
+        if let Expression::Region { attrs, body, bare } = node.1.as_mut() {
             for attr in attrs.iter() {
                 match (attr.name, &attr.args) {
+                    ("allow", _) => {}
+                    (other, _) if *bare => messages.push(Message::error(
+                        ErrorCode::GenericTypeError,
+                        if other == "memory" {
+                            "`#[memory(Strategy)]` goes on a `region { … }`, not on a plain block".to_string()
+                        } else {
+                            format!("`#[{other}]` does not apply to a block; only `#[allow(…)]` does")
+                        },
+                        node.0.into_range(),
+                    )),
                     ("memory", AttrArgs::Idents(names)) if names.len() == 1 => regions.push(RegionAttr {
                         strategy: names[0].to_string(),
                         span: node.0,
@@ -579,7 +599,7 @@ fn lower_regions(node: &mut Output<'_>, regions: &mut Vec<RegionAttr>, messages:
                     )),
                     (other, _) => messages.push(Message::error(
                         ErrorCode::GenericTypeError,
-                        format!("`#[{other}]` does not apply to a `region`; only `#[memory(Strategy)]` does"),
+                        format!("`#[{other}]` does not apply to a `region`; only `#[memory(Strategy)]` and `#[allow(…)]` do"),
                         node.0.into_range(),
                     )),
                 }

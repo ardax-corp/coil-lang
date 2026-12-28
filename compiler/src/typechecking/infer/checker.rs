@@ -4227,6 +4227,10 @@ impl Checker {
                 unit_ty()
             }
 
+            // A compile turns these into their blocks first; an editor checks
+            // the source as written.
+            Expression::Region { body, .. } => self.infer(body),
+
             // `unreachable!` because the match above is exhaustive over every
             #[allow(unreachable_patterns)]
             _ => unreachable!("all Expression variants must be handled above"),

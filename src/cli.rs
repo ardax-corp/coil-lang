@@ -104,6 +104,8 @@ pub(crate) struct CliArgs {
     pub fold_calls: Option<bool>,
     /// `--early-free on|off`; `None` follows the opt level.
     pub early_free: Option<bool>,
+    /// `--deny-warnings`: warnings are errors.
+    pub deny_warnings: bool,
     /// `--cow-report`: copies per source line at exit.
     pub cow_report: bool,
     /// `--engine`: what `coil FILE` and `coil run` run the program on.
@@ -427,6 +429,9 @@ enum RawCommand {
         /// Exit 1 if files would change (no writes)
         #[arg(long)]
         check: bool,
+        /// Also rewrite longhand code into idiomatic Coil (`coil-fmt --help`)
+        #[arg(long)]
+        fix: bool,
         /// Files or directories
         #[arg(required = true, trailing_var_arg = true)]
         paths: Vec<String>,
@@ -531,6 +536,7 @@ fn parse_coil_args(args: &[String]) -> Result<CliArgs, String> {
             contracts: None,
             fold_calls: None,
             early_free: None,
+            deny_warnings: false,
             cow_report: false,
             engine: RunEngine::default(),
             auto_par: None,
@@ -603,6 +609,7 @@ fn cli_from(
         contracts: opt.contracts_or(default_profile),
         fold_calls: opt.fold_calls,
         early_free: opt.early_free,
+        deny_warnings: opt.deny_warnings,
         cow_report: false,
         engine: RunEngine::default(),
         auto_par: opt.auto_par,
@@ -647,6 +654,7 @@ impl RawCli {
     fn parent_run_flags_set(&self) -> bool {
         self.log.is_set()
             || self.opt.is_set()
+            || self.opt.deny_warnings
             || self.run.cow_report
             || self.run.engine.is_some()
             || self.debug.is_set()
@@ -741,7 +749,7 @@ impl RawCli {
                 HostGrantFlags::default(),
                 Vec::new(),
             ),
-            Some(RawCommand::Fmt { paths, check: _ }) => {
+            Some(RawCommand::Fmt { paths, check: _, fix: _ }) => {
                 if paths.is_empty() {
                     return Err("fmt requires at least one file or directory".into());
                 }
