@@ -6041,8 +6041,10 @@ comptime if target::os() == "wasi" {
                 len = wrapping_sub(len, 1);
             }
             let m = -1;
-            if len == 1 && load8(name) == 46 {
-                // What no other one holds.
+            let here = len == 1 && load8(name) == 46;
+            if here || (len == 1 && load8(name) == 47 && load8(path) != 47) {
+                // What no other one holds. Without a `.` a relative path
+                // starts at `/`, as in wasi-libc.
                 m = 0;
             } else if load8(path) == 47 && wasi_memcmp(name, path, len) == 0 {
                 let c = load8(wrapping_add(path, len));
@@ -6050,7 +6052,7 @@ comptime if target::os() == "wasi" {
                     m = len;
                 }
             }
-            if m > best_len {
+            if m > best_len || (here && best_len == 0) {
                 best = e;
                 best_len = m;
             }
