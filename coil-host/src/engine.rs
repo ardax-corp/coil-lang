@@ -39,11 +39,23 @@ fn stack() -> Stack {
     if page::there() {
         return Stack { budget: 384 << 10, top: 1 << 20 };
     }
-    if cfg!(unix) { Stack { budget: 192 << 20, top: 256 << 20 } } else { Stack { budget: 8 << 20, top: 16 << 20 } }
+    if cfg!(unix) {
+        Stack { budget: 192 << 20, top: 256 << 20 }
+    } else if cfg!(windows) {
+        Stack { budget: 48 << 20, top: 64 << 20 }
+    } else {
+        Stack { budget: 8 << 20, top: 16 << 20 }
+    }
 }
 /// The words of the engine's stack: a frame's cost to the budget is a byte
 /// for each byte of its words, and some.
-const WORDS: usize = if cfg!(unix) { 32 << 20 } else { 8 << 20 };
+const WORDS: usize = if cfg!(unix) {
+    32 << 20
+} else if cfg!(windows) {
+    8 << 20
+} else {
+    2 << 20
+};
 
 /// The calls and loop rounds between two looks at the clock.
 const SLICE: u64 = 1 << 20;

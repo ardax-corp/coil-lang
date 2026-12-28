@@ -106,10 +106,11 @@ fn int_traps_panic_as_the_wasm_engine_does() {
 #[test]
 fn deep_recursion_runs_natively() {
     // Native frames live on the machine stack: it holds recursion as deep
-    // as the wasm engine's.
+    // as the wasm engine's, whose memory is smaller on Windows.
+    let depth = if cfg!(windows) { 200_000 } else { 900_000 };
     let src = format!(
         "{HEADER}#[inline(never)]\nfn down(int n) -> int {{ if n == 0 {{ return 0; }} return 1 + down(n - 1); }}\n\
-         fn main() {{ let _ = println(format(\"%i\", down(900000))); }}\n"
+         fn main() {{ let _ = println(format(\"%i\", down({depth}))); }}\n"
     );
     same_as_wasm("deep", &src);
 }
