@@ -7835,10 +7835,20 @@ fn report(int ctx, int table) -> int {
     }
     // The innermost frame's location, if it has one (a helper's own
     // frame, such as `Vec::insert`'s, has none).
-    if n > 0 && load64(wrapping_add(state(ctx), RT_PLACED)) == 0 {
+    let placed = load64(wrapping_add(state(ctx), RT_PLACED));
+    if n > 0 && placed == 0 {
         let s = load32(wrapping_add(trace, wrapping_add(8, wrapping_mul(first, 4))));
         if s < count && load64(wrapping_add(locs, wrapping_mul(s, 8))) != 0 {
             put(load64(wrapping_add(table, 8)));
+            put(load64(wrapping_add(locs, wrapping_mul(s, 8))));
+        }
+    }
+    // A failed `requires` that found no record of its call: the call is
+    // the next frame's place (#3715).
+    if placed == 2 && n > 1 {
+        let s = load32(wrapping_add(trace, 12));
+        if s < count && load64(wrapping_add(locs, wrapping_mul(s, 8))) != 0 {
+            put(msg_text(ctx, MSG_CALLED_FROM));
             put(load64(wrapping_add(locs, wrapping_mul(s, 8))));
         }
     }
@@ -11915,6 +11925,10 @@ fn contract_failed(int ctx, int m) -> int {
     }
     let n = text_len(m);
     if place == 0 {
+        // No record of the call here (WebAssembly links one only in a
+        // body that can park): the report names the caller's frame of the
+        // trace instead (#3715).
+        store64(wrapping_add(state(ctx), RT_PLACED), 2);
         return fail_text(ctx, text_bytes(m), n);
     }
     let said = msg_text(ctx, MSG_CALLED_FROM);
