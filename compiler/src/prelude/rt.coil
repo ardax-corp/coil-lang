@@ -13255,12 +13255,31 @@ fn cow_copy(int ctx, int o) -> int {
                 if (k == KIND_INSTANCE || k == KIND_ARRAY) && flags & LAYOUT_FLAG_SHARED == 0 {
                     store8(wrapping_add(child, LAYOUT_HEADER_FLAGS), flags | LAYOUT_FLAG_SHARED);
                 }
+                if k == KIND_ENUM {
+                    share_packed(ctx, child);
+                }
                 rc(ctx, w, 0);
             }
         }
         i = wrapping_add(i, 1);
     }
     return c;
+}
+
+// Mark the value of trait value `pack`, a tuple of it and its dictionary,
+// shared: a second place names the pack, and a method called through it
+// writes the value.
+#[no_alloc]
+fn share_packed(int ctx, int pack) {
+    if store_len(pack) != 2 || !is_tuple(pack) || !may_name(pack, 0) {
+        return;
+    }
+    let o = object_of(ctx, load64(store_at(pack)));
+    if o == 0 || (load8(o) != KIND_INSTANCE && load8(o) != KIND_ARRAY) {
+        return;
+    }
+    let at = wrapping_add(o, LAYOUT_HEADER_FLAGS);
+    store8(at, load8(at) | LAYOUT_FLAG_SHARED);
 }
 
 // `coil_native_cow(ctx, word, unique)`: a share of `word` (`unique` 0)
