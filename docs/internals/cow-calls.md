@@ -451,6 +451,13 @@ made unique first, so `ps[i].tags.push(a); ps[i].tags.push(b)` checks `ps`,
 `examples/perf/elem_push_hot.coil`, `elem_field_write_hot.coil`,
 `for_mut_push_hot.coil`, `elem_grid_hot.coil`.
 
+A small array literal can live in a frame slot per element instead
+(`hir::query::stack_arrays`). One that holds objects does not when an element
+is written at an index only known at run time, or read at one in a loop the
+array outlives: each step of `ps[i].x = ps[i].x + 1` would pick its slot with
+a chain of compares and count the object in every arm (#3729,
+`examples/perf/elem_field_literal.coil`).
+
 A third (`drop_read_only_uniques`) drops a word's unique check (`Cow` with no
 field) whose result is only read: an `Option` payload handed to a lambda that,
 once inlined, reads a field of it (`r.get("a").map_or(0, fn (JsonValue v) =>
