@@ -8910,20 +8910,12 @@ impl Compiler {
             .collect::<Result<_, _>>()?;
         if let Some(own_vars) = own_kinds {
             let ty = match own_vars.as_slice() {
-                [v] if bounds.is_empty() => vars.get(v).filter(|t| self.own_clone_ty(t)).cloned(),
+                [v] if bounds.is_empty() => vars.get(v).filter(|t| !t.has_var()).cloned(),
                 _ => None,
             };
             own.push(HirOwnDict::Kinds(self.own_kinds_ops(&own_vars, &vars), ty));
         }
         Ok(own)
-    }
-
-    /// Whether a method's own type parameter with no bound is cloned at `ty`
-    /// (#3727): one whose value is the same single word in the clone's
-    /// layout as in the shared entry's, alone or as an element.
-    fn own_clone_ty(&self, ty: &Ty) -> bool {
-        use crate::typechecking::ty::{BOOL, FLOAT, INT, STRING};
-        matches!(crate::typechecking::ty::strip_readonly(ty), Ty::Con(n) if matches!(n.as_str(), INT | BOOL | FLOAT | STRING) || self.checker.is_class(n))
     }
 
     /// A clone has no dictionaries to forward: its types are ground, so a

@@ -1,0 +1,103 @@
+// Another module's generic class, trait and function used at tuple types: each
+// compiles a copy for the tuple from its own module's body (#3730), with the
+// tuple's `Eq`, `Hash`, `Ord` and `Show` where the bounds ask for them. The
+// keys mix scalars, strings, nested tuples, a class and an enum this module
+// declares.
+use collections::deque::VecDeque;
+use collections::list::List;
+use collections::map::HashMap;
+use collections::set::HashSet;
+use collections::tree::TreeMap;
+use collections::vec::VecOps;
+use collections::reverse;
+use collections::sort;
+use collections::sort_by;
+use string::format;
+use tests::assert;
+
+#[derive(Eq, Hash)]
+class Tag {
+    pub n: int,
+}
+
+#[derive(Eq, Hash)]
+enum Side {
+    Left,
+    Right(int),
+}
+
+test("hash maps keyed by and holding tuples") {
+    let m: HashMap<(int, int), int> = HashMap::new();
+    for i in 0..100 {
+        m.insert((i % 10, i % 7), i);
+    }
+    assert!(m.len() == 70);
+    assert!(m.get((3, 3)).unwrap_or(0) == 73);
+    assert!(m.get((11, 0)).unwrap_or(0 - 1) == 0 - 1);
+    let s: HashMap<(string, (int, bool)), (int, string)> = HashMap::new();
+    s.insert(("a", (1, true)), (5, "x"));
+    s.insert(("a", (1, false)), (6, "y"));
+    assert!(s.get(("a", (1, true))).unwrap_or((0, "")) == (5, "x"));
+    assert!(s.remove(("a", (1, true))));
+    assert!(!s.contains(("a", (1, true))) && s.contains(("a", (1, false))));
+    let o: HashMap<int, (int, Option<string>)> = HashMap::new();
+    o.insert(4, (1, Some("q")));
+    o.insert(5, (2, None));
+    assert!(o.get(4).unwrap_or((0, None))[1].unwrap_or("none") == "q");
+    assert!(o.get(5).unwrap_or((0, None))[1].unwrap_or("none") == "none");
+}
+
+test("keys with a class and an enum of this module") {
+    let m: HashMap<(Tag, int), string> = HashMap::new();
+    m.insert((new Tag(1), 2), "one");
+    m.insert((new Tag(2), 2), "two");
+    assert!(m.get((new Tag(2), 2)).unwrap_or("") == "two");
+    let s: HashSet<(Side, string)> = HashSet::new();
+    assert!(s.insert((Side::Right(3), "r")));
+    assert!(s.insert((Side::Left, "r")));
+    assert!(!s.insert((Side::Right(3), "r")));
+    assert!(s.len() == 2 && s.contains((Side::Left, "r")));
+}
+
+test("ordered containers and sorts") {
+    let t: TreeMap<(int, string), (int, int)> = TreeMap::new();
+    t.insert((2, "b"), (1, 1));
+    t.insert((1, "z"), (2, 2));
+    t.insert((2, "a"), (3, 3));
+    assert!(t.min_key((0, "")) == (1, "z"));
+    assert!(t.max_key((0, "")) == (2, "b"));
+    assert!(t.get((2, "a")).unwrap_or((0, 0)) == (3, 3));
+    let big: Vec<(int, int)> = Vec::new();
+    for i in 0..200 {
+        big.push(((i * 37) % 50, i));
+    }
+    let sorted = sort(big);
+    let ok = true;
+    for i in 1..200 {
+        ok = ok && sorted[i - 1] < sorted[i];
+    }
+    assert!(ok && sorted[0] == (0, 0));
+    let by = sort_by(big, fn ((int, int) p) => (0 - p[0], p[1]));
+    assert!(by[0][0] == 49 && by[199][0] == 0);
+    assert!(reverse(sorted)[0] == sorted[199]);
+}
+
+test("queues, lists and vector methods") {
+    let q: VecDeque<(int, float)> = VecDeque::new();
+    let l: List<(string, int)> = List::new();
+    for i in 0..20 {
+        q.push_back((i, i as float));
+        l.push_front((format("%i", i), i));
+    }
+    assert!(q.pop_front().unwrap_or((9, 9.0)) == (0, 0.0));
+    assert!(q.pop_back().unwrap_or((9, 9.0))[1] == 19.0);
+    assert!(l.pop_front().unwrap_or(("", 0)) == ("19", 19));
+    let xs = Vec::from([1, 2, 3]);
+    let ps = xs.map(fn (int x) => (x, format("v%i", x)));
+    assert!(ps.filter(fn ((int, string) p) => p[0] > 1).len() == 2);
+    assert!(ps.fold(0, fn (int a, (int, string) p) => a + p[0]) == 6);
+    let last = ps.fold((0, ""), fn ((int, string) a, (int, string) p) => (a[0] + p[0], p[1]));
+    assert!(last == (6, "v3"));
+    assert!(ps.zip(xs)[2][0] == (3, "v3"));
+    assert!(ps.enumerate()[1] == (1, (2, "v2")));
+}
