@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use coil_native::CoilJit;
-use coil_native::stops::{EVENT_OP, NOT_BOUND};
+use coil_native::stops::{EVENT_LEAVE, EVENT_OP, NOT_BOUND};
 use common::{DEBUG_KINDS, DEBUG_OBJECT_WORDS, DEBUG_TASK_WORDS, MemoryStrategy, Value, memory_layout as layout};
 use common::rt_layout::layout_value;
 
@@ -230,6 +230,14 @@ impl Stacks {
         }
         self.below + self.current.map_or(0, |s| self.count(s))
     }
+
+    /// `frame`, on the stack that runs, ends.
+    fn leave(&mut self, frame: usize) {
+        if let Some(frames) = self.current.and_then(|s| self.frames.get_mut(&s)) {
+            frames.retain(|&f| f != frame);
+        }
+        self.last = 0;
+    }
 }
 
 thread_local! {
@@ -247,6 +255,9 @@ unsafe extern "C" fn hook(ctx: *mut u8, frame: *const u64, event: u64) {
     // SAFETY: the thread's `Arc` keeps it while the program runs; the record
     // is the calling frame's.
     let (run, op) = unsafe { (&*run, *frame as usize) };
+    if event == EVENT_LEAVE {
+        return lock(&run.stacks).leave(frame as usize);
+    }
     let ops = &run.shared.ops;
     let depth = lock(&run.stacks).run(&run.rt, ctx as u64, frame as usize, ops.body(op));
     if event != EVENT_OP {

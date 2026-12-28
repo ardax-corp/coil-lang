@@ -1353,6 +1353,29 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_that_returned_to_the_runtime_is_gone() {
+        let dir = std::env::temp_dir().join(format!("coil_debug_returned_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("main.coil");
+        // What runs before `main` returns to code without stops, and
+        // `main`'s frame is the larger one: its record is the lower one.
+        let lets: String = (0..40).map(|i| format!("    let v{i} = leaf({i});\n")).collect();
+        let sum: Vec<String> = (0..40).map(|i| format!("v{i}")).collect();
+        let source = format!(
+            "use task::{{scope, Scope}};\n\nfn leaf(int n) -> int {{\n    return n + 1;\n}}\n\nfn last(int n) -> int {{\n    return n;\n}}\n\nfn main() {{\n{lets}    let _ = scope(fn (Scope s) {{ 0 }});\n    let _ = last({});\n}}\n",
+            sum.join(" + "),
+        );
+        std::fs::write(&path, source).expect("source");
+        let mut session = compile_entry(path.to_str().expect("utf-8"), HostGrants::default()).expect("compile");
+        session.set_function_breakpoint("last").expect("break last");
+        let reason = session.start();
+        assert!(matches!(reason, StopReason::Breakpoint { .. }), "reason={reason:?}");
+        let names: Vec<String> = session.stack_frames().into_iter().map(|f| f.name).collect();
+        assert_eq!(names, ["last", "main"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn function_breakpoint_exposes_fib_locals_via_frame_id() {
         let mut session = compile_fib();
         session.set_function_breakpoint("fib").expect("break fib");

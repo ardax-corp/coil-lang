@@ -9924,6 +9924,16 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Right before the frame ends, in a return or a tail call: tell the
+    /// debugger, and give the caller its pinned register back.
+    fn leave(&mut self) {
+        if self.stops.is_some() {
+            let event = self.b.ins().iconst(types::I64, stops::EVENT_LEAVE as i64);
+            self.debug_event(event);
+        }
+        self.restore_pin();
+    }
+
     /// After a `yield from`'s own yield: when the yield came back with a
     /// close ([`TRAP_CLOSE`]), close the delegate `h` first, so its
     /// `defer`s run before this frame's, innermost first, as the MIR
@@ -10390,7 +10400,7 @@ impl<'a> Lower<'a> {
         for t in std::iter::once(self.ret).chain(self.ret_hi).chain(self.ret_more.clone()) {
             zeros.push(if t == types::F64 { self.b.ins().f64const(0.0) } else { self.b.ins().iconst(types::I64, 0) });
         }
-        self.restore_pin();
+        self.leave();
         self.b.ins().return_(&zeros);
         self.b.seal_all_blocks();
         Ok(())
@@ -12717,7 +12727,7 @@ impl<'a> Lower<'a> {
             return Err("tail site without a call".to_string());
         };
         let (_, fref, vals) = self.call_words(f, *target, args)?;
-        self.restore_pin();
+        self.leave();
         self.b.ins().return_call(fref, &vals);
         Ok(())
     }
@@ -16975,7 +16985,7 @@ impl<'a> Lower<'a> {
                 }
                 match (hi, self.ret_hi) {
                     (None, None) => {
-                        self.restore_pin();
+                        self.leave();
                         self.b.ins().return_(&[x]);
                     }
                     (Some(h), Some(t)) => {
@@ -16986,7 +16996,7 @@ impl<'a> Lower<'a> {
                             let z = self.get(f, *w);
                             words.push(self.coerce(z, t));
                         }
-                        self.restore_pin();
+                        self.leave();
                         self.b.ins().return_(&words);
                     }
                     _ => return Err("return width differs from the signature".into()),

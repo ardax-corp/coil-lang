@@ -127,7 +127,9 @@ source you wrote.
   program's thread waits in the call while the session reads its stacks. The
   runtime's own bodies have no stops.
 - **Frames** come from the addresses of the records. A stack grows down, so a
-  frame that runs an op has ended every frame of its stack that lies below it. Each
+  frame that runs an op has ended every frame of its stack that lies below it. A
+  tail call ends its frame too, and says so (`EVENT_LEAVE`): the callee's record
+  may lie below. Each
   task and generator has a stack of its own: which one runs, what resumed a
   generator, the tasks and the heap's objects are functions of `rt.coil`
   (`common::RUNTIME_DEBUG_ENTRIES`), which only a program with stops exports.

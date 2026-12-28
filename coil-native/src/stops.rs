@@ -19,13 +19,17 @@ use compiler::native_mir::{MirFunc, NativeBody, ValueId};
 pub const DEBUG_HOOK: &str = "coil_debug_hook";
 
 /// Called on the program's stack with the runtime's context, the frame's
-/// record and what comes next: [`EVENT_OP`], or a panic, `1 +` its trap
+/// record and what comes next: [`EVENT_OP`], [`EVENT_LEAVE`], or a panic, `1 +` its trap
 /// code. The record's first word is the frame's op by number, and one word
 /// per local follows, in the order of [`locals`].
 pub type DebugHook = unsafe extern "C" fn(ctx: *mut u8, frame: *const u64, event: u64);
 
 /// The hook's event before an op.
 pub const EVENT_OP: u64 = 0;
+
+/// The hook's event where the frame ends, in a return or a tail call: what
+/// the stack holds next may lie over its record or below it.
+pub const EVENT_LEAVE: u64 = u64::MAX;
 
 /// The word of a local nothing has bound yet: a NaN no program computes, and
 /// no object's address.
