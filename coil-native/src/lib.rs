@@ -11033,7 +11033,10 @@ impl<'a> Lower<'a> {
                     let key = self.b.ins().load(types::I64, t, slot, NATIVE_CTX_FN_CACHE);
                     let word = self.b.ins().load(types::I64, t, slot, NATIVE_CTX_FN_CACHE + 8);
                     let hit = self.b.ins().icmp(IntCC::Equal, key, c);
-                    self.b.ins().brif(hit, check, &[word.into()], call_helper, &[]);
+                    let object = self.b.create_block();
+                    self.b.ins().brif(hit, check, &[word.into()], object, &[]);
+                    self.b.switch_to_block(object);
+                    self.enter_closure(f, c, args, out, direct, call_helper);
                     self.b.switch_to_block(check);
                     let word = self.b.block_params(check)[0];
                     let arity = self.b.ins().ushr_imm_u(word, i64::from(FAST_ARITY_SHIFT));
@@ -11043,15 +11046,7 @@ impl<'a> Lower<'a> {
                     self.b.ins().brif(ok, go, &[], call_helper, &[]);
                     self.b.switch_to_block(go);
                     let entry = self.b.ins().band_imm_u(word, ((1u64 << FAST_ARITY_SHIFT) - 1) as i64);
-                    // As the helper does: the caller checks for a collection,
-                    // and rooted words are read again.
-                    for off in [NATIVE_CTX_HOST_CALLS, NATIVE_CTX_GC_EPOCH] {
-                        let cx = self.cx();
-                        let v = self.b.ins().load(types::I64, t, cx, off);
-                        let v = self.b.ins().iadd_imm_s(v, 1);
-                        let cx = self.cx();
-                        self.b.ins().store(t, v, cx, off);
-                    }
+                    self.note_entry();
                     self.b.ins().jump(direct, &[entry.into(), p.into()]);
                     self.b.set_cold_block(call_helper);
                     self.b.switch_to_block(call_helper);
@@ -13341,6 +13336,99 @@ impl<'a> Lower<'a> {
 
     fn words_slot(&mut self, f: &MirFunc, vs: &[ValueId]) -> cranelift_codegen::ir::Value {
         self.words_slot_with(f, vs, None)
+    }
+
+    /// The call of `c` on `args` when `c` is a function value's object with
+    /// captures and nothing filled whose body takes exactly those words
+    /// (the table at `NATIVE_CTX_FAST`): writes them to `out` and goes to
+    /// `direct` with the body's entry; anything else goes to `other`.
+    fn enter_closure(&mut self, f: &MirFunc, c: cranelift_codegen::ir::Value, args: &[ValueId], out: cranelift_codegen::ir::Value, direct: Block, other: Block) {
+        let t = MemFlagsData::trusted();
+        // An object of this heap: 8-aligned, inside its span.
+        let (aligned, inside, kind_fn, known, copy, copied) =
+            (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        let odd = self.b.ins().band_imm_u(c, 7);
+        self.b.ins().brif(odd, other, &[], aligned, &[]);
+        self.b.switch_to_block(aligned);
+        let cx = self.cx();
+        let heap = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_HEAP);
+        let lo = self.b.ins().load(types::I64, t, heap, HEAP_SLAB_LO_OFFSET);
+        let hi = self.b.ins().load(types::I64, t, heap, HEAP_SLAB_HI_OFFSET);
+        let at = self.b.ins().isub(c, lo);
+        let span = self.b.ins().isub(hi, lo);
+        let within = self.b.ins().icmp(IntCC::UnsignedLessThan, at, span);
+        self.b.ins().brif(within, inside, &[], other, &[]);
+        self.b.switch_to_block(inside);
+        let kind = self.b.ins().uload8(types::I64, t, c, HEADER_KIND_OFFSET);
+        let is_fn = self.b.ins().icmp_imm_s(IntCC::Equal, kind, i64::from(common::rt_layout::KIND_FN));
+        self.b.ins().brif(is_fn, kind_fn, &[], other, &[]);
+        self.b.switch_to_block(kind_fn);
+        // Its entry id, with the arity above it: a flag there (a rest
+        // parameter, a generic function's value) makes it another number.
+        let word = self.b.ins().load(types::I64, t, c, FN_ENTRY_OFFSET);
+        let arity = self.b.ins().ushr_imm_u(word, 32);
+        let differs = self.b.ins().bxor_imm_u(arity, args.len() as i64);
+        let mask = self.b.ins().load(types::I64, t, c, FN_MASK_OFFSET);
+        let not = self.b.ins().bor(differs, mask);
+        let exact = self.b.ins().icmp_imm_s(IntCC::Equal, not, 0);
+        let pc = self.b.ins().band_imm_u(word, 0xffff_ffff);
+        let cx = self.cx();
+        let len = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_FAST_LEN);
+        let listed = self.b.ins().icmp(IntCC::UnsignedLessThan, pc, len);
+        let ok = self.b.ins().band(exact, listed);
+        self.b.ins().brif(ok, known, &[], other, &[]);
+        self.b.switch_to_block(known);
+        let cx = self.cx();
+        let table = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_FAST);
+        let at = self.b.ins().ishl_imm_u(pc, 3);
+        let at = self.b.ins().iadd(table, at);
+        let word = self.b.ins().load(types::I64, t, at, 0);
+        let caps = self.b.ins().uload32(t, c, FN_CAPTURES_OFFSET);
+        let len = self.b.ins().iadd_imm_s(caps, args.len() as i64);
+        let takes = self.b.ins().ushr_imm_u(word, i64::from(FAST_ARITY_SHIFT));
+        let fits = self.b.ins().icmp(IntCC::Equal, takes, len);
+        let some = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, 0);
+        let ok = self.b.ins().band(fits, some);
+        // The captures left to copy, last first.
+        self.b.append_block_param(copy, types::I64);
+        let enter = self.b.create_block();
+        self.b.ins().brif(ok, enter, &[], other, &[]);
+        self.b.switch_to_block(enter);
+        self.b.ins().brif(caps, copy, &[caps.into()], copied, &[]);
+        self.b.switch_to_block(copy);
+        let left = self.b.block_params(copy)[0];
+        let i = self.b.ins().iadd_imm_s(left, -1);
+        let off = self.b.ins().ishl_imm_u(i, 3);
+        let from = self.b.ins().iadd(c, off);
+        let to = self.b.ins().iadd(out, off);
+        let w = self.b.ins().load(types::I64, t, from, FN_WORDS_OFFSET);
+        self.b.ins().store(t, w, to, 0);
+        self.b.ins().brif(i, copy, &[i.into()], copied, &[]);
+        self.b.switch_to_block(copied);
+        let off = self.b.ins().ishl_imm_u(caps, 3);
+        let to = self.b.ins().iadd(out, off);
+        for (n, a) in args.iter().enumerate() {
+            let x = self.get(f, *a);
+            let x = self.coerce(x, types::I64);
+            self.b.ins().store(t, x, to, 8 * n as i32);
+        }
+        self.note_entry();
+        let entry = self.b.ins().band_imm_u(word, ((1u64 << FAST_ARITY_SHIFT) - 1) as i64);
+        self.b.ins().jump(direct, &[entry.into(), out.into()]);
+    }
+
+    /// Before entering a function value's body, as the runtime's helper
+    /// does: the caller checks for a collection, and rooted words are read
+    /// again.
+    fn note_entry(&mut self) {
+        let t = MemFlagsData::trusted();
+        for off in [NATIVE_CTX_HOST_CALLS, NATIVE_CTX_GC_EPOCH] {
+            let cx = self.cx();
+            let v = self.b.ins().load(types::I64, t, cx, off);
+            let v = self.b.ins().iadd_imm_s(v, 1);
+            let cx = self.cx();
+            self.b.ins().store(t, v, cx, off);
+        }
     }
 
     /// [`Self::words_slot`] with the constant `last` after the words.

@@ -8058,6 +8058,12 @@ fn init(int ctx, int argc, int argv) -> int {
     }
     store64(wrapping_add(rt, RT_BY_PC), by_pc);
     store64(wrapping_add(rt, RT_NPC), npc);
+    // (A wasm module's code calls through the runtime.)
+    comptime if target::os() != "wasi" {
+        if !fast_table(ctx, by_pc, npc) {
+            return 0;
+        }
+    }
     let lanes = calloc(LANE_SCRATCH, 1);
     if lanes == 0 {
         return 0;
@@ -12215,6 +12221,35 @@ fn fn_entry(int ctx, int callee, int args, int n, int out) -> int {
 const FN_CACHE_SLOTS = 16;
 
 const FAST_ARITY_SHIFT = 56;
+
+// The context's table of the bodies native code enters itself for a
+// function value, by entry id: the code, and in the top byte the words the
+// body takes, all of which the call gives (`common::rt_layout::
+// NATIVE_CTX_FAST`). 0 for a body the runtime enters: a generator's, or one
+// of more than `FN_ENTRY_WORDS` words.
+#[no_alloc]
+fn fast_table(int ctx, int by_pc, int npc) -> bool {
+    let table = calloc(wrapping_add(npc, 1), 8);
+    if table == 0 {
+        return false;
+    }
+    let i = 0;
+    while i < npc {
+        let at = wrapping_mul(i, 8);
+        let e = load64(wrapping_add(by_pc, at));
+        if e != 0 && load8(wrapping_add(e, ENTRY_GENERATOR)) == 0 {
+            let words = load32(wrapping_add(e, ENTRY_ARITY)) & 65535;
+            let code = load64(wrapping_add(e, ENTRY_CODE));
+            if words <= FN_ENTRY_WORDS && code >> FAST_ARITY_SHIFT == 0 {
+                store64(wrapping_add(table, at), code | (words << FAST_ARITY_SHIFT));
+            }
+        }
+        i = wrapping_add(i, 1);
+    }
+    store64(wrapping_add(ctx, LAYOUT_CTX_FAST), table);
+    store64(wrapping_add(ctx, LAYOUT_CTX_FAST_LEN), npc);
+    return true;
+}
 
 // Function value `f`, which captures nothing and lives as long as the
 // program, entered on the `n` words given at body `e`, goes in the
@@ -31841,6 +31876,7 @@ fn em_gone(int ctx) -> int {
     free(h);
     free(load64(wrapping_add(rt, RT_TYPES)));
     free(load64(wrapping_add(rt, RT_BY_PC)));
+    free(load64(wrapping_add(ctx, LAYOUT_CTX_FAST)));
     free(load64(wrapping_add(rt, RT_STRINGS)));
     let em = em_of(ctx);
     free(load64(wrapping_add(em, EM_HANDLES)));
