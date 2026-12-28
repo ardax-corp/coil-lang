@@ -1,0 +1,21 @@
+// CPU: field writes into the elements of a small array literal at an index
+// only known at run time (`ps[i & 3].x = ps[i & 3].x + i`, #3729). The
+// array stays one object: kept in a slot per element, each step of the
+// write would pick its slot with a chain of compares.
+use io::sync::println;
+use string::format;
+
+class P {
+    pub x: int,
+    pub y: int,
+}
+
+fn main() {
+    let ps: Vec<P> = [new P(1, 2), new P(3, 4), new P(5, 6), new P(7, 8)];
+    let i = 0;
+    while i < 20000000 {
+        ps[i & 3].x = ps[i & 3].x + i;
+        i = i + 1;
+    }
+    let _ = println(format("%i", ps[0].x + ps[3].x));
+}

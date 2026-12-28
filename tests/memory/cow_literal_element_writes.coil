@@ -1,0 +1,125 @@
+// Field writes into an element of a small array literal at an index only
+// known at run time (`ps[i & 3].x = ..`), #3729: in place when nothing
+// shares the element, and a copy of it first when another name does.
+use tests::assert;
+use thread::{join, spawn, ThreadError};
+
+class P {
+    pub x: int,
+    pub y: int,
+}
+
+class Q {
+    pub at: P,
+    pub name: string,
+}
+
+fn sums(int n) -> (int, int) {
+    let ps: Vec<P> = [new P(1, 2), new P(3, 4), new P(5, 6), new P(7, 8)];
+    let i = 0;
+    while i < n {
+        ps[i & 3].x = ps[i & 3].x + i;
+        ps[i & 3].y = ps[i & 3].y - 1;
+        i = i + 1;
+    }
+    return (ps[0].x + ps[1].x + ps[2].x + ps[3].x, ps[0].y + ps[1].y + ps[2].y + ps[3].y);
+}
+
+fn one_object_in_every_slot(int k) -> (int, int, int, int) {
+    let p = new P(1, 2);
+    let ps: Vec<P> = [p, p, p];
+    ps[k].x = 9;
+    return (ps[0].x, ps[1].x, ps[2].x, p.x);
+}
+
+fn copied_array(int k) -> (int, int) {
+    let a: Vec<P> = [new P(1, 2), new P(3, 4)];
+    let b = a;
+    b[k].x = 7;
+    return (a[k].x, b[k].x);
+}
+
+fn kept_element(int k) -> (int, int) {
+    let a: Vec<P> = [new P(1, 2), new P(3, 4)];
+    let kept = a[k];
+    a[k].x = 7;
+    return (kept.x, a[k].x);
+}
+
+fn replaced_elements(int n) -> int {
+    let a: Vec<P> = [new P(0, 0), new P(0, 0)];
+    let i = 0;
+    while i < n {
+        a[i % 2] = new P(a[i % 2].x + i, i);
+        i = i + 1;
+    }
+    return a[0].x * 1000 + a[1].x;
+}
+
+fn nested(int k) -> (int, int, string) {
+    let p = new P(1, 2);
+    let qs: Vec<Q> = [new Q(p, "a"), new Q(p, "b")];
+    qs[k].at.x = 5;
+    qs[k].name = "z";
+    return (qs[0].at.x, qs[1].at.x, format_names(qs[0].name, qs[1].name));
+}
+
+fn format_names(string a, string b) -> string {
+    return a + b;
+}
+
+fn write_at(int k) -> int {
+    let ps: Vec<P> = [new P(1, 2), new P(3, 4)];
+    ps[k].x = 1;
+    return ps[0].x;
+}
+
+fn past_the_end() -> int {
+    return write_at(2);
+}
+
+fn before_the_start() -> int {
+    return write_at(-1);
+}
+
+fn panics(() -> int f) -> bool {
+    let t = match spawn(f) {
+        Result::Ok(t) => t,
+        Result::Err(_) => panic "spawn failed",
+    };
+    return match join(t) {
+        Result::Err(ThreadError::Panicked(_)) => true,
+        default => false,
+    };
+}
+
+test("a loop writes the elements of a literal in place") {
+    let (x, y) = sums(8);
+    assert!(x == 16 + 28);
+    assert!(y == 20 - 8);
+}
+
+test("one object in every slot is copied for the slot written") {
+    assert!(one_object_in_every_slot(1) == (1, 9, 1, 1));
+}
+
+test("a copy of the literal keeps its elements") {
+    assert!(copied_array(1) == (3, 7));
+}
+
+test("a name bound to an element keeps it") {
+    assert!(kept_element(0) == (1, 7));
+}
+
+test("whole elements are replaced at a run-time index") {
+    assert!(replaced_elements(6) == (0 + 2 + 4) * 1000 + 1 + 3 + 5);
+}
+
+test("a path through an element's object field copies what is shared") {
+    assert!(nested(1) == (1, 5, "az"));
+}
+
+test("an index out of range panics") {
+    assert!(panics(past_the_end));
+    assert!(panics(before_the_start));
+}
