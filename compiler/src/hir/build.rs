@@ -64,6 +64,7 @@ pub fn build_module<'a>(checker: &Checker, sidecar: &TypedSidecar, module_path: 
             span_of(ast),
             None,
         );
+        let root = cx.free_out_cells(&mut top, root, span_of(ast));
         top.body.root = Some(root);
         let body = top.finish(checker);
         module.bodies.insert(0, body);
@@ -274,6 +275,9 @@ struct BodyBuilder {
     /// Inside a generic function or a generic class's method (or a lambda
     /// in one): `fn_key()` depends on the instance's types.
     generic: bool,
+    /// The cells of its `ffi::out()` calls and their sizes in bytes
+    /// ([`Builder::out_cell`]), freed when the body returns.
+    out_cells: Vec<(LocalId, i64)>,
 }
 
 impl BodyBuilder {
@@ -313,6 +317,7 @@ impl BodyBuilder {
             mut_marks: HashSet::default(),
             key_name: None,
             generic: false,
+            out_cells: Vec::new(),
         }
     }
 
@@ -770,6 +775,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
                 tb.body.ret = Some(result_ty(coil_ty::unit(), coil_ty::string()));
                 let root = self.expr(&mut tb, body);
                 self.implicit_ok_return(&mut tb, root);
+                let root = self.free_out_cells(&mut tb, root, span_of(node));
                 tb.body.root = Some(root);
                 let mut body = tb.finish(self.checker);
                 alias_generic_fn_calls(&mut body, self.checker);
@@ -817,6 +823,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         b.body.ret = ty;
         let value = self.expr(&mut b, init);
         let root = b.push(HirKind::Return(Some(value)), Some(coil_ty::never()), span_of(init), None);
+        let root = self.free_out_cells(&mut b, root, span_of(init));
         b.body.root = Some(root);
         self.module.bodies.push(b.finish(self.checker));
     }
@@ -957,6 +964,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         if !ensures.is_empty() {
             self.check_ensures(&mut b, root, &ensures, full);
         }
+        let root = self.free_out_cells(&mut b, root, span_of(node));
         let root = if b.body.realtime {
             self.realtime_entry(&mut b, root, full, span_of(node))
         } else {
@@ -1007,6 +1015,76 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         }
         let ty = b.body.exprs[root.0 as usize].ty.clone();
         self.synth(b, span, HirKind::Block { stmts: vec![bind, defer], tail: Some(root) }, ty)
+    }
+
+    /// `ffi::out()`: a zeroed C cell of the size of what its `ptr<T>`
+    /// points at, from the host allocator (`mem::host`). Each call site has
+    /// one cell for each call of the function, as a C local has: a loop
+    /// zeroes and hands out the same one each time round, and the cell is
+    /// freed when the function returns ([`Self::free_out_cells`]).
+    fn out_cell(&mut self, b: &mut BodyBuilder, node: &Output<'_>) -> HirId {
+        let span = span_of(node);
+        let int = coil_ty::int();
+        let ty = self.ty_of(node).unwrap_or_else(|| Ty::Con(coil_ty::FFI_PTR.into()));
+        let pointee = coil_ty::ptr_pointee(&ty).unwrap_or("int").to_string();
+        // Whole words, so it is zeroed word by word.
+        let size = (self.c_size_of(&pointee).max(1) + 7) / 8 * 8;
+        let cell = b.local(&format!("ffi$out{}", b.out_cells.len()), Some(int.clone()), LocalKind::Let);
+        // The defer's thunk reads it as one word, as a capture.
+        b.body.locals[cell.0 as usize].captured = true;
+        b.out_cells.push((cell, size));
+        let lit = |this: &mut Self, b: &mut BodyBuilder, n: i64| this.synth(b, span, HirKind::Lit(Lit::Int(n)), Some(coil_ty::int()));
+        // `if cell == 0 { cell = alloc(size) }`
+        let read = self.synth(b, span, HirKind::Local(cell), Some(int.clone()));
+        let zero = lit(self, b, 0);
+        let cond = self.synth(b, span, HirKind::Bin { op: BinOp::Eq, lhs: read, rhs: zero }, Some(coil_ty::boolean()));
+        let n = lit(self, b, size);
+        let alloc = self.native_call(b, span, common::MEM_HOST_ALLOC_NATIVE, vec![n], int.clone());
+        let place = self.synth(b, span, HirKind::Local(cell), Some(int.clone()));
+        let assign = self.synth(b, span, HirKind::Assign { place, value: alloc }, Some(coil_ty::unit()));
+        let then = self.synth(b, span, HirKind::Block { stmts: vec![assign], tail: None }, Some(coil_ty::unit()));
+        let mut stmts = vec![self.synth(b, span, HirKind::If { cond, then, els: None }, Some(coil_ty::unit()))];
+        for off in (0..size).step_by(8) {
+            let at = self.ptr_offset(b, span, cell, off);
+            let zero = lit(self, b, 0);
+            stmts.push(self.native_call(b, span, "mem_store64", vec![at, zero], coil_ty::unit()));
+        }
+        let read = self.synth(b, span, HirKind::Local(cell), Some(int));
+        let tail = self.synth(b, span, HirKind::Cast { value: read }, Some(ty.clone()));
+        self.emit_ty(b, node, HirKind::Block { stmts, tail: Some(tail) }, Some(ty))
+    }
+
+    /// The body's `ffi::out()` cells ([`Self::out_cell`]): each starts at 0
+    /// on entry, and a `defer` frees the ones that were handed out, on
+    /// every way out. Returns the body's root.
+    fn free_out_cells(&mut self, b: &mut BodyBuilder, root: HirId, span: Span) -> HirId {
+        if b.out_cells.is_empty() {
+            return root;
+        }
+        let cells = std::mem::take(&mut b.out_cells);
+        let mut entry = Vec::new();
+        let mut frees = Vec::new();
+        for &(cell, size) in &cells {
+            let zero = self.synth(b, span, HirKind::Lit(Lit::Int(0)), Some(coil_ty::int()));
+            entry.push(self.synth(b, span, HirKind::Let { local: cell, init: Some(zero) }, Some(coil_ty::unit())));
+            let read = self.synth(b, span, HirKind::Local(cell), Some(coil_ty::int()));
+            let zero = self.synth(b, span, HirKind::Lit(Lit::Int(0)), Some(coil_ty::int()));
+            let cond = self.synth(b, span, HirKind::Bin { op: BinOp::Ne, lhs: read, rhs: zero }, Some(coil_ty::boolean()));
+            let addr = self.synth(b, span, HirKind::Local(cell), Some(coil_ty::int()));
+            let n = self.synth(b, span, HirKind::Lit(Lit::Int(size)), Some(coil_ty::int()));
+            let free = self.native_call(b, span, common::MEM_HOST_FREE_NATIVE, vec![addr, n], coil_ty::unit());
+            let then = self.synth(b, span, HirKind::Block { stmts: vec![free], tail: None }, Some(coil_ty::unit()));
+            frees.push(self.synth(b, span, HirKind::If { cond, then, els: None }, Some(coil_ty::unit())));
+        }
+        let body = self.synth(b, span, HirKind::Block { stmts: frees, tail: None }, Some(coil_ty::unit()));
+        let captures = cells.iter().map(|&(cell, _)| Some(cell)).collect();
+        entry.push(self.synth(b, span, HirKind::Defer { captures, body }, Some(coil_ty::unit())));
+        if let HirKind::Block { stmts, .. } = &mut b.body.exprs[root.0 as usize].kind {
+            stmts.splice(0..0, entry);
+            return root;
+        }
+        let ty = b.body.exprs[root.0 as usize].ty.clone();
+        self.synth(b, span, HirKind::Block { stmts: entry, tail: Some(root) }, ty)
     }
 
     /// A Result-mode body with a unit `Ok` that can fall off its end returns
@@ -2421,6 +2499,10 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
     }
 
     fn call(&mut self, b: &mut BodyBuilder, node: &Output<'_>, name: &Output<'_>, args: &[Output<'_>]) -> HirId {
+        // `ffi::out()`: a zeroed C cell for an out-parameter.
+        if Checker::is_ffi_out_call(name) && args.is_empty() {
+            return self.out_cell(b, node);
+        }
         // `ptr::null()`: the address 0.
         if Checker::is_ptr_null_call(name) && args.is_empty() {
             let zero = self.synth(b, span_of(node), HirKind::Lit(Lit::Int(0)), Some(coil_ty::int()));
@@ -3930,6 +4012,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
             inner.body.ret = Some(ret);
         }
         let root = self.expr(&mut inner, body);
+        let root = self.free_out_cells(&mut inner, root, span_of(node));
         inner.body.root = Some(root);
         // Captures resolved through `outer` refer to `b`'s locals only when
         // they came from `b`'s own scopes; deeper ones are re-captured by `b`.

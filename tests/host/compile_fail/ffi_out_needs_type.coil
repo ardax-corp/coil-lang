@@ -1,0 +1,6 @@
+// @expected E0119 — `ffi::out()` takes its type from where it goes.
+// @flags --allow-libc
+fn main() {
+    let n = ffi::out();
+    let _ = n;
+}

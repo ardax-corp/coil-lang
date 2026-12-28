@@ -1,0 +1,59 @@
+// @needs ffi
+// @flags --allow-libc
+// `ffi::out()`: a zeroed C cell for an out-parameter, typed by its place.
+use tests::assert;
+
+extern struct Span {
+    start: int32,
+    len: int32,
+};
+
+extern "c" {
+    fn frexp(float x, ptr<int32> exp) -> float;
+    fn modf(float x, ptr<float> whole) -> float;
+    fn memcpy(ptr<Span> to, ptr<Span> from, int size) -> ptr;
+}
+
+fn exponent(float x) -> int {
+    let e: ptr<int32> = ffi::out();
+    let _ = frexp(x, e);
+    return e.read();
+}
+
+test("C writes an out-parameter and Coil reads it") {
+    let whole: ptr<float> = ffi::out();
+    let frac = modf(3.25, whole);
+    assert!(frac == 0.25);
+    assert!(whole.read() == 3.0);
+    assert!(exponent(8.0) == 4);
+    assert!(exponent(-0.75) == 0);
+}
+
+test("a cell starts at zero, each time round a loop") {
+    let i = 0;
+    while i < 3 {
+        let n: ptr<int32> = ffi::out();
+        assert!(n.read() == 0);
+        n.write(7 + i);
+        assert!(n.read() == 7 + i);
+        i += 1;
+    }
+}
+
+test("a cell holds a struct") {
+    let a: ptr<Span> = ffi::out();
+    a.write({ start: 3, len: 9 });
+    let b: ptr<Span> = ffi::out();
+    let _ = memcpy(b, a, 8);
+    let s = b.read();
+    assert!(s.start == 3 && s.len == 9);
+}
+
+test("a lambda has cells of its own") {
+    let f = fn (float x) {
+        let e: ptr<int32> = ffi::out();
+        let _ = frexp(x, e);
+        return e.read();
+    };
+    assert!(f(1024.0) == 11);
+}

@@ -527,15 +527,17 @@ fn write_linkable(pipeline: &mut Pipeline, bodies: &[compiler::native_mir::Nativ
 }
 
 /// What a shared library (`--emit shared`) exports: the program's `extern
-/// fn`s, the embedding API, and `main` when the program has one. Every
-/// other symbol, the runtime's included, stays inside it.
+/// fn`s, and `main` when the program has one, else the embedding API,
+/// which a library defines only without a `main`. Every other symbol, the
+/// runtime's included, stays inside it.
 #[cfg(not(target_family = "wasm"))]
 fn shared_exports(exports: &[common::ExportedFn], main: bool) -> Vec<String> {
     let mut names: Vec<String> = exports.iter().map(|x| x.symbol.clone()).collect();
-    names.push("coil_runtime_new".to_string());
-    names.extend(common::RUNTIME_EMBED_ENTRIES.iter().map(|&(symbol, _, _)| symbol.to_string()));
     if main {
         names.push("main".to_string());
+    } else {
+        names.push("coil_runtime_new".to_string());
+        names.extend(common::RUNTIME_EMBED_ENTRIES.iter().map(|&(symbol, _, _)| symbol.to_string()));
     }
     names
 }

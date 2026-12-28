@@ -1,0 +1,5 @@
+// @expected E0414 — an out-parameter cell is C memory: it needs a C grant.
+fn main() {
+    let n: ptr<int32> = ffi::out();
+    let _ = n;
+}
