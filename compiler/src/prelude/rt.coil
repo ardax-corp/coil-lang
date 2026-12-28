@@ -4502,7 +4502,8 @@ const RT_OWN_LO = 3432;
 
 const RT_OWN_HI = 3440;
 
-// What the tracing collector left alive last, and the bytes jobs that ended
+// The bytes a collection left alive last (the counting one: or the least
+// seen since, `cycles_early`), and the bytes jobs that ended
 // since allocated (`main`'s state).
 const RT_LIVE = 3448;
 
@@ -24368,6 +24369,36 @@ fn all_still(int ctx) -> int {
 // ended, and then for the others to stand still, in nanoseconds.
 const LEAVE_WAIT = 1000000000;
 
+// Whether a collection that is due can wait. Counts free what no cycle
+// holds, so garbage shows as growth: until the heap grew by what
+// `gc_room` lets it since the last collection, this thread gets the rest
+// of that as room, and no walk looks at objects that only live on.
+#[no_alloc]
+fn cycles_early(int ctx) -> bool {
+    let rt = state(ctx);
+    // With a cap on the heap its garbage is not left to the last.
+    if COUNT_CHECK || load64(wrapping_add(home(rt), RT_CAPACITY)) != 0 {
+        return false;
+    }
+    let was = wrapping_add(home(rt), RT_LIVE);
+    let live = heap_bytes(ctx);
+    if live < load64(was) {
+        store64(was, live);
+    }
+    let room = gc_room(ctx, load64(was));
+    let left = wrapping_sub(room, wrapping_sub(live, load64(was)));
+    if left <= 0 {
+        return false;
+    }
+    // Each look reads the whole heap: not one for every few bytes.
+    let least = room >> 2;
+    if left < least {
+        left = least;
+    }
+    store64(wrapping_add(rt, RT_GC_ROOM), left);
+    return true;
+}
+
 // Collect the cycles nothing outside owns. Their `drop`s run first, all of
 // them owned meanwhile; what is garbage still after goes in a second pass.
 // `ask` 1: `gc::collect()`, which gives threads that end a moment to.
@@ -24375,6 +24406,9 @@ const LEAVE_WAIT = 1000000000;
 fn cycles(int ctx, int ask) -> int {
     if NO_COLLECT {
         store64(wrapping_add(state(ctx), RT_GC_ROOM), 1 << 62);
+        return 0;
+    }
+    if ask == 0 && cycles_early(ctx) {
         return 0;
     }
     let rt = state(ctx);
@@ -24462,7 +24496,9 @@ fn cycles(int ctx, int ask) -> int {
             free(all);
         }
     }
-    store64(room, gc_room(ctx, heap_bytes(ctx)));
+    let live = heap_bytes(ctx);
+    store64(wrapping_add(home(rt), RT_LIVE), live);
+    store64(room, gc_room(ctx, live));
     store64(wrapping_add(ctx, LAYOUT_CTX_GC_DUE), 0);
     return 0;
 }
