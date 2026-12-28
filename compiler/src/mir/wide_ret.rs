@@ -62,6 +62,10 @@ use super::native_capture::NativeBody;
 use super::ty::MirTy;
 use crate::bodies::Label;
 
+/// What a call gives back of the objects it wrote: each word of an out
+/// parameter, by parameter and slot.
+type OutWords = Vec<((usize, usize), ValueId)>;
+
 /// The most words a value crosses a call in: past the registers, the
 /// arguments spill to the stack and the results come back in a return
 /// area the caller gives.
@@ -2309,7 +2313,7 @@ impl<'a> Program<'a> {
             }
         }
         // The words those calls wrote of their arguments, by call and place.
-        let mut out_words: HashMap<usize, Vec<((usize, usize), ValueId)>> = HashMap::default();
+        let mut out_words: HashMap<usize, OutWords> = HashMap::default();
         for (c, call) in info.calls.iter().enumerate() {
             if self.switch[ctx][b][c] {
                 let t = call.callee.expect("a switched call's callee");
