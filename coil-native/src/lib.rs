@@ -3648,6 +3648,20 @@ fn drop_transfer(inst: &MirInst, viewed: &HashSet<ValueId>, lazy: &HashSet<Value
                 set.insert(*dest);
             }
         }
+        // These define a value and take no view of it ([`Lower::set`]).
+        MirInst::Cast { dest, .. } | MirInst::Select { dest, .. } | MirInst::ResumeWord { dest, .. } => {
+            if viewed.contains(dest) {
+                set.insert(*dest);
+            }
+        }
+        MirInst::LaneIndex { dest, dest_hi, dest_more, .. } => {
+            set.extend([dest, dest_hi].into_iter().chain(dest_more).copied().filter(|d| viewed.contains(d)));
+        }
+        MirInst::HostInvoke { dest_hi: Some(hi), .. } => {
+            if viewed.contains(hi) {
+                set.insert(*hi);
+            }
+        }
         MirInst::Index { array, .. } | MirInst::StoreIndex { array, .. } | MirInst::ArrayLen { array, .. } => {
             set.remove(array);
         }
@@ -7972,6 +7986,22 @@ impl<'a> Lower<'a> {
         if let Some(&(known, _, _)) = self.str_views.get(&v) {
             let zero = self.b.ins().iconst(types::I64, 0);
             self.b.def_var(known, zero);
+        }
+        // No view of what `v` was the last time round a loop (#3749). An op
+        // that takes the view here does so next ([`Self::view_of`]).
+        if let Some(&view) = self.views.get(&v) {
+            let unknown = self.b.ins().iconst(types::I64, VIEW_UNKNOWN);
+            let zero = self.b.ins().iconst(types::I64, 0);
+            self.b.def_var(view.ok, unknown);
+            for var in [view.ptr, view.words, view.bytes, view.singles] {
+                self.b.def_var(var, zero);
+            }
+        }
+        if let Some(&(ok, ptr, len)) = self.lane_views.get(&v) {
+            let zero = self.b.ins().iconst(types::I64, 0);
+            for var in [ok, ptr, len] {
+                self.b.def_var(var, zero);
+            }
         }
         if let Some(&(_, len)) = self.payload_views.get(&v).or_else(|| self.product_views.get(&v)) {
             let zero = self.b.ins().iconst(types::I64, 0);
