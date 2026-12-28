@@ -408,7 +408,13 @@ impl Lower<'_> {
             .or_else(|| self.cx.boxed_enum(ty, None).map(|_| MirTy::HeapRef))
             .or_else(|| {
                 array_elem(ty)
-                    .and_then(|e| self.heap_elem(e).or_else(|| self.cx.niche(e)).or_else(|| self.cx.scalar_enum(e)))
+                    .and_then(|e| {
+                        self.heap_elem(e)
+                            .or_else(|| self.cx.niche(e))
+                            .or_else(|| self.cx.scalar_enum(e))
+                            // An array of C pointers (#3706).
+                            .or_else(|| (crate::typechecking::ty::is_c_pointer_word(e) && !self.cx.is_class(e)).then_some(MirTy::I64))
+                    })
                     .map(|_| MirTy::HeapRef)
             })
             .or_else(|| (self.opaque_vars && is_var(ty)).then_some(MirTy::I64))
@@ -452,6 +458,8 @@ impl Lower<'_> {
             Some(t) => Some(t),
             // A type parameter's element: the opaque word as stored.
             _ if self.opaque_vars && is_var(elem) => Some(MirTy::I64),
+            // A C pointer's element is its address word (#3706).
+            _ if crate::typechecking::ty::is_c_pointer_word(elem) && !self.cx.is_class(elem) => Some(MirTy::I64),
             _ => self.cx.niche(elem).or_else(|| self.heap_elem(elem)),
         }
     }

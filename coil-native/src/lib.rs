@@ -5335,8 +5335,8 @@ fn piece_regs(pieces: &[common::c_abi::Piece], abi: CAbi) -> Option<([Type; 4], 
 /// views and buffers, `ptr` and (on x86-64 and AArch64) structs of numbers
 /// and bools by value; the same results, but byte views, and `void`; a
 /// variadic function's arguments after the declared ones (`...`) as C's
-/// default promotions make them, but for structs, with the [`CVa`] the
-/// convention needs. Where each value goes is `common::c_abi::classify`'s
+/// default promotions make them, structs as declared ones, with the
+/// [`CVa`] the convention needs. Where each value goes is `common::c_abi::classify`'s
 /// plan, placed per argument, or word by word ([`Image`]) where that
 /// cannot say it. `None`: it has another struct or callback type, and
 /// goes through the runtime.
@@ -5433,6 +5433,16 @@ fn direct_extern(sig: &compiler::native_mir::MirExternSig, abi: CAbi) -> Option<
             (tag::CONST_BYTES, _) => (CArg::Ptr(FFI_ARG_CONST_BYTES), Scalar::Ptr),
             (tag::BYTES, _) => (CArg::Ptr(FFI_ARG_BYTES), Scalar::Ptr),
             (tag::PTR, _) => (CArg::Ptr(FFI_ARG_PTR), Scalar::Ptr),
+            // A struct by value, placed below from the plan as a declared
+            // one is (#3709).
+            (tag::STRUCT, id) => {
+                let st = sig.struct_layout(id)?;
+                let size = st.size.next_multiple_of(8);
+                let lends = !st.fields.iter().all(|&(_, t)| c_plain_field(t));
+                params.push(CArg::Struct { id, size, how: SPass::Ref, lends });
+                c_tail.push(struct_type(id)?);
+                continue;
+            }
             _ => return None,
         };
         params.push(p);

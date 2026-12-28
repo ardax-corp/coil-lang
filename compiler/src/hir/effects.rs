@@ -2801,7 +2801,7 @@ impl Cx<'_> {
                         return Some(reason);
                     }
                     let method = k.starts_with('.');
-                    let owner = if method || self.is_trait_method(k) { self.receiver_class(body, args) } else { None };
+                    let owner = if method || (!self.imported_host_fn(k) && self.is_trait_method(k)) { self.receiver_class(body, args) } else { None };
                     let trait_name = if method || owner.is_none() { None } else { self.call_trait(body, at, short_name(k)) };
                     self.program.mutation_reason(k, owner.as_deref(), trait_name, self.module_path, j)
                 }),
@@ -3426,7 +3426,10 @@ impl Cx<'_> {
                     s = open_mode_summary(body, name, args, s);
                 }
                 let host = callee.is_none() && (through_bound || self.known_named(w, name, *def).is_none());
-                let trait_decl = host && self.is_trait_method(name);
+                // An imported function that shares a trait method's name,
+                // such as `thread::close` and `Close::close`, is not one
+                // (#3717).
+                let trait_decl = host && !self.imported_host_fn(name) && self.is_trait_method(name);
                 let (owner, method) = name.rsplit_once("::").map_or((None, name.as_str()), |(o, m)| (Some(o), m));
                 // `Trait::m(p)` on a value of a type parameter's type costs
                 // what the bound the checker dispatched it through declares,
@@ -4138,6 +4141,19 @@ impl Cx<'_> {
                 .any(|(t, def)| short_name(t) == short_name(owner) && def.methods.iter().any(|d| d.name == m))
     }
 
+    /// Whether bare `name` is a function a `use` of a built-in module
+    /// brought in (`use thread::close`), never a trait's method of the
+    /// same name.
+    fn imported_host_fn(&self, name: &str) -> bool {
+        use crate::typechecking::virtual_modules::BuiltinExport as E;
+        !name.contains("::")
+            && self.checker.current_module_name() == self.module_path
+            && matches!(
+                self.checker.scope_binding(name),
+                Some(E::Fn { .. } | E::IoFn { .. } | E::StringFn { .. } | E::ThreadFn { .. } | E::GcFn { .. } | E::HostFn { .. })
+            )
+    }
+
     /// Whether `name` (`m`, `Trait::m`) names a trait method.
     fn is_trait_method(&self, name: &str) -> bool {
         let (owner, m) = name.rsplit_once("::").map_or((None, name), |(o, m)| (Some(o), m));
@@ -4310,13 +4326,15 @@ impl Cx<'_> {
         }
         let member = name.rsplit_once("::");
         let (owner, method) = (member.map(|(owner, _)| owner), member.map_or(name, |(_, m)| m));
-        if let Some(s) = self.trait_method(owner, method) {
+        // `thread::close` imported as `close` is not `Close::close` (#3717).
+        let imported = self.imported_host_fn(name);
+        if !imported && let Some(s) = self.trait_method(owner, method) {
             return s;
         }
         let mut s = self.named_host(name);
         // An undeclared trait method still keeps its `readonly` parameters;
         // a host native that writes the heap may write any argument.
-        s.mutates = match self.trait_mutates(owner, method) {
+        s.mutates = match if imported { None } else { self.trait_mutates(owner, method) } {
             Some(m) => m,
             None if s.flags.contains(EffectFlags::HEAP_MUT) && escape::writes_first_arg_only(name) => 1,
             None if s.flags.contains(EffectFlags::HEAP_MUT) => u64::MAX,
