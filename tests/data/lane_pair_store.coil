@@ -1,0 +1,101 @@
+// Stores into a vector of two-word elements (#3739): in place when neither
+// word is an object, through the runtime when one is, and the same bounds
+// check and copy-on-write either way.
+use tests::assert;
+use string::format;
+use thread::{ThreadError, join, spawn};
+
+enum Item {
+    Number(int),
+    Text(string),
+}
+
+fn text(Item x) -> string {
+    return match x {
+        Item::Number(n) => format("%i", n),
+        Item::Text(s) => s,
+    };
+}
+
+fn put(Vec<(int, int)> xs, int i, (int, int) p) {
+    xs[i] = p;
+}
+
+fn rotate(Vec<Option<int>> xs, int n) {
+    let i = 0;
+    while i < n {
+        xs[i % xs.len()] = if i % 3 == 0 {
+            None
+        } else {
+            Some(i)
+        };
+        i += 1;
+    }
+}
+
+test("pairs of ints, in a loop and by a callee") {
+    let ps: Vec<(int, int)> = [(1, 2), (3, 4), (5, 6), (7, 8)];
+    let copy = ps;
+    let i = 0;
+    while i < 1000 {
+        let p = ps[i & 3];
+        ps[i & 3] = (p[0] + i, p[1] + 1);
+        i += 1;
+    }
+    assert!(ps[0][0] == 124501 && ps[3][1] == 258);
+    assert!(copy[0] == (1, 2) && copy[3] == (7, 8));
+    put(ps, 1, (0 - 1, 9));
+    assert!(ps[1] == (0 - 1, 9) && copy[1] == (3, 4));
+}
+
+test("a float and a bool") {
+    let ps: Vec<(float, bool)> = [(0.5, true), (1.5, false)];
+    ps[1] = (ps[0][0] * 3.0, true);
+    ps[0] = (0.0 - 2.25, false);
+    assert!(ps[0][0] == 0.0 - 2.25 && !ps[0][1]);
+    assert!(ps[1][0] == 1.5 && ps[1][1]);
+}
+
+test("optional ints change between None and Some") {
+    let xs: Vec<Option<int>> = [None, Some(1), None];
+    let copy = xs;
+    rotate(xs, 8);
+    assert!(xs[0] == None && xs[1] == Some(7) && xs[2] == Some(5));
+    assert!(copy[0] == None && copy[1] == Some(1) && copy[2] == None);
+}
+
+test("elements that hold an object are counted") {
+    let xs: Vec<Item> = [Item::Number(1), Item::Text("one")];
+    let held = xs[1];
+    let i = 0;
+    while i < 100 {
+        xs[i & 1] = if i % 4 < 2 {
+            Item::Text(format("t%i", i))
+        } else {
+            Item::Number(i)
+        };
+        i += 1;
+    }
+    assert!(text(held) == "one" && text(xs[0]) == "98" && text(xs[1]) == "99");
+    xs[0] = Item::Text(format("n%i", i));
+    xs[1] = xs[0];
+    xs[0] = Item::Number(5);
+    assert!(text(xs[1]) == "n100" && text(xs[0]) == "5");
+}
+
+test("a store past the end panics") {
+    let r = match spawn(fn () {
+        let ps: Vec<(int, int)> = [(1, 2)];
+        put(ps, ps.len(), (3, 4));
+        return ps[0][0];
+    }) {
+        Result::Ok(h) => join(h),
+        Result::Err(_) => panic "spawn failed",
+    };
+    assert!(
+        match r {
+            Result::Err(ThreadError::Panicked(_)) => true,
+            default => false,
+        },
+    );
+}
