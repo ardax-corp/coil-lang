@@ -595,6 +595,31 @@ fn computed_with(func: &MirFunc, v: ValueId) -> bool {
     })
 }
 
+/// Add to `borrowed` the payloads of the enums in it, and theirs.
+fn borrow_payloads(func: &MirFunc, base: &HashMap<ValueId, ValueId>, borrowed: &mut HashSet<ValueId>) {
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut payload_of = |dest: ValueId, scrutinee: ValueId| {
+            if base.get(&dest) == Some(&dest) && base.get(&scrutinee).is_some_and(|r| borrowed.contains(r)) && borrowed.insert(dest) {
+                changed = true;
+            }
+        };
+        for block in &func.blocks {
+            for inst in &block.insts {
+                if let MirInst::MatchPayload { dest, scrutinee, .. } = inst {
+                    payload_of(*dest, *scrutinee);
+                }
+            }
+            if let Some(Terminator::JumpIfMatch { scrutinee, payloads, .. }) = &block.term {
+                for &p in payloads {
+                    payload_of(p, *scrutinee);
+                }
+            }
+        }
+    }
+}
+
 /// Uses relevant to borrowing a load. Both borrow passes only change
 /// ownership facts, so the index stays valid across their fixed points.
 #[derive(Default)]
@@ -1516,29 +1541,42 @@ impl Pass {
         // An enum's payload is never written after the enum is made, so a
         // payload of a borrowed enum stays owned by it for the whole call:
         // borrowed too (no count of its own).
+        // So is a φ whose every way in brings a borrowed word (a walk down a
+        // tree: the parameter, then one payload after another), unless the
+        // frame frees it early: that asks for an owner of its own. All φs
+        // are taken to be borrowed first, and one that something owned
+        // reaches is taken out until none is left.
         if !borrowed.is_empty() {
-            let mut changed = true;
-            while changed {
-                changed = false;
-                let mut payload_of = |dest: ValueId, scrutinee: ValueId, borrowed: &mut HashSet<ValueId>| {
-                    if base.get(&dest) == Some(&dest)
-                        && base.get(&scrutinee).is_some_and(|r| borrowed.contains(r))
-                        && borrowed.insert(dest)
-                    {
-                        changed = true;
-                    }
-                };
-                for block in &func.blocks {
-                    for inst in &block.insts {
-                        if let MirInst::MatchPayload { dest, scrutinee, .. } = inst {
-                            payload_of(*dest, *scrutinee, &mut borrowed);
-                        }
-                    }
-                    if let Some(Terminator::JumpIfMatch { scrutinee, payloads, .. }) = &block.term {
-                        for &p in payloads {
-                            payload_of(p, *scrutinee, &mut borrowed);
-                        }
-                    }
+            let freed: HashSet<ValueId> = func
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter_map(|i| match i {
+                    MirInst::FreeEarly { value, .. } => base.get(value).copied(),
+                    _ => None,
+                })
+                .collect();
+            let consts: HashSet<ValueId> = func.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, MirInst::Const { .. })).map(MirInst::dest).collect();
+            // A word nobody counts that names no object the types hide.
+            let plain = |v: &ValueId| !maybe(*v) || consts.contains(v);
+            let mut phis: HashMap<ValueId, &[(BlockId, ValueId)]> = func
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter_map(|i| match i {
+                    MirInst::Phi { dest, args, .. } if base.get(dest) == Some(dest) && !freed.contains(dest) => Some((*dest, &args[..])),
+                    _ => None,
+                })
+                .collect();
+            loop {
+                let mut all = borrowed.clone();
+                all.extend(phis.keys());
+                borrow_payloads(func, &base, &mut all);
+                let before = phis.len();
+                phis.retain(|_, args| args.iter().all(|(_, a)| base.get(a).map_or_else(|| plain(a), |r| all.contains(r))));
+                if phis.len() == before {
+                    borrowed = all;
+                    break;
                 }
             }
         }
@@ -2218,7 +2256,7 @@ impl Pass {
                         // payload acquired above can supply one phi owner.
                         let mut moved: HashSet<ValueId> = HashSet::default();
                         for (v, phi) in phi_args {
-                            if self.root(phi) != Some(phi) || (self.root(v).is_none() && !self.maybe_object(func, v)) {
+                            if self.root(phi) != Some(phi) || self.borrowed.contains(&phi) || (self.root(v).is_none() && !self.maybe_object(func, v)) {
                                 continue;
                             }
                             match transfers.carried(self.owned(v), |r| !into.contains(&r), &moved) {
@@ -2651,6 +2689,25 @@ bb2:
         let mut g = crate::mir::parse_func(walk).expect(walk);
         insert_rc_all([(Some(Label(8)), &mut g)], &HashMap::default());
         assert_eq!(all_rc_ops(&g), 1, "{g}");
+    }
+
+    /// A walk down a borrowed enum in a loop: the φ of the parameter and
+    /// the payloads that follow it is borrowed too. One a call's result
+    /// reaches owns its word.
+    #[test]
+    fn a_loop_down_a_borrowed_enum_counts_nothing() {
+        let walk = "func @w(v0: heapref) -> i64 {\nbb0:\n    v9 = iconst.i64 1\n    jump bb1\nbb1:\n    v1 = phi.heapref [bb0: v0, bb2: v3]\n    v2 = phi.i64 [bb0: v9, bb2: v4]\n    jumpifmatch v1, 0, bb3, bb2\nbb2:\n    v3 = matchpayload v1, 0\n    v4 = iadd v2, v9\n    jump bb1\nbb3:\n    v5 = iadd v2, v9\n    return v5\n}\n";
+        let mut f = crate::mir::parse_func(walk).expect(walk);
+        insert_rc_all([(None, &mut f)], &HashMap::default());
+        assert_eq!(all_rc_ops(&f), 0, "{f}");
+        let made = walk.replace("matchpayload v1, 0", "call.heapref 7 v1");
+        let mut g = crate::mir::parse_func(&made).expect(&made);
+        insert_rc_all([(None, &mut g)], &HashMap::default());
+        assert!(all_rc_ops(&g) > 0, "{g}");
+        let freed = walk.replace("    v3 = matchpayload v1, 0\n", "    v3 = matchpayload v1, 0\n    v6 = free v1\n");
+        let mut h = crate::mir::parse_func(&freed).expect(&freed);
+        insert_rc_all([(None, &mut h)], &HashMap::default());
+        assert!(all_rc_ops(&h) > 0, "{h}");
     }
 
     /// An `int` field the frame only adds up is no word to count; one it
