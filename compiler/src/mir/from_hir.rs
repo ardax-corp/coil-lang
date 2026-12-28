@@ -5896,8 +5896,10 @@ impl Lower<'_> {
             return false;
         };
         // Past a field of a local, only a plain object: a type parameter's
-        // word or an existential's pack takes the general unique.
-        if !matches!(self.hir.expr(*base).kind, HirKind::Local(_)) && !self.plain_cow(place) {
+        // word takes the general unique. An existential's pack does always:
+        // the object to copy is inside it (#3747).
+        let pack = matches!(self.expr_ty(place).map(strip_readonly), Some(Ty::Existential { .. }));
+        if pack || (!matches!(self.hir.expr(*base).kind, HirKind::Local(_)) && !self.plain_cow(place)) {
             return false;
         }
         matches!(&self.hir.expr(*inner).kind, HirKind::Field { base: b, name: n } if n == name && self.same_place(*base, *b))
