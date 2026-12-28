@@ -1584,7 +1584,8 @@ fn uniques_in(src: &str, name: &str) -> (usize, Vec<String>) {
     let summaries = ModuleEffects::solve(&module, &checker, "", &program).summaries;
     program.record(&module, &checker, "", &summaries);
     let i = module.bodies.iter().position(|b| b.name == name).unwrap_or_else(|| panic!("no body `{name}`"));
-    let (out, notes, _) = program.cow_rewrite(&checker, "", &module, &module.bodies[i], summaries[i].mutates);
+    let mutates: Vec<u64> = summaries.iter().map(|s| s.mutates).collect();
+    let (out, notes, _) = program.cow_rewrite(&checker, "", &module, i, &mutates);
     let body = out.unwrap_or_else(|| module.bodies[i].clone());
     let mut n = 0;
     body.visit(body.root.expect("root"), &mut |e| {

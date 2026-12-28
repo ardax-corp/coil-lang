@@ -8424,11 +8424,10 @@ impl Compiler {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, b)| {
-                    let m = mutates.get(i).copied().unwrap_or(0);
                     if std::env::var("COIL_COW_TRACE").is_ok() {
                         eprintln!("cow: {}", b.name);
                     }
-                    let (body, n, c) = self.program_effects.cow_rewrite(&self.checker, module, &hir, b, m);
+                    let (body, n, c) = self.program_effects.cow_rewrite(&self.checker, module, &hir, i, &mutates);
                     notes.extend(n);
                     moved.extend(c);
                     body.map(|n| (i, n))

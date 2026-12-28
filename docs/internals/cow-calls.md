@@ -57,7 +57,7 @@ method through a bound (`Blend::blend(self.values[0], ..)` in
 `impl Track<T: Blend>`, `w.write(buf)` on `W: Write`) writes it only when
 the impl the call site's type arguments pick writes that argument. The
 summary keeps such writes apart: `bound_writes` lists them as
-`(parameter, method, argument)`, and `bound_only` holds the bits of
+`(parameter, callee, argument)`, and `bound_only` holds the bits of
 `mutates` that nothing else sets. Each call site (`resolve_bound_writes`,
 in the effects walk and in `ProgramEffects::call_summary`) looks up the
 impls of the method among the instances the checker picked for the call.
@@ -69,6 +69,26 @@ among the bounds' superclasses that has the method but no instance on the
 call. So `t.sample(0.5)` on a `Track<P>` of a `readonly class P` neither
 copies a shared `t` nor writes it, and a `Bump` impl that writes its
 argument still does (`tests/effects/bound_call_on_values_from_self.coil`).
+
+### Writes by a function the caller passes (#3737)
+
+`map` calls `f(xs[i])` with `f` of type `T -> U`: whether that writes `xs`
+depends on the function passed. The body records it as a bound write too
+(`BoundCallee::Param(k)`: the function in parameter `k`), and the call site
+decides it (`fn_write_at`): dropped when the function takes the argument
+`readonly` or by value, or when it is a named function, a lambda or a local
+bound once to one whose own summary does not write it; passed on when the
+argument is the calling body's own function parameter at an open type; kept
+for a function not known here. So `xs.map(bump)` writes `xs`, which is made
+unique first, and a copy saved earlier keeps its old elements, as with the
+non-generic form. `xs.map(look)` copies nothing. A generic body that calls a
+function held in a field, not a parameter, at a type variable records no
+write.
+
+The summary of a trait method called on a `Vec` or an array is the one of
+the impl the checker picked (`impl_summary`); without it the call read as
+one that writes nothing, and the method's `xs.push(..)` reached every copy
+(`tests/memory/cow_callback_element_writes.coil`).
 
 ## The callee
 

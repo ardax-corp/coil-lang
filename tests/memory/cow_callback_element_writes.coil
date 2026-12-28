@@ -1,0 +1,169 @@
+// A generic callee that passes `xs[i]` to a function value, and a trait
+// method that writes its `Vec` receiver (#3737): the caller's vector sees
+// the write, and a copy of the vector or an element saved before the call
+// does not, however the vector was made.
+use collections::vec::VecOps;
+use tests::assert;
+
+class Point {
+    pub x: int,
+}
+
+fn bump(Point p) -> int {
+    p.x += 1;
+    return p.x;
+}
+
+fn look(Point p) -> int {
+    return p.x;
+}
+
+fn made() -> Vec<Point> {
+    let v: Vec<Point> = Vec::new();
+    v.push(new Point(3));
+    v.push(new Point(5));
+    return v;
+}
+
+fn each<T>(Vec<T> xs, T -> int f) -> int {
+    let sum = 0;
+    let i = 0;
+    while i < xs.len() {
+        sum += f(xs[i]);
+        i += 1;
+    }
+    return sum;
+}
+
+fn each_through<T>(Vec<T> xs, T -> int f) -> int {
+    return each(xs, f);
+}
+
+fn collect<T, U>(T -> U f, Vec<T> xs) -> Vec<U> {
+    let out: Vec<U> = Vec::new();
+    for x in xs {
+        out.push(f(x));
+    }
+    return out;
+}
+
+trait Walk<V> {
+    type Item;
+    fn walk(V xs, Item -> int f) -> int {}
+}
+
+impl Walk for Vec<T> {
+    type Item = T;
+
+    pub fn walk(Vec<T> xs, T -> int f) -> int {
+        return each_through(xs, f);
+    }
+}
+
+trait Edit<V> {
+    fn repeat_first(V xs) -> int {}
+    fn total(V xs) -> int {}
+}
+
+impl Edit for Vec<T> {
+    pub fn repeat_first(Vec<T> xs) -> int {
+        xs.push(xs[0]);
+        return xs.len();
+    }
+
+    pub fn total(Vec<T> xs) -> int {
+        return xs.len();
+    }
+}
+
+trait Poke<V> {
+    fn poke(V xs) -> int {}
+}
+
+impl Poke for Vec<Point> {
+    pub fn poke(Vec<Point> xs) -> int {
+        xs[0].x = 8;
+        return xs[0].x;
+    }
+}
+
+test("a mapped callback writes the vector it was called on, not a copy") {
+    let lit: Vec<Point> = [new Point(3), new Point(5)];
+    let copy = lit;
+    let held = lit[0];
+    let v = lit.map(bump);
+    assert!(v[0] == 4 && v[1] == 6);
+    assert!(lit[0].x == 4 && copy[0].x == 3 && held.x == 3);
+    let vs = made();
+    let copy = vs;
+    let held = vs[0];
+    let v = vs.map(bump);
+    assert!(v[0] == 4 && v[1] == 6);
+    assert!(vs[0].x == 4 && copy[0].x == 3 && held.x == 3);
+    let xs: Vec<int> = [3, 5];
+    let ps = xs.map(fn (int x) => new Point(x));
+    let copy = ps;
+    let held = ps[0];
+    let v = ps.map(bump);
+    assert!(v[0] == 4 && v[1] == 6);
+    assert!(ps[0].x == 4 && copy[0].x == 3 && held.x == 3);
+}
+
+test("through generic functions that pass the callback on") {
+    let vs = made();
+    let copy = vs;
+    let held = vs[1];
+    assert!(each(vs, bump) == 10);
+    assert!(vs[1].x == 6 && copy[1].x == 5 && held.x == 5);
+    assert!(each_through(vs, bump) == 12);
+    assert!(vs[1].x == 7 && copy[1].x == 5 && held.x == 5);
+    assert!(vs.walk(bump) == 14);
+    assert!(vs[1].x == 8 && copy[1].x == 5 && held.x == 5);
+}
+
+test("a lambda and a local that names one") {
+    let vs = made();
+    let copy = vs;
+    let by = 10;
+    let add = fn (Point p) use (by) {
+        p.x += by;
+        return p.x;
+    };
+    assert!(vs.walk(add) == 28);
+    assert!(vs[0].x == 13 && copy[0].x == 3);
+    assert!(each(vs, fn (Point p) {
+        p.x = 0;
+        return 1;
+    }) == 2);
+    assert!(vs[0].x == 0 && copy[0].x == 3);
+}
+
+test("a callback that only reads leaves every name as it was") {
+    let vs = made();
+    let copy = vs;
+    let held = vs[0];
+    assert!(vs.map(look)[1] == 5);
+    assert!(each_through(vs, look) == 8);
+    assert!(collect(look, vs)[0] == 3);
+    copy[0].x = 9;
+    assert!(vs[0].x == 3 && copy[0].x == 9 && held.x == 3);
+}
+
+test("a readonly vector takes a callback that only reads") {
+    let vs = readonly made();
+    assert!(vs.map(fn (readonly Point p) => p.x)[0] == 3);
+}
+
+test("a trait method that writes its vector leaves a copy alone") {
+    let vs = made();
+    let copy = vs;
+    assert!(vs.repeat_first() == 3);
+    assert!(vs.len() == 3 && copy.len() == 2);
+    assert!(vs.poke() == 8);
+    assert!(vs[0].x == 8 && vs[2].x == 3 && copy[0].x == 3);
+    assert!(copy.total() == 2);
+    let ns: Vec<int> = [1, 2];
+    let kept = ns;
+    assert!(ns.repeat_first() == 3);
+    assert!(ns.len() == 3 && kept.len() == 2);
+}
