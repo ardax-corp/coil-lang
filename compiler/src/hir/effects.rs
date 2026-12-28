@@ -264,6 +264,8 @@ pub struct BoundWrite {
     pub param: u32,
     pub callee: BoundCallee,
     pub arg: u32,
+    /// The value passed is the parameter itself, not something it holds.
+    pub whole: bool,
 }
 
 /// What a [`BoundWrite`] is made by, for a call site to resolve.
@@ -273,6 +275,13 @@ pub enum BoundCallee {
     Method(String),
     /// The function passed as this parameter of the body.
     Param(u32),
+    /// The function a lambda captures from this local of the body it is in,
+    /// which reads it in its own terms ([`fn_source`]).
+    Capture(LocalId),
+    /// A function not known here (held in a field, #3744), called at a type
+    /// parameter's type: it may write what it gets, except a `readonly`
+    /// value, which it takes as one.
+    Open,
 }
 
 /// The sets [`BoundWrites`] ids name, the empty one first.
@@ -651,11 +660,15 @@ impl ProgramEffects {
             }
             self.instance_body(&inst.defined_module, fqn).map(|(_, s)| s.mutates)
         };
-        let fn_mutates = |id: HirId| self.fn_value_mutates(checker, module_path, body, id, mutates);
+        let fn_mutates = |id: HirId, arg: u32| {
+            let bits = self.fn_value_mutates(checker, module_path, body, id, mutates)?;
+            Some(if arg < 64 && bits & (1u64 << arg) == 0 { FnWrite::No } else { FnWrite::Yes })
+        };
         Some(
             resolve_bound_writes(s, &|write| match &write.callee {
                 BoundCallee::Method(m) => bound_write_at(checker, dicts, forwards, m, write.arg, &impl_mutates),
                 BoundCallee::Param(k) => fn_write_at(body, args, *k, write.arg, &fn_mutates),
+                BoundCallee::Capture(_) | BoundCallee::Open => open_write_at(body, args, write),
             })
             .0,
         )
@@ -2308,7 +2321,80 @@ fn fn_param_ty(ty: Option<&Ty>, i: u32) -> Option<&Ty> {
 fn fn_only(s: &Summary) -> u64 {
     let writes = s.bound_writes.writes();
     let bits = |of: fn(&BoundCallee) -> bool| writes.iter().filter(|w| w.param < 64 && of(&w.callee)).fold(0u64, |b, w| b | (1 << w.param));
-    s.bound_only & bits(|c| matches!(c, BoundCallee::Param(_))) & !bits(|c| matches!(c, BoundCallee::Method(_)))
+    s.bound_only & bits(|c| !matches!(c, BoundCallee::Method(_))) & !bits(|c| matches!(c, BoundCallee::Method(_)))
+}
+
+/// What a known function does with one of its arguments.
+enum FnWrite {
+    No,
+    Yes,
+    /// Only what this function, in the terms of the body that passes the
+    /// known one, does with it.
+    By(BoundCallee),
+}
+
+/// What the function of summary `s`, a value in `body`, does with its
+/// argument `arg`.
+fn fn_write(body: &HirBody, s: &Summary, arg: u32) -> FnWrite {
+    if arg >= 64 {
+        return FnWrite::Yes;
+    }
+    let bit = 1u64 << arg;
+    if s.mutates & bit == 0 {
+        return FnWrite::No;
+    }
+    if fn_only(s) & bit == 0 {
+        return FnWrite::Yes;
+    }
+    let writes = s.bound_writes.writes();
+    let mut by = None;
+    for w in writes.iter().filter(|w| w.param == arg) {
+        let from = match &w.callee {
+            BoundCallee::Capture(l) => fn_source(body, *l),
+            BoundCallee::Open => BoundCallee::Open,
+            // A parameter of the known function, which its own caller fills.
+            _ => return FnWrite::Yes,
+        };
+        by = Some(if by.as_ref().is_none_or(|b| *b == from) { from } else { BoundCallee::Open });
+    }
+    by.map_or(FnWrite::Yes, FnWrite::By)
+}
+
+/// Where `body` has the function value in its local `l` from: a parameter
+/// (through `let`s that rename it), or a capture; [`BoundCallee::Open`]
+/// for one that may hold another function.
+fn fn_source(body: &HirBody, mut l: LocalId) -> BoundCallee {
+    // Each step is an earlier `let`, so this ends; the bound is for a body
+    // that is not well formed.
+    for _ in 0..16 {
+        let mut init = None;
+        for e in &body.exprs {
+            match e.kind {
+                HirKind::Let { local, init: i } if local == l && init.replace(i).is_some() => return BoundCallee::Open,
+                HirKind::Assign { place, .. } if body.expr(place).kind == HirKind::Local(l) => return BoundCallee::Open,
+                _ => {}
+            }
+        }
+        if let Some(i) = body.params.iter().take(64).position(|p| *p == l) {
+            return BoundCallee::Param(i as u32);
+        }
+        if let Some((outer, _)) = body.captures.iter().find(|(_, inner)| *inner == l) {
+            return BoundCallee::Capture(*outer);
+        }
+        match init.flatten().map(|i| &body.expr(i).kind) {
+            Some(HirKind::Local(from)) => l = *from,
+            _ => return BoundCallee::Open,
+        }
+    }
+    BoundCallee::Open
+}
+
+/// [`fn_source`] of the function value `f`.
+fn fn_source_of(body: &HirBody, f: HirId) -> BoundCallee {
+    match body.expr(f).kind {
+        HirKind::Local(l) => fn_source(body, l),
+        _ => BoundCallee::Open,
+    }
 }
 
 /// Whether passing a value of `ty` where a callee mutates it would write
@@ -2378,7 +2464,7 @@ fn trait_method_mutates(checker: &Checker, trait_name: &str, method: &str) -> u6
 
 /// How the impls the checker picked for a call decide one of the callee's
 /// writes through a bound ([`Summary::bound_writes`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum BoundWriteAt {
     /// An impl may write the argument, or the impls are not all known.
     Kept,
@@ -2387,9 +2473,9 @@ enum BoundWriteAt {
     /// The call passes on a bound of the calling body: its own caller's
     /// impls decide.
     Through,
-    /// The call passes on this function parameter of the calling body: the
-    /// function its own caller passes decides.
-    ThroughParam(u32),
+    /// The function, in the terms of the calling body: its own caller
+    /// decides.
+    By(BoundCallee),
 }
 
 /// How the call with instances `dicts` (and dictionaries it passes on
@@ -2440,29 +2526,46 @@ fn bound_write_at(
 /// How a call in `body` that passes `args` decides a write that the
 /// function passed as argument `k` makes of its own argument `arg`: by what
 /// that function writes (`fn_mutates`) when it is known, else by its type.
-fn fn_write_at(body: &HirBody, args: &[HirId], k: u32, arg: u32, fn_mutates: &dyn Fn(HirId) -> Option<u64>) -> BoundWriteAt {
-    if args.iter().any(|a| matches!(body.expr(*a).kind, HirKind::Named { .. } | HirKind::Spread(_))) {
+fn fn_write_at(body: &HirBody, args: &[HirId], k: u32, arg: u32, fn_mutates: &dyn Fn(HirId, u32) -> Option<FnWrite>) -> BoundWriteAt {
+    if any_named(body, args) {
         return BoundWriteAt::Kept;
     }
     let Some(&f) = args.get(k as usize) else { return BoundWriteAt::Kept };
     let taken = fn_param_ty(body.expr(f).ty.as_ref(), arg);
-    if taken.is_some_and(|t| matches!(t, Ty::Readonly(_)) || passed_by_value(t)) {
+    if taken.is_some_and(unwritable) {
         return BoundWriteAt::Dropped;
     }
-    if let Some(bits) = fn_mutates(f) {
-        return if arg < 64 && bits & (1u64 << arg) == 0 { BoundWriteAt::Dropped } else { BoundWriteAt::Kept };
-    }
-    match taken {
+    match fn_mutates(f, arg) {
+        Some(FnWrite::No) => BoundWriteAt::Dropped,
+        Some(FnWrite::Yes) => BoundWriteAt::Kept,
+        Some(FnWrite::By(callee)) => BoundWriteAt::By(callee),
         // As [`fn_type_mutates`] leaves a type variable's parameter out.
-        Some(Ty::Var(_)) => match body.expr(f).kind {
-            HirKind::Local(l) => match body.params.iter().take(64).position(|p| *p == l) {
-                Some(j) => BoundWriteAt::ThroughParam(j as u32),
-                None => BoundWriteAt::Dropped,
-            },
-            _ => BoundWriteAt::Dropped,
-        },
-        _ => BoundWriteAt::Kept,
+        None if matches!(taken, Some(Ty::Var(_))) => BoundWriteAt::By(fn_source_of(body, f)),
+        None => BoundWriteAt::Kept,
     }
+}
+
+/// How a call in `body` that passes `args` decides a `write` by a function
+/// not known to the callee: ruled out by the type of what it is passed,
+/// else as unknown here.
+fn open_write_at(body: &HirBody, args: &[HirId], write: &BoundWrite) -> BoundWriteAt {
+    if any_named(body, args) {
+        return BoundWriteAt::By(BoundCallee::Open);
+    }
+    let ty = args.get(write.param as usize).and_then(|a| body.expr(*a).ty.as_ref());
+    let dropped = ty.is_some_and(|t| unwritable(t) || (!write.whole && crate::typechecking::ty::vec_element_ty(t).is_some_and(unwritable)));
+    if dropped { BoundWriteAt::Dropped } else { BoundWriteAt::By(BoundCallee::Open) }
+}
+
+/// Whether `args` holds a named or spread argument, whose parameter is not
+/// its position.
+fn any_named(body: &HirBody, args: &[HirId]) -> bool {
+    args.iter().any(|a| matches!(body.expr(*a).kind, HirKind::Named { .. } | HirKind::Spread(_)))
+}
+
+/// Whether nothing given a value of `ty` can write what the giver sees.
+fn unwritable(ty: &Ty) -> bool {
+    matches!(ty, Ty::Readonly(_)) || passed_by_value(ty)
 }
 
 /// `s` for a call that `decide`s each of its writes through a bound
@@ -2486,7 +2589,7 @@ fn resolve_bound_writes(s: Summary, decide: &dyn Fn(&BoundWrite) -> BoundWriteAt
             BoundWriteAt::Dropped => {}
             BoundWriteAt::Kept => kept |= 1 << write.param,
             BoundWriteAt::Through => through.push(write.clone()),
-            BoundWriteAt::ThroughParam(j) => through.push(BoundWrite { callee: BoundCallee::Param(j), ..write.clone() }),
+            BoundWriteAt::By(callee) => through.push(BoundWrite { callee, ..write.clone() }),
         }
     }
     // A bit with no write recorded for it stays.
@@ -2656,8 +2759,9 @@ struct Walk<'s> {
     /// ([`Summary::bound_writes`]): the trait method (or the parameter
     /// whose function is called), and the argument of
     /// it the writes stand for when that is not the call's own parameter
-    /// (a callee's write through a bound, passed on).
-    bound: Option<(BoundCallee, Option<u32>)>,
+    /// (a callee's write through a bound, passed on), with whether that
+    /// write is of the callee's whole parameter.
+    bound: Option<(BoundCallee, Option<(u32, bool)>)>,
     /// The parameters the body writes other than through a bound.
     unbound: u64,
 }
@@ -2900,9 +3004,10 @@ impl Cx<'_> {
             let bits = self.roots(w, arg);
             for j in (0..64u32).filter(|j| hit & (1 << j) != 0) {
                 if let Some((callee, through)) = &w.bound {
-                    let arg = through.unwrap_or(j);
+                    let (to, whole) = through.unwrap_or((j, true));
+                    let whole = whole && matches!(body.expr(arg).kind, HirKind::Local(_));
                     for i in (0..64u32).filter(|i| bits & (1 << i) != 0) {
-                        let write = BoundWrite { param: i, callee: callee.clone(), arg };
+                        let write = BoundWrite { param: i, callee: callee.clone(), arg: to, whole };
                         w.out.bound_writes = w.out.bound_writes.with(write);
                     }
                 }
@@ -2916,7 +3021,7 @@ impl Cx<'_> {
             }
             // The checker types the function passed with the argument's own
             // `readonly`: the call that passes it is where one is an error.
-            if matches!(w.bound, Some((BoundCallee::Param(_), _))) {
+            if w.bound.as_ref().is_some_and(|(callee, _)| !matches!(callee, BoundCallee::Method(_))) {
                 continue;
             }
             let tuple = tuple_element(body, arg);
@@ -3619,8 +3724,9 @@ impl Cx<'_> {
                 }
                 // `Trait::m(p)` on a concrete receiver runs its impl, whose
                 // body says what it mutates, as `p.m()` (#1647).
-                if trait_decl && let Some((mutates, impl_body)) = self.named_instance_mutates(w, at, name, args) {
-                    self.call_mutates(w, at, name, mutates, impl_body, Some(name), args, false);
+                if trait_decl && let Some((mutates, through, impl_body)) = self.named_instance_mutates(w, at, name, args) {
+                    self.call_mutates(w, at, name, mutates & !bound_bits(&through), impl_body, Some(name), args, false);
+                    self.call_bound_through(w, at, name, &through, impl_body, Some(name), args);
                     return;
                 }
                 // Through a bound: the impl the caller's type picks decides.
@@ -3711,22 +3817,28 @@ impl Cx<'_> {
                 if let Some(i) = self.param_index(w.index, *f) {
                     w.out.latent |= 1 << i;
                     self.call_mutates(w, at, "a function value", by_type, None, None, args, false);
-                    // A value of a type parameter's type: the function this
-                    // body's caller passes decides (#3737).
-                    w.bound = Some((BoundCallee::Param(i), None));
-                    self.call_mutates(w, at, "a function value", fn_type_open(body.expr(*f).ty.as_ref()), None, None, args, false);
-                    w.bound = None;
+                    self.open_call(w, at, *f, args);
                     return;
                 }
                 match self.fn_value(w, *f) {
                     Some(s) => {
                         let callee = self.fn_value_body(w.index, *f);
                         self.apply(w, at, "a function value", s, callee, args);
-                        self.call_mutates(w, at, "a function value", s.mutates, callee, None, args, false);
+                        let mut writes = s.mutates;
+                        for i in (0..64u32).filter(|i| fn_only(&s) & (1 << i) != 0) {
+                            if let FnWrite::By(by) = fn_write(body, &s, i) {
+                                writes &= !(1 << i);
+                                w.bound = Some((by, None));
+                                self.call_mutates(w, at, "a function value", 1 << i, callee, None, args, false);
+                                w.bound = None;
+                            }
+                        }
+                        self.call_mutates(w, at, "a function value", writes, callee, None, args, false);
                     }
                     None => {
                         self.note(w, at, UNKNOWN.bits(), || "calls a function value it cannot resolve".into());
                         self.call_mutates(w, at, "a function value", by_type, None, None, args, false);
+                        self.open_call(w, at, *f, args);
                     }
                 }
             }
@@ -3736,6 +3848,21 @@ impl Cx<'_> {
                 self.call_mutates(w, at, &r.key, u64::MAX, None, None, args, false);
             }
         }
+    }
+
+    /// Fold into `w` what the call `at` of the function value `f`, not
+    /// known here, may write of its arguments of a type parameter's type:
+    /// the function this body's caller passes decides, when `f` comes from
+    /// a parameter (#3737, #3744).
+    fn open_call(&self, w: &mut Walk<'_>, at: HirId, f: HirId, args: &[HirId]) {
+        let body = &self.module.bodies[w.index];
+        let open = fn_type_open(body.expr(f).ty.as_ref());
+        if open == 0 {
+            return;
+        }
+        w.bound = Some((fn_source_of(body, f), None));
+        self.call_mutates(w, at, "a function value", open, None, None, args, false);
+        w.bound = None;
     }
 
     /// `s` for the call `at`, its writes through a bound
@@ -3765,10 +3892,11 @@ impl Cx<'_> {
             HirKind::Call { args, .. } => args,
             _ => &[],
         };
-        let fn_mutates = |id: HirId| self.fn_value(w, id).map(|s| s.mutates);
+        let fn_mutates = |id: HirId, arg: u32| self.fn_value(w, id).map(|s| fn_write(body, &s, arg));
         resolve_bound_writes(s, &|write| match &write.callee {
             BoundCallee::Method(m) => bound_write_at(self.checker, dicts, forwards, m, write.arg, &impl_mutates),
             BoundCallee::Param(k) => fn_write_at(body, args, *k, write.arg, &fn_mutates),
+            BoundCallee::Capture(_) | BoundCallee::Open => open_write_at(body, args, write),
         })
     }
 
@@ -3787,7 +3915,7 @@ impl Cx<'_> {
         args: &[HirId],
     ) {
         for write in through {
-            w.bound = Some((write.callee.clone(), Some(write.arg)));
+            w.bound = Some((write.callee.clone(), Some((write.arg, write.whole))));
             self.call_mutates(w, at, shown, 1 << write.param, callee_body, key, args, false);
             w.bound = None;
         }
@@ -4326,8 +4454,9 @@ impl Cx<'_> {
 
     /// What trait method `name` (`m`, `Trait::m`) mutates when called on
     /// `args`, from the impl body of its first argument's class, when that
-    /// is a class whose impl was seen.
-    fn named_instance_mutates(&self, w: &Walk<'_>, at: HirId, name: &str, args: &[HirId]) -> Option<(u64, Option<usize>)> {
+    /// is a class whose impl was seen, with the writes among them that this
+    /// body's own caller decides ([`Self::bound_resolved`]).
+    fn named_instance_mutates(&self, w: &Walk<'_>, at: HirId, name: &str, args: &[HirId]) -> Option<(u64, Vec<BoundWrite>, Option<usize>)> {
         let recv = *args.first()?;
         let body = &self.module.bodies[w.index];
         if matches!(body.expr(recv).kind, HirKind::Named { .. } | HirKind::Spread(_)) {
@@ -4341,9 +4470,10 @@ impl Cx<'_> {
                 ImplBody::Local(i) => (w.summaries[i], Some(i)),
                 ImplBody::Program(_, s) => (s, None),
             };
-            return Some((self.bound_resolved(w, at, s).0.mutates, i));
+            let (s, through) = self.bound_resolved(w, at, s);
+            return Some((s.mutates, through, i));
         }
-        match name.rsplit_once("::") {
+        let (mutates, i) = match name.rsplit_once("::") {
             Some((trait_name, method)) => {
                 let mut traits: Vec<&String> =
                     self.checker.generics().typeclasses.keys().filter(|t| short_name(t) == short_name(trait_name)).collect();
@@ -4356,7 +4486,8 @@ impl Cx<'_> {
                 .call_trait(body, at, name)
                 .and_then(|t| self.instance_mutates_of(w, t, owner, name))
                 .or_else(|| self.instance_mutates(w, owner, name)),
-        }
+        }?;
+        Some((mutates, Vec::new(), i))
     }
 
     /// The trait whose method `name` the call `at` runs, when the checker
