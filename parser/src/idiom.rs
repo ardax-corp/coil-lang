@@ -1236,12 +1236,12 @@ fn err_of<'e>(value: &Output<'e>) -> Option<&'e str> {
 
 /// `None` or `Option::None`.
 fn is_none(value: &Output<'_>) -> bool {
-    match peel(value).1.as_ref() {
-        Expression::Identifier("None") => true,
-        Expression::Construct { enum_name: "Option", variant_name: "None", .. } => true,
-        Expression::QualifiedAccess { owner: "Option", member: "None" } => true,
-        _ => false,
-    }
+    matches!(
+        peel(value).1.as_ref(),
+        Expression::Identifier("None")
+            | Expression::Construct { enum_name: "Option", variant_name: "None", .. }
+            | Expression::QualifiedAccess { owner: "Option", member: "None" }
+    )
 }
 
 /// Whether a block ends in a statement rather than a value.
