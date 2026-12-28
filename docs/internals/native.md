@@ -434,11 +434,13 @@ A trait method's slot in a dictionary is a code offset. The call gives the dicti
 arguments, and a body that does not take it is entered all the same: it reads its own words only
 (#3724).
 
-A closure that misses the cache is read in place too (#3723, `enter_closure`): when
-`c` is an object of this heap with the kind of a function value, its arity is the
+A closure that misses the cache is read without the runtime too (#3723,
+`coil_closure_entry`, which each module defines for itself): when
+`c` is an object of this heap with the kind of a function value and captures, its arity is the
 arguments given with no flag, nothing is filled, and `fast` has its body at exactly
 its captures and those arguments, the call copies the captures and the arguments to
-its buffer and enters the body. A rest parameter, a partial application, a generic
+its buffer and enters the body. One with nothing captured goes to the runtime, which
+caches it. A rest parameter, a partial application, a generic
 function's value, another thread's object and a body past `FN_ENTRY_WORDS` words go
 through the runtime. So does a call of a two-word result (`fn_entry_pair`), which has
 to find the body's twin.
