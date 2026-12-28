@@ -237,7 +237,7 @@ fn start(pipeline: &mut Pipeline, mut jit: coil_native::CoilJit, argv: &[String]
     // A thread the program left may still run its code until the exit.
     jit.leak();
     match status {
-        Ok(code) => exit(code),
+        Ok(code) => coil_native::exit_process(code),
         Err(e) => {
             eprintln!("error: {e}");
             exit(1);

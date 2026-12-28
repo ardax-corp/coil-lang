@@ -19,7 +19,7 @@ pub mod coil_jit;
 pub mod runtime_surface;
 pub mod section;
 
-pub use coil_jit::{BindExtern, CoilImage, CoilJit, coil_image, is_coil_image, jit_coil, load_coil, process_function};
+pub use coil_jit::{BindExtern, CoilImage, CoilJit, coil_image, exit_process, is_coil_image, jit_coil, load_coil, process_function};
 pub use func_cache::FuncCache;
 use func_cache::Kept;
 

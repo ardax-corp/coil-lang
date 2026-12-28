@@ -262,6 +262,19 @@ fn links_ucrt() -> bool {
     }
 }
 
+/// End the process with a program's `status` as its own executable does,
+/// through C's `exit`: `std::process::exit` leaves out on Windows what the
+/// program or its runtime registered with `atexit` (a terminal's mode to
+/// restore, say).
+pub fn exit_process(status: i32) -> ! {
+    unsafe extern "C" {
+        fn exit(status: std::ffi::c_int) -> !;
+    }
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    // SAFETY: C's own `exit`.
+    unsafe { exit(status) }
+}
+
 /// A C library function the system's loader does not export, which an
 /// executable gets from the C library's static part, as this process did:
 /// `atexit` (glibc's `libc_nonshared.a`, MinGW's startup code).

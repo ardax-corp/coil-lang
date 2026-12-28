@@ -45,7 +45,7 @@ fn run_image() {
     // A thread the program left may still run its code until the exit.
     program.leak();
     match status {
-        Ok(code) => exit(code),
+        Ok(code) => coil_native::exit_process(code),
         Err(why) => fail(why),
     }
 }
