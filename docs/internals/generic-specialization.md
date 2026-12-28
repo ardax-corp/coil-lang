@@ -131,13 +131,14 @@ their own layout and bounds resolve statically.
   entries and conventions noted first (`reserve_instance_entries_early`),
   so the clone calls `Tag`'s `hash` and `eq` directly. Their bodies are
   that module's HIR, which the old context does not hold, so the clone
-  calls them rather than splicing them. A tuple or array over known types
-  would mean the same in the old module, but a clone there at one does not
-  lower natively yet: a bound's operator (`<` in `insertion_range` at
-  `(int, int)`, E0801 `operator`) and a bound method call on the class's
-  parameter (`k.hash()` in `HashMap<(int, int), V>::insert`, E0801
-  `callee-trait`) are refused; at a
-  tuple the clone is still a thunk.
+  calls them rather than splicing them. A tuple of known types means the
+  same in the old module, so a clone there at one compiles from its body too
+  (#3730): the ground structural instances its bounds need (`Hash<(int,
+  int)>` for `k.hash()` in `HashMap<(int, int), V>::insert`) are registered
+  and their thunks reserved before the body is lowered
+  (`emit_instance_clones`), since the asking module's own start has not
+  reserved them yet. An array or a function type is not known there: at
+  one the clone is still a thunk.
 
 Tests: `namespace::foreign_option_result_method_clone_compiles_from_its_body`,
 `namespace::foreign_for_in_next_takes_its_clone`,

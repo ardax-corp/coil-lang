@@ -313,8 +313,9 @@ signature has the shape is compiled from that module's body, where its
 body would otherwise make it a thunk to the shared one (`layout_safe`),
 so ground code here that constructs such a class or fills a `pub`
 field of it holds the layout its methods read, at a type declared in a
-later module too (#3207). A tuple, which that module does not know
-(`knows_tys`), has no clone there:
+later module or a tuple of known types too (#3207, #3730). A function type
+or an array, which that module does not know (`knows_tys`), has no clone
+there:
 all the class's methods at it are its shared bodies, which agree on the
 enum objects. The walk skips such an instance where it decides whether a
 call or a dictionary may take a shared body (`shared_only_class`), and
@@ -412,7 +413,7 @@ mono clone's bound `next`). A call that would
 still reach a shared body there (an instance another module cannot
 clone, a call on a polymorphic recursion chain) is refused with E0801
 `callee-generic` (`hir_sig_split`). Another module's class at types that
-module does not know (`shared_only_class`: a tuple) is no flat instance: its methods are all its shared bodies there,
+module does not know (`shared_only_class`: a function type) is no flat instance: its methods are all its shared bodies there,
 so the field stays one word and E0808 warns. A variant's constructor type
 (`Some(3)`'s) is its enum's in these decisions and in a clone's key.
 
@@ -434,7 +435,7 @@ warns there (`ErrorCode::BoxedResidue`, `Compiler::note_box_residue`):
   a heap word only under some tags (`Result<int, string>`), a class that
   cannot hold the words (`shared`, `view`, a `drop`, a tagged row, more
   than twelve slots), or another module's class at types that module
-  does not know (a tuple); the class's shared bodies read the field as one
+  does not know (a function type); the class's shared bodies read the field as one
   word. It warns at the `new`, once per field and type;
 - a value packed as a bare-trait existential (`let s: Named = pick`);
 - an argument to a `forall` function value (`PolyFn`), whose shared body

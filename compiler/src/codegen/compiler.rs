@@ -2134,7 +2134,7 @@ impl Compiler {
 
     /// Whether another module's class `class` at ground `args` is one whose
     /// methods all run as that module's shared bodies: the module does not
-    /// know those types (`ctx_knows_tys`: a tuple; a type declared after it
+    /// know those types (`ctx_knows_tys`: a function type; a type declared after it
     /// is ported into its context, #3207), so
     /// no clone of its methods compiles from its body there. Its values
     /// then hold every open `Option` / `Result` below a top as the enum's
@@ -2338,8 +2338,24 @@ impl Compiler {
                         .generics()
                         .instance_of_method(&req.src)
                         .map(|inst| inst.context.clone())
+                        // An inherent method's or a free function's bounds,
+                        // as a mono clone's.
+                        .or_else(|| {
+                            src.method_of.as_ref()?;
+                            let class = self.checker.resolve_class_key(&src.class).unwrap_or_else(|| src.class.clone());
+                            self.checker
+                                .inherent_method_scheme(&class, &src.method)
+                                .or_else(|| self.checker.env().lookup(&req.src))
+                                .or_else(|| self.checker.env().lookup(&src.method))
+                                .map(|s| s.constraints.clone())
+                        })
                         .unwrap_or_default();
                     self.ensure_clone_structural(&context, &vars);
+                    // Compiled ahead of the module that asks for it, whose
+                    // start reserves the thunks its checker's goals need.
+                    if req.lookup.iter().any(|t| matches!(t, Ty::Tuple(_))) {
+                        self.reserve_structural_thunks();
+                    }
                     // The instance's type parameter names (`T::m(..)`).
                     let mut names = HashMap::default();
                     for ((arg, have), want) in head_args.iter().zip(&src.head).zip(&req.lookup) {
@@ -2535,7 +2551,7 @@ impl Compiler {
     }
 
     /// Whether every type in `tys` means the same in this module as where
-    /// it is used: built from scalars and types this module already knew
+    /// it is used: built from scalars, tuples and types this module already knew
     /// (a type declared in a later module is not in its checker).
     pub(crate) fn knows_tys_in(checker: &Checker, tys: &[Ty]) -> bool {
         use crate::typechecking::ty;
@@ -2548,6 +2564,7 @@ impl Compiler {
             Ty::App(head, args) => {
                 Self::knows_tys_in(checker, std::slice::from_ref(head.as_ref())) && Self::knows_tys_in(checker, args)
             }
+            Ty::Tuple(items) => Self::knows_tys_in(checker, items),
             _ => false,
         })
     }
