@@ -11,15 +11,22 @@ shared class Node {
     pub next: Option<Node>,
 }
 
+// Each round's vector and string go into a slot that a later round overwrites:
+// values that never left the loop would not be allocated at all in optimized
+// code, and `heap_bytes` below would not see them.
 #[inline(never)]
 fn garbage(int n) -> int {
+    let vecs: Vec<Vec<int>> = Vec::from([Vec::new(), Vec::new(), Vec::new(), Vec::new()]);
+    let words = Vec::from(["", "", "", ""]);
     let sum = 0;
     for i in 0..n {
         let v = Vec::from([i, i + 1, i + 2]);
         let s = format("%i-%i", i, v[1]);
         sum += s.len() + v.len();
+        vecs[i % 4] = v;
+        words[i % 4] = s;
     }
-    return sum;
+    return sum + vecs[0].len() + words[0].len();
 }
 
 #[inline(never)]
@@ -67,7 +74,7 @@ fn main() {
         table.push(fn () use (row) {
             row[0] + row[1]
         });
-        let _ = garbage(5000);
+        let _ = garbage(2000);
     }
     let grown = heap_bytes() - before;
     let sum = 0;
@@ -83,7 +90,7 @@ fn main() {
 
     let last = "";
     for w in words(40) {
-        let _ = garbage(5000);
+        let _ = garbage(2000);
         last = w;
     }
     let _ = print(format("%s\n", last));
@@ -92,7 +99,7 @@ fn main() {
         let a = s.spawn(fn () use (keep) {
             let mine = chain(50);
             for _ in 0..40 {
-                let _ = garbage(3000);
+                let _ = garbage(1200);
                 task::yield_now();
             }
             total(mine) + total(keep)
@@ -101,7 +108,7 @@ fn main() {
             let names = Vec::new();
             for i in 0..40 {
                 names.push(format("n%i", i));
-                let _ = garbage(3000);
+                let _ = garbage(1200);
                 task::sleep(1);
             }
             let n = 0;
@@ -131,7 +138,7 @@ fn main() {
 
     let sum = match spawn(fn () {
         let mine = chain(50);
-        let _ = garbage(20000);
+        let _ = garbage(8000);
         total(mine)
     }) {
         Result::Ok(h) => match join(h) {
