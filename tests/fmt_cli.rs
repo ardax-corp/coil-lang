@@ -292,6 +292,48 @@ fn fmt_rejects_pub_on_top_level_item_like_the_compiler() {
     let _ = std::fs::remove_dir_all(&cwd);
 }
 
+const LONGHAND: &str = "fn sum(Vec<int> xs) -> int {
+    let n = 0;
+    let i = 0;
+    while i < xs.len() {
+        n = n + xs[i];
+        i = i + 1;
+    }
+    #[allow(rewrites)]
+    {
+        n = n + 1;
+    }
+    return n;
+}
+";
+
+#[test]
+fn fmt_fix_rewrites_and_plain_fmt_does_not() {
+    ensure_coil_fmt();
+    let cwd = scratch_dir("fix");
+    let path = cwd.join("a.coil");
+    std::fs::write(&path, LONGHAND).expect("write");
+    let fmt = |flags: &[&str]| {
+        let out = Command::new(coil_bin()).arg("fmt").args(flags).arg(&path).output().expect("spawn coil fmt");
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned(), std::fs::read_to_string(&path).expect("read"))
+    };
+
+    assert_eq!(fmt(&["--check"]).0, Some(0), "layout alone is fine");
+    assert_eq!(fmt(&[]).2, LONGHAND);
+
+    let (code, listed, text) = fmt(&["--fix", "--check"]);
+    assert_eq!((code, text.as_str()), (Some(1), LONGHAND));
+    assert!(listed.contains(&format!("{}:5:9: ", path.display())) && listed.contains("(compound_assign)"), "{listed}");
+    assert!(!listed.contains(":10:9: "), "an allowed block is left alone: {listed}");
+
+    let (code, _, fixed) = fmt(&["--fix"]);
+    assert_eq!(code, Some(0));
+    assert!(fixed.contains("n += ") && !fixed.contains("while"), "{fixed}");
+    assert!(fixed.contains("    #[allow(rewrites)]\n    {\n        n = n + 1;\n    }\n"), "{fixed}");
+    assert_eq!(fmt(&["--fix", "--check"]).0, Some(0), "nothing is left to rewrite");
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
 /// `--release` when `coil` is a release build, so the helper matches it.
 fn release_flag(coil: &std::path::Path) -> &'static [&'static str] {
     match coil.parent().and_then(std::path::Path::file_name) {
