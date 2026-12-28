@@ -18,8 +18,8 @@ use super::ty::MirTy;
 /// Same-block value numbering. Returns how many instructions were removed.
 ///
 /// Besides operators, a scalar read of the heap (an element, a field, a
-/// length), a field's object word, or a pure call's scalar reads the
-/// earlier one, until something between may write the heap (or resize,
+/// length), a field's or an element's object word, or a pure call's scalar
+/// reads the earlier one, until something between may write the heap (or resize,
 /// for a length). Such reads carry on into a block whose one predecessor
 /// is the block before it: `if v[t] < x { x = v[t]; }` reads `v[t]` once
 /// (#3099).
@@ -200,11 +200,11 @@ fn read_key(
     invariant_loads: &HashSet<ValueId>,
     ty: &impl Fn(ValueId) -> MirTy,
 ) -> Option<ReadKey> {
-    // A field's object word too: the second read of
-    // `self.vals` borrows from the object as the first one does, and a
-    // write that may change the field ends both.
-    let field_word = matches!(inst, MirInst::ProductLoad { .. }) && ty(inst.dest()).is_heap_word();
-    if !ty(inst.dest()).is_numeric() && !field_word {
+    // A field's or an element's object word too: the second read of
+    // `self.vals` or `ps[i]` borrows from the object or the array as the
+    // first one does, and a write that may change the slot ends both.
+    let slot_word = matches!(inst, MirInst::ProductLoad { .. } | MirInst::Index { .. }) && ty(inst.dest()).is_heap_word();
+    if !ty(inst.dest()).is_numeric() && !slot_word {
         return None;
     }
     Some(match inst {
