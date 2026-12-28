@@ -1,4 +1,5 @@
-//! Wide direct calls: a small object of words (a tuple, an `Option` of a
+//! Wide direct calls: a small object of words (a tuple, an instance of a
+//! class copied by value, an `Option` of a
 //! tuple, which is a niche word over the tuple object, a `Result` of a
 //! tuple whose `Err` is a heap word, also a niche word, an enum object of
 //! any variants such as a `Result` of a tuple whose `Err` is a number or a
@@ -38,6 +39,11 @@
 //! so they are a greatest fixpoint over the whole program: start from
 //! "every node dissolves", drop what breaks, repeat.
 //!
+//! An instance of a value class ([`MirFunc::value_objects`]) may be
+//! written: each write makes a new node for the same object, φs join them
+//! ([`Versions`]), and the words a twin wrote of a parameter come back
+//! after its result, for the caller to go on with ([`Program::outs`]).
+//!
 //! The body itself stays for every other caller (function values,
 //! dictionaries, the runtime's entries, calls that cannot pass words).
 //! Runs on the captured bodies before counts are inserted
@@ -50,8 +56,8 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::rc::Rc;
 
 use super::cse::dce;
-use super::func::MirFunc;
-use super::inst::{BlockId, MirAllocKind, MirBinOp, MirCastKind, MirCmpOp, MirConst, MirInst, MirUnaryOp, Terminator, ValueId, MAX_CALL_RET_MORE};
+use super::func::{MirFunc, ValueClass};
+use super::inst::{BlockId, MirAllocKind, MirBinOp, MirCastKind, MirCmpOp, MirConst, MirGcKind, MirInst, MirUnaryOp, Terminator, ValueId, MAX_CALL_RET_MORE};
 use super::native_capture::NativeBody;
 use super::ty::MirTy;
 use crate::bodies::Label;
@@ -67,12 +73,16 @@ fn new_value(f: &mut MirFunc, ty: MirTy) -> ValueId {
     v
 }
 
-fn zero(ty: MirTy) -> MirConst {
-    match ty {
+/// A zero word of type `ty`, made in `out`: no object, in a heap word.
+fn zero(f: &mut MirFunc, ty: MirTy, out: &mut Vec<MirInst>) -> ValueId {
+    let c = match ty {
         MirTy::F64 => MirConst::F64(0),
         MirTy::Bool => MirConst::Bool(false),
         _ => MirConst::I64(0),
-    }
+    };
+    let z = new_value(f, c.ty());
+    out.push(MirInst::Const { dest: z, c });
+    as_word(f, z, ty, out)
 }
 
 /// `v` through `Word` casts to the value they reinterpret.
@@ -129,6 +139,18 @@ fn as_word(f: &mut MirFunc, v: ValueId, to: MirTy, out: &mut Vec<MirInst>) -> Va
     d
 }
 
+/// Copy-on-write share or unique of heap word `v`, a niche word included:
+/// the word after it, of the same type.
+fn cow_word(f: &mut MirFunc, v: ValueId, unique: bool, out: &mut Vec<MirInst>) -> ValueId {
+    let ty = f.ty(v);
+    let src = as_word(f, v, MirTy::HeapRef, out);
+    let copy = new_value(f, MirTy::HeapRef);
+    out.push(MirInst::Cow { dest: copy, src, unique, field: None });
+    let dest = new_value(f, MirTy::HeapRef);
+    out.push(MirInst::GcBarrier { dest, kind: MirGcKind::Safepoint, object: copy });
+    as_word(f, dest, ty, out)
+}
+
 /// An item's word type by its kind: an `int` item the tuple's kinds do
 /// not call a scalar may hold an object.
 fn item_ty(t: MirTy, kind: u8) -> MirTy {
@@ -142,14 +164,30 @@ fn item_ty(t: MirTy, kind: u8) -> MirTy {
 /// Where a node's object comes from.
 #[derive(Clone, Debug)]
 enum Src {
-    /// A fresh tuple of words.
-    Alloc { items: Vec<ValueId>, kind: MirAllocKind, kinds: common::PackedKinds },
+    /// A fresh tuple of words, or a class instance once each field had its
+    /// first store: each item and its node. `anchor` is the instruction
+    /// (its dest) the words are known at.
+    Alloc { items: Vec<(ValueId, Option<usize>)>, kind: MirAllocKind, kinds: common::PackedKinds, anchor: ValueId },
     /// Parameter `j` of the body.
     Param(usize),
     /// The result of call `c` (an index into [`Body::calls`]).
     Call(usize),
-    /// A φ of other nodes' objects: its incoming values, by block.
-    Phi(Vec<(BlockId, ValueId)>),
+    /// A φ of other nodes' objects: its incoming nodes, by block.
+    Phi(Vec<(BlockId, usize)>),
+    /// Node `parent`'s object once the field store `dest` put `value` (node
+    /// `inner`) in its field `slot`.
+    Set { parent: usize, slot: usize, value: ValueId, inner: Option<usize>, dest: ValueId },
+    /// Node `parent`'s object once `dest`, a copy-on-write unique of its
+    /// field `slot` in place, ran.
+    Renew { parent: usize, slot: usize, dest: ValueId },
+    /// Node `parent`'s object once call `call` wrote it, its argument `j`.
+    Out { parent: usize, call: usize, j: usize },
+    /// The copy-on-write unique `dest` of node `parent`'s object. `share`:
+    /// the source may still be read, so what its words name has one more
+    /// name and is marked shared.
+    Copy { parent: usize, dest: ValueId, share: bool },
+    /// An object from somewhere else: never words, its shape unknown.
+    Unknown,
     /// Item `slot` of node `parent`, an object word.
     Item { parent: usize, slot: usize },
     /// `None`: the niche word `0`.
@@ -213,7 +251,11 @@ enum Use {
     Ret,
     /// An incoming value of the φ of node `n`.
     Phi(usize),
-    /// Item `slot` of node `parent`'s fresh tuple.
+    /// The object goes on as node `n`: a write, or a copy-on-write copy.
+    Next(usize),
+    /// The words a written parameter leaves its caller, at a `return`.
+    Give,
+    /// Item `slot` of node `parent`'s fresh tuple, or stored in its field.
     Within { parent: usize, slot: usize },
     /// An early free, a frame word's clear or a `keepalive` (its unit
     /// token `dest`): nothing to free once there is no object. An early
@@ -258,8 +300,15 @@ struct CallSite {
     /// The callee's body, when it is one of the captured bodies.
     callee: Option<usize>,
     args: Vec<ValueId>,
+    /// Each argument's node, as the call takes it.
+    nodes: Vec<Option<usize>>,
     /// The call reads its callee's one-word result (no `dest_hi`).
     one_word: bool,
+    /// How many words of a result it reads, and its block.
+    words: usize,
+    block: usize,
+    /// A planned tail call: its block returns what it gives.
+    tail: bool,
 }
 
 /// How a `return` of a body leaves.
@@ -280,6 +329,19 @@ struct Body {
     calls: Vec<CallSite>,
     rets: Vec<(usize, RetSite)>,
     params: Vec<Option<usize>>,
+    /// Each parameter's fields the body writes, a bit each: its caller sees
+    /// the writes, so the twin returns those words ([`param_writes`]).
+    writes: Vec<Writes>,
+    /// Per `return`, the node of each written parameter there, by parameter.
+    gives: Vec<(usize, Vec<(usize, usize)>)>,
+    /// `φ`s the pass adds for objects written on one way into a block.
+    phis: Vec<(usize, usize)>,
+    /// The node a call leaves a written argument as, by call and argument.
+    outs: HashMap<(usize, usize), usize>,
+    /// Test instructions (`lnot`) by dest: the node read.
+    tests: HashMap<ValueId, usize>,
+    /// Class instances' first field stores, gone with the object.
+    inits: HashMap<usize, Vec<ValueId>>,
     /// The body may have a twin.
     twinnable: bool,
     /// Its one-word result is a heap word an object of words can stand for.
@@ -299,6 +361,11 @@ fn twinnable(name: &str, f: &MirFunc) -> bool {
         || f.opaque_words
         || f.emit_refusal.is_some()
         || name.ends_with("::drop"))
+}
+
+/// How many words a body returns.
+fn ret_words(f: &MirFunc) -> usize {
+    usize::from(f.ret_ty.is_some()) + usize::from(f.ret_hi_ty.is_some()) + f.ret_more_tys.len()
 }
 
 fn object_word(t: MirTy) -> bool {
@@ -335,7 +402,242 @@ fn vtag(f: &MirFunc, preds: &[Vec<usize>], block_of: &HashMap<ValueId, usize>, m
     VTag::Not(out)
 }
 
-fn read_body(name: &str, f: &MirFunc, by_label: &HashMap<Label, usize>) -> Body {
+/// The most fields a class instance taken apart has: a bit each in
+/// [`param_writes`].
+const MAX_FIELDS: usize = MAX_WORDS;
+
+/// The fields of an object something writes, a bit each
+/// ([`ValueClass::bit`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Writes {
+    /// Written at all: a store, or a copy-on-write unique in place.
+    any: u32,
+    /// Stored to: what the field held is let go.
+    stored: u32,
+}
+
+impl std::ops::BitOr for Writes {
+    type Output = Writes;
+    fn bitor(self, o: Writes) -> Writes {
+        Writes { any: self.any | o.any, stored: self.stored | o.stored }
+    }
+}
+
+/// Per body and parameter, the fields a call writes through it: in the
+/// body, or in a callee it hands the object to. The caller's place sees
+/// those writes (an `inout` argument, `docs/internals/cow-calls.md`).
+fn param_writes(bodies: &[NativeBody], by_label: &HashMap<Label, usize>) -> Vec<Vec<Writes>> {
+    let mut writes: Vec<Vec<Writes>> = bodies.iter().map(|b| vec![Writes::default(); b.mir.params.len()]).collect();
+    // `(callee, parameter)` handed `(body, parameter)`.
+    let mut handed: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::default();
+    let mut work = Vec::new();
+    for (bi, b) in bodies.iter().enumerate() {
+        let f = &b.mir;
+        for (j, &p) in f.params.iter().enumerate() {
+            if !object_word(f.ty(p)) {
+                continue;
+            }
+            let mut names: HashSet<ValueId> = HashSet::from_iter([p]);
+            loop {
+                let before = names.len();
+                for i in f.blocks.iter().flat_map(|b| &b.insts) {
+                    let (dest, on) = match i {
+                        MirInst::Cast { kind: MirCastKind::Word, dest, src, .. } => (*dest, names.contains(src)),
+                        MirInst::GcBarrier { dest, object, .. } => (*dest, names.contains(object)),
+                        MirInst::Cow { dest, src, unique: false, .. } | MirInst::Cow { dest, src, field: Some(_), .. } => (*dest, names.contains(src)),
+                        MirInst::Phi { dest, args, .. } => (*dest, args.iter().any(|(_, a)| names.contains(a))),
+                        _ => continue,
+                    };
+                    if on {
+                        names.insert(dest);
+                    }
+                }
+                if names.len() == before {
+                    break;
+                }
+            }
+            for i in f.blocks.iter().flat_map(|b| &b.insts) {
+                match i {
+                    MirInst::HeapFieldStore { object, index, .. } if names.contains(object) => {
+                        let bit = ValueClass::bit(*index as usize);
+                        writes[bi][j] = writes[bi][j] | Writes { any: bit, stored: bit };
+                    }
+                    MirInst::Cow { src, field: Some(index), .. } if names.contains(src) => writes[bi][j].any |= ValueClass::bit(*index as usize),
+                    MirInst::Call { target, args, .. } => {
+                        for (k, _) in args.iter().enumerate().filter(|(_, a)| names.contains(a)) {
+                            if let Some(&t) = by_label.get(target) {
+                                handed.entry((t, k)).or_default().push((bi, j));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if writes[bi][j].any != 0 {
+                work.push((bi, j));
+            }
+        }
+    }
+    while let Some((t, k)) = work.pop() {
+        let mask = writes[t][k];
+        for &(b, j) in handed.get(&(t, k)).into_iter().flatten() {
+            if writes[b][j] | mask != writes[b][j] {
+                writes[b][j] = writes[b][j] | mask;
+                work.push((b, j));
+            }
+        }
+    }
+    writes
+}
+
+/// The first stores of a fresh class instance: one in each field, in the
+/// allocation's block, before anything else reads the object.
+struct Init {
+    /// The words stored, by field.
+    values: Vec<ValueId>,
+    /// The stores' dests, in order.
+    dests: Vec<ValueId>,
+    /// The last store's index in its block.
+    last: usize,
+}
+
+/// [`Init`] of the allocation at `at` of block `b`, when the pass can take
+/// the object's fields for its words: each is a number by its kind or a
+/// heap word.
+fn first_stores(f: &MirFunc, b: usize, at: usize, used: &HashSet<ValueId>) -> Option<Init> {
+    let insts = &f.blocks[b].insts;
+    let MirInst::Alloc { dest, kind: MirAllocKind::Object { nfields, .. }, elems, kinds } = &insts[at] else { return None };
+    let n = *nfields as usize;
+    if !(1..=MAX_FIELDS).contains(&n) || !elems.is_empty() {
+        return None;
+    }
+    let mut names = vec![*dest];
+    let mut values = vec![None; n];
+    let mut dests = Vec::with_capacity(n);
+    for (ii, i) in insts.iter().enumerate().skip(at + 1) {
+        match i {
+            MirInst::GcBarrier { dest, object, .. } if names.contains(object) => names.push(*dest),
+            MirInst::HeapFieldStore { dest, object, value, index, owned: None, .. } if names.contains(object) && !names.contains(value) => {
+                let ty = f.ty(*value);
+                let known = ty.is_heap_word() || matches!(ty, MirTy::F64 | MirTy::Bool) || ty == MirTy::I64 && common::packed_word_kind(*kinds, *index as usize) == common::WORD_SCALAR;
+                let slot = values.get_mut(*index as usize)?;
+                if slot.is_some() || !known || used.contains(dest) {
+                    return None;
+                }
+                *slot = Some(*value);
+                dests.push(*dest);
+                if dests.len() == n {
+                    return Some(Init { values: values.into_iter().collect::<Option<_>>()?, dests, last: ii });
+                }
+            }
+            i if i.operands().iter().any(|o| names.contains(o)) => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Which node stands for an object at each place of a body. An object
+/// nothing writes after it was made is one node; each write of another
+/// gives it a new one, and where two ways into a block bring different
+/// ones, a φ joins them.
+struct Versions {
+    preds: Vec<Vec<BlockId>>,
+    /// `(object, block)`: the nodes defined there, each from an index on.
+    defs: HashMap<(usize, usize), Vec<(isize, usize)>>,
+    /// `(object, block)`: the node at the block's start, once asked for.
+    start: HashMap<(usize, usize), usize>,
+    /// The φs added: node and block.
+    phis: Vec<(usize, usize)>,
+}
+
+const END: isize = isize::MAX;
+
+impl Versions {
+    /// The node of `object` right before instruction `at` of block `b`.
+    fn at(&mut self, nodes: &mut Vec<Node>, object: usize, mut b: usize, mut at: isize) -> usize {
+        let mut path = Vec::new();
+        let found = loop {
+            if let Some(&(_, v)) = self.defs.get(&(object, b)).and_then(|ds| ds.iter().rev().find(|(i, _)| *i < at)) {
+                break v;
+            }
+            if let Some(&v) = self.start.get(&(object, b)) {
+                break v;
+            }
+            match self.preds[b][..] {
+                // Unreachable: any node will do.
+                [] => break object,
+                [p] if path.len() <= self.preds.len() => {
+                    path.push(b);
+                    (b, at) = (p.index(), END);
+                }
+                [_] => break object,
+                _ => {
+                    let n = nodes.len();
+                    let (niche, res) = (nodes[object].niche, nodes[object].res);
+                    nodes.push(Node { members: Vec::new(), src: Src::Unknown, uses: Vec::new(), other: false, niche, res });
+                    self.start.insert((object, b), n);
+                    self.phis.push((n, b));
+                    let args = self.preds[b].clone().into_iter().map(|p| (p, self.at(nodes, object, p.index(), END))).collect();
+                    nodes[n].src = Src::Phi(args);
+                    break n;
+                }
+            }
+        };
+        for b in path {
+            self.start.insert((object, b), found);
+        }
+        found
+    }
+
+    /// Put the one node a φ joins in the φ's place, to a fixed point: what
+    /// each node stands for.
+    fn simplify(&mut self, nodes: &mut [Node]) -> Vec<usize> {
+        let mut is: Vec<usize> = (0..nodes.len()).collect();
+        fn find(is: &[usize], mut n: usize) -> usize {
+            while is[n] != n {
+                n = is[n];
+            }
+            n
+        }
+        loop {
+            let mut changed = false;
+            for &(n, _) in &self.phis {
+                if is[n] != n {
+                    continue;
+                }
+                let Src::Phi(args) = &nodes[n].src else { continue };
+                let mut one = None;
+                let same = args.iter().map(|&(_, a)| find(&is, a)).filter(|&a| a != n).all(|a| *one.get_or_insert(a) == a);
+                if let (true, Some(a)) = (same, one) {
+                    is[n] = a;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let out: Vec<usize> = (0..nodes.len()).map(|n| find(&is, n)).collect();
+        self.phis.retain(|&(n, _)| {
+            if out[n] != n {
+                nodes[n].src = Src::Unknown;
+                return false;
+            }
+            if let Src::Phi(args) = &mut nodes[n].src {
+                for (_, a) in args {
+                    *a = out[*a];
+                }
+            }
+            true
+        });
+        out
+    }
+}
+
+/// `values`: the classes whose instances are no more than their words
+/// (`MirFunc::value_objects`). `writes`: [`param_writes`].
+fn read_body(at: usize, name: &str, f: &MirFunc, by_label: &HashMap<Label, usize>, values: &BTreeMap<u32, ValueClass>, writes: &[Vec<Writes>]) -> Body {
     let twin = twinnable(name, f);
     let defs = f.defs();
     // `v` is `0` through `Word` casts: a `None`.
@@ -370,48 +672,81 @@ fn read_body(name: &str, f: &MirFunc, by_label: &HashMap<Label, usize>) -> Body 
     let mut calls: Vec<CallSite> = Vec::new();
     let mut call_of: HashMap<ValueId, usize> = HashMap::default();
     let mut params = vec![None; f.params.len()];
-    let add = |root: ValueId, src: Src, nodes: &mut Vec<Node>, member: &mut HashMap<ValueId, usize>| {
+    // Where each node's object starts: a block and an index in it.
+    let mut born: Vec<(usize, isize)> = Vec::new();
+    // The stores that make a class instance: the store's dest, its node and
+    // field; and each such node's.
+    let mut init_of: HashMap<ValueId, (usize, usize)> = HashMap::default();
+    let mut inits: HashMap<usize, Vec<ValueId>> = HashMap::default();
+    let add = |root: ValueId, src: Src, at: (usize, isize), nodes: &mut Vec<Node>, member: &mut HashMap<ValueId, usize>, born: &mut Vec<(usize, isize)>| {
         member.insert(root, nodes.len());
         nodes.push(Node { members: vec![root], src, uses: Vec::new(), other: false, niche: f.ty(root) == MirTy::NicheOpt, res: f.ty(root) == MirTy::NicheRes });
+        born.push(at);
     };
     for (j, &p) in f.params.iter().enumerate() {
         if object_word(f.ty(p)) {
             params[j] = Some(nodes.len());
-            add(p, Src::Param(j), &mut nodes, &mut member);
+            add(p, Src::Param(j), (f.entry.index(), -1), &mut nodes, &mut member, &mut born);
         }
     }
-    for b in &f.blocks {
-        for i in &b.insts {
+    // Items by node, once every node is known.
+    let words_of = |elems: &[ValueId]| elems.iter().map(|&e| (e, None)).collect::<Vec<_>>();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (ii, i) in b.insts.iter().enumerate() {
+            let here = (bi, ii as isize);
             match i {
                 MirInst::Alloc { dest, kind, elems, kinds } if *kind == MirAllocKind::TUPLE => {
                     let words = elems.len() < common::PACKED_KIND_WORDS && elems.iter().all(|e| f.ty(*e).is_word_lane());
-                    let src = if words { Src::Alloc { items: elems.clone(), kind: *kind, kinds: *kinds } } else { Src::Opaque };
-                    add(*dest, src, &mut nodes, &mut member);
+                    let src = if words { Src::Alloc { items: words_of(elems), kind: *kind, kinds: *kinds, anchor: *dest } } else { Src::Opaque };
+                    add(*dest, src, here, &mut nodes, &mut member, &mut born);
                 }
                 // A variant of an enum object: its payload words, an object
                 // one nesting as a tuple's item does.
                 MirInst::Alloc { dest, kind: kind @ MirAllocKind::Enum { .. }, elems, kinds } if *kind != MirAllocKind::TUPLE => {
                     let words = elems.len() < common::PACKED_KIND_WORDS && elems.iter().all(|e| f.ty(*e).is_word_lane());
                     if words {
-                        add(*dest, Src::Alloc { items: elems.clone(), kind: *kind, kinds: *kinds }, &mut nodes, &mut member);
+                        add(*dest, Src::Alloc { items: words_of(elems), kind: *kind, kinds: *kinds, anchor: *dest }, here, &mut nodes, &mut member, &mut born);
                     }
                 }
-                MirInst::Phi { dest, ty, args } if object_word(*ty) => {
-                    add(*dest, Src::Phi(args.clone()), &mut nodes, &mut member);
+                // A class instance, from its last field's first store on.
+                MirInst::Alloc { dest, kind: kind @ MirAllocKind::Object { type_id, .. }, kinds, .. } if values.contains_key(type_id) && !f.debug_keep && !f.keep_lines => {
+                    if let Some(init) = first_stores(f, bi, ii, &used) {
+                        let n = nodes.len();
+                        for d in &init.dests {
+                            let Some((_, MirInst::HeapFieldStore { index, .. })) = defs.get(d) else { unreachable!("a field store") };
+                            init_of.insert(*d, (n, *index as usize));
+                        }
+                        let anchor = *init.dests.last().expect("a field");
+                        add(*dest, Src::Alloc { items: words_of(&init.values), kind: *kind, kinds: *kinds, anchor }, (bi, init.last as isize), &mut nodes, &mut member, &mut born);
+                        inits.insert(n, init.dests);
+                    }
                 }
-                MirInst::Call { dest, dest_hi, target, args, .. } => {
+                MirInst::Phi { dest, ty, .. } if object_word(*ty) => {
+                    add(*dest, Src::Phi(Vec::new()), (bi, -1), &mut nodes, &mut member, &mut born);
+                }
+                MirInst::Call { dest, dest_hi, dest_more, target, args } => {
                     call_of.insert(*dest, calls.len());
-                    calls.push(CallSite { dest: *dest, callee: by_label.get(target).copied(), args: args.clone(), one_word: dest_hi.is_none() });
+                    let tail = f.tail_targets.contains(target) && matches!(&b.term, Some(Terminator::Return { lo: Some(v), .. }) if v == dest);
+                    calls.push(CallSite {
+                        dest: *dest,
+                        callee: by_label.get(target).copied(),
+                        args: args.clone(),
+                        nodes: vec![None; args.len()],
+                        one_word: dest_hi.is_none(),
+                        words: 1 + usize::from(dest_hi.is_some()) + dest_more.len(),
+                        block: bi,
+                        tail,
+                    });
                     if dest_hi.is_none() && object_word(f.ty(*dest)) {
-                        add(*dest, Src::Call(calls.len() - 1), &mut nodes, &mut member);
+                        add(*dest, Src::Call(calls.len() - 1), here, &mut nodes, &mut member, &mut born);
                     }
                 }
                 MirInst::Cast { kind: MirCastKind::Word, dest, src, .. } if f.ty(*dest) == MirTy::NicheOpt && is_zero(*src) => {
-                    add(*dest, Src::None, &mut nodes, &mut member);
+                    add(*dest, Src::None, here, &mut nodes, &mut member, &mut born);
                 }
                 MirInst::Bin { dest, op: MirBinOp::BitOr, lhs, rhs, .. } if f.ty(*dest) == MirTy::NicheRes => {
                     if let Some(payload) = with_one(*lhs, *rhs).filter(|p| f.ty(*p).is_heap_word()) {
-                        add(*dest, Src::Err { payload }, &mut nodes, &mut member);
+                        add(*dest, Src::Err { payload }, here, &mut nodes, &mut member, &mut born);
                     }
                 }
                 _ => {}
@@ -419,19 +754,30 @@ fn read_body(name: &str, f: &MirFunc, by_label: &HashMap<Label, usize>) -> Body 
         }
     }
     // Casts and barriers join their source's node, and an object word an
-    // item load reads from a node is a node of its own, to a fixed point
-    // (a cast of a cast, an item of an item).
+    // item load reads from a node is a node of its own, as is what a
+    // copy-on-write unique gives, to a fixed point (a cast of a cast, an
+    // item of an item).
     loop {
         let mut grew = false;
-        for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        for (bi, ii, i) in f.blocks.iter().enumerate().flat_map(|(bi, b)| b.insts.iter().enumerate().map(move |(ii, i)| (bi, ii as isize, i))) {
             let (dest, src) = match i {
                 MirInst::Cast { kind: MirCastKind::Word, dest, src, .. } => (*dest, *src),
                 MirInst::GcBarrier { dest, object, .. } => (*dest, *object),
-                // A share of an object nothing writes (a tuple) is its word.
-                MirInst::Cow { dest, src, unique: false, field: None } => (*dest, *src),
+                // A share is its object's word: what is written through
+                // either name is made unique first.
+                MirInst::Cow { dest, src, unique: false, field: None } | MirInst::Cow { dest, src, unique: true, field: Some(_) } => (*dest, *src),
+                MirInst::Cow { dest, src, unique: true, field: None } if !member.contains_key(dest) => {
+                    if let Some(&parent) = member.get(src)
+                        && f.ty(*src) == MirTy::HeapRef
+                    {
+                        add(*dest, Src::Copy { parent, dest: *dest, share: true }, (bi, ii), &mut nodes, &mut member, &mut born);
+                        grew = true;
+                    }
+                    continue;
+                }
                 MirInst::ProductLoad { dest, object, slot } if object_word(f.ty(*dest)) && !member.contains_key(dest) => {
                     if let Some(&parent) = member.get(object) {
-                        add(*dest, Src::Item { parent, slot: *slot as usize }, &mut nodes, &mut member);
+                        add(*dest, Src::Item { parent, slot: *slot as usize }, (bi, ii), &mut nodes, &mut member, &mut born);
                         grew = true;
                     }
                     continue;
@@ -439,7 +785,7 @@ fn read_body(name: &str, f: &MirFunc, by_label: &HashMap<Label, usize>) -> Body 
                 MirInst::MatchPayload { dest, scrutinee, index } if object_word(f.ty(*dest)) && !member.contains_key(dest) => {
                     if let Some(&parent) = member.get(scrutinee) {
                         let tag = vtag(f, &preds, &block_of, &member, *dest, parent);
-                        add(*dest, Src::VItem { parent, tag, slot: *index as usize }, &mut nodes, &mut member);
+                        add(*dest, Src::VItem { parent, tag, slot: *index as usize }, (bi, ii), &mut nodes, &mut member, &mut born);
                         grew = true;
                     }
                     continue;
@@ -448,7 +794,7 @@ fn read_body(name: &str, f: &MirFunc, by_label: &HashMap<Label, usize>) -> Body 
                     if let Some(parent) = with_one(*lhs, *rhs).and_then(|a| member.get(&a).copied())
                         && nodes[parent].res
                     {
-                        add(*dest, Src::ErrOf { parent }, &mut nodes, &mut member);
+                        add(*dest, Src::ErrOf { parent }, (bi, ii), &mut nodes, &mut member, &mut born);
                         grew = true;
                     }
                     continue;
@@ -469,9 +815,158 @@ fn read_body(name: &str, f: &MirFunc, by_label: &HashMap<Label, usize>) -> Body 
             break;
         }
     }
-    for b in &f.blocks {
-        for i in &b.insts {
+    let objects = nodes.len();
+    // The writes of each object past its making, each a node of its own.
+    let mut ver = Versions { preds: f.preds(), defs: HashMap::default(), start: HashMap::default(), phis: Vec::new() };
+    let mut written = vec![false; objects];
+    // `(object, node, block, index)`, in order.
+    let mut steps: Vec<(usize, usize, usize, isize)> = Vec::new();
+    let mut set_at: HashMap<(usize, usize), usize> = HashMap::default();
+    let mut out_at: HashMap<(usize, usize), usize> = HashMap::default();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (ii, i) in b.insts.iter().enumerate() {
+            let mut step = |n: usize, src: Src, nodes: &mut Vec<Node>| {
+                let node = nodes.len();
+                let (niche, res) = (nodes[n].niche, nodes[n].res);
+                nodes.push(Node { members: Vec::new(), src, uses: Vec::new(), other: false, niche, res });
+                written[n] = true;
+                steps.push((n, node, bi, ii as isize));
+                node
+            };
             match i {
+                MirInst::HeapFieldStore { dest, object, value, index, .. } if !init_of.contains_key(dest) => {
+                    if let Some(&n) = member.get(object) {
+                        if used.contains(dest) || member.get(value) == Some(&n) {
+                            nodes[n].other = true;
+                        }
+                        let node = step(n, Src::Set { parent: n, slot: *index as usize, value: *value, inner: None, dest: *dest }, &mut nodes);
+                        set_at.insert((bi, ii), node);
+                    }
+                }
+                MirInst::Cow { dest, src, unique: true, field: Some(slot) } => {
+                    if let Some(&n) = member.get(src) {
+                        let node = step(n, Src::Renew { parent: n, slot: *slot as usize, dest: *dest }, &mut nodes);
+                        set_at.insert((bi, ii), node);
+                    }
+                }
+                MirInst::Call { dest, args, .. } => {
+                    let c = call_of[dest];
+                    let Some(t) = calls[c].callee else { continue };
+                    for (j, a) in args.iter().enumerate() {
+                        let Some(&n) = member.get(a) else { continue };
+                        if writes[t].get(j).is_none_or(|w| w.any == 0) {
+                            continue;
+                        }
+                        // Two names of one object in one call, one written.
+                        if args.iter().filter(|o| member.get(o) == Some(&n)).count() > 1 {
+                            nodes[n].other = true;
+                        }
+                        let node = step(n, Src::Out { parent: n, call: c, j }, &mut nodes);
+                        out_at.insert((c, j), node);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let looped_entry = !ver.preds[f.entry.index()].is_empty();
+    for n in (0..objects).filter(|&n| written[n]) {
+        ver.defs.entry((n, born[n].0)).or_default().push((born[n].1, n));
+        // Written through its item, an object shows its holder the write:
+        // it stays an object in the holder's word.
+        if !matches!(nodes[n].src, Src::Alloc { .. } | Src::Param(_) | Src::Call(_) | Src::Phi(_) | Src::Copy { .. }) || looped_entry && matches!(nodes[n].src, Src::Param(_)) {
+            nodes[n].other = true;
+        }
+    }
+    for &(n, node, b, i) in &steps {
+        ver.defs.entry((n, b)).or_default().push((i, node));
+    }
+    for ds in ver.defs.values_mut() {
+        ds.sort_by_key(|&(i, _)| i);
+    }
+    // Every place an object is read, so that each φ it needs is there
+    // before they are simplified.
+    let mut reads: Vec<(usize, usize, isize)> = Vec::new();
+    // Frees and `keepalive`s, which see no write.
+    let mut frees: Vec<(usize, usize, isize)> = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (ii, i) in b.insts.iter().enumerate() {
+            if let MirInst::Phi { args, .. } = i {
+                reads.extend(args.iter().filter_map(|(p, a)| Some((*member.get(a)?, p.index(), END))));
+            } else if let MirInst::FreeEarly { value, .. } | MirInst::ClearWord { value, .. } | MirInst::KeepAlive { value, .. } = i {
+                frees.extend(member.get(value).map(|&n| (n, bi, ii as isize)));
+            } else if !init_of.contains_key(&i.dest()) {
+                reads.extend(i.operands().iter().filter_map(|a| Some((*member.get(a)?, bi, ii as isize))));
+            }
+        }
+        for u in b.term.iter().flat_map(|t| t.uses()) {
+            reads.extend(member.get(&u).map(|&n| (n, bi, END)));
+        }
+    }
+    let returns: Vec<usize> = f.blocks.iter().enumerate().filter(|(_, b)| matches!(b.term, Some(Terminator::Return { .. }))).map(|(bi, _)| bi).collect();
+    let given: Vec<(usize, usize)> = params.iter().enumerate().filter_map(|(j, p)| Some((j, (*p)?))).filter(|&(j, _)| writes[at][j].any != 0).collect();
+    reads.extend(given.iter().flat_map(|&(_, n)| returns.iter().map(move |&bi| (n, bi, END))));
+    for &(n, b, i) in reads.iter().chain(&frees).filter(|(n, ..)| written[*n]) {
+        ver.at(&mut nodes, n, b, i);
+    }
+    let is = ver.simplify(&mut nodes);
+    let phis = ver.phis.clone();
+    // The node of `v` before instruction `i` of block `b`.
+    let mut node_at = |v: ValueId, b: usize, i: isize, nodes: &mut Vec<Node>| -> Option<usize> {
+        let n = *member.get(&v)?;
+        Some(if written[n] { is[ver.at(nodes, n, b, i)] } else { n })
+    };
+    for &(n, node, b, i) in &steps {
+        let any = nodes[n].members[0];
+        let from = node_at(any, b, i, &mut nodes).expect("a member");
+        if let Src::Set { parent, .. } | Src::Renew { parent, .. } | Src::Out { parent, .. } = &mut nodes[node].src {
+            *parent = from;
+        }
+        nodes[from].uses.push(Use::Next(node));
+    }
+    for &(n, _) in &phis {
+        let Src::Phi(args) = nodes[n].src.clone() else { continue };
+        for (_, a) in args {
+            nodes[a].uses.push(Use::Phi(n));
+        }
+    }
+    let mut tests = HashMap::default();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (ii, i) in b.insts.iter().enumerate() {
+            let at = ii as isize;
+            match i {
+                MirInst::HeapFieldStore { dest, value, .. } if init_of.contains_key(dest) => {
+                    let (parent, slot) = init_of[dest];
+                    let inner = node_at(*value, bi, at, &mut nodes);
+                    if let Src::Alloc { items, .. } = &mut nodes[parent].src {
+                        items[slot].1 = inner;
+                    }
+                    if let Some(n) = inner {
+                        nodes[n].uses.push(Use::Within { parent, slot });
+                    }
+                    continue;
+                }
+                MirInst::HeapFieldStore { value, index, .. } if set_at.contains_key(&(bi, ii)) => {
+                    let parent = set_at[&(bi, ii)];
+                    let v = node_at(*value, bi, at, &mut nodes);
+                    if let Src::Set { inner, .. } = &mut nodes[parent].src {
+                        *inner = v;
+                    }
+                    if let Some(n) = v {
+                        nodes[n].uses.push(Use::Within { parent, slot: *index as usize });
+                    }
+                    continue;
+                }
+                MirInst::Cow { unique: true, field: Some(_), .. } if set_at.contains_key(&(bi, ii)) => continue,
+                MirInst::Cow { dest, src, unique: true, field: None } if member.get(dest).is_some_and(|&n| matches!(nodes[n].src, Src::Copy { dest: d, .. } if d == *dest)) => {
+                    let n = member[dest];
+                    let from = node_at(*src, bi, at, &mut nodes).expect("a member");
+                    if let Src::Copy { parent, .. } = &mut nodes[n].src {
+                        *parent = from;
+                    }
+                    nodes[from].uses.push(Use::Next(n));
+                    continue;
+                }
                 MirInst::Cast { kind: MirCastKind::Word, dest, src, .. } if member.contains_key(src) && member.get(dest) == member.get(src) => continue,
                 MirInst::GcBarrier { dest, object, .. } if member.contains_key(object) && member.get(dest) == member.get(object) => continue,
                 MirInst::Cow { dest, src, unique: false, field: None } if member.contains_key(src) && member.get(dest) == member.get(src) => continue,
@@ -479,7 +974,7 @@ fn read_body(name: &str, f: &MirFunc, by_label: &HashMap<Label, usize>) -> Body 
                 MirInst::Bin { dest, .. } if member.get(dest).is_some_and(|&n| matches!(nodes[n].src, Src::Err { .. }) && nodes[n].members[0] == *dest) => {
                     let parent = member[dest];
                     if let Src::Err { payload } = nodes[parent].src
-                        && let Some(&n) = member.get(&payload)
+                        && let Some(n) = node_at(payload, bi, at, &mut nodes)
                     {
                         nodes[n].uses.push(Use::ErrIn { parent });
                     }
@@ -487,28 +982,45 @@ fn read_body(name: &str, f: &MirFunc, by_label: &HashMap<Label, usize>) -> Body 
                 }
                 MirInst::Bin { dest, op: MirBinOp::Xor, lhs, rhs, .. } if member.get(dest).is_some_and(|&n| matches!(nodes[n].src, Src::ErrOf { .. }) && nodes[n].members[0] == *dest) => {
                     let a = with_one(*lhs, *rhs).expect("an Err payload's word");
-                    nodes[member[&a]].uses.push(Use::ErrPayload { dest: *dest });
+                    let n = node_at(a, bi, at, &mut nodes).expect("a member");
+                    nodes[n].uses.push(Use::ErrPayload { dest: *dest });
                     continue;
                 }
                 MirInst::Bin { dest, op: MirBinOp::BitAnd, lhs, rhs, .. } if with_one(*lhs, *rhs).is_some_and(|a| member.get(&a).is_some_and(|&n| nodes[n].res)) => {
                     let a = with_one(*lhs, *rhs).expect("a Result's word");
-                    nodes[member[&a]].uses.push(Use::ErrBit { dest: *dest });
+                    let n = node_at(a, bi, at, &mut nodes).expect("a member");
+                    nodes[n].uses.push(Use::ErrBit { dest: *dest });
                     continue;
                 }
                 MirInst::ProductLoad { dest, object, slot } if member.contains_key(object) => {
-                    nodes[member[object]].uses.push(Use::Load { dest: *dest, slot: *slot as usize });
+                    let n = node_at(*object, bi, at, &mut nodes).expect("a member");
+                    if let Some(&m) = member.get(dest)
+                        && let Src::Item { parent, .. } = &mut nodes[m].src
+                    {
+                        *parent = n;
+                    }
+                    nodes[n].uses.push(Use::Load { dest: *dest, slot: *slot as usize });
                     continue;
                 }
                 MirInst::MatchPayload { dest, scrutinee, index } if member.contains_key(scrutinee) => {
-                    let parent = member[scrutinee];
-                    let tag = vtag(f, &preds, &block_of, &member, *dest, parent);
-                    nodes[parent].uses.push(Use::VLoad { dest: *dest, tag, slot: *index as usize });
+                    let tag = vtag(f, &preds, &block_of, &member, *dest, member[scrutinee]);
+                    let n = node_at(*scrutinee, bi, at, &mut nodes).expect("a member");
+                    if let Some(&m) = member.get(dest)
+                        && let Src::VItem { parent, .. } = &mut nodes[m].src
+                    {
+                        *parent = n;
+                    }
+                    nodes[n].uses.push(Use::VLoad { dest: *dest, tag, slot: *index as usize });
                     continue;
                 }
                 MirInst::Alloc { dest, elems, kind, .. } if member.get(dest).is_some_and(|&n| matches!(nodes[n].src, Src::Alloc { .. })) => {
                     let parent = member[dest];
                     for (slot, e) in elems.iter().enumerate() {
-                        if let Some(&n) = member.get(e) {
+                        let inner = node_at(*e, bi, at, &mut nodes);
+                        if let Src::Alloc { items, .. } = &mut nodes[parent].src {
+                            items[slot].1 = inner;
+                        }
+                        if let Some(n) = inner {
                             nodes[n].uses.push(match *kind {
                                 MirAllocKind::Enum { tag } if *kind != MirAllocKind::TUPLE => Use::VWithin { parent, tag, slot },
                                 _ => Use::Within { parent, slot },
@@ -519,28 +1031,44 @@ fn read_body(name: &str, f: &MirFunc, by_label: &HashMap<Label, usize>) -> Body 
                 }
                 MirInst::FreeEarly { dest, value, .. } | MirInst::ClearWord { dest, value } | MirInst::KeepAlive { dest, value } if member.contains_key(value) && !used.contains(dest) => {
                     let keep = !matches!(i, MirInst::ClearWord { .. });
-                    nodes[member[value]].uses.push(Use::Drop { dest: *dest, keep });
+                    let n = node_at(*value, bi, at, &mut nodes).expect("a member");
+                    nodes[n].uses.push(Use::Drop { dest: *dest, keep });
                     continue;
                 }
                 MirInst::Phi { dest, args, .. } if member.contains_key(dest) => {
                     let p = member[dest];
-                    for (_, a) in args {
-                        if let Some(&n) = member.get(a) {
-                            nodes[n].uses.push(Use::Phi(p));
-                        } else {
-                            nodes[p].src = Src::Opaque;
+                    let from: Option<Vec<(BlockId, usize)>> = args.iter().map(|(b, a)| Some((*b, node_at(*a, b.index(), END, &mut nodes)?))).collect();
+                    match from {
+                        Some(from) => {
+                            for &(_, n) in &from {
+                                nodes[n].uses.push(Use::Phi(p));
+                            }
+                            nodes[p].src = Src::Phi(from);
+                        }
+                        // Something else comes in on some way: an object.
+                        None => {
+                            for (b, a) in args {
+                                if let Some(n) = node_at(*a, b.index(), END, &mut nodes) {
+                                    nodes[n].uses.push(Use::Phi(p));
+                                }
+                            }
+                            nodes[p].src = Src::Unknown;
                         }
                     }
                     continue;
                 }
                 MirInst::Unary { op: MirUnaryOp::Not, dest, src } if member.contains_key(src) && f.ty(*dest) == MirTy::Bool => {
-                    nodes[member[src]].uses.push(Use::Test);
+                    let n = node_at(*src, bi, at, &mut nodes).expect("a member");
+                    nodes[n].uses.push(Use::Test);
+                    tests.insert(*dest, n);
                     continue;
                 }
                 MirInst::Call { dest, args, .. } => {
                     let c = call_of[dest];
                     for (j, a) in args.iter().enumerate() {
-                        if let Some(&n) = member.get(a) {
+                        let n = node_at(*a, bi, at, &mut nodes);
+                        calls[c].nodes[j] = n;
+                        if let Some(n) = n {
                             nodes[n].uses.push(Use::Arg { call: c, j });
                         }
                     }
@@ -549,7 +1077,7 @@ fn read_body(name: &str, f: &MirFunc, by_label: &HashMap<Label, usize>) -> Body 
                 _ => {}
             }
             for o in i.operands() {
-                if let Some(&n) = member.get(&o) {
+                if let Some(n) = node_at(o, bi, at, &mut nodes) {
                     nodes[n].other = true;
                 }
             }
@@ -561,7 +1089,7 @@ fn read_body(name: &str, f: &MirFunc, by_label: &HashMap<Label, usize>) -> Body 
         if let Terminator::Return { lo: Some(v), hi: None, more } = t
             && more.is_empty()
         {
-            let site = if let Some(&n) = member.get(v) {
+            let site = if let Some(n) = node_at(*v, bi, END, &mut nodes) {
                 nodes[n].uses.push(Use::Ret);
                 RetSite::Node(n)
             } else if f.ret_ty == Some(MirTy::NicheOpt) && f.const_i64(through_casts(f, *v)) == Some(0) {
@@ -576,24 +1104,150 @@ fn read_body(name: &str, f: &MirFunc, by_label: &HashMap<Label, usize>) -> Body 
             rets.push((bi, RetSite::Other));
         }
         if let Terminator::JumpIfMatch { scrutinee, tag, .. } = t
-            && let Some(&n) = member.get(scrutinee)
+            && let Some(n) = node_at(*scrutinee, bi, END, &mut nodes)
         {
             nodes[n].uses.push(Use::Match { block: bi, tag: *tag });
             continue;
         }
         for u in t.uses() {
-            if let Some(&n) = member.get(&u) {
+            if let Some(n) = node_at(u, bi, END, &mut nodes) {
                 nodes[n].other = true;
             }
         }
     }
+    let mut gives = Vec::new();
+    if !given.is_empty() {
+        for &bi in &returns {
+            let at_end = given
+                .iter()
+                .map(|&(j, p)| {
+                    let n = node_at(nodes[p].members[0], bi, END, &mut nodes).expect("a member");
+                    nodes[n].uses.push(Use::Give);
+                    (j, n)
+                })
+                .collect();
+            gives.push((bi, at_end));
+        }
+    }
+    check_names(f, &mut nodes, &member, &written, &reads, &born);
     let wide_ret = twin && f.ret_ty.is_some_and(object_word) && f.ret_hi_ty.is_none() && f.ret_more_tys.is_empty();
     let wanted = wanted(&nodes);
-    Body { nodes, member, calls, rets, params, twinnable: twin, wide_ret, wanted }
+    Body { nodes, member, calls, rets, params, writes: writes[at].clone(), gives, phis, outs: out_at, tests, inits, twinnable: twin, wide_ret, wanted }
+}
+
+/// Keep what more than one name may write or see written: an object a φ
+/// passes on, still read past the φ, when either is written, and a
+/// parameter a written φ may hold (the caller would not see the write).
+/// A copy whose source nothing else names or reads again is the object
+/// itself ([`Src::Copy`]'s `share`).
+fn check_names(f: &MirFunc, nodes: &mut [Node], member: &HashMap<ValueId, usize>, written: &[bool], reads: &[(usize, usize, isize)], born: &[(usize, isize)]) {
+    let copies: Vec<(usize, ValueId)> = nodes.iter().enumerate().filter_map(|(n, node)| if let Src::Copy { dest, .. } = node.src { Some((n, dest)) } else { None }).collect();
+    if copies.is_empty() && !written.contains(&true) {
+        return;
+    }
+    let mut read: HashMap<(usize, usize), Vec<isize>> = HashMap::default();
+    for &(n, b, i) in reads {
+        read.entry((n, b)).or_default().push(i);
+    }
+    // Object `n` is read at or after index `from` of block `b`, before it
+    // is made again.
+    let live = |n: usize, b: usize, from: isize| -> bool {
+        let mut seen = HashSet::default();
+        let mut work = vec![(b, from)];
+        while let Some((b, from)) = work.pop() {
+            let until = if born[n].0 == b && born[n].1 >= from { born[n].1 } else { END };
+            if read.get(&(n, b)).into_iter().flatten().any(|&i| i >= from && (i < until || until == END)) {
+                return true;
+            }
+            if until == END
+                && let Some(t) = &f.blocks[b].term
+            {
+                work.extend(t.successors().map(|s| s.index()).filter(|s| seen.insert(*s)).map(|s| (s, -1)));
+            }
+        }
+        false
+    };
+    // Each object φ: its block, and the objects it joins.
+    let mut phis: BTreeMap<usize, (usize, Vec<usize>)> = BTreeMap::new();
+    let mut shared: HashSet<usize> = HashSet::default();
+    let mut copied: HashMap<ValueId, (usize, isize, usize)> = HashMap::default();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (ii, i) in b.insts.iter().enumerate() {
+            match i {
+                MirInst::Phi { dest, args, .. } => {
+                    if let Some(&z) = member.get(dest) {
+                        phis.insert(z, (bi, args.iter().filter_map(|(_, a)| member.get(a).copied()).collect()));
+                    }
+                }
+                MirInst::Cow { src, unique: false, .. } => shared.extend(member.get(src)),
+                MirInst::Cow { dest, src, unique: true, field: None } => {
+                    if let Some(&a) = member.get(src) {
+                        copied.insert(*dest, (bi, ii as isize, a));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Objects a call may hand back, under another name.
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let MirInst::Call { dest, args, .. } = i
+            && f.ty(*dest).is_heap_word()
+        {
+            shared.extend(args.iter().filter_map(|a| member.get(a)));
+        }
+    }
+    if written.contains(&true) {
+        // A parameter reaches a written φ.
+        let mut from_param: HashSet<usize> = (0..born.len()).filter(|&n| matches!(nodes[n].src, Src::Param(_))).collect();
+        loop {
+            let before = from_param.len();
+            for (z, (_, args)) in &phis {
+                if args.iter().any(|a| from_param.contains(a)) {
+                    from_param.insert(*z);
+                }
+            }
+            if from_param.len() == before {
+                break;
+            }
+        }
+        for (&z, (bi, args)) in &phis {
+            for &a in args {
+                if a != z && (written[z] || written[a]) && (from_param.contains(&a) || live(a, *bi, 0)) {
+                    nodes[a].other = true;
+                    nodes[z].other = true;
+                }
+            }
+        }
+    }
+    'copies: for (n, dest) in copies {
+        let Some(&(b, i, src)) = copied.get(&dest) else { continue };
+        // What the source may be: one object at a time, no other name's.
+        let mut of = vec![src];
+        let mut at = 0;
+        while at < of.len() {
+            let a = of[at];
+            at += 1;
+            let own = match nodes[a].src {
+                Src::Alloc { .. } | Src::Call(_) | Src::Copy { .. } => true,
+                Src::Phi(_) => phis.get(&a).is_some_and(|(bi, args)| {
+                    of.extend(args.iter().filter(|x| !of.contains(x)).copied().collect::<Vec<_>>());
+                    args.iter().all(|&x| x == a || !live(x, *bi, 0))
+                }),
+                _ => false,
+            };
+            if !own || shared.contains(&a) || a != n && live(a, b, i + 1) {
+                continue 'copies;
+            }
+        }
+        if let Src::Copy { share, .. } = &mut nodes[n].src {
+            *share = false;
+        }
+    }
 }
 
 /// [`Body::wanted`]: each node's group (joined by φs and nesting) meets a
-/// call edge or a φ.
+/// call edge or a φ, or is a class instance (nothing else takes one apart).
 fn wanted(nodes: &[Node]) -> Vec<bool> {
     let mut group: Vec<usize> = (0..nodes.len()).collect();
     fn find(g: &mut [usize], mut x: usize) -> usize {
@@ -613,14 +1267,14 @@ fn wanted(nodes: &[Node]) -> Vec<bool> {
         }
         for u in &node.uses {
             match *u {
-                Use::Phi(p) | Use::Within { parent: p, .. } | Use::VWithin { parent: p, .. } | Use::ErrIn { parent: p } => join(n, p, &mut group),
+                Use::Phi(p) | Use::Next(p) | Use::Within { parent: p, .. } | Use::VWithin { parent: p, .. } | Use::ErrIn { parent: p } => join(n, p, &mut group),
                 _ => {}
             }
         }
     }
     let mut hit = vec![false; nodes.len()];
     for (n, node) in nodes.iter().enumerate() {
-        if matches!(node.src, Src::Param(_) | Src::Call(_) | Src::Phi(_)) || node.uses.iter().any(|u| matches!(u, Use::Arg { .. } | Use::Ret)) {
+        if matches!(node.src, Src::Param(_) | Src::Call(_) | Src::Phi(_) | Src::Alloc { kind: MirAllocKind::Object { .. }, .. }) || node.uses.iter().any(|u| matches!(u, Use::Arg { .. } | Use::Ret)) {
             let g = find(&mut group, n);
             hit[g] = true;
         }
@@ -868,7 +1522,7 @@ fn layout(cls: &mut Classes, c: usize, memo: &mut HashMap<usize, Option<Rc<Lay>>
         let t = class.tuple?;
         let niche = class.niche == Some(true);
         let res = class.res == Some(true);
-        if niche && res || t.kind != MirAllocKind::TUPLE {
+        if niche && res || !matches!(t.kind, MirAllocKind::Object { .. }) && t.kind != MirAllocKind::TUPLE {
             return None;
         }
         // An `Err` that is never made, or a `Result` with no `Err` payload
@@ -883,6 +1537,8 @@ fn layout(cls: &mut Classes, c: usize, memo: &mut HashMap<usize, Option<Rc<Lay>>
             })
             .collect();
         let kinds = common::pack_word_kinds(t.slots.iter().map(|&(_, _, k)| k));
+        // A tuple has two items at least; a class may have one field.
+        let least = if t.kind == MirAllocKind::TUPLE { 2 } else { 1 };
         for nest in [true, false] {
             let mut words = Vec::new();
             let mut slots = Vec::new();
@@ -931,7 +1587,7 @@ fn layout(cls: &mut Classes, c: usize, memo: &mut HashMap<usize, Option<Rc<Lay>>
                     None => continue,
                 }
             }
-            if (2..=MAX_WORDS).contains(&words.len()) {
+            if (least..=MAX_WORDS).contains(&words.len()) {
                 return Some(Rc::new(Lay { words, slots, niche, res: res_at, variants: None, kind: t.kind, kinds, rebuild }));
             }
             if !inner.iter().any(Option::is_some) {
@@ -1049,7 +1705,7 @@ fn leaves(lay: &Lay, base: usize, out: &mut Vec<usize>) {
     }
 }
 
-/// Build the object of `lay` from its words `ws` (nested tuples first):
+/// Build the object of `lay` from its words `ws` (nested objects first):
 /// its value, `dest` when given.
 fn build(f: &mut MirFunc, lay: &Lay, ws: &[ValueId], dest: Option<ValueId>, out: &mut Vec<MirInst>) -> ValueId {
     let mut elems = Vec::with_capacity(lay.slots.len());
@@ -1060,8 +1716,28 @@ fn build(f: &mut MirFunc, lay: &Lay, ws: &[ValueId], dest: Option<ValueId>, out:
         }
     }
     let d = dest.unwrap_or_else(|| new_value(f, MirTy::HeapRef));
+    if let MirAllocKind::Object { .. } = lay.kind {
+        // An instance is made empty, then its fields are stored.
+        let fresh = new_value(f, MirTy::HeapRef);
+        out.push(MirInst::Alloc { dest: fresh, kind: lay.kind, elems: Vec::new(), kinds: lay.kinds });
+        out.push(MirInst::GcBarrier { dest: d, kind: MirGcKind::Safepoint, object: fresh });
+        for (k, &value) in elems.iter().enumerate() {
+            let stored = new_value(f, f.ty(value));
+            let scalar = common::packed_word_kind(lay.kinds, k) == common::WORD_SCALAR;
+            out.push(MirInst::HeapFieldStore { dest: stored, object: d, value, index: k as u32, scalar, owned: None });
+        }
+        return d;
+    }
     out.push(MirInst::Alloc { dest: d, kind: lay.kind, elems, kinds: lay.kinds });
     d
+}
+
+/// Words `at..` of `lay`'s field `slot`: how many, from where.
+fn slot_words(lay: &Lay, slot: usize) -> std::ops::Range<usize> {
+    match &lay.slots[slot] {
+        Slot::Leaf(at) => *at..*at + 1,
+        Slot::Nested { at, lay } => *at..*at + lay.words.len(),
+    }
 }
 
 /// The two ways a body runs: as itself (its parameters and result are
@@ -1072,6 +1748,8 @@ const TWIN: usize = 1;
 struct Program<'a> {
     bodies: &'a [NativeBody],
     info: Vec<Body>,
+    /// The classes taken apart ([`MirFunc::value_objects`]).
+    values: BTreeMap<u32, ValueClass>,
     /// Each node's class's words, by body and node (`None`: never words).
     lay: Vec<Vec<Option<Rc<Lay>>>>,
     param_lay: Vec<Vec<Option<Rc<Lay>>>>,
@@ -1086,7 +1764,18 @@ struct Program<'a> {
 impl<'a> Program<'a> {
     fn new(bodies: &'a [NativeBody]) -> Self {
         let by_label: HashMap<Label, usize> = bodies.iter().enumerate().filter_map(|(i, b)| Some((b.entry?, i))).collect();
-        let info: Vec<Body> = bodies.iter().map(|b| read_body(&b.name, &b.mir, &by_label)).collect();
+        let mut values: BTreeMap<u32, ValueClass> = BTreeMap::new();
+        for (&id, c) in bodies.iter().flat_map(|b| &b.mir.value_objects) {
+            let v = values.entry(id).or_default();
+            v.packs |= c.packs;
+            v.drops |= c.drops;
+            v.borrows |= c.borrows;
+        }
+        // Two fields that may each owe a `drop` run them in the object's
+        // order.
+        values.retain(|_, v| v.drops.count_ones() <= 1);
+        let writes = param_writes(bodies, &by_label);
+        let info: Vec<Body> = bodies.iter().enumerate().map(|(bi, b)| read_body(bi, &b.name, &b.mir, &by_label, &values, &writes)).collect();
         // Shapes: unify every edge words could cross, and each fresh
         // tuple's items with what they are made of.
         let mut cls = Classes { parent: Vec::new(), data: Vec::new(), index: HashMap::default() };
@@ -1116,14 +1805,14 @@ impl<'a> Program<'a> {
                             cls.union(k, Key::Ret(t));
                         }
                     }
-                    Src::Alloc { items, kind, kinds } => {
+                    Src::Alloc { items, kind, kinds, .. } => {
                         let slots = items
                             .iter()
                             .enumerate()
-                            .map(|(s, e)| {
+                            .map(|(s, (e, inner))| {
                                 let word = common::packed_word_kind(*kinds, s);
-                                let c = match b.member.get(e) {
-                                    Some(&m) => cls.id(Key::Node(bi, m)),
+                                let c = match *inner {
+                                    Some(m) => cls.id(Key::Node(bi, m)),
                                     None => cls.fresh(Class { fixed: true, ..Class::default() }),
                                 };
                                 (c, item_ty(f.ty(*e), word), word)
@@ -1156,7 +1845,7 @@ impl<'a> Program<'a> {
                             }
                         }
                         Use::Ret => cls.union(k, Key::Ret(bi)),
-                        Use::Phi(p) => cls.union(k, Key::Node(bi, p)),
+                        Use::Phi(p) | Use::Next(p) => cls.union(k, Key::Node(bi, p)),
                         _ => {}
                     }
                 }
@@ -1180,8 +1869,30 @@ impl<'a> Program<'a> {
                 }
             }
         }
+        // A stored field is what was stored, once its object's is known.
+        let mut sets: Vec<(usize, usize)> = info.iter().enumerate().flat_map(|(bi, b)| b.nodes.iter().enumerate().filter(|(_, n)| matches!(n.src, Src::Set { .. })).map(move |(n, _)| (bi, n))).collect();
         loop {
-            let before = pending.len();
+            let before = pending.len() + sets.len();
+            sets.retain(|&(bi, n)| {
+                let Src::Set { slot, value, inner, .. } = info[bi].nodes[n].src else { return false };
+                let c = cls.of(Key::Node(bi, n));
+                let Some(&(s, ty, kind)) = cls.data[c].tuple.as_ref().and_then(|t| t.slots.get(slot)) else { return true };
+                match join_word(ty, item_ty(bodies[bi].mir.ty(value), kind)) {
+                    Some(j) => cls.data[c].tuple.as_mut().expect("an object's fields").slots[slot].1 = j,
+                    None => cls.data[c].bad = true,
+                }
+                match inner {
+                    Some(m) => {
+                        let m = cls.id(Key::Node(bi, m));
+                        cls.unify(m, s);
+                    }
+                    None => {
+                        let s = cls.find(s);
+                        cls.data[s].fixed = true;
+                    }
+                }
+                false
+            });
             pending.retain(|&(bi, n, parent, slot, tag)| {
                 let p = cls.of(Key::Node(bi, parent));
                 if cls.data[p].tuple.is_none() && cls.data[p].variants.is_empty() {
@@ -1203,15 +1914,26 @@ impl<'a> Program<'a> {
                 }
                 false
             });
-            if pending.len() == before {
+            if pending.len() + sets.len() == before {
                 break;
             }
         }
-        // What stays an object is never nested in another's words.
+        // What stays an object is never nested in another's words, and what a
+        // view borrows is its owner's.
+        for c in 0..cls.data.len() {
+            if let Some(Tuple { slots, kind: MirAllocKind::Object { type_id, .. } }) = &cls.data[c].tuple
+                && values.get(type_id).is_some_and(|v| v.borrows)
+            {
+                for (s, ..) in slots.clone() {
+                    let s = cls.find(s);
+                    cls.data[s].fixed = true;
+                }
+            }
+        }
         for (bi, b) in info.iter().enumerate() {
             for (n, node) in b.nodes.iter().enumerate() {
                 let c = cls.of(Key::Node(bi, n));
-                if node.other || matches!(node.src, Src::Opaque) {
+                if node.other || matches!(node.src, Src::Opaque | Src::Unknown) {
                     cls.data[c].fixed = true;
                 }
                 for u in &node.uses {
@@ -1247,15 +1969,74 @@ impl<'a> Program<'a> {
             );
             ret_lay.push(if b.wide_ret { lay_of(Key::Ret(bi), &mut cls) } else { None });
         }
-        let param_w = param_lay.iter().map(|p| p.iter().map(Option::is_some).collect()).collect();
+        // A callee that lets go of a field that may owe a `drop` keeps the
+        // object: its caller would hold the word to the end of the call.
+        let kept = |l: &Lay, w: Writes| matches!(l.kind, MirAllocKind::Object { type_id, .. } if values.get(&type_id).is_none_or(|c| c.drops & w.stored != 0));
+        let param_w = param_lay.iter().zip(&info).map(|(p, b)| p.iter().zip(&b.writes).map(|(l, &w)| l.as_ref().is_some_and(|l| !kept(l, w))).collect()).collect();
         let ret_w = ret_lay.iter().map(Option::is_some).collect();
         let viable = [0, 1].map(|_| lay.iter().map(|w| w.iter().map(Option::is_some).collect()).collect());
         let switch = [0, 1].map(|_| info.iter().map(|b| vec![true; b.calls.len()]).collect());
-        Program { bodies, info, lay, param_lay, ret_lay, param_w, ret_w, viable, switch }
+        Program { bodies, info, values, lay, param_lay, ret_lay, param_w, ret_w, viable, switch }
     }
 
     fn has_twin(&self, t: usize) -> bool {
         self.ret_w[t] || self.param_w[t].iter().any(|&w| w)
+    }
+
+    /// The words body `t`'s twin gives back past its result, those it wrote
+    /// of its parameters': the parameter and the index in its words.
+    fn outs(&self, t: usize) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (j, w) in self.info[t].writes.iter().enumerate() {
+            if w.any != 0
+                && self.param_w[t][j]
+                && let Some(l) = &self.param_lay[t][j]
+            {
+                for slot in (0..l.slots.len()).filter(|&s| w.any & ValueClass::bit(s) != 0) {
+                    out.extend(slot_words(l, slot).map(|k| (j, k)));
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether body `b`'s twin can give back what it writes of parameter
+    /// `j`: every `return` has a result word before those, there is room
+    /// for them, and no tail call hands the frame on before they are given
+    /// (unless it is the twin's own, passing the same parameters on).
+    fn give_ok(&self, b: usize) -> bool {
+        let outs = self.outs(b);
+        if outs.is_empty() {
+            return true;
+        }
+        let f = &self.bodies[b].mir;
+        let result = if self.ret_w[b] { self.ret_lay[b].as_ref().map_or(0, |l| l.words.len()) } else { ret_words(f) };
+        let given = self.info[b].rets.iter().all(|&(bi, _)| matches!(f.blocks[bi].term, Some(Terminator::Return { lo: Some(_), .. })));
+        result > 0
+            && result + outs.len() <= MAX_WORDS
+            && given
+            && self.info[b].calls.iter().enumerate().all(|(c, call)| !call.tail || self.switch[TWIN][b][c] && call.callee == Some(b) && self.passes_on(b, c))
+    }
+
+    /// Tail call `c` of body `b`'s twin to itself gives back the words the
+    /// twin does, in the same places.
+    fn passes_on(&self, b: usize, c: usize) -> bool {
+        let body = &self.info[b];
+        let Some((_, gives)) = body.gives.iter().find(|(bi, _)| *bi == body.calls[c].block) else { return false };
+        gives.iter().all(|&(j, n)| !self.param_w[b][j] || body.outs.get(&(c, j)) == Some(&n))
+    }
+
+    /// Whether a copy of an object of `lay` can mark what its words name
+    /// shared, as the runtime's copy does.
+    fn can_share(&self, lay: &Lay) -> bool {
+        let packs = match lay.kind {
+            MirAllocKind::Object { type_id, .. } => self.values.get(&type_id).map_or(u32::MAX, |c| c.packs),
+            _ => u32::MAX,
+        };
+        lay.slots.iter().enumerate().all(|(k, s)| match s {
+            Slot::Leaf(at) => lay.words[*at] != MirTy::MaybeObj && (!lay.words[*at].is_heap_word() || packs & ValueClass::bit(k) == 0),
+            Slot::Nested { lay, .. } => self.can_share(lay),
+        })
     }
 
     /// Item `slot` of node `n` of body `b` is a tuple nested in its words.
@@ -1279,24 +2060,36 @@ impl<'a> Program<'a> {
         let body = &self.info[b];
         let f = &self.bodies[b].mir;
         let viable = |m: usize| self.viable[ctx][b][m];
-        let slot_ok = |s: &Slot, e: &ValueId| match s {
+        let slot_ok = |s: &Slot, (e, inner): &(ValueId, Option<usize>)| match s {
             Slot::Leaf(at) => fits(lay.words[*at], f.ty(*e)),
-            Slot::Nested { .. } => body.member.get(e).is_some_and(|&m| viable(m)),
+            Slot::Nested { .. } => inner.is_some_and(viable),
         };
         let src = match node.src {
-            Src::Alloc { ref items, kind, .. } if kind != MirAllocKind::TUPLE => match (kind, lay.variants.as_ref()) {
+            Src::Alloc { ref items, kind, .. } if kind != MirAllocKind::TUPLE && !matches!(kind, MirAllocKind::Object { .. }) => match (kind, lay.variants.as_ref()) {
                 (MirAllocKind::Enum { tag }, Some(vs)) => vs.get(&tag).is_some_and(|slots| slots.len() == items.len() && slots.iter().zip(items).all(|(s, e)| slot_ok(s, e))),
                 _ => false,
             },
-            Src::Alloc { ref items, .. } => lay.variants.is_none() && lay.slots.iter().zip(items).all(|(s, e)| slot_ok(s, e)),
+            Src::Alloc { ref items, .. } => lay.variants.is_none() && lay.slots.len() == items.len() && lay.slots.iter().zip(items).all(|(s, e)| slot_ok(s, e)),
             Src::Param(j) => ctx == TWIN && self.param_w[b][j],
             Src::Call(c) => self.switch[ctx][b][c] && body.calls[c].callee.is_some_and(|t| self.ret_w[t]),
-            Src::Phi(ref args) => args.iter().all(|(_, a)| body.member.get(a).is_some_and(|&m| viable(m))),
+            Src::Phi(ref args) => args.iter().all(|&(_, m)| viable(m)),
+            Src::Set { parent, slot, value, inner, .. } => viable(parent) && lay.variants.is_none() && lay.slots.get(slot).is_some_and(|s| slot_ok(s, &(value, inner))),
+            Src::Renew { parent, slot, .. } => {
+                viable(parent)
+                    && lay.variants.is_none()
+                    && match lay.slots.get(slot) {
+                        Some(Slot::Leaf(at)) => lay.words[*at].is_heap_word(),
+                        Some(Slot::Nested { .. }) => true,
+                        None => false,
+                    }
+            }
+            Src::Out { parent, call, j } => viable(parent) && self.switch[ctx][b][call] && body.calls[call].callee.is_some_and(|t| self.param_w[t].get(j) == Some(&true)),
+            Src::Copy { parent, share, .. } => viable(parent) && lay.variants.is_none() && !lay.niche && lay.res.is_none() && (!share || self.can_share(lay)),
             Src::Item { parent, slot } => viable(parent) && self.nested(b, parent, slot),
             Src::None => lay.niche,
             Src::Err { payload } => lay.res.is_some_and(|at| union_word(lay.words[at], f.ty(payload)) == Some(lay.words[at])),
             Src::VItem { parent, ref tag, slot } => viable(parent) && self.vnested(b, parent, tag, slot),
-            Src::ErrOf { .. } | Src::Opaque => false,
+            Src::ErrOf { .. } | Src::Opaque | Src::Unknown => false,
         };
         // An item `slot` read into `dest`.
         let item = |slot: usize, dest: ValueId| match lay.slots.get(slot) {
@@ -1322,7 +2115,8 @@ impl<'a> Program<'a> {
             Use::ErrIn { .. } => false,
             Use::Arg { call, j } => self.switch[ctx][b][call] && body.calls[call].callee.is_some_and(|t| self.param_w[t].get(j) == Some(&true)),
             Use::Ret => ctx == TWIN && self.ret_w[b],
-            Use::Phi(p) => viable(p),
+            Use::Phi(p) | Use::Next(p) => viable(p),
+            Use::Give => ctx == TWIN,
             Use::Within { parent, slot } => viable(parent) && self.nested(b, parent, slot),
             Use::VWithin { parent, tag, slot } => viable(parent) && self.vnested(b, parent, &VTag::Is(tag), slot),
             Use::Drop { .. } => true,
@@ -1343,13 +2137,21 @@ impl<'a> Program<'a> {
             if !w {
                 continue;
             }
-            let Some(&n) = call.args.get(j).and_then(|a| body.member.get(a)) else { return false };
+            let Some(&Some(n)) = call.nodes.get(j) else { return false };
             if !self.viable[ctx][b][n] {
                 return false;
             }
             gain = true;
         }
         if call.args.len() != self.param_w[t].len() {
+            return false;
+        }
+        // Written words come back after the result, so a tail call stays one
+        // only in the twin itself.
+        if call.tail && !self.outs(t).is_empty() && !(ctx == TWIN && t == b && self.passes_on(b, c)) {
+            return false;
+        }
+        if !self.ret_w[t] && call.words != ret_words(&self.bodies[t].mir) && !self.outs(t).is_empty() {
             return false;
         }
         if self.ret_w[t] {
@@ -1409,6 +2211,12 @@ impl<'a> Program<'a> {
                 }
                 if self.ret_w[b] && !self.ret_ok(b) {
                     self.ret_w[b] = false;
+                    changed = true;
+                }
+                // One written parameter less at a time.
+                while !self.give_ok(b) {
+                    let (j, _) = *self.outs(b).last().expect("a written word");
+                    self.param_w[b][j] = false;
                     changed = true;
                 }
             }
@@ -1500,6 +2308,15 @@ impl<'a> Program<'a> {
                 call_words.insert(c, ws);
             }
         }
+        // The words those calls wrote of their arguments, by call and place.
+        let mut out_words: HashMap<usize, Vec<((usize, usize), ValueId)>> = HashMap::default();
+        for (c, call) in info.calls.iter().enumerate() {
+            if self.switch[ctx][b][c] {
+                let t = call.callee.expect("a switched call's callee");
+                let ws = self.outs(t).into_iter().map(|(j, k)| ((j, k), new_value(&mut f, self.param_lay[t][j].as_ref().expect("a parameter's words").words[k]))).collect();
+                out_words.insert(c, ws);
+            }
+        }
         // A dissolved φ's words are φs of its incoming nodes' words; a
         // `None`'s are zeros and a `false` flag.
         for (n, node) in info.nodes.iter().enumerate() {
@@ -1514,9 +2331,7 @@ impl<'a> Program<'a> {
                 Src::None => {
                     let mut ws = Vec::new();
                     for &t in &lay(n).words {
-                        let z = new_value(&mut f, t);
-                        at.entry(node.members[0]).or_default().push(MirInst::Const { dest: z, c: zero(t) });
-                        ws.push(z);
+                        ws.push(zero(&mut f, t, at.entry(node.members[0]).or_default()));
                     }
                     node_words.insert(n, ws);
                 }
@@ -1531,9 +2346,7 @@ impl<'a> Program<'a> {
                         if k == share {
                             ws.push(as_word(&mut f, payload, t, &mut out));
                         } else {
-                            let z = new_value(&mut f, t);
-                            out.push(MirInst::Const { dest: z, c: zero(t) });
-                            ws.push(z);
+                            ws.push(zero(&mut f, t, &mut out));
                         }
                     }
                     at.entry(node.members[0]).or_default().extend(out);
@@ -1554,15 +2367,15 @@ impl<'a> Program<'a> {
                 let ws = match &node.src {
                     // A variant: its payload's words where it puts them,
                     // zeros in the rest, its tag last.
-                    Src::Alloc { items, kind: MirAllocKind::Enum { tag }, .. } if l.variants.is_some() => {
+                    Src::Alloc { items, kind: MirAllocKind::Enum { tag }, anchor, .. } if l.variants.is_some() => {
                         let slots = &l.variants.as_ref().expect("an enum's variants")[tag];
                         let mut out = Vec::new();
                         let mut ws: Vec<Option<ValueId>> = vec![None; l.words.len()];
                         let mut ready = true;
-                        for (s, e) in slots.iter().zip(items) {
+                        for (s, (e, m)) in slots.iter().zip(items) {
                             match s {
                                 Slot::Leaf(k) => ws[*k] = Some(as_word(&mut f, *e, l.words[*k], &mut out)),
-                                Slot::Nested { at: off, .. } => match node_words.get(&info.member[e]) {
+                                Slot::Nested { at: off, .. } => match m.and_then(|m| node_words.get(&m)) {
                                     Some(inner) => {
                                         for (k, &w) in inner.iter().enumerate() {
                                             ws[off + k] = Some(w);
@@ -1581,26 +2394,77 @@ impl<'a> Program<'a> {
                             .enumerate()
                             .map(|(k, w)| match w {
                                 Some(w) => w,
-                                None => {
-                                    let t = l.words[k];
-                                    let z = new_value(&mut f, t);
-                                    let c = if k == last { MirConst::I64(i64::from(*tag)) } else { zero(t) };
-                                    out.push(MirInst::Const { dest: z, c });
+                                None if k == last => {
+                                    let z = new_value(&mut f, MirTy::I64);
+                                    out.push(MirInst::Const { dest: z, c: MirConst::I64(i64::from(*tag)) });
                                     z
                                 }
+                                None => zero(&mut f, l.words[k], &mut out),
                             })
                             .collect();
-                        at.entry(node.members[0]).or_default().extend(out);
+                        at.entry(*anchor).or_default().extend(out);
                         ws
                     }
-                    Src::Alloc { items, .. } => {
+                    // Field `slot`'s new word, the others as they were. The
+                    // old one is held to the store, as the object held it.
+                    Src::Set { parent, slot, value, inner, dest } => {
+                        let Some(mut ws) = node_words.get(parent).cloned() else { continue };
+                        let mut out = Vec::new();
+                        let r = slot_words(&l, *slot);
+                        let new = match &l.slots[*slot] {
+                            Slot::Leaf(k) => vec![as_word(&mut f, *value, l.words[*k], &mut out)],
+                            Slot::Nested { .. } => match inner.and_then(|m| node_words.get(&m)) {
+                                Some(inner) => inner.clone(),
+                                None => continue,
+                            },
+                        };
+                        for k in r.clone().filter(|&k| l.words[k].is_heap_word() || l.words[k] == MirTy::MaybeObj) {
+                            let t = new_value(&mut f, MirTy::Bool);
+                            out.push(MirInst::KeepAlive { dest: t, value: ws[k] });
+                        }
+                        ws.splice(r, new);
+                        at.entry(*dest).or_default().extend(out);
+                        ws
+                    }
+                    // A field's word made unique on its own; a nested
+                    // object's words are nobody else's.
+                    Src::Renew { parent, slot, dest } => {
+                        let Some(mut ws) = node_words.get(parent).cloned() else { continue };
+                        if let Slot::Leaf(k) = l.slots[*slot] {
+                            let out = at.entry(*dest).or_default();
+                            ws[k] = cow_word(&mut f, ws[k], true, out);
+                        }
+                        ws
+                    }
+                    Src::Out { parent, call, j } => {
+                        let Some(mut ws) = node_words.get(parent).cloned() else { continue };
+                        for &((oj, k), w) in &out_words[call] {
+                            if oj == *j {
+                                ws[k] = w;
+                            }
+                        }
+                        ws
+                    }
+                    // The copy's words are the source's, each with one more
+                    // name when the source goes on.
+                    Src::Copy { parent, dest, share } => {
+                        let Some(mut ws) = node_words.get(parent).cloned() else { continue };
+                        if *share {
+                            let out = at.entry(*dest).or_default();
+                            for k in (0..ws.len()).filter(|&k| l.words[k].is_heap_word()) {
+                                ws[k] = cow_word(&mut f, ws[k], false, out);
+                            }
+                        }
+                        ws
+                    }
+                    Src::Alloc { items, anchor, .. } => {
                         let mut ws = Vec::with_capacity(l.words.len());
                         let mut ready = true;
                         let mut casts = Vec::new();
-                        for (s, e) in l.slots.iter().zip(items) {
+                        for (s, (e, m)) in l.slots.iter().zip(items) {
                             match s {
                                 Slot::Leaf(k) => ws.push(as_word(&mut f, *e, l.words[*k], &mut casts)),
-                                Slot::Nested { .. } => match node_words.get(&info.member[e]) {
+                                Slot::Nested { .. } => match m.and_then(|m| node_words.get(&m)) {
                                     Some(inner) => ws.extend(inner.iter().copied()),
                                     None => ready = false,
                                 },
@@ -1609,7 +2473,7 @@ impl<'a> Program<'a> {
                         if !ready {
                             continue;
                         }
-                        at.entry(node.members[0]).or_default().extend(casts);
+                        at.entry(*anchor).or_default().extend(casts);
                         if l.niche || l.res.is_some() {
                             // `Some`'s (`Ok`'s) flag: where the tuple was
                             // made, or, read by nothing but a return, at the
@@ -1619,7 +2483,7 @@ impl<'a> Program<'a> {
                             let ret = info.rets.iter().find(|(_, r)| matches!(r, RetSite::Node(m) if *m == n)).map(|(bi, _)| *bi);
                             match ret.filter(|_| !node.uses.iter().any(|u| matches!(u, Use::Test | Use::ErrBit { .. } | Use::Match { .. }))) {
                                 Some(bi) => tail.entry(bi).or_default().push(flag),
-                                None => at.entry(node.members[0]).or_default().push(flag),
+                                None => at.entry(*anchor).or_default().push(flag),
                             }
                             ws.push(t);
                         }
@@ -1654,6 +2518,10 @@ impl<'a> Program<'a> {
                 continue;
             }
             gone.extend(node.members.iter().copied());
+            if let Src::Set { dest, .. } = node.src {
+                gone.insert(dest);
+            }
+            gone.extend(info.inits.get(&n).into_iter().flatten().copied());
             let l = lay(n);
             for u in &node.uses {
                 match *u {
@@ -1721,29 +2589,47 @@ impl<'a> Program<'a> {
                 }
             }
         }
+        // An `int` word here is a number (one that may name an object is a
+        // maybe-object word, [`item_ty`]), so nothing counts it.
+        let rebuilt = call_words.iter().filter_map(|(&c, ws)| Some((self.ret_lay[info.calls[c].callee?].clone()?, ws)));
+        for (l, ws) in node_words.iter().map(|(&n, ws)| (lay(n), ws)).chain(rebuilt) {
+            for (&w, &t) in ws.iter().zip(&l.words) {
+                if t == MirTy::I64 && f.ty(w) == MirTy::I64 {
+                    f.scalar_words.insert(w);
+                }
+            }
+        }
+        // The φs of written objects go at their blocks' starts.
+        let mut heads: HashMap<usize, Vec<MirInst>> = HashMap::default();
         for (n, node) in info.nodes.iter().enumerate() {
             if viable[n]
                 && let Src::Phi(args) = &node.src
             {
                 let tys = lay(n).words.clone();
                 let phis = (0..tys.len())
-                    .map(|k| MirInst::Phi { dest: node_words[&n][k], ty: tys[k], args: args.iter().map(|&(blk, a)| (blk, node_words[&info.member[&a]][k])).collect() })
+                    .map(|k| MirInst::Phi { dest: node_words[&n][k], ty: tys[k], args: args.iter().map(|&(blk, a)| (blk, node_words[&a][k])).collect() })
                     .collect::<Vec<_>>();
-                at.entry(node.members[0]).or_default().extend(phis);
+                match node.members.first() {
+                    Some(&d) => at.entry(d).or_default().extend(phis),
+                    None => {
+                        let (_, block) = *info.phis.iter().find(|(m, _)| *m == n).expect("a written object's φ");
+                        heads.entry(block).or_default().extend(phis);
+                    }
+                }
             }
         }
-        let flag_of = |v: ValueId| -> Option<ValueId> {
-            let n = *info.member.get(&v)?;
+        let flag_of = |test: ValueId| -> Option<ValueId> {
+            let n = *info.tests.get(&test)?;
             viable[n].then(|| *node_words[&n].last().expect("words"))
         };
         let mut moved = 0;
         let call_index: HashMap<ValueId, usize> = info.calls.iter().enumerate().map(|(c, call)| (call.dest, c)).collect();
         for bi in 0..f.blocks.len() {
             let insts = std::mem::take(&mut f.blocks[bi].insts);
-            let mut out = Vec::with_capacity(insts.len());
+            let mut out = heads.remove(&bi).unwrap_or_default();
             for mut inst in insts {
-                if let MirInst::Unary { op: MirUnaryOp::Not, src, .. } = &mut inst
-                    && let Some(flag) = flag_of(*src)
+                if let MirInst::Unary { op: MirUnaryOp::Not, dest, src } = &mut inst
+                    && let Some(flag) = flag_of(*dest)
                 {
                     *src = flag;
                 }
@@ -1756,7 +2642,7 @@ impl<'a> Program<'a> {
                     let mut out_args = Vec::new();
                     for (j, a) in args.iter().enumerate() {
                         if self.param_w[t][j] {
-                            out_args.extend(node_words[&info.member[a]].iter().copied());
+                            out_args.extend(node_words[&info.calls[c].nodes[j].expect("an argument's node")].iter().copied());
                         } else {
                             out_args.push(*a);
                         }
@@ -1770,8 +2656,8 @@ impl<'a> Program<'a> {
                     if let Some(ws) = call_words.get(&c) {
                         let old = *dest;
                         *dest = ws[0];
-                        *dest_hi = Some(ws[1]);
-                        *dest_more = ws[2..].to_vec();
+                        *dest_hi = ws.get(1).copied();
+                        *dest_more = ws.get(2..).unwrap_or_default().to_vec();
                         if old != ws[0]
                             && let Some(loc) = f.value_locs.get(&old).copied()
                         {
@@ -1785,6 +2671,18 @@ impl<'a> Program<'a> {
                             let l = self.ret_lay[t].clone().expect("a result's words");
                             build(&mut f, &l, ws, Some(old), &mut rebuild);
                         }
+                    }
+                    // What it wrote of its arguments' words, after its result.
+                    let outs = &out_words[&c];
+                    if !outs.is_empty() {
+                        for &(_, w) in outs {
+                            if dest_hi.is_none() {
+                                *dest_hi = Some(w);
+                            } else {
+                                dest_more.push(w);
+                            }
+                        }
+                        f.pure_calls.remove(dest);
                     }
                     moved += 1;
                 }
@@ -1806,19 +2704,39 @@ impl<'a> Program<'a> {
                     RetSite::Node(n) => node_words[&n].clone(),
                     RetSite::None => tys
                         .iter()
-                        .map(|&ty| {
-                            let z = new_value(&mut f, ty);
-                            tail.entry(bi).or_default().push(MirInst::Const { dest: z, c: zero(ty) });
-                            z
-                        })
+                        .map(|&ty| zero(&mut f, ty, tail.entry(bi).or_default()))
                         .collect(),
                     RetSite::Other => unreachable!("a twin returns words from every return"),
                 };
-                f.blocks[bi].term = Some(Terminator::Return { lo: Some(ws[0]), hi: Some(ws[1]), more: ws[2..].to_vec() });
+                f.blocks[bi].term = Some(Terminator::Return { lo: Some(ws[0]), hi: ws.get(1).copied(), more: ws.get(2..).unwrap_or_default().to_vec() });
             }
             f.ret_ty = Some(tys[0]);
-            f.ret_hi_ty = Some(tys[1]);
-            f.ret_more_tys = tys[2..].to_vec();
+            f.ret_hi_ty = tys.get(1).copied();
+            f.ret_more_tys = tys.get(2..).unwrap_or_default().to_vec();
+            f.ret_layout = if tys.len() > 1 { crate::layout::MirLayout::TwoSlot } else { crate::layout::MirLayout::Word };
+        }
+        // Then what the twin wrote of its parameters' words.
+        let outs = if ctx == TWIN { self.outs(b) } else { Vec::new() };
+        if !outs.is_empty() {
+            for (bi, gives) in &info.gives {
+                let ws: Vec<ValueId> = outs.iter().map(|&(j, k)| node_words[&gives.iter().find(|(g, _)| *g == j).expect("a written parameter").1][k]).collect();
+                let Some(Terminator::Return { hi, more, .. }) = &mut f.blocks[*bi].term else { unreachable!("a return") };
+                for w in ws {
+                    if hi.is_none() {
+                        *hi = Some(w);
+                    } else {
+                        more.push(w);
+                    }
+                }
+            }
+            for &(j, k) in &outs {
+                let ty = self.param_lay[b][j].as_ref().expect("a parameter's words").words[k];
+                if f.ret_hi_ty.is_none() {
+                    f.ret_hi_ty = Some(ty);
+                } else {
+                    f.ret_more_tys.push(ty);
+                }
+            }
             f.ret_layout = crate::layout::MirLayout::TwoSlot;
         }
         for (bi, consts) in tail {
@@ -1865,11 +2783,98 @@ pub fn wide_call_twins(bodies: &mut Vec<NativeBody>) -> usize {
         twins.push(NativeBody { name, entry: Some(twin_of[&t]), mir: f });
     }
     drop(prog);
+    for (_, f) in &rewritten {
+        super::specialize::check_after(f, "wide_call_twins");
+    }
     for (b, f) in rewritten {
         bodies[b].mir = f;
     }
+    let labels: HashSet<Label> = twins.iter().filter_map(|t| t.entry).collect();
     bodies.extend(twins);
+    drop_unread_words(bodies, &labels);
+    for b in bodies.iter().filter(|b| b.entry.is_some_and(|l| labels.contains(&l))) {
+        super::specialize::check_after(&b.mir, "wide_call_twins");
+    }
     moved
+}
+
+/// Drop the parameters of the bodies at `twins` that nothing reads, and
+/// the arguments for them: a field the function does not name, or only
+/// hands on to a call that does not either. Only direct calls reach those
+/// bodies.
+fn drop_unread_words(bodies: &mut [NativeBody], twins: &HashSet<Label>) {
+    let at: HashMap<Label, usize> = bodies.iter().enumerate().filter_map(|(i, b)| Some((b.entry.filter(|l| twins.contains(l))?, i))).collect();
+    // Each parameter: read, or handed on as `(twin, parameter)`.
+    let mut read: HashSet<(usize, usize)> = HashSet::default();
+    let mut handed: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::default();
+    let mut work = Vec::new();
+    for (&label, &b) in &at {
+        let f = &bodies[b].mir;
+        debug_assert_eq!(f.name, bodies[b].name, "{label:?}");
+        let index: HashMap<ValueId, usize> = f.params.iter().enumerate().map(|(j, &p)| (p, j)).collect();
+        let mut hit = |v: ValueId, work: &mut Vec<(usize, usize)>| {
+            if let Some(&j) = index.get(&v)
+                && read.insert((b, j))
+            {
+                work.push((b, j));
+            }
+        };
+        for block in &f.blocks {
+            for i in &block.insts {
+                match i {
+                    MirInst::Call { target, args, .. } if at.contains_key(target) => {
+                        for (k, a) in args.iter().enumerate() {
+                            if let Some(&j) = index.get(a) {
+                                handed.entry((at[target], k)).or_default().push((b, j));
+                            }
+                        }
+                    }
+                    _ => i.operands().into_iter().for_each(|v| hit(v, &mut work)),
+                }
+            }
+            block.term.iter().flat_map(|t| t.uses()).for_each(|v| hit(v, &mut work));
+        }
+    }
+    while let Some(p) = work.pop() {
+        for &q in handed.get(&p).into_iter().flatten() {
+            if read.insert(q) {
+                work.push(q);
+            }
+        }
+    }
+    let unread: HashMap<Label, Vec<bool>> = at
+        .iter()
+        .map(|(&l, &b)| (l, (0..bodies[b].mir.params.len()).map(|j| !read.contains(&(b, j))).collect::<Vec<_>>()))
+        .filter(|(_, u)| u.contains(&true))
+        .collect();
+    if unread.is_empty() {
+        return;
+    }
+    for b in bodies.iter_mut() {
+        let mut less = false;
+        for i in b.mir.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+            if let MirInst::Call { target, args, .. } = i
+                && let Some(u) = unread.get(target)
+            {
+                let mut k = 0;
+                args.retain(|_| {
+                    k += 1;
+                    !u[k - 1]
+                });
+                less = true;
+            }
+        }
+        if let Some(u) = b.entry.and_then(|l| unread.get(&l)) {
+            let mut k = 0;
+            b.mir.params.retain(|_| {
+                k += 1;
+                !u[k - 1]
+            });
+        }
+        if less {
+            dce(&mut b.mir);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2033,6 +3038,50 @@ mod tests {
         assert_eq!(allocs(&bodies[1].mir), 0);
     }
 
+    /// An instance of value class 7 with `fields` in it, stored as `new` does.
+    fn instance(b: &mut MirBuilder, fields: &[ValueId]) -> ValueId {
+        b.mark_value_object(7, ValueClass::default());
+        let kind = MirAllocKind::Object { type_id: 7, nfields: fields.len() as u32 };
+        let o = b.ins_alloc_kinds(kind, Vec::new(), kinds(&vec![common::WORD_SCALAR; fields.len()])).unwrap();
+        let o = b.ins_gc_barrier(MirGcKind::Safepoint, o).unwrap();
+        for (i, &v) in fields.iter().enumerate() {
+            b.ins_field_store(o, v, i as u32, true).unwrap();
+        }
+        o
+    }
+
+    #[test]
+    fn a_written_instance_goes_as_its_words_and_comes_back() {
+        // bump(c) { c.0 = c.0 + c.1; return 0 }
+        // main(a) { c = new C(a, a, a); bump(c); return c.0 + c.2 }
+        let mut b = MirBuilder::new("bump");
+        let c = b.add_param(MirTy::HeapRef).unwrap();
+        let x = b.ins_product_load(c, 0, MirTy::I64).unwrap();
+        let y = b.ins_product_load(c, 1, MirTy::I64).unwrap();
+        let s = b.ins_binop(MirBinOp::Add, x, y).unwrap();
+        b.ins_field_store(c, s, 0, true).unwrap();
+        let z = b.ins_const(MirConst::I64(0)).unwrap();
+        b.set_ret_ty(MirTy::I64);
+        b.ret(Some(z)).unwrap();
+        let bump = NativeBody { name: "bump".into(), entry: Some(Label(1)), mir: b.finish().unwrap() };
+        let mut m = MirBuilder::new("main");
+        let a = m.add_param(MirTy::I64).unwrap();
+        let c = instance(&mut m, &[a, a, a]);
+        let _ = m.ins_call(Label(1), vec![c], &word_abi(1, MirTy::I64)).unwrap();
+        let x = m.ins_product_load(c, 0, MirTy::I64).unwrap();
+        let y = m.ins_product_load(c, 2, MirTy::I64).unwrap();
+        let r = m.ins_binop(MirBinOp::Add, x, y).unwrap();
+        let mut bodies = vec![bump, main_of(m, r)];
+        assert_eq!(wide_call_twins(&mut bodies), 1);
+        assert_eq!(allocs(&bodies[1].mir), 0);
+        // Two words in, not the field it never reads; one written word out.
+        let twin = bodies.iter().find(|b| b.name == "bump$words").unwrap();
+        assert_eq!(twin.mir.params.len(), 2);
+        assert_eq!(ret_words(&twin.mir), 2);
+        twin.mir.verify().unwrap();
+        bodies[1].mir.verify().unwrap();
+    }
+
     #[test]
     fn an_option_argument_goes_as_its_words_and_a_flag() {
         // first(o) = o.0 (read past a `Some` test), called with a `Some`
@@ -2057,7 +3106,8 @@ mod tests {
         let r = m.ins_binop(crate::mir::MirBinOp::Add, r1, r2).unwrap();
         let mut bodies = vec![first, main_of(m, r)];
         assert_eq!(wide_call_twins(&mut bodies), 2);
-        assert_eq!(params_of(&bodies, "first$words"), 4);
+        // The one word it reads: not the others, nor a flag nothing tests.
+        assert_eq!(params_of(&bodies, "first$words"), 1);
         assert_eq!(allocs(&bodies[1].mir), 0);
     }
 
@@ -2093,8 +3143,9 @@ mod tests {
         let r = m.ins_binop(MirBinOp::Add, r1, r2).unwrap();
         let mut bodies = vec![first, main_of(m, r)];
         assert_eq!(wide_call_twins(&mut bodies), 2);
-        // Three `Ok` words, one shared with the `Err` payload, and a tag.
-        assert_eq!(params_of(&bodies, "first$words"), 4);
+        // The `Ok` word it reads, which the `Err` payload shares, and the
+        // tag; the `Ok`'s two others are not passed.
+        assert_eq!(params_of(&bodies, "first$words"), 2);
         assert_eq!(allocs(&bodies[1].mir), 0);
         let twin = bodies.iter().find(|b| b.name == "first$words").unwrap();
         twin.mir.verify().unwrap();
