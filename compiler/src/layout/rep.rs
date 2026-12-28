@@ -610,6 +610,15 @@ pub fn word_kind(checker: &Checker, ty: &Ty) -> u8 {
             .is_some_and(|b| matches!(strip_readonly(&b), Ty::Con(n) if n == crate::typechecking::ty::STRING));
         return if string { common::WORD_POINTER } else { common::WORD_SCALAR };
     }
+    // A C pointer (`ptr`, `ptr<T>`) or C function pointer is a plain
+    // address word, never an object of ours (#3706).
+    if let Ty::Con(n) = ty
+        && ((n == "ptr" && !checker.is_class(n) && checker.enum_variants(n).is_none())
+            || n.starts_with(crate::typechecking::ty::PTR_TO_PREFIX)
+            || n.starts_with(crate::typechecking::ty::EXTERN_FN_PREFIX))
+    {
+        return common::WORD_SCALAR;
+    }
     if niche_heap_only(checker, ty) || value_layout(checker, ty) != ValueLayout::Boxed {
         return common::WORD_POINTER;
     }
