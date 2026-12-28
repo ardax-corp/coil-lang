@@ -30,13 +30,14 @@ impl Item {
 ";
 
 #[test]
-fn let_copy_suggests_a_let_borrow() {
+fn a_write_to_an_unused_copy_suggests_a_let_borrow() {
     let src = format!("{ITEM}
 fn main() {{
     let a = new Item(1);
     let b = a;
     b.n = 2;
-    if a.n + b.n != 3 {{
+    b.bump();
+    if a.n != 1 {{
         panic \"copy\";
     }}
 }}
@@ -44,7 +45,82 @@ fn main() {{
     let notes = cow_notes(&src);
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert_eq!(notes[0].0, ErrorCode::CowCopy);
+    assert!(notes[0].1.contains("this write is lost: it changes `b`, a copy of `a`"), "{notes:?}");
     assert!(notes[0].2.contains("`let b = mut a`"), "{notes:?}");
+}
+
+// A copy that is used once it is changed was made on purpose.
+#[test]
+fn a_copy_used_after_the_write_does_not_warn() {
+    for then in ["if a.n + b.n != 3 { panic \"copy\"; }", "return b;", "let f = fn () use (b) { b.n }; let _ = f();", "let v = [b]; let _ = v.len() + a.n;"] {
+        let src = format!("{ITEM}
+fn changed(Item a) -> Item {{
+    let b = a;
+    b.n = 2;
+    {then}
+    return a;
+}}
+
+fn main() {{
+    let a = new Item(1);
+    let _ = changed(a).n + a.n;
+}}
+");
+        let notes = cow_notes(&src);
+        assert!(notes.is_empty(), "{then}: {notes:?}");
+    }
+}
+
+// A loop reads what its last round wrote, but only to write it again.
+#[test]
+fn a_copy_read_only_to_be_written_warns() {
+    let looped = |body: &str| {
+        cow_notes(&format!("
+fn fill(Vec<int> v, int n) -> int {{
+    let o = v;
+    let t = 0;
+    for i in 0..n {{
+        {body}
+    }}
+    return t + v.len();
+}}
+
+fn main() {{
+    let v: Vec<int> = [1, 2];
+    let _ = fill(v, 2) + v[0];
+}}
+"))
+    };
+    assert_eq!(looped("o[i] = o[i] + 1;").len(), 1);
+    assert_eq!(looped("o[i] += 1;").len(), 1);
+    assert!(looped("o[i] += 1; t += o[i];").is_empty());
+}
+
+// A write through a trait may reach a `shared class`.
+#[test]
+fn a_write_through_a_trait_value_does_not_warn() {
+    let notes = cow_notes("
+trait Put<S> {
+    fn put(S s, int n) {}
+}
+shared class Sink {
+    pub n: int,
+}
+impl Put for Sink {
+    fn put(Sink s, int n) {
+        s.n += n;
+    }
+}
+fn main() {
+    let s = new Sink(1);
+    let p: Put = s;
+    p.put(2);
+    if s.n != 3 {
+        panic \"shared\";
+    }
+}
+");
+    assert!(notes.is_empty(), "{notes:?}");
 }
 
 // #2073: a `for` binding is borrowed with `for mut`, not `let … = mut`.

@@ -88,10 +88,17 @@ pub(crate) fn cow_ty(checker: &Checker, ty: Option<&Ty>) -> bool {
 }
 
 /// Whether `ty` is a bare type parameter: a write through it copies only
-/// in the instances where it stands for a class or array, so its E0141 /
-/// E0142 warnings would be guesses.
+/// in the instances where it stands for a class or array.
 fn open_param(checker: &Checker, ty: Option<&Ty>) -> bool {
     ty.is_some_and(|t| matches!(strip_readonly(&crate::typechecking::subst::apply_ty_prune(checker.subst(), t)), Ty::Var(_)))
+}
+
+/// Whether `ty` leaves open if a write through it copies: a type parameter,
+/// or a trait, whose value may be of a `shared class`. E0141 / E0142 there
+/// would be guesses.
+fn copies_unknown(checker: &Checker, ty: Option<&Ty>) -> bool {
+    open_param(checker, ty)
+        || ty.is_some_and(|t| matches!(strip_readonly(&crate::typechecking::subst::apply_ty_prune(checker.subst(), t)), Ty::Existential { .. }))
 }
 
 /// What a call does with each argument (bit `i` for argument `i`).
@@ -578,6 +585,60 @@ impl<'b> Facts<'b> {
             }
         }
         (start, end)
+    }
+
+    /// Whether the object local `l` names is used once `first`, a write
+    /// through it, ran: a read other than for another store into it
+    /// (`l[i] = l[i] + 1`), a write call whose result is used (`l.pop()`),
+    /// or a capture. A copy that is used afterwards was made on purpose; one
+    /// that is not loses what was written to it.
+    fn used_after(&self, l: LocalId, first: Write) -> bool {
+        let decl = self.bound.get(&l).map(|&(_, b)| b).or_else(|| self.inits.get(&l).and_then(|v| v.first()).copied());
+        // Loops that repeat the write on the same value of `l`.
+        let repeats: Vec<HirId> =
+            self.loops_around(first.at).into_iter().filter(|&lp| decl.is_none_or(|d| !self.contains(lp, d))).collect();
+        self.captured.contains(&l)
+            || self.reads.get(&l).into_iter().flatten().any(|&r| {
+                let repeated = repeats.iter().any(|&lp| self.contains(lp, r));
+                let mut writes = self.writes.iter().filter(|w| self.root_of(w.path) == Some(r)).peekable();
+                if writes.peek().is_some() {
+                    (repeated || self.order(r) >= self.order(first.at)) && writes.any(|w| self.value_used(w.at))
+                } else {
+                    // A read inside the write itself (`l.push(l.len())`) runs before it.
+                    (repeated || self.order(r) >= self.end[first.at.0 as usize]) && !self.feeds_store(l, r)
+                }
+            })
+    }
+
+    /// Whether `read` only makes a value stored into the object of `l`: no
+    /// call sees it.
+    fn feeds_store(&self, l: LocalId, read: HirId) -> bool {
+        let mut at = read;
+        while let Some(&p) = self.parent.get(&at) {
+            match &self.body.expr(p).kind {
+                HirKind::Assign { .. } => {
+                    return self.writes.iter().any(|w| w.at == p && self.root_of(w.path).is_some_and(|r| matches!(self.body.expr(r).kind, HirKind::Local(x) if x == l)));
+                }
+                HirKind::Field { .. } | HirKind::Index { .. } | HirKind::Bin { .. } | HirKind::Un { .. } | HirKind::Cast { .. } => at = p,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether the value of the write at `at` goes anywhere: a store has
+    /// none, a call's may be dropped as a statement or by `let _`.
+    fn value_used(&self, at: HirId) -> bool {
+        let e = self.body.expr(at);
+        if !matches!(e.kind, HirKind::Call { .. } | HirKind::Make { .. }) || e.ty.as_ref().is_some_and(crate::layout::rep::is_unit) {
+            return false;
+        }
+        match self.parent.get(&at).map(|p| &self.body.expr(*p).kind) {
+            Some(HirKind::Block { stmts, .. }) => !stmts.contains(&at),
+            Some(HirKind::Let { local, .. }) => !self.body.local(*local).name.starts_with('_') || self.reads.contains_key(local),
+            Some(_) => true,
+            None => false,
+        }
     }
 
     /// Whether `read` (of `l`) is the last read of a local nothing else
@@ -2010,9 +2071,10 @@ impl Plan {
         self.held = held;
     }
 
-    /// E0141 where a write copies an object a binding shares with its
-    /// source, E0142 where a method writes a temporary and the change is
-    /// dropped, E0143 where a closure assigns a `use (mut x)` capture.
+    /// E0141 where a write changes a copy that is not used afterwards
+    /// ([`Facts::used_after`]), so the change is lost, E0142 where a method
+    /// writes a temporary and the change is dropped, E0143 where a closure
+    /// assigns a `use (mut x)` capture.
     fn note_copies(&mut self, checker: &Checker, body: &HirBody, f: &Facts<'_>, copied_from: &HashMap<LocalId, HirId>) {
         // `mut` borrows the capture's object; the closure's own word is
         // still a copy, so assigning it never reaches the outer local.
@@ -2048,7 +2110,7 @@ impl Plan {
                 && matches!(body.expr(r).kind, HirKind::Call { .. })
                 && !fresh_ctor(body, r)
                 && cow_ty(checker, body.expr(r).ty.as_ref())
-                && !open_param(checker, body.expr(r).ty.as_ref())
+                && !copies_unknown(checker, body.expr(r).ty.as_ref())
             {
                 let HirKind::Field { name, .. } = &body.expr(*place).kind else { unreachable!() };
                 let span = body.expr(w.at).span;
@@ -2068,7 +2130,7 @@ impl Plan {
                 && !fresh_ctor(body, r)
                 && f.calls.get(&w.at).is_some_and(|u| u.opaque == 0)
                 && cow_ty(checker, body.expr(r).ty.as_ref())
-                && !open_param(checker, body.expr(r).ty.as_ref())
+                && !copies_unknown(checker, body.expr(r).ty.as_ref())
                 && f.parent.get(&w.at).is_some_and(|p| matches!(&body.expr(*p).kind, HirKind::Block { stmts, .. } if stmts.contains(&w.at)))
             {
                 let span = body.expr(w.at).span;
@@ -2082,7 +2144,8 @@ impl Plan {
             }
         }
         // A write through a copied capture copies it on every call: the
-        // closure's own object never changes.
+        // closure's own object never changes. A closure that goes on to use
+        // the copy meant to make one.
         let mut captured: HashMap<LocalId, Write> = HashMap::default();
         for &w in &f.writes {
             let Some(r) = f.root_of(w.path) else { continue };
@@ -2090,20 +2153,20 @@ impl Plan {
                 && body.local(l).kind == LocalKind::Capture
                 && !body.local(l).borrow
                 && cow_ty(checker, body.local(l).ty.as_ref())
-                && !open_param(checker, body.local(l).ty.as_ref())
+                && !copies_unknown(checker, body.local(l).ty.as_ref())
                 && captured.get(&l).is_none_or(|o| f.order(w.at) < f.order(o.at))
             {
                 captured.insert(l, w);
             }
         }
-        let mut captured: Vec<(LocalId, Write)> = captured.into_iter().collect();
+        let mut captured: Vec<(LocalId, Write)> = captured.into_iter().filter(|&(l, w)| !f.used_after(l, w)).collect();
         captured.sort_by_key(|(_, w)| f.order(w.at));
         for (l, w) in captured {
             let name = &body.local(l).name;
             let span = body.expr(w.at).span;
             let mut m = Message::warn(
                 ErrorCode::CowCopy,
-                format!("this write copies the captured `{name}` on every call: a closure captures a copy"),
+                format!("this write is lost: it changes the closure's copy of `{name}`, which is not used afterwards"),
                 span.0..span.1,
             );
             m.with_help(format!(
@@ -2116,18 +2179,13 @@ impl Plan {
         for (l, w) in firsts {
             let Some(src) = place_text(body, copied_from[&l]) else { continue };
             let name = &body.local(l).name;
-            if name.starts_with('$') || open_param(checker, body.local(l).ty.as_ref()) {
+            if name.starts_with('$') || copies_unknown(checker, body.local(l).ty.as_ref()) || f.used_after(l, w) {
                 continue;
             }
             let span = body.expr(w.at).span;
-            let looped = !f.loops_around(w.at).is_empty() && !f.loops_around(copied_from[&l]).is_empty();
             let mut m = Message::warn(
                 ErrorCode::CowCopy,
-                if looped {
-                    format!("this write copies `{name}` on every loop iteration: it shares its object with `{src}`")
-                } else {
-                    format!("this write copies `{name}`: it shares its object with `{src}`")
-                },
+                format!("this write is lost: it changes `{name}`, a copy of `{src}` that is not used afterwards"),
                 span.0..span.1,
             );
             // A loop or pattern binding is borrowed where it is bound.
@@ -2138,7 +2196,7 @@ impl Plan {
                 _ => "a `mut` binding".to_string(),
             };
             m.with_help(format!(
-                "write {borrow} to change `{src}`'s object in place, stop using `{src}` before the write, or hold shared state in a `Ref<T>`"
+                "write {borrow} to change `{src}` itself, or hold shared state in a `Ref<T>`"
             ));
             self.notes.push(m);
         }
