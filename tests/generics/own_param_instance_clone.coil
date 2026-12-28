@@ -1,0 +1,122 @@
+// @output 3,5,7\n15\nn1,n2,n3\na!,b!\n6.5\ntrue\n2\n3\n2,3,4\n1\n9\n36\n256\n12\n0,1,2\n
+// A trait instance method with a type parameter of its own (`fn each<U>`) runs
+// a copy compiled for the receiver's and the parameter's types where the call
+// knows them (#3727), and the shared body where it does not.
+
+use io::sync::println;
+use string::format;
+
+trait Walk<V> {
+    type Item;
+    fn each<U>(V xs, Item -> U f) -> Vec<U> {}
+    fn folded<A>(V xs, A init, A -> Item -> A f) -> A {}
+}
+
+impl Walk for Vec<T> {
+    type Item = T;
+
+    pub fn each<U>(Vec<T> xs, T -> U f) -> Vec<U> {
+        let out: Vec<U> = Vec::with_capacity(xs.len());
+        let i = 0;
+        while i < xs.len() {
+            out.push(f(xs[i]));
+            i = i + 1;
+        }
+        return out;
+    }
+
+    pub fn folded<A>(Vec<T> xs, A init, A -> T -> A f) -> A {
+        let acc = init;
+        let i = 0;
+        while i < xs.len() {
+            acc = f(acc, xs[i]);
+            i = i + 1;
+        }
+        return acc;
+    }
+}
+
+class Point {
+    pub x: int,
+}
+
+fn bump(Point p) -> int {
+    p.x = p.x + 1;
+    return p.x;
+}
+
+// The types are open here: the shared body, or a clone of this function.
+fn through<T, U>(Vec<T> xs, T -> U f) -> Vec<U> {
+    return xs.each(f);
+}
+
+fn ints(Vec<int> v) -> string {
+    return v.folded(
+        "",
+        fn (string a, int x) => if a == "" {
+            format("%i", x)
+        } else {
+            format("%s,%i", a, x)
+        },
+    );
+}
+
+fn joined(Vec<string> v) -> string {
+    return v.folded(
+        "",
+        fn (string a, string x) => if a == "" {
+            x
+        } else {
+            format("%s,%s", a, x)
+        },
+    );
+}
+
+fn main() {
+    let xs = Vec::from([1, 2, 3]);
+    let ys = xs.each(fn (int x) => x * 2 + 1);
+    let _ = println(ints(ys));
+    let _ = println(format("%i", ys.folded(0, fn (int a, int x) => a + x)));
+    // Int to string, string to string.
+    let _ = println(joined(xs.each(fn (int x) => format("n%i", x))));
+    let _ = println(joined(Vec::from(["a", "b"]).each(fn (string s) => format("%s!", s))));
+    // Float and bool.
+    let _ = println(format("%f", xs.folded(0.5, fn (float a, int x) => a + x as float)));
+    let flags = xs.each(fn (int x) => x > 1);
+    let _ = println(if !flags[0] && flags[2] {
+        "true"
+    } else {
+        "false"
+    });
+    let _ = println(
+        format(
+            "%i",
+            flags
+                .folded(
+                    0,
+                    fn (int n, bool b) => if b {
+                        n + 1
+                    } else {
+                        n
+                    },
+                ),
+        ),
+    );
+    // Class instances, as the item and as the own parameter: a write in the
+    // function is its own copy's or the vector's, as in the shared body.
+    let ps = xs.each(fn (int x) => new Point(x));
+    let _ = println(format("%i", ps[2].x));
+    let kept = ps[0];
+    let _ = println(ints(ps.each(bump)));
+    let _ = println(format("%i", kept.x));
+    let last = ps.folded(new Point(0), fn (Point a, Point p) => new Point(a.x + p.x));
+    let _ = println(format("%i", last.x));
+    // Tuples, bytes and vectors.
+    let pairs = xs.each(fn (int x) => (x, x * x));
+    let _ = println(format("%i", pairs.folded(0, fn (int a, (int, int) p) => a + p[0] * p[1])));
+    let bytes = xs.each(fn (int x) => (x + 254) as byte);
+    let _ = println(format("%i", bytes.folded(0, fn (int a, byte b) => a + b as int)));
+    let nested = xs.each(fn (int x) => Vec::from([x, x]));
+    let _ = println(format("%i", nested.folded(0, fn (int a, Vec<int> v) => a + v[0] * v.len())));
+    let _ = println(ints(through(xs, fn (int x) => x - 1)));
+}

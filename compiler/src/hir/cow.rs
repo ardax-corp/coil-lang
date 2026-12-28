@@ -3124,6 +3124,12 @@ impl Plan {
                 stmts.push(unique_stmt(out, step, span));
             }
         }
+        for (i, s) in stmts.iter().enumerate() {
+            let x = &mut out.exprs[s.0 as usize];
+            if matches!(x.kind, HirKind::Assign { .. }) {
+                x.flags.insert(if i + 1 == stmts.len() { HirFlags::PATH_END } else { HirFlags::PATH_STEP });
+            }
+        }
         stmts
     }
 }
@@ -3191,6 +3197,37 @@ fn unique_stmt(out: &mut HirBody, place: HirId, span: Span) -> HirId {
     let u = out.push_new(HirKind::Builtin { op: Builtin::Cow { unique: true }, args: vec![read] }, ty, span);
     out.exprs[u.0 as usize].layout = layout;
     out.push_new(HirKind::Assign { place: target, value: u }, Some(ty::unit()), span)
+}
+
+/// Drop, from a generic body's `exprs` at one instance's types, the ops of
+/// each write path that ends at a value no write can change there: `f(v[i])`
+/// makes `v` and `v[i]` unique for an `f` that may write its argument, and
+/// at `int` there is nothing to write (#3727).
+pub(crate) fn drop_dead_paths(checker: &Checker, exprs: &mut [crate::hir::HirExpr]) {
+    for b in 0..exprs.len() {
+        let HirKind::Block { stmts, .. } = &exprs[b].kind else { continue };
+        let step = |s: HirId| {
+            let x = &exprs[s.0 as usize];
+            matches!(x.kind, HirKind::Assign { .. }) && x.flags.contains(HirFlags::PATH_STEP)
+        };
+        let mut kept: Vec<HirId> = Vec::with_capacity(stmts.len());
+        for &s in stmts {
+            let dead = exprs[s.0 as usize].flags.contains(HirFlags::PATH_END)
+                && matches!(exprs[s.0 as usize].kind, HirKind::Assign { place, .. } if !cow_ty(checker, exprs[place.0 as usize].ty.as_ref()));
+            if !dead {
+                kept.push(s);
+                continue;
+            }
+            while kept.last().is_some_and(|&p| step(p)) {
+                kept.pop();
+            }
+        }
+        if kept.len() < stmts.len()
+            && let HirKind::Block { stmts, .. } = &mut exprs[b].kind
+        {
+            *stmts = kept;
+        }
+    }
 }
 
 /// A copy of the subtree at `id` with new nodes (a place: locals, fields,

@@ -127,8 +127,9 @@ pub(super) enum HirOwnDict {
     /// A ground goal's instance dictionary.
     Ground { class: String, lookup: Vec<Ty> },
     /// The method's own type parameters' `kinds` word, after its own
-    /// bounds' dictionaries (#2506).
-    Kinds(Vec<crate::mir::HirDictOp>),
+    /// bounds' dictionaries (#2506). With one such parameter, no bound of
+    /// its own and a type the call knows, that type (#3727).
+    Kinds(Vec<crate::mir::HirDictOp>, Option<Ty>),
 }
 
 /// A call of an inherent method's clone at ground type arguments
@@ -4642,6 +4643,7 @@ impl Compiler {
                 e.ty = Some(ty);
             }
         }
+        crate::hir::effects::cow::drop_dead_paths(&self.checker, &mut exprs);
         // An operator over a type parameter resolves to its primitive lane
         // once the instance's types are known (`a + b` at `T = int`).
         for i in 0..exprs.len() {
@@ -5686,7 +5688,7 @@ impl Compiler {
             || call.generic.is_some()
             || call.own_dicts.iter().any(|d| match d {
                 HirOwnDict::Frame(_) => true,
-                HirOwnDict::Kinds(ops) => ops.iter().any(|op| !matches!(op, crate::mir::HirDictOp::Kinds(_))),
+                HirOwnDict::Kinds(ops, _) => ops.iter().any(|op| !matches!(op, crate::mir::HirDictOp::Kinds(_))),
                 HirOwnDict::Ground { .. } => false,
             })
         {
@@ -5707,8 +5709,10 @@ impl Compiler {
             }
         }
         for d in &mut plan.own_dicts {
-            if let HirOwnDict::Ground { lookup, .. } = d {
-                *lookup = lookup.iter().map(q).collect::<Option<_>>()?;
+            match d {
+                HirOwnDict::Ground { lookup, .. } => *lookup = lookup.iter().map(q).collect::<Option<_>>()?,
+                HirOwnDict::Kinds(_, ty) => *ty = ty.as_ref().and_then(q),
+                HirOwnDict::Frame(_) => {}
             }
         }
         let mut plans = self.resolved_plans.borrow_mut();
@@ -6660,7 +6664,7 @@ impl Compiler {
         if !self.inline_cost.inline_across_modules || !self.opt_options.hir_inline || self.debugger_attached {
             return Vec::new();
         }
-        let Some(src) = self.inst_clone_srcs.get(&req.src).cloned() else {
+        let Some(src) = self.clone_src_at(&req.src, &req.lookup) else {
             return Vec::new();
         };
         if src.program != self.program_seq || !src.compiled || src.own_bounds > 0 {
@@ -8905,9 +8909,21 @@ impl Compiler {
             })
             .collect::<Result<_, _>>()?;
         if let Some(own_vars) = own_kinds {
-            own.push(HirOwnDict::Kinds(self.own_kinds_ops(&own_vars, &vars)));
+            let ty = match own_vars.as_slice() {
+                [v] if bounds.is_empty() => vars.get(v).filter(|t| self.own_clone_ty(t)).cloned(),
+                _ => None,
+            };
+            own.push(HirOwnDict::Kinds(self.own_kinds_ops(&own_vars, &vars), ty));
         }
         Ok(own)
+    }
+
+    /// Whether a method's own type parameter with no bound is cloned at `ty`
+    /// (#3727): one whose value is the same single word in the clone's
+    /// layout as in the shared entry's, alone or as an element.
+    fn own_clone_ty(&self, ty: &Ty) -> bool {
+        use crate::typechecking::ty::{BOOL, FLOAT, INT, STRING};
+        matches!(crate::typechecking::ty::strip_readonly(ty), Ty::Con(n) if matches!(n.as_str(), INT | BOOL | FLOAT | STRING) || self.checker.is_class(n))
     }
 
     /// A clone has no dictionaries to forward: its types are ground, so a

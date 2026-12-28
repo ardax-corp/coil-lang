@@ -519,6 +519,13 @@ impl HirFlags {
     pub const PACK_SHARE: Self = Self(2048);
     /// With `PACK_SHARE`: made unique right after (an eager share).
     pub const PACK_UNIQUE: Self = Self(4096);
+    /// A copy-on-write statement (`v = unique(v)`) that is there only for
+    /// the next one, further down the same write's path (`v[i] =
+    /// unique(v[i])`): where that one has nothing to do, neither has this.
+    pub const PATH_STEP: Self = Self(8192);
+    /// The last of a write path's copy-on-write statements. Not told by its
+    /// shape: a program's own `v[i] = x` whose value is copied has it too.
+    pub const PATH_END: Self = Self(16384);
 
     pub fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
