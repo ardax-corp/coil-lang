@@ -948,6 +948,67 @@ fn main() -> int {
     assert!(ops.is_empty(), "the clone makes its int vector writable: {ops:?}\n{}", folds[0].mir);
 }
 
+/// `ps[i].x = ps[i].x + ..` on a small array literal at a run-time index
+/// writes the array object behind one copy test, as on any other `Vec`:
+/// not a chain of compares over a slot per element, with an array rebuilt
+/// for each index that may be out of range (#3729).
+#[test]
+fn a_field_write_into_an_array_literals_element_is_one_copy_test() {
+    let src = r#"
+class P {
+    pub x: int,
+    pub y: int,
+}
+#[inline(never)]
+fn run(int n) -> int {
+    let ps: Vec<P> = [new P(1, 2), new P(3, 4), new P(5, 6), new P(7, 8)];
+    let i = 0;
+    while i < n {
+        ps[i & 3].x = ps[i & 3].x + i;
+        i = i + 1;
+    }
+    return ps[0].x;
+}
+fn main() -> int {
+    return run(8);
+}
+"#;
+    let mut pipeline = test_pipeline();
+    pipeline.set_auto_par(false);
+    let compiled = compile(&mut pipeline, src).expect("an element write compiles");
+    let run = compiled.bodies.iter().find(|b| b.name.contains("run")).expect("`run` is compiled");
+    let insts = || run.mir.blocks.iter().flat_map(|b| &b.insts);
+    let arrays = insts().filter(|i| matches!(i, MirInst::Alloc { kind: MirAllocKind::Array, .. })).count();
+    assert_eq!(arrays, 1, "the literal is rebuilt:\n{}", run.mir);
+    assert_eq!(insts().filter(|i| matches!(i, MirInst::CowIndex { .. })).count(), 1);
+    assert_eq!(insts().filter(|i| matches!(i, MirInst::Cow { unique: true, .. })).count(), 0);
+}
+
+/// Reads of two fields of one element load the element once (#3729).
+#[test]
+fn two_field_reads_of_an_element_load_it_once() {
+    let src = r#"
+class P {
+    pub x: float,
+    pub y: float,
+}
+#[inline(never)]
+fn norm(Vec<P> ps, int i) -> float {
+    return ps[i].x * ps[i].x + ps[i].y * ps[i].y;
+}
+fn main() -> int {
+    let ps: Vec<P> = Vec::new();
+    ps.push(new P(3.0, 4.0));
+    return norm(ps, 0) as int;
+}
+"#;
+    let mut pipeline = test_pipeline();
+    let compiled = compile(&mut pipeline, src).expect("element reads compile");
+    let norm = compiled.bodies.iter().find(|b| b.name.contains("norm")).expect("`norm` is compiled");
+    let loads = norm.mir.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, MirInst::Index { .. })).count();
+    assert_eq!(loads, 1, "{}", norm.mir);
+}
+
 /// A unit variant is the tag's shared immortal object: a loop that makes
 /// one per trip to pass it along counts and roots none of them (#3217).
 #[test]
