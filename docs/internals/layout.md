@@ -708,8 +708,8 @@ policy.
 
 ### Wide direct calls
 
-A small object of words, a tuple, an `Option` of a tuple (a niche word
-over the tuple object) or any nesting of those, is an object in every
+A small object of words, a tuple, an instance of a value class, an
+`Option` of either (a niche word over the object) or any nesting of those, is an object in every
 layout, but a direct call can still pass and return its words in
 registers. `mir::wide_ret` runs on the captured bodies before counts are
 inserted (not on the raw capture), over the whole program at
@@ -788,6 +788,46 @@ payload, the `Option`'s tag where `E`'s sits, the `Result`'s tag. An
 enum is never rebuilt from words either. A switched tail call stays a
 tail call (the twin joins `tail_targets`).
 
+An instance of a class is taken apart as a tuple is when a program cannot
+tell it from its fields' words: a class copied by value, `readonly` or a
+view, with no `drop` (`Compiler::hir_value_class`, carried to the pass by
+type id in `MirFunc::value_objects`), of one to sixteen words. A `shared`
+class's instance, one a container, a capture or a static keeps, and one
+of a class with two or more fields that may owe a `drop` (their order is
+the object's) stay objects (#3741). Its words are known from its last
+field's first store on (`first_stores`).
+
+An instance may be written, so one name's words change on the way. Each
+write makes a new node (`Src::Set`, a field store; `Src::Renew`, a
+copy-on-write unique of a field in place; `Src::Out`, a call that wrote
+it), and a φ joins the nodes two ways into a block bring (`Versions`):
+SSA construction over the object's fields. All the versions of an object
+are taken apart together or none is. A callee's write through a
+parameter shows in its caller's place ([cow-calls.md](cow-calls.md)): the
+twin returns the words it wrote after its result (`Program::outs`,
+`param_writes`: only the fields some path writes), and the caller goes on
+with those. They count toward the sixteen, and a body whose twin has no
+room for them, or no result word before them, takes that parameter as an
+object. So does one that stores to a field that may owe a `drop`, which
+must run at the store. A tail call gives up its frame before those words
+are returned, so one that a callee writes through switches only in the
+twin's own tail call to itself, passing the same parameters on.
+
+A copy-on-write unique of a whole instance (`Src::Copy`) is a new
+instance with the same words. Where the source may still be read under
+some name (`check_names`), each heap word of it gets one more name, as the
+runtime's copy marks each child shared; a field that may hold a trait
+value (`ValueClass::packs`) can only be marked by the runtime, so such a
+copy keeps the objects. Two names of one object never both go as words
+when either is written: a φ's argument read past the φ, a parameter that
+reaches a written φ, one object passed twice to a call that writes it.
+What a view borrows is never nested in the view's words.
+
+A twin's parameter nothing reads, or that is only handed on to a call
+that does not read it either, goes, with its arguments
+(`drop_unread_words`): a method that reads one field of ten takes one
+word.
+
 Mono clones, method clones, raw trait instance methods and instance
 clones are ground bodies a direct `call` reaches, so they take and return
 words like any function (`pick<T>` at `(int, int, int)`); a function
@@ -813,7 +853,7 @@ Hit benches: `examples/perf/wide_ret_option_tuple`,
 `examples/perf/wide_instance_args`, `examples/perf/wide_loop_carried`,
 `examples/perf/wide_heap_items`, `examples/perf/wide_option_param`,
 `examples/perf/wide_enum_variants`, `examples/perf/wide_nested_result`,
-`examples/perf/wide_nested`.
+`examples/perf/wide_nested`, `examples/perf/wide_class_words`.
 
 ## Host calls
 
