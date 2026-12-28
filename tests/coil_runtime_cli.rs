@@ -480,7 +480,7 @@ fn c_libraries_are_called() {
     let flags = ["--allow-dload", "calls", "--link-static", library.to_str().unwrap()];
     let run = run_flags("calls", &dir.join("calls.coil.in"), &flags, |app| Command::new(app));
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
-    assert_eq!(stdout(&run), "4000000680\n8000002212400 2001\nOk(Ok(27) Ok(243))\n");
+    assert_eq!(stdout(&run), "4000000680\n406\n8000002212400 2001\nOk(Ok(27) Ok(243))\n");
     let run = run_flags("call_panics", &dir.join("panics.coil.in"), &flags, |app| Command::new(app));
     assert_eq!(run.status.code(), Some(1));
     assert_eq!(stdout(&run), "20\ncb defer 3\ncb defer 4\ndeep defer\nErr(TaskError::Panicked)\nmain defer\n");

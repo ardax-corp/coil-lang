@@ -1,0 +1,19 @@
+// @output closed
+// `thread::close` on a tuple element, in a module that uses `io`, whose
+// `Close` trait has a method `close` too (#3717): a bare `close(x)` is
+// never a trait call, so it is not refused as `Close::close`.
+use io::sync::print;
+use thread::{channel, close, try_recv, ChannelError};
+
+fn f() -> Result<string, ChannelError> {
+    let jobs = channel()?;
+    close(jobs[0])?;
+    return match try_recv(jobs[1]) {
+        Result::Err(ChannelError::Closed) => Ok("closed"),
+        default => Ok("open"),
+    };
+}
+
+fn main() {
+    let _ = print(f().unwrap_or("error"));
+}

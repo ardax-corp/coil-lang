@@ -83,5 +83,10 @@ fn main() {
         let line = panic_line(&bin, &dir, "string_index.coil", string_index, mode);
         assert!(line.contains("index out of bounds") && line.contains("string_index.coil:8:4"), "{mode:?}: {line}");
     }
+    // #3715: WebAssembly code names the call too, from the trace.
+    for mode in [&["--engine", "wasm", "-O", "0"][..], &["--engine", "wasm", "-O", "2"][..]] {
+        let line = panic_line(&bin, &dir, "contract.coil", contract, mode);
+        assert!(line.contains("contract violated") && line.contains("called from") && line.contains("contract.coil:3:"), "{mode:?}: {line}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

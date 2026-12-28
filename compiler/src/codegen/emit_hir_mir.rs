@@ -817,6 +817,9 @@ impl Compiler {
                     if variadic {
                         let tags = self.hir_variadic_tags(hir.expr(id).span)?;
                         sig.variadic = Some(tags.into_iter().map(|(t, aux)| encode_tag_operand(t, aux)).collect());
+                        // A struct passed after `...` needs its layout too (#3709).
+                        let words: Vec<u32> = sig.params.iter().chain(sig.variadic.iter().flatten()).chain([&sig.ret]).copied().collect();
+                        sig.structs = self.extern_struct_layouts(words.iter());
                     }
                     let tags = sig.variadic.as_ref().map_or(0, Vec::len);
                     let arity_ok = if variadic { tags == args.len() } else { sig.variadic.is_none() && sig.params.len() == items.len() };
