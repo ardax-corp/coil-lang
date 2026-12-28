@@ -391,6 +391,7 @@ pub mod ast;
 pub mod comments;
 pub mod doc_examples;
 pub mod fmt;
+pub mod idiom;
 pub mod test_headers;
 
 pub use ast::item_docs;
@@ -2038,7 +2039,8 @@ impl<'pratt> Pratt<'pratt> {
             .map_with(|(target, arg), e| (e.span(), Box::new(Expression::Resume(target, arg))))
     }
 
-    /// `region { … }`, with attributes before it (`#[memory(Arena)]`).
+    /// `region { … }`, with attributes before it (`#[memory(Arena)]`), or
+    /// a plain block with attributes (`#[allow(E0141)] { … }`).
     fn region<
         T: Parser<'pratt, &'pratt str, Output<'pratt>, extra::Err<Rich<'pratt, char>>>
             + Clone
@@ -2048,10 +2050,19 @@ impl<'pratt> Pratt<'pratt> {
         stmt: T,
     ) -> impl Parser<'pratt, &'pratt str, Output<'pratt>, extra::Err<Rich<'pratt, char>>> + Clone + 'pratt
     {
-        self.attr_list()
+        let block = self.block(stmt);
+        let region = self
+            .attr_list()
             .then_ignore(keyword!("region"))
-            .then(self.block(stmt))
-            .map_with(|(attrs, body), e| (e.span(), Box::new(Expression::Region { attrs, body })))
+            .then(block.clone())
+            .map(|(attrs, body)| Expression::Region { attrs, body, bare: false });
+        // `block` comes before this among the statement forms, so there is
+        // at least one attribute here.
+        let attributed = self
+            .attr_list()
+            .then(block)
+            .map(|(attrs, body)| Expression::Region { attrs, body, bare: true });
+        region.or(attributed).map_with(|node, e| (e.span(), Box::new(node)))
     }
 
     /// `defer { … }` or `defer use (a, b) { … }`.
