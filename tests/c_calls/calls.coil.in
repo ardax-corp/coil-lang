@@ -35,6 +35,7 @@ extern "calls" {
     fn call_pair(fn(int x) -> int cb, int x) -> int;
     fn null_text() -> string;
     fn flip_case(Bytes b, int n);
+    fn points_rest(int32 n, ...) -> int;
 }
 
 fn tlen(string s, float f) -> int {
@@ -82,6 +83,9 @@ fn run(int round) -> int {
 
 fn main() {
     println(format("%i", run(1)))?;
+    let a: Point = { x: 1, y: 2 };
+    let b: Point = { x: 3, y: 4 };
+    println(format("%i", points_rest(2, a, b)))?;
     let i = 0;
     let tot = 0;
     while i < 2000 {

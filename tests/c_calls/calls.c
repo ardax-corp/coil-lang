@@ -1,4 +1,5 @@
 /* The C side of calls.coil and panics.coil (tests/coil_runtime_cli.rs). */
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -115,4 +116,17 @@ int64_t with_text(int64_t (*cb)(const char *, double), int64_t n) {
 
 int64_t call_pair(int64_t (*cb)(int64_t), int64_t x) {
     return cb(x) + cb(x + 1);
+}
+
+/* Structs after `...`, read by value as `va_arg` reads them (#3709). */
+int64_t points_rest(int32_t n, ...) {
+    va_list rest;
+    va_start(rest, n);
+    int64_t sum = 0;
+    for (int32_t i = 0; i < n; i++) {
+        Point p = va_arg(rest, Point);
+        sum += p.x * 100 + p.y;
+    }
+    va_end(rest);
+    return sum;
 }
