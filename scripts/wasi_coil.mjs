@@ -5,6 +5,8 @@
 // The current directory is preopened as `.` (relative paths work as with a
 // cwd) and the system temp directory as `/tmp`. Paths outside those two are
 // not reachable, so pass roots and files relative to the current directory.
+// With `WASI_ROOT=1` the current directory is `/` instead and nothing else is
+// there, as in a page.
 //
 // Run Node with `--no-turbo-fast-api-calls`: Node 22 can collect garbage
 // inside a WASI fast API call (path_open) and segfault walking the frames.
@@ -23,7 +25,7 @@ const wasi = new WASI({
   // No HOME or XDG_CACHE_HOME: the host's home is not preopened, and caches
   // under it would land in the current directory instead.
   env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "HOME" && k !== "XDG_CACHE_HOME")),
-  preopens: { ".": process.cwd(), "/tmp": tmpdir() },
+  preopens: process.env.WASI_ROOT === "1" ? { "/": process.cwd() } : { ".": process.cwd(), "/tmp": tmpdir() },
   returnOnExit: true,
 });
 const module = await WebAssembly.compile(readFileSync(wasm));
