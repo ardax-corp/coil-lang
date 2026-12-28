@@ -825,6 +825,29 @@ fn main() {
     assert!(counted.is_empty(), "eval counts its numbers: {counted:?}\n{}", compiled.body("eval"));
 }
 
+/// `for i in 1..=n` copies in bulk as `while i <= n` does (#3731).
+#[test]
+fn an_inclusive_range_to_a_variable_end_copies_in_bulk() {
+    let src = r#"
+#[inline(never)]
+fn copy(Vec<int> src, int n) -> int {
+    let out: Vec<int> = Vec::new();
+    for i in 1..=n {
+        out.push(src[i]);
+    }
+    return out.len();
+}
+fn main() {
+    let _ = copy([1, 2, 3], 2);
+}
+"#;
+    let mut pipeline = test_pipeline();
+    pipeline.set_auto_par(false);
+    let compiled = compile(&mut pipeline, src).expect("copy loop compiles");
+    let bulk = compiled.insts("copy").any(|i| matches!(i, MirInst::HostInvoke { native_id, .. } if *native_id == common::VEC_EXTEND_RANGE_ID));
+    assert!(bulk, "no bulk copy:\n{}", compiled.body("copy"));
+}
+
 /// An `int` payload bound in a loop's `match` and returned as it is holds
 /// no object: no count op names it (#3726). The node words still are.
 #[test]

@@ -5217,8 +5217,12 @@ impl Lower<'_> {
         }
         let one = if float { MirConst::F64(1.0_f64.to_bits()) } else { MirConst::I64(1) };
         // An inclusive `int` range leaves at its end before stepping past
-        // it, which would overflow at `int` max (#1171).
-        let last = (inclusive && !float).then_some(end);
+        // it, which would overflow at `int` max (#1171). One that starts at
+        // a constant far below that takes more trips than can run to get
+        // there, so it is the loop of `while x <= end`, with one exit, and
+        // the loop passes read it as that (#3731).
+        let far = self.b.func().const_i64(start).is_some_and(|s| s <= 1 << 62);
+        let last = (inclusive && !float && !far).then_some(end);
         self.counted_body(body, head, exit, counter, ty, one, last)
     }
 
