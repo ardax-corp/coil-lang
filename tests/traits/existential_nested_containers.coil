@@ -78,7 +78,8 @@ test("a vector of options") {
     let v: Vec<Option<Shape>> = Vec::new();
     v.push(picked(true));
     v.push(picked(false));
-    v.push(Option::Some(4));
+    let four: Shape = 4;
+    v.push(Option::Some(four));
     let t = 0;
     for o in v {
         if let Option::Some(s) = o {

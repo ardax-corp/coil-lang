@@ -16,6 +16,11 @@ class Holder {
     pub s: Shape,
 }
 
+class Boxed<T> {
+    pub item: T,
+    pub n: int,
+}
+
 class Canvas {
     pub shapes: Vec<Shape>,
 }
@@ -65,6 +70,14 @@ test("a field") {
     let w = v;
     v.s.grow(1);
     assert!(v.s.area() == 16 && w.s.area() == 9);
+}
+
+test("a field of a generic class") {
+    let s: Shape = new Sq(3);
+    let v = new Boxed(s, 1);
+    let w = v;
+    v.item.grow(1);
+    assert!(v.item.area() == 16 && w.item.area() == 9 && s.area() == 9);
 }
 
 test("each element, by index") {
