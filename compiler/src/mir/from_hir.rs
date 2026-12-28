@@ -2547,7 +2547,11 @@ impl Lower<'_> {
         };
         for (i, local) in self.hir.locals.iter().enumerate() {
             let id = HirLocal(i as u32);
+            // A compiler temp (a staged operand, an inlined argument) is
+            // no binding of the program's: what it holds is dropped after
+            // its last use, as at `-O 0`, not kept to the body's end (#3734).
             if !local.ty.as_ref().is_some_and(|t| self.cx.pinned(t))
+                || local.kind == crate::hir::LocalKind::Temp
                 || self.frame.slot(id).is_none()
                 || self.pair_local_tys(id).is_some()
             {
