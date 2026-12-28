@@ -428,7 +428,7 @@ address is never reused: `fn_entry` records it with its fast word in
 The runtime written in Coil fills the same cache (`rt.coil` `cache_fn`, the context's
 offset from the layout entry `CTX_FN_CACHE`), for a value it froze that its arena or
 tracing collector does not own. It fills the `fast` table when a context starts
-(`fast_table`; not in a wasm module, whose code calls through the runtime).
+(`fast_word`; not in a wasm module, whose code calls through the runtime).
 
 A trait method's slot in a dictionary is a code offset. The call gives the dictionary after the
 arguments, and a body that does not take it is entered all the same: it reads its own words only
