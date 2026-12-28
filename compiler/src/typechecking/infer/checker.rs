@@ -10335,7 +10335,12 @@ impl Checker {
         let ret = self.apply_function(Some(name), fun_ty, fixed, fixed_exprs, None, range.clone());
         let tags: Vec<(u32, u32)> = arg_tys
             .iter()
-            .map(|ty| Self::ffi_tag_from_ty_static(&apply_ty_prune(&self.subst, ty)))
+            .map(|ty| {
+                let ty = apply_ty_prune(&self.subst, ty);
+                // An `extern struct` value passes by value, as C's
+                // `va_arg(rest, Point)` reads it (#3709).
+                self.variadic_struct_id(&ty).map_or_else(|| Self::ffi_tag_from_ty_static(&ty), |id| (common::tag::STRUCT, id))
+            })
             .collect();
         self.variadic_call_arg_tags
             .insert((range.start, range.end), tags);
@@ -10487,6 +10492,15 @@ impl Checker {
             Ty::Array { .. } | Ty::Tuple(_) | Ty::Record { .. } => true,
             _ => false,
         }
+    }
+
+    /// The `extern struct` whose record type `ty` is: its fields name and
+    /// type the struct's. Two structs of the same fields have one layout,
+    /// so the first is as good as any.
+    fn variadic_struct_id(&self, ty: &Ty) -> Option<u32> {
+        let ty = crate::typechecking::ty::strip_readonly(ty);
+        let Ty::Record { .. } = ty else { return None };
+        (0..self.c_structs.len() as u32).find(|&id| &self.c_struct_record_ty(id, 0) == ty)
     }
 
     fn ffi_tag_from_ty_static(ty: &Ty) -> (u32, u32) {
