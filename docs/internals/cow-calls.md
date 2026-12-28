@@ -81,9 +81,17 @@ bound once to one whose own summary does not write it; passed on when the
 argument is the calling body's own function parameter at an open type; kept
 for a function not known here. So `xs.map(bump)` writes `xs`, which is made
 unique first, and a copy saved earlier keeps its old elements, as with the
-non-generic form. `xs.map(look)` copies nothing. A generic body that calls a
-function held in a field, not a parameter, at a type variable records no
-write.
+non-generic form. `xs.map(look)` copies nothing.
+
+The function called need not be the body's own parameter (#3744,
+`fn_source`). A `let` that renames a parameter stands for it. A lambda that
+captures it records `BoundCallee::Capture`, which the body holding the
+lambda reads as its own parameter (`fn_write`). Anything else, a function
+held in a field among them, is `BoundCallee::Open`: it counts as writing
+what it gets at every call further out, except where the argument's type
+rules it out (`open_write_at`: a `readonly` or by-value type, or a `Vec` of
+one when only elements are passed). None of these is ever an E0107: the
+function's type takes a `readonly` value as `readonly`.
 
 The summary of a trait method called on a `Vec` or an array is the one of
 the impl the checker picked (`impl_summary`); without it the call read as
