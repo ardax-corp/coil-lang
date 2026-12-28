@@ -169,9 +169,9 @@ fn flag(body: &HirBody, e: &Escape<'_, '_>, mut flagged: Vec<HirId>) -> Option<H
 /// function with a heavy region clone (`heavy`) makes a result that dies in
 /// it (step 4 of `docs/internals/auto-regions.md`), its objects flagged as
 /// [`mark`] flags a written region's. A statement that may leave early
-/// (`return`, `break`, `continue`, a `yield`) or holds a region of its own
-/// is left alone, and so is one whose result outlives it. `None` when no
-/// region is opened.
+/// (`return`, `break`, `continue`, a `yield`), only calls it in a loop, or
+/// holds a region of its own is left alone, and so is one whose result
+/// outlives it. `None` when no region is opened.
 pub(super) fn infer(module: &HirModule, body: &HirBody, lookup: &CallLookup<'_>, heavy: &dyn Fn(HirId) -> bool) -> Option<HirBody> {
     if body.is_coro {
         return None;
@@ -192,9 +192,27 @@ pub(super) fn infer(module: &HirModule, body: &HirBody, lookup: &CallLookup<'_>,
         });
         out
     };
+    // A call in a loop is the business of a statement in that loop: a region
+    // around the loop would keep what every round makes until its end.
+    let looped: HashSet<HirId> = body
+        .exprs
+        .iter()
+        .filter_map(|e| match e.kind {
+            HirKind::Loop { body } | HirKind::ForIn { body, .. } => Some(body),
+            _ => None,
+        })
+        .collect();
     let calls = |root: HirId| {
         let mut out = false;
-        body.visit_ids(root, &mut |i| out |= matches!(body.expr(i).kind, HirKind::Call { .. }) && heavy(i));
+        let mut inside: HashSet<HirId> = HashSet::default();
+        body.visit_ids(root, &mut |i| {
+            if looped.contains(&i) {
+                body.visit_ids(i, &mut |j| {
+                    inside.insert(j);
+                });
+            }
+        });
+        body.visit_ids(root, &mut |i| out |= matches!(body.expr(i).kind, HirKind::Call { .. }) && !inside.contains(&i) && heavy(i));
         out
     };
     let mut out = body.clone();

@@ -89,3 +89,17 @@ test("regions the compiler opens give their memory back") {
     assert!(heap_bytes() < before + 1048576);
     assert!(warm == 220 * 2047);
 }
+
+fn all_rounds(int rounds) -> int {
+    let most = 0;
+    let before = heap_bytes();
+    for _ in 0..rounds {
+        let t = build(10);
+        most = most.max(heap_bytes() - before + count(t));
+    }
+    return most;
+}
+
+test("a loop gives back each round's objects, not all at its end") {
+    assert!(all_rounds(200) < all_rounds(2) + 1048576);
+}
