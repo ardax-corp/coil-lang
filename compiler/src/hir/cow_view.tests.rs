@@ -16,6 +16,12 @@ fn hit() { HITS += 1; }
 /// `f` after copy-on-write: the number of `unique` ops inside each loop
 /// of it, outermost first.
 fn uniques_in_loops(src: &str) -> Vec<usize> {
+    uniques_in_loops_of(src, false)
+}
+
+/// [`uniques_in_loops`] of a program whose last module is (`last`) or may
+/// not be this one.
+fn uniques_in_loops_of(src: &str, last: bool) -> Vec<usize> {
     let src = format!("{CLASSES}{src}");
     let owned = Box::leak(src.into_boxed_str());
     let ast = parser::Pratt::default().parse(owned).expect("parse");
@@ -24,6 +30,7 @@ fn uniques_in_loops(src: &str) -> Vec<usize> {
     let sidecar = checker.typed_sidecar();
     let module = build_module(&checker, &sidecar, "", &ast);
     let mut program = ProgramEffects::default();
+    program.set_last_module(last);
     let summaries = ModuleEffects::solve(&module, &checker, "", &program).summaries;
     program.record(&module, &checker, "", &summaries);
     let i = module.bodies.iter().position(|b| b.name == "f").expect("body `f`");
@@ -192,4 +199,29 @@ fn a_write_that_may_not_run_in_an_iteration_keeps_its_uniques() {
     for src in [branch, right_of_and, after_continue, after_try] {
         assert!(uniques_in_loops(src)[0] >= 2, "{src}");
     }
+}
+
+/// A call on a value of a trait type makes its receiver unique when an impl
+/// may write it. Only the program's last module knows every impl (#3724).
+#[test]
+fn a_trait_value_is_made_unique_only_for_an_impl_that_writes() {
+    let with = |grow: &str| {
+        format!(
+            "trait Shape<T> {{ fn area(T s) -> int; fn grow(T s); }}
+            impl Shape for Block {{
+                pub fn area(Block s) -> int {{ return s.tag; }}
+                pub fn grow(Block s) {{ {grow} }}
+            }}
+            fn f(Vec<Shape> v) -> int {{
+                let t = 0;
+                for s in v {{ t += s.area(); }}
+                for s in v {{ s.grow(); }}
+                return t;
+            }}"
+        )
+    };
+    let loops = |grow: &str, last: bool| uniques_in_loops_of(&with(grow), last).iter().map(|&n| n > 0).collect::<Vec<_>>();
+    assert_eq!(loops("s.tag += 1;", true), vec![false, true]);
+    assert_eq!(loops("", true), vec![false, false]);
+    assert_eq!(loops("", false), vec![true, true]);
 }
