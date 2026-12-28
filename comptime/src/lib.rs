@@ -296,7 +296,12 @@ struct Warm {
     evaluator: Evaluator,
 }
 
+/// The evaluators a thread keeps, the last used ones. Each holds a memory
+/// of its own, and a module (`coil.wasm`) has 4 GiB for all of them.
+const WARM_MOST: usize = if cfg!(target_family = "wasm") { 2 } else { 32 };
+
 thread_local! {
+    /// The last used one is the last.
     static WARM: RefCell<Vec<Warm>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -305,11 +310,17 @@ fn take_evaluator(program: &CompiledExpansion) -> Result<Evaluator, String> {
     let warm = WARM.with(|warm| {
         let mut warm = warm.borrow_mut();
         let at = warm.iter().position(|w| Arc::ptr_eq(&w.program, &program.mir))?;
-        Some(warm.swap_remove(at).evaluator)
+        Some(warm.remove(at).evaluator)
     });
     warm.map_or_else(|| Evaluator::new(Program::of(program, None)?), Ok)
 }
 
 fn keep_evaluator(program: &CompiledExpansion, evaluator: Evaluator) {
-    WARM.with(|warm| warm.borrow_mut().push(Warm { program: program.mir.clone(), evaluator }));
+    let dropped = WARM.with(|warm| {
+        let mut warm = warm.borrow_mut();
+        let oldest = (warm.len() >= WARM_MOST).then(|| warm.remove(0));
+        warm.push(Warm { program: program.mir.clone(), evaluator });
+        oldest
+    });
+    drop(dropped);
 }
