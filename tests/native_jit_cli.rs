@@ -1884,7 +1884,7 @@ fn a_cached_run_repeats_the_compiles_warnings() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
     let file = dir.join("warns.coil");
-    let src = format!("{HEADER}class Item {{\n    pub n: int,\n}}\nfn main() {{\n    let a = new Item(1);\n    let b = a;\n    b.n = 2;\n    let _ = println(format(\"%i\", a.n + b.n));\n}}\n");
+    let src = format!("{HEADER}class Item {{\n    pub n: int,\n}}\nfn main() {{\n    let a = new Item(1);\n    let b = a;\n    b.n = 2;\n    let _ = println(format(\"%i\", a.n));\n}}\n");
     std::fs::write(&file, src).expect("write source");
     let run = || {
         let mut cmd = Command::new(coil_bin());
