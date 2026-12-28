@@ -430,6 +430,10 @@ offset from the layout entry `CTX_FN_CACHE`), for a value it froze that its aren
 tracing collector does not own. It fills the `fast` table when a context starts
 (`fast_table`; not in a wasm module, whose code calls through the runtime).
 
+A trait method's slot in a dictionary is a code offset. The call gives the dictionary after the
+arguments, and a body that does not take it is entered all the same: it reads its own words only
+(#3724).
+
 A closure that misses the cache is read in place too (#3723, `enter_closure`): when
 `c` is an object of this heap with the kind of a function value, its arity is the
 arguments given with no flag, nothing is filled, and `fast` has its body at exactly

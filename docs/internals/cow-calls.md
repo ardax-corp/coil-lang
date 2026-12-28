@@ -98,6 +98,20 @@ the impl the checker picked (`impl_summary`); without it the call read as
 one that writes nothing, and the method's `xs.push(..)` reached every copy
 (`tests/memory/cow_callback_element_writes.coil`).
 
+### A call on a trait value (#3724)
+
+`s.area()` on an `s: Shape` may run any impl, so it writes what the trait does not declare
+`readonly`. The program's last module (`ProgramEffects::set_last_module`, the entry file) knows
+every impl: there the call writes only what some impl's body writes (`trait_value_mutates`), and a
+receiver every impl only reads keeps its other owners without a check. An impl with no body seen
+counts as writing. Earlier modules go by the declaration. So does a body's own summary in every
+module: what a `readonly` value may be passed to (E0107) does not depend on the impls a program has.
+
+A trait value is a tuple of the value and its dictionary, and the copy-on-write object is the value
+inside it. A share or a unique of the place is the value's (`existential_cow`), never the plain
+in-place op on a field or an element, and a container's copy marks the values its trait values hold
+as shared (`share_packed` in `rt.coil`, #3747).
+
 ## The callee
 
 A `return` of a parameter, or of a parameter's field or element, does

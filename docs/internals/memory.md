@@ -410,6 +410,12 @@ After a collection a thread may allocate as many bytes as let the heap grow by t
 `growth_factor` option (at least two; 2 by default), and no fewer than the `gc_threshold` option
 (`gc_room` in `rt.coil`). A heap with a `capacity` looks again before it is reached.
 
+Counting frees what no cycle holds, so its garbage shows as growth. A thread that spent its room
+first measures the heap (`cycles_early`): until it holds that much more than the last collection
+left, or than the least seen since, no walk is made and the thread gets the rest as room, at least
+a quarter. A program that only makes and frees other objects does not walk the ones that live on
+(#3728). `gc::collect` always collects, and so does a heap with a `capacity`.
+
 ## The allocator
 
 The heap is one region of reserved addresses, carved into 64 KiB chunks of one size class each
