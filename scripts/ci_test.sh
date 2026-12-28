@@ -59,17 +59,19 @@ esac
 profile=()
 if [[ -n "${CI_TEST_PROFILE:-}" ]]; then profile=(--profile "$CI_TEST_PROFILE"); fi
 
-# The JIT runs on the runtime written in Coil, whose MIR coil compiles once
-# per build and keeps (src/package_app/coil_runtime.rs). In a debug build
-# that first compile takes longer than the time limits some tests set, so
-# build, then run coil once, as a user's first run does.
+# Programs run on the runtime written in Coil, whose MIR coil compiles once
+# per build and engine and keeps (coil-runtime/src/bodies.rs). In a debug
+# build that first compile takes longer than the time limits some tests set,
+# so build, then run coil once on each engine, as a user's first run does.
 cargo test --workspace ${profile[@]+"${profile[@]}"} "${args[@]}" --no-run
 target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
 profile_dir="${CI_TEST_PROFILE:-debug}"
 if [[ $profile_dir == dev ]]; then profile_dir=debug; fi
 warm="$(mktemp -d)"
 printf 'fn main() {}\n' >"$warm/warm.coil"
-"$target_dir/$profile_dir/coil" "$warm/warm.coil" || echo "warning: coil did not run $warm/warm.coil"
+for engine in native wasm; do
+  "$target_dir/$profile_dir/coil" "$warm/warm.coil" --engine "$engine" || echo "warning: coil did not run $warm/warm.coil on $engine"
+done
 
 # A FAILED summary with exit 0 must still fail the job.
 log="$(mktemp)"

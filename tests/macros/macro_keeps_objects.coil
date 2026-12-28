@@ -1,5 +1,5 @@
-// A macro runs on the MIR interpreter under the moving collector: what it
-// holds has to survive every collection (GC stress runs one per allocation).
+// What a macro holds while it runs outlives every collection of the program
+// that expands it.
 use tests::assert;
 use macro_keeps_objects::churn;
 

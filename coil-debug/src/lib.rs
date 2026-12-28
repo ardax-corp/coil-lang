@@ -1,6 +1,9 @@
 //! `coil-debug` — GDB-style REPL and DAP debug adapter.
 
+mod capture;
+mod control;
 mod dap;
+mod debugger;
 mod render;
 mod repl;
 mod session;

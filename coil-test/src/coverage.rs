@@ -347,27 +347,6 @@ pub(crate) fn json_str(s: &str) -> String {
     out
 }
 
-/// PC ranges of the test case functions (entry to the next symbol).
-pub fn test_fn_ranges(
-    debug: &ProgramDebug,
-    entries: impl IntoIterator<Item = u32>,
-) -> Vec<Range<usize>> {
-    let syms = &debug.fn_symbols;
-    let len = debug.debug_locs.len();
-    entries
-        .into_iter()
-        .map(|entry| {
-            let next = syms
-                .iter()
-                .map(|s| s.body_id)
-                .filter(|&pc| pc > entry)
-                .min()
-                .map_or(len, |pc| pc as usize);
-            entry as usize..next
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,7 +405,7 @@ mod tests {
             fn_locals: Vec::new(),
         };
         let mut cov = Coverage::new(cwd.clone(), false);
-        let prog = cov.register_program(&debug, &test_fn_ranges(&debug, [1]));
+        let prog = cov.register_program(&debug, std::slice::from_ref(&(1..3)));
         cov.record(&prog, &[0, 1, 1], "t.coil", "t");
         assert_eq!(
             cov.lcov(),
@@ -471,9 +450,7 @@ mod tests {
             fn_locals: Vec::new(),
         };
         let mut cov = Coverage::new(cwd.clone(), true);
-        let exclude = test_fn_ranges(&debug, [2]);
-        assert_eq!(exclude, vec![2..3]);
-        let prog = cov.register_program(&debug, &exclude);
+        let prog = cov.register_program(&debug, std::slice::from_ref(&(2..3)));
         cov.record(&prog, &[1, 0, 5, 7, 1, 0], "t.coil", "one");
         cov.record(&prog, &[2, 0, 0, 0, 0, 0], "t.coil", "two");
         assert_eq!(

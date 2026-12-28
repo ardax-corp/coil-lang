@@ -7,4 +7,4 @@ description = "Compiles Coil's MIR to WebAssembly for `coil package --target was
 [dependencies]
 compiler = { path = "../compiler", default-features = false }
 common = { path = "../common" }
-machine = { path = "../machine", default-features = false }
+coil-runtime = { path = "../coil-runtime" }

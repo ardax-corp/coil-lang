@@ -133,8 +133,7 @@ Where the word comes from:
   is clear, so it is no entry's word. A call made at the calling body's own type parameter forwards that body's bit for it (#2652). Where the value is made, the checker
   has recorded the `forall` type it is passed to (`rank_n_arg_at`), and
   each open type parameter captures a `common::kinds_from_call(n, to, from)`
-  word after the `kinds` word: `machine::apply` (both engines; native code
-  calls a `PolyFn` through it) sets bit `to` when the call's word counts `n`
+  word after the `kinds` word: the runtime's call of a function value (`apply` in `rt.coil`) sets bit `to` when the call's word counts `n`
   variables and has bit `from`, and passes no word for it. A type and one
   that renames it into another declared order list their variables in the
   same order, so a value passed on to a `forall` of another order keeps

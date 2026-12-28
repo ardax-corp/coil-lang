@@ -31,7 +31,7 @@ pub struct DissectArgs {
     /// `--fold-calls on|off`; `None` keeps the pipeline default.
     pub fold_calls: Option<bool>,
     /// `--early-free`; `None` follows the opt level.
-    pub early_free: Option<compiler::EarlyFree>,
+    pub early_free: Option<bool>,
     /// `--auto-par on|off`; `None` keeps the pipeline default.
     pub auto_par: Option<bool>,
     /// `--memory NAME`; `None` counts.
@@ -76,11 +76,11 @@ fn spill_table(bodies: &[NativeBody], pat: Option<&str>) -> String {
     if !coil_native::spills_counted() {
         return ";; spills are counted on x86-64 System V hosts only\n".to_string();
     }
-    let program = match coil_native::jit_counting_spills(bodies, &Default::default()) {
-        Ok(program) => program,
+    let counts = match coil_native::spill_counts(bodies, &Default::default()) {
+        Ok(counts) => counts,
         Err(e) => return format!(";; native code failed: {e}\n"),
     };
-    let mut counts: Vec<_> = program.spills.into_iter().filter(|c| pat.is_none_or(|p| compiler::matches_fn_pat(&c.name, p))).collect();
+    let mut counts: Vec<_> = counts.into_iter().filter(|c| pat.is_none_or(|p| compiler::matches_fn_pat(&c.name, p))).collect();
     counts.sort_by(|a, b| b.moves().cmp(&a.moves()).then_with(|| a.name.cmp(&b.name)));
     let (spills, reloads) = counts.iter().fold((0, 0), |(s, r), c| (s + c.spills, r + c.reloads));
     let mut out = format!(";; {spills} spills, {reloads} reloads\n");
@@ -105,7 +105,7 @@ pub fn cmd_dissect(config: ReportConfig, args: DissectArgs) {
         pipeline.set_call_fold(on);
     }
     if let Some(mode) = args.early_free {
-        pipeline.set_early_free(mode.compiles());
+        pipeline.set_early_free(mode);
     }
     if let Some(on) = args.auto_par {
         pipeline.set_auto_par(on);

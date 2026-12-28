@@ -143,7 +143,7 @@ fn weak_suite_end_to_end() {
             report: Default::default(),
             doc_tests: crate::runner::DocTests::Off,
             wall_timeout: None,
-            engine: Default::default(),
+            engine: crate::runner::Engine::Wasm,
             cell: None,
         },
         files: Vec::new(),

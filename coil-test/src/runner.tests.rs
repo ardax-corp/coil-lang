@@ -34,7 +34,9 @@ fn options(root: &Path, fail_fast: bool) -> TestOptions {
         report: Report::Human,
         doc_tests: DocTests::On,
         wall_timeout: None,
-        engine: Default::default(),
+        // Native code runs each case with the `coil` beside this binary,
+        // which a unit test has none of.
+        engine: Engine::Wasm,
         cell: None,
     }
 }
@@ -70,8 +72,6 @@ fn needs_header_names_platform_features() {
     assert_eq!(missing_platform_feature("// @needs sockets symlinks\n// @needs ffi processes\nfn main() {}\n", Engine::Native), Ok(()));
     assert_eq!(missing_platform_feature("// @needs unix\nfn main() {}\n", Engine::Native).is_ok(), cfg!(unix));
     assert_eq!(missing_platform_feature("// @needs wasm\nfn main() {}\n", Engine::Native).is_ok(), cfg!(target_family = "wasm"));
-    let rust = "// @needs rust-runtime\nfn main() {}\n";
-    assert!(missing_platform_feature(rust, Engine::Mir).is_ok() && missing_platform_feature(rust, Engine::Coil).is_err());
     let err = missing_platform_feature("// @needs gpu\nfn main() {}\n", Engine::Native).unwrap_err();
     assert!(err.starts_with("unknown `// @needs` feature `gpu`"), "{err}");
 }
@@ -232,97 +232,6 @@ fn every_case_gets_fresh_static_init() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A case that spawns a thread joins it on the same reactor its job runs on.
-#[test]
-fn cases_can_spawn_threads_on_the_harness_reactor() {
-    let root = unique_tmp("spawn_in_case");
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(
-        root.join("spawn.coil"),
-        r#"
-use thread::{join, spawn, ThreadError};
-fn work() -> int {
-    return 41 + 1;
-}
-fn spawned() -> Result<int, ThreadError> {
-    let t = spawn(work)?;
-    return Result::Ok(join(t)?);
-}
-test("spawn and join") {
-    let v = match spawned() {
-        Result::Ok(v) => v,
-        Result::Err(_) => -1,
-    };
-    if !(v == 42) { raise "assertion failed"; }
-}
-"#,
-    )
-    .unwrap();
-    for jobs in [1, 2] {
-        let opts = TestOptions {
-            jobs,
-            ..options(&root, false)
-        };
-        let r = run_test_suite(ReportConfig::default(), &opts).expect("suite runs");
-        assert_eq!((r.passed, r.failed), (1, 0), "jobs={jobs}");
-    }
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// A case on a pool worker queues the thread it spawns on that worker's own
-/// deque. When every worker (and the runner thread, helping between files)
-/// then blocks in a host wait for its own thread, nothing runs the threads:
-/// the suite wedged (the GC-stress CI cells past their 60-minute limit,
-/// 2026-10-27/28). A host wait must run queued jobs off its stack instead.
-#[test]
-fn cases_blocking_on_their_own_spawned_threads_do_not_wedge_the_pool() {
-    let root = unique_tmp("recv_own_thread");
-    std::fs::create_dir_all(&root).unwrap();
-    // The busy loop lines the cases up: every executor is inside a case
-    // before any of them spawns, so no idle worker steals a sender early.
-    let program = r#"
-use thread::{spawn, join, send, recv, channel};
-fn produce(Sender tx) -> int {
-    let _ = send(tx, 5);
-    return 0;
-}
-fn busy(int n) -> int {
-    let i = 0;
-    let acc = 0;
-    while i < n {
-        acc = (acc + i) % 1000003;
-        i = i + 1;
-    }
-    return acc;
-}
-test("recv before join") {
-    let _ = busy(3000000);
-    let (tx, rx) = channel()?;
-    let worker = spawn(produce, tx)?;
-    let v = recv(rx)?;
-    let _ = join(worker)?;
-    if !(v == 5) { raise "assertion failed"; }
-}
-"#;
-    for i in 0..6 {
-        std::fs::write(root.join(format!("recv{i}.coil")), program).unwrap();
-    }
-    let opts = TestOptions {
-        jobs: 2,
-        ..options(&root, false)
-    };
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let r = run_test_suite(ReportConfig::default(), &opts).expect("suite runs");
-        let _ = tx.send((r.passed, r.failed));
-    });
-    match rx.recv_timeout(std::time::Duration::from_secs(120)) {
-        Ok(counts) => assert_eq!(counts, (6, 0)),
-        Err(_) => panic!("the suite wedged: every executor blocked in `recv` with its sender queued on its own deque"),
-    }
-    let _ = std::fs::remove_dir_all(&root);
-}
-
 #[test]
 fn seeded_file_order_is_reproducible_and_complete() {
     let root = unique_tmp("seeded_order");
@@ -377,10 +286,9 @@ fn coverage_reports_project_lines() {
         "use mathx::{clamp};\n\ntest(\"clamps low\") {\n    if !(clamp(-5, 0, 10) == 0) { raise \"assertion failed\"; }\n}\n\ntest(\"passes through\") {\n    if !(clamp(5, 0, 10) == 5) { raise \"assertion failed\"; }\n}\n",
     )
     .unwrap();
-    for (jobs, engine) in [(1, Engine::Native), (2, Engine::Native), (1, Engine::Mir), (2, Engine::Mir)] {
+    for jobs in [1, 2] {
         let opts = TestOptions {
             jobs,
-            engine,
             extra_roots: vec![root.join("src")],
             coverage: Some(CoverageOptions {
                 lcov_out: root.join("unused.info"),
@@ -395,7 +303,7 @@ fn coverage_reports_project_lines() {
         assert_eq!(
             cov.lcov(),
             "TN:\nSF:src/mathx.coil\nDA:2,2\nDA:3,1\nDA:5,1\nDA:6,0\nDA:8,1\nDA:12,0\nDA:13,0\nLF:7\nLH:4\nend_of_record\n",
-            "jobs={jobs} engine={engine:?}"
+            "jobs={jobs}"
         );
         let json = cov.per_test_json().unwrap();
         assert!(
@@ -609,21 +517,17 @@ fn a_source_outside_the_test_root_runs_only_its_contract_tests() {
     .unwrap();
     let mut opts = options(&tests, false);
     opts.contract_runs = 10;
-    let reactor = Reactor::new(1);
     let names = |compiled: Compiled| match compiled {
         Compiled::Ready(p) => p.cases.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
         Compiled::Nothing => Vec::new(),
         Compiled::Decided(ok, m) => panic!("decided {ok} {m:?}"),
-        #[cfg(not(target_family = "wasm"))]
-        Compiled::Coil(_) => panic!("not on the Coil runtime"),
     };
-    let compiled = compile_test_file(&ReportConfig::default(), &opts, &reactor, &file, None, &[], None);
+    let compiled = compile_test_file(&ReportConfig::default(), &opts, &file, None, &[], None);
     assert_eq!(names(compiled), ["contract: twice"]);
     // Without contract tests there is nothing to run there.
     opts.contract_runs = 0;
-    let compiled = compile_test_file(&ReportConfig::default(), &opts, &reactor, &file, None, &[], None);
+    let compiled = compile_test_file(&ReportConfig::default(), &opts, &file, None, &[], None);
     assert!(names(compiled).is_empty());
-    reactor.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -799,7 +703,7 @@ fn spill_budgets_parse_and_fail_past_their_most() {
 
 /// A body that keeps eight call results live across later calls spills on x86-64
 /// (five callee-saved registers), so a budget of 0 fails the file, and one
-/// that allows it passes. Outside the default configuration the line is
+/// that allows it does not. Outside the default configuration the line is
 /// not checked.
 #[test]
 #[cfg(all(target_arch = "x86_64", not(windows)))]
@@ -810,14 +714,16 @@ fn a_spill_budget_fails_a_file_that_spills_past_it() {
     let body = format!("\n#[inline(never)]\nfn tick(int x) -> int {{\n  return x + 1;\n}}\n\n#[inline(never)]\nfn heavy(int a) -> int {{\n{calls}  return b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8;\n}}\n\ntest(\"heavy\") {{\n  if heavy(1) != 52 {{\n    raise \"wrong\";\n  }}\n}}\n");
     std::fs::write(root.join("tight.coil"), format!("// @spills heavy 0{body}")).unwrap();
     std::fs::write(root.join("loose.coil"), format!("// @spills heavy 1000{body}")).unwrap();
-    // Calls folded at compile time would leave `heavy` uncalled.
-    let base = TestOptions { fold_calls: Some(false), ..options(&root, false) };
-    let result = run_test_suite(ReportConfig::default(), &base).expect("suite runs");
-    let text = result.failures.join("\n");
-    assert_eq!(result.failed, 1, "{text}");
-    assert!(text.contains("tight.coil") && text.contains("`// @spills` allows 0"), "{text}");
+    // Calls folded at compile time would leave `heavy` uncalled. The cases
+    // themselves cannot start here (no `coil` beside a unit test).
+    let base = TestOptions { fold_calls: Some(false), engine: Engine::Native, ..options(&root, false) };
+    let over_budget = |options: &TestOptions| {
+        let result = run_test_suite(ReportConfig::default(), options).expect("suite runs");
+        result.failures.into_iter().filter(|f| f.contains("`// @spills`")).collect::<Vec<_>>()
+    };
+    let failures = over_budget(&base);
+    assert!(matches!(&failures[..], [f] if f.contains("tight.coil") && f.contains("allows 0")), "{failures:?}");
     let in_cell = TestOptions { cell: Some("other".to_string()), ..base };
-    let result = run_test_suite(ReportConfig::default(), &in_cell).expect("suite runs");
-    assert_eq!(result.failed, 0, "{}", result.failures.join("\n"));
+    assert_eq!(over_budget(&in_cell), Vec::<String>::new());
     let _ = std::fs::remove_dir_all(&root);
 }

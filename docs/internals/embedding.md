@@ -11,13 +11,8 @@ nice-to-have since 2026-10-07), and replaces the question in #2279.
 | Direction | Mechanism | Limits |
 |-----------|-----------|--------|
 | Coil calls the host | `extern` blocks, direct calls, bound at link time in AOT ([native.md](native.md#host-calls)) | C types; no 32-bit float yet (#2997) |
-| The host calls Coil | C callbacks: a top-level function passed as a function pointer gets a thunk (`coil_cb_thunk_*`) | At most 5 scalar or string parameters; a call on a thread C started (an audio thread) runs on that thread's own runtime and heap ([native.md](native.md), `machine/src/foreign.rs`), not a closure; `#[realtime]` guards a deadline ([realtime.md](realtime.md)) |
+| The host calls Coil | C callbacks: a top-level function passed as a function pointer gets a thunk (`coil_cb_thunk_*`) | At most 5 scalar or string parameters; a call on a thread C started (an audio thread) runs on that thread's own runtime ([native.md](native.md)), not a closure; `#[realtime]` guards a deadline ([realtime.md](realtime.md)) |
 | The host owns `main` | `extern fn` exports and the runtime lifecycle (phase 1, below) | One runtime per process; exports take what a callback takes |
-
-`machine::Isolate` ([isolate.rs](../../machine/src/isolate.rs)) is the
-instance the plan builds on: its own heap and statics, `call(offset, args)`,
-a step budget, a heap cap, an output sink, `reset`, and panics caught into a
-flag. Comptime and `coil-test` use it today.
 
 What stops a second runtime or a teardown: process-wide `OnceLock` state
 (AOT entries, host groups, the FFI link, the standard host table, program
@@ -81,10 +76,8 @@ int main(void) {
   through the callback trampolines (`Plan::ffi_callbacks`), so host code Coil
   calls may call an export back.
 - **Calls.** `coil_native_export`: inside a C call Coil made, it is a callback
-  on that call's driver (op `CB_EXPORT`). Otherwise it runs on the runtime
-  attached to the thread (`machine::embed`): a driver made for the call over
-  the runtime's heap and statics, as `Isolate::call` does. Both go through
-  `Driver::export_call`. With
+  of that call. Otherwise it runs on the runtime
+  attached to the thread, on its stack (`export` in `rt.coil`). With
   no runtime attached, or while that runtime runs another call, it returns 0
   and records why (`coil_last_error`); it never aborts.
 - **Lifecycle** (`rt.coil`): `coil_runtime_new` starts the program without
@@ -138,7 +131,7 @@ printf("%s\n", describe(p));               /* extern fn describe(Player) -> stri
 coil_handle_release(p);                    /* Player's drop runs */
 ```
 
-- **Values** (`Driver::export_call`). Parameters are borrowed, as for any
+- **Values** (`export` in `rt.coil`). Parameters are borrowed, as for any
   call. A `string` argument is copied into a new string, rooted for the call
   and dropped after it. A `string` result is copied into the thread's result
   C string (`embed::result_string`), valid until the next export on the
@@ -179,12 +172,10 @@ extern fn step(Body b, float dt) -> Body { ... }   // void step(const Body *, do
   it; the ids do not fit, so the C entry stores them after its argument
   words (`thunk_body`'s `extra`) and `native::export_words` reads them back
   (`ExportSig::with_struct_ids`).
-- **In.** A parameter is `const T *`: `Driver::export_struct_in` makes a
-  record of its bytes (`ffi::unpack_struct_from`, the layout the program's
-  start installed), owned for the call. Null fails the call.
+- **In.** A parameter is `const T *`: the runtime makes a
+  record of its bytes (the program's own layout table), owned for the call. Null fails the call.
 - **Out.** A struct result adds a trailing `T *out` parameter and the C
-  function returns `void`: `export_struct_out` packs the record there
-  (`ffi::pack_struct_into`).
+  function returns `void`: the runtime packs the record there.
 - **Header.** `--emit` writes a `typedef struct` per extern struct from
   `Pipeline::archived_struct_layouts`, the layout the runtime uses (C's
   natural alignment).
@@ -203,32 +194,24 @@ coil_runtime_free(a);                        /* a's handles released, drops run 
 - **Several runtimes.** `coil_runtime_new` may run any number of times. Each has its own heap,
   statics, finalizers and handles. A runtime's calls run on the thread it is
   attached to; the host keeps one thread in a runtime at a time.
-- **Handles per runtime.** `embed::RUNTIMES` holds each runtime's table by
-  id (ids are never reused). A handle is its slot's index plus one in bits
+- **Handles per runtime.** Each runtime has a table and an id (ids are never reused). A handle is its slot's index plus one in bits
   0-23, the slot's generation in bits 24-47 and the runtime's id in bits
   48-63. A handle passed to another runtime's call, or to a freed runtime's,
   names nothing: the call fails (0, `coil_last_error`). The running
-  runtime is the thread-local `embed::CURRENT`, set for each call.
+  runtime is thread-local, set for each call.
 - **Teardown.** `coil_runtime_free` releases the runtime's live handles,
   drops their objects (their `drop`s run), runs the remaining finalizers,
   joins its threads and empties its table slot. Limits are lifted first, so
   the finalizers run after a call that hit one.
 - **Heap limit.** `coil_runtime_set_heap_limit(rt, bytes)` (0: none) sets
-  the runtime's heap cap (`Runtime::set_heap_cap`). At a safepoint with the
-  heap over it, a full collection runs; if the heap is still over, the call
-  panics with "heap limit exceeded". Interpreted code stops at its next step
-  charge; compiled code charges no fuel, so the collection hook
-  (`Driver::host_collect`) sets the call's trap to `TRAP_BUDGET` and the
-  safepoint (entries of bodies that may collect, and their loop headers
-  with an op that may allocate) bails
-  right after it. `coil_runtime_clear_panic` re-arms the limit.
+  the runtime's heap cap. At a safepoint with the heap over it, a full
+  collection runs; if the heap is still over, the call panics with "heap limit
+  exceeded" (`under_cap` in `rt.coil`). `coil_runtime_clear_panic` re-arms the
+  limit.
 - **Not yet.** A step budget: compiled code has no step polls, and adding
   them to every loop header costs the hot path; it waits for phase 5's
   per-frame work. Run-time grants (a runtime's own `--allow-*`): the grants
-  are checked when the program is built. The frozen arena
-  (`machine::frozen`, what `thread::Shared<T>` values live in) is one per
-  process and lives until exit, so a runtime's shared values outlive
-  `coil_runtime_free`.
+  are checked when the program is built.
 
 ## Phase 4: loading a `.ccoil`, reload in place
 
@@ -315,36 +298,23 @@ coil_stats s;
 coil_runtime_stats(rt, &s);                   /* heap bytes, limit, live objects, collections, handles */
 ```
 
-- **Allocator.** `machine::set_chunk_allocator` (`machine/src/os_pages.rs`) maps
-  and unmaps the slab heap's chunks through the host's two functions
-  instead of `mmap` / `VirtualAlloc`. It is process-wide and refused once a
-  mapping was requested (`MAPPED`): a chunk goes back to the allocator
-  that made it. `map` returns zeroed bytes aligned to 4096. Releasing a chunk's free pages (`release_pages`) zero-fills them when
-  the host maps, since only the OS can drop pages it gave. The same
-  callbacks serve `mem::os` and large strategy buffers. Guarded stacks
-  still use OS pages because host chunks may lack page protection.
-- **Collection.** `Heap::set_auto_cycles(false)` stops the allocation
-  threshold from running the cycle collector (`cycles_due`);
-  `Embedded::collect` runs a collection when no call is on the runtime
-  (false while one is, or after a panic), after releasing the handles the
-  host let go of. Counting still frees acyclic garbage at once; only cycles
-  wait for the host.
-- **Stats.** `Embedded::stats` (`EmbedStats`, `#[repr(C)]` as
-  `coil_stats`): live bytes, the heap limit (0: none), live objects, cycle
-  collections run (`Heap::cycle_runs`) and the handles the host holds.
-- **Threads.** `machine::host_threads` starts every runtime thread (the
-  reactor's workers and spares, the resolver) through `spawn`: the host's
-  `StartThreadFn` when it set one, which runs `entry(arg)` on a thread of
-  its own (the name and stack size are hints), else `std::thread`. A
-  worker started that way is joined through a done flag the entry sets
-  (`Joiner::Host`), and a panic in it is caught before it reaches the
-  host's frames. `set_worker_threads(n)` fixes the pool size before any
-  runtime reads it (`WorkerCap`, which `COIL_MAX_WORKER_THREADS` sets
-  otherwise); 0 sets `host_threads::no_threads()`, the switch a target
-  without threads (wasm) has as a constant: no workers start, a join runs
-  queued jobs on the joining thread, and auto-par finds no room and runs
-  inline. Those decisions are the Coil thread policy
-  ([thread-policy.md](thread-policy.md)).
+- **Allocator.** `coil_set_chunk_allocator`: the runtime takes and gives back the
+  heap's chunks through the host's two functions instead of reserving a
+  region (`HOST_CHUNKS`, `host_chunk` in `rt.coil`). The same callbacks serve
+  `mem::os`. Guarded stacks still use OS pages because host chunks may lack
+  page protection.
+- **Collection.** With automatic collection off, the allocation threshold does
+  not run the cycle collector; the host asks for a collection when no call is on
+  the runtime (refused while one is, or after a panic). Counting still frees
+  acyclic garbage at once; only cycles wait for the host.
+- **Stats.** `coil_stats`: live bytes, the heap limit (0: none), live objects,
+  cycle collections run and the handles the host holds.
+- **Threads.** Every runtime thread starts through the host's starter when it
+  set one, which runs `entry(arg)` on a thread of its own (the name and stack
+  size are hints). The host can fix the number of workers before the first
+  runtime (`COIL_MAX_WORKER_THREADS` sets it otherwise); with 0 no worker
+  starts, a join runs queued jobs on the joining thread, and auto-par runs
+  inline.
 - **Not yet.** A time bound on one collection (a collection runs to the
   end); buffers outside the slab (string bytes, array elements, the slab's
   own directory) still come from the runtime library's global allocator,
@@ -504,7 +474,7 @@ One C API (`coil.h`), two loaders behind it:
 - **Linked** (shipping): the program is compiled AOT and linked into the
   host as a static library. Function addresses come from the link.
 - **Loaded** (development, mods): the host loads a `.ccoil` and the runtime
-  JITs it (the MIR interpreter where JIT is not allowed), and reloads the
+  maps its code, and reloads the
   whole program with a state handoff.
 
 The boundary:
@@ -529,7 +499,7 @@ The boundary:
 | 2a | Handles to class instances, string results, up to 16 parameters, lookup by name | done |
 | 2b | Extern structs by pointer; an extern struct's name is its record type | done |
 | 3 | Several runtimes, per-runtime handles, teardown, heap limit (step budget, run-time grants and a per-runtime frozen arena are left: see phase 3) | done |
-| 4 | Loaded programs on the JIT, whole-program reload in place (interpreter fallback, host import table and code cache are left: see phase 4) | done |
+| 4 | Loaded programs on the JIT, whole-program reload in place (the host import table is left: see phase 4) | done |
 | 5 | Host thread starter, `workers = 0`, collection between frames, heap chunk allocator, stats (a time bound per collection is left: see phase 5) | done |
 | 6 | spool `kind = "lib"` / `"module"`, DWARF with lines, frames and locals for AOT objects and loaded programs | done |
 

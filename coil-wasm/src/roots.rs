@@ -35,7 +35,6 @@ impl Slots {
 
     /// The frame of runtime body `f`, whose words have no types: `collects`
     /// says which of its ops may collect. `None` when none does.
-    #[cfg(not(target_family = "wasm"))]
     pub fn of_runtime(f: &MirFunc, pos_of: &[usize], collects: impl Fn(&MirInst) -> bool) -> Option<Slots> {
         if !f.blocks.iter().flat_map(|b| &b.insts).any(&collects) {
             return None;
@@ -221,7 +220,6 @@ impl Bits {
 /// operands before it sets its result, so the two may share. In the
 /// dominator tree's order each value takes the first local none that lives
 /// there has.
-#[cfg(not(target_family = "wasm"))]
 pub fn share_locals(f: &MirFunc, pos_of: &[usize], cfg: &Cfg) -> (Vec<u32>, u32) {
     fn take(at: &mut [u32], count: &mut u32, live: &Bits, v: usize) {
         let mut taken = vec![false; *count as usize];

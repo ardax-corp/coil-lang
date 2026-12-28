@@ -497,7 +497,7 @@ host_natives! {
     232 "ffi_take_c_string" (2) FFI_R, NO_CAP => FFI_TAKE_C_STRING_ID, FFI_TAKE_C_STRING_NATIVE;
     /// `thread::Atomic` (archive 8.32): an `int` cell every thread reads
     /// and writes in place, sequentially consistent. The cell lives in a
-    /// `Mutex<int>` handle's shared inner (`machine/src/atomics.rs`).
+    /// `Mutex<int>` handle's shared inner.
     /// `prelude::thread::atomic_new(v)`: a new cell holding `v`.
     233 "thread_atomic_new" (1) THREAD_R, NO_CAP, LEAF => THREAD_ATOMIC_NEW_ID, THREAD_ATOMIC_NEW_NATIVE;
     /// `atomic_load(c)`: the cell's value.
@@ -514,8 +514,8 @@ host_natives! {
     238 "thread_atomic_cas" (3) THREAD_R, NO_CAP, LEAF => THREAD_ATOMIC_CAS_ID, THREAD_ATOMIC_CAS_NATIVE;
     /// `thread::SharedBuffer<T>` (archive 8.33): `int`, `float` or `byte`
     /// elements every thread reads and writes in place, each a relaxed
-    /// atomic load or store, in the cells of a `Mutex<int>` handle
-    /// (`machine/src/atomics.rs`). Each takes the element kind last
+    /// atomic load or store, in the cells of a `Mutex<int>` handle.
+    /// Each takes the element kind last
     /// (`0` int, `1` float, `2` byte); the prelude checks indices first.
     /// `buffer_new(n, kind)`: `n` zeroed elements.
     239 "thread_buffer_new" (2) THREAD_R, NO_CAP, LEAF => THREAD_BUFFER_NEW_ID, THREAD_BUFFER_NEW_NATIVE;
@@ -536,7 +536,7 @@ host_natives! {
     245 "string_keep" (1) TEXT, NO_CAP, LEAF => STRING_KEEP_ID, STRING_KEEP_NATIVE;
     /// `hash_combine(acc, h)` (archive 8.38): the running hash `acc` of a
     /// tuple, record or derived `Hash` with the next part's hash `h` mixed
-    /// in, under the process's hash seed (`machine/src/hash_seed.rs`), in
+    /// in, under the process's hash seed, in
     /// `0..2^53`. Never folded at compile time: it differs from run to run.
     246 "hash_combine" (2) HOST, NO_CAP, LEAF => HASH_COMBINE_ID, HASH_COMBINE_NATIVE;
     /// `gc::set_auto_collect(on)` (archive 8.42): whether allocation
@@ -544,7 +544,7 @@ host_natives! {
     /// (`Heap::set_auto_cycles`); returns the setting it replaced.
     247 "gc_set_auto_collect" (1) GC_R, NO_CAP => GC_SET_AUTO_COLLECT_ID, GC_SET_AUTO_COLLECT_NATIVE;
     /// `realtime_enter(name)` (archive 8.43): a `#[realtime]` function's
-    /// entry (`machine/src/realtime.rs`). The calling thread's heap starts
+    /// entry. The calling thread's heap starts
     /// watching what the call does; the result is the token its
     /// `realtime_exit` takes. Never named in source.
     248 "realtime_enter" (1) HOST, NO_CAP => REALTIME_ENTER_ID, REALTIME_ENTER_NATIVE;
@@ -553,8 +553,8 @@ host_natives! {
     /// on, once per function and kind.
     249 "realtime_exit" (1) HOST, NO_CAP => REALTIME_EXIT_ID, REALTIME_EXIT_NATIVE;
     /// `signal_on(sig, handler)` (archive 8.45): run `handler(sig)` on the
-    /// runtime's signal thread each time `sig` arrives
-    /// (`machine/src/signals.rs`). The handler's result is the action:
+    /// runtime's signal thread each time `sig` arrives.
+    /// The handler's result is the action:
     /// `SIGNAL_ACTION_CONTINUE`, `SIGNAL_ACTION_DEFAULT` or an exit code.
     /// Returns the handler's token, or a negative `SIGNAL_FAIL_*`.
     250 "signal_on" (2) THREAD_R, NO_CAP => SIGNAL_ON_ID, SIGNAL_ON_NATIVE;
@@ -1000,6 +1000,54 @@ pub fn host_is_leaf(id: u64) -> bool {
     usize::try_from(id).ok().and_then(|i| HOST_NATIVES.get(i)).is_some_and(|n| n.reach == HostReach::Leaf)
 }
 
+/// Host natives that may run Coil code, switch tasks, wait or collect
+/// ([`host_enters_runtime`]).
+const ENTERS_RUNTIME: &[&str] = &[
+    "open", "close", "read", "write", "await_readable", "await_writable", "drive", "tcp_connect",
+    "tcp_connect_timeout", "tcp_listen", "tcp_accept", "tcp_peer_addr", "tcp_local_addr",
+    "tcp_set_nodelay", "tcp_shutdown", "udp_bind", "udp_connect", "udp_send_to", "udp_recv_from",
+    "udp_local_port", "time_timestamp", "time_sleep_ms", "time_instant_now", "time_elapsed_nanos",
+    "time_elapsed_millis", "time_period", "time_add", "time_sub", "time_period_add",
+    "time_period_sub", "time_date", "time_date_from_period", "time_date_from_epoch_period",
+    "time_epoch", "time_format", "time_parse", "env_exit", "thread_spawn", "thread_join",
+    "thread_detach", "thread_channel", "thread_send", "thread_recv", "thread_try_send",
+    "thread_try_recv", "thread_close", "thread_mutex", "thread_with_lock", "thread_lock",
+    "thread_try_lock", "thread_unlock", "thread_rwlock", "thread_with_read", "thread_with_write",
+    "thread_try_read", "thread_try_write", "packed_dot", "packed_matmul", "packed_matrix_zip",
+    "packed_matrix_neg", "packed_vec_arith", "wait_ready", "gc_collect", "gc_register_finalizer",
+    "vec_insert", "stream_attach", "stream_park", "clock_sleep_ms", "result_unit_probe",
+    "simd_axpy_reduce", "thread_spawn_shared", "stream_fd", "task_scope_open", "task_scope_close",
+    "task_scope_error", "task_spawn", "task_join", "task_error", "task_sleep", "task_yield",
+    "task_cancel", "task_shield_enter", "task_shield_exit", "task_cond_new", "task_cond_wait",
+    "task_cond_notify", "contract_fail", "ffi_read_ints", "values_eq_shaped", "gc_region_enter",
+    "gc_region_exit", "coro_close", "entropy_bytes", "lock_acquire", "rw_acquire_read",
+    "rw_acquire_write", "startup_restore", "thread_freeze", "thread_send_word",
+    "thread_try_send_word", "thread_mutex_word", "thread_rwlock_word", "lock_store_word",
+    "rw_store_word", "io_wait_fd", "io_wait_handle", "task_next_frame",
+];
+
+/// Whether a call of host native `id` may run Coil code (a `drop`, a task,
+/// a lock's body), switch tasks, wait or collect: its caller names its
+/// frame and its owned words for the while.
+pub fn host_enters_runtime(id: u64) -> bool {
+    static SET: std::sync::LazyLock<Vec<bool>> = std::sync::LazyLock::new(|| HOST_NATIVES.iter().map(|n| ENTERS_RUNTIME.contains(&n.name)).collect());
+    usize::try_from(id).ok().and_then(|i| SET.get(i)).copied().unwrap_or(false)
+}
+
+/// The name of host native `id` when it may block a `#[realtime]` call: it
+/// may park, wait on another thread, do IO, collect or run another program.
+/// `thread::Atomic` / `SharedBuffer` cells are fine (one atomic load or
+/// store); other thread natives (spawn, join, channels, locks) wait.
+pub fn host_may_block(id: usize) -> Option<&'static str> {
+    use EffectFlags as E;
+    let native = HOST_NATIVES.get(id)?;
+    let cells = usize::from(THREAD_ATOMIC_NEW_ID)..=usize::from(THREAD_BUFFER_COPY_FROM_ID);
+    let thread = native.effects.contains(E::THREAD) && !cells.contains(&id);
+    let sleep = id == usize::from(CLOCK_SLEEP_MS_ID);
+    let waits = [E::SUSPEND, E::ATTACH_PARK, E::READ, E::WRITE, E::NET, E::EXEC, E::GC].iter().any(|&b| native.effects.contains(b));
+    ((thread || sleep || waits) && id != usize::from(REALTIME_EXIT_ID)).then_some(native.name)
+}
+
 pub fn host_native_is_direct(id: usize) -> bool {
     HOST_NATIVES
         .get(id)
@@ -1264,6 +1312,16 @@ mod tests {
         assert!(is_ffi_exec_symbol("GetProcAddress"));
         assert!(!is_ffi_exec_symbol("inotify_init1"));
         assert!(!is_ffi_exec_symbol("strlen"));
+    }
+
+    #[test]
+    fn natives_that_enter_the_runtime_exist() {
+        for name in ENTERS_RUNTIME {
+            assert!(HOST_NATIVES.iter().any(|n| n.name == *name), "{name}");
+        }
+        assert!(host_enters_runtime(host_native_id("task_spawn").unwrap() as u64));
+        assert!(!host_enters_runtime(u64::from(HASH_COMBINE_ID)));
+        assert_eq!(host_may_block(usize::from(CLOCK_SLEEP_MS_ID)), Some("clock_sleep_ms"));
     }
 
     #[test]

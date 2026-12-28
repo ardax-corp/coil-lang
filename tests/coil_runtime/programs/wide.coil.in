@@ -1,3 +1,4 @@
+// @needs ffi
 // @flags --allow-libc
 // @run [] {"stdin": "DEF"}
 // D -> INT_MAX, E -> INT_MIN, F -> 0x1_0000_0103 (low DWORD STILL_ACTIVE).

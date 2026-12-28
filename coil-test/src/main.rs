@@ -12,8 +12,6 @@ use coil_test::runner::cmd_test;
 fn main() {
     coil_build_id::check_parent("coil-test");
     comptime::install();
-    #[cfg(not(target_family = "wasm"))]
-    coil_native::install_call_stubs();
     let raw: Vec<String> = std::env::args().collect();
     let first = raw.get(1).map(String::as_str);
     if first == Some(SPEC_FLAG) || (first == Some(MUTATE) && raw.get(2).map(String::as_str) == Some(SPEC_FLAG)) {
@@ -25,7 +23,7 @@ fn main() {
         let mut argv = vec![raw[0].clone(), MUTATE.to_string()];
         argv.extend_from_slice(&raw[2..]);
         match parse_args(&argv) {
-            Ok(Parsed::Mutate(config, options)) => worker_main(config, &options.test),
+            Ok(Parsed::Mutate(config, options)) => worker_main(config, &options.test, &options.isolation),
             _ => exit(2),
         }
     }

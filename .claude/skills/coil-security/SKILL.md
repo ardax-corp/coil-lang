@@ -30,7 +30,7 @@ Read only the sections below that apply to the change.
   Check the macro provider's module scope, path or host and port.
   Prefer the narrowest grant. Avoid using `-A` to resolve a failing test.
   Check the [compile-time native table](../../../comptime/src/lib.rs) and
-  [IO gate](../../../comptime/src/io_gate.rs) together when adding a native.
+  [IO gate](../../../comptime/src/gate.rs) together when adding a native.
 - Treat generated output, diagnostics and cached results as possible
   destinations for build inputs. Keep secrets out of fixtures and shared
   caches. Verify an offline cache hit and a refused network miss separately.
@@ -51,11 +51,11 @@ Read only the sections below that apply to the change.
 - At an FFI boundary, record the ABI, length units, buffer owner, lifetime,
   mutation rights and cleanup on failure. Check lengths before conversion
   and allocation. Verify missing grants and mismatched pins with local
-  fixtures. See [compiler pipeline tests](../../../compiler/tests/pipeline.rs).
+  fixtures. See [pipeline tests](../../../tests/pipeline.rs).
 
 ## Collections and resource use
 
-- Coil uses a [process seed](../../../machine/src/hash_seed.rs) for string
+- Coil uses a process seed for string
   hashing, composite hashes and table placement. Keep `COIL_HASH_SEED`
   for reproducible tests and leave it unset in normal deployments.
   Distinguish an internal address table from a map holding application keys.
@@ -87,13 +87,13 @@ Use [coil-testing](../coil-testing/SKILL.md) for focused regressions.
 Choose the relevant existing check from the repository root, for example
 
 ```sh
-cargo test -p compiler --test pipeline macro_generated_host_calls_still_need_their_capabilities
+cargo test -p coil --test pipeline macro_generated_host_calls_still_need_their_capabilities
 cargo test -p coil --test comptime_cache_cli a_network_read_is_granted_and_cached
-cargo test -p machine clustered_hashes_spread_over_the_cells
+cargo test -p coil --test hash_seed_cli
 ```
 
 Confirm the filter ran the intended test. Where execution differs by engine,
-compare the MIR interpreter and native code with the same inputs and grants.
+compare `--engine wasm` and native code with the same inputs and grants.
 For archive changes, include a fresh compile and reload.
 
 Report the expected rule, observed behavior, affected stage, evidence and

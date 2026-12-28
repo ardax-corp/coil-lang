@@ -2,7 +2,7 @@
 
 MIR is typed SSA, and it is what every engine runs. Every function body lowers
 from HIR to MIR. Native code ([native.md](native.md)) compiles it with Cranelift
-and the interpreter ([mir-interp.md](mir-interp.md)) runs it directly, so a pass
+and `coil-wasm` makes WebAssembly of it ([wasm.md](wasm.md)), so a pass
 here serves both. A body MIR cannot take is an internal error (`finalize_bodies` panics on a clean compile with one), and so is a call, function value or code pointer naming an entry no body was emitted for (a clone reserved and never compiled, #2580).
 
 ## Where it lives
@@ -13,9 +13,9 @@ here serves both. A body MIR cannot take is an internal error (`finalize_bodies`
    and `mir::lower_from_hir` (`from_hir.rs`) lowers HIR plus that plan to SSA.
 2. While a capture is open, `capture_native_bodies` (`native_capture.rs`) copies
    each body and runs `specialize::optimize_mir` on the copy, at the compile's
-   `-O` level. A raw capture skips that ([mir-interp.md](mir-interp.md#the-reference-output)).
+   `-O` level. A raw capture skips that ([wasm-interp.md](wasm-interp.md#the-reference-output)).
 3. `take_native_capture` hands the bodies to the engine after ownership
-   insertion. Vector edits use the [shared Coil core](vector-runtime.md).
+   insertion.
 
 Generators and debugger or coverage builds keep their MIR as lowered
 (`optimizable`). A body with a `defer` takes the passes: its cleanup pad reads only
@@ -30,7 +30,7 @@ location (`mir::coverage`).
 | `MirBuilder` | Braun SSA (locals are frame slots, explicit φ) |
 | `lower_from_hir` | HIR body to SSA, for every body |
 | `mir::archive` | MIR on disk ([archive-history.md](archive-history.md)) |
-| `mir::frame_words` | What an engine needs about a body's frame words, shared by Cranelift and the interpreter |
+| `mir::frame_words` | What an engine needs about a body's frame words, shared by both backends |
 | text form (`text.rs`) | Print and parse for round-trip tests; `coil dissect` prints it |
 
 Language `int` / `float` / `bool` map to `i64` / `f64` / `bool`. `heapref`,

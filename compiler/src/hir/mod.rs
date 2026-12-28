@@ -163,8 +163,7 @@ pub struct HirBody {
     /// `#[inline]` / `#[cold]` / `#[hot]` on the function.
     pub hints: OptHints,
     /// `#[realtime]` on the function: its loops never fork (auto-par), and
-    /// it enters and leaves the runtime's realtime watch
-    /// (`machine/src/realtime.rs`).
+    /// it enters and leaves the runtime's realtime watch.
     pub realtime: bool,
     /// `#[no_alloc]` on the function: the compile refuses it when its final
     /// MIR allocates, counts, copies on write or frees, or calls code that

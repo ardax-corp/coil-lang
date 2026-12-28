@@ -1,5 +1,5 @@
-//! `coil package --target wasm32-wasip1 --runtime coil`: one standalone
-//! module on the runtime written in Coil, with no Rust runtime and no
+//! `coil package --target wasm32-wasip1`: one standalone
+//! module on the runtime written in Coil, with no
 //! interpreter in it (docs/internals/wasm.md, "On the runtime written in
 //! Coil"). Each program runs under Node's WASI as it runs natively; what
 //! the module cannot have stops the package.
@@ -126,17 +126,16 @@ fn import_modules(wasm: &[u8]) -> Vec<String> {
 
 /// Examples across the language: calls, strings and formatting, vectors,
 /// maps, classes, enums, `Option` and `Result`, `defer`, panics (status
-/// and message), files under the preopened directory, recursion deeper
-/// than compiled code's stack budget, generators (sends, `yield from`, a
-/// loop that leaves one early), and threads, which run where they are
-/// waited for. Each prints and exits as it
-/// does under `coil`, and the module imports WASI alone.
+/// and message), files under the preopened directory, generators (sends,
+/// `yield from`, a loop that leaves one early), and threads, which run where
+/// they are waited for. Each prints and exits as it does under `coil`, and
+/// the module imports WASI alone.
 #[test]
 fn examples_run_as_they_do_natively() {
     let Some(node) = node() else { return };
     let examples = [
         "fizbuz", "vec", "tree", "collections_map", "dict", "string_fmt", "format_literal", "option", "result", "raise_try", "classes", "generic_enum", "generic_class",
-        "lambda", "defer", "panic", "panic_loc", "io_file", "io_text", "matrix_mask", "simd", "wasm_deep_recursion",
+        "lambda", "defer", "panic", "panic_loc", "io_file", "io_text", "matrix_mask", "simd",
         "coro_gen", "coro_send", "coro_yield_from", "for_in_coro", "generator_steps", "thread_join", "thread_channel", "thread_mutex", "thread_reply",
     ];
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -244,6 +243,26 @@ fn a_closed_stream_is_already_closed() {
     assert!(made.status.success(), "{}", text(&made.stderr));
     let got = run_module(&node, &module, &dir);
     assert_eq!(text(&got.stdout), "open\nclosed\nclosed\nclosed\n", "{}", text(&got.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A thread `main` neither joins nor detaches still runs before the module
+/// ends, as before a native program does.
+#[test]
+fn a_thread_nobody_joins_runs_at_the_end() {
+    let Some(node) = node() else { return };
+    let dir = scratch("late");
+    let file = dir.join("app.coil");
+    std::fs::write(
+        &file,
+        "use io::sync::println;\nuse thread::spawn;\n\nfn late(int x) -> int {\n    let _ = println(\"late\");\n    return x;\n}\n\nfn main() {\n    let _ = spawn(late, 3)?;\n    let _ = println(\"done\");\n}\n",
+    )
+    .unwrap();
+    let module = dir.join("app.wasm");
+    let made = package(&file, &module);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let got = run_module(&node, &module, &dir);
+    assert_eq!(text(&got.stdout), "done\nlate\n", "{}", text(&got.stderr));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -445,8 +464,7 @@ task stdin ok
 ";
 
 /// WASI preview 1 opens no socket: a program that asks for one packages,
-/// and reads the errors the Rust runner's package reads (`Other`, once the
-/// host, the port and the stream are looked at). The host's descriptors
+/// and reads `Other`, once the host, the port and the stream are looked at. The host's descriptors
 /// are ready at once.
 #[test]
 fn sockets_fail_and_descriptors_are_ready() {
@@ -693,17 +711,210 @@ fn vectors_of_wide_tuples_run() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// What the module cannot run stops the package, with the list: nothing
-/// falls back to an interpreter it does not have.
+/// Run the Node program `host` (of `scripts/wasm/`, or written in `dir`) on
+/// `module`.
+fn run_host(node: &str, host: &Path, module: &Path) -> Output {
+    Command::new(node).args(["--no-warnings", "--no-turbo-fast-api-calls"]).arg(host).arg(module).output().expect("run node")
+}
+
+/// The program's `extern fn`s are exports the host calls after `_start`
+/// (#3516), with strings through the module's memory.
 #[test]
-fn what_it_lacks_stops_the_package() {
+fn a_host_calls_the_exports() {
+    let Some(node) = node() else { return };
+    let dir = scratch("exports");
+    let wasm = dir.join("app.wasm");
+    let made = package(&root().join("scripts/wasm/exports.coil"), &wasm);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let ran = run_host(&node, &root().join("scripts/wasm/exports_host.mjs"), &wasm);
+    assert_eq!(text(&ran.stdout), "started\ntotal 6\nscale 2.5 1.25\nhello, page\nsaid from coil\n", "{}", text(&ran.stderr));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Handles, structs and a panic across an export: a class stays live while
+/// the host holds its handle, a struct goes both ways by address, and a
+/// call after a panic returns 0.
+#[test]
+fn exports_take_handles_and_structs_and_end_with_a_panic() {
+    let Some(node) = node() else { return };
+    let dir = scratch("export_kinds");
+    let file = dir.join("app.coil");
+    std::fs::write(
+        &file,
+        r#"
+use io::sync::println;
+use string::format;
+
+extern struct Point {
+    x: int32,
+    y: float,
+};
+
+class Counter {
+    pub n: int,
+}
+
+impl Counter {
+    fn drop() {
+        let _ = println(format("dropped at %i", self.n));
+    }
+}
+
+extern fn counter(int from) -> Counter {
+    return new Counter(from);
+}
+
+extern fn hit(Counter c, int by) -> int {
+    c.n = c.n + by;
+    return c.n;
+}
+
+extern fn moved(Point p, float by) -> Point {
+    return { x: p.x + 1, y: p.y + by };
+}
+
+extern fn fail(int n) -> int {
+    if n > 2 {
+        panic "too many";
+    }
+    return n;
+}
+"#,
+    )
+    .unwrap();
+    let host = dir.join("host.mjs");
+    std::fs::write(
+        &host,
+        r#"
+import { readFile } from "node:fs/promises";
+import { WASI } from "node:wasi";
+const wasi = new WASI({ version: "preview1", args: ["app.wasm"], env: {} });
+const { instance } = await WebAssembly.instantiate(await readFile(process.argv[2]), wasi.getImportObject());
+const x = instance.exports;
+wasi.start(instance);
+const c = x.counter(5n);
+const other = x.counter(100n);
+console.log(`hit ${x.hit(c, 2n)} ${x.hit(c, 3n)} ${x.hit(other, 1n)}`);
+console.log(`release ${x.coil_handle_release(c)}`);
+console.log(`again ${x.coil_handle_release(c)} stale ${x.hit(c, 1n)} other ${x.hit(other, 1n)}`);
+const p = x.coil_wasm_alloc(32);
+let view = new DataView(x.memory.buffer);
+view.setInt32(p, -7, true);
+view.setFloat64(p + 8, 1.5, true);
+x.moved(p, 0.25, p + 16);
+view = new DataView(x.memory.buffer);
+console.log(`moved ${view.getInt32(p + 16, true)} ${view.getFloat64(p + 24, true)}`);
+x.coil_wasm_free(p, 32);
+console.log(`fail ${x.fail(1n)} ${x.fail(3n)} ${x.fail(1n)}`);
+"#,
+    )
+    .unwrap();
+    let wasm = dir.join("app.wasm");
+    let made = package(&file, &wasm);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let ran = run_host(&node, &host, &wasm);
+    assert_eq!(
+        text(&ran.stdout),
+        "hit 7 10 101\ndropped at 10\nrelease 1\nagain 0 stale 0 other 102\nmoved -6 1.75\nfail 1 0 0\n",
+        "{}",
+        text(&ran.stderr)
+    );
+    assert!(text(&ran.stderr).contains("too many"), "{}", text(&ran.stderr));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A page drives `main`'s frames (#3516): `task::next_frame()` returns to it
+/// until its next `coil_wasm_frame()`, with tasks beside `main` and calls of
+/// an `extern fn` between; the same module runs to its end without a page.
+#[test]
+fn a_page_drives_the_frames() {
+    let Some(node) = node() else { return };
+    let dir = scratch("frames");
+    let wasm = dir.join("app.wasm");
+    let made = package(&root().join("scripts/wasm/frames.coil"), &wasm);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let host = root().join("scripts/wasm/frames_host.mjs");
+    let ran = run_host(&node, &host, &wasm);
+    assert_eq!(
+        text(&ran.stdout),
+        "started\nturn 1\nhelper 0\npage: started\nturn 2\nhelper 1\npage: frame 1 -> 1 (turns 2)\nturn 3\npage: frame 2 -> 1 (turns 3)\ndone\npage: frame 3 -> 0 (turns 3)\n",
+        "{}",
+        text(&ran.stderr)
+    );
+    let ran = run_module(&node, &wasm, &dir);
+    assert_eq!(text(&ran.stdout), "started\nturn 1\nhelper 0\nturn 2\nhelper 1\nturn 3\ndone\n", "{}", text(&ran.stderr));
+
+    // A timer that is not due ends the frame, not the page's thread; a
+    // panic in `main` is reported once and ends the frames with -1.
+    let source = |body: &str| {
+        format!(
+            "use io::sync::println;\nuse task::{{next_frame, scope, sleep, Scope}};\nstatic let turns: int = 0;\nextern fn turns_so_far() -> int {{ return turns; }}\nfn main() {{\n{body}\n}}\n"
+        )
+    };
+    let file = dir.join("t.coil");
+    let run = |body: &str| {
+        std::fs::write(&file, source(body)).unwrap();
+        let made = package(&file, &wasm);
+        assert!(made.status.success(), "{}", text(&made.stderr));
+        run_host(&node, &host, &wasm)
+    };
+    let ran = run("let _ = scope(fn (Scope s) {\n s.spawn(fn () { sleep(500); let _ = println(\"slept\"); });\n next_frame(); turns = turns + 1; next_frame();\n });");
+    let out = text(&ran.stdout);
+    assert!(out.starts_with("page: started\npage: frame 1 -> 1 (turns 1)\n") && out.ends_with("-> 0 (turns 1)\n") && out.contains("slept\n"), "{out}{}", text(&ran.stderr));
+    let ran = run("defer { let _ = println(\"deferred\"); }\nnext_frame();\npanic \"lost\";");
+    assert_eq!(text(&ran.stdout), "page: started\ndeferred\npage: frame 1 -> -1 (turns 0)\n", "{}", text(&ran.stderr));
+    assert_eq!(text(&ran.stderr).matches("lost").count(), 1, "{}", text(&ran.stderr));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// WASI has no signals: a program that would handle one is told so.
+#[test]
+fn signals_are_unsupported() {
+    let Some(node) = node() else { return };
     let dir = scratch("signal");
     let file = dir.join("app.coil");
-    std::fs::write(&file, "use signal::{ignore, Signal};\n\nfn main() {\n    let _ = ignore(Signal::Terminate);\n}\n").unwrap();
-    let made = package(&file, &dir.join("app.wasm"));
+    let source = "use io::sync::println;\nuse signal::{ignore, on, stopping, Action, Signal};\nuse string::format;\n\nfn main() {\n    \
+        let _ = println(format(\"%v\", on(Signal::Interrupt, fn (Signal s) => Action::Continue).is_ok()));\n    \
+        let _ = println(format(\"%v %i %v\", ignore(Signal::Terminate), Signal::Terminate.number(), stopping()));\n}\n";
+    std::fs::write(&file, source).unwrap();
+    let out = dir.join("app.wasm");
+    let made = package(&file, &out);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let ran = run_module(&node, &out, &dir);
+    assert_eq!(text(&ran.stdout), "false\nErr(SignalError::Unsupported) -1 false\n", "{}", text(&ran.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A strategy of the program's own: the runtime calls its hooks for the
+/// objects' slots, buffers and the cycle pass, and their memory natives
+/// answer.
+#[test]
+fn a_program_s_own_strategy_runs() {
+    let Some(node) = node() else { return };
+    let dir = scratch("strategy");
+    for (file, flags) in [("own_hooks", &["--memory", "own_hooks"][..]), ("custom_bytes", &[]), ("strategy_natives", &[]), ("host_allocator", &[])] {
+        let out = dir.join(format!("{file}.wasm"));
+        let made = package_with(&root().join(format!("tests/mem/{file}.coil")), &out, &[&["--include-tests", "--allow-memory"], flags].concat());
+        assert!(made.status.success(), "{file}: {}", text(&made.stderr));
+        let ran = run_module(&node, &out, &dir);
+        assert!(ran.status.success(), "{file}: {}{}", text(&ran.stdout), text(&ran.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the module cannot have stops the package, with the list: nothing
+/// falls back to an interpreter.
+#[test]
+fn what_it_lacks_stops_the_package() {
+    let dir = scratch("gap");
+    let file = dir.join("app.coil");
+    std::fs::write(&file, "extern \"c\" {\n    fn abs(int32 x) -> int32;\n}\n\nfn main() {\n    let _ = abs(-1);\n}\n").unwrap();
+    let out = dir.join("app.wasm");
+    let mut cmd = Command::new(coil());
+    let made = roots(cmd.args(["package", "--allow-libc", "--target", "wasm32-wasip1-threads", "--runtime", "coil", "-o"]).arg(&out)).arg(&file).output().expect("run coil");
     assert!(!made.status.success(), "packaged");
     let err = text(&made.stderr);
-    assert!(err.contains("cannot run on the runtime written in Coil") && err.contains("signal_disposition"), "{err}");
-    assert!(!dir.join("app.wasm").exists());
+    assert!(err.contains("cannot be packaged for") && err.contains("C libraries"), "{err}");
+    assert!(!out.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }

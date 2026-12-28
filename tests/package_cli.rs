@@ -71,7 +71,7 @@ fn build_coil_embed_once(coil_bin: &Path) -> PathBuf {
 /// `cc` `source` into the shared library for stem `stem` in `dir`, by this
 /// host's name and flags (`libsum.so`, `libsum.dylib`, `sum.dll`).
 fn build_shared_library(source: &Path, dir: &Path, stem: &str) -> PathBuf {
-    let lib = dir.join(machine::platform_shared_lib_filename(stem));
+    let lib = dir.join(coil_cli::libraries::platform_shared_lib_filename(stem));
     let flags: &[&str] = if cfg!(target_os = "macos") { &["-dynamiclib"] } else { &["-shared", "-fPIC"] };
     let cc = Command::new("cc").args(flags).arg("-O2").arg("-o").arg(&lib).arg(source).output().expect("spawn cc");
     assert!(cc.status.success(), "cc: {}", String::from_utf8_lossy(&cc.stderr));
@@ -357,7 +357,7 @@ fn package_with_native_lock_finds_library_in_cache_or_beside_exe() {
     std::fs::create_dir_all(tmp.join("src")).unwrap();
 
     let so = build_shared_library(&manifest_dir.join("examples/sum.c"), &tmp.join("native"), "sum");
-    let lib_name = machine::platform_shared_lib_filename("sum");
+    let lib_name = coil_cli::libraries::platform_shared_lib_filename("sum");
 
     std::fs::write(
         tmp.join("src/main.coil"),
@@ -919,23 +919,7 @@ fn main() { let _ = a; }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `coil-embed` is a runner with no interpreter, and a stripped binary cannot show it:
-/// its own build resolves `machine` without the feature. A workspace build
-/// unifies it back, so releases build it alone.
-#[test]
-fn coil_embed_resolves_no_vm() {
-    let out = Command::new("cargo")
-        .args(["tree", "--offline", "-p", "coil-embed", "-e", "features", "-i", "machine"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
-        .expect("spawn cargo tree");
-    let tree = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(tree.contains("coil-embed"), "{tree}");
-    assert!(!tree.contains("feature \"vm\""), "{tree}");
-}
-
-/// More parameters than registers need no interpreter: both kinds of executable run
+/// More parameters than registers: both kinds of executable run
 /// such a body.
 #[test]
 fn a_package_runs_a_body_of_many_parameters() {
@@ -2840,7 +2824,7 @@ int main(void) {
         assert!(String::from_utf8_lossy(&o.stderr).contains("is pinned to"), "{}", String::from_utf8_lossy(&o.stderr));
         let o = package_to(&dir, &exe, src, &["--allow-dload", "sum", "--dload-trusted", "sum", "--ffi-native", &row]);
         assert_linked_native_code(&o);
-        let lib = machine::platform_shared_lib_filename("sum");
+        let lib = coil_cli::libraries::platform_shared_lib_filename("sum");
         let run_app = || {
             let mut run = Command::new(&exe);
             run.current_dir(std::env::temp_dir());

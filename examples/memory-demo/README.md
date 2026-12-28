@@ -14,7 +14,7 @@ bash examples/memory-demo/check.sh
 ```
 
 The script checks stdout and exits nonzero on a mismatch. It runs both
-custom strategies twice, first on native x64 and then with `--mir`.
+custom strategies twice, first on native x64 and then with `--engine wasm`.
 To try just the built-ins with the staging compiler from #3326, keep the
 same demo files and run from the same directory
 

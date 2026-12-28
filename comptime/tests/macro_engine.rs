@@ -1,5 +1,5 @@
-//! Macros and consts run on the MIR interpreter, and a program read back
-//! from the disk cache does too: there is no other engine for them to run on.
+//! Macros and consts run at compile time, and so does a program read back
+//! from the disk cache.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

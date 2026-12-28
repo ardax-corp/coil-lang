@@ -31,8 +31,6 @@ jobs:
         with:
           repository: ardax-corp/coil-stdlib
           path: .deps/coil-stdlib
-      - name: Install system deps
-        run: brew install libffi
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -64,7 +62,6 @@ jobs:
             python
             mingw-w64-ucrt-x86_64-toolchain
             mingw-w64-ucrt-x86_64-lld
-            mingw-w64-ucrt-x86_64-libffi
             mingw-w64-ucrt-x86_64-pkgconf
       - name: Configure pkg-config
         shell: msys2 {0}
@@ -82,7 +79,6 @@ jobs:
         shell: msys2 {0}
         run: |
           cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
-          # /usr/bin: GNU make + cmp for vendored libffi-sys ./configure.
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
           cargo build -p coil -p coil-embed -p coil-test
       - name: Every way to run

@@ -45,12 +45,18 @@ fn instrument_block(func: &mut MirFunc, block: &mut MirBlock, locs: &mut Vec<Deb
     let insts = std::mem::take(&mut block.insts);
     let mut out = Vec::with_capacity(insts.len());
     for inst in insts {
+        let at = out.len();
         if !inst.is_phi() {
             let dest = inst.dest();
             let loc = func.op_locs.get(&dest).or_else(|| func.value_locs.get(&dest)).copied();
             add_probe(func, loc, &mut seen, &mut out, locs);
         }
-        out.push(inst);
+        // A barrier stays right after the allocation it is of
+        // (`frame_words::barrier_pairs`).
+        match inst {
+            MirInst::GcBarrier { .. } => out.insert(at, inst),
+            _ => out.push(inst),
+        }
     }
     let term = func.term_locs.get(&block.id).copied();
     add_probe(func, term, &mut seen, &mut out, locs);

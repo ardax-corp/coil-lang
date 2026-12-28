@@ -1,7 +1,7 @@
 # MIR language islands (COI-292 I0)
 # MIR language islands (COI-292 I0)
 
-> **Status: historical.** This ladder grew MIR coverage while stack IL was still the production lowering. The tiers it discusses (fuse-IL, dense, LIR) and the bytecode VM that ran them have been deleted: every body now lowers from HIR to MIR and runs as native code or on the MIR interpreter. There is no stack IL. Today's pipeline: [pipeline.md](pipeline.md) and [mir.md](mir.md).
+> **Status: historical.** This ladder grew MIR coverage while stack IL was still the production lowering. The tiers it discusses (fuse-IL, dense, LIR) and the bytecode VM that ran them have been deleted: every body now lowers from HIR to MIR and runs as native code or WebAssembly. There is no stack IL. Today's pipeline: [pipeline.md](pipeline.md) and [mir.md](mir.md).
 
 MIR is a **typed SSA sidecar** that grows **island by island**. It is not a
 wholesale rewrite of the compiler, and it is not a second semantic language
@@ -36,7 +36,7 @@ island does not fire there.
 block islands on P5. Do not revive PGO.
 
 **I8 entry (post I1–I3 / A3 / B1).** After HIR lowering (no stack-IL opts remain since 2026-10), `IlModule` tries
-dense specialize, then IL→MIR→LIR when [`lir_eligible`](../../compiler/src/mir/entry.rs)
+dense specialize, then IL→MIR→LIR when `lir_eligible` (since deleted)
 has **no LIR reconstruct wall**. Walls today: unmapped I5 alloc, one-word I6
 `CALL` (Q7 densifies one-word self-`CALL` instead; HostInvoke word edges now
 reconstruct on LIR), I4 table `STRING` / `PRINT` / `FORMAT` / `STRINGIFY` on MIR→LIR

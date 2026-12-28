@@ -1,7 +1,7 @@
 //! Keep sites for strings (string-slices plan, step 2).
 //!
 //! A slice longer than `INLINE_MAX` of a shared string is a view: it keeps
-//! the whole buffer alive (`machine::memory::StrData::slice`). That is
+//! the whole buffer alive. That is
 //! right while the slice lives in a frame, and wrong when a small piece of a
 //! big input (a field of a file read) is stored for good. So every place
 //! that keeps a `string` past the body (a field, an element, a push, a

@@ -1,4 +1,4 @@
-// @xfail coil-runtime #3704 the interpreter runs these drops in another order
+// @xfail coil-runtime #3704 WebAssembly runs these drops in another order
 // The order of the `drop`s a value owes when its scope ends, and when its
 // strategy leaves them for the program's end: of fields, of objects those
 // hold and of elements.

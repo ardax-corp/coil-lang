@@ -3,14 +3,14 @@
 
 Packages each `.coil` test file that uses threads (`thread::`, or a
 `// @needs threads` header) twice with `--include-tests`: for
-`wasm32-wasip1-threads`, whose runner runs `thread::spawn` jobs on worker
+`wasm32-wasip1-threads`, where `thread::spawn` jobs run on worker
 threads, and for `wasm32-wasip1`, which runs each job when it is joined. Runs
 both under wasmtime (threads on for the first) and compares stdout and the
 exit code. A file both packagings refuse (FFI, sockets) is skipped. A file
 marked `// @needs threads` (threads that must run at the same time) runs
 on the threaded build only, and its tests must pass.
 
-    scripts/wasm/threads_parity.py COIL THREADS_RUNNER RUNNER WASMTIME [--root DIR]... [PATH]...
+    scripts/wasm/threads_parity.py COIL WASMTIME [--root DIR]... [PATH]...
 
 The wasmtime has to run wasi-threads (`-S threads`): wasmtime 39, for one.
 PATH defaults to `tests/`. `// @skip wasm-threads <why>` in a file's header
@@ -59,8 +59,6 @@ def files(paths):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("coil", type=Path)
-    ap.add_argument("threads_runner", type=Path)
-    ap.add_argument("runner", type=Path)
     ap.add_argument("wasmtime", type=Path)
     ap.add_argument("paths", nargs="*", default=[str(ROOT / "tests")])
     ap.add_argument("--root", action="append", default=[], help="module root (repeatable)")
@@ -74,9 +72,9 @@ def main():
     roots = [x for r in args.root for x in ("--root", r)]
     env = dict(os.environ, COIL_HASH_SEED="1")
 
-    def package(src, out, triple, runner):
+    def package(src, out, triple):
         cmd = [str(args.coil), "package", "--include-tests", "-A", *roots, "--target", triple,
-               "--runner", str(runner), "-o", str(out), str(src)]
+               "-o", str(out), str(src)]
         p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=args.timeout, cwd=ROOT)
         return p.returncode == 0, p.stderr
 
@@ -99,7 +97,7 @@ def main():
         if any(NEEDS_THREADS.match(line) for line in lines):
             # Threads that must run at the same time: only the threaded
             # build runs it, and its tests pass.
-            ok, err = package(src, threaded, "wasm32-wasip1-threads", args.threads_runner)
+            ok, err = package(src, threaded, "wasm32-wasip1-threads")
             if not ok:
                 return "fail", src, "packaging failed:\n" + err[-800:]
             got = run(threaded, True)
@@ -107,8 +105,8 @@ def main():
             if got[0] == 0:
                 return "ok", src, ""
             return "fail", src, f"threads: exit {got[0]}, {got[1][-400:]!r}"
-        ok_t, err_t = package(src, threaded, "wasm32-wasip1-threads", args.threads_runner)
-        ok_s, err_s = package(src, single, "wasm32-wasip1", args.runner)
+        ok_t, err_t = package(src, threaded, "wasm32-wasip1-threads")
+        ok_s, err_s = package(src, single, "wasm32-wasip1")
         if not ok_t and not ok_s:
             return "skip", src, "packaging refused"
         if ok_t != ok_s:

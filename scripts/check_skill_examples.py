@@ -24,7 +24,7 @@ def main():
         if not files:
             parser.error("no Coil examples found")
         subprocess.run(["coil", "fmt", "--check", *files], check=True)
-        for engine in ("native", "mir"):
+        for engine in ("native", "wasm"):
             subprocess.run(
                 ["coil", "test", "--engine", engine, "--root", args.stdlib, *files],
                 check=True,

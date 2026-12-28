@@ -17,7 +17,7 @@ lookup, the link).
 | `x86_64-pc-windows-gnu` | `mingw` | `windows-latest`, MSYS2 UCRT64 |
 | `aarch64-apple-darwin` | `macho` | `macos-latest` |
 | `x86_64-apple-darwin` | `macho` | `macos-latest`, x86_64 toolchain under Rosetta 2 |
-| `wasm32-wasip1` | `none` | `ubuntu-latest` (the `wasm` job) |
+| `wasm32-wasip1` | `none` | `ubuntu-latest` (the `wasm` job, with the kits of `wasm32-wasip1-threads` and `wasm32-unknown-emscripten`) |
 
 Intel Macs have no GitHub runner that starts in reasonable time (macos-13
 queued for hours and held the whole matrix), so the `x86_64-apple-darwin` row
@@ -27,8 +27,12 @@ so the row needs no cross flags, and the kit check and the toolkit's
 binaries run as x86_64 too. Its lld (`lld-x86_64-macos`) is built on the
 same runner with `CMAKE_OSX_ARCHITECTURES=x86_64`.
 
-The wasm32-wasip1 kit is only `coil-embed.wasm` and its `kit.toml`: nothing
-is linked, the program is appended to that runner (`wasm.md`).
+`coil package` writes a whole WASI module itself, so WASI needs no kit but
+to link C: the wasm32-wasip1 kit is wasi-libc's `libc.a` and
+`libcompiler_builtins.a`, and the wasm32-wasip1-threads one only `kit.toml`.
+The wasm32-unknown-emscripten kit is what a program is added to and the
+script that loads it (`coil-web*`, `scripts/wasm/build_web_base.sh`;
+`wasm.md`).
 
 glibc has no kit: a Linux cross build is musl and fully static, and builds
 for glibc stay on Linux with the host's `cc`. MSVC is native-only.

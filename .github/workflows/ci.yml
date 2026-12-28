@@ -87,7 +87,7 @@ jobs:
       - name: Install system deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y libffi-dev build-essential
+          sudo apt-get install -y build-essential
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -165,7 +165,7 @@ jobs:
         name: Install system deps (Ubuntu)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libffi-dev build-essential z3
+          sudo apt-get install -y build-essential z3
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -268,7 +268,7 @@ jobs:
       - name: Install system deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y libffi-dev build-essential
+          sudo apt-get install -y build-essential
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -284,14 +284,6 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8 \
           CARGO_PROFILE_RELEASE_PANIC=unwind \
             cargo test --release -p compiler --lib --no-run
-
-      - name: Release machine lib tests (#1686)
-        run: |
-          # Same profile as the step above, without debug_assertions.
-          CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8 \
-          CARGO_PROFILE_RELEASE_PANIC=unwind \
-            cargo test --release -p machine --lib
-
 
   # The `.coil` corpora under each compiler / engine setting and build mode
   # (scripts/ci_harness.sh says what each cell runs). One job per build
@@ -323,13 +315,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Native code runs in release only: a debug cell would test the
-        # same Cranelift output at a fraction of the speed.
+        # The other levels and engines run in release only: a debug cell
+        # would test the same code at a fraction of the speed.
         include:
           - mode: debug
             cells: default
           - mode: release
-            cells: default O0 leak-smoke native mir
+            cells: default O0 leak-smoke wasm
     env:
       MODE: ${{ matrix.mode }}
       CELLS: ${{ matrix.cells }}
@@ -344,7 +336,7 @@ jobs:
       - name: Install system deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y libffi-dev build-essential
+          sudo apt-get install -y build-essential
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -383,13 +375,6 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/upload-artifact@v4
-        if: env.MODE == 'release' && always()
-        with:
-          name: native-inventory
-          path: target/native-inventory.tsv
-          retention-days: 14
-
       # Register spills of the corpus's native code against the last green
       # main run's (`scripts/spill_report.py`). Advisory: it never fails
       # the job; `// @spills` budgets in test files are what fail.
@@ -427,8 +412,7 @@ jobs:
   # browser: clippy for that target, then every corpus under Node's WASI
   # (generators and tasks on parked frames). Programs packaged for it
   # (`coil package --target wasm32-wasip1`) run in `wasm codegen parity`,
-  # which builds the native coil and the wasm runner they need. Files that
-  # need sockets or symlinks say so (`// @needs`) and are skipped.
+  # which builds the native coil they need. Files that need sockets or symlinks say so (`// @needs`) and are skipped.
   wasm:
     name: wasm (wasm32-wasip1)
     runs-on: ubuntu-latest
@@ -454,10 +438,13 @@ jobs:
           key: wasm
 
       - name: Clippy (wasm32-wasip1)
-        run: cargo clippy --target wasm32-wasip1 -p coil -p coil-embed -- -D warnings
+        run: cargo clippy --target wasm32-wasip1 -p coil -- -D warnings
 
+      # With the runtime compiled in it, as a release ships it.
       - name: Build coil.wasm
-        run: cargo build --release --target wasm32-wasip1 -p coil
+        run: |
+          cargo build --release --target wasm32-wasip1 -p coil
+          scripts/wasm/embed_runtime.sh target/wasm32-wasip1/release/coil.wasm
 
       # `coil dissect` runs in process on wasm (no coil-dissect to re-exec);
       # the playground's Inspect panel depends on it.
@@ -485,10 +472,10 @@ jobs:
           path: target/corpora
           retention-days: 7
 
-  # Compiled wasm code (the default; docs/internals/wasm.md,
-  # "Compiled code") against the interpreter: every corpus file packaged
-  # with its tests both ways, run under Node, same stdout and exit code.
-  # First the packaged-program smoke test, which needs the same two builds.
+  # Programs packaged for wasm against native ones (docs/internals/wasm.md,
+  # "Packaged programs"): every corpus file packaged with its tests, run
+  # under Node, same stdout and exit code. First the packaged-program smoke
+  # test, then the same for the browser and for WASI with threads.
   wasm-codegen:
     name: wasm codegen parity
     runs-on: ubuntu-latest
@@ -496,7 +483,7 @@ jobs:
     # take about an hour on a slow runner.
     timeout-minutes: 90
     env:
-      # The Emscripten release the browser runner is built with.
+      # The Emscripten release the browser's kit is built with.
       EMSDK_VERSION: 7.0.5
     steps:
       - uses: actions/checkout@v4
@@ -517,28 +504,22 @@ jobs:
         with:
           key: wasm-codegen
 
-      - name: Build coil and the wasm runner
-        run: |
-          cargo build --release -p coil
-          cargo build --release --target wasm32-wasip1 -p coil-embed
-          python3 scripts/wasm/build_runner_object.py
+      - name: Build coil
+        run: cargo build --release -p coil
 
-      # `coil package --target wasm32-wasip1`: examples packaged with the
-      # wasm32-wasip1 coil-embed run under Node as they do natively.
+      # `coil package --target wasm32-wasip1`: packaged examples run under
+      # Node as they do natively.
       - name: Package for wasm32-wasip1
-        run: |
-          scripts/wasm_package_smoke.sh target/release/coil \
-            target/wasm32-wasip1/release/coil-embed.wasm .deps/coil-stdlib/src
+        run: scripts/wasm_package_smoke.sh target/release/coil .deps/coil-stdlib/src
 
-      - name: Corpus, compiled against interpreted
+      - name: Corpus, packaged for wasm32-wasip1 against native
         if: ${{ !cancelled() }}
         run: |
-          python3 scripts/wasm_codegen_parity.py target/release/coil \
-            target/wasm32-wasip1/release/coil-embed.wasm tests \
+          python3 scripts/wasm_codegen_parity.py target/release/coil tests \
             --root examples/src --root .deps/coil-stdlib/src
 
       # `coil package --target wasm32-unknown-emscripten`, for the browser
-      # (docs/internals/wasm.md, "Emscripten"): the runner linked by emcc,
+      # (docs/internals/wasm.md, "Emscripten"):
       # examples run under Node as they do natively, a frame loop driven as
       # the packaged page drives it, and C linked in by emcc.
       - name: Cache emsdk
@@ -557,16 +538,9 @@ jobs:
           ~/emsdk/emsdk install "$EMSDK_VERSION"
           ~/emsdk/emsdk activate "$EMSDK_VERSION"
           source ~/emsdk/emsdk_env.sh
-          rustup target add wasm32-unknown-emscripten
-          cargo clippy --target wasm32-unknown-emscripten -p coil-embed -- -D warnings
-          cargo build --release --target wasm32-unknown-emscripten -p coil-embed
-          python3 scripts/wasm/build_runner_object.py --triple wasm32-unknown-emscripten
-          # The runner with threads (#3519, `coil package --threads`): built
-          # on nightly with atomics, run through the same smoke test.
-          scripts/wasm/build_emscripten_threads.sh
-          scripts/wasm/emscripten_smoke.sh target/release/coil \
-            target/wasm32-unknown-emscripten/release/coil_embed.wasm .deps/coil-stdlib/src \
-            target/emthreads/coil-embed-threads.wasm
+          # What a program is added to.
+          scripts/wasm/build_web_base.sh targets/wasm32-unknown-emscripten
+          COIL_TARGETS_DIR=$PWD/targets scripts/wasm/emscripten_smoke.sh target/release/coil .deps/coil-stdlib/src
 
       # `coil package --target wasm32-wasip1-threads` (#3519): the tests that
       # use threads, run on worker threads, against the build without them.
@@ -576,13 +550,8 @@ jobs:
         env:
           WASMTIME_VERSION: v39.0.1
         run: |
-          rustup target add wasm32-wasip1-threads
-          cargo clippy --target wasm32-wasip1-threads -p coil-embed -- -D warnings
-          cargo build --release --target wasm32-wasip1-threads -p coil-embed
           curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/$WASMTIME_VERSION/wasmtime-$WASMTIME_VERSION-x86_64-linux.tar.xz" | tar xJ -C "$RUNNER_TEMP"
           python3 scripts/wasm/threads_parity.py target/release/coil \
-            target/wasm32-wasip1-threads/release/coil-embed.wasm \
-            target/wasm32-wasip1/release/coil-embed.wasm \
             "$RUNNER_TEMP/wasmtime-$WASMTIME_VERSION-x86_64-linux/wasmtime" tests \
             --root examples/src --root .deps/coil-stdlib/src
 
@@ -591,11 +560,10 @@ jobs:
   #
   # On a pull request, only once it is ready for review. Nothing waits for
   # lint: a job that waits queues again behind the whole runner pool, and a
-  # change that does not build fails here too. MinGW host matches
-  # release-binaries (COI-100/102): MSVC cannot link the MSYS2 libffi
-  # package. The corpus-wide tests run on Windows in ci-extended.yml.
+  # change that does not build fails here too. A MinGW
+  # host, as release-binaries (COI-100/102). The corpus-wide tests run on Windows in ci-extended.yml.
 
-  # `cfg(windows)` host code (machine io / fs / reactor / threads) is only
+  # `cfg(windows)` host code is only
   # linted here; then every corpus through `coil test`, built with the
   # `ci-debug` profile (debug assertions at opt-level 1, as the Linux debug
   # cell). One job, so the MSYS2 setup is paid once.
@@ -619,7 +587,6 @@ jobs:
             base-devel
             mingw-w64-ucrt-x86_64-toolchain
             mingw-w64-ucrt-x86_64-lld
-            mingw-w64-ucrt-x86_64-libffi
             mingw-w64-ucrt-x86_64-pkgconf
 
       - &msys2-pkgconfig
@@ -629,7 +596,6 @@ jobs:
           echo "PKG_CONFIG=$MINGW_PREFIX/bin/pkgconf.exe" >> "$GITHUB_ENV"
           echo "PKG_CONFIG_PATH=$MINGW_PREFIX/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "$MINGW_PREFIX/bin" >> "$GITHUB_PATH"
-          pkgconf --exists libffi
 
       - &rust-windows-gnu
         name: Install Rust toolchain
@@ -658,7 +624,6 @@ jobs:
         shell: msys2 {0}
         run: |
           cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
-          # /usr/bin: GNU make + cmp for vendored libffi-sys ./configure.
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
           cargo clippy --workspace --lib --tests --bins -- -D warnings
 
@@ -667,7 +632,6 @@ jobs:
         shell: msys2 {0}
         run: |
           cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
-          # /usr/bin: GNU make + cmp for vendored libffi-sys ./configure.
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
           cargo build --profile ci-debug --bin coil --bin coil-test
 
@@ -711,7 +675,6 @@ jobs:
         shell: msys2 {0}
         run: |
           cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
-          # /usr/bin: GNU make + cmp for vendored libffi-sys ./configure.
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
           cargo build --profile "$CI_TEST_PROFILE"
 

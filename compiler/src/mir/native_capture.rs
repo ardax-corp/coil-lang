@@ -43,10 +43,8 @@ thread_local! {
 
 
 /// Whether the captured bodies get `$words` call twins
-/// ([`super::wide_ret`]), on by default. A wasm package turns them off:
-/// its runner has no entry id for a twin, and a body with none (and
-/// every caller of one) would run on the interpreter instead of compiled
-/// code (docs/internals/wasm.md, "Compiled code").
+/// ([`super::wide_ret`]), on by default. A WebAssembly module takes calls of
+/// up to two result words (docs/internals/wasm.md, "How a module is built").
 pub fn set_wide_twins(on: bool) {
     WIDE_TWINS.with(|c| c.set(on));
 }
@@ -83,8 +81,8 @@ pub fn start_native_capture() {
 }
 
 /// Start capturing bodies as lowered from HIR, with no MIR pass run on them
-/// (drops an earlier capture): what the MIR interpreter runs, so that its
-/// output is the reference the optimized engines are compared against. A
+/// (drops an earlier capture): what the WebAssembly engine runs at `-O 0`, so that
+/// its output is the reference the optimized engines are compared against. A
 /// bug in a pass cannot then hide on both sides of the comparison.
 pub fn start_raw_capture() {
     NATIVE_CAPTURE.with(|c| *c.borrow_mut() = Some(Capture { bodies: Vec::new(), raw: true }));
@@ -96,7 +94,7 @@ pub fn start_raw_capture() {
 pub fn without_native_capture<R>(f: impl FnOnce() -> R) -> R {
     // A nested compiler (for example a user macro) chooses its own
     // strategy. Restore both parts of the parent even on unwind.
-    // It runs on `machine`.
+    // It runs as WebAssembly.
     struct Restore(Option<Capture>, common::MemoryStrategy, bool);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -121,12 +119,21 @@ pub fn take_native_capture() -> Vec<NativeBody> {
     finished(bodies, raw, native_memory())
 }
 
-/// The bodies captured so far, as [`take_native_capture`] would return
-/// them, with the capture left open: compile-time evaluation runs in the
-/// middle of a compile.
+/// The bodies captured so far, with the capture left open: compile-time
+/// evaluation runs in the middle of a compile.
 pub fn peek_native_capture() -> Vec<NativeBody> {
     let (bodies, raw) = NATIVE_CAPTURE.with(|c| c.borrow().as_ref().map(|c| (c.bodies.clone(), c.raw))).unwrap_or_default();
-    finished(bodies, raw, common::MemoryStrategy::Counting)
+    for_evaluation(bodies, raw)
+}
+
+/// `bodies` as compile-time evaluation runs them, whatever the program is
+/// compiled for: counted, and without `$words` twins, which its engine
+/// (WebAssembly) has no place for.
+fn for_evaluation(bodies: Vec<NativeBody>, raw: bool) -> Vec<NativeBody> {
+    let twins = WIDE_TWINS.with(|t| t.replace(false));
+    let bodies = finished(bodies, raw, common::MemoryStrategy::Counting);
+    set_wide_twins(twins);
+    bodies
 }
 
 /// `bodies` as an engine runs them. A raw capture keeps every call's
@@ -192,12 +199,11 @@ impl ComptimeCapture {
         Self { owner }
     }
 
-    /// End the capture and return its bodies, counted: compile-time
-    /// evaluation runs on the compiler's heap, which counts.
+    /// End the capture and return its bodies as evaluation runs them.
     pub fn take(mut self) -> Vec<NativeBody> {
         self.owner = false;
         let (bodies, raw) = NATIVE_CAPTURE.with(|c| c.borrow_mut().take()).map(|c| (c.bodies, c.raw)).unwrap_or_default();
-        finished(bodies, raw, common::MemoryStrategy::Counting)
+        for_evaluation(bodies, raw)
     }
 }
 

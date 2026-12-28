@@ -82,7 +82,7 @@ fn main() {
 }
 "#;
     std::fs::write(&src, program).expect("write source");
-    for engine in [&[][..], &["--mir"][..]] {
+    for engine in [&[][..], &["--engine", "wasm"][..]] {
         let out = Command::new(coil_bin()).args(["--contracts", "all", "--fold-calls", "off"]).args(engine).arg(&src).output().expect("spawn coil");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{engine:?}: {err}");
@@ -111,7 +111,7 @@ fn same_as_sequential(name: &str, program: &str, stderr: &str) {
     std::fs::create_dir_all(&dir).expect("temp dir");
     let src = dir.join(format!("{name}.coil"));
     std::fs::write(&src, program).expect("write source");
-    for engine in [&[][..], &["--mir"][..]] {
+    for engine in [&[][..], &["--engine", "wasm"][..]] {
         let off = observed(&src, &[engine, &["--auto-par", "off"]].concat(), None);
         if stderr.is_empty() {
             assert_eq!(off.1, "", "{name} {engine:?}: the sequential run reports nothing");
@@ -362,7 +362,7 @@ fn main() {
 }
 "#;
     std::fs::write(&src, program).expect("write source");
-    for engine in [&[][..], &["--mir"][..]] {
+    for engine in [&[][..], &["--engine", "wasm"][..]] {
         let (_, err, _) = observed(&src, engine, Some("8"));
         assert_eq!(err.matches("panic: integer overflow at").count(), 1, "{engine:?}: {err}");
         assert!(err.contains("  in boom at"), "{engine:?}: {err}");
@@ -1183,18 +1183,18 @@ fn reports_within(name: &str, program: &str, engine: &[&str], limit: std::time::
 #[test]
 fn a_failed_arm_cancels_a_slow_later_arm() {
     let limit = std::time::Duration::from_secs(20);
-    for engine in [&[][..], &["--mir"][..]] {
+    for engine in [&[][..], &["--engine", "wasm"][..]] {
         reports_within("cancel-slow", &cancel_program("fib(n + 25)"), engine, limit);
     }
 }
 
 /// A later arm that never ends and makes no call is cancelled too: on
-/// the MIR interpreter when a fuel slice runs out, natively at its
+/// the wasm engine when a fuel slice runs out, natively at its
 /// loop's header, which polls the stack limit because the loop has no
 /// counter (#2442).
 #[test]
 fn a_failed_arm_cancels_a_later_arm_that_never_ends() {
-    for engine in [&[][..], &["--mir"][..]] {
+    for engine in [&[][..], &["--engine", "wasm"][..]] {
         reports_within("cancel-spin", &cancel_program("spin(n)"), engine, std::time::Duration::from_secs(20));
         reports_within("cancel-spin-below", &cancel_program("spin_twice(n)"), engine, std::time::Duration::from_secs(20));
     }

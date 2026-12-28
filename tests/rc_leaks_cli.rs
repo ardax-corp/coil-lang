@@ -75,12 +75,12 @@ fn scalar_thread_results_return_through_mir() {
         ("blocking_arg", include_str!("tasks/blocking_with_boxed_arg.coil")),
         ("thread_float", include_str!("tasks/thread_float_values.coil")),
     ] {
-        let stderr = run_with_leak_report_flags(name, &[("main.coil", source)], &["test", "--engine", "mir"], &[]);
+        let stderr = run_with_leak_report_flags(name, &[("main.coil", source)], &["test", "--engine", "wasm"], &[]);
         assert!(!stderr.contains("coil rc-leaks"), "{name}: {stderr}");
     }
 }
 
-/// A fork-join auto-par makes on the interpreter runs its arms in a steal
+/// A fork-join auto-par makes on the wasm engine runs its arms in a steal
 /// epoch, which logs counts: an object born there whose logged changes
 /// sum to nothing (a spawn's result, read and dropped) is freed at the
 /// epoch's end.
@@ -93,7 +93,7 @@ fn auto_par_forks_free_what_their_epochs_made() {
             "fn fib(int n) -> int {\n    if n < 2 {\n        return n;\n    }\n    return fib(n - 1) + fib(n - 2);\n}\n\
              fn main() { let x = fib(22); }\n",
         )],
-        &["--mir", "--auto-par", "on"],
+        &["--engine", "wasm", "--auto-par", "on"],
         &[("COIL_MAX_WORKER_THREADS", "4")],
     );
     assert!(!stderr.contains("coil rc-leaks"), "{stderr}");
@@ -324,7 +324,7 @@ fn a_share_of_a_pinned_object_frees_its_copy() {
         ),
     ];
     for (name, source) in programs {
-        for flags in [&[][..], &["-O0"][..], &["--mir"][..]] {
+        for flags in [&[][..], &["-O0"][..], &["--engine", "wasm"][..]] {
             let stderr = run_with_leak_report_flags(name, &[("main.coil", source)], flags, &[]);
             assert!(!stderr.contains("coil rc-leaks"), "{name} {flags:?}: {stderr}");
         }

@@ -14,7 +14,7 @@ fn coil_bin() -> String {
     std::env::var("CARGO_BIN_EXE_coil").expect("CARGO_BIN_EXE_coil (run via `cargo test -p coil`)")
 }
 
-fn run(name: &str, src: &str, mir: bool) -> Output {
+fn run(name: &str, src: &str, wasm: bool) -> Output {
     let dir = std::env::temp_dir().join(format!("coil-chains-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let file = dir.join(format!("{name}.coil"));
@@ -24,8 +24,8 @@ fn run(name: &str, src: &str, mir: bool) -> Output {
     for root in compiler::Pipeline::workspace_language_extra_roots() {
         cmd.arg("--root").arg(root);
     }
-    if mir {
-        cmd.arg("--mir");
+    if wasm {
+        cmd.args(["--engine", "wasm"]);
     }
     cmd.output().expect("spawn coil")
 }
@@ -81,10 +81,10 @@ fn program() -> (String, String) {
     (src, expected)
 }
 
-fn check(mir: bool) {
+fn check(wasm: bool) {
     let (src, expected) = program();
-    let name = if mir { "mir" } else { "native" };
-    let out = run(name, &src, mir);
+    let name = if wasm { "wasm" } else { "native" };
+    let out = run(name, &src, wasm);
     assert!(
         out.status.success(),
         "{name}: exit {:?}\nstderr:\n{}",
@@ -100,6 +100,6 @@ fn long_operator_chains_run_natively() {
 }
 
 #[test]
-fn long_operator_chains_run_on_the_mir_interpreter() {
+fn long_operator_chains_run_on_the_wasm_engine() {
     check(true);
 }

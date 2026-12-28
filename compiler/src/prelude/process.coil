@@ -1,7 +1,7 @@
 // Child processes: run a program (no shell), pass it arguments, environment
 // and a working directory, connect its standard streams, wait for it.
 // Embedded in the compiler as module `process`; the natives are in
-// `machine/src/process.rs`. Starting a program needs `--allow-exec`.
+// `rt.coil`. Starting a program needs `--allow-exec`.
 use prelude::process::{process_spawn, process_take_pipe, process_wait, process_try_wait, process_output, process_kill, process_signal, process_pid, process_release};
 use io::{IoError, Stream};
 use signal::Signal;

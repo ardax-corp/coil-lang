@@ -8,8 +8,8 @@
 //! needs it, and the backend is empty on wasm.
 //!
 //! A full body comes back equal to what went in: every field of
-//! [`MirFunc`], every instruction. `COIL_MIR_ARCHIVE_CHECK` runs a corpus
-//! that way (`coil_mir_interp::prepare`). Sets and maps are written sorted,
+//! [`MirFunc`], every instruction. Every engine runs bodies read back from
+//! it. Sets and maps are written sorted,
 //! so the same MIR gives the same bytes.
 //!
 //! Layout (little-endian): the magic `CNMIR`, a format byte, the inline

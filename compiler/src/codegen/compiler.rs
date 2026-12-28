@@ -9115,7 +9115,10 @@ impl Compiler {
                 // calls and the helpers wasm code calls (`coil-wasm`'s
                 // `coil_rt`), which no body names.
                 roots.extend(self.functions.keys().filter(|n| n.starts_with("coil_rt::wasi_") || n.starts_with("coil_rt::wasm_")).cloned());
-                let embed = common::RUNTIME_EMBED_ENTRIES.iter().chain(common::RUNTIME_LOADER_ENTRIES).map(|&(_, body, _)| body).chain(common::RUNTIME_EMBED_ALLOC.iter().chain(&common::RUNTIME_TRACE_ALLOC).map(|&(_, body)| body)).chain([common::RUNTIME_EMBED_NEW]);
+                if self.functions.contains_key("coil_rt::wasi_start") {
+                    roots.extend(common::RUNTIME_INSIDE_BODIES.iter().map(|b| b.to_string()).filter(|h| self.functions.contains_key(h)));
+                }
+                let embed = common::RUNTIME_EMBED_ENTRIES.iter().chain(common::RUNTIME_LOADER_ENTRIES).chain(common::RUNTIME_DEBUG_ENTRIES).map(|&(_, body, _)| body).chain(common::RUNTIME_EMBED_ALLOC.iter().chain(&common::RUNTIME_TRACE_ALLOC).map(|&(_, body)| body)).chain([common::RUNTIME_EMBED_NEW]);
                 roots.extend(embed.filter(|h| self.functions.contains_key(*h)).map(str::to_owned));
                 roots
             } else {

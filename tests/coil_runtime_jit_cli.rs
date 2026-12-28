@@ -367,7 +367,7 @@ fn coil_test_reports_each_case() {
     }
     let said = stderr(&refused);
     assert_eq!(refused.status.code(), Some(1), "{said}");
-    assert!(said.contains("the Coil runtime cannot run it: ") && said.contains("m_nowhere"), "{said}");
+    assert!(said.contains("it cannot run: ") && said.contains("m_nowhere"), "{said}");
 }
 
 /// `coil test --coverage` counts the lines a case runs, also of a case that

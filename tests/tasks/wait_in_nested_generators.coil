@@ -1,0 +1,141 @@
+// A task waits under several generators and in `defer`s, and its other
+// generators, its locals and the other tasks keep their state.
+use tests::assert;
+use task::{scope, Scope, TaskError};
+
+static let LOG: int = 0;
+
+fn push(int d) {
+    LOG = LOG * 10 + d;
+}
+
+fn must<T>(Result<T, TaskError> r) -> T {
+    return match r {
+        Result::Ok(v) => v,
+        Result::Err(_) => panic "the task failed",
+    };
+}
+
+fn failed<T>(Result<T, TaskError> r) -> bool {
+    return match r {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    };
+}
+
+gen fn ticks(int n) -> coroutine<int, unit, int> {
+    let i = 0;
+    while i < n {
+        task::sleep(1);
+        yield i;
+        i = i + 1;
+    }
+    return n;
+}
+
+gen fn pairs(int n) -> coroutine<int, unit, int> {
+    let a = ticks(n);
+    let b = ticks(n);
+    let i = 0;
+    while i < n {
+        let x = (resume a).expect_yield();
+        task::yield_now();
+        let y = (resume b).expect_yield();
+        yield x * 10 + y;
+        i = i + 1;
+    }
+    return i;
+}
+
+fn collect(int n) -> int {
+    let g = pairs(n);
+    let out = 0;
+    let i = 0;
+    while i < n {
+        out = out * 100 + (resume g).expect_yield();
+        i = i + 1;
+    }
+    return out;
+}
+
+test("waits under two generators, in several tasks at once") {
+    let r = scope(fn (Scope s) {
+        let a = s.spawn(fn () => collect(4));
+        let b = s.spawn(fn () => collect(3));
+        let c = s.spawn(fn () => collect(5));
+        must(a.join()) + must(b.join()) * 10 + must(c.join()) * 100
+    });
+    assert!(must(r) == 112233 + 11220 + 1122334400);
+}
+
+gen fn boom_after_wait() -> coroutine<int, unit, int> {
+    yield 1;
+    task::sleep(1);
+    panic "late";
+}
+
+test("a panic after a wait reaches the task") {
+    let r = scope(fn (Scope s) {
+        let t = s.spawn(fn () {
+            let g = boom_after_wait();
+            let a = (resume g).expect_yield();
+            a + (resume g).expect_yield()
+        });
+        0
+    });
+    assert!(failed(r));
+}
+
+gen fn holds(int d) -> coroutine<int, unit, int> {
+    defer use (d) {
+        push(d);
+    }
+    task::sleep(10000);
+    yield 1;
+    return 0;
+}
+
+gen fn holds_inner() -> coroutine<int, unit, int> {
+    defer {
+        push(2);
+    }
+    let g = holds(1);
+    yield (resume g).expect_yield();
+    return 0;
+}
+
+test("a cancel unwinds both generators") {
+    LOG = 0;
+    let r = scope(fn (Scope s) {
+        let t = s.spawn(fn () {
+            let g = holds_inner();
+            (resume g).expect_yield()
+        });
+        task::yield_now();
+        t.cancel();
+        failed(t.join())
+    });
+    assert!(must(r));
+    assert!(LOG == 12);
+}
+
+fn slow(int d) -> int {
+    defer use (d) {
+        task::sleep(d * 3);
+        push(d);
+    }
+    task::sleep(1);
+    return d;
+}
+
+test("tasks whose defers wait finish, each with its own") {
+    LOG = 0;
+    let r = scope(fn (Scope s) {
+        let a = s.spawn(fn () => slow(1));
+        let b = s.spawn(fn () => slow(2));
+        let c = s.spawn(fn () => slow(3));
+        must(a.join()) * 100 + must(b.join()) * 10 + must(c.join())
+    });
+    assert!(must(r) == 123);
+    assert!(LOG == 123 || LOG == 132 || LOG == 213 || LOG == 231 || LOG == 312 || LOG == 321);
+}

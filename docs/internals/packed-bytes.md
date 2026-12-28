@@ -5,12 +5,8 @@
 
 ## Storage
 
-`ObjArray` (`machine/src/memory/heap.rs`) holds `ArrayData::Words(Vector<Value>)`
-or `ArrayData::Bytes(Vector<u8>)`. Nothing outside the type sees the raw vector:
-callers use `len` / `get` / `iter` / `read_indexed` / `store_indexed` /
-`push` / `insert` / `remove` / `pop`, or the byte copies `to_byte_vec` /
-`write_bytes_at`. Fast paths that handle both storages read `words()` or
-`bytes()`.
+An array's header says how its elements lie (`common::rt_layout`): words, or
+bytes. `rt.coil`'s array helpers take both.
 
 Byte storage is lossless: it only ever holds words whose raw value is
 `0..=255`, and a read widens the byte back to that same word. A store that
@@ -18,15 +14,6 @@ does not fit (a larger int, a boxed value from a shared generic body, a heap
 reference) unpacks the array to words first. Correctness therefore never
 depends on the static element type: a mis-stamp only costs memory. Packed
 arrays never hold references, so marking skips them.
-
-Heap accounting: `GcSized::size` reports the storage size the heap has been
-told about (`ObjArray::take_resize` / `Heap::account_array`), not the live
-one, so a pack or unpack between accounting points can never underflow the
-heap byte count at sweep.
-
-Code that wants a word slice (the packed LA kernels' `elements_of`, `vload`)
-must widen a packed array, never treat `words() == None` as "not an array":
-#939 caught `~matrix([[34 as byte, …]])` reading packed rows as zeros.
 
 ## Construction stamp
 
@@ -51,16 +38,15 @@ Runtimes that predate `WORD_BYTE` ignore the stamp, so no archive bump.
 `string::to_bytes`, `read_to_end` and stream reads build or fill packed arrays
 with one copy; writes and `from_bytes` take `to_byte_vec` (one copy when
 packed). FFI `Bytes` (tag 15) and `ConstBytes` (tag 16, read-only) share
-one path (`byte_arg_from_value` in `machine/src/ffi/call.rs`): a `string`
+one path (`ffi` in `rt.coil`): a `string`
 (`ConstBytes` only) is lent in place (its bytes never move or change; the
-runtime roots in-flight FFI arguments until the call returns), and so is a packed
+call owns its arguments until it returns), and so is a packed
 array, when the call has no callback closure (no coil code can run during the
 call to grow, unpack or free it) and no other argument of the call is the
 same array (so C sees no aliasing a copy would not have). Anything else (a
 word-stored array, a byte tuple, an empty array) is copied in, and a
 `Bytes` array copied back after the call; the array ends with the same
-bytes either way. Packed arrays cross threads and channels as
-`PortableValue::Bytes`.
+bytes either way.
 
 ## Measurements
 

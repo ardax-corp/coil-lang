@@ -45,3 +45,24 @@ fn coverage_counts_a_call_folding_would_compute() {
     assert!(hits(3).is_some_and(|n| n > 0), "the `return lo` line is covered: {lcov}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A counter between a new function value and its barrier left the case
+/// without native code.
+#[test]
+fn a_method_as_a_value_is_covered() {
+    let root = std::env::temp_dir().join(format!("coil_test_coverage_method_value_{}", std::process::id()));
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(
+        root.join("tests/t.coil"),
+        "class Foo {\n    pub v: int,\n}\n\nimpl Foo {\n    pub fn bump(Foo f) -> int {\n        return f.v + 1;\n    }\n}\n\ntest(\"a method as a value\") {\n    let f = new Foo(1);\n    let g = new Foo(41);\n    let bump = f.bump();\n    if bump(g) != 42 { raise \"assertion failed\"; }\n    if f.bump(g) != 42 { raise \"assertion failed\"; }\n}\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_coil-test"))
+        .current_dir(&root)
+        .args(["--coverage", "tests"])
+        .env("COIL_PROGRESS", "0")
+        .output()
+        .expect("spawn coil-test");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+}

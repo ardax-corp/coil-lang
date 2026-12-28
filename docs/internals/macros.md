@@ -1,7 +1,7 @@
 # Macros: derives, attribute macros and function-style macros
 
 Packages define `derive`s, attribute macros and function-style macros in coil.
-The compiler runs them on the MIR interpreter at compile time, after parsing and before
+The compiler runs them on the wasm engine ([wasm-interp.md](wasm-interp.md)) at compile time, after parsing and before
 typechecking, and splices their output next to (derive) or in place of
 (attribute macro) the declaration, or in place of the `name!(…)` call.
 The built-in derives (`Show`, `Eq`, `Ord`, `Hash`, `Default`, `Send`,
@@ -336,37 +336,34 @@ error is the only one reported.
 
 ## Compile-time host
 
-`MacroHost` (`compiler::macros`) keeps the compiler free of `machine`; binaries
+`MacroHost` (`compiler::macros`) keeps the compiler free of an engine; binaries
 call `comptime::install()` at startup and pipelines pick it up. `IsolateMacroHost`
-keeps one `machine::Isolate` per compiled expansion program per thread (#1008):
-a runtime whose calls run the program's MIR on the interpreter. The
-natives, statics and program are loaded once; each call resets the step
-budget and calls the entry, and a call that returns normally ends with
-`Isolate::reset` so the next one starts from a clean heap. A call that panics,
-errors or runs out of steps drops the isolate, and the next call builds a fresh
+keeps one instance per compiled expansion program per thread (#1008): the
+program and the runtime written in Coil as a WebAssembly module
+(`comptime/src/eval.rs`). A call that returns normally ends with the
+instance's memory put back as it was before the first, so the next one starts
+from a clean heap. A call that panics, errors or runs out of steps drops the
+instance, and the next call builds a fresh
 one. The sandboxed native table is built once per process.
 
 - The host natives are the standard table in ABI order. The fs, `open`,
   stream, `env_var` and outbound TCP natives (`tcp_connect`,
   `tcp_connect_timeout` and the stream natives on a connection they made)
-  are gated (`comptime::io_gate`, `Gate::Net` for TCP): denied by default,
+  are gated (`comptime/src/gate.rs`): denied by default,
   and allowed for the modules and hosts a `--comptime-*` flag grants (see
   "Compile-time IO" below). Every other native that isn't pure (listening,
   accepting, UDP, clocks, threads, the rest of env) is replaced by a stub
   that always fails the evaluation (`native_allowed_at_compile_time`),
   whatever the build grants.
 - Each call runs within `ComptimeLimits` (`HostGrants::comptime`): a step
-  budget (`--comptime-steps`, default 1B loop back-edges + calls, see
-  `Isolate::set_step_budget`) and a cap on live heap bytes (`--comptime-mem`,
-  default 1024 MiB, see `Isolate::set_heap_cap`). A runaway macro fails with
+  budget (`--comptime-steps`, default 1B loop back-edges + calls) and a cap on its
+  memory (`--comptime-mem`, default 1024 MiB). A runaway macro fails with
   "it ran too long", a hoarding one with "it used too much memory", each
   naming the flag to raise. 1B steps is about 15 s of a tight loop on a
-  release build. The cap is checked at GC safepoints after a full collection,
-  so garbage never trips it; outgrowing it panics at the next back-edge or
-  call. Expansion sub-pipelines inherit the parent's limits.
+  release build. The cap is on the instance's memory: growing past it ends the
+  evaluation. Expansion sub-pipelines inherit the parent's limits.
 - A panic fails the macro with its message, so `panic "…"` is the way to
   inspect what a macro received.
-- The thread-local output redirect is restored before the isolate drops.
 
 ## Compile-time IO
 
@@ -382,7 +379,7 @@ read environment variables and connect to hosts only as the build allows:
   a granted connect). Listening, accepting and UDP stay unavailable. The
   host is matched as written, so `localhost` does not grant `127.0.0.1`.
 - `--comptime-timeout SECS` (default 300): wall-clock time per evaluation
-  (`ComptimeLimits::timeout_secs`, clock started by `io_gate::start_clock`).
+  (`ComptimeLimits::timeout_secs`, clock started by `Gate::begin`).
   Each connect, and each read or write on a connected stream, waits at most
   30 s (`NET_OP_SECS`) and at most until just past the clock; an evaluation
   past its clock fails (E0134 / the macro's error) even when its code
@@ -401,7 +398,7 @@ read environment variables and connect to hosts only as the build allows:
   add. With a grant, effects the grants cover are left to the runtime gate
   (stdlib wrappers carry broad effect sets); reading or writing a
   `static let` is still E0134 (`Summary::statics`).
-- Runtime: `io_gate::set_active` installs the grants of the item being
+- Runtime: `Gate::begin` takes the grants of the item being
   evaluated (consts per module, macros by their provider module). A refused
   call fails the evaluation with "reading `p` while compiling needs
   `--comptime-read <dir>`"; silent folding and `static let` run with no
@@ -421,7 +418,7 @@ again:
   one-root heap snapshot) and a macro call (its output text) whose
   evaluation made at least one granted IO call and wrote no file. Pure
   evaluations are always computed: they cannot change between builds. The
-  run notes each granted call (`io_gate::start_recording`), with the sha256 of
+  run notes each granted call (`Gate::begin` with `record`), with the sha256 of
   what a read saw (`path_digest`: a file's bytes, a directory's sorted names,
   `missing`, plus a symlink's target).
 - Key (sha256): cache format, archive version, OS and arch, the const's
@@ -526,11 +523,11 @@ while compiling, on the same host (`MacroHost::eval_consts`):
 - Its initializer must be pure (the HIR effect summary of its `Static` body):
   a read or write of a `static let`, or any IO, is E0134 naming the cause.
 - After `finalize_bodies`, `Pipeline::compute_consts` runs every const's
-  `__static_init$NAME` in setup order on one fresh isolate, each within
+  `__static_init$NAME` in setup order on one fresh instance, each within
   `ComptimeLimits`, storing each value to its slot so later consts can read
   earlier ones. A panic or a limit is E0134 at the const.
 - The values are captured as one `common::HeapSnapshot` (sharing and cycles
-  kept; see `machine/src/memory/snapshot.rs`). A const whose value has no
+  kept; see `common/src/snapshot.rs`). A const whose value has no
   snapshot form (a function value, a stream or other handle) keeps its
   startup initializer (`ConstEval::startup_ok`); in a `comptime` expression
   it is E0134 naming the path (`H.f`).

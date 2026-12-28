@@ -1,7 +1,7 @@
 ---
 name: coil-contributor
 description: >-
-  Modify the coil compiler, MIR passes, native backend, MIR interpreter, runtime
+  Modify the coil compiler, MIR passes, native and wasm backends, runtime
   or language implementation in Rust. Use when changing parser/typechecker/HIR/MIR
   crates, adding host natives or language features, bumping the archive version,
   running poop, or when the user asks about coil internals or the compilation
@@ -10,7 +10,7 @@ description: >-
 
 # coil contributor
 
-coil is a Rust workspace: parse → HM typecheck → HIR (inlining + optimization passes) → MIR for every body → MIR passes → native code (Cranelift, JIT or AOT), or the MIR interpreter for compile-time code, `coil debug` and wasm. A `.ccoil` archive holds MIR and data.
+coil is a Rust workspace: parse → HM typecheck → HIR (inlining + optimization passes) → MIR for every body → MIR passes → native code (Cranelift, JIT or AOT), or WebAssembly for `--target wasm32-*` and compile-time code. A program's runtime is itself written in Coil (`compiler/src/prelude/rt.coil`). A `.ccoil` archive holds MIR and data.
 
 Read [AGENTS.md](../../../AGENTS.md) for user preferences and global invariants — this skill covers **where to change code** and **verification**.
 
@@ -36,15 +36,14 @@ dispatch. Check the first stage that disagrees with the intended behavior.
 coil/
 ├── common/          # Value, archive (ARCHIVE_MAJOR/MINOR), host native table, StartupOp
 ├── parser/          # Pratt parser, AST
-├── compiler/        # HM typechecker, HIR (src/hir/), MIR (src/mir/), codegen plan (src/codegen/), pipeline
-├── machine/         # The Rust runtime (interpreter, `coil test --engine`, wasm runner; programs run on compiler/src/prelude/rt.coil): driver, heap (counts, cycle collector), tasks, reactor, FFI, host natives, native ABI
+├── compiler/        # HM typechecker, HIR (src/hir/), MIR (src/mir/), codegen plan (src/codegen/), pipeline, the runtime (src/prelude/rt.coil)
 ├── coil-native/     # MIR to Cranelift: JIT, AOT objects
-├── coil-mir-interp/ # MIR interpreter
-├── coil-wasm/       # MIR to wasm for `coil package --target wasm32-wasip1`
+├── coil-wasm/       # MIR to wasm modules
+├── coil-wasm-interp/ # WebAssembly interpreter
+├── coil-host/       # Engines the tools run programs on (native JIT, wasm)
 ├── coil-load/       # Static library for a host application that loads a .ccoil's compiled code
 ├── comptime/        # Compile-time evaluation, macros and their IO gate
 ├── coil-embed/      # Runner for packaged apps
-├── coil-simd/       # Stable std::arch SIMD kernels (packed LA, bytes)
 ├── src/main.rs      # CLI: run, compile, test, debug, dissect
 ├── examples/        # Runnable .coil demos
 ├── tests/           # Integration .coil tests (coil test)
@@ -61,10 +60,10 @@ Pipeline detail: [docs/internals/pipeline.md](../../../docs/internals/pipeline.m
 | Types / diagnostics | `compiler/src/typechecking/` |
 | Optimizations | HIR passes in `compiler/src/hir/`, MIR passes in `compiler/src/mir/` (`specialize::optimize_mir`) |
 | Codegen | `compiler/src/codegen/` (`emit_hir.rs` plan), `compiler/src/mir/from_hir.rs` |
-| A new MIR op | `compiler/src/mir/` (`inst.rs`, `text.rs`, `archive.rs`), `coil-native/src/lib.rs`, `coil-mir-interp/src/exec.rs`: both engines |
-| Runtime behaviour | `machine/` (`driver.rs`, `runtime.rs`, `native.rs` helpers) |
+| A new MIR op | `compiler/src/mir/` (`inst.rs`, `text.rs`, `archive.rs`), `coil-native/src/lib.rs`, `coil-wasm/src/`: both engines |
+| Runtime behaviour | `compiler/src/prelude/rt.coil` (memory: `mem_*.coil`, tasks: `task.coil`); object layouts in `common/src/rt_layout.rs` |
 | Archive format | `common/src/archive.rs`, `compiler/src/mir/archive.rs` |
-| Host natives / virtual modules | `compiler/` (resolve), `machine/` (HostInvoke) |
+| Host natives / virtual modules | `compiler/` (resolve), `rt.coil` (the host native's id) |
 | CLI | `src/cli.rs`, `src/main.rs`, shared options in `coil-args/`, helper dispatch in `coil-cli/` and execution in `coil-host/` |
 | Test harness and tools | `coil-test/`, `coil-doc/`, `coil-debug/`, `coil-dissect/`, `coil-fmt/`, `coil-lsp/` |
 
@@ -73,8 +72,8 @@ Single compilation path: HIR → MIR (`compiler/src/mir/from_hir.rs`, planned by
 ## Hard invariants (never skip)
 
 1. **Archive version** — `ARCHIVE_MAJOR` / `ARCHIVE_MINOR` in `common/src/archive.rs`. An additive change bumps the minor; any other change to the format bumps the major (reset minor). Loaders accept the same major with archive minor ≤ runtime minor. A change to the MIR section's layout bumps `FORMAT` in `compiler/src/mir/archive.rs`; a reader takes the current format only and refuses any other. Follow `FORMAT` to the shared constant in `common/src/debug.rs`. Record changes in `docs/internals/archive-history.md`.
-2. **Virtual module natives** — use `HostInvoke`, wired in `machine/`. Frozen ids are the `*_ID` consts in `common/src/host.rs`: never renumber them.
-3. **MIR is what every engine runs** — a new op needs both engines, and they must agree: `coil test --engine native FILE` and `coil test --engine mir FILE`. No case-specific optimizations that only serve a bench (see AGENTS.md).
+2. **Virtual module natives** — use `HostInvoke`, answered in `rt.coil`. Frozen ids are the `*_ID` consts in `common/src/host.rs`: never renumber them.
+3. **MIR is what every engine runs** — a new op needs both engines, and they must agree: `coil test --engine native FILE` and `coil test --engine wasm FILE`. No case-specific optimizations that only serve a bench (see AGENTS.md).
 4. **New language features** — full HM integration + user-doc updates in [coil-website](https://github.com/ardax-corp/coil-website) (`src/content/docs/`) + internals here when needed + minimal runnable example. Prefer **method-based APIs** (`impl` methods on classes) over free functions for operations tied to a receiver type.
 
 See [reference.md](reference.md) and `docs/internals/pipeline.md`.
@@ -87,7 +86,7 @@ Set `crate`, `filter`, `stdlib` (source root) and `file` for the change. Add pro
 cargo build --release
 cargo test -p "$crate" "$filter"                  # unit tests nearest the change
 ./target/release/coil test --root "$stdlib" "$file"   # .coil tests you added or changed
-cargo clippy --workspace --lib --tests --bins -- -D warnings   # lint gate; Gc::payload_mut allows mut_from_ref
+cargo clippy --workspace --lib --tests --bins -- -D warnings   # lint gate
 cargo build -p coil-fmt && ./target/debug/coil-fmt --check examples tests compiler/src/prelude comptime/tests
 ./scripts/poop_baseline.sh       # perf work only: before/after (CPU counters on `coil run` of an archive, JIT included)
 ```
@@ -96,8 +95,8 @@ Full-suite commands (what CI runs) are listed in AGENTS.md "Commands".
 
 | Work type | Extra check |
 |-----------|-------------|
-| Runtime / alloc | valgrind memcheck on debug build |
-| A new MIR op or pass | `coil test --engine mir FILE`, `scripts/mir_diff.py PATH` (every level and engine against raw MIR) |
+| Runtime / alloc | `COIL_RT_COUNT_CHECK=1 coil test FILE` (counts), `COIL_RC_LEAKS=1 coil test FILE` (leaks) |
+| A new MIR op or pass | `coil test --engine wasm FILE`, `scripts/mir_diff.py PATH` (every level and engine against raw MIR) |
 | Perf | `./scripts/poop_baseline.sh` (precompiled `coil run` on mandelbrot/tak/nsieve/binary_trees). Build flagships with `--fold-calls off`, or call folding turns `main` into a constant. If an opt does not fire on them, add `examples/perf` hit benches and prove those: an identical flagship `.ccoil` is not a skip. Prefer alloc reduction. **No PGO.** |
 | Debug info | `coil debug`, `coil dissect` |
 | Formatting | `coil fmt` |
@@ -109,7 +108,7 @@ Full-suite commands (what CI runs) are listed in AGENTS.md "Commands".
 2. Parser + AST if syntax changes.
 3. Typechecker — new types/constraints/diagnostics (`E####` in coil-website `src/content/docs/language/error-codes.md`).
 4. Codegen — HIR lowering to MIR (`mir/from_hir.rs`); new optimizations go in HIR or MIR passes.
-5. `machine/` for runtime behaviour; both engines for a new MIR op.
+5. `rt.coil` for runtime behaviour; both engines for a new MIR op.
 6. coil-website `src/content/docs/` (manual/language; generated API pages in `src/content/reference/`; routes `/docs/…`) + example in `examples/` or `tests/`.
 7. Bump archive **minor** for an additive format change, **major** for any other.
 8. Granular conventional commits; stage only related files.
@@ -134,7 +133,7 @@ Prefer compiler builtins over userland for core type machinery.
 | Tool | Use |
 |------|-----|
 | `coil dissect file.coil --fn pat` | MIR dump without running (`--hir`, `--effects`, `--ast`, `--expand`) |
-| `coil debug file.coil -x script --batch` | Debugger, on the MIR interpreter (see coil-debug skill) |
+| `coil debug file.coil -x script --batch` | Debugger, on native code (see coil-debug skill) |
 | `coil fmt [--check] path` | Pretty-print `.coil` (AST; keeps `//` / `///` comments) |
 | `poop` | Instruction/HW counter baselines |
 | `valgrind` | Leaks, callgrind |
@@ -142,7 +141,7 @@ Prefer compiler builtins over userland for core type machinery.
 
 ## Additional resources
 
-- Engines: [docs/internals/native.md](../../../docs/internals/native.md), [docs/internals/mir-interp.md](../../../docs/internals/mir-interp.md)
+- Engines: [docs/internals/native.md](../../../docs/internals/native.md), [docs/internals/wasm-interp.md](../../../docs/internals/wasm-interp.md)
 - Debug tables: [docs/internals/debug-info.md](../../../docs/internals/debug-info.md)
 - Crate/file detail: [reference.md](reference.md)
 - Writing `.coil` programs: **coil-language** skill

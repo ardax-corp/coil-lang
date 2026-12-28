@@ -1,7 +1,7 @@
 //! A check the compiler made (a failed `Vec<byte>` to `[byte; N]` cast)
 //! reports its call stack as any runtime error does, without
 //! `COIL_BACKTRACE`; an explicit `panic` still prints only its line
-//! (#2859). On native code, on the MIR interpreter and from a `.ccoil`
+//! (#2859). On native code, on the wasm engine and from a `.ccoil`
 //! archive.
 
 use std::path::{Path, PathBuf};
@@ -58,7 +58,7 @@ fn a_failed_cast_prints_its_call_stack() {
     let dir = scratch("cast");
     let file = dir.join("cast.coil");
     std::fs::write(&file, CAST).expect("write source");
-    for args in [&["-O", "0"][..], &[], &["--mir"], &["--clone-budget", "0"]] {
+    for args in [&["-O", "0"][..], &[], &["--engine", "wasm"], &["--clone-budget", "0"]] {
         let got = run(&file, args);
         assert!(got.starts_with("panic: cannot cast a `Vec<byte>` of 1 bytes to `[byte; 2]`"), "{args:?}:\n{got}");
         assert_eq!(frames(&got), ["to2", "main"], "{args:?}:\n{got}");
@@ -77,7 +77,7 @@ fn an_explicit_panic_prints_only_its_line() {
     let dir = scratch("explicit");
     let file = dir.join("explicit.coil");
     std::fs::write(&file, "fn f() {\n    panic(\"stop\");\n}\n\nfn main() {\n    f();\n}\n").expect("write source");
-    for args in [&[][..], &["--mir"]] {
+    for args in [&[][..], &["--engine", "wasm"]] {
         let got = run(&file, args);
         assert!(got.starts_with("panic: stop"), "{args:?}:\n{got}");
         assert!(frames(&got).is_empty(), "{args:?}:\n{got}");

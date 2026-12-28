@@ -1,17 +1,16 @@
 //! One mutant's work: compile the covering test files with the patched
 //! source and run the covering cases. Runs in this process, or in a child
-//! `coil-test` so a mutant that crashes or hangs the runtime costs only itself.
+//! `coil-test` so a mutant that crashes or hangs the compiler costs only itself.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use machine::reactor::Reactor;
 use reporting::ReportConfig;
 
 use super::Status;
+use crate::cases::{Limits, run_each};
 use crate::runner::{Compiled, TestOptions, compile_test_file};
 
 /// Hidden `coil-test` subcommand that runs one [`MutantJob`] from stdin.
@@ -23,7 +22,8 @@ pub struct MutantJob {
     /// Paths the patched text stands in for.
     pub overlay_keys: Vec<PathBuf>,
     pub patched: String,
-    /// Test files with the cases to run in each: `(name, step budget)`.
+    /// Test files with the cases to run in each: `(name, how many
+    /// milliseconds it may take)`.
     pub files: Vec<(PathBuf, Vec<(String, u64)>)>,
 }
 
@@ -32,7 +32,8 @@ pub struct MutantJob {
 pub enum Isolation {
     /// In this process (tests; a crashing mutant takes the run down).
     InProcess,
-    /// One `exe WORKER_ARG args…` child per mutant, killed after `wall`.
+    /// One `exe WORKER_ARG args…` child per mutant, which ends its cases
+    /// after `wall`.
     Child {
         exe: PathBuf,
         /// `coil mutate` flags, forwarded so the child compiles the same way.
@@ -44,43 +45,45 @@ pub enum Isolation {
 /// A mutant's verdict and the case that decided it.
 pub type Verdict = (Status, Option<String>);
 
-/// Compile and run `job`: the first failing case kills it.
-pub fn run_job(
-    config: &ReportConfig,
-    options: &TestOptions,
-    reactor: &Arc<Reactor>,
-    job: &MutantJob,
-) -> Verdict {
+/// Compile and run `job`, until `until`: the first failing case kills it.
+pub fn run_job(config: &ReportConfig, options: &TestOptions, job: &MutantJob, until: Option<Instant>) -> Verdict {
     let overlays: Vec<(PathBuf, String)> = job
         .overlay_keys
         .iter()
         .map(|k| (k.clone(), job.patched.clone()))
         .collect();
     for (file, cases) in &job.files {
-        let prepared = match compile_test_file(config, options, reactor, file, None, &overlays, None) {
+        let prepared = match compile_test_file(config, options, file, None, &overlays, None) {
             Compiled::Ready(prepared) => prepared,
             // The mutated source no longer type-checks (or compiles), or
             // its contract tests are gone (it gained an effect).
             Compiled::Decided(..) | Compiled::Nothing => return (Status::Unviable, None),
-            #[cfg(not(target_family = "wasm"))]
-            Compiled::Coil(_) => return (Status::Unviable, None),
         };
-        for (name, budget) in cases {
-            for (_, entry) in prepared.cases.iter().filter(|(n, _)| n == name) {
-                let case = prepared.case(*entry, false, Some(*budget));
-                let report = reactor.run_test_here(prepared.ctx.clone(), case, Arc::default());
-                let by = || Some(format!("{}: {name}", file.display()));
-                if report.timed_out {
-                    return (Status::TimedOut, by());
-                }
-                if !report.passed {
-                    return (Status::Killed, by());
-                }
+        let chosen: Vec<(&str, Option<usize>, Limits)> = cases
+            .iter()
+            .flat_map(|(name, most)| {
+                let limits = Limits { case: Some(Duration::from_millis(*most)), until };
+                prepared.cases.iter().filter(move |(n, _)| n == name).map(move |&(_, case)| (name.as_str(), case, limits))
+            })
+            .collect();
+        let failed = std::cell::Cell::new(None);
+        let todo = chosen.iter().take_while(|_| failed.get().is_none()).map(|&(_, case, limits)| (case, limits));
+        run_each(&prepared, todo, |i, run| {
+            if !run.passed {
+                failed.set(Some((i, run.timed_out)));
             }
+        });
+        if let Some((i, timed_out)) = failed.get() {
+            let status = if timed_out { Status::TimedOut } else { Status::Killed };
+            return (status, Some(format!("{}: {}", file.display(), chosen[i].0)));
         }
     }
     (Status::Survived, None)
 }
+
+/// How long past its limit a worker is waited for, which ends its cases by
+/// itself: a compiler that hangs.
+const GRACE: Duration = Duration::from_secs(10);
 
 /// Run `job` in a child process.
 pub fn run_in_child(exe: &Path, args: &[String], wall: Duration, job: &MutantJob) -> Verdict {
@@ -111,7 +114,7 @@ pub fn run_in_child(exe: &Path, args: &[String], wall: Duration, job: &MutantJob
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if start.elapsed() >= wall => {
+            Ok(None) if start.elapsed() >= wall + GRACE => {
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -131,7 +134,7 @@ pub fn run_in_child(exe: &Path, args: &[String], wall: Duration, job: &MutantJob
 }
 
 /// A worker that reported a verdict is taken at its word; one that died
-/// without (a runtime crash, an abort) failed its cases, which kills the mutant.
+/// without (a crash, an abort) failed its cases, which kills the mutant.
 pub fn classify_exit(status: ExitStatus, out: &str, job: &MutantJob) -> Verdict {
     if let Some(verdict) = parse_verdict(out) {
         return verdict;
@@ -238,7 +241,11 @@ pub fn decode(bytes: &[u8]) -> Option<MutantJob> {
 
 /// `coil-test __mutant-worker <coil mutate flags>`: run the job on stdin and
 /// print its verdict.
-pub fn worker_main(config: ReportConfig, options: &TestOptions) -> ! {
+pub fn worker_main(config: ReportConfig, options: &TestOptions, isolation: &Isolation) -> ! {
+    let until = match isolation {
+        Isolation::InProcess => None,
+        Isolation::Child { wall, .. } => Some(Instant::now() + *wall),
+    };
     let mut input = Vec::new();
     if std::io::stdin().read_to_end(&mut input).is_err() {
         std::process::exit(2);
@@ -247,12 +254,10 @@ pub fn worker_main(config: ReportConfig, options: &TestOptions) -> ! {
         eprintln!("coil-test: malformed mutant job");
         std::process::exit(2);
     };
-    let reactor = Reactor::new(1);
-    let verdict = run_job(&config, options, &reactor, &job);
+    let verdict = run_job(&config, options, &job, until);
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(format_verdict(&verdict).as_bytes());
     let _ = out.flush();
-    // Skip joining pool threads a mutant may have left blocked.
     std::process::exit(0);
 }
 

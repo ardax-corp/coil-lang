@@ -1,5 +1,10 @@
 # Memory in Coil (plan)
 
+> **Status: historical.** The Rust runtime this page describes (the `machine` crate) and the MIR
+> interpreter are gone; programs run on the runtime written in Coil
+> ([coil-runtime-aot.md](coil-runtime-aot.md)). The hooks a strategy may bring are in
+> [memory.md](memory.md#optional-low-level-hooks).
+
 Work on `feature/memory-strategy`, after steps 0 to 6 of
 [memory-strategy.md](memory-strategy.md). Dimitar's ask (2026-12-15):
 
@@ -414,8 +419,8 @@ runs in the interpreter until the wasm emitter (#3167) compiles it.
       The compiler now binds optional [low-level methods](memory.md#optional-low-level-hooks)
       to the selected program's reserved entries. Custom nursery methods
       take precedence over built-in cursor and free-list shortcuts.
-      Native MIR and the debugger use the JIT table. The WASI runner and
-      test harness bind the same restricted MIR as interpreted packages.
+      Native MIR and the debugger use the JIT table. A wasm
+      package compiles the hooks with the program (`coil-wasm/src/hooks.rs`).
       An interpreter-only native host can also run guarded stack hooks
       through the restricted OS page services. WASI parks frames and has
       no native stack mappings. Compiled WASI bodies call the runtime
@@ -454,7 +459,7 @@ Estimate: 7: 4-6 d, 8: 6-9 d, 9: 8-12 d, 10: 8-12 d, 11: 2-3 d, 12: 6-9 d,
       edges, retained cycles, resurrection, allocation pressure and the
       depth boundary. Compare the classifications in debug builds.
 
-The [Linux AOT lifetime driver](memory.md#linux-aot-lifetime-driver)
+The Linux AOT lifetime driver
 uses the linked Coil bootstrap for typed frame capture, suspension
 generations, finalizer claims and cleanup sequencing. Runtime services
 still supply scheduler and heap facts, execute callbacks and perform

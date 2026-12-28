@@ -1,4 +1,4 @@
-//! Compiled parking (`docs/internals/wasm.md`, "Compiled code"): a body
+//! Compiled parking (`docs/internals/wasm.md`, "How a module is built"): a body
 //! whose call may park (a yield, a task's wait, or a call that may reach
 //! one) leaves its words in a park record and returns, and its resume
 //! re-enters the function, which reloads them and goes straight to the op
@@ -29,7 +29,7 @@ pub fn parks_at(i: &MirInst, callees: &[Callee], by_label: &HashMap<Label, usize
     }
 }
 
-/// [`Callee::may_park`] of every body: one left to the interpreter may,
+/// [`Callee::may_park`] of every body: one without code may,
 /// and so may a compiled one with an op that [`parks_at`].
 pub fn may_park(bodies: &[&MirFunc], callees: &mut [Callee], by_label: &HashMap<Label, usize>) {
     for c in callees.iter_mut() {
@@ -64,9 +64,9 @@ pub fn plan(f: &MirFunc, callees: &[Callee], by_label: &HashMap<Label, usize>) -
     plan_at(f, |x| parks_at(x, callees, by_label))
 }
 
-/// A generator's body split at its yields, the only ops that park on the
-/// runtime written in Coil: a resume there is a call, which returns when
-/// the generator yields.
+/// A generator's body split at its yields, the only ops that park in a
+/// program without tasks: a resume is a call, which returns when the
+/// generator yields.
 pub fn plan_yields(f: &MirFunc) -> Option<Plan> {
     plan_at(f, |x| matches!(x, MirInst::Yield { .. }))
 }

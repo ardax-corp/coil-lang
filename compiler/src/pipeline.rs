@@ -620,7 +620,6 @@ impl Pipeline {
         self.host_grants.dload_pins.clone()
     }
 
-    /// Stems from `--dload-trusted` (no hash check).
     /// Each `extern` function's library (as its block names it) and C
     /// symbol, from the last compile.
     pub fn extern_symbols(&self) -> Vec<(String, String)> {
@@ -2601,6 +2600,11 @@ impl Pipeline {
             common::DebugLevel::Lines if self.runs_mir => common::DebugLevel::Full,
             level => level,
         }
+    }
+
+    /// Compute with `host` while compiling, or (`None`) compute nothing.
+    pub fn set_macro_host(&mut self, host: Option<std::sync::Arc<dyn crate::macros::MacroHost>>) {
+        self.macro_host = host;
     }
 
     /// The program runs on an engine that runs MIR, or an archive carries

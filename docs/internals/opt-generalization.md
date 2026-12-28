@@ -1,6 +1,6 @@
 # Opt generalization (COI-333 A0)
 
-> **Status: historical.** Written while stack IL with an IL→MIR lift was the production path. The tiers it discusses (fuse-IL, dense, LIR) and the bytecode VM that ran them have been deleted: every body now lowers from HIR to MIR and runs as native code or on the MIR interpreter. There is no stack IL and no cost gate. Today's pipeline: [pipeline.md](pipeline.md).
+> **Status: historical.** Written while stack IL with an IL→MIR lift was the production path. The tiers it discusses (fuse-IL, dense, LIR) and the bytecode VM that ran them have been deleted: every body now lowers from HIR to MIR and runs as native code or WebAssembly. There is no stack IL and no cost gate. Today's pipeline: [pipeline.md](pipeline.md).
 
 Doctrine for generalizing MIR / IL opts so they fit **majority** programs,
 not prove-board shapes. No compiler changes in this note.

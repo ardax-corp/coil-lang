@@ -9,15 +9,15 @@ vectorises them.
 The work happened on the feature branch `feature/byte-simd`, one PR per
 step. The timings and instruction counts here were taken on the bytecode
 VM, since deleted. Today native code runs a forward `ByteScan` on bytes in
-place, 64 bytes a trip ([native.md](native.md#vector-loops)); the rest, and
-the MIR interpreter, run the runtime's lane code (`machine::lanes::vscan`)
+place, 64 bytes a trip ([native.md](native.md#vector-loops)); the rest
+run the runtime's lane loop in `rt.coil`
 through `coil_native_vector`.
 
 ## What existed before this work
 
 - `V*` lane words (`VLoad` / `VStore` / `VBin` / `VMove` / `VReduce` /
   `VFma`): 8 lanes of `i64` / `f64` in eight 64-byte vector registers,
-  run by `coil-simd` with runtime ISA dispatch (SSE2 / AVX2 / AVX-512 /
+  run with runtime ISA dispatch (SSE2 / AVX2 / AVX-512 /
   NEON). `mir/vectorize.rs` emitted them only for counted map and reduce
   loops, and only when the whole function was that loop (since 6.2 they
   run anywhere in a function; see `simd.md`).
@@ -107,7 +107,7 @@ H:  the old loop, now entered at i2, its latch going back to G
 ```
 
 `ByteScan` is one MIR instruction. Its body is the predicate as
-byte-lane `VLoad` / `VBin` words, run by `machine::lanes::vscan` in a
+byte-lane `VLoad` / `VBin` words, run in a
 loop: from `i'`, 64 lanes at a time, it stops at the
 first lane where `P` holds, at the bound, or where a read would leave
 its string, and returns that position. The strings are resolved once per

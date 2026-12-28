@@ -7,7 +7,6 @@
 // not inlined into the tests.
 // @memory gc
 // @skip memory-arena checks that the tracing collector frees garbage; an Arena program frees at heap end
-// @needs fibers
 use tests::assert;
 use gc::{collect, heap_bytes, upgrade, weak, Weak};
 use thread::{join, spawn};

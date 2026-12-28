@@ -2,26 +2,22 @@
 //! host page or runtime calls each by its C name, with the C signature on
 //! wasm32, after `_start` returned.
 //!
-//! Each export is a small function appended to the runner, as the native
-//! backend's thunk ([`coil_native`'s `thunk_body`]) is: it stores its
-//! arguments as words on the runner's shadow stack, then the layout ids of
-//! its structs, and calls the runtime's `coil_native_export(pc, signature,
-//! words, n)`, which runs the body on the runtime `coil-embed` left
-//! attached; the result word goes back in the C type.
+//! Each export is a small function of the module, as the native backend's
+//! thunk ([`coil_native`'s `thunk_body`]) is: it stores its arguments as
+//! words on the shadow stack, then the layout ids of its structs, and calls
+//! the runtime's `coil_rt::wasi_export(ctx, pc, signature, words, n)`, which
+//! runs the body; the result word goes back in the C type.
 
 use common::{ExportSig, ExportType};
 
 use crate::enc::{self, Code, F64, I32, I64};
-use crate::module::{FuncType, Runner};
+use crate::enc::FuncType;
 
-/// One `extern fn` to export: its C name, its body's id and its signature.
+/// One `extern fn` to export: its body's id and its signature.
 pub struct WasmExport<'a> {
-    pub symbol: &'a str,
     pub pc: u32,
     pub sig: &'a ExportSig,
 }
-
-const SEC_EXPORT: u8 = 7;
 
 /// The wasm type a C value of `t` has on wasm32 (pointers are 32 bits).
 fn c_type(t: ExportType) -> Option<u8> {
@@ -35,7 +31,7 @@ fn c_type(t: ExportType) -> Option<u8> {
 
 /// The C function's wasm type: its parameters, a trailing `T *out` for a
 /// struct result (which then returns nothing), and its result.
-fn export_type(sig: &ExportSig) -> FuncType {
+pub(crate) fn export_type(sig: &ExportSig) -> FuncType {
     let mut params: Vec<u8> = sig.params.iter().filter_map(|&t| c_type(t)).collect();
     let results = match sig.ret {
         ExportType::Struct(_) => {
@@ -47,44 +43,16 @@ fn export_type(sig: &ExportSig) -> FuncType {
     FuncType { params, results }
 }
 
-/// `module` (a runner, packaged or not) with each of `exports` appended and
-/// exported by its symbol. `Err` when the runner lacks what the calls need,
-/// or a name is already one of its exports.
-pub fn add_exports(module: &[u8], exports: &[WasmExport<'_>]) -> Result<Vec<u8>, String> {
-    if exports.is_empty() {
-        return Ok(module.to_vec());
-    }
-    let runner = Runner::parse(module)?;
-    let (call, call_ty) = runner.func("coil_native_export")?;
-    if call_ty.params != [I64, I64, I32, I64] || call_ty.results != [I64] {
-        return Err("the runner's `coil_native_export` has another type (build it again from this coil's sources)".to_string());
-    }
-    let sp = runner.global("__stack_pointer")?;
-    let mut types: Vec<FuncType> = Vec::new();
-    let mut funcs = Vec::new();
-    let mut names = Vec::new();
-    for (k, x) in exports.iter().enumerate() {
-        if runner.exports.contains_key(x.symbol) {
-            return Err(format!("`extern fn {}` has the name of one of the runtime's own exports; rename it", x.symbol));
-        }
-        let word = x.sig.encode().ok_or_else(|| format!("`extern fn {}` has no C signature", x.symbol))?;
-        let ty = export_type(x.sig);
-        let t = match types.iter().position(|t| *t == ty) {
-            Some(t) => t,
-            None => {
-                types.push(ty.clone());
-                types.len() - 1
-            }
-        };
-        funcs.push((t as u32, body(&ty, x, word, call, sp)));
-        names.push((x.symbol.to_string(), runner.next_func() + k as u32));
-    }
-    let merged = runner.merge(&types, &funcs, &[], &[])?;
-    with_exports(&merged, &names)
+/// What an export calls: the body of `coil_rt::wasi_export(ctx, pc,
+/// signature, words, n)`, with the context at this address.
+#[derive(Clone, Copy)]
+pub(crate) struct Entry {
+    pub func: u32,
+    pub ctx: u32,
 }
 
 /// The body of export `x` of wasm type `ty`.
-fn body(ty: &FuncType, x: &WasmExport<'_>, word: u64, call: u32, sp: u32) -> Vec<u8> {
+pub(crate) fn body(ty: &FuncType, x: &WasmExport<'_>, word: u64, call: Entry, sp: u32) -> Vec<u8> {
     let n = ty.params.len() as u32;
     let ids = x.sig.struct_ids();
     // 16-byte aligned, as the shadow stack is.
@@ -111,7 +79,10 @@ fn body(ty: &FuncType, x: &WasmExport<'_>, word: u64, call: u32, sp: u32) -> Vec
     for (k, &id) in ids.iter().enumerate() {
         c.local_get(at).i64_const(i64::from(id)).i64_store((n as usize + k) as u32 * 8);
     }
-    c.i64_const(i64::from(x.pc)).i64_const(word as i64).local_get(at).i64_const(i64::from(n)).call(call).local_set(out);
+    c.i64_const(i64::from(call.ctx));
+    c.i64_const(i64::from(x.pc)).i64_const(word as i64).local_get(at);
+    c.raw(enc::I64_EXTEND_I32_U);
+    c.i64_const(i64::from(n)).call(call.func).local_set(out);
     c.local_get(at).i32_const(frame).i32_add().global_set(sp);
     match ty.results.first() {
         None => {}
@@ -134,41 +105,6 @@ fn body(ty: &FuncType, x: &WasmExport<'_>, word: u64, call: u32, sp: u32) -> Vec
     b.extend_from_slice(&[1, I32, 1, I64]);
     b.extend_from_slice(&c.b);
     b
-}
-
-/// `module` with function exports `names` added to its export section.
-fn with_exports(module: &[u8], names: &[(String, u32)]) -> Result<Vec<u8>, String> {
-    let mut r = crate::module::Reader { b: module, at: 8 };
-    let mut out = module[..8].to_vec();
-    let mut done = false;
-    while r.at < module.len() {
-        let id = r.byte()?;
-        let size = r.u()? as usize;
-        let start = r.at;
-        let end = start.checked_add(size).filter(|&e| e <= module.len()).ok_or("truncated module")?;
-        if id == SEC_EXPORT {
-            let mut s = crate::module::Reader { b: &module[start..end], at: 0 };
-            let count = s.u()?;
-            let mut b = Vec::new();
-            enc::uleb(&mut b, count + names.len() as u64);
-            b.extend_from_slice(&module[start + s.at..end]);
-            for (name, f) in names {
-                enc::uleb(&mut b, name.len() as u64);
-                b.extend_from_slice(name.as_bytes());
-                b.push(0);
-                enc::uleb(&mut b, u64::from(*f));
-            }
-            enc::section(&mut out, SEC_EXPORT, &b);
-            done = true;
-        } else {
-            enc::section(&mut out, id, &module[start..end]);
-        }
-        r.at = end;
-    }
-    if !done {
-        return Err("the runner has no export section".to_string());
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

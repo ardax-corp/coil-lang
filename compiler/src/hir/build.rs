@@ -993,7 +993,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         self.module.bodies.push(body);
     }
 
-    /// A `#[realtime]` function's entry (`machine/src/realtime.rs`):
+    /// A `#[realtime]` function's entry:
     /// `let token = realtime_enter("name"); defer { realtime_exit(token) }`
     /// first in its body, so every return, `?` and fall-through leaves
     /// through the exit. Returns the body's root.

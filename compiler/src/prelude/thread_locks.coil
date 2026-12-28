@@ -2,17 +2,17 @@
 // `try_write`, in Coil. Embedded in the compiler as module `thread_locks`;
 // a `use thread::with_lock` (and so on) imports from here
 // (`macros::forward_thread_uses`). The lock primitives are in
-// `prelude::thread` (`machine/src/thread.rs`): an acquire parks the
+// `prelude::thread`: an acquire parks the
 // running task while the lock is held, and a hold lasts until its release,
 // which each function `defer`s right after the acquire, so a panic or a
 // cancel in the callback releases the lock too.
 //
 // `thread::Shared` is here too: a handle to a value frozen once in the
-// process-wide arena (`prelude::thread::freeze`, `machine/src/frozen.rs`),
+// process-wide arena (`prelude::thread::freeze`),
 // which every thread reads in place.
 //
 // `thread::Atomic` is here too: an `int` cell every thread reads and
-// writes in place (`prelude::thread::atomic_*`, `machine/src/atomics.rs`),
+// writes in place (`prelude::thread::atomic_*`),
 // and `thread::SharedBuffer`, numbers every thread reads and writes in
 // place (`prelude::thread::buffer_*`). The natives trust their indices:
 // the methods here check them first.

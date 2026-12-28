@@ -54,7 +54,7 @@ fn a_readonly_invariant_is_checked_after_a_new_in_another_module() {
     std::fs::write(dir.join("main.coil"), MAIN).unwrap();
 
     let mut wrong = Vec::new();
-    for mode in [&[][..], &["-O", "0"][..], &["-O", "2"][..], &["--mir"][..], &["--contracts", "requires"][..]] {
+    for mode in [&[][..], &["-O", "0"][..], &["-O", "2"][..], &["--engine", "wasm"][..], &["--contracts", "requires"][..]] {
         let (ok, stdout, stderr) = run(&bin, &dir, mode);
         let want = "contract violated: invariant self.len >= 0 (\"negative length\") in new Span";
         if ok || stdout != "4\n" || !stderr.contains(want) {

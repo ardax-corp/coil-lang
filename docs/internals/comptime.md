@@ -2,7 +2,7 @@
 
 Coil runs code while it compiles in a few forms. All of them use one
 compile-time host (`MacroHost`, installed by `comptime::install()`) that runs
-MIR on the interpreter ([MIR interpreter](mir-interp.md)), the same limits and
+code on the wasm engine ([wasm-interp.md](wasm-interp.md)), the same limits and
 the same IO grants. This page maps the forms and the stages and
 links to the details, most of which are in [Macros](macros.md).
 
@@ -54,7 +54,7 @@ is not a virtual module: nothing of it reaches the typechecker.
    turns `comptime e` and value blocks into hidden consts.
 2. Expansion rounds (`Pipeline::expand_user_macros`). Macro calls and
    top-level blocks are grouped into expansion programs, which are compiled by
-   a sub-pipeline and run on the interpreter. Their output is spliced in, and the
+   a sub-pipeline and run on that engine. Their output is spliced in, and the
    hoisting runs again on it. A round's output may hold more macro calls
    and macro declarations, so rounds repeat until nothing is pending (at most
    `MAX_ROUNDS`).
@@ -62,7 +62,7 @@ is not a virtual module: nothing of it reaches the typechecker.
    pure, or have IO its module was granted (E0134 otherwise). A const that
    only opens a process handle (`stdout()`, `declare(…)`) is computed at
    startup instead.
-4. `compute_consts`. Every const runs in setup order on the interpreter. The values
+4. `compute_consts`. Every const runs in setup order on that engine. The values
    become one `RestoreSnapshot`, and pure calls are folded at `-O2`+. A
    const whose value exists only at run time (a function value, a handle)
    keeps its startup initializer.

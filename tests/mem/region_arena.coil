@@ -1,12 +1,11 @@
-// @xfail memory-none #3708 regions keep their chunks under the interpreter
 // @skip memory-arena about regions of a Counting program; in an Arena program a region is a plain block
+// @skip memory-none about regions of a Counting program
 // @skip memory-gc about regions and strategy checks of a Counting program
 // Arena regions in a counting program (memory strategies, step 4c): a
 // `#[memory(Arena)] region { }` makes in chunks of its own the objects
 // nothing reaches once it ends, born immortal, and gives them all back at
 // its `}`. What it hands out (an outer variable it sets, an outer object
-// it stores into) is counted in the heap as anywhere else. An engine that
-// makes every object in the heap (the MIR interpreter) runs the same.
+// it stores into) is counted in the heap as anywhere else.
 // `tests/memory_strategy_cli.rs` checks that native code bumps the region's
 // objects into its chunks.
 use tests::assert;

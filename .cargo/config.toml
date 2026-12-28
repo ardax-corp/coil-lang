@@ -33,6 +33,3 @@ rustflags = ["-C", "link-arg=-Wl,--stack,8388608"]
 # the runtime's byte scans and lane loops vectorize with it.
 [target.wasm32-wasip1]
 rustflags = ["-C", "target-feature=+simd128"]
-
-[target.wasm32-wasip1-threads]
-rustflags = ["-C", "target-feature=+simd128"]

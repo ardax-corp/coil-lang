@@ -8,8 +8,8 @@
 //! the op to the host call ([`Lower::host_call`]).
 
 use compiler::native_mir::{MirConst, MirFunc, MirInst, MirTy, ValueId, ty_of};
-use machine::hash_seed::{COMBINE_K, COMBINE_SHIFT, MIX_K};
-use machine::map_table::{HEADER, MAX_CAP, SEED, TOMB_REF};
+use common::hash_seed::{COMBINE_K, COMBINE_SHIFT, MIX_K};
+use common::rt_layout::map_table::{HEADER, MAX_CAP, SEED, TOMB_REF};
 
 use super::{Frame, Lower, lay, string_at};
 use crate::enc::{self, Code};
@@ -183,11 +183,6 @@ impl Lower<'_> {
         self.ctx.push(Frame::If);
     }
 
-    fn open_if(&mut self) {
-        self.c.if_();
-        self.ctx.push(Frame::If);
-    }
-
     fn close(&mut self) {
         self.c.end();
         self.ctx.pop();
@@ -211,7 +206,7 @@ impl Lower<'_> {
         }
     }
 
-    /// A well-formed map table in local `ix` (`machine::map_table::table_cap`):
+    /// A well-formed map table in local `ix` (`common::rt_layout::map_table::table_cap`):
     /// its words in `p`, `len` and `room`, its mask in `mask`.
     fn table_words(&mut self, ix: u32, slow: u32, m: Locals) {
         self.array_words(ix, m.p, m.len, Some(m.room), slow, m);
@@ -249,7 +244,7 @@ impl Lower<'_> {
         self.c.local_get(ptr).local_get(i).raw(enc::I32_WRAP_I64).i32_const(3).raw(enc::I32_SHL).i32_add();
     }
 
-    /// `machine::hash_seed::hash_bytes` of the string in local `s` under
+    /// `common::hash_seed::hash_bytes` of the string in local `s` under
     /// the context's seed, into `res`: 8-byte chunks folded in a loop, then
     /// the last 1 to 8 bytes as one word.
     fn hash_bytes(&mut self, s: u32, m: Locals) {
@@ -427,7 +422,7 @@ impl Lower<'_> {
         if put.is_some() {
             self.array_words(m.vals, m.vp, m.vlen, Some(m.vcap), 0, m);
             for a in [m.ix, m.keys, m.vals] {
-                self.c.local_get(a).raw(enc::I32_WRAP_I64).i32_load8_u(e.header_flags).i32_const(i32::from(machine::FLAG_SHARED)).raw(enc::I32_AND).br_if(0);
+                self.c.local_get(a).raw(enc::I32_WRAP_I64).i32_load8_u(e.header_flags).i32_const(i32::from(common::rt_layout::FLAG_SHARED)).raw(enc::I32_AND).br_if(0);
             }
         }
         self.home(m.kw, m);
@@ -477,18 +472,9 @@ impl Lower<'_> {
             self.c.i64_load(0).local_set(m.old);
             self.word_at(m.vp, m.s);
             self.c.local_get(m.v).i64_store(0);
-            let plan = machine::map_table::PutPlan::replace(object);
-            if plan.take_value() {
+            if object {
                 self.rc_inline(m.v, false);
-            }
-            if plan.drop_value() {
                 self.rc_inline(m.old, true);
-            }
-            if machine::map_table::PUT_ROUTE_CHECK {
-                self.ctx();
-                self.c.i64_const(plan.probe());
-                self.call_helper("coil_native_probe");
-                self.c.drop_();
             }
         }
         self.c.local_get(m.s).local_set(m.res).br(3);
@@ -515,7 +501,7 @@ impl Lower<'_> {
             self.c.local_get(m.vlen).local_get(m.vcap).raw(enc::I64_GE_U).br_if(3);
         }
         // Growth due (`2 * (used + 1) > cells`), or no room: the native.
-        self.c.local_get(m.p).i64_load(8).i64_const(1).raw(enc::I64_ADD).i64_const(i64::from(machine::map_table::LOAD_SHIFT)).raw(enc::I64_SHL);
+        self.c.local_get(m.p).i64_load(8).i64_const(1).raw(enc::I64_ADD).i64_const(i64::from(common::rt_layout::map_table::LOAD_SHIFT)).raw(enc::I64_SHL);
         self.c.local_get(m.mask).i64_const(1).raw(enc::I64_ADD).raw(enc::I64_GT_U).br_if(3);
         self.c.local_get(m.len).local_get(m.room).raw(enc::I64_GE_U).br_if(3);
         self.c.local_get(m.len).local_get(m.mask).i64_const(1 + HEADER as i64).raw(enc::I64_ADD).raw(enc::I64_SUB).local_set(n);
@@ -539,8 +525,7 @@ impl Lower<'_> {
         if let Some((object, _)) = put {
             // The key and the value appended, as `ArrayPush` appends: each
             // gains an owner when it may name one.
-            let plan = machine::map_table::PutPlan::append(string, object);
-            for (a, ap, alen, w, counted) in [(m.keys, m.kp, m.klen, m.k, plan.take_key()), (m.vals, m.vp, m.vlen, m.v, plan.take_value())] {
+            for (a, ap, alen, w, counted) in [(m.keys, m.kp, m.klen, m.k, string), (m.vals, m.vp, m.vlen, m.v, object)] {
                 self.word_at(ap, alen);
                 self.c.local_get(w).i64_store(0);
                 self.c.local_get(a).raw(enc::I32_WRAP_I64).local_tee(m.o).local_get(alen).raw(enc::I32_WRAP_I64).i32_const(1).i32_add().i32_store(l(lay::A_LEN_AT));
@@ -549,36 +534,14 @@ impl Lower<'_> {
                     self.rc_inline(w, false);
                 }
             }
-            if machine::map_table::PUT_ROUTE_CHECK {
-                self.ctx();
-                self.c.i64_const(plan.probe() + 8).i64_const(plan.probe());
-                self.c.local_get(m.tomb).i64_const(0).raw(enc::I64_GE_S).raw(enc::SELECT);
-                self.call_helper("coil_native_probe");
-                self.c.drop_();
-            }
         }
         self.c.i64_const(-1).local_get(n).raw(enc::I64_SUB).local_set(m.res).br(4);
     }
 
-    /// `HostInvoke native_id(args)` through the runtime, its word in `t0`:
-    /// straight to the native's function when the runner names one
-    /// ([`super::Env::direct`]), else `coil_native_host`.
+    /// `HostInvoke native_id(args)` through the runtime
+    /// (`coil_native_host`), its word in `t0`.
     pub(super) fn host_call(&mut self, native_id: u16, layout: u8, args: &[ValueId], site: u64) {
         let ws: Vec<_> = args.iter().map(|a| Some(*a)).collect();
-        if let Some(&func) = self.env.direct.get(&native_id) {
-            // `(heap, words, count) -> word`: no bail, no park, no count.
-            let heap = self.env.ctx_heap;
-            self.ctx();
-            self.c.i32_load(heap).i32_eqz().i32_eqz();
-            self.open_if();
-            self.ctx();
-            self.c.i32_load(heap);
-            let bytes = self.words(&ws, &[]);
-            self.c.i32_const(args.len() as i32).call(func).local_set(self.t0);
-            self.release(bytes);
-            self.drop_views();
-            self.c.else_();
-        }
         self.env.hosts.borrow_mut().insert(native_id);
         self.ctx();
         self.c.i64_const(i64::from(native_id)).i64_const(i64::from(layout));
@@ -590,8 +553,5 @@ impl Lower<'_> {
         self.c.local_set(self.t0);
         self.release(bytes);
         self.check(site);
-        if self.env.direct.contains_key(&native_id) {
-            self.close();
-        }
     }
 }

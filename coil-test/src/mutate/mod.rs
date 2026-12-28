@@ -7,9 +7,9 @@
 //! 3. **Filter.** A site no case covers is `no coverage`; nothing runs.
 //! 4. **Build + run.** Patch the source in memory (`Pipeline::set_file_text`),
 //!    recompile only the test files whose cases cover the site, and run only
-//!    those cases, each with a step budget of `--timeout-factor` × its
-//!    baseline steps. The first failing case kills the mutant; running out of
-//!    budget is a timeout (also a kill); a compile error makes it unviable.
+//!    those cases, each for at most `--timeout-factor` × the time it took in
+//!    the baseline. The first failing case kills the mutant; running out of
+//!    time is a timeout (also a kill); a compile error makes it unviable.
 
 pub mod job;
 pub mod sites;
@@ -18,24 +18,24 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
+use std::time::Duration;
 
-use machine::reactor::Reactor;
 use reporting::progress::{Progress, paint};
 use reporting::{ErrorCode, ReportConfig};
 
 use crate::coverage::CoverageOptions;
 use crate::events::{self, Event};
 use crate::runner::{
-    CaseOutcome, Compiled, Engine, Report, SuiteResult, TestOptions, canonical, compile_test_file,
+    CaseOutcome, Compiled, Report, SuiteResult, TestOptions, canonical, compile_test_file,
     print_failures, run_test_suite, writer_for,
 };
 use job::{Isolation, MutantJob, Verdict, run_in_child, run_job};
 use sites::{Operator, Site};
 
-/// Steps every mutant run may take on top of its budget (static init, and
-/// cases so short that a multiple of their steps is no margin).
-const BUDGET_SLACK: u64 = 10_000;
+/// What every case of a mutant may take on top of its share: most cases are
+/// so short that a multiple of their time is no margin on a busy machine.
+const SLACK: Duration = Duration::from_secs(2);
 
 /// `coil mutate` flags beyond the shared test ones.
 #[derive(Debug, Clone)]
@@ -47,7 +47,7 @@ pub struct MutateOptions {
     /// source outside the test root.
     pub files: Vec<String>,
     pub operators: Vec<Operator>,
-    /// Step budget per case = baseline steps × this, plus slack.
+    /// A case may take its baseline time × this, plus [`SLACK`].
     pub timeout_factor: u64,
     /// Print a JSON report on stdout.
     pub json: bool,
@@ -184,12 +184,6 @@ struct Planned {
 /// Run the baseline, then every mutant. `Err` for a harness error or a red
 /// baseline.
 pub fn run_mutate(config: ReportConfig, options: &MutateOptions) -> Result<MutateReport, String> {
-    // Only the interpreter charges steps. On native code the baseline counts
-    // none and a mutant that loops forever never runs out of budget.
-    let options = &MutateOptions {
-        test: TestOptions { engine: Engine::Mir, ..options.test.clone() },
-        ..options.clone()
-    };
     let cwd = canonical(&options.project_root);
     let mut baseline_options = options.test.clone();
     baseline_options.fail_fast = false;
@@ -301,7 +295,6 @@ pub fn run_mutate(config: ReportConfig, options: &MutateOptions) -> Result<Mutat
 
     let mut run_options = options.test.clone();
     run_options.coverage = None;
-    let reactor = Reactor::new(options.test.jobs.max(1));
     // An overlay the compiler never reads would make every mutant survive.
     for (i, target) in targets.iter().enumerate() {
         let Some(file) = planned
@@ -318,9 +311,8 @@ pub fn run_mutate(config: ReportConfig, options: &MutateOptions) -> Result<Mutat
             .map(|s| (s.clone(), broken.clone()))
             .collect();
         if let Compiled::Ready(_) =
-            compile_test_file(&config, &run_options, &reactor, file, None, &overlays, None)
+            compile_test_file(&config, &run_options, file, None, &overlays, None)
         {
-            reactor.shutdown();
             return Err(format!(
                 "cannot patch `{}` in memory (the compiler reads it by another path)",
                 target.display
@@ -330,7 +322,6 @@ pub fn run_mutate(config: ReportConfig, options: &MutateOptions) -> Result<Mutat
     let ctx = MutantCtx {
         config: &config,
         options: &run_options,
-        reactor: &reactor,
         targets: &targets,
         cases: &cases,
         timeout_factor: options.timeout_factor.max(1),
@@ -338,7 +329,6 @@ pub fn run_mutate(config: ReportConfig, options: &MutateOptions) -> Result<Mutat
         json: options.json,
     };
     let mutants = run_all(&ctx, &planned, options.test.jobs.max(1));
-    reactor.shutdown();
     Ok(MutateReport { mutants })
 }
 
@@ -346,7 +336,6 @@ pub fn run_mutate(config: ReportConfig, options: &MutateOptions) -> Result<Mutat
 struct MutantCtx<'a> {
     config: &'a ReportConfig,
     options: &'a TestOptions,
-    reactor: &'a Arc<Reactor>,
     targets: &'a [Target],
     cases: &'a [CaseOutcome],
     timeout_factor: u64,
@@ -449,11 +438,9 @@ fn test_mutant(ctx: &MutantCtx<'_>, target: &Target, p: &Planned) -> Verdict {
     let mut files: Vec<(PathBuf, Vec<(String, u64)>)> = Vec::new();
     for &i in &p.covering {
         let case = &ctx.cases[i];
-        let budget = case
-            .steps
-            .saturating_mul(ctx.timeout_factor)
-            .saturating_add(BUDGET_SLACK);
-        let entry = (case.name.clone(), budget);
+        let factor = u32::try_from(ctx.timeout_factor).unwrap_or(u32::MAX);
+        let most = case.time.saturating_mul(factor).saturating_add(SLACK);
+        let entry = (case.name.clone(), u64::try_from(most.as_millis()).unwrap_or(u64::MAX));
         match files.iter_mut().find(|(f, _)| *f == case.file) {
             Some((_, list)) => list.push(entry),
             None => files.push((case.file.clone(), vec![entry])),
@@ -465,7 +452,7 @@ fn test_mutant(ctx: &MutantCtx<'_>, target: &Target, p: &Planned) -> Verdict {
         files,
     };
     match ctx.isolation {
-        Isolation::InProcess => run_job(ctx.config, ctx.options, ctx.reactor, &job),
+        Isolation::InProcess => run_job(ctx.config, ctx.options, &job, None),
         Isolation::Child { exe, args, wall } => run_in_child(exe, args, *wall, &job),
     }
 }

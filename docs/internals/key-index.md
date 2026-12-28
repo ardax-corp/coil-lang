@@ -2,7 +2,7 @@
 
 `key_index::*` (HostInvoke 191–199, archive 6.19) is an insertion-ordered hash index (the map table layout below, 217–226, is the one the stdlib uses) that a collection keyed by any `Hash + Eq` type builds on. `collections::index::KeyIndex<K>` in coil-stdlib wraps it, `HashSet` uses that wrapper, and `HashMap` holds its own table, keys and values. coil-json drives the natives directly for its member index.
 
-Source: `machine/src/key_index.rs`, signatures and docs in `compiler/src/builtin_docs/key_index.coil`.
+Source: "The key index natives" in `rt.coil`, signatures and docs in `compiler/src/builtin_docs/key_index.coil`.
 
 ## Shape
 
@@ -59,7 +59,7 @@ if mode > 0 {
 
 and each clone keeps only one side. Floats, tuples, enums with payloads and classes stay on mode `0`: float `==` is IEEE (`NaN`, `-0.0`), and an aggregate may hold a user `Eq`.
 
-Mode `3` is for an enum with unit variants only whose `impl Eq` is the one `#[derive(Eq)]` writes (`Compiler::note_tag_eq_instance` matches the derived `eq` and `ne` bodies; a hand-written `Eq` stays on mode `0`, whatever it does). A unit variant is one immortal object per heap, so the same word is the common hit; two words of one tag still meet when a key was made before a thread published the heap and another after (`Heap::publish_for_threads` moves later variants to the frozen arena), so a word miss compares the objects' tags.
+Mode `3` is for an enum with unit variants only whose `impl Eq` is the one `#[derive(Eq)]` writes (`Compiler::note_tag_eq_instance` matches the derived `eq` and `ne` bodies; a hand-written `Eq` stays on mode `0`, whatever it does). A unit variant is one immortal object, so the same word is the common hit; a word miss compares the objects' tags.
 
 ## Users
 
@@ -74,7 +74,7 @@ same index, for collections that look keys up on every operation
 plain `Vec<int>` per index holds everything the natives keep; the caller still
 keeps keys and payloads in its own `Vec`s by slot.
 
-Source: `machine/src/map_table.rs`; native code's in-place ops are in
+Source: "The map table natives" in `rt.coil`; native code's in-place ops are in
 `coil-native` (`lower_map_op`, see [native.md](native.md), "Map table ops").
 
 | Words | Hold |
@@ -124,8 +124,7 @@ malformed table (a hand-made `Vec<int>`) finds nothing and adds nothing.
 
 Native code runs `map_find`, `map_upsert` (when no growth is due and the
 table's storage has room for the slot's word), `map_live` and `map_len` in
-place, with no host call. The MIR interpreter, and so wasm and comptime,
-calls the natives.
+place, with no host call. WebAssembly code calls the natives.
 
 ## Map objects
 
@@ -147,8 +146,7 @@ It is a listed host in `hir/escape.rs` with per-argument facts: the map
 escapes (it is never stack-allocated: the host must find it in the heap)
 and is not kept; `k` and `v` are kept. It writes the first argument only
 (`writes_first_arg_only`), and counts the slots it writes itself, so the
-dispatcher does not wrap it in `rc_before_all` / `rc_after_all`
-(`host_writes_words` in `machine/src/native.rs`).
+compiler counts nothing for them.
 
 A malformed object (not an instance with three fields, fields that alias,
 not arrays of one-word elements, a bad table, or keys and values not one
@@ -167,7 +165,7 @@ generated code.
 
 A table never places a key at the low bits of its hash: a map table's home
 is the low bits of its tag, the high 32 bits of
-`machine::hash_seed::mix(h, seed)` (a `key_index` table's, the low bits of
+`mix(h, seed)` (a `key_index` table's, the low bits of
 `mix` itself): the folded 128-bit product of `h ^ seed` and an odd constant
 (`MIX_K`), xored with `rotl(seed, 32)` and folded again with `COMBINE_K`.
 One multiply was not enough (#3133): for about 1 seed in 100 a stride of
@@ -178,8 +176,7 @@ bits (float bit patterns), by a power-of-two stride, or by small amounts
 not know the seed can choose keys that share one run of cells (#3119:
 before, `h ^ h>>32 ^ h>>16` sent every multiple of 2^22 + 64 to cell 0).
 
-The seed is drawn once per process (`hash_seed::seed`, from the standard
-library's OS-seeded `RandomState`), or read from `COIL_HASH_SEED` (decimal
+The seed is drawn once per process (from the system's random source), or read from `COIL_HASH_SEED` (decimal
 or `0x` hex) to repeat a run. A map table stores the seed it was made with
 in `ix[3]` and probes with that one, also after it grows, so a table always
 reads back what it was filled with. A `key_index` table uses the process's
@@ -191,7 +188,7 @@ folds, of the key's hash xored with `ix[3]`, then of that xored with
 The hashes themselves are seeded too, so equal-hash keys cannot be picked
 either. A tuple, record, array, derived `Hash` and `Option` / `Result`
 fold their parts with `prelude::hash::combine` (host native
-`hash_combine`, `hash_seed::combine`): the top 53 bits of the folded
+`hash_combine`): the top 53 bits of the folded
 product of `acc ^ seed ^ MIX_K` and `h ^ rotl(seed, 32) ^ COMBINE_K`. The
 old `((acc & M) * 31) ^ h` sent `(0, 31)` and `(1, 0)` to one hash, and
 any two pairs a xor of 31 apart; now which part lists collide depends on
@@ -199,11 +196,11 @@ the seed. Staying below 2^53 lets a hand-written `Hash` do `h * 31 + x` on
 a combined hash without overflowing. A derived class starts from its first
 field's hash, an enum from its variant index, a tuple from its first item,
 an array from `0`. A string hashes its bytes under the seed too
-(`hash_seed::hash_bytes`: 8 bytes per folded multiply by
+(`coil_rt_hash_bytes`: 8 bytes per folded multiply by
 `rotl(seed, 32) ^ COMBINE_K`, its low 32 bits cached in the string), in
 place of 32-bit FNV-1a, which took a multiply per byte and collided for
 chosen inputs. Native code computes `hash_combine` in place, with the seed from
-`NativeCtx::hash_seed`; the MIR interpreter calls the host native. Being
+`NativeCtx::hash_seed`. Being
 seeded, `hash_combine` is `HOST` (never folded at compile time), and a
 hash differs from run to run.
 

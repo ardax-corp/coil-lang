@@ -50,7 +50,7 @@ calls the double `pow` and rounds, as most C `powf` do not promise either.
 
 `RoundF32` is a new MIR cast: `fround32.f64.f64` in MIR text, the fourth
 entry of the archive's cast table (archive 8.37). The native backend lowers
-it to `fdemote` + `fpromote`, the MIR interpreter to `x as f32 as f64`,
+it to `fdemote` + `fpromote`, `coil-wasm` to `f32.demote` + `f64.promote`,
 and instcombine folds it on a constant.
 
 ## FFI
@@ -91,14 +91,14 @@ An `extern` parameter typed `Vec<float32>` gets FFI tag 20
 C sees a `float *`. A non-empty array in `f32` storage is lent in place
 under the byte buffers' rules (no callback can run, no other argument is
 the same array); anything else is copied in as singles and written back
-after the call (`singles_arg_from_value`, `Heap::update_array_singles`),
+after the call (`pack_singles` in `rt.coil`),
 on the runtime's call and on native code's direct call
 (`FFI_ARG_FLOATS32`). The `ffi::Type` word decoder reads the bare tag as
 a tag, not an object address. So a vertex buffer built as a
 `Vec<float32>` goes to `glBufferData`-style APIs with no conversion.
 
 Native code reads and writes such an array in place through a singles
-view (`machine::VIEW_SINGLES`, `-3`): `coil_native_view` and the inline
+view (`VIEW_SINGLES`, `-3`): `coil_native_view` and the inline
 view (`ArraySlots::singles_*`) give its `f32` pointer and length. An
 `Index` whose result is a number loads the single and widens it; a
 `StoreIndex` of a number demotes it and stores it when it widens back to
@@ -119,7 +119,7 @@ whose operands are `RoundF32` results, single constants or φs of only
 those is that operation on `F32` registers, and each such value keeps an
 `F32` variable beside its double (a φ's moves along each edge). It gives
 the same bits as the double operation rounded once, for the reason above,
-so the MIR interpreter (which rounds the double) agrees. Such a value's
+so code that rounds the double agrees. Such a value's
 double is its single promoted where something reads it (`Lower::get`), so
 a loop-carried `float32` φ carries one register, not a double copy nothing
 in the loop reads. A `StoreIndex` of

@@ -1,0 +1,7 @@
+[package]
+name = "coil-wasm-interp"
+version = "0.1.0"
+edition = "2024"
+description = "Runs the WebAssembly modules coil-wasm makes, inside the compiler (docs/internals/wasm-interp.md)"
+
+[dependencies]

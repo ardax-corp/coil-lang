@@ -3,17 +3,14 @@
 Status: **done** (steps 0-5). `common::c_abi` places every argument;
 compiled code calls C directly for every shape (structs with pointer and
 lending fields, also by `mut`; string lists; calls of up to 512 words);
-the runtime's calls and callbacks go through Cranelift stubs and thunks;
+a call the backend cannot place itself goes through `ffi` in `rt.coil`;
 no binary we ship links libffi.
 Decided 2026-12-15: **Cranelift everywhere**. Compiled code lowers every
-call shape directly, and the MIR interpreter JIT-compiles a small call stub
-per signature (and a thunk per callback) with the same lowering. No
-hand-written call trampoline, no libffi.
+call shape directly. No hand-written call trampoline, no libffi.
 
 Goal: every call an `extern` block (or an `extern fn(...)` value) makes, in
 every engine that can make one, goes through Coil's own C calling-convention
-code, so `machine` no longer depends on
-libffi. The `coil-ffi` package (its own `coilffi.c` shim with libffi and
+code. The `coil-ffi` package (its own `coilffi.c` shim with libffi and
 `dlopen`, for signatures built at run time) stays as it is: it is a separate
 library a program opts into, not part of the runtime.
 
@@ -22,14 +19,12 @@ library a program opts into, not part of the runtime.
 | Engine | Path |
 |--------|------|
 | Native (JIT `coil run`, AOT `coil package`) | `direct_extern` places every shape by `common::c_abi::classify`; Cranelift calls the C function at the address module setup stored |
-| Native, an argument tuple (`MirFfiOp::Invoke`: past 512 words, or an arity `hir_mir_ffi` cannot check) or a signature `direct_extern` cannot place | `coil_native_ffi` → `Runtime::ffi_call` / `ffi_invoke` → `invoke_extern` → the Cranelift stub for the signature. An AOT executable has no code generator for stubs: `coil package` refuses such a program and points at `--no-aot` |
-| MIR interpreter (`--engine mir`, `coil debug`, `coil test --engine mir`) and comptime in `coil` | every `ExternCall` → `invoke_extern` → the stub |
-| No native engine (comptime in a bare compiler, `coil-mir-interp` alone) | "extern calls need the native engine" |
-| wasm | `machine/src/ffi/nolib.rs`: `FfiError::Unsupported` |
+| Native, an argument tuple (`MirFfiOp::Invoke`: past 512 words, or an arity `hir_mir_ffi` cannot check) or a signature `direct_extern` cannot place | `ffi` in `rt.coil` places the arguments from the program's own tables (signatures, struct layouts) and calls through a short piece of machine code of the backend |
+| `--engine wasm`, `comptime` | no C library opens there: the program stops with "extern calls need the native engine" or the reason |
+| A wasm package | a direct call of the C function linked into the module ([wasm.md](wasm.md)) |
 
-Callbacks the runtime's call passes are the engine's thunks
-(`make_callback`); compiled code passes the thunks it compiled with the
-program, or one `coil_native_cb_fn` makes at run time.
+Callbacks are thunks the backend compiles with the program
+([native.md](native.md)).
 
 ## Typed pointers (`ptr<T>`)
 
@@ -63,6 +58,9 @@ top-level code too).
 (`common::compute_c_struct_layouts_for`): 4 bytes on wasm32.
 
 ## Where extern calls went before this work
+
+From here on this page is the record of the work, about the Rust runtime
+(`machine`) and the MIR interpreter, both since deleted.
 
 `MirInst::ExternCall` carries the declared signature (`MirExternSig`: tags,
 struct layouts, variadic tags). What runs it depends on the engine:
@@ -254,7 +252,7 @@ ffi`) per shape run on both engines.
 | 3 | Compiled code: shapes 1-2 (lend-field structs packed by the runtime, called directly) | done |
 | 4 | Interpreter: the extern hook, call stubs and callback thunks; `ffi_call`, `ffi_call_at` and `Invoke` on them | done |
 | 4b | Compiled code: run-time callback thunks (shape 7), `mut S` of a lending struct, the 64-word limit (shape 6), all through the stubs. **Done** | 1-2 d |
-| 5 | libffi removed; `coil package` refuses `CAbi::Other`; docs (`native.md`, `wasm.md`, `mir-interp.md`, `README.md`, `float32.md`, website FFI page); size and ns/call measured. **Done** | 2 d |
+| 5 | libffi removed; `coil package` refuses `CAbi::Other`; docs (`native.md`, `wasm.md`, `README.md`, `float32.md`, website FFI page); size and ns/call measured. **Done** | 2 d |
 
 About **13-16 agent-days** for steps 1-5. Measure on each step:
 `examples/ffi_sum.coil` and a `dload` example packaged size (`--strip-symbols
