@@ -1530,13 +1530,15 @@ impl Pipeline {
         self.seed_fn_value_escapes();
         let order = self.worklist_in_dependency_order();
         self.step(CompileStep::Modules(order.len()));
-        for item in order {
+        let last = order.len().saturating_sub(1);
+        for (n, item) in order.into_iter().enumerate() {
             let is_entry = self
                 .entry_file
                 .as_ref()
                 .map(|e| *e == item.file)
                 .unwrap_or(false);
             self.step(CompileStep::Module(&item.file));
+            self.compiler_lazy_mut().set_last_module(n == last);
             self.compile_file(item, is_entry);
         }
     }

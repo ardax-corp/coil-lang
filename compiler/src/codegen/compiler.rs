@@ -6070,6 +6070,11 @@ impl Compiler {
         self.checker.program_signal_handlers = on;
     }
 
+    /// The module compiled next is the program's last: every impl is known.
+    pub fn set_last_module(&mut self, last: bool) {
+        self.program_effects.set_last_module(last);
+    }
+
     pub fn set_written_names_program(&mut self, names: Option<HashSet<String>>) {
         self.written_names_program = names;
     }

@@ -322,7 +322,9 @@ of each count. One with owners left has one outside the heap (a frame, a static,
 it lives with all it reaches, as does what lies past the depth limit (`max_depth`). The rest own
 only each other: their `drop`s run first, with the whole set still owned, a suspended generator
 among them is closed, and what is still garbage after that is freed. The pass uses scratch space
-linear in the objects it walks, and changes no header.
+linear in the objects it walks and the links between them, and changes no header. Without a depth
+limit it reads each object once: it records the links it finds (`cy_links`) and marks what lives by
+those.
 
 The words of a generator suspended at a `yield` are on its own stack. Before each yield the body
 names its frame's homes and a mask of the ones that own a count (`MirFunc::counted_homes`), which
@@ -409,6 +411,12 @@ safepoints, callbacks and physical reclamation are unchanged.
 After a collection a thread may allocate as many bytes as let the heap grow by the
 `growth_factor` option (at least two; 2 by default), and no fewer than the `gc_threshold` option
 (`gc_room` in `rt.coil`). A heap with a `capacity` looks again before it is reached.
+
+Counting frees what no cycle holds, so its garbage shows as growth. A thread that spent its room
+first measures the heap (`cycles_early`): until it holds that much more than the last collection
+left, or than the least seen since, no walk is made and the thread gets the rest as room, at least
+a quarter. A program that only makes and frees other objects does not walk the ones that live on
+(#3728). `gc::collect` always collects, and so does a heap with a `capacity`.
 
 ## The allocator
 

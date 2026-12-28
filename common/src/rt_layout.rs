@@ -164,6 +164,8 @@ pub const fn layout_value(which: i64) -> i64 {
         l::CHUNK_REGION => 57,
         l::CHUNK_SLOT_MAGIC => 40,
         l::CTX_FN_CACHE => 416,
+        l::CTX_FAST => 400,
+        l::CTX_FAST_LEN => 408,
         _ => -1,
     }
 }
@@ -188,6 +190,7 @@ pub const KIND_STRING: u8 = 1;
 pub const KIND_INSTANCE: u8 = 2;
 pub const KIND_ENUM: u8 = 3;
 pub const KIND_ARRAY: u8 = 6;
+pub const KIND_FN: u8 = 12;
 
 /// Copy-on-write: a second place may name this object, so a write copies it
 /// first. Sticky until the slot is reused.
@@ -445,8 +448,8 @@ pub const NATIVE_CTX_GEN_HOMES: i32 = at(l::CTX_GEN_HOMES);
 pub const NATIVE_CTX_GEN_MASK: i32 = at(l::CTX_GEN_MASK);
 /// The code a function value may be entered at with no call of the runtime,
 /// by body, and how many.
-pub const NATIVE_CTX_FAST: i32 = 400;
-pub const NATIVE_CTX_FAST_LEN: i32 = 408;
+pub const NATIVE_CTX_FAST: i32 = at(l::CTX_FAST);
+pub const NATIVE_CTX_FAST_LEN: i32 = at(l::CTX_FAST_LEN);
 /// Function values that live as long as the program, by
 /// `(addr >> 4) % FN_CACHE_SLOTS`: the address and its code's word.
 pub const NATIVE_CTX_FN_CACHE: i32 = at(l::CTX_FN_CACHE);
@@ -471,6 +474,15 @@ pub const GEN_FRAME_EMPTY: u64 = 8;
 pub const FN_ENTRY_WORDS: usize = 16;
 /// Where a word of [`NATIVE_CTX_FAST`]'s table keeps a body's arity.
 pub const FAST_ARITY_SHIFT: u32 = 56;
+/// A function value's object as `rt.coil` lays it out (`FN_ENTRY` and the
+/// consts after it there): its header kind, its entry id with its arity and
+/// flags in the word's high half, its filled mask, its capture count and
+/// its captures, which are in the object while they are at most
+/// [`FN_ENTRY_WORDS`].
+pub const FN_ENTRY_OFFSET: i32 = 8;
+pub const FN_MASK_OFFSET: i32 = 16;
+pub const FN_CAPTURES_OFFSET: i32 = 32;
+pub const FN_WORDS_OFFSET: i32 = 40;
 
 /// How a parked call goes on: with a value, trying its op again, or
 /// closing.

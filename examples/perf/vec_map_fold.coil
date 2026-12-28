@@ -1,0 +1,30 @@
+// `map` and `fold` with a lambda over 1,000 numbers, `n` times (#3727):
+// scripts/aot_instructions.py --root ../coil-stdlib/src --sizes 200 400 \
+//     --per 1000 examples/perf/vec_map_fold.coil
+use collections::vec::VecOps;
+use conv::parse_int;
+use env::args;
+use io::sync::println;
+use string::format;
+
+fn main() {
+    let argv = args().unwrap_or(Vec::new());
+    let n = 1000;
+    if argv.len() > 1 {
+        n = parse_int(argv[argv.len() - 1]).unwrap_or(n);
+    }
+    let xs: Vec<int> = Vec::new();
+    let i = 0;
+    while i < 1000 {
+        xs.push(i);
+        i = i + 1;
+    }
+    let t = 0;
+    i = 0;
+    while i < n {
+        let ys = xs.map(fn (int x) => x + 1);
+        t = t + ys.fold(0, fn (int a, int x) => a + x);
+        i = i + 1;
+    }
+    let _ = println(format("%i", t));
+}

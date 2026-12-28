@@ -3437,7 +3437,7 @@ impl Lower<'_> {
         let mut words: Vec<ValueId> = std::iter::once(a).chain(b).collect();
         words.push(dict);
         words.extend(self.dict_values(&bound.dicts)?);
-        let callee = self.b.ins_tuple_item(dict, bound.method, MirTy::I64).map_err(mir)?;
+        let callee = self.b.ins_dict_method(dict, bound.method).map_err(mir)?;
         self.at_expr(id, |l| l.b.ins_call_indirect(callee, words, MirTy::I64).map_err(mir))
     }
 
@@ -5896,8 +5896,10 @@ impl Lower<'_> {
             return false;
         };
         // Past a field of a local, only a plain object: a type parameter's
-        // word or an existential's pack takes the general unique.
-        if !matches!(self.hir.expr(*base).kind, HirKind::Local(_)) && !self.plain_cow(place) {
+        // word takes the general unique. An existential's pack does always:
+        // the object to copy is inside it (#3747).
+        let pack = matches!(self.expr_ty(place).map(strip_readonly), Some(Ty::Existential { .. }));
+        if pack || (!matches!(self.hir.expr(*base).kind, HirKind::Local(_)) && !self.plain_cow(place)) {
             return false;
         }
         matches!(&self.hir.expr(*inner).kind, HirKind::Field { base: b, name: n } if n == name && self.same_place(*base, *b))
@@ -7038,7 +7040,7 @@ impl Lower<'_> {
                 dict
             }
         };
-        let callee = self.b.ins_tuple_item(dict, bound.method, MirTy::I64).map_err(mir)?;
+        let callee = self.b.ins_dict_method(dict, bound.method).map_err(mir)?;
         if niche.is_none()
             && let Some(pair) = self.dict_pair_call(id, callee, &words)?
         {
@@ -7146,7 +7148,7 @@ impl Lower<'_> {
         words.push(value);
         words.extend(rest_words);
         words.push(dict);
-        let callee = self.b.ins_tuple_item(dict, slot, MirTy::I64).map_err(mir)?;
+        let callee = self.b.ins_dict_method(dict, slot).map_err(mir)?;
         if let Some(pair) = self.dict_pair_call(id, callee, &words)? {
             return Ok(pair);
         }
@@ -7192,7 +7194,7 @@ impl Lower<'_> {
         let (call, other, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.branch(same, call, other).map_err(mir)?;
         self.switch(call);
-        let callee = self.b.ins_tuple_item(ld, slot, MirTy::I64).map_err(mir)?;
+        let callee = self.b.ins_dict_method(ld, slot).map_err(mir)?;
         let v = self.at_expr(id, |l| l.b.ins_call_indirect(callee, vec![lv, rv, ld], MirTy::Bool).map_err(mir))?;
         self.b.def_local(out, v).map_err(mir)?;
         self.jump(join)?;
@@ -8847,7 +8849,7 @@ impl Lower<'_> {
             }
             &HirShow::Bound { dict, method } => {
                 let dict = *self.dict_params.get(&dict).ok_or("dictionary parameter")?;
-                let callee = self.b.ins_tuple_item(dict, method, MirTy::I64).map_err(mir)?;
+                let callee = self.b.ins_dict_method(dict, method).map_err(mir)?;
                 return self.at_expr(id, |l| l.b.ins_call_indirect(callee, vec![v, dict], MirTy::HeapRef).map_err(mir));
             }
             HirShow::Product { fmt, parts, tuple, coil } => (fmt, parts, *tuple, coil),

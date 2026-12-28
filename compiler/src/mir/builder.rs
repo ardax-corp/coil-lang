@@ -129,6 +129,14 @@ impl MirBuilder {
         Ok(dest)
     }
 
+    /// The code pointer in slot `slot` of the instance dictionary `dict`:
+    /// an entry id, which no count is kept for.
+    pub fn ins_dict_method(&mut self, dict: ValueId, slot: u32) -> Result<ValueId, MirError> {
+        let callee = self.ins_tuple_item(dict, slot, MirTy::I64)?;
+        self.mark_scalar_word(callee);
+        Ok(callee)
+    }
+
     /// `v` is a word of a ground number type ([`MirFunc::scalar_words`]).
     pub fn mark_scalar_word(&mut self, v: ValueId) {
         // A numeric match arm can read the very same SSA word that

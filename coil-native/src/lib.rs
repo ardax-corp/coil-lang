@@ -1953,6 +1953,7 @@ fn define_all<M: Module>(
     // program needs from the runtime only what it uses.
     let rc_last = calls(ids.rc_last) || calls(ids.rc_tree);
     let quiet = calls(ids.quiet_index) || calls(ids.quiet_store_index);
+    let closures = calls(ids.closure_entry);
     for mut func in funcs {
         if let Some(count) = func.spills.take() {
             ids.spills.borrow_mut().push(count);
@@ -1968,6 +1969,11 @@ fn define_all<M: Module>(
         define_rc_last(module, &ids, plan)?;
     } else {
         define_unreached(module, &[ids.rc_last, ids.rc_tree])?;
+    }
+    if closures {
+        define_closure_entry(module, &ids)?;
+    } else {
+        define_unreached(module, &[ids.closure_entry])?;
     }
     // Last, so the program's functions keep the addresses (and alignment)
     // they have without the wrappers.
@@ -3642,6 +3648,20 @@ fn drop_transfer(inst: &MirInst, viewed: &HashSet<ValueId>, lazy: &HashSet<Value
                 set.insert(*dest);
             }
         }
+        // These define a value and take no view of it ([`Lower::set`]).
+        MirInst::Cast { dest, .. } | MirInst::Select { dest, .. } | MirInst::ResumeWord { dest, .. } => {
+            if viewed.contains(dest) {
+                set.insert(*dest);
+            }
+        }
+        MirInst::LaneIndex { dest, dest_hi, dest_more, .. } => {
+            set.extend([dest, dest_hi].into_iter().chain(dest_more).copied().filter(|d| viewed.contains(d)));
+        }
+        MirInst::HostInvoke { dest_hi: Some(hi), .. } => {
+            if viewed.contains(hi) {
+                set.insert(*hi);
+            }
+        }
         MirInst::Index { array, .. } | MirInst::StoreIndex { array, .. } | MirInst::ArrayLen { array, .. } => {
             set.remove(array);
         }
@@ -4750,6 +4770,8 @@ struct Ids {
     str_view: FuncId,
     map_str_eq: FuncId,
     fn_entry: FuncId,
+    /// [`define_closure_entry`], generated per module.
+    closure_entry: FuncId,
     fn_entry_pair: FuncId,
     /// Copy-on-write (these allocate, never collect).
     cow: FuncId,
@@ -5731,6 +5753,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
     let str_view = module.declare_function("coil_native_str_view", Linkage::Import, &s2).map_err(e)?;
     let map_str_eq = module.declare_function("coil_native_map_str_eq", Linkage::Import, &s2).map_err(e)?;
     let fn_entry = module.declare_function("coil_native_fn_entry", Linkage::Import, &s5).map_err(e)?;
+    let closure_entry = module.declare_function("coil_closure_entry", Linkage::Local, &s5).map_err(e)?;
     let fn_entry_pair = module.declare_function("coil_native_fn_entry_pair", Linkage::Import, &s5).map_err(e)?;
     let mut s1v = module.make_signature();
     s1v.params.push(AbiParam::new(types::I64));
@@ -5839,6 +5862,7 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         str_view,
         map_str_eq,
         fn_entry,
+        closure_entry,
         fn_entry_pair,
         cow,
         cow_field,
@@ -6823,6 +6847,121 @@ fn define_rc_last<M: Module>(module: &mut M, ids: &Ids, plan: &Plan) -> Result<(
     Ok(())
 }
 
+/// Before entering a function value's body: the caller checks for a
+/// collection, and rooted words are read again.
+fn note_entry(b: &mut FunctionBuilder<'_>, cx: cranelift_codegen::ir::Value) {
+    let t = MemFlagsData::trusted();
+    for off in [NATIVE_CTX_HOST_CALLS, NATIVE_CTX_GC_EPOCH] {
+        let v = b.ins().load(types::I64, t, cx, off);
+        let v = b.ins().iadd_imm_s(v, 1);
+        b.ins().store(t, v, cx, off);
+    }
+}
+
+/// Define the module's `coil_closure_entry(ctx, callee, args, n, out)`,
+/// what `coil_native_fn_entry` answers: the entry of the body function
+/// value `callee` runs on the `n` words at `args`, and that body's words at
+/// `out`; 0 when the runtime makes the call. An object with captures and
+/// nothing filled whose body takes exactly those words is read here (the
+/// table at `NATIVE_CTX_FAST`, #3723), any other goes to the runtime. So does
+/// one with nothing captured: the runtime puts it in the cache its calls
+/// probe before they come here (`NATIVE_CTX_FN_CACHE`).
+fn define_closure_entry<M: Module>(module: &mut M, ids: &Ids) -> Result<(), String> {
+    let fcfg = module.isa().frontend_config();
+    let mut fbc = FunctionBuilderContext::new();
+    let mut ctx = module.make_context();
+    ctx.func.signature = module.declarations().get_function_decl(ids.closure_entry).signature.clone();
+    let runtime = module.declare_func_in_func(ids.fn_entry, &mut ctx.func);
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+    let start = b.create_block();
+    b.append_block_params_for_function_params(start);
+    b.switch_to_block(start);
+    let p = b.block_params(start).to_vec();
+    let (cx, c, args, n, out) = (p[0], p[1], p[2], p[3], p[4]);
+    let t = MemFlagsData::trusted();
+    let other = b.create_block();
+    b.set_cold_block(other);
+    let next = |b: &mut FunctionBuilder<'_>, ok: cranelift_codegen::ir::Value| {
+        let then = b.create_block();
+        b.ins().brif(ok, then, &[], other, &[]);
+        b.switch_to_block(then);
+    };
+    // An object of this heap: 8-aligned, inside its span.
+    let odd = b.ins().band_imm_u(c, 7);
+    let aligned = b.ins().icmp_imm_s(IntCC::Equal, odd, 0);
+    next(&mut b, aligned);
+    let heap = b.ins().load(types::I64, t, cx, NATIVE_CTX_HEAP);
+    let lo = b.ins().load(types::I64, t, heap, HEAP_SLAB_LO_OFFSET);
+    let hi = b.ins().load(types::I64, t, heap, HEAP_SLAB_HI_OFFSET);
+    let at = b.ins().isub(c, lo);
+    let span = b.ins().isub(hi, lo);
+    let inside = b.ins().icmp(IntCC::UnsignedLessThan, at, span);
+    next(&mut b, inside);
+    let kind = b.ins().uload8(types::I64, t, c, HEADER_KIND_OFFSET);
+    let is_fn = b.ins().icmp_imm_s(IntCC::Equal, kind, i64::from(common::rt_layout::KIND_FN));
+    next(&mut b, is_fn);
+    // Its entry id, with the arity above it: a flag there (a rest
+    // parameter, a generic function's value) makes it another number.
+    let word = b.ins().load(types::I64, t, c, FN_ENTRY_OFFSET);
+    let arity = b.ins().ushr_imm_u(word, 32);
+    let differs = b.ins().bxor(arity, n);
+    let mask = b.ins().load(types::I64, t, c, FN_MASK_OFFSET);
+    let not = b.ins().bor(differs, mask);
+    let exact = b.ins().icmp_imm_s(IntCC::Equal, not, 0);
+    let pc = b.ins().band_imm_u(word, 0xffff_ffff);
+    let len = b.ins().load(types::I64, t, cx, NATIVE_CTX_FAST_LEN);
+    let listed = b.ins().icmp(IntCC::UnsignedLessThan, pc, len);
+    let ok = b.ins().band(exact, listed);
+    next(&mut b, ok);
+    let table = b.ins().load(types::I64, t, cx, NATIVE_CTX_FAST);
+    let at = b.ins().ishl_imm_u(pc, 3);
+    let at = b.ins().iadd(table, at);
+    let word = b.ins().load(types::I64, t, at, 0);
+    let caps = b.ins().uload32(t, c, FN_CAPTURES_OFFSET);
+    let len = b.ins().iadd(caps, n);
+    let takes = b.ins().ushr_imm_u(word, i64::from(FAST_ARITY_SHIFT));
+    let fits = b.ins().icmp(IntCC::Equal, takes, len);
+    let some = b.ins().icmp_imm_s(IntCC::NotEqual, word, 0);
+    let ok = b.ins().band(fits, some);
+    next(&mut b, ok);
+    next(&mut b, caps);
+    let words = b.ins().iadd_imm_s(c, i64::from(FN_WORDS_OFFSET));
+    copy_words(&mut b, words, out, caps);
+    let off = b.ins().ishl_imm_u(caps, 3);
+    let to = b.ins().iadd(out, off);
+    copy_words(&mut b, args, to, n);
+    note_entry(&mut b, cx);
+    let entry = b.ins().band_imm_u(word, ((1u64 << FAST_ARITY_SHIFT) - 1) as i64);
+    b.ins().return_(&[entry]);
+    b.switch_to_block(other);
+    let call = b.ins().call(runtime, &[cx, c, args, n, out]);
+    let entry = b.inst_results(call)[0];
+    b.ins().return_(&[entry]);
+    b.seal_all_blocks();
+    b.finalize(fcfg);
+    module.define_function(ids.closure_entry, &mut ctx).map_err(|e| format!("cranelift closure entry: {e:?}"))?;
+    module.clear_context(&mut ctx);
+    Ok(())
+}
+
+/// Copy the `n` words at `from` to `to`, last first.
+fn copy_words(b: &mut FunctionBuilder<'_>, from: cranelift_codegen::ir::Value, to: cranelift_codegen::ir::Value, n: cranelift_codegen::ir::Value) {
+    let t = MemFlagsData::trusted();
+    let (copy, copied) = (b.create_block(), b.create_block());
+    b.append_block_param(copy, types::I64);
+    b.ins().brif(n, copy, &[n.into()], copied, &[]);
+    b.switch_to_block(copy);
+    let left = b.block_params(copy)[0];
+    let i = b.ins().iadd_imm_s(left, -1);
+    let off = b.ins().ishl_imm_u(i, 3);
+    let at = b.ins().iadd(from, off);
+    let w = b.ins().load(types::I64, t, at, 0);
+    let at = b.ins().iadd(to, off);
+    b.ins().store(t, w, at, 0);
+    b.ins().brif(i, copy, &[i.into()], copied, &[]);
+    b.switch_to_block(copied);
+}
+
 /// Define the module's `coil_quiet_index(ctx, array, index, out)` and
 /// `coil_quiet_store_index(ctx, array, index, word)`: the element helpers
 /// behind a call that clobbers no register (`CallConv::PreserveAll`, the
@@ -7126,7 +7265,7 @@ struct Lower<'a> {
     str_view: FuncRef,
     /// `coil_native_map_str_eq`: the map probe's string key compare.
     map_str_eq: FuncRef,
-    fn_entry: FuncRef,
+    closure_entry: FuncRef,
     fn_entry_pair: FuncRef,
     /// [`entry_signature`], for a call of a body's entry by address.
     entry_sig: cranelift_codegen::ir::SigRef,
@@ -7520,7 +7659,7 @@ impl<'a> Lower<'a> {
         let lane_view = module.declare_func_in_func(ids.lane_view, func);
         let str_view = module.declare_func_in_func(ids.str_view, func);
         let map_str_eq = module.declare_func_in_func(ids.map_str_eq, func);
-        let fn_entry = module.declare_func_in_func(ids.fn_entry, func);
+        let closure_entry = module.declare_func_in_func(ids.closure_entry, func);
         let fn_entry_pair = module.declare_func_in_func(ids.fn_entry_pair, func);
         let entry_sig = func.import_signature(entry_signature(module));
         let cow_word = plan.cow_sites.is_some().then(|| {
@@ -7645,7 +7784,7 @@ impl<'a> Lower<'a> {
             lane_view,
             str_view,
             map_str_eq,
-            fn_entry,
+            closure_entry,
             fn_entry_pair,
             entry_sig,
             c_conv: module.isa().default_call_conv(),
@@ -7847,6 +7986,22 @@ impl<'a> Lower<'a> {
         if let Some(&(known, _, _)) = self.str_views.get(&v) {
             let zero = self.b.ins().iconst(types::I64, 0);
             self.b.def_var(known, zero);
+        }
+        // No view of what `v` was the last time round a loop (#3749). An op
+        // that takes the view here does so next ([`Self::view_of`]).
+        if let Some(&view) = self.views.get(&v) {
+            let unknown = self.b.ins().iconst(types::I64, VIEW_UNKNOWN);
+            let zero = self.b.ins().iconst(types::I64, 0);
+            self.b.def_var(view.ok, unknown);
+            for var in [view.ptr, view.words, view.bytes, view.singles] {
+                self.b.def_var(var, zero);
+            }
+        }
+        if let Some(&(ok, ptr, len)) = self.lane_views.get(&v) {
+            let zero = self.b.ins().iconst(types::I64, 0);
+            for var in [ok, ptr, len] {
+                self.b.def_var(var, zero);
+            }
         }
         if let Some(&(_, len)) = self.payload_views.get(&v).or_else(|| self.product_views.get(&v)) {
             let zero = self.b.ins().iconst(types::I64, 0);
@@ -10996,7 +11151,7 @@ impl<'a> Lower<'a> {
                     3,
                 ));
                 let out = self.b.ins().stack_addr(types::I64, out_slot, 0);
-                let helper = if pair.is_some() { self.fn_entry_pair } else { self.fn_entry };
+                let helper = if pair.is_some() { self.fn_entry_pair } else { self.closure_entry };
                 let (direct, slow, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
                 // The body's entry, and the words it reads.
                 self.b.append_block_param(direct, types::I64);
@@ -11010,6 +11165,7 @@ impl<'a> Lower<'a> {
                     let (table, cache, check, go, call_helper) =
                         (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
                     self.b.append_block_param(check, types::I64);
+                    self.b.append_block_param(go, types::I64);
                     let cx = self.cx();
                     let len = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_FAST_LEN);
                     let within = self.b.ins().icmp(IntCC::UnsignedLessThan, c, len);
@@ -11020,7 +11176,14 @@ impl<'a> Lower<'a> {
                     let at = self.b.ins().ishl_imm_u(c, 3);
                     let at = self.b.ins().iadd(base, at);
                     let word = self.b.ins().load(types::I64, t, at, 0);
-                    self.b.ins().jump(check, &[word.into()]);
+                    // A trait's method is also given its dictionary, which
+                    // most bodies do not take: words past a body's own are
+                    // not read.
+                    let arity = self.b.ins().ushr_imm_u(word, i64::from(FAST_ARITY_SHIFT));
+                    let fits = self.b.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, arity, values as i64);
+                    let some = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, 0);
+                    let ok = self.b.ins().band(fits, some);
+                    self.b.ins().brif(ok, go, &[word.into()], call_helper, &[]);
                     // A function value that lives as long as the program
                     // (a lambda with nothing captured) the runtime has
                     // entered before (`NativeCtx::fn_cache`).
@@ -11040,18 +11203,14 @@ impl<'a> Lower<'a> {
                     let fits = self.b.ins().icmp_imm_s(IntCC::Equal, arity, values as i64);
                     let some = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, 0);
                     let ok = self.b.ins().band(fits, some);
-                    self.b.ins().brif(ok, go, &[], call_helper, &[]);
+                    self.b.ins().brif(ok, go, &[word.into()], call_helper, &[]);
                     self.b.switch_to_block(go);
+                    let word = self.b.block_params(go)[0];
                     let entry = self.b.ins().band_imm_u(word, ((1u64 << FAST_ARITY_SHIFT) - 1) as i64);
                     // As the helper does: the caller checks for a collection,
                     // and rooted words are read again.
-                    for off in [NATIVE_CTX_HOST_CALLS, NATIVE_CTX_GC_EPOCH] {
-                        let cx = self.cx();
-                        let v = self.b.ins().load(types::I64, t, cx, off);
-                        let v = self.b.ins().iadd_imm_s(v, 1);
-                        let cx = self.cx();
-                        self.b.ins().store(t, v, cx, off);
-                    }
+                    let cx = self.cx();
+                    note_entry(&mut self.b, cx);
                     self.b.ins().jump(direct, &[entry.into(), p.into()]);
                     self.b.set_cold_block(call_helper);
                     self.b.switch_to_block(call_helper);
@@ -12141,8 +12300,16 @@ impl<'a> Lower<'a> {
                 let (fast, slow) = self.in_lane_view(f, *array, i);
                 let join = self.b.create_block();
                 self.b.switch_to_block(fast);
-                // The helper counts the store.
-                self.b.ins().jump(slow, &[]);
+                // In place when no tag's word is an object, so no count
+                // changes; else the helper counts the store.
+                if shape.tag_mask == 0 {
+                    let at = self.lane_element(*array, i);
+                    self.b.ins().store(MemFlagsData::trusted(), lo, at, 0);
+                    self.b.ins().store(MemFlagsData::trusted(), hi, at, 8);
+                    self.b.ins().jump(join, &[]);
+                } else {
+                    self.b.ins().jump(slow, &[]);
+                }
                 self.b.switch_to_block(slow);
                 let [t, p, u] = self.lane_shape(shape);
                 let cx = self.cx();

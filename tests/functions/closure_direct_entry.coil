@@ -1,0 +1,145 @@
+// Calls of closures that native code enters with no runtime call (#3723),
+// next to the ones it may not: captures and arguments of each kind, a body
+// of more words than the entry's buffer, partial applications, closures
+// made and replaced between calls, a panic in one, and one that runs on
+// another thread.
+use string::format;
+use tests::assert;
+use thread::{ThreadError, join, spawn};
+
+#[inline(never)]
+fn call0(() -> int f) -> int {
+    return f();
+}
+
+#[inline(never)]
+fn call1(int -> int f, int x) -> int {
+    return f(x);
+}
+
+#[inline(never)]
+fn call2(string -> float -> string f, string s, float x) -> string {
+    return f(s, x);
+}
+
+#[inline(never)]
+fn call4(int -> int -> int -> int -> int f) -> int {
+    return f(1, 2, 3, 4);
+}
+
+fn sum(int a, int b, int c) -> int {
+    return a * 100 + b * 10 + c;
+}
+
+test("captures and arguments of each kind, in order") {
+    let k = 3;
+    let name = "n";
+    let scale = 0.5;
+    let list: Vec<int> = [7, 8];
+    assert!(call0(fn () use (k) => k) == 3);
+    assert!(call0(fn () use (list) => list[1]) == 8);
+    assert!(call1(fn (int x) use (k, list) => x * 100 + k * 10 + list[0], 2) == 237);
+    let show = fn (string s, float x) use (name, scale, k) => format(
+        "%s%s %f %i",
+        name,
+        s,
+        x * scale,
+        k,
+    );
+    assert!(call2(show, "a", 3.0) == call2(show, "a", 3.0));
+    assert!(call2(show, "a", 3.0) == format("na %f 3", 1.5));
+    assert!(
+        call4(fn (int a, int b, int c, int d) use (k) => a * 1000 + b * 100 + c * 10 + d + k) ==
+        1237,
+    );
+}
+
+test("a body at and past the entry's buffer") {
+    let (a, b, c, d, e, f) = (1, 2, 3, 4, 5, 6);
+    let (g, h, i, j, k, l) = (7, 8, 9, 10, 11, 12);
+    let (m, n, o, p, q) = (13, 14, 15, 16, 17);
+    let at = fn (int x) use (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o) {
+        return a + b + c + d + e + f + g + h + i + j + k + l + m + n + o - x * o;
+    };
+    let past = fn (int x) use (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q) {
+        return a + b + c + d + e + f + g + h + i + j + k + l + m + n + o + p + q - x * q;
+    };
+    assert!(call1(at, 1) == 105 && call1(at, 0) == 120);
+    assert!(call1(past, 1) == 136 && call1(past, 0) == 153);
+}
+
+test("partial applications beside closures at one call") {
+    let two = sum(4);
+    let one = sum(4, 5);
+    let k = 1;
+    let fs: Vec<int -> int> = [one, fn (int x) use (k) => x + k, two(6), fn (int x) => x];
+    let t = 0;
+    let r = 0;
+    while r < 3 {
+        for f in fs {
+            t = t * 2 + call1(f, r);
+        }
+        r += 1;
+    }
+    let want = 0;
+    for r in 0..3 {
+        for v in [450 + r, r + 1, 460 + r, r] {
+            want = want * 2 + v;
+        }
+    }
+    assert!(t == want);
+}
+
+class Node {
+    pub next: Option<int -> int>,
+}
+
+test("a closure that calls itself through what it captured") {
+    let node = new Node(None);
+    let base = 5;
+    let make = fn (int depth) use (base) => fn (int x) use (depth, base) => x * depth + base;
+    node.next = Some(make(3));
+    let t = 0;
+    let i = 0;
+    while i < 50 {
+        match node.next {
+            Some(f) => {
+                t += call1(f, i);
+            },
+            None => {},
+        }
+        node.next = Some(make(i % 4));
+        i += 1;
+    }
+    let want = 0;
+    for i in 0..50 {
+        want += i * (if i == 0 {
+            3
+        } else {
+            (i - 1) % 4
+        }) + 5;
+    }
+    assert!(t == want);
+}
+
+test("a panic in one and a call on another thread") {
+    let xs: Vec<int> = [1, 2];
+    let r = match spawn(fn () use (xs) => call1(fn (int i) use (xs) => xs[i], 2)) {
+        Result::Ok(h) => join(h),
+        Result::Err(_) => panic "spawn failed",
+    };
+    assert!(
+        match r {
+            Result::Err(ThreadError::Panicked(_)) => true,
+            default => false,
+        },
+    );
+    let r = match spawn(fn () use (xs) => call1(fn (int i) use (xs) => xs[i], 1)) {
+        Result::Ok(h) => join(h),
+        Result::Err(_) => panic "spawn failed",
+    };
+    assert!(match r {
+        Result::Ok(v) => v == 2,
+        default => false,
+    });
+}

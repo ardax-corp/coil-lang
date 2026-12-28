@@ -1,0 +1,111 @@
+// An array that a loop takes out of an `Option` afresh each time round
+// (#3749): its length and elements are its own, not those of the array the
+// loop looked at before. The other branch writes, which makes native code
+// look the array up again.
+use tests::assert;
+
+fn pick(Vec<Vec<int>> lists, int at) -> Option<Vec<int>> {
+    if at < 0 || at >= lists.len() {
+        return Option::None;
+    }
+    return Option::Some(lists[at]);
+}
+
+fn count_empty(Vec<Vec<int>> lists, Vec<int> at) -> int {
+    let n = 0;
+    for p in at {
+        if let Option::Some(list) = pick(lists, p) {
+            if list.len() == 0 {
+                n += 1;
+            }
+        } else {
+            lists.push([7]);
+        }
+    }
+    return n;
+}
+
+fn sum_first(Vec<Vec<int>> lists, Vec<int> at) -> int {
+    let n = 0;
+    for p in at {
+        if let Option::Some(list) = pick(lists, p) {
+            n = n * 10 + list[0] + list.len();
+        } else {
+            lists.push([7]);
+        }
+    }
+    return n;
+}
+
+fn sum_all(Vec<Vec<int>> lists, Vec<int> at) -> int {
+    let n = 0;
+    for p in at {
+        if let Option::Some(list) = pick(lists, p) {
+            let i = 0;
+            while i < list.len() {
+                n = n * 10 + list[i];
+                i += 1;
+            }
+        } else {
+            lists.push([7]);
+        }
+    }
+    return n;
+}
+
+fn pairs(Vec<Vec<(int, int)>> lists, Vec<int> at) -> int {
+    let n = 0;
+    for p in at {
+        let found: Option<Vec<(int, int)>> = Option::None;
+        if p < lists.len() {
+            found = Option::Some(lists[p]);
+        }
+        if let Option::Some(list) = found {
+            for (a, b) in list {
+                n = n * 10 + a + b;
+            }
+            n = n * 10 + list.len();
+        } else {
+            lists.push([(1, 1)]);
+        }
+    }
+    return n;
+}
+
+fn in_pairs(Vec<(int, Vec<int>)> lists, Vec<int> at) -> int {
+    let n = 0;
+    for p in at {
+        if p < lists.len() {
+            let (tag, list) = lists[p];
+            n = n * 100 + tag * 10 + list.len();
+        } else {
+            lists.push((9, [7]));
+        }
+    }
+    return n;
+}
+
+test("the length is the one of this round's array") {
+    let none: Vec<int> = [];
+    let one: Vec<int> = [1];
+    assert!(count_empty([one, none], [2, 0, 1]) == 1);
+    assert!(count_empty([one, none], [0, 5, 0, 1, 1]) == 2);
+    assert!(count_empty([none, one], [0, 5, 0, 1, 1]) == 2);
+}
+
+test("the elements are the ones of this round's array") {
+    let a: Vec<int> = [1];
+    let b: Vec<int> = [2, 3];
+    let c: Vec<int> = [4];
+    assert!(sum_first([a, b, c], [5, 0, 1, 2]) == 245);
+    assert!(sum_all([a, b, c], [5, 0, 1, 2, 0]) == 12341);
+}
+
+test("arrays of pairs, and arrays inside pairs") {
+    let one: Vec<(int, int)> = [(1, 2)];
+    let two: Vec<(int, int)> = [(1, 1), (2, 2)];
+    assert!(pairs([one, two], [7, 0, 1, 0]) == 3124231);
+    let short: Vec<int> = [1];
+    let long: Vec<int> = [1, 2, 3];
+    assert!(in_pairs([(1, short), (2, long)], [7, 0, 1, 0]) == 112311);
+}

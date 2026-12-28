@@ -487,9 +487,43 @@ pub struct ProgramEffects {
     instance_by_key: HashMap<String, String>,
     /// A `drop` so far may change the length of an array or `Vec`.
     drop_resizes: bool,
+    /// The module being compiled is the program's last, so every impl of a
+    /// trait is known.
+    last_module: bool,
 }
 
 impl ProgramEffects {
+    /// Say whether the module compiled next is the program's last.
+    pub fn set_last_module(&mut self, last: bool) {
+        self.last_module = last;
+    }
+
+    /// What `recv.method()` on a value of trait type `class` may change:
+    /// what the trait does not declare `readonly`, and in the program's last
+    /// module, which knows every impl, only what some impl writes. `None`
+    /// when no such trait has `method`.
+    ///
+    /// For the call itself only. A body that makes the call still counts as
+    /// writing what the trait declares (`Cx::trait_call_mutates`), so what a
+    /// `readonly` value may be passed to (E0107) does not depend on the
+    /// impls a program has.
+    fn trait_value_mutates(&self, checker: &Checker, class: &str, method: &str) -> Option<u64> {
+        let declared = trait_mutates(checker, Some(class), method)?;
+        if !self.last_module {
+            return Some(declared);
+        }
+        let mut written = 0;
+        for inst in checker.generics().instances().iter().filter(|i| short_name(&i.class) == short_name(class)) {
+            let body = inst.method_fqns.get(method).and_then(|fqn| {
+                if fqn.contains("__default__") { self.default_body(fqn) } else { self.instance_body(&inst.defined_module, fqn) }
+            });
+            // An impl with no body seen (a builtin's) may write.
+            let Some((_, s)) = body else { return Some(declared) };
+            written |= s.mutates;
+        }
+        Some(declared & written)
+    }
+
     /// Why the body named `key` (or `module::key`) mutates its parameter
     /// `j`, when an earlier module said. `.m()` names a method and a trait
     /// method's name its impl: `owner` is the class it was called on and
@@ -731,7 +765,7 @@ impl ProgramEffects {
                 let recv = body.expr(*args.first()?);
                 let ty = recv.ty.as_ref();
                 match ty.map(crate::typechecking::ty::strip_readonly) {
-                    Some(Ty::Existential { class }) => return trait_mutates(checker, Some(class), name).map(trait_call_summary),
+                    Some(Ty::Existential { class }) => return self.trait_value_mutates(checker, class, name).map(trait_call_summary),
                     Some(Ty::Var(_)) => return bound_call_summary(checker, body, args[0], name, false),
                     _ => {}
                 }

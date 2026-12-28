@@ -1,0 +1,131 @@
+// A vector, an array or a class instance of trait values, copied: a trait
+// method that writes its receiver through one name leaves the other's value
+// alone.
+use tests::assert;
+
+trait Shape<T> {
+    fn area(T s) -> int {}
+    fn grow(T s, int by) {}
+}
+
+class Sq {
+    pub a: int,
+}
+
+class Holder {
+    pub s: Shape,
+}
+
+class Boxed<T> {
+    pub item: T,
+    pub n: int,
+}
+
+class Canvas {
+    pub shapes: Vec<Shape>,
+}
+
+impl Shape for Sq {
+    pub fn area(Sq s) -> int {
+        return s.a * s.a;
+    }
+    pub fn grow(Sq s, int by) {
+        s.a += by;
+    }
+}
+
+impl Shape for int {
+    pub fn area(int s) -> int {
+        return s;
+    }
+    pub fn grow(int s, int by) {}
+}
+
+impl Shape for Vec<int> {
+    pub fn area(Vec<int> s) -> int {
+        return s.len();
+    }
+    pub fn grow(Vec<int> s, int by) {
+        s.push(by);
+    }
+}
+
+test("an element of a vector") {
+    let v: Vec<Shape> = Vec::new();
+    v.push(new Sq(3));
+    let w = v;
+    v[0].grow(1);
+    assert!(v[0].area() == 16 && w[0].area() == 9);
+}
+
+test("an element of an array") {
+    let v: [Shape; 1] = [new Sq(3)];
+    let w = v;
+    v[0].grow(1);
+    assert!(v[0].area() == 16 && w[0].area() == 9);
+}
+
+test("a field") {
+    let v = new Holder(new Sq(3));
+    let w = v;
+    v.s.grow(1);
+    assert!(v.s.area() == 16 && w.s.area() == 9);
+}
+
+test("a field of a generic class") {
+    let s: Shape = new Sq(3);
+    let v = new Boxed(s, 1);
+    let w = v;
+    v.item.grow(1);
+    assert!(v.item.area() == 16 && w.item.area() == 9 && s.area() == 9);
+}
+
+test("each element, by index") {
+    let v: Vec<Shape> = Vec::new();
+    v.push(new Sq(3));
+    let w = v;
+    let i = 0;
+    while i < v.len() {
+        v[i].grow(1);
+        i += 1;
+    }
+    assert!(v[0].area() == 16 && w[0].area() == 9);
+}
+
+test("a loop variable") {
+    let v: Vec<Shape> = Vec::new();
+    v.push(new Sq(3));
+    let w = v;
+    for s in v {
+        s.grow(1);
+    }
+    assert!(v[0].area() == 9 && w[0].area() == 9);
+}
+
+test("a vector in a class instance in a vector") {
+    let canvas = new Canvas(Vec::new());
+    canvas.shapes.push(new Sq(3));
+    let v: Vec<Canvas> = Vec::new();
+    v.push(canvas);
+    let w = v;
+    v[0].shapes[0].grow(1);
+    assert!(v[0].shapes[0].area() == 16 && w[0].shapes[0].area() == 9);
+    assert!(canvas.shapes[0].area() == 9);
+    v[0].shapes[0].grow(1);
+    assert!(v[0].shapes[0].area() == 25 && w[0].shapes[0].area() == 9);
+    w[0].shapes[0].grow(4);
+    assert!(v[0].shapes[0].area() == 25 && w[0].shapes[0].area() == 49);
+    assert!(canvas.shapes[0].area() == 9);
+}
+
+test("scalars and vectors as trait values") {
+    let v: Vec<Shape> = Vec::new();
+    v.push(7);
+    let nums: Vec<int> = [1, 2];
+    v.push(nums);
+    let w = v;
+    v[0].grow(1);
+    v[1].grow(5);
+    assert!(v[0].area() == 7 && w[0].area() == 7);
+    assert!(v[1].area() == 3 && w[1].area() == 2);
+}

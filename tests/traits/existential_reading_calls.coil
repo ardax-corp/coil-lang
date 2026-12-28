@@ -1,0 +1,134 @@
+// Calls on trait values in the program's last module, which knows every
+// impl (#3724): the receiver of a method that no impl writes is not made
+// unique first. A method some impl writes or keeps the receiver in still
+// changes only the value it was called on.
+use tests::assert;
+
+trait Shape<T> {
+    fn area(T s) -> int {}
+    fn grow(T s, int by) {}
+    fn keep(T s) {}
+    fn twice(T s) -> int {
+        return Shape::area(s) * 2;
+    }
+    fn grown(T s) -> int {
+        Shape::grow(s, 1);
+        return Shape::area(s);
+    }
+}
+
+class Sq {
+    pub a: int,
+}
+
+class Re {
+    pub w: int,
+    pub h: int,
+}
+
+class Boxed<T> {
+    pub item: T,
+    pub n: int,
+}
+
+static let KEPT: Vec<Sq> = Vec::new();
+
+impl Shape for Sq {
+    pub fn area(Sq s) -> int {
+        return s.a * s.a;
+    }
+    pub fn grow(Sq s, int by) {
+        s.a += by;
+    }
+    pub fn keep(Sq s) {
+        KEPT.push(s);
+    }
+}
+
+impl Shape for Re {
+    pub fn area(Re s) -> int {
+        return s.w * s.h;
+    }
+    // Only the square's writes its receiver.
+    pub fn grow(Re s, int by) {}
+    pub fn keep(Re s) {}
+}
+
+impl Shape for Boxed<T> {
+    pub fn area(Boxed<T> s) -> int {
+        return s.n;
+    }
+    pub fn grow(Boxed<T> s, int by) {
+        s.n = s.n + by;
+    }
+    pub fn keep(Boxed<T> s) {}
+}
+
+fn shapes() -> Vec<Shape> {
+    let v: Vec<Shape> = Vec::new();
+    v.push(new Sq(3));
+    v.push(new Re(2, 5));
+    v.push(new Boxed("x", 7));
+    return v;
+}
+
+fn total(Vec<Shape> v) -> int {
+    let t = 0;
+    for s in v {
+        t += s.area() + s.twice();
+    }
+    return t;
+}
+
+test("reading calls") {
+    let v = shapes();
+    let w = v;
+    assert!(total(v) == 78);
+    assert!(total(w) == 78);
+    let i = 0;
+    let t = 0;
+    while i < 30 {
+        let s = v[i % 3];
+        t += s.area();
+        i += 1;
+    }
+    assert!(t == 260);
+}
+
+test("a writing impl changes its receiver only") {
+    let a: Shape = new Sq(3);
+    let b = a;
+    a.grow(2);
+    assert!(a.area() == 25);
+    assert!(b.area() == 9);
+    let v = shapes();
+    let w = v;
+    let i = 0;
+    while i < v.len() {
+        v[i].grow(1);
+        i += 1;
+    }
+    assert!(v[0].area() == 16);
+    assert!(v[1].area() == 10);
+    assert!(v[2].area() == 8);
+    assert!(w[0].area() == 9);
+    assert!(w[2].area() == 7);
+}
+
+test("a default body that writes through the trait") {
+    let a: Shape = new Sq(3);
+    let b = a;
+    assert!(a.grown() == 16);
+    assert!(a.area() == 16);
+    assert!(b.area() == 9);
+}
+
+test("a kept receiver is not changed later") {
+    let a: Shape = new Sq(4);
+    a.keep();
+    a.grow(1);
+    assert!(a.area() == 25);
+    assert!(KEPT[KEPT.len() - 1].a == 4);
+    KEPT[KEPT.len() - 1].a = 10;
+    assert!(a.area() == 25);
+}

@@ -436,8 +436,8 @@ fn payload_closed(checker: &Checker, ty: &Ty, seen: &mut Vec<String>) -> bool {
     params_closed(ty) || holds_packs(ty) || fun_words(checker, ty, seen)
 }
 
-/// Closed but for existentials, at the top or as items of a tuple, record
-/// or fixed array (`(Tr, int)`): each existential is its one pack word
+/// Closed but for existentials, at the top or as items of a tuple, record,
+/// fixed array, `Vec`, `Option` or `Result` (`(Tr, int)`, `Vec<Tr>`): each existential is its one pack word
 /// wherever it is held, so the product is laid out as a closed one
 /// (#2744).
 fn holds_packs(ty: &Ty) -> bool {
@@ -446,6 +446,8 @@ fn holds_packs(ty: &Ty) -> bool {
         Ty::Tuple(items) => items.iter().all(holds_packs),
         Ty::Record { fields } => fields.iter().all(|(_, f)| holds_packs(f)),
         Ty::Array { element, .. } => holds_packs(element),
+        // One object word whatever they hold (#3748).
+        Ty::App(head, args) if builtin_holder(head) => args.iter().all(holds_packs),
         t => params_closed(t),
     }
 }
@@ -481,15 +483,14 @@ pub(super) fn closed_field(checker: &Checker, ty: &Ty, seen: &mut Vec<String>) -
         return true;
     }
     match strip_readonly(ty) {
-        Ty::App(head, args)
-            if matches!(head.as_ref(), Ty::Con(n) if n == common::BUILTIN_VEC_TYPE
-                || common::is_builtin_option_enum(n)
-                || common::is_builtin_result_enum(n)) =>
-        {
-            !ty.has_free_var() && args.iter().all(|a| closed_field(checker, a, seen))
-        }
+        Ty::App(head, args) if builtin_holder(head) => !ty.has_free_var() && args.iter().all(|a| closed_field(checker, a, seen)),
         _ => false,
     }
+}
+
+/// The head of `Vec<..>`, `Option<..>` or `Result<..>`.
+fn builtin_holder(head: &Ty) -> bool {
+    matches!(head, Ty::Con(n) if n == common::BUILTIN_VEC_TYPE || common::is_builtin_option_enum(n) || common::is_builtin_result_enum(n))
 }
 
 /// A bare-class existential (`Show`): one `[value, dictionary]` word, closed

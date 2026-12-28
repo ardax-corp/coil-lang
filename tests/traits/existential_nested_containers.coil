@@ -1,0 +1,123 @@
+// Vectors, options and results of trait values, held in another vector,
+// option, tuple or record (#3748).
+use tests::assert;
+
+trait Shape<T> {
+    fn area(T s) -> int {}
+    fn grow(T s, int by) {}
+}
+
+class Sq {
+    pub a: int,
+}
+
+impl Shape for Sq {
+    pub fn area(Sq s) -> int {
+        return s.a * s.a;
+    }
+    pub fn grow(Sq s, int by) {
+        s.a += by;
+    }
+}
+
+impl Shape for int {
+    pub fn area(int s) -> int {
+        return s;
+    }
+    pub fn grow(int s, int by) {}
+}
+
+fn row(int a) -> Vec<Shape> {
+    let row: Vec<Shape> = Vec::new();
+    row.push(new Sq(a));
+    row.push(a);
+    return row;
+}
+
+fn sum(Vec<Vec<Shape>> rows) -> int {
+    let t = 0;
+    for r in rows {
+        for s in r {
+            t += s.area();
+        }
+    }
+    return t;
+}
+
+fn picked(bool some) -> Option<Shape> {
+    if some {
+        return Option::Some(new Sq(5));
+    }
+    return Option::None;
+}
+
+fn tried(bool ok) -> Result<Shape, string> {
+    if ok {
+        return Result::Ok(new Sq(6));
+    }
+    return Result::Err("no");
+}
+
+test("a vector of vectors") {
+    let rows: Vec<Vec<Shape>> = Vec::new();
+    assert!(rows.len() == 0);
+    rows.push(row(2));
+    rows.push(row(3));
+    assert!(sum(rows) == 18);
+    let copy = rows;
+    rows[0][0].grow(2);
+    assert!(sum(rows) == 30);
+    assert!(sum(copy) == 18);
+    copy[1][0].grow(1);
+    copy[1].push(100);
+    assert!(sum(rows) == 30);
+    assert!(sum(copy) == 125);
+}
+
+test("a vector of options") {
+    let v: Vec<Option<Shape>> = Vec::new();
+    v.push(picked(true));
+    v.push(picked(false));
+    let four: Shape = 4;
+    v.push(Option::Some(four));
+    let t = 0;
+    for o in v {
+        if let Option::Some(s) = o {
+            t += s.area();
+        } else {
+            t += 1000;
+        }
+    }
+    assert!(t == 1029);
+}
+
+test("a vector of results") {
+    let v: Vec<Result<Shape, string>> = Vec::new();
+    v.push(tried(true));
+    v.push(tried(false));
+    let t = 0;
+    for r in v {
+        match r {
+            Result::Ok(s) => {
+                t += s.area();
+            },
+            Result::Err(e) => {
+                t += e.len();
+            },
+        }
+    }
+    assert!(t == 38);
+}
+
+test("an option, a tuple and a record of a vector") {
+    let o = Option::Some(row(3));
+    if let Option::Some(r) = o {
+        assert!(r[0].area() == 9 && r.len() == 2);
+        r[0].grow(1);
+        assert!(r[0].area() == 16);
+    }
+    let (r, n) = (row(4), 7);
+    assert!(r[0].area() + n == 23);
+    let rec = { shapes: row(5), n: 1 };
+    assert!(rec.shapes[0].area() + rec.n == 26);
+}
