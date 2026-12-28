@@ -11,7 +11,7 @@ Function f(n%0: int) -> int
           local s%1 : int
           bin IntAdd : int
             local s%1 : int
-            local i%2 : int
+            local i%2 : int {nonneg}
     =>
       return : never
         local s%1 : int

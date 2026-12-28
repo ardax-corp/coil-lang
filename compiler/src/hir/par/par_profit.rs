@@ -24,7 +24,7 @@
 use std::collections::BTreeSet;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
-use super::super::{BodyKind, Builtin, Callee, HirBody, HirFlags, HirId, HirKind, HirModule, HirPat, Lit, LocalId, LocalKind, MakeKind, UnOp, query};
+use super::super::{BodyKind, Builtin, Callee, HirBody, HirFlags, HirId, HirKind, HirModule, HirPat, HirPatFields, Lit, LocalId, LocalKind, MakeKind, UnOp, query};
 use super::loop_par::{source_op, unwrap_byte};
 use crate::typechecking::infer::Checker;
 use crate::typechecking::ty::{self as coil_ty, Ty};
@@ -584,7 +584,12 @@ pub(super) fn made_match(body: &HirBody, id: HirId) -> Option<Made> {
     }
     Some(match hit.kind {
         HirKind::Local(l) if body.local(l).kind == LocalKind::Temp => {
-            if second.pat == HirPat::Wild && body.expr(second.body).node.is_some() {
+            let misses = match &second.pat {
+                HirPat::Wild | HirPat::Variant { fields: HirPatFields::Unit, .. } => true,
+                HirPat::Variant { fields: HirPatFields::Tuple(fs), .. } => fs.iter().all(|p| *p == HirPat::Wild),
+                _ => false,
+            };
+            if misses && body.expr(second.body).node.is_some() {
                 Made::Coalesce(*scrutinee, second.body)
             } else {
                 Made::Try(*scrutinee)
