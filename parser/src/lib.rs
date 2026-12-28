@@ -2016,12 +2016,12 @@ impl<'pratt> Pratt<'pratt> {
         expr: T,
     ) -> impl Parser<'pratt, &'pratt str, Output<'pratt>, extra::Err<Rich<'pratt, char>>> + Clone + 'pratt
     {
-        keyword!("yield").ignore_then(choice((
-            keyword!("from")
-                .ignore_then(expr.clone())
-                .map_with(output!(YieldFrom)),
-            expr.map_with(output!(Yield)),
-        )))
+        keyword!("yield")
+            .ignore_then(choice((
+                keyword!("from").ignore_then(expr.clone()).map(Expression::YieldFrom),
+                expr.map(Expression::Yield),
+            )))
+            .map_with(|node, e| (e.span(), Box::new(node)))
     }
 
     fn resume_<

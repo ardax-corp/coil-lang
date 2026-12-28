@@ -50,6 +50,8 @@ fn coalescing() {
     check("let v = match g(o) { Option::None => 0, Option::Some(x) => x };", "let v = g(o) ?? 0;");
     check("let v = match r { Ok(x) => x, Err(_) => 0 };", "let v = r.unwrap_or(0);");
     check("let v = match r { Ok(x) => x, Err(e) => 0 };", "let v = r.unwrap_or(0);");
+    check("let v = match yield x { Some(v) => v, None => 0 };", "let v = (yield x) ?? 0;");
+    check("let v = yield x; return v;", "return yield x;");
     check("let v = 1 + match o { Some(x) => x, default => 0 };", "let v = 1 + (o ?? 0);");
     // `unwrap_or` would run it on success too.
     kept("let v = match r { Ok(x) => x, Err(_) => g(1) };");
@@ -119,6 +121,7 @@ fn a_value_named_only_to_be_returned() {
 fn counting_loops() {
     check("let i = 0; while i < n { g(i); i += 1; }", "for i in 0..n {\n    g(i);\n}");
     kept("let i = 0; while i <= n { g(i); i += 1; }");
+    kept("let i = 0; while i <= 9223372036854775807 { g(i); i += 1; }");
     check("let i = 0; while i <= 9 { g(i); i = i + 1; }", "for i in 0..=9 {\n    g(i);\n}");
     check("let i = n + 1; while i < xs.len() - 1 { g(xs[i]); i++; }", "for i in n + 1..xs.len() - 1 {\n    g(xs[i]);\n}");
     check("let i = 0; let t = 1; while i < n { t += i; i += 1; } g(t);", "let t = 1;\nfor i in 0..n {\n    t += i;\n}\ng(t);");

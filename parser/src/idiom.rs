@@ -932,8 +932,9 @@ impl<'a, 'e> Finder<'a, 'e> {
         let (index, bound, dots) = match peel(iterable).1.as_ref() {
             E::Le(a, b) => (a, b, ".."),
             // Another end may be the largest `int`, and `..=` tests for that
-            // on every round.
-            E::Leq(a, b) if matches!(peel(b).1.as_ref(), E::Integer(_)) => (a, b, "..="),
+            // on every round. Past the largest one, `i += 1` panics and
+            // `..=` ends.
+            E::Leq(a, b) if matches!(peel(b).1.as_ref(), E::Integer(n) if *n != i64::MAX) => (a, b, "..="),
             _ => return,
         };
         let Some(i) = ident(index) else { return };
