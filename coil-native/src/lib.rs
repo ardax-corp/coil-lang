@@ -11010,6 +11010,7 @@ impl<'a> Lower<'a> {
                     let (table, cache, check, go, call_helper) =
                         (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
                     self.b.append_block_param(check, types::I64);
+                    self.b.append_block_param(go, types::I64);
                     let cx = self.cx();
                     let len = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_FAST_LEN);
                     let within = self.b.ins().icmp(IntCC::UnsignedLessThan, c, len);
@@ -11020,7 +11021,14 @@ impl<'a> Lower<'a> {
                     let at = self.b.ins().ishl_imm_u(c, 3);
                     let at = self.b.ins().iadd(base, at);
                     let word = self.b.ins().load(types::I64, t, at, 0);
-                    self.b.ins().jump(check, &[word.into()]);
+                    // A trait's method is also given its dictionary, which
+                    // most bodies do not take: words past a body's own are
+                    // not read.
+                    let arity = self.b.ins().ushr_imm_u(word, i64::from(FAST_ARITY_SHIFT));
+                    let fits = self.b.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, arity, values as i64);
+                    let some = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, 0);
+                    let ok = self.b.ins().band(fits, some);
+                    self.b.ins().brif(ok, go, &[word.into()], call_helper, &[]);
                     // A function value that lives as long as the program
                     // (a lambda with nothing captured) the runtime has
                     // entered before (`NativeCtx::fn_cache`).
@@ -11043,8 +11051,9 @@ impl<'a> Lower<'a> {
                     let fits = self.b.ins().icmp_imm_s(IntCC::Equal, arity, values as i64);
                     let some = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, 0);
                     let ok = self.b.ins().band(fits, some);
-                    self.b.ins().brif(ok, go, &[], call_helper, &[]);
+                    self.b.ins().brif(ok, go, &[word.into()], call_helper, &[]);
                     self.b.switch_to_block(go);
+                    let word = self.b.block_params(go)[0];
                     let entry = self.b.ins().band_imm_u(word, ((1u64 << FAST_ARITY_SHIFT) - 1) as i64);
                     self.note_entry();
                     self.b.ins().jump(direct, &[entry.into(), p.into()]);
