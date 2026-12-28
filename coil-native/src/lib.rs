@@ -12141,8 +12141,16 @@ impl<'a> Lower<'a> {
                 let (fast, slow) = self.in_lane_view(f, *array, i);
                 let join = self.b.create_block();
                 self.b.switch_to_block(fast);
-                // The helper counts the store.
-                self.b.ins().jump(slow, &[]);
+                // In place when no tag's word is an object, so no count
+                // changes; else the helper counts the store.
+                if shape.tag_mask == 0 {
+                    let at = self.lane_element(*array, i);
+                    self.b.ins().store(MemFlagsData::trusted(), lo, at, 0);
+                    self.b.ins().store(MemFlagsData::trusted(), hi, at, 8);
+                    self.b.ins().jump(join, &[]);
+                } else {
+                    self.b.ins().jump(slow, &[]);
+                }
                 self.b.switch_to_block(slow);
                 let [t, p, u] = self.lane_shape(shape);
                 let cx = self.cx();
