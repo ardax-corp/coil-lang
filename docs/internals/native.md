@@ -427,8 +427,17 @@ address is never reused: `fn_entry` records it with its fast word in
 `NativeCtx::fn_cache` (16 slots by `(addr >> 4) % 16`), which native code probes next.
 The runtime written in Coil fills the same cache (`rt.coil` `cache_fn`, the context's
 offset from the layout entry `CTX_FN_CACHE`), for a value it froze that its arena or
-tracing collector does not own; its `fast` table stays empty, so a code offset goes
-through `fn_entry` there.
+tracing collector does not own. It fills the `fast` table when a context starts
+(`fast_table`; not in a wasm module, whose code calls through the runtime).
+
+A closure that misses the cache is read in place too (#3723, `enter_closure`): when
+`c` is an object of this heap with the kind of a function value, its arity is the
+arguments given with no flag, nothing is filled, and `fast` has its body at exactly
+its captures and those arguments, the call copies the captures and the arguments to
+its buffer and enters the body. A rest parameter, a partial application, a generic
+function's value, another thread's object and a body past `FN_ENTRY_WORDS` words go
+through the runtime. So does a call of a two-word result (`fn_entry_pair`), which has
+to find the body's twin.
 
 A `gen fn`'s body runs only on its coroutine, so a value of one never names the body
 (#2747): the call through it must make the coroutine as a direct call's `MakeCoro`
