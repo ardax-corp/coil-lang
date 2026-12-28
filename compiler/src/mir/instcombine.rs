@@ -583,33 +583,20 @@ fn exact_recip_divs(func: &mut MirFunc, consts: &mut HashMap<ValueId, MirConst>)
 /// `(x + a) + b` → `x + (a + b)` on `int` when `a` and `b` have one sign
 /// (a `-` of a constant counts as `+` of its negation): the sum traps
 /// exactly when the two steps would, as each step moves `x` the same way.
-/// The inner add stays where anything else reads it.
+/// The inner add stays where anything else reads it, and where its trap
+/// is not the outer one's ([`drop_covered_steps`]).
 fn reassoc_int_consts(func: &mut MirFunc, consts: &mut HashMap<ValueId, MirConst>) -> usize {
-    // `x + k` (or `x - k`) as `(x, k)`.
-    let step = |inst: &MirInst, consts: &HashMap<ValueId, MirConst>| -> Option<(ValueId, i64)> {
-        let MirInst::Bin { op, ty: MirTy::I64, lhs, rhs, .. } = *inst else {
-            return None;
-        };
-        let Some(MirConst::I64(k)) = consts.get(&rhs).copied() else {
-            return None;
-        };
-        match op {
-            MirBinOp::Add => Some((lhs, k)),
-            MirBinOp::Sub => Some((lhs, k.checked_neg()?)),
-            _ => None,
-        }
-    };
     let steps: HashMap<ValueId, (ValueId, i64)> = func
         .blocks
         .iter()
         .flat_map(|b| &b.insts)
-        .filter_map(|i| step(i, consts).map(|s| (i.dest(), s)))
+        .filter_map(|i| const_step(i, consts).map(|s| (i.dest(), s)))
         .collect();
     let mut hits = 0;
     for bi in 0..func.blocks.len() {
         let mut i = 0;
         while i < func.blocks[bi].insts.len() {
-            let Some((inner, b)) = step(&func.blocks[bi].insts[i], consts) else {
+            let Some((inner, b)) = const_step(&func.blocks[bi].insts[i], consts) else {
                 i += 1;
                 continue;
             };
@@ -635,7 +622,60 @@ fn reassoc_int_consts(func: &mut MirFunc, consts: &mut HashMap<ValueId, MirConst
             i += 2;
         }
     }
+    if hits > 0 {
+        drop_covered_steps(func, consts);
+    }
     hits
+}
+
+/// Drop `x + a` that nothing reads when an `x + b` further on, of the same
+/// sign and at least as far, traps whenever it would, with nothing between
+/// them a panic could come before or after. `dce` keeps it for its trap.
+fn drop_covered_steps(func: &mut MirFunc, consts: &HashMap<ValueId, MirConst>) {
+    let mut read: HashSet<ValueId> = HashSet::default();
+    for block in &func.blocks {
+        read.extend(block.insts.iter().flat_map(|i| i.operands()));
+        read.extend(block.term.iter().flat_map(|t| t.uses()));
+    }
+    let mut covered: HashSet<ValueId> = HashSet::default();
+    for block in &func.blocks {
+        // The furthest step from each value to come, by its sign.
+        let mut ahead: HashMap<(ValueId, bool), i64> = HashMap::default();
+        for inst in block.insts.iter().rev() {
+            let Some((x, k)) = const_step(inst, consts) else {
+                if inst.is_effect_barrier() || inst.may_trap(func) {
+                    ahead.clear();
+                }
+                continue;
+            };
+            let far = ahead.get(&(x, k >= 0)).copied();
+            if !read.contains(&inst.dest()) && far.is_some_and(|f| f.unsigned_abs() >= k.unsigned_abs()) {
+                covered.insert(inst.dest());
+                continue;
+            }
+            // Its own trap comes before those of other values' steps.
+            ahead.retain(|(y, _), _| *y == x);
+            ahead.insert((x, k >= 0), k);
+        }
+    }
+    for block in &mut func.blocks {
+        block.insts.retain(|i| !covered.contains(&i.dest()));
+    }
+}
+
+/// `x + k` (or `x - k`) on `int` as `(x, k)`.
+fn const_step(inst: &MirInst, consts: &HashMap<ValueId, MirConst>) -> Option<(ValueId, i64)> {
+    let MirInst::Bin { op, ty: MirTy::I64, lhs, rhs, .. } = *inst else {
+        return None;
+    };
+    let Some(MirConst::I64(k)) = consts.get(&rhs).copied() else {
+        return None;
+    };
+    match op {
+        MirBinOp::Add => Some((lhs, k)),
+        MirBinOp::Sub => Some((lhs, k.checked_neg()?)),
+        _ => None,
+    }
 }
 
 fn known_finite(func: &MirFunc, consts: &HashMap<ValueId, MirConst>) -> HashSet<ValueId> {
@@ -1368,5 +1408,31 @@ bb0:
         assert!(add_of_x(5), "{f}");
         assert!(add_of_x(-5), "{f}");
         assert!(f.blocks[0].insts.iter().any(|i| matches!(*i, MirInst::Bin { op: MirBinOp::Sub, lhs: ValueId(3), .. })), "{f}");
+    }
+
+    #[test]
+    fn a_step_a_longer_one_covers_goes() {
+        // `x + 1 + 2 + 3` leaves one add; a store between keeps the first,
+        // whose trap would come before it.
+        let adds = |between: &str| {
+            count_bin(
+                &combined(&format!(
+                    "func @f(v0: i64, v1: heapref) -> i64 {{
+bb0:
+    v2 = iconst.i64 1
+    v3 = iconst.i64 2
+    v4 = iconst.i64 3
+    v5 = iadd v0, v2
+    {between}
+    v7 = iadd v5, v3
+    v8 = iadd v7, v4
+    return v8
+}}"
+                )),
+                MirBinOp::Add,
+            )
+        };
+        assert_eq!(adds(""), 1);
+        assert_eq!(adds("v6 = heapsetfield.num v1, v0, 0"), 2);
     }
 }

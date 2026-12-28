@@ -5205,8 +5205,10 @@ impl Lower<'_> {
         }
         let one = if float { MirConst::F64(1.0_f64.to_bits()) } else { MirConst::I64(1) };
         // An inclusive `int` range leaves at its end before stepping past
-        // it, which would overflow at `int` max (#1171).
-        let last = (inclusive && !float).then_some(end);
+        // it, which would overflow at `int` max (#1171). A literal end
+        // below that needs no test of its own.
+        let steps_past = bounds.is_some_and(|[_, hi]| matches!(self.hir.expr(hi).kind, HirKind::Lit(Lit::Int(n)) if n < i64::MAX));
+        let last = (inclusive && !float && !steps_past).then_some(end);
         self.counted_body(body, head, exit, counter, ty, one, last)
     }
 
