@@ -1173,6 +1173,7 @@ fn analyze(source: &str) -> Vec<CoilMessage> {
     if !messages.iter().any(|m| *m.kind() == MessageKind::ERROR) {
         messages.extend(compiler::effect_declaration_errors(&checker, &ast));
     }
+    compiler::drop_allowed(source, &mut messages);
     messages
 }
 
@@ -3053,6 +3054,19 @@ fn code_actions(
     // Refactor: spell out the inferred type of the `let` under the cursor.
     let text_parsed = parsed::parse(&text);
     if let (Some(cursor), Ok(ast)) = (position_to_byte(&text, range.start), text_parsed.ast()) {
+        // Refactor: a rewrite `coil fmt --fix` makes, from its first line.
+        for r in parser::idiom::suggestions_in(&text, ast) {
+            let head = r.range.start + text[r.range.clone()].find('\n').unwrap_or(r.range.len());
+            if (r.range.start..=head).contains(&cursor) {
+                let advice = r.rule.advice();
+                actions.push(edit_action(
+                    format!("{}{}", advice[..1].to_uppercase(), &advice[1..]),
+                    vec![TextEdit { range: byte_range(&text, &r.range), new_text: r.replacement }],
+                    None,
+                    lsp_types::CodeActionKind::REFACTOR_REWRITE,
+                ));
+            }
+        }
         if state.project_index.is_some() && state.last_entry.as_ref() != Some(&path) {
             refresh_project(state, &path);
         }
