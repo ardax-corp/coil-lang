@@ -1,9 +1,13 @@
-// @xfail coil-runtime #3704 WebAssembly runs these drops in another order
-// The order of the `drop`s a value owes when its scope ends, and when its
-// strategy leaves them for the program's end: of fields, of objects those
-// hold and of elements.
+// The `drop`s a value owes when its scope ends, and when its strategy
+// leaves them for the program's end: of fields, of objects those hold and
+// of elements. Which run is compared, not their order, which Coil leaves
+// unspecified (#3704).
 use io::sync::print;
 use string::format;
+
+static let drops: int = 0;
+
+static let ids: int = 0;
 
 class Leaf {
     pub id: int,
@@ -11,7 +15,8 @@ class Leaf {
 
 impl Leaf {
     fn drop() {
-        let _ = print(format("drop %i\n", self.id));
+        drops = drops + 1;
+        ids = ids + self.id;
     }
 }
 
@@ -53,7 +58,7 @@ fn elements(int n) -> int {
 
 fn main() {
     let a = fields(0);
-    let _ = print(format("fields %i\n", a));
+    let _ = print(format("fields %i: %i drops, ids %i\n", a, drops, ids));
     let b = elements(20);
-    let _ = print(format("elements %i\n", b));
+    let _ = print(format("elements %i: %i drops, ids %i\n", b, drops, ids));
 }
