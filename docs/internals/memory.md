@@ -322,7 +322,9 @@ of each count. One with owners left has one outside the heap (a frame, a static,
 it lives with all it reaches, as does what lies past the depth limit (`max_depth`). The rest own
 only each other: their `drop`s run first, with the whole set still owned, a suspended generator
 among them is closed, and what is still garbage after that is freed. The pass uses scratch space
-linear in the objects it walks, and changes no header.
+linear in the objects it walks and the links between them, and changes no header. Without a depth
+limit it reads each object once: it records the links it finds (`cy_links`) and marks what lives by
+those.
 
 The words of a generator suspended at a `yield` are on its own stack. Before each yield the body
 names its frame's homes and a mask of the ones that own a count (`MirFunc::counted_homes`), which

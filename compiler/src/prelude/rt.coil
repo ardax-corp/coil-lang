@@ -23550,14 +23550,20 @@ fn unown(int ctx, int w) -> int {
 // Offsets in the walk's block: the objects (a list), what is left of each
 // one's count (a list; `CY_LIVES`: it stays), those whose words are still
 // to be looked at (a list), and the table that finds an object's place in
-// the first list, by chunk and slot.
+// the first list, by chunk and slot. A walk with no depth limit keeps the
+// links it found (`cy_links`): the places the objects own, one object after
+// the other (a list), and where each one's start (a list).
 const CY_COUNTS = 24;
 
 const CY_WORK = 48;
 
 const CY_TABLE = 72;
 
-const CY_BYTES = 80;
+const CY_LINKS = 80;
+
+const CY_FIRSTS = 104;
+
+const CY_BYTES = 128;
 
 // What a yield gives for the words of a frame that has none
 // (`common::rt_layout::GEN_FRAME_EMPTY`).
@@ -23758,8 +23764,8 @@ fn cy_keep_drops(int ctx, int w) -> int {
 }
 
 // Look into the objects from place `from` on and what they reach: the
-// owners each has in those come off its count. With `steps` not 0, what is
-// that many links away is not looked into, and lives.
+// owners each has in those come off its count. What is `steps` links away
+// is not looked into, and lives.
 #[no_alloc]
 fn cy_expand(int ctx, int w, int from, int steps) -> int {
     let xcount = wrapping_add(state(ctx), RT_XCOUNT);
@@ -23774,7 +23780,7 @@ fn cy_expand(int ctx, int w, int from, int steps) -> int {
         let o = load64(wrapping_add(load64(w), wrapping_mul(i, 8)));
         let at = cy_words(ctx, o);
         let n = load64(xcount);
-        if steps != 0 && left <= 0 {
+        if left <= 0 {
             let cell = wrapping_add(load64(wrapping_add(w, CY_COUNTS)), wrapping_mul(i, 8));
             store64(cell, wrapping_add(load64(cell), 1 << 40));
             n = 0;
@@ -23792,6 +23798,65 @@ fn cy_expand(int ctx, int w, int from, int steps) -> int {
         i = wrapping_add(i, 1);
     }
     return 0;
+}
+
+// Object `c`, which the object looked into owns, loses that owner on the
+// walk's count, and its place joins the links.
+#[inline(always)]
+#[no_alloc]
+fn cy_link(int ctx, int w, int c) {
+    let k = cy_place(ctx, w, c);
+    let cell = wrapping_add(load64(wrapping_add(w, CY_COUNTS)), wrapping_mul(k, 8));
+    store64(cell, wrapping_sub(load64(cell), 1));
+    list_push(wrapping_add(w, CY_LINKS), k);
+}
+
+// `cy_expand` of all of the walk's objects with no depth limit, which
+// keeps the links: what lives is marked by them, and no word is read twice.
+#[no_alloc]
+fn cy_links(int ctx, int w) {
+    let rt = state(ctx);
+    let xcount = wrapping_add(rt, RT_XCOUNT);
+    let links = wrapping_add(w, CY_LINKS);
+    let firsts = wrapping_add(w, CY_FIRSTS);
+    let i = 0;
+    while i < load64(wrapping_add(w, 8)) {
+        let o = load64(wrapping_add(load64(w), wrapping_mul(i, 8)));
+        list_push(firsts, load64(wrapping_add(links, 8)));
+        let kind = load8(o);
+        let j = 0;
+        if (kind == KIND_INSTANCE || kind == KIND_ENUM) && store_len(o) <= 16 {
+            // Most objects: `x_names` and `cy_child`, with the kinds read
+            // once.
+            let at = store_at(o);
+            let n = store_len(o);
+            let kinds = store_kinds(o);
+            while j < n {
+                let k = kinds & 3;
+                kinds = kinds >> 2;
+                if k != WORD_SCALAR && k != WORD_BYTE {
+                    let c = find_object(rt, load64(wrapping_add(at, wrapping_mul(j, 8))));
+                    if c != 0 &&
+                       load32(wrapping_add(c, LAYOUT_HEADER_COUNT)) != LAYOUT_COUNT_IMMORTAL {
+                        cy_link(ctx, w, c);
+                    }
+                }
+                j = wrapping_add(j, 1);
+            }
+        } else {
+            let at = cy_words(ctx, o);
+            let n = load64(xcount);
+            while j < n {
+                let c = cy_child(ctx, o, at, j);
+                if c != 0 {
+                    cy_link(ctx, w, c);
+                }
+                j = wrapping_add(j, 1);
+            }
+        }
+        i = wrapping_add(i, 1);
+    }
+    list_push(firsts, load64(wrapping_add(links, 8)));
 }
 
 // Whether the strategy keeps `o`, which has `left` owners outside the walk
@@ -24120,7 +24185,7 @@ fn cy_walk(int ctx, int shared) -> int {
         c = wrapping_add(c, 1);
     }
     if steps == 0 {
-        let _ = cy_expand(ctx, w, 0, 0);
+        cy_links(ctx, w);
     }
     let xcount = wrapping_add(rt, RT_XCOUNT);
     let i = 0;
@@ -24159,12 +24224,19 @@ fn cy_walk(int ctx, int shared) -> int {
     while load64(wrapping_add(work, 8)) > 0 {
         let top = wrapping_sub(load64(wrapping_add(work, 8)), 1);
         store64(wrapping_add(work, 8), top);
-        let o = load64(
-            wrapping_add(
-                load64(w),
-                wrapping_mul(load64(wrapping_add(load64(work), wrapping_mul(top, 8))), 8),
-            ),
-        );
+        let place = load64(wrapping_add(load64(work), wrapping_mul(top, 8)));
+        if steps == 0 {
+            let first = wrapping_add(load64(wrapping_add(w, CY_FIRSTS)), wrapping_mul(place, 8));
+            let links = load64(wrapping_add(w, CY_LINKS));
+            let j = load64(first);
+            let end = load64(wrapping_add(first, 8));
+            while j < end {
+                let _ = cy_live(w, load64(wrapping_add(links, wrapping_mul(j, 8))));
+                j = wrapping_add(j, 1);
+            }
+            continue;
+        }
+        let o = load64(wrapping_add(load64(w), wrapping_mul(place, 8)));
         let at = cy_words(ctx, o);
         let n = load64(xcount);
         let j = 0;
@@ -24202,6 +24274,8 @@ fn cy_walk(int ctx, int shared) -> int {
     let _ = sort_words(load64(w), kept);
     free(load64(wrapping_add(w, CY_COUNTS)));
     free(load64(wrapping_add(w, CY_WORK)));
+    free(load64(wrapping_add(w, CY_LINKS)));
+    free(load64(wrapping_add(w, CY_FIRSTS)));
     return w;
 }
 
