@@ -76,6 +76,20 @@ for strategy in bump recycle; do
   told "--memory $strategy" "$(node_run "$strategy.wasm" 2>&1)" $'sum 16129\nreleased slots available\nsecond list '"$action"
 done
 
+# Relative paths where the host gives only `/`, as a page does.
+cat > relative.coil <<'COIL'
+use io::file::{read_text, write_text};
+use io::sync::println;
+
+fn main() {
+    write_text("note.txt", "kept")?;
+    println(read_text("note.txt")? + " " + read_text("/note.txt")?)?;
+}
+COIL
+if package relative.wasm relative.coil --allow-read --allow-write; then
+  told "relative paths under /" "$(WASI_ROOT=1 node_run relative.wasm 2>&1)" "kept kept"
+fi
+
 # Exported `extern fn`s (#3516): `main` runs, then the host calls them by
 # their C names.
 if package exports.wasm "$root/scripts/wasm/exports.coil"; then
