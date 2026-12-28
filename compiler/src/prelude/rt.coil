@@ -13969,6 +13969,25 @@ fn owns_elements(int o, int tag) -> bool {
            load8(wrapping_add(o, LAYOUT_ARRAY_REFS_AT)) != 0;
 }
 
+// `Vec::with_capacity(n)`.
+#[no_alloc]
+fn vec_with_capacity(int ctx, int n) -> int {
+    let o = new_array(ctx, 0, 0, 0);
+    reserve(o, n, true);
+    return o;
+}
+
+// `v.reserve(extra)`.
+#[no_alloc]
+fn vec_reserve(int o, int extra) -> int {
+    if lanes_k(o) != 0 {
+        let _ = lanes_reserve(o, wrapping_mul(extra, lanes_k(o)));
+    } else {
+        reserve(o, extra, false);
+    }
+    return 0;
+}
+
 // `v.capacity()`.
 #[no_alloc]
 fn vec_capacity(int ctx, int o) -> int {
@@ -16453,17 +16472,10 @@ fn host(int ctx, int id, int how, int args, int n) -> int {
     }
     // `vec_with_capacity(n)`, `vec_reserve(v, extra)`.
     if id == 111 {
-        let o = new_array(ctx, 0, 0, 0);
-        reserve(o, a0, true);
-        return o;
+        return vec_with_capacity(ctx, a0);
     }
     if id == 113 {
-        if lanes_k(a0) != 0 {
-            let _ = lanes_reserve(a0, wrapping_mul(a1, lanes_k(a0)));
-        } else {
-            reserve(a0, a1, false);
-        }
-        return 0;
+        return vec_reserve(a0, a1);
     }
     if id == 140 {
         return string_slice(ctx, how, a0, a1, a2);

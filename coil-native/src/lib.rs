@@ -7340,8 +7340,8 @@ struct Lower<'a> {
     host_families: HashMap<u16, FuncRef>,
     /// Host natives this body calls that go straight to their routine in
     /// the runtime written in Coil ([`DIRECT_HOSTS`]): the routine, and
-    /// whether it takes the context first.
-    host_direct: HashMap<u16, (FuncRef, bool)>,
+    /// what it takes before the words.
+    host_direct: HashMap<u16, (FuncRef, Leading)>,
     ffi: FuncRef,
     vector: FuncRef,
     call_value: FuncRef,
@@ -7581,49 +7581,75 @@ struct Lower<'a> {
     wide_compare: bool,
 }
 
+/// What a [`DIRECT_HOSTS`] routine takes before the native's own words.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leading {
+    Nothing,
+    Ctx,
+    /// The context and the result's layout (`how`).
+    CtxHow,
+}
+
 /// Host natives native code calls straight at their routine in the
 /// runtime written in Coil, with the words in registers, in place of the
-/// dispatcher's chain of ids (#3722): `(native, routine, takes the
-/// context)`. Each routine is the one `coil_rt::host` runs for the native
-/// on the same words, and none needs what the dispatcher does first: none
-/// is a stream native (`unsent`) or one that may block (`note_host`), and
-/// none reads the result layout (`how`).
-const DIRECT_HOSTS: &[(&str, &str, bool)] = &[
-    ("vec_drain", "vec_drain", true),
-    ("vec_rotate_in", "vec_rotate_in", true),
-    ("vec_clear", "vec_clear", true),
-    ("vec_insert", "vec_insert", true),
-    ("vec_capacity", "vec_capacity", true),
-    ("vec_from_array", "vec_from_array", true),
-    ("vec_stamp", "vec_stamp", true),
-    ("vec_fill", "vec_fill", true),
-    ("vec_extend_range", "extend_range", true),
-    ("string_concat", "concat", true),
-    ("hash_string", "hash_string", true),
-    ("string_keep", "string_keep", true),
-    ("string_find_from", "string_find", false),
-    ("string_rfind", "string_rfind", false),
-    ("string_match_at", "string_match", false),
-    ("string_compare", "string_order", false),
+/// dispatcher's chain of ids (#3722): `(native, routine, what it takes
+/// before them)`. Each routine is the one `coil_rt::host` or
+/// `coil_rt::host_map` runs for the native on the same words, and none
+/// needs what the dispatcher does first: none is a stream native
+/// (`unsent`) or one that may block (`note_host`).
+const DIRECT_HOSTS: &[(&str, &str, Leading)] = &[
+    ("vec_drain", "vec_drain", Leading::Ctx),
+    ("vec_rotate_in", "vec_rotate_in", Leading::Ctx),
+    ("vec_clear", "vec_clear", Leading::Ctx),
+    ("vec_insert", "vec_insert", Leading::Ctx),
+    ("vec_capacity", "vec_capacity", Leading::Ctx),
+    ("vec_from_array", "vec_from_array", Leading::Ctx),
+    ("vec_stamp", "vec_stamp", Leading::Ctx),
+    ("vec_fill", "vec_fill", Leading::Ctx),
+    ("vec_extend_range", "extend_range", Leading::Ctx),
+    ("string_concat", "concat", Leading::Ctx),
+    ("hash_string", "hash_string", Leading::Ctx),
+    ("string_keep", "string_keep", Leading::Ctx),
+    ("string_find_from", "string_find", Leading::Nothing),
+    ("string_rfind", "string_rfind", Leading::Nothing),
+    ("string_match_at", "string_match", Leading::Nothing),
+    ("string_compare", "string_order", Leading::Nothing),
+    ("string_slice_bytes", "string_slice", Leading::CtxHow),
+    ("from_bytes", "from_bytes", Leading::CtxHow),
+    ("to_bytes", "to_bytes", Leading::Ctx),
+    ("ord", "host_ord", Leading::CtxHow),
+    ("char", "host_char", Leading::CtxHow),
+    ("vec_with_capacity", "vec_with_capacity", Leading::Ctx),
+    ("vec_reserve", "vec_reserve", Leading::Nothing),
+    ("map_table", "map_table", Leading::Ctx),
+    ("map_find", "map_find", Leading::Ctx),
+    ("map_upsert", "map_upsert", Leading::Ctx),
+    ("map_probe", "map_probe", Leading::Nothing),
+    ("map_add", "map_add", Leading::Nothing),
+    ("map_live", "map_live", Leading::Nothing),
+    ("map_len", "map_len", Leading::Nothing),
+    ("map_remove", "map_remove", Leading::Nothing),
+    ("map_compact", "map_compact", Leading::Nothing),
+    ("map_clear", "map_clear", Leading::Nothing),
 ];
 
 /// The [`DIRECT_HOSTS`] routines `body` calls, declared in `func`: those
 /// the runtime written in Coil defines with one word per argument (and
 /// the context) and a result.
-fn direct_hosts(module: &mut impl Module, func: &mut cranelift_codegen::ir::Function, ids: &Ids, body: &MirFunc) -> HashMap<u16, (FuncRef, bool)> {
+fn direct_hosts(module: &mut impl Module, func: &mut cranelift_codegen::ir::Function, ids: &Ids, body: &MirFunc) -> HashMap<u16, (FuncRef, Leading)> {
     let mut out = HashMap::default();
     let rt = ids.rt_ids.borrow();
     if rt.is_empty() {
         return out;
     }
     for inst in body.blocks.iter().flat_map(|b| &b.insts) {
-        let MirInst::HostInvoke { native_id, args, dest_hi: None, .. } = inst else {
+        let MirInst::HostInvoke { native_id, args, .. } = inst else {
             continue;
         };
         if out.contains_key(native_id) {
             continue;
         }
-        let Some(&(name, routine, takes_ctx)) = DIRECT_HOSTS.iter().find(|(n, ..)| common::host_native_id(n) == Some(usize::from(*native_id))) else {
+        let Some(&(name, routine, leading)) = DIRECT_HOSTS.iter().find(|(n, ..)| common::host_native_id(n) == Some(usize::from(*native_id))) else {
             continue;
         };
         debug_assert!(common::host_may_block(usize::from(*native_id)).is_none(), "{name} may block");
@@ -7631,10 +7657,10 @@ fn direct_hosts(module: &mut impl Module, func: &mut cranelift_codegen::ir::Func
             continue;
         };
         let sig = &module.declarations().get_function_decl(id).signature;
-        if sig.params.len() != args.len() + usize::from(takes_ctx) || sig.returns.len() != 1 {
+        if sig.params.len() != args.len() + leading as usize || sig.returns.len() != 1 {
             continue;
         }
-        out.insert(*native_id, (module.declare_func_in_func(id, func), takes_ctx));
+        out.insert(*native_id, (module.declare_func_in_func(id, func), leading));
     }
     out
 }
@@ -15299,8 +15325,14 @@ impl<'a> Lower<'a> {
         let cx = self.cx();
         let call = match self.host_direct.get(&native_id).copied() {
             // Its routine, the words in registers (#3722).
-            Some((direct, takes_ctx)) => {
-                let mut words: Vec<_> = takes_ctx.then_some(cx).into_iter().collect();
+            Some((direct, leading)) => {
+                let mut words = Vec::with_capacity(args.len() + 2);
+                if leading != Leading::Nothing {
+                    words.push(cx);
+                }
+                if leading == Leading::CtxHow {
+                    words.push(self.b.ins().iconst(types::I64, i64::from(layout)));
+                }
                 for &v in args {
                     let x = self.get(f, v);
                     words.push(self.coerce(x, types::I64));
