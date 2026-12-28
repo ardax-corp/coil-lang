@@ -1,0 +1,115 @@
+// A generic body that calls a function it does not have as its own
+// parameter (#3744): one held in a field, captured by a lambda, or renamed
+// by a `let`. Its writes reach the caller's vector and no copy of it.
+use collections::vec::VecOps;
+use tests::assert;
+
+class Point {
+    pub x: int,
+}
+
+class Holder<T> {
+    pub f: T -> int,
+}
+
+fn bump(Point p) -> int {
+    p.x += 1;
+    return p.x;
+}
+
+fn look(readonly Point p) -> int {
+    return p.x;
+}
+
+fn grow(Vec<int> v) -> int {
+    v.push(9);
+    return v.len();
+}
+
+fn made() -> Vec<Point> {
+    let v: Vec<Point> = Vec::new();
+    v.push(new Point(3));
+    v.push(new Point(5));
+    return v;
+}
+
+fn by_field<T>(Holder<T> h, Vec<T> xs) -> int {
+    let g = h.f;
+    return g(xs[0]);
+}
+
+fn by_alias<T>(Vec<T> xs, T -> int f) -> int {
+    let g = f;
+    let h = g;
+    return h(xs[0]);
+}
+
+fn by_lambda<T>(Vec<T> xs, T -> int f) -> int {
+    let g = fn (T x) use (f) => f(x);
+    return g(xs[0]);
+}
+
+fn by_map<T>(Vec<T> xs, T -> int f) -> int {
+    return xs.map(fn (T x) use (f) => f(x))[0];
+}
+
+fn by_nested<T>(Vec<T> xs, T -> int f) -> int {
+    let g = fn (T x) use (f) {
+        let h = fn (T y) use (f) => f(y);
+        return h(x);
+    };
+    return g(xs[0]);
+}
+
+fn whole<T>(T x, T -> int f) -> int {
+    let g = fn (T y) use (f) => f(y);
+    return g(x);
+}
+
+fn read_only<T>(readonly Vec<T> xs, readonly T -> int f) -> int {
+    return xs.map(fn (readonly T x) use (f) => f(x))[0];
+}
+
+test("a function held in a field") {
+    let vs = made();
+    let copy = vs;
+    assert!(by_field(new Holder(bump), vs) == 4);
+    assert!(vs[0].x == 4 && copy[0].x == 3);
+}
+
+test("a parameter renamed by a let") {
+    let vs = made();
+    let copy = vs;
+    let held = vs[0];
+    assert!(by_alias(vs, bump) == 4);
+    assert!(vs[0].x == 4 && copy[0].x == 3 && held.x == 3);
+}
+
+test("a parameter a lambda captures") {
+    let vs = made();
+    let copy = vs;
+    assert!(by_lambda(vs, bump) == 4);
+    assert!(vs[0].x == 4 && copy[0].x == 3);
+    assert!(by_map(vs, bump) == 5);
+    assert!(vs[0].x == 5 && vs[1].x == 6 && copy[0].x == 3 && copy[1].x == 5);
+    assert!(by_nested(vs, bump) == 6);
+    assert!(vs[0].x == 6 && copy[0].x == 3);
+}
+
+test("the parameter itself, not an element") {
+    let v: Vec<int> = [1, 2];
+    let copy = v;
+    assert!(whole(v, grow) == 3);
+    assert!(v.len() == 3 && copy.len() == 2);
+}
+
+test("a callback that only reads") {
+    let vs = made();
+    let copy = vs;
+    assert!(by_map(vs, fn (Point p) => p.x) == 3);
+    assert!(by_alias(vs, fn (Point p) => p.x) == 3);
+    let ro = readonly made();
+    assert!(read_only(ro, look) == 3);
+    copy[0].x = 9;
+    assert!(vs[0].x == 3 && copy[0].x == 9);
+}

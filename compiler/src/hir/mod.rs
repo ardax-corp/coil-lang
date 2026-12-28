@@ -56,7 +56,7 @@ pub use build::build_module;
 pub struct HirId(pub u32);
 
 /// A local (parameter, `let`, pattern binding or capture) in one [`HirBody`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LocalId(pub u32);
 
 /// Byte range in the module source.
