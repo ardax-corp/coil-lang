@@ -46,7 +46,7 @@ using the matching toolkit on `PATH`. Put partial snippets in `reference.md`.
 - Prefer compiler virtual modules over userland for core runtime machinery, and write runtime policy in embedded Coil (`compiler/src/prelude/`: `rt.coil`, `mem_*.coil`, `task.coil`) over Rust where it can live there; don't move stdlib code into the runtime unasked; extracted features (regex, TLS, HTTP, collections) live in their own repos (`ardax-corp/coil-regex`, `coil-tls`, `coil-http`, `coil-stdlib`). Their demos, native builds and integration tests stay in those repos, not in coil-lang `compiler/tests` or CI.
 - Prefer `.coil` language tests (`tests/<domain>/`, `coil test`) over Rust tests when coverage overlaps; remove duplicates.
 - MIR / HIR inspection: `coil dissect` (`--fn`, `--hir`), not verbose debug-build dumps.
-- `coil fmt`: preserve `//` and `///`; wrap long lines; trailing commas on multi-line lists.
+- `coil fmt`: preserve `//` and `///`; wrap long lines; trailing commas on multi-line lists. `--fix` adds idiomatic rewrites (`parser/src/idiom.rs`); a rule may never cost run time (`docs/internals/fmt.md`, "Rewrites").
 
 ## Invariants (do not break)
 

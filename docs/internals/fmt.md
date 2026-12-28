@@ -8,6 +8,7 @@ cargo build   # coil + coil-fmt (+ other helpers)
 coil fmt path/to/file.coil
 coil fmt src/
 coil fmt --check .
+coil fmt --fix src/          # idiomatic rewrites too
 # or invoke the helper directly:
 coil-fmt --check examples/fib.coil
 ```
@@ -22,6 +23,8 @@ programs (a `compile_fail` file named on the command line is still checked).
 |------|--------|
 | default | Rewrite files in place |
 | `--check` | Report paths that would change; exit `1` if any; no writes |
+| `--fix` | Rewrite longhand code first (below), then format |
+| `--fix --check` | List each rewrite as `file:line:col: advice (rule)`; exit `1` if any; no writes |
 
 Directories are walked recursively for `*.coil`. Non-`.coil` files given explicitly are rejected.
 
@@ -82,6 +85,56 @@ Imports with the same namespace are grouped, such as
 `use io::{stdout, open};`. Brace-group forms (`use io::{stdout, open};`) round-trip
 through the same grouping. Different nested namespaces are grouped only when each
 import has more than three path segments.
+
+## Rewrites
+
+`--fix` applies the rules of `parser/src/idiom.rs`, until none fires, and then
+formats. Plain `coil fmt` only lays code out.
+
+| Rule | From | To |
+|------|------|----|
+| `compound_assign` | `x = x + 1;` | `x += 1;` |
+| `coalesce` | `match o { Some(v) => v, None => d }` | `o ?? d`; for a `Result` with a literal `d`, `r.unwrap_or(d)` |
+| `question_mark` | `match r { Ok(v) => v, Err(e) => raise e }` | `r?` |
+| `if_let` | a `match` whose second arm is `{}` | `if let P = e { … }` |
+| `while_let` | `while true { match e { P => { … }, _ => break } }` | `while let P = e { … }` |
+| `needless_bool` | `if c { return true; } else { return false; }` | `return c;` |
+| `bool_comparison` | `if c == true` | `if c` |
+| `negated_equality` | `!(a == b)` | `a != b` |
+| `collapsible_if` | `if a { if b { … } }` | `if a && b { … }` |
+| `collapsible_else_if` | `else { if … }` | `else if …` |
+| `let_return` | `let x = e; return x;` | `return e;` |
+| `range_loop` | a counting `while` | `for i in a..b { … }` |
+| `iter_loop` | `for i in 0..xs.len()` that only reads `xs[i]` | `for x in xs` |
+
+A rule sees the syntax tree only, so it fires where that alone shows the
+program does the same: an operand with a call is not evaluated more or less
+often, a loop's bound is not written in its body, a name does not go out of
+scope that is read later. A rewrite that would drop a comment is not made.
+
+No rule may cost run time. Where the short form compiled to more than the
+long one, the compiler was changed (`??` lowers as the written `match`, a
+range's counter is known not to be negative as a `while`'s is) or the rule
+leaves the code alone (`unwrap_or` with a fallback that does work, `i <= n`,
+whose `..=n` has to look out for the largest `int`). Check a
+new rule the same way: rewrite `examples/perf`, package both versions with
+`--fold-calls off` and compare instruction counts.
+
+`#[allow(rewrites)]` on a block or on a function, method, class or enum
+keeps the code in it as written, and `#[allow(range_loop, coalesce)]` keeps
+it from those rules. The same attribute silences warnings
+(`compiler/src/allow.rs`): `#[allow(E0141)]`, or `#[allow(warnings)]` for all.
+
+```coil
+fn wait(Vec<int> xs) -> int {
+    let n = 0;
+    #[allow(rewrites)]
+    {
+        n = n + xs[0];
+    }
+    return n;
+}
+```
 
 ## Comments and docs
 
