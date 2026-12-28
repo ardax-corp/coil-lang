@@ -974,7 +974,7 @@ fn free_temp(body: &mut HirBody, call: HirId, arg: usize, deep: bool) {
 /// Whether a value of type `t` may own an object with a `fn drop()`
 /// (a type variable may): its free runs that `drop`, which waits for the
 /// end of its scope.
-fn may_drop(checker: &Checker, t: &Ty) -> bool {
+pub(crate) fn may_drop(checker: &Checker, t: &Ty) -> bool {
     may_drop_in(checker, t, false, &mut HashSet::default())
 }
 

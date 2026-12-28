@@ -7,7 +7,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use common::DebugLoc;
 
-use super::func::{MirBlock, MirFunc};
+use super::func::{MirBlock, MirFunc, ValueClass};
 use super::inst::{
     BlockId, LocalId, MirBinOp, MirCastKind, MirCmpOp, MirConst, MirInst, MirLaneShape, MirUnaryOp,
     Terminator, ValueId,
@@ -145,6 +145,15 @@ impl MirBuilder {
         if self.func.ty(self.resolve(v)) != MirTy::MaybeObj {
             self.func.scalar_words.insert(v);
         }
+    }
+
+    /// Objects of type `type_id` are copied by value
+    /// ([`MirFunc::value_objects`]).
+    pub fn mark_value_object(&mut self, type_id: u32, class: ValueClass) {
+        let c = self.func.value_objects.entry(type_id).or_default();
+        c.packs |= class.packs;
+        c.drops |= class.drops;
+        c.borrows |= class.borrows;
     }
 
     /// `v` is a word of type `string` ([`MirFunc::string_words`]).

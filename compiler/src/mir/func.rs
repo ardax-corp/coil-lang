@@ -1,6 +1,6 @@
 //! MIR function / block containers and SSA verification.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use common::DebugLoc;
@@ -34,6 +34,27 @@ pub struct WaitOwners {
     pub task_entry: bool,
     pub site: ValueId,
     pub slots: Vec<(ValueId, u16)>,
+}
+
+/// What taking an instance of a value class apart has to mind, a bit per
+/// field ([`MirFunc::value_objects`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ValueClass {
+    /// The field may hold a trait value (or an open type's): a copy of the
+    /// object marks the value inside it shared, which only the runtime does.
+    pub packs: u32,
+    /// Replacing the field may run a `drop`, or close what it held.
+    pub drops: u32,
+    /// A view: an object in a field is borrowed, so a write to it anywhere
+    /// is seen through the view.
+    pub borrows: bool,
+}
+
+impl ValueClass {
+    /// Field `slot`'s bit, the last one for every field from there on.
+    pub fn bit(slot: usize) -> u32 {
+        1 << slot.min(31)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,6 +167,12 @@ pub struct MirFunc {
     /// view that pins a much larger buffer. Filled as HIR is lowered and read
     /// once, right after; not in the archive.
     pub string_words: HashSet<ValueId>,
+    /// Type ids of the classes this body makes that a program cannot tell
+    /// from their fields' words: copied by value (or `readonly`, or a view),
+    /// with no `drop`. Such an object need not exist where nothing takes it
+    /// whole ([`super::wide_ret`]). Filled as HIR is lowered; not in the
+    /// archive.
+    pub value_objects: BTreeMap<u32, ValueClass>,
     /// This body returns a two-word result as its one word (its box), a
     /// function value's entry; `pair_twin` is the same function taking
     /// the same words and returning the two words. A
@@ -392,6 +419,7 @@ impl MirFunc {
             scalar_words: HashSet::default(),
             wait_owners: None,
             string_words: HashSet::default(),
+            value_objects: BTreeMap::new(),
             pair_twin: None,
         }
     }
