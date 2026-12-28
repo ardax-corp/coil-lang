@@ -224,7 +224,8 @@ pub fn inlinable(callee: &HirBody, budget: usize) -> Result<Shape, &'static str>
 /// `b` has one loop, which stores into no array and does not walk a whole
 /// collection: it can exit before its bound (a `break` besides the one a
 /// `while` ends with, or a `while` test that is an `&&` / `||`), or its
-/// bound is a parameter (`while i < j`), the end of a range the caller picked.
+/// bound is a parameter (`while i < j`, `for i in 0..j`), the end of a
+/// range the caller picked.
 fn exits_early(b: &HirBody) -> bool {
     let whiles = b.exprs.iter().filter(|e| matches!(e.kind, HirKind::Loop { .. }) && !e.flags.contains(HirFlags::ONCE)).count();
     let loops = whiles + b.exprs.iter().filter(|e| matches!(e.kind, HirKind::ForIn { .. })).count();
@@ -251,6 +252,9 @@ fn exits_early(b: &HirBody) -> bool {
         || b.exprs.iter().any(|e| match e.kind {
             HirKind::If { cond, els: Some(els), .. } if matches!(b.expr(els).kind, HirKind::Break) => {
                 matches!(b.expr(cond).kind, HirKind::Logic { .. }) || to_param(cond)
+            }
+            HirKind::ForIn { iterable, .. } => {
+                matches!(&b.expr(iterable).kind, HirKind::Make { kind: super::MakeKind::Range { .. }, args } if args.last().is_some_and(|&hi| param(hi)))
             }
             _ => false,
         })
@@ -1029,15 +1033,11 @@ impl Inliner<'_> {
             HirKind::Return(Some(v)) => *v,
             HirKind::Assign { place, value } => {
                 // The place is computed after the value only when it has
-                // no effects of its own; a compound place is also read.
-                let compound = b.expr(s).flags.contains(HirFlags::COMPOUND);
+                // no effects of its own. `x op= e` is `x = x op e` here: its
+                // read of the place is an operand of the value.
                 match &b.expr(*place).kind {
                     HirKind::Local(_) => *value,
-                    HirKind::Field { base, .. }
-                        if !compound && matches!(b.expr(*base).kind, HirKind::Local(_)) =>
-                    {
-                        *value
-                    }
+                    HirKind::Field { base, .. } if matches!(b.expr(*base).kind, HirKind::Local(_)) => *value,
                     // `a[i] = v` stores the value first, then reads the
                     // array and checks the index (`stack_store`,
                     // `heap_store`): with an array and an index that only
@@ -1045,8 +1045,7 @@ impl Inliner<'_> {
                     // as a spliced method leaves them), nothing in the place
                     // runs ahead of `v`'s calls (#3186, #3682).
                     HirKind::Index { base, index, kind: IndexKind::Array }
-                        if !compound
-                            && local_path(b, *base)
+                        if local_path(b, *base)
                             && (local_path(b, *index) || matches!(b.expr(*index).kind, HirKind::Lit(_))) =>
                     {
                         *value
