@@ -1,11 +1,13 @@
 // Memory: a long-lived list thinned in place leaves survivors scattered over
 // half-empty slab chunks. Unmapping empty chunks cannot return that memory;
-// evacuation (`gc-compact`) can. Walks the survivors after churn.
+// evacuation (`gc-compact`) can. Walks the survivors after churn. `Node`
+// is a `shared class`, so `thin` unlinks the list's own nodes rather than a
+// copy of each (#3732).
 use gc::collect;
 use io::sync::print;
 use string::format;
 
-class Node {
+shared class Node {
     pub v: int,
     pub next: Option<Node>,
 }
