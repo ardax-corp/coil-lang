@@ -1,0 +1,184 @@
+// A value that reaches a variable through `if`, `match` or `??` is a
+// second name for the place it came from, as `let r = f` makes one: a
+// write through either is not seen through the other (#3796). So is one
+// bound in steps (`let a = b.x; let r = a;`).
+use tests::assert;
+
+class A {
+    pub n: int,
+}
+
+class B {
+    pub a: A,
+    pub other: A,
+}
+
+fn joined(bool c) -> int {
+    let f = new A(1);
+    let r = if c { f } else { new A(9) };
+    f.n = 5;
+    return r.n;
+}
+
+fn joined_written(bool c) -> int {
+    let f = new A(1);
+    let r = if c { f } else { new A(9) };
+    r.n = 5;
+    return f.n;
+}
+
+fn fallback(Option<A> o) -> int {
+    let f = new A(1);
+    let r = o ?? f;
+    f.n = 5;
+    return r.n;
+}
+
+fn payload_written(Option<A> o, A d) -> int {
+    let r = o ?? d;
+    r.n = 8;
+    return match o {
+        Option::Some(a) => a.n,
+        Option::None => d.n,
+    };
+}
+
+fn matched(int k) -> int {
+    let b = new B(new A(1), new A(2));
+    let r = match k {
+        0 => b.a,
+        1 => b.other,
+        default => new A(3),
+    };
+    b.a.n = 10;
+    b.other.n = 20;
+    return r.n;
+}
+
+fn nested(bool c, bool d) -> int {
+    let f = new A(1);
+    let g = new A(2);
+    let r = if c {
+        if d { f } else { g }
+    } else {
+        new A(3)
+    };
+    f.n = 10;
+    g.n = 20;
+    return r.n;
+}
+
+fn assigned(bool c) -> int {
+    let f = new A(1);
+    let r = new A(0);
+    r = if c { f } else { r };
+    f.n = 5;
+    return r.n;
+}
+
+fn stored(bool c) -> int {
+    let f = new A(1);
+    let r = if c { f } else { new A(9) };
+    let v: Vec<A> = [];
+    v.push(r);
+    f.n = 5;
+    return v[0].n;
+}
+
+fn scrutinee(bool c) -> int {
+    let f = Option::Some(new A(1));
+    let g = Option::Some(new A(2));
+    let t = match if c { f } else { g } {
+        Option::Some(a) => a,
+        Option::None => new A(3),
+    };
+    t.n = 7;
+    return match f {
+        Option::Some(a) => a.n,
+        Option::None => 0,
+    };
+}
+
+fn stepped() -> int {
+    let b = new B(new A(1), new A(2));
+    let a = b.a;
+    let r = a;
+    b.a.n = 5;
+    return r.n;
+}
+
+fn element() -> int {
+    let v = [new A(1), new A(2)];
+    let sum = 0;
+    let i = 0;
+    for a in v {
+        let r = a;
+        v[i].n = 9;
+        sum += r.n;
+        i += 1;
+    }
+    return sum;
+}
+
+fn pick(bool c, A a, A b) -> A {
+    let r = if c { a } else { b };
+    return r;
+}
+
+fn returned() -> int {
+    let a = new A(1);
+    let b = new A(2);
+    let r = pick(true, a, b);
+    r.n = 7;
+    return a.n;
+}
+
+fn vectors(bool c) -> string {
+    let xs: Vec<int> = [1, 2];
+    let ys = if c { xs } else { Vec::from([3]) };
+    ys.push(4);
+    return xs.len().show() + " " + ys.len().show();
+}
+
+fn looped(int n) -> string {
+    let best = new A(0);
+    let cur = new A(0);
+    for i in 0..n {
+        cur.n += i;
+        best = if i % 2 == 0 { cur } else { best };
+    }
+    return best.n.show() + " " + cur.n.show();
+}
+
+test("a value that comes through an if or ?? is not the source's") {
+    assert!(joined(true) == 1);
+    assert!(joined(false) == 9);
+    assert!(joined_written(true) == 1);
+    assert!(fallback(Option::None) == 1);
+    assert!(fallback(Option::Some(new A(4))) == 4);
+    assert!(payload_written(Option::Some(new A(1)), new A(2)) == 1);
+    assert!(payload_written(Option::None, new A(2)) == 2);
+}
+
+test("a match arm's place is copied when it is written") {
+    assert!(matched(0) == 1);
+    assert!(matched(1) == 2);
+    assert!(matched(2) == 3);
+    assert!(nested(true, true) == 1);
+    assert!(nested(true, false) == 2);
+    assert!(scrutinee(true) == 1);
+}
+
+test("a value that came through a branch is stored, assigned and returned as a copy") {
+    assert!(assigned(true) == 1);
+    assert!(assigned(false) == 0);
+    assert!(stored(true) == 1);
+    assert!(returned() == 1);
+    assert!(vectors(true) == "2 3");
+    assert!(looped(6) == "10 15");
+}
+
+test("a name bound in steps keeps its value") {
+    assert!(stepped() == 1);
+    assert!(element() == 3);
+}

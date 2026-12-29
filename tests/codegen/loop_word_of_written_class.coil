@@ -1,0 +1,55 @@
+// A class written before a loop, whose enum payload goes round the loop
+// as a plain word: the compiler crashed at `-O 0` (#3798).
+use tests::assert;
+
+enum E {
+    X(int),
+    Y(A),
+}
+
+class A {
+    pub n: int,
+    pub s: string,
+}
+
+class B {
+    pub a: A,
+    pub e: E,
+    pub r: Result<A, string>,
+}
+
+fn of(E e) -> string {
+    return match e {
+        E::X(n) => n.show(),
+        E::Y(a) => a.n.show() + a.s,
+    };
+}
+
+fn chk(int n, A a) -> Result<A, string> {
+    if n % 2 == 0 {
+        return Err("e");
+    }
+    return Ok(a);
+}
+
+fn go(int x) -> string {
+    for i in 0..4 {
+        let a = if x % 2 == 0 { new A(5, "w") } else { new A(5, "w") };
+    }
+    let a = new A(x, "q");
+    a.n = x + 1;
+    let e = E::Y(a);
+    for i in 0..1 {
+        let b = new B(new A(i, "w"), e, chk(a.n, a));
+        for j in 0..4 {
+            if j == 2 {
+                break;
+            }
+        }
+    }
+    return of(e);
+}
+
+test("an enum of a written class crosses a loop") {
+    assert!(go(5) == "6q");
+}

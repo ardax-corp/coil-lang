@@ -1,0 +1,45 @@
+// A call's result that is a field of its argument, passed straight to a
+// function that writes its parameter: the write does not show in the
+// object the field is in (#3800).
+use tests::assert;
+
+class A {
+    pub n: int,
+}
+
+class B {
+    pub a: A,
+    pub xs: Vec<int>,
+}
+
+fn first(B b) -> A {
+    return b.a;
+}
+
+fn list(B b) -> Vec<int> {
+    return b.xs;
+}
+
+fn grow(Vec<A> v, A a) {
+    v.push(a);
+    a.n += 1;
+}
+
+fn append(Vec<int> xs, int x) -> int {
+    xs.push(x);
+    return xs.len();
+}
+
+test("a class field handed back by a call") {
+    let b = new B(new A(1), [1]);
+    let v: Vec<A> = [];
+    grow(v, first(b));
+    assert!(b.a.n == 1);
+    assert!(v[0].n == 1);
+}
+
+test("a Vec field handed back by a call") {
+    let b = new B(new A(1), [1]);
+    assert!(append(list(b), 2) == 2);
+    assert!(b.xs.len() == 1);
+}
