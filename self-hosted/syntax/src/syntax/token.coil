@@ -158,21 +158,45 @@ fn word_kind(string s) -> Tok {
     // a .. d
     if c < 101 {
         if c == 97 {
-            if s == "as" { return Tok::As; }
-            if s == "async" { return Tok::Async; }
-            if s == "attr" { return Tok::Attr; }
+            if s == "as" {
+                return Tok::As;
+            }
+            if s == "async" {
+                return Tok::Async;
+            }
+            if s == "attr" {
+                return Tok::Attr;
+            }
         } else if c == 98 {
-            if s == "break" { return Tok::Break; }
+            if s == "break" {
+                return Tok::Break;
+            }
         } else if c == 99 {
-            if s == "const" { return Tok::Const; }
-            if s == "class" { return Tok::Class; }
-            if s == "continue" { return Tok::Continue; }
-            if s == "comptime" { return Tok::Comptime; }
+            if s == "const" {
+                return Tok::Const;
+            }
+            if s == "class" {
+                return Tok::Class;
+            }
+            if s == "continue" {
+                return Tok::Continue;
+            }
+            if s == "comptime" {
+                return Tok::Comptime;
+            }
         } else if c == 100 {
-            if s == "defer" { return Tok::Defer; }
-            if s == "derive" { return Tok::Derive; }
-            if s == "default" { return Tok::Default; }
-            if s == "decreases" { return Tok::Decreases; }
+            if s == "defer" {
+                return Tok::Defer;
+            }
+            if s == "derive" {
+                return Tok::Derive;
+            }
+            if s == "default" {
+                return Tok::Default;
+            }
+            if s == "decreases" {
+                return Tok::Decreases;
+            }
         } else if s == "Constraint" {
             return Tok::Constraint;
         }
@@ -181,70 +205,160 @@ fn word_kind(string s) -> Tok {
     // e .. m
     if c < 110 {
         if c == 105 {
-            if s == "if" { return Tok::If; }
-            if s == "in" { return Tok::In; }
-            if s == "impl" { return Tok::Impl; }
-            if s == "invariant" { return Tok::Invariant; }
+            if s == "if" {
+                return Tok::If;
+            }
+            if s == "in" {
+                return Tok::In;
+            }
+            if s == "impl" {
+                return Tok::Impl;
+            }
+            if s == "invariant" {
+                return Tok::Invariant;
+            }
         } else if c == 102 {
-            if s == "fn" { return Tok::Fn; }
-            if s == "for" { return Tok::For; }
-            if s == "false" { return Tok::False; }
-            if s == "from" { return Tok::From; }
-            if s == "forall" { return Tok::Forall; }
+            if s == "fn" {
+                return Tok::Fn;
+            }
+            if s == "for" {
+                return Tok::For;
+            }
+            if s == "false" {
+                return Tok::False;
+            }
+            if s == "from" {
+                return Tok::From;
+            }
+            if s == "forall" {
+                return Tok::Forall;
+            }
         } else if c == 101 {
-            if s == "else" { return Tok::Else; }
-            if s == "enum" { return Tok::Enum; }
-            if s == "extern" { return Tok::Extern; }
-            if s == "ensures" { return Tok::Ensures; }
+            if s == "else" {
+                return Tok::Else;
+            }
+            if s == "enum" {
+                return Tok::Enum;
+            }
+            if s == "extern" {
+                return Tok::Extern;
+            }
+            if s == "ensures" {
+                return Tok::Ensures;
+            }
         } else if c == 108 {
-            if s == "let" { return Tok::Let; }
+            if s == "let" {
+                return Tok::Let;
+            }
         } else if c == 109 {
-            if s == "match" { return Tok::Match; }
-            if s == "mut" { return Tok::Mut; }
-            if s == "mod" { return Tok::Mod; }
-            if s == "macro" { return Tok::Macro; }
+            if s == "match" {
+                return Tok::Match;
+            }
+            if s == "mut" {
+                return Tok::Mut;
+            }
+            if s == "mod" {
+                return Tok::Mod;
+            }
+            if s == "macro" {
+                return Tok::Macro;
+            }
         } else if c == 103 {
-            if s == "gen" { return Tok::Gen; }
+            if s == "gen" {
+                return Tok::Gen;
+            }
         }
         return Tok::Name;
     }
     // n .. z
     if c == 114 {
-        if s == "return" { return Tok::Return; }
-        if s == "raise" { return Tok::Raise; }
-        if s == "readonly" { return Tok::Readonly; }
-        if s == "resume" { return Tok::Resume; }
-        if s == "region" { return Tok::Region; }
-        if s == "requires" { return Tok::Requires; }
+        if s == "return" {
+            return Tok::Return;
+        }
+        if s == "raise" {
+            return Tok::Raise;
+        }
+        if s == "readonly" {
+            return Tok::Readonly;
+        }
+        if s == "resume" {
+            return Tok::Resume;
+        }
+        if s == "region" {
+            return Tok::Region;
+        }
+        if s == "requires" {
+            return Tok::Requires;
+        }
     } else if c == 112 {
-        if s == "pub" { return Tok::Pub; }
-        if s == "panic" { return Tok::Panic; }
-        if s == "pure" { return Tok::Pure; }
+        if s == "pub" {
+            return Tok::Pub;
+        }
+        if s == "panic" {
+            return Tok::Panic;
+        }
+        if s == "pure" {
+            return Tok::Pure;
+        }
     } else if c == 116 {
-        if s == "true" { return Tok::True; }
-        if s == "type" { return Tok::Type; }
-        if s == "test" { return Tok::Test; }
-        if s == "trait" { return Tok::Trait; }
-        if s == "typeof" { return Tok::TypeOf; }
+        if s == "true" {
+            return Tok::True;
+        }
+        if s == "type" {
+            return Tok::Type;
+        }
+        if s == "test" {
+            return Tok::Test;
+        }
+        if s == "trait" {
+            return Tok::Trait;
+        }
+        if s == "typeof" {
+            return Tok::TypeOf;
+        }
     } else if c == 119 {
-        if s == "while" { return Tok::While; }
-        if s == "with" { return Tok::With; }
-        if s == "where" { return Tok::Where; }
+        if s == "while" {
+            return Tok::While;
+        }
+        if s == "with" {
+            return Tok::With;
+        }
+        if s == "where" {
+            return Tok::Where;
+        }
     } else if c == 110 {
-        if s == "new" { return Tok::New; }
+        if s == "new" {
+            return Tok::New;
+        }
     } else if c == 115 {
-        if s == "static" { return Tok::Static; }
-        if s == "shared" { return Tok::Shared; }
-        if s == "struct" { return Tok::Struct; }
+        if s == "static" {
+            return Tok::Static;
+        }
+        if s == "shared" {
+            return Tok::Shared;
+        }
+        if s == "struct" {
+            return Tok::Struct;
+        }
     } else if c == 117 {
-        if s == "use" { return Tok::Use; }
-        if s == "uses" { return Tok::Uses; }
+        if s == "use" {
+            return Tok::Use;
+        }
+        if s == "uses" {
+            return Tok::Uses;
+        }
     } else if c == 121 {
-        if s == "yield" { return Tok::Yield; }
+        if s == "yield" {
+            return Tok::Yield;
+        }
     } else if c == 118 {
-        if s == "view" { return Tok::View; }
+        if s == "view" {
+            return Tok::View;
+        }
     } else if c == 113 {
-        if s == "quote" { return Tok::Quote; }
+        if s == "quote" {
+            return Tok::Quote;
+        }
     }
     return Tok::Name;
 }

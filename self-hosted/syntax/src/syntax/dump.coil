@@ -1,51 +1,7 @@
 // Trees as text, `(+ a (* b 2))`, for tests and to compare this parser with
 // the one in Rust: `parser/examples/dump_ast.rs` prints the same.
 use string::{format, slice_bytes};
-use syntax::ast::{
-    AttrValue,
-    Attribute,
-    BinaryOp,
-    BindingKind,
-    Block,
-    Capture,
-    CasePayload,
-    Class,
-    ClassKind,
-    ComptimeBranch,
-    Condition,
-    Constraint,
-    Contract,
-    ContractKind,
-    Expr,
-    ExprKind,
-    FieldInit,
-    FieldModifier,
-    FieldPattern,
-    Function,
-    Arg,
-    Ident,
-    Impl,
-    Item,
-    ItemKind,
-    Kind,
-    MacroDecl,
-    MacroKind,
-    ParamList,
-    Path,
-    Pattern,
-    PatternKind,
-    QuoteKind,
-    QuotePart,
-    RecordField,
-    Stmt,
-    StmtKind,
-    Type,
-    TypeKind,
-    TypeParam,
-    UnaryOp,
-    Use,
-    VariantPayload,
-};
+use syntax::ast::{AttrValue, Attribute, BinaryOp, BindingKind, Block, Capture, CasePayload, Class, ClassKind, ComptimeBranch, Condition, Constraint, Contract, ContractKind, Expr, ExprKind, FieldInit, FieldModifier, FieldPattern, Function, Arg, Ident, Impl, Item, ItemKind, Kind, MacroDecl, MacroKind, ParamList, Path, Pattern, PatternKind, QuoteKind, QuotePart, RecordField, Stmt, StmtKind, Type, TypeKind, TypeParam, UnaryOp, Use, VariantPayload};
 
 /// `s` in quotes, on one line.
 fn quoted(string s) -> string {
@@ -79,19 +35,23 @@ fn attrs(Vec<Attribute> list) -> string {
     for a in list {
         s = s + "#[" + a.name.text;
         for arg in a.args {
-            s = s + " ";
+            s += " ";
             if let Option::Some(k) = arg.key {
                 s = s + k.text + "=";
             }
-            s = s + match arg.value {
+            s += match arg.value {
                 AttrValue::Name(n) => n,
                 AttrValue::Str(t) => quoted(t),
                 AttrValue::Int(n) => format("%i", n),
                 AttrValue::Float(_) => "float",
-                AttrValue::Bool(b) => if b { "true" } else { "false" },
+                AttrValue::Bool(b) => if b {
+                    "true"
+                } else {
+                    "false"
+                },
             };
         }
-        s = s + "] ";
+        s += "] ";
     }
     return s;
 }
@@ -127,7 +87,11 @@ fn type_params(Vec<TypeParam> ps) -> string {
 fn captures(Vec<Capture> list) -> string {
     let s = "[";
     for c in list {
-        s = s + if c.borrow { " mut " } else { " " } + c.name.text;
+        s = s + if c.borrow {
+            " mut "
+        } else {
+            " "
+        } + c.name.text;
     }
     return s + "]";
 }
@@ -165,7 +129,11 @@ fn pattern(Pattern p) -> string {
         PatternKind::Record(fs) => field_patterns("(record", fs) + ")",
         PatternKind::Case(path, payload) => match payload {
             CasePayload::Unit => "(case " + path.text() + ")",
-            CasePayload::Tuple(ps) => if ps.len() == 0 { "(case " + path.text() + ")" } else { patterns("(case " + path.text() + " (", ps) + "))" },
+            CasePayload::Tuple(ps) => if ps.len() == 0 {
+                "(case " + path.text() + ")"
+            } else {
+                patterns("(case " + path.text() + " (", ps) + "))"
+            },
             CasePayload::Record(fs) => field_patterns("(case " + path.text() + " {", fs) + "})",
         },
     };
@@ -220,14 +188,14 @@ fn exprs(string open, Vec<Expr> list) -> string {
 fn arguments(string open, Vec<Arg> list) -> string {
     let s = open;
     for a in list {
-        s = s + " ";
+        s += " ";
         if a.spread {
-            s = s + "...";
+            s += "...";
         }
         if let Option::Some(n) = a.name {
             s = s + n.text + ": ";
         }
-        s = s + expr(a.value);
+        s += expr(a.value);
     }
     return s + ")";
 }
@@ -259,7 +227,11 @@ fn block(Block b) -> string {
         s = s + " " + stmt(x);
     }
     if let Option::Some(e) = b.tail {
-        s = s + if alone(e) { " " } else { " => " } + expr(e);
+        s = s + if alone(e) {
+            " "
+        } else {
+            " => "
+        } + expr(e);
     }
     return s + " }";
 }
@@ -276,7 +248,7 @@ fn contracts(Vec<Contract> list) -> string {
         if let Option::Some(m) = c.message {
             s = s + " " + quoted(m);
         }
-        s = s + ") ";
+        s += ") ";
     }
     return s;
 }
@@ -294,7 +266,8 @@ fn branches(Vec<ComptimeBranch<Block>> list, int i) -> string {
     }
     let b = list[i];
     return match b.cond {
-        Option::Some(c) => " else (if " + expr(c) + " " + block(b.body) + branches(list, i + 1) + ")",
+        Option::Some(c) => " else (if " + expr(c) + " " + block(b.body) + branches(list, i + 1) +
+                           ")",
         Option::None => " else " + block(b.body),
     };
 }
@@ -308,7 +281,7 @@ fn item_branches(Vec<ComptimeBranch<Vec<Item>>> list, int i) -> string {
     for x in b.body {
         body = body + " " + item(x);
     }
-    body = body + " }";
+    body += " }";
     return match b.cond {
         Option::Some(c) => " else (if " + expr(c) + " " + body + item_branches(list, i + 1) + ")",
         Option::None => " else " + body,
@@ -329,11 +302,19 @@ fn stmt(Stmt s) -> string {
         },
         StmtKind::Break => "(break)",
         StmtKind::Continue => "(continue)",
-        StmtKind::For(f) => "(for " + pattern(f.pattern) + " " + if f.borrow { "(mut " + expr(f.iter) + ")" } else { expr(f.iter) }
-            + " " + contracts(f.contracts) + block(f.body) + ")",
-        StmtKind::While(w) => "(while " + condition(w.cond) + " " + contracts(w.contracts) + block(w.body) + ")",
+        StmtKind::For(f) => "(for " + pattern(f.pattern) + " " + if f.borrow {
+            "(mut " + expr(f.iter) + ")"
+        } else {
+            expr(f.iter)
+        } + " " + contracts(f.contracts) + block(f.body) + ")",
+        StmtKind::While(w) => "(while " + condition(w.cond) + " " + contracts(w.contracts) +
+                              block(w.body) + ")",
         StmtKind::Defer(d) => "(defer " + captures(d.captures) + " " + block(d.body) + ")",
-        StmtKind::Region(r) => attrs(r.attrs) + if r.bare { "(bare " } else { "(region " } + block(r.body) + ")",
+        StmtKind::Region(r) => attrs(r.attrs) + if r.bare {
+            "(bare "
+        } else {
+            "(region "
+        } + block(r.body) + ")",
         StmtKind::Block(b) => block(b),
         StmtKind::Expr(e) => expr(e),
         StmtKind::ComptimeIf(bs) => "(comptime" + branches(bs, 0) + ")",
@@ -350,10 +331,18 @@ fn opt_type(Option<Type> t) -> string {
 fn params(ParamList list) -> string {
     let s = "(";
     for p in list.params {
-        s = s + " " + docs(p.docs) + if p.borrow { "mut " } else { "" } + match p.ty {
+        s = s + " " + docs(p.docs) + if p.borrow {
+            "mut "
+        } else {
+            ""
+        } + match p.ty {
             Option::Some(t) => ty(t),
             Option::None => "?",
-        } + if p.rest { "... " } else { " " } + match p.name {
+        } + if p.rest {
+            "... "
+        } else {
+            " "
+        } + match p.name {
             Option::Some(n) => n.text,
             Option::None => "-",
         };
@@ -372,7 +361,11 @@ fn types(string open, Vec<Type> list) -> string {
 fn ty(Type t) -> string {
     return match t.kind {
         TypeKind::Error => "(error)",
-        TypeKind::Named(p, args) => if args.len() == 0 { p.text() } else { types("(" + p.text(), args) + ")" },
+        TypeKind::Named(p, args) => if args.len() == 0 {
+            p.text()
+        } else {
+            types("(" + p.text(), args) + ")"
+        },
         TypeKind::Array(e, n) => "(array " + ty(e) + match n {
             Option::Some(x) => " " + expr(x),
             Option::None => "",
@@ -398,7 +391,11 @@ fn expr(Expr e) -> string {
         ExprKind::Float(s) => "f" + s,
         ExprKind::Str(s) => quoted(s),
         ExprKind::Byte(n) => format("(byte %i)", n),
-        ExprKind::Bool(b) => if b { "true" } else { "false" },
+        ExprKind::Bool(b) => if b {
+            "true"
+        } else {
+            "false"
+        },
         ExprKind::Name(n) => n,
         ExprKind::Path(p) => p.text(),
         ExprKind::Unary(op, a) => "(" + unary(op) + " " + expr(a) + ")",
@@ -407,9 +404,20 @@ fn expr(Expr e) -> string {
             Option::Some(o) => binary(o) + "=",
             Option::None => "=",
         } + " " + expr(a) + " " + expr(b) + ")",
-        ExprKind::Adjust(a) => "(" + if a.prefix { "pre" } else { "post" } + if a.increment { "++ " } else { "-- " }
-            + expr(a.target) + ")",
-        ExprKind::Range(a, b, inclusive) => if inclusive { "(..= " } else { "(.. " } + expr(a) + " " + expr(b) + ")",
+        ExprKind::Adjust(a) => "(" + if a.prefix {
+            "pre"
+        } else {
+            "post"
+        } + if a.increment {
+            "++ "
+        } else {
+            "-- "
+        } + expr(a.target) + ")",
+        ExprKind::Range(a, b, inclusive) => if inclusive {
+            "(..= "
+        } else {
+            "(.. "
+        } + expr(a) + " " + expr(b) + ")",
         ExprKind::Call(f, args) => arguments("(call " + expr(f), args),
         ExprKind::Index(a, i) => "(index " + expr(a) + " " + expr(i) + ")",
         ExprKind::Field(a, n) => "(. " + expr(a) + " " + n.text + ")",
@@ -443,11 +451,16 @@ fn expr(Expr e) -> string {
             };
             "(if " + condition(i.cond) + " " + block(i.then) + match i.otherwise {
                 Option::Some(o) => " else " + expr(o),
-                Option::None => if pat { " else { }" } else { "" },
+                Option::None => if pat {
+                    " else { }"
+                } else {
+                    ""
+                },
             } + ")"
         },
         ExprKind::Block(b) => block(b),
-        ExprKind::Lambda(l) => "(fn " + params(l.params) + " " + captures(l.captures) + " " + expr(l.body) + ")",
+        ExprKind::Lambda(l) => "(fn " + params(l.params) + " " + captures(l.captures) + " " +
+                               expr(l.body) + ")",
         ExprKind::Raise(a) => "(raise " + expr(a) + ")",
         ExprKind::Panic(a) => "(panic " + expr(a) + ")",
         ExprKind::Yield(a) => "(yield " + expr(a) + ")",
@@ -510,16 +523,27 @@ fn function(Function f) -> string {
             for u in e.uses {
                 effects = effects + " " + u.text;
             }
-            effects = effects + ") ";
+            effects += ") ";
         }
     }
-    return "(" + if f.exported { "extern " } else { "" } + if f.is_gen { "gen " } else { "" }
-        + if f.is_static { "static " } else { "" } + "function " + f.name.text + type_params(f.type_params) + " "
-        + params(f.params) + " " + returns(f.returns) + constraints(f.constraints) + effects + contracts(f.contracts)
-        + match f.body {
-            Option::Some(b) => block(b),
-            Option::None => "{ }",
-        } + ")";
+    return "(" + if f.exported {
+        "extern "
+    } else {
+        ""
+    } + if f.is_gen {
+        "gen "
+    } else {
+        ""
+    } + if f.is_static {
+        "static "
+    } else {
+        ""
+    } + "function " + f.name.text + type_params(f.type_params) + " " + params(f.params) + " " + returns(
+        f.returns,
+    ) + constraints(f.constraints) + effects + contracts(f.contracts) + match f.body {
+        Option::Some(b) => block(b),
+        Option::None => "{ }",
+    } + ")";
 }
 
 fn class_(Class c) -> string {
@@ -527,18 +551,28 @@ fn class_(Class c) -> string {
         ClassKind::Plain => "",
         ClassKind::View => "view ",
         ClassKind::Shared => "shared ",
-    } + if c.is_readonly { "readonly " } else { "" } + "class " + c.name.text + type_params(c.type_params) + " "
-        + contracts(c.invariants) + " {";
+    } + if c.is_readonly {
+        "readonly "
+    } else {
+        ""
+    } + "class " + c.name.text + type_params(c.type_params) + " " + contracts(c.invariants) + " {";
     for f in c.fields {
-        s = s + " " + docs(f.docs) + attrs(f.attrs) + "(field " + if f.public { "pub " } else { "" }
-            + if f.borrow { "mut " } else { "" } + match f.modifier {
-                FieldModifier::Instance => "",
-                FieldModifier::Static => "static ",
-                FieldModifier::Const => "const ",
-            } + f.name.text + ": " + ty(f.ty) + match f.init {
-                Option::Some(e) => " = " + expr(e),
-                Option::None => "",
-            } + ")";
+        s = s + " " + docs(f.docs) + attrs(f.attrs) + "(field " + if f.public {
+            "pub "
+        } else {
+            ""
+        } + if f.borrow {
+            "mut "
+        } else {
+            ""
+        } + match f.modifier {
+            FieldModifier::Instance => "",
+            FieldModifier::Static => "static ",
+            FieldModifier::Const => "const ",
+        } + f.name.text + ": " + ty(f.ty) + match f.init {
+            Option::Some(e) => " = " + expr(e),
+            Option::None => "",
+        } + ")";
     }
     return s + " })";
 }
@@ -561,13 +595,18 @@ fn impl_(Impl i) -> string {
             }
             target = target + ")" + type_params(i.type_params);
         }
-        return "(impl " + of.text() + types("<", i.of_args) + "> for " + target + members(i.members);
+        return "(impl " + of.text() + types("<", i.of_args) + "> for " + target +
+               members(i.members);
     }
     return "(impl " + ty(i.target) + type_params(i.type_params) + members(i.members);
 }
 
 fn use_(Use u, bool public) -> string {
-    let prefix = if public { "pub (use " } else { "(use " };
+    let prefix = if public {
+        "pub (use "
+    } else {
+        "(use "
+    };
     for p in u.prefix {
         prefix = prefix + p.text + "::";
     }
@@ -576,7 +615,11 @@ fn use_(Use u, bool public) -> string {
     }
     let s = "";
     for n in u.names {
-        s = s + if s == "" { "" } else { " " } + prefix + n.path.text() + match n.rename {
+        s = s + if s == "" {
+            ""
+        } else {
+            " "
+        } + prefix + n.path.text() + match n.rename {
             Option::Some(r) => " as " + r.text,
             Option::None => "",
         } + ")";
@@ -589,16 +632,18 @@ fn macro_(MacroDecl m) -> string {
         MacroKind::Attribute => "(attr ",
         MacroKind::Derive => "(derive ",
         MacroKind::Function => "(macro ",
-    } + m.name.text + type_params(m.type_params) + " " + params(m.params) + " " + returns(m.returns) + constraints(m.constraints);
+    } + m.name.text + type_params(m.type_params) + " " + params(m.params) + " " + returns(
+        m.returns,
+    ) + constraints(m.constraints);
     if match m.kind {
         MacroKind::Derive => true,
         default => false,
     } {
-        head = head + "[";
+        head += "[";
         for h in m.helpers {
             head = head + " " + h.text;
         }
-        head = head + "] ";
+        head += "] ";
     }
     return head + block(m.body) + ")";
 }
@@ -630,7 +675,8 @@ fn item(Item x) -> string {
             }
             s + " })"
         },
-        ItemKind::Trait(t) => "(trait " + t.name.text + type_params(t.type_params) + members(t.members),
+        ItemKind::Trait(t) => "(trait " + t.name.text + type_params(t.type_params) +
+                              members(t.members),
         ItemKind::Impl(i) => impl_(i),
         ItemKind::TypeAlias(a) => "(type " + a.name.text + type_params(a.type_params) + match a.ty {
             Option::Some(t) => " " + ty(t),
@@ -646,8 +692,11 @@ fn item(Item x) -> string {
         ItemKind::ExternBlock(e) => {
             let s = "(extern " + quoted(e.library);
             for f in e.functions {
-                s = s + " " + attrs(f.attrs) + "(function " + f.name.text + " " + params(f.params)
-                    + if f.variadic { " variadic " } else { " " } + returns(f.returns) + ")";
+                s = s + " " + attrs(f.attrs) + "(function " + f.name.text + " " + params(f.params) + if f.variadic {
+                    " variadic "
+                } else {
+                    " "
+                } + returns(f.returns) + ")";
             }
             s + ")"
         },

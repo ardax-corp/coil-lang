@@ -92,7 +92,7 @@ fn render(Vec<Diagnostic> list, string source, string name, int offset) -> strin
     let lines = LineMap::of(source);
     let out = "";
     for d in list {
-        out = out + render_one(d, source, lines, name, offset);
+        out += render_one(d, source, lines, name, offset);
     }
     return out;
 }
@@ -118,22 +118,32 @@ fn render_one(Diagnostic d, string source, LineMap lines, string name, int offse
         Severity::Note => "Note",
     };
     let out = format("%s: [%s] %s\n", word, d.code, d.message);
-    out = out + repeat(" ", width) + format("╭─[ %s:%i:%i ]\n", name, row, column) + margin + "\n";
+    out = out + repeat(" ", width) + format("╭─[ %s:%i:%i ]\n", name, row, column) + margin +
+          "\n";
     let shown = -1;
     for l in labels {
         let line = lines.line(l.start);
         let from = lines.starts[line];
-        let to = if line + 1 < lines.starts.len() { lines.starts[line + 1] - 1 } else { source.len() };
+        let to = if line + 1 < lines.starts.len() {
+            lines.starts[line + 1] - 1
+        } else {
+            source.len()
+        };
         if line != shown {
             if shown >= 0 && line > shown + 1 {
                 out = out + repeat(" ", width) + "┆\n";
             }
             let number = format("%i", line + 1);
-            out = out + repeat(" ", width - 1 - number.len()) + number + " │ " + untab(slice(source, from, to)) + "\n";
+            out = out + repeat(" ", width - 1 - number.len()) + number + " │ " +
+                  untab(slice(source, from, to)) + "\n";
             shown = line;
         }
         // A range over several lines is marked on its first.
-        let end = if l.end < to { l.end } else { to };
+        let end = if l.end < to {
+            l.end
+        } else {
+            to
+        };
         let left = column_width(source, from, l.start);
         let size = column_width(source, l.start, end);
         if size < 1 {
@@ -144,7 +154,8 @@ fn render_one(Diagnostic d, string source, LineMap lines, string name, int offse
         if l.message == "" {
             out = out + gap + repeat("─", size) + "\n";
         } else {
-            out = out + gap + repeat("─", middle) + "┬" + repeat("─", size - middle - 1) + "\n";
+            out = out + gap + repeat("─", middle) + "┬" + repeat("─", size - middle - 1) +
+                  "\n";
             out = out + gap + repeat(" ", middle) + "╰── " + l.message + "\n";
         }
     }
@@ -156,10 +167,8 @@ fn render_one(Diagnostic d, string source, LineMap lines, string name, int offse
 
 fn repeat(string s, int n) -> string {
     let out = "";
-    let i = 0;
-    while i < n {
-        out = out + s;
-        i += 1;
+    for i in 0..n {
+        out += s;
     }
     return out;
 }
@@ -201,7 +210,11 @@ fn untab(string s) -> string {
         }
         i += 1;
     }
-    return if from == 0 { s } else { out + slice(s, from, s.len()) };
+    return if from == 0 {
+        s
+    } else {
+        out + slice(s, from, s.len())
+    };
 }
 
 /// `source[start..end]`, moved out to whole characters.
@@ -214,10 +227,7 @@ fn slice(string source, int start, int end) -> string {
     while b < source.len() && is_continuation(source, b) {
         b += 1;
     }
-    return match slice_bytes(source, a, b) {
-        Result::Ok(s) => s,
-        Result::Err(_) => "",
-    };
+    return slice_bytes(source, a, b).unwrap_or("");
 }
 
 fn is_continuation(string source, int at) -> bool {

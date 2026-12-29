@@ -21,7 +21,7 @@ fn main() {
             let p = parse(source);
             let out = "";
             for d in p.diagnostics {
-                out = out + format("ERROR %i %s %s\n", d.start, d.code, d.message);
+                out += format("ERROR %i %s %s\n", d.start, d.code, d.message);
             }
             if p.diagnostics.len() == 0 {
                 for x in p.tree.items {

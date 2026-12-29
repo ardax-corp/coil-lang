@@ -1,7 +1,11 @@
 // The lexer: source text to tokens.
-use string::{slice_bytes};
-use syntax::token::{Tok, Tokens, Comment, word_kind};
-use syntax::diagnostic::{Diagnostic, Label};
+use string::slice_bytes;
+use syntax::token::Tok;
+use syntax::token::Tokens;
+use syntax::token::Comment;
+use syntax::token::word_kind;
+use syntax::diagnostic::Diagnostic;
+use syntax::diagnostic::Label;
 
 /// What the lexer made of a source.
 class Lexed {
@@ -33,7 +37,11 @@ fn wide_space(string s, int i) -> int {
     if c == 194 && i + 1 < n {
         let d = s[i + 1] as int;
         // U+0085, U+00A0
-        return if d == 133 || d == 160 { 2 } else { 0 };
+        return if d == 133 || d == 160 {
+            2
+        } else {
+            0
+        };
     }
     if i + 2 >= n {
         return 0;
@@ -54,7 +62,11 @@ fn wide_space(string s, int i) -> int {
         // U+3000
         space = d == 128 && e == 128;
     }
-    return if space { 3 } else { 0 };
+    return if space {
+        3
+    } else {
+        0
+    };
 }
 
 /// Whether the character at `i`, outside ASCII, is punctuation or a symbol
@@ -66,10 +78,7 @@ fn is_wide_symbol(string s, int i) -> bool {
 }
 
 fn text(string s, int a, int b) -> string {
-    return match slice_bytes(s, a, b) {
-        Result::Ok(t) => t,
-        Result::Err(_) => "",
-    };
+    return slice_bytes(s, a, b).unwrap_or("");
 }
 
 /// The end of the `/* … */` that opens at `i`, or -1 if it has none.
@@ -153,11 +162,24 @@ fn lex(string s) -> Lexed {
         }
         if is_digit(c) {
             let (end, is_float) = number_end(s, i);
-            tokens.push(if is_float { Tok::Float } else { Tok::Int }, i, end);
+            tokens
+                .push(
+                    if is_float {
+                        Tok::Float
+                    } else {
+                        Tok::Int
+                    },
+                    i,
+                    end,
+                );
             i = end;
             continue;
         }
-        let d = if i + 1 < n { s[i + 1] as int } else { 0 };
+        let d = if i + 1 < n {
+            s[i + 1] as int
+        } else {
+            0
+        };
         if c == 47 && d == 47 {
             let a = i;
             while i < n && s[i] as int != 10 {
@@ -180,7 +202,9 @@ fn lex(string s) -> Lexed {
             if end < 0 {
                 let e = Diagnostic::error("E0001", "unterminated block comment", i, i + 2);
                 e.label = "this comment has no `*/`";
-                e.help = Option::Some("close it with `*/`; a `/*` inside a comment opens another one, which needs its own");
+                e.help = Option::Some(
+                    "close it with `*/`; a `/*` inside a comment opens another one, which needs its own",
+                );
                 errors.push(e);
                 end = n;
             }
@@ -192,7 +216,11 @@ fn lex(string s) -> Lexed {
             let a = i;
             i += 1;
             while i < n && s[i] as int != 34 {
-                i += if s[i] as int == 92 { 2 } else { 1 };
+                i += if s[i] as int == 92 {
+                    2
+                } else {
+                    1
+                };
             }
             if i >= n {
                 errors.push(unterminated_string(s, a, tokens));
@@ -212,7 +240,11 @@ fn lex(string s) -> Lexed {
                 continue;
             }
         }
-        let f = if i + 2 < n { s[i + 2] as int } else { 0 };
+        let f = if i + 2 < n {
+            s[i + 2] as int
+        } else {
+            0
+        };
         let (kind, width) = punctuation(c, d, f);
         tokens.push(kind, i, i + width);
         i += width;
@@ -256,7 +288,12 @@ fn byte_end(string s, int a) -> int {
 /// lost its `"`, every one after it reads inside out and the last is left
 /// open, so the first that spans lines is named too.
 fn unterminated_string(string s, int a, Tokens before) -> Diagnostic {
-    let e = Diagnostic::error("E0001", "unterminated string literal: it has no closing `\"`", a, a + 1);
+    let e = Diagnostic::error(
+        "E0001",
+        "unterminated string literal: it has no closing `\"`",
+        a,
+        a + 1,
+    );
     e.label = "this string runs to the end of the file";
     e.help = Option::Some("close the string with `\"`; write a `\"` inside a string as `\\\"`");
     let i = 0;
@@ -265,11 +302,15 @@ fn unterminated_string(string s, int a, Tokens before) -> Diagnostic {
             let at = before.starts[i];
             while at < before.ends[i] {
                 if s[at] as int == 10 {
-                    e.related.push(new Label(
-                        before.starts[i],
-                        before.starts[i] + 1,
-                        "or the missing `\"` belongs to this one, which runs over the end of its line",
-                    ));
+                    e
+                        .related
+                        .push(
+                            new Label(
+                                before.starts[i],
+                                before.starts[i] + 1,
+                                "or the missing `\"` belongs to this one, which runs over the end of its line",
+                            ),
+                        );
                     return e;
                 }
                 at += 1;
@@ -282,75 +323,179 @@ fn unterminated_string(string s, int a, Tokens before) -> Diagnostic {
 
 /// The punctuation that starts with `c`, then `d` and `f`, and its length.
 fn punctuation(int c, int d, int f) -> (Tok, int) {
-    if c == 40 { return (Tok::LParen, 1); }
-    if c == 41 { return (Tok::RParen, 1); }
-    if c == 44 { return (Tok::Comma, 1); }
-    if c == 59 { return (Tok::Semi, 1); }
+    if c == 40 {
+        return (Tok::LParen, 1);
+    }
+    if c == 41 {
+        return (Tok::RParen, 1);
+    }
+    if c == 44 {
+        return (Tok::Comma, 1);
+    }
+    if c == 59 {
+        return (Tok::Semi, 1);
+    }
     if c == 46 {
-        if d != 46 { return (Tok::Dot, 1); }
-        if f == 46 { return (Tok::Ellipsis, 3); }
-        if f == 61 { return (Tok::DotDotEq, 3); }
+        if d != 46 {
+            return (Tok::Dot, 1);
+        }
+        if f == 46 {
+            return (Tok::Ellipsis, 3);
+        }
+        if f == 61 {
+            return (Tok::DotDotEq, 3);
+        }
         return (Tok::DotDot, 2);
     }
     if c == 58 {
-        return if d == 58 { (Tok::ColonColon, 2) } else { (Tok::Colon, 1) };
+        return if d == 58 {
+            (Tok::ColonColon, 2)
+        } else {
+            (Tok::Colon, 1)
+        };
     }
     if c == 61 {
-        if d == 61 { return (Tok::EqEq, 2); }
-        return if d == 62 { (Tok::FatArrow, 2) } else { (Tok::Eq, 1) };
+        if d == 61 {
+            return (Tok::EqEq, 2);
+        }
+        return if d == 62 {
+            (Tok::FatArrow, 2)
+        } else {
+            (Tok::Eq, 1)
+        };
     }
-    if c == 123 { return (Tok::LBrace, 1); }
-    if c == 125 { return (Tok::RBrace, 1); }
-    if c == 91 { return (Tok::LBracket, 1); }
-    if c == 93 { return (Tok::RBracket, 1); }
+    if c == 123 {
+        return (Tok::LBrace, 1);
+    }
+    if c == 125 {
+        return (Tok::RBrace, 1);
+    }
+    if c == 91 {
+        return (Tok::LBracket, 1);
+    }
+    if c == 93 {
+        return (Tok::RBracket, 1);
+    }
     if c == 43 {
-        if d == 43 { return (Tok::PlusPlus, 2); }
-        return if d == 61 { (Tok::PlusEq, 2) } else { (Tok::Plus, 1) };
+        if d == 43 {
+            return (Tok::PlusPlus, 2);
+        }
+        return if d == 61 {
+            (Tok::PlusEq, 2)
+        } else {
+            (Tok::Plus, 1)
+        };
     }
     if c == 45 {
-        if d == 62 { return (Tok::Arrow, 2); }
-        if d == 45 { return (Tok::MinusMinus, 2); }
-        return if d == 61 { (Tok::MinusEq, 2) } else { (Tok::Minus, 1) };
+        if d == 62 {
+            return (Tok::Arrow, 2);
+        }
+        if d == 45 {
+            return (Tok::MinusMinus, 2);
+        }
+        return if d == 61 {
+            (Tok::MinusEq, 2)
+        } else {
+            (Tok::Minus, 1)
+        };
     }
     if c == 60 {
         if d == 60 {
-            return if f == 61 { (Tok::ShlEq, 3) } else { (Tok::Shl, 2) };
+            return if f == 61 {
+                (Tok::ShlEq, 3)
+            } else {
+                (Tok::Shl, 2)
+            };
         }
-        return if d == 61 { (Tok::LtEq, 2) } else { (Tok::Lt, 1) };
+        return if d == 61 {
+            (Tok::LtEq, 2)
+        } else {
+            (Tok::Lt, 1)
+        };
     }
-    if c == 62 { return (Tok::Gt, 1); }
+    if c == 62 {
+        return (Tok::Gt, 1);
+    }
     if c == 33 {
-        return if d == 61 { (Tok::BangEq, 2) } else { (Tok::Bang, 1) };
+        return if d == 61 {
+            (Tok::BangEq, 2)
+        } else {
+            (Tok::Bang, 1)
+        };
     }
     if c == 42 {
         if d == 42 {
-            return if f == 61 { (Tok::StarStarEq, 3) } else { (Tok::StarStar, 2) };
+            return if f == 61 {
+                (Tok::StarStarEq, 3)
+            } else {
+                (Tok::StarStar, 2)
+            };
         }
-        return if d == 61 { (Tok::StarEq, 2) } else { (Tok::Star, 1) };
+        return if d == 61 {
+            (Tok::StarEq, 2)
+        } else {
+            (Tok::Star, 1)
+        };
     }
     if c == 47 {
-        return if d == 61 { (Tok::SlashEq, 2) } else { (Tok::Slash, 1) };
+        return if d == 61 {
+            (Tok::SlashEq, 2)
+        } else {
+            (Tok::Slash, 1)
+        };
     }
     if c == 38 {
-        if d == 38 { return (Tok::AmpAmp, 2); }
-        return if d == 61 { (Tok::AmpEq, 2) } else { (Tok::Amp, 1) };
+        if d == 38 {
+            return (Tok::AmpAmp, 2);
+        }
+        return if d == 61 {
+            (Tok::AmpEq, 2)
+        } else {
+            (Tok::Amp, 1)
+        };
     }
     if c == 124 {
-        if d == 124 { return (Tok::PipePipe, 2); }
-        return if d == 61 { (Tok::PipeEq, 2) } else { (Tok::Pipe, 1) };
+        if d == 124 {
+            return (Tok::PipePipe, 2);
+        }
+        return if d == 61 {
+            (Tok::PipeEq, 2)
+        } else {
+            (Tok::Pipe, 1)
+        };
     }
     if c == 63 {
-        if d == 63 { return (Tok::Coalesce, 2); }
-        return if d == 46 { (Tok::QuestionDot, 2) } else { (Tok::Question, 1) };
+        if d == 63 {
+            return (Tok::Coalesce, 2);
+        }
+        return if d == 46 {
+            (Tok::QuestionDot, 2)
+        } else {
+            (Tok::Question, 1)
+        };
     }
     if c == 37 {
-        return if d == 61 { (Tok::PercentEq, 2) } else { (Tok::Percent, 1) };
+        return if d == 61 {
+            (Tok::PercentEq, 2)
+        } else {
+            (Tok::Percent, 1)
+        };
     }
     if c == 94 {
-        return if d == 61 { (Tok::CaretEq, 2) } else { (Tok::Caret, 1) };
+        return if d == 61 {
+            (Tok::CaretEq, 2)
+        } else {
+            (Tok::Caret, 1)
+        };
     }
-    if c == 35 { return (Tok::Hash, 1); }
-    if c == 126 { return (Tok::Tilde, 1); }
-    if c == 36 { return (Tok::Dollar, 1); }
+    if c == 35 {
+        return (Tok::Hash, 1);
+    }
+    if c == 126 {
+        return (Tok::Tilde, 1);
+    }
+    if c == 36 {
+        return (Tok::Dollar, 1);
+    }
     return (Tok::Unknown, 1);
 }

@@ -1,30 +1,6 @@
 // Going through a tree without knowing every node: `children` gives the nodes
 // right below one, in the order of the source.
-use syntax::ast::{
-    Arg,
-    Block,
-    CasePayload,
-    Condition,
-    Constraint,
-    Contract,
-    Expr,
-    ExprKind,
-    FieldInit,
-    FieldPattern,
-    File,
-    Item,
-    ItemKind,
-    ParamList,
-    Pattern,
-    PatternKind,
-    QuotePart,
-    RecordField,
-    Stmt,
-    StmtKind,
-    Type,
-    TypeKind,
-    VariantPayload,
-};
+use syntax::ast::{Arg, Block, CasePayload, Condition, Constraint, Contract, Expr, ExprKind, FieldInit, FieldPattern, File, Item, ItemKind, ParamList, Pattern, PatternKind, QuotePart, RecordField, Stmt, StmtKind, Type, TypeKind, VariantPayload};
 
 /// A node with an id. Those of parameters, fields and cases stand inside
 /// others and are passed over: their types and values are children of the

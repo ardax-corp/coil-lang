@@ -10,11 +10,20 @@ use env::args;
 use io::file::read_text;
 use io::sync::println;
 use string::format;
-use syntax::ast::{ExprKind, ItemKind};
+use syntax::ast::ExprKind;
+use syntax::ast::ItemKind;
 use syntax::diagnostic::slice;
-use syntax::dump::{expr as expr_text, item as item_text, ty as type_text};
-use syntax::parser::{parse, parse_at, parse_expr, parse_type};
-use syntax::walk::{Node, children, place, roots};
+use syntax::dump::expr as expr_text;
+use syntax::dump::item as item_text;
+use syntax::dump::ty as type_text;
+use syntax::parser::parse;
+use syntax::parser::parse_at;
+use syntax::parser::parse_expr;
+use syntax::parser::parse_type;
+use syntax::walk::Node;
+use syntax::walk::children;
+use syntax::walk::place;
+use syntax::walk::roots;
 use text::Searchable;
 
 class Check {
@@ -29,10 +38,8 @@ class Check {
 impl Check {
     pub static fn new(string file, string source, int ids, bool again) -> Check {
         let seen: Vec<bool> = Vec::new();
-        let i = 0;
-        while i < ids {
+        for i in 0..ids {
             seen.push(false);
-            i += 1;
         }
         return new Check(file, source, seen, again, 0, 0);
     }
@@ -77,7 +84,11 @@ impl Check {
                 }
                 let p = parse_expr(text, a, 0);
                 first = expr_text(e);
-                second = if p.diagnostics.len() > 0 { p.diagnostics[0].message } else { expr_text(p.tree) };
+                second = if p.diagnostics.len() > 0 {
+                    p.diagnostics[0].message
+                } else {
+                    expr_text(p.tree)
+                };
                 if p.tree.start != a || p.tree.end != b {
                     self.fault("another range when read alone", a, b);
                 }
@@ -85,11 +96,16 @@ impl Check {
             Node::Type(t) => {
                 let p = parse_type(text, a, 0);
                 first = type_text(t);
-                second = if p.diagnostics.len() > 0 { p.diagnostics[0].message } else { type_text(p.tree) };
+                second = if p.diagnostics.len() > 0 {
+                    p.diagnostics[0].message
+                } else {
+                    type_text(p.tree)
+                };
             },
             Node::Item(x) => {
                 let p = parse_at(text, a, 0);
-                if p.tree.items.len() == 1 && match x.kind {
+                if p.tree.items.len() == 1 &&
+                   match x.kind {
                     ItemKind::TypeAlias(_) => false,
                     default => !x.public,
                 } {

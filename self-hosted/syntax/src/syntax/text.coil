@@ -42,12 +42,24 @@ fn escape_at(string s, int i) -> (int, int) {
         return (0, 0);
     }
     let c = s[i + 1] as int;
-    if c == 110 { return (10, 2); }
-    if c == 114 { return (13, 2); }
-    if c == 116 { return (9, 2); }
-    if c == 48 { return (0, 2); }
-    if c == 101 { return (27, 2); }
-    if c == 34 || c == 92 { return (c, 2); }
+    if c == 110 {
+        return (10, 2);
+    }
+    if c == 114 {
+        return (13, 2);
+    }
+    if c == 116 {
+        return (9, 2);
+    }
+    if c == 48 {
+        return (0, 2);
+    }
+    if c == 101 {
+        return (27, 2);
+    }
+    if c == 34 || c == 92 {
+        return (c, 2);
+    }
     if c == 120 {
         if i + 3 < n {
             let h = hex_digit(s[i + 2] as int);
@@ -82,7 +94,11 @@ fn hex_digit(int c) -> int {
     if c >= 97 && c <= 102 {
         return c - 87;
     }
-    return if c >= 65 && c <= 70 { c - 55 } else { -1 };
+    return if c >= 65 && c <= 70 {
+        c - 55
+    } else {
+        -1
+    };
 }
 
 fn push_utf8(Vec<byte> out, int code) {
@@ -133,7 +149,13 @@ fn byte_value(string raw) -> Result<int, string> {
         }
         return c;
     }
-    let width = if c < 224 { 2 } else if c < 240 { 3 } else { 4 };
+    let width = if c < 224 {
+        2
+    } else if c < 240 {
+        3
+    } else {
+        4
+    };
     if width < n {
         raise "a byte literal holds one character";
     }
