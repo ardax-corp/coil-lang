@@ -1,0 +1,82 @@
+// CPU: instances of ordinary classes across calls that are not inlined: a
+// fresh one returned and passed, one whose fields a method and a function
+// write, one with a string and a Vec. Their fields go in registers, and
+// what a callee wrote comes back beside its result: no object is made.
+use io::sync::print;
+use string::format;
+
+class Point {
+    pub x: float,
+    pub y: float,
+    pub z: float,
+}
+
+class Rng {
+    seed: int,
+    pub drawn: int,
+}
+
+class Log {
+    pub name: string,
+    pub items: Vec<int>,
+    pub sum: int,
+}
+
+impl Rng {
+    #[inline(never)]
+    pub fn next() -> int {
+        self.seed = (self.seed * 1103515245 + 12345) & 2147483647;
+        self.drawn += 1;
+        return self.seed;
+    }
+}
+
+#[inline(never)]
+fn point(int n) -> Point {
+    return new Point(n as float, 1.0, 0.5);
+}
+
+#[inline(never)]
+fn add(Point a, Point b) -> Point {
+    return new Point(a.x + b.x, a.y + b.y, a.z + b.z);
+}
+
+#[inline(never)]
+fn scale(Point p, float k) {
+    p.x = p.x * k;
+    p.y = p.y * k;
+}
+
+#[inline(never)]
+fn note(Log log, int n) {
+    if n & 1023 == 0 {
+        log.items.push(n);
+    }
+    log.sum += n;
+}
+
+fn main() {
+    let rng = new Rng(42, 0);
+    let at = new Point(0.0, 0.0, 0.0);
+    let log = new Log("run", [1], 0);
+    let i = 0;
+    while i < 3000000 {
+        let n = rng.next() & 255;
+        at = add(at, point(n));
+        scale(at, 0.5);
+        note(log, n);
+        i += 1;
+    }
+    let _ = print(
+        format(
+            "%f %f %f %i %s %i %i\n",
+            at.x,
+            at.y,
+            at.z,
+            rng.drawn,
+            log.name,
+            log.items.len(),
+            log.sum,
+        ),
+    );
+}

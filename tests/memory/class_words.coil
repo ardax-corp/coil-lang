@@ -1,0 +1,378 @@
+// Instances of ordinary classes cross direct calls as their fields when
+// neither side needs the object (`mir/wide_ret.rs`, #3741): read, changed
+// in the callee, handed back, copied, nested, carried by loops. What a
+// program sees is what the objects gave: a callee's write shows in the
+// caller's place and in no copy of it.
+use string::format;
+use tests::assert;
+
+class Vec3 {
+    pub x: float,
+    pub y: float,
+    pub z: float,
+}
+
+class Tagged {
+    pub at: int,
+    pub name: string,
+    pub items: Vec<int>,
+}
+
+class One {
+    pub n: int,
+}
+
+class Outer {
+    pub inner: Tagged,
+    pub k: int,
+}
+
+shared class Cell {
+    pub n: int,
+}
+
+class Boxed<T> {
+    pub v: T,
+    pub all: Vec<T>,
+}
+
+#[inline(never)]
+fn add(Vec3 a, Vec3 b) -> Vec3 {
+    return new Vec3(a.x + b.x, a.y + b.y, a.z + b.z);
+}
+
+#[inline(never)]
+fn scale(Vec3 a, float k) {
+    a.x = a.x * k;
+    a.y = a.y * k;
+    if k > 2.0 {
+        a.z = 0.0;
+    }
+}
+
+#[inline(never)]
+fn scaled(Vec3 a, float k) -> Vec3 {
+    let r = a;
+    r.x = r.x * k;
+    return r;
+}
+
+#[inline(never)]
+fn tagged(int at, string name) -> Tagged {
+    return new Tagged(at, name, [at]);
+}
+
+#[inline(never)]
+fn push_to(Tagged t, int n) -> int {
+    t.items.push(n);
+    t.at += 1;
+    return t.items.len();
+}
+
+#[inline(never)]
+fn rename(Tagged t, string name) {
+    t.name = format("%s/%s", t.name, name);
+}
+
+#[inline(never)]
+fn both(Tagged t, int n) {
+    if n > 1 {
+        rename(t, "both");
+        let _ = push_to(t, n);
+    } else {
+        rename(t, "one");
+    }
+}
+
+#[inline(never)]
+fn show(Tagged t) -> string {
+    return format("%i %s %i %i", t.at, t.name, t.items.len(), t.items[t.items.len() - 1]);
+}
+
+#[inline(never)]
+fn step(One o) -> int {
+    o.n += 1;
+    return o.n * 2;
+}
+
+#[inline(never)]
+fn one(int n) -> One {
+    return new One(n);
+}
+
+#[inline(never)]
+fn maybe(int n) -> Option<Vec3> {
+    if n % 2 == 0 {
+        return Option::None;
+    }
+    return Option::Some(new Vec3(n as float, 1.0, 2.0));
+}
+
+#[inline(never)]
+fn parsed(int n) -> Result<Tagged, string> {
+    if n < 0 {
+        return Result::Err("negative");
+    }
+    return Result::Ok(tagged(n, "ok"));
+}
+
+#[inline(never)]
+fn count_down(Tagged t, int n) -> int {
+    if n == 0 {
+        return t.at;
+    }
+    t.at += n;
+    t.items.push(n);
+    return count_down(t, n - 1);
+}
+
+#[inline(never)]
+fn pass_back(Tagged t) -> Tagged {
+    t.at += 10;
+    return t;
+}
+
+#[inline(never)]
+fn either(bool first, Tagged a, Tagged b) -> Tagged {
+    let r = if first {
+        a
+    } else {
+        b
+    };
+    r.at += 100;
+    return r;
+}
+
+#[inline(never)]
+fn outer(int k) -> Outer {
+    return new Outer(new Tagged(k, "in", [k, k]), k + 1);
+}
+
+#[inline(never)]
+fn into(Outer o, int n) {
+    o.inner.items.push(n);
+    o.inner.at = n;
+    o.k += 1;
+}
+
+#[inline(never)]
+fn swap_inner(Outer o, Tagged t) -> int {
+    o.inner = t;
+    return o.k;
+}
+
+#[inline(never)]
+fn boxed<T>(T v) -> Boxed<T> {
+    let all: Vec<T> = Vec::new();
+    all.push(v);
+    return new Boxed(v, all);
+}
+
+#[inline(never)]
+fn grow<T>(Boxed<T> b, T v) {
+    b.all.push(v);
+    b.v = v;
+}
+
+#[inline(never)]
+fn hit(Cell c) {
+    c.n += 1;
+}
+
+impl Tagged {
+    #[inline(never)]
+    pub fn total(int from) -> int {
+        let sum = from;
+        for i in self.items {
+            sum += i;
+        }
+        return sum;
+    }
+
+    #[inline(never)]
+    pub fn clear_items() {
+        self.items = Vec::new();
+        self.name = "";
+    }
+}
+
+test("a returned instance is read by its fields") {
+    let acc = new Vec3(0.0, 0.0, 0.0);
+    let i = 0;
+    while i < 10 {
+        acc = add(acc, new Vec3(1.0, 2.0, i as float));
+        i += 1;
+    }
+    assert!(acc.x == 10.0);
+    assert!(acc.y == 20.0);
+    assert!(acc.z == 45.0);
+}
+
+test("a callee's write shows in the caller's place only") {
+    let a = new Vec3(1.0, 2.0, 3.0);
+    let b = a;
+    scale(a, 2.0);
+    assert!(a.x == 2.0 && a.y == 4.0 && a.z == 3.0);
+    assert!(b.x == 1.0 && b.y == 2.0 && b.z == 3.0);
+    scale(b, 3.0);
+    assert!(b.x == 3.0 && b.z == 0.0);
+    assert!(a.x == 2.0 && a.z == 3.0);
+    let c = scaled(a, 5.0);
+    assert!(c.x == 10.0 && a.x == 2.0);
+}
+
+test("a heap field written by a callee") {
+    let t = tagged(3, "t");
+    let snap = t;
+    assert!(push_to(t, 7) == 2);
+    assert!(push_to(t, 8) == 3);
+    assert!(show(t) == "5 t 3 8");
+    assert!(show(snap) == "3 t 1 3");
+    both(t, 1);
+    both(t, 9);
+    assert!(show(t) == "6 t/one/both 4 9");
+    assert!(push_to(snap, 1) == 2);
+    assert!(show(snap) == "4 t 2 1");
+    assert!(show(t) == "6 t/one/both 4 9");
+}
+
+test("a field shared with a local") {
+    let t = tagged(1, "a");
+    let items = t.items;
+    let _ = push_to(t, 2);
+    assert!(items.len() == 1);
+    items.push(5);
+    items.push(6);
+    assert!(t.items.len() == 2 && t.items[1] == 2);
+    assert!(items.len() == 3);
+}
+
+test("pushes through calls in a loop") {
+    let t = tagged(0, "loop");
+    let snaps: Vec<Tagged> = Vec::new();
+    let i = 0;
+    while i < 20 {
+        let _ = push_to(t, i);
+        if i % 5 == 0 {
+            snaps.push(t);
+        }
+        i += 1;
+    }
+    assert!(t.items.len() == 21 && t.at == 20);
+    assert!(snaps[0].items.len() == 2 && snaps[1].items.len() == 7);
+    assert!(snaps[3].at == 16);
+}
+
+test("a one-field class") {
+    let o = one(4);
+    assert!(step(o) == 10);
+    assert!(step(o) == 12);
+    assert!(o.n == 6);
+}
+
+test("an instance in an Option or a Result") {
+    let sum = 0.0;
+    let i = 0;
+    while i < 6 {
+        match maybe(i) {
+            Option::Some(v) => {
+                sum += v.x * v.z;
+            },
+            Option::None => {
+                sum += 0.5;
+            },
+        }
+        i += 1;
+    }
+    assert!(sum == 19.5);
+    match parsed(4) {
+        Result::Ok(t) => {
+            let _ = push_to(t, 1);
+            assert!(show(t) == "5 ok 2 1");
+        },
+        Result::Err(_) => {
+            assert!(false);
+        },
+    }
+    match parsed(-1) {
+        Result::Ok(_) => {
+            assert!(false);
+        },
+        Result::Err(e) => {
+            assert!(e == "negative");
+        },
+    }
+}
+
+test("a tail call hands on what it writes") {
+    let t = tagged(0, "tail");
+    assert!(count_down(t, 2000) == 2001000);
+    assert!(t.at == 2001000);
+    assert!(t.items.len() == 2001 && t.items[2000] == 1);
+}
+
+test("a parameter written and handed back") {
+    let t = tagged(1, "back");
+    let r = pass_back(t);
+    assert!(r.at == 11);
+    assert!(t.at == 11);
+    r.at = 5;
+    r.items.push(1);
+    assert!(t.at == 11 && t.items.len() == 1);
+    let u = pass_back(r);
+    assert!(u.at == 15 && u.items.len() == 2);
+}
+
+test("one of two parameters") {
+    let a = tagged(1, "a");
+    let b = tagged(2, "b");
+    let r = either(true, a, b);
+    let s = either(false, a, b);
+    assert!(r.at == 101 && r.name == "a");
+    assert!(s.at == 102 && s.name == "b");
+}
+
+test("an instance held in another") {
+    let o = outer(3);
+    let p = o;
+    into(o, 9);
+    assert!(o.k == 5 && o.inner.at == 9 && o.inner.items.len() == 3);
+    assert!(p.k == 4 && p.inner.at == 3 && p.inner.items.len() == 2);
+    let t = tagged(7, "new");
+    assert!(swap_inner(o, t) == 5);
+    let _ = push_to(t, 1);
+    assert!(o.inner.at == 7 && o.inner.items.len() == 1);
+    assert!(t.at == 8);
+    into(o, 4);
+    assert!(t.items.len() == 2 && o.inner.items.len() == 2);
+}
+
+test("a generic class") {
+    let b = boxed("x");
+    let c = b;
+    grow(b, "y");
+    assert!(b.v == "y" && b.all.len() == 2);
+    assert!(c.v == "x" && c.all.len() == 1);
+    let n = boxed(1);
+    grow(n, 2);
+    grow(n, 3);
+    assert!(n.v == 3 && n.all.len() == 3 && n.all[1] == 2);
+}
+
+test("a shared class stays one object") {
+    let c = new Cell(1);
+    let d = c;
+    hit(c);
+    hit(d);
+    assert!(c.n == 3 && d.n == 3);
+}
+
+test("methods that read and replace fields") {
+    let t = tagged(5, "m");
+    t.items.push(6);
+    assert!(t.total(1) == 12);
+    let old = t;
+    t.clear_items();
+    assert!(t.items.len() == 0 && t.name == "" && t.total(1) == 1);
+    assert!(old.items.len() == 2 && old.name == "m");
+}

@@ -11195,6 +11195,49 @@ impl Compiler {
         Some((class, fields.into_iter().map(|(_, ty)| ty).collect()))
     }
 
+    /// What an instance of `class` needs minded when it is no more than its
+    /// fields' words (`MirFunc::value_objects`): copied by value, `readonly`
+    /// or a view, so no two names see one object change, with no `drop` that
+    /// says when it dies. `made`: the instance's type, whose arguments close
+    /// a generic class's fields.
+    fn hir_value_class(&self, class: &str, made: Option<&Ty>) -> Option<crate::mir::ValueClass> {
+        /// A trait value (or what an open type may be one of), itself or in
+        /// a niche word.
+        fn packs(t: &Ty) -> bool {
+            match t {
+                Ty::Readonly(t) => packs(t),
+                Ty::Existential { .. } | Ty::Var(_) | Ty::Tuple(_) | Ty::Forall { .. } => true,
+                Ty::App(c, args) => matches!(&**c, Ty::Con(n) if matches!(n.as_str(), "Option" | "Result")) && args.iter().any(packs),
+                _ => false,
+            }
+        }
+        let checker = &self.checker;
+        let key = checker.resolve_class_key(class)?;
+        if checker.is_shared_class(&key) || checker.class_has_drop(&key) {
+            return None;
+        }
+        let made = made.map(|t| apply_ty_prune(checker.subst(), t));
+        let args = match made.as_ref().map(crate::typechecking::ty::strip_readonly) {
+            Some(Ty::App(_, args)) => args.as_slice(),
+            _ => &[],
+        };
+        let mut out = crate::mir::ValueClass { borrows: checker.is_view_class(&key), ..Default::default() };
+        for (i, (_, t)) in self.hir_class_fields(class)?.iter().enumerate() {
+            let t = apply_ty_prune(checker.subst(), &close_params(t, args).unwrap_or_else(|| t.clone()));
+            if crate::layout::word_kind(checker, &t) == common::WORD_SCALAR {
+                continue;
+            }
+            let bit = crate::mir::ValueClass::bit(i);
+            if packs(&t) {
+                out.packs |= bit;
+            }
+            if crate::hir::effects::may_drop(checker, &t) {
+                out.drops |= bit;
+            }
+        }
+        Some(out)
+    }
+
     /// The fields of readonly class `name` when a local of it may be split
     /// into field locals and rebuilt at each whole use
     /// (`hir::readonly_sroa`): not generic, no `drop`, 1 to 32 fields of
@@ -14182,11 +14225,17 @@ impl crate::mir::LowerCx for HirLowerCx<'_> {
         self.try_sroa_words(init).ok()
     }
 
-    fn sroa_class(&self, local: u32) -> Option<(u32, u32)> {
-        let checker = &self.c().checker;
+    fn sroa_class(&self, local: u32) -> Option<crate::mir::HirSroaClass> {
+        let c = self.c();
+        let checker = &c.checker;
         let class = self.emit.plan.sroa.get(&local)?;
-        let n = checker.class_fields(class).map_or(0, |f| f.len());
-        Some((checker.class_type_id(class), n as u32))
+        let fields = checker.class_fields(class).unwrap_or_default();
+        Some(crate::mir::HirSroaClass {
+            type_id: checker.class_type_id(class),
+            nfields: fields.len() as u32,
+            field_kinds: fields.iter().map(|(_, t)| crate::layout::word_kind(checker, t)).collect(),
+            value: c.hir_value_class(class, None),
+        })
     }
 
     fn frame_field(&self, id: HirId) -> Option<(u32, u32)> {
@@ -14347,6 +14396,7 @@ impl crate::mir::LowerCx for HirLowerCx<'_> {
             if wide.iter().any(Option::is_some) {
                 out.wide = wide;
             }
+            out.value = c.hir_value_class(&class, Compiler::hir_ty(hir, id));
             out.object = Some((checker.class_type_id(&class), words));
         }
         out

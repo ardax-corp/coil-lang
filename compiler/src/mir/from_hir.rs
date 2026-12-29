@@ -29,7 +29,7 @@ use crate::typechecking::ty::{strip_readonly, vec_element_ty, Ty};
 use crate::codegen::BodyFrame;
 use crate::layout::CallAbi;
 use super::builder::{MirBuilder, MirError};
-use super::func::MirFunc;
+use super::func::{MirFunc, ValueClass};
 use super::inst::{BlockId, LocalId, MirAllocKind, MirBinOp, MirCastKind, MirCmpOp, MirConst, MirGcKind, MirInst, MirLaneShape, Terminator, ValueId};
 use super::ty::MirTy;
 
@@ -719,8 +719,8 @@ impl Lower<'_> {
         cell.get_or_init(|| self.cx.sroa(local)).as_ref()
     }
 
-    /// The class of an `sroa` local: its type id and field count.
-    fn sroa_class(&self, local: u32) -> Option<(u32, u32)> {
+    /// The class of an `sroa` local.
+    fn sroa_class(&self, local: u32) -> Option<HirSroaClass> {
         self.sroa(local)?;
         self.cx.sroa_class(local)
     }
@@ -736,7 +736,7 @@ impl Lower<'_> {
 
     /// What `new` `id` makes.
     fn new_fact(&self, id: HirId) -> &HirNew {
-        static NONE: HirNew = HirNew { object: None, tails: Vec::new(), wide: Vec::new(), arg_niches: Vec::new() };
+        static NONE: HirNew = HirNew { object: None, value: None, tails: Vec::new(), wide: Vec::new(), arg_niches: Vec::new() };
         match self.facts.news.get(id.0 as usize) {
             Some(cell) => cell.get_or_init(|| self.cx.new_object(id)),
             None => &NONE,
@@ -927,9 +927,8 @@ pub trait LowerCx {
     /// A class local kept in frame slots: the type of each field's slot,
     /// from the local's own.
     fn sroa(&self, local: u32) -> Option<Vec<MirTy>>;
-    /// The class of an `sroa` local, for its box where it escapes: the
-    /// type id and field count.
-    fn sroa_class(&self, local: u32) -> Option<(u32, u32)>;
+    /// The class of an `sroa` local, for its box where it escapes.
+    fn sroa_class(&self, local: u32) -> Option<HirSroaClass>;
     /// A field read or written on an `sroa` local: the local and the
     /// field's slot from the local's first.
     fn frame_field(&self, id: HirId) -> Option<(u32, u32)>;
@@ -982,12 +981,26 @@ pub trait LowerCx {
 /// variant's tag and payload arity in declaration order.
 pub type HirHost = (u16, u8, Option<HostVariants>);
 
+/// The class of a local kept in frame slots ([`LowerCx::sroa_class`]).
+#[derive(Clone, Debug, Default)]
+pub struct HirSroaClass {
+    pub type_id: u32,
+    pub nfields: u32,
+    /// Each field's word kind by its declared type (`common::WORD_*`).
+    pub field_kinds: Vec<u8>,
+    /// As [`HirNew::value`].
+    pub value: Option<ValueClass>,
+}
+
 /// What a `new C(..)` makes on the heap ([`LowerCx::new_object`]).
 #[derive(Clone, Debug, Default)]
 pub struct HirNew {
     /// The class's type id and its fields' word types, when every field
     /// holds the word its type names.
     pub object: Option<(u32, Vec<MirTy>)>,
+    /// The class is no more than its fields' words
+    /// ([`super::MirFunc::value_objects`]).
+    pub value: Option<ValueClass>,
     /// Each field's tail slot when the class has flat two-word fields
     /// (`Checker::class_flat_tails`): its second word.
     pub tails: Vec<Option<u32>>,
@@ -3676,11 +3689,15 @@ impl Lower<'_> {
             return Ok(Val::V(obj));
         }
         // A readonly class pair: an instance of the class (#1562).
+        // Both fields are numbers (`crate::layout::readonly_pair_class`), so
+        // the object says so and its stores count nothing (#3752).
         if let Some(type_id) = self.cx.pair_class(ty) {
-            let obj = self.b.ins_alloc(MirAllocKind::Object { type_id, nfields: 2 }, Vec::new()).map_err(mir)?;
+            let kinds = common::pack_word_kinds([common::WORD_SCALAR; 2]);
+            self.b.mark_value_object(type_id, ValueClass::default());
+            let obj = self.b.ins_alloc_kinds(MirAllocKind::Object { type_id, nfields: 2 }, Vec::new(), kinds).map_err(mir)?;
             let obj = self.b.ins_gc_barrier(MirGcKind::Safepoint, obj).map_err(mir)?;
-            self.b.ins_heap_field_store(obj, lo, 0).map_err(mir)?;
-            self.b.ins_heap_field_store(obj, hi, 1).map_err(mir)?;
+            self.b.ins_field_store(obj, lo, 0, true).map_err(mir)?;
+            self.b.ins_field_store(obj, hi, 1, true).map_err(mir)?;
             return Ok(Val::V(obj));
         }
         // The same words boxed before, where that box dominates and in the
@@ -5813,7 +5830,7 @@ impl Lower<'_> {
         for &local in locals {
             // A frame-slot class local: an object of its class, each slot
             // stored to its field.
-            if let (Some(tys), Some((type_id, nfields))) = (self.sroa(local), self.sroa_class(local)) {
+            if let (Some(tys), Some(HirSroaClass { type_id, nfields, field_kinds, value })) = (self.sroa(local), self.sroa_class(local)) {
                 if tys.len() != nfields as usize {
                     return Err("boxed class local".into());
                 }
@@ -5827,18 +5844,28 @@ impl Lower<'_> {
                     }
                     words.push(self.b.use_local(slot, ty).map_err(mir)?);
                 }
-                // A slot's own kind from its frame word's type (the class
-                // row's kinds cover the rest; an `i64` may be a heap word
+                // A slot's own kind from its field's type, or, where that
+                // leaves it unknown (a field open in a class parameter),
+                // from its frame word's type (an `i64` may be a heap word
                 // moved into an int).
-                let kinds = common::pack_word_kinds(tys.iter().map(|&t| match t {
-                    MirTy::HeapRef | MirTy::NicheOpt | MirTy::NicheRes => common::WORD_POINTER,
-                    MirTy::F64 | MirTy::Bool => common::WORD_SCALAR,
-                    _ => common::WORD_UNKNOWN,
-                }));
+                let slot_kinds: Vec<u8> = tys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &t)| match (field_kinds.get(i), t) {
+                        (_, MirTy::HeapRef | MirTy::NicheOpt | MirTy::NicheRes) => common::WORD_POINTER,
+                        (_, MirTy::F64 | MirTy::Bool) => common::WORD_SCALAR,
+                        (Some(&common::WORD_SCALAR), _) => common::WORD_SCALAR,
+                        _ => common::WORD_UNKNOWN,
+                    })
+                    .collect();
+                if let Some(class) = value {
+                    self.b.mark_value_object(type_id, class);
+                }
+                let kinds = common::pack_word_kinds(slot_kinds.iter().copied());
                 let obj = self.b.ins_alloc_kinds(MirAllocKind::Object { type_id, nfields }, Vec::new(), kinds).map_err(mir)?;
                 let obj = self.b.ins_gc_barrier(MirGcKind::Safepoint, obj).map_err(mir)?;
                 for (i, v) in words.into_iter().enumerate() {
-                    self.b.ins_heap_field_store(obj, v, i as u32).map_err(mir)?;
+                    self.b.ins_field_store(obj, v, i as u32, slot_kinds[i] == common::WORD_SCALAR).map_err(mir)?;
                 }
                 let slot = self.temp();
                 self.b.def_local(slot, obj).map_err(mir)?;
@@ -8499,6 +8526,9 @@ impl Lower<'_> {
                     *k = leaf;
                 }
             }
+        }
+        if let Some(class) = self.new_fact(id).value {
+            self.b.mark_value_object(type_id, class);
         }
         let kinds = common::pack_word_kinds(slot_kinds);
         let nfields = words.len() as u32;

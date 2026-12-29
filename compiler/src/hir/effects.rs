@@ -133,6 +133,7 @@ mod early_free;
 #[path = "region.rs"]
 mod region;
 pub use early_free::Slots;
+pub(crate) use early_free::may_drop;
 #[path = "cow.rs"]
 pub mod cow;
 

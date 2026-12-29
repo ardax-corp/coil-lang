@@ -1382,7 +1382,7 @@ fn main() {
 }
 
 /// Compiles the project and checks `main` builds no view: `new` of the
-/// map is the one object, and the calls left are at most its two
+/// map is the one object, if it stays one, and the calls left are at most its two
 /// `Vec::new()` and `find`, whose loop keeps its call.
 fn assert_entry_chain_dissolves(name: &str, files: &[(&str, &str)]) {
     let (root, entry) = build_project(name, &manifest_src_and_stdlib(), files, "src/main.coil");
@@ -1403,7 +1403,7 @@ fn assert_entry_chain_dissolves(name: &str, files: &[(&str, &str)]) {
             .filter(|i| matches!(i, MirInst::Alloc { kind: MirAllocKind::Object { .. }, .. }))
             .count();
         let calls = compiled.insts("main").filter(|i| matches!(i, MirInst::Call { .. })).count();
-        assert_eq!(makes, 1, "`main` builds the view");
+        assert!(makes <= 1, "`main` builds the view");
         assert!(calls <= 3, "`main` keeps view method calls: {calls}");
         let _ = run_compiled(compiled, &pipeline);
     });
