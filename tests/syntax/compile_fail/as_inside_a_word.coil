@@ -1,0 +1,7 @@
+// @expected E0001 — `as` is a word of its own: `assert` is no cast to `sert` (#3778).
+class sert {}
+
+fn main() {
+    let n = 41;
+    let m = n assert;
+}

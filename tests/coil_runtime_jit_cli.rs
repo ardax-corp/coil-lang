@@ -86,6 +86,23 @@ fn a_panic_under_g0_has_no_locations() {
     assert!(stderr(&g1).contains("  in outer at app.coil:9:11"), "{}", stderr(&g1));
 }
 
+/// Locations are relative to the working directory when the file's path
+/// goes through a link and the directory's does not, as in macOS's
+/// temporary directory (#3773).
+#[cfg(unix)]
+#[test]
+fn locations_are_relative_through_a_link() {
+    let text = "fn get(Vec<int> v, int i) -> int {\n    return v[i];\n}\n\nfn main() {\n    let v: Vec<int> = [1];\n    let _ = get(v, 7);\n}\n";
+    let (dir, _) = source("linked", text);
+    let real = dir.join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::rename(dir.join("app.coil"), real.join("app.coil")).unwrap();
+    std::os::unix::fs::symlink(&real, dir.join("link")).unwrap();
+    let out = roots(coil().arg(dir.join("link/app.coil"))).current_dir(&real).output().expect("run coil");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(stderr(&out).starts_with("panic: index out of bounds at app.coil:2:11"), "{}", stderr(&out));
+}
+
 /// A panic is reported as the packaged executable reports it, with the
 /// frames, and the status is 1.
 #[test]

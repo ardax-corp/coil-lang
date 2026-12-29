@@ -41,6 +41,11 @@ extern "geo" {
     fn counter() -> ptr<int32>;
     fn item_sum(readonly Item it) -> int;
     fn origin() -> ptr<Point>;
+    // The same functions with other wasm types: `int` where C has 32 bits.
+    #[symbol("twice")]
+    fn twice_wide(int x) -> int;
+    #[symbol("counter")]
+    fn counter_address() -> int;
 }
 
 fn triple(int x) -> int {
@@ -85,4 +90,6 @@ fn main() {
     let _ = println(
         format("pointers = %i %i %i", counter().read(), origin().read().x, origin().read().y),
     );
+    let known = counter_address() > 0;
+    let _ = println(format("declared twice = %i %i %v", twice_wide(-21), twice(-4), known));
 }

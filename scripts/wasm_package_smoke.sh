@@ -122,7 +122,7 @@ else
   export COIL_TARGETS_DIR=$PWD/kit
   c=(--allow-libc --allow-dload geo --link-static geo=libgeo.a)
   if package c_calls.wasm "$root/scripts/wasm/c_calls.coil" "${c[@]}"; then
-    told "C calls" "$(node_run c_calls.wasm 2>&1)" $'abs = 5\nstrlen = 5\nprintf 7 seven 7.25\ntwice = 42\nadd = 11 22\nwrap = 3.0\napply = 27 41\neach = 60\nwith_text = 8\nhalve = 2.0\nitem = 15\npointers = 8 30 5'
+    told "C calls" "$(node_run c_calls.wasm 2>&1)" $'abs = 5\nstrlen = 5\nprintf 7 seven 7.25\ntwice = 42\nadd = 11 22\nwrap = 3.0\napply = 27 41\neach = 60\nwith_text = 8\nhalve = 2.0\nitem = 15\npointers = 8 30 5\ndeclared twice = -42 -8 true'
   fi
   if package c_waits.wasm "$root/scripts/wasm/c_waits.coil" "${c[@]}"; then
     told "a wait in a callback" "$(node_run c_waits.wasm 2>&1)" 12

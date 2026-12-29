@@ -255,6 +255,18 @@ impl Default for Pipeline {
     }
 }
 
+/// `file` relative to `dir` when under it, also when one of the two goes
+/// through a link (macOS: `/var` is `/private/var`); else as is.
+fn relative_to(file: &Path, dir: &Path) -> PathBuf {
+    if let Ok(rel) = file.strip_prefix(dir) {
+        return rel.to_path_buf();
+    }
+    match (file.canonicalize(), dir.canonicalize()) {
+        (Ok(f), Ok(d)) => f.strip_prefix(&d).map_or_else(|_| file.to_path_buf(), Path::to_path_buf),
+        _ => file.to_path_buf(),
+    }
+}
+
 impl Pipeline {
     /// Keep each file's parse across typechecks and reuse it while the file's
     /// text is unchanged (an editor checks the same files on every edit).
@@ -1819,10 +1831,7 @@ impl Pipeline {
             .iter()
             .any(|m| *m.kind() == reporting::MessageKind::ERROR);
 
-        let rel = file
-            .strip_prefix(&self.project_root)
-            .unwrap_or(&file)
-            .to_path_buf();
+        let rel = relative_to(&file, &self.project_root);
         let _ = self.compiler_lazy_mut();
         self.compiler
             .get_mut()
