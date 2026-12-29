@@ -892,8 +892,9 @@ class Checker {
     pub lost: bool,
     /// Each instance, with the start and end of its `impl` and the module.
     pub made: Vec<(int, int, int, int)>,
-    /// The calls of generic functions in the function being checked.
-    pub bounded: Vec<Expr>,
+    /// The calls of generic functions in the function being checked, each with
+    /// the function.
+    pub bounded: Vec<(Expr, int)>,
     /// The path of the module.
     pub path: string,
 }
@@ -1939,9 +1940,9 @@ impl Checker {
         if self.lost {
             return;
         }
-        for e in self.bounded {
+        for (e, at) in self.bounded {
             let given = self.given.get(e.id).unwrap_or(Vec::new());
-            for b in self.functions[self.callee_of[e.id]].bounds {
+            for b in self.functions[at].bounds {
                 let ty = self.types.resolve(given[b.param]);
                 let known = match ty {
                     Ty::Int => true,
@@ -4375,7 +4376,7 @@ impl Checker {
             }
             returns = with(returns, given);
             self.given.insert(e.id, given);
-            self.bounded.push(e);
+            self.bounded.push((e, at));
             self.calls.push(e.id);
         }
         let i = 0;
