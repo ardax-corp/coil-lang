@@ -1,0 +1,44 @@
+// A graph of `shared class` objects that lives on while other objects come and
+// go: no collection may walk it once nothing in it lost an owner (#3728).
+use io::sync::println;
+use string::format;
+use env::args;
+use conv::parse_int;
+
+shared class Node {
+    pub id: int,
+    pub next: Option<Node>,
+}
+
+class Tmp {
+    pub a: int,
+    pub b: int,
+}
+
+fn main() {
+    let argv = args().unwrap_or(Vec::new());
+    let n = parse_int(argv[argv.len() - 1]).unwrap_or(1000000);
+    let nodes: Vec<Node> = Vec::new();
+    let i = 0;
+    while i < 200000 {
+        nodes.push(new Node(i, Option::None));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 199999 {
+        nodes[i].next = Option::Some(nodes[i + 1]);
+        i = i + 1;
+    }
+    let t = 0;
+    let keep: Vec<Tmp> = Vec::new();
+    i = 0;
+    while i < n {
+        let x = new Tmp(i, i + 1);
+        if i % 2 == 0 {
+            keep.push(x);
+        }
+        t = t + x.b - x.a;
+        i = i + 1;
+    }
+    let _ = println(format("%i %i %i", t, keep.len(), nodes.len()));
+}
