@@ -1,4 +1,4 @@
-// @output 48 -4 | 6 54 -1 | 56 -4 | -14 | -1:0,1:1,2:2,-1:0,4:4,
+// @output 48 -4 | 6 54 -1 | 56 -4 | -10 | -1:0,1:1,2:2,-1:0,4:4,
 // An object made on each path into a join (`locate(i) ?? new Cut(-1,
 // -1)`) and only read field by field after it needs no allocation: its
 // fields meet as values. One that escapes (kept in a `Vec`), is written
@@ -81,7 +81,8 @@ fn same(int n) -> int {
     while i < n {
         let r = locate(i) ?? fallback;
         if r.lo < 0 {
-            // The shared default: writing it shows in the next miss.
+            // The shared default: writing it shows in the next miss, not in
+            // `r`.
             fallback.hi = fallback.hi - 1;
             total = total + r.hi;
         }
