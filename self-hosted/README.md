@@ -1,0 +1,6 @@
+# Coil in Coil
+
+The parts of the toolchain that are written in Coil, on the branch
+`feature/self-hosted`. Each directory is a package of its own.
+
+- [`syntax`](syntax): lexer, parser, syntax tree and error text.
