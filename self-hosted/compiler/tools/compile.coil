@@ -58,12 +58,13 @@ fn main() {
             if f.module == 0 && f.code.is_ok() {
                 own = true;
             }
+            if let Option::Some(tree) = f.tree {
+                hir.push(body_text(tree));
+            }
             match f.code {
-                Result::Ok(c) => {
-                    hir.push(body_text(c.hir));
-                },
+                Result::Ok(_) => (),
                 Result::Err(why) => {
-                    if f.module == 0 {
+                    if f.module == 0 && f.tree.is_none() {
                         no.push(f.name + ": " + why);
                     }
                 },
