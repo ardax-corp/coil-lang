@@ -1,0 +1,281 @@
+// The modules of a program: its file and every file those name with `use`.
+use collections::map::HashMap;
+use syntax::ast::Expr;
+use syntax::ast::ExprKind;
+use syntax::ast::File;
+use syntax::ast::ItemKind;
+use syntax::diagnostic::Diagnostic;
+use syntax::parser::parse_at;
+use text::Joined;
+use syntax::walk::{Node, children, roots};
+
+class Module {
+    /// `a::b`, and `""` for the program's file.
+    pub path: string,
+    pub source: string,
+    pub tree: File,
+    pub imports: Vec<Import>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// A name a `use` brings in.
+class Import {
+    pub name: string,
+    /// The module it stands in, by number, or -1 when there is no such file:
+    /// it may be a module of the compiler.
+    pub module: int,
+    pub item: string,
+    /// `pub use`
+    pub public: bool,
+    /// As written: `a::b::item`.
+    pub path: string,
+    /// Whether it names a module of the compiler, like `io::sync`.
+    pub builtin: bool,
+    /// Where the `use` is.
+    pub start: int,
+    pub end: int,
+}
+
+/// The modules the compiler itself has.
+static let BUILTIN: Vec<string> = [
+    "clock",
+    "core",
+    "entropy",
+    "env",
+    "ffi",
+    "gc",
+    "io",
+    "key_index",
+    "macro",
+    "mem",
+    "prelude",
+    "process",
+    "signal",
+    "simd",
+    "string",
+    "symbol",
+    "target",
+    "task",
+    "thread",
+    "types",
+];
+
+fn is_builtin(string name) -> bool {
+    for m in BUILTIN {
+        if m == name {
+            return true;
+        }
+    }
+    return false;
+}
+
+class Program {
+    /// The program's file is the first.
+    pub modules: Vec<Module>,
+    /// One past the last node id: no two files share one.
+    pub next_id: int,
+}
+
+/// How far `find_cycles` is with a module.
+const FRESH: int = 0;
+
+const OPEN: int = 1;
+
+const DONE: int = 2;
+
+/// Reads `source` and what it needs. `find` gives the text of the module at a
+/// path like `a/b`, if there is one.
+fn load(string source, string -> Option<string> find) -> Program {
+    let l = new Loader(Vec::new(), 0, HashMap::new());
+    l.add("", source);
+    let i = 0;
+    while i < l.modules.len() {
+        for item in l.modules[i].tree.items {
+            if let ItemKind::Use(u) = item.kind {
+                for n in u.names {
+                    let path: Vec<string> = [];
+                    for p in u.prefix {
+                        path.push(p.text);
+                    }
+                    for p in n.path.segments {
+                        path.push(p.text);
+                    }
+                    let name = n.path.leaf().text;
+                    if let Option::Some(r) = n.rename {
+                        name = r.text;
+                    }
+                    // `a::b::c` is `c` of the file `a/b/c`, else of `a/b`.
+                    let item_name = path[path.len() - 1];
+                    let whole = path.join("::");
+                    let own = is_builtin(path[0]);
+                    let at = l.module(path, find);
+                    if at < 0 {
+                        path.pop();
+                        at = l.module(path, find);
+                    }
+                    l.modules[i]
+                        .imports
+                        .push(
+                            new Import(
+                                name,
+                                at,
+                                item_name,
+                                item.public,
+                                whole,
+                                own,
+                                item.start,
+                                item.end,
+                            ),
+                        );
+                }
+            }
+        }
+        i += 1;
+    }
+    let state: Vec<int> = [];
+    for m in l.modules {
+        state.push(FRESH);
+    }
+    find_cycles(l.modules, 0, state, []);
+    return new Program(l.modules, l.next_id);
+}
+
+/// Reports each import in `modules[at]` and below it that leads back to a
+/// module of `path`, the ones that led here.
+fn find_cycles(Vec<Module> modules, int at, Vec<int> state, Vec<int> path) {
+    state[at] = OPEN;
+    path.push(at);
+    for x in modules[at].imports {
+        let to = x.module;
+        if to < 0 || state[to] == DONE {
+            continue;
+        }
+        if state[to] == FRESH {
+            find_cycles(modules, to, state, path);
+        } else if to == at {
+            let name = modules[at].path;
+            let d = Diagnostic::error(
+                "E0154",
+                "module `" + name + "` imports itself",
+                x.start,
+                x.end,
+            );
+            d.help = Option::Some(
+                "the items `" + name +
+                "` declares are in scope in it without a `use`; remove this import",
+            );
+            modules[at].diagnostics.push(d);
+        } else {
+            modules[to].diagnostics.push(cycle(modules, path, to));
+        }
+    }
+    path.pop();
+    state[at] = DONE;
+}
+
+/// The mistake of the cycle that starts at `first` and is the rest of `path`.
+fn cycle(Vec<Module> modules, Vec<int> path, int first) -> Diagnostic {
+    let i = 0;
+    while path[i] != first {
+        i += 1;
+    }
+    let second = path[i + 1];
+    let names: Vec<string> = [];
+    while i < path.len() {
+        names.push(modules[path[i]].path);
+        i += 1;
+    }
+    names.push(modules[first].path);
+    let start = 0;
+    let end = 0;
+    for x in modules[first].imports {
+        if x.module == second && end == 0 {
+            start = x.start;
+            end = x.end;
+        }
+    }
+    let d = Diagnostic::error("E0154", "import cycle: `" + names.join(" -> ") + "`", start, end);
+    d.help = Option::Some(
+        "`" + names[0] + "` imports `" + names[1] + "`, and the imports lead back to it: a module is checked after the modules it imports, so modules cannot import each other, directly or through others; move what they share into a module of its own that each of them imports",
+    );
+    return d;
+}
+
+class Loader {
+    pub modules: Vec<Module>,
+    pub next_id: int,
+    /// The number of each module by path, -1 for one that is not there.
+    pub known: HashMap<string, int>,
+}
+
+impl Loader {
+    pub fn add(string path, string source) -> int {
+        let parsed = parse_at(source, 0, self.next_id);
+        self.next_id = parsed.next_id;
+        self.modules.push(new Module(path, source, parsed.tree, Vec::new(), parsed.diagnostics));
+        self.known.insert(path, self.modules.len() - 1);
+        return self.modules.len() - 1;
+    }
+
+    pub fn module(Vec<string> path, string -> Option<string> find) -> int {
+        if path.len() == 0 {
+            return -1;
+        }
+        let name = path.join("::");
+        if let Option::Some(at) = self.known.get(name) {
+            return at;
+        }
+        if let Option::Some(text) = find(path.join("/")) {
+            return self.add(name, text);
+        }
+        self.known.insert(name, -1);
+        return -1;
+    }
+}
+
+/// The names that an assignment, `++` or `--` anywhere in the program writes
+/// through, whatever they stand for there.
+fn written(Vec<Module> modules) -> HashMap<string, bool> {
+    let out: HashMap<string, bool> = HashMap::new();
+    for m in modules {
+        let work = roots(m.tree);
+        while work.len() > 0 {
+            let n = work[work.len() - 1];
+            work.pop();
+            if let Node::Expr(e) = n {
+                match e.kind {
+                    ExprKind::Assign(target, _, _) => base(target, out),
+                    ExprKind::Adjust(a) => base(a.target, out),
+                    default => (),
+                }
+            }
+            for c in children(n) {
+                work.push(c);
+            }
+        }
+        for i in m.imports {
+            if out.contains(i.name) {
+                out.insert(i.item, true);
+            }
+        }
+    }
+    return out;
+}
+
+fn base(Expr e, HashMap<string, bool> out) {
+    match e.kind {
+        ExprKind::Name(n) => {
+            out.insert(n, true);
+        },
+        ExprKind::Path(p) => {
+            out.insert(p.leaf().text, true);
+        },
+        ExprKind::Group(x) => base(x, out),
+        ExprKind::Field(x, name) => {
+            out.insert(name.text, true);
+            base(x, out);
+        },
+        ExprKind::Index(x, _) => base(x, out),
+        default => (),
+    }
+}

@@ -1,6 +1,14 @@
-// What the checker knows of a condition: whether a loop can end.
+// What is known when a program is compiled: whether a loop can end, and the
+// values of constants.
 use collections::map::HashMap;
-use syntax::ast::{BinaryOp, Expr, ExprKind, UnaryOp};
+use compiler::types::Ty;
+use conv::parse_float;
+use syntax::ast::BinaryOp;
+use syntax::ast::Expr;
+use syntax::ast::ExprKind;
+use syntax::ast::UnaryOp;
+use syntax::text::unescape;
+use text::Searchable;
 
 /// `e` without parentheses around it.
 fn peel(Expr e) -> Expr {
@@ -14,6 +22,9 @@ fn peel(Expr e) -> Expr {
 enum Known {
     Bool(bool),
     Int(int),
+    Float(float),
+    /// Its text, without escapes.
+    Str(string),
 }
 
 /// The value of `e`, if it is made of literals and constants. `known` has the
@@ -23,12 +34,19 @@ fn eval(Expr e, HashMap<int, Known> known, Vec<int> local_of) -> Option<Known> {
     return match peel(e).kind {
         ExprKind::Bool(v) => Option::Some(Known::Bool(v)),
         ExprKind::Int(v) => Option::Some(Known::Int(v)),
-        ExprKind::Name(_) => known.get(local_of[peel(e).id]),
+        ExprKind::Name(_) => match known.get(local_of[peel(e).id]) {
+            Option::Some(v) => match v {
+                Known::Bool(_) => Option::Some(v),
+                Known::Int(_) => Option::Some(v),
+                default => Option::None,
+            },
+            Option::None => Option::None,
+        },
         ExprKind::Unary(op, x) => if op == UnaryOp::Not {
             match eval(x, known, local_of) {
                 Option::Some(v) => match v {
                     Known::Bool(b) => Option::Some(Known::Bool(!b)),
-                    Known::Int(_) => Option::None,
+                    default => Option::None,
                 },
                 Option::None => Option::None,
             }
@@ -66,7 +84,7 @@ fn both(BinaryOp op, Known a, Known b) -> Option<Known> {
                 BinaryOp::Or => Option::Some(Known::Bool(x || y)),
                 default => Option::None,
             },
-            Known::Int(_) => Option::None,
+            default => Option::None,
         },
         Known::Int(x) => match b {
             Known::Int(y) => match op {
@@ -76,7 +94,131 @@ fn both(BinaryOp op, Known a, Known b) -> Option<Known> {
                 BinaryOp::Ge => Option::Some(Known::Bool(x >= y)),
                 default => Option::None,
             },
-            Known::Bool(_) => Option::None,
+            default => Option::None,
         },
+        default => Option::None,
     };
+}
+
+/// The value of the initializer `e`; none when it is computed when the program
+/// starts, or cannot be. `types` are those of the expressions.
+fn value(Expr e, HashMap<int, Known> known, Vec<int> local_of, Vec<Ty> types) -> Option<Known> {
+    let x = peel(e);
+    let ty = types[x.id];
+    return match x.kind {
+        ExprKind::Bool(v) => Option::Some(Known::Bool(v)),
+        ExprKind::Int(v) => Option::Some(Known::Int(v)),
+        ExprKind::Byte(v) => Option::Some(Known::Int(v)),
+        ExprKind::Float(text) => match parse_float(text.replace_all("_", "")) {
+            Result::Ok(v) => Option::Some(Known::Float(v)),
+            Result::Err(_) => Option::None,
+        },
+        ExprKind::Str(raw) => {
+            let text = unescape(raw);
+            Option::Some(
+                if ty == Ty::Byte {
+                    Known::Int(text[0] as int)
+                } else {
+                    Known::Str(text)
+                },
+            )
+        },
+        ExprKind::Name(_) => known.get(local_of[x.id]),
+        ExprKind::Unary(op, y) => {
+            let v = value(y, known, local_of, types)?;
+            negated(op, v)
+        },
+        ExprKind::Binary(op, l, r) => {
+            let a = value(l, known, local_of, types)?;
+            let b = value(r, known, local_of, types)?;
+            if ty == Ty::Byte {
+                // It wraps.
+                return Option::None;
+            }
+            computed(op, a, b)
+        },
+        default => Option::None,
+    };
+}
+
+fn negated(UnaryOp op, Known v) -> Option<Known> {
+    if op == UnaryOp::Neg {
+        return match v {
+            Known::Int(n) => if n == -n {
+                Option::None
+            } else {
+                Option::Some(Known::Int(-n))
+            },
+            Known::Float(x) => Option::Some(Known::Float(-x)),
+            default => Option::None,
+        };
+    }
+    if op == UnaryOp::Not {
+        if let Known::Bool(b) = v {
+            return Option::Some(Known::Bool(!b));
+        }
+    }
+    return Option::None;
+}
+
+/// Sums and products of ints are left to the program when they may not fit.
+fn computed(BinaryOp op, Known a, Known b) -> Option<Known> {
+    return match a {
+        Known::Int(x) => match b {
+            Known::Int(y) => match op {
+                BinaryOp::Add => if small(x) && small(y) {
+                    Option::Some(Known::Int(x + y))
+                } else {
+                    Option::None
+                },
+                BinaryOp::Sub => if small(x) && small(y) {
+                    Option::Some(Known::Int(x - y))
+                } else {
+                    Option::None
+                },
+                BinaryOp::Mul => if tiny(x) && tiny(y) {
+                    Option::Some(Known::Int(x * y))
+                } else {
+                    Option::None
+                },
+                BinaryOp::Shl => if x >= 0 && tiny(x) && y >= 0 && y < 31 {
+                    Option::Some(Known::Int(x << y))
+                } else {
+                    Option::None
+                },
+                BinaryOp::BitAnd => Option::Some(Known::Int(x & y)),
+                BinaryOp::BitOr => Option::Some(Known::Int(x | y)),
+                BinaryOp::BitXor => Option::Some(Known::Int(x ^ y)),
+                default => both(op, a, b),
+            },
+            default => Option::None,
+        },
+        Known::Float(x) => match b {
+            Known::Float(y) => match op {
+                BinaryOp::Add => Option::Some(Known::Float(x + y)),
+                BinaryOp::Sub => Option::Some(Known::Float(x - y)),
+                BinaryOp::Mul => Option::Some(Known::Float(x * y)),
+                BinaryOp::Div => Option::Some(Known::Float(x / y)),
+                default => Option::None,
+            },
+            default => Option::None,
+        },
+        Known::Str(x) => match b {
+            Known::Str(y) => if op == BinaryOp::Add {
+                Option::Some(Known::Str(x + y))
+            } else {
+                Option::None
+            },
+            default => Option::None,
+        },
+        Known::Bool(_) => both(op, a, b),
+    };
+}
+
+fn small(int n) -> bool {
+    return n < 1 << 61 && n > -(1 << 61);
+}
+
+fn tiny(int n) -> bool {
+    return n < 1 << 31 && n > -(1 << 31);
 }

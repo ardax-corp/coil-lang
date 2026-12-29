@@ -17,19 +17,22 @@ use compiler::types::niche;
 use compiler::types::ty_text;
 use text::{Joined, Searchable, Text};
 
-/// `names` are the program's functions, by number.
-fn body_text(Body body, Vec<string> names) -> string {
-    let p = new Printer(body, names, Vec::new());
+fn body_text(Body body) -> string {
+    let p = new Printer(body, Vec::new());
     let params: Vec<string> = [];
     let i = 0;
     while i < body.params {
         params.push(p.local(i) + ": " + ty_text(body.locals[i].ty));
         i += 1;
     }
+    let head = match body.test {
+        Option::Some(name) => "Test test " + quoted(name),
+        Option::None => "Function " + body.name,
+    };
     p
         .lines
         .push(
-            "Function " + body.name + "(" + params.join(", ") + ") -> " + ty_text(body.returns) +
+            head + "(" + params.join(", ") + ") -> " + ty_text(body.returns) +
             p.layout(body.returns),
         );
     p.node(body.root, "  ");
@@ -38,7 +41,6 @@ fn body_text(Body body, Vec<string> names) -> string {
 
 class Printer {
     pub body: Body,
-    pub names: Vec<string>,
     pub lines: Vec<string>,
 }
 
@@ -128,9 +130,10 @@ impl Printer {
                 below = [x];
                 "cast"
             },
-            Kind::Call(f, args) => {
+            Kind::Global(name, _) => "global " + name,
+            Kind::Call(_, name, args) => {
                 below = args;
-                "call " + self.names[f]
+                "call " + name
             },
             Kind::Len(x) => {
                 below = [x];
