@@ -1,6 +1,9 @@
 // From HIR to MIR. The result is what the Rust compiler gives before its
 // passes, without the shortcuts that one takes on the way (a shift for a
 // division by a power of two, one compare for a range test).
+use collections::map::HashMap;
+use compiler::counts::Mixed;
+use compiler::counts::count;
 use compiler::hir::Arm;
 use compiler::hir::Bin;
 use compiler::hir::Body;
@@ -11,16 +14,20 @@ use compiler::hir::Un;
 use compiler::hir::may_trap;
 use compiler::ssa::Ssa;
 use compiler::tidy::holds;
-use compiler::tidy::tidy;
+use compiler::tidy::numbered;
+use compiler::tidy::settled;
 use compiler::types::EnumDef;
 use compiler::types::Ty as Type;
 use compiler::types::cases;
+use compiler::types::Niche;
 use compiler::types::is_pair;
+use compiler::types::niche;
 use compiler::types::numbers;
 use mir::func::Layout;
 use mir::func::Func;
 use mir::func::Loc;
 use mir::func::LocOf;
+use mir::host::host_id;
 use mir::inst::BinOp;
 use mir::inst::CastKind;
 use mir::inst::CmpOp;
@@ -30,11 +37,20 @@ use mir::inst::PhiArg;
 use mir::inst::Term;
 use mir::inst::Ty;
 use mir::inst::UnaryOp;
+use mir::inst::is_heap_word;
 
 /// The function `body` in MIR. `labels` are the entry labels of the program's
 /// functions, by number, and `cycle` the numbers of the cycles they are in;
-/// `own` is this function's number and `file` that of the source file.
-fn lower(Body body, int own, Vec<int> labels, Vec<int> cycle, int file) -> Func {
+/// `own` is this function's number, `file` that of the source file and
+/// `strings` has the numbers of the program's string literals.
+fn lower(
+    Body body,
+    int own,
+    Vec<int> labels,
+    Vec<int> cycle,
+    int file,
+    HashMap<string, int> strings,
+) -> Func {
     let l = new Lower(
         body,
         own,
@@ -44,13 +60,18 @@ fn lower(Body body, int own, Vec<int> labels, Vec<int> cycle, int file) -> Func 
         file,
         Ssa::begin(body.name),
         Vec::new(),
+        strings,
+        HashMap::new(),
     );
     let i = 0;
     while i < body.params {
         let ty = body.locals[i].ty;
-        l.ssa.write(i, l.ssa.param(word(ty, body.enums)));
+        let v = l.ssa.param(word(ty, body.enums));
+        l.ssa.write(i, v);
         if is_pair(ty, body.enums) {
-            l.ssa.write(second(i), l.ssa.param(Ty::I64));
+            let tag = l.ssa.param(Ty::I64);
+            l.ssa.write(second(i), tag);
+            l.mixed(ty, v, tag);
         }
         i += 1;
     }
@@ -58,6 +79,8 @@ fn lower(Body body, int own, Vec<int> labels, Vec<int> cycle, int file) -> Func 
     if is_pair(body.returns, body.enums) {
         l.ssa.func.ret_hi = Option::Some(Ty::I64);
         l.ssa.func.layout = Layout::TwoSlot;
+    } else if niche(body.returns) != Niche::No {
+        l.ssa.func.layout = Layout::HeapNiche;
     }
     match l.value(body.root, false) {
         Val::Never => (),
@@ -77,7 +100,11 @@ fn lower(Body body, int own, Vec<int> labels, Vec<int> cycle, int file) -> Func 
         Val::Pair(a, b) => l.give(Val::Pair(a, b)),
     }
     l.ssa.func.tail_targets = l.tails;
-    return tidy(l.ssa);
+    let blocks = settled(l.ssa);
+    let ret = word(body.returns, body.enums);
+    return numbered(
+        count(l.ssa, blocks, l.tags, is_heap_word(ret) || heap_cases(body.returns, body.enums) != 0),
+    );
 }
 
 /// The type of the word that holds a value, of a pair's payload word.
@@ -85,7 +112,12 @@ fn word(Type t, Vec<EnumDef> enums) -> Ty {
     return match t {
         Type::Float => Ty::F64,
         Type::Bool => Ty::Bool,
-        default => if is_pair(t, enums) {
+        Type::String => Ty::HeapRef,
+        default => if niche(t) == Niche::One {
+            Ty::NicheOpt
+        } else if niche(t) == Niche::Both {
+            Ty::NicheRes
+        } else if is_pair(t, enums) {
             payload_word(t, enums)
         } else {
             Ty::I64
@@ -110,6 +142,34 @@ fn payload_word(Type t, Vec<EnumDef> enums) -> Ty {
     }
     return found.unwrap_or(Ty::I64);
 }
+
+/// A bit for each case that holds a string, where others hold numbers; 0 where
+/// the payload word is of one type.
+fn heap_cases(Type t, Vec<EnumDef> enums) -> int {
+    if !is_pair(t, enums) || payload_word(t, enums) != Ty::I64 {
+        return 0;
+    }
+    let out = 0;
+    let bit = 1;
+    for c in cases(t, enums).unwrap_or(Vec::new()) {
+        for p in c.payload {
+            if p == Type::String {
+                out = out | bit;
+            }
+        }
+        bit = bit << 1;
+    }
+    return out;
+}
+
+/// The functions of the runtime that lowered code calls, by name. Their labels
+/// come after those of the program's functions.
+static let RUNTIME: Vec<string> = [
+    "Show__int__show",
+    "Show__float__show",
+    "Show__bool__show",
+    "Show__byte__show",
+];
 
 /// The slot of the tag of pair `l`.
 fn second(int l) -> int {
@@ -149,6 +209,9 @@ class Lower {
     pub file: int,
     pub ssa: Ssa,
     pub loops: Vec<LoopAt>,
+    pub strings: HashMap<string, int>,
+    /// The tag of each payload word that is an object in some cases only.
+    pub tags: HashMap<int, Mixed>,
 }
 
 impl Lower {
@@ -181,6 +244,14 @@ impl Lower {
         self.ssa.end(Term::Return { lo: Option::Some(w), hi: hi, more: [] });
     }
 
+    /// `v` is the payload word of a `ty` and `tag` its tag.
+    pub fn mixed(Type ty, int v, int tag) {
+        let heap = heap_cases(ty, self.body.enums);
+        if heap != 0 {
+            self.tags.insert(v, new Mixed(tag, heap));
+        }
+    }
+
     fn word(Type t) -> Ty {
         return word(t, self.body.enums);
     }
@@ -201,6 +272,9 @@ impl Lower {
         return match ty {
             Ty::F64 => self.ssa.emit(Ty::F64, Op::Const { value: Const::F64(0) }),
             Ty::Bool => self.ssa.emit(Ty::Bool, Op::Const { value: Const::Bool(false) }),
+            Ty::HeapRef => self.retyped(self.ssa.int(0), ty),
+            Ty::NicheOpt => self.retyped(self.ssa.int(0), ty),
+            Ty::NicheRes => self.retyped(self.ssa.int(0), ty),
             default => self.ssa.int(0),
         };
     }
@@ -245,6 +319,14 @@ impl Lower {
             Kind::Or(a, b) => self.logic(false, a, b),
             Kind::Un(op, x) => self.unary(at, op, x),
             Kind::Cast(x) => self.cast(x, node.ty),
+            Kind::Str(s) => Val::Word(
+                self.ssa.emit(Ty::HeapRef, Op::String { index: self.strings.get(s).unwrap_or(0) }),
+            ),
+            Kind::Len(x) => match self.operand(x) {
+                Option::Some(v) => Val::Word(self.ssa.emit(Ty::I64, Op::ArrayLen { array: v })),
+                Option::None => Val::Never,
+            },
+            Kind::Show(x) => self.show(at, x),
             Kind::Call(f, args) => self.call(at, f, args, returned),
             Kind::Range(_, _, _) => panic "a range outside a for",
             Kind::Block(stmts, tail) => {
@@ -260,7 +342,7 @@ impl Lower {
             },
             Kind::Let(l, init) => self.let_(l, init),
             Kind::Assign(place, v, gives) => self.assign(place, v, gives),
-            Kind::If(cond, then, other) => self.if_(cond, then, other, returned),
+            Kind::If(cond, then, other) => self.if_(cond, then, other, returned, node.ty),
             Kind::Loop(x) => self.loop_(x),
             Kind::ForIn(l, range, x) => self.for_(l, range, x),
             Kind::Break => {
@@ -281,7 +363,7 @@ impl Lower {
             },
             Kind::Return(v) => self.return_(v),
             Kind::Make(tag, args) => self.make(node.ty, tag, args),
-            Kind::Match(x, arms) => self.match_(x, arms, returned),
+            Kind::Match(x, arms) => self.match_(x, arms, returned, node.ty),
         };
     }
 
@@ -292,7 +374,9 @@ impl Lower {
         }
         let v = self.ssa.read(l, self.word(ty));
         if self.is_pair(ty) {
-            return Val::Pair(v, self.ssa.read(second(l), Ty::I64));
+            let tag = self.ssa.read(second(l), Ty::I64);
+            self.mixed(ty, v, tag);
+            return Val::Pair(v, tag);
         }
         return Val::Word(v);
     }
@@ -390,13 +474,68 @@ impl Lower {
             Bin::Le => self.compare(CmpOp::Le, x, y),
             Bin::Gt => self.compare(CmpOp::Gt, x, y),
             Bin::Ge => self.compare(CmpOp::Ge, x, y),
+            Bin::StrConcat => self.host("string_concat", Ty::HeapRef, [x, y]),
             default => self.ssa.bin(arith(op), ty, x, y),
         };
         self.located(at, from);
         return Val::Word(out);
     }
 
+    /// The text of `x`. A string is its own.
+    fn show(int at, int x) -> Val {
+        let v = match self.operand(x) {
+            Option::Some(v) => v,
+            Option::None => {
+                return Val::Never;
+            },
+        };
+        let which = match self.body.exprs[x].ty {
+            Type::Int => 0,
+            Type::Float => 1,
+            Type::Bool => 2,
+            Type::Byte => 3,
+            default => {
+                return Val::Word(v);
+            },
+        };
+        let from = self.ssa.func.types.len();
+        let out = self
+            .ssa
+            .emit(
+                Ty::HeapRef,
+                Op::Call {
+                    hi: Option::None,
+                    more: [],
+                    target: self.labels.len() + which,
+                    args: [v],
+                },
+            );
+        self.located(at, from);
+        return Val::Word(out);
+    }
+
+    fn host(string name, Ty ty, Vec<int> args) -> int {
+        return self
+            .ssa
+            .emit(
+                ty,
+                Op::HostInvoke { hi: Option::None, id: host_id(name), layout: 0, args: args },
+            );
+    }
+
     fn compare(CmpOp op, int a, int b) -> int {
+        if self.ssa.ty(a) == Ty::HeapRef {
+            if op == CmpOp::Eq || op == CmpOp::Ne {
+                return self
+                    .ssa
+                    .emit(
+                        Ty::Bool,
+                        Op::StrEq { lhs: a, rhs: b, ne: op == CmpOp::Ne, strings: true },
+                    );
+            }
+            let order = self.host("string_compare", Ty::I64, [a, b]);
+            return self.ssa.cmp(op, Ty::I64, order, self.ssa.int(0));
+        }
         if self.ssa.ty(a) == Ty::Bool {
             let x = self.ssa.emit(Ty::I64, Op::Cast { kind: CastKind::Word, to: Ty::I64, src: a });
             let y = self.ssa.emit(Ty::I64, Op::Cast { kind: CastKind::Word, to: Ty::I64, src: b });
@@ -487,6 +626,7 @@ impl Lower {
         self.ssa.put(v, Op::Call { hi: tag, more: [], target: self.labels[f], args: words });
         self.located(at, from);
         if let Option::Some(t) = tag {
+            self.mixed(ty, v, t);
             return Val::Pair(v, t);
         }
         return if ty == Type::Unit {
@@ -572,7 +712,7 @@ impl Lower {
 
     // ------------------------------------------------------------------ paths
 
-    fn if_(int cond, int then, Option<int> other, bool returned) -> Val {
+    fn if_(int cond, int then, Option<int> other, bool returned, Type ty) -> Val {
         // `if !c` goes the other way on `c`.
         let test = cond;
         let negated = false;
@@ -614,11 +754,11 @@ impl Lower {
         self.switch(no);
         let b = self.arm(arm, returned);
         ends.push(new End(self.ssa.current, b));
-        return self.join(ends);
+        return self.join(ends, ty);
     }
 
     /// Goes on where the paths meet.
-    fn join(Vec<End> all) -> Val {
+    fn join(Vec<End> all, Type ty) -> Val {
         let ends: Vec<End> = [];
         for e in all {
             if e.val != Val::Never {
@@ -656,7 +796,9 @@ impl Lower {
         if hi.len() < ends.len() {
             return Val::Word(v);
         }
-        return Val::Pair(v, self.ssa.phi(Ty::I64, hi));
+        let tag = self.ssa.phi(Ty::I64, hi);
+        self.mixed(ty, v, tag);
+        return Val::Pair(v, tag);
     }
 
     /// The case `tag` of `ty`: its number, or its payload and tag.
@@ -672,20 +814,29 @@ impl Lower {
                     return Val::Never;
                 },
                 Val::Word(v) => {
-                    lo = self.retyped(v, w);
+                    lo = v;
                 },
                 default => (),
             }
         }
-        if lo < 0 {
-            lo = self.zero(w);
+        if niche(ty) == Niche::Both && tag == 1 {
+            // The low bit of a pointer is free.
+            lo = self.ssa.bin(BinOp::Xor, Ty::I64, self.retyped(lo, Ty::I64), self.ssa.int(1));
+        }
+        lo = if lo < 0 {
+            self.zero(w)
+        } else {
+            self.retyped(lo, w)
+        };
+        if niche(ty) != Niche::No {
+            return Val::Word(lo);
         }
         return Val::Pair(lo, self.ssa.int(tag));
     }
 
     /// Tests the arms' patterns in turn. Where the last arm is reached it
     /// matches: the checker saw that no value is left.
-    fn match_(int x, Vec<Arm> arms, bool returned) -> Val {
+    fn match_(int x, Vec<Arm> arms, bool returned, Type ty) -> Val {
         let of = self.body.exprs[x].ty;
         let v = self.value(x, false);
         let word = -1;
@@ -696,7 +847,13 @@ impl Lower {
             },
             Val::Word(w) => {
                 word = w;
-                test = w;
+                test = match niche(of) {
+                    Niche::No => w,
+                    Niche::One => self.retyped(w, Ty::I64),
+                    Niche::Both => self
+                        .ssa
+                        .bin(BinOp::BitAnd, Ty::I64, self.retyped(w, Ty::I64), self.ssa.int(1)),
+                };
             },
             Val::Pair(w, tag) => {
                 word = w;
@@ -721,7 +878,12 @@ impl Lower {
             let next = -1;
             if let Option::Some(n) = key {
                 if i < arms.len() {
-                    let c = self.ssa.cmp(CmpOp::Eq, Ty::I64, test, self.ssa.int(n));
+                    // A pointer is the only case that is not 0.
+                    let c = if n == 1 && niche(of) == Niche::One {
+                        self.ssa.cmp(CmpOp::Ne, Ty::I64, test, self.ssa.int(0))
+                    } else {
+                        self.ssa.cmp(CmpOp::Eq, Ty::I64, test, self.ssa.int(n))
+                    };
                     let into = self.ssa.block();
                     next = self.ssa.block();
                     self.ssa.branch(c, into, next);
@@ -735,9 +897,20 @@ impl Lower {
                 Pat::Case(tag, parts) => {
                     if parts.len() > 0 {
                         if let Pat::Bind(l) = parts[0] {
-                            let ty = self.body.locals[l].ty;
-                            if ty != Type::Unit {
-                                self.ssa.write(l, self.retyped(word, self.word(ty)));
+                            let of_part = self.body.locals[l].ty;
+                            if of_part != Type::Unit {
+                                let part = word;
+                                if tag == 1 && niche(of) == Niche::Both {
+                                    part = self
+                                        .ssa
+                                        .bin(
+                                            BinOp::Xor,
+                                            Ty::I64,
+                                            self.retyped(word, Ty::I64),
+                                            self.ssa.int(1),
+                                        );
+                                }
+                                self.ssa.write(l, self.retyped(part, self.word(of_part)));
                             }
                         }
                     }
@@ -752,7 +925,7 @@ impl Lower {
             }
             self.switch(next);
         }
-        return self.join(ends);
+        return self.join(ends, ty);
     }
 
     fn arm(int at, bool returned) -> Val {

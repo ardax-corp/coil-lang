@@ -49,6 +49,7 @@ use syntax::ast::VariantPayload;
 use syntax::ast::While;
 use syntax::diagnostic::Diagnostic;
 use syntax::dump::binary;
+use syntax::text::unescape;
 
 enum LocalKind {
     Param,
@@ -695,6 +696,9 @@ impl Checker {
 
     fn named_type(string name, Vec<Type> args) -> Option<Ty> {
         if args.len() == 0 {
+            if name == "string" {
+                return Option::Some(Ty::String);
+            }
             if let Option::Some(i) = self.enum_by_name.get(name) {
                 if self.enums[i].refusal.is_some() {
                     return Option::None;
@@ -1186,7 +1190,11 @@ impl Checker {
                 self.refuse("a tuple")
             },
             ExprKind::Error => Ty::Unknown,
-            ExprKind::Str(_) => self.refuse("a string"),
+            ExprKind::Str(s) => if same(self.types.resolve(want), Ty::Byte) {
+                self.string_byte(e, unescape(s))
+            } else {
+                Ty::String
+            },
             ExprKind::Match(x, arms) => self.match_(e, x, arms, want),
             ExprKind::Lambda(_) => self.refuse("a lambda"),
             ExprKind::Path(p) => self.make(e, p, Vec::new(), want),
@@ -1228,6 +1236,31 @@ impl Checker {
         );
     }
 
+    /// A string literal where a `byte` goes.
+    fn string_byte(Expr e, string s) -> Ty {
+        if s.len() == 1 {
+            return Ty::Byte;
+        }
+        if s.len() == 0 {
+            return self.report(
+                "E0102",
+                "empty string literal cannot coerce to `byte`",
+                e.start,
+                e.end,
+                Option::Some("use a single-byte literal such as `\"/\"` or `\"\\n\"`"),
+            );
+        }
+        return self.report(
+            "E0102",
+            "string literal must be exactly one UTF-8 byte to coerce to `byte`",
+            e.start,
+            e.end,
+            Option::Some(
+                "multi-byte characters (e.g. `\"é\"`) are not a single `byte`; compare bytes from `to_bytes` instead",
+            ),
+        );
+    }
+
     /// `e` of type `found` where a value of type `want` goes: an integer
     /// literal there is a `byte`.
     fn coerce(Ty want, Ty found, Expr e, int start, int end, string context) {
@@ -1241,11 +1274,21 @@ impl Checker {
         self.expect(want, found, start, end, context);
     }
 
-    /// An `int` operand beside a `byte`: a literal is a `byte` too.
+    /// An operand beside a `byte`: an integer literal is a `byte` too, and a
+    /// string literal of one.
     fn retype(Expr e, Ty found) -> Ty {
         return match e.kind {
             ExprKind::Int(n) => {
                 let ty = self.byte_literal(e, n);
+                self.node_types[e.id] = ty;
+                ty
+            },
+            ExprKind::Str(s) => {
+                let ty = if unescape(s).len() == 1 {
+                    Ty::Byte
+                } else {
+                    found
+                };
                 self.node_types[e.id] = ty;
                 ty
             },
@@ -1331,13 +1374,15 @@ impl Checker {
                 let ty = self.types.resolve(self.expr(x, Ty::Unknown));
                 if is_enum(ty) {
                     self.refuse("an operator on an enum");
-                } else if same(ty, Ty::Float) {
+                } else if same(ty, Ty::Float) || same(ty, Ty::String) {
                     self.report(
                         "E0119",
                         "Logical NOT requires a `bool` or `int` operand",
                         x.start,
                         x.end,
-                        Option::Some("found `float`; use `~` for bitwise negation on integers"),
+                        Option::Some(
+                            "found `" + ty_text(ty) + "`; use `~` for bitwise negation on integers",
+                        ),
                     );
                 } else if !same(ty, Ty::Int) {
                     self.expect(ty, Ty::Bool, x.start, x.end, "operand of `!`");
@@ -1413,14 +1458,14 @@ impl Checker {
         return Ty::Bool;
     }
 
-    /// The operands' types, an integer literal beside a `byte` made one.
+    /// The operands' types, a literal beside a `byte` made one.
     fn byte_operands(Expr l, Ty a, Expr r, Ty b) -> (Ty, Ty) {
         let x = self.types.resolve(a);
         let y = self.types.resolve(b);
-        if same(x, Ty::Byte) && same(y, Ty::Int) {
+        if same(x, Ty::Byte) && (same(y, Ty::Int) || same(y, Ty::String)) {
             return (x, self.retype(r, y));
         }
-        if same(y, Ty::Byte) && same(x, Ty::Int) {
+        if same(y, Ty::Byte) && (same(x, Ty::Int) || same(x, Ty::String)) {
             return (self.retype(l, x), y);
         }
         return (a, b);
@@ -1458,25 +1503,41 @@ impl Checker {
             Ty::Unknown => ty,
             Ty::Var(_) => self.refuse("an operand of no known type"),
             Ty::Float => if is_bitwise(op) {
-                self.cannot_apply(sign, ty, start, end)
+                self.cannot_apply(op, sign, ty, start, end)
             } else {
                 ty
+            },
+            Ty::String => if op == BinaryOp::Add {
+                ty
+            } else {
+                self.cannot_apply(op, sign, ty, start, end)
             },
             default => if is_enum(ty) {
                 self.refuse("an operator on an enum")
             } else {
-                self.cannot_apply(sign, ty, start, end)
+                self.cannot_apply(op, sign, ty, start, end)
             },
         };
     }
 
-    fn cannot_apply(string sign, Ty ty, int start, int end) -> Ty {
+    fn cannot_apply(BinaryOp op, string sign, Ty ty, int start, int end) -> Ty {
         return self.report(
             "E0102",
             "cannot apply " + sign + " to operands of type `" + ty_text(ty) + "`",
             start,
             end,
-            Option::None,
+            Option::Some(
+                if op == BinaryOp::Add {
+                    "`+` takes `int` / `float` / `byte` operands, two strings, or a type with an `Add` instance"
+                } else if is_bitwise(op) {
+                    "`" + binary(op) + "` takes `int` / `byte` operands, or a type with a `" +
+                    operator_trait(op) + "` instance"
+                } else {
+                    "`" + binary(op) +
+                    "` takes `int` / `float` / `byte` / `string` operands, or a type with a `" +
+                    operator_trait(op) + "` instance"
+                },
+            ),
         );
     }
 
@@ -1558,12 +1619,15 @@ impl Checker {
             ExprKind::Path(p) => {
                 return self.make(e, p, args, want);
             },
+            ExprKind::Field(x, method) => {
+                return self.method(e, x, method.text, args);
+            },
             default => {
-                return self.refuse("a call of a method or value");
+                return self.refuse("a call of a value");
             },
         };
         if self.lookup(name) >= 0 {
-            return self.refuse("a call of a method or value");
+            return self.refuse("a call of a value");
         }
         let at = match self.by_name.get(name) {
             Option::Some(i) => i,
@@ -1635,6 +1699,29 @@ impl Checker {
         return sig.returns;
     }
 
+    /// `x.len()` of a string and `x.show()` of a plain value.
+    fn method(Expr e, Expr x, string name, Vec<Arg> args) -> Ty {
+        let ty = self.types.resolve(self.expr(x, Ty::Unknown));
+        let plain = match ty {
+            Ty::Int => true,
+            Ty::Float => true,
+            Ty::Bool => true,
+            Ty::Byte => true,
+            Ty::String => true,
+            default => false,
+        };
+        if args.len() > 0 || self.methods.contains(name) || !plain {
+            return self.refuse("a call of a method");
+        }
+        if name == "show" {
+            return Ty::String;
+        }
+        if name == "len" && same(ty, Ty::String) {
+            return Ty::Int;
+        }
+        return self.refuse("a call of a method");
+    }
+
     fn cast(Expr e, Expr x, Type t) -> Ty {
         let to = match self.type_of(t) {
             Option::Some(ty) => ty,
@@ -1642,6 +1729,12 @@ impl Checker {
                 return self.refuse("a cast to another type");
             },
         };
+        if same(to, Ty::Byte) {
+            if let ExprKind::Str(_) = peel(x).kind {
+                self.expr(x, to);
+                return to;
+            }
+        }
         let from = self.types.resolve(self.expr(x, Ty::Unknown));
         let known = match from {
             Ty::Int => !same(to, Ty::Unit),
@@ -1649,6 +1742,9 @@ impl Checker {
             Ty::Float => same(to, Ty::Int) || same(to, from),
             Ty::Bool => same(to, Ty::Int) || same(to, from),
             Ty::Byte => same(to, Ty::Int) || same(to, from),
+            Ty::String => {
+                return self.string_cast(to, e);
+            },
             default => false,
         };
         if !known {
@@ -1670,6 +1766,36 @@ impl Checker {
             }
         }
         return to;
+    }
+
+    fn string_cast(Ty to, Expr e) -> Ty {
+        if same(to, Ty::Byte) {
+            return self.report(
+                "E0102",
+                "cannot cast `string` to `byte`: only a one-byte string literal converts",
+                e.start,
+                e.end,
+                Option::Some(
+                    "a literal whose UTF-8 encoding is one byte converts (`\"/\"`, `\"\\n\"`); for a byte of a string, index `to_bytes(s)`",
+                ),
+            );
+        }
+        let help = match to {
+            Ty::Int => "parse it: `conv::parse_int(s)` returns a `Result<int, string>`",
+            Ty::Float => "parse it: `conv::parse_float(s)` returns a `Result<float, string>`",
+            Ty::Bool => "compare it: `s == \"true\"`",
+            default => {
+                return self.refuse("a cast between these types");
+            },
+        };
+        return self.report(
+            "E0102",
+            "cannot cast `string` to `" + ty_text(to) +
+            "`: only `int`, `float`, `byte` and `bool` values convert with `as`",
+            e.start,
+            e.end,
+            Option::Some(help),
+        );
     }
 
     // ------------------------------------------------------------------ enums
@@ -2253,5 +2379,23 @@ fn expr_breaks(Expr e) -> bool {
             any
         },
         default => false,
+    };
+}
+
+/// The trait whose instances make `op` work on other types.
+fn operator_trait(BinaryOp op) -> string {
+    return match op {
+        BinaryOp::Add => "Add",
+        BinaryOp::Sub => "Sub",
+        BinaryOp::Mul => "Mul",
+        BinaryOp::Div => "Div",
+        BinaryOp::Mod => "Rem",
+        BinaryOp::Pow => "Pow",
+        BinaryOp::Shl => "Shl",
+        BinaryOp::Shr => "Shr",
+        BinaryOp::BitAnd => "BitAnd",
+        BinaryOp::BitOr => "BitOr",
+        BinaryOp::BitXor => "BitXor",
+        default => "",
     };
 }

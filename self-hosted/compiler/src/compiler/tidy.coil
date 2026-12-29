@@ -12,7 +12,9 @@ use mir::inst::PhiArg;
 use mir::inst::Term;
 use mir::inst::defines;
 
-fn tidy(Ssa s) -> Func {
+/// The blocks of `s` without what the building of them left behind. Not all of
+/// them are reached.
+fn settled(Ssa s) -> Vec<Block> {
     let i = 0;
     while i < s.func.blocks.len() {
         s.seal(i);
@@ -34,8 +36,7 @@ fn tidy(Ssa s) -> Func {
         blocks.push(new Block(b.id, insts, Option::Some(renamed_term(term, s.same_as))));
     }
     thread_jumps(blocks);
-    s.func.blocks = blocks;
-    return numbered(s.func);
+    return blocks;
 }
 
 /// A phi whose arguments turned out to be one value is that value.
@@ -106,6 +107,28 @@ fn renamed(Op op, Vec<int> to) -> Op {
             target: target,
             args: each(args, to),
         },
+        Op::String { index: _ } => op,
+        Op::ArrayLen { array } => Op::ArrayLen { array: to[array] },
+        Op::StrEq { lhs, rhs, ne, strings } => Op::StrEq {
+            lhs: to[lhs],
+            rhs: to[rhs],
+            ne: ne,
+            strings: strings,
+        },
+        Op::HostInvoke { hi, id, layout, args } => Op::HostInvoke {
+            hi: other(hi, to),
+            id: id,
+            layout: layout,
+            args: each(args, to),
+        },
+        Op::Select { ty, cond, yes, no } => Op::Select {
+            ty: ty,
+            cond: to[cond],
+            yes: to[yes],
+            no: to[no],
+        },
+        Op::RcInc { src, guard } => Op::RcInc { src: to[src], guard: other(guard, to) },
+        Op::RcDec { src, guard } => Op::RcDec { src: to[src], guard: other(guard, to) },
         default => panic "an operation lowering does not make",
     };
 }

@@ -1,0 +1,642 @@
+// Who owns which object: the reference counts of a function's strings and of
+// the enums that hold them.
+//
+// A parameter is the caller's, which keeps it alive. A call gives its result
+// away with one count. What the runtime makes is counted right after it. Such
+// a value is let go right after its last use, on the edge where it is dead,
+// or it moves: into the result, or into a phi. A phi of nothing but
+// parameters and literals counts nothing. (The conventions are those of
+// `docs/internals/memory.md`.)
+use collections::map::HashMap;
+use collections::sort;
+use compiler::ssa::Ssa;
+use compiler::ssa::is_phi;
+use compiler::tidy::retargeted;
+use mir::func::Block;
+use mir::func::Func;
+use mir::inst::BinOp;
+use mir::inst::CastKind;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::defines;
+use mir::inst::is_heap_word;
+use mir::inst::reads;
+
+/// The payload word of an enum that holds an object in some cases and a number
+/// in others: the word with its tag, and a bit for each case with an object.
+class Mixed {
+    pub tag: int,
+    pub heap: int,
+}
+
+/// Puts the counts into `blocks`, which are those of `s` with their values
+/// replaced by what they are the same as.
+/// `gives`: the result holds an object, whose count it takes along.
+fn count(Ssa s, Vec<Block> blocks, HashMap<int, Mixed> mixed, bool gives) -> Func {
+    let c = new Counter(
+        s,
+        blocks,
+        gives,
+        HashMap::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        HashMap::new(),
+        HashMap::new(),
+    );
+    for v in mixed.keys() {
+        if let Option::Some(m) = mixed.get(v) {
+            c.mixed.insert(s.actual(v), new Mixed(s.actual(m.tag), m.heap));
+        }
+    }
+    if c.look() {
+        c.liveness();
+        c.place();
+    }
+    c.ssa.func.blocks = c.blocks;
+    return c.ssa.func;
+}
+
+/// The value has no owner to keep track of.
+const NO_ROOT: int = -1;
+
+const NOT_KNOWN: int = -2;
+
+class Counter {
+    pub ssa: Ssa,
+    pub blocks: Vec<Block>,
+    pub gives: bool,
+    pub mixed: HashMap<int, Mixed>,
+    /// What defines each value; none for a parameter.
+    pub ops: Vec<Option<Op>>,
+    pub block_of: Vec<int>,
+    /// The value that stands for the object a value names.
+    pub roots: Vec<int>,
+    /// The number of each root this function owns, or -1.
+    pub owned: Vec<int>,
+    /// The owned roots alive at the start of each block.
+    pub alive: Vec<HashMap<int, bool>>,
+    pub guards: HashMap<int, int>,
+    /// What tests a tag, by the block and value it stands behind.
+    pub tests: HashMap<int, Vec<Inst>>,
+}
+
+impl Counter {
+    /// Finds the roots; false when there are none this function owns.
+    pub fn look() -> bool {
+        for t in self.ssa.func.types {
+            self.ops.push(Option::None);
+            self.block_of.push(-1);
+            self.roots.push(NOT_KNOWN);
+            self.owned.push(-1);
+        }
+        for b in self.blocks {
+            for x in b.insts {
+                for v in defines(x) {
+                    self.block_of[v] = b.id;
+                    self.ops[v] = Option::Some(x.op);
+                }
+            }
+        }
+        self.spread();
+        let v = 0;
+        let some = false;
+        while v < self.roots.len() {
+            if self.root(v) == v {
+                some = true;
+            }
+            v += 1;
+        }
+        if some {
+            self.owners();
+        }
+        return some;
+    }
+
+    /// A phi of payload words has its tags from a phi beside it. The phis
+    /// between two reads of a local are not named by the lowering.
+    fn spread() {
+        let work: Vec<int> = [];
+        for v in self.mixed.keys() {
+            work.push(v);
+        }
+        while work.len() > 0 {
+            let v = work[work.len() - 1];
+            work.pop();
+            let m = self.mixed.get(v).unwrap_or(new Mixed(0, 0));
+            for a in self.phi_args(v) {
+                if self.mixed.contains(a.value) || self.phi_args(a.value).len() == 0 {
+                    continue;
+                }
+                let tag = m.tag;
+                if self.block_of[tag] == self.block_of[v] {
+                    for t in self.phi_args(tag) {
+                        if t.block == a.block {
+                            tag = t.value;
+                        }
+                    }
+                }
+                self.mixed.insert(a.value, new Mixed(tag, m.heap));
+                work.push(a.value);
+            }
+        }
+    }
+
+    fn phi_args(int v) -> Vec<PhiArg> {
+        if let Option::Some(op) = self.ops[v] {
+            if let Op::Phi { ty: _, args } = op {
+                return args;
+            }
+        }
+        return Vec::new();
+    }
+
+    /// The value whose object `v` names, or `NO_ROOT` for a number, a literal
+    /// and a value no block defines.
+    fn root(int v) -> int {
+        if self.roots[v] != NOT_KNOWN {
+            return self.roots[v];
+        }
+        let own = if is_heap_word(self.ssa.func.types[v]) || self.mixed.contains(v) {
+            v
+        } else {
+            NO_ROOT
+        };
+        let r = match self.ops[v] {
+            Option::None => own,
+            Option::Some(op) => match op {
+                Op::Cast { kind, to: _, src } => if kind == CastKind::Word {
+                    self.root(src)
+                } else {
+                    NO_ROOT
+                },
+                // The mark of an `Err`, put on and taken off.
+                Op::Bin {
+                    op: o,
+                    ty: _,
+                    lhs,
+                    rhs: _,
+                } => if o == BinOp::Xor {
+                    self.root(lhs)
+                } else {
+                    NO_ROOT
+                },
+                Op::Phi { ty: _, args: _ } => own,
+                Op::Call {
+                    hi: _,
+                    more: _,
+                    target: _,
+                    args: _,
+                } => own,
+                Op::HostInvoke {
+                    hi: _,
+                    id: _,
+                    layout: _,
+                    args: _,
+                } => own,
+                default => NO_ROOT,
+            },
+        };
+        self.roots[v] = r;
+        return r;
+    }
+
+    /// Every root is owned but the parameters, and the phis of those.
+    fn owners() {
+        let phis: Vec<int> = [];
+        let v = 0;
+        while v < self.roots.len() {
+            if self.roots[v] == v {
+                if self.phi_args(v).len() > 0 {
+                    phis.push(v);
+                } else if self.ops[v].is_some() {
+                    self.owned[v] = v;
+                }
+            }
+            v += 1;
+        }
+        let again = true;
+        while again {
+            again = false;
+            for p in phis {
+                if self.owned[p] >= 0 {
+                    continue;
+                }
+                for a in self.phi_args(p) {
+                    if self.owner(a.value) >= 0 {
+                        self.owned[p] = p;
+                        again = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The root of `v` when this function owns it, else -1.
+    fn owner(int v) -> int {
+        let r = self.root(v);
+        return if r < 0 {
+            -1
+        } else {
+            self.owned[r]
+        };
+    }
+
+    // --------------------------------------------------------------- liveness
+
+    pub fn liveness() {
+        for b in self.blocks {
+            self.alive.push(HashMap::new());
+        }
+        let preds = self.preds();
+        let work: Vec<int> = [];
+        for b in self.blocks {
+            work.push(b.id);
+        }
+        while work.len() > 0 {
+            let b = work[work.len() - 1];
+            work.pop();
+            let live = self.at_end(b);
+            if let Option::Some(t) = self.blocks[b].term {
+                for v in t.uses() {
+                    self.use(live, v);
+                }
+            }
+            let i = self.blocks[b].insts.len() - 1;
+            while i >= 0 {
+                let x = self.blocks[b].insts[i];
+                for v in defines(x) {
+                    live.remove(v);
+                }
+                if !is_phi(x.op) {
+                    for v in reads(x.op) {
+                        self.use(live, v);
+                    }
+                }
+                i -= 1;
+            }
+            if live.len() > self.alive[b].len() {
+                self.alive[b] = live;
+                for p in preds[b] {
+                    work.push(p);
+                }
+            }
+        }
+    }
+
+    fn use(HashMap<int, bool> live, int v) {
+        let r = self.owner(v);
+        if r >= 0 {
+            live.insert(r, true);
+        }
+    }
+
+    fn preds() -> Vec<Vec<int>> {
+        let out: Vec<Vec<int>> = [];
+        for b in self.blocks {
+            out.push(Vec::new());
+        }
+        for b in self.blocks {
+            if let Option::Some(t) = b.term {
+                for to in t.successors() {
+                    out[to].push(b.id);
+                }
+            }
+        }
+        return out;
+    }
+
+    /// What is alive when `b` ends: what a block after it uses, and what its
+    /// phis take.
+    fn at_end(int b) -> HashMap<int, bool> {
+        let live: HashMap<int, bool> = HashMap::new();
+        if let Option::Some(t) = self.blocks[b].term {
+            for to in t.successors() {
+                for r in self.alive[to].keys() {
+                    live.insert(r, true);
+                }
+                for r in self.taken(b, to) {
+                    self.use(live, r);
+                }
+            }
+        }
+        return live;
+    }
+
+    /// What the owned phis of `to` take from `from`.
+    fn taken(int from, int to) -> Vec<int> {
+        let out: Vec<int> = [];
+        for x in self.blocks[to].insts {
+            if let Op::Phi { ty: _, args } = x.op {
+                if self.owned[x.dest] < 0 {
+                    continue;
+                }
+                for a in args {
+                    if a.block == from {
+                        out.push(a.value);
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        return out;
+    }
+
+    // -------------------------------------------------------------- the counts
+
+    pub fn place() {
+        let preds = self.preds();
+        let edges: Vec<(int, int)> = [];
+        for b in self.blocks {
+            if let Option::Some(t) = b.term {
+                for to in t.successors() {
+                    edges.push((b.id, to));
+                }
+            }
+        }
+        let ends: Vec<HashMap<int, bool>> = [];
+        for b in self.blocks {
+            ends.push(self.at_end(b.id));
+        }
+        // The counts of each edge, before the blocks change.
+        let on_edge: Vec<Vec<Inst>> = [];
+        for e in edges {
+            on_edge.push(self.edge(ends[e[0]], e[0], e[1]));
+        }
+        let b = 0;
+        while b < ends.len() {
+            self.block(b, ends[b]);
+            b += 1;
+        }
+        let i = 0;
+        for e in edges {
+            let list = on_edge[i];
+            i += 1;
+            if list.len() == 0 {
+                continue;
+            }
+            let from = e[0];
+            let to = e[1];
+            if self.successors(from).len() == 1 {
+                self.blocks[from].insts = joined(self.blocks[from].insts, list);
+            } else if preds[to].len() == 1 {
+                self.blocks[to].insts = after_phis(self.blocks[to].insts, list);
+            } else {
+                self.split(from, to, list);
+            }
+        }
+        self.put_tests();
+    }
+
+    fn successors(int b) -> Vec<int> {
+        return match self.blocks[b].term {
+            Option::Some(t) => t.successors(),
+            Option::None => Vec::new(),
+        };
+    }
+
+    /// The counts on the way from `from` to `to`: a phi takes a value that
+    /// dies there, and one more count of any other.
+    fn edge(HashMap<int, bool> live, int from, int to) -> Vec<Inst> {
+        let out: Vec<Inst> = [];
+        let gone: HashMap<int, bool> = HashMap::new();
+        for r in live.keys() {
+            if !self.alive[to].contains(r) {
+                gone.insert(r, true);
+            }
+        }
+        for v in self.taken(from, to) {
+            let r = self.root(v);
+            if r < 0 {
+                continue;
+            }
+            if gone.contains(r) {
+                gone.remove(r);
+            } else {
+                out.push(self.inc(r));
+            }
+        }
+        let rest = sort(gone.keys());
+        for r in rest {
+            out.push(self.dec(r));
+        }
+        return out;
+    }
+
+    fn block(int b, HashMap<int, bool> live) {
+        // From the end; `out` is the other way round.
+        let out: Vec<Inst> = [];
+        if let Option::Some(t) = self.blocks[b].term {
+            if let Term::Return { lo: _, hi: _, more: _ } = t {
+                for v in t.uses() {
+                    let r = self.root(v);
+                    if r < 0 {
+                        continue;
+                    }
+                    let mine = self.owned[r] >= 0 && !live.contains(r);
+                    if mine {
+                        live.insert(r, true);
+                    }
+                    if mine && !self.gives {
+                        out.push(self.dec(r));
+                    } else if self.gives && !mine {
+                        out.push(self.inc(r));
+                    }
+                }
+            }
+        }
+        let i = self.blocks[b].insts.len() - 1;
+        while i >= 0 {
+            let x = self.blocks[b].insts[i];
+            i -= 1;
+            let used: Vec<int> = [];
+            if !is_phi(x.op) {
+                used = reads(x.op);
+            }
+            for v in used {
+                let r = self.owner(v);
+                if r >= 0 && !live.contains(r) {
+                    out.push(self.dec(r));
+                    live.insert(r, true);
+                }
+            }
+            for v in defines(x) {
+                if self.owned[v] >= 0 {
+                    if !live.contains(v) {
+                        out.push(self.dec(v));
+                    }
+                    live.remove(v);
+                    if is_fresh(x.op) {
+                        out.push(self.inc(v));
+                    }
+                }
+            }
+            out.push(x);
+        }
+        // A phi nothing uses is let go after the last one.
+        let phis: Vec<Inst> = [];
+        let rest: Vec<Inst> = [];
+        let j = out.len() - 1;
+        while j >= 0 {
+            if is_phi(out[j].op) {
+                phis.push(out[j]);
+            } else {
+                rest.push(out[j]);
+            }
+            j -= 1;
+        }
+        self.blocks[b].insts = joined(phis, rest);
+    }
+
+    fn inc(int r) -> Inst {
+        return new Inst(self.ssa.value(Ty::Bool), Op::RcInc { src: r, guard: self.guard(r) });
+    }
+
+    fn dec(int r) -> Inst {
+        return new Inst(self.ssa.value(Ty::Bool), Op::RcDec { src: r, guard: self.guard(r) });
+    }
+
+    /// Whether the word is an object, for one that is a number in some cases.
+    fn guard(int r) -> Option<int> {
+        let m = match self.mixed.get(r) {
+            Option::Some(m) => m,
+            Option::None => {
+                return Option::None;
+            },
+        };
+        if let Option::Some(g) = self.guards.get(r) {
+            return Option::Some(g);
+        }
+        let list: Vec<Inst> = [];
+        let test = -1;
+        let tag = 0;
+        while m.heap >> tag != 0 {
+            if (m.heap >> tag) & 1 == 1 {
+                let n = self.ssa.value(Ty::I64);
+                list.push(new Inst(n, Op::Const { value: Const::I64(tag) }));
+                let is = self.ssa.value(Ty::Bool);
+                list.push(new Inst(is, Op::Cmp { op: CmpOp::Eq, ty: Ty::I64, lhs: m.tag, rhs: n }));
+                if test < 0 {
+                    test = is;
+                } else {
+                    let either = self.ssa.value(Ty::Bool);
+                    list.push(
+                        new Inst(either, Op::Select { ty: Ty::Bool, cond: test, yes: test, no: is }),
+                    );
+                    test = either;
+                }
+            }
+            tag += 1;
+        }
+        self.guards.insert(r, test);
+        self.tests.insert(r, list);
+        return Option::Some(test);
+    }
+
+    /// Puts the tests of tags right behind the words they are for.
+    fn put_tests() {
+        let b = 0;
+        while b < self.blocks.len() {
+            let out: Vec<Inst> = [];
+            let late: Vec<Inst> = [];
+            if b == 0 {
+                for p in self.ssa.func.params {
+                    out = joined(out, self.tests.get(p).unwrap_or(Vec::new()));
+                }
+            }
+            let phis = true;
+            for x in self.blocks[b].insts {
+                if phis && !is_phi(x.op) {
+                    out = joined(out, late);
+                    phis = false;
+                }
+                out.push(x);
+                let test = self.tests.get(x.dest).unwrap_or(Vec::new());
+                if phis {
+                    late = joined(late, test);
+                } else {
+                    out = joined(out, test);
+                }
+            }
+            if phis {
+                out = joined(out, late);
+            }
+            self.blocks[b].insts = out;
+            b += 1;
+        }
+    }
+
+    /// A block of `list` between `from` and `to`.
+    fn split(int from, int to, Vec<Inst> list) {
+        let id = self.blocks.len();
+        self.blocks.push(new Block(id, list, Option::Some(Term::Jump(to))));
+        if let Option::Some(t) = self.blocks[from].term {
+            self.blocks[from].term = Option::Some(retargeted(t, to, id));
+        }
+        let i = 0;
+        while i < self.blocks[to].insts.len() {
+            let x = self.blocks[to].insts[i];
+            if let Op::Phi { ty, args } = x.op {
+                let moved: Vec<PhiArg> = [];
+                for a in args {
+                    moved
+                        .push(
+                            if a.block == from {
+                                new PhiArg(id, a.value)
+                            } else {
+                                a
+                            },
+                        );
+                }
+                self.blocks[to].insts[i] = new Inst(x.dest, Op::Phi { ty: ty, args: moved });
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Whether what it makes has no owner yet.
+fn is_fresh(Op op) -> bool {
+    return match op {
+        Op::HostInvoke {
+            hi: _,
+            id: _,
+            layout: _,
+            args: _,
+        } => true,
+        default => false,
+    };
+}
+
+fn joined(Vec<Inst> a, Vec<Inst> b) -> Vec<Inst> {
+    let out: Vec<Inst> = [];
+    for x in a {
+        out.push(x);
+    }
+    for x in b {
+        out.push(x);
+    }
+    return out;
+}
+
+fn after_phis(Vec<Inst> insts, Vec<Inst> list) -> Vec<Inst> {
+    let phis: Vec<Inst> = [];
+    let rest: Vec<Inst> = [];
+    for x in insts {
+        if is_phi(x.op) {
+            phis.push(x);
+        } else {
+            rest.push(x);
+        }
+    }
+    return joined(joined(phis, list), rest);
+}

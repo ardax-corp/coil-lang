@@ -100,7 +100,7 @@ test("no mistake is found in what the compiler does not know") {
         "
 use other::thing;
 fn a() -> int { return thing(1); }
-fn b(string s) -> int { return s; }
+fn b(Vec<int> s) -> int { return s; }
 fn c() { panic a(); }
 fn d() -> int { return c(); }",
         0,
@@ -110,4 +110,19 @@ fn d() -> int { return c(); }",
         assert!(f.code.is_err());
     }
     assert!(program.skipped.len() == 1);
+}
+
+test("strings where something else goes") {
+    assert!(errors("fn f(byte c) -> bool { return c == \"0\" || c == \"\\n\"; }") == "");
+    assert!(
+        errors("fn f() -> byte { return \"ab\"; }") ==
+        "E0102 string literal must be exactly one UTF-8 byte to coerce to `byte`",
+    );
+    assert!(
+        errors("fn f(string s) -> string { return s - \"b\"; }") ==
+        "E0102 cannot apply `-` to operands of type `string`",
+    );
+    assert!(
+        errors("fn f(string s) -> int { return s as int; }") == "E0102 cannot cast `string` to `int`: only `int`, `float`, `byte` and `bool` values convert with `as`",
+    );
 }

@@ -16,7 +16,23 @@ use compiler::hir::is_total;
 use compiler::types::Ty;
 use compiler::types::cases;
 use conv::parse_float;
-use syntax::ast::{Adjust, Arg, BinaryOp, Block, CasePayload, Condition, Expr, ExprKind, IfExpr, ItemKind, MatchArm, Pattern, PatternKind, Stmt, StmtKind, UnaryOp};
+use syntax::ast::Adjust;
+use syntax::ast::Arg;
+use syntax::ast::BinaryOp;
+use syntax::ast::Block;
+use syntax::ast::CasePayload;
+use syntax::ast::Condition;
+use syntax::ast::Expr;
+use syntax::ast::ExprKind;
+use syntax::ast::IfExpr;
+use syntax::ast::ItemKind;
+use syntax::ast::MatchArm;
+use syntax::ast::Pattern;
+use syntax::ast::PatternKind;
+use syntax::ast::Stmt;
+use syntax::ast::StmtKind;
+use syntax::ast::UnaryOp;
+use syntax::text::unescape;
 use text::Searchable;
 
 /// The body of function `at`, which the checker took.
@@ -227,7 +243,26 @@ impl Builder {
             ExprKind::Binary(op, l, r) => self.binary(e, op, l, r, ty),
             ExprKind::Assign(target, op, value) => self.assign(e, target, op, value, ty),
             ExprKind::Adjust(a) => self.adjust(e, a, ty),
-            ExprKind::Call(_, args) => {
+            ExprKind::Str(s) => self.add(
+                ty,
+                e.start,
+                e.end,
+                if ty == Ty::Byte {
+                    Kind::Int(unescape(s)[0] as int)
+                } else {
+                    Kind::Str(s)
+                },
+            ),
+            ExprKind::Call(f, args) => {
+                if let ExprKind::Field(x, name) = peel(f).kind {
+                    let v = self.expr(x);
+                    let kind = if name.text == "len" {
+                        Kind::Len(v)
+                    } else {
+                        Kind::Show(v)
+                    };
+                    return self.add(ty, e.start, e.end, kind);
+                }
                 let words: Vec<int> = [];
                 for a in args {
                     words.push(self.expr(a.value));
@@ -630,7 +665,9 @@ fn tag_of(Pat p) -> int {
 fn resolved(BinaryOp op, Ty ty) -> Bin {
     let float = ty == Ty::Float;
     return match op {
-        BinaryOp::Add => if float {
+        BinaryOp::Add => if ty == Ty::String {
+            Bin::StrConcat
+        } else if float {
             Bin::FloatAdd
         } else {
             Bin::IntAdd

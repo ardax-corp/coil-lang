@@ -317,3 +317,15 @@ fn host_name(int id) -> string {
     }
     return "embedder native";
 }
+
+/// The number of the function `name`, or -1.
+fn host_id(string name) -> int {
+    let i = 0;
+    for h in HOSTS {
+        if h == name {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
