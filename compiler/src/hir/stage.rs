@@ -93,6 +93,9 @@ fn statement_of(body: &HirBody, target: HirId) -> Result<(usize, usize), Option<
             continue;
         };
         for (at, &s) in stmts.iter().chain(tail).enumerate() {
+            if s == target {
+                return Ok((i, at));
+            }
             match root_of(body, s).map(|r| reaches(body, r, target)) {
                 Some(Ok(true)) => return Ok((i, at)),
                 Some(Err(Some(op))) => first = first.or(Some(op)),
@@ -111,7 +114,12 @@ fn split_adjust(body: &HirBody, target: HirId) -> Option<HirBody> {
     let HirKind::Assign { place, value } = body.expr(target).kind else {
         return None;
     };
-    let HirKind::Bin { op, lhs, rhs: one } = body.expr(value).kind else {
+    // A `float32` place rounds the sum: `(p + 1.0) as float32`.
+    let (sum, rounded) = match body.expr(value).kind {
+        HirKind::Cast { value: sum } => (sum, true),
+        _ => (value, false),
+    };
+    let HirKind::Bin { op, lhs, rhs: one } = body.expr(sum).kind else {
         return None;
     };
     if !repeatable(body, place) {
@@ -158,9 +166,17 @@ fn split_adjust(body: &HirBody, target: HirId) -> Option<HirBody> {
         let bin = HirExpr {
             kind: HirKind::Bin { op, lhs: old, rhs: one },
             node: None,
-            ..b.expr(value).clone()
+            ..b.expr(sum).clone()
         };
-        let bin = b.push(bin);
+        let mut bin = b.push(bin);
+        if rounded {
+            let cast = HirExpr {
+                kind: HirKind::Cast { value: bin },
+                node: None,
+                ..b.expr(value).clone()
+            };
+            bin = b.push(cast);
+        }
         let dst = copy_tree(&mut b, place);
         let mut store = node.clone();
         store.kind = HirKind::Assign { place: dst, value: bin };

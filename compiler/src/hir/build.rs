@@ -2408,7 +2408,61 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         self.fill_ty(b, place, bin);
         let id = self.emit(b, node, HirKind::Assign { place, value: bin });
         b.body.exprs[id.0 as usize].flags.insert(HirFlags::COMPOUND);
-        id
+        self.bind_indices(b, read, place, id)
+    }
+
+    /// `id`, a store to `place` whose value reads the same place at `read`,
+    /// with each index that must not run twice (`xs[f()] += 1`) bound ahead
+    /// of it: `{ let t = f(); xs[t] = xs[t] + 1 }`. Every later pass then
+    /// sees a place it can repeat. A computed base (`f(x).a[g()]`) runs
+    /// before the indices, so such a place stays as it is.
+    fn bind_indices(&mut self, b: &mut BodyBuilder, read: HirId, place: HirId, id: HirId) -> HirId {
+        let mut found = Vec::new();
+        let (mut r, mut p) = (read, place);
+        loop {
+            match (&b.body.expr(r).kind, &b.body.expr(p).kind) {
+                (HirKind::Local(_), HirKind::Local(_)) | (HirKind::Global { .. }, HirKind::Global { .. }) => break,
+                (HirKind::Field { base: rb, .. }, HirKind::Field { base: pb, .. }) => (r, p) = (*rb, *pb),
+                (
+                    HirKind::Index {
+                        base: rb,
+                        index,
+                        kind: IndexKind::Array | IndexKind::Tuple,
+                    },
+                    HirKind::Index { base: pb, .. },
+                ) => {
+                    if !super::query::pure_index(&b.body, *index) {
+                        found.push((r, p, *index));
+                    }
+                    (r, p) = (*rb, *pb);
+                }
+                _ => return id,
+            }
+        }
+        if found.is_empty() {
+            return id;
+        }
+        let mut stmts = Vec::with_capacity(found.len());
+        // The innermost index runs first.
+        for (r, p, index) in found.into_iter().rev() {
+            let span = b.body.expr(index).span;
+            let ty = self.ty_at(b, index);
+            let t = b.temp("index", ty.clone());
+            stmts.push(self.synth(b, span, HirKind::Let { local: t, init: Some(index) }, Some(coil_ty::unit())));
+            for at in [r, p] {
+                let local = self.synth(b, span, HirKind::Local(t), ty.clone());
+                let HirKind::Index { index, .. } = &mut b.body.exprs[at.0 as usize].kind else {
+                    unreachable!("matched above")
+                };
+                let old = std::mem::replace(index, local);
+                if at == p {
+                    super::inline::blank_tree(&mut b.body, old);
+                }
+            }
+        }
+        let e = b.body.expr(id);
+        let (span, ty) = (e.span, e.ty.clone());
+        self.synth(b, span, HirKind::Block { stmts, tail: Some(id) }, ty)
     }
 
     /// `x++` / `--x` as `x = x ± 1`, flagged `ADJUST` (and `PREFIX`): the
@@ -2445,7 +2499,7 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
         if prefix {
             flags.insert(HirFlags::PREFIX);
         }
-        id
+        self.bind_indices(b, read, place, id)
     }
 
     /// `f(a, b)` on a named `f` declaring fewer parameters than it is given,

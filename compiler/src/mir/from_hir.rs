@@ -7843,7 +7843,12 @@ impl Lower<'_> {
     /// would, and the old (postfix) or new (prefix) word. The place's
     /// operands are read again by the store, so they must be pure.
     fn adjust_elem(&mut self, id: HirId, place: HirId, value: HirId, prefix: bool) -> Result<Val, Refusal> {
-        let HirKind::Bin { lhs: read, .. } = self.hir.expr(value).kind else {
+        // A `float32` place rounds the sum: `(p + 1.0) as float32`.
+        let sum = match self.hir.expr(value).kind {
+            HirKind::Cast { value: sum } => sum,
+            _ => value,
+        };
+        let HirKind::Bin { lhs: read, .. } = self.hir.expr(sum).kind else {
             return Err("adjust place".into());
         };
         // `xs[0].v++` and `g[r][0]++` read their base twice, as `+=` does

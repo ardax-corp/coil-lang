@@ -1904,6 +1904,15 @@ pub fn blank_orphans(body: &mut HirBody, root: HirId) {
     }
 }
 
+/// Blank the subtree at `id`, which nothing reads any more.
+pub(super) fn blank_tree(body: &mut HirBody, id: HirId) {
+    let mut dead = Vec::new();
+    body.visit_ids(id, &mut |x| dead.push(x));
+    for x in dead {
+        body.exprs[x.0 as usize].kind = HirKind::Lit(Lit::Unit);
+    }
+}
+
 /// `body` with its orphans blanked ([`blank_orphans`]), when it has any.
 pub fn without_orphans(body: &HirBody, root: HirId) -> Option<HirBody> {
     let live = reachable(body, root);
