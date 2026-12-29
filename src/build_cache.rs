@@ -25,9 +25,17 @@ const MAGIC: &[u8; 8] = b"COILBLD2";
 /// Entries kept; the least recently used go first.
 pub(crate) const MAX_ENTRIES: usize = 256;
 
+/// Packages kept: each holds the machine code of a program.
+pub const PACKAGES_KEPT: usize = 32;
+
 /// `build` in the user cache root.
 pub fn dir() -> Option<PathBuf> {
     Some(user_cache_root()?.join("build"))
+}
+
+/// `package` in the user cache root: what `coil package` keeps.
+pub fn package_dir() -> Option<PathBuf> {
+    Some(user_cache_root()?.join("package"))
 }
 
 /// The key of a compile of `entry`: `None` when the entry cannot be read.
@@ -127,10 +135,23 @@ pub fn inputs(entry: &Path, files: &[PathBuf], roots: &[PathBuf]) -> Vec<PathBuf
     out
 }
 
+/// Whether a file of `inputs` was written since `start`: the compile that
+/// started then may have read what it was before. A directory only names its
+/// files, and an output written there changes it.
+pub fn changed_since(inputs: &[PathBuf], start: std::time::SystemTime) -> bool {
+    inputs.iter().filter_map(|p| std::fs::metadata(p).ok()).any(|m| m.is_file() && m.modified().is_ok_and(|t| t > start))
+}
+
 /// Store `archive` and the compile's `report` under `key` with the digests of
-/// `inputs`, now.
-pub fn store(dir: &Path, key: &str, inputs: &[PathBuf], report: &[u8], archive: &[u8]) -> std::io::Result<()> {
+/// `inputs`, now, and keep the newest `keep` entries. The directory is the
+/// user's alone: a package's entry is machine code.
+pub fn store(dir: &Path, key: &str, inputs: &[PathBuf], report: &[u8], archive: &[u8], keep: usize) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
     let mut out = Vec::with_capacity(archive.len() + 64 * inputs.len() + 16);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&(inputs.len() as u32).to_le_bytes());
@@ -149,7 +170,7 @@ pub fn store(dir: &Path, key: &str, inputs: &[PathBuf], report: &[u8], archive: 
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    prune(dir);
+    prune(dir, keep);
     Ok(())
 }
 
@@ -179,8 +200,8 @@ fn take_u32(bytes: &[u8]) -> Option<(u32, &[u8])> {
     Some((u32::from_le_bytes(n.try_into().ok()?), rest))
 }
 
-/// Drop the least recently used entries past [`MAX_ENTRIES`].
-fn prune(dir: &Path) {
+/// Drop the least recently used entries past `keep`.
+fn prune(dir: &Path, keep: usize) {
     let Ok(read) = std::fs::read_dir(dir) else { return };
     let mut entries: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     for path in read.filter_map(|e| e.ok()).map(|e| e.path()) {
@@ -198,7 +219,7 @@ fn prune(dir: &Path) {
             _ => {}
         }
     }
-    keep_newest(entries, MAX_ENTRIES);
+    keep_newest(entries, keep);
 }
 
 /// Remove all but the newest `keep` of `entries`.
@@ -244,16 +265,27 @@ mod tests {
         std::fs::write(&src, "fn main() {}").unwrap();
         let cache = d.join("cache");
         let inputs = inputs(&src, std::slice::from_ref(&src), &[]);
-        store(&cache, "k", &inputs, b"warned", b"archive").unwrap();
+        store(&cache, "k", &inputs, b"warned", b"archive", MAX_ENTRIES).unwrap();
         let hit = load(&cache, "k").expect("a hit");
         assert_eq!((hit.report.as_slice(), hit.archive.as_slice()), (b"warned".as_slice(), b"archive".as_slice()));
         // A new file beside a source can change what `use` finds.
         std::fs::write(d.join("b.coil"), "").unwrap();
         assert!(load(&cache, "k").is_none());
-        store(&cache, "k", &inputs, b"", b"archive").unwrap();
+        store(&cache, "k", &inputs, b"", b"archive", MAX_ENTRIES).unwrap();
         std::fs::write(&src, "fn main() { }").unwrap();
         assert!(load(&cache, "k").is_none());
         assert!(load(&cache, "missing").is_none());
+    }
+
+    #[test]
+    fn a_file_written_during_the_compile_is_seen() {
+        let d = tmp("changed");
+        let src = d.join("a.coil");
+        std::fs::write(&src, "fn main() {}").unwrap();
+        let at = |secs| std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        std::fs::File::options().append(true).open(&src).unwrap().set_modified(at(1_000)).unwrap();
+        assert!(!changed_since(&[src.clone(), d.clone()], at(1_001)));
+        assert!(changed_since(&[src, d], at(999)));
     }
 
     #[test]
@@ -277,7 +309,7 @@ mod tests {
             let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000 + i as u64);
             std::fs::File::options().append(true).open(d.join(format!("{i:04}.ccoil"))).unwrap().set_modified(t).unwrap();
         }
-        prune(&d);
+        prune(&d, MAX_ENTRIES);
         assert!(!d.join("0000.ccoil").exists() && !d.join("0002.ccoil").exists());
         assert!(d.join("0003.ccoil").exists());
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), MAX_ENTRIES);
@@ -290,7 +322,7 @@ mod tests {
         let current = d.join(format!("new.{}", common::ext::ARCHIVE_EXT));
         std::fs::write(&legacy, "").unwrap();
         std::fs::write(&current, "").unwrap();
-        prune(&d);
+        prune(&d, MAX_ENTRIES);
         assert!(!legacy.exists());
         assert!(current.exists());
     }

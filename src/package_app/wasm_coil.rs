@@ -17,6 +17,8 @@ pub(super) struct Packaged {
     pub script: Option<String>,
     pub compiled: usize,
     pub runtime: usize,
+    /// Whether it has C linked in.
+    pub c: bool,
 }
 
 /// The module for the program just compiled, or what it lacks.
@@ -87,5 +89,5 @@ pub(super) fn module(pipeline: &mut Pipeline, bodies: &[NativeBody], program: &A
         stack: Default::default(),
     };
     let out = coil_wasm::coil_rt::build(&input)?;
-    Ok(Packaged { module: out.module, script, compiled: out.program, runtime: out.runtime })
+    Ok(Packaged { module: out.module, script, compiled: out.program, runtime: out.runtime, c: c_module.is_some() })
 }

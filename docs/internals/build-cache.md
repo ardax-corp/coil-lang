@@ -56,4 +56,24 @@ includes an output written beside the source, such as a new `-o` file.
   evaluations have their own result cache.
 - `--opt-stats` / `--opt-stats-json`, which report on the compile itself.
 - `--no-build-cache` turns the cache off for one command.
-- `coil package`, `coil test` and the other helpers do not use it yet.
+- `coil test` and the other helpers do not use it.
+
+## Packages
+
+`coil package` keeps what it compiled in `package/` beside `build/`
+([#3575](https://github.com/ardax-corp/coil-lang/issues/3575)): the object
+file (or the wasm module) and what the link needs to know about the program.
+The next package of the same program only links, which is still done every
+time: libraries named by `#[link]`, the linker and the output path can all
+change without the program doing so. The code is `Cache` in
+`src/package_app.rs`; `COIL_NATIVE_STATS=1` prints `native: code from the
+package cache` for a hit.
+
+The key is the one above plus the package's own options, such as `--target`
+and what decides how the object is compiled. The inputs are the same list, and
+a source written while the compile was running keeps the result out of the
+cache. At most 32 entries are kept, since an object is larger than an archive.
+What is stored becomes machine code, so only the user can read the directory.
+
+Not cached, besides the cases above: a wasm module with C linked into it
+(every Emscripten one).
