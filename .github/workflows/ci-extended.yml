@@ -207,13 +207,12 @@ jobs:
           shared-key: ci-windows-ucrt-default
           save-if: false
 
-      - name: HIR and coil fmt round trip over the corpus
+      - name: HIR over the corpus
         shell: msys2 {0}
         run: |
           cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
           cargo test -p compiler --test hir_corpus
-          cargo test -p parser --test fmt_round_trip
 
   # ─────────────────────────────────── macOS ───────────────────────────────────
   #

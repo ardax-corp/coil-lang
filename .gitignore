@@ -17,3 +17,4 @@ THREADS_PLAN.md
 .deps/
 # Local coil-regex checkout (CI clones here; sibling `../coil-regex` also works).
 /coil-regex/
+/coil-tools/

@@ -1,9 +1,9 @@
 name: Setup coil
 description: >-
-  Install the coil toolchain (coil, coil-test, coil-fmt, coil-doc, coil-lsp, coil-debug,
-  coil-dissect, coil-embed) from a coil-lang release, instead of building it
-  from source. Defaults to the rolling `edge` snapshot of main. Linux and macOS
-  runners only.
+  Install the coil toolchain (coil, coil-test, coil-debug, coil-dissect, coil-embed)
+  from a coil-lang release, instead of building it from source, and coil-fmt,
+  coil-doc and coil-lsp from the spool release. Defaults to the rolling
+  `edge` snapshot of main. Linux and macOS runners only.
 
 inputs:
   channel:
@@ -104,6 +104,11 @@ runs:
         rm -rf "$tmp"
 
         "$dest/coil" --version
+
+        # spool releases these; a tagged coil has no spool tag to match.
+        "$GITHUB_ACTION_PATH/../../../scripts/install_coil_tools.sh" "$dest" \
+          || echo "::warning::setup-coil: coil-fmt, coil-doc and coil-lsp are not installed"
+
         echo "$dest" >> "$GITHUB_PATH"
         echo "COIL=$dest/coil" >> "$GITHUB_ENV"
         echo "coil=$dest/coil" >> "$GITHUB_OUTPUT"
