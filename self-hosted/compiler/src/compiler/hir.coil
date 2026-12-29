@@ -50,7 +50,7 @@ enum Kind {
     Global(string, Known),
     /// A function of the program, how the program names it, and its arguments.
     Call(int, string, Vec<int>),
-    /// The length of a string.
+    /// The length of a string or `Vec`.
     Len(int),
     /// The text of a number, a bool or a string.
     Show(int),
@@ -61,7 +61,7 @@ enum Kind {
     Assign(int, int, Gives),
     If(int, int, Option<int>),
     Loop(int),
-    /// A local, a range, the body.
+    /// A local, a range or `Vec`, the body.
     ForIn(int, int, int),
     Break,
     Continue,
@@ -73,6 +73,12 @@ enum Kind {
     /// An object of the class that is the node's type: the values as they are
     /// written, and the field of each.
     New(Vec<int>, Vec<int>),
+    /// An element of a `Vec`, or a byte of a string.
+    Index(int, int),
+    /// A `Vec` of these elements.
+    Array(Vec<int>),
+    /// A function of `Vec`. The first argument of a method is the `Vec`.
+    Vec(VecFn, Vec<int>),
     /// Ends the program with a message.
     Panic(int),
     Match(int, Vec<Arm>),
@@ -107,6 +113,60 @@ enum Gives {
     Old,
     /// `++x`
     New,
+}
+
+enum VecFn {
+    New,
+    WithCapacity,
+    Push,
+    Pop,
+    Insert,
+    Remove,
+    Clear,
+    Reserve,
+    Capacity,
+}
+
+/// The method of a `Vec` with this name.
+fn vec_method(string name) -> VecFn {
+    for f in [
+        VecFn::Push,
+        VecFn::Pop,
+        VecFn::Insert,
+        VecFn::Remove,
+        VecFn::Clear,
+        VecFn::Reserve,
+        VecFn::Capacity,
+    ] {
+        if vec_text(f) == "." + name {
+            return f;
+        }
+    }
+    panic "a method of no Vec";
+}
+
+fn vec_text(VecFn f) -> string {
+    return match f {
+        VecFn::New => "Vec::new",
+        VecFn::WithCapacity => "Vec::with_capacity",
+        VecFn::Push => ".push",
+        VecFn::Pop => ".pop",
+        VecFn::Insert => ".insert",
+        VecFn::Remove => ".remove",
+        VecFn::Clear => ".clear",
+        VecFn::Reserve => ".reserve",
+        VecFn::Capacity => ".capacity",
+    };
+}
+
+/// Whether it changes the `Vec`.
+fn vec_writes(VecFn f) -> bool {
+    return match f {
+        VecFn::New => false,
+        VecFn::WithCapacity => false,
+        VecFn::Capacity => false,
+        default => true,
+    };
 }
 
 enum Bin {

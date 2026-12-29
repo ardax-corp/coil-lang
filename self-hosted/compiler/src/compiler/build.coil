@@ -14,9 +14,12 @@ use compiler::hir::Kind;
 use compiler::hir::Node;
 use compiler::hir::Pat;
 use compiler::hir::Un;
+use compiler::hir::VecFn;
 use compiler::hir::is_total;
+use compiler::hir::vec_method;
 use compiler::types::Ty;
 use compiler::types::cases;
+use compiler::types::is_vec;
 use conv::parse_float;
 use syntax::ast::Adjust;
 use syntax::ast::Arg;
@@ -281,6 +284,12 @@ impl Builder {
                     }
                     let kind = if name.text == "len" {
                         Kind::Len(v)
+                    } else if is_vec(self.body.exprs[v].ty) {
+                        let words: Vec<int> = [v];
+                        for a in args {
+                            words.push(self.expr(a.value));
+                        }
+                        Kind::Vec(vec_method(name.text), words)
                     } else {
                         Kind::Show(v)
                     };
@@ -297,6 +306,16 @@ impl Builder {
                     e.end,
                     if tag >= 0 {
                         Kind::Make(tag, words)
+                    } else if self.checked.callee_of[e.id] < 0 {
+                        // The other functions without a number are methods.
+                        Kind::Vec(
+                            if args.len() == 0 {
+                                VecFn::New
+                            } else {
+                                VecFn::WithCapacity
+                            },
+                            words,
+                        )
                     } else {
                         Kind::Call(
                             self.checked.callee_of[e.id],
@@ -313,6 +332,18 @@ impl Builder {
             ExprKind::Field(x, _) => {
                 let v = self.expr(x);
                 self.add(ty, e.start, e.end, Kind::Field(v, self.checked.field_of[e.id]))
+            },
+            ExprKind::Index(x, i) => {
+                let v = self.expr(x);
+                let at = self.expr(i);
+                self.add(ty, e.start, e.end, Kind::Index(v, at))
+            },
+            ExprKind::Array(items) => {
+                let words: Vec<int> = [];
+                for x in items {
+                    words.push(self.expr(x));
+                }
+                self.add(ty, e.start, e.end, Kind::Array(words))
             },
             ExprKind::New(_, args) => {
                 let words: Vec<int> = [];
@@ -674,7 +705,8 @@ impl Builder {
                 self.add(ty, e.start, e.end, Kind::Bin(resolved(o, ty), old, v)),
             );
             let place = self.target(target, ty);
-            return self.add(ty, e.start, e.end, Kind::Assign(place, sum, Gives::Nothing));
+            let id = self.add(ty, e.start, e.end, Kind::Assign(place, sum, Gives::Nothing));
+            return self.once(old, place, id);
         }
         let place = self.target(target, ty);
         let v = self.expr(value);
@@ -703,7 +735,7 @@ impl Builder {
         );
         let sum = self.add(ty, e.start, e.end, Kind::Bin(op, old, one));
         let place = self.target(a.target, ty);
-        return self.add(
+        let id = self.add(
             ty,
             e.start,
             e.end,
@@ -717,6 +749,83 @@ impl Builder {
                 },
             ),
         );
+        return self.once(old, place, id);
+    }
+
+    /// The assignment `id` to `place`, whose value reads the same place at
+    /// `read`, with each index that must not run twice bound ahead of it:
+    /// `{ let t = f(); xs[t] = xs[t] + 1 }`.
+    fn once(int read, int place, int id) -> int {
+        let found: Vec<(int, int, int)> = [];
+        let r = read;
+        let p = place;
+        while true {
+            let node = self.body.exprs[r];
+            if let Kind::Field(a, _) = node.kind {
+                r = a;
+            } else if let Kind::Index(a, i) = node.kind {
+                if !self.repeats(i) {
+                    found.push((r, p, i));
+                }
+                r = a;
+            } else {
+                break;
+            }
+            if let Kind::Field(b, _) = self.body.exprs[p].kind {
+                p = b;
+            } else if let Kind::Index(b, _) = self.body.exprs[p].kind {
+                p = b;
+            }
+        }
+        if found.len() == 0 {
+            return id;
+        }
+        let stmts: Vec<int> = [];
+        let n = found.len() - 1;
+        while n >= 0 {
+            // The innermost index runs first.
+            let i = found[n][2];
+            let x = self.body.exprs[i];
+            let t = self.temp("index", x.ty);
+            stmts.push(self.add(Ty::Unit, x.start, x.end, Kind::Let(t, Option::Some(i))));
+            self.at_index(found[n][0], t);
+            self.at_index(found[n][1], t);
+            n -= 1;
+        }
+        let node = self.body.exprs[id];
+        return self.add(node.ty, node.start, node.end, Kind::Block(stmts, Option::Some(id)));
+    }
+
+    /// The index of `at` is local `t`.
+    fn at_index(int at, int t) {
+        let node = self.body.exprs[at];
+        if let Kind::Index(x, i) = node.kind {
+            let old = self.body.exprs[i];
+            let word = self.add(old.ty, old.start, old.end, Kind::Local(t));
+            // Nothing refers to the second copy of an index any more.
+            self.body.exprs[at] = new Node(node.ty, node.start, node.end, Kind::Index(x, word));
+        }
+    }
+
+    /// Whether the index may run a second time.
+    fn repeats(int at) -> bool {
+        return match self.body.exprs[at].kind {
+            Kind::Local(_) => true,
+            Kind::Int(_) => true,
+            Kind::Bin(_, a, b) => self.repeats(a) && self.repeats(b),
+            Kind::Un(_, x) => self.repeats(x),
+            Kind::Cast(x) => self.repeats(x),
+            Kind::Field(x, _) => self.only_fields(x),
+            default => false,
+        };
+    }
+
+    fn only_fields(int at) -> bool {
+        return match self.body.exprs[at].kind {
+            Kind::Local(_) => true,
+            Kind::Field(x, _) => self.only_fields(x),
+            default => false,
+        };
     }
 
     fn target(Expr target, Ty ty) -> int {
@@ -724,6 +833,11 @@ impl Builder {
         if let ExprKind::Field(of, _) = x.kind {
             let base = self.target(of, self.checked.types[peel(of).id]);
             return self.add(ty, x.start, x.end, Kind::Field(base, self.checked.field_of[x.id]));
+        }
+        if let ExprKind::Index(of, i) = x.kind {
+            let base = self.target(of, self.checked.types[peel(of).id]);
+            let at = self.expr(i);
+            return self.add(ty, x.start, x.end, Kind::Index(base, at));
         }
         return self.add(ty, x.start, x.end, Kind::Local(self.checked.local_of[x.id]));
     }

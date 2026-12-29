@@ -7,6 +7,7 @@ use compiler::hir::Kind;
 use compiler::hir::Pat;
 use compiler::hir::Un;
 use compiler::hir::bin_text;
+use compiler::hir::vec_text;
 use compiler::types::Niche;
 use compiler::types::Ty;
 use compiler::types::cases;
@@ -203,12 +204,10 @@ impl Printer {
             },
             Kind::ForIn(l, range, x) => {
                 below = [range, x];
-                let inclusive = match self.body.exprs[range].kind {
-                    Kind::Range(_, _, i) => i,
-                    default => false,
-                };
-                "for " + self.local(l) + " in (Range { inclusive: " + inclusive.show() +
-                ", float: false })"
+                "for " + self.local(l) + " in (" + match self.body.exprs[range].kind {
+                    Kind::Range(_, _, i) => "Range { inclusive: " + i.show() + ", float: false }",
+                    default => "Array",
+                } + ")"
             },
             Kind::Break => "break",
             Kind::Continue => "continue",
@@ -232,6 +231,22 @@ impl Printer {
             Kind::New(args, _) => {
                 below = args;
                 "make class " + last(ty_text(n.ty))
+            },
+            Kind::Index(x, i) => {
+                below = [x, i];
+                if self.body.exprs[x].ty == Ty::String {
+                    "index String"
+                } else {
+                    "index Array"
+                }
+            },
+            Kind::Array(args) => {
+                below = args;
+                "make array"
+            },
+            Kind::Vec(f, args) => {
+                below = args;
+                "call " + vec_text(f)
             },
             Kind::Panic(x) => {
                 below = [x];

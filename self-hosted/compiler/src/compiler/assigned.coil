@@ -98,6 +98,12 @@ impl Walk {
             },
             Kind::Call(_, _, args) => self.all(args),
             Kind::New(args, _) => self.all(args),
+            Kind::Array(args) => self.all(args),
+            Kind::Vec(_, args) => self.all(args),
+            Kind::Index(x, i) => {
+                self.expr(x);
+                self.expr(i);
+            },
             Kind::Field(x, _) => self.expr(x),
             Kind::Panic(x) => {
                 self.expr(x);

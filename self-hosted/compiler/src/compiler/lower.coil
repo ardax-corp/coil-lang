@@ -11,6 +11,8 @@ use compiler::hir::Gives;
 use compiler::hir::Kind;
 use compiler::hir::Pat;
 use compiler::hir::Un;
+use compiler::hir::VecFn;
+use compiler::hir::vec_writes;
 use compiler::hir::may_trap;
 use compiler::ssa::Ssa;
 use compiler::tidy::holds;
@@ -19,13 +21,15 @@ use compiler::tidy::settled;
 use compiler::types::EnumDef;
 use compiler::types::ClassDef;
 use compiler::types::tags;
-use compiler::types::has_class;
-use compiler::types::is_class;
+use compiler::types::element;
+use compiler::types::has_changing;
+use compiler::types::is_vec;
 use compiler::types::is_object;
 use compiler::types::is_number;
 use compiler::writes::Effect;
 use compiler::writes::has;
 use compiler::writes::root;
+use compiler::writes::writes_to;
 use compiler::types::Ty as Type;
 use compiler::types::cases;
 use compiler::types::Niche;
@@ -39,7 +43,7 @@ use mir::func::LocOf;
 use mir::host::host_id;
 use syntax::text::unescape;
 use compiler::constant::Known;
-use mir::inst::{AllocKind, BinOp, CastKind, CmpOp, Const, Op, PhiArg, Term, Ty, UnaryOp, is_heap_word};
+use mir::inst::{AllocKind, BinOp, CastKind, CmpOp, Const, LaneShape, Op, PhiArg, Term, Ty, UnaryOp, is_heap_word};
 
 /// The function `body` in MIR. `labels` are the entry labels of the program's
 /// functions, by number, and `cycle` the numbers of the cycles they are in;
@@ -136,6 +140,7 @@ fn word(Type t, Vec<EnumDef> enums) -> Ty {
         Type::Bool => Ty::Bool,
         Type::String => Ty::HeapRef,
         Type::Class(_, _) => Ty::HeapRef,
+        Type::Vec(_) => Ty::HeapRef,
         default => if niche(t) == Niche::One {
             Ty::NicheOpt
         } else if niche(t) == Niche::Both {
@@ -178,6 +183,29 @@ fn heap_cases(Type t, Vec<EnumDef> enums) -> int {
         for p in c.payload {
             if is_object(p) {
                 out = out | bit;
+            }
+        }
+        bit = bit << 1;
+    }
+    return out;
+}
+
+/// What a read past the end of a string says.
+const OUTSIDE: string = "index out of bounds";
+
+/// How the runtime tells what the two words of a `Vec`'s elements hold: a bit
+/// for each case with an object, for each with a payload and for each whose
+/// payload is `()`.
+fn shape(Type t, Vec<EnumDef> enums) -> LaneShape {
+    let out = new LaneShape(0, 0, 0);
+    let bit = 1;
+    for c in cases(t, enums).unwrap_or(Vec::new()) {
+        for p in c.payload {
+            out.payload_mask = out.payload_mask | bit;
+            if p == Type::Unit {
+                out.unit_mask = out.unit_mask | bit;
+            } else if is_object(p) {
+                out.tag_mask = out.tag_mask | bit;
             }
         }
         bit = bit << 1;
@@ -278,7 +306,7 @@ class Lower {
     pub tags: HashMap<int, Mixed>,
     /// The same for what was read of a local.
     pub read: HashMap<int, Mixed>,
-    /// The words that may be a class's object.
+    /// The words that may be an object that changes.
     pub classes: HashMap<int, bool>,
 }
 
@@ -314,7 +342,7 @@ impl Lower {
 
     /// `v` is a `ty`, or the payload word of one and `tag` its tag.
     pub fn mixed(Type ty, int v, int tag) {
-        if has_class(ty, self.body.enums) {
+        if has_changing(ty, self.body.enums) {
             self.classes.insert(v, true);
         }
         let heap = heap_cases(ty, self.body.enums);
@@ -392,6 +420,9 @@ impl Lower {
             },
             Kind::Field(x, i) => self.field(x, i, node.ty),
             Kind::New(args, at) => self.new_(node.ty, args, at),
+            Kind::Index(x, i) => self.index(at, x, i, node.ty),
+            Kind::Array(items) => self.array(node.ty, items),
+            Kind::Vec(f, args) => self.vec(at, f, args, node.ty),
             Kind::Panic(x) => {
                 match self.operand(x) {
                     Option::Some(v) => {
@@ -417,7 +448,7 @@ impl Lower {
                         Op::String { index: self.strings.get(unescape(s)).unwrap_or(0) },
                     ),
             ),
-            Kind::Len(x) => match self.operand(x) {
+            Kind::Len(x) => match self.look(x) {
                 Option::Some(v) => Val::Word(self.ssa.emit(Ty::I64, Op::ArrayLen { array: v })),
                 Option::None => Val::Never,
             },
@@ -475,7 +506,7 @@ impl Lower {
             if heap != 0 {
                 self.read.insert(v, new Mixed(tag, heap));
             }
-            if has_class(ty, self.body.enums) {
+            if has_changing(ty, self.body.enums) {
                 self.classes.insert(v, true);
             }
             return Val::Pair(v, tag);
@@ -499,8 +530,30 @@ impl Lower {
         return own;
     }
 
-    /// The object `at` names, a local or a part of one, to be written to.
-    fn place(int at) -> int {
+    /// The indices on the way to the place `at`, the first one first; false when
+    /// one of them never has a value.
+    fn indices(int at, Vec<int> out) -> bool {
+        return match self.body.exprs[at].kind {
+            Kind::Field(x, _) => self.indices(x, out),
+            Kind::Index(x, i) => {
+                if !self.indices(x, out) {
+                    return false;
+                }
+                match self.at_word(i) {
+                    Option::Some(v) => {
+                        out.push(v);
+                        true
+                    },
+                    Option::None => false,
+                }
+            },
+            default => true,
+        };
+    }
+
+    /// The object `at` names, a local or a part of one, to be written to. `path`
+    /// has its indices; those of the place are taken from its end.
+    fn place(int at, Vec<int> path) -> int {
         return match self.body.exprs[at].kind {
             Kind::Local(l) => {
                 let v = self.ssa.read(l, Ty::HeapRef);
@@ -512,8 +565,21 @@ impl Lower {
                 }
                 v
             },
+            Kind::Index(x, _) => {
+                let i = path[path.len() - 1];
+                path.pop();
+                let of = self.place(x, path);
+                let from = self.ssa.func.types.len();
+                self.ssa.emit(Ty::HeapRef, Op::CowIndex { array: of, index: i });
+                let v = self
+                    .ssa
+                    .emit(Ty::HeapRef, Op::Index { array: of, index: i, unchecked: false });
+                self.located(at, from);
+                self.mixed(self.body.exprs[at].ty, v, v);
+                v
+            },
             Kind::Field(x, i) => {
-                let of = self.place(x);
+                let of = self.place(x, path);
                 self
                     .ssa
                     .emit(Ty::HeapRef, Op::Cow { src: of, unique: true, field: Option::Some(i) });
@@ -641,6 +707,366 @@ impl Lower {
         return Val::Word(out);
     }
 
+    // ------------------------------------------------------------------- Vecs
+
+    /// `x[i]`. Panics outside of `x`.
+    fn index(int at, int x, int i, Type ty) -> Val {
+        let of = match self.look(x) {
+            Option::Some(v) => v,
+            Option::None => {
+                return Val::Never;
+            },
+        };
+        let n = match self.at_word(i) {
+            Option::Some(v) => v,
+            Option::None => {
+                return Val::Never;
+            },
+        };
+        let from = self.ssa.func.types.len();
+        let out = if self.body.exprs[x].ty == Type::String {
+            self.byte_at(of, n)
+        } else {
+            self.load(of, n, ty, false)
+        };
+        self.located(at, from);
+        return out;
+    }
+
+    /// The word of an index. `x % n` with a number `n` is from 0 to `n` there,
+    /// also for a negative `x`.
+    fn at_word(int i) -> Option<int> {
+        let v = match self.operand(i) {
+            Option::Some(v) => v,
+            Option::None => {
+                return Option::None;
+            },
+        };
+        if let Kind::Bin(op, x, by) = self.body.exprs[i].kind {
+            if let Kind::Int(n) = self.body.exprs[by].kind {
+                let some = match self.body.exprs[x].kind {
+                    Kind::Int(k) => k < 0,
+                    default => true,
+                };
+                if op == Bin::IntRem && some && n > 0 && n <= 2147483647 {
+                    let sign = self.ssa.bin(BinOp::Shr, Ty::I64, v, self.ssa.int(63));
+                    let more = self.ssa.bin(BinOp::BitAnd, Ty::I64, sign, self.ssa.int(n));
+                    v = self.ssa.bin(BinOp::Add, Ty::I64, v, more);
+                }
+            }
+        }
+        return Option::Some(v);
+    }
+
+    fn byte_at(int s, int i) -> Val {
+        let v = self.host("string_byte_at", Ty::I64, [s, i]);
+        let outside = self.ssa.block();
+        let inside = self.ssa.block();
+        self.ssa.branch(self.ssa.cmp(CmpOp::Lt, Ty::I64, v, self.ssa.int(0)), outside, inside);
+        self.ssa.seal(outside);
+        self.ssa.seal(inside);
+        self.switch(outside);
+        let why = self
+            .ssa
+            .emit(Ty::HeapRef, Op::String { index: self.strings.get(OUTSIDE).unwrap_or(0) });
+        self.ssa.emit(Ty::Bool, Op::Panic { msg: why, explicit: false });
+        self.ssa.end(Term::Unreachable);
+        self.switch(inside);
+        return Val::Word(v);
+    }
+
+    /// Element `i` of `array`, of type `ty`.
+    fn load(int array, int i, Type ty, bool unchecked) -> Val {
+        if self.is_pair(ty) {
+            let v = self.ssa.value(self.word(ty));
+            let tag = self.ssa.value(Ty::I64);
+            self
+                .ssa
+                .put(
+                    v,
+                    Op::LaneIndex {
+                        hi: tag,
+                        more: [],
+                        array: array,
+                        index: i,
+                        shape: shape(ty, self.body.enums),
+                    },
+                );
+            self.mixed(ty, v, tag);
+            return Val::Pair(v, tag);
+        }
+        let v = self
+            .ssa
+            .emit(self.word(ty), Op::Index { array: array, index: i, unchecked: unchecked });
+        self.mixed(ty, v, v);
+        return Val::Word(v);
+    }
+
+    /// Puts `v` in the place of element `i`.
+    fn put_at(int array, int i, Val v, Type ty) {
+        match v {
+            Val::Word(x) => {
+                let plain = !is_heap_word(self.ssa.ty(x));
+                self
+                    .ssa
+                    .emit(
+                        self.ssa.ty(x),
+                        Op::StoreIndex {
+                            array: array,
+                            index: i,
+                            value: x,
+                            unchecked: false,
+                            scalar: plain,
+                            owned: if plain {
+                                Option::None
+                            } else {
+                                Option::Some(x)
+                            },
+                        },
+                    );
+            },
+            Val::Pair(x, tag) => {
+                self
+                    .ssa
+                    .emit(
+                        Ty::Bool,
+                        Op::LaneStore {
+                            array: array,
+                            index: i,
+                            lo: x,
+                            hi: tag,
+                            more: [],
+                            shape: shape(ty, self.body.enums),
+                        },
+                    );
+            },
+            default => panic "an element without a value",
+        }
+    }
+
+    fn push(int array, Val v, Type ty) {
+        match v {
+            Val::Word(x) => {
+                self
+                    .ssa
+                    .emit(
+                        Ty::HeapRef,
+                        Op::ArrayPush { array: array, value: x, owned: Option::Some(x) },
+                    );
+            },
+            Val::Pair(x, tag) => {
+                self
+                    .ssa
+                    .emit(
+                        Ty::HeapRef,
+                        Op::LanePush {
+                            array: array,
+                            lo: x,
+                            hi: tag,
+                            more: [],
+                            shape: shape(ty, self.body.enums),
+                        },
+                    );
+            },
+            default => panic "an element without a value",
+        }
+    }
+
+    /// A `Vec` of type `ty` with the words of its elements.
+    fn new_vec(Type ty, Vec<int> words) -> int {
+        let of = element(ty);
+        let v = self
+            .ssa
+            .emit(
+                Ty::HeapRef,
+                if self.is_pair(of) {
+                    Op::Alloc {
+                        kind: AllocKind::Lanes(shape(of, self.body.enums).tag_mask, 0),
+                        elems: words,
+                        kinds: 0,
+                    }
+                } else {
+                    Op::Alloc {
+                        kind: AllocKind::Array,
+                        elems: words,
+                        kinds: if is_heap_word(self.word(of)) {
+                            2
+                        } else if of == Type::Byte || of == Type::Bool {
+                            // One byte each.
+                            3
+                        } else {
+                            1
+                        },
+                    }
+                },
+            );
+        self.mixed(ty, v, v);
+        return v;
+    }
+
+    fn array(Type ty, Vec<int> items) -> Val {
+        let words: Vec<int> = [];
+        for x in items {
+            match self.value(x, false) {
+                Val::Word(v) => words.push(v),
+                Val::Pair(v, tag) => {
+                    words.push(v);
+                    words.push(tag);
+                },
+                default => {
+                    return Val::Never;
+                },
+            }
+        }
+        return Val::Word(self.new_vec(ty, words));
+    }
+
+    /// A function of `Vec`. The arguments are ready before the `Vec` is made one
+    /// that can be written to.
+    fn vec(int at, VecFn f, Vec<int> args, Type ty) -> Val {
+        if f == VecFn::New {
+            return Val::Word(self.new_vec(ty, Vec::new()));
+        }
+        if f == VecFn::WithCapacity {
+            return match self.operand(args[0]) {
+                Option::Some(n) => {
+                    let v = self.new_vec(ty, Vec::new());
+                    self.host("vec_reserve", Ty::I64, [v, n]);
+                    Val::Word(v)
+                },
+                Option::None => Val::Never,
+            };
+        }
+        if f == VecFn::Capacity {
+            return match self.look(args[0]) {
+                Option::Some(v) => Val::Word(self.host("vec_capacity", Ty::I64, [v])),
+                Option::None => Val::Never,
+            };
+        }
+        let path: Vec<int> = [];
+        let made: Option<int> = Option::None;
+        if root(self.body, args[0]) >= 0 {
+            if !self.indices(args[0], path) {
+                return Val::Never;
+            }
+        } else {
+            made = self.operand(args[0]);
+            if made.is_none() {
+                return Val::Never;
+            }
+        }
+        let given: Vec<Val> = [];
+        let i = 1;
+        while i < args.len() {
+            let v = self.value(args[i], false);
+            if v == Val::Never {
+                return v;
+            }
+            given.push(v);
+            i += 1;
+        }
+        let of = element(self.body.exprs[args[0]].ty);
+        let v = match made {
+            Option::Some(x) => self.copy(x, self.body.exprs[args[0]].ty),
+            Option::None => self.place(args[0], path),
+        };
+        let from = self.ssa.func.types.len();
+        let out = match f {
+            VecFn::Push => {
+                self.push(v, given[0], of);
+                Val::Unit
+            },
+            VecFn::Insert => {
+                self.insert(v, only(given[0]), given[1], of);
+                Val::Unit
+            },
+            VecFn::Clear => {
+                self.host("vec_clear", Ty::I64, [v]);
+                Val::Unit
+            },
+            VecFn::Reserve => {
+                self.host("vec_reserve", Ty::I64, [v, only(given[0])]);
+                Val::Unit
+            },
+            VecFn::Remove => self.take(v, Option::Some(only(given[0])), of, ty),
+            default => self.take(v, Option::None, of, ty),
+        };
+        self.located(at, from);
+        return out;
+    }
+
+    fn insert(int v, int i, Val x, Type of) {
+        match x {
+            Val::Word(w) => {
+                self.host("vec_insert", Ty::I64, [v, i, w]);
+            },
+            default => {
+                // The runtime inserts single words only: push it, then move it.
+                let n = self.ssa.emit(Ty::I64, Op::ArrayLen { array: v });
+                let low = self.ssa.cmp(CmpOp::Lt, Ty::I64, i, self.ssa.int(0));
+                let high = self.ssa.cmp(CmpOp::Gt, Ty::I64, i, n);
+                let outside = self.ssa.block();
+                let inside = self.ssa.block();
+                self.ssa.branch(self.ssa.bin(BinOp::BitOr, Ty::Bool, low, high), outside, inside);
+                self.ssa.seal(outside);
+                self.ssa.seal(inside);
+                self.switch(outside);
+                // It panics.
+                self.host("vec_insert", Ty::I64, [v, i, self.ssa.int(0)]);
+                self.ssa.end(Term::Unreachable);
+                self.switch(inside);
+                self.push(v, x, of);
+                self.host("vec_rotate_in", Ty::I64, [v, i]);
+            },
+        }
+    }
+
+    /// Takes out element `at`, or the last one: an `Option`, of type `ty`.
+    fn take(int v, Option<int> at, Type of, Type ty) -> Val {
+        let n = self.ssa.emit(Ty::I64, Op::ArrayLen { array: v });
+        let there = match at {
+            Option::Some(i) => {
+                let low = self.ssa.cmp(CmpOp::Ge, Ty::I64, i, self.ssa.int(0));
+                let high = self.ssa.cmp(CmpOp::Lt, Ty::I64, i, n);
+                self.ssa.bin(BinOp::BitAnd, Ty::Bool, low, high)
+            },
+            Option::None => self.ssa.cmp(CmpOp::Gt, Ty::I64, n, self.ssa.int(0)),
+        };
+        let some = self.ssa.block();
+        let none = self.ssa.block();
+        self.ssa.branch(there, some, none);
+        self.ssa.seal(some);
+        self.ssa.seal(none);
+        self.switch(some);
+        let i = match at {
+            Option::Some(i) => i,
+            Option::None => self.ssa.bin(BinOp::Sub, Ty::I64, n, self.ssa.int(1)),
+        };
+        let x = only(self.load(v, i, of, true));
+        let next = self.ssa.bin(BinOp::Add, Ty::I64, i, self.ssa.int(1));
+        self.host("vec_drain", Ty::I64, [v, i, next]);
+        let w = self.word(ty);
+        let hit = if self.is_pair(ty) {
+            Val::Pair(self.retyped(x, w), self.ssa.int(1))
+        } else {
+            Val::Word(self.retyped(x, w))
+        };
+        let ends: Vec<End> = [new End(self.ssa.current, hit)];
+        self.switch(none);
+        let zero = self.zero(w);
+        ends.push(
+            new End(
+                self.ssa.current,
+                if self.is_pair(ty) {
+                    Val::Pair(zero, self.ssa.int(0))
+                } else {
+                    Val::Word(zero)
+                },
+            ),
+        );
+        return self.join(ends, ty);
+    }
+
     fn let_(int l, Option<int> init) -> Val {
         let ty = self.body.locals[l].ty;
         if let Option::Some(x) = init {
@@ -665,10 +1091,9 @@ impl Lower {
     fn assign(int place, int v, Gives gives) -> Val {
         let l = match self.body.exprs[place].kind {
             Kind::Local(l) => l,
-            Kind::Field(x, i) => {
-                return self.assign_field(place, x, i, v, gives);
+            default => {
+                return self.assign_part(place, v, gives);
             },
-            default => panic "an assignment to no place",
         };
         let ty = self.body.locals[l].ty;
         if ty == Type::Unit {
@@ -699,7 +1124,8 @@ impl Lower {
         );
     }
 
-    fn assign_field(int place, int x, int i, int v, Gives gives) -> Val {
+    /// Of a field or an element.
+    fn assign_part(int place, int v, Gives gives) -> Val {
         let old = Val::Unit;
         if gives == Gives::Old {
             old = self.value(place, false);
@@ -708,8 +1134,26 @@ impl Lower {
         if new_ == Val::Never {
             return Val::Never;
         }
-        let slot = tags(self.class_of(self.body.exprs[x].ty), self.body.enums)[i];
-        self.put(self.place(x), i, slot, new_, self.body.exprs[place].ty);
+        let path: Vec<int> = [];
+        if !self.indices(place, path) {
+            return Val::Never;
+        }
+        let ty = self.body.exprs[place].ty;
+        match self.body.exprs[place].kind {
+            Kind::Field(x, i) => {
+                let slot = tags(self.class_of(self.body.exprs[x].ty), self.body.enums)[i];
+                self.put(self.place(x, path), i, slot, new_, ty);
+            },
+            Kind::Index(x, _) => {
+                let i = path[path.len() - 1];
+                path.pop();
+                let of = self.place(x, path);
+                let from = self.ssa.func.types.len();
+                self.put_at(of, i, new_, ty);
+                self.located(place, from);
+            },
+            default => panic "an assignment to no place",
+        }
         return if gives == Gives::Old {
             old
         } else {
@@ -904,11 +1348,17 @@ impl Lower {
         // The arguments the call writes to are made ready last: another one
         // may change them.
         let late: Vec<(int, int)> = [];
+        let paths: Vec<Vec<int>> = [];
         let i = 0;
         for a in args {
             let to = root(self.body, a);
             if has(effect.writes, i) && to >= 0 {
+                let path: Vec<int> = [];
+                if !self.indices(a, path) {
+                    return Val::Never;
+                }
                 late.push((words.len(), a));
+                paths.push(path);
                 words.push(0);
             } else {
                 match self.argument(a, effect, i, args) {
@@ -934,8 +1384,10 @@ impl Lower {
         }
         // The result may be a parameter's object that is written to again.
         let again = false;
+        i = 0;
         for x in late {
-            words[x[0]] = self.place(x[1]);
+            words[x[0]] = self.place(x[1], paths[i]);
+            i += 1;
         }
         i = 0;
         for a in args {
@@ -1318,31 +1770,35 @@ impl Lower {
     }
 
     /// `for l in lo..hi`: a counter that steps by one, copied into `l` on
-    /// each turn, so that the body may assign `l`.
+    /// each turn, so that the body may assign `l`. Over a `Vec` it counts the
+    /// elements, and `l` is the one it is at. A write to the `Vec` in the body is
+    /// to a copy: the loop still has the one it started with.
     fn for_(int l, int range, int turn) -> Val {
-        let lo = 0;
-        let hi = 0;
+        let start = -1;
+        let end = -1;
         let inclusive = false;
+        let array = -1;
+        let of = Type::Int;
         match self.body.exprs[range].kind {
             Kind::Range(a, b, i) => {
-                lo = a;
-                hi = b;
                 inclusive = i;
+                start = self.operand(a).unwrap_or(-1);
+                if start >= 0 {
+                    end = self.operand(b).unwrap_or(-1);
+                }
             },
-            default => panic "a for over no range",
+            default => {
+                of = element(self.body.exprs[range].ty);
+                array = self.over(range, turn).unwrap_or(-1);
+                if array >= 0 {
+                    end = self.ssa.emit(Ty::I64, Op::ArrayLen { array: array });
+                    start = self.ssa.int(0);
+                }
+            },
         }
-        let start = match self.operand(lo) {
-            Option::Some(v) => v,
-            Option::None => {
-                return Val::Never;
-            },
-        };
-        let end = match self.operand(hi) {
-            Option::Some(v) => v,
-            Option::None => {
-                return Val::Never;
-            },
-        };
+        if end < 0 {
+            return Val::Never;
+        }
         let counter = self.body.locals.len() + self.loops.len();
         self.ssa.write(counter, start);
         let head = self.ssa.block();
@@ -1366,7 +1822,11 @@ impl Lower {
         self.ssa.branch(more, into, exit);
         self.ssa.seal(into);
         self.switch(into);
-        self.ssa.write(l, i);
+        if array >= 0 {
+            self.store(l, self.load(array, i, of, true));
+        } else {
+            self.ssa.write(l, i);
+        }
         self.loops.push(new LoopAt(-1, exit));
         let v = self.value(turn, false);
         let step = self.loops[self.loops.len() - 1].again;
@@ -1398,6 +1858,24 @@ impl Lower {
         self.switch(exit);
         return Val::Unit;
     }
+
+    /// The `Vec` a loop goes over.
+    fn over(int x, int turn) -> Option<int> {
+        if let Kind::Local(l) = self.body.exprs[x].kind {
+            if self.in_place(l) && writes_to(self.body, self.effects, x, turn, l) {
+                return self.operand(x);
+            }
+        }
+        return self.look(x);
+    }
+}
+
+/// The one word of `v`.
+fn only(Val v) -> int {
+    return match v {
+        Val::Word(x) => x,
+        default => panic "a value of no one word",
+    };
 }
 
 fn arith(Bin op) -> BinOp {

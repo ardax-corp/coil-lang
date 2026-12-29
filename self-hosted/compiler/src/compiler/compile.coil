@@ -6,6 +6,7 @@ use compiler::check::check;
 use compiler::constant::Known;
 use compiler::hir::Body;
 use compiler::load::load;
+use compiler::lower::OUTSIDE;
 use compiler::lower::lower;
 use compiler::lower::word_kinds;
 use compiler::writes::Effect;
@@ -163,6 +164,8 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
     let cycle = cycles(bodies);
     let strings: Vec<string> = [];
     let string_at: HashMap<string, int> = HashMap::new();
+    string_at.insert(OUTSIDE, 0);
+    strings.push(OUTSIDE);
     for b in bodies {
         for node in b.map(fn (Body x) => x.exprs).unwrap_or(Vec::new()) {
             let text: Option<string> = match node.kind {

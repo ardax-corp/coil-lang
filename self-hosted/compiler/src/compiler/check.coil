@@ -20,10 +20,11 @@ use compiler::types::Ty;
 use compiler::types::Types;
 use compiler::types::cases;
 use compiler::types::enum_name;
-use compiler::types::has_class;
+use compiler::types::can_change;
+use compiler::types::has_changing;
 use compiler::types::has_form;
-use compiler::types::is_class;
 use compiler::types::is_enum;
+use compiler::types::is_vec;
 use compiler::types::numbers;
 use compiler::types::same;
 use compiler::types::ty_text;
@@ -76,8 +77,9 @@ enum LocalKind {
     Param,
     Let,
     Const,
-    /// Bound by a `for`.
     Pattern,
+    /// Bound by a `for`.
+    Loop,
 }
 
 class Local {
@@ -308,12 +310,14 @@ fn check(Program program) -> Checked {
     }
     f = 0;
     while f < c.functions.len() {
-        let formed = has_form(c.types.resolve(c.functions[f].returns), c.enums);
+        let odd = c.formless(c.functions[f].returns);
         for id in sums[f] {
-            formed = formed && has_form(c.types.resolve(c.node_types[id]), c.enums);
+            if odd.is_none() {
+                odd = c.formless(c.node_types[id]);
+            }
         }
-        if !formed && refusals[f].is_none() {
-            refusals[f] = Option::Some("an enum that is an object");
+        if refusals[f].is_none() {
+            refusals[f] = odd;
         }
         f += 1;
     }
@@ -648,7 +652,7 @@ class Checker {
     pub loops: int,
     pub enums: Vec<EnumDef>,
     pub case_of: Vec<int>,
-    /// The expressions of the function whose values are enums.
+    /// The expressions of the function whose values are enums or `Vec`s.
     pub sums: Vec<int>,
     pub classes: Vec<ClassDef>,
     /// The methods of classes, by the number of the class and `.name`.
@@ -1279,14 +1283,21 @@ impl Checker {
         return match t {
             Ty::Class(i, _) => self.classes[i].refusal.is_some(),
             Ty::Option(e) => self.refused(e),
+            Ty::Vec(e) => self.refused(e),
             Ty::Result(e, f) => self.refused(e) || self.refused(f),
             Ty::Enum(i, _) => {
                 let any = false;
                 for c in self.enums[i].cases {
                     for p in c.payload {
-                        if let Ty::Class(k, _) = p {
-                            any = any || self.classes[k].refusal.is_some();
-                        }
+                        any = any ||
+                              match p {
+                            Ty::Class(_, _) => self.refused(p),
+                            Ty::Vec(x) => match x {
+                                Ty::Class(_, _) => self.refused(x),
+                                default => false,
+                            },
+                            default => false,
+                        };
                     }
                 }
                 any
@@ -1726,6 +1737,9 @@ impl Checker {
         if name == "Result" && parts.len() == 2 {
             return Option::Some(Ty::Result(parts[0], parts[1]));
         }
+        if name == "Vec" && parts.len() == 1 {
+            return Option::Some(Ty::Vec(parts[0]));
+        }
         return Option::None;
     }
 
@@ -1855,6 +1869,21 @@ impl Checker {
             },
             default => false,
         };
+    }
+
+    /// Why the compiler has no form for values of type `t`; none if it has.
+    pub fn formless(Ty t) -> Option<string> {
+        let ty = self.types.resolve(t);
+        if has_form(ty, self.enums) {
+            return Option::None;
+        }
+        return Option::Some(
+            if is_vec(ty) {
+                "a Vec of these"
+            } else {
+                "an enum that is an object"
+            },
+        );
     }
 
     // --------------------------------------------------------------- mistakes
@@ -2141,12 +2170,12 @@ impl Checker {
         }
         let item = match peel(f.iter).kind {
             ExprKind::Range(lo, hi, inclusive) => self.range(f.iter, lo, hi, inclusive),
-            default => self.refuse("a for over a value"),
+            default => self.each_of(f.iter),
         };
         let depth = self.scope.len();
         match f.pattern.kind {
-            PatternKind::Bind(name) => self.bind(f.pattern.id, name, item, LocalKind::Pattern),
-            PatternKind::Wildcard => self.bind(f.pattern.id, "_", item, LocalKind::Pattern),
+            PatternKind::Bind(name) => self.bind(f.pattern.id, name, item, LocalKind::Loop),
+            PatternKind::Wildcard => self.bind(f.pattern.id, "_", item, LocalKind::Loop),
             default => {
                 self.refuse("a pattern in a for");
             },
@@ -2156,6 +2185,26 @@ impl Checker {
         self.loops -= 1;
         self.leave_scope(depth);
         return Ty::Unit;
+    }
+
+    /// The type of what a `for` over `x` takes.
+    fn each_of(Expr x) -> Ty {
+        let ty = self.types.resolve(self.expr(x, Ty::Unknown));
+        if let Ty::Vec(e) = ty {
+            return e;
+        }
+        if !is_plain(ty) {
+            return self.refuse("a for over a value");
+        }
+        return self.report(
+            "E0119",
+            "type `" + ty_text(ty) + "` is not iterable",
+            x.start,
+            x.end,
+            Option::Some(
+                "implement `IntoIterator` / `Iterator`, or use an array, homogeneous tuple/dict, range, or coroutine",
+            ),
+        );
     }
 
     /// The type of the elements of `lo..hi`.
@@ -2225,9 +2274,12 @@ impl Checker {
             ExprKind::Lambda(_) => self.refuse("a lambda"),
             ExprKind::Path(p) => self.make(e, p, Vec::new(), want),
             ExprKind::Field(x, name) => self.field(e, x, name.text),
-            ExprKind::Index(_, _) => self.refuse("an index"),
+            ExprKind::Index(x, i) => {
+                let of = self.expr(x, Ty::Unknown);
+                self.index(e, of, i)
+            },
             ExprKind::New(path, args) => self.new_(e, path, args.unwrap_or(Vec::new())),
-            ExprKind::Array(_) => self.refuse("an array"),
+            ExprKind::Array(items) => self.array(e, items, want),
             ExprKind::Try(x) => self.try_(x),
             ExprKind::Range(_, _, _) => self.refuse("a range as a value"),
             ExprKind::Panic(x) => {
@@ -2243,7 +2295,7 @@ impl Checker {
             default => self.refuse("another expression"),
         };
         self.node_types[e.id] = ty;
-        if is_enum(ty) {
+        if is_enum(ty) || is_vec(ty) {
             self.sums.push(e.id);
         }
         return ty;
@@ -2341,6 +2393,12 @@ impl Checker {
                 if same(self.retype(e, found), Ty::Byte) {
                     return;
                 }
+            }
+        }
+        if let ExprKind::Str(_) = e.kind {
+            if is_vec(self.types.resolve(want)) {
+                self.refuse("the bytes of a string literal");
+                return;
             }
         }
         self.expect(want, found, start, end, context);
@@ -2442,7 +2500,7 @@ impl Checker {
                     },
                     Ty::Unknown => ty,
                     Ty::Var(_) => self.refuse("an operand of no known type"),
-                    default => if is_enum(ty) || is_class(ty) {
+                    default => if is_enum(ty) || can_change(ty) {
                         self.refuse("an operator on an enum or class")
                     } else {
                         self.report(
@@ -2462,7 +2520,7 @@ impl Checker {
             },
             UnaryOp::Not => {
                 let ty = self.types.resolve(self.expr(x, Ty::Unknown));
-                if is_enum(ty) || is_class(ty) {
+                if is_enum(ty) || can_change(ty) {
                     self.refuse("an operator on an enum or class");
                 } else if same(ty, Ty::Float) || same(ty, Ty::String) {
                     self.report(
@@ -2532,7 +2590,7 @@ impl Checker {
         if same(ty, Ty::Unit) {
             self.refuse("a comparison of ()");
         }
-        if has_class(ty, self.enums) {
+        if has_changing(ty, self.enums) {
             self.refuse("a comparison of objects");
         }
         if is_enum(ty) && !(self.is_numbers(ty) && (op == BinaryOp::Eq || op == BinaryOp::Ne)) {
@@ -2580,6 +2638,9 @@ impl Checker {
                 }
             }
         } else {
+            if is_vec(self.types.resolve(a)) || is_vec(self.types.resolve(b)) {
+                return self.refuse("an operator on the elements of a Vec");
+            }
             let pair = self.byte_operands(l, a, r, b);
             if !self.expect(pair[0], pair[1], start, end, "operands of " + sign) {
                 return Ty::Unknown;
@@ -2605,7 +2666,7 @@ impl Checker {
             } else {
                 self.cannot_apply(op, sign, ty, start, end)
             },
-            default => if is_enum(ty) || is_class(ty) {
+            default => if is_enum(ty) || can_change(ty) {
                 self.refuse("an operator on an enum or class")
             } else {
                 self.cannot_apply(op, sign, ty, start, end)
@@ -2709,13 +2770,104 @@ impl Checker {
             let ty = match base.kind {
                 ExprKind::Name(_) => self.place(base),
                 ExprKind::Field(_, _) => self.place(base),
+                ExprKind::Index(_, _) => self.place(base),
                 default => self.refuse("an assignment to a part of a value"),
             };
             let out = self.field_type(x, ty, name.text);
             self.node_types[x.id] = out;
             return out;
         }
-        return self.refuse("an assignment to an element");
+        if let ExprKind::Index(of, i) = x.kind {
+            let base = peel(of);
+            let ty = match base.kind {
+                ExprKind::Name(_) => self.place(base),
+                ExprKind::Field(_, _) => self.place(base),
+                ExprKind::Index(_, _) => self.place(base),
+                default => self.refuse("an assignment to a part of a value"),
+            };
+            if self.types.resolve(ty) == Ty::String {
+                return self.report(
+                    "E0107",
+                    "Invalid assignment target",
+                    x.start,
+                    x.end,
+                    Option::Some("strings are immutable; build a new one with `+` or `format`"),
+                );
+            }
+            let out = self.index(x, ty, i);
+            self.node_types[x.id] = out;
+            return out;
+        }
+        return self.refuse("another assignment");
+    }
+
+    /// The type of `x[i]`, which is `e`, for an `x` of type `of`.
+    fn index(Expr e, Ty of, Expr i) -> Ty {
+        let ty = self.types.resolve(of);
+        let at = self.types.resolve(self.expr(i, Ty::Unknown));
+        let out = match ty {
+            Ty::Vec(x) => x,
+            Ty::String => Ty::Byte,
+            default => {
+                if !is_plain(ty) {
+                    return self.refuse("an index into another type");
+                }
+                return self.report(
+                    "E0401",
+                    "cannot index non-aggregate type",
+                    e.start,
+                    e.end,
+                    Option::Some("type `" + ty_text(ty) + "` does not support indexing"),
+                );
+            },
+        };
+        if at == Ty::Int || at == Ty::Byte || at == Ty::Unknown {
+            return out;
+        }
+        if !is_plain(at) {
+            return self.refuse("an index of another type");
+        }
+        return self.report(
+            "E0102",
+            "Type mismatch: an index must be `int`, found `" + ty_text(at) + "`",
+            i.start,
+            i.end,
+            Option::Some("index with an `int` (or a `byte`)"),
+        );
+    }
+
+    /// `[a, b]` where a `Vec` is expected.
+    fn array(Expr e, Vec<Expr> items, Ty want) -> Ty {
+        let of = match self.types.resolve(want) {
+            Ty::Vec(x) => x,
+            default => {
+                return self.refuse("an array");
+            },
+        };
+        let i = 0;
+        for x in items {
+            let found = self.expr(x, of);
+            if self.types.resolve(of) == Ty::Byte && self.types.resolve(found) == Ty::Int {
+                found = self.retype(x, found);
+            }
+            if !self.types.unify(of, found) {
+                if i == 0 {
+                    return self.refuse("an array of another type");
+                }
+                return self.report(
+                    "E0402",
+                    "array element type mismatch: expected `" + ty_text(self.types.resolve(of)) +
+                    "`, found `" + ty_text(self.types.resolve(found)) + "`",
+                    e.start,
+                    e.end,
+                    Option::Some(
+                        "an array literal requires every element to have the same type, or a trait object type it can pack each one as (`let xs: Vec<Shape> = [...]`)",
+                    ),
+                );
+            }
+            i += 1;
+        }
+        return Ty::Vec(of);
     }
 
     fn adjust(Expr e, Adjust a) -> Ty {
@@ -2742,6 +2894,9 @@ impl Checker {
                     if let Option::Some(i) = self.class_at(p, n - 1) {
                         return self.static_method(e, p, i, args);
                     }
+                }
+                if n == 2 && p.segments[0].text == "Vec" && !self.names.others.contains("Vec") {
+                    return self.new_vec(e, p.segments[1].text, args);
                 }
                 return self.make(e, p, args, want);
             },
@@ -2876,21 +3031,103 @@ impl Checker {
         return sig.returns;
     }
 
+    /// `Vec::new()` and `Vec::with_capacity(n)`.
+    fn new_vec(Expr e, string name, Vec<Arg> args) -> Ty {
+        let takes: Vec<Ty> = [];
+        if name == "with_capacity" {
+            takes.push(Ty::Int);
+        } else if name != "new" {
+            return self.refuse("a path");
+        }
+        if self.given(e, "Vec::" + name, takes, 0, args) {
+            return Ty::Vec(self.types.fresh());
+        }
+        return Ty::Unknown;
+    }
+
+    /// Checks the arguments of the built-in function `name` against `takes`,
+    /// those of its parameters after the first `before`. False when it is no
+    /// call.
+    fn given(Expr e, string name, Vec<Ty> takes, int before, Vec<Arg> args) -> bool {
+        let i = 0;
+        for a in args {
+            if a.name.is_some() || a.spread {
+                self.refuse("a named argument");
+                return false;
+            }
+            if i >= takes.len() {
+                self.report(
+                    "E0119",
+                    "Function `" + name + "` was called with too many arguments (it accepts " +
+                    (takes.len() + before).show() + ", but argument #" + (i + before + 1).show() +
+                    " was given)",
+                    e.start,
+                    e.end,
+                    Option::Some("check the function signature or the number of arguments"),
+                );
+                return false;
+            }
+            let found = self.expr(a.value, takes[i]);
+            self.coerce(takes[i], found, a.value, e.start, e.end, "function argument");
+            i += 1;
+        }
+        if i < takes.len() {
+            self.refuse("a partial application");
+            return false;
+        }
+        return true;
+    }
+
+    /// `x.name(args)` of a `Vec` of `of`.
+    fn vec_method(Expr e, Ty of, string name, Vec<Arg> args) -> Ty {
+        if self.names.methods.contains(name) {
+            return self.refuse("a call of a method");
+        }
+        let takes: Vec<Ty> = [];
+        let gives = Ty::Unit;
+        if name == "push" {
+            takes.push(of);
+        } else if name == "insert" {
+            takes.push(Ty::Int);
+            takes.push(of);
+        } else if name == "remove" {
+            takes.push(Ty::Int);
+            gives = Ty::Option(of);
+        } else if name == "pop" {
+            gives = Ty::Option(of);
+        } else if name == "reserve" {
+            takes.push(Ty::Int);
+        } else if name == "len" || name == "capacity" {
+            gives = Ty::Int;
+        } else if name != "clear" {
+            if self.instances.contains("Vec") || self.names.others.contains("*") || of_a_trait(name) {
+                return self.refuse("a call of a method");
+            }
+            return self.report(
+                "E0101",
+                "Cannot find method `" + name + "` on class `Vec`",
+                e.start,
+                e.end,
+                Option::None,
+            );
+        }
+        return if self.given(e, "Vec::" + name, takes, 1, args) {
+            gives
+        } else {
+            Ty::Unknown
+        };
+    }
+
     /// `x.len()` of a string and `x.show()` of a plain value.
     fn method(Expr e, Expr x, string name, Vec<Arg> args) -> Ty {
         let ty = self.types.resolve(self.expr(x, Ty::Unknown));
         if let Ty::Class(i, full) = ty {
             return self.method_of(e, i, name, args);
         }
-        let plain = match ty {
-            Ty::Int => true,
-            Ty::Float => true,
-            Ty::Bool => true,
-            Ty::Byte => true,
-            Ty::String => true,
-            default => false,
-        };
-        if args.len() > 0 || self.names.methods.contains(name) || !plain {
+        if let Ty::Vec(of) = ty {
+            return self.vec_method(e, of, name, args);
+        }
+        if args.len() > 0 || self.names.methods.contains(name) || !is_plain(ty) {
             return self.refuse("a call of a method");
         }
         if name == "show" {
@@ -2941,6 +3178,15 @@ impl Checker {
     fn field_type(Expr e, Ty of, string name) -> Ty {
         let class = match self.types.resolve(of) {
             Ty::Class(i, _) => i,
+            Ty::Vec(_) => {
+                return self.report(
+                    "E0207",
+                    "Cannot find field `" + name + "` on class `Vec`",
+                    e.start,
+                    e.end,
+                    Option::Some("the class has fields: "),
+                );
+            },
             default => {
                 return self.refuse("a field of another type");
             },
@@ -3688,6 +3934,18 @@ impl Checker {
         self.expect(a, b, other.start, other.end, "if branch");
         return a;
     }
+}
+
+/// A number, a `bool`, a `byte` or a string.
+fn is_plain(Ty t) -> bool {
+    return match t {
+        Ty::Int => true,
+        Ty::Float => true,
+        Ty::Bool => true,
+        Ty::Byte => true,
+        Ty::String => true,
+        default => false,
+    };
 }
 
 /// `p` without parentheses around it.

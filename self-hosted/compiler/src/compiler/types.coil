@@ -15,6 +15,7 @@ enum Ty {
     RangeInclusive(Ty),
     Option(Ty),
     Result(Ty, Ty),
+    Vec(Ty),
     /// An enum of the program: its number and name.
     Enum(int, string),
     /// A class of the program: its number and name.
@@ -42,6 +43,7 @@ fn ty_text(Ty t) -> string {
         Ty::RangeInclusive(e) => "RangeInclusive<" + ty_text(e) + ">",
         Ty::Option(t) => "Option<" + ty_text(t) + ">",
         Ty::Result(t, e) => "Result<" + ty_text(t) + ", " + ty_text(e) + ">",
+        Ty::Vec(e) => "Vec<" + ty_text(e) + ">",
         Ty::Enum(_, name) => name,
         Ty::Class(_, name) => name,
         Ty::Var(_) => "_",
@@ -58,6 +60,7 @@ fn is_open(Ty t) -> bool {
         Ty::RangeInclusive(e) => is_open(e),
         Ty::Option(e) => is_open(e),
         Ty::Result(e, f) => is_open(e) || is_open(f),
+        Ty::Vec(e) => is_open(e),
         default => false,
     };
 }
@@ -110,8 +113,7 @@ fn tags(ClassDef c, Vec<EnumDef> enums) -> Vec<int> {
 fn is_object(Ty t) -> bool {
     return match t {
         Ty::String => true,
-        Ty::Class(_, _) => true,
-        default => false,
+        default => can_change(t),
     };
 }
 
@@ -122,14 +124,35 @@ fn is_class(Ty t) -> bool {
     };
 }
 
-/// Whether a value may be a class's object, or an enum with one.
-fn has_class(Ty t, Vec<EnumDef> enums) -> bool {
-    if is_class(t) {
+fn is_vec(Ty t) -> bool {
+    return match t {
+        Ty::Vec(_) => true,
+        default => false,
+    };
+}
+
+/// Whether a part of a value can be written: such an object has to be copied
+/// before a write that another owner would see.
+fn can_change(Ty t) -> bool {
+    return is_class(t) || is_vec(t);
+}
+
+/// The type of the elements of a `Vec`.
+fn element(Ty t) -> Ty {
+    return match t {
+        Ty::Vec(e) => e,
+        default => Ty::Unknown,
+    };
+}
+
+/// Whether a value may be an object that can change, or an enum with one.
+fn has_changing(Ty t, Vec<EnumDef> enums) -> bool {
+    if can_change(t) {
         return true;
     }
     for c in cases(t, enums).unwrap_or(Vec::new()) {
         for p in c.payload {
-            if is_class(p) {
+            if can_change(p) {
                 return true;
             }
         }
@@ -236,6 +259,11 @@ fn is_number(Ty t, Vec<EnumDef> enums) -> bool {
 
 /// Whether the compiler has a form for values of the type.
 fn has_form(Ty t, Vec<EnumDef> enums) -> bool {
+    if let Ty::Vec(e) = t {
+        return !is_open(e) &&
+               (is_object(e) || is_number(e, enums) || is_enum(e)) &&
+               has_form(e, enums);
+    }
     return !is_enum(t) ||
            !is_open(t) &&
            (numbers(t, enums).is_some() || niche(t) != Niche::No || is_pair(t, enums));
@@ -268,6 +296,7 @@ impl Types {
             Ty::RangeInclusive(e) => Ty::RangeInclusive(self.resolve(e)),
             Ty::Option(e) => Ty::Option(self.resolve(e)),
             Ty::Result(e, f) => Ty::Result(self.resolve(e), self.resolve(f)),
+            Ty::Vec(e) => Ty::Vec(self.resolve(e)),
             default => t,
         };
     }
@@ -298,6 +327,11 @@ impl Types {
         if let Ty::Result(e, g) = x {
             if let Ty::Result(f, h) = y {
                 return self.unify(e, f) && self.unify(g, h);
+            }
+        }
+        if let Ty::Vec(e) = x {
+            if let Ty::Vec(f) = y {
+                return self.unify(e, f);
             }
         }
         if let Ty::Range(e) = x {
