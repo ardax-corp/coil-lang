@@ -22,6 +22,7 @@ from pathlib import Path
 PACKAGE = Path(__file__).resolve().parent.parent
 REPO = PACKAGE.parent.parent
 COIL = REPO / "target/release/coil"
+EXAMPLES = REPO / "examples/src"
 
 
 def errors(text):
@@ -37,7 +38,7 @@ def main():
 
     def rust(f):
         # No function has the name: only the errors are printed.
-        done = subprocess.run([COIL, "dissect", "--tests", "-A", "--root", stdlib, "--root", f.parent, "--fn", "no such function", f], capture_output=True, text=True)
+        done = subprocess.run([COIL, "dissect", "--tests", "-A", "--root", stdlib, "--root", EXAMPLES, "--root", f.parent, "--fn", "no such function", f], capture_output=True, text=True)
         return errors(done.stdout + done.stderr)
 
     counts = collections.Counter()
@@ -45,7 +46,7 @@ def main():
         tmp = Path(tmp)
         (tmp / "list").write_text("".join(f"{f}\n" for f in files))
         subprocess.run([COIL, "-A", "--root", "src", "--root", "../syntax/src", "--root", "../mir/src", "--root", stdlib,
-                        "tools/compile.coil", "--", tmp, tmp / "none", tmp / "list"], cwd=PACKAGE, check=True)
+                        "tools/compile.coil", "--", "--root", stdlib, "--root", EXAMPLES, tmp, tmp / "none", tmp / "list"], cwd=PACKAGE, check=True)
         for i, (f, want) in enumerate(zip(files, pool.map(rust, files))):
             got = errors((tmp / f"{i}.err").read_text())
             left = (tmp / f"{i}.no").read_text()
@@ -53,6 +54,8 @@ def main():
                 kind = "same"
             elif not got:
                 kind = "none, left something out" if left else "none"
+            elif got == want[:len(got)]:
+                kind = "the first ones"
             elif left and all(x in want for x in got):
                 kind = "some, left something out"
             else:

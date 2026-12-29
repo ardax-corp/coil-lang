@@ -10,7 +10,7 @@ use io::file::read_text;
 use io::sync::print;
 use string::format;
 use conv::parse_int;
-use syntax::parser::parse;
+use compiler::load::load;
 
 fn main() {
     let argv = args().unwrap_or(Vec::new());
@@ -21,13 +21,13 @@ fn main() {
         let best = [9223372036854775807, 9223372036854775807, 9223372036854775807];
         for _ in 0..runs {
             let start = mono_nanos();
-            let parsed = parse(source);
+            let parsed = load(source, none);
             let after = mono_nanos();
             best[0] = least(best[0], after - start);
-            let checked = check(parsed.tree, parsed.next_id);
+            let checked = check(parsed);
             best[1] = least(best[1], mono_nanos() - start);
             start = mono_nanos();
-            let program = compile(source, 0);
+            let program = compile(source);
             best[2] = least(best[2], mono_nanos() - start);
             for f in program.functions {
                 if let Result::Err(why) = f.code {
@@ -38,6 +38,10 @@ fn main() {
         print(format("%i %i %i\n", best[0], best[1], best[2]))?;
         i += 1;
     }
+}
+
+fn none(string path) -> Option<string> {
+    return Option::None;
 }
 
 fn least(int a, int b) -> int {
