@@ -369,6 +369,8 @@ class Parser {
     tok: Tok,
     span: int,
     prev_end: int,
+    /// Whether every bracket of the source has its other half, once asked.
+    paired: Option<bool>,
     next_id: int,
     depth: int,
     /// Reading the condition of an `if` or the like, where `a::B {}` is a
@@ -420,6 +422,7 @@ impl Parser {
             toks.kinds[0],
             toks.spans[0],
             offset,
+            Option::None,
             first_id,
             0,
             false,
@@ -894,8 +897,35 @@ impl Parser {
         }
     }
 
-    /// A declaration keyword in the first column: whatever is open, a new
-    /// item starts here.
+    /// Whether every bracket of the source has its other half.
+    fn brackets_match() -> bool {
+        if let Some(known) = self.paired {
+            return known;
+        }
+        let closers: Vec<Tok> = Vec::new();
+        let matched = true;
+        for i in 0..self.kinds.len() {
+            let t = self.kinds[i];
+            if t == Tok::LBrace {
+                closers.push(Tok::RBrace);
+            } else if t == Tok::LParen {
+                closers.push(Tok::RParen);
+            } else if t == Tok::LBracket {
+                closers.push(Tok::RBracket);
+            } else if t == Tok::RBrace || t == Tok::RParen || t == Tok::RBracket {
+                if closers.pop().unwrap_or(Tok::Eof) != t {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        matched = matched && closers.len() == 0;
+        self.paired = Option::Some(matched);
+        return matched;
+    }
+
+    /// A declaration keyword in the first column of a source with a bracket
+    /// missing: whatever is open, a new item starts here.
     fn at_outer_item() -> bool {
         let t = self.kind();
         if t == Tok::Name ||
@@ -910,9 +940,10 @@ impl Parser {
             return false;
         }
         let next = self.peek(1);
-        return is_word(next) ||
-               (t == Tok::Test && next == Tok::LParen) ||
-               (t == Tok::Extern && next == Tok::Str);
+        let starts = is_word(next) ||
+                     (t == Tok::Test && next == Tok::LParen) ||
+                     (t == Tok::Extern && next == Tok::Str);
+        return starts && !self.brackets_match();
     }
 
     pub fn expect_end(string what) {
