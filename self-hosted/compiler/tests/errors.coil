@@ -562,3 +562,27 @@ test("invariants of a class") {
         "E0207 Cannot find field `k` on class `A`",
     );
 }
+
+test("views") {
+    let v = "class C { pub n: int, } view class V { mut c: C, pub by: int, } fn go(V v) {} ";
+    assert!(
+        errors(v + "fn g(C c) { let _ = new V(c, 1); }") ==
+        "E0150 field `c` of `V` is a borrow: it takes `mut place`",
+    );
+    assert!(
+        errors(v + "fn g(C c) { let v = new V(mut c, 1); let d = c; go(v); }") == "E0149 `c` gets a second name while `v` borrows `c`: writes through `v` would show through both",
+    );
+    assert!(
+        errors(v + "fn g(C c) { let v = new V(mut c, 1); c = new C(2); go(v); }") ==
+        "E0149 `c` is replaced while `v` borrows `c`: writes through `v` would go to the old object",
+    );
+    assert!(errors(v + "fn g(C c) { let v = new V(mut c, 1); go(v); let d = c; }") == "");
+    assert!(
+        errors(v + "fn g(C c) -> V { return new V(mut c, 1); }") ==
+        "E0151 a `V` view is returned past the place it borrows",
+    );
+    assert!(
+        errors(v + "fn g(C c) { let all = [new V(mut c, 1)]; }") ==
+        "E0151 a `V` view cannot be held inside a `[V; 1]`",
+    );
+}

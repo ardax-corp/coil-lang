@@ -715,7 +715,7 @@ impl Mono {
         self
             .out
             .classes
-            .push(new ClassDef(name, [], [], def.refusal, def.native, false, def.shared));
+            .push(new ClassDef(name, [], [], def.refusal, def.native, false, def.shared, def.view));
         self.depths.insert("c" + at.show(), self.depth(args));
         if self.is_endless(args) {
             self.out.classes[at].refusal = Option::Some("types in types without end");
@@ -726,7 +726,7 @@ impl Mono {
             if is_loose(f.ty, args, self.out.enums) {
                 self.out.classes[at].apart = true;
             }
-            fields.push(new Field(f.name, self.ty(f.ty, args), f.public));
+            fields.push(new Field(f.name, self.ty(f.ty, args), f.public, f.borrow));
         }
         self.out.classes[at].fields = fields;
         return Ty::Class(at, name, []);

@@ -29,7 +29,7 @@ fn class_flags(Vec<ClassDef> classes, Vec<EnumDef> enums) -> Vec<int> {
                 flags = CYCLIC;
                 ends.push(i);
             }
-            if c.shared {
+            if c.shared && !c.view {
                 flags = flags | IDENTITY;
             }
         }

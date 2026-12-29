@@ -1,6 +1,7 @@
 // From the syntax tree and what the checker found to HIR.
 use collections::map::HashMap;
 use compiler::check::Checked;
+use compiler::check::borrowed;
 use compiler::check::Inner;
 use compiler::check::VALUE;
 use compiler::check::global;
@@ -884,7 +885,7 @@ impl Builder {
                     if let Option::Some(name) = a.name {
                         i = self.checked.field_named(ty, name.text);
                     }
-                    words.push(self.expr(a.value));
+                    words.push(self.expr(borrowed(a.value) ?? a.value));
                     at.push(i);
                 }
                 let made = self.add(ty, e.start, e.end, Kind::New(words, at));
