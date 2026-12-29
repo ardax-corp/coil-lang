@@ -32,7 +32,8 @@ for item in parsed.tree.items { … }
   comments around it. A child lies inside its parent.
 - The tree keeps what a formatter needs: parentheses (`Group`), the spelling
   of function types, attributes, docs. Comments are in `Parsed.comments`, all
-  tokens in `Parsed.tokens`, both in the order of the source.
+  tokens in `Parsed.tokens`, both in the order of the source. Token `i` is
+  `kinds[i]`, from `start(i)` up to `end(i)`.
 - Literals keep their text where the value loses some (`Str`, `Float`).
 - Text that could not be read is an `Error` node, reported in `diagnostics`.
 
@@ -70,7 +71,9 @@ From this directory, with `coil-stdlib` beside `coil-lang`:
 coil test tests --root src --root ../../../coil-stdlib/src
 tools/compare.py --mutate 5000 ../..        # against the Rust parser
 coil --allow-read --allow-env --root src --root ../../../coil-stdlib/src tools/check.coil -- FILE
+tools/bench.py ../../../wire ../../../spool # how fast it reads whole projects
 ```
 
 `tools/check_tree.coil` checks the promises about ids and ranges above on a
-list of files.
+list of files. `tools/bench.py --instructions` counts instructions too;
+`--keep PATH` and `--binary OLD --binary NEW` compare two versions.

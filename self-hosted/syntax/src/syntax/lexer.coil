@@ -1,8 +1,8 @@
 // The lexer: source text to tokens.
-use string::slice_bytes;
 use syntax::token::Tok;
 use syntax::token::Tokens;
 use syntax::token::Comment;
+use syntax::token::span;
 use syntax::token::word_kind;
 use syntax::diagnostic::Diagnostic;
 use syntax::diagnostic::Label;
@@ -77,10 +77,6 @@ fn is_wide_symbol(string s, int i) -> bool {
     return c == 226 && i + 1 < s.len() && (s[i + 1] as int) < 176;
 }
 
-fn text(string s, int a, int b) -> string {
-    return slice_bytes(s, a, b).unwrap_or("");
-}
-
 /// The end of the `/* … */` that opens at `i`, or -1 if it has none.
 fn block_comment_end(string s, int i) -> int {
     let n = s.len();
@@ -123,12 +119,49 @@ fn number_end(string s, int i) -> (int, bool) {
     return (at, false);
 }
 
+/// The end of the line that `i` is in, without its line break.
+fn line_end(string s, int i) -> int {
+    let n = s.len();
+    let at = i;
+    while at < n && s[at] as int != 10 {
+        at += 1;
+    }
+    return if at > i && s[at - 1] as int == 13 {
+        at - 1
+    } else {
+        at
+    };
+}
+
+/// The end of the string whose `"` is at `i`, or -1 if it has none.
+fn string_end(string s, int i) -> int {
+    let n = s.len();
+    let at = i + 1;
+    while at < n {
+        let c = s[at] as int;
+        if c == 34 {
+            return at + 1;
+        }
+        at += if c == 92 {
+            2
+        } else {
+            1
+        };
+    }
+    return -1;
+}
+
 /// Cuts `s` into tokens.
+///
+/// The loops over spaces and words stand here rather than in functions, and
+/// each round adds its token in one place: a call per token, or one more list
+/// to add to, shows in the time of the whole parser.
 fn lex(string s) -> Lexed {
-    let tokens = Tokens::new();
+    let n = s.len();
+    let kinds: Vec<Tok> = Vec::with_capacity(n / 8 + 8);
+    let spans: Vec<int> = Vec::with_capacity(n / 8 + 8);
     let comments: Vec<Comment> = Vec::new();
     let errors: Vec<Diagnostic> = Vec::new();
-    let n = s.len();
     let i = 0;
     while i < n {
         let c = s[i] as int;
@@ -136,6 +169,8 @@ fn lex(string s) -> Lexed {
             i += 1;
             continue;
         }
+        let kind = Tok::Unknown;
+        let end = i + 1;
         if is_word_start(c) {
             if c >= 128 {
                 let wide = wide_space(s, i);
@@ -143,114 +178,95 @@ fn lex(string s) -> Lexed {
                     i += wide;
                     continue;
                 }
-                if is_wide_symbol(s, i) {
-                    tokens.push(Tok::Unknown, i, i + 3);
-                    i += 3;
-                    continue;
-                }
             }
-            let a = i;
-            i += 1;
-            while i < n && is_word_byte(s[i] as int) {
-                if s[i] as int >= 128 && (wide_space(s, i) > 0 || is_wide_symbol(s, i)) {
-                    break;
-                }
-                i += 1;
-            }
-            tokens.push(word_kind(text(s, a, i)), a, i);
-            continue;
-        }
-        if is_digit(c) {
-            let (end, is_float) = number_end(s, i);
-            tokens
-                .push(
-                    if is_float {
-                        Tok::Float
-                    } else {
-                        Tok::Int
-                    },
-                    i,
-                    end,
-                );
-            i = end;
-            continue;
-        }
-        let d = if i + 1 < n {
-            s[i + 1] as int
-        } else {
-            0
-        };
-        if c == 47 && d == 47 {
-            let a = i;
-            while i < n && s[i] as int != 10 {
-                i += 1;
-            }
-            let end = i;
-            if end > a && s[end - 1] as int == 13 {
-                end -= 1;
-            }
-            let doc = a + 2 < n && s[a + 2] as int == 47 && (a + 3 >= n || s[a + 3] as int != 47);
-            if doc {
-                tokens.push(Tok::Doc, a, end);
+            if c >= 128 && is_wide_symbol(s, i) {
+                end = i + 3;
             } else {
-                comments.push(new Comment(a, end, false));
+                while end < n {
+                    let e = s[end] as int;
+                    if e >= 97 && e <= 122 {
+                        end += 1;
+                        continue;
+                    }
+                    if !is_word_byte(e) ||
+                       (e >= 128 && (wide_space(s, end) > 0 || is_wide_symbol(s, end))) {
+                        break;
+                    }
+                    end += 1;
+                }
+                kind = word_kind(s, i, end);
             }
-            continue;
-        }
-        if c == 47 && d == 42 {
-            let end = block_comment_end(s, i);
+        } else if is_digit(c) {
+            let (after, is_float) = number_end(s, i);
+            end = after;
+            kind = if is_float {
+                Tok::Float
+            } else {
+                Tok::Int
+            };
+        } else if c == 34 {
+            kind = Tok::Str;
+            end = string_end(s, i);
             if end < 0 {
-                let e = Diagnostic::error("E0001", "unterminated block comment", i, i + 2);
-                e.label = "this comment has no `*/`";
-                e.help = Option::Some(
-                    "close it with `*/`; a `/*` inside a comment opens another one, which needs its own",
-                );
-                errors.push(e);
+                errors.push(unterminated_string(s, i, new Tokens(kinds, spans)));
                 end = n;
             }
-            comments.push(new Comment(i, end, true));
-            i = end;
-            continue;
-        }
-        if c == 34 {
-            let a = i;
-            i += 1;
-            while i < n && s[i] as int != 34 {
-                i += if s[i] as int == 92 {
-                    2
-                } else {
-                    1
-                };
-            }
-            if i >= n {
-                errors.push(unterminated_string(s, a, tokens));
-                tokens.push(Tok::Str, a, n);
-                i = n;
+        } else {
+            let d = if end < n {
+                s[end] as int
             } else {
-                i += 1;
-                tokens.push(Tok::Str, a, i);
-            }
-            continue;
-        }
-        if c == 39 {
-            let end = byte_end(s, i);
-            if end > 0 {
-                tokens.push(Tok::Byte, i, end);
+                0
+            };
+            let f = if end + 1 < n {
+                s[end + 1] as int
+            } else {
+                0
+            };
+            if c == 47 && d == 47 {
+                end = line_end(s, i);
+                if f != 47 || (i + 3 < n && s[i + 3] as int == 47) {
+                    comments.push(new Comment(i, end, false));
+                    i = end;
+                    continue;
+                }
+                kind = Tok::Doc;
+            } else if c == 47 && d == 42 {
+                end = block_comment_end(s, i);
+                if end < 0 {
+                    let e = Diagnostic::error("E0001", "unterminated block comment", i, i + 2);
+                    e.label = "this comment has no `*/`";
+                    e.help = Option::Some(
+                        "close it with `*/`; a `/*` inside a comment opens another one, which needs its own",
+                    );
+                    errors.push(e);
+                    end = n;
+                }
+                comments.push(new Comment(i, end, true));
                 i = end;
                 continue;
+            } else {
+                let quoted = if c == 39 {
+                    byte_end(s, i)
+                } else {
+                    0
+                };
+                if quoted > 0 {
+                    kind = Tok::Byte;
+                    end = quoted;
+                } else {
+                    let (mark, width) = punctuation(c, d, f);
+                    kind = mark;
+                    end = i + width;
+                }
             }
         }
-        let f = if i + 2 < n {
-            s[i + 2] as int
-        } else {
-            0
-        };
-        let (kind, width) = punctuation(c, d, f);
-        tokens.push(kind, i, i + width);
-        i += width;
+        kinds.push(kind);
+        spans.push(span(i, end));
+        i = end;
     }
-    tokens.push(Tok::Eof, n, n);
-    return new Lexed(tokens, comments, errors);
+    kinds.push(Tok::Eof);
+    spans.push(span(n, n));
+    return new Lexed(new Tokens(kinds, spans), comments, errors);
 }
 
 /// Where the byte literal at `a` ends, or 0 for a `'` that starts none. The
@@ -299,15 +315,15 @@ fn unterminated_string(string s, int a, Tokens before) -> Diagnostic {
     let i = 0;
     while i < before.len() {
         if before.kinds[i] == Tok::Str {
-            let at = before.starts[i];
-            while at < before.ends[i] {
+            let at = before.start(i);
+            while at < before.end(i) {
                 if s[at] as int == 10 {
                     e
                         .related
                         .push(
                             new Label(
-                                before.starts[i],
-                                before.starts[i] + 1,
+                                before.start(i),
+                                before.start(i) + 1,
                                 "or the missing `\"` belongs to this one, which runs over the end of its line",
                             ),
                         );

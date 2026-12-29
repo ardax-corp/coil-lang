@@ -1,0 +1,65 @@
+// Times the parser on many files, for `tools/bench.py`.
+//
+// bench LIST ROUNDS: parses every file named in LIST, ROUNDS times over, and
+// prints the files, bytes, tree nodes, and the best round in microseconds, for
+// the lexer alone and for all of parsing. One or two rounds, which are for
+// counting instructions, leave the lexer alone out.
+use clock::mono_nanos;
+use env::args;
+use io::file::read_text;
+use io::sync::println;
+use string::format;
+use syntax::lexer::lex;
+use syntax::parser::parse;
+use text::Searchable;
+use conv::parse_int;
+
+fn main() {
+    let argv = args().unwrap_or(Vec::new());
+    let list = read_text(argv[argv.len() - 2])?;
+    let rounds = parse_int(argv[argv.len() - 1]).unwrap_or(1);
+    let sources: Vec<string> = Vec::new();
+    let bytes = 0;
+    for f in list.split("\n") {
+        if f != "" {
+            let source = read_text(f)?;
+            bytes += source.len();
+            sources.push(source);
+        }
+    }
+    let best_lex = 0;
+    let best = 0;
+    let nodes = 0;
+    let tokens = 0;
+    for round in 0..rounds {
+        let start = mono_nanos();
+        if rounds > 2 {
+            for s in sources {
+                tokens += lex(s).tokens.len();
+            }
+        }
+        let lexed = mono_nanos();
+        nodes = 0;
+        for s in sources {
+            nodes += parse(s).next_id;
+        }
+        let end = mono_nanos();
+        if round == 0 || lexed - start < best_lex {
+            best_lex = lexed - start;
+        }
+        if round == 0 || end - lexed < best {
+            best = end - lexed;
+        }
+    }
+    println(
+        format(
+            "%i %i %i %i %i %i",
+            sources.len(),
+            bytes,
+            nodes,
+            tokens / rounds,
+            best_lex / 1000,
+            best / 1000,
+        ),
+    )?;
+}
