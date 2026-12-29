@@ -1,0 +1,99 @@
+// Puts compiled functions in the place of the ones another compiler made of
+// the same source: how a compiler that takes only some functions runs them.
+use collections::map::HashMap;
+use compiler::compile::Compiled;
+use mir::func::Body;
+use mir::func::Func;
+use mir::func::Loc;
+use mir::func::Section;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::verify::verify;
+
+class Spliced {
+    pub section: Section,
+    /// The functions that were replaced.
+    pub names: Vec<string>,
+    /// A line for each function the verifier does not take.
+    pub refused: Vec<string>,
+}
+
+/// `section` with each of `functions` that it has by name replaced. A function
+/// that calls one it does not have stays.
+fn splice(Vec<Compiled> functions, Section section) -> Spliced {
+    let place: HashMap<string, int> = HashMap::new();
+    let i = 0;
+    while i < section.bodies.len() {
+        place.insert(section.bodies[i].name, i);
+        i += 1;
+    }
+    let labels: Vec<int> = [];
+    for f in functions {
+        labels
+            .push(
+                match place.get(f.name) {
+                    Option::Some(b) => section.bodies[b].entry.unwrap_or(-1),
+                    Option::None => -1,
+                },
+            );
+    }
+    let names: Vec<string> = [];
+    let refused: Vec<string> = [];
+    for f in functions {
+        if let Result::Ok(code) = f.code {
+            if let Option::Some(b) = place.get(f.name) {
+                let mir = code.mir;
+                if let Result::Err(why) = verify(mir) {
+                    refused.push(f.name + ": " + why);
+                } else if let Option::Some(linked) = link(mir, labels, file_of(section.bodies[b])) {
+                    section.bodies[b].func = linked;
+                    names.push(f.name);
+                }
+            }
+        }
+    }
+    return new Spliced(section, names, refused);
+}
+
+/// The number the program has for the file of a function.
+fn file_of(Body b) -> int {
+    for l in b.func.value_locs {
+        if l.loc.scope == 0 {
+            return l.loc.file;
+        }
+    }
+    return 0;
+}
+
+/// `f` with its calls pointed at `labels`; none when one is missing.
+fn link(Func f, Vec<int> labels, int file) -> Option<Func> {
+    let b = 0;
+    while b < f.blocks.len() {
+        let i = 0;
+        while i < f.blocks[b].insts.len() {
+            let x = f.blocks[b].insts[i];
+            if let Op::Call { hi, more, target, args } = x.op {
+                if labels[target] < 0 {
+                    return Option::None;
+                }
+                f.blocks[b].insts[i] = new Inst(
+                    x.dest,
+                    Op::Call { hi: hi, more: more, target: labels[target], args: args },
+                );
+            }
+            i += 1;
+        }
+        b += 1;
+    }
+    let t = 0;
+    while t < f.tail_targets.len() {
+        f.tail_targets[t] = labels[f.tail_targets[t]];
+        t += 1;
+    }
+    let v = 0;
+    while v < f.value_locs.len() {
+        f.value_locs[v].loc.file = file;
+        v += 1;
+    }
+    return Option::Some(f);
+}

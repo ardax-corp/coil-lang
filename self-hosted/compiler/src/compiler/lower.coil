@@ -1,0 +1,702 @@
+// From HIR to MIR. The result is what the Rust compiler gives before its
+// passes, without the shortcuts that one takes on the way (a shift for a
+// division by a power of two, one compare for a range test).
+use compiler::hir::Bin;
+use compiler::hir::Body;
+use compiler::hir::Gives;
+use compiler::hir::Kind;
+use compiler::hir::Un;
+use compiler::hir::may_trap;
+use compiler::ssa::Ssa;
+use compiler::tidy::tidy;
+use compiler::types::Ty as Type;
+use mir::func::Func;
+use mir::func::Loc;
+use mir::func::LocOf;
+use mir::inst::BinOp;
+use mir::inst::CastKind;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::UnaryOp;
+
+/// The function `body` in MIR. `labels` are the entry labels of the program's
+/// functions, by number; `cycle` says for each whether it may call this one
+/// again; `file` is the number of the source file.
+fn lower(Body body, Vec<int> labels, Vec<bool> cycle, int file) -> Func {
+    let tails: Vec<bool> = [];
+    for x in labels {
+        tails.push(false);
+    }
+    let l = new Lower(body, labels, cycle, tails, file, Ssa::begin(body.name), Vec::new());
+    let i = 0;
+    while i < body.params {
+        let v = l.ssa.param(word(body.locals[i].ty));
+        l.ssa.write(i, v);
+        i += 1;
+    }
+    l.ssa.func.ret = Option::Some(word(body.returns));
+    match l.value(body.root, false) {
+        Val::Never => (),
+        // Nothing gets here: the checker saw that every path returns.
+        Val::Unit => if body.returns == Type::Unit {
+            l.give(Val::Unit);
+        } else {
+            l.ssa.end(Term::Unreachable);
+        },
+        Val::Word(v) => l.give(
+            if body.returns == Type::Unit {
+                Val::Unit
+            } else {
+                Val::Word(v)
+            },
+        ),
+    }
+    i = 0;
+    while i < labels.len() {
+        if l.tails[i] {
+            l.ssa.func.tail_targets.push(labels[i]);
+        }
+        i += 1;
+    }
+    return tidy(l.ssa);
+}
+
+/// The type of the word that holds a value.
+fn word(Type t) -> Ty {
+    return match t {
+        Type::Float => Ty::F64,
+        Type::Bool => Ty::Bool,
+        default => Ty::I64,
+    };
+}
+
+/// What an expression leaves.
+enum Val {
+    /// Nothing runs after it.
+    Never,
+    Unit,
+    Word(int),
+}
+
+class LoopAt {
+    /// Where a `continue` goes: made by the first one in a `for`, -1 before.
+    pub again: int,
+    /// Made by the first `break`, or -1.
+    pub exit: int,
+}
+
+class Lower {
+    pub body: Body,
+    pub labels: Vec<int>,
+    pub cycle: Vec<bool>,
+    /// The functions a `return` calls, of those.
+    pub tails: Vec<bool>,
+    pub file: int,
+    pub ssa: Ssa,
+    pub loops: Vec<LoopAt>,
+}
+
+impl Lower {
+    /// Goes on in `block`.
+    fn switch(int block) {
+        self.ssa.current = block;
+    }
+
+    /// The location of values made since the `from`-th is that of node `at`.
+    fn located(int at, int from) {
+        let n = self.body.exprs[at];
+        let v = from;
+        while v < self.ssa.func.types.len() {
+            self.ssa.func.value_locs.push(new LocOf(v, new Loc(self.file, n.start, n.end, 0)));
+            v += 1;
+        }
+    }
+
+    /// Returns `v`.
+    pub fn give(Val v) {
+        let w = match v {
+            Val::Word(x) => x,
+            default => self.ssa.int(0),
+        };
+        self.ssa.end(Term::Return { lo: Option::Some(w), hi: Option::None, more: [] });
+    }
+
+    /// The word of `at`; none when it never has one.
+    fn operand(int at) -> Option<int> {
+        return match self.value(at, false) {
+            Val::Word(v) => Option::Some(v),
+            Val::Never => Option::None,
+            Val::Unit => panic "a () as an operand",
+        };
+    }
+
+    /// Lowers `at` and says what it leaves. With `returned` its value is the
+    /// function's: the arms of an `if` return each their own.
+    pub fn value(int at, bool returned) -> Val {
+        let node = self.body.exprs[at];
+        return match node.kind {
+            Kind::Int(k) => Val::Word(self.ssa.int(k)),
+            Kind::Float(x) => Val::Word(
+                self.ssa.emit(Ty::F64, Op::Const { value: Const::F64(float_bits(x)) }),
+            ),
+            Kind::Bool(v) => Val::Word(self.ssa.emit(Ty::Bool, Op::Const { value: Const::Bool(v) })),
+            Kind::Unit => Val::Unit,
+            Kind::Local(l) => self.local(l),
+            Kind::Bin(op, a, b) => self.bin(at, op, a, b),
+            Kind::And(a, b) => self.logic(true, a, b),
+            Kind::Or(a, b) => self.logic(false, a, b),
+            Kind::Un(op, x) => self.unary(at, op, x),
+            Kind::Cast(x) => self.cast(x, node.ty),
+            Kind::Call(f, args) => self.call(at, f, args),
+            Kind::Range(_, _, _) => panic "a range outside a for",
+            Kind::Block(stmts, tail) => {
+                for s in stmts {
+                    if self.value(s, false) == Val::Never {
+                        return Val::Never;
+                    }
+                }
+                match tail {
+                    Option::Some(t) => self.value(t, returned),
+                    Option::None => Val::Unit,
+                }
+            },
+            Kind::Let(l, init) => self.let_(l, init),
+            Kind::Assign(place, v, gives) => self.assign(place, v, gives),
+            Kind::If(cond, then, other) => self.if_(cond, then, other, returned),
+            Kind::Loop(x) => self.loop_(x),
+            Kind::ForIn(l, range, x) => self.for_(l, range, x),
+            Kind::Break => {
+                let top = self.loops.len() - 1;
+                if self.loops[top].exit < 0 {
+                    self.loops[top].exit = self.ssa.block();
+                }
+                self.ssa.jump(self.loops[top].exit);
+                Val::Never
+            },
+            Kind::Continue => {
+                let top = self.loops.len() - 1;
+                if self.loops[top].again < 0 {
+                    self.loops[top].again = self.ssa.block();
+                }
+                self.ssa.jump(self.loops[top].again);
+                Val::Never
+            },
+            Kind::Return(v) => self.return_(v),
+        };
+    }
+
+    fn local(int l) -> Val {
+        let ty = self.body.locals[l].ty;
+        if ty == Type::Unit {
+            return Val::Unit;
+        }
+        return Val::Word(self.ssa.read(l, word(ty)));
+    }
+
+    fn let_(int l, Option<int> init) -> Val {
+        let ty = self.body.locals[l].ty;
+        if let Option::Some(x) = init {
+            match self.value(x, false) {
+                Val::Never => {
+                    return Val::Never;
+                },
+                Val::Word(v) => self.ssa.write(l, v),
+                Val::Unit => (),
+            }
+            return Val::Unit;
+        }
+        if ty != Type::Unit {
+            // Zero until it is assigned.
+            self
+                .ssa
+                .write(
+                    l,
+                    match word(ty) {
+                        Ty::F64 => self.ssa.emit(Ty::F64, Op::Const { value: Const::F64(0) }),
+                        Ty::Bool => self.ssa.emit(Ty::Bool, Op::Const { value: Const::Bool(false) }),
+                        default => self.ssa.int(0),
+                    },
+                );
+        }
+        return Val::Unit;
+    }
+
+    fn assign(int place, int v, Gives gives) -> Val {
+        let l = match self.body.exprs[place].kind {
+            Kind::Local(l) => l,
+            default => panic "an assignment to no local",
+        };
+        let ty = self.body.locals[l].ty;
+        if ty == Type::Unit {
+            return if self.value(v, false) == Val::Never {
+                Val::Never
+            } else {
+                Val::Unit
+            };
+        }
+        let old = self.ssa.read(l, word(ty));
+        let new_ = match self.operand(v) {
+            Option::Some(x) => x,
+            Option::None => {
+                return Val::Never;
+            },
+        };
+        self.ssa.write(l, new_);
+        return Val::Word(
+            match gives {
+                Gives::Old => old,
+                default => new_,
+            },
+        );
+    }
+
+    fn return_(Option<int> v) -> Val {
+        if let Option::Some(x) = v {
+            if let Kind::Call(f, _) = self.body.exprs[x].kind {
+                if self.cycle[f] {
+                    // A deep recursion then runs in one frame.
+                    self.tails[f] = true;
+                }
+            }
+            match self.value(x, true) {
+                Val::Never => (),
+                Val::Unit => self.give(Val::Unit),
+                Val::Word(w) => self.give(Val::Word(w)),
+            }
+        } else {
+            self.give(Val::Unit);
+        }
+        return Val::Never;
+    }
+
+    // -------------------------------------------------------------- operators
+
+    fn bin(int at, Bin op, int a, int b) -> Val {
+        let x = match self.operand(a) {
+            Option::Some(v) => v,
+            Option::None => {
+                return Val::Never;
+            },
+        };
+        let y = match self.operand(b) {
+            Option::Some(v) => v,
+            Option::None => {
+                return Val::Never;
+            },
+        };
+        let from = self.ssa.func.types.len();
+        let ty = self.ssa.ty(x);
+        let out = match op {
+            Bin::Eq => self.compare(CmpOp::Eq, x, y),
+            Bin::Ne => self.compare(CmpOp::Ne, x, y),
+            Bin::Lt => self.compare(CmpOp::Lt, x, y),
+            Bin::Le => self.compare(CmpOp::Le, x, y),
+            Bin::Gt => self.compare(CmpOp::Gt, x, y),
+            Bin::Ge => self.compare(CmpOp::Ge, x, y),
+            default => self.ssa.bin(arith(op), ty, x, y),
+        };
+        self.located(at, from);
+        return Val::Word(out);
+    }
+
+    fn compare(CmpOp op, int a, int b) -> int {
+        if self.ssa.ty(a) == Ty::Bool {
+            let x = self.ssa.emit(Ty::I64, Op::Cast { kind: CastKind::Word, to: Ty::I64, src: a });
+            let y = self.ssa.emit(Ty::I64, Op::Cast { kind: CastKind::Word, to: Ty::I64, src: b });
+            return self.ssa.cmp(op, Ty::I64, x, y);
+        }
+        return self.ssa.cmp(op, self.ssa.ty(a), a, b);
+    }
+
+    fn unary(int at, Un op, int x) -> Val {
+        let v = match self.operand(x) {
+            Option::Some(v) => v,
+            Option::None => {
+                return Val::Never;
+            },
+        };
+        let from = self.ssa.func.types.len();
+        let ty = self.ssa.ty(v);
+        let out = match op {
+            Un::Neg => self.ssa.emit(ty, Op::Unary { op: UnaryOp::Neg, src: v }),
+            Un::BitNot => self.ssa.bin(BinOp::Xor, Ty::I64, v, self.ssa.int(-1)),
+            Un::Not => if ty == Ty::Bool {
+                self.ssa.emit(Ty::Bool, Op::Unary { op: UnaryOp::Not, src: v })
+            } else {
+                self.ssa.cmp(CmpOp::Eq, Ty::I64, v, self.ssa.int(0))
+            },
+        };
+        self.located(at, from);
+        return Val::Word(out);
+    }
+
+    fn cast(int x, Type to) -> Val {
+        let from = self.body.exprs[x].ty;
+        let v = match self.operand(x) {
+            Option::Some(v) => v,
+            Option::None => {
+                return Val::Never;
+            },
+        };
+        if from == to {
+            return Val::Word(v);
+        }
+        return Val::Word(
+            match to {
+                Type::Float => self
+                    .ssa
+                    .emit(Ty::F64, Op::Cast { kind: CastKind::IntToFloat, to: Ty::F64, src: v }),
+                Type::Bool => self.ssa.cmp(CmpOp::Ne, Ty::I64, v, self.ssa.int(0)),
+                Type::Byte => self.ssa.bin(BinOp::BitAnd, Ty::I64, v, self.ssa.int(255)),
+                default => match from {
+                    Type::Float => self
+                        .ssa
+                        .emit(Ty::I64, Op::Cast { kind: CastKind::FloatToInt, to: Ty::I64, src: v }),
+                    Type::Byte => self.ssa.bin(BinOp::BitAnd, Ty::I64, v, self.ssa.int(255)),
+                    default => self
+                        .ssa
+                        .emit(Ty::I64, Op::Cast { kind: CastKind::Word, to: Ty::I64, src: v }),
+                },
+            },
+        );
+    }
+
+    fn call(int at, int f, Vec<int> args) -> Val {
+        let words: Vec<int> = [];
+        for a in args {
+            match self.value(a, false) {
+                Val::Word(v) => words.push(v),
+                Val::Never => {
+                    return Val::Never;
+                },
+                Val::Unit => words.push(self.ssa.int(0)),
+            }
+        }
+        let from = self.ssa.func.types.len();
+        let ty = self.body.exprs[at].ty;
+        let v = self
+            .ssa
+            .emit(
+                word(ty),
+                Op::Call { hi: Option::None, more: [], target: self.labels[f], args: words },
+            );
+        self.located(at, from);
+        return if ty == Type::Unit {
+            Val::Unit
+        } else {
+            Val::Word(v)
+        };
+    }
+
+    fn logic(bool and, int a, int b) -> Val {
+        let x = match self.operand(a) {
+            Option::Some(v) => v,
+            Option::None => {
+                return Val::Never;
+            },
+        };
+        if self.eager(b) {
+            // `b` has no effect and cannot panic: no branch around it.
+            return match self.operand(b) {
+                Option::Some(y) => Val::Word(
+                    self
+                        .ssa
+                        .bin(
+                            if and {
+                                BinOp::BitAnd
+                            } else {
+                                BinOp::BitOr
+                            },
+                            Ty::Bool,
+                            x,
+                            y,
+                        ),
+                ),
+                Option::None => Val::Never,
+            };
+        }
+        let short = self.ssa.emit(Ty::Bool, Op::Const { value: Const::Bool(!and) });
+        let from = self.ssa.current;
+        let long = self.ssa.block();
+        let join = self.ssa.block();
+        if and {
+            self.ssa.branch(x, long, join);
+        } else {
+            self.ssa.branch(x, join, long);
+        }
+        self.ssa.seal(long);
+        self.switch(long);
+        let args: Vec<PhiArg> = [new PhiArg(from, short)];
+        if let Option::Some(y) = self.operand(b) {
+            args.push(new PhiArg(self.ssa.current, y));
+            self.ssa.jump(join);
+        }
+        self.ssa.seal(join);
+        self.switch(join);
+        return Val::Word(self.ssa.phi(Ty::Bool, args));
+    }
+
+    /// Whether `at` can run where the source would skip it.
+    fn eager(int at) -> bool {
+        return match self.body.exprs[at].kind {
+            Kind::Int(_) => true,
+            Kind::Float(_) => true,
+            Kind::Bool(_) => true,
+            Kind::Local(_) => true,
+            Kind::Bin(op, a, b) => match op {
+                Bin::IntDiv => self.safe_divisor(b) && self.eager(a),
+                Bin::IntRem => self.safe_divisor(b) && self.eager(a),
+                default => !may_trap(self.body, at) && self.eager(a) && self.eager(b),
+            },
+            Kind::And(a, b) => self.eager(a) && self.eager(b),
+            Kind::Or(a, b) => self.eager(a) && self.eager(b),
+            Kind::Un(_, x) => !may_trap(self.body, at) && self.eager(x),
+            default => false,
+        };
+    }
+
+    fn safe_divisor(int at) -> bool {
+        return match self.body.exprs[at].kind {
+            Kind::Int(k) => k != 0 && k != -1,
+            default => false,
+        };
+    }
+
+    // ------------------------------------------------------------------ paths
+
+    fn if_(int cond, int then, Option<int> other, bool returned) -> Val {
+        // `if !c` goes the other way on `c`.
+        let test = cond;
+        let negated = false;
+        if let Kind::Un(op, x) = self.body.exprs[cond].kind {
+            if op == Un::Not && self.body.exprs[x].ty == Type::Bool {
+                test = x;
+                negated = true;
+            }
+        }
+        let c = match self.operand(test) {
+            Option::Some(v) => v,
+            Option::None => {
+                return Val::Never;
+            },
+        };
+        let yes = self.ssa.block();
+        let no = self.ssa.block();
+        if negated {
+            self.ssa.branch(c, no, yes);
+        } else {
+            self.ssa.branch(c, yes, no);
+        }
+        self.ssa.seal(yes);
+        self.switch(yes);
+        let a = self.arm(then, returned && other.is_some());
+        let arm = match other {
+            Option::Some(x) => x,
+            Option::None => {
+                if a != Val::Never {
+                    self.ssa.jump(no);
+                }
+                self.ssa.seal(no);
+                self.switch(no);
+                return Val::Unit;
+            },
+        };
+        let after_then = self.ssa.current;
+        self.ssa.seal(no);
+        self.switch(no);
+        let b = self.arm(arm, returned);
+        let after_else = self.ssa.current;
+        if a == Val::Never && b == Val::Never {
+            return Val::Never;
+        }
+        let join = self.ssa.block();
+        if a != Val::Never {
+            self.switch(after_then);
+            self.ssa.jump(join);
+        }
+        if b != Val::Never {
+            self.switch(after_else);
+            self.ssa.jump(join);
+        }
+        self.ssa.seal(join);
+        self.switch(join);
+        if a == Val::Never {
+            return b;
+        }
+        if b == Val::Never {
+            return a;
+        }
+        if let Val::Word(x) = a {
+            if let Val::Word(y) = b {
+                return Val::Word(
+                    self
+                        .ssa
+                        .phi(self.ssa.ty(x), [new PhiArg(after_then, x), new PhiArg(after_else, y)]),
+                );
+            }
+        }
+        return Val::Unit;
+    }
+
+    fn arm(int at, bool returned) -> Val {
+        let v = self.value(at, returned);
+        if returned && v != Val::Never {
+            self.give(v);
+            return Val::Never;
+        }
+        return v;
+    }
+
+    fn loop_(int turn) -> Val {
+        let head = self.ssa.block();
+        self.ssa.jump(head);
+        self.switch(head);
+        self.loops.push(new LoopAt(head, -1));
+        if self.value(turn, false) != Val::Never {
+            self.ssa.jump(head);
+        }
+        self.ssa.seal(head);
+        let exit = self.loops[self.loops.len() - 1].exit;
+        self.loops.pop();
+        if exit < 0 {
+            return Val::Never;
+        }
+        self.ssa.seal(exit);
+        self.switch(exit);
+        return Val::Unit;
+    }
+
+    /// `for l in lo..hi`: a counter that steps by one, copied into `l` on
+    /// each turn, so that the body may assign `l`.
+    fn for_(int l, int range, int turn) -> Val {
+        let lo = 0;
+        let hi = 0;
+        let inclusive = false;
+        match self.body.exprs[range].kind {
+            Kind::Range(a, b, i) => {
+                lo = a;
+                hi = b;
+                inclusive = i;
+            },
+            default => panic "a for over no range",
+        }
+        let start = match self.operand(lo) {
+            Option::Some(v) => v,
+            Option::None => {
+                return Val::Never;
+            },
+        };
+        let end = match self.operand(hi) {
+            Option::Some(v) => v,
+            Option::None => {
+                return Val::Never;
+            },
+        };
+        let counter = self.body.locals.len() + self.loops.len();
+        self.ssa.write(counter, start);
+        let head = self.ssa.block();
+        let exit = self.ssa.block();
+        let into = self.ssa.block();
+        self.ssa.jump(head);
+        self.switch(head);
+        let i = self.ssa.read(counter, Ty::I64);
+        let more = self
+            .ssa
+            .cmp(
+                if inclusive {
+                    CmpOp::Le
+                } else {
+                    CmpOp::Lt
+                },
+                Ty::I64,
+                i,
+                end,
+            );
+        self.ssa.branch(more, into, exit);
+        self.ssa.seal(into);
+        self.switch(into);
+        self.ssa.write(l, i);
+        self.loops.push(new LoopAt(-1, exit));
+        let v = self.value(turn, false);
+        let step = self.loops[self.loops.len() - 1].again;
+        self.loops.pop();
+        if step >= 0 {
+            if v != Val::Never {
+                self.ssa.jump(step);
+            }
+            self.ssa.seal(step);
+            self.switch(step);
+        }
+        if step >= 0 || v != Val::Never {
+            if inclusive {
+                // Stop at the end: a step past it could overflow.
+                let last = self.ssa.cmp(CmpOp::Eq, Ty::I64, self.ssa.read(counter, Ty::I64), end);
+                let on = self.ssa.block();
+                self.ssa.branch(last, exit, on);
+                self.ssa.seal(on);
+                self.switch(on);
+            }
+            let next = self
+                .ssa
+                .bin(BinOp::Add, Ty::I64, self.ssa.read(counter, Ty::I64), self.ssa.int(1));
+            self.ssa.write(counter, next);
+            self.ssa.jump(head);
+        }
+        self.ssa.seal(head);
+        self.ssa.seal(exit);
+        self.switch(exit);
+        return Val::Unit;
+    }
+}
+
+fn arith(Bin op) -> BinOp {
+    return match op {
+        Bin::IntAdd => BinOp::Add,
+        Bin::FloatAdd => BinOp::Add,
+        Bin::IntSub => BinOp::Sub,
+        Bin::FloatSub => BinOp::Sub,
+        Bin::IntMul => BinOp::Mul,
+        Bin::FloatMul => BinOp::Mul,
+        Bin::IntDiv => BinOp::Div,
+        Bin::FloatDiv => BinOp::Div,
+        Bin::IntRem => BinOp::Rem,
+        Bin::FloatRem => BinOp::Rem,
+        Bin::IntPow => BinOp::Pow,
+        Bin::FloatPow => BinOp::Pow,
+        Bin::Shl => BinOp::Shl,
+        Bin::Shr => BinOp::Shr,
+        Bin::BitAnd => BinOp::BitAnd,
+        Bin::BitOr => BinOp::BitOr,
+        default => BinOp::Xor,
+    };
+}
+
+/// The bits of a literal's value, which is not negative.
+fn float_bits(float x) -> int {
+    if x == 0.0 {
+        return 0;
+    }
+    if x / 2.0 == x {
+        // Infinity: more digits than a float holds.
+        return 0x7ff << 52;
+    }
+    let exp = 1023;
+    while x >= 2.0 {
+        x /= 2.0;
+        exp += 1;
+    }
+    while x < 1.0 && exp > 1 {
+        x *= 2.0;
+        exp -= 1;
+    }
+    // 2 ** 52: the mantissa as an integer, its leading one with it.
+    let digits = (x * 4503599627370496.0) as int;
+    if digits < 4503599627370496 {
+        return digits;
+    }
+    return (exp << 52) + digits - 4503599627370496;
+}

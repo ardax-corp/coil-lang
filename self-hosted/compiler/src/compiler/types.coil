@@ -1,0 +1,98 @@
+// The types of expressions, and the unifier inference fills them in with.
+
+enum Ty {
+    Int,
+    Float,
+    Bool,
+    Byte,
+    Unit,
+    /// The type of an expression that never has a value: a `return`.
+    Never,
+    /// `a..b`, and `a..=b`.
+    Range(Ty),
+    RangeInclusive(Ty),
+    /// Not known yet: `Types` may bind it.
+    Var(int),
+    /// Of an expression in error, which fits every other type.
+    Unknown,
+}
+
+fn same(Ty a, Ty b) -> bool {
+    return a == b;
+}
+
+fn ty_text(Ty t) -> string {
+    return match t {
+        Ty::Int => "int",
+        Ty::Float => "float",
+        Ty::Bool => "bool",
+        Ty::Byte => "byte",
+        Ty::Unit => "unit",
+        Ty::Never => "never",
+        Ty::Range(e) => "Range<" + ty_text(e) + ">",
+        Ty::RangeInclusive(e) => "RangeInclusive<" + ty_text(e) + ">",
+        Ty::Var(_) => "_",
+        Ty::Unknown => "?",
+    };
+}
+
+/// What each type variable stands for.
+class Types {
+    pub bound: Vec<Option<Ty>>,
+}
+
+impl Types {
+    pub static fn empty() -> Types {
+        return new Types(Vec::new());
+    }
+
+    /// A new variable.
+    pub fn fresh() -> Ty {
+        self.bound.push(Option::None);
+        return Ty::Var(self.bound.len() - 1);
+    }
+
+    /// `t` with the variables that are bound replaced.
+    pub fn resolve(Ty t) -> Ty {
+        return match t {
+            Ty::Var(v) => match self.bound[v] {
+                Option::Some(b) => self.resolve(b),
+                Option::None => t,
+            },
+            Ty::Range(e) => Ty::Range(self.resolve(e)),
+            Ty::RangeInclusive(e) => Ty::RangeInclusive(self.resolve(e)),
+            default => t,
+        };
+    }
+
+    /// Makes the two types one, if they can be.
+    pub fn unify(Ty a, Ty b) -> bool {
+        let x = self.resolve(a);
+        let y = self.resolve(b);
+        if same(x, y) || same(x, Ty::Unknown) || same(y, Ty::Unknown) {
+            return true;
+        }
+        if same(x, Ty::Never) || same(y, Ty::Never) {
+            return true;
+        }
+        if let Ty::Var(v) = x {
+            self.bound[v] = Option::Some(y);
+            return true;
+        }
+        if let Ty::Var(v) = y {
+            self.bound[v] = Option::Some(x);
+            return true;
+        }
+        if let Ty::Range(e) = x {
+            if let Ty::Range(f) = y {
+                return self.unify(e, f);
+            }
+        }
+        if let Ty::RangeInclusive(e) = x {
+            if let Ty::RangeInclusive(f) = y {
+                return self.unify(e, f);
+            }
+        }
+        return false;
+    }
+}

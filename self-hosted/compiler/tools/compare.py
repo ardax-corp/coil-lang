@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Compare the compiler in Coil with the one in Rust.
+
+Compiles every .coil program under the given folders (`tests` and `examples`
+by default) with both and, for the functions the one in Coil takes,
+
+- compares the typed tree (`coil dissect --hir`),
+- verifies the MIR,
+- runs the program with that MIR in place of the Rust compiler's, and
+  compares the output with that of the program as the Rust compiler made it.
+
+Needs `cargo build --release -p coil` and `cargo build --release -p compiler
+--example mir_section`.
+"""
+
+import argparse
+import collections
+import concurrent.futures
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+PACKAGE = Path(__file__).resolve().parent.parent
+REPO = PACKAGE.parent.parent
+RELEASE = REPO / "target/release"
+GRANTS = ["-A", "--allow-libc", "--allow-memory", "--allow-ffi-exec"]
+HEAD = re.compile(r"^\S.*$", re.M)
+
+
+def quiet(cmd, **kw):
+    try:
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, **kw)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def same_form(text):
+    """The text without what only later passes read, or no pass does: whether a
+    number is an `int` or a `byte` before it is one word, how a loop without
+    a name calls it, and types left open in functions that never return."""
+    text = re.sub(r" \{nonneg\}", "", text)
+    text = re.sub(r"\blit (\d+) : (int|byte)$", r"lit \1", text, flags=re.M)
+    text = re.sub(r"\bfor (item|_)%", "for %", text)
+    return re.sub(r" : t\d+$", " : unit", text, flags=re.M).rstrip()
+
+
+def functions(text):
+    """The HIR of each function, by name."""
+    out, starts = {}, [m for m in HEAD.finditer(text)] 
+    for m, end in zip(starts, [m.start() for m in starts[1:]] + [len(text)]):
+        if name := re.match(r"Function ([\w:]+)\(", m.group()):
+            out.setdefault(name.group(1), same_form(text[m.start():end]))
+    return out
+
+
+def differ(want, got):
+    for n, (a, b) in enumerate(zip(want.split("\n"), got.split("\n")), 1):
+        if a != b:
+            return f"line {n}\n  Rust: {a[:200]}\n  Coil: {b[:200]}"
+    return "one ends before the other"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("folders", nargs="*", type=Path, default=[REPO / "tests", REPO / "examples"])
+    ap.add_argument("--stdlib", type=Path, default=REPO.parent / "coil-stdlib/src")
+    ap.add_argument("--every", type=int, default=1, metavar="N", help="take one file of N")
+    ap.add_argument("--show", type=int, default=10, metavar="N", help="print N cases of each kind")
+    ap.add_argument("--why", action="store_true", help="count what the functions not taken need")
+    ap.add_argument("--no-run", action="store_true", help="compare the typed trees only")
+    args = ap.parse_args()
+    files = sorted(
+        f for d in args.folders for f in ([d.resolve()] if d.is_file() else d.resolve().rglob("*.coil"))
+        if "compile_fail" not in f.parts
+    )[::args.every]
+    stdlib = args.stdlib.resolve()
+
+    def roots(f):
+        return ["--root", stdlib, "--root", REPO / "examples/src", "--root", f.parent]
+
+    counts = collections.Counter()
+
+    def report(kind, f, why):
+        counts[kind] += 1
+        if counts[kind] <= args.show:
+            print(f"{kind}: {f}: {why}")
+
+    pool = concurrent.futures.ThreadPoolExecutor(os.cpu_count())
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        (tmp / "rust").mkdir()
+        (tmp / "coil").mkdir()
+
+        def compile_all(rust):
+            listing = tmp / "list"
+            listing.write_text("".join(f"{f}\n" for f in files))
+            done = subprocess.run([RELEASE / "coil", "-A", "--root", "src", "--root", "../syntax/src", "--root", "../mir/src", "--root", stdlib,
+                                   "tools/compile.coil", "--", tmp / "coil", rust, listing], cwd=PACKAGE)
+            if done.returncode:
+                last = tmp / "coil/last"
+                sys.exit(f"stopped at {last.read_text()}" if last.exists() else "no compiler")
+
+        # The Rust compiler is the slow one: give it only the files where
+        # there is something to compare.
+        total, needs = len(files), collections.Counter()
+        compile_all(tmp / "none")
+        for i in range(total):
+            for line in filter(None, (tmp / f"coil/{i}.no").read_text().split("\n")):
+                needs[re.sub(r"`[^`]*`", "`…`", line.split(": ", 1)[1])] += 1
+        files = [f for i, f in enumerate(files) if (tmp / f"coil/{i}.hir").stat().st_size or "Error:" in (tmp / f"coil/{i}.err").read_text()]
+
+        def build(job):
+            i, f = job
+            done = quiet([RELEASE / "coil", "compile", "-O", "0", "--no-build-cache", "--include-tests", *GRANTS, *roots(f), f, "-o", tmp / f"{i}.ccoil"], cwd=f.parent)
+            return i if done and done.returncode == 0 else None
+
+        built = [i for i in pool.map(build, enumerate(files)) if i is not None]
+        subprocess.run([RELEASE / "examples/mir_section", "read", tmp / "rust"], input="".join(f"{tmp}/{i}.ccoil\n" for i in built), text=True, check=True)
+        # `read` numbers its files by their place in the list.
+        for n, i in enumerate(built):
+            (tmp / f"rust/{n}.cnmir").rename(tmp / f"rust/{i}.cnmir_")
+        for i in built:
+            (tmp / f"rust/{i}.cnmir_").rename(tmp / f"rust/{i}.cnmir")
+        compile_all(tmp / "rust")
+
+        def check(i):
+            f, out = files[i], []
+            got = functions((tmp / f"coil/{i}.hir").read_text())
+            if err := (tmp / f"coil/{i}.err").read_text():
+                if "Error:" in err:
+                    out.append(("an error in a good program", err))
+            if not got:
+                return i, out
+            dis = quiet([RELEASE / "coil", "dissect", "-O", "0", "--hir", "--tests", "--no-build-cache", *GRANTS, *roots(f), f], cwd=f.parent)
+            want = functions(dis.stdout.decode(errors="replace"))
+            for name, text in got.items():
+                if name not in want:
+                    out.append(("HIR of an unused function", None))
+                elif want[name] == text:
+                    out.append(("same HIR", None))
+                else:
+                    out.append(("other HIR", differ(want[name], text)))
+            section = tmp / f"coil/{i}.cnmir"
+            if args.no_run or not section.exists():
+                return i, out
+            for line in filter(None, (tmp / f"coil/{i}.bad").read_text().split("\n")):
+                out.append(("refused MIR", line))
+            names = list(filter(None, (tmp / f"coil/{i}.in").read_text().split("\n")))
+            if not names:
+                return i, out
+            new = tmp / f"{i}.new.ccoil"
+            packed = subprocess.run([RELEASE / "examples/mir_section", "pack", tmp / f"{i}.ccoil", section, new], capture_output=True, text=True)
+            if packed.returncode:
+                return i, out + [("not packed", packed.stderr)]
+            a, b, again = (quiet([RELEASE / "coil", "run", *GRANTS, x], cwd=f.parent) for x in (tmp / f"{i}.ccoil", new, tmp / f"{i}.ccoil"))
+            if a is None or again is None or (a.stdout, a.returncode) != (again.stdout, again.returncode):
+                out.append(("run differs each time", None))
+            elif b is None or (a.stdout, a.returncode) != (b.stdout, b.returncode):
+                out.append(("other run", f"{', '.join(names)}\n" + ("no end" if b is None else (b.stdout + b.stderr).decode(errors="replace")[:600])))
+            else:
+                out.append(("same run", None))
+                out += [("function run", None)] * len(names)
+            return i, out
+
+        for i, results in pool.map(check, built):
+            for kind, why in results:
+                if why is None:
+                    counts[kind] += 1
+                else:
+                    report(kind, files[i], why)
+        print(f"{total} files, {len(built)} compared:", ", ".join(f"{n} {v}" for v, n in counts.most_common()))
+        print(f"{sum(needs.values())} functions not taken yet")
+        if args.why:
+            for why, n in needs.most_common(40):
+                print(f"{n:6} {why}")
+    good = {"same HIR", "HIR of an unused function", "same run", "function run", "run differs each time"}
+    sys.exit(not set(counts) <= good)
+
+
+if __name__ == "__main__":
+    main()
