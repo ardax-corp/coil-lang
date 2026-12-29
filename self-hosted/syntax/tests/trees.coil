@@ -1,0 +1,207 @@
+use syntax::dump::expr;
+use syntax::dump::item;
+use syntax::dump::ty;
+use syntax::parser::parse;
+use syntax::parser::parse_at;
+use syntax::parser::parse_expr;
+use syntax::parser::parse_stmts;
+use syntax::parser::parse_type;
+use tests::assert;
+
+/// Fails unless the texts are equal, showing both.
+fn same(string got, string want) {
+    if got != want {
+        panic "expected\n" + want + "\ngot\n" + got;
+    }
+}
+
+/// The tree of an expression, or its first error.
+fn e(string s) -> string {
+    let p = parse_expr(s, 0, 0);
+    return if p.diagnostics.len() > 0 {
+        "error: " + p.diagnostics[0].message
+    } else {
+        expr(p.tree)
+    };
+}
+
+/// The trees of a file's declarations.
+fn f(string s) -> string {
+    let p = parse(s);
+    if p.diagnostics.len() > 0 {
+        return "error: " + p.diagnostics[0].message;
+    }
+    let out = "";
+    for x in p.tree.items {
+        out = out + if out == "" {
+            ""
+        } else {
+            "; "
+        } + item(x);
+    }
+    return out;
+}
+
+test("operators bind as in the language") {
+    same(e("a + b * c ** d ** e"), "(+ a (* b (** c (** d e))))");
+    same(e("a - b - c"), "(- (- a b) c)");
+    same(e("a || b && c == d"), "(|| a (&& b (== c d)))");
+    same(e("a && b && c"), "(&& a (&& b c))");
+    same(e("a ?? b ?? c"), "(?? a (?? b c))");
+    same(e("a = b = c + 1"), "(= a (= b (+ c 1)))");
+    same(e("a | b ^ c & d << 2"), "(| a (^ b (& c (<< d 2))))");
+    same(e("a..b + 1"), "(.. a (+ b 1))");
+    same(e("-a ** b"), "(** (- a) b)");
+    same(e("-a as int"), "(as (- a) int)");
+    same(e("!a.b(c)?"), "(! (try (call (. a b) c)))");
+    same(e("a > b >> c"), "(> a (>> b c))");
+    same(e("a >>= b >= c"), "(>>= a (>= b c))");
+    same(e("x++ + --y"), "(+ (post++ x) (pre-- y))");
+}
+
+test("a < after a cast compares unless it opens a type list") {
+    same(e("(c as int) < 3"), "(< (group (as c int)) 3)");
+    same(e("c as int < 3"), "(< (as c int) 3)");
+    same(e("c as Vec<int>"), "(as c (Vec int))");
+}
+
+test("a long chain does not nest the parser") {
+    let s = "a";
+    for i in 0..20000 {
+        s += " && a";
+    }
+    assert!(parse_expr(s, 0, 0).diagnostics.len() == 0);
+}
+
+test("deep nesting is an error, not an overflow") {
+    let s = "";
+    for i in 0..20000 {
+        s += "(";
+    }
+    let p = parse_expr(s, 0, 0);
+    assert!(p.diagnostics.len() == 1);
+    same(p.diagnostics[0].code, "E0125");
+}
+
+test("no word is reserved") {
+    same(
+        f("fn f() { let match = 1; match += 2; type = match; }"),
+        "(function f () { (let match = 1) (+= match 2) (= type match) })",
+    );
+    same(e("from + with - default"), "(- (+ from with) default)");
+    same(e("x.match(new)"), "(call (. x match) new)");
+}
+
+test("records and blocks") {
+    same(e("{ a: 1, b: { c: 2 } }"), "(record a: 1 b: (record c: 2))");
+    same(e("a::B { x: 1 }"), "(construct a::B x: 1)");
+    same(f("fn f() { if a == b::C {} }"), "(function f () { (if (== a b::C) { }) })");
+    same(
+        f("fn f() { if a { 1 } else { 2 }; g(); }"),
+        "(function f () { (if a { => 1 } else { => 2 }) (call g) })",
+    );
+}
+
+test("an if or match at the end of a lambda is its value") {
+    same(e("fn () { if a { 1 } else { 2 } }"), "(fn () [] { (if a { => 1 } else { => 2 }) })");
+    same(e("fn (int x) use (y, mut z) => x + y"), "(fn ( int x) [ y mut z] (+ x y))");
+}
+
+test("types") {
+    let t = parse_type("fn(int a, readonly Vec<[T; 3]> b) -> (int, Option<Vec<int>>)", 0, 0);
+    same(ty(t.tree), "(fn ( int a (readonly (Vec (array T 3))) b) (tuple int (Option (Vec int))))");
+    same(ty(parse_type("int -> int -> bool", 0, 0).tree), "(int -> (int -> bool))");
+    same(
+        ty(parse_type("forall T: Show. T -> string", 0, 0).tree),
+        "(forall < T +Show> (T -> string))",
+    );
+}
+
+test("match guards") {
+    same(
+        e("match x { A(n) if n > 1 && ok => n, n if n == b::C => 2, default => 0 }"),
+        "(match x [(case A ( n)) if (&& (> n 1) ok) n] [n if (== n b::C) 2] [default 0])",
+    );
+}
+
+test("alternatives, also inside a case") {
+    same(
+        e("match x { A(_) | B::C => 1, Some(1 | 2) => 2, (A | B) => 3 }"),
+        "(match x [(or (case A ( _)) (case B::C)) 1] [(case Some ( (or 1 2))) 2] [(group (or A B)) 3])",
+    );
+    same(
+        f("fn f() { if let A(x) | B(x) = y { } }"),
+        "(function f () { (if (let (or (case A ( x)) (case B ( x))) y) { } else { }) })",
+    );
+}
+
+test("a guard covers every alternative of its arm") {
+    same(
+        e("match x { 1 | 2 if ok => 1, default => 0 }"),
+        "(match x [(or 1 2) if ok 1] [default 0])",
+    );
+}
+
+test("matching on a tuple") {
+    same(
+        e("match (a, b) { (T::A(x), T::A(y)) => x, (_, 1) => 2, default => 0 }"),
+        "(match (tuple a b) [(tuple (case T::A ( x)) (case T::A ( y))) x] [(tuple _ 1) 2] [default 0])",
+    );
+}
+
+test("byte literals") {
+    same(
+        e("['a', '\\n', '\\'', '\"', '\\xff', '\\u{41}', ' ']"),
+        "(array (byte 97) (byte 10) (byte 39) (byte 34) (byte 255) (byte 65) (byte 32))",
+    );
+    same(
+        e("match c { 'a' | '}' => 1, default => 0 }"),
+        "(match c [(or (byte 97) (byte 125)) 1] [default 0])",
+    );
+    same(e("''"), "error: a byte literal is empty");
+    same(e("'ab'"), "error: a byte literal holds one character");
+    same(e("'é'"), "error: this character does not fit in a byte");
+    same(e("'\\u{1F600}'"), "error: this character does not fit in a byte");
+    same(e("'\\q'"), "error: unknown escape in a byte literal");
+    same(e("'a"), "error: unexpected character `'`");
+}
+
+test("integers up to the ends of int") {
+    same(e("[0xff, 0b101, 0o17, 1_000]"), "(array 255 5 15 1000)");
+    same(e("9223372036854775807"), "9223372036854775807");
+    same(e("9223372036854775808"), "error: integer literal is too large for `int`");
+    same(
+        e("match x { -9223372036854775808 => 1, default => 0 }"),
+        "(match x [-9223372036854775808 1] [default 0])",
+    );
+}
+
+test("quote templates") {
+    same(
+        e("quote items { fn ${name}() { \"}\"; $(xs),* } }"),
+        "(quote items \" fn \" (splice name) \"() { \"}\"; \" (repeat xs \",\") \" } \")",
+    );
+}
+
+test("positions and ids start where asked") {
+    let p = parse_at("const A = 1;", 100, 50);
+    let x = p.tree.items[0];
+    assert!(x.start == 100);
+    assert!(x.end == 112);
+    assert!(x.id >= 50 && x.id < p.next_id);
+    let b = parse_stmts("a(); b", 10, 0);
+    assert!(b.tree.stmts.len() == 1);
+    assert!(
+        match b.tree.tail {
+            Option::Some(t) => t.start == 15,
+            Option::None => false,
+        },
+    );
+}
+
+test("docs, attributes and comments are kept") {
+    let p = parse("// one\n/// Doc.\n#[inline(always)]\nfn f() {} /* two */\n");
+    same(item(p.tree.items[0]), "(doc \"Doc.\") #[inline always] (function f () { })");
+    assert!(p.comments.len() == 2);
+    assert!(!p.comments[0].block && p.comments[1].block);
+}

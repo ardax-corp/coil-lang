@@ -1,0 +1,44 @@
+use syntax::dump::expr;
+use syntax::parser::parse;
+use syntax::parser::parse_expr;
+use syntax::walk::Node;
+use syntax::walk::children;
+use syntax::walk::place;
+use syntax::walk::roots;
+use tests::assert;
+
+/// Whether the nodes below `n` lie inside it, in order.
+fn visit(Node n) -> bool {
+    let (_, start, end) = place(n);
+    let from = start;
+    for c in children(n) {
+        let (_, a, b) = place(c);
+        if a < from || b > end || !visit(c) {
+            return false;
+        }
+        from = b;
+    }
+    return true;
+}
+
+test("children lie inside their parent, in order") {
+    let p = parse(
+        "impl T for C<int> { fn f(int a) -> int { return match a { 1 | 2 if a > g(b) => { c: 1 }.c, default => 0 }; } }",
+    );
+    for r in roots(p.tree) {
+        assert!(visit(r));
+    }
+}
+
+test("children of a match are its value, patterns, guards and results") {
+    let p = parse_expr("match a { 1 | 2 if b => c, default => d }", 0, 0);
+    let text = "";
+    for c in children(Node::Expr(p.tree)) {
+        text += match c {
+            Node::Expr(e) => expr(e) + " ",
+            Node::Pattern(_) => "pattern ",
+            default => "? ",
+        };
+    }
+    assert!(text == "a pattern b c pattern d ");
+}

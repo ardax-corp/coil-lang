@@ -1,0 +1,501 @@
+// The lexer: source text to tokens.
+use string::slice_bytes;
+use syntax::token::Tok;
+use syntax::token::Tokens;
+use syntax::token::Comment;
+use syntax::token::word_kind;
+use syntax::diagnostic::Diagnostic;
+use syntax::diagnostic::Label;
+
+/// What the lexer made of a source.
+class Lexed {
+    pub tokens: Tokens,
+    pub comments: Vec<Comment>,
+    /// A string or a block comment with no end. Everything else that is
+    /// wrong with a token is for the parser to say.
+    pub errors: Vec<Diagnostic>,
+}
+
+fn is_digit(int c) -> bool {
+    return c >= 48 && c <= 57;
+}
+
+/// A letter, `_`, or any character outside ASCII (a space among those is
+/// skipped before this is asked).
+fn is_word_start(int c) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c >= 128;
+}
+
+fn is_word_byte(int c) -> bool {
+    return is_word_start(c) || is_digit(c);
+}
+
+/// How many bytes the white space outside ASCII at `i` takes; 0 for none.
+fn wide_space(string s, int i) -> int {
+    let n = s.len();
+    let c = s[i] as int;
+    if c == 194 && i + 1 < n {
+        let d = s[i + 1] as int;
+        // U+0085, U+00A0
+        return if d == 133 || d == 160 {
+            2
+        } else {
+            0
+        };
+    }
+    if i + 2 >= n {
+        return 0;
+    }
+    let d = s[i + 1] as int;
+    let e = s[i + 2] as int;
+    let space = false;
+    if c == 226 && d == 128 {
+        // U+2000 to U+200A, U+2028, U+2029, U+202F
+        space = (e >= 128 && e <= 138) || e == 168 || e == 169 || e == 175;
+    } else if c == 226 {
+        // U+205F
+        space = d == 129 && e == 159;
+    } else if c == 225 {
+        // U+1680
+        space = d == 154 && e == 128;
+    } else if c == 227 {
+        // U+3000
+        space = d == 128 && e == 128;
+    }
+    return if space {
+        3
+    } else {
+        0
+    };
+}
+
+/// Whether the character at `i`, outside ASCII, is punctuation or a symbol
+/// (U+2000 to U+2BFF, such as the quotes a word processor writes), which no
+/// name holds.
+fn is_wide_symbol(string s, int i) -> bool {
+    let c = s[i] as int;
+    return c == 226 && i + 1 < s.len() && (s[i + 1] as int) < 176;
+}
+
+fn text(string s, int a, int b) -> string {
+    return slice_bytes(s, a, b).unwrap_or("");
+}
+
+/// The end of the `/* … */` that opens at `i`, or -1 if it has none.
+fn block_comment_end(string s, int i) -> int {
+    let n = s.len();
+    let depth = 1;
+    let at = i + 2;
+    while at + 1 < n {
+        let c = s[at] as int;
+        let d = s[at + 1] as int;
+        if c == 42 && d == 47 {
+            depth -= 1;
+            at += 2;
+            if depth == 0 {
+                return at;
+            }
+        } else if c == 47 && d == 42 {
+            depth += 1;
+            at += 2;
+        } else {
+            at += 1;
+        }
+    }
+    return -1;
+}
+
+/// The end of the number at `i` and whether it is a float. A malformed one
+/// is taken whole (`0x`, `1__0`, `12ab`); `number_error` says what is wrong.
+fn number_end(string s, int i) -> (int, bool) {
+    let n = s.len();
+    let at = i;
+    while at < n && is_word_byte(s[at] as int) && (s[at] as int) < 128 {
+        at += 1;
+    }
+    if at + 1 < n && (s[at] as int) == 46 && is_digit(s[at + 1] as int) {
+        at += 1;
+        while at < n && is_word_byte(s[at] as int) && (s[at] as int) < 128 {
+            at += 1;
+        }
+        return (at, true);
+    }
+    return (at, false);
+}
+
+/// Cuts `s` into tokens.
+fn lex(string s) -> Lexed {
+    let tokens = Tokens::new();
+    let comments: Vec<Comment> = Vec::new();
+    let errors: Vec<Diagnostic> = Vec::new();
+    let n = s.len();
+    let i = 0;
+    while i < n {
+        let c = s[i] as int;
+        if c == 32 || (c >= 9 && c <= 13) {
+            i += 1;
+            continue;
+        }
+        if is_word_start(c) {
+            if c >= 128 {
+                let wide = wide_space(s, i);
+                if wide > 0 {
+                    i += wide;
+                    continue;
+                }
+                if is_wide_symbol(s, i) {
+                    tokens.push(Tok::Unknown, i, i + 3);
+                    i += 3;
+                    continue;
+                }
+            }
+            let a = i;
+            i += 1;
+            while i < n && is_word_byte(s[i] as int) {
+                if s[i] as int >= 128 && (wide_space(s, i) > 0 || is_wide_symbol(s, i)) {
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push(word_kind(text(s, a, i)), a, i);
+            continue;
+        }
+        if is_digit(c) {
+            let (end, is_float) = number_end(s, i);
+            tokens
+                .push(
+                    if is_float {
+                        Tok::Float
+                    } else {
+                        Tok::Int
+                    },
+                    i,
+                    end,
+                );
+            i = end;
+            continue;
+        }
+        let d = if i + 1 < n {
+            s[i + 1] as int
+        } else {
+            0
+        };
+        if c == 47 && d == 47 {
+            let a = i;
+            while i < n && s[i] as int != 10 {
+                i += 1;
+            }
+            let end = i;
+            if end > a && s[end - 1] as int == 13 {
+                end -= 1;
+            }
+            let doc = a + 2 < n && s[a + 2] as int == 47 && (a + 3 >= n || s[a + 3] as int != 47);
+            if doc {
+                tokens.push(Tok::Doc, a, end);
+            } else {
+                comments.push(new Comment(a, end, false));
+            }
+            continue;
+        }
+        if c == 47 && d == 42 {
+            let end = block_comment_end(s, i);
+            if end < 0 {
+                let e = Diagnostic::error("E0001", "unterminated block comment", i, i + 2);
+                e.label = "this comment has no `*/`";
+                e.help = Option::Some(
+                    "close it with `*/`; a `/*` inside a comment opens another one, which needs its own",
+                );
+                errors.push(e);
+                end = n;
+            }
+            comments.push(new Comment(i, end, true));
+            i = end;
+            continue;
+        }
+        if c == 34 {
+            let a = i;
+            i += 1;
+            while i < n && s[i] as int != 34 {
+                i += if s[i] as int == 92 {
+                    2
+                } else {
+                    1
+                };
+            }
+            if i >= n {
+                errors.push(unterminated_string(s, a, tokens));
+                tokens.push(Tok::Str, a, n);
+                i = n;
+            } else {
+                i += 1;
+                tokens.push(Tok::Str, a, i);
+            }
+            continue;
+        }
+        if c == 39 {
+            let end = byte_end(s, i);
+            if end > 0 {
+                tokens.push(Tok::Byte, i, end);
+                i = end;
+                continue;
+            }
+        }
+        let f = if i + 2 < n {
+            s[i + 2] as int
+        } else {
+            0
+        };
+        let (kind, width) = punctuation(c, d, f);
+        tokens.push(kind, i, i + width);
+        i += width;
+    }
+    tokens.push(Tok::Eof, n, n);
+    return new Lexed(tokens, comments, errors);
+}
+
+/// Where the byte literal at `a` ends, or 0 for a `'` that starts none. The
+/// text may be too long (`'text'`), for the parser to say so, but an
+/// apostrophe in the text of a `quote` template must not take a `}` or `$`
+/// along.
+fn byte_end(string s, int a) -> int {
+    let n = s.len();
+    let i = a + 1;
+    if i < n && s[i] as int == 92 {
+        i += 2;
+        if i < n && s[i - 1] as int == 117 && s[i] as int == 123 {
+            while i < n && s[i] as int != 125 && s[i] as int != 10 {
+                i += 1;
+            }
+            i += 1;
+        }
+    } else if i < n && s[i] as int != 39 && s[i] as int != 10 {
+        i += 1;
+    }
+    while i < n {
+        let c = s[i] as int;
+        if c == 39 {
+            return i + 1;
+        }
+        if c == 10 || c == 34 || c == 36 || c == 123 || c == 125 {
+            return 0;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+/// The string at `a` runs to the end of the source. When an earlier string
+/// lost its `"`, every one after it reads inside out and the last is left
+/// open, so the first that spans lines is named too.
+fn unterminated_string(string s, int a, Tokens before) -> Diagnostic {
+    let e = Diagnostic::error(
+        "E0001",
+        "unterminated string literal: it has no closing `\"`",
+        a,
+        a + 1,
+    );
+    e.label = "this string runs to the end of the file";
+    e.help = Option::Some("close the string with `\"`; write a `\"` inside a string as `\\\"`");
+    let i = 0;
+    while i < before.len() {
+        if before.kinds[i] == Tok::Str {
+            let at = before.starts[i];
+            while at < before.ends[i] {
+                if s[at] as int == 10 {
+                    e
+                        .related
+                        .push(
+                            new Label(
+                                before.starts[i],
+                                before.starts[i] + 1,
+                                "or the missing `\"` belongs to this one, which runs over the end of its line",
+                            ),
+                        );
+                    return e;
+                }
+                at += 1;
+            }
+        }
+        i += 1;
+    }
+    return e;
+}
+
+/// The punctuation that starts with `c`, then `d` and `f`, and its length.
+fn punctuation(int c, int d, int f) -> (Tok, int) {
+    if c == 40 {
+        return (Tok::LParen, 1);
+    }
+    if c == 41 {
+        return (Tok::RParen, 1);
+    }
+    if c == 44 {
+        return (Tok::Comma, 1);
+    }
+    if c == 59 {
+        return (Tok::Semi, 1);
+    }
+    if c == 46 {
+        if d != 46 {
+            return (Tok::Dot, 1);
+        }
+        if f == 46 {
+            return (Tok::Ellipsis, 3);
+        }
+        if f == 61 {
+            return (Tok::DotDotEq, 3);
+        }
+        return (Tok::DotDot, 2);
+    }
+    if c == 58 {
+        return if d == 58 {
+            (Tok::ColonColon, 2)
+        } else {
+            (Tok::Colon, 1)
+        };
+    }
+    if c == 61 {
+        if d == 61 {
+            return (Tok::EqEq, 2);
+        }
+        return if d == 62 {
+            (Tok::FatArrow, 2)
+        } else {
+            (Tok::Eq, 1)
+        };
+    }
+    if c == 123 {
+        return (Tok::LBrace, 1);
+    }
+    if c == 125 {
+        return (Tok::RBrace, 1);
+    }
+    if c == 91 {
+        return (Tok::LBracket, 1);
+    }
+    if c == 93 {
+        return (Tok::RBracket, 1);
+    }
+    if c == 43 {
+        if d == 43 {
+            return (Tok::PlusPlus, 2);
+        }
+        return if d == 61 {
+            (Tok::PlusEq, 2)
+        } else {
+            (Tok::Plus, 1)
+        };
+    }
+    if c == 45 {
+        if d == 62 {
+            return (Tok::Arrow, 2);
+        }
+        if d == 45 {
+            return (Tok::MinusMinus, 2);
+        }
+        return if d == 61 {
+            (Tok::MinusEq, 2)
+        } else {
+            (Tok::Minus, 1)
+        };
+    }
+    if c == 60 {
+        if d == 60 {
+            return if f == 61 {
+                (Tok::ShlEq, 3)
+            } else {
+                (Tok::Shl, 2)
+            };
+        }
+        return if d == 61 {
+            (Tok::LtEq, 2)
+        } else {
+            (Tok::Lt, 1)
+        };
+    }
+    if c == 62 {
+        return (Tok::Gt, 1);
+    }
+    if c == 33 {
+        return if d == 61 {
+            (Tok::BangEq, 2)
+        } else {
+            (Tok::Bang, 1)
+        };
+    }
+    if c == 42 {
+        if d == 42 {
+            return if f == 61 {
+                (Tok::StarStarEq, 3)
+            } else {
+                (Tok::StarStar, 2)
+            };
+        }
+        return if d == 61 {
+            (Tok::StarEq, 2)
+        } else {
+            (Tok::Star, 1)
+        };
+    }
+    if c == 47 {
+        return if d == 61 {
+            (Tok::SlashEq, 2)
+        } else {
+            (Tok::Slash, 1)
+        };
+    }
+    if c == 38 {
+        if d == 38 {
+            return (Tok::AmpAmp, 2);
+        }
+        return if d == 61 {
+            (Tok::AmpEq, 2)
+        } else {
+            (Tok::Amp, 1)
+        };
+    }
+    if c == 124 {
+        if d == 124 {
+            return (Tok::PipePipe, 2);
+        }
+        return if d == 61 {
+            (Tok::PipeEq, 2)
+        } else {
+            (Tok::Pipe, 1)
+        };
+    }
+    if c == 63 {
+        if d == 63 {
+            return (Tok::Coalesce, 2);
+        }
+        return if d == 46 {
+            (Tok::QuestionDot, 2)
+        } else {
+            (Tok::Question, 1)
+        };
+    }
+    if c == 37 {
+        return if d == 61 {
+            (Tok::PercentEq, 2)
+        } else {
+            (Tok::Percent, 1)
+        };
+    }
+    if c == 94 {
+        return if d == 61 {
+            (Tok::CaretEq, 2)
+        } else {
+            (Tok::Caret, 1)
+        };
+    }
+    if c == 35 {
+        return (Tok::Hash, 1);
+    }
+    if c == 126 {
+        return (Tok::Tilde, 1);
+    }
+    if c == 36 {
+        return (Tok::Dollar, 1);
+    }
+    return (Tok::Unknown, 1);
+}

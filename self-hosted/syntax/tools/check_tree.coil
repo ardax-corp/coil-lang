@@ -1,0 +1,142 @@
+// Checks what the tree promises, on each file named in LIST:
+//
+// - every node lies inside its parent, after its elder siblings;
+// - ids are unique and below `next_id`;
+// - the text of an expression, type or declaration read alone, at its offset,
+//   gives the same tree (only for files without errors).
+//
+// check_tree LIST
+use env::args;
+use io::file::read_text;
+use io::sync::println;
+use string::format;
+use syntax::ast::ExprKind;
+use syntax::ast::ItemKind;
+use syntax::diagnostic::slice;
+use syntax::dump::expr as expr_text;
+use syntax::dump::item as item_text;
+use syntax::dump::ty as type_text;
+use syntax::parser::parse;
+use syntax::parser::parse_at;
+use syntax::parser::parse_expr;
+use syntax::parser::parse_type;
+use syntax::walk::Node;
+use syntax::walk::children;
+use syntax::walk::place;
+use syntax::walk::roots;
+use text::Searchable;
+
+class Check {
+    file: string,
+    source: string,
+    seen: Vec<bool>,
+    again: bool,
+    pub nodes: int,
+    pub faults: int,
+}
+
+impl Check {
+    pub static fn new(string file, string source, int ids, bool again) -> Check {
+        let seen: Vec<bool> = Vec::new();
+        for i in 0..ids {
+            seen.push(false);
+        }
+        return new Check(file, source, seen, again, 0, 0);
+    }
+
+    fn fault(string what, int start, int end) {
+        self.faults += 1;
+        println(format("%s:%i..%i: %s", self.file, start, end, what)).ok();
+    }
+
+    pub fn list(Vec<Node> nodes, int start, int end) {
+        let from = start;
+        for n in nodes {
+            let (id, a, b) = place(n);
+            self.nodes += 1;
+            if a < from || b > end || a > b {
+                self.fault(format("outside of %i..%i", from, end), a, b);
+            }
+            if id < 0 || id >= self.seen.len() || self.seen[id] {
+                self.fault(format("id %i", id), a, b);
+            } else {
+                self.seen[id] = true;
+            }
+            if self.again && b - a < 400 {
+                self.reread(n, slice(self.source, a, b), a, b);
+            }
+            self.list(children(n), a, b);
+            from = b;
+        }
+    }
+
+    fn reread(Node n, string text, int a, int b) {
+        let first = "";
+        let second = "";
+        match n {
+            Node::Expr(e) => {
+                // The braces of an arm or `else` are a record when alone.
+                if match e.kind {
+                    ExprKind::Block(_) => true,
+                    default => false,
+                } {
+                    return;
+                }
+                let p = parse_expr(text, a, 0);
+                first = expr_text(e);
+                second = if p.diagnostics.len() > 0 {
+                    p.diagnostics[0].message
+                } else {
+                    expr_text(p.tree)
+                };
+                if p.tree.start != a || p.tree.end != b {
+                    self.fault("another range when read alone", a, b);
+                }
+            },
+            Node::Type(t) => {
+                let p = parse_type(text, a, 0);
+                first = type_text(t);
+                second = if p.diagnostics.len() > 0 {
+                    p.diagnostics[0].message
+                } else {
+                    type_text(p.tree)
+                };
+            },
+            Node::Item(x) => {
+                let p = parse_at(text, a, 0);
+                if p.tree.items.len() == 1 &&
+                   match x.kind {
+                    ItemKind::TypeAlias(_) => false,
+                    default => !x.public,
+                } {
+                    first = item_text(x);
+                    second = item_text(p.tree.items[0]);
+                }
+            },
+            default => {},
+        }
+        if first != second {
+            self.fault(format("reads alone as %s, not %s", second, first), a, b);
+        }
+    }
+}
+
+fn main() {
+    let argv = args().unwrap_or(Vec::new());
+    let list = read_text(argv[argv.len() - 1])?;
+    let nodes = 0;
+    let faults = 0;
+    for f in list.split("\n") {
+        if let Result::Ok(source) = read_text(f) {
+            let p = parse(source);
+            let c = Check::new(f, source, p.next_id, p.diagnostics.len() == 0);
+            c.list(roots(p.tree), 0, source.len());
+            nodes += c.nodes;
+            faults += c.faults;
+        }
+    }
+    println(format("%i nodes, %i faults", nodes, faults))?;
+    if faults > 0 {
+        panic "the tree breaks its promises";
+    }
+}

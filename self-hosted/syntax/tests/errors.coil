@@ -1,0 +1,170 @@
+use string::format;
+use syntax::ast::ItemKind;
+use syntax::diagnostic::LineMap;
+use syntax::diagnostic::line_column;
+use syntax::diagnostic::render;
+use syntax::parser::parse;
+use tests::assert;
+use text::Searchable;
+
+/// Fails unless the texts are equal, showing both.
+fn same(string got, string want) {
+    if got != want {
+        panic "expected\n" + want + "\ngot\n" + got;
+    }
+}
+
+/// The errors of a file, `line:column message` each on a line.
+fn errors(string s) -> string {
+    let lines = LineMap::of(s);
+    let out = "";
+    for d in parse(s).diagnostics {
+        let (line, column) = line_column(s, lines, d.start);
+        out += format("%i:%i %s\n", line, column, d.message);
+    }
+    return out;
+}
+
+/// What the first error of a file advises.
+fn help(string s) -> string {
+    let list = parse(s).diagnostics;
+    return if list.len() == 0 {
+        "no error"
+    } else {
+        list[0].help.unwrap_or("no help")
+    };
+}
+
+fn code(string s) -> string {
+    let list = parse(s).diagnostics;
+    return if list.len() == 0 {
+        ""
+    } else {
+        list[0].code
+    };
+}
+
+test("parameters written as elsewhere") {
+    same(errors("fn fib(n) {}"), "1:8 parameter `n` is missing a type\n");
+    same(
+        errors("fn fib(n: int, m: string) {}"),
+        "1:8 parameter `n` uses `name: Type` syntax\n1:16 parameter `m` uses `name: Type` syntax\n",
+    );
+    same(errors("fn fib(string) {}"), "1:8 a parameter of type `string` is missing a name\n");
+    same(help("fn fib(n) {}"), "function parameters are written `Type name`");
+    assert!(help("fn f(int x = 1) {}").contains("no default value"));
+}
+
+test("a missing semicolon is reported where it belongs, and nothing after it") {
+    same(
+        errors("fn main() {\n    let x = 1\n    let y = 2;\n    f(x)\n}\n"),
+        "2:13 expected `;`, found `let`\n4:8 expected `;`, found `}`\n",
+    );
+    same(
+        help("fn f() -> int { 1 }"),
+        "this block has no value; a function gives its result with `return value;`",
+    );
+}
+
+test("every mistake of a file is found in one run") {
+    same(
+        errors(
+            "fn a() {\n    let x = ;\n    foo(1, 2;\n    x.;\n}\nclass C {\n    x,\n    y: int,\n}\nfn b() {\n    let 1 = 2;\n}\n",
+        ),
+        "2:13 expected an expression, found `;`\n3:13 expected `,` or `)`, found `;`\n4:7 expected a field or method after `.`, found `;`\n" + "7:6 expected `:` and the field's type, found `,`\n11:9 a number is not a pattern of `let` and `for`, since it may not match\n",
+    );
+}
+
+test("a broken declaration keeps the others") {
+    let p = parse("fn a( { }\nfn b() { let x = ; }\nclass C { x: int }\n");
+    let names = "";
+    for x in p.tree.items {
+        names += match x.kind {
+            ItemKind::Function(f) => f.name.text,
+            ItemKind::Class(c) => c.name.text,
+            default => "?",
+        };
+    }
+    same(names, "abC");
+}
+
+test("a missing brace is blamed by the indentation") {
+    let s = "fn f() {\n    while a {\n        g();\n    if b {\n        h();\n    }\n}\n\nfn k() {}\n";
+    same(errors(s), "2:13 this `{` has no matching `}`\n");
+    same(errors("fn f() {\n    g();\n\nfn k() {}\n"), "1:8 this `{` has no matching `}`\n");
+    same(errors("fn f() {}\n}\nfn k() {}\n"), "2:1 unexpected `}`: nothing is open here\n");
+    same(errors("fn f()\n    return 1;\n}\nfn k() {}\n"), "1:6 expected `{`, found `return`\n");
+}
+
+test("an unterminated string names the line that lost its quote") {
+    let p = parse("fn f() {\n    let s = \"abc;\n    let t = \"def\";\n}\n");
+    assert!(p.diagnostics.len() == 1);
+    assert!(p.diagnostics[0].related.len() == 1);
+    assert!(p.diagnostics[0].related[0].start == 21);
+}
+
+test("words of other languages") {
+    assert!(help("import foo::bar;").contains("`use module::{name};`"));
+    assert!(help("func f() { }").contains("`fn name("));
+    assert!(help("struct S { x: int }").contains("`class Name"));
+    assert!(help("fn f() { case x { } }").contains("`match value"));
+    assert!(help("fn f() { var x = 1; }").contains("`let name = value;`"));
+    same(help("fn f() { int x = 1; }"), "declare a variable with `let x: int = …;`");
+    assert!(help("fn f() { return a ? b : c; }").contains("`if a { b } else { c }`"));
+    same(
+        errors("fn f() { for (let i = 0; i < 3; i++) { let y = ; } }"),
+        "1:10 Coil has no C-style `for` loop\n1:48 expected an expression, found `;`\n",
+    );
+}
+
+test("pub where it means nothing") {
+    assert!(errors("pub const X = 1;").contains("`pub` is not allowed on `const`"));
+    assert!(errors("pub class C { a: int }").contains("`pub` is not allowed on `class`"));
+    assert!(errors("fn f() { pub let x = 1; }").contains("`pub` is not allowed on `let`"));
+    same(errors("pub use a::b;\nclass C { pub x: int }\nimpl C { pub fn f() {} }"), "");
+}
+
+test("two fields of one name") {
+    let bad = Vec::from(
+        [
+            "fn f() { let x = { a: 1, b: 2, a: 3 }; }",
+            "fn f() { E::F { x: 1, x: 2, }; }",
+            "enum E { F { x: int, x: int } }",
+            "class C { x: int, x: int }",
+            "fn f() { let { o: { x: a, x: b } } = c; }",
+            "fn f() { match p { P::P { x, x: y } => x } }",
+        ],
+    );
+    for s in bad {
+        same(code(s), "E0208");
+        assert!(parse(s).diagnostics.len() == 1);
+    }
+}
+
+test("declarations that need more") {
+    same(errors("fn f() { match x { } }"), "1:18 a `match` needs at least one arm\n");
+    same(errors("enum E { A(int) = 1 }"), "1:19 a case with a payload has no value\n");
+    same(errors("impl C { fn f(); }"), "1:13 this method has no body\n");
+    same(errors("async fn f() {}"), "1:1 `async fn` was removed\n");
+    same(errors("fn f() uses {read, fly} {}"), "1:20 unknown effect `fly`\n");
+    same(errors("/// Doc.\nuse a::b;"), "1:1 a doc comment (`///`) cannot document a `use`\n");
+}
+
+test("patterns that match nothing Coil can match") {
+    assert!(help("fn f() { match x { 1..5 => 1 } }").contains("guard"));
+    assert!(help("fn f() { match x { \"a\" => 1 } }").contains("guard"));
+    assert!(errors("fn f() { let A(x) = y; }").contains("may not match"));
+    assert!(
+        errors("fn f() { match x { A || B => 1 } }").contains("expected `|` between two patterns"),
+    );
+}
+
+test("errors as text") {
+    let s = "fn f() {\n\tlet é = g(1;\n}\n";
+    same(
+        render(parse(s).diagnostics, s, "a.coil", 0),
+        "Error: [E0001] expected `,` or `)`, found `;`\n   ╭─[ a.coil:2:13 ]\n   │\n 2 │     let é = g(1;\n" +
+        "   │                ┬\n   │                ╰── expected `,` or `)` here\n" +
+        "   │              ┬\n   │              ╰── to close this `(`\n───╯\n",
+    );
+}

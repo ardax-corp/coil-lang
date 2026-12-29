@@ -1,0 +1,4532 @@
+// The parser: recursive descent over the tokens, with operator precedence
+// for expressions.
+//
+// It always returns a tree. An error is one of two kinds. A small one (a
+// missing `;`, a parameter written `name: Type`) is reported and the parser
+// goes on as if the source were right. After any other, `failed` is set:
+// every function returns what it has, nothing more is reported, and the
+// nearest list (statements of a block, fields of a class, items of a file)
+// skips to where its next element starts and clears it. So each mistake is
+// reported once, and one run finds the mistakes of the whole file.
+use string::format;
+use syntax::ast::Adjust;
+use syntax::ast::Arg;
+use syntax::ast::AttrArg;
+use syntax::ast::AttrValue;
+use syntax::ast::Attribute;
+use syntax::ast::BinaryOp;
+use syntax::ast::Binding;
+use syntax::ast::BindingKind;
+use syntax::ast::Block;
+use syntax::ast::Capture;
+use syntax::ast::CasePayload;
+use syntax::ast::Class;
+use syntax::ast::ClassField;
+use syntax::ast::ClassKind;
+use syntax::ast::ComptimeBranch;
+use syntax::ast::Condition;
+use syntax::ast::Constraint;
+use syntax::ast::Contract;
+use syntax::ast::ContractKind;
+use syntax::ast::Defer;
+use syntax::ast::Effects;
+use syntax::ast::Enum;
+use syntax::ast::Expr;
+use syntax::ast::ExprKind;
+use syntax::ast::ExternBlock;
+use syntax::ast::ExternFunction;
+use syntax::ast::ExternStruct;
+use syntax::ast::FieldInit;
+use syntax::ast::FieldModifier;
+use syntax::ast::FieldPattern;
+use syntax::ast::File;
+use syntax::ast::For;
+use syntax::ast::Function;
+use syntax::ast::Ident;
+use syntax::ast::IfExpr;
+use syntax::ast::Impl;
+use syntax::ast::Item;
+use syntax::ast::ItemKind;
+use syntax::ast::Kind;
+use syntax::ast::Lambda;
+use syntax::ast::Let;
+use syntax::ast::MacroDecl;
+use syntax::ast::MacroKind;
+use syntax::ast::MatchArm;
+use syntax::ast::Param;
+use syntax::ast::ParamList;
+use syntax::ast::Path;
+use syntax::ast::Pattern;
+use syntax::ast::PatternKind;
+use syntax::ast::QuoteKind;
+use syntax::ast::QuotePart;
+use syntax::ast::RecordField;
+use syntax::ast::Region;
+use syntax::ast::Stmt;
+use syntax::ast::StmtKind;
+use syntax::ast::Trait;
+use syntax::ast::Type;
+use syntax::ast::TypeAlias;
+use syntax::ast::TypeKind;
+use syntax::ast::TypeParam;
+use syntax::ast::UnaryOp;
+use syntax::ast::Use;
+use syntax::ast::UseName;
+use syntax::ast::Variant;
+use syntax::ast::VariantPayload;
+use syntax::ast::While;
+use syntax::diagnostic::Diagnostic;
+use syntax::diagnostic::Label;
+use syntax::diagnostic::slice;
+use syntax::lexer::lex;
+use syntax::text::byte_value;
+use syntax::token::Comment;
+use syntax::token::Tok;
+use syntax::token::Tokens;
+use syntax::token::is_word;
+
+/// What `parse` and its relatives return: a tree, whatever the source.
+class Parsed<T> {
+    pub tree: T,
+    /// In the order of the source. Empty when it is well formed.
+    pub diagnostics: Vec<Diagnostic>,
+    pub tokens: Tokens,
+    pub comments: Vec<Comment>,
+    /// One past the last node id given out.
+    pub next_id: int,
+}
+
+/// Parses a source file.
+fn parse(string source) -> Parsed<File> {
+    return parse_at(source, 0, 0);
+}
+
+/// Parses declarations that stand at byte `offset` of a larger text (macro
+/// output): every position in the result is `offset` further. Node ids start
+/// at `first_id`.
+fn parse_at(string source, int offset, int first_id) -> Parsed<File> {
+    let p = Parser::new(source, offset, first_id);
+    let items = p.items(false);
+    let end = p.here();
+    return p.finish(new File(offset, end, items));
+}
+
+/// Parses one expression.
+fn parse_expr(string source, int offset, int first_id) -> Parsed<Expr> {
+    let p = Parser::new(source, offset, first_id);
+    let e = p.expr();
+    p.expect_end("the expression");
+    return p.finish(e);
+}
+
+/// Parses one type.
+fn parse_type(string source, int offset, int first_id) -> Parsed<Type> {
+    let p = Parser::new(source, offset, first_id);
+    let t = p.ty();
+    p.expect_end("the type");
+    return p.finish(t);
+}
+
+/// Parses the statements of a block, without its braces.
+fn parse_stmts(string source, int offset, int first_id) -> Parsed<Block> {
+    let p = Parser::new(source, offset, first_id);
+    let b = p.block_items(offset, true);
+    p.expect_end("the statements");
+    return p.finish(b);
+}
+
+// How tightly the operators bind, loosest first.
+const P_ASSIGN: int = 1;
+
+const P_COALESCE: int = 2;
+
+const P_OR: int = 3;
+
+const P_AND: int = 4;
+
+const P_EQUAL: int = 5;
+
+const P_RANGE: int = 6;
+
+const P_COMPARE: int = 7;
+
+const P_BIT_OR: int = 8;
+
+const P_BIT_XOR: int = 9;
+
+const P_BIT_AND: int = 10;
+
+const P_SHIFT: int = 11;
+
+const P_TERM: int = 12;
+
+const P_FACTOR: int = 13;
+
+const P_POWER: int = 14;
+
+const P_CAST: int = 15;
+
+const P_NEGATE: int = 16;
+
+const P_ADJUST: int = 17;
+
+/// How deep expressions, blocks, types and patterns may nest together.
+const MAX_DEPTH: int = 4000;
+
+/// An operator between two operands.
+class Infix {
+    pub op: InfixOp,
+    pub precedence: int,
+    pub right: bool,
+    /// How many tokens it takes (`>>` is two).
+    pub width: int,
+}
+
+enum InfixOp {
+    Binary(BinaryOp),
+    Assign(Option<BinaryOp>),
+    Range(bool),
+}
+
+/// Whether `t` can be the first token of an expression.
+fn starts_expr(Tok t) -> bool {
+    if is_word(t) {
+        return t != Tok::As && t != Tok::With && t != Tok::Else && t != Tok::In;
+    }
+    let k: int = t;
+    return (k >= 2 && k <= 4) ||
+           t == Tok::Byte ||
+           t == Tok::LParen ||
+           t == Tok::LBracket ||
+           t == Tok::LBrace ||
+           t == Tok::Minus ||
+           t == Tok::Plus ||
+           t == Tok::Bang ||
+           t == Tok::Tilde ||
+           t == Tok::PlusPlus ||
+           t == Tok::MinusMinus;
+}
+
+/// Whether `t`, at the start of a line, starts a declaration.
+fn starts_item(Tok t) -> bool {
+    return match t {
+        Tok::Fn => true,
+        Tok::Class => true,
+        Tok::Enum => true,
+        Tok::Trait => true,
+        Tok::Impl => true,
+        Tok::Use => true,
+        Tok::Mod => true,
+        Tok::Extern => true,
+        Tok::Pub => true,
+        Tok::Static => true,
+        Tok::Const => true,
+        Tok::Type => true,
+        Tok::Test => true,
+        Tok::Gen => true,
+        Tok::Pure => true,
+        Tok::Attr => true,
+        Tok::Derive => true,
+        Tok::Macro => true,
+        Tok::View => true,
+        Tok::Shared => true,
+        Tok::Readonly => true,
+        Tok::Comptime => true,
+        Tok::Hash => true,
+        Tok::Doc => true,
+        default => false,
+    };
+}
+
+/// Whether `t`, at the start of a line, starts a statement.
+fn starts_stmt(Tok t) -> bool {
+    return match t {
+        Tok::Let => true,
+        Tok::Const => true,
+        Tok::Return => true,
+        Tok::If => true,
+        Tok::While => true,
+        Tok::For => true,
+        Tok::Match => true,
+        Tok::Break => true,
+        Tok::Continue => true,
+        Tok::Raise => true,
+        Tok::Panic => true,
+        Tok::Defer => true,
+        Tok::Region => true,
+        default => false,
+    };
+}
+
+/// What a word of another language is in Coil.
+fn foreign_word(string word) -> Option<string> {
+    let hint = "";
+    if word == "case" || word == "switch" {
+        hint = "Coil spells this `match value { Pattern => result, … }`";
+    } else if word == "import" || word == "include" || word == "require" {
+        hint = "Coil spells this `use module::{name};`";
+    } else if word == "var" || word == "auto" || word == "val" {
+        hint = "Coil declares a variable with `let name = value;`";
+    } else if word == "func" || word == "function" || word == "def" || word == "fun" {
+        hint = "Coil declares a function with `fn name(Type param) -> Result { … }`";
+    } else if word == "struct" {
+        hint = "Coil declares a type with fields as `class Name { field: Type }`";
+    } else if word == "interface" {
+        hint = "Coil spells this `trait Name { fn method(…) -> T; }`";
+    } else if word == "elif" || word == "elsif" || word == "elseif" {
+        hint = "Coil spells this `else if`";
+    } else if word == "loop" {
+        hint = "Coil spells this `while true { … }`";
+    } else if word == "unless" {
+        hint = "Coil spells this `if !(…) { … }`";
+    } else if word == "throw" {
+        hint = "Coil returns an error with `raise value;`";
+    } else if word == "try" {
+        hint = "Coil passes an error on with a `?` after the value: `f()?`";
+    } else if word == "async" {
+        hint = "Coil spells a generator `gen fn`, and runs tasks with `task::scope`";
+    } else if word == "private" || word == "public" {
+        hint = "fields and methods are private unless marked `pub`; everything else can be imported";
+    } else if word == "module" || word == "namespace" || word == "package" {
+        hint = "each file is a module, named after it; `mod name;` loads one";
+    }
+    return if hint == "" {
+        Option::None
+    } else {
+        Option::Some(hint)
+    };
+}
+
+/// The value of the digits of an integer literal, or why it has none.
+fn int_value(string s, bool negative) -> Result<int, string> {
+    let n = s.len();
+    let radix = 10;
+    let i = 0;
+    if n > 1 && s[0] as int == 48 {
+        let c = s[1] as int;
+        if c == 120 {
+            radix = 16;
+        } else if c == 111 {
+            radix = 8;
+        } else if c == 98 {
+            radix = 2;
+        } else if c != 95 {
+            raise "a decimal number does not start with `0`; an octal one starts with `0o`";
+        }
+        if radix != 10 {
+            i = 2;
+        }
+    }
+    if i >= n {
+        raise "expected digits after the radix prefix";
+    }
+    let v = 0;
+    let max = 9223372036854775807;
+    let gap = true;
+    while i < n {
+        let c = s[i] as int;
+        if c == 95 {
+            if gap || i + 1 == n {
+                raise "`_` in a number goes between two digits";
+            }
+            gap = true;
+            i += 1;
+            continue;
+        }
+        gap = false;
+        let d = 99;
+        if c >= 48 && c <= 57 {
+            d = c - 48;
+        } else if c >= 97 && c <= 102 {
+            d = c - 87;
+        } else if c >= 65 && c <= 70 {
+            d = c - 55;
+        }
+        if d >= radix {
+            if radix != 10 {
+                raise format("not a digit of a base-%i number", radix);
+            }
+            if c == 101 || c == 69 {
+                raise "Coil numbers have no exponent; write the digits out, or multiply by a power (`1.5 * 10.0 ** 6.0`)";
+            }
+            raise "a number runs into a letter; types are not written on numbers (use `as`)";
+        }
+        // v * radix + d, one below zero so that `-9223372036854775808` fits.
+        if v < (d - max) / radix || v * radix < d - max {
+            if negative && i + 1 == n && v == -922337203685477580 && d == 8 && radix == 10 {
+                return -9223372036854775807 - 1;
+            }
+            raise "integer literal is too large for `int`";
+        }
+        v = v * radix - d;
+        i += 1;
+    }
+    return if negative {
+        v
+    } else {
+        -v
+    };
+}
+
+class Parser {
+    source: string,
+    offset: int,
+    toks: Tokens,
+    comments: Vec<Comment>,
+    pos: int,
+    next_id: int,
+    depth: int,
+    /// Reading the condition of an `if` or the like, where `a::B {}` is a
+    /// path and the block after it.
+    no_record: bool,
+    /// Reading the type of an `as`.
+    in_cast: bool,
+    /// Recovering from an error: see the top of the file.
+    failed: bool,
+    /// The lexer found a string or comment with no end, so what follows it
+    /// is not worth a word.
+    hopeless: bool,
+    diagnostics: Vec<Diagnostic>,
+    /// The first block whose `}` stands further out than its `{`, and that
+    /// `}`: where a brace is missing, if one turns out to be.
+    odd_open: int,
+    odd_close: int,
+    /// The token at which an unclosed block was reported.
+    unclosed_at: int,
+    /// How many errors there were when the last item began. A brace that
+    /// closes nothing is not worth one if the item before it has its own.
+    before_item: int,
+}
+
+impl Parser {
+    pub static fn new(string source, int offset, int first_id) -> Parser {
+        let lexed = lex(source);
+        let toks = lexed.tokens;
+        if offset != 0 {
+            let i = 0;
+            while i < toks.starts.len() {
+                toks.starts[i] += offset;
+                toks.ends[i] += offset;
+                i += 1;
+            }
+            for mut c in lexed.comments {
+                c.start += offset;
+                c.end += offset;
+            }
+            for mut e in lexed.errors {
+                e.start += offset;
+                e.end += offset;
+                for mut l in e.related {
+                    l.start += offset;
+                    l.end += offset;
+                }
+            }
+        }
+        return new Parser(
+            source,
+            offset,
+            toks,
+            lexed.comments,
+            0,
+            first_id,
+            0,
+            false,
+            false,
+            false,
+            lexed.errors.len() > 0,
+            lexed.errors,
+            -1,
+            -1,
+            -1,
+            0,
+        );
+    }
+
+    pub fn finish<T>(T tree) -> Parsed<T> {
+        return new Parsed(tree, self.diagnostics, self.toks, self.comments, self.next_id);
+    }
+
+    // ---------------------------------------------------------------- tokens
+
+    fn kind() -> Tok {
+        return self.toks.kinds[self.pos];
+    }
+
+    /// The kind of the token `n` further on.
+    fn peek(int n) -> Tok {
+        let at = self.pos + n;
+        let last = self.toks.kinds.len() - 1;
+        return self.toks.kinds[if at < last {
+            at
+        } else {
+            last
+        }];
+    }
+
+    fn at(Tok t) -> bool {
+        return self.toks.kinds[self.pos] == t;
+    }
+
+    fn at_word() -> bool {
+        return is_word(self.toks.kinds[self.pos]);
+    }
+
+    fn start_at(int i) -> int {
+        return self.toks.starts[i];
+    }
+
+    /// Where the current token starts.
+    pub fn here() -> int {
+        return self.toks.starts[self.pos];
+    }
+
+    /// Where the token before the current one ends.
+    fn before() -> int {
+        return if self.pos == 0 {
+            self.offset
+        } else {
+            self.toks.ends[self.pos - 1]
+        };
+    }
+
+    /// The start of a node that began at the token at `start` and ends
+    /// before the current one. A node without a token, where one was
+    /// expected, is an empty range after the last token, inside its parent.
+    fn start_of(int start) -> int {
+        let end = self.before();
+        return if start > end {
+            end
+        } else {
+            start
+        };
+    }
+
+    fn advance() {
+        if self.pos + 1 < self.toks.kinds.len() {
+            self.pos += 1;
+        }
+    }
+
+    /// Takes the token `t` if it is next, and all is well.
+    fn eat(Tok t) -> bool {
+        if self.toks.kinds[self.pos] == t && !self.failed {
+            self.advance();
+            return true;
+        }
+        return false;
+    }
+
+    /// The source between two positions.
+    fn text(int start, int end) -> string {
+        return slice(self.source, start - self.offset, end - self.offset);
+    }
+
+    fn token_text(int i) -> string {
+        return self.text(self.toks.starts[i], self.toks.ends[i]);
+    }
+
+    /// Whether token `i` touches the one before it.
+    fn joined(int i) -> bool {
+        return i < self.toks.kinds.len() && self.toks.starts[i] == self.toks.ends[i - 1];
+    }
+
+    /// Whether token `i` is the first of its line.
+    fn first_on_line(int i) -> bool {
+        if i == 0 {
+            return true;
+        }
+        let at = self.toks.starts[i] - self.offset;
+        let stop = self.toks.ends[i - 1] - self.offset;
+        while at > stop {
+            at -= 1;
+            if self.source[at] as int == 10 {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// How far the line of position `p` is indented.
+    fn indent(int p) -> int {
+        let a = p - self.offset;
+        while a > 0 && self.source[a - 1] as int != 10 {
+            a -= 1;
+        }
+        let i = a;
+        while i < self.source.len() && (self.source[i] as int == 32 || self.source[i] as int == 9) {
+            i += 1;
+        }
+        return i - a;
+    }
+
+    fn id() -> int {
+        let id = self.next_id;
+        self.next_id = id + 1;
+        return id;
+    }
+
+    // ---------------------------------------------------------------- errors
+
+    /// Token `i` as an error names it.
+    fn describe(int i) -> string {
+        let t = self.toks.kinds[i];
+        if t == Tok::Eof {
+            return "the end of the file";
+        }
+        if t == Tok::Str {
+            return "a string";
+        }
+        if t == Tok::Doc {
+            return "a doc comment";
+        }
+        if t == Tok::Int || t == Tok::Float {
+            return format("the number `%s`", self.token_text(i));
+        }
+        return format("`%s`", self.token_text(i));
+    }
+
+    /// Reports `message` over `start..end` and goes on.
+    fn report(string message, int start, int end, string label, string help) {
+        self.report_code("E0001", message, start, end, label, help, Vec::new());
+    }
+
+    fn report_code(
+        string code,
+        string message,
+        int start,
+        int end,
+        string label,
+        string help,
+        Vec<Label> related,
+    ) {
+        if self.failed || self.hopeless {
+            return;
+        }
+        let d = Diagnostic::error(code, message, start, end);
+        d.label = label;
+        d.related = related;
+        if help != "" {
+            d.help = Option::Some(help);
+        }
+        self.diagnostics.push(d);
+    }
+
+    /// Reports `message` about the current token and gives the element up.
+    fn fail(string message, string label, string help) {
+        self.report(message, self.here(), self.toks.ends[self.pos], label, help);
+        self.failed = true;
+    }
+
+    /// The current token is not `what`: "expected `what`, found `…`".
+    fn unexpected(string what, string help) {
+        if self.failed {
+            return;
+        }
+        let i = self.pos;
+        let t = self.kind();
+        if t == Tok::Unknown {
+            self.unknown_character();
+            return;
+        }
+        if t == Tok::Doc {
+            self.fail(
+                format("expected %s, found a doc comment", what),
+                "a `///` comment documents the declaration after it",
+                "write a plain comment with `//`",
+            );
+            return;
+        }
+        let hint = help;
+        if hint == "" && self.at_word() {
+            hint = foreign_word(self.token_text(i)).unwrap_or("");
+        }
+        self.fail(
+            format("expected %s, found %s", what, self.describe(i)),
+            format("expected %s here", what),
+            hint,
+        );
+    }
+
+    fn unknown_character() {
+        let s = self.token_text(self.pos);
+        let help = "";
+        if s == "'" {
+            help = "a byte is written `'a'`, and a string with double quotes: `\"text\"`";
+        } else if s == "“" || s == "”" || s == "‘" || s == "’" {
+            help = "this is a typographic quote; strings are written with `\"`";
+        } else if s == "@" {
+            help = "attributes are written `#[name]`";
+        } else if s == "\\" {
+            help = "a lambda is written `fn (int x) => x + 1`";
+        }
+        self.fail(format("unexpected character `%s`", s), "no Coil token starts with it", help);
+    }
+
+    /// `t` must be next. A failure otherwise.
+    fn expect(Tok t, string what) -> bool {
+        if self.eat(t) {
+            return true;
+        }
+        self.unexpected(what, "");
+        return false;
+    }
+
+    /// A `;`. A missing one is a small error, placed after the token before.
+    fn expect_semi(string after) {
+        if self.eat(Tok::Semi) || self.failed {
+            return;
+        }
+        if self.at(Tok::RBrace) || self.at(Tok::Eof) || self.first_on_line(self.pos) {
+            self.missing(";", after);
+            return;
+        }
+        // On the same line something else went wrong.
+        let help = "";
+        if self.toks.kinds[self.pos - 1] == Tok::Question {
+            help = "Coil has no `a ? b : c`; write `if a { b } else { c }`";
+        } else if self.at(Tok::Arrow) {
+            help = "a lambda is written `fn (int x) => x + 1`";
+        }
+        self.unexpected("`;`", help);
+    }
+
+    /// Reports that `t` is missing right after the token before.
+    fn missing(string t, string after) {
+        let at = self.before();
+        self.report(
+            format("expected `%s`, found %s", t, self.describe(self.pos)),
+            at - 1,
+            at,
+            format("`%s` is missing after this", t),
+            format("%s ends with `%s`", after, t),
+        );
+    }
+
+    /// Whether a list that `close` ends is over: there, or where nothing of it
+    /// can follow.
+    fn at_end_of(Tok close) -> bool {
+        let t = self.kind();
+        return t == close || t == Tok::Semi || t == Tok::RBrace || t == Tok::Eof;
+    }
+
+    /// The closing bracket of a list that `open` started.
+    fn close(Tok t, string text, int open, string or_else) {
+        if self.eat(t) || self.failed {
+            return;
+        }
+        if self.at(Tok::Unknown) {
+            self.unknown_character();
+            return;
+        }
+        let what = if or_else == "" {
+            format("`%s`", text)
+        } else {
+            format("%s or `%s`", or_else, text)
+        };
+        self.report_code(
+            "E0001",
+            format("expected %s, found %s", what, self.describe(self.pos)),
+            self.here(),
+            self.toks.ends[self.pos],
+            format("expected %s here", what),
+            if self.at_word() {
+                foreign_word(self.token_text(self.pos)).unwrap_or("")
+            } else {
+                ""
+            },
+            Vec::from(
+                [
+                    new Label(
+                        self.start_at(open),
+                        self.toks.ends[open],
+                        format("to close this `%s`", self.token_text(open)),
+                    ),
+                ],
+            ),
+        );
+        self.failed = true;
+    }
+
+    /// Between two elements of a list: takes the `,`, or reports a missing
+    /// one when the next element is on a line of its own. False at the end.
+    fn separator(Tok close, string element) -> bool {
+        if self.failed {
+            return false;
+        }
+        if self.eat(Tok::Comma) {
+            return !self.at(close);
+        }
+        if self.at(close) || self.at(Tok::Eof) || !self.first_on_line(self.pos) {
+            return false;
+        }
+        let t = self.kind();
+        if !is_word(t) &&
+           t != Tok::Hash &&
+           t != Tok::Doc &&
+           t != Tok::Int &&
+           t != Tok::Byte &&
+           t != Tok::LParen {
+            return false;
+        }
+        let at = self.before();
+        self.report(
+            format("expected `,`, found %s", self.describe(self.pos)),
+            at - 1,
+            at,
+            "`,` is missing after this",
+            format("each %s ends with `,`", element),
+        );
+        return true;
+    }
+
+    /// Clears a failure in an element of a `{ … }` list: skips past the next
+    /// `,`, or to the `}` that ends the list.
+    fn recover_element(int began) {
+        self.failed = false;
+        while !self.at(Tok::Eof) {
+            if self.at(Tok::RBrace) || (self.pos > began && self.at_outer_item()) {
+                return;
+            }
+            if self.eat(Tok::Comma) {
+                return;
+            }
+            self.skip_tree();
+        }
+    }
+
+    /// Skips one token, or a bracketed group whole. A `(` or `[` that is not
+    /// closed ends before the `;` or `}` after it.
+    fn skip_tree() {
+        let depth = 0;
+        let braces = 0;
+        while !self.at(Tok::Eof) {
+            let t = self.kind();
+            if depth > 0 && braces == 0 && (t == Tok::Semi || t == Tok::RBrace) {
+                return;
+            }
+            if t == Tok::LBrace {
+                braces += 1;
+            } else if t == Tok::RBrace {
+                braces -= 1;
+            }
+            if t == Tok::LParen || t == Tok::LBracket || t == Tok::LBrace {
+                depth += 1;
+            } else if t == Tok::RParen || t == Tok::RBracket || t == Tok::RBrace {
+                depth -= 1;
+            }
+            if depth > 0 && self.at_outer_item() {
+                return;
+            }
+            self.advance();
+            if depth <= 0 {
+                return;
+            }
+        }
+    }
+
+    /// Clears a failure in a statement: skips past its `;`, or to the `}` of
+    /// its block or a line that starts another statement.
+    fn recover_stmt(int began) {
+        self.failed = false;
+        while !self.at(Tok::Eof) && !self.at(Tok::RBrace) {
+            if self.pos > began {
+                let t = self.kind();
+                if self.first_on_line(self.pos) && (starts_stmt(t) || self.at_outer_item()) {
+                    return;
+                }
+            }
+            if self.eat(Tok::Semi) {
+                return;
+            }
+            let braced = self.at(Tok::LBrace);
+            self.skip_tree();
+            // `whatever { … }` was a statement of its own.
+            if braced && !self.at(Tok::Else) && self.first_on_line(self.pos) {
+                return;
+            }
+        }
+    }
+
+    /// Clears a failure in a member of an `impl` or `trait`, or in an item:
+    /// skips to the next one.
+    fn recover_item(int began, bool member) {
+        self.failed = false;
+        while !self.at(Tok::Eof) {
+            if member && self.at(Tok::RBrace) {
+                return;
+            }
+            // Past a `}` or `;` in the first column, whatever it is.
+            if self.pos > began &&
+               !member &&
+               self.first_on_line(self.pos) &&
+               self.indent(self.here()) == 0 {
+                let last = self.toks.kinds[self.pos - 1];
+                if self.at_word() && (last == Tok::RBrace || last == Tok::Semi) {
+                    return;
+                }
+            }
+            if self.pos > began && self.first_on_line(self.pos) && starts_item(self.kind()) {
+                return;
+            }
+            self.skip_tree();
+        }
+    }
+
+    /// A declaration keyword in the first column: whatever is open, a new
+    /// item starts here.
+    fn at_outer_item() -> bool {
+        let t = self.kind();
+        if !starts_item(t) ||
+           t == Tok::Doc ||
+           t == Tok::Hash ||
+           t == Tok::Readonly ||
+           t == Tok::Comptime {
+            return false;
+        }
+        if !self.first_on_line(self.pos) || self.indent(self.here()) != 0 {
+            return false;
+        }
+        let next = self.peek(1);
+        return is_word(next) ||
+               (t == Tok::Test && next == Tok::LParen) ||
+               (t == Tok::Extern && next == Tok::Str);
+    }
+
+    pub fn expect_end(string what) {
+        if !self.failed && !self.at(Tok::Eof) {
+            self.unexpected(format("the end of %s", what), "");
+        }
+    }
+
+    /// Counts one more level of nesting; false, and a failure, past the limit.
+    fn enter() -> bool {
+        self.depth += 1;
+        if self.depth <= MAX_DEPTH {
+            return true;
+        }
+        self.report_code(
+            "E0125",
+            format("nested too deeply (over %i levels) for the parser", MAX_DEPTH),
+            self.here(),
+            self.toks.ends[self.pos],
+            "",
+            "split the expression into smaller named bindings",
+            Vec::new(),
+        );
+        self.failed = true;
+        return false;
+    }
+
+    fn leave() {
+        self.depth -= 1;
+    }
+
+    // ----------------------------------------------------------------- names
+
+    /// The current token as a name, whatever it is.
+    fn take_ident() -> Ident {
+        let i = self.pos;
+        self.advance();
+        return new Ident(self.toks.starts[i], self.toks.ends[i], self.token_text(i));
+    }
+
+    fn ident(string what) -> Ident {
+        if self.at_word() {
+            return self.take_ident();
+        }
+        self.unexpected(what, "");
+        return new Ident(self.here(), self.here(), "");
+    }
+
+    /// `a::b::c`.
+    fn path(string what) -> Path {
+        let start = self.here();
+        let segments: Vec<Ident> = Vec::from([self.ident(what)]);
+        while self.at(Tok::ColonColon) && is_word(self.peek(1)) {
+            self.advance();
+            segments.push(self.take_ident());
+        }
+        return new Path(self.start_of(start), self.before(), segments);
+    }
+
+    /// The `///` lines here.
+    fn docs() -> Vec<string> {
+        let docs: Vec<string> = Vec::new();
+        while self.at(Tok::Doc) {
+            let line = self.text(self.here() + 3, self.toks.ends[self.pos]);
+            if line.len() > 0 && line[0] as int == 32 {
+                line = slice(line, 1, line.len());
+            }
+            docs.push(line);
+            self.advance();
+        }
+        return docs;
+    }
+
+    /// The contents of the string token here.
+    fn string_text(string what) -> string {
+        if !self.at(Tok::Str) {
+            self.unexpected(what, "");
+            return "";
+        }
+        let s = self.text(self.here() + 1, self.toks.ends[self.pos] - 1);
+        self.advance();
+        return s;
+    }
+
+    /// The value of the integer token here; a malformed one is a small error.
+    fn int_text(bool negative) -> int {
+        let s = self.token_text(self.pos);
+        let v = match int_value(s, negative) {
+            Result::Ok(v) => v,
+            Result::Err(e) => {
+                self.report(e, self.here(), self.toks.ends[self.pos], "", "");
+                0
+            },
+        };
+        self.advance();
+        return v;
+    }
+
+    /// The value of the byte token here; a malformed one is a small error.
+    fn byte_text() -> int {
+        let raw = self.text(self.here() + 1, self.toks.ends[self.pos] - 1);
+        let v = match byte_value(raw) {
+            Result::Ok(v) => v,
+            Result::Err(e) => {
+                let help = "write a longer text as a string, with double quotes";
+                if raw == "" {
+                    help = "write the byte `'` as `'\\''`";
+                } else if raw[0] as int == 92 && raw.len() < 5 {
+                    help = "the escapes are \\n, \\r, \\t, \\0, \\e, \\', \\\", \\\\, \\x41 and \\u{41}";
+                }
+                self.report(e, self.here(), self.toks.ends[self.pos], "", help);
+                0
+            },
+        };
+        self.advance();
+        return v;
+    }
+
+    fn float_text() -> string {
+        let s = self.token_text(self.pos);
+        let i = 0;
+        while i < s.len() {
+            let c = s[i] as int;
+            if c == 101 || c == 69 {
+                self.report(
+                    "Coil numbers have no exponent",
+                    self.here(),
+                    self.toks.ends[self.pos],
+                    "",
+                    "write the digits out, or multiply by a power (`1.5 * 10.0 ** 6.0`)",
+                );
+                break;
+            }
+            if c != 46 && (c < 48 || c > 57) {
+                self.report(
+                    "a `float` literal holds digits and one `.` only",
+                    self.here(),
+                    self.toks.ends[self.pos],
+                    "",
+                    "",
+                );
+                break;
+            }
+            i += 1;
+        }
+        if s.len() > 1 && s[0] as int == 48 && s[1] as int != 46 {
+            self.report(
+                "a decimal number does not start with `0`",
+                self.here(),
+                self.toks.ends[self.pos],
+                "",
+                "",
+            );
+        }
+        self.advance();
+        return s;
+    }
+
+    /// Two entries of one record with the same name.
+    fn unique(Vec<Ident> names) {
+        for i in 1..names.len() {
+            let j = 0;
+            while j < i {
+                if names[j].text == names[i].text && names[i].text != "" {
+                    self.report_code(
+                        "E0208",
+                        format("Duplicate field `%s`", names[i].text),
+                        names[i].start,
+                        names[i].end,
+                        "named a second time here",
+                        "record fields must have unique names",
+                        Vec::from([new Label(names[j].start, names[j].end, "first named here")]),
+                    );
+                    return;
+                }
+                j += 1;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ attributes
+
+    /// `#[name(args)]`, any number of them.
+    fn attributes() -> Vec<Attribute> {
+        let attrs: Vec<Attribute> = Vec::new();
+        while self.at(Tok::Hash) && !self.failed {
+            let start = self.here();
+            self.advance();
+            let open = self.pos;
+            if !self.expect(Tok::LBracket, "`[` after `#`") {
+                break;
+            }
+            let name = self.ident("the name of an attribute");
+            if name.text == "extern" {
+                self.report(
+                    "`#[extern]` is not an attribute",
+                    name.start,
+                    name.end,
+                    "",
+                    "write `extern fn name(…) { … }`",
+                );
+            }
+            let args: Vec<AttrArg> = Vec::new();
+            if self.at(Tok::LParen) {
+                args = self.attribute_args();
+            }
+            self.close(Tok::RBracket, "]", open, "");
+            attrs.push(new Attribute(self.start_of(start), self.before(), name, args));
+        }
+        return attrs;
+    }
+
+    fn attribute_args() -> Vec<AttrArg> {
+        let open = self.pos;
+        self.advance();
+        let args: Vec<AttrArg> = Vec::new();
+        // A list holds names, or literals and `key = literal`; a name may
+        // stand before `key = literal`s.
+        let names = 0;
+        while !self.failed {
+            let at = self.pos;
+            let key: Option<Ident> = Option::None;
+            if self.at_word() && self.peek(1) == Tok::Eq {
+                key = Option::Some(self.take_ident());
+                self.advance();
+            }
+            let value = self.attribute_value();
+            if match value {
+                AttrValue::Name(_) => true,
+                default => false,
+            } {
+                names += 1;
+                if key.is_some() || names != args.len() + 1 {
+                    self.report(
+                        "a name cannot stand here in an attribute",
+                        self.start_at(at),
+                        self.before(),
+                        "",
+                        "an attribute takes names (`derive(Show, Eq)`), or literals and `key = literal`, with at most one name before them",
+                    );
+                }
+            } else if names > 1 || (names == 1 && key.is_none()) {
+                self.report(
+                    "a literal without a key cannot follow a name in an attribute",
+                    self.start_at(at),
+                    self.before(),
+                    "",
+                    "",
+                );
+            }
+            args.push(new AttrArg(key, value));
+            if !self.eat(Tok::Comma) {
+                break;
+            }
+        }
+        self.close(Tok::RParen, ")", open, "`,`");
+        return args;
+    }
+
+    fn attribute_value() -> AttrValue {
+        if self.at(Tok::Str) {
+            return AttrValue::Str(self.string_text(""));
+        }
+        if self.at(Tok::Int) {
+            return AttrValue::Int(self.int_text(false));
+        }
+        if self.at(Tok::Float) {
+            return AttrValue::Float(self.float_text());
+        }
+        if self.at(Tok::True) || self.at(Tok::False) {
+            let v = self.at(Tok::True);
+            self.advance();
+            return AttrValue::Bool(v);
+        }
+        return AttrValue::Name(self.ident("a name or a literal").text);
+    }
+
+    // ----------------------------------------------------------------- types
+
+    fn type_node(int start, TypeKind kind) -> Type {
+        return new Type(self.id(), self.start_of(start), self.before(), kind);
+    }
+
+    /// A type: `T`, or `T -> R`.
+    pub fn ty() -> Type {
+        let start = self.here();
+        if !self.enter() {
+            self.leave();
+            return self.type_node(start, TypeKind::Error);
+        }
+        let t = self.type_operand(true);
+        if !self.failed && self.eat(Tok::Arrow) {
+            let r = self.ty();
+            t = self.type_node(start, TypeKind::Arrow(t, r));
+        }
+        self.leave();
+        return t;
+    }
+
+    /// A type without a `->` after it. `readonly` applies to this much.
+    fn type_operand(bool outer) -> Type {
+        let start = self.here();
+        let t = self.kind();
+        if t == Tok::Extern && self.peek(1) == Tok::Fn && outer {
+            self.advance();
+            self.advance();
+            let params = self.type_params_list();
+            let ret: Option<Type> = Option::None;
+            if self.eat(Tok::Arrow) {
+                ret = Option::Some(self.ty());
+            }
+            return self.type_node(start, TypeKind::ExternFn(params, ret));
+        }
+        if t == Tok::Readonly &&
+           (is_word(self.peek(1)) || self.peek(1) == Tok::LParen || self.peek(1) == Tok::LBracket) {
+            self.advance();
+            let inner = self.type_operand(false);
+            return self.type_node(start, TypeKind::Readonly(inner));
+        }
+        if t == Tok::Fn && self.peek(1) == Tok::LParen {
+            self.advance();
+            let params = self.type_params_list();
+            if !self.expect(Tok::Arrow, "`->` and the function's result type") {
+                return self.type_node(start, TypeKind::Error);
+            }
+            let ret = self.ty();
+            return self.type_node(start, TypeKind::Fn(params, ret));
+        }
+        if t == Tok::Forall && is_word(self.peek(1)) {
+            self.advance();
+            let params: Vec<TypeParam> = Vec::from([self.type_param()]);
+            while !self.failed && self.eat(Tok::Comma) {
+                params.push(self.type_param());
+            }
+            self.expect(Tok::Dot, "`.` and a type after the parameters of `forall`");
+            let body = self.ty();
+            return self.type_node(start, TypeKind::Forall(params, body));
+        }
+        if t == Tok::LBracket {
+            return self.array_type();
+        }
+        if t == Tok::LParen {
+            return self.paren_type();
+        }
+        if is_word(t) {
+            let path = self.path("a type");
+            let args = if self.in_cast {
+                self.cast_type_args()
+            } else {
+                self.type_args()
+            };
+            return self.type_node(start, TypeKind::Named(path, args));
+        }
+        let help = "";
+        if t == Tok::Amp || t == Tok::Star {
+            help = "Coil has no reference types; `mut` at the call lends a value to be changed";
+        } else if t == Tok::Question {
+            help = "a value that may be missing has the type `Option<T>`";
+        }
+        self.unexpected("a type", help);
+        return self.type_node(start, TypeKind::Error);
+    }
+
+    fn array_type() -> Type {
+        let start = self.here();
+        let open = self.pos;
+        self.advance();
+        let elem = self.ty();
+        let len: Option<Expr> = Option::None;
+        if !self.failed && self.eat(Tok::Semi) {
+            let at = self.here();
+            if self.at(Tok::Int) {
+                let n = self.int_text(false);
+                len = Option::Some(self.expr_node(at, ExprKind::Int(n)));
+            } else {
+                let name = self.ident("the array's length");
+                len = Option::Some(self.expr_node(at, ExprKind::Name(name.text)));
+            }
+        }
+        self.close(
+            Tok::RBracket,
+            "]",
+            open,
+            if len.is_none() {
+                "`;` and a length"
+            } else {
+                ""
+            },
+        );
+        return self.type_node(start, TypeKind::Array(elem, len));
+    }
+
+    fn paren_type() -> Type {
+        let start = self.here();
+        let open = self.pos;
+        self.advance();
+        if self.eat(Tok::RParen) {
+            return self.type_node(start, TypeKind::Tuple(Vec::new()));
+        }
+        let first = self.ty();
+        if !self.at(Tok::Comma) {
+            self.close(Tok::RParen, ")", open, "`,`");
+            return self.type_node(start, TypeKind::Group(first));
+        }
+        let elems: Vec<Type> = Vec::from([first]);
+        while !self.failed && self.eat(Tok::Comma) && !self.at(Tok::RParen) {
+            elems.push(self.ty());
+        }
+        self.close(Tok::RParen, ")", open, "`,`");
+        return self.type_node(start, TypeKind::Tuple(elems));
+    }
+
+    /// `<A, B>` after a type's name, or nothing.
+    fn type_args() -> Vec<Type> {
+        let args: Vec<Type> = Vec::new();
+        if self.failed || !self.at(Tok::Lt) {
+            return args;
+        }
+        let open = self.pos;
+        self.advance();
+        while !self.failed && !self.at_end_of(Tok::Gt) {
+            args.push(self.ty());
+            if !self.eat(Tok::Comma) {
+                break;
+            }
+        }
+        self.close(Tok::Gt, ">", open, "`,`");
+        return args;
+    }
+
+    /// The type arguments in `value as T`, where a `<` may also compare: it
+    /// opens a list when one can be read.
+    fn cast_type_args() -> Vec<Type> {
+        if self.failed || !self.at(Tok::Lt) {
+            return Vec::new();
+        }
+        let pos = self.pos;
+        let id = self.next_id;
+        let reported = self.diagnostics.len();
+        let depth = self.depth;
+        let args = self.type_args();
+        if self.failed || self.diagnostics.len() > reported {
+            self.failed = false;
+            self.pos = pos;
+            self.next_id = id;
+            self.depth = depth;
+            while self.diagnostics.len() > reported {
+                self.diagnostics.pop();
+            }
+            return Vec::new();
+        }
+        return args;
+    }
+
+    /// The parameters of a function type: like a declaration's, with the
+    /// names left out if one likes.
+    fn type_params_list() -> ParamList {
+        let list = self.param_list(true);
+        let named = 0;
+        for p in list.params {
+            if p.name.is_some() {
+                named += 1;
+            }
+        }
+        if named > 0 && named < list.params.len() {
+            self.report(
+                "some parameters of this function type have names and some have none",
+                list.start,
+                list.end,
+                "",
+                "name every parameter, or none",
+            );
+        }
+        return list;
+    }
+
+    /// `<T, U: Num + Eq, F: * -> *>`, or nothing.
+    fn type_param_list() -> Vec<TypeParam> {
+        let params: Vec<TypeParam> = Vec::new();
+        if self.failed || !self.at(Tok::Lt) {
+            return params;
+        }
+        let open = self.pos;
+        self.advance();
+        while !self.failed && !self.at_end_of(Tok::Gt) {
+            params.push(self.type_param());
+            if !self.eat(Tok::Comma) {
+                break;
+            }
+        }
+        self.close(Tok::Gt, ">", open, "`,`");
+        return params;
+    }
+
+    fn type_param() -> TypeParam {
+        let name = self.ident("the name of a type parameter");
+        let kind: Option<Kind> = Option::None;
+        let bounds: Vec<Ident> = Vec::new();
+        if !self.failed && self.eat(Tok::Colon) {
+            if self.at(Tok::Star) || self.at(Tok::LParen) || self.at(Tok::Constraint) {
+                kind = Option::Some(self.kind_annotation());
+                // `F: * -> *, Bound`: a name with no `:` after it.
+                if self.at(Tok::Comma) && is_word(self.peek(1)) && self.peek(2) != Tok::Colon {
+                    self.advance();
+                    bounds = self.bounds();
+                }
+            } else {
+                bounds = self.bounds();
+            }
+        }
+        return new TypeParam(name, kind, bounds);
+    }
+
+    fn bounds() -> Vec<Ident> {
+        let bounds: Vec<Ident> = Vec::from([self.ident("the name of a trait")]);
+        while !self.failed && self.eat(Tok::Plus) {
+            bounds.push(self.ident("the name of a trait"));
+        }
+        return bounds;
+    }
+
+    fn kind_annotation() -> Kind {
+        let k = Kind::Type;
+        if self.eat(Tok::Star) {
+            k = Kind::Type;
+        } else if self.eat(Tok::Constraint) {
+            k = Kind::Constraint;
+        } else if self.at(Tok::LParen) && self.enter() {
+            let open = self.pos;
+            self.advance();
+            k = self.kind_annotation();
+            self.close(Tok::RParen, ")", open, "`->`");
+            self.leave();
+        } else {
+            self.unexpected("a kind (`*`, `Constraint` or `* -> *`)", "");
+        }
+        if !self.failed && self.eat(Tok::Arrow) {
+            return Kind::Arrow(k, self.kind_annotation());
+        }
+        return k;
+    }
+
+    // ------------------------------------------------------------ parameters
+
+    /// `(int x, string... rest)`. With `in_type`, names may be left out.
+    fn param_list(bool in_type) -> ParamList {
+        let start = self.here();
+        let open = self.pos;
+        let params: Vec<Param> = Vec::new();
+        if !self.expect(Tok::LParen, "`(` and the parameters") {
+            return new ParamList(self.start_of(start), self.before(), params);
+        }
+        while !self.failed && !self.at_end_of(Tok::RParen) {
+            params.push(self.param(in_type));
+            if !self.eat(Tok::Comma) {
+                break;
+            }
+        }
+        if self.at(Tok::Eq) && !in_type {
+            self.unexpected(
+                "`,` or `)`",
+                "a parameter has no default value; let it be an `Option<T>`, or write a second function",
+            );
+        }
+        self.close(Tok::RParen, ")", open, "`,`");
+        return new ParamList(self.start_of(start), self.before(), params);
+    }
+
+    fn param(bool in_type) -> Param {
+        let start = self.here();
+        let docs = self.docs();
+        if self.eat(Tok::Ellipsis) {
+            let name = self.ident("a name after `...`");
+            return new Param(
+                self.id(),
+                self.start_of(start),
+                self.before(),
+                docs,
+                Option::None,
+                Option::Some(name),
+                true,
+                false,
+            );
+        }
+        // `name: Type`, as other languages write it.
+        if self.at_word() && self.peek(1) == Tok::Colon {
+            let name = self.take_ident();
+            self.advance();
+            let ty = self.ty();
+            let written = self.text(ty.start, ty.end);
+            self.report(
+                format("parameter `%s` uses `name: Type` syntax", name.text),
+                name.start,
+                ty.end,
+                format("write `%s %s`", written, name.text),
+                "function parameters are written `Type name`",
+            );
+            return new Param(
+                self.id(),
+                self.start_of(start),
+                self.before(),
+                docs,
+                Option::Some(ty),
+                Option::Some(name),
+                false,
+                false,
+            );
+        }
+        let ty = self.ty();
+        let rest = !self.failed && self.eat(Tok::Ellipsis);
+        if self.at_word() && !self.failed {
+            let name = self.take_ident();
+            return new Param(
+                self.id(),
+                self.start_of(start),
+                self.before(),
+                docs,
+                Option::Some(ty),
+                Option::Some(name),
+                rest,
+                false,
+            );
+        }
+        if rest {
+            self.unexpected("a name after `...`", "");
+        } else if !in_type && !self.failed {
+            if !self.at(Tok::Comma) && !self.at(Tok::RParen) {
+                self.unexpected(
+                    "the parameter's name",
+                    "function parameters are written `Type name`",
+                );
+            } else {
+                self.nameless(ty);
+            }
+        }
+        return new Param(
+            self.id(),
+            self.start_of(start),
+            self.before(),
+            docs,
+            Option::Some(ty),
+            Option::None,
+            rest,
+            false,
+        );
+    }
+
+    /// A parameter that is one word: a name with no type, or a type with no
+    /// name.
+    fn nameless(Type ty) {
+        let written = self.text(ty.start, ty.end);
+        let c = if written == "" {
+            0
+        } else {
+            written[0] as int
+        };
+        let primitive = written == "int" ||
+                        written == "float" ||
+                        written == "string" ||
+                        written == "bool" ||
+                        written == "byte" ||
+                        written == "float32";
+        let is_name = match ty.kind {
+            TypeKind::Named(path, args) => args.len() == 0 &&
+                                           path.segments.len() == 1 &&
+                                           c >= 95 &&
+                                           !primitive,
+            default => false,
+        };
+        if is_name {
+            self.report(
+                format("parameter `%s` is missing a type", written),
+                ty.start,
+                ty.end,
+                format("write its type first, as in `int %s`", written),
+                "function parameters are written `Type name`",
+            );
+        } else {
+            self.report(
+                format("a parameter of type `%s` is missing a name", written),
+                ty.start,
+                ty.end,
+                format("write a name after it, as in `%s x`", written),
+                "function parameters are written `Type name`",
+            );
+        }
+    }
+
+    // -------------------------------------------------------------- patterns
+
+    fn pattern_node(int start, PatternKind kind) -> Pattern {
+        return new Pattern(self.id(), self.start_of(start), self.before(), kind);
+    }
+
+    /// The pattern of a `match` arm, `if let` or `while let` (`refutable`),
+    /// or of a `let` or `for`.
+    fn pattern(bool refutable) -> Pattern {
+        let start = self.here();
+        if !self.enter() {
+            self.leave();
+            return self.pattern_node(start, PatternKind::Error);
+        }
+        let p = self.pattern_operand(refutable, start);
+        if !self.failed && self.at(Tok::Pipe) {
+            let any: Vec<Pattern> = [p];
+            while !self.failed && self.eat(Tok::Pipe) {
+                any.push(self.pattern_operand(refutable, self.here()));
+            }
+            p = self.pattern_node(start, PatternKind::Or(any));
+            if !self.failed {
+                self.must_refute(refutable, "a choice of patterns", p);
+            }
+        }
+        self.leave();
+        if self.failed {
+            return p;
+        }
+        if self.at(Tok::PipePipe) {
+            self.unexpected("`|` between two patterns", "alternatives are written `A | B`");
+        } else if refutable && (self.at(Tok::DotDot) || self.at(Tok::DotDotEq)) {
+            self.fail(
+                "a range is not a pattern",
+                "",
+                "bind the value and test it with a guard: `n if n >= 1 && n < 9 => …`",
+            );
+        }
+        return p;
+    }
+
+    fn pattern_operand(bool refutable, int start) -> Pattern {
+        let t = self.kind();
+        if t == Tok::Underscore {
+            self.advance();
+            return self.pattern_node(start, PatternKind::Wildcard);
+        }
+        if t == Tok::Int || (t == Tok::Minus && self.peek(1) == Tok::Int) {
+            let negative = self.eat(Tok::Minus);
+            let n = self.int_text(negative);
+            let p = self.pattern_node(start, PatternKind::Int(n));
+            self.must_refute(refutable, "a number", p);
+            return p;
+        }
+        if t == Tok::Byte {
+            let n = self.byte_text();
+            let p = self.pattern_node(start, PatternKind::Byte(n));
+            self.must_refute(refutable, "a byte", p);
+            return p;
+        }
+        if t == Tok::LParen {
+            return self.tuple_pattern(refutable);
+        }
+        if t == Tok::LBrace {
+            let p = self.record_pattern(refutable);
+            if refutable {
+                self.report(
+                    "a record is not a pattern here",
+                    p.start,
+                    p.end,
+                    "",
+                    "take it apart with a `let` first (`let { a, b } = value;`), then match on the parts",
+                );
+            }
+            return p;
+        }
+        if t == Tok::Str || t == Tok::Float {
+            self.fail(
+                if t == Tok::Str {
+                    "a string is not a pattern"
+                } else {
+                    "a float is not a pattern"
+                },
+                "",
+                "bind the value and compare it in a guard: `x if x == … => …`",
+            );
+            return self.pattern_node(start, PatternKind::Error);
+        }
+        if !is_word(t) {
+            self.unexpected("a pattern", "");
+            return self.pattern_node(start, PatternKind::Error);
+        }
+        let path = self.path("a pattern");
+        let payload = CasePayload::Unit;
+        let case = path.segments.len() > 1;
+        if self.at(Tok::LParen) {
+            payload = CasePayload::Tuple(self.pattern_list(refutable));
+            case = true;
+        } else if self.at(Tok::LBrace) && refutable {
+            payload = CasePayload::Record(self.field_patterns(refutable));
+            case = true;
+        }
+        if case {
+            let p = self.pattern_node(start, PatternKind::Case(path, payload));
+            self.must_refute(refutable, "an enum case", p);
+            return p;
+        }
+        if refutable && t == Tok::Default {
+            return self.pattern_node(start, PatternKind::Default);
+        }
+        if refutable && (t == Tok::True || t == Tok::False) {
+            self.report(
+                format("`%s` is not a pattern", path.segments[0].text),
+                start,
+                self.before(),
+                "",
+                "patterns take no bool literals; use `if` / `else` on a bool, or a guard",
+            );
+        }
+        return self.pattern_node(start, PatternKind::Bind(path.segments[0].text));
+    }
+
+    fn must_refute(bool refutable, string what, Pattern p) {
+        if !refutable {
+            self.report(
+                format("%s is not a pattern of `let` and `for`, since it may not match", what),
+                p.start,
+                p.end,
+                "",
+                "use `if let` or `match`",
+            );
+        }
+    }
+
+    /// `(p, q)` after a case's name.
+    fn pattern_list(bool refutable) -> Vec<Pattern> {
+        let open = self.pos;
+        self.advance();
+        let elems: Vec<Pattern> = Vec::new();
+        while !self.failed && !self.at_end_of(Tok::RParen) {
+            elems.push(self.pattern(refutable));
+            if !self.eat(Tok::Comma) {
+                break;
+            }
+        }
+        self.close(Tok::RParen, ")", open, "`,`");
+        return elems;
+    }
+
+    fn tuple_pattern(bool refutable) -> Pattern {
+        let start = self.here();
+        let elems = self.pattern_list(refutable);
+        if elems.len() == 1 &&
+           refutable &&
+           !self.failed &&
+           self.toks.kinds[self.pos - 2] != Tok::Comma {
+            return self.pattern_node(start, PatternKind::Group(elems[0]));
+        }
+        if elems.len() < 2 && !self.failed && self.toks.kinds[self.pos - 2] != Tok::Comma {
+            self.report(
+                "a tuple pattern needs a comma",
+                start,
+                self.before(),
+                "",
+                "a tuple of one element is written `(a,)`; a plain binding needs no parentheses",
+            );
+        }
+        return self.pattern_node(start, PatternKind::Tuple(elems));
+    }
+
+    fn record_pattern(bool refutable) -> Pattern {
+        let start = self.here();
+        let fields = self.field_patterns(refutable);
+        return self.pattern_node(start, PatternKind::Record(fields));
+    }
+
+    fn field_patterns(bool refutable) -> Vec<FieldPattern> {
+        let open = self.pos;
+        self.advance();
+        let fields: Vec<FieldPattern> = Vec::new();
+        let names: Vec<Ident> = Vec::new();
+        while !self.failed && !self.at(Tok::RBrace) {
+            let name = self.ident("the name of a field");
+            let sub: Option<Pattern> = Option::None;
+            if !self.failed && self.eat(Tok::Colon) {
+                sub = Option::Some(self.pattern(refutable));
+            }
+            names.push(name);
+            fields.push(new FieldPattern(name, sub));
+            if !self.eat(Tok::Comma) {
+                break;
+            }
+        }
+        self.close(Tok::RBrace, "}", open, "`,`");
+        self.unique(names);
+        return fields;
+    }
+
+    // ----------------------------------------------------------- expressions
+
+    fn expr_node(int start, ExprKind kind) -> Expr {
+        return new Expr(self.id(), self.start_of(start), self.before(), kind);
+    }
+
+    pub fn expr() -> Expr {
+        return self.operators(1);
+    }
+
+    /// The condition of an `if`, or another expression with a block after it.
+    fn head() -> Expr {
+        let saved = self.no_record;
+        self.no_record = true;
+        let e = self.operators(1);
+        self.no_record = saved;
+        return e;
+    }
+
+    /// An expression whose operators bind at least as tightly as `min`.
+    fn operators(int min) -> Expr {
+        if !self.enter() {
+            self.leave();
+            return self.expr_node(self.here(), ExprKind::Error);
+        }
+        let e = self.continued(self.operand(), min);
+        self.leave();
+        return e;
+    }
+
+    /// The operator here, if there is one.
+    fn infix() -> Option<Infix> {
+        let t = self.kind();
+        let k: int = t;
+        if k < 21 || k > 72 {
+            return Option::None;
+        }
+        return match t {
+            Tok::Plus => Option::Some(new Infix(InfixOp::Binary(BinaryOp::Add), P_TERM, false, 1)),
+            Tok::Minus => Option::Some(new Infix(InfixOp::Binary(BinaryOp::Sub), P_TERM, false, 1)),
+            Tok::Star => Option::Some(new Infix(InfixOp::Binary(BinaryOp::Mul), P_FACTOR, false, 1)),
+            Tok::Slash => Option::Some(
+                new Infix(InfixOp::Binary(BinaryOp::Div), P_FACTOR, false, 1),
+            ),
+            Tok::Percent => Option::Some(
+                new Infix(InfixOp::Binary(BinaryOp::Mod), P_FACTOR, false, 1),
+            ),
+            Tok::StarStar => Option::Some(
+                new Infix(InfixOp::Binary(BinaryOp::Pow), P_POWER, true, 1),
+            ),
+            Tok::Shl => Option::Some(new Infix(InfixOp::Binary(BinaryOp::Shl), P_SHIFT, false, 1)),
+            Tok::Amp => Option::Some(
+                new Infix(InfixOp::Binary(BinaryOp::BitAnd), P_BIT_AND, false, 1),
+            ),
+            Tok::Caret => Option::Some(
+                new Infix(InfixOp::Binary(BinaryOp::BitXor), P_BIT_XOR, false, 1),
+            ),
+            Tok::Pipe => Option::Some(
+                new Infix(InfixOp::Binary(BinaryOp::BitOr), P_BIT_OR, false, 1),
+            ),
+            Tok::Lt => Option::Some(new Infix(InfixOp::Binary(BinaryOp::Lt), P_COMPARE, false, 1)),
+            Tok::LtEq => Option::Some(new Infix(InfixOp::Binary(BinaryOp::Le), P_COMPARE, false, 1)),
+            Tok::Gt => Option::Some(self.greater()),
+            Tok::EqEq => Option::Some(new Infix(InfixOp::Binary(BinaryOp::Eq), P_EQUAL, false, 1)),
+            Tok::BangEq => Option::Some(new Infix(InfixOp::Binary(BinaryOp::Ne), P_EQUAL, false, 1)),
+            Tok::AmpAmp => Option::Some(new Infix(InfixOp::Binary(BinaryOp::And), P_AND, true, 1)),
+            Tok::PipePipe => Option::Some(new Infix(InfixOp::Binary(BinaryOp::Or), P_OR, true, 1)),
+            Tok::Coalesce => Option::Some(
+                new Infix(InfixOp::Binary(BinaryOp::Coalesce), P_COALESCE, true, 1),
+            ),
+            Tok::DotDot => Option::Some(new Infix(InfixOp::Range(false), P_RANGE, false, 1)),
+            Tok::DotDotEq => Option::Some(new Infix(InfixOp::Range(true), P_RANGE, false, 1)),
+            Tok::Eq => Option::Some(new Infix(InfixOp::Assign(Option::None), P_ASSIGN, true, 1)),
+            Tok::PlusEq => assign_op(BinaryOp::Add, 1),
+            Tok::MinusEq => assign_op(BinaryOp::Sub, 1),
+            Tok::StarEq => assign_op(BinaryOp::Mul, 1),
+            Tok::SlashEq => assign_op(BinaryOp::Div, 1),
+            Tok::PercentEq => assign_op(BinaryOp::Mod, 1),
+            Tok::StarStarEq => assign_op(BinaryOp::Pow, 1),
+            Tok::ShlEq => assign_op(BinaryOp::Shl, 1),
+            Tok::AmpEq => assign_op(BinaryOp::BitAnd, 1),
+            Tok::PipeEq => assign_op(BinaryOp::BitOr, 1),
+            Tok::CaretEq => assign_op(BinaryOp::BitXor, 1),
+            default => Option::None,
+        };
+    }
+
+    /// `>`, `>=`, `>>` or `>>=`: a `>` and what touches it.
+    fn greater() -> Infix {
+        let at = self.pos;
+        if self.joined(at + 1) {
+            let next = self.peek(1);
+            if next == Tok::Eq {
+                return new Infix(InfixOp::Binary(BinaryOp::Ge), P_COMPARE, false, 2);
+            }
+            if next == Tok::Gt {
+                if self.joined(at + 2) && self.peek(2) == Tok::Eq {
+                    return new Infix(
+                        InfixOp::Assign(Option::Some(BinaryOp::Shr)),
+                        P_ASSIGN,
+                        true,
+                        3,
+                    );
+                }
+                return new Infix(InfixOp::Binary(BinaryOp::Shr), P_SHIFT, false, 2);
+            }
+        }
+        return new Infix(InfixOp::Binary(BinaryOp::Gt), P_COMPARE, false, 1);
+    }
+
+    /// `lhs` with the operators after it that bind at least as tightly as
+    /// `min`.
+    fn continued(Expr first, int min) -> Expr {
+        let lhs = first;
+        while !self.failed {
+            let start = lhs.start;
+            let t = self.kind();
+            if t == Tok::LParen {
+                let args = self.args();
+                lhs = self.expr_node(start, ExprKind::Call(lhs, args));
+                continue;
+            }
+            if t == Tok::Dot || t == Tok::QuestionDot {
+                self.advance();
+                if self.at(Tok::Int) {
+                    self.fail(
+                        "expected the name of a field, found a number",
+                        "",
+                        "take a tuple apart with `let (a, b) = pair;`",
+                    );
+                    break;
+                }
+                let name = self.ident(
+                    if t == Tok::Dot {
+                        "a field or method after `.`"
+                    } else {
+                        "a field after `?.`"
+                    },
+                );
+                lhs = self.expr_node(
+                    start,
+                    if t == Tok::Dot {
+                        ExprKind::Field(lhs, name)
+                    } else {
+                        ExprKind::OptionalField(lhs, name)
+                    },
+                );
+                continue;
+            }
+            if t == Tok::LBracket {
+                let open = self.pos;
+                self.advance();
+                if self.at(Tok::RBracket) {
+                    self.fail(
+                        "expected an index, found `]`",
+                        "",
+                        "append to a `Vec` with `xs.push(value)`",
+                    );
+                    break;
+                }
+                let index = self.nested_expr();
+                self.close(Tok::RBracket, "]", open, "");
+                lhs = self.expr_node(start, ExprKind::Index(lhs, index));
+                continue;
+            }
+            if t == Tok::Question {
+                self.advance();
+                lhs = self.expr_node(start, ExprKind::Try(lhs));
+                continue;
+            }
+            if t == Tok::PlusPlus || t == Tok::MinusMinus {
+                self.advance();
+                lhs = self.expr_node(
+                    start,
+                    ExprKind::Adjust(new Adjust(lhs, t == Tok::PlusPlus, false)),
+                );
+                continue;
+            }
+            if t == Tok::As {
+                if min > P_CAST {
+                    break;
+                }
+                self.advance();
+                let outer = self.in_cast;
+                self.in_cast = true;
+                let ty = self.ty();
+                self.in_cast = outer;
+                lhs = self.expr_node(start, ExprKind::Cast(lhs, ty));
+                continue;
+            }
+            let found = self.infix();
+            if let Option::Some(op) = found {
+                if op.precedence < min {
+                    break;
+                }
+                let at = self.pos;
+                self.pos = at + op.width;
+                let rhs = self.operators(op.precedence + 1);
+                if self.failed && self.pos == at + op.width {
+                    break;
+                }
+                if op.right {
+                    lhs = self.right_chain(lhs, op, rhs);
+                    continue;
+                }
+                lhs = self.expr_node(start, infix_kind(op.op, lhs, rhs));
+                if op.precedence == P_RANGE && (self.at(Tok::DotDot) || self.at(Tok::DotDotEq)) {
+                    self.fail("a range has two ends", "a second range operator", "");
+                }
+            } else {
+                break;
+            }
+        }
+        return lhs;
+    }
+
+    /// `a op b`, with the operators of the same precedence after it: they
+    /// group from the right. Read in a loop, since a chain may be long.
+    fn right_chain(Expr a, Infix first, Expr b) -> Expr {
+        let operands: Vec<Expr> = [a, b];
+        let ops: Vec<InfixOp> = [first.op];
+        while !self.failed {
+            let next = self.infix();
+            if let Option::Some(op) = next {
+                if op.precedence != first.precedence {
+                    break;
+                }
+                let at = self.pos + op.width;
+                self.pos = at;
+                let e = self.operators(op.precedence + 1);
+                if self.failed && self.pos == at {
+                    break;
+                }
+                ops.push(op.op);
+                operands.push(e);
+            } else {
+                break;
+            }
+        }
+        let i = ops.len() - 1;
+        let out = operands[i + 1];
+        while i >= 0 {
+            out = self.expr_node(operands[i].start, infix_kind(ops[i], operands[i], out));
+            i -= 1;
+        }
+        return out;
+    }
+
+    /// An expression inside brackets, where `a::B {}` is a value again.
+    fn nested_expr() -> Expr {
+        let saved = self.no_record;
+        self.no_record = false;
+        let e = self.operators(1);
+        self.no_record = saved;
+        return e;
+    }
+
+    fn unary(UnaryOp op, int precedence) -> Expr {
+        let start = self.here();
+        self.advance();
+        let e = self.operators(precedence);
+        return self.expr_node(start, ExprKind::Unary(op, e));
+    }
+
+    /// An expression with no operator before its first token's end: a
+    /// literal, a name, a bracketed one, or a prefix operator and its operand.
+    fn operand() -> Expr {
+        let start = self.here();
+        let t = self.kind();
+        if t == Tok::Name {
+            return self.name_expr();
+        }
+        if t == Tok::Int {
+            let n = self.int_text(false);
+            return self.expr_node(start, ExprKind::Int(n));
+        }
+        if t == Tok::Str {
+            let s = self.string_text("");
+            return self.expr_node(start, ExprKind::Str(s));
+        }
+        if t == Tok::LParen {
+            return self.paren_expr();
+        }
+        if t == Tok::Byte {
+            let n = self.byte_text();
+            return self.expr_node(start, ExprKind::Byte(n));
+        }
+        if is_word(t) {
+            return self.word_expr(t);
+        }
+        if t == Tok::Float {
+            let s = self.float_text();
+            return self.expr_node(start, ExprKind::Float(s));
+        }
+        if t == Tok::LBracket {
+            let open = self.pos;
+            self.advance();
+            let elems = self.expr_list(Tok::RBracket);
+            self.close(Tok::RBracket, "]", open, "`,`");
+            return self.expr_node(start, ExprKind::Array(elems));
+        }
+        if t == Tok::LBrace {
+            if !self.at_record() {
+                self.fail(
+                    "expected an expression, found a block",
+                    "",
+                    "a block is no value; a record is written `{ name: value }`",
+                );
+                return self.expr_node(start, ExprKind::Error);
+            }
+            let fields = self.field_inits();
+            return self.expr_node(start, ExprKind::Record(fields));
+        }
+        if t == Tok::Minus {
+            return self.unary(UnaryOp::Neg, P_NEGATE);
+        }
+        if t == Tok::Bang {
+            return self.unary(UnaryOp::Not, P_NEGATE);
+        }
+        if t == Tok::Tilde {
+            return self.unary(UnaryOp::BitNot, P_NEGATE);
+        }
+        if t == Tok::Plus {
+            return self.unary(UnaryOp::Plus, P_NEGATE);
+        }
+        if t == Tok::PlusPlus || t == Tok::MinusMinus {
+            self.advance();
+            let e = self.operators(P_ADJUST);
+            return self.expr_node(start, ExprKind::Adjust(new Adjust(e, t == Tok::PlusPlus, true)));
+        }
+        let help = "";
+        if t == Tok::Amp {
+            help = "Coil has no address operator; `mut x` lends `x` to be changed";
+        } else if t == Tok::Star {
+            help = "Coil has no pointers to follow";
+        } else if t == Tok::DotDot || t == Tok::DotDotEq {
+            help = "a range has two ends: `0..n`";
+        } else if t == Tok::Pipe || t == Tok::PipePipe {
+            help = "a lambda is written `fn (int x) => x + 1`";
+        }
+        self.unexpected("an expression", help);
+        return self.expr_node(start, ExprKind::Error);
+    }
+
+    /// `{` starts a record: a name and `:` follow, or nothing.
+    fn at_record() -> bool {
+        let next = self.peek(1);
+        return next == Tok::RBrace || (is_word(next) && self.peek(2) == Tok::Colon);
+    }
+
+    /// Expressions with `,` between them, up to `close`.
+    fn expr_list(Tok close) -> Vec<Expr> {
+        let elems: Vec<Expr> = Vec::new();
+        while !self.failed && !self.at_end_of(close) {
+            elems.push(self.nested_expr());
+            if self.failed || !self.eat(Tok::Comma) {
+                break;
+            }
+        }
+        return elems;
+    }
+
+    fn paren_expr() -> Expr {
+        let start = self.here();
+        let open = self.pos;
+        self.advance();
+        if self.eat(Tok::RParen) {
+            return self.expr_node(start, ExprKind::Tuple(Vec::new()));
+        }
+        let first = self.nested_expr();
+        if !self.at(Tok::Comma) || self.failed {
+            self.close(Tok::RParen, ")", open, "`,`");
+            return self.expr_node(start, ExprKind::Group(first));
+        }
+        self.advance();
+        let elems: Vec<Expr> = Vec::from([first]);
+        while !self.failed && !self.at_end_of(Tok::RParen) {
+            elems.push(self.nested_expr());
+            if self.failed || !self.eat(Tok::Comma) {
+                break;
+            }
+        }
+        self.close(Tok::RParen, ")", open, "`,`");
+        return self.expr_node(start, ExprKind::Tuple(elems));
+    }
+
+    fn args() -> Vec<Arg> {
+        let open = self.pos;
+        self.advance();
+        let args: Vec<Arg> = Vec::new();
+        while !self.failed && !self.at_end_of(Tok::RParen) {
+            let start = self.here();
+            let name: Option<Ident> = Option::None;
+            let spread = false;
+            if self.eat(Tok::Ellipsis) {
+                spread = true;
+            } else if self.at_word() && self.peek(1) == Tok::Colon {
+                name = Option::Some(self.take_ident());
+                self.advance();
+            }
+            let value = self.nested_expr();
+            args.push(new Arg(self.start_of(start), self.before(), name, spread, value));
+            if self.failed || !self.eat(Tok::Comma) {
+                break;
+            }
+        }
+        self.close(Tok::RParen, ")", open, "`,`");
+        return args;
+    }
+
+    fn field_inits() -> Vec<FieldInit> {
+        let open = self.pos;
+        self.advance();
+        let fields: Vec<FieldInit> = Vec::new();
+        let names: Vec<Ident> = Vec::new();
+        while !self.failed && !self.at(Tok::RBrace) {
+            let name = self.ident("the name of a field");
+            if !self.expect(Tok::Colon, "`:` and the field's value") {
+                break;
+            }
+            let value = self.nested_expr();
+            names.push(name);
+            fields.push(new FieldInit(name, value));
+            if !self.separator(Tok::RBrace, "field of a record") {
+                break;
+            }
+        }
+        self.close(Tok::RBrace, "}", open, "`,`");
+        self.unique(names);
+        return fields;
+    }
+
+    /// An expression that starts with a name: the name, a path, a macro call
+    /// or a case with a record.
+    fn name_expr() -> Expr {
+        let start = self.here();
+        let next = self.peek(1);
+        if next == Tok::ColonColon {
+            let path = self.path("a name");
+            if self.at(Tok::ColonColon) {
+                self.advance();
+                self.unexpected("a name after `::`", "");
+                return self.expr_node(start, ExprKind::Path(path));
+            }
+            if self.at(Tok::LBrace) &&
+               self.at_record() &&
+               !(self.no_record && self.peek(1) == Tok::RBrace) {
+                let fields = self.field_inits();
+                return self.expr_node(start, ExprKind::Construct(path, fields));
+            }
+            return self.expr_node(start, ExprKind::Path(path));
+        }
+        if next == Tok::Bang &&
+           self.joined(self.pos + 1) &&
+           self.peek(2) == Tok::LParen &&
+           self.joined(self.pos + 2) {
+            let name = self.take_ident();
+            self.advance();
+            let args = self.args();
+            return self.expr_node(start, ExprKind::MacroCall(name, args));
+        }
+        let text = self.token_text(self.pos);
+        self.advance();
+        return self.expr_node(start, ExprKind::Name(text));
+    }
+
+    /// An expression that starts with a word that may be a keyword. It is
+    /// one when what follows fits; else it is a name.
+    fn word_expr(Tok t) -> Expr {
+        let start = self.here();
+        let next = self.peek(1);
+        if t == Tok::True || t == Tok::False {
+            self.advance();
+            return self.expr_node(start, ExprKind::Bool(t == Tok::True));
+        }
+        if t == Tok::Fn && next == Tok::LParen {
+            return self.lambda();
+        }
+        if t == Tok::Quote && is_word(next) && self.peek(2) == Tok::LBrace {
+            return self.quote();
+        }
+        if t == Tok::New && is_word(next) {
+            return self.new_expr();
+        }
+        if t == Tok::If && starts_expr(next) {
+            return self.if_expr();
+        }
+        if (t == Tok::Return || t == Tok::Break || t == Tok::Continue) &&
+           next != Tok::Dot &&
+           next != Tok::ColonColon {
+            let word = self.token_text(self.pos);
+            self.fail(
+                format("expected an expression, found the statement `%s`", word),
+                "",
+                format("put it in a block: `{ %s; }`", word),
+            );
+            return self.expr_node(start, ExprKind::Error);
+        }
+        if !starts_expr(next) {
+            return self.name_expr();
+        }
+        if t == Tok::Match {
+            return self.match_expr();
+        }
+        if t == Tok::Raise {
+            self.advance();
+            let e = self.expr();
+            return self.expr_node(start, ExprKind::Raise(e));
+        }
+        if t == Tok::Panic {
+            self.advance();
+            let e = self.expr();
+            return self.expr_node(start, ExprKind::Panic(e));
+        }
+        if t == Tok::Yield {
+            self.advance();
+            if self.at(Tok::From) && starts_expr(self.peek(1)) {
+                self.advance();
+                let e = self.expr();
+                return self.expr_node(start, ExprKind::YieldFrom(e));
+            }
+            let e = self.expr();
+            return self.expr_node(start, ExprKind::Yield(e));
+        }
+        if t == Tok::Resume {
+            self.advance();
+            let e = self.expr();
+            let with_: Option<Expr> = Option::None;
+            if !self.failed && self.eat(Tok::With) {
+                with_ = Option::Some(self.expr());
+            }
+            return self.expr_node(start, ExprKind::Resume(e, with_));
+        }
+        if t == Tok::Comptime {
+            if next == Tok::LBrace && !(is_word(self.peek(2)) && self.peek(3) == Tok::Colon) {
+                self.advance();
+                let b = self.block(true);
+                return self.expr_node(start, ExprKind::Comptime(b));
+            }
+            return self.unary(UnaryOp::Comptime, P_NEGATE);
+        }
+        if t == Tok::Readonly {
+            return self.unary(UnaryOp::Readonly, P_NEGATE);
+        }
+        if t == Tok::Mut {
+            return self.unary(UnaryOp::Mut, P_NEGATE);
+        }
+        if t == Tok::TypeOf {
+            return self.unary(UnaryOp::TypeOf, P_NEGATE);
+        }
+        return self.name_expr();
+    }
+
+    fn new_expr() -> Expr {
+        let start = self.here();
+        self.advance();
+        if self.at(Tok::Readonly) && is_word(self.peek(1)) {
+            self.report(
+                "`readonly` is written before `new`",
+                self.here(),
+                self.toks.ends[self.pos],
+                "",
+                "write `readonly new Class(…)`",
+            );
+            self.advance();
+        }
+        let path = self.path("the name of a class");
+        let args: Option<Vec<Arg>> = Option::None;
+        if self.at(Tok::Lt) && !self.failed {
+            self.fail(
+                "`new` takes no type arguments",
+                "",
+                "give the variable a type: `let x: Class<int> = new Class(…);`",
+            );
+        } else if self.at(Tok::LParen) {
+            args = Option::Some(self.args());
+        }
+        return self.expr_node(start, ExprKind::New(path, args));
+    }
+
+    fn lambda() -> Expr {
+        let start = self.here();
+        self.advance();
+        let params = self.param_list(false);
+        if self.at(Tok::Arrow) && !self.failed {
+            let at = self.here();
+            self.advance();
+            self.ty();
+            self.report(
+                "a lambda has no `->`",
+                at,
+                self.before(),
+                "",
+                "leave the result type out: it is inferred",
+            );
+        }
+        let captures = self.captures();
+        let body = self.lambda_body();
+        return self.expr_node(start, ExprKind::Lambda(new Lambda(params, captures, body)));
+    }
+
+    fn lambda_body() -> Expr {
+        let start = self.here();
+        if !self.failed && self.eat(Tok::FatArrow) {
+            return self.expr();
+        }
+        if !self.at(Tok::LBrace) {
+            self.unexpected("`=>` or `{` and the lambda's body", "");
+            return self.expr_node(start, ExprKind::Error);
+        }
+        return self.block_expr();
+    }
+
+    /// `use (a, mut b)`, or nothing.
+    fn captures() -> Vec<Capture> {
+        let captures: Vec<Capture> = Vec::new();
+        if self.failed || !self.eat(Tok::Use) {
+            return captures;
+        }
+        let open = self.pos;
+        if !self.expect(Tok::LParen, "`(` and the captured names") {
+            return captures;
+        }
+        while !self.failed && !self.at_end_of(Tok::RParen) {
+            let borrow = self.at(Tok::Mut) && is_word(self.peek(1));
+            if borrow {
+                self.advance();
+            }
+            captures.push(new Capture(self.ident("the name of a variable"), borrow));
+            if !self.eat(Tok::Comma) {
+                break;
+            }
+        }
+        self.close(Tok::RParen, ")", open, "`,`");
+        return captures;
+    }
+
+    fn block_expr() -> Expr {
+        let start = self.here();
+        let b = self.block(true);
+        return self.expr_node(start, ExprKind::Block(b));
+    }
+
+    fn match_expr() -> Expr {
+        let start = self.here();
+        self.advance();
+        let value = self.head();
+        let open = self.pos;
+        let arms: Vec<MatchArm> = Vec::new();
+        if !self.expect(Tok::LBrace, "`{` and the arms of the `match`") {
+            return self.expr_node(start, ExprKind::Match(value, arms));
+        }
+        if self.at(Tok::RBrace) {
+            self.report(
+                "a `match` needs at least one arm",
+                self.start_at(open),
+                self.toks.ends[self.pos],
+                "",
+                "an arm is written `Pattern => value,`",
+            );
+        }
+        while !self.at(Tok::RBrace) && !self.at(Tok::Eof) {
+            let began = self.pos;
+            arms.push(self.match_arm());
+            if !self.failed && self.at(Tok::Semi) {
+                self.report(
+                    "arms of a `match` are separated by `,`",
+                    self.here(),
+                    self.toks.ends[self.pos],
+                    "",
+                    "write `,` for this `;`",
+                );
+                self.advance();
+                continue;
+            }
+            if !self.separator(Tok::RBrace, "arm of a `match`") &&
+               !self.failed &&
+               !self.at(Tok::RBrace) {
+                self.close(Tok::RBrace, "}", open, "`,`");
+            }
+            if self.failed {
+                self.recover_element(began);
+                if self.at_outer_item() {
+                    break;
+                }
+            }
+        }
+        self.close_block(open);
+        return self.expr_node(start, ExprKind::Match(value, arms));
+    }
+
+    fn match_arm() -> MatchArm {
+        let pattern = self.pattern(true);
+        if !self.failed && !self.at(Tok::FatArrow) && self.at(Tok::Arrow) {
+            self.unexpected("`=>`", "an arm is written `Pattern => value,`");
+        }
+        let guard: Option<Expr> = Option::None;
+        if !self.failed && self.eat(Tok::If) {
+            guard = Option::Some(self.nested_expr());
+        }
+        self.expect(
+            Tok::FatArrow,
+            if guard.is_none() {
+                "`=>`"
+            } else {
+                "`=>` after the guard"
+            },
+        );
+        if self.failed {
+            return new MatchArm(pattern, guard, self.expr_node(self.here(), ExprKind::Error));
+        }
+        if self.at(Tok::LBrace) && !(is_word(self.peek(1)) && self.peek(2) == Tok::Colon) {
+            return new MatchArm(pattern, guard, self.block_expr());
+        }
+        return new MatchArm(pattern, guard, self.nested_expr());
+    }
+
+    /// The condition of an `if` or `while`, up to the `{`.
+    fn condition() -> Condition {
+        if self.at(Tok::Let) {
+            let next = self.peek(1);
+            if is_word(next) ||
+               next == Tok::Int ||
+               next == Tok::Minus ||
+               next == Tok::LParen ||
+               next == Tok::LBrace {
+                self.advance();
+                let p = self.pattern(true);
+                self.expect(Tok::Eq, "`=` and the value to match");
+                if self.failed {
+                    return Condition::Let(p, self.expr_node(self.here(), ExprKind::Error));
+                }
+                return Condition::Let(p, self.head());
+            }
+        }
+        let e = self.head();
+        if let ExprKind::Assign(target, op, _) = e.kind {
+            if op.is_none() {
+                self.report(
+                    "this condition assigns",
+                    e.start,
+                    e.end,
+                    "`=` stores a value",
+                    "compare with `==`",
+                );
+            }
+        }
+        return Condition::Test(e);
+    }
+
+    fn if_expr() -> Expr {
+        let start = self.here();
+        if !self.enter() {
+            self.leave();
+            return self.expr_node(start, ExprKind::Error);
+        }
+        self.advance();
+        let cond = self.condition();
+        let then = self.body_block("if", true);
+        let otherwise: Option<Expr> = Option::None;
+        if !self.failed && self.at(Tok::Else) {
+            self.advance();
+            if self.at(Tok::If) {
+                otherwise = Option::Some(self.if_expr());
+            } else if self.at(Tok::LBrace) {
+                otherwise = Option::Some(self.block_expr());
+            } else {
+                self.unexpected("`{` or `if` after `else`", "");
+            }
+        }
+        self.leave();
+        return self.expr_node(start, ExprKind::If(new IfExpr(cond, then, otherwise)));
+    }
+
+    /// The `{ … }` that belongs to the keyword `of`.
+    fn body_block(string of, bool tail) -> Block {
+        if self.open_missing() {
+            return self.unopened_block(of, tail);
+        }
+        if !self.at(Tok::LBrace) && !self.failed {
+            self.unexpected(
+                format("`{` and the body of the `%s`", of),
+                format("a body has braces: `%s … { … }`", of),
+            );
+        }
+        if self.failed {
+            return new Block(self.id(), self.before(), self.before(), Vec::new(), Option::None);
+        }
+        return self.block(tail);
+    }
+
+    /// The body of something starts here, on a line further in, without its
+    /// `{`.
+    fn open_missing() -> bool {
+        return !self.failed &&
+               self.at_word() &&
+               self.first_on_line(self.pos) &&
+               self.pos > 0 &&
+               self.indent(self.here()) > self.indent(self.start_at(self.pos - 1));
+    }
+
+    /// A body whose `{` is missing, read as if it were there.
+    fn unopened_block(string of, bool tail) -> Block {
+        let at = self.before();
+        self.report(
+            format("expected `{`, found %s", self.describe(self.pos)),
+            at - 1,
+            at,
+            format("the `{` of the `%s` is missing after this", of),
+            "",
+        );
+        let b = self.block_items(self.here(), tail);
+        self.eat(Tok::RBrace);
+        b.end = self.before();
+        return b;
+    }
+
+    /// `quote items { template }`. The template is text with holes; it is cut
+    /// at the tokens `$`, `{` and `}`, so braces in its strings and comments
+    /// do not count.
+    fn quote() -> Expr {
+        let start = self.here();
+        self.advance();
+        let name = self.take_ident();
+        let kind = QuoteKind::Items;
+        if name.text == "expr" {
+            kind = QuoteKind::Expr;
+        } else if name.text == "stmts" {
+            kind = QuoteKind::Stmts;
+        } else if name.text == "type" {
+            kind = QuoteKind::Type;
+        } else if name.text != "items" {
+            self.report(
+                format("`%s` is no kind of `quote`", name.text),
+                name.start,
+                name.end,
+                "",
+                "the kind is `items`, `expr`, `stmts` or `type`",
+            );
+        }
+        let open = self.pos;
+        self.advance();
+        let parts: Vec<QuotePart> = Vec::new();
+        let from = self.toks.ends[open];
+        let depth = 1;
+        while !self.at(Tok::Eof) && !self.failed {
+            let t = self.kind();
+            if t == Tok::RBrace {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            } else if t == Tok::LBrace {
+                depth += 1;
+            } else if t == Tok::Dollar && self.joined(self.pos + 1) {
+                let next = self.peek(1);
+                if next == Tok::LBrace || next == Tok::LParen {
+                    if self.here() > from {
+                        parts.push(QuotePart::Text(self.text(from, self.here())));
+                    }
+                    self.advance();
+                    parts
+                        .push(
+                            if next == Tok::LBrace {
+                                self.splice()
+                            } else {
+                                self.repeat()
+                            },
+                        );
+                    from = self.before();
+                    continue;
+                }
+            }
+            self.advance();
+        }
+        if self.here() > from {
+            parts.push(QuotePart::Text(self.text(from, self.here())));
+        }
+        self.close(Tok::RBrace, "}", open, "");
+        return self.expr_node(start, ExprKind::Quote(kind, parts));
+    }
+
+    /// `{value}` after `$`.
+    fn splice() -> QuotePart {
+        let open = self.pos;
+        self.advance();
+        let e = self.nested_expr();
+        self.close(Tok::RBrace, "}", open, "");
+        return QuotePart::Splice(e);
+    }
+
+    /// `(list) sep *` after `$`.
+    fn repeat() -> QuotePart {
+        let open = self.pos;
+        self.advance();
+        let e = self.nested_expr();
+        self.close(Tok::RParen, ")", open, "");
+        if self.failed {
+            return QuotePart::Repeat(e, "");
+        }
+        // The separator is up to two characters before the `*`; with it they
+        // may make one token (`+*` does not, `**` does).
+        let from = self.before();
+        let i = from - self.offset;
+        let n = 0;
+        while n < 3 && i + n < self.source.len() && self.source[i + n] as int != 42 {
+            n += 1;
+        }
+        let star = from + n + 1;
+        if n > 2 || i + n >= self.source.len() {
+            self.unexpected("a separator and `*`", "a list is spliced with `$(list),*`");
+            return QuotePart::Repeat(e, "");
+        }
+        while self.toks.ends[self.pos] <= star && !self.at(Tok::Eof) {
+            self.advance();
+        }
+        if self.before() != star {
+            self.unexpected("a space after the `*` of `$(…)`", "");
+        }
+        return QuotePart::Repeat(e, self.text(from, star - 1));
+    }
+
+    // ------------------------------------------------------------ statements
+
+    fn stmt_node(int start, StmtKind kind) -> Stmt {
+        return new Stmt(self.id(), self.start_of(start), self.before(), kind);
+    }
+
+    /// `{ … }`. With `tail`, an expression before the `}` is its value.
+    fn block(bool tail) -> Block {
+        let start = self.here();
+        let open = self.pos;
+        if !self.expect(Tok::LBrace, "`{`") {
+            return new Block(self.id(), self.before(), self.before(), Vec::new(), Option::None);
+        }
+        let saved = self.no_record;
+        self.no_record = false;
+        if !self.enter() {
+            self.leave();
+            return new Block(self.id(), self.before(), self.before(), Vec::new(), Option::None);
+        }
+        let b = self.block_items(start, tail);
+        self.leave();
+        self.no_record = saved;
+        self.close_block(open);
+        b.start = self.start_of(start);
+        b.end = self.before();
+        return b;
+    }
+
+    /// The `}` of the block or body whose `{` is the token `open`.
+    fn close_block(int open) {
+        if self.failed {
+            return;
+        }
+        if self.at(Tok::RBrace) {
+            // One that starts its line should line up with the line of `{`.
+            if self.odd_open < 0 &&
+               self.first_on_line(self.pos) &&
+               self.indent(self.here()) < self.indent(self.start_at(open)) {
+                self.odd_open = open;
+                self.odd_close = self.pos;
+            }
+            self.advance();
+            return;
+        }
+        if self.unclosed_at == self.pos {
+            return;
+        }
+        self.unclosed_at = self.pos;
+        let at = open;
+        let related: Vec<Label> = Vec::new();
+        if self.odd_open > open {
+            at = self.odd_open;
+            let c = self.odd_close;
+            related
+                .push(
+                    new Label(
+                        self.start_at(c),
+                        self.toks.ends[c],
+                        "this `}` lines up with a block further out",
+                    ),
+                );
+        } else {
+            related
+                .push(
+                    new Label(
+                        self.here(),
+                        self.toks.ends[self.pos],
+                        format("the block is still open at %s", self.describe(self.pos)),
+                    ),
+                );
+        }
+        self.report_code(
+            "E0001",
+            "this `{` has no matching `}`",
+            self.start_at(at),
+            self.toks.ends[at],
+            "opened here",
+            "",
+            related,
+        );
+    }
+
+    /// The statements of a block, up to its `}`.
+    pub fn block_items(int start, bool tail) -> Block {
+        let stmts: Vec<Stmt> = Vec::new();
+        let value: Option<Expr> = Option::None;
+        while !self.at(Tok::RBrace) && !self.at(Tok::Eof) {
+            if self.block_ends_early() {
+                break;
+            }
+            let began = self.pos;
+            let s = self.stmt(tail);
+            if self.failed {
+                self.recover_stmt(began);
+                if self.pos == began && !self.at(Tok::RBrace) {
+                    self.advance();
+                }
+                stmts.push(s);
+                continue;
+            }
+            // An expression with no `;` before the `}` is the block's value.
+            if tail &&
+               (self.at(Tok::RBrace) || self.at(Tok::Eof)) &&
+               self.toks.kinds[self.pos - 1] != Tok::Semi {
+                if let StmtKind::Expr(e) = s.kind {
+                    value = Option::Some(e);
+                    break;
+                }
+            }
+            stmts.push(s);
+        }
+        return new Block(self.id(), self.start_of(start), self.before(), stmts, value);
+    }
+
+    /// A declaration starts here that no block holds: the block's `}` is
+    /// missing.
+    fn block_ends_early() -> bool {
+        if self.at_outer_item() && !self.at(Tok::Const) && !self.at(Tok::Type) {
+            return true;
+        }
+        if !self.first_on_line(self.pos) {
+            return false;
+        }
+        return self.at(Tok::Pub) &&
+               (self.peek(1) == Tok::Fn || self.peek(1) == Tok::Static || self.peek(1) == Tok::Gen);
+    }
+
+    fn stmt(bool tail) -> Stmt {
+        let start = self.here();
+        let t = self.kind();
+        if t == Tok::Name {
+            return self.expr_stmt(tail);
+        }
+        if t == Tok::LBrace {
+            if is_word(self.peek(1)) && self.peek(2) == Tok::Colon {
+                return self.expr_stmt(tail);
+            }
+            let b = self.block(false);
+            return self.stmt_node(start, StmtKind::Block(b));
+        }
+        if t == Tok::Doc || t == Tok::Hash {
+            return self.documented_stmt();
+        }
+        if !is_word(t) {
+            if t == Tok::Semi && self.diagnostics.len() > self.before_item {
+                self.advance();
+                return self.stmt_node(start, StmtKind::Error);
+            }
+            if t == Tok::Semi {
+                self.report(
+                    "unexpected `;`",
+                    start,
+                    self.toks.ends[self.pos],
+                    "nothing to end here",
+                    "a block, a loop and an `if` end at their `}`",
+                );
+                self.advance();
+                return self.stmt_node(start, StmtKind::Error);
+            }
+            return self.expr_stmt(tail);
+        }
+        let next = self.peek(1);
+        if t == Tok::Let &&
+           (is_word(next) ||
+            next == Tok::LParen ||
+            next == Tok::LBrace ||
+            next == Tok::Int ||
+            next == Tok::Str) {
+            return self.let_stmt();
+        }
+        if t == Tok::If && starts_expr(next) {
+            return self.if_stmt(tail);
+        }
+        if t == Tok::Match && starts_expr(next) {
+            return self.match_stmt(tail);
+        }
+        if t == Tok::Return && next != Tok::Dot && next != Tok::Eq && next != Tok::ColonColon {
+            self.advance();
+            let value: Option<Expr> = Option::None;
+            let next_line = self.first_on_line(self.pos) &&
+                            (starts_stmt(self.kind()) || !starts_expr(self.kind()));
+            if !self.at(Tok::Semi) && !self.at(Tok::RBrace) && !self.at(Tok::Eof) && !next_line {
+                value = Option::Some(self.expr());
+            }
+            self.expect_semi("a `return`");
+            return self.stmt_node(start, StmtKind::Return(value));
+        }
+        if t == Tok::While && starts_expr(next) {
+            return self.while_stmt();
+        }
+        if t == Tok::For && (is_word(next) || next == Tok::LParen || next == Tok::LBrace) {
+            return self.for_stmt();
+        }
+        if (t == Tok::Break || t == Tok::Continue) &&
+           (next == Tok::Semi || next == Tok::RBrace || self.first_on_line(self.pos + 1)) {
+            self.advance();
+            self.expect_semi(
+                if t == Tok::Break {
+                    "a `break`"
+                } else {
+                    "a `continue`"
+                },
+            );
+            return self.stmt_node(
+                start,
+                if t == Tok::Break {
+                    StmtKind::Break
+                } else {
+                    StmtKind::Continue
+                },
+            );
+        }
+        if t == Tok::Defer && (next == Tok::LBrace || next == Tok::Use) {
+            self.advance();
+            let captures = self.captures();
+            let body = self.body_block("defer", false);
+            return self.stmt_node(start, StmtKind::Defer(new Defer(captures, body)));
+        }
+        if t == Tok::Region && next == Tok::LBrace {
+            return self.documented_stmt();
+        }
+        if t == Tok::Comptime && next == Tok::If {
+            return self.comptime_if_stmt();
+        }
+        if (t == Tok::Const || t == Tok::Type) && is_word(next) {
+            return self.documented_stmt();
+        }
+        if t == Tok::Static && next == Tok::Let {
+            self.report(
+                "`static let` stands at the top level of a module",
+                start,
+                self.toks.ends[self.pos + 1],
+                "",
+                "write `let` for a variable of this block, or move the declaration out",
+            );
+            let item = self.item(false);
+            return self.stmt_node(start, StmtKind::Item(item));
+        }
+        if self.at_misplaced_item(t, next) {
+            return self.misplaced_item();
+        }
+        return self.expr_stmt(tail);
+    }
+
+    /// A declaration that no block holds.
+    fn at_misplaced_item(Tok t, Tok next) -> bool {
+        if t == Tok::Pub {
+            return is_word(next);
+        }
+        if t == Tok::Extern {
+            return next == Tok::Str || next == Tok::Fn || next == Tok::Struct;
+        }
+        return is_word(next) &&
+               (t == Tok::Fn ||
+                t == Tok::Class ||
+                t == Tok::Enum ||
+                t == Tok::Trait ||
+                t == Tok::Impl ||
+                t == Tok::Use ||
+                t == Tok::Mod);
+    }
+
+    fn misplaced_item() -> Stmt {
+        let start = self.here();
+        let word = self.token_text(self.pos);
+        let end = self.toks.ends[self.pos];
+        if self.at(Tok::Pub) {
+            let next = self.token_text(self.pos + 1);
+            self.report(
+                format(
+                    "`pub` is not allowed on `%s`: it marks class fields, `impl` methods and `pub use` only",
+                    next,
+                ),
+                start,
+                end,
+                "",
+                "remove `pub`",
+            );
+            self.advance();
+            return self.stmt(false);
+        }
+        let help = "move it to the top level of the module";
+        if self.at(Tok::Fn) {
+            help = "move it to the top level, or write a lambda: `let f = fn (int x) => x + 1;`";
+        } else if self.at(Tok::Use) {
+            help = "imports stand at the top level of a module";
+        }
+        self.report(
+            format("`%s` cannot be declared inside a function", word),
+            start,
+            end,
+            "",
+            help,
+        );
+        let item = self.item(false);
+        return self.stmt_node(start, StmtKind::Item(item));
+    }
+
+    /// A statement that may have `///` lines and attributes: `const`, `type`,
+    /// `region` or a block.
+    fn documented_stmt() -> Stmt {
+        let start = self.here();
+        let docs_end = self.toks.ends[self.pos];
+        let docs = self.docs();
+        let attrs = self.attributes();
+        if self.failed {
+            return self.stmt_node(start, StmtKind::Error);
+        }
+        let t = self.kind();
+        let next = self.peek(1);
+        if (t == Tok::Const || t == Tok::Type) && is_word(next) {
+            let item = self.item_after(start, docs, attrs, false);
+            return self.stmt_node(start, StmtKind::Item(item));
+        }
+        if docs.len() == 0 {
+            let bare = t == Tok::LBrace;
+            if bare || (t == Tok::Region && next == Tok::LBrace) {
+                if !bare {
+                    self.advance();
+                }
+                let body = self.block(false);
+                return self.stmt_node(start, StmtKind::Region(new Region(attrs, bare, body)));
+            }
+            self.unexpected("a block or `region` after the attribute", "");
+        } else if self.at_misplaced_item(t, next) {
+            return self.misplaced_item();
+        } else {
+            self.report(
+                "a doc comment (`///`) must stand before a declaration",
+                start,
+                docs_end,
+                "",
+                "write a plain comment with `//`",
+            );
+        }
+        return self.stmt_node(start, StmtKind::Error);
+    }
+
+    fn let_stmt() -> Stmt {
+        let start = self.here();
+        self.advance();
+        if self.at(Tok::Mut) && is_word(self.peek(1)) {
+            self.report(
+                "`let` takes no `mut`",
+                self.here(),
+                self.toks.ends[self.pos],
+                "",
+                "a variable declared with `let` can be changed; `const` makes one that cannot",
+            );
+            self.advance();
+        }
+        let pattern = self.pattern(false);
+        let destructures = match pattern.kind {
+            PatternKind::Bind(_) => false,
+            PatternKind::Wildcard => false,
+            default => true,
+        };
+        let ty: Option<Type> = Option::None;
+        if !self.failed && self.at(Tok::Colon) {
+            if destructures {
+                self.fail(
+                    "a `let` that takes a value apart has no type",
+                    "",
+                    "write the type on the value's own `let`",
+                );
+            } else {
+                self.advance();
+                ty = Option::Some(self.ty());
+            }
+        }
+        let init: Option<Expr> = Option::None;
+        if !self.failed && self.eat(Tok::Eq) {
+            init = Option::Some(self.expr());
+        } else if destructures && !self.failed {
+            self.unexpected("`=` and the value to take apart", "");
+        } else if self.at(Tok::Name) && !self.failed && !self.first_on_line(self.pos) {
+            // `let int x = 1;`
+            let help = format(
+                "the type follows the name: `let %s: %s = …;`",
+                self.token_text(self.pos),
+                self.token_text(self.pos - 1),
+            );
+            self.unexpected("`:`, `=` or `;`", help);
+        }
+        self.expect_semi("a `let`");
+        return self.stmt_node(start, StmtKind::Let(new Let(pattern, ty, init)));
+    }
+
+    /// An `if` at the start of a statement. It needs a `;` only when one of
+    /// its branches ends in a value.
+    fn if_stmt(bool tail) -> Stmt {
+        let start = self.here();
+        let e = self.if_expr();
+        if self.failed || !has_value(e) {
+            return self.stmt_node(start, StmtKind::Expr(e));
+        }
+        return self.end_expr_stmt(self.continued(e, 1), tail);
+    }
+
+    /// A `match` at the start of a statement: it ends at its `}`, unless a
+    /// `.` or `?` goes on with its value.
+    fn match_stmt(bool tail) -> Stmt {
+        let start = self.here();
+        let e = self.match_expr();
+        if self.failed {
+            return self.stmt_node(start, StmtKind::Expr(e));
+        }
+        let t = self.kind();
+        if t == Tok::Dot ||
+           t == Tok::Question ||
+           t == Tok::QuestionDot ||
+           t == Tok::Coalesce ||
+           t == Tok::DotDot ||
+           t == Tok::DotDotEq {
+            return self.end_expr_stmt(self.continued(e, 1), tail);
+        }
+        self.eat(Tok::Semi);
+        return self.stmt_node(start, StmtKind::Expr(e));
+    }
+
+    fn expr_stmt(bool tail) -> Stmt {
+        return self.end_expr_stmt(self.expr(), tail);
+    }
+
+    /// The end of a statement that is the expression `e`.
+    fn end_expr_stmt(Expr e, bool tail) -> Stmt {
+        if self.failed || self.eat(Tok::Semi) {
+            return self.stmt_node(e.start, StmtKind::Expr(e));
+        }
+        let at_end = self.at(Tok::RBrace) || self.at(Tok::Eof);
+        if at_end && tail {
+            return self.stmt_node(e.start, StmtKind::Expr(e));
+        }
+        if at_end && !has_effect(e) {
+            let no_value = "this block has no value; a function gives its result with `return value;`";
+            let at = self.before();
+            self.report(
+                format("expected `;`, found %s", self.describe(self.pos)),
+                at - 1,
+                at,
+                "`;` is missing after this",
+                match e.kind {
+                    ExprKind::Name(word) => foreign_word(word).unwrap_or(no_value),
+                    default => no_value,
+                },
+            );
+            return self.stmt_node(e.start, StmtKind::Expr(e));
+        }
+        // Two words in a row: a declaration or statement of another language.
+        if let ExprKind::Name(word) = e.kind {
+            if !self.first_on_line(self.pos) && starts_expr(self.kind()) {
+                let help = foreign_word(word).unwrap_or("");
+                if word == "else" {
+                    self.report(
+                        "this `else` follows no `if`",
+                        e.start,
+                        e.end,
+                        "",
+                        "both bodies have braces: `if a { … } else { … }`",
+                    );
+                } else if help != "" {
+                    self.report(format("Coil has no `%s`", word), e.start, e.end, "", help);
+                } else {
+                    if self.at_word() && (self.peek(1) == Tok::Eq || self.peek(1) == Tok::Semi) {
+                        help = format(
+                            "declare a variable with `let %s: %s = …;`",
+                            self.token_text(self.pos),
+                            word,
+                        );
+                    }
+                    self.unexpected(format("`;` or an operator after `%s`", word), help);
+                }
+                self.failed = true;
+                return self.stmt_node(e.start, StmtKind::Expr(e));
+            }
+        }
+        self.expect_semi("a statement");
+        return self.stmt_node(e.start, StmtKind::Expr(e));
+    }
+
+    fn while_stmt() -> Stmt {
+        let start = self.here();
+        self.advance();
+        let cond = self.condition();
+        let contracts = self.contracts(true, "a loop");
+        let body = self.body_block("while", false);
+        return self.stmt_node(start, StmtKind::While(new While(cond, contracts, body)));
+    }
+
+    fn for_stmt() -> Stmt {
+        let start = self.here();
+        self.advance();
+        let borrow = self.at(Tok::Mut) && self.peek(1) != Tok::In;
+        if borrow {
+            self.advance();
+        }
+        // `for (let i = 0; i < n; i++)`
+        if self.at(Tok::LParen) && !self.for_tuple() {
+            let end = self.matching(self.pos);
+            self.report(
+                "Coil has no C-style `for` loop",
+                start,
+                if end > 0 {
+                    self.toks.ends[end]
+                } else {
+                    self.toks.ends[self.pos]
+                },
+                "",
+                "use `while`, or `for i in 0..n { … }`",
+            );
+            if end < 0 || self.toks.kinds[end + 1] != Tok::LBrace {
+                self.failed = true;
+                return self.stmt_node(start, StmtKind::Error);
+            }
+            // What the body says is still worth reading.
+            self.pos = end + 1;
+            self.block(false);
+            return self.stmt_node(start, StmtKind::Error);
+        }
+        let pattern = self.pattern(false);
+        self.expect(Tok::In, "`in` and the values to go through");
+        let iter = if self.failed {
+            self.expr_node(self.here(), ExprKind::Error)
+        } else {
+            self.head()
+        };
+        let contracts = self.contracts(true, "a loop");
+        for c in contracts {
+            if is_decreases(c) {
+                self.report(
+                    "a `for` loop has no `decreases` clause",
+                    c.start,
+                    c.end,
+                    "",
+                    "it ends when its items do; `decreases` is for `while`",
+                );
+            }
+        }
+        let body = self.body_block("for", false);
+        return self.stmt_node(
+            start,
+            StmtKind::For(new For(pattern, borrow, iter, contracts, body)),
+        );
+    }
+
+    /// The `(` after `for` opens a tuple pattern: `in` follows its `)`.
+    fn for_tuple() -> bool {
+        let end = self.matching(self.pos);
+        return end > 0 && end + 1 < self.toks.kinds.len() && self.toks.kinds[end + 1] == Tok::In;
+    }
+
+    /// The token that closes the bracket at token `i`, or -1.
+    fn matching(int i) -> int {
+        let depth = 0;
+        let at = i;
+        while at < self.toks.kinds.len() {
+            let t = self.toks.kinds[at];
+            if t == Tok::LParen || t == Tok::LBracket || t == Tok::LBrace {
+                depth += 1;
+            } else if t == Tok::RParen || t == Tok::RBracket || t == Tok::RBrace {
+                depth -= 1;
+                if depth == 0 {
+                    return at;
+                }
+            }
+            at += 1;
+        }
+        return -1;
+    }
+
+    /// The `>` that closes the `<` at token `i`, or -1.
+    fn matching_angle(int i) -> int {
+        let depth = 0;
+        let at = i;
+        while at < self.toks.kinds.len() {
+            let t = self.toks.kinds[at];
+            if t == Tok::Lt {
+                depth += 1;
+            } else if t == Tok::Gt {
+                depth -= 1;
+                if depth == 0 {
+                    return at;
+                }
+            } else if t == Tok::LBrace || t == Tok::Semi || t == Tok::Eof {
+                return -1;
+            }
+            at += 1;
+        }
+        return -1;
+    }
+
+    /// `requires`, `ensures`, `invariant` and `decreases` clauses. `loop`:
+    /// the last two; the first two otherwise.
+    fn contracts(bool invariants, string of) -> Vec<Contract> {
+        let list: Vec<Contract> = Vec::new();
+        while !self.failed {
+            let start = self.here();
+            let t = self.kind();
+            let kind = ContractKind::Requires;
+            if t == Tok::Ensures {
+                kind = ContractKind::Ensures;
+            } else if t == Tok::Invariant {
+                kind = ContractKind::Invariant;
+            } else if t == Tok::Decreases {
+                kind = ContractKind::Decreases;
+            } else if t != Tok::Requires {
+                break;
+            }
+            if invariants != (t == Tok::Invariant || t == Tok::Decreases) {
+                self.report(
+                    format("%s has no `%s` clause", of, self.token_text(self.pos)),
+                    start,
+                    self.toks.ends[self.pos],
+                    "",
+                    if invariants {
+                        "it takes `invariant`"
+                    } else {
+                        "it takes `requires` and `ensures`"
+                    },
+                );
+            }
+            self.advance();
+            let e = self.head();
+            let message: Option<string> = Option::None;
+            if !self.failed && self.at(Tok::Comma) {
+                self.advance();
+                message = Option::Some(self.string_text("the message of the clause, a string"));
+            }
+            list.push(new Contract(self.start_of(start), self.before(), kind, e, message));
+        }
+        return list;
+    }
+
+    fn comptime_if_stmt() -> Stmt {
+        let start = self.here();
+        self.advance();
+        let branches: Vec<ComptimeBranch<Block>> = Vec::new();
+        while !self.failed {
+            let cond: Option<Expr> = Option::None;
+            if self.eat(Tok::If) {
+                cond = Option::Some(self.head());
+            }
+            let last = cond.is_none();
+            let body = self.body_block("comptime if", false);
+            branches.push(new ComptimeBranch(cond, body));
+            if last || self.failed || !self.eat(Tok::Else) {
+                break;
+            }
+        }
+        return self.stmt_node(start, StmtKind::ComptimeIf(branches));
+    }
+
+    // ----------------------------------------------------------------- items
+
+    /// Declarations up to the end of the file, or to the `}` of a
+    /// `comptime if` branch (`nested`).
+    pub fn items(bool nested) -> Vec<Item> {
+        let items: Vec<Item> = Vec::new();
+        while !self.at(Tok::Eof) {
+            if self.at(Tok::RBrace) {
+                if nested {
+                    break;
+                }
+                self.stray_brace();
+                continue;
+            }
+            let began = self.pos;
+            self.before_item = self.diagnostics.len();
+            items.push(self.item(false));
+            if self.failed {
+                self.recover_item(began, nested);
+                if self.pos == began {
+                    self.advance();
+                }
+            }
+        }
+        return items;
+    }
+
+    /// A `}` that closes nothing.
+    fn stray_brace() {
+        if self.diagnostics.len() > self.before_item {
+            self.advance();
+            self.eat(Tok::Semi);
+            return;
+        }
+        let related: Vec<Label> = Vec::new();
+        let help = "remove it, or add the `{` it closes";
+        self.report_code(
+            "E0001",
+            "unexpected `}`: nothing is open here",
+            self.here(),
+            self.toks.ends[self.pos],
+            "",
+            help,
+            related,
+        );
+        self.advance();
+    }
+
+    /// One declaration: at the top level, or a `member` of an `impl` or
+    /// `trait`.
+    fn item(bool member) -> Item {
+        let start = self.here();
+        let docs = self.docs();
+        let attrs = self.attributes();
+        return self.item_after(start, docs, attrs, member);
+    }
+
+    fn item_node(
+        int start,
+        Vec<string> docs,
+        Vec<Attribute> attrs,
+        bool public,
+        ItemKind kind,
+    ) -> Item {
+        return new Item(self.id(), self.start_of(start), self.before(), docs, attrs, public, kind);
+    }
+
+    fn item_after(int start, Vec<string> docs, Vec<Attribute> given, bool member) -> Item {
+        let attrs = given;
+        if self.failed {
+            return self.item_node(start, docs, attrs, false, ItemKind::Error);
+        }
+        let public = false;
+        let next = self.peek(1);
+        if self.at(Tok::Pub) && (is_word(next) || next == Tok::Hash) {
+            if member || next == Tok::Use {
+                public = true;
+            } else {
+                self.report(
+                    format(
+                        "`pub` is not allowed on `%s`: it marks class fields, `impl` methods and `pub use` only",
+                        self.token_text(self.pos + 1),
+                    ),
+                    self.here(),
+                    self.toks.ends[self.pos],
+                    "`pub` is only for class fields, `impl` methods and `pub use`",
+                    "remove `pub`: every top-level item can be imported with `use` without it",
+                );
+            }
+            self.advance();
+            for a in self.attributes() {
+                attrs.push(a);
+            }
+        }
+        let kind = self.item_kind(member, start, docs, attrs);
+        return self.item_node(start, docs, attrs, public, kind);
+    }
+
+    fn item_kind(bool member, int start, Vec<string> docs, Vec<Attribute> attrs) -> ItemKind {
+        let t = self.kind();
+        let next = self.peek(1);
+        let named = is_word(next);
+        if t == Tok::Fn && named {
+            return self.function(false);
+        }
+        if (t == Tok::Gen || t == Tok::Async || t == Tok::Pure) && named {
+            return self.function(false);
+        }
+        if t == Tok::Static && (next == Tok::Fn || next == Tok::Gen || next == Tok::Pure) {
+            return self.function(false);
+        }
+        if t == Tok::Type && named {
+            return self.type_alias(member);
+        }
+        if member {
+            self.unexpected(
+                "a method (`fn name(…)`) or `type`",
+                "fields are declared in the `class`, not in an `impl`",
+            );
+            return ItemKind::Error;
+        }
+        if t == Tok::Class && named {
+            return self.class_decl();
+        }
+        if (t == Tok::View || t == Tok::Shared) && (next == Tok::Class || next == Tok::Readonly) {
+            return self.class_decl();
+        }
+        if t == Tok::Readonly && next == Tok::Class {
+            return self.class_decl();
+        }
+        if t == Tok::Enum && named {
+            return self.enum_decl();
+        }
+        if t == Tok::Trait && named {
+            return self.trait_decl();
+        }
+        if t == Tok::Impl && named {
+            return self.impl_decl();
+        }
+        if t == Tok::Const && named {
+            self.check_binding_attrs(attrs);
+            return self.binding(BindingKind::Const, 1);
+        }
+        if t == Tok::Static && (next == Tok::Let || next == Tok::Const) {
+            self.check_binding_attrs(attrs);
+            return self.binding(
+                if next == Tok::Let {
+                    BindingKind::StaticLet
+                } else {
+                    BindingKind::StaticConst
+                },
+                2,
+            );
+        }
+        if t == Tok::Extern &&
+           (next == Tok::Str || next == Tok::Struct || next == Tok::Fn || next == Tok::Hash || named) {
+            return self.extern_decl();
+        }
+        if t == Tok::Attr && named {
+            return self.macro_decl(MacroKind::Attribute);
+        }
+        if t == Tok::Derive && named {
+            return self.macro_decl(MacroKind::Derive);
+        }
+        if t == Tok::Macro && named {
+            return self.macro_decl(MacroKind::Function);
+        }
+        let documented = docs.len() > 0;
+        if t == Tok::Use && (named || next == Tok::LBrace) {
+            self.no_docs(documented, start, "a `use`");
+            return self.use_decl();
+        }
+        if t == Tok::Mod && named {
+            self.no_docs(documented, start, "a `mod`");
+            self.advance();
+            let name = self.take_ident();
+            if self.at(Tok::LBrace) {
+                self.fail(
+                    "a module is a file of its own",
+                    "",
+                    "write `mod name;` and put the items in `name.coil`",
+                );
+            }
+            self.expect_semi("a `mod`");
+            return ItemKind::Mod(name);
+        }
+        if t == Tok::Test && next == Tok::LParen && self.test_case() {
+            self.no_docs(documented, start, "a `test`");
+            self.advance();
+            let open = self.pos;
+            self.advance();
+            let name = self.expr();
+            self.close(Tok::RParen, ")", open, "");
+            let body = self.body_block("test", false);
+            return ItemKind::Test(name, body);
+        }
+        if t == Tok::Comptime && next == Tok::LBrace {
+            self.no_docs(documented, start, "a `comptime` block");
+            self.advance();
+            return ItemKind::Comptime(self.block(false));
+        }
+        if t == Tok::Comptime && next == Tok::If {
+            self.no_docs(documented, start, "a `comptime if`");
+            return self.comptime_if_item();
+        }
+        if documented {
+            self.fail(
+                "a doc comment (`///`) must stand before a declaration",
+                "this is no declaration",
+                "write a plain comment with `//`",
+            );
+            return ItemKind::Error;
+        }
+        if attrs.len() > 0 && t != Tok::Region && t != Tok::LBrace {
+            self.unexpected("a declaration after the attribute", "");
+            return ItemKind::Error;
+        }
+        if attrs.len() > 0 {
+            let bare = t == Tok::LBrace;
+            if !bare {
+                self.advance();
+            }
+            let body = self.block(false);
+            return ItemKind::Stmt(
+                self.stmt_node(start, StmtKind::Region(new Region(attrs, bare, body))),
+            );
+        }
+        return ItemKind::Stmt(self.stmt(false));
+    }
+
+    fn no_docs(bool documented, int start, string what) {
+        if documented {
+            self.report(
+                format("a doc comment (`///`) cannot document %s", what),
+                start,
+                start + 3,
+                "",
+                "write a plain comment with `//`",
+            );
+        }
+    }
+
+    /// Only `#[doc(hidden)]` applies to a binding.
+    fn check_binding_attrs(Vec<Attribute> attrs) {
+        for a in attrs {
+            let hidden = a.name.text == "doc" &&
+                         a.args.len() == 1 &&
+                         match a.args[0].value {
+                AttrValue::Name(n) => n == "hidden",
+                default => false,
+            };
+            if !hidden {
+                self.report(
+                    format("`#[%s]` does not apply to a `const` or `static let`", a.name.text),
+                    a.start,
+                    a.end,
+                    "",
+                    "only `#[doc(hidden)]` does",
+                );
+            }
+        }
+    }
+
+    /// `test(…)` here is followed by a block.
+    fn test_case() -> bool {
+        let end = self.matching(self.pos + 1);
+        return self.peek(2) == Tok::Str || (end > 0 && self.toks.kinds[end + 1] == Tok::LBrace);
+    }
+
+    fn comptime_if_item() -> ItemKind {
+        self.advance();
+        let branches: Vec<ComptimeBranch<Vec<Item>>> = Vec::new();
+        while !self.failed {
+            let cond: Option<Expr> = Option::None;
+            if self.eat(Tok::If) {
+                cond = Option::Some(self.head());
+            }
+            let last = cond.is_none();
+            let open = self.pos;
+            self.expect(Tok::LBrace, "`{` and the branch of the `comptime if`");
+            if self.failed {
+                break;
+            }
+            let body = self.items(true);
+            self.close_block(open);
+            branches.push(new ComptimeBranch(cond, body));
+            if last || !self.eat(Tok::Else) {
+                break;
+            }
+        }
+        return ItemKind::ComptimeIf(branches);
+    }
+
+    fn function(bool exported) -> ItemKind {
+        let is_gen = false;
+        let is_static = false;
+        let is_pure = false;
+        let pure_start = 0;
+        let pure_end = 0;
+        while !self.at(Tok::Fn) {
+            let t = self.kind();
+            let at = self.here();
+            let end = self.toks.ends[self.pos];
+            if t == Tok::Gen || t == Tok::Async {
+                if t == Tok::Async {
+                    self.report(
+                        "`async fn` was removed",
+                        at,
+                        end,
+                        "",
+                        "write `gen fn` to declare a generator function",
+                    );
+                }
+                if is_static || is_pure {
+                    self.report(
+                        "`gen` is written first",
+                        at,
+                        end,
+                        "",
+                        "write `gen static fn` or `gen pure fn`",
+                    );
+                }
+                is_gen = true;
+            } else if t == Tok::Static {
+                if is_pure {
+                    self.report(
+                        "`static` is written before `pure`",
+                        at,
+                        end,
+                        "",
+                        "write `static pure fn`",
+                    );
+                }
+                is_static = true;
+            } else if t == Tok::Pure {
+                is_pure = true;
+                pure_start = at;
+                pure_end = end;
+            } else {
+                self.unexpected("`fn`", "");
+                return ItemKind::Error;
+            }
+            self.advance();
+        }
+        self.advance();
+        let name = self.ident("the name of the function");
+        let type_params = self.type_param_list();
+        let params = if self.failed {
+            new ParamList(self.here(), self.here(), Vec::new())
+        } else {
+            self.param_list(false)
+        };
+        let returns = self.returns();
+        let constraints = self.where_clause();
+        let effects = self.uses_clause();
+        if is_pure {
+            if let Option::Some(e) = effects {
+                self.report(
+                    "a `pure fn` has no `uses` clause",
+                    e.start,
+                    e.end,
+                    "",
+                    "drop `pure` or the clause",
+                );
+            } else {
+                effects = Option::Some(new Effects(pure_start, pure_end, true, Vec::new()));
+            }
+        }
+        let contracts = self.contracts(false, "a function");
+        let body: Option<Block> = Option::None;
+        if !self.failed && !self.at(Tok::Semi) {
+            if self.at(Tok::Eq) || self.at(Tok::FatArrow) {
+                self.unexpected(
+                    "`{` and the function's body",
+                    "a body is a block: `{ return value; }`",
+                );
+            }
+            if self.open_missing() {
+                body = Option::Some(self.unopened_block("fn", false));
+            } else if !self.at(Tok::LBrace) {
+                self.unexpected("`{` and the function's body", "");
+            }
+            if !self.failed && body.is_none() {
+                body = Option::Some(self.block(false));
+            }
+        }
+        return ItemKind::Function(
+            new Function(
+                name,
+                is_gen,
+                is_static,
+                exported,
+                type_params,
+                params,
+                returns,
+                constraints,
+                effects,
+                contracts,
+                body,
+            ),
+        );
+    }
+
+    /// `-> T`, or nothing.
+    fn returns() -> Option<Type> {
+        if self.failed {
+            return Option::None;
+        }
+        if self.at(Tok::Colon) {
+            self.unexpected(
+                "`->` or `{`",
+                "the result type follows `->`: `fn name(…) -> int { … }`",
+            );
+            return Option::None;
+        }
+        if self.eat(Tok::Arrow) {
+            return Option::Some(self.ty());
+        }
+        return Option::None;
+    }
+
+    /// `where A<T>, B<U>`, or nothing.
+    fn where_clause() -> Vec<Constraint> {
+        let list: Vec<Constraint> = Vec::new();
+        if self.failed || !self.eat(Tok::Where) {
+            return list;
+        }
+        while !self.failed && (list.len() == 0 || self.at_word()) {
+            let name = self.ident("a constraint such as `Num<T>`");
+            if self.at(Tok::Colon) && !self.failed {
+                let help = format("write the trait first: `where Trait<%s>`", name.text);
+                self.unexpected("`<` and the types", help);
+            } else if !self.at(Tok::Lt) {
+                self.unexpected("`<` and the types", "a constraint is written `Trait<T>`");
+            }
+            list.push(new Constraint(name, self.type_args()));
+            if self.failed || !self.eat(Tok::Comma) {
+                break;
+            }
+        }
+        return list;
+    }
+
+    /// `uses {read, write}`, or nothing.
+    fn uses_clause() -> Option<Effects> {
+        if self.failed || !self.at(Tok::Uses) {
+            return Option::None;
+        }
+        let start = self.here();
+        self.advance();
+        let open = self.pos;
+        let names: Vec<Ident> = Vec::new();
+        self.expect(Tok::LBrace, "`{` and the effects");
+        while !self.failed && !self.at(Tok::RBrace) {
+            let name = self.ident("an effect");
+            if !self.failed && !is_effect(name.text) {
+                self.report(
+                    format("unknown effect `%s`", name.text),
+                    name.start,
+                    name.end,
+                    "",
+                    "the effects are read, write, net, env, exec, ffi, thread, suspend and mutate",
+                );
+            }
+            names.push(name);
+            if !self.eat(Tok::Comma) {
+                break;
+            }
+        }
+        self.close(Tok::RBrace, "}", open, "`,`");
+        return Option::Some(new Effects(self.start_of(start), self.before(), false, names));
+    }
+
+    fn type_alias(bool member) -> ItemKind {
+        self.advance();
+        let name = self.take_ident();
+        let type_params = self.type_param_list();
+        let ty: Option<Type> = Option::None;
+        if !self.failed && self.eat(Tok::Eq) {
+            ty = Option::Some(self.ty());
+        } else if !member {
+            self.unexpected("`=` and a type", "");
+        }
+        self.expect_semi("a `type`");
+        return ItemKind::TypeAlias(new TypeAlias(name, type_params, ty));
+    }
+
+    /// `const a: T = e;`, after `width` keywords.
+    fn binding(BindingKind kind, int width) -> ItemKind {
+        self.pos += width;
+        let name = self.ident("a name");
+        let ty: Option<Type> = Option::None;
+        if !self.failed && self.eat(Tok::Colon) {
+            ty = Option::Some(self.ty());
+        }
+        let init = self.expr_after_eq();
+        self.expect_semi(
+            match kind {
+                BindingKind::Const => "a `const`",
+                default => "a `static`",
+            },
+        );
+        return ItemKind::Binding(new Binding(kind, name, ty, init));
+    }
+
+    fn expr_after_eq() -> Expr {
+        self.expect(Tok::Eq, "`=` and a value");
+        if self.failed {
+            return self.expr_node(self.here(), ExprKind::Error);
+        }
+        return self.expr();
+    }
+
+    fn class_decl() -> ItemKind {
+        let kind = ClassKind::Plain;
+        if self.eat(Tok::View) {
+            kind = ClassKind::View;
+        } else if self.eat(Tok::Shared) {
+            kind = ClassKind::Shared;
+        }
+        let is_readonly = self.eat(Tok::Readonly);
+        self.expect(Tok::Class, "`class`");
+        let name = self.ident("the name of the class");
+        let type_params = self.type_param_list();
+        let invariants = self.contracts(true, "a class");
+        for c in invariants {
+            if is_decreases(c) {
+                self.report(
+                    "a class has no `decreases` clause",
+                    c.start,
+                    c.end,
+                    "",
+                    "it takes `invariant`",
+                );
+            }
+        }
+        let fields: Vec<ClassField> = Vec::new();
+        let open = self.pos;
+        if !self.failed && (self.at(Tok::Colon) || self.at(Tok::LParen)) {
+            self.unexpected(
+                "`{` and the fields",
+                "a class has no parent and no parameters; its fields stand in braces",
+            );
+        }
+        self.expect(Tok::LBrace, "`{` and the fields of the class");
+        if self.failed {
+            return ItemKind::Class(
+                new Class(name, kind, is_readonly, type_params, invariants, fields),
+            );
+        }
+        while !self.at(Tok::RBrace) && !self.at(Tok::Eof) && !self.at_outer_item() {
+            let began = self.pos;
+            fields.push(self.class_field());
+            if !self.separator(Tok::RBrace, "field of a class") &&
+               !self.failed &&
+               !self.at(Tok::RBrace) {
+                if self.at(Tok::Semi) {
+                    self.report(
+                        "fields of a class are separated by `,`",
+                        self.here(),
+                        self.toks.ends[self.pos],
+                        "",
+                        "write `,` for this `;`",
+                    );
+                    self.advance();
+                    continue;
+                }
+                self.close(Tok::RBrace, "}", open, "`,`");
+            }
+            if self.failed {
+                self.recover_element(began);
+            }
+        }
+        let names: Vec<Ident> = Vec::new();
+        for f in fields {
+            names.push(f.name);
+        }
+        self.unique(names);
+        self.close_block(open);
+        return ItemKind::Class(new Class(name, kind, is_readonly, type_params, invariants, fields));
+    }
+
+    fn class_field() -> ClassField {
+        let start = self.here();
+        let docs = self.docs();
+        let attrs = self.attributes();
+        let public = self.at(Tok::Pub) && is_word(self.peek(1));
+        if public {
+            self.advance();
+        }
+        let borrow = self.at(Tok::Mut) && is_word(self.peek(1));
+        if borrow {
+            self.advance();
+        }
+        let modifier = FieldModifier::Instance;
+        if is_word(self.peek(1)) {
+            if self.eat(Tok::Static) {
+                modifier = FieldModifier::Static;
+            } else if self.eat(Tok::Const) {
+                modifier = FieldModifier::Const;
+            }
+        }
+        if self.at(Tok::Fn) && is_word(self.peek(1)) {
+            self.fail(
+                "a method cannot stand in a `class`",
+                "",
+                "declare methods in `impl Name { … }`",
+            );
+        }
+        let name = self.ident("the name of a field");
+        if self.at_word() && !self.failed && !self.first_on_line(self.pos) {
+            let help = format(
+                "class fields are written `name: Type`: `%s: %s`",
+                self.token_text(self.pos),
+                name.text,
+            );
+            self.unexpected("`:` and the field's type", help);
+        }
+        if !self.at(Tok::Colon) {
+            self.unexpected("`:` and the field's type", "class fields are written `name: Type`");
+        }
+        self.eat(Tok::Colon);
+        let ty = if self.failed {
+            self.type_node(self.here(), TypeKind::Error)
+        } else {
+            self.ty()
+        };
+        let init: Option<Expr> = Option::None;
+        if !self.failed && self.eat(Tok::Eq) {
+            init = Option::Some(self.expr());
+        }
+        return new ClassField(
+            self.id(),
+            self.start_of(start),
+            self.before(),
+            docs,
+            attrs,
+            public,
+            borrow,
+            modifier,
+            name,
+            ty,
+            init,
+        );
+    }
+
+    fn enum_decl() -> ItemKind {
+        self.advance();
+        let name = self.take_ident();
+        let type_params = self.type_param_list();
+        let variants: Vec<Variant> = Vec::new();
+        let open = self.pos;
+        self.expect(Tok::LBrace, "`{` and the cases of the enum");
+        if self.failed {
+            return ItemKind::Enum(new Enum(name, type_params, variants));
+        }
+        while !self.at(Tok::RBrace) && !self.at(Tok::Eof) && !self.at_outer_item() {
+            let began = self.pos;
+            variants.push(self.variant());
+            if !self.separator(Tok::RBrace, "case of an enum") &&
+               !self.failed &&
+               !self.at(Tok::RBrace) {
+                self.close(Tok::RBrace, "}", open, "`,`");
+            }
+            if self.failed {
+                self.recover_element(began);
+            }
+        }
+        self.close_block(open);
+        return ItemKind::Enum(new Enum(name, type_params, variants));
+    }
+
+    fn variant() -> Variant {
+        let start = self.here();
+        let docs = self.docs();
+        let attrs = self.attributes();
+        let name = self.ident("the name of a case");
+        let payload = VariantPayload::Unit;
+        let unit = true;
+        if self.at(Tok::LParen) && !self.failed {
+            let open = self.pos;
+            self.advance();
+            let types: Vec<Type> = Vec::new();
+            while !self.failed && !self.at_end_of(Tok::RParen) {
+                types.push(self.ty());
+                if self.failed || !self.eat(Tok::Comma) {
+                    break;
+                }
+            }
+            self.close(Tok::RParen, ")", open, "`,`");
+            payload = VariantPayload::Tuple(types);
+            unit = false;
+        } else if self.at(Tok::LBrace) && !self.failed {
+            payload = VariantPayload::Record(self.record_fields());
+            unit = false;
+        }
+        let value: Option<Expr> = Option::None;
+        if !self.failed && self.eat(Tok::Eq) {
+            let at = self.here();
+            let t = self.kind();
+            let literal = t == Tok::Int ||
+                          t == Tok::Float ||
+                          t == Tok::Str ||
+                          t == Tok::True ||
+                          t == Tok::False ||
+                          (t == Tok::Minus && self.peek(1) == Tok::Int);
+            if !literal {
+                self.unexpected("a literal", "the value of a case is a number, a string or a bool");
+            } else {
+                value = Option::Some(
+                    if t == Tok::Minus {
+                        self.unary(UnaryOp::Neg, P_NEGATE)
+                    } else {
+                        self.operand()
+                    },
+                );
+            }
+            if !unit {
+                self.report(
+                    "a case with a payload has no value",
+                    at,
+                    self.before(),
+                    "",
+                    "scalar discriminant `=` cannot mix with a tuple or record payload",
+                );
+            }
+        }
+        return new Variant(
+            self.id(),
+            self.start_of(start),
+            self.before(),
+            docs,
+            attrs,
+            name,
+            payload,
+            value,
+        );
+    }
+
+    /// `{ name: Type, … }`.
+    fn record_fields() -> Vec<RecordField> {
+        let open = self.pos;
+        self.expect(Tok::LBrace, "`{` and the fields");
+        let fields: Vec<RecordField> = Vec::new();
+        let names: Vec<Ident> = Vec::new();
+        while !self.failed && !self.at(Tok::RBrace) {
+            let name = self.ident("the name of a field");
+            if !self.failed && !self.eat(Tok::Colon) {
+                self.unexpected("`:` and the field's type", "fields are written `name: Type`");
+            }
+            if self.failed {
+                break;
+            }
+            names.push(name);
+            fields.push(new RecordField(name, self.ty()));
+            if !self.separator(Tok::RBrace, "field") {
+                break;
+            }
+        }
+        self.close(Tok::RBrace, "}", open, "`,`");
+        self.unique(names);
+        return fields;
+    }
+
+    /// The members of a `trait` or `impl`, with the braces.
+    fn members(bool in_trait) -> Vec<Item> {
+        let members: Vec<Item> = Vec::new();
+        let open = self.pos;
+        self.expect(Tok::LBrace, "`{` and the members");
+        if self.failed {
+            return members;
+        }
+        while !self.at(Tok::RBrace) && !self.at(Tok::Eof) && !self.at_outer_item() {
+            let began = self.pos;
+            let m = self.item(true);
+            if !self.failed {
+                self.check_member(m, in_trait);
+            }
+            members.push(m);
+            if self.failed {
+                self.recover_item(began, true);
+                if self.pos == began && !self.at(Tok::RBrace) {
+                    self.advance();
+                }
+            }
+        }
+        self.close_block(open);
+        return members;
+    }
+
+    fn check_member(Item m, bool in_trait) {
+        if in_trait && m.public {
+            self.report(
+                "a trait's members take no `pub`",
+                m.start,
+                m.end,
+                "",
+                "every member of a trait can be used where the trait is",
+            );
+        }
+        match m.kind {
+            ItemKind::Function(f) => {
+                if f.body.is_none() {
+                    self.eat(Tok::Semi);
+                    if !in_trait {
+                        self.report(
+                            "this method has no body",
+                            f.name.start,
+                            f.name.end,
+                            "",
+                            "only a trait declares a method without one",
+                        );
+                    }
+                }
+            },
+            ItemKind::TypeAlias(a) => {
+                if a.ty.is_some() == in_trait {
+                    self.report(
+                        if in_trait {
+                            "a trait's `type` has no definition"
+                        } else {
+                            "this `type` has no definition"
+                        },
+                        m.start,
+                        m.end,
+                        "",
+                        if in_trait {
+                            "write `type Name;`; each `impl` defines it"
+                        } else {
+                            "write `type Name = T;`"
+                        },
+                    );
+                }
+            },
+            default => {},
+        }
+    }
+
+    fn trait_decl() -> ItemKind {
+        self.advance();
+        let name = self.take_ident();
+        let type_params = self.type_param_list();
+        if self.at(Tok::Colon) && !self.failed {
+            self.unexpected(
+                "`{` and the members of the trait",
+                "a trait's bounds stand on its parameter: `trait Name<T: Bound>`",
+            );
+        }
+        let members = self.members(true);
+        return ItemKind::Trait(new Trait(name, type_params, members));
+    }
+
+    /// `impl Cell<T: Eq> { … }` or `impl Show<A> for Cell<int> { … }`.
+    fn impl_decl() -> ItemKind {
+        self.advance();
+        let start = self.here();
+        let path = self.path("a type or a trait");
+        let none: Vec<TypeParam> = Vec::new();
+        let after = self.pos;
+        if self.at(Tok::Lt) {
+            after = self.matching_angle(self.pos) + 1;
+        }
+        if after > 0 && self.toks.kinds[after] == Tok::For {
+            let args = self.type_args();
+            self.expect(Tok::For, "`for`");
+            let params = none;
+            let target_start = self.here();
+            let end = if self.at_word() && self.peek(1) == Tok::Lt {
+                self.matching_angle(self.pos + 1)
+            } else {
+                -1
+            };
+            let target = if end > 0 && self.has_bounds(self.pos + 1, end) {
+                let head = self.path("a type");
+                let bare = self.type_node(target_start, TypeKind::Named(head, Vec::new()));
+                params = self.type_param_list();
+                bare
+            } else {
+                self.ty()
+            };
+            let members = self.members(false);
+            return ItemKind::Impl(new Impl(Option::Some(path), args, target, params, members));
+        }
+        let target = self.type_node(start, TypeKind::Named(path, Vec::new()));
+        let params = self.type_param_list();
+        let members = self.members(false);
+        return ItemKind::Impl(new Impl(Option::None, Vec::new(), target, params, members));
+    }
+
+    /// Whether the list `<…>` from token `open` to `end` gives a parameter a
+    /// bound.
+    fn has_bounds(int open, int end) -> bool {
+        let depth = 0;
+        for i in open..end {
+            let t = self.toks.kinds[i];
+            if t == Tok::Lt || t == Tok::LParen {
+                depth += 1;
+            } else if t == Tok::Gt || t == Tok::RParen {
+                depth -= 1;
+            } else if t == Tok::Colon && depth == 1 {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn use_decl() -> ItemKind {
+        self.advance();
+        let prefix: Vec<Ident> = Vec::new();
+        let names: Vec<UseName> = Vec::new();
+        let start = self.here();
+        prefix.push(self.ident("the name of a module"));
+        while !self.failed && self.eat(Tok::ColonColon) {
+            if self.at(Tok::Star) {
+                self.advance();
+                self.expect_semi("a `use`");
+                return ItemKind::Use(new Use(prefix, names, false, true));
+            }
+            if self.at(Tok::LBrace) {
+                names = self.use_group();
+                self.expect_semi("a `use`");
+                return ItemKind::Use(new Use(prefix, names, true, false));
+            }
+            prefix.push(self.ident("a name, `{` or `*` after `::`"));
+        }
+        let leaf = prefix.pop();
+        if let Option::Some(name) = leaf {
+            if self.at(Tok::Dot) && !self.failed {
+                self.unexpected(
+                    "`::` or `;`",
+                    format("a path is written with `::`: `use %s::name;`", name.text),
+                );
+            }
+            names
+                .push(
+                    new UseName(new Path(name.start, name.end, Vec::from([name])), self.rename()),
+                );
+        }
+        self.expect_semi("a `use`");
+        return ItemKind::Use(new Use(prefix, names, false, false));
+    }
+
+    fn use_group() -> Vec<UseName> {
+        let names: Vec<UseName> = Vec::new();
+        let open = self.pos;
+        self.advance();
+        if self.at(Tok::RBrace) {
+            self.fail(
+                "this `use` names nothing",
+                "",
+                "write the names to import between the braces",
+            );
+        }
+        while !self.failed && !self.at(Tok::RBrace) {
+            let path = self.path("a name to import");
+            names.push(new UseName(path, self.rename()));
+            if !self.eat(Tok::Comma) {
+                break;
+            }
+        }
+        self.close(Tok::RBrace, "}", open, "`,`");
+        return names;
+    }
+
+    /// `as name`, or nothing.
+    fn rename() -> Option<Ident> {
+        if self.failed || !self.eat(Tok::As) {
+            return Option::None;
+        }
+        return Option::Some(self.ident("a name after `as`"));
+    }
+
+    fn extern_decl() -> ItemKind {
+        self.advance();
+        if self.at(Tok::Struct) {
+            self.advance();
+            let name = self.ident("the name of the struct");
+            let fields = self.record_fields();
+            self.expect_semi("an `extern struct`");
+            return ItemKind::ExternStruct(new ExternStruct(name, fields));
+        }
+        if !self.at(Tok::Str) {
+            return self.function(true);
+        }
+        let library = self.string_text("");
+        let open = self.pos;
+        let functions: Vec<ExternFunction> = Vec::new();
+        self.expect(Tok::LBrace, "`{` and the functions of the library");
+        if self.failed {
+            return ItemKind::ExternBlock(new ExternBlock(library, functions));
+        }
+        while !self.at(Tok::RBrace) && !self.at(Tok::Eof) && !self.at_outer_item() {
+            let began = self.pos;
+            functions.push(self.extern_function());
+            if self.failed {
+                self.recover_item(began, true);
+                if self.pos == began && !self.at(Tok::RBrace) {
+                    self.advance();
+                }
+            }
+        }
+        self.close_block(open);
+        return ItemKind::ExternBlock(new ExternBlock(library, functions));
+    }
+
+    /// `fn name(int a, ...) -> int;`
+    fn extern_function() -> ExternFunction {
+        let start = self.here();
+        let attrs = self.attributes();
+        self.expect(Tok::Fn, "`fn` and a function of the library");
+        let name = self.ident("the name of the function");
+        let open = self.pos;
+        let params_start = self.here();
+        let params: Vec<Param> = Vec::new();
+        let variadic = false;
+        self.expect(Tok::LParen, "`(` and the parameters");
+        while !self.failed && !self.at_end_of(Tok::RParen) {
+            let at = self.here();
+            if self.at(Tok::Ellipsis) {
+                self.advance();
+                variadic = true;
+                self.eat(Tok::Comma);
+                break;
+            }
+            let borrow = self.at(Tok::Mut) &&
+                         (is_word(self.peek(1)) ||
+                          self.peek(1) == Tok::LParen ||
+                          self.peek(1) == Tok::LBracket);
+            if borrow {
+                self.advance();
+            }
+            let p = self.param(false);
+            p.borrow = borrow;
+            p.start = at;
+            if p.rest && !self.failed {
+                self.report(
+                    "a C function takes no `T... name`",
+                    p.start,
+                    p.end,
+                    "",
+                    "use bare `...` for C varargs; `T... name` is only for language rest parameters",
+                );
+            }
+            params.push(p);
+            if self.failed || !self.eat(Tok::Comma) {
+                break;
+            }
+        }
+        self.close(Tok::RParen, ")", open, "`,`");
+        let list = new ParamList(self.start_of(params_start), self.before(), params);
+        let returns = self.returns();
+        if self.at(Tok::LBrace) && !self.failed {
+            self.unexpected(
+                "`;`",
+                "a function of an `extern` block is only declared; the library defines it",
+            );
+        }
+        self.expect_semi("a function of an `extern` block");
+        return new ExternFunction(
+            self.id(),
+            self.start_of(start),
+            self.before(),
+            attrs,
+            name,
+            list,
+            variadic,
+            returns,
+        );
+    }
+
+    fn macro_decl(MacroKind kind) -> ItemKind {
+        self.advance();
+        let name = self.take_ident();
+        let type_params: Vec<TypeParam> = Vec::new();
+        let constraints: Vec<Constraint> = Vec::new();
+        let helpers: Vec<Ident> = Vec::new();
+        let is_attribute = match kind {
+            MacroKind::Attribute => true,
+            default => false,
+        };
+        if is_attribute {
+            type_params = self.type_param_list();
+        }
+        let params = self.param_list(false);
+        let returns = self.returns();
+        if is_attribute {
+            constraints = self.where_clause();
+        }
+        let is_derive = match kind {
+            MacroKind::Derive => true,
+            default => false,
+        };
+        if is_derive && self.at(Tok::Name) && self.token_text(self.pos) == "attrs" && !self.failed {
+            self.advance();
+            let open = self.pos;
+            self.expect(Tok::LParen, "`(` and the helper attributes");
+            while !self.failed && !self.at_end_of(Tok::RParen) {
+                helpers.push(self.ident("the name of a helper attribute"));
+                if !self.eat(Tok::Comma) {
+                    break;
+                }
+            }
+            self.close(Tok::RParen, ")", open, "`,`");
+        }
+        let body = self.body_block("macro", false);
+        return ItemKind::Macro(
+            new MacroDecl(kind, name, type_params, params, returns, constraints, helpers, body),
+        );
+    }
+}
+
+fn infix_kind(InfixOp op, Expr a, Expr b) -> ExprKind {
+    return match op {
+        InfixOp::Binary(o) => ExprKind::Binary(o, a, b),
+        InfixOp::Assign(o) => ExprKind::Assign(a, o, b),
+        InfixOp::Range(inclusive) => ExprKind::Range(a, b, inclusive),
+    };
+}
+
+fn assign_op(BinaryOp op, int width) -> Option<Infix> {
+    return Option::Some(new Infix(InfixOp::Assign(Option::Some(op)), P_ASSIGN, true, width));
+}
+
+fn is_decreases(Contract c) -> bool {
+    return match c.kind {
+        ContractKind::Decreases => true,
+        default => false,
+    };
+}
+
+fn is_effect(string s) -> bool {
+    return s == "read" ||
+           s == "write" ||
+           s == "net" ||
+           s == "env" ||
+           s == "exec" ||
+           s == "ffi" ||
+           s == "thread" ||
+           s == "suspend" ||
+           s == "mutate";
+}
+
+/// Whether a branch of the `if` ends in a value that needs using: one that is
+/// not itself an `if` without values or a `match`, which stand alone.
+fn has_value(Expr e) -> bool {
+    return match e.kind {
+        ExprKind::If(i) => block_value(i.then) ||
+                           match i.otherwise {
+            Option::Some(o) => has_value(o),
+            Option::None => false,
+        },
+        ExprKind::Block(b) => block_value(b),
+        ExprKind::Match(_, _) => false,
+        default => true,
+    };
+}
+
+fn block_value(Block b) -> bool {
+    return match b.tail {
+        Option::Some(e) => has_value(e),
+        Option::None => false,
+    };
+}
+
+/// Whether `e` does something, so that a `;` is all it lacks.
+fn has_effect(Expr e) -> bool {
+    return match e.kind {
+        ExprKind::Call(_, _) => true,
+        ExprKind::MacroCall(_, _) => true,
+        ExprKind::Assign(_, _, _) => true,
+        ExprKind::Adjust(_) => true,
+        ExprKind::Raise(_) => true,
+        ExprKind::Panic(_) => true,
+        ExprKind::Yield(_) => true,
+        ExprKind::YieldFrom(_) => true,
+        ExprKind::Resume(_, _) => true,
+        ExprKind::Try(_) => true,
+        default => false,
+    };
+}
