@@ -504,7 +504,7 @@ pub struct Generics {
     instances: Vec<InstanceDef>,
     index: InstanceIndex,
     /// Generic type constructors: enum/class/alias name → type param names.
-    pub generic_type_ctors: HashMap<String, Vec<String>>,
+    pub generic_type_ctors: crate::typechecking::stamped::Stamped<HashMap<String, Vec<String>>>,
     /// Nominal type ownership: enum/class/alias name → defining module path.
     pub nominal_type_modules: HashMap<String, String>,
     /// Generic function names (have at least one type param).
@@ -1005,7 +1005,7 @@ impl Generics {
                 self.typeclasses.insert(name.clone(), def.clone());
             }
         }
-        for (name, params) in &other.generic_type_ctors {
+        for (name, params) in other.generic_type_ctors.iter() {
             self.generic_type_ctors.entry(name.clone()).or_insert_with(|| params.clone());
         }
         for (name, module) in &other.nominal_type_modules {

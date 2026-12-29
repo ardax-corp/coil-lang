@@ -1,0 +1,56 @@
+// A generator a local holds is closed where the local's scope ends, at
+// every optimization level: its `defer`s and the `drop`s of what its frame
+// keeps run there, not after the last `resume` (#3756).
+// @output held\ngoing\nend of block\n-outer\ndefer\nafter block\nmoved\nend\n-outer\n
+use io::sync::println;
+
+class Loud {
+    pub name: string,
+}
+
+impl Loud {
+    pub fn drop() {
+        let _ = println("-" + self.name);
+    }
+}
+
+gen fn keeps(int n) {
+    let outer = new Loud("outer");
+    yield 1;
+    yield 2;
+    let _ = println(outer.name);
+}
+
+gen fn defers(int n) {
+    defer {
+        let _ = println("defer");
+    }
+    yield 1;
+    yield 2;
+}
+
+fn in_block() {
+    let x = keeps(1);
+    let _ = resume x;
+    let _ = println("held");
+    let _ = resume x;
+    let _ = println("going");
+    let _ = println("end of block");
+}
+
+fn with_defer() {
+    let x = defers(1);
+    let _ = resume x;
+}
+
+fn main() {
+    in_block();
+    with_defer();
+    let _ = println("after block");
+    let x = keeps(1);
+    let _ = resume x;
+    let y = x;
+    let _ = resume y;
+    let _ = println("moved");
+    let _ = println("end");
+}

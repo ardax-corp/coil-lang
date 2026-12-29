@@ -100,7 +100,7 @@ pub(super) fn rewrite(
     linear.retain(|&l, _| !(slots.local)(l));
     let mut locals = block_locals(checker, body, &mut e, kept, &linear);
     locals.retain(|&(_, l)| !(slots.local)(l));
-    for sl in stream_locals(body, &parents) {
+    for sl in closing_locals(body, &parents) {
         if !locals.contains(&sl) {
             locals.push(sl);
         }
@@ -461,17 +461,17 @@ fn block_locals(checker: &Checker, body: &HirBody, e: &mut Escape<'_, '_>, kept:
     out
 }
 
-/// `body` with a free at the end of each `Stream` local's scope
-/// ([`stream_locals`]), when it has one: what a body the early-free
-/// rewrite does not run on still gets, so a stream closes at the same
+/// `body` with a free at the end of each stream or generator local's scope
+/// ([`closing_locals`]), when it has one: what a body the early-free
+/// rewrite does not run on still gets, so each closes at the same
 /// point at every optimization level.
-pub(super) fn keep_streams(body: &HirBody) -> Option<HirBody> {
+pub(super) fn keep_closing(body: &HirBody) -> Option<HirBody> {
     if body.is_coro {
         return None;
     }
     let live = crate::hir::inline::without_orphans(body, body.root?);
     let body = live.as_ref().unwrap_or(body);
-    let locals = stream_locals(body, &parents(body));
+    let locals = closing_locals(body, &parents(body));
     if locals.is_empty() {
         return None;
     }
@@ -482,13 +482,23 @@ pub(super) fn keep_streams(body: &HirBody) -> Option<HirBody> {
     Some(out)
 }
 
-/// The `Stream` locals of each block, freed at its end: a stream counts as
-/// any object, and its last owner going closes its descriptor. The free at
-/// the end of its scope keeps it open until then, as a `drop` class's
-/// object (the runtime frees no stream there; under counts the decrement
-/// after it closes the stream). A stream handed on is not closed there:
-/// another owner keeps it.
-fn stream_locals(body: &HirBody, parents: &HashMap<HirId, HirId>) -> Vec<(HirId, LocalId)> {
+/// Whether a value's last owner going runs something: a `Stream` closes its
+/// descriptor, and a suspended generator runs its `defer`s and lets go of
+/// what its frame holds, which may have a `drop`.
+fn closes(t: &Ty) -> bool {
+    match t {
+        Ty::Con(n) => n == "Stream",
+        Ty::App(head, _) => matches!(head.as_ref(), Ty::Con(n) if n == "coroutine"),
+        _ => false,
+    }
+}
+
+/// The locals of each block that hold a stream or a generator ([`closes`]),
+/// freed at its end. Both count as any object. The free at the end of the
+/// scope keeps them open until then, as a `drop` class's object (the runtime
+/// frees neither there; under counts the decrement after it closes them).
+/// One handed on is not closed there: another owner keeps it.
+fn closing_locals(body: &HirBody, parents: &HashMap<HirId, HirId>) -> Vec<(HirId, LocalId)> {
     let mut out = Vec::new();
     for (i, x) in body.exprs.iter().enumerate() {
         let HirKind::Let { local, .. } = x.kind else { continue };
@@ -496,7 +506,7 @@ fn stream_locals(body: &HirBody, parents: &HashMap<HirId, HirId>) -> Vec<(HirId,
         if !matches!(l.kind, LocalKind::Let) || l.captured || l.name == "_" {
             continue;
         }
-        if !matches!(l.ty.as_ref().map(ty::strip_readonly), Some(Ty::Con(n)) if n == "Stream") {
+        if !l.ty.as_ref().map(ty::strip_readonly).is_some_and(closes) {
             continue;
         }
         let decl = HirId(i as u32);

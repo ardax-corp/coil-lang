@@ -190,14 +190,27 @@ fn to_bytes(pipeline: &mut Pipeline, program: &common::ArchivedProgram) -> Vec<u
 struct BuildCache {
     dir: std::path::PathBuf,
     key: String,
+    /// How many entries `dir` keeps.
+    keep: usize,
+    /// Before the compile read anything.
+    start: std::time::SystemTime,
 }
 
 impl BuildCache {
     /// The entry for compiling `filename` with `options` (see
     /// [`cache_options`]), or `None` when the cache is off.
     fn new(options: Option<&str>, filename: &str) -> Option<Self> {
-        let options = options?;
-        Some(Self { dir: build_cache::dir()?, key: build_cache::key(Path::new(filename), options)? })
+        Self::in_dir(build_cache::dir()?, build_cache::MAX_ENTRIES, options?, filename)
+    }
+
+    /// The entry for packaging `filename` (`package_app::Cache`).
+    fn of_package(options: &str, filename: &str) -> Option<Self> {
+        Self::in_dir(build_cache::package_dir()?, build_cache::PACKAGES_KEPT, options, filename)
+    }
+
+    fn in_dir(dir: std::path::PathBuf, keep: usize, options: &str, filename: &str) -> Option<Self> {
+        let start = std::time::SystemTime::now();
+        Some(Self { dir, key: build_cache::key(Path::new(filename), options)?, keep, start })
     }
 
     fn load(&self) -> Option<build_cache::Hit> {
@@ -214,8 +227,11 @@ impl BuildCache {
         let roots: Vec<std::path::PathBuf> =
             pipeline.module_roots().iter().map(|r| pipeline.project_root().join(r)).collect();
         let inputs = build_cache::inputs(Path::new(filename), pipeline.discovered_files(), &roots);
+        if build_cache::changed_since(&inputs, self.start) {
+            return;
+        }
         // A cache that cannot be written only costs the next compile.
-        let _ = build_cache::store(&self.dir, &self.key, &inputs, &report, archive);
+        let _ = build_cache::store(&self.dir, &self.key, &inputs, &report, archive, self.keep);
     }
 }
 
@@ -817,6 +833,7 @@ fn main() {
                         &natives,
                         check_native,
                         &link,
+                        package_app::Cache::new(cache_options.as_deref(), &filename, &output, &link),
                     );
                     print_opt_stats(cli.opt_stats, cli.opt_stats_json);
                 }

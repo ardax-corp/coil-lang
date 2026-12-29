@@ -2762,8 +2762,9 @@ impl Compiler {
         }
         // A body kept for splicing is the one before its frees.
         let frees = passes.frees() && self.opt_options.early_free && quiet && !self.hir_kept_splice_off.get();
-        // A stream closes at the end of its local's scope at every level.
-        let streams = if frees { None } else { crate::hir::effects::ProgramEffects::keep_streams(body.as_ref().unwrap_or(hir)) };
+        // A stream or a generator closes at the end of its local's scope at
+        // every level.
+        let closing = if frees { None } else { crate::hir::effects::ProgramEffects::keep_closing(body.as_ref().unwrap_or(hir)) };
         let regions = crate::hir::effects::ProgramEffects::has_region(body.as_ref().unwrap_or(hir));
         // A call of a heavy region clone: maybe a region opens around it.
         let auto = quiet
@@ -2772,7 +2773,7 @@ impl Compiler {
             && !self.region_heavy.is_empty()
             && self.auto_regions()
             && base.plan.calls.values().chain(resolved.iter().flat_map(|r| r.plan.calls.values())).any(|c| self.region_heavy.contains(&c.key));
-        if body.is_none() && !frees && streams.is_none() && !regions && !auto {
+        if body.is_none() && !frees && closing.is_none() && !regions && !auto {
             return Ok(None);
         }
         let fail = |reason, freed: bool| HirRewriteFail { reason, inlined: !spliced.is_empty(), freed };
@@ -2838,7 +2839,7 @@ impl Compiler {
             };
             self.program_effects.early_frees(&self.checker, &module_path, module, at, &host, &slots)
         } else {
-            streams
+            closing
         };
         // The objects an arena region makes (memory strategy step 4c): a
         // flag on each, which the plan does not read.
