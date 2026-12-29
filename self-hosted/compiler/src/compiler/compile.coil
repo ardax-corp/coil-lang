@@ -1,0 +1,170 @@
+// The whole way: source text to MIR.
+use compiler::build::build;
+use compiler::check::check;
+use compiler::hir::Body;
+use compiler::lower::lower;
+use compiler::print::body_text;
+use mir::func::Func;
+use mir::text::func_text;
+use syntax::diagnostic::Diagnostic;
+use syntax::diagnostic::Severity;
+use syntax::parser::parse;
+use text::Joined;
+use compiler::hir::Kind;
+
+class Program {
+    pub functions: Vec<Compiled>,
+    /// The kinds of the declarations that were left out.
+    pub skipped: Vec<string>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl Program {
+    /// Each function's typed tree and MIR, or why it has none.
+    pub fn report() -> string {
+        let names = self.names();
+        let out: Vec<string> = [];
+        for f in self.functions {
+            out.push(
+                match f.code {
+                    Result::Ok(c) => body_text(c.hir, names) + func_text(c.mir) + "\n",
+                    Result::Err(why) => "// " + f.name + ": not yet: " + why + "\n",
+                },
+            );
+        }
+        for what in self.skipped {
+            out.push("// not yet: " + what + "\n");
+        }
+        return out.join("");
+    }
+
+    pub fn names() -> Vec<string> {
+        let out: Vec<string> = [];
+        for f in self.functions {
+            out.push(f.name);
+        }
+        return out;
+    }
+}
+
+class Compiled {
+    pub name: string,
+    /// The function, or why the compiler does not take it yet.
+    pub code: Result<Code, string>,
+}
+
+class Code {
+    pub hir: Body,
+    pub mir: Func,
+}
+
+/// Compiles the functions of `source`, the program's file number `file`. A
+/// call's target is the called function's place in `functions`. A program with
+/// an error has no functions.
+fn compile(string source, int file) -> Program {
+    let parsed = parse(source);
+    if has_error(parsed.diagnostics) {
+        return new Program(Vec::new(), Vec::new(), parsed.diagnostics);
+    }
+    let checked = check(parsed.tree, parsed.next_id);
+    let found = parsed.diagnostics;
+    for d in checked.diagnostics {
+        found.push(d);
+    }
+    if has_error(found) {
+        return new Program(Vec::new(), checked.skipped, found);
+    }
+    let names: Vec<string> = [];
+    let labels: Vec<int> = [];
+    for f in checked.functions {
+        labels.push(names.len());
+        names.push(f.name);
+    }
+    let bodies: Vec<Option<Body>> = [];
+    let i = 0;
+    while i < names.len() {
+        bodies
+            .push(
+                if checked.refusals[i].is_some() {
+                    Option::None
+                } else {
+                    Option::Some(build(checked, i))
+                },
+            );
+        i += 1;
+    }
+    let reach = reaches(bodies);
+    let out: Vec<Compiled> = [];
+    i = 0;
+    while i < names.len() {
+        out.push(
+            new Compiled(
+                names[i],
+                match bodies[i] {
+                    Option::Some(b) => Result::Ok(
+                        new Code(b, lower(b, labels, column(reach, i), file)),
+                    ),
+                    Option::None => Result::Err(checked.refusals[i].unwrap_or("")),
+                },
+            ),
+        );
+        i += 1;
+    }
+    return new Program(out, checked.skipped, found);
+}
+
+fn has_error(Vec<Diagnostic> list) -> bool {
+    for d in list {
+        if let Severity::Error = d.severity {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// For each function the ones its body, and the bodies of those, call.
+fn reaches(Vec<Option<Body>> bodies) -> Vec<Vec<bool>> {
+    let calls: Vec<Vec<int>> = [];
+    for b in bodies {
+        let out: Vec<int> = [];
+        if let Option::Some(body) = b {
+            for n in body.exprs {
+                if let Kind::Call(f, _) = n.kind {
+                    out.push(f);
+                }
+            }
+        }
+        calls.push(out);
+    }
+    let all: Vec<Vec<bool>> = [];
+    let i = 0;
+    while i < bodies.len() {
+        let seen: Vec<bool> = [];
+        for b in bodies {
+            seen.push(false);
+        }
+        let work: Vec<int> = calls[i];
+        while work.len() > 0 {
+            let f = work[work.len() - 1];
+            work.pop();
+            if seen[f] {
+                continue;
+            }
+            seen[f] = true;
+            for g in calls[f] {
+                work.push(g);
+            }
+        }
+        all.push(seen);
+        i += 1;
+    }
+    return all;
+}
+
+fn column(Vec<Vec<bool>> rows, int at) -> Vec<bool> {
+    let out: Vec<bool> = [];
+    for r in rows {
+        out.push(r[at]);
+    }
+    return out;
+}

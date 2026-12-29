@@ -1,0 +1,245 @@
+// Building a function in SSA form: a local is written and read by number, and
+// the phis where its writes meet are made here (Braun et al., "Simple and
+// Efficient Construction of Static Single Assignment Form").
+use collections::map::HashMap;
+use mir::func::Block;
+use mir::func::Func;
+use mir::inst::BinOp;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+
+/// A phi of a block whose predecessors are not all known yet.
+class Open {
+    pub block: int,
+    pub local: int,
+    pub phi: int,
+}
+
+class Ssa {
+    pub func: Func,
+    pub current: int,
+    /// The value of each local at the end of each block.
+    pub defs: HashMap<int, int>,
+    pub preds: Vec<Vec<int>>,
+    pub sealed: Vec<bool>,
+    pub open: Vec<Open>,
+    /// What each value was replaced by; itself for most.
+    pub same_as: Vec<int>,
+}
+
+/// More locals than a function has.
+const LOCALS: int = 1048576;
+
+impl Ssa {
+    /// A function with one empty block, the current one.
+    pub static fn begin(string name) -> Ssa {
+        let s = new Ssa(
+            Func::named(name),
+            0,
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        s.block();
+        s.sealed[0] = true;
+        return s;
+    }
+
+    pub fn value(Ty ty) -> int {
+        self.same_as.push(self.same_as.len());
+        return self.func.value(ty);
+    }
+
+    pub fn param(Ty ty) -> int {
+        let v = self.value(ty);
+        self.func.params.push(v);
+        return v;
+    }
+
+    /// A new block. `seal` it once nothing else will jump to it.
+    pub fn block() -> int {
+        let id = self.func.blocks.len();
+        self.func.blocks.push(new Block(id, Vec::new(), Option::None));
+        self.preds.push(Vec::new());
+        self.sealed.push(false);
+        return id;
+    }
+
+    pub fn emit(Ty ty, Op op) -> int {
+        let v = self.value(ty);
+        self.func.blocks[self.current].insts.push(new Inst(v, op));
+        return v;
+    }
+
+    pub fn int(int n) -> int {
+        return self.emit(Ty::I64, Op::Const { value: Const::I64(n) });
+    }
+
+    pub fn bin(BinOp op, Ty ty, int a, int b) -> int {
+        return self.emit(ty, Op::Bin { op: op, ty: ty, lhs: a, rhs: b });
+    }
+
+    pub fn cmp(CmpOp op, Ty ty, int a, int b) -> int {
+        return self.emit(Ty::Bool, Op::Cmp { op: op, ty: ty, lhs: a, rhs: b });
+    }
+
+    pub fn jump(int to) {
+        self.edge(to);
+        self.end(Term::Jump(to));
+    }
+
+    pub fn branch(int cond, int taken, int not_taken) {
+        self.edge(taken);
+        self.edge(not_taken);
+        self.end(Term::Br { cond: cond, taken: taken, not_taken: not_taken });
+    }
+
+    pub fn end(Term t) {
+        self.func.blocks[self.current].term = Option::Some(t);
+    }
+
+    fn edge(int to) {
+        self.preds[to].push(self.current);
+    }
+
+    // ----------------------------------------------------------------- locals
+
+    pub fn write(int local, int v) {
+        self.defs.insert(self.current * LOCALS + local, v);
+    }
+
+    pub fn read(int local, Ty ty) -> int {
+        return self.read_in(self.current, local, ty);
+    }
+
+    fn read_in(int block, int local, Ty ty) -> int {
+        let key = block * LOCALS + local;
+        if let Option::Some(v) = self.defs.get(key) {
+            return self.actual(v);
+        }
+        if self.sealed[block] && self.preds[block].len() == 1 {
+            let v = self.read_in(self.preds[block][0], local, ty);
+            self.defs.insert(key, v);
+            return v;
+        }
+        let phi = self.value(ty);
+        self.defs.insert(key, phi);
+        if !self.sealed[block] {
+            self.open.push(new Open(block, local, phi));
+            self.put_phi(block, phi, ty, Vec::new());
+            return phi;
+        }
+        self.put_phi(block, phi, ty, Vec::new());
+        self.fill(block, local, phi);
+        return self.actual(phi);
+    }
+
+    /// A phi of values the caller has at hand.
+    pub fn phi(Ty ty, Vec<PhiArg> args) -> int {
+        let v = self.value(ty);
+        self.put_phi(self.current, v, ty, args);
+        return v;
+    }
+
+    fn put_phi(int block, int v, Ty ty, Vec<PhiArg> args) {
+        let insts: Vec<Inst> = [];
+        let placed = false;
+        for i in self.func.blocks[block].insts {
+            if !placed && !is_phi(i.op) {
+                insts.push(new Inst(v, Op::Phi { ty: ty, args: args }));
+                placed = true;
+            }
+            insts.push(i);
+        }
+        if !placed {
+            insts.push(new Inst(v, Op::Phi { ty: ty, args: args }));
+        }
+        self.func.blocks[block].insts = insts;
+    }
+
+    /// Nothing else jumps to `block`.
+    pub fn seal(int block) {
+        if self.sealed[block] {
+            return;
+        }
+        self.sealed[block] = true;
+        let rest: Vec<Open> = [];
+        let mine: Vec<Open> = [];
+        for o in self.open {
+            if o.block == block {
+                mine.push(o);
+            } else {
+                rest.push(o);
+            }
+        }
+        self.open = rest;
+        for o in mine {
+            self.fill(block, o.local, o.phi);
+        }
+    }
+
+    /// Gives the phi its arguments, and drops it when they are one value.
+    fn fill(int block, int local, int phi) {
+        let ty = self.func.ty(phi);
+        let args: Vec<PhiArg> = [];
+        for p in self.preds[block] {
+            args.push(new PhiArg(p, self.read_in(p, local, ty)));
+        }
+        let at = 0;
+        for i in self.func.blocks[block].insts {
+            if i.dest == phi {
+                break;
+            }
+            at += 1;
+        }
+        self.func.blocks[block].insts[at] = new Inst(phi, Op::Phi { ty: ty, args: args });
+        if let Option::Some(v) = self.only(phi, args) {
+            self.same_as[phi] = v;
+        }
+    }
+
+    /// The one value the arguments of `phi` have beside `phi` itself.
+    fn only(int phi, Vec<PhiArg> args) -> Option<int> {
+        let found = -1;
+        for a in args {
+            let v = self.actual(a.value);
+            if v == phi || v == found {
+                continue;
+            }
+            if found >= 0 {
+                return Option::None;
+            }
+            found = v;
+        }
+        return if found >= 0 {
+            Option::Some(found)
+        } else {
+            Option::None
+        };
+    }
+
+    pub fn actual(int v) -> int {
+        while self.same_as[v] != v {
+            v = self.same_as[v];
+        }
+        return v;
+    }
+
+    pub fn ty(int v) -> Ty {
+        return self.func.ty(self.actual(v));
+    }
+}
+
+fn is_phi(Op op) -> bool {
+    return match op {
+        Op::Phi { ty: _, args: _ } => true,
+        default => false,
+    };
+}

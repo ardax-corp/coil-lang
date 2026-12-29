@@ -1,0 +1,381 @@
+// The end of lowering: copies and phis of one value go, jumps through empty
+// blocks go straight on, and blocks and values are numbered in the order the
+// text has them.
+use collections::sort_by;
+use compiler::ssa::Ssa;
+use mir::func::Block;
+use mir::func::Func;
+use mir::func::LocOf;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::defines;
+
+fn tidy(Ssa s) -> Func {
+    let i = 0;
+    while i < s.func.blocks.len() {
+        s.seal(i);
+        i += 1;
+    }
+    merge_phis(s);
+    let blocks: Vec<Block> = [];
+    for b in s.func.blocks {
+        let insts: Vec<Inst> = [];
+        for x in b.insts {
+            if s.same_as[x.dest] == x.dest {
+                insts.push(new Inst(x.dest, renamed(x.op, s.same_as)));
+            }
+        }
+        let term = match b.term {
+            Option::Some(t) => t,
+            Option::None => Term::Unreachable,
+        };
+        blocks.push(new Block(b.id, insts, Option::Some(renamed_term(term, s.same_as))));
+    }
+    thread_jumps(blocks);
+    s.func.blocks = blocks;
+    return numbered(s.func);
+}
+
+/// A phi whose arguments turned out to be one value is that value.
+fn merge_phis(Ssa s) {
+    let again = true;
+    while again {
+        again = false;
+        for b in s.func.blocks {
+            for x in b.insts {
+                if s.same_as[x.dest] != x.dest {
+                    continue;
+                }
+                if let Op::Phi { ty: _, args } = x.op {
+                    let found = -1;
+                    let one = true;
+                    for a in args {
+                        let v = s.actual(a.value);
+                        if v == x.dest || v == found {
+                            continue;
+                        }
+                        one = one && found < 0;
+                        found = v;
+                    }
+                    if one && found >= 0 {
+                        s.same_as[x.dest] = found;
+                        again = true;
+                    }
+                }
+            }
+        }
+    }
+    let v = 0;
+    while v < s.same_as.len() {
+        s.same_as[v] = s.actual(v);
+        v += 1;
+    }
+}
+
+/// `op` with each value it reads replaced by `to` of it. Only the operations
+/// `compiler::lower` makes.
+fn renamed(Op op, Vec<int> to) -> Op {
+    return match op {
+        Op::Const { value } => Op::Const { value: value },
+        Op::Bin {
+            op: o,
+            ty,
+            lhs,
+            rhs,
+        } => Op::Bin { op: o, ty: ty, lhs: to[lhs], rhs: to[rhs] },
+        Op::Cmp {
+            op: o,
+            ty,
+            lhs,
+            rhs,
+        } => Op::Cmp { op: o, ty: ty, lhs: to[lhs], rhs: to[rhs] },
+        Op::Unary { op: o, src } => Op::Unary { op: o, src: to[src] },
+        Op::Cast { kind, to: ty, src } => Op::Cast { kind: kind, to: ty, src: to[src] },
+        Op::Phi { ty, args } => {
+            let out: Vec<PhiArg> = [];
+            for a in args {
+                out.push(new PhiArg(a.block, to[a.value]));
+            }
+            Op::Phi { ty: ty, args: out }
+        },
+        Op::Call { hi, more, target, args } => Op::Call {
+            hi: hi,
+            more: more,
+            target: target,
+            args: each(args, to),
+        },
+        default => panic "an operation lowering does not make",
+    };
+}
+
+fn each(Vec<int> list, Vec<int> to) -> Vec<int> {
+    let out: Vec<int> = [];
+    for v in list {
+        out.push(to[v]);
+    }
+    return out;
+}
+
+fn renamed_term(Term t, Vec<int> to) -> Term {
+    return match t {
+        Term::Br { cond, taken, not_taken } => Term::Br {
+            cond: to[cond],
+            taken: taken,
+            not_taken: not_taken,
+        },
+        Term::Return { lo, hi, more } => Term::Return {
+            lo: match lo {
+                Option::Some(v) => Option::Some(to[v]),
+                Option::None => Option::None,
+            },
+            hi: hi,
+            more: more,
+        },
+        default => t,
+    };
+}
+
+/// A jump to a block that only jumps on goes to the end of the chain, unless
+/// a phi there needs the edge.
+fn thread_jumps(Vec<Block> blocks) {
+    let again = true;
+    while again {
+        again = false;
+        let b = 1;
+        while b < blocks.len() {
+            let to = only_jump(blocks[b]);
+            if to >= 0 && to != b {
+                again = skip(blocks, b, to) || again;
+            }
+            b += 1;
+        }
+    }
+}
+
+/// Where a block without instructions jumps, or -1.
+fn only_jump(Block b) -> int {
+    if b.insts.len() > 0 {
+        return -1;
+    }
+    return match b.term {
+        Option::Some(t) => match t {
+            Term::Jump(to) => to,
+            default => -1,
+        },
+        Option::None => -1,
+    };
+}
+
+fn targets(Block b) -> Vec<int> {
+    return match b.term {
+        Option::Some(t) => t.successors(),
+        Option::None => Vec::new(),
+    };
+}
+
+/// Points the edges into `b` at `to`, where `b` jumps.
+fn skip(Vec<Block> blocks, int b, int to) -> bool {
+    let changed = false;
+    let left = false;
+    let p = 0;
+    let phis = has_phi(blocks[to]);
+    while p < blocks.len() {
+        let out = targets(blocks[p]);
+        if holds(out, b) {
+            // Two edges into `to`, or a branch into a phi, keep the block.
+            if holds(out, to) || out.len() > 1 && phis {
+                left = true;
+            } else {
+                blocks[p].term = Option::Some(
+                    retargeted(blocks[p].term.unwrap_or(Term::Unreachable), b, to),
+                );
+                add_edge(blocks, to, b, p);
+                changed = true;
+            }
+        }
+        p += 1;
+    }
+    if !left {
+        drop_edge(blocks, to, b);
+        blocks[b].term = Option::Some(Term::Unreachable);
+    }
+    return changed;
+}
+
+fn holds(Vec<int> list, int x) -> bool {
+    for y in list {
+        if x == y {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn has_phi(Block b) -> bool {
+    if b.insts.len() == 0 {
+        return false;
+    }
+    return match b.insts[0].op {
+        Op::Phi { ty: _, args: _ } => true,
+        default => false,
+    };
+}
+
+fn retargeted(Term t, int from, int to) -> Term {
+    return match t {
+        Term::Jump(b) => Term::Jump(
+            if b == from {
+                to
+            } else {
+                b
+            },
+        ),
+        Term::Br { cond, taken, not_taken } => Term::Br {
+            cond: cond,
+            taken: if taken == from {
+                to
+            } else {
+                taken
+            },
+            not_taken: if not_taken == from {
+                to
+            } else {
+                not_taken
+            },
+        },
+        default => t,
+    };
+}
+
+/// The phis of `at` take from `p` what they took from `b`.
+fn add_edge(Vec<Block> blocks, int at, int b, int p) {
+    let i = 0;
+    while i < blocks[at].insts.len() {
+        let x = blocks[at].insts[i];
+        if let Op::Phi { ty, args } = x.op {
+            for a in args {
+                if a.block == b {
+                    args.push(new PhiArg(p, a.value));
+                    break;
+                }
+            }
+            blocks[at].insts[i] = new Inst(x.dest, Op::Phi { ty: ty, args: args });
+        }
+        i += 1;
+    }
+}
+
+fn drop_edge(Vec<Block> blocks, int at, int b) {
+    let i = 0;
+    while i < blocks[at].insts.len() {
+        let x = blocks[at].insts[i];
+        if let Op::Phi { ty, args } = x.op {
+            let kept: Vec<PhiArg> = [];
+            for a in args {
+                if a.block != b {
+                    kept.push(a);
+                }
+            }
+            blocks[at].insts[i] = new Inst(x.dest, Op::Phi { ty: ty, args: kept });
+        }
+        i += 1;
+    }
+}
+
+/// `f` without the blocks nothing reaches, its blocks and values numbered from
+/// 0 in order.
+fn numbered(Func f) -> Func {
+    let order: Vec<int> = [];
+    let block_of: Vec<int> = [];
+    for b in f.blocks {
+        block_of.push(-1);
+    }
+    // Depth first, the first successor right after its block where it can be.
+    let work: Vec<int> = [0];
+    while work.len() > 0 {
+        let b = work[work.len() - 1];
+        work.pop();
+        if block_of[b] >= 0 {
+            continue;
+        }
+        block_of[b] = 0;
+        for t in targets(f.blocks[b]) {
+            work.push(t);
+        }
+    }
+    let i = 0;
+    while i < f.blocks.len() {
+        if block_of[i] >= 0 {
+            block_of[i] = order.len();
+            order.push(i);
+        }
+        i += 1;
+    }
+    let to: Vec<int> = [];
+    for t in f.types {
+        to.push(-1);
+    }
+    let types: Vec<mir::inst::Ty> = [];
+    for p in f.params {
+        to[p] = types.len();
+        types.push(f.types[p]);
+    }
+    for b in order {
+        for x in f.blocks[b].insts {
+            for v in defines(x) {
+                to[v] = types.len();
+                types.push(f.types[v]);
+            }
+        }
+    }
+    let blocks: Vec<Block> = [];
+    for b in order {
+        let insts: Vec<Inst> = [];
+        for x in f.blocks[b].insts {
+            insts.push(new Inst(to[x.dest], placed(renamed(x.op, to), block_of)));
+        }
+        let term = renamed_term(f.blocks[b].term.unwrap_or(Term::Unreachable), to);
+        blocks.push(new Block(blocks.len(), insts, Option::Some(placed_term(term, block_of))));
+    }
+    let locs: Vec<LocOf> = [];
+    for l in f.value_locs {
+        if to[l.key] >= 0 {
+            locs.push(new LocOf(to[l.key], l.loc));
+        }
+    }
+    locs = sort_by(locs, fn (LocOf l) => l.key);
+    f.value_locs = locs;
+    f.params = each(f.params, to);
+    f.types = types;
+    f.blocks = blocks;
+    return f;
+}
+
+/// The phi arguments of edges that are left, by their blocks' new numbers.
+fn placed(Op op, Vec<int> block_of) -> Op {
+    if let Op::Phi { ty, args } = op {
+        let out: Vec<PhiArg> = [];
+        for a in args {
+            if block_of[a.block] >= 0 {
+                out.push(new PhiArg(block_of[a.block], a.value));
+            }
+        }
+        out = sort_by(out, fn (PhiArg a) => a.block);
+        return Op::Phi { ty: ty, args: out };
+    }
+    return op;
+}
+
+fn placed_term(Term t, Vec<int> block_of) -> Term {
+    return match t {
+        Term::Jump(b) => Term::Jump(block_of[b]),
+        Term::Br { cond, taken, not_taken } => Term::Br {
+            cond: cond,
+            taken: block_of[taken],
+            not_taken: block_of[not_taken],
+        },
+        default => t,
+    };
+}
