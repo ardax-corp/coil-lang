@@ -684,6 +684,10 @@ fn main() {
         }
         exit(target::cmd_targets(*json, *build_id));
     }
+    if matches!(cli.command, Command::BuiltinDocs) {
+        println!("{}", compiler::builtin_docs::to_json());
+        exit(0);
+    }
     if let Command::Completions { shell, spec } = &cli.command {
         exit(completions::cmd_completions(*shell, spec.as_deref()));
     }
@@ -851,6 +855,7 @@ fn main() {
                 | Command::Wire
                 | Command::Version
                 | Command::Targets { .. }
+                | Command::BuiltinDocs
                 | Command::Completions { .. } => {
                     unreachable!()
                 }

@@ -82,6 +82,8 @@ pub(crate) enum Command {
         shell: Shell,
         spec: Option<String>,
     },
+    /// Print the builtin modules, primitive types and keywords with their docs.
+    BuiltinDocs,
     /// List the targets `coil package --target` builds for and their kits.
     Targets {
         json: bool,
@@ -471,6 +473,10 @@ enum RawCommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
+    /// Print the documented sources of the builtin modules, primitive types
+    /// and keywords as JSON (what `coil doc --builtins` documents)
+    #[command(name = "builtin-docs", hide = true)]
+    BuiltinDocs,
     /// Build the recipes of a wire.toml with wire, the build tool (runs
     /// `wire` from beside coil, $COIL_HOME/bin or PATH)
     #[command(disable_help_flag = true)]
@@ -701,6 +707,16 @@ impl RawCli {
             }
             Some(RawCommand::Targets { json, build_id, write_runtime }) => cli_from(
                 Command::Targets { json, build_id, write_runtime },
+                LogFlags::default(),
+                false,
+                BuildProfile::Dev,
+                OptLevelFlags::default(),
+                CompileProfileFlags::default(),
+                HostGrantFlags::default(),
+                Vec::new(),
+            ),
+            Some(RawCommand::BuiltinDocs) => cli_from(
+                Command::BuiltinDocs,
                 LogFlags::default(),
                 false,
                 BuildProfile::Dev,
