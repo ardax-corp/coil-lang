@@ -1,0 +1,245 @@
+// Two names of one class instance whose fields cross calls as words
+// (#3741): a result a call hands back is its argument under another name,
+// a copy a write separates; a `mut` borrow carried over a loop or a branch
+// is the same object, whose writes both names see.
+use tests::assert;
+
+class S {
+    pub b: string,
+    pub a: Vec<int>,
+    pub n: int,
+}
+
+class H {
+    pub s: S,
+    pub i: int,
+}
+
+fn fresh() -> S {
+    return new S("x", [1], 0);
+}
+
+fn pick(S s, S t, bool b) -> S {
+    if b {
+        return s;
+    }
+    return t;
+}
+
+fn wrap(S s) -> H {
+    return new H(s, 0);
+}
+
+fn inner(H h) -> S {
+    return h.s;
+}
+
+fn some(S s) -> Option<S> {
+    return Some(s);
+}
+
+fn pair(S s) -> (S, int) {
+    return (s, 1);
+}
+
+fn both(S p, S q) {
+    p.n += 1;
+    q.a.push(p.n);
+}
+
+fn peek(S p, S q) -> int {
+    q.a.push(7);
+    return p.a.len();
+}
+
+fn step(S s, int k) -> S {
+    s.a.push(k);
+    return s;
+}
+
+fn twice(S s) -> S {
+    let r = H::same(s);
+    r.a.push(5);
+    return r;
+}
+
+impl H {
+    pub static fn same(S s) -> S {
+        return s;
+    }
+}
+
+test("same") {
+    let s = new S("x", [1], 0);
+    let r = H::same(s);
+    r.a.push(2);
+    r.n = 4;
+    assert!(s.a.len() == 1 && s.n == 0 && r.a.len() == 2);
+    s.a.push(3);
+    assert!(r.a[1] == 2);
+}
+
+test("same, source written first") {
+    let s = new S("x", [1], 0);
+    let r = H::same(s);
+    s.a.push(2);
+    assert!(r.a.len() == 1);
+    r.a.push(5);
+    r.a.push(6);
+    assert!(s.a.len() == 2 && r.a.len() == 3);
+}
+
+test("pick") {
+    let s = new S("x", [1], 0);
+    let t = new S("x", [1], 0);
+    let r = pick(s, t, s.n == 0);
+    r.a.push(2);
+    assert!(s.a.len() == 1 && t.a.len() == 1 && r.a.len() == 2);
+}
+
+test("wrap") {
+    let s = new S("x", [1], 0);
+    let h = wrap(s);
+    h.s.a.push(2);
+    assert!(s.a.len() == 1 && h.s.a.len() == 2);
+}
+
+test("wrap source") {
+    let s = new S("x", [1], 0);
+    let h = wrap(s);
+    s.a.push(2);
+    assert!(s.a.len() == 2 && h.s.a.len() == 1);
+}
+
+test("wrap local") {
+    let s = new S("x", [1], 0);
+    let h = new H(s, 0);
+    h.s.a.push(2);
+    s.a.push(3);
+    s.a.push(3);
+    assert!(s.a.len() == 3 && h.s.a.len() == 2);
+}
+
+test("inner") {
+    let h = wrap(new S("x", [1], 0));
+    let r = inner(h);
+    r.a.push(2);
+    assert!(h.s.a.len() == 1 && r.a.len() == 2);
+}
+
+test("inner written holder") {
+    let h = wrap(new S("x", [1], 0));
+    let r = inner(h);
+    h.s.a.push(2);
+    assert!(h.s.a.len() == 2 && r.a.len() == 1);
+}
+
+test("inner local") {
+    let h = new H(new S("x", [1], 0), 1);
+    let r = h.s;
+    r.a.push(2);
+    assert!(h.s.a.len() == 1 && r.a.len() == 2);
+}
+
+test("copied holder") {
+    let h = wrap(new S("x", [1], 0));
+    let g = h;
+    g.s.a.push(2);
+    assert!(h.s.a.len() == 1 && g.s.a.len() == 2);
+    h.s.a.push(1);
+    h.s.a.push(1);
+    assert!(g.s.a.len() == 2);
+}
+
+test("option") {
+    let s = new S("x", [1], 0);
+    match some(s) {
+        Some(r) => {
+            r.a.push(2);
+            assert!(r.a.len() == 2);
+        },
+        None => {},
+    }
+    assert!(s.a.len() == 1);
+}
+
+test("tuple") {
+    let s = new S("x", [1], 0);
+    let (r, _) = pair(s);
+    r.a.push(2);
+    assert!(s.a.len() == 1 && r.a.len() == 2);
+}
+
+test("twice") {
+    let s = new S("x", [1], 0);
+    let r = twice(s);
+    assert!(s.a.len() == 1 && r.a.len() == 2);
+}
+
+test("one object, two borrows") {
+    let s = new S("x", [1], 0);
+    both(s, s);
+    assert!(s.n == 1 && s.a.len() == 2 && s.a[1] == 1);
+}
+
+test("read and borrowed") {
+    let s = new S("x", [1], 0);
+    let n = peek(s, s);
+    assert!(n == 1 && s.a.len() == 2);
+}
+
+test("step") {
+    let s = new S("x", [1], 0);
+    let r = step(s, 4);
+    assert!(r.a.len() == 2);
+}
+
+test("borrow over a loop") {
+    let r = new S("x", [1], 0);
+    let w = mut r;
+    let i = 0;
+    while i < 2 {
+        r.a.push(i);
+        w.a.push(i);
+        i += 1;
+    }
+    w.n += 1;
+    assert!(r.n == 1 && r.a.len() == 5 && w.a.len() == 5);
+}
+
+test("borrow over a branch") {
+    let r = new S("x", [1], 0);
+    let o = new S("x", [1], 0);
+    let w = mut r;
+    if r.n == 0 {
+        w.n = 5;
+    } else {
+        o.n = 3;
+    }
+    let i = 0;
+    while i < 3 {
+        let j = 0;
+        while j < 2 {
+            r.n += 1;
+            j += 1;
+        }
+        w.a.push(w.n);
+        i += 1;
+    }
+    assert!(r.n == 11 && w.n == 11 && r.a[3] == 11);
+}
+
+test("copy over a loop") {
+    let r = new S("x", [1], 0);
+    let w = r;
+    let i = 0;
+    while i < 3 {
+        r.a.push(i);
+        if i == 1 {
+            w.a.push(9);
+            w.n = 2;
+        }
+        i += 1;
+    }
+    assert!(r.a.len() == 4 && w.a.len() == 2 && r.n == 0 && w.n == 2);
+}
