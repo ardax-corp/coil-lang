@@ -59,6 +59,8 @@ enum ExprKind {
     Float(string),
     /// The text between the quotes, escapes as written (`text::unescape`).
     Str(string),
+    /// The value of `'a'`, 0 to 255.
+    Byte(int),
     Bool(bool),
     Name(string),
     /// `a::b`: a module's function, an enum's case or a static member; which
@@ -178,8 +180,10 @@ class FieldInit {
     pub value: Expr,
 }
 
+/// `pattern => body` or `pattern if guard => body`.
 class MatchArm {
     pub pattern: Pattern,
+    pub guard: Option<Expr>,
     /// A `Block` for `{ … }`.
     pub body: Expr,
 }
@@ -341,6 +345,12 @@ enum PatternKind {
     /// A name: a binding, unless resolution finds that it names a case.
     Bind(string),
     Int(int),
+    /// `'a'`
+    Byte(int),
+    /// `p | q`: matches what any of them does. Two or more.
+    Or(Vec<Pattern>),
+    /// `(p)`
+    Group(Pattern),
     /// `Enum::Case`, `Case(p)`, `Enum::Case { x, y: p }`.
     Case(Path, CasePayload),
     Tuple(Vec<Pattern>),

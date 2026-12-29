@@ -79,6 +79,7 @@ use syntax::ast::{
 };
 use syntax::diagnostic::{Diagnostic, Label, slice};
 use syntax::lexer::{lex};
+use syntax::text::{byte_value};
 use syntax::token::{Comment, Tok, Tokens, is_word};
 
 /// What `parse` and its relatives return: a tree, whatever the source.
@@ -174,7 +175,7 @@ fn starts_expr(Tok t) -> bool {
         return t != Tok::As && t != Tok::With && t != Tok::Else && t != Tok::In;
     }
     let k: int = t;
-    return (k >= 2 && k <= 4) || t == Tok::LParen || t == Tok::LBracket || t == Tok::LBrace || t == Tok::Minus
+    return (k >= 2 && k <= 4) || t == Tok::Byte || t == Tok::LParen || t == Tok::LBracket || t == Tok::LBrace || t == Tok::Minus
         || t == Tok::Plus || t == Tok::Bang || t == Tok::Tilde || t == Tok::PlusPlus || t == Tok::MinusMinus;
 }
 
@@ -575,7 +576,7 @@ impl Parser {
         let s = self.token_text(self.pos);
         let help = "";
         if s == "'" {
-            help = "strings are written with double quotes: `\"text\"`";
+            help = "a byte is written `'a'`, and a string with double quotes: `\"text\"`";
         } else if s == "“" || s == "”" || s == "‘" || s == "’" {
             help = "this is a typographic quote; strings are written with `\"`";
         } else if s == "@" {
@@ -844,6 +845,26 @@ impl Parser {
             Result::Ok(v) => v,
             Result::Err(e) => {
                 self.report(e, self.here(), self.toks.ends[self.pos], "", "");
+                0
+            },
+        };
+        self.advance();
+        return v;
+    }
+
+    /// The value of the byte token here; a malformed one is a small error.
+    fn byte_text() -> int {
+        let raw = self.text(self.here() + 1, self.toks.ends[self.pos] - 1);
+        let v = match byte_value(raw) {
+            Result::Ok(v) => v,
+            Result::Err(e) => {
+                let help = "write a longer text as a string, with double quotes";
+                if raw == "" {
+                    help = "write the byte `'` as `'\\''`";
+                } else if raw[0] as int == 92 && raw.len() < 5 {
+                    help = "the escapes are \\n, \\r, \\t, \\0, \\e, \\', \\\", \\\\, \\x41 and \\u{41}";
+                }
+                self.report(e, self.here(), self.toks.ends[self.pos], "", help);
                 0
             },
         };
@@ -1326,18 +1347,28 @@ impl Parser {
             return self.pattern_node(start, PatternKind::Error);
         }
         let p = self.pattern_operand(refutable, start);
+        if !self.failed && self.at(Tok::Pipe) {
+            let any: Vec<Pattern> = [p];
+            while !self.failed && self.eat(Tok::Pipe) {
+                any.push(self.pattern_operand(refutable, self.here()));
+            }
+            p = self.pattern_node(start, PatternKind::Or(any));
+            if !self.failed {
+                self.must_refute(refutable, "a choice of patterns", p);
+            }
+        }
         self.leave();
         if self.failed {
             return p;
         }
-        if refutable && (self.at(Tok::Pipe) || self.at(Tok::DotDot) || self.at(Tok::DotDotEq)) {
+        if self.at(Tok::PipePipe) {
+            self.unexpected("`|` between two patterns", "alternatives are written `A | B`");
+        } else if refutable && (self.at(Tok::DotDot) || self.at(Tok::DotDotEq)) {
             self.fail(
-                if self.at(Tok::Pipe) { "a pattern has no alternatives" } else { "a range is no pattern" },
+                "a range is not a pattern",
                 "",
-                "write one arm for each case, or bind the value and test it with `if`",
+                "bind the value and test it with a guard: `n if n >= 1 && n < 9 => …`",
             );
-        } else if refutable && self.at(Tok::If) {
-            self.fail("a `match` arm has no guard", "", "test the value with `if` inside the arm's body");
         }
         return p;
     }
@@ -1355,15 +1386,24 @@ impl Parser {
             self.must_refute(refutable, "a number", p);
             return p;
         }
-        if t == Tok::LParen || t == Tok::LBrace {
-            let p = if t == Tok::LParen { self.tuple_pattern(refutable) } else { self.record_pattern(refutable) };
+        if t == Tok::Byte {
+            let n = self.byte_text();
+            let p = self.pattern_node(start, PatternKind::Byte(n));
+            self.must_refute(refutable, "a byte", p);
+            return p;
+        }
+        if t == Tok::LParen {
+            return self.tuple_pattern(refutable);
+        }
+        if t == Tok::LBrace {
+            let p = self.record_pattern(refutable);
             if refutable {
                 self.report(
-                    if t == Tok::LParen { "a tuple is not a pattern here" } else { "a record is not a pattern here" },
+                    "a record is not a pattern here",
                     p.start,
                     p.end,
                     "",
-                    "take it apart with a `let` first (`let (a, b) = pair;`), then match on the parts",
+                    "take it apart with a `let` first (`let { a, b } = value;`), then match on the parts",
                 );
             }
             return p;
@@ -1372,7 +1412,7 @@ impl Parser {
             self.fail(
                 if t == Tok::Str { "a string is not a pattern" } else { "a float is not a pattern" },
                 "",
-                "compare with `==` in an `if`",
+                "bind the value and compare it in a guard: `x if x == … => …`",
             );
             return self.pattern_node(start, PatternKind::Error);
         }
@@ -1404,7 +1444,7 @@ impl Parser {
                 start,
                 self.before(),
                 "",
-                "patterns take no bool literals; use `if` / `else` on a bool",
+                "patterns take no bool literals; use `if` / `else` on a bool, or a guard",
             );
         }
         return self.pattern_node(start, PatternKind::Bind(path.segments[0].text));
@@ -1440,6 +1480,9 @@ impl Parser {
     fn tuple_pattern(bool refutable) -> Pattern {
         let start = self.here();
         let elems = self.pattern_list(refutable);
+        if elems.len() == 1 && refutable && !self.failed && self.toks.kinds[self.pos - 2] != Tok::Comma {
+            return self.pattern_node(start, PatternKind::Group(elems[0]));
+        }
         if elems.len() < 2 && !self.failed && self.toks.kinds[self.pos - 2] != Tok::Comma {
             self.report(
                 "a tuple pattern needs a comma",
@@ -1694,6 +1737,10 @@ impl Parser {
         }
         if t == Tok::LParen {
             return self.paren_expr();
+        }
+        if t == Tok::Byte {
+            let n = self.byte_text();
+            return self.expr_node(start, ExprKind::Byte(n));
         }
         if is_word(t) {
             return self.word_expr(t);
@@ -2074,14 +2121,18 @@ impl Parser {
         if !self.failed && !self.at(Tok::FatArrow) && self.at(Tok::Arrow) {
             self.unexpected("`=>`", "an arm is written `Pattern => value,`");
         }
-        self.expect(Tok::FatArrow, "`=>`");
+        let guard: Option<Expr> = Option::None;
+        if !self.failed && self.eat(Tok::If) {
+            guard = Option::Some(self.nested_expr());
+        }
+        self.expect(Tok::FatArrow, if guard.is_none() { "`=>`" } else { "`=>` after the guard" });
         if self.failed {
-            return new MatchArm(pattern, self.expr_node(self.here(), ExprKind::Error));
+            return new MatchArm(pattern, guard, self.expr_node(self.here(), ExprKind::Error));
         }
         if self.at(Tok::LBrace) && !(is_word(self.peek(1)) && self.peek(2) == Tok::Colon) {
-            return new MatchArm(pattern, self.block_expr());
+            return new MatchArm(pattern, guard, self.block_expr());
         }
-        return new MatchArm(pattern, self.nested_expr());
+        return new MatchArm(pattern, guard, self.nested_expr());
     }
 
     /// The condition of an `if` or `while`, up to the `{`.

@@ -1,0 +1,141 @@
+// What literals stand for: the tree keeps strings as they are written.
+use string::from_bytes;
+
+/// The text of a string literal: `raw` with its escapes (`\n`, `\r`, `\t`,
+/// `\0`, `\e`, `\"`, `\\`, `\x41`, `\u{1F600}`) replaced. Any other `\` stands
+/// for itself.
+fn unescape(string raw) -> string {
+    let n = raw.len();
+    let i = 0;
+    while i < n && raw[i] as int != 92 {
+        i += 1;
+    }
+    if i == n {
+        return raw;
+    }
+    let out: Vec<byte> = Vec::new();
+    let sink = mut out;
+    i = 0;
+    while i < n {
+        if raw[i] as int != 92 {
+            out.push(raw[i]);
+            i += 1;
+            continue;
+        }
+        let (code, width) = escape_at(raw, i);
+        if width == 0 {
+            out.push(raw[i]);
+            i += 1;
+            continue;
+        }
+        push_utf8(sink, code);
+        i += width;
+    }
+    return from_bytes(out).unwrap_or(raw);
+}
+
+/// The character the escape at byte `i` of `s` stands for, and how many bytes
+/// the escape takes: 0 when it is none.
+fn escape_at(string s, int i) -> (int, int) {
+    let n = s.len();
+    if i + 1 >= n {
+        return (0, 0);
+    }
+    let c = s[i + 1] as int;
+    if c == 110 { return (10, 2); }
+    if c == 114 { return (13, 2); }
+    if c == 116 { return (9, 2); }
+    if c == 48 { return (0, 2); }
+    if c == 101 { return (27, 2); }
+    if c == 34 || c == 92 { return (c, 2); }
+    if c == 120 {
+        if i + 3 < n {
+            let h = hex_digit(s[i + 2] as int);
+            let l = hex_digit(s[i + 3] as int);
+            if h >= 0 && l >= 0 {
+                return (h * 16 + l, 4);
+            }
+        }
+        return (0, 0);
+    }
+    if c != 117 || i + 3 >= n || s[i + 2] as int != 123 {
+        return (0, 0);
+    }
+    let at = i + 3;
+    let v = 0;
+    while at < n && hex_digit(s[at] as int) >= 0 && v < 1114112 {
+        v = v * 16 + hex_digit(s[at] as int);
+        at += 1;
+    }
+    // Not a character: past the last one, or half of a UTF-16 pair.
+    if at == i + 3 || at >= n || s[at] as int != 125 || v > 1114111 || (v >= 55296 && v <= 57343) {
+        return (0, 0);
+    }
+    return (v, at + 1 - i);
+}
+
+/// The value of a hexadecimal digit, or -1.
+fn hex_digit(int c) -> int {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    return if c >= 65 && c <= 70 { c - 55 } else { -1 };
+}
+
+fn push_utf8(Vec<byte> out, int code) {
+    if code < 128 {
+        out.push(code as byte);
+    } else if code < 2048 {
+        out.push((192 | code >> 6) as byte);
+        out.push((128 | code & 63) as byte);
+    } else if code < 65536 {
+        out.push((224 | code >> 12) as byte);
+        out.push((128 | code >> 6 & 63) as byte);
+        out.push((128 | code & 63) as byte);
+    } else {
+        out.push((240 | code >> 18) as byte);
+        out.push((128 | code >> 12 & 63) as byte);
+        out.push((128 | code >> 6 & 63) as byte);
+        out.push((128 | code & 63) as byte);
+    }
+}
+
+/// The value of a byte literal, `raw` being the text between its `'`, or why
+/// it has none.
+fn byte_value(string raw) -> Result<int, string> {
+    let n = raw.len();
+    if n == 0 {
+        raise "a byte literal is empty";
+    }
+    let c = raw[0] as int;
+    if c == 92 {
+        if n == 2 && raw[1] as int == 39 {
+            return 39;
+        }
+        let (code, width) = escape_at(raw, 0);
+        if width == 0 {
+            raise "unknown escape in a byte literal";
+        }
+        if width < n {
+            raise "a byte literal holds one character";
+        }
+        if code > 255 || (raw[1] as int == 117 && code > 127) {
+            raise "this character does not fit in a byte";
+        }
+        return code;
+    }
+    if c < 128 {
+        if n > 1 {
+            raise "a byte literal holds one character";
+        }
+        return c;
+    }
+    let width = if c < 224 { 2 } else if c < 240 { 3 } else { 4 };
+    if width < n {
+        raise "a byte literal holds one character";
+    }
+    raise "this character does not fit in a byte";
+}
