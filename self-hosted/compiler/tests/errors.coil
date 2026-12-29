@@ -199,3 +199,34 @@ test("a local read before it has a value") {
     // A number starts as 0.
     assert!(errors("fn f() -> int { let n: int; return n; }") == "");
 }
+
+test("classes") {
+    let source = "class P { pub x: int, y: string, }\nimpl P { fn len() -> int { return self.y.len(); } }\n";
+    assert!(
+        errors(source + "fn f(P p) -> string { return p.y; }") ==
+        "E0128 cannot access private field `y` of `P`",
+    );
+    assert!(
+        errors(source + "fn f(P p) -> int { return p.z; }") ==
+        "E0207 Cannot find field `z` on class `P`",
+    );
+    assert!(
+        errors(source + "fn f(P p) { p.go(); }") == "E0101 Cannot find method `go` on class `P`",
+    );
+    assert!(
+        errors(source + "fn f() { let p = new P(1); }") ==
+        "E0204 Constructor `P` expects 2 arguments, got 1",
+    );
+    assert!(
+        errors(source + "fn f() { let p = new P(x: 1); }") ==
+        "E0204 Constructor `P` is missing field `y`",
+    );
+    assert!(
+        errors(source + "fn f() { let p = new P(y: \"\", 1); }") ==
+        "E0119 Positional argument after named argument in `new P`",
+    );
+    assert!(
+        errors(source + "fn f(P p) { p.x = true; }") ==
+        "E0102 Type mismatch: expected `int`, found `bool`",
+    );
+}

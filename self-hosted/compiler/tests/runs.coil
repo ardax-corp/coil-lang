@@ -5,6 +5,7 @@ use compiler::compile::compile_with;
 use compiler::lower::RUNTIME;
 use mir::func::Func;
 use mir::host::host_name;
+use mir::inst::AllocKind;
 use mir::inst::BinOp;
 use mir::inst::CastKind;
 use mir::inst::CmpOp;
@@ -22,52 +23,118 @@ fn need(bool ok, string why) {
     }
 }
 
-/// The strings a program has made, each with its count. A word that names one is
-/// twice its place from 1, so that its low bit is free.
+/// The strings and objects a program has made. A word that names one is even,
+/// so that its low bit is free, and larger than the numbers of the programs here.
 class Heap {
     pub texts: Vec<string>,
+    pub words: Vec<Vec<int>>,
     pub counts: Vec<int>,
+    pub shared: Vec<bool>,
 }
 
 /// The count of a literal, which nothing lets go of.
 const FOREVER: int = -1;
 
+const FIRST: int = 1000000;
+
 impl Heap {
     pub fn add(string s, int count) -> int {
+        self.words.push(Vec::new());
+        return self.put(s, count);
+    }
+
+    pub fn object(Vec<int> words) -> int {
+        self.words.push(words);
+        return self.put("", 0);
+    }
+
+    fn put(string s, int count) -> int {
         self.texts.push(s);
         self.counts.push(count);
-        return self.texts.len() * 2;
+        self.shared.push(false);
+        return FIRST + self.texts.len() * 2;
+    }
+
+    /// The place of what `word` names, -1 for a number.
+    fn at(int word) -> int {
+        return if word > FIRST {
+            ((word & ~1) - FIRST) / 2 - 1
+        } else {
+            -1
+        };
+    }
+
+    fn there(int word) -> int {
+        let i = self.at(word);
+        need(i >= 0, "a number for an object");
+        need(self.counts[i] != 0 || i + 1 == self.counts.len(), "an object that is gone");
+        return i;
     }
 
     pub fn get(int word) -> string {
-        let i = word / 2 - 1;
-        need(self.counts[i] != 0, "a string that is gone");
-        return self.texts[i];
+        return self.texts[self.there(word)];
     }
 
     pub fn count(int word, int by) {
-        let i = (word & ~1) / 2 - 1;
+        let i = self.at(word);
         if i < 0 || self.counts[i] == FOREVER {
             return;
         }
-        need(self.counts[i] + by >= 0, "a string let go twice");
+        need(self.counts[i] + by >= 0, "an object let go twice");
         self.counts[i] = self.counts[i] + by;
+        if by < 0 && self.counts[i] == 0 {
+            for w in self.words[i] {
+                self.count(w, -1);
+            }
+        }
     }
+
+    pub fn load(int word, int field) -> int {
+        return self.words[self.there(word)][field];
+    }
+
+    pub fn store(int word, int field, int value) {
+        self.words[self.there(word)][field] = value;
+    }
+
+    pub fn share(int word) {
+        let i = self.at(word);
+        if i >= 0 {
+            self.shared[i] = true;
+        }
+    }
+
+    /// The object, or a copy where another owner would see a write to it.
+    pub fn alone(int word) -> int {
+        let i = self.there(word);
+        if !self.shared[i] || self.counts[i] <= 1 {
+            return word;
+        }
+        for w in self.words[i] {
+            self.count(w, 1);
+            self.share(w);
+        }
+        return self.object(self.words[i]) | word & 1;
+    }
+}
+
+fn empty() -> Heap {
+    return new Heap(Vec::new(), Vec::new(), Vec::new(), Vec::new());
 }
 
 /// The result of the function `name` of `source` on `args`.
 fn run(string source, string name, Vec<int> args) -> int {
-    return result(source, name, args, new Heap(Vec::new(), Vec::new()));
+    return result(source, name, args, empty());
 }
 
 /// The string `name` makes of `args`, once every other one is let go.
 fn text(string source, string name, Vec<int> args) -> string {
-    let heap = new Heap(Vec::new(), Vec::new());
+    let heap = empty();
     let word = result(source, name, args, heap);
     let out = heap.get(word);
     heap.count(word, -1);
     for c in heap.counts {
-        need(c == 0 || c == FOREVER, "a string is left");
+        need(c == 0 || c == FOREVER, "an object is left");
     }
     return out;
 }
@@ -211,6 +278,48 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                     v[yes]
                 } else {
                     v[no]
+                },
+                Op::Alloc { kind, elems: _, kinds: _ } => match kind {
+                    AllocKind::Object(_, n) => {
+                        let words: Vec<int> = [];
+                        for i in 0..n {
+                            words.push(0);
+                        }
+                        heap.object(words)
+                    },
+                    default => panic "an object the test does not know",
+                },
+                Op::ProductLoad { object, slot } => heap.load(v[object], slot),
+                Op::HeapFieldStore {
+                    object,
+                    value,
+                    index,
+                    scalar,
+                    owned,
+                } => {
+                    if !scalar {
+                        if owned.is_none() {
+                            heap.count(v[value], 1);
+                        }
+                        heap.count(heap.load(v[object], index), -1);
+                    }
+                    heap.store(v[object], index, v[value]);
+                    v[value]
+                },
+                Op::Cow { src, unique, field } => if !unique {
+                    heap.share(v[src]);
+                    v[src]
+                } else if let Option::Some(i) = field {
+                    let old = heap.load(v[src], i);
+                    let new_ = heap.alone(old);
+                    if new_ != old {
+                        heap.count(new_, 1);
+                        heap.count(old, -1);
+                        heap.store(v[src], i, new_);
+                    }
+                    new_
+                } else {
+                    heap.alone(v[src])
                 },
                 Op::RcInc { src, guard } => counted(heap, v[src], word_of(v, guard), 1),
                 Op::RcDec { src, guard } => counted(heap, v[src], word_of(v, guard), -1),
@@ -505,6 +614,66 @@ fn f(int n) -> string { return \"\\t\\x41\\u{e9}\" + is_tab(n as byte).show(); }
     assert!(text(source, "f", [8]) == "\tA\u{e9}false");
 }
 
+const CLASSES: string = "
+enum Mark { Plain, Named(string), Size(int) }
+class Point { pub x: int, pub y: int, }
+class Box { pub name: string, pub at: Point, pub mark: Mark, pub next: Option<string>, }
+impl Point {
+    pub static fn of(int n) -> Point { return new Point(y: n + 1, x: n); }
+    pub fn sum() -> int { return self.x + self.y; }
+    pub fn move_(int by) { self.x += by; self.y -= by; }
+}
+impl Box {
+    pub static fn of(int n) -> Box {
+        return new Box(\"b\" + n.show(), Point::of(n), Mark::Plain, Option::None);
+    }
+    pub fn show() -> string {
+        let mark = match self.mark { Mark::Plain => \"\", Mark::Named(s) => s, Mark::Size(n) => n.show() };
+        return self.name + \"(\" + self.at.x.show() + \",\" + self.at.y.show() + \")\" + mark + (self.next ?? \"\");
+    }
+    pub fn rename(string s) { self.name = self.name + s; self.next = Option::Some(s); }
+}
+";
+
+test("fields and methods of objects") {
+    let source = CLASSES + "
+fn f(int n) -> string {
+    let b = Box::of(n);
+    b.at.x = 7;
+    b.at.move_(1);
+    b.rename(\"!\" + n.show());
+    for i in 0..n {
+        b.mark = if i == 0 { Mark::Named(b.name) } else { Mark::Size(i) };
+    }
+    return b.show() + b.at.sum().show();
+}";
+    assert!(text(source, "f", [0]) == "b0!0(8,0)!08");
+    assert!(text(source, "f", [1]) == "b1!1(8,1)b1!1!19");
+    assert!(text(source, "f", [3]) == "b3!3(8,3)2!311");
+}
+
+test("an object is copied when it is written with another owner left") {
+    let source = CLASSES + "
+fn keep(Box b, Point p) { b.at = p; }
+fn same(Box b) -> Box { return b; }
+fn f(int n) -> string {
+    let a = Box::of(n);
+    let b = a;
+    b.at.x = 9;
+    b.rename(\"x\");
+    let p = new Point(1, 2);
+    keep(a, p);
+    p.x = 5;
+    let c = same(a);
+    c.at.y = 6;
+    c.mark = Mark::Named(\"m\" + n.show());
+    let q = a.at;
+    a.at.move_(3);
+    return a.show() + b.show() + c.show() + p.sum().show() + q.sum().show();
+}";
+    assert!(text(source, "f", [4]) == "b4(4,-1)b4x(9,5)xb4(1,6)m473");
+}
+
 test("functions, enums and constants of other modules") {
     let source = "
 use shapes::{size, name as called, Shape};
@@ -548,6 +717,6 @@ test(\"two\") { assert!(1 == 2, \"not two\"); }";
 
 /// The error of the test function `name`.
 fn failure(string source, string name) -> string {
-    let heap = new Heap(Vec::new(), Vec::new());
+    let heap = empty();
     return heap.get(result(source, name, [], heap));
 }
