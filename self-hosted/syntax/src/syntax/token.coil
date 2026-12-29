@@ -142,247 +142,328 @@ fn is_word(Tok t) -> bool {
     return code >= 100;
 }
 
-/// The kind of the word `s`.
-fn word_kind(string s) -> Tok {
-    let n = s.len();
-    if n < 2 {
-        if s == "_" {
-            return Tok::Underscore;
+/// Whether the bytes of `s` from `at` on are `word`; the caller knows the
+/// first of them, and that `s` goes on as far.
+fn spells(string s, int at, string word) -> bool {
+    let n = word.len();
+    let i = 1;
+    while i < n {
+        if s[at + i] != word[i] {
+            return false;
         }
-        return Tok::Name;
+        i += 1;
+    }
+    return true;
+}
+
+/// The kind of the word at `start..end` of `s`. Compares bytes, since most
+/// words are names, and taking each out of the source costs more than all the
+/// rest of the lexer.
+fn word_kind(string s, int start, int end) -> Tok {
+    let n = end - start;
+    let c = s[start] as int;
+    if n == 1 {
+        return if c == 95 {
+            Tok::Underscore
+        } else {
+            Tok::Name
+        };
     }
     if n > 10 {
         return Tok::Name;
     }
-    let c = s[0] as int;
-    // a .. d
-    if c < 101 {
-        if c == 97 {
-            if s == "as" {
-                return Tok::As;
-            }
-            if s == "async" {
-                return Tok::Async;
-            }
-            if s == "attr" {
-                return Tok::Attr;
-            }
-        } else if c == 98 {
-            if s == "break" {
-                return Tok::Break;
-            }
-        } else if c == 99 {
-            if s == "const" {
-                return Tok::Const;
-            }
-            if s == "class" {
-                return Tok::Class;
-            }
-            if s == "continue" {
-                return Tok::Continue;
-            }
-            if s == "comptime" {
-                return Tok::Comptime;
-            }
-        } else if c == 100 {
-            if s == "defer" {
-                return Tok::Defer;
-            }
-            if s == "derive" {
-                return Tok::Derive;
-            }
-            if s == "default" {
-                return Tok::Default;
-            }
-            if s == "decreases" {
-                return Tok::Decreases;
-            }
-        } else if s == "Constraint" {
+    // C
+    if c == 67 {
+        if n == 10 && spells(s, start, "Constraint") {
             return Tok::Constraint;
         }
         return Tok::Name;
     }
-    // e .. m
-    if c < 110 {
-        if c == 105 {
-            if s == "if" {
-                return Tok::If;
-            }
-            if s == "in" {
-                return Tok::In;
-            }
-            if s == "impl" {
-                return Tok::Impl;
-            }
-            if s == "invariant" {
-                return Tok::Invariant;
-            }
-        } else if c == 102 {
-            if s == "fn" {
-                return Tok::Fn;
-            }
-            if s == "for" {
-                return Tok::For;
-            }
-            if s == "false" {
-                return Tok::False;
-            }
-            if s == "from" {
-                return Tok::From;
-            }
-            if s == "forall" {
-                return Tok::Forall;
-            }
-        } else if c == 101 {
-            if s == "else" {
-                return Tok::Else;
-            }
-            if s == "enum" {
-                return Tok::Enum;
-            }
-            if s == "extern" {
-                return Tok::Extern;
-            }
-            if s == "ensures" {
-                return Tok::Ensures;
-            }
-        } else if c == 108 {
-            if s == "let" {
-                return Tok::Let;
-            }
-        } else if c == 109 {
-            if s == "match" {
-                return Tok::Match;
-            }
-            if s == "mut" {
-                return Tok::Mut;
-            }
-            if s == "mod" {
-                return Tok::Mod;
-            }
-            if s == "macro" {
-                return Tok::Macro;
-            }
-        } else if c == 103 {
-            if s == "gen" {
-                return Tok::Gen;
-            }
+    // a
+    if c == 97 {
+        if n == 2 && spells(s, start, "as") {
+            return Tok::As;
+        }
+        if n == 4 && spells(s, start, "attr") {
+            return Tok::Attr;
+        }
+        if n == 5 && spells(s, start, "async") {
+            return Tok::Async;
         }
         return Tok::Name;
     }
-    // n .. z
-    if c == 114 {
-        if s == "return" {
-            return Tok::Return;
+    // b
+    if c == 98 {
+        if n == 5 && spells(s, start, "break") {
+            return Tok::Break;
         }
-        if s == "raise" {
-            return Tok::Raise;
+        return Tok::Name;
+    }
+    // c
+    if c == 99 {
+        if n == 5 && spells(s, start, "const") {
+            return Tok::Const;
         }
-        if s == "readonly" {
-            return Tok::Readonly;
+        if n == 5 && spells(s, start, "class") {
+            return Tok::Class;
         }
-        if s == "resume" {
-            return Tok::Resume;
+        if n == 8 && spells(s, start, "continue") {
+            return Tok::Continue;
         }
-        if s == "region" {
-            return Tok::Region;
+        if n == 8 && spells(s, start, "comptime") {
+            return Tok::Comptime;
         }
-        if s == "requires" {
-            return Tok::Requires;
+        return Tok::Name;
+    }
+    // d
+    if c == 100 {
+        if n == 5 && spells(s, start, "defer") {
+            return Tok::Defer;
         }
-    } else if c == 112 {
-        if s == "pub" {
-            return Tok::Pub;
+        if n == 6 && spells(s, start, "derive") {
+            return Tok::Derive;
         }
-        if s == "panic" {
-            return Tok::Panic;
+        if n == 7 && spells(s, start, "default") {
+            return Tok::Default;
         }
-        if s == "pure" {
-            return Tok::Pure;
+        if n == 9 && spells(s, start, "decreases") {
+            return Tok::Decreases;
         }
-    } else if c == 116 {
-        if s == "true" {
-            return Tok::True;
+        return Tok::Name;
+    }
+    // e
+    if c == 101 {
+        if n == 4 && spells(s, start, "else") {
+            return Tok::Else;
         }
-        if s == "type" {
-            return Tok::Type;
+        if n == 4 && spells(s, start, "enum") {
+            return Tok::Enum;
         }
-        if s == "test" {
-            return Tok::Test;
+        if n == 6 && spells(s, start, "extern") {
+            return Tok::Extern;
         }
-        if s == "trait" {
-            return Tok::Trait;
+        if n == 7 && spells(s, start, "ensures") {
+            return Tok::Ensures;
         }
-        if s == "typeof" {
-            return Tok::TypeOf;
+        return Tok::Name;
+    }
+    // f
+    if c == 102 {
+        if n == 2 && spells(s, start, "fn") {
+            return Tok::Fn;
         }
-    } else if c == 119 {
-        if s == "while" {
-            return Tok::While;
+        if n == 3 && spells(s, start, "for") {
+            return Tok::For;
         }
-        if s == "with" {
-            return Tok::With;
+        if n == 4 && spells(s, start, "from") {
+            return Tok::From;
         }
-        if s == "where" {
-            return Tok::Where;
+        if n == 5 && spells(s, start, "false") {
+            return Tok::False;
         }
-    } else if c == 110 {
-        if s == "new" {
+        if n == 6 && spells(s, start, "forall") {
+            return Tok::Forall;
+        }
+        return Tok::Name;
+    }
+    // g
+    if c == 103 {
+        if n == 3 && spells(s, start, "gen") {
+            return Tok::Gen;
+        }
+        return Tok::Name;
+    }
+    // i
+    if c == 105 {
+        if n == 2 && spells(s, start, "if") {
+            return Tok::If;
+        }
+        if n == 2 && spells(s, start, "in") {
+            return Tok::In;
+        }
+        if n == 4 && spells(s, start, "impl") {
+            return Tok::Impl;
+        }
+        if n == 9 && spells(s, start, "invariant") {
+            return Tok::Invariant;
+        }
+        return Tok::Name;
+    }
+    // l
+    if c == 108 {
+        if n == 3 && spells(s, start, "let") {
+            return Tok::Let;
+        }
+        return Tok::Name;
+    }
+    // m
+    if c == 109 {
+        if n == 3 && spells(s, start, "mut") {
+            return Tok::Mut;
+        }
+        if n == 3 && spells(s, start, "mod") {
+            return Tok::Mod;
+        }
+        if n == 5 && spells(s, start, "match") {
+            return Tok::Match;
+        }
+        if n == 5 && spells(s, start, "macro") {
+            return Tok::Macro;
+        }
+        return Tok::Name;
+    }
+    // n
+    if c == 110 {
+        if n == 3 && spells(s, start, "new") {
             return Tok::New;
         }
-    } else if c == 115 {
-        if s == "static" {
-            return Tok::Static;
+        return Tok::Name;
+    }
+    // p
+    if c == 112 {
+        if n == 3 && spells(s, start, "pub") {
+            return Tok::Pub;
         }
-        if s == "shared" {
-            return Tok::Shared;
+        if n == 4 && spells(s, start, "pure") {
+            return Tok::Pure;
         }
-        if s == "struct" {
-            return Tok::Struct;
+        if n == 5 && spells(s, start, "panic") {
+            return Tok::Panic;
         }
-    } else if c == 117 {
-        if s == "use" {
-            return Tok::Use;
-        }
-        if s == "uses" {
-            return Tok::Uses;
-        }
-    } else if c == 121 {
-        if s == "yield" {
-            return Tok::Yield;
-        }
-    } else if c == 118 {
-        if s == "view" {
-            return Tok::View;
-        }
-    } else if c == 113 {
-        if s == "quote" {
+        return Tok::Name;
+    }
+    // q
+    if c == 113 {
+        if n == 5 && spells(s, start, "quote") {
             return Tok::Quote;
         }
+        return Tok::Name;
+    }
+    // r
+    if c == 114 {
+        if n == 5 && spells(s, start, "raise") {
+            return Tok::Raise;
+        }
+        if n == 6 && spells(s, start, "return") {
+            return Tok::Return;
+        }
+        if n == 6 && spells(s, start, "resume") {
+            return Tok::Resume;
+        }
+        if n == 6 && spells(s, start, "region") {
+            return Tok::Region;
+        }
+        if n == 8 && spells(s, start, "readonly") {
+            return Tok::Readonly;
+        }
+        if n == 8 && spells(s, start, "requires") {
+            return Tok::Requires;
+        }
+        return Tok::Name;
+    }
+    // s
+    if c == 115 {
+        if n == 6 && spells(s, start, "static") {
+            return Tok::Static;
+        }
+        if n == 6 && spells(s, start, "shared") {
+            return Tok::Shared;
+        }
+        if n == 6 && spells(s, start, "struct") {
+            return Tok::Struct;
+        }
+        return Tok::Name;
+    }
+    // t
+    if c == 116 {
+        if n == 4 && spells(s, start, "true") {
+            return Tok::True;
+        }
+        if n == 4 && spells(s, start, "type") {
+            return Tok::Type;
+        }
+        if n == 4 && spells(s, start, "test") {
+            return Tok::Test;
+        }
+        if n == 5 && spells(s, start, "trait") {
+            return Tok::Trait;
+        }
+        if n == 6 && spells(s, start, "typeof") {
+            return Tok::TypeOf;
+        }
+        return Tok::Name;
+    }
+    // u
+    if c == 117 {
+        if n == 3 && spells(s, start, "use") {
+            return Tok::Use;
+        }
+        if n == 4 && spells(s, start, "uses") {
+            return Tok::Uses;
+        }
+        return Tok::Name;
+    }
+    // v
+    if c == 118 {
+        if n == 4 && spells(s, start, "view") {
+            return Tok::View;
+        }
+        return Tok::Name;
+    }
+    // w
+    if c == 119 {
+        if n == 4 && spells(s, start, "with") {
+            return Tok::With;
+        }
+        if n == 5 && spells(s, start, "while") {
+            return Tok::While;
+        }
+        if n == 5 && spells(s, start, "where") {
+            return Tok::Where;
+        }
+        return Tok::Name;
+    }
+    // y
+    if c == 121 {
+        if n == 5 && spells(s, start, "yield") {
+            return Tok::Yield;
+        }
+        return Tok::Name;
     }
     return Tok::Name;
+}
+
+/// The range `start..end` as one int, half the bits each.
+fn span(int start, int end) -> int {
+    return start << 31 | end;
+}
+
+fn span_start(int span) -> int {
+    return span >> 31;
+}
+
+fn span_end(int span) -> int {
+    return span & 2147483647;
 }
 
 /// The tokens of a source, without its space and comments. The last is `Eof`.
 class Tokens {
     pub kinds: Vec<Tok>,
-    pub starts: Vec<int>,
-    pub ends: Vec<int>,
+    /// Where each stands, as `span` makes it.
+    pub spans: Vec<int>,
 }
 
 impl Tokens {
-    pub static fn new() -> Tokens {
-        return new Tokens(Vec::new(), Vec::new(), Vec::new());
-    }
-
-    pub fn push(Tok kind, int start, int end) {
-        self.kinds.push(kind);
-        self.starts.push(start);
-        self.ends.push(end);
-    }
-
     pub fn len() -> int {
         return self.kinds.len();
+    }
+
+    pub fn start(int i) -> int {
+        return span_start(self.spans[i]);
+    }
+
+    pub fn end(int i) -> int {
+        return span_end(self.spans[i]);
     }
 }
 

@@ -8,7 +8,7 @@
 // nearest list (statements of a block, fields of a class, items of a file)
 // skips to where its next element starts and clears it. So each mistake is
 // reported once, and one run finds the mistakes of the whole file.
-use string::format;
+use string::{format, slice_bytes};
 use syntax::ast::Adjust;
 use syntax::ast::Arg;
 use syntax::ast::AttrArg;
@@ -84,6 +84,9 @@ use syntax::token::Comment;
 use syntax::token::Tok;
 use syntax::token::Tokens;
 use syntax::token::is_word;
+use syntax::token::span;
+use syntax::token::span_end;
+use syntax::token::span_start;
 
 /// What `parse` and its relatives return: a tree, whatever the source.
 class Parsed<T> {
@@ -172,21 +175,6 @@ const P_ADJUST: int = 17;
 
 /// How deep expressions, blocks, types and patterns may nest together.
 const MAX_DEPTH: int = 4000;
-
-/// An operator between two operands.
-class Infix {
-    pub op: InfixOp,
-    pub precedence: int,
-    pub right: bool,
-    /// How many tokens it takes (`>>` is two).
-    pub width: int,
-}
-
-enum InfixOp {
-    Binary(BinaryOp),
-    Assign(Option<BinaryOp>),
-    Range(bool),
-}
 
 /// Whether `t` can be the first token of an expression.
 fn starts_expr(Tok t) -> bool {
@@ -371,9 +359,16 @@ fn int_value(string s, bool negative) -> Result<int, string> {
 class Parser {
     source: string,
     offset: int,
-    toks: Tokens,
+    // The tokens, as in `Tokens`.
+    kinds: Vec<Tok>,
+    spans: Vec<int>,
     comments: Vec<Comment>,
     pos: int,
+    /// The kind and the span of the token at `pos`, and where the one before
+    /// it ends: `advance` and `move_to` keep them in step.
+    tok: Tok,
+    span: int,
+    prev_end: int,
     next_id: int,
     depth: int,
     /// Reading the condition of an `if` or the like, where `a::B {}` is a
@@ -387,10 +382,6 @@ class Parser {
     /// is not worth a word.
     hopeless: bool,
     diagnostics: Vec<Diagnostic>,
-    /// The first block whose `}` stands further out than its `{`, and that
-    /// `}`: where a brace is missing, if one turns out to be.
-    odd_open: int,
-    odd_close: int,
     /// The token at which an unclosed block was reported.
     unclosed_at: int,
     /// How many errors there were when the last item began. A brace that
@@ -403,11 +394,8 @@ impl Parser {
         let lexed = lex(source);
         let toks = lexed.tokens;
         if offset != 0 {
-            let i = 0;
-            while i < toks.starts.len() {
-                toks.starts[i] += offset;
-                toks.ends[i] += offset;
-                i += 1;
+            for i in 0..toks.spans.len() {
+                toks.spans[i] = span(toks.start(i) + offset, toks.end(i) + offset);
             }
             for mut c in lexed.comments {
                 c.start += offset;
@@ -425,9 +413,13 @@ impl Parser {
         return new Parser(
             source,
             offset,
-            toks,
+            toks.kinds,
+            toks.spans,
             lexed.comments,
             0,
+            toks.kinds[0],
+            toks.spans[0],
+            offset,
             first_id,
             0,
             false,
@@ -436,27 +428,31 @@ impl Parser {
             lexed.errors.len() > 0,
             lexed.errors,
             -1,
-            -1,
-            -1,
             0,
         );
     }
 
     pub fn finish<T>(T tree) -> Parsed<T> {
-        return new Parsed(tree, self.diagnostics, self.toks, self.comments, self.next_id);
+        return new Parsed(
+            tree,
+            self.diagnostics,
+            new Tokens(self.kinds, self.spans),
+            self.comments,
+            self.next_id,
+        );
     }
 
     // ---------------------------------------------------------------- tokens
 
     fn kind() -> Tok {
-        return self.toks.kinds[self.pos];
+        return self.tok;
     }
 
     /// The kind of the token `n` further on.
     fn peek(int n) -> Tok {
         let at = self.pos + n;
-        let last = self.toks.kinds.len() - 1;
-        return self.toks.kinds[if at < last {
+        let last = self.kinds.len() - 1;
+        return self.kinds[if at < last {
             at
         } else {
             last
@@ -464,36 +460,41 @@ impl Parser {
     }
 
     fn at(Tok t) -> bool {
-        return self.toks.kinds[self.pos] == t;
+        return self.tok == t;
     }
 
     fn at_word() -> bool {
-        return is_word(self.toks.kinds[self.pos]);
+        return is_word(self.tok);
     }
 
     fn start_at(int i) -> int {
-        return self.toks.starts[i];
+        return span_start(self.spans[i]);
+    }
+
+    fn end_at(int i) -> int {
+        return span_end(self.spans[i]);
     }
 
     /// Where the current token starts.
     pub fn here() -> int {
-        return self.toks.starts[self.pos];
+        return span_start(self.span);
+    }
+
+    /// Where the current token ends.
+    fn here_end() -> int {
+        return span_end(self.span);
     }
 
     /// Where the token before the current one ends.
     fn before() -> int {
-        return if self.pos == 0 {
-            self.offset
-        } else {
-            self.toks.ends[self.pos - 1]
-        };
+        return self.prev_end;
     }
 
     /// The start of a node that began at the token at `start` and ends
     /// before the current one. A node without a token, where one was
     /// expected, is an empty range after the last token, inside its parent.
     fn start_of(int start) -> int {
-        let end = self.before();
+        let end = self.prev_end;
         return if start > end {
             end
         } else {
@@ -502,14 +503,30 @@ impl Parser {
     }
 
     fn advance() {
-        if self.pos + 1 < self.toks.kinds.len() {
-            self.pos += 1;
+        let next = self.pos + 1;
+        if next < self.kinds.len() {
+            self.prev_end = span_end(self.span);
+            self.pos = next;
+            self.tok = self.kinds[next];
+            self.span = self.spans[next];
         }
+    }
+
+    /// Goes to token `i`, back or forth.
+    fn move_to(int i) {
+        self.pos = i;
+        self.tok = self.kinds[i];
+        self.span = self.spans[i];
+        self.prev_end = if i == 0 {
+            self.offset
+        } else {
+            self.end_at(i - 1)
+        };
     }
 
     /// Takes the token `t` if it is next, and all is well.
     fn eat(Tok t) -> bool {
-        if self.toks.kinds[self.pos] == t && !self.failed {
+        if self.tok == t && !self.failed {
             self.advance();
             return true;
         }
@@ -518,16 +535,21 @@ impl Parser {
 
     /// The source between two positions.
     fn text(int start, int end) -> string {
-        return slice(self.source, start - self.offset, end - self.offset);
+        let a = start - self.offset;
+        let b = end - self.offset;
+        return match slice_bytes(self.source, a, b) {
+            Result::Ok(s) => s,
+            Result::Err(_) => slice(self.source, a, b),
+        };
     }
 
     fn token_text(int i) -> string {
-        return self.text(self.toks.starts[i], self.toks.ends[i]);
+        return self.text(self.start_at(i), self.end_at(i));
     }
 
     /// Whether token `i` touches the one before it.
     fn joined(int i) -> bool {
-        return i < self.toks.kinds.len() && self.toks.starts[i] == self.toks.ends[i - 1];
+        return i < self.kinds.len() && self.start_at(i) == self.end_at(i - 1);
     }
 
     /// Whether token `i` is the first of its line.
@@ -535,8 +557,8 @@ impl Parser {
         if i == 0 {
             return true;
         }
-        let at = self.toks.starts[i] - self.offset;
-        let stop = self.toks.ends[i - 1] - self.offset;
+        let at = self.start_at(i) - self.offset;
+        let stop = self.end_at(i - 1) - self.offset;
         while at > stop {
             at -= 1;
             if self.source[at] as int == 10 {
@@ -569,7 +591,7 @@ impl Parser {
 
     /// Token `i` as an error names it.
     fn describe(int i) -> string {
-        let t = self.toks.kinds[i];
+        let t = self.kinds[i];
         if t == Tok::Eof {
             return "the end of the file";
         }
@@ -613,7 +635,7 @@ impl Parser {
 
     /// Reports `message` about the current token and gives the element up.
     fn fail(string message, string label, string help) {
-        self.report(message, self.here(), self.toks.ends[self.pos], label, help);
+        self.report(message, self.here(), self.here_end(), label, help);
         self.failed = true;
     }
 
@@ -682,7 +704,7 @@ impl Parser {
         }
         // On the same line something else went wrong.
         let help = "";
-        if self.toks.kinds[self.pos - 1] == Tok::Question {
+        if self.kinds[self.pos - 1] == Tok::Question {
             help = "Coil has no `a ? b : c`; write `if a { b } else { c }`";
         } else if self.at(Tok::Arrow) {
             help = "a lambda is written `fn (int x) => x + 1`";
@@ -727,7 +749,7 @@ impl Parser {
             "E0001",
             format("expected %s, found %s", what, self.describe(self.pos)),
             self.here(),
-            self.toks.ends[self.pos],
+            self.here_end(),
             format("expected %s here", what),
             if self.at_word() {
                 foreign_word(self.token_text(self.pos)).unwrap_or("")
@@ -738,7 +760,7 @@ impl Parser {
                 [
                     new Label(
                         self.start_at(open),
-                        self.toks.ends[open],
+                        self.end_at(open),
                         format("to close this `%s`", self.token_text(open)),
                     ),
                 ],
@@ -860,7 +882,7 @@ impl Parser {
                !member &&
                self.first_on_line(self.pos) &&
                self.indent(self.here()) == 0 {
-                let last = self.toks.kinds[self.pos - 1];
+                let last = self.kinds[self.pos - 1];
                 if self.at_word() && (last == Tok::RBrace || last == Tok::Semi) {
                     return;
                 }
@@ -876,7 +898,8 @@ impl Parser {
     /// item starts here.
     fn at_outer_item() -> bool {
         let t = self.kind();
-        if !starts_item(t) ||
+        if t == Tok::Name ||
+           !starts_item(t) ||
            t == Tok::Doc ||
            t == Tok::Hash ||
            t == Tok::Readonly ||
@@ -908,7 +931,7 @@ impl Parser {
             "E0125",
             format("nested too deeply (over %i levels) for the parser", MAX_DEPTH),
             self.here(),
-            self.toks.ends[self.pos],
+            self.here_end(),
             "",
             "split the expression into smaller named bindings",
             Vec::new(),
@@ -925,9 +948,10 @@ impl Parser {
 
     /// The current token as a name, whatever it is.
     fn take_ident() -> Ident {
-        let i = self.pos;
+        let start = self.here();
+        let text = self.token_text(self.pos);
         self.advance();
-        return new Ident(self.toks.starts[i], self.toks.ends[i], self.token_text(i));
+        return new Ident(start, self.prev_end, text);
     }
 
     fn ident(string what) -> Ident {
@@ -941,7 +965,7 @@ impl Parser {
     /// `a::b::c`.
     fn path(string what) -> Path {
         let start = self.here();
-        let segments: Vec<Ident> = Vec::from([self.ident(what)]);
+        let segments: Vec<Ident> = [self.ident(what)];
         while self.at(Tok::ColonColon) && is_word(self.peek(1)) {
             self.advance();
             segments.push(self.take_ident());
@@ -953,7 +977,7 @@ impl Parser {
     fn docs() -> Vec<string> {
         let docs: Vec<string> = Vec::new();
         while self.at(Tok::Doc) {
-            let line = self.text(self.here() + 3, self.toks.ends[self.pos]);
+            let line = self.text(self.here() + 3, self.here_end());
             if line.len() > 0 && line[0] as int == 32 {
                 line = slice(line, 1, line.len());
             }
@@ -969,7 +993,7 @@ impl Parser {
             self.unexpected(what, "");
             return "";
         }
-        let s = self.text(self.here() + 1, self.toks.ends[self.pos] - 1);
+        let s = self.text(self.here() + 1, self.here_end() - 1);
         self.advance();
         return s;
     }
@@ -980,7 +1004,7 @@ impl Parser {
         let v = match int_value(s, negative) {
             Result::Ok(v) => v,
             Result::Err(e) => {
-                self.report(e, self.here(), self.toks.ends[self.pos], "", "");
+                self.report(e, self.here(), self.here_end(), "", "");
                 0
             },
         };
@@ -990,7 +1014,7 @@ impl Parser {
 
     /// The value of the byte token here; a malformed one is a small error.
     fn byte_text() -> int {
-        let raw = self.text(self.here() + 1, self.toks.ends[self.pos] - 1);
+        let raw = self.text(self.here() + 1, self.here_end() - 1);
         let v = match byte_value(raw) {
             Result::Ok(v) => v,
             Result::Err(e) => {
@@ -1000,7 +1024,7 @@ impl Parser {
                 } else if raw[0] as int == 92 && raw.len() < 5 {
                     help = "the escapes are \\n, \\r, \\t, \\0, \\e, \\', \\\", \\\\, \\x41 and \\u{41}";
                 }
-                self.report(e, self.here(), self.toks.ends[self.pos], "", help);
+                self.report(e, self.here(), self.here_end(), "", help);
                 0
             },
         };
@@ -1017,7 +1041,7 @@ impl Parser {
                 self.report(
                     "Coil numbers have no exponent",
                     self.here(),
-                    self.toks.ends[self.pos],
+                    self.here_end(),
                     "",
                     "write the digits out, or multiply by a power (`1.5 * 10.0 ** 6.0`)",
                 );
@@ -1027,7 +1051,7 @@ impl Parser {
                 self.report(
                     "a `float` literal holds digits and one `.` only",
                     self.here(),
-                    self.toks.ends[self.pos],
+                    self.here_end(),
                     "",
                     "",
                 );
@@ -1039,7 +1063,7 @@ impl Parser {
             self.report(
                 "a decimal number does not start with `0`",
                 self.here(),
-                self.toks.ends[self.pos],
+                self.here_end(),
                 "",
                 "",
             );
@@ -1333,7 +1357,7 @@ impl Parser {
         let args = self.type_args();
         if self.failed || self.diagnostics.len() > reported {
             self.failed = false;
-            self.pos = pos;
+            self.move_to(pos);
             self.next_id = id;
             self.depth = depth;
             while self.diagnostics.len() > reported {
@@ -1730,13 +1754,10 @@ impl Parser {
     fn tuple_pattern(bool refutable) -> Pattern {
         let start = self.here();
         let elems = self.pattern_list(refutable);
-        if elems.len() == 1 &&
-           refutable &&
-           !self.failed &&
-           self.toks.kinds[self.pos - 2] != Tok::Comma {
+        if elems.len() == 1 && refutable && !self.failed && self.kinds[self.pos - 2] != Tok::Comma {
             return self.pattern_node(start, PatternKind::Group(elems[0]));
         }
-        if elems.len() < 2 && !self.failed && self.toks.kinds[self.pos - 2] != Tok::Comma {
+        if elems.len() < 2 && !self.failed && self.kinds[self.pos - 2] != Tok::Comma {
             self.report(
                 "a tuple pattern needs a comma",
                 start,
@@ -1801,89 +1822,83 @@ impl Parser {
             self.leave();
             return self.expr_node(self.here(), ExprKind::Error);
         }
-        let e = self.continued(self.operand(), min);
+        let first = self.operand();
+        let next = self.kind();
+        // What most operands end at.
+        let e = if next == Tok::RParen || next == Tok::Comma || next == Tok::Semi {
+            first
+        } else {
+            self.continued(first, min)
+        };
         self.leave();
         return e;
     }
 
-    /// The operator here, if there is one.
-    fn infix() -> Option<Infix> {
-        let t = self.kind();
-        let k: int = t;
-        if k < 21 || k > 72 {
-            return Option::None;
-        }
-        return match t {
-            Tok::Plus => Option::Some(new Infix(InfixOp::Binary(BinaryOp::Add), P_TERM, false, 1)),
-            Tok::Minus => Option::Some(new Infix(InfixOp::Binary(BinaryOp::Sub), P_TERM, false, 1)),
-            Tok::Star => Option::Some(new Infix(InfixOp::Binary(BinaryOp::Mul), P_FACTOR, false, 1)),
-            Tok::Slash => Option::Some(
-                new Infix(InfixOp::Binary(BinaryOp::Div), P_FACTOR, false, 1),
-            ),
-            Tok::Percent => Option::Some(
-                new Infix(InfixOp::Binary(BinaryOp::Mod), P_FACTOR, false, 1),
-            ),
-            Tok::StarStar => Option::Some(
-                new Infix(InfixOp::Binary(BinaryOp::Pow), P_POWER, true, 1),
-            ),
-            Tok::Shl => Option::Some(new Infix(InfixOp::Binary(BinaryOp::Shl), P_SHIFT, false, 1)),
-            Tok::Amp => Option::Some(
-                new Infix(InfixOp::Binary(BinaryOp::BitAnd), P_BIT_AND, false, 1),
-            ),
-            Tok::Caret => Option::Some(
-                new Infix(InfixOp::Binary(BinaryOp::BitXor), P_BIT_XOR, false, 1),
-            ),
-            Tok::Pipe => Option::Some(
-                new Infix(InfixOp::Binary(BinaryOp::BitOr), P_BIT_OR, false, 1),
-            ),
-            Tok::Lt => Option::Some(new Infix(InfixOp::Binary(BinaryOp::Lt), P_COMPARE, false, 1)),
-            Tok::LtEq => Option::Some(new Infix(InfixOp::Binary(BinaryOp::Le), P_COMPARE, false, 1)),
-            Tok::Gt => Option::Some(self.greater()),
-            Tok::EqEq => Option::Some(new Infix(InfixOp::Binary(BinaryOp::Eq), P_EQUAL, false, 1)),
-            Tok::BangEq => Option::Some(new Infix(InfixOp::Binary(BinaryOp::Ne), P_EQUAL, false, 1)),
-            Tok::AmpAmp => Option::Some(new Infix(InfixOp::Binary(BinaryOp::And), P_AND, true, 1)),
-            Tok::PipePipe => Option::Some(new Infix(InfixOp::Binary(BinaryOp::Or), P_OR, true, 1)),
-            Tok::Coalesce => Option::Some(
-                new Infix(InfixOp::Binary(BinaryOp::Coalesce), P_COALESCE, true, 1),
-            ),
-            Tok::DotDot => Option::Some(new Infix(InfixOp::Range(false), P_RANGE, false, 1)),
-            Tok::DotDotEq => Option::Some(new Infix(InfixOp::Range(true), P_RANGE, false, 1)),
-            Tok::Eq => Option::Some(new Infix(InfixOp::Assign(Option::None), P_ASSIGN, true, 1)),
-            Tok::PlusEq => assign_op(BinaryOp::Add, 1),
-            Tok::MinusEq => assign_op(BinaryOp::Sub, 1),
-            Tok::StarEq => assign_op(BinaryOp::Mul, 1),
-            Tok::SlashEq => assign_op(BinaryOp::Div, 1),
-            Tok::PercentEq => assign_op(BinaryOp::Mod, 1),
-            Tok::StarStarEq => assign_op(BinaryOp::Pow, 1),
-            Tok::ShlEq => assign_op(BinaryOp::Shl, 1),
-            Tok::AmpEq => assign_op(BinaryOp::BitAnd, 1),
-            Tok::PipeEq => assign_op(BinaryOp::BitOr, 1),
-            Tok::CaretEq => assign_op(BinaryOp::BitXor, 1),
-            default => Option::None,
+    /// The type after `as`.
+    fn cast_type() -> Type {
+        let outer = self.in_cast;
+        self.in_cast = true;
+        let ty = self.ty();
+        self.in_cast = outer;
+        return ty;
+    }
+
+    /// How tightly the operator between two operands here binds, and how many
+    /// tokens it takes (`>>` is two); zeros if there is none.
+    fn infix() -> (int, int) {
+        return match self.kind() {
+            Tok::Eq => (P_ASSIGN, 1),
+            Tok::PlusEq => (P_ASSIGN, 1),
+            Tok::MinusEq => (P_ASSIGN, 1),
+            Tok::StarEq => (P_ASSIGN, 1),
+            Tok::SlashEq => (P_ASSIGN, 1),
+            Tok::PercentEq => (P_ASSIGN, 1),
+            Tok::StarStarEq => (P_ASSIGN, 1),
+            Tok::ShlEq => (P_ASSIGN, 1),
+            Tok::AmpEq => (P_ASSIGN, 1),
+            Tok::PipeEq => (P_ASSIGN, 1),
+            Tok::CaretEq => (P_ASSIGN, 1),
+            Tok::Coalesce => (P_COALESCE, 1),
+            Tok::PipePipe => (P_OR, 1),
+            Tok::AmpAmp => (P_AND, 1),
+            Tok::EqEq => (P_EQUAL, 1),
+            Tok::BangEq => (P_EQUAL, 1),
+            Tok::DotDot => (P_RANGE, 1),
+            Tok::DotDotEq => (P_RANGE, 1),
+            Tok::Lt => (P_COMPARE, 1),
+            Tok::LtEq => (P_COMPARE, 1),
+            Tok::Gt => self.greater(),
+            Tok::Pipe => (P_BIT_OR, 1),
+            Tok::Caret => (P_BIT_XOR, 1),
+            Tok::Amp => (P_BIT_AND, 1),
+            Tok::Shl => (P_SHIFT, 1),
+            Tok::Plus => (P_TERM, 1),
+            Tok::Minus => (P_TERM, 1),
+            Tok::Star => (P_FACTOR, 1),
+            Tok::Slash => (P_FACTOR, 1),
+            Tok::Percent => (P_FACTOR, 1),
+            Tok::StarStar => (P_POWER, 1),
+            default => (0, 0),
         };
     }
 
     /// `>`, `>=`, `>>` or `>>=`: a `>` and what touches it.
-    fn greater() -> Infix {
+    fn greater() -> (int, int) {
         let at = self.pos;
         if self.joined(at + 1) {
             let next = self.peek(1);
             if next == Tok::Eq {
-                return new Infix(InfixOp::Binary(BinaryOp::Ge), P_COMPARE, false, 2);
+                return (P_COMPARE, 2);
             }
             if next == Tok::Gt {
-                if self.joined(at + 2) && self.peek(2) == Tok::Eq {
-                    return new Infix(
-                        InfixOp::Assign(Option::Some(BinaryOp::Shr)),
-                        P_ASSIGN,
-                        true,
-                        3,
-                    );
-                }
-                return new Infix(InfixOp::Binary(BinaryOp::Shr), P_SHIFT, false, 2);
+                return if self.joined(at + 2) && self.peek(2) == Tok::Eq {
+                    (P_ASSIGN, 3)
+                } else {
+                    (P_SHIFT, 2)
+                };
             }
         }
-        return new Infix(InfixOp::Binary(BinaryOp::Gt), P_COMPARE, false, 1);
+        return (P_COMPARE, 1);
     }
 
     /// `lhs` with the operators after it that bind at least as tightly as
@@ -1893,6 +1908,10 @@ impl Parser {
         while !self.failed {
             let start = lhs.start;
             let t = self.kind();
+            // What most expressions end at.
+            if t == Tok::RParen || t == Tok::Comma || t == Tok::Semi {
+                break;
+            }
             if t == Tok::LParen {
                 let args = self.args();
                 lhs = self.expr_node(start, ExprKind::Call(lhs, args));
@@ -1959,66 +1978,64 @@ impl Parser {
                     break;
                 }
                 self.advance();
-                let outer = self.in_cast;
-                self.in_cast = true;
-                let ty = self.ty();
-                self.in_cast = outer;
+                let ty = self.cast_type();
                 lhs = self.expr_node(start, ExprKind::Cast(lhs, ty));
                 continue;
             }
-            let found = self.infix();
-            if let Option::Some(op) = found {
-                if op.precedence < min {
-                    break;
-                }
-                let at = self.pos;
-                self.pos = at + op.width;
-                let rhs = self.operators(op.precedence + 1);
-                if self.failed && self.pos == at + op.width {
-                    break;
-                }
-                if op.right {
-                    lhs = self.right_chain(lhs, op, rhs);
-                    continue;
-                }
-                lhs = self.expr_node(start, infix_kind(op.op, lhs, rhs));
-                if op.precedence == P_RANGE && (self.at(Tok::DotDot) || self.at(Tok::DotDotEq)) {
-                    self.fail("a range has two ends", "a second range operator", "");
-                }
-            } else {
+            let (precedence, width) = self.infix();
+            if width == 0 || precedence < min {
                 break;
+            }
+            let at = self.pos + width;
+            self.move_to(at);
+            let rhs = self.operators(precedence + 1);
+            if self.failed && self.pos == at {
+                break;
+            }
+            if from_the_right(precedence) && self.at_precedence(precedence) {
+                lhs = self.right_chain(lhs, t, precedence, rhs);
+                continue;
+            }
+            lhs = self.expr_node(start, infix_kind(t, precedence, width, lhs, rhs));
+            if precedence == P_RANGE && (self.at(Tok::DotDot) || self.at(Tok::DotDotEq)) {
+                self.fail("a range has two ends", "a second range operator", "");
             }
         }
         return lhs;
     }
 
+    fn at_precedence(int precedence) -> bool {
+        let (here, _) = self.infix();
+        return here == precedence;
+    }
+
     /// `a op b`, with the operators of the same precedence after it: they
     /// group from the right. Read in a loop, since a chain may be long.
-    fn right_chain(Expr a, Infix first, Expr b) -> Expr {
+    fn right_chain(Expr a, Tok first, int precedence, Expr b) -> Expr {
         let operands: Vec<Expr> = [a, b];
-        let ops: Vec<InfixOp> = [first.op];
+        let ops: Vec<Tok> = [first];
         while !self.failed {
-            let next = self.infix();
-            if let Option::Some(op) = next {
-                if op.precedence != first.precedence {
-                    break;
-                }
-                let at = self.pos + op.width;
-                self.pos = at;
-                let e = self.operators(op.precedence + 1);
-                if self.failed && self.pos == at {
-                    break;
-                }
-                ops.push(op.op);
-                operands.push(e);
-            } else {
+            let (here, width) = self.infix();
+            if here != precedence {
                 break;
             }
+            let op = self.kind();
+            let at = self.pos + width;
+            self.move_to(at);
+            let e = self.operators(precedence + 1);
+            if self.failed && self.pos == at {
+                break;
+            }
+            ops.push(op);
+            operands.push(e);
         }
         let i = ops.len() - 1;
         let out = operands[i + 1];
         while i >= 0 {
-            out = self.expr_node(operands[i].start, infix_kind(ops[i], operands[i], out));
+            out = self.expr_node(
+                operands[i].start,
+                infix_kind(ops[i], precedence, 1, operands[i], out),
+            );
             i -= 1;
         }
         return out;
@@ -2336,7 +2353,7 @@ impl Parser {
             self.report(
                 "`readonly` is written before `new`",
                 self.here(),
-                self.toks.ends[self.pos],
+                self.here_end(),
                 "",
                 "write `readonly new Class(…)`",
             );
@@ -2432,7 +2449,7 @@ impl Parser {
             self.report(
                 "a `match` needs at least one arm",
                 self.start_at(open),
-                self.toks.ends[self.pos],
+                self.here_end(),
                 "",
                 "an arm is written `Pattern => value,`",
             );
@@ -2444,7 +2461,7 @@ impl Parser {
                 self.report(
                     "arms of a `match` are separated by `,`",
                     self.here(),
-                    self.toks.ends[self.pos],
+                    self.here_end(),
                     "",
                     "write `,` for this `;`",
                 );
@@ -2619,7 +2636,7 @@ impl Parser {
         let open = self.pos;
         self.advance();
         let parts: Vec<QuotePart> = Vec::new();
-        let from = self.toks.ends[open];
+        let from = self.end_at(open);
         let depth = 1;
         while !self.at(Tok::Eof) && !self.failed {
             let t = self.kind();
@@ -2689,7 +2706,7 @@ impl Parser {
             self.unexpected("a separator and `*`", "a list is spliced with `$(list),*`");
             return QuotePart::Repeat(e, "");
         }
-        while self.toks.ends[self.pos] <= star && !self.at(Tok::Eof) {
+        while self.here_end() <= star && !self.at(Tok::Eof) {
             self.advance();
         }
         if self.before() != star {
@@ -2732,13 +2749,6 @@ impl Parser {
             return;
         }
         if self.at(Tok::RBrace) {
-            // One that starts its line should line up with the line of `{`.
-            if self.odd_open < 0 &&
-               self.first_on_line(self.pos) &&
-               self.indent(self.here()) < self.indent(self.start_at(open)) {
-                self.odd_open = open;
-                self.odd_close = self.pos;
-            }
             self.advance();
             return;
         }
@@ -2748,14 +2758,14 @@ impl Parser {
         self.unclosed_at = self.pos;
         let at = open;
         let related: Vec<Label> = Vec::new();
-        if self.odd_open > open {
-            at = self.odd_open;
-            let c = self.odd_close;
+        let (odd, c) = self.odd_block(open);
+        if odd > open {
+            at = odd;
             related
                 .push(
                     new Label(
                         self.start_at(c),
-                        self.toks.ends[c],
+                        self.end_at(c),
                         "this `}` lines up with a block further out",
                     ),
                 );
@@ -2764,7 +2774,7 @@ impl Parser {
                 .push(
                     new Label(
                         self.here(),
-                        self.toks.ends[self.pos],
+                        self.here_end(),
                         format("the block is still open at %s", self.describe(self.pos)),
                     ),
                 );
@@ -2773,11 +2783,31 @@ impl Parser {
             "E0001",
             "this `{` has no matching `}`",
             self.start_at(at),
-            self.toks.ends[at],
+            self.end_at(at),
             "opened here",
             "",
             related,
         );
+    }
+
+    /// The first block inside the one of the `{` at `open` whose `}` starts a
+    /// line that is indented less than the line of its `{`, and that `}`:
+    /// a brace is missing in there. Zeros if they all line up.
+    fn odd_block(int open) -> (int, int) {
+        let opened: Vec<int> = Vec::new();
+        for i in open + 1..self.pos {
+            let t = self.kinds[i];
+            if t == Tok::LBrace {
+                opened.push(i);
+            } else if t == Tok::RBrace && opened.len() > 0 {
+                let o = opened.pop().unwrap_or(0);
+                if self.first_on_line(i) &&
+                   self.indent(self.start_at(i)) < self.indent(self.start_at(o)) {
+                    return (o, i);
+                }
+            }
+        }
+        return (0, 0);
     }
 
     /// The statements of a block, up to its `}`.
@@ -2801,7 +2831,7 @@ impl Parser {
             // An expression with no `;` before the `}` is the block's value.
             if tail &&
                (self.at(Tok::RBrace) || self.at(Tok::Eof)) &&
-               self.toks.kinds[self.pos - 1] != Tok::Semi {
+               self.kinds[self.pos - 1] != Tok::Semi {
                 if let StmtKind::Expr(e) = s.kind {
                     value = Option::Some(e);
                     break;
@@ -2818,10 +2848,8 @@ impl Parser {
         if self.at_outer_item() && !self.at(Tok::Const) && !self.at(Tok::Type) {
             return true;
         }
-        if !self.first_on_line(self.pos) {
-            return false;
-        }
         return self.at(Tok::Pub) &&
+               self.first_on_line(self.pos) &&
                (self.peek(1) == Tok::Fn || self.peek(1) == Tok::Static || self.peek(1) == Tok::Gen);
     }
 
@@ -2850,7 +2878,7 @@ impl Parser {
                 self.report(
                     "unexpected `;`",
                     start,
-                    self.toks.ends[self.pos],
+                    self.here_end(),
                     "nothing to end here",
                     "a block, a loop and an `if` end at their `}`",
                 );
@@ -2929,7 +2957,7 @@ impl Parser {
             self.report(
                 "`static let` stands at the top level of a module",
                 start,
-                self.toks.ends[self.pos + 1],
+                self.end_at(self.pos + 1),
                 "",
                 "write `let` for a variable of this block, or move the declaration out",
             );
@@ -2963,7 +2991,7 @@ impl Parser {
     fn misplaced_item() -> Stmt {
         let start = self.here();
         let word = self.token_text(self.pos);
-        let end = self.toks.ends[self.pos];
+        let end = self.here_end();
         if self.at(Tok::Pub) {
             let next = self.token_text(self.pos + 1);
             self.report(
@@ -3000,7 +3028,7 @@ impl Parser {
     /// `region` or a block.
     fn documented_stmt() -> Stmt {
         let start = self.here();
-        let docs_end = self.toks.ends[self.pos];
+        let docs_end = self.here_end();
         let docs = self.docs();
         let attrs = self.attributes();
         if self.failed {
@@ -3043,7 +3071,7 @@ impl Parser {
             self.report(
                 "`let` takes no `mut`",
                 self.here(),
-                self.toks.ends[self.pos],
+                self.here_end(),
                 "",
                 "a variable declared with `let` can be changed; `const` makes one that cannot",
             );
@@ -3201,19 +3229,19 @@ impl Parser {
                 "Coil has no C-style `for` loop",
                 start,
                 if end > 0 {
-                    self.toks.ends[end]
+                    self.end_at(end)
                 } else {
-                    self.toks.ends[self.pos]
+                    self.here_end()
                 },
                 "",
                 "use `while`, or `for i in 0..n { … }`",
             );
-            if end < 0 || self.toks.kinds[end + 1] != Tok::LBrace {
+            if end < 0 || self.kinds[end + 1] != Tok::LBrace {
                 self.failed = true;
                 return self.stmt_node(start, StmtKind::Error);
             }
             // What the body says is still worth reading.
-            self.pos = end + 1;
+            self.move_to(end + 1);
             self.block(false);
             return self.stmt_node(start, StmtKind::Error);
         }
@@ -3246,15 +3274,15 @@ impl Parser {
     /// The `(` after `for` opens a tuple pattern: `in` follows its `)`.
     fn for_tuple() -> bool {
         let end = self.matching(self.pos);
-        return end > 0 && end + 1 < self.toks.kinds.len() && self.toks.kinds[end + 1] == Tok::In;
+        return end > 0 && end + 1 < self.kinds.len() && self.kinds[end + 1] == Tok::In;
     }
 
     /// The token that closes the bracket at token `i`, or -1.
     fn matching(int i) -> int {
         let depth = 0;
         let at = i;
-        while at < self.toks.kinds.len() {
-            let t = self.toks.kinds[at];
+        while at < self.kinds.len() {
+            let t = self.kinds[at];
             if t == Tok::LParen || t == Tok::LBracket || t == Tok::LBrace {
                 depth += 1;
             } else if t == Tok::RParen || t == Tok::RBracket || t == Tok::RBrace {
@@ -3272,8 +3300,8 @@ impl Parser {
     fn matching_angle(int i) -> int {
         let depth = 0;
         let at = i;
-        while at < self.toks.kinds.len() {
-            let t = self.toks.kinds[at];
+        while at < self.kinds.len() {
+            let t = self.kinds[at];
             if t == Tok::Lt {
                 depth += 1;
             } else if t == Tok::Gt {
@@ -3310,7 +3338,7 @@ impl Parser {
                 self.report(
                     format("%s has no `%s` clause", of, self.token_text(self.pos)),
                     start,
-                    self.toks.ends[self.pos],
+                    self.here_end(),
                     "",
                     if invariants {
                         "it takes `invariant`"
@@ -3390,7 +3418,7 @@ impl Parser {
             "E0001",
             "unexpected `}`: nothing is open here",
             self.here(),
-            self.toks.ends[self.pos],
+            self.here_end(),
             "",
             help,
             related,
@@ -3434,7 +3462,7 @@ impl Parser {
                         self.token_text(self.pos + 1),
                     ),
                     self.here(),
-                    self.toks.ends[self.pos],
+                    self.here_end(),
                     "`pub` is only for class fields, `impl` methods and `pub use`",
                     "remove `pub`: every top-level item can be imported with `use` without it",
                 );
@@ -3616,7 +3644,7 @@ impl Parser {
     /// `test(…)` here is followed by a block.
     fn test_case() -> bool {
         let end = self.matching(self.pos + 1);
-        return self.peek(2) == Tok::Str || (end > 0 && self.toks.kinds[end + 1] == Tok::LBrace);
+        return self.peek(2) == Tok::Str || (end > 0 && self.kinds[end + 1] == Tok::LBrace);
     }
 
     fn comptime_if_item() -> ItemKind {
@@ -3652,7 +3680,7 @@ impl Parser {
         while !self.at(Tok::Fn) {
             let t = self.kind();
             let at = self.here();
-            let end = self.toks.ends[self.pos];
+            let end = self.here_end();
             if t == Tok::Gen || t == Tok::Async {
                 if t == Tok::Async {
                     self.report(
@@ -3839,7 +3867,7 @@ impl Parser {
 
     /// `const a: T = e;`, after `width` keywords.
     fn binding(BindingKind kind, int width) -> ItemKind {
-        self.pos += width;
+        self.move_to(self.pos + width);
         let name = self.ident("a name");
         let ty: Option<Type> = Option::None;
         if !self.failed && self.eat(Tok::Colon) {
@@ -3910,7 +3938,7 @@ impl Parser {
                     self.report(
                         "fields of a class are separated by `,`",
                         self.here(),
-                        self.toks.ends[self.pos],
+                        self.here_end(),
                         "",
                         "write `,` for this `;`",
                     );
@@ -4212,7 +4240,7 @@ impl Parser {
         if self.at(Tok::Lt) {
             after = self.matching_angle(self.pos) + 1;
         }
-        if after > 0 && self.toks.kinds[after] == Tok::For {
+        if after > 0 && self.kinds[after] == Tok::For {
             let args = self.type_args();
             self.expect(Tok::For, "`for`");
             let params = none;
@@ -4244,7 +4272,7 @@ impl Parser {
     fn has_bounds(int open, int end) -> bool {
         let depth = 0;
         for i in open..end {
-            let t = self.toks.kinds[i];
+            let t = self.kinds[i];
             if t == Tok::Lt || t == Tok::LParen {
                 depth += 1;
             } else if t == Tok::Gt || t == Tok::RParen {
@@ -4461,16 +4489,65 @@ impl Parser {
     }
 }
 
-fn infix_kind(InfixOp op, Expr a, Expr b) -> ExprKind {
-    return match op {
-        InfixOp::Binary(o) => ExprKind::Binary(o, a, b),
-        InfixOp::Assign(o) => ExprKind::Assign(a, o, b),
-        InfixOp::Range(inclusive) => ExprKind::Range(a, b, inclusive),
-    };
+/// Whether operators this tight group from the right: `a = b = c`.
+fn from_the_right(int precedence) -> bool {
+    return precedence <= P_AND || precedence == P_POWER;
 }
 
-fn assign_op(BinaryOp op, int width) -> Option<Infix> {
-    return Option::Some(new Infix(InfixOp::Assign(Option::Some(op)), P_ASSIGN, true, width));
+/// `a op b`. The operator is the token `t`, or starts with it when it is a `>`
+/// that more tokens belong to; those differ in `precedence` and `width`.
+fn infix_kind(Tok t, int precedence, int width, Expr a, Expr b) -> ExprKind {
+    if precedence == P_ASSIGN {
+        return ExprKind::Assign(a, assign_op(t), b);
+    }
+    if precedence == P_RANGE {
+        return ExprKind::Range(a, b, t == Tok::DotDotEq);
+    }
+    let op = match t {
+        Tok::Coalesce => BinaryOp::Coalesce,
+        Tok::PipePipe => BinaryOp::Or,
+        Tok::AmpAmp => BinaryOp::And,
+        Tok::EqEq => BinaryOp::Eq,
+        Tok::BangEq => BinaryOp::Ne,
+        Tok::Lt => BinaryOp::Lt,
+        Tok::LtEq => BinaryOp::Le,
+        Tok::Gt => if width == 1 {
+            BinaryOp::Gt
+        } else if precedence == P_SHIFT {
+            BinaryOp::Shr
+        } else {
+            BinaryOp::Ge
+        },
+        Tok::Pipe => BinaryOp::BitOr,
+        Tok::Caret => BinaryOp::BitXor,
+        Tok::Amp => BinaryOp::BitAnd,
+        Tok::Shl => BinaryOp::Shl,
+        Tok::Plus => BinaryOp::Add,
+        Tok::Minus => BinaryOp::Sub,
+        Tok::Star => BinaryOp::Mul,
+        Tok::Slash => BinaryOp::Div,
+        Tok::Percent => BinaryOp::Mod,
+        default => BinaryOp::Pow,
+    };
+    return ExprKind::Binary(op, a, b);
+}
+
+/// The operator of `target op= value`; none for a plain `=`.
+fn assign_op(Tok t) -> Option<BinaryOp> {
+    return match t {
+        Tok::PlusEq => Option::Some(BinaryOp::Add),
+        Tok::MinusEq => Option::Some(BinaryOp::Sub),
+        Tok::StarEq => Option::Some(BinaryOp::Mul),
+        Tok::SlashEq => Option::Some(BinaryOp::Div),
+        Tok::PercentEq => Option::Some(BinaryOp::Mod),
+        Tok::StarStarEq => Option::Some(BinaryOp::Pow),
+        Tok::ShlEq => Option::Some(BinaryOp::Shl),
+        Tok::Gt => Option::Some(BinaryOp::Shr),
+        Tok::AmpEq => Option::Some(BinaryOp::BitAnd),
+        Tok::PipeEq => Option::Some(BinaryOp::BitOr),
+        Tok::CaretEq => Option::Some(BinaryOp::BitXor),
+        default => Option::None,
+    };
 }
 
 fn is_decreases(Contract c) -> bool {
