@@ -306,3 +306,32 @@ test("tuples") {
         "E0102 Type mismatch: expected `(int, string)`, found `(int, int)`",
     );
 }
+
+test("the format of a text") {
+    let source = "use string::format; ";
+    assert!(errors(source + "fn f(int n) -> string { return format(\"%i%%%s\", n, \"\"); }") == "");
+    assert!(
+        errors(source + "fn f(int n) { format(\"%d\", n); }") ==
+        "E0300 Unknown format specifier `%d`",
+    );
+    assert!(
+        errors(source + "fn f(int n) { format(\"%s\", n); }") ==
+        "E0300 Format specifier `%s` requires string, found int",
+    );
+    assert!(
+        errors(source + "fn f(int n) { format(\"%i %i\", n); }") ==
+        "E0119 Format string has more specifiers than arguments (`%i` is argument #2)",
+    );
+    assert!(
+        errors(source + "fn f(int n) { format(\"x\", n); }") ==
+        "E0119 Format string has fewer specifiers than arguments (argument #1 has no `%` specifier)",
+    );
+    assert!(
+        errors(source + "fn f(string s) { format(s); }") ==
+        "E0119 `string::format` requires a string literal as its first argument",
+    );
+    assert!(
+        errors("use io::{stdout, write}; fn f() { let _ = write(stdout(), 1); }") ==
+        "E0102 Type mismatch: expected `Vec<byte>`, found `int`",
+    );
+}
