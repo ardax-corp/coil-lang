@@ -7,8 +7,15 @@
 use compiler::constant::Known;
 use compiler::constant::eval;
 use compiler::constant::peel;
+use compiler::types::Case;
+use compiler::types::EnumDef;
 use compiler::types::Ty;
 use compiler::types::Types;
+use compiler::types::cases;
+use compiler::types::enum_name;
+use compiler::types::has_form;
+use compiler::types::is_enum;
+use compiler::types::numbers;
 use compiler::types::same;
 use compiler::types::ty_text;
 use collections::map::HashMap;
@@ -19,6 +26,8 @@ use syntax::ast::BindingKind;
 use syntax::ast::BinaryOp;
 use syntax::ast::Block;
 use syntax::ast::Condition;
+use syntax::ast::CasePayload;
+use syntax::ast::Enum;
 use syntax::ast::Expr;
 use syntax::ast::ExprKind;
 use syntax::ast::File;
@@ -27,12 +36,16 @@ use syntax::ast::Function;
 use syntax::ast::IfExpr;
 use syntax::ast::ItemKind;
 use syntax::ast::Let;
+use syntax::ast::MatchArm;
+use syntax::ast::Path;
+use syntax::ast::Pattern;
 use syntax::ast::PatternKind;
 use syntax::ast::Stmt;
 use syntax::ast::StmtKind;
 use syntax::ast::Type;
 use syntax::ast::TypeKind;
 use syntax::ast::UnaryOp;
+use syntax::ast::VariantPayload;
 use syntax::ast::While;
 use syntax::diagnostic::Diagnostic;
 use syntax::dump::binary;
@@ -72,7 +85,7 @@ fn beyond(ItemKind k) -> Option<string> {
             Option::None
         },
         ItemKind::Class(_) => Option::Some("a class"),
-        ItemKind::Enum(_) => Option::Some("an enum"),
+        ItemKind::Enum(_) => Option::None,
         ItemKind::Trait(_) => Option::Some("a trait"),
         ItemKind::Impl(_) => Option::Some("an impl"),
         ItemKind::TypeAlias(_) => Option::Some("a type alias"),
@@ -127,6 +140,10 @@ class Checked {
     pub local_of: Vec<int>,
     /// The function a call calls.
     pub callee_of: Vec<int>,
+    /// The tag of the case an expression makes or a pattern takes, or that a
+    /// `return` and the end of a body put their value in.
+    pub case_of: Vec<int>,
+    pub enums: Vec<EnumDef>,
     /// The kinds of the declarations it did not look into.
     pub skipped: Vec<string>,
     pub diagnostics: Vec<Diagnostic>,
@@ -152,12 +169,17 @@ fn check(File file, int next_id) -> Checked {
         Option::None,
         Ty::Unit,
         0,
+        Vec::new(),
+        HashMap::new(),
+        Vec::new(),
+        Vec::new(),
     );
     let i = 0;
     while i < next_id {
         c.node_types.push(Ty::Unknown);
         c.local_of.push(-1);
         c.callee_of.push(-1);
+        c.case_of.push(-1);
         i += 1;
     }
     c.declare(file);
@@ -167,6 +189,7 @@ fn check(File file, int next_id) -> Checked {
     let mistakes: Vec<Vec<Diagnostic>> = [];
     let locals: Vec<Vec<Local>> = [];
     let refusals: Vec<Option<string>> = [];
+    let sums: Vec<Vec<int>> = [];
     let f = 0;
     while f < c.functions.len() {
         c.function(f);
@@ -174,7 +197,19 @@ fn check(File file, int next_id) -> Checked {
         refusals.push(c.refusal);
         open.push(c.open);
         mistakes.push(c.diagnostics);
+        sums.push(c.sums);
         c.diagnostics = Vec::new();
+        f += 1;
+    }
+    f = 0;
+    while f < c.functions.len() {
+        let formed = has_form(c.types.resolve(c.functions[f].returns), c.enums);
+        for id in sums[f] {
+            formed = formed && has_form(c.types.resolve(c.node_types[id]), c.enums);
+        }
+        if !formed && refusals[f].is_none() {
+            refusals[f] = Option::Some("an enum that is an object");
+        }
         f += 1;
     }
     // What a function without a declared result returns is known from its
@@ -209,7 +244,11 @@ fn check(File file, int next_id) -> Checked {
         c.functions[f].returns = c.types.resolve(c.functions[f].returns);
         for mut l in locals[f] {
             l.ty = c.types.resolve(l.ty);
-            if let Ty::Var(_) = l.ty {
+            let open = match l.ty {
+                Ty::Var(_) => true,
+                default => !has_form(l.ty, c.enums),
+            };
+            if open {
                 refusals[f] = Option::Some("a local of no known type");
             }
         }
@@ -226,9 +265,26 @@ fn check(File file, int next_id) -> Checked {
         types,
         c.local_of,
         c.callee_of,
+        c.case_of,
+        c.enums,
         c.skipped,
         found,
     );
+}
+
+/// `Ok(…)`, `Err(…)`, and those with their enum's name.
+fn names_result(Expr e) -> bool {
+    let named = match peel(e).kind {
+        ExprKind::Call(f, _) => f,
+        default => {
+            return false;
+        },
+    };
+    return match named.kind {
+        ExprKind::Name(n) => n == "Ok" || n == "Err",
+        ExprKind::Path(p) => p.segments[0].text == "Result",
+        default => false,
+    };
 }
 
 /// Names every module has that are no functions of the file.
@@ -303,12 +359,18 @@ class Checker {
     pub refusal: Option<string>,
     pub returns: Ty,
     pub loops: int,
+    pub enums: Vec<EnumDef>,
+    pub enum_by_name: HashMap<string, int>,
+    pub case_of: Vec<int>,
+    /// The expressions of the function whose values are enums.
+    pub sums: Vec<int>,
 }
 
 impl Checker {
     // ----------------------------------------------------------- declarations
 
     pub fn declare(File file) {
+        self.declare_enums(file);
         for item in file.items {
             if let Option::Some(what) = beyond(item.kind) {
                 self.skipped.push(what);
@@ -376,6 +438,182 @@ impl Checker {
         }
     }
 
+    /// The names first: a payload may be an enum declared below.
+    fn declare_enums(File file) {
+        let decls: Vec<Enum> = [];
+        for item in file.items {
+            if let ItemKind::Enum(e) = item.kind {
+                let refusal: Option<string> = Option::None;
+                if e.type_params.len() > 0 {
+                    refusal = Option::Some("a generic enum");
+                }
+                if self.enum_mistake(e, item.start, item.end) {
+                    refusal = Option::Some("an enum in error");
+                }
+                for a in item.attrs {
+                    if a.name.text != "repr" {
+                        refusal = Option::Some("attributes");
+                    }
+                }
+                self.enum_by_name.insert(e.name.text, self.enums.len());
+                self.enums.push(new EnumDef(e.name.text, Vec::new(), Option::None, refusal));
+                decls.push(e);
+            }
+        }
+        let i = 0;
+        for e in decls {
+            self.declare_cases(i, e);
+            i += 1;
+        }
+        // Where the cases are plain, a `drop` still needs the object.
+        for item in file.items {
+            if let ItemKind::Impl(x) = item.kind {
+                for m in x.members {
+                    if let ItemKind::Function(f) = m.kind {
+                        if f.name.text == "drop" {
+                            if let TypeKind::Named(path, _) = x.target.kind {
+                                if let Option::Some(i) = self.enum_by_name.get(path.text()) {
+                                    self.enums[i].refusal = Option::Some("an enum with a drop");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reports the first thing wrong with a declaration.
+    fn enum_mistake(Enum e, int start, int end) -> bool {
+        let name = e.name.text;
+        if name == "Option" || name == "Result" {
+            self.report(
+                "E0200",
+                "Cannot redeclare built-in enum `" + name + "`",
+                start,
+                end,
+                Option::Some("give it another name"),
+            );
+            return true;
+        }
+        if self.enum_by_name.contains(name) {
+            self.report(
+                "E0200",
+                "Duplicate enum `" + name + "`",
+                start,
+                end,
+                Option::Some(
+                    "an enum named `" + name +
+                    "` was already declared; remove or rename this declaration",
+                ),
+            );
+            return true;
+        }
+        let seen: HashMap<string, bool> = HashMap::new();
+        let numbers: HashMap<int, string> = HashMap::new();
+        let valued = 0;
+        let payload = false;
+        let twice: Option<string> = Option::None;
+        for v in e.variants {
+            if seen.contains(v.name.text) {
+                self.report(
+                    "E0201",
+                    "Duplicate constructor `" + v.name.text + "` on enum `" + name + "`",
+                    start,
+                    end,
+                    Option::Some("variant names must be unique on `" + name + "`"),
+                );
+                return true;
+            }
+            seen.insert(v.name.text, true);
+            payload = payload ||
+                      match v.payload {
+                VariantPayload::Unit => false,
+                default => true,
+            };
+            if let Option::Some(x) = v.value {
+                valued += 1;
+                if let Option::Some(n) = literal(x) {
+                    if let Option::Some(first) = numbers.get(n) {
+                        if twice.is_none() {
+                            twice = Option::Some(
+                                "duplicate backing value on `" + name + "::" + first + "` and `" +
+                                name + "::" + v.name.text + "`",
+                            );
+                        }
+                    } else {
+                        numbers.insert(n, v.name.text);
+                    }
+                }
+            }
+        }
+        if valued == 0 || e.type_params.len() > 0 {
+            return false;
+        }
+        if payload {
+            self.report(
+                "E0213",
+                "enum `" + name + "` cannot mix payload variants with `=` scalar cases",
+                start,
+                end,
+                Option::None,
+            );
+            return true;
+        }
+        if valued < e.variants.len() {
+            self.report(
+                "E0213",
+                "every case of scalar-backed enum `" + name +
+                "` needs `= <literal>` (no auto-increment)",
+                start,
+                end,
+                Option::None,
+            );
+            return true;
+        }
+        if let Option::Some(text) = twice {
+            self.report("E0214", text, start, end, Option::None);
+            return true;
+        }
+        return false;
+    }
+
+    fn declare_cases(int at, Enum e) {
+        let all: Vec<Case> = [];
+        let values: Vec<int> = [];
+        for v in e.variants {
+            let payload: Vec<Ty> = [];
+            match v.payload {
+                VariantPayload::Unit => (),
+                VariantPayload::Tuple(types) => {
+                    for t in types {
+                        match self.any_type(t) {
+                            Option::Some(ty) => payload.push(ty),
+                            Option::None => {
+                                self.enums[at].refusal = Option::Some("the type of a payload");
+                            },
+                        }
+                    }
+                },
+                VariantPayload::Record(_) => {
+                    self.enums[at].refusal = Option::Some("a case with named fields");
+                },
+            }
+            if let Option::Some(x) = v.value {
+                if let Option::Some(n) = literal(x) {
+                    values.push(n);
+                } else {
+                    self.enums[at].refusal = Option::Some("an enum of other values than int");
+                }
+            }
+            all.push(new Case(v.name.text, payload));
+        }
+        self.enums[at].cases = all;
+        if values.len() == all.len() && all.len() > 0 {
+            self.enums[at].numbers = Option::Some(values);
+        }
+    }
+
     fn other(string name) {
         self.others.insert(name, true);
     }
@@ -418,6 +656,11 @@ impl Checker {
             },
             Option::None => self.types.fresh(),
         };
+        if let Ty::Result(_, _) = returns {
+            if f.name.text == "main" {
+                refusal = Option::Some("a main that can fail");
+            }
+        }
         if let Option::Some(at) = self.by_name.get(f.name.text) {
             self.functions[at].refusal = Option::Some("an overloaded function");
             refusal = Option::Some("an overloaded function");
@@ -426,22 +669,54 @@ impl Checker {
         self.functions.push(new Signature(f.name.text, params, returns, refusal, f));
     }
 
-    /// None for a type the checker does not know.
+    /// None for a type the compiler has no form for.
     fn type_of(Type t) -> Option<Ty> {
+        if let Option::Some(ty) = self.any_type(t) {
+            if has_form(ty, self.enums) {
+                return Option::Some(ty);
+            }
+        }
+        return Option::None;
+    }
+
+    /// None for a type the checker does not know.
+    fn any_type(Type t) -> Option<Ty> {
         return match t.kind {
-            TypeKind::Group(x) => self.type_of(x),
+            TypeKind::Group(x) => self.any_type(x),
             TypeKind::Tuple(items) => if items.len() == 0 {
                 Option::Some(Ty::Unit)
             } else {
                 Option::None
             },
-            TypeKind::Named(path, args) => if args.len() > 0 {
-                Option::None
-            } else {
-                scalar(path.text())
-            },
+            TypeKind::Named(path, args) => self.named_type(path.text(), args),
             default => Option::None,
         };
+    }
+
+    fn named_type(string name, Vec<Type> args) -> Option<Ty> {
+        if args.len() == 0 {
+            if let Option::Some(i) = self.enum_by_name.get(name) {
+                if self.enums[i].refusal.is_some() {
+                    return Option::None;
+                }
+                return Option::Some(Ty::Enum(i, name));
+            }
+            return scalar(name);
+        }
+        if self.others.contains(name) || self.enum_by_name.contains(name) {
+            return Option::None;
+        }
+        let parts: Vec<Ty> = [];
+        for a in args {
+            parts.push(self.any_type(a)?);
+        }
+        if name == "Option" && parts.len() == 1 {
+            return Option::Some(Ty::Option(parts[0]));
+        }
+        if name == "Result" && parts.len() == 2 {
+            return Option::Some(Ty::Result(parts[0], parts[1]));
+        }
+        return Option::None;
     }
 
     pub fn function(int at) {
@@ -453,6 +728,7 @@ impl Checker {
         self.refusal = sig.refusal;
         self.returns = sig.returns;
         self.loops = 0;
+        self.sums = Vec::new();
         if sig.refusal.is_some() {
             return;
         }
@@ -477,10 +753,18 @@ impl Checker {
 
     /// The end of the body can be reached.
     fn falls_off(string name, Block body) {
-        let ret = self.types.resolve(self.returns);
+        let ret = self.good();
         if let Ty::Var(_) = ret {
             self.types.unify(ret, Ty::Unit);
             return;
+        }
+        if !same(ret, self.types.resolve(self.returns)) {
+            self.case_of[body.id] = 0;
+            if let Option::Some(e) = body.tail {
+                if let Ty::Result(_, _) = self.types.resolve(self.node_types[e.id]) {
+                    self.refuse("a Result at the end of a body");
+                }
+            }
         }
         if same(ret, Ty::Unit) || same(ret, Ty::Unknown) {
             return;
@@ -536,6 +820,13 @@ impl Checker {
                 Option::None => false,
             },
             ExprKind::Block(b) => self.leaves(b),
+            ExprKind::Match(_, arms) => {
+                let all = arms.len() > 0;
+                for a in arms {
+                    all = all && self.expr_leaves(a.body);
+                }
+                all
+            },
             default => false,
         };
     }
@@ -562,6 +853,11 @@ impl Checker {
         if self.types.unify(want, found) {
             return true;
         }
+        if self.is_numbers(want) || self.is_numbers(found) {
+            // It is its number where an `int` is expected.
+            self.refuse("an enum as its number");
+            return false;
+        }
         let a = ty_text(self.types.resolve(want));
         let b = ty_text(self.types.resolve(found));
         self.report(
@@ -572,6 +868,10 @@ impl Checker {
             Option::Some("while checking `" + context + "`"),
         );
         return false;
+    }
+
+    fn is_numbers(Ty t) -> bool {
+        return numbers(self.types.resolve(t), self.enums).is_some();
     }
 
     // ----------------------------------------------------------------- locals
@@ -731,12 +1031,37 @@ impl Checker {
 
     fn return_(Option<Expr> value, Stmt s) -> Ty {
         if let Option::Some(e) = value {
-            let found = self.expr(e, self.returns);
-            self.coerce(self.returns, found, e, e.start, e.end, "return value");
+            let want = if names_result(e) {
+                self.returns
+            } else {
+                self.good()
+            };
+            let found = self.expr(e, want);
+            if let Ty::Result(_, _) = self.types.resolve(self.returns) {
+                if let Ty::Result(_, _) = self.types.resolve(found) {
+                    want = self.returns;
+                } else {
+                    self.case_of[s.id] = 0;
+                }
+            }
+            self.coerce(want, found, e, e.start, e.end, "return value");
         } else {
-            self.expect(self.returns, Ty::Unit, s.start, s.end, "return value");
+            if !same(self.good(), self.returns) {
+                self.case_of[s.id] = 0;
+            }
+            self.expect(self.good(), Ty::Unit, s.start, s.end, "return value");
         }
         return Ty::Never;
+    }
+
+    /// What a `return` gives: a function that returns a `Result` may return
+    /// the value of its `Ok`.
+    fn good() -> Ty {
+        let ty = self.types.resolve(self.returns);
+        return match ty {
+            Ty::Result(ok, _) => self.types.resolve(ok),
+            default => ty,
+        };
     }
 
     fn jump() -> Ty {
@@ -751,10 +1076,12 @@ impl Checker {
         if w.contracts.len() > 0 {
             self.refuse("contracts");
         }
+        let depth = self.scope.len();
         self.test(w.cond, "while condition");
         self.loops += 1;
         self.block(w.body, Ty::Unknown);
         self.loops -= 1;
+        self.leave_scope(depth);
         return if self.endless(w.cond) && !breaks(w.body) {
             Ty::Never
         } else {
@@ -768,8 +1095,9 @@ impl Checker {
                 let found = self.expr(e, Ty::Bool);
                 self.expect(Ty::Bool, found, e.start, e.end, context);
             },
-            Condition::Let(_, _) => {
-                self.refuse("a let in a condition");
+            Condition::Let(p, e) => {
+                let ty = self.scrutinee(e);
+                self.pattern(p, ty);
             },
         }
     }
@@ -835,7 +1163,7 @@ impl Checker {
             ExprKind::Binary(op, l, r) => self.binary(e, op, l, r, want),
             ExprKind::Assign(target, op, value) => self.assign(e, target, op, value),
             ExprKind::Adjust(a) => self.adjust(e, a),
-            ExprKind::Call(f, args) => self.call(e, f, args),
+            ExprKind::Call(f, args) => self.call(e, f, args, want),
             ExprKind::Cast(x, t) => self.cast(e, x, t),
             ExprKind::If(x) => if x.otherwise.is_none() {
                 // One that is no value is a statement.
@@ -859,14 +1187,14 @@ impl Checker {
             },
             ExprKind::Error => Ty::Unknown,
             ExprKind::Str(_) => self.refuse("a string"),
-            ExprKind::Match(_, _) => self.refuse("match"),
+            ExprKind::Match(x, arms) => self.match_(e, x, arms, want),
             ExprKind::Lambda(_) => self.refuse("a lambda"),
-            ExprKind::Path(_) => self.refuse("a path"),
+            ExprKind::Path(p) => self.make(e, p, Vec::new(), want),
             ExprKind::Field(_, _) => self.refuse("a field or method"),
             ExprKind::Index(_, _) => self.refuse("an index"),
             ExprKind::New(_, _) => self.refuse("new"),
             ExprKind::Array(_) => self.refuse("an array"),
-            ExprKind::Try(_) => self.refuse("`?`"),
+            ExprKind::Try(x) => self.try_(x),
             ExprKind::Range(_, _, _) => self.refuse("a range as a value"),
             ExprKind::Panic(_) => self.refuse("panic"),
             ExprKind::Raise(_) => self.refuse("raise"),
@@ -874,6 +1202,9 @@ impl Checker {
             default => self.refuse("another expression"),
         };
         self.node_types[e.id] = ty;
+        if is_enum(ty) {
+            self.sums.push(e.id);
+        }
         return ty;
     }
 
@@ -937,6 +1268,9 @@ impl Checker {
         if self.by_name.contains(name) {
             return self.refuse("a function as a value");
         }
+        if let Option::Some(c) = self.bare_case(name) {
+            return self.construct(e, c[0], c[1], Vec::new(), Ty::Unknown);
+        }
         if self.foreign(name) {
             return self.refuse("a name from elsewhere");
         }
@@ -975,13 +1309,17 @@ impl Checker {
                     },
                     Ty::Unknown => ty,
                     Ty::Var(_) => self.refuse("an operand of no known type"),
-                    default => self.report(
-                        "E0102",
-                        "cannot apply unary `-` to a value of type `" + ty_text(ty) + "`",
-                        e.start,
-                        e.end,
-                        Option::Some("unary `-` takes `int`, `float` or `byte`"),
-                    ),
+                    default => if is_enum(ty) {
+                        self.refuse("an operator on an enum")
+                    } else {
+                        self.report(
+                            "E0102",
+                            "cannot apply unary `-` to a value of type `" + ty_text(ty) + "`",
+                            e.start,
+                            e.end,
+                            Option::Some("unary `-` takes `int`, `float` or `byte`"),
+                        )
+                    },
                 }
             },
             UnaryOp::BitNot => {
@@ -991,7 +1329,9 @@ impl Checker {
             },
             UnaryOp::Not => {
                 let ty = self.types.resolve(self.expr(x, Ty::Unknown));
-                if same(ty, Ty::Float) {
+                if is_enum(ty) {
+                    self.refuse("an operator on an enum");
+                } else if same(ty, Ty::Float) {
                     self.report(
                         "E0119",
                         "Logical NOT requires a `bool` or `int` operand",
@@ -1012,7 +1352,7 @@ impl Checker {
         return match op {
             BinaryOp::And => self.logic(l, r),
             BinaryOp::Or => self.logic(l, r),
-            BinaryOp::Coalesce => self.refuse("`??`"),
+            BinaryOp::Coalesce => self.coalesce(l, r),
             BinaryOp::Lt => self.compare(e, op, l, r),
             BinaryOp::Le => self.compare(e, op, l, r),
             BinaryOp::Gt => self.compare(e, op, l, r),
@@ -1056,6 +1396,9 @@ impl Checker {
         }
         if same(ty, Ty::Unit) {
             self.refuse("a comparison of ()");
+        }
+        if is_enum(ty) && !(self.is_numbers(ty) && (op == BinaryOp::Eq || op == BinaryOp::Ne)) {
+            self.refuse("a comparison of enums");
         }
         if same(ty, Ty::Bool) && op != BinaryOp::Eq && op != BinaryOp::Ne {
             let sign = binary(op);
@@ -1119,7 +1462,11 @@ impl Checker {
             } else {
                 ty
             },
-            default => self.cannot_apply(sign, ty, start, end),
+            default => if is_enum(ty) {
+                self.refuse("an operator on an enum")
+            } else {
+                self.cannot_apply(sign, ty, start, end)
+            },
         };
     }
 
@@ -1205,9 +1552,12 @@ impl Checker {
         };
     }
 
-    fn call(Expr e, Expr callee, Vec<Arg> args) -> Ty {
+    fn call(Expr e, Expr callee, Vec<Arg> args, Ty want) -> Ty {
         let name = match peel(callee).kind {
             ExprKind::Name(n) => n,
+            ExprKind::Path(p) => {
+                return self.make(e, p, args, want);
+            },
             default => {
                 return self.refuse("a call of a method or value");
             },
@@ -1218,6 +1568,9 @@ impl Checker {
         let at = match self.by_name.get(name) {
             Option::Some(i) => i,
             Option::None => {
+                if let Option::Some(c) = self.bare_case(name) {
+                    return self.construct(e, c[0], c[1], args, want);
+                }
                 if self.foreign(name) {
                     return self.refuse("a name from elsewhere");
                 }
@@ -1319,9 +1672,498 @@ impl Checker {
         return to;
     }
 
+    // ------------------------------------------------------------------ enums
+
+    /// The type and tag of the case `path` names, its type arguments open.
+    fn case_at(Path path) -> Option<(Ty, int)> {
+        if path.segments.len() != 2 {
+            return Option::None;
+        }
+        let name = path.segments[0].text;
+        let ty = match self.enum_by_name.get(name) {
+            Option::Some(i) => if self.enums[i].refusal.is_some() {
+                Ty::Unknown
+            } else {
+                Ty::Enum(i, name)
+            },
+            Option::None => if self.others.contains(name) {
+                Ty::Unknown
+            } else if name == "Option" {
+                Ty::Option(self.types.fresh())
+            } else if name == "Result" {
+                Ty::Result(self.types.fresh(), self.types.fresh())
+            } else {
+                Ty::Unknown
+            },
+        };
+        return self.tagged(ty, path.segments[1].text);
+    }
+
+    /// A case by its name alone: `Some`, or one that a single enum of the
+    /// file has.
+    fn bare_case(string name) -> Option<(Ty, int)> {
+        let found: Option<(Ty, int)> = Option::None;
+        let i = 0;
+        for e in self.enums {
+            for c in e.cases {
+                if c.name == name {
+                    if found.is_some() || e.refusal.is_some() {
+                        return Option::None;
+                    }
+                    found = self.tagged(Ty::Enum(i, e.name), name);
+                }
+            }
+            i += 1;
+        }
+        if found.is_some() || self.others.contains(name) {
+            return found;
+        }
+        if name == "Some" || name == "None" {
+            return self.tagged(Ty::Option(self.types.fresh()), name);
+        }
+        if name == "Ok" || name == "Err" {
+            return self.tagged(Ty::Result(self.types.fresh(), self.types.fresh()), name);
+        }
+        return Option::None;
+    }
+
+    fn tagged(Ty ty, string name) -> Option<(Ty, int)> {
+        let tag = 0;
+        for c in cases(ty, self.enums).unwrap_or(Vec::new()) {
+            if c.name == name {
+                return Option::Some((ty, tag));
+            }
+            tag += 1;
+        }
+        return Option::None;
+    }
+
+    fn payload(Ty ty, int tag) -> Vec<Ty> {
+        return match cases(self.types.resolve(ty), self.enums) {
+            Option::Some(all) => all[tag].payload,
+            Option::None => Vec::new(),
+        };
+    }
+
+    fn make(Expr e, Path path, Vec<Arg> args, Ty want) -> Ty {
+        return match self.case_at(path) {
+            Option::Some(c) => self.construct(e, c[0], c[1], args, want),
+            Option::None => self.refuse("a path"),
+        };
+    }
+
+    fn construct(Expr e, Ty ty, int tag, Vec<Arg> args, Ty want) -> Ty {
+        let payload = self.payload(ty, tag);
+        if payload.len() != args.len() {
+            return self.refuse("a case without its payload");
+        }
+        let target = self.types.resolve(want);
+        let hints: Vec<Ty> = [];
+        if is_enum(target) {
+            hints = self.payload(target, tag);
+        }
+        let i = 0;
+        for a in args {
+            if a.name.is_some() || a.spread {
+                return self.refuse("a named argument");
+            }
+            let hint = if i < hints.len() {
+                hints[i]
+            } else {
+                payload[i]
+            };
+            let found = self.expr(a.value, hint);
+            if !self.types.unify(payload[i], found) {
+                return self.refuse("a payload of another type");
+            }
+            i += 1;
+        }
+        self.case_of[e.id] = tag;
+        return ty;
+    }
+
+    /// The type of what a pattern is matched with.
+    fn scrutinee(Expr e) -> Ty {
+        let ty = self.types.resolve(self.expr(e, Ty::Unknown));
+        if is_enum(ty) || same(ty, Ty::Int) || same(ty, Ty::Byte) {
+            return ty;
+        }
+        return self.refuse("a match on another type");
+    }
+
+    fn match_(Expr e, Expr x, Vec<MatchArm> arms, Ty want) -> Ty {
+        let of = self.scrutinee(x);
+        let ty = Ty::Never;
+        let before: Vec<Pattern> = [];
+        let total = false;
+        let wrong = false;
+        for a in arms {
+            let depth = self.scope.len();
+            if a.guard.is_some() {
+                self.refuse("a guard");
+            }
+            if let PatternKind::Wildcard = a.pattern.kind {
+                self.report(
+                    "E0216",
+                    "`_` is not a match catch-all; use `default`",
+                    a.pattern.start,
+                    a.pattern.end,
+                    Option::Some("nested `_` in constructors, tuples, and records is still allowed"),
+                );
+            }
+            let errors = self.diagnostics.len();
+            self.pattern(a.pattern, of);
+            if self.diagnostics.len() > errors {
+                // What it was meant to match is not known.
+                wrong = true;
+            } else if self.is_total(a.pattern) {
+                if total && self.is_default(a.pattern) {
+                    self.report(
+                        "E0215",
+                        "Match has more than one catch-all (`default`)",
+                        a.pattern.start,
+                        a.pattern.end,
+                        Option::None,
+                    );
+                }
+                total = true;
+            } else if !wrong && !self.useful(before, bare(a.pattern)) {
+                self.report(
+                    "E0210",
+                    "Unreachable arm: this pattern is matched by an earlier arm",
+                    a.pattern.start,
+                    a.pattern.end,
+                    Option::None,
+                );
+            }
+            before.push(bare(a.pattern));
+            let found = self.expr(a.body, want);
+            self.leave_scope(depth);
+            if same(ty, Ty::Never) {
+                ty = found;
+            } else if !same(found, Ty::Never) {
+                self.expect(ty, found, a.body.start, a.body.end, "match arm body");
+            }
+        }
+        if arms.len() == 0 {
+            return self.report("E0119", "match has no arms", e.start, e.end, Option::None);
+        }
+        if !total && !wrong {
+            self.missing(e, of, before);
+        }
+        return ty;
+    }
+
+    /// Reports the values no pattern matches.
+    fn missing(Expr e, Ty of, Vec<Pattern> rows) {
+        if same(of, Ty::Int) {
+            self.report(
+                "E0209",
+                "Non-exhaustive match on `int`: literal arms cannot cover every value",
+                e.start,
+                e.end,
+                Option::Some("add a `default => ...` arm to cover the remaining values"),
+            );
+            return;
+        }
+        let tag = 0;
+        let left = "";
+        for c in cases(of, self.enums).unwrap_or(Vec::new()) {
+            let own = self.of_case(rows, tag);
+            tag += 1;
+            if own.len() > 0 && (c.payload.len() == 0 || self.covers(self.parts(own))) {
+                continue;
+            }
+            let shown = if own.len() > 0 {
+                "`" + c.name + "(..)`"
+            } else {
+                "`" + c.name + "`"
+            };
+            left = if left == "" {
+                shown
+            } else {
+                left + ", " + shown
+            };
+        }
+        if left != "" {
+            self.report(
+                "E0209",
+                "Non-exhaustive match: variants not covered: " + left,
+                e.start,
+                e.end,
+                Option::Some("add a `default => ...` arm to cover the remaining cases"),
+            );
+        }
+    }
+
+    /// The type a pattern takes, whose names it binds.
+    fn pattern(Pattern p, Ty of) {
+        match p.kind {
+            PatternKind::Wildcard => (),
+            PatternKind::Default => (),
+            PatternKind::Group(x) => {
+                self.pattern(x, of);
+            },
+            PatternKind::Bind(name) => {
+                if self.is_upper(name) {
+                    if let Option::Some(c) = self.case_for(name, of) {
+                        self.take(p, c, Vec::new(), of);
+                        return;
+                    }
+                }
+                let l = self.lookup(name);
+                if l >= 0 && self.locals[l].kind == LocalKind::Const || self.others.contains(name) {
+                    self.refuse("a constant in a pattern");
+                }
+                self.bind(p.id, name, of, LocalKind::Pattern);
+            },
+            PatternKind::Int(_) => {
+                self.expect(of, Ty::Int, p.start, p.end, "match integer pattern");
+            },
+            PatternKind::Byte(_) => {
+                self.expect(of, Ty::Byte, p.start, p.end, "match byte pattern");
+            },
+            PatternKind::Case(path, payload) => {
+                let c = if path.segments.len() == 1 {
+                    self.case_for(path.segments[0].text, of)
+                } else {
+                    self.case_at(path)
+                };
+                if c.is_none() && self.knows_enum(path) {
+                    self.report(
+                        "E0211",
+                        "Pattern references unknown constructor `" + path.text() + "`",
+                        p.start,
+                        p.end,
+                        Option::None,
+                    );
+                    return;
+                }
+                match payload {
+                    CasePayload::Unit => self.take_or(p, c, Vec::new(), of),
+                    CasePayload::Tuple(parts) => self.take_or(p, c, parts, of),
+                    CasePayload::Record(_) => {
+                        self.refuse("a pattern with named fields");
+                    },
+                }
+            },
+            default => {
+                self.refuse("another pattern");
+            },
+        }
+    }
+
+    /// Whether the path names an enum whose cases are all known.
+    fn knows_enum(Path path) -> bool {
+        let name = path.segments[0].text;
+        if path.segments.len() != 2 {
+            return false;
+        }
+        if let Option::Some(i) = self.enum_by_name.get(name) {
+            return self.enums[i].refusal.is_none();
+        }
+        return !self.others.contains(name) && (name == "Option" || name == "Result");
+    }
+
+    fn is_upper(string name) -> bool {
+        return name >= "A" && name < "[";
+    }
+
+    /// A case by its name alone in a pattern for `of`, whose own come first.
+    fn case_for(string name, Ty of) -> Option<(Ty, int)> {
+        let own = self.tagged(self.types.resolve(of), name);
+        if own.is_some() {
+            return own;
+        }
+        return self.bare_case(name);
+    }
+
+    fn take_or(Pattern p, Option<(Ty, int)> c, Vec<Pattern> parts, Ty of) {
+        match c {
+            Option::Some(x) => self.take(p, x, parts, of),
+            Option::None => {
+                self.refuse("a pattern of another enum");
+            },
+        }
+    }
+
+    fn take(Pattern p, (Ty, int) c, Vec<Pattern> parts, Ty of) {
+        if !self.types.unify(of, c[0]) {
+            self.refuse("a pattern of another type");
+            return;
+        }
+        self.case_of[p.id] = c[1];
+        self.node_types[p.id] = c[0];
+        let payload = self.payload(c[0], c[1]);
+        if payload.len() != parts.len() {
+            let name = "`" + enum_name(self.types.resolve(c[0])) + "::" +
+                       cases(c[0], self.enums).unwrap_or(Vec::new())[c[1]].name + "`";
+            if payload.len() > 0 && parts.len() > 0 {
+                self.report(
+                    "E0119",
+                    "Constructor pattern " + name + " expects " + payload.len().show() +
+                    " sub-patterns, got " + parts.len().show(),
+                    p.start,
+                    p.end,
+                    Option::Some("check the variant's declared payload arity"),
+                );
+            } else {
+                let shapes = if payload.len() > 0 {
+                    "(declared as tuple, pattern uses unit)"
+                } else {
+                    "(declared as unit, pattern uses tuple)"
+                };
+                self.report(
+                    "E0205",
+                    "Constructor pattern " + name + " payload shape mismatch " + shapes,
+                    p.start,
+                    p.end,
+                    Option::Some("check the variant's declared payload shape"),
+                );
+            }
+            return;
+        }
+        let i = 0;
+        for x in parts {
+            self.pattern(x, self.types.resolve(payload[i]));
+            i += 1;
+        }
+    }
+
+    // Which values patterns match. A payload has one part: other enums have
+    // no form yet.
+
+    fn is_total(Pattern p) -> bool {
+        return match p.kind {
+            PatternKind::Wildcard => true,
+            PatternKind::Default => true,
+            PatternKind::Bind(_) => self.case_of[p.id] < 0,
+            PatternKind::Group(x) => self.is_total(x),
+            default => false,
+        };
+    }
+
+    fn is_default(Pattern p) -> bool {
+        return match p.kind {
+            PatternKind::Default => true,
+            default => false,
+        };
+    }
+
+    /// Whether `p` matches a value that none of `rows` does.
+    fn useful(Vec<Pattern> rows, Pattern p) -> bool {
+        if self.is_total(p) {
+            return !self.covers(rows);
+        }
+        for r in rows {
+            if self.is_total(r) {
+                return false;
+            }
+        }
+        let tag = self.case_of[p.id];
+        if tag < 0 {
+            let n = number(p);
+            for r in rows {
+                if n.is_some() && number(r) == n {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let own = self.of_case(rows, tag);
+        let part = self.parts([p]);
+        return own.len() == 0 || part.len() > 0 && self.useful(self.parts(own), part[0]);
+    }
+
+    /// Whether `rows` match every value.
+    fn covers(Vec<Pattern> rows) -> bool {
+        let count = 0;
+        for r in rows {
+            if self.is_total(r) {
+                return true;
+            }
+            if self.case_of[r.id] >= 0 && count == 0 {
+                count = cases(self.types.resolve(self.node_types[r.id]), self.enums)
+                    .unwrap_or(Vec::new())
+                    .len();
+            }
+        }
+        let tag = 0;
+        while tag < count {
+            let own = self.of_case(rows, tag);
+            if own.len() == 0 {
+                return false;
+            }
+            let inner = self.parts(own);
+            if inner.len() > 0 && !self.covers(inner) {
+                return false;
+            }
+            tag += 1;
+        }
+        return count > 0;
+    }
+
+    /// The patterns among `rows` for the case `tag`.
+    fn of_case(Vec<Pattern> rows, int tag) -> Vec<Pattern> {
+        let out: Vec<Pattern> = [];
+        for r in rows {
+            if self.case_of[r.id] == tag {
+                out.push(r);
+            }
+        }
+        return out;
+    }
+
+    /// The patterns of the payloads.
+    fn parts(Vec<Pattern> rows) -> Vec<Pattern> {
+        let out: Vec<Pattern> = [];
+        for r in rows {
+            if let PatternKind::Case(_, payload) = r.kind {
+                if let CasePayload::Tuple(p) = payload {
+                    if p.len() > 0 {
+                        out.push(bare(p[0]));
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    /// `x?`: the function returns where `x` has no value.
+    fn try_(Expr x) -> Ty {
+        let ty = self.types.resolve(self.expr(x, Ty::Unknown));
+        let out = self.types.resolve(self.returns);
+        if let Ty::Option(t) = ty {
+            if let Ty::Option(_) = out {
+                return t;
+            }
+        }
+        if let Ty::Result(t, e) = ty {
+            if let Ty::Result(_, f) = out {
+                if self.types.unify(e, f) {
+                    return t;
+                }
+            }
+        }
+        return self.refuse("`?` that converts");
+    }
+
+    fn coalesce(Expr l, Expr r) -> Ty {
+        let ty = self.types.resolve(self.expr(l, Ty::Unknown));
+        if let Ty::Option(t) = ty {
+            let b = self.expr(r, t);
+            if self.types.unify(t, b) {
+                return t;
+            }
+        }
+        return self.refuse("`??` on other types");
+    }
+
     fn if_(IfExpr x, Ty want) -> Ty {
+        let depth = self.scope.len();
         self.test(x.cond, "if condition");
         let a = self.block(x.then, want);
+        self.leave_scope(depth);
         let other = match x.otherwise {
             Option::Some(o) => o,
             Option::None => {
@@ -1342,6 +2184,23 @@ impl Checker {
         self.expect(a, b, other.start, other.end, "if branch");
         return a;
     }
+}
+
+/// `p` without parentheses around it.
+fn bare(Pattern p) -> Pattern {
+    return match p.kind {
+        PatternKind::Group(x) => bare(x),
+        default => p,
+    };
+}
+
+/// The number a pattern matches.
+fn number(Pattern p) -> Option<int> {
+    return match p.kind {
+        PatternKind::Int(n) => Option::Some(n),
+        PatternKind::Byte(n) => Option::Some(n),
+        default => Option::None,
+    };
 }
 
 fn is_shift(BinaryOp op) -> bool {
@@ -1385,6 +2244,13 @@ fn expr_breaks(Expr e) -> bool {
                 Option::Some(o) => expr_breaks(o),
                 Option::None => false,
             }
+        },
+        ExprKind::Match(_, arms) => {
+            let any = false;
+            for a in arms {
+                any = any || expr_breaks(a.body);
+            }
+            any
         },
         default => false,
     };

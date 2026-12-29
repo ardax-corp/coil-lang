@@ -74,8 +74,13 @@ impl Ssa {
 
     pub fn emit(Ty ty, Op op) -> int {
         let v = self.value(ty);
-        self.func.blocks[self.current].insts.push(new Inst(v, op));
+        self.put(v, op);
         return v;
+    }
+
+    /// `op` gives the value `v`.
+    pub fn put(int v, Op op) {
+        self.func.blocks[self.current].insts.push(new Inst(v, op));
     }
 
     pub fn int(int n) -> int {

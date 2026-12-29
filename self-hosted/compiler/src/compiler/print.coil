@@ -1,9 +1,18 @@
 // HIR as text, in the form of `coil dissect --hir`.
 use compiler::check::LocalKind;
+use compiler::hir::Arm;
+use compiler::hir::Bin;
 use compiler::hir::Body;
 use compiler::hir::Kind;
+use compiler::hir::Pat;
 use compiler::hir::Un;
 use compiler::hir::bin_text;
+use compiler::types::Ty;
+use compiler::types::cases;
+use compiler::types::enum_name;
+use compiler::types::is_enum;
+use compiler::types::is_pair;
+use compiler::types::numbers;
 use compiler::types::ty_text;
 use text::{Joined, Searchable};
 
@@ -18,7 +27,10 @@ fn body_text(Body body, Vec<string> names) -> string {
     }
     p
         .lines
-        .push("Function " + body.name + "(" + params.join(", ") + ") -> " + ty_text(body.returns));
+        .push(
+            "Function " + body.name + "(" + params.join(", ") + ") -> " + ty_text(body.returns) +
+            p.layout(body.returns),
+        );
     p.node(body.root, "  ");
     return p.lines.join("\n") + "\n";
 }
@@ -34,11 +46,52 @@ impl Printer {
         return self.body.locals[l].name + "%" + l.show();
     }
 
+    /// The Rust compiler has no pair for an `Option` of a number enum, only
+    /// for the other enums.
+    pub fn layout(Ty t) -> string {
+        if let Ty::Option(inner) = t {
+            if numbers(inner, self.body.enums).is_some() {
+                return "";
+            }
+        }
+        if !is_pair(t, self.body.enums) {
+            return "";
+        }
+        return " [pair " + enum_name(t) + "]";
+    }
+
+    fn case(Ty t, int tag) -> string {
+        let all = cases(t, self.body.enums).unwrap_or(Vec::new());
+        return enum_name(t) + "::" + all[tag].name + "#" + tag.show();
+    }
+
+    fn pattern(Pat p, Ty t) -> string {
+        return match p {
+            Pat::Any => "_",
+            Pat::Bind(l) => self.local(l),
+            Pat::Int(n) => n.show(),
+            Pat::Case(tag, inner) => {
+                let text = self.case(t, tag);
+                let parts: Vec<string> = [];
+                let all = cases(t, self.body.enums).unwrap_or(Vec::new());
+                for x in inner {
+                    parts.push(self.pattern(x, all[tag].payload[parts.len()]));
+                }
+                if parts.len() > 0 {
+                    text + "(" + parts.join(", ") + ")"
+                } else {
+                    text
+                }
+            },
+        };
+    }
+
     pub fn node(int at, string pad) {
         let n = self.body.exprs[at];
         let below: Vec<int> = [];
         let value: Option<int> = Option::None;
-        let layout = "";
+        let layout = self.layout(n.ty);
+        let arms: Vec<Arm> = [];
         let head = match n.kind {
             Kind::Int(k) => "lit " + k.show(),
             Kind::Float(x) => "lit " + float_text(x),
@@ -47,7 +100,15 @@ impl Printer {
             Kind::Local(l) => "local " + self.local(l),
             Kind::Bin(op, a, b) => {
                 below = [a, b];
-                "bin " + bin_text(op)
+                if is_enum(self.body.exprs[a].ty) {
+                    "bin overloaded `" + (if op == Bin::Eq {
+                        "=="
+                    } else {
+                        "!="
+                    }) + "`"
+                } else {
+                    "bin " + bin_text(op)
+                }
             },
             Kind::And(a, b) => {
                 below = [a, b];
@@ -134,10 +195,23 @@ impl Printer {
                 }
                 "return"
             },
+            Kind::Make(tag, args) => {
+                below = args;
+                "make " + self.case(n.ty, tag)
+            },
+            Kind::Match(x, a) => {
+                below = [x];
+                arms = a;
+                "match"
+            },
         };
         self.lines.push(pad + head + " : " + ty_text(n.ty) + layout);
         for x in below {
             self.node(x, pad + "  ");
+        }
+        for a in arms {
+            self.lines.push(pad + "  " + self.pattern(a.pat, self.body.exprs[below[0]].ty) + " =>");
+            self.node(a.body, pad + "    ");
         }
         if let Option::Some(x) = value {
             self.lines.push(pad + "  =>");

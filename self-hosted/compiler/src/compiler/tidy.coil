@@ -101,7 +101,7 @@ fn renamed(Op op, Vec<int> to) -> Op {
             Op::Phi { ty: ty, args: out }
         },
         Op::Call { hi, more, target, args } => Op::Call {
-            hi: hi,
+            hi: other(hi, to),
             more: more,
             target: target,
             args: each(args, to),
@@ -118,6 +118,13 @@ fn each(Vec<int> list, Vec<int> to) -> Vec<int> {
     return out;
 }
 
+fn other(Option<int> v, Vec<int> to) -> Option<int> {
+    return match v {
+        Option::Some(x) => Option::Some(to[x]),
+        Option::None => Option::None,
+    };
+}
+
 fn renamed_term(Term t, Vec<int> to) -> Term {
     return match t {
         Term::Br { cond, taken, not_taken } => Term::Br {
@@ -126,11 +133,8 @@ fn renamed_term(Term t, Vec<int> to) -> Term {
             not_taken: not_taken,
         },
         Term::Return { lo, hi, more } => Term::Return {
-            lo: match lo {
-                Option::Some(v) => Option::Some(to[v]),
-                Option::None => Option::None,
-            },
-            hi: hi,
+            lo: other(lo, to),
+            hi: other(hi, to),
             more: more,
         },
         default => t,
