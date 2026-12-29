@@ -1,0 +1,74 @@
+// A `match` with a pattern inside a payload and a last arm that names the
+// whole value, whose body cannot run in two places (it holds a `match`, a
+// `let` or a loop of its own). An `Option` or `Result` kept in one word was
+// refused there (E0801, #3770).
+use tests::assert;
+
+enum Shape {
+    Dot,
+    Box(int, int),
+}
+
+enum Tree {
+    Leaf(int),
+    Wrap(Option<Shape>),
+}
+
+fn size(Option<Shape> o) -> int {
+    return match o {
+        Option::Some(Shape::Box(a, b)) => a * b,
+        Option::Some(Shape::Dot) => 1,
+        Option::None => 0,
+    };
+}
+
+fn rest_option(Option<Shape> o, int n) -> int {
+    return match o {
+        Option::Some(Shape::Dot) => 1,
+        z => match n {
+            1 => size(z),
+            default => size(z) + 100,
+        },
+    };
+}
+
+fn rest_result(Result<Shape, string> r) -> int {
+    return match r {
+        Result::Ok(Shape::Dot) => 1,
+        z => match z {
+            Result::Ok(s) => size(Option::Some(s)),
+            Result::Err(e) => e.len(),
+        },
+    };
+}
+
+fn rest_inside(Tree t) -> int {
+    return match t {
+        Tree::Wrap(Option::Some(Shape::Dot)) => 1,
+        Tree::Wrap(z) => match z {
+            Option::Some(s) => size(Option::Some(s)),
+            Option::None => -1,
+        },
+        default => 9,
+    };
+}
+
+test("the rest of an Option") {
+    assert!(rest_option(Option::Some(Shape::Dot), 1) == 1);
+    assert!(rest_option(Option::Some(Shape::Box(2, 3)), 1) == 6);
+    assert!(rest_option(Option::Some(Shape::Box(2, 3)), 2) == 106);
+    assert!(rest_option(Option::None, 1) == 0);
+}
+
+test("the rest of a Result") {
+    assert!(rest_result(Result::Ok(Shape::Dot)) == 1);
+    assert!(rest_result(Result::Ok(Shape::Box(4, 5))) == 20);
+    assert!(rest_result(Result::Err("abc")) == 3);
+}
+
+test("the rest of a payload") {
+    assert!(rest_inside(Tree::Wrap(Option::Some(Shape::Dot))) == 1);
+    assert!(rest_inside(Tree::Wrap(Option::Some(Shape::Box(4, 5)))) == 20);
+    assert!(rest_inside(Tree::Wrap(Option::None)) == -1);
+    assert!(rest_inside(Tree::Leaf(3)) == 9);
+}
