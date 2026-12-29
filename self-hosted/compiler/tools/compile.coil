@@ -4,12 +4,15 @@
 // OUT_DIR/<n>.hir with the HIR of the functions it takes, OUT_DIR/<n>.no with
 // a line `name: why` for each of the others, OUT_DIR/<n>.err with what is
 // wrong with the program, and, where the Rust compiler left its MIR section at
-// RUST_DIR/<n>.cnmir, OUT_DIR/<n>.cnmir with these functions in it instead,
-// OUT_DIR/<n>.in with their names and OUT_DIR/<n>.bad with what the verifier
+// RUST_DIR/<n>.cnmir and the number of its literals at RUST_DIR/<n>.strings,
+// OUT_DIR/<n>.cnmir with these functions in it instead,
+// OUT_DIR/<n>.strings with their literals, each after its length in bytes and
+// a new line, OUT_DIR/<n>.in with their names and OUT_DIR/<n>.bad with what the verifier
 // refuses.
 use compiler::compile::compile;
 use compiler::print::body_text;
 use compiler::splice::splice;
+use conv::parse_int;
 use env::args;
 use io::file::{read_bytes, read_text, write_bytes, write_text};
 use mir::read::read_section;
@@ -54,7 +57,14 @@ fn main() {
         // Not there when the Rust compiler did not take the file.
         if let Result::Ok(bytes) = read_bytes(section) {
             if let Result::Ok(read) = read_section(bytes) {
-                let done = splice(program.functions, read);
+                let has = read_text(format("%s/%i.strings", rust, n))?;
+                let count = parse_int(has).unwrap_or(0);
+                let done = splice(program, read, count);
+                let strings: Vec<string> = [];
+                for t in program.strings {
+                    strings.push(format("%i\n%s", t.len(), t));
+                }
+                write_text(format("%s/%i.strings", out, n), strings.join(""))?;
                 write_text(format("%s/%i.in", out, n), done.names.join("\n"))?;
                 write_text(format("%s/%i.bad", out, n), done.refused.join("\n"))?;
                 write_bytes(format("%s/%i.cnmir", out, n), write_section(done.section))?;

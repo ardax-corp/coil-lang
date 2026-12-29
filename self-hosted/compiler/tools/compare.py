@@ -7,7 +7,8 @@ by default) with both and, for the functions the one in Coil takes,
 - compares the typed tree (`coil dissect --hir`),
 - verifies the MIR,
 - runs the program with that MIR in place of the Rust compiler's, and
-  compares the output with that of the program as the Rust compiler made it.
+  compares the output with that of the program as the Rust compiler made it,
+  and what objects it leaves behind.
 
 Needs `cargo build --release -p coil` and `cargo build --release -p compiler
 --example mir_section`.
@@ -39,19 +40,32 @@ def quiet(cmd, **kw):
 
 def same_form(text):
     """The text without what only later passes read, or no pass does: whether a
-    number is an `int` or a `byte` before it is one word, how a loop without
-    a name calls it, types left open in functions that never return, which
+    number is an `int` or a `byte` before it is one word (a `byte` may be written as
+    a string), how a loop without
+    a name calls it, which words an enum is, types left open in functions that never return, which
     case an enum's type was narrowed to, in what order the locals were numbered,
     and whether the last statement of a `()` block is its value."""
     text = re.sub(r"enum (\w+) \{(?:[^{}]|\{[^{}]*\})*\}", r"\1", text)
+    text = re.sub(r" \[(pair|niche)[ \w]+\]", "", text)
     text = re.sub(r"::v\d+\b", "", text).replace(" result-mode", "")
     text = text.replace("lit () : unit", "make tuple : unit")
     order = {}
     text = re.sub(r"%(\d+)", lambda m: f"%{order.setdefault(m[1], len(order))}", text)
     text = re.sub(r" \{nonneg\}", "", text)
+    text = re.sub(r'\blit "(.+)" : byte$', lambda m: f"lit {byte(m[1])}", text, flags=re.M)
     text = re.sub(r"\blit (\d+) : (int|byte)$", r"lit \1", text, flags=re.M)
     text = re.sub(r"\bfor (item|_)%", "for %", text)
     return untailed(re.sub(r" : t\d+$", " : unit", text, flags=re.M).rstrip())
+
+
+def byte(literal):
+    """The number of a string literal of one byte, as the tree prints it."""
+    raw = re.sub(r"\\(.)", r"\1", literal)
+    if raw.startswith("\\x"):
+        return int(raw[2:], 16)
+    if raw.startswith("\\u"):
+        return int(raw[3:-1], 16)
+    return {"\\n": 10, "\\r": 13, "\\t": 9, "\\0": 0, "\\e": 27}.get(raw, ord(raw[-1]))
 
 
 def untailed(text):
@@ -145,10 +159,11 @@ def main():
         built = [i for i in pool.map(build, enumerate(files)) if i is not None]
         subprocess.run([RELEASE / "examples/mir_section", "read", tmp / "rust"], input="".join(f"{tmp}/{i}.ccoil\n" for i in built), text=True, check=True)
         # `read` numbers its files by their place in the list.
-        for n, i in enumerate(built):
-            (tmp / f"rust/{n}.cnmir").rename(tmp / f"rust/{i}.cnmir_")
-        for i in built:
-            (tmp / f"rust/{i}.cnmir_").rename(tmp / f"rust/{i}.cnmir")
+        for kind in ("cnmir", "strings"):
+            for n, i in enumerate(built):
+                (tmp / f"rust/{n}.{kind}").rename(tmp / f"rust/{i}.{kind}_")
+            for i in built:
+                (tmp / f"rust/{i}.{kind}_").rename(tmp / f"rust/{i}.{kind}")
         compile_all(tmp / "rust")
 
         def check(i):
@@ -177,14 +192,17 @@ def main():
             if not names:
                 return i, out
             new = tmp / f"{i}.new.ccoil"
-            packed = subprocess.run([RELEASE / "examples/mir_section", "pack", tmp / f"{i}.ccoil", section, new], capture_output=True, text=True)
+            packed = subprocess.run([RELEASE / "examples/mir_section", "pack", tmp / f"{i}.ccoil", section, new, tmp / f"coil/{i}.strings"], capture_output=True, text=True)
             if packed.returncode:
                 return i, out + [("not packed", packed.stderr)]
-            a, b, again = (quiet([RELEASE / "coil", "run", *GRANTS, x], cwd=f.parent) for x in (tmp / f"{i}.ccoil", new, tmp / f"{i}.ccoil"))
+            leaks = dict(os.environ, COIL_RC_LEAKS="1")
+            a, b, again = (quiet([RELEASE / "coil", "run", *GRANTS, x], cwd=f.parent, env=leaks) for x in (tmp / f"{i}.ccoil", new, tmp / f"{i}.ccoil"))
             if a is None or again is None or (a.stdout, a.returncode) != (again.stdout, again.returncode):
                 out.append(("run differs each time", None))
             elif b is None or (a.stdout, a.returncode) != (b.stdout, b.returncode):
                 out.append(("other run", f"{', '.join(names)}\n" + ("no end" if b is None else (b.stdout + b.stderr).decode(errors="replace")[:600])))
+            elif b"rc-leaks" in b.stderr and b"rc-leaks" not in a.stderr:
+                out.append(("leaks", f"{', '.join(names)}\n{b.stderr.decode(errors='replace')[-300:]}"))
             else:
                 out.append(("same run", None))
                 out += [("function run", None)] * len(names)
