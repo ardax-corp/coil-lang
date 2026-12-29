@@ -100,7 +100,7 @@ pub const fn layout_value(which: i64) -> i64 {
         l::CTX_HEAP => 16,
         l::CTX_ALLOC_COUNTS => 264,
         l::CTX_ALLOC_BUMPS => 272,
-        l::CTX_RT => 680,
+        l::CTX_RT => 424,
         l::CTX_GC_DUE => 232,
         l::CTX_RET_HI => 32,
         l::GEN_YOUNG => 1,
@@ -144,7 +144,7 @@ pub const fn layout_value(which: i64) -> i64 {
         l::FLAG_SHARED => 4,
         l::FLAG_PINNED => 16,
         l::FLAG_FINALIZED => 8,
-        l::CTX_HASH_SEED => 672,
+        l::CTX_HASH_SEED => 416,
         l::STRING_HASH_SET => 1 << 32,
         l::CTX_GC_EPOCH => 240,
         l::CTX_GEN_HOMES => 384,
@@ -153,7 +153,7 @@ pub const fn layout_value(which: i64) -> i64 {
         l::CORO_DONE => 1,
         l::CTX_STRINGS_LEN => 56,
         l::CTX_CALLS => 256,
-        l::CTX_BYTES => 808,
+        l::CTX_BYTES => 552,
         l::COUNTS_BYTES => 56,
         l::CTX_STATICS_LEN => 80,
         l::MUTEX_CELLS => 16,
@@ -163,7 +163,6 @@ pub const fn layout_value(which: i64) -> i64 {
         l::CHUNK_STATE => 56,
         l::CHUNK_REGION => 57,
         l::CHUNK_SLOT_MAGIC => 40,
-        l::CTX_FN_CACHE => 416,
         l::CTX_FAST => 400,
         l::CTX_FAST_LEN => 408,
         _ => -1,
@@ -450,21 +449,17 @@ pub const NATIVE_CTX_GEN_MASK: i32 = at(l::CTX_GEN_MASK);
 /// by body, and how many.
 pub const NATIVE_CTX_FAST: i32 = at(l::CTX_FAST);
 pub const NATIVE_CTX_FAST_LEN: i32 = at(l::CTX_FAST_LEN);
-/// Function values that live as long as the program, by
-/// `(addr >> 4) % FN_CACHE_SLOTS`: the address and its code's word.
-pub const NATIVE_CTX_FN_CACHE: i32 = at(l::CTX_FN_CACHE);
-pub const FN_CACHE_SLOTS: usize = 16;
 /// The process's hash seed.
 pub const NATIVE_CTX_HASH_SEED: i32 = at(l::CTX_HASH_SEED);
 /// The runtime's own state.
 pub const NATIVE_CTX_RT: i32 = at(l::CTX_RT);
 /// The words a local generator yields beside its yield's own word.
-pub const NATIVE_CTX_YIELD_MORE: i32 = 688;
+pub const NATIVE_CTX_YIELD_MORE: i32 = 432;
 /// Bytes of a context.
 pub const NATIVE_CTX_BYTES: usize = layout_value(l::CTX_BYTES) as usize;
 
 const _: () = assert!(NATIVE_CTX_YIELD_MORE as usize + 8 * crate::YIELD_MORE_WORDS == NATIVE_CTX_BYTES);
-const _: () = assert!(NATIVE_CTX_FN_CACHE as usize + 16 * FN_CACHE_SLOTS == NATIVE_CTX_HASH_SEED as usize);
+const _: () = assert!(NATIVE_CTX_FAST_LEN as usize + 8 == NATIVE_CTX_HASH_SEED as usize);
 
 /// [`NATIVE_CTX_GEN_HOMES`] of a frame with no homes.
 pub const GEN_FRAME_EMPTY: u64 = 8;
@@ -475,14 +470,16 @@ pub const FN_ENTRY_WORDS: usize = 16;
 /// Where a word of [`NATIVE_CTX_FAST`]'s table keeps a body's arity.
 pub const FAST_ARITY_SHIFT: u32 = 56;
 /// A function value's object as `rt.coil` lays it out (`FN_ENTRY` and the
-/// consts after it there): its header kind, its entry id with its arity and
-/// flags in the word's high half, its filled mask, its capture count and
-/// its captures, which are in the object while they are at most
-/// [`FN_ENTRY_WORDS`].
-pub const FN_ENTRY_OFFSET: i32 = 8;
-pub const FN_MASK_OFFSET: i32 = 16;
-pub const FN_CAPTURES_OFFSET: i32 = 32;
+/// consts after it there): the arguments its code takes, plus 1 (0: it has
+/// none; [`FN_DIRECT_PAIR`]: the code returns two words;
+/// [`FN_DIRECT_DICTS`]: it takes dictionaries too), that code (#3723), and its captures and filled parameters, which are in the object while
+/// they are at most [`FN_INLINE_WORDS`].
+pub const FN_DIRECT_OFFSET: i32 = 14;
+pub const FN_DIRECT_PAIR: u16 = 1 << 15;
+pub const FN_DIRECT_DICTS: u16 = 1 << 14;
+pub const FN_CODE_OFFSET: i32 = 32;
 pub const FN_WORDS_OFFSET: i32 = 40;
+pub const FN_INLINE_WORDS: usize = 27;
 
 /// How a parked call goes on: with a value, trying its op again, or
 /// closing.

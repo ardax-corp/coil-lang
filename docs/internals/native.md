@@ -417,33 +417,40 @@ way. `Alloc` of a function value (`Fn`, `PolyFn`, `PolyFnCapture`) builds the `O
 in `coil_native_alloc`; the body it names counts as a callee. `ObjFn` keeps a function
 value's arity in 8 bits, so calling a function value of 256 or more parameters panics.
 
-Before that, an exact call goes through `coil_native_fn_entry`, which writes the
-callee's words and returns the body's entry for native code to enter itself. A value
-with nothing captured skips even that: `NativeCode::fast` holds, by pc, the entry and
-arity of each body a value may enter on the words as given (no generator, no engine
-data, at most `FN_ENTRY_WORDS` words), and native code reads it inline for a code
-offset. A lambda with nothing captured is an immortal shared `ObjFn` (#2251), so its
-address is never reused: `fn_entry` records it with its fast word in
-`NativeCtx::fn_cache` (16 slots by `(addr >> 4) % 16`), which native code probes next.
-The runtime written in Coil fills the same cache (`rt.coil` `cache_fn`, the context's
-offset from the layout entry `CTX_FN_CACHE`), for a value it froze that its arena or
-tracing collector does not own. It fills the `fast` table when a context starts
-(`fast_word`; not in a wasm module, whose code calls through the runtime).
+Before that, a function value carries the code its calls enter (#3723, as in Go). The
+allocation in native code writes it to the object at `FN_CODE_OFFSET`, and beside the
+arity, at `FN_DIRECT_OFFSET`, what a call must look like to enter it: how many arguments
+it gives, whether its result is two words (`FN_DIRECT_PAIR`) and whether it gives
+dictionaries (`FN_DIRECT_DICTS`). The call compares that one half word with its own shape
+and calls the code on its words in registers, with the value itself last: about 15
+instructions on top of a direct call. Any other call goes through the module's
+`coil_value_call` (`define_value_call`), which tries `coil_native_fn_entry` and then
+`coil_native_call_value`.
 
-A trait method's slot in a dictionary is a code offset. The call gives the dictionary after the
-arguments, and a body that does not take it is entered all the same: it reads its own words only
-(#3724).
+The code is a `ValueCode`, one function per shape (`coil_value_N`), which calls the body
+on the words the value holds (captures, then the parameters a partial application
+filled, at any place) and the words given. A value that holds nothing and whose body
+takes integer words alone needs none: the body itself is the code, as it does not read
+the value passed last. A body with a two-word twin gives the twin's code. A generic
+function's value (`PolyFn`, `PolyFnCapture`) has one when each of its words is known where
+it is made: its own dictionary, one the call gives (`common::dict_from_call`, or 0) or
+`kinds` bits from the call (`common::kinds_from_call`). A call that gives dictionaries
+passes the value first, then its last dictionary (the word those bits come from), the
+arguments and every dictionary, since the value does not know how many it gives.
 
-A closure that misses the cache is read without the runtime too (#3723,
-`coil_closure_entry`, which each module defines for itself): when
-`c` is an object of this heap with the kind of a function value and captures, its arity is the
-arguments given with no flag, nothing is filled, and `fast` has its body at exactly
-its captures and those arguments, the call copies the captures and the arguments to
-its buffer and enters the body. One with nothing captured goes to the runtime, which
-caches it. A rest parameter, a partial application, a generic
-function's value, another thread's object and a body past `FN_ENTRY_WORDS` words go
-through the runtime. So does a call of a two-word result (`fn_entry_pair`), which has
-to find the body's twin.
+A value with none (`FN_DIRECT_OFFSET` 0) is one with a rest parameter, one the runtime made
+by filling more parameters (`f(1)` through a value), a generic one with a word known only
+at run time, and one whose body reads more words than the call gives. A one-word call of
+a two-word body's value, or the other way round, does not match either. In a wasm module
+no value has code.
+
+A trait method's slot in a dictionary is a code offset, no function value (its MIR type is
+`i64`). Such a call reads `NATIVE_CTX_FAST`, which holds, by entry id, the entry and arity
+of each body that may be entered on the words as given (no generator, no engine data, at
+most `FN_ENTRY_WORDS` words). The runtime written in Coil fills it when a context starts
+(`fast_word`; not in a wasm module, whose code calls through the runtime). The call gives
+the dictionary after the arguments, and a body that does not take it is entered all the
+same: it reads its own words only (#3724).
 
 A `gen fn`'s body runs only on its coroutine, so a value of one never names the body
 (#2747): the call through it must make the coroutine as a direct call's `MakeCoro`

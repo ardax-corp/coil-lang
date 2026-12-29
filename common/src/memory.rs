@@ -436,15 +436,12 @@ pub mod layout {
     /// Byte offset in a chunk's record of its slot size's reciprocal
     /// `ceil(2^64 / slot_size)` (`mem::slab::slot_owner`).
     pub const CHUNK_SLOT_MAGIC: i64 = 146;
-    /// Byte offset in native code's context of its cache of function
-    /// values native code enters with no runtime call (`fn_cache`).
-    pub const CTX_FN_CACHE: i64 = 147;
     /// Byte offsets in native code's context of its table of bodies a
     /// function value may be entered at with no runtime call, by entry id,
     /// and of the table's length (`rt_layout::NATIVE_CTX_FAST`).
-    pub const CTX_FAST: i64 = 148;
-    pub const CTX_FAST_LEN: i64 = 149;
-    pub const ENTRIES: i64 = 150;
+    pub const CTX_FAST: i64 = 147;
+    pub const CTX_FAST_LEN: i64 = 148;
+    pub const ENTRIES: i64 = 149;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -595,7 +592,6 @@ pub mod layout {
         "CHUNK_STATE",
         "CHUNK_REGION",
         "CHUNK_SLOT_MAGIC",
-        "CTX_FN_CACHE",
         "CTX_FAST",
         "CTX_FAST_LEN",
     ];
