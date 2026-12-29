@@ -543,8 +543,14 @@ impl Mono {
             }
             return Kind::Block(lets, Option::Some(all));
         }
-        if self.instance(self.functions[self.same].of_trait, [ty]).is_some() {
-            return self.call(b, at, Kind::Call(self.same, "__same", words), [ty]);
+        // The same words are in both.
+        let of = if let Ty::Array(e, _) = ty {
+            Ty::Vec(e)
+        } else {
+            ty
+        };
+        if self.instance(self.functions[self.same].of_trait, [of]).is_some() {
+            return self.call(b, at, Kind::Call(self.same, "__same", words), [of]);
         }
         self.missing = true;
         return Kind::Bin(Bin::Eq, words[0], words[1]);
@@ -706,7 +712,10 @@ impl Mono {
         let at = self.out.classes.len();
         self.known.insert(key, at);
         self.made_of.insert("c" + at.show(), Ty::Class(i, def.name, args));
-        self.out.classes.push(new ClassDef(name, [], [], def.refusal, def.native, false));
+        self
+            .out
+            .classes
+            .push(new ClassDef(name, [], [], def.refusal, def.native, false, def.shared));
         self.depths.insert("c" + at.show(), self.depth(args));
         if self.is_endless(args) {
             self.out.classes[at].refusal = Option::Some("types in types without end");
@@ -916,6 +925,7 @@ fn mark(Ty t) -> string {
         Ty::Option(e) => "Option" + marks([e]),
         Ty::Result(e, f) => "Result" + marks([e, f]),
         Ty::Vec(e) => "Vec" + marks([e]),
+        Ty::Array(e, n) => "Array" + n.show() + marks([e]),
         Ty::Tuple(items) => "Tuple" + marks(items),
         Ty::Fn(_, _) => "Fn" + marks(parts(t)),
         default => ty_text(t),

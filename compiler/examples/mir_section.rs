@@ -20,8 +20,9 @@ fn load(path: &str) -> common::ArchivedProgram {
     common::decode_archived_program(&bytes).unwrap_or_else(|e| panic!("{path}: {e:?}"))
 }
 
+/// Without the records: their numbers are behind those of the classes.
 fn last_type(program: &common::ArchivedProgram) -> u32 {
-    program.class_word_kinds.iter().map(|c| c.type_id).max().unwrap_or(0)
+    program.class_word_kinds.iter().map(|c| c.type_id).filter(|t| *t < common::EARLY_DROP_FLAG).max().unwrap_or(0)
 }
 
 fn text(section: &[u8]) -> Result<String, String> {

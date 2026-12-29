@@ -1,6 +1,7 @@
 // Puts compiled functions in the place of the ones another compiler made of
 // the same source: how a compiler that takes only some functions runs them.
 use collections::map::HashMap;
+use compiler::check::INIT;
 use compiler::compile::Program;
 use compiler::lower::RUNTIME;
 use text::{Joined, Searchable};
@@ -12,10 +13,12 @@ use mir::func::Func;
 use mir::func::Layout;
 use mir::func::Loc;
 use mir::func::Section;
+use mir::host::host_id;
 use mir::inst::AllocKind;
 use mir::inst::BinOp;
 use mir::inst::CastKind;
 use mir::inst::CmpOp;
+use mir::inst::Const;
 use mir::inst::Inst;
 use mir::inst::Op;
 use compiler::hir::Body as Tree;
@@ -123,6 +126,7 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
                 },
             );
     }
+    let slots = slots_in(program, section, own);
     // Leaving out one that has no other form leaves out those that call it.
     let again = true;
     while again {
@@ -130,7 +134,7 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
         let n = 0;
         for f in program.functions {
             if let Result::Ok(code) = f.code {
-                if taken[n] && !callable(code.mir, labels) {
+                if taken[n] && !callable(code.mir, labels, slots) {
                     taken[n] = false;
                     if own[n] < 0 {
                         labels[n] = -1;
@@ -168,7 +172,14 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
                 } else {
                     own[n]
                 };
-                let func = linked(code.mir, labels, file_of(section.bodies[model]), strings, types);
+                let func = linked(
+                    code.mir,
+                    labels,
+                    slots,
+                    file_of(section.bodies[model]),
+                    strings,
+                    types,
+                );
                 if own[n] < 0 {
                     section
                         .bodies
@@ -212,7 +223,97 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
         }
         n += 1;
     }
+    if let Option::Some(at) = place.get("__finalizer_setup") {
+        tell(section.bodies[at].func, program.flags, types);
+    }
     return new Spliced(section, names, refused);
+}
+
+/// Adds our classes to what `f` tells the runtime of the others.
+fn tell(Func f, Vec<int> flags, int types) {
+    let next = f.types.len();
+    let all: Vec<Inst> = [];
+    let i = 0;
+    for n in flags {
+        if n != 0 {
+            all.push(new Inst(next, Op::Const { value: Const::I64(n | types + 1 + i) }));
+            all.push(new Inst(next + 1, Op::Const { value: Const::I64(0) }));
+            all.push(
+                new Inst(
+                    next + 2,
+                    Op::HostInvoke {
+                        hi: Option::None,
+                        id: host_id("gc_register_finalizer"),
+                        layout: 0,
+                        args: [next, next + 1],
+                    },
+                ),
+            );
+            next += 3;
+            f.types.push(Ty::I64);
+            f.types.push(Ty::I64);
+            f.types.push(Ty::I64);
+        }
+        i += 1;
+    }
+    for x in f.blocks[0].insts {
+        all.push(x);
+    }
+    f.blocks[0].insts = all;
+}
+
+/// Where the archive has each word of the statics, -1 where it has the static in
+/// another form. It gives each a word in the order of the functions that make
+/// them; the tags of those that are no constants come after all.
+fn slots_in(Program program, Section section, Vec<int> own) -> Vec<int> {
+    let consts: HashMap<string, bool> = HashMap::new();
+    for x in program.made {
+        if x.constant {
+            consts.insert(in_rust(program.functions[x.made_by].name), true);
+        }
+    }
+    // The label of each, and whether it has a tag.
+    let all: Vec<(int, bool)> = [];
+    for b in section.bodies {
+        if b.name.starts_with(INIT) {
+            all.push(
+                (b.entry.unwrap_or(-1), b.func.ret_hi.is_some() && consts.get(b.name).is_none()),
+            );
+        }
+    }
+    let out: Vec<int> = [];
+    for x in program.made {
+        let at = own[x.made_by];
+        let is = -1;
+        let tail = all.len();
+        if at >= 0 && section.bodies[at].name == in_rust(program.functions[x.made_by].name) {
+            is = 0;
+            let mine = section.bodies[at].entry.unwrap_or(-1);
+            for (label, two) in all {
+                if label < mine {
+                    is += 1;
+                    if two {
+                        tail += 1;
+                    }
+                }
+            }
+        }
+        if x.words > 2 || x.words == 2 && x.constant {
+            is = -1;
+        }
+        for k in 0..x.words {
+            out.push(
+                if is < 0 {
+                    -1
+                } else if k == 0 {
+                    is
+                } else {
+                    tail
+                },
+            );
+        }
+    }
+    return out;
 }
 
 /// What the Rust compiler calls the function: `Show__C__show` is
@@ -367,7 +468,7 @@ fn named(Func f) -> Vec<int> {
 }
 
 /// Whether all that `f` calls has a label.
-fn callable(Func f, Vec<int> labels) -> bool {
+fn callable(Func f, Vec<int> labels, Vec<int> slots) -> bool {
     for b in f.blocks {
         for x in b.insts {
             if let Op::Call {
@@ -377,6 +478,16 @@ fn callable(Func f, Vec<int> labels) -> bool {
                 args: _,
             } = x.op {
                 if labels[target] < 0 {
+                    return false;
+                }
+            }
+            if let Op::LoadStatic { slot } = x.op {
+                if slots[slot] < 0 {
+                    return false;
+                }
+            }
+            if let Op::StoreStatic { slot, value: _ } = x.op {
+                if slots[slot] < 0 {
                     return false;
                 }
             }
@@ -399,7 +510,7 @@ fn callable(Func f, Vec<int> labels) -> bool {
 
 /// `f` with its calls pointed at `labels`, its literals `strings` further and
 /// its classes behind type `types`.
-fn linked(Func f, Vec<int> labels, int file, int strings, int types) -> Func {
+fn linked(Func f, Vec<int> labels, Vec<int> slots, int file, int strings, int types) -> Func {
     let b = 0;
     while b < f.blocks.len() {
         let i = 0;
@@ -409,6 +520,13 @@ fn linked(Func f, Vec<int> labels, int file, int strings, int types) -> Func {
                 f.blocks[b].insts[i] = new Inst(
                     x.dest,
                     Op::Call { hi: hi, more: more, target: labels[target], args: args },
+                );
+            } else if let Op::LoadStatic { slot } = x.op {
+                f.blocks[b].insts[i] = new Inst(x.dest, Op::LoadStatic { slot: slots[slot] });
+            } else if let Op::StoreStatic { slot, value } = x.op {
+                f.blocks[b].insts[i] = new Inst(
+                    x.dest,
+                    Op::StoreStatic { slot: slots[slot], value: value },
                 );
             } else if let Op::String { index } = x.op {
                 f.blocks[b].insts[i] = new Inst(x.dest, Op::String { index: index + strings });

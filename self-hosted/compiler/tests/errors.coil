@@ -144,7 +144,7 @@ test("no mistake is found in what the compiler does not know") {
         "
 use io::thing;
 fn a() -> int { return thing(1); }
-fn b([int; 2] s) -> int { return s; }
+fn b(thing s) -> int { return s; }
 fn c() { panic a(); }
 fn d() -> int { return c(); }",
     );
@@ -509,4 +509,56 @@ test("the functions of an impl of a trait") {
 test("a main with parameters") {
     assert!(errors("fn main(int x) { }") == "E0119 `main` takes no parameters");
     assert!(errors("class A { } impl A { fn main(int x) { } } fn main() { }") == "");
+}
+
+test("hints that say nothing or too much") {
+    assert!(
+        errors("#[inline(sometimes)] fn a() {}") ==
+        "E0119 `#[inline]` takes `always` or `never`: `#[inline(always)]`, `#[inline(never)]`",
+    );
+    assert!(
+        errors("#[inline(never)] #[hot] fn a() {}") ==
+        "E0806 a function cannot be both `#[inline(never)]` and `#[hot]`",
+    );
+    assert!(errors("#[cold(2)] fn a() {}") == "E0119 `#[cold]` takes no arguments");
+    assert!(
+        errors("#[inline] class C { pub n: int, }") ==
+        "E0119 `#[inline]` applies to a function or method, not a class",
+    );
+    assert!(errors("#[inline(always)] #[hot] #[doc(hidden)] fn a() {}") == "");
+}
+
+test("arrays of a fixed length") {
+    let f = "fn f([int; 3] v) {} ";
+    assert!(
+        errors("fn g() { let a = [1, 2]; a.push(3); }") ==
+        "E0412 `[T; N]` cannot grow; `push` is a type error",
+    );
+    assert!(
+        errors("fn g() { let a = [1, 2]; let _ = a[2]; }") ==
+        "E0400 array index 2 out of bounds for array of length 2",
+    );
+    assert!(
+        errors(f + "fn g() { f([1, 2]); }") ==
+        "E0102 Type mismatch: expected `[int; 3]`, found `[int; 2]`",
+    );
+    assert!(
+        errors(f + "fn g() { let v: Vec<int> = [1, 2, 3]; f(v); }") ==
+        "E0102 Type mismatch: expected `[int; 3]`, found `Vec<int>`",
+    );
+    assert!(
+        errors("fn g() { let a = []; }") ==
+        "E0119 empty array literal `[]` requires a type annotation",
+    );
+}
+
+test("invariants of a class") {
+    assert!(
+        errors("class A invariant self.n { pub n: int, }") ==
+        "E0102 Type mismatch: expected `bool`, found `int`",
+    );
+    assert!(
+        errors("class A invariant self.k > 0 { pub n: int, }") ==
+        "E0207 Cannot find field `k` on class `A`",
+    );
 }

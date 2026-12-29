@@ -15,7 +15,9 @@ use compiler::lower::OUTSIDE;
 use compiler::derive::in_file;
 use compiler::lower::Tables;
 use compiler::lower::lower;
+use compiler::lower::slots_of;
 use mir::host::HOSTS;
+use compiler::cycles::class_flags;
 use compiler::lower::word_kinds;
 use compiler::writes::Effect;
 use compiler::writes::effects;
@@ -24,6 +26,7 @@ use compiler::writes::unwritable;
 use compiler::print::body_text;
 use mir::func::Func;
 use mir::text::func_text;
+use syntax::ast::BindingKind;
 use syntax::diagnostic::Diagnostic;
 use syntax::diagnostic::Severity;
 use syntax::diagnostic::render;
@@ -65,10 +68,24 @@ class Program {
     /// What the words of each class's object are (`compiler::lower::word_kinds`).
     /// `AllocKind::Object` names one by its place here.
     pub classes: Vec<Vec<int>>,
+    /// What the runtime has to know of each class (`compiler::cycles`).
+    pub flags: Vec<int>,
     /// The kinds of the declarations of the program's file that were left out.
     pub skipped: Vec<string>,
     /// By module, the program's file first.
     pub found: Vec<Found>,
+    /// What is made before `main` runs, in this order.
+    pub made: Vec<Static>,
+}
+
+/// A `const` or `static let` whose value a function of the program makes.
+class Static {
+    /// The function.
+    pub made_by: int,
+    /// Its first word. `Op::LoadStatic` names one by its number.
+    pub slot: int,
+    pub words: int,
+    pub constant: bool,
 }
 
 impl Program {
@@ -142,7 +159,15 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
         found.push(new Found(m.path, m.source, in_file(m.diagnostics, m.derived)));
     }
     if any_error(found) {
-        return new Program(Vec::new(), Vec::new(), Vec::new(), Vec::new(), found);
+        return new Program(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            found,
+            Vec::new(),
+        );
     }
     let checked = check(program);
     let m = 0;
@@ -154,7 +179,15 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
         m += 1;
     }
     if any_error(found) {
-        return new Program(Vec::new(), Vec::new(), Vec::new(), checked.skipped, found);
+        return new Program(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            checked.skipped,
+            found,
+            Vec::new(),
+        );
     }
     let labels: Vec<int> = [];
     let bodies: Vec<Option<Body>> = [];
@@ -183,7 +216,15 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
         i += 1;
     }
     if any_error(found) {
-        return new Program(Vec::new(), Vec::new(), Vec::new(), checked.skipped, found);
+        return new Program(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            checked.skipped,
+            found,
+            Vec::new(),
+        );
     }
     let trees = bodies;
     let made = instances(checked, bodies);
@@ -209,9 +250,41 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
         i += 1;
     }
     if any_error(found) {
-        return new Program(Vec::new(), Vec::new(), Vec::new(), checked.skipped, found);
+        return new Program(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            checked.skipped,
+            found,
+            Vec::new(),
+        );
     }
-    let why = left_out(bodies, known, made.refusals);
+    let slots: Vec<int> = [];
+    let makers: Vec<int> = [];
+    let statics: Vec<Static> = [];
+    let next = 0;
+    for c in checked.constants {
+        slots.push(next);
+        makers.push(c.made_by);
+        if c.made_by >= 0 && checked.refusals[c.made_by].is_none() {
+            let words = slots_of(c.ty, checked.enums).len();
+            statics
+                .push(
+                    new Static(
+                        c.made_by,
+                        next,
+                        words,
+                        match c.decl.kind {
+                            BindingKind::StaticLet => false,
+                            default => true,
+                        },
+                    ),
+                );
+            next += words;
+        }
+    }
+    let why = left_out(bodies, known, made.refusals, makers);
     let cycle = cycles(bodies);
     let strings: Vec<string> = [];
     let string_at: HashMap<string, int> = HashMap::new();
@@ -233,7 +306,7 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
     for h in HOSTS {
         hosts.insert(h, hosts.len());
     }
-    let tables = new Tables(labels, cycle, known, string_at, hosts, natives);
+    let tables = new Tables(labels, cycle, known, string_at, hosts, natives, slots);
     let out: Vec<Compiled> = [];
     i = 0;
     for from in made.from {
@@ -267,7 +340,8 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
                 },
             );
     }
-    return new Program(out, strings, classes, checked.skipped, found);
+    let flags = class_flags(made.classes, made.enums);
+    return new Program(out, strings, classes, flags, checked.skipped, found, statics);
 }
 
 fn is_told(Vec<Diagnostic> list, Diagnostic d) -> bool {
@@ -312,6 +386,7 @@ fn left_out(
     Vec<Option<Body>> bodies,
     Vec<Effect> known,
     Vec<Option<string>> before,
+    Vec<int> makers,
 ) -> Vec<Option<string>> {
     let why: Vec<Option<string>> = [];
     let i = 0;
@@ -330,7 +405,7 @@ fn left_out(
         while i < bodies.len() {
             if let Option::Some(body) = bodies[i] {
                 for n in body.exprs {
-                    let f = names_function(n.kind);
+                    let f = names_function(n.kind, makers);
                     if f >= 0 {
                         if why[f].is_some() && why[i].is_none() {
                             why[i] = Option::Some("a call of a function that is refused");
@@ -348,9 +423,10 @@ fn left_out(
     return why;
 }
 
-/// The function that `kind` calls or has the value of, or -1.
-fn names_function(Kind kind) -> int {
+/// The function that `kind` calls, has the value of or has what it made, or -1.
+fn names_function(Kind kind, Vec<int> makers) -> int {
     return match kind {
+        Kind::Static(_, i) => makers[i],
         Kind::Call(f, _, _) => f,
         Kind::Lambda(f, _, _) => f,
         Kind::Fn(f, _) => f,

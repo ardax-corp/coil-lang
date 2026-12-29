@@ -1,4 +1,5 @@
 // HIR as text, in the form of `coil dissect --hir`.
+use compiler::check::INIT;
 use compiler::check::LocalKind;
 use compiler::check::name_of;
 use compiler::hir::Arm;
@@ -15,7 +16,7 @@ use compiler::hir::vec_text;
 use compiler::types::Niche;
 use compiler::types::Ty;
 use compiler::types::as_params;
-use compiler::types::can_change;
+use compiler::types::is_compound;
 use compiler::types::cases;
 use compiler::types::enum_name;
 use compiler::types::element;
@@ -62,6 +63,8 @@ fn body_text(Body body) -> string {
         Option::Some(name) => "Test test " + quoted(name),
         Option::None => if body.by_value {
             "Lambda " + body.name
+        } else if body.name.starts_with(INIT) {
+            "Static " + last(body.name.slice(INIT.len(), body.name.len()).unwrap_or("")) + "$init"
         } else if body.method {
             "Method " + body.name
         } else {
@@ -255,7 +258,7 @@ impl Printer {
                 if is_enum(self.body.exprs[a].ty) ||
                    is_fn(self.body.exprs[a].ty) ||
                    is_tuple(self.body.exprs[a].ty) ||
-                   can_change(self.body.exprs[a].ty) {
+                   is_compound(self.body.exprs[a].ty) {
                     "bin overloaded `" + (if op == Bin::Eq {
                         "=="
                     } else {
@@ -282,6 +285,7 @@ impl Printer {
                 "cast"
             },
             Kind::Global(name, _) => "global " + name,
+            Kind::Static(name, _) => "global " + name,
             Kind::Call(_, name, args) => {
                 below = args;
                 "call " + name

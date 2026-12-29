@@ -1,0 +1,116 @@
+// Which classes can be in a cycle of owners. The runtime looks for one that
+// nothing else owns only among the objects of those.
+//
+// A write to a value copies what has a second owner, so only an object of a
+// `shared class` closes a cycle, and one that holds a function, which may hold
+// anything.
+use compiler::types::{ClassDef, EnumDef, Ty, parts};
+
+/// Can close a cycle.
+const CYCLIC: int = 65536;
+
+/// Is a place, not a value: nothing copies it.
+const IDENTITY: int = 131072;
+
+/// Holds one that can.
+const HOLDS: int = 262144;
+
+/// What the runtime has to know of each class, 0 for nothing.
+fn class_flags(Vec<ClassDef> classes, Vec<EnumDef> enums) -> Vec<int> {
+    let w = new Walk(classes, enums, [], [], false, []);
+    let out: Vec<int> = [];
+    let ends: Vec<int> = [];
+    for c in classes {
+        let i = out.len();
+        let flags = 0;
+        if c.params.len() == 0 && c.refusal.is_none() {
+            let reached = w.from(i);
+            if w.function || c.shared && reached {
+                flags = CYCLIC;
+                ends.push(i);
+            }
+            if c.shared {
+                flags = flags | IDENTITY;
+            }
+        }
+        out.push(flags);
+    }
+    if ends.len() == 0 {
+        return out;
+    }
+    let i = 0;
+    while i < classes.len() {
+        if classes[i].params.len() == 0 && classes[i].refusal.is_none() {
+            let _ = w.from(i);
+            for e in ends {
+                if e == i || w.seen[e] {
+                    out[i] = out[i] | HOLDS;
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+class Walk {
+    pub classes: Vec<ClassDef>,
+    pub enums: Vec<EnumDef>,
+    /// The classes and enums the last walk came by.
+    pub seen: Vec<bool>,
+    pub met: Vec<bool>,
+    /// Whether it came by a function.
+    pub function: bool,
+    pub left: Vec<Ty>,
+}
+
+impl Walk {
+    /// Goes through all that an object of class `i` can hold: whether that is one
+    /// of its own class.
+    pub fn from(int i) -> bool {
+        self.seen = [];
+        for _ in self.classes {
+            self.seen.push(false);
+        }
+        self.met = [];
+        for _ in self.enums {
+            self.met.push(false);
+        }
+        self.function = false;
+        for f in self.classes[i].fields {
+            self.left.push(f.ty);
+        }
+        while let Option::Some(t) = self.left.pop() {
+            match t {
+                Ty::Fn(_, _) => {
+                    self.function = true;
+                },
+                Ty::Class(c, _, _) => {
+                    if !self.seen[c] {
+                        self.seen[c] = true;
+                        for f in self.classes[c].fields {
+                            self.left.push(f.ty);
+                        }
+                    }
+                },
+                Ty::Enum(e, _, _) => {
+                    if !self.met[e] {
+                        self.met[e] = true;
+                        for c in self.enums[e].cases {
+                            for p in c.payload {
+                                self.left.push(p);
+                            }
+                        }
+                    }
+                },
+                default => {
+                    for x in parts(t) {
+                        self.left.push(x);
+                    }
+                },
+            }
+        }
+        return self.seen[i];
+    }
+}

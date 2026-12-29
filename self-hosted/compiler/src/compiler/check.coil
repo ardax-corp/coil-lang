@@ -37,7 +37,8 @@ use compiler::types::Ty;
 use compiler::types::Types;
 use compiler::types::cases;
 use compiler::types::enum_name;
-use compiler::types::can_change;
+use compiler::types::is_compound;
+use compiler::types::is_shared;
 use compiler::types::has_assoc;
 use compiler::types::has_changing;
 use compiler::types::has_form;
@@ -45,6 +46,8 @@ use compiler::types::is_enum;
 use compiler::types::is_fn;
 use compiler::types::is_payload;
 use compiler::types::is_tuple;
+use compiler::types::element;
+use compiler::types::is_array;
 use compiler::types::is_vec;
 use compiler::types::numbers;
 use compiler::types::parts;
@@ -55,6 +58,8 @@ use compiler::traits::Instance;
 use compiler::traits::Trait as KnownTrait;
 use compiler::traits::Traits;
 use compiler::traits::is_alike;
+use compiler::attribute::misuses;
+use compiler::attribute::only_hints;
 use compiler::builtin::PRELUDE_TRAITS;
 use compiler::builtin::native;
 use compiler::format::Piece;
@@ -155,6 +160,8 @@ class Signature {
     pub of_trait: int,
     /// What its type parameters are said to have.
     pub bounds: Vec<Bound>,
+    /// The constant whose value it makes, or -1.
+    pub makes: int,
 }
 
 /// A function of a trait without a default.
@@ -168,6 +175,11 @@ class Constant {
     pub value: Option<Known>,
     pub refusal: Option<string>,
     pub decl: Binding,
+    /// Whether its type is known.
+    pub ready: bool,
+    /// The function that makes its value when the program starts, or -1 where
+    /// the value stands for it.
+    pub made_by: int,
 }
 
 /// What the names of a module stand for, imported ones too.
@@ -309,9 +321,23 @@ class Checked {
     /// The mistakes in each module.
     pub diagnostics: Vec<Vec<Diagnostic>>,
     pub traits: Traits,
+    /// The invariants of each class that has some.
+    pub rules: HashMap<int, Rules>,
+}
+
+class Rules {
+    /// Where the class is, and only there they are checked.
+    pub module: int,
+    pub clauses: Vec<Contract>,
 }
 
 impl Checked {
+    /// The invariants the function checks when it returns: those of a public
+    /// method.
+    pub fn kept(Signature sig) -> Vec<Contract> {
+        return kept(sig, self.rules);
+    }
+
     /// The function `name` of the trait `of` every program has.
     pub fn language(string of, string name) -> int {
         for t in self.traits.by_method.get(name).unwrap_or(Vec::new()) {
@@ -411,6 +437,7 @@ fn check(Program program) -> Checked {
         Vec::new(),
         Vec::new(),
         Vec::new(),
+        HashMap::new(),
     );
     let i = 0;
     while i < next_id {
@@ -427,6 +454,9 @@ fn check(Program program) -> Checked {
     }
     let found = c.declare(program.modules);
     c.declare_values(program.modules, found);
+    for class in c.rules.keys() {
+        c.check_rules(class, found);
+    }
     let open: Vec<Vec<int>> = [];
     let mistakes: Vec<Vec<Diagnostic>> = [];
     let locals: Vec<Vec<Local>> = [];
@@ -555,7 +585,20 @@ fn check(Program program) -> Checked {
         c.skipped,
         found,
         c.traits,
+        c.rules,
     );
+}
+
+/// The invariants that `sig` checks when it returns.
+fn kept(Signature sig, HashMap<int, Rules> rules) -> Vec<Contract> {
+    if !sig.is_static && sig.public && sig.decl.name.text != "drop" {
+        if let Ty::Class(i, _, _) = sig.of {
+            if let Option::Some(r) = rules.get(i) {
+                return r.clauses;
+            }
+        }
+    }
+    return Vec::new();
 }
 
 /// Whether it is the `type Item;` of a trait.
@@ -761,6 +804,9 @@ fn scalar(string name) -> Option<Ty> {
     return Option::None;
 }
 
+/// What the names of the functions that make the constants start with.
+const INIT: string = "__static_init$";
+
 /// Why a constant waits for the ones it is made of.
 const NOT_YET: string = "a constant not known yet";
 
@@ -784,6 +830,34 @@ fn of_test(Expr name, Block body) -> Function {
         Option::None,
         Vec::new(),
         Option::Some(body),
+    );
+}
+
+/// The function that makes the value of `x`, constant `at` of the module at
+/// `path`.
+fn made(Constant x, int at, string path, Ty ty) -> Signature {
+    let init = x.decl.init;
+    return new Signature(
+        INIT + (if path == "" {
+            ""
+        } else {
+            path + "::"
+        }) + x.name,
+        x.module,
+        Option::None,
+        "",
+        Ty::Unknown,
+        Vec::new(),
+        true,
+        true,
+        Vec::new(),
+        ty,
+        Option::None,
+        of_test(init, new Block(init.id, init.start, init.end, Vec::new(), Option::Some(init))),
+        "",
+        -1,
+        Vec::new(),
+        at,
     );
 }
 
@@ -879,6 +953,7 @@ fn head(Ty t) -> string {
         Ty::Option(_) => "Option",
         Ty::Result(_, _) => "Result",
         Ty::Vec(_) => "Vec",
+        Ty::Array(_, _) => "Array",
         default => ty_text(t),
     };
 }
@@ -893,18 +968,15 @@ fn left_out(Item item, Class c) -> Option<string> {
     if !are_plain(c.type_params) {
         return Option::Some("a class with a bound on a type parameter");
     }
-    let plain = match c.kind {
-        ClassKind::Plain => true,
+    let view = match c.kind {
+        ClassKind::View => true,
         default => false,
     };
-    if !plain {
-        return Option::Some("a shared or view class");
+    if view {
+        return Option::Some("a view class");
     }
     if c.is_readonly {
         return Option::Some("a readonly class");
-    }
-    if c.invariants.len() > 0 {
-        return Option::Some("a class with invariants");
     }
     for f in c.fields {
         let own = match f.modifier {
@@ -1027,6 +1099,7 @@ class Checker {
     /// The types that instances name of types not known yet: the trait, the
     /// name, that type and the variable for it.
     pub owed: Vec<(int, string, Ty, Ty)>,
+    pub rules: HashMap<int, Rules>,
 }
 
 impl Checker {
@@ -1400,6 +1473,13 @@ impl Checker {
         }
     }
 
+    /// Reports what is wrong with the hints of `item`, which is `what`.
+    fn hints(Item item, string what) {
+        for x in misuses(item.attrs, what) {
+            self.report(x.code, x.message, item.start, item.end, x.help);
+        }
+    }
+
     fn declare_item(Item item, string path, int tests) {
         if let Option::Some(what) = beyond(item.kind) {
             if self.module == 0 {
@@ -1411,10 +1491,18 @@ impl Checker {
                 self.other("*");
             }
         }
+        self.hints(
+            item,
+            match item.kind {
+                ItemKind::Class(_) => "a class",
+                ItemKind::Enum(_) => "an enum",
+                default => "",
+            },
+        );
         match item.kind {
             ItemKind::Function(f) => {
                 let refusal: Option<string> = Option::None;
-                if item.attrs.len() > 0 {
+                if !only_hints(item.attrs) {
                     refusal = Option::Some("attributes");
                 }
                 if let Option::Some(at) = self.names.functions.get(f.name.text) {
@@ -1449,6 +1537,7 @@ impl Checker {
                             },
                             -1,
                             Vec::new(),
+                            -1,
                         ),
                     );
             },
@@ -1486,6 +1575,7 @@ impl Checker {
                             "",
                             -1,
                             Vec::new(),
+                            -1,
                         ),
                     );
             },
@@ -1516,6 +1606,8 @@ impl Checker {
                                 Option::None
                             },
                             b,
+                            false,
+                            -1,
                         ),
                     );
             },
@@ -1658,7 +1750,7 @@ impl Checker {
                             true,
                             Vec::new(),
                             Ty::Unknown,
-                            if m.attrs.len() > 0 {
+                            if !only_hints(m.attrs) {
                                 Option::Some("attributes")
                             } else {
                                 refusal
@@ -1671,6 +1763,7 @@ impl Checker {
                             },
                             at,
                             Vec::new(),
+                            -1,
                         ),
                     );
             }
@@ -1748,25 +1841,32 @@ impl Checker {
                 if self.refusal == Option::Some(NOT_YET) {
                     next.push(at);
                 } else {
+                    if self.refusal.is_none() && is_open(self.types.resolve(ty)) {
+                        self.refusal = Option::Some("a constant of no known type");
+                    }
                     if self.refusal.is_none() {
-                        for d in self.diagnostics {
-                            found[x.module].push(d);
-                        }
                         self.constants[at].value = value(
                             x.decl.init,
                             self.known,
                             self.local_of,
                             self.node_types,
                         );
-                        if self.constants[at].value.is_none() {
-                            self.refusal = Option::Some("a constant that is computed");
+                        let changes = if let BindingKind::StaticLet = x.decl.kind {
+                            changed.contains(x.name)
+                        } else {
+                            false
+                        };
+                        if changes || self.constants[at].value.is_none() {
+                            self.constants[at].made_by = self.functions.len();
+                            self.functions.push(made(x, at, modules[x.module].path, ty));
+                        } else {
+                            // The function reports them where there is one.
+                            for d in self.diagnostics {
+                                found[x.module].push(d);
+                            }
                         }
                     }
-                    if changed.contains(x.name) {
-                        if let BindingKind::StaticLet = x.decl.kind {
-                            self.refusal = Option::Some("a static that changes");
-                        }
-                    }
+                    self.constants[at].ready = true;
                     self.constants[at].ty = self.types.resolve(ty);
                     self.constants[at].refusal = self.refusal;
                 }
@@ -1860,6 +1960,9 @@ impl Checker {
                     );
                 }
                 self.names.classes.insert(c.name.text, self.classes.len());
+                if c.invariants.len() > 0 {
+                    self.rules.insert(self.classes.len(), new Rules(self.module, c.invariants));
+                }
                 self
                     .classes
                     .push(
@@ -1874,6 +1977,7 @@ impl Checker {
                             refusal,
                             m.native,
                             false,
+                            c.kind == ClassKind::Shared,
                         ),
                     );
             }
@@ -1967,7 +2071,8 @@ impl Checker {
         for m in x.members {
             if let ItemKind::Function(f) = m.kind {
                 let refusal: Option<string> = Option::None;
-                if m.attrs.len() > 0 || item.attrs.len() > 0 {
+                self.hints(m, "");
+                if !only_hints(m.attrs) || item.attrs.len() > 0 {
                     refusal = Option::Some("attributes");
                 }
                 if bounds.is_none() {
@@ -1998,6 +2103,7 @@ impl Checker {
                             "",
                             -1,
                             bounds.unwrap_or(Vec::new()),
+                            -1,
                         ),
                     );
             }
@@ -2070,6 +2176,7 @@ impl Checker {
         }
         for m in x.members {
             if let ItemKind::Function(f) = m.kind {
+                self.hints(m, "");
                 if !self.traits.all[of].methods.contains(f.name.text) {
                     self.report(
                         "E0119",
@@ -2152,7 +2259,7 @@ impl Checker {
                             true,
                             Vec::new(),
                             Ty::Unknown,
-                            if m.attrs.len() > 0 {
+                            if !only_hints(m.attrs) {
                                 Option::Some("attributes")
                             } else if self.has_contracts(of, f.name.text) {
                                 Option::Some("a contract of the trait")
@@ -2163,6 +2270,7 @@ impl Checker {
                             "",
                             -1,
                             made.bounds,
+                            -1,
                         ),
                     );
             }
@@ -2528,6 +2636,7 @@ impl Checker {
                     self.open_names(x, out);
                 }
             },
+            TypeKind::Array(x, _) => self.open_names(x, out),
             TypeKind::Arrow(a, gives) => {
                 self.open_names(a, out);
                 self.open_names(gives, out);
@@ -2896,6 +3005,7 @@ impl Checker {
                 }
                 Option::Some(Ty::Tuple(out))
             },
+            TypeKind::Array(x, len) => Option::Some(Ty::Array(self.any_type(x)?, literal(len?)?)),
             TypeKind::Arrow(a, gives) => {
                 let takes: Vec<Ty> = [];
                 let ty = self.any_type(a)?;
@@ -3087,7 +3197,22 @@ impl Checker {
             self.bind(p.id, name, sig.params[i], LocalKind::Param);
             i += 1;
         }
-        if let Option::Some(body) = sig.decl.body {
+        if sig.makes >= 0 {
+            let x = self.constants[sig.makes];
+            let ty = self.expr(x.decl.init, x.ty);
+            if x.decl.ty.is_some() {
+                self.coerce(
+                    x.ty,
+                    ty,
+                    x.decl.init,
+                    x.decl.init.start,
+                    x.decl.init.end,
+                    "const binding",
+                );
+            } else {
+                self.types.unify(x.ty, ty);
+            }
+        } else if let Option::Some(body) = sig.decl.body {
             self.before(sig.decl.contracts);
             self.block(body, Ty::Unknown);
             if !self.leaves(body) {
@@ -3099,7 +3224,7 @@ impl Checker {
         } else {
             self.refuse("a function without a body");
         }
-        self.after(sig.decl.contracts);
+        self.after(sig.decl.contracts, kept(sig, self.rules).len() > 0);
         self.settle();
         if self.owed.len() > 0 {
             self.refuse("a type of a trait that nothing tells");
@@ -3356,7 +3481,8 @@ impl Checker {
     }
 
     /// Checks the `ensures` clauses, where `result` is what the function returns.
-    fn after(Vec<Contract> clauses) {
+    /// With `rules` the class of the function has clauses too.
+    fn after(Vec<Contract> clauses, bool rules) {
         let is_declared = false;
         for c in clauses {
             let is_after = match c.kind {
@@ -3381,6 +3507,52 @@ impl Checker {
             }
             self.clause(c.expr, c.start, c.end, "ensures");
         }
+        if rules && !is_declared {
+            self.locals.push(new Local("result", self.types.resolve(self.returns), LocalKind::Let));
+        }
+    }
+
+    /// Checks the invariants of `class`, which are about its `self`.
+    pub fn check_rules(int class, Vec<Vec<Diagnostic>> found) {
+        let rules = match self.rules.get(class) {
+            Option::Some(r) => r,
+            Option::None => {
+                return;
+            },
+        };
+        let def = self.classes[class];
+        self.enter(rules.module);
+        self.begin(def.refusal, Ty::Unit);
+        self.owner = "class " + class.show();
+        self.at = 0;
+        self.inside = def.name;
+        self.around = Vec::new();
+        self.enter_params(def.params);
+        self.limits = Vec::new();
+        self.declare_local(
+            "self",
+            Ty::Class(class, def.name, as_params(def.params)),
+            LocalKind::Param,
+        );
+        for r in rules.clauses {
+            self.clause(r.expr, r.start, r.end, "invariant");
+        }
+        if self.open.len() > 0 || self.calls.len() > 0 {
+            self.refuse("an invariant that calls a function");
+        }
+        if self.refusal.is_none() {
+            for d in self.diagnostics {
+                found[rules.module].push(d);
+            }
+        } else {
+            self.classes[class].refusal = self.refusal;
+            for mut f in self.functions {
+                if f.of == Ty::Class(class, def.name, as_params(def.params)) && f.refusal.is_none() {
+                    f.refusal = self.refusal;
+                }
+            }
+        }
+        self.diagnostics = Vec::new();
     }
 
     fn clause(Expr e, int start, int end, string keyword) {
@@ -3748,8 +3920,8 @@ impl Checker {
     /// that is another, and that of an element.
     fn each_of(Expr x, int id) -> Ty {
         let ty = self.types.resolve(self.expr(x, Ty::Unknown));
-        if let Ty::Vec(e) = ty {
-            return e;
+        if is_vec(ty) {
+            return element(ty);
         }
         if same(ty, Ty::Unknown) {
             return ty;
@@ -4021,7 +4193,7 @@ impl Checker {
             }
         }
         if let ExprKind::Str(_) = e.kind {
-            if is_vec(self.types.resolve(want)) {
+            if is_vec(self.types.resolve(want)) && !is_array(self.types.resolve(want)) {
                 self.refuse("the bytes of a string literal");
                 return;
             }
@@ -4299,7 +4471,7 @@ impl Checker {
 
     fn constant(Expr e, int i) -> Ty {
         let x = self.constants[i];
-        if x.refusal.is_none() && x.value.is_none() {
+        if x.refusal.is_none() && !x.ready {
             return self.refuse(NOT_YET);
         }
         if let Option::Some(why) = x.refusal {
@@ -4307,7 +4479,9 @@ impl Checker {
         }
         self.local_of[e.id] = global(i);
         if let Option::Some(v) = x.value {
-            self.known.insert(global(i), v);
+            if x.made_by < 0 {
+                self.known.insert(global(i), v);
+            }
         }
         return x.ty;
     }
@@ -4342,7 +4516,7 @@ impl Checker {
                     },
                     Ty::Unknown => ty,
                     Ty::Var(_) => self.refuse("an operand of no known type"),
-                    default => if is_enum(ty) || can_change(ty) || is_tuple(ty) || is_param(ty) {
+                    default => if is_enum(ty) || is_compound(ty) || is_tuple(ty) || is_param(ty) {
                         self.refuse("an operator on an enum or class")
                     } else {
                         self.report(
@@ -4366,7 +4540,7 @@ impl Checker {
             },
             UnaryOp::Not => {
                 let ty = self.types.resolve(self.expr(x, Ty::Unknown));
-                if is_enum(ty) || can_change(ty) || is_tuple(ty) || is_param(ty) {
+                if is_enum(ty) || is_compound(ty) || is_tuple(ty) || is_param(ty) {
                     self.refuse("an operator on an enum or class");
                 } else if same(ty, Ty::Float) || same(ty, Ty::String) {
                     self.report(
@@ -4410,6 +4584,10 @@ impl Checker {
                     },
                 );
                 let ty = self.types.resolve(a);
+                let other = self.types.resolve(b);
+                if !is_vec(ty) && is_vec(other) || !is_tuple(ty) && is_tuple(other) {
+                    return self.refuse("an operator on the elements of a Vec or tuple");
+                }
                 if let Option::Some(at) = self.overloaded(op, ty) {
                     self.expect(
                         if is_shift(op) {
@@ -4464,7 +4642,7 @@ impl Checker {
             self.refuse("an operator on a type parameter");
         }
         // Two instances of a class are equal where they are one object.
-        if can_change(ty) && !equality {
+        if is_compound(ty) && !equality {
             let sign = binary(op);
             self.report(
                 "E0102",
@@ -4632,7 +4810,7 @@ impl Checker {
             } else {
                 self.cannot_apply(op, sign, ty, start, end)
             },
-            default => if is_enum(ty) || can_change(ty) || is_tuple(ty) || is_param(ty) {
+            default => if is_enum(ty) || is_compound(ty) || is_tuple(ty) || is_param(ty) {
                 self.refuse("an operator on an enum or class")
             } else {
                 self.cannot_apply(op, sign, ty, start, end)
@@ -4717,7 +4895,9 @@ impl Checker {
             if l < 0 {
                 if let Option::Some(c) = self.names.constants.get(name) {
                     if let BindingKind::StaticLet = self.constants[c].decl.kind {
-                        return self.refuse("a static that changes");
+                        let ty = self.constant(x, c);
+                        self.node_types[x.id] = ty;
+                        return ty;
                     }
                     return self.fixed(name, x);
                 }
@@ -4747,7 +4927,14 @@ impl Checker {
                 ExprKind::Name(_) => self.place_in(base, false),
                 ExprKind::Field(_, _) => self.place_in(base, false),
                 ExprKind::Index(_, _) => self.place_in(base, false),
-                default => self.refuse("an assignment to a part of a value"),
+                default => {
+                    let ty = self.types.resolve(self.expr(base, Ty::Unknown));
+                    if is_shared(ty, self.classes) {
+                        ty
+                    } else {
+                        self.refuse("an assignment to a part of a value")
+                    }
+                },
             };
             let out = self.field_type(x, ty, name.text);
             self.node_types[x.id] = out;
@@ -4794,6 +4981,24 @@ impl Checker {
         let at = self.types.resolve(self.expr(i, Ty::Unknown));
         let out = match ty {
             Ty::Vec(x) => x,
+            Ty::Array(x, len) => {
+                if let Option::Some(n) = literal(i) {
+                    if n < 0 || n >= len {
+                        return self.report(
+                            "E0400",
+                            "array index " + n.show() + " out of bounds for array of length " +
+                            len.show(),
+                            e.start,
+                            e.end,
+                            Option::Some(
+                                "indices are valid in [0.." + len.show() +
+                                "); the array has length " + len.show(),
+                            ),
+                        );
+                    }
+                }
+                x
+            },
             Ty::String => Ty::Byte,
             Ty::Tuple(items) => {
                 return self.item(e, items, i);
@@ -4847,14 +5052,24 @@ impl Checker {
         return items[n];
     }
 
-    /// `[a, b]` where a `Vec` is expected.
+    /// `[a, b]`: a `Vec` where one is expected.
     fn array(Expr e, Vec<Expr> items, Ty want) -> Ty {
-        let of = match self.types.resolve(want) {
-            Ty::Vec(x) => x,
-            default => {
-                return self.refuse("an array");
-            },
+        let is = self.types.resolve(want);
+        if items.len() == 0 && !is_vec(is) {
+            return self.report(
+                "E0119",
+                "empty array literal `[]` requires a type annotation",
+                e.start,
+                e.end,
+                Option::Some("annotate as `Vec<T>` (growable) or `[T; 0]` (fixed empty array)"),
+            );
+        }
+        let of = if is_vec(is) {
+            element(is)
+        } else {
+            self.types.fresh()
         };
+        let fixed = is_array(is) || !is_vec(is);
         let i = 0;
         for x in items {
             let found = self.expr(x, of);
@@ -4863,6 +5078,11 @@ impl Checker {
             }
             if !self.types.unify(of, found) {
                 if i == 0 {
+                    if fixed {
+                        of = found;
+                        i += 1;
+                        continue;
+                    }
                     return self.refuse("an array of another type");
                 }
                 return self.report(
@@ -4878,7 +5098,11 @@ impl Checker {
             }
             i += 1;
         }
-        return Ty::Vec(of);
+        return if fixed {
+            Ty::Array(of, items.len())
+        } else {
+            Ty::Vec(of)
+        };
     }
 
     fn adjust(Expr e, Adjust a) -> Ty {
@@ -4953,7 +5177,10 @@ impl Checker {
             }
             return self.value_call(e, callee, self.expr(callee, Ty::Unknown), args);
         }
-        if self.names.constants.contains(name) || self.is_around(name) {
+        if self.names.constants.contains(name) && !self.is_around(name) {
+            return self.value_call(e, callee, self.expr(callee, Ty::Unknown), args);
+        }
+        if self.is_around(name) {
             return self.refuse("a call of a value");
         }
         let at = match self.names.functions.get(name) {
@@ -5544,6 +5771,22 @@ impl Checker {
         if let Ty::Vec(of) = ty {
             return self.vec_method(e, of, name, args);
         }
+        if is_array(ty) {
+            for grows in ["push", "pop", "insert", "remove", "clear", "reserve"] {
+                if name == grows {
+                    return self.report(
+                        "E0412",
+                        "`[T; N]` cannot grow; `" + name + "` is a type error",
+                        e.start,
+                        e.end,
+                        Option::Some("use `Vec<T>` for growable storage"),
+                    );
+                }
+            }
+            if name == "len" && args.len() == 0 {
+                return Ty::Int;
+            }
+        }
         if is_plain(ty) && args.len() == 0 {
             if name == "show" {
                 return Ty::String;
@@ -5710,6 +5953,7 @@ impl Checker {
         let own = parts(made);
         if named {
             self.new_named(e, path, class, own, args);
+            self.new_rules(e, class, made);
             return made;
         }
         if args.len() != def.fields.len() {
@@ -5730,7 +5974,19 @@ impl Checker {
             self.coerce(want, found, a.value, a.value.start, a.value.end, "constructor argument");
             i += 1;
         }
+        self.new_rules(e, class, made);
         return made;
+    }
+
+    /// A local for the object that `e` makes, where the invariants of its class
+    /// are checked.
+    fn new_rules(Expr e, int class, Ty made) {
+        if let Option::Some(r) = self.rules.get(class) {
+            if r.module == self.module {
+                self.local_of[e.id] = self.locals.len();
+                self.locals.push(new Local("self", made, LocalKind::Let));
+            }
+        }
     }
 
     /// The class with type arguments that are not known yet.

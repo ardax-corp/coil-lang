@@ -38,6 +38,8 @@ class Heap {
     /// How many words an element has, 0 for what is no `Vec` and less for an
     /// enum: -1 for its first case, -2 for the next.
     pub widths: Vec<int>,
+    /// The words of the program's statics.
+    pub globals: Vec<int>,
 }
 
 /// The count of a literal, which nothing lets go of.
@@ -264,7 +266,15 @@ impl Heap {
 }
 
 fn empty() -> Heap {
-    return new Heap(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    return new Heap(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
 }
 
 /// The result of the function `name` of `source` on `args`.
@@ -278,6 +288,12 @@ fn text(string source, string name, Vec<int> args) -> string {
     let word = result(source, name, args, heap);
     let out = heap.get(word);
     heap.count(word, -1);
+    for w in heap.globals {
+        // A number is not let go.
+        if w < FIRST * 2 {
+            heap.count(w, -1);
+        }
+    }
     for c in heap.counts {
         need(c == 0 || c == FOREVER, "an object is left");
     }
@@ -330,6 +346,12 @@ fn result(string source, string name, Vec<int> args, Heap heap) -> int {
             },
         }
         i += 1;
+    }
+    for x in program.made {
+        let words = call(program, x.made_by, [], heap);
+        for k in 0..x.words {
+            heap.globals.push(words[k]);
+        }
     }
     i = 0;
     while program.functions[i].name != name {
@@ -435,6 +457,11 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                     call(program, heap.width(v[callee]) - FUNCTIONS, words, heap)[0]
                 },
                 Op::String { index } => heap.add(program.strings[index], FOREVER),
+                Op::LoadStatic { slot } => heap.globals[slot],
+                Op::StoreStatic { slot, value } => {
+                    heap.globals[slot] = v[value];
+                    1
+                },
                 Op::ArrayLen { array } => heap.len(v[array]),
                 Op::StrEq {
                     lhs,
@@ -2096,6 +2123,79 @@ fn bits(int n) -> int { return if n == 0 { QUARTER.hash() } else if n == 1 { ZER
     assert!(run(source, "bits", [2]) == 0x400c << 48);
 }
 
+test("statics") {
+    let source = "
+use shapes::SIDES;
+class A { pub n: int, pub v: Vec<int>, }
+static let hits: int = SIDES;
+static let who: string = \"a\";
+static let last: Option<int> = Option::None;
+static let a: A = new A(1, [1, 2]);
+static let grid: Vec<Vec<int>> = [[1], [2, 3]];
+static let kept: int = 7;
+const LIST: Vec<int> = [7, 1 << 3];
+const HIGH: int = 1 << 40;
+fn next() -> int { hits += 1; return hits; }
+fn grow(Vec<int> v) { v.push(4); grid[0].push(5); v.push(6); }
+fn replaced(A x) -> int { a = new A(9, []); return x.n * 10 + x.v.len(); }
+fn words(int n) -> string {
+    let was = who;
+    who = who + n.show();
+    let g = grid[0];
+    grid[0][0] = n;
+    grow(grid[0]);
+    let copy = a;
+    a.n += n;
+    a.v.push(n);
+    let r = replaced(a);
+    last = if n > 2 { Option::Some(next()) } else { Option::None };
+    return was + who + g.len().show() + grid[0].len().show() + copy.v.len().show() + r.show() +
+           a.n.show() + last.unwrap_or(0).show() + next().show() + LIST[0].show() + LIST[1].show() +
+           (HIGH >> 38).show();
+}";
+    assert!(text(source, "words", [3]) == "aa314243945784");
+    assert!(text(source, "words", [1]) == "aa114223904784");
+}
+
+test("a static that a function writes to while it has its object") {
+    let source = "
+class A { pub n: int, pub v: Vec<int>, }
+static let grid: Vec<Vec<int>> = [[1], [2, 3]];
+static let a: A = new A(1, [1]);
+static let f: fn(Vec<int>) -> int = emptied;
+static let depth: int = 0;
+fn grow(Vec<int> v) { v.push(4); grid[0].push(5); v.push(6); }
+fn emptied(Vec<int> v) -> int {
+    let none: Vec<Vec<int>> = [];
+    grid = none;
+    v.push(4);
+    v[0] = 7;
+    return v[0] + v.len();
+}
+fn swapped(A x) -> A { a = new A(5, []); x.v.push(3); x.n += 1; return x; }
+fn last(int n) -> int { return emptied(grid[n]); }
+fn cycle() -> int { depth += 1; if depth < 5 { return depth + cycle(); } return depth; }
+fn first(int n) -> string {
+    let g = grid[0];
+    grow(grid[0]);
+    let one = g.len().show() + grid[0].len().show();
+    grow(grid[0]);
+    let more = one + grid[0].len().show();
+    let s = swapped(a);
+    a.n += 1;
+    let t = swapped(a);
+    return more + s.n.show() + s.v.len().show() + a.n.show() + t.n.show() + t.v.len().show() + cycle().show();
+}
+fn second(int n) -> string {
+    let out = last(n).show() + grid.len().show();
+    let new_: Vec<Vec<int>> = [[3], [4]];
+    grid = new_;
+    return out + f(grid[0]).show() + grid.len().show();
+}";
+    assert!(text(source, "first", [0]) == "1472257115");
+    assert!(text(source, "second", [1]) == "10090");
+}
+
 test("what can be written to") {
     let source = "
 use io::{Write, IoError};
@@ -2130,4 +2230,101 @@ fn f(int n) -> int {
     return sent * 1000 + s.all.len() * 100 + s.calls * 10 + (s.all[2] as int) + if bad { 1 } else { 0 } + n.show().len() + ().tag();
 }";
     assert!(run(source, "f", [5]) == 3353);
+}
+
+test("arrays of a fixed length") {
+    let source = "
+class M { pub rows: [[int; 2]; 2], pub tag: string, }
+enum S { Box([int; 2]), Empty }
+const K: [int; 3] = [1, 2, 3];
+static let t: [int; 2] = [0, 0];
+fn id<T>(T v) -> T { return v; }
+fn first<T>([T; 2] v) -> T { return v[0]; }
+fn bump([int; 2] v) { v[0] += 1; }
+fn pick(int n) -> [int; 2] { return match n { 0 => [1, 2], default => [3, 4] }; }
+fn values(int n) -> string {
+    let a = id([4, 5]);
+    bump(a);
+    bump(t);
+    t[1] = a[0];
+    let all: Vec<[int; 2]> = Vec::new();
+    all.push([1, 2]);
+    all.push(a);
+    all.push(pick(n));
+    let copy = all[1];
+    copy[1] = 100;
+    all[2][1] += 5;
+    return all[1][1].show() + all[2][1].show() + copy[1].show() + t[0].show() + t[1].show();
+}
+fn inside(int n) -> string {
+    let m = new M([[1, 2], [0, 1]], \"m\");
+    let other = m;
+    other.rows[1][0] = 9;
+    let r = match S::Box([5, 6]) { S::Box(b) => b[1], S::Empty => 0 };
+    let total = 0;
+    for k in K { total += k; }
+    for (i, x) in [(1, 2), (3, 4)] { total += i * x; }
+    return m.rows[1][0].show() + other.rows[1][0].show() + (m.rows == other.rows).show() +
+           first([\"q\", \"r\"]) + r.show() + total.show() + K.len().show();
+}";
+    assert!(text(source, "values", [1]) == "5910015");
+    assert!(text(source, "inside", [0]) == "09falseq6203");
+}
+
+test("invariants of a class that hold") {
+    let source = "
+class Acc
+    invariant self.n >= 0, \"low\"
+    invariant self.n <= self.max
+{
+    pub n: int, max: int,
+}
+impl Acc {
+    pub static fn make(int m) -> Acc { return new Acc(0, m); }
+    pub fn add(int x) -> int { self.n += x; if x > 5 { return 0; } return self.n; }
+    fn quiet(int x) { self.n = x; }
+    pub fn twice(int x) -> int { self.quiet(100); self.quiet(x); return self.n; }
+}
+fn f(int k) -> int {
+    let a = Acc::make(10);
+    return a.add(3) * 100 + a.add(6) * 10 + a.twice(k);
+}";
+    assert!(run(source, "f", [4]) == 304);
+}
+
+test("shared classes") {
+    let source = "
+class P { pub n: int, pub v: Vec<int>, }
+shared class S { pub v: Vec<int>, pub p: P, pub next: Option<S>, }
+fn make(int i) -> S { return new S([i], new P(i, [i, i]), Option::None); }
+fn clobber(Vec<int> v, S s) -> int { s.v = [9, 9, 9]; return v.len() * 10 + v[0]; }
+fn twice(Vec<int> v, S s) -> int { v.push(5); s.v = [7]; v.push(6); return v.len() * 10 + s.v.len(); }
+fn later(Vec<int> v, S s) -> int { s.p = new P(1, []); return v.len(); }
+fn inside(P p, S s) -> int { p.n = 50; let a = later(p.v, s); return a + p.v.len(); }
+fn get(S s, Vec<int> log) -> S { log.push(1); return s; }
+impl S {
+    pub fn push(int x) -> S { self.v.push(x); return self; }
+    pub fn apart() -> int { let q = self.p; self.p.n += 1; q.n += 10; return q.n * 100 + self.p.n; }
+}
+fn values(int n) -> string {
+    let s = make(1);
+    let other = s;
+    let a = clobber(s.v, s).show() + twice(s.v, s).show() + other.v.len().show();
+    let b = inside(s.p, s).show() + s.p.v.len().show() + s.p.n.show();
+    return a + b + s.push(1).push(n).v.len().show() + s.apart().show();
+}
+fn parts(int n) -> string {
+    let s = make(n);
+    let log: Vec<int> = [];
+    get(s, log).p.n += 3;
+    get(s, log).v[0] = 7;
+    get(s, log).p.v.push(1);
+    let kept = [s, make(2)];
+    kept[0].p.n += 1;
+    kept[1].next = Option::Some(s);
+    if let Option::Some(x) = kept[1].next { x.v.push(4); }
+    return log.len().show() + s.p.n.show() + s.v[0].show() + s.v.len().show() + s.p.v.len().show();
+}";
+    assert!(text(source, "values", [2]) == "11511" + "401" + "31102");
+    assert!(text(source, "parts", [4]) == "38723");
 }

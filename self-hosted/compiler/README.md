@@ -45,7 +45,8 @@ arithmetic, joins, comparisons, `.len()` of a string, `.show()`, casts, calls of
 with its arguments in order or by name, fields read and written, and methods and static functions of a class or an enum.
 
 Functions, enums and constants may stand in other modules. A `const`, or a
-`static let` that nothing writes, is its value where it is used. `test` blocks
+`static let` that nothing writes, is its value where it is used where that value can be told. One that must be
+computed is made at its first use, as is a `static let` that changes. `test` blocks
 are functions, `assert!` is what the macro of `tests` expands to, and `raise e`
 is `return Err(e)`. A constant may stand below its first use, which the Rust
 compiler refuses.
@@ -91,8 +92,11 @@ one item, with `()` in them or in an order (`a < b`) are refused.
 A class has fields of those types, `pub` or not. An object is a heap object of a
 word a field, and after those the tag of each field whose enum takes two words and the further
 words of tuples.
-`shared`, `view` and `readonly` classes, and those with attributes other than
-`derive`, with a `drop`, an invariant, a constant, a static or a default value of a
+The invariants of a class are checked where its public methods return.
+An object of a `shared class` is one place under all its names: nothing copies it, and
+`compiler::cycles` tells the runtime which of them can own themselves.
+`view` and `readonly` classes, and those with attributes other than
+`derive` and the hints, with a `drop`, a constant, a static or a default value of a
 field are left out, with the functions that name them.
 
 Functions, classes and enums may be generic. A body is checked once, with its type parameters as
@@ -121,14 +125,15 @@ in it, also through type parameters. Where nothing in it has one of its own it i
 A `Vec` has elements of all those types and of other `Vec`s. An element whose enum takes
 two words is two words there too; those of bytes and bools are one byte each. Its methods are
 the ones the language knows: `push`, `pop`, `insert`, `remove`, `clear`, `reserve`,
-`capacity` and `len`, with `Vec::new` and `Vec::with_capacity`. Fixed arrays, operators on
+`capacity` and `len`, with `Vec::new` and `Vec::with_capacity`. A fixed array (`[int; 3]`) is a `Vec` whose length is part
+of its type. Operators on
 elements (`v + 1`) and a string literal as a `Vec<byte>` are left out.
 
 Classes and `Vec`s are values: a second name is a second value. An object is copied only when it
 is written to while something else owns it, which its count says. A parameter that a
 function writes to is the caller's object: `compiler::writes` finds those, through
 all the calls a program makes, and the caller makes sure it is the only owner first.
-Writes this does not tell apart yet refuse their function: to a constant, and two written arguments that are the same object.
+Writes this does not tell apart yet refuse their function: two written arguments that are the same object.
 This also holds for a value that comes out of an `if`, a `match` or `??`, where the
 Rust compiler has a bug (#3796), and out of a call (#3800).
 

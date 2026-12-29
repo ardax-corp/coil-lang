@@ -41,6 +41,8 @@ use compiler::writes::root;
 use compiler::writes::writes_to;
 use compiler::types::Ty as Type;
 use compiler::types::can_change;
+use compiler::types::is_compound;
+use compiler::types::is_shared;
 use compiler::types::cases;
 use compiler::types::Niche;
 use compiler::types::is_enum;
@@ -63,6 +65,8 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
         file,
         Ssa::begin(body.name),
         Vec::new(),
+        HashMap::new(),
+        HashMap::new(),
         HashMap::new(),
         HashMap::new(),
         HashMap::new(),
@@ -142,7 +146,9 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
     }
     l.ssa.func.tail_targets = l.tails;
     let blocks = settled(l.ssa);
-    return numbered(count(l.ssa, blocks, l.tags, l.read, l.classes, l.lasting, ret));
+    return numbered(
+        count(l.ssa, blocks, l.tags, l.read, l.classes, l.lasting, l.held, l.risky, ret),
+    );
 }
 
 /// Whether function `own` returns what a call of itself gives.
@@ -465,6 +471,8 @@ class Tables {
     /// The function of the runtime that each function is, `""` for one of the
     /// program.
     pub natives: Vec<string>,
+    /// The first word of each constant that is made when the program starts.
+    pub placed: Vec<int>,
 }
 
 class Lower {
@@ -484,6 +492,10 @@ class Lower {
     pub classes: HashMap<int, bool>,
     /// What was loaded from a tuple, which never changes.
     pub lasting: HashMap<int, bool>,
+    /// The objects whose owners are counted here.
+    pub held: HashMap<int, bool>,
+    /// The words given to a call that may let go of what they were loaded from.
+    pub risky: HashMap<int, bool>,
     /// Where the function starts over instead of returning what a call of itself
     /// gives, or -1.
     pub top: int,
@@ -565,7 +577,7 @@ impl Lower {
             if heap != 0 {
                 self.read.insert(v, new Mixed(tag, heap));
             }
-            if has_changing(ty, self.body.enums) {
+            if has_changing(ty, self.body.classes, self.body.enums) {
                 self.classes.insert(v, true);
             }
         } else {
@@ -604,7 +616,7 @@ impl Lower {
 
     /// `v` is a `ty`, or the payload word of one and `tag` its tag.
     pub fn mixed(Type ty, int v, int tag) {
-        if has_changing(ty, self.body.enums) {
+        if has_changing(ty, self.body.classes, self.body.enums) {
             self.classes.insert(v, true);
         }
         let heap = heap_cases(ty, self.body.enums);
@@ -914,6 +926,7 @@ impl Lower {
             },
             Kind::Show(x) => self.show(at, x),
             Kind::Global(_, v) => self.known(node.ty, v),
+            Kind::Static(_, i) => self.static_(self.known.placed[i], node.ty),
             Kind::Call(f, _, args) => self.call(at, f, args, returned),
             Kind::CallValue(f, args) => self.call_value(at, f, args, returned),
             Kind::Lambda(f, _, held) => self.function_value(at, f, held),
@@ -1005,11 +1018,11 @@ impl Lower {
     /// `v` with each object that can change copied. In an enum that is an object
     /// none can.
     fn copied(Val v, Type ty) -> Val {
-        if v != Val::Never && is_enum(ty) && has_changing(ty, self.body.enums) {
+        if v != Val::Never && is_enum(ty) && has_changing(ty, self.body.classes, self.body.enums) {
             return self.copied_case(v, ty);
         }
         return match v {
-            Val::Word(x) => if can_change(ty) {
+            Val::Word(x) => if can_change(ty, self.body.classes) {
                 Val::Word(self.copy(x, ty))
             } else {
                 v
@@ -1030,7 +1043,7 @@ impl Lower {
         let ends: Vec<End> = [];
         let i = 0;
         for c in cases(ty, self.body.enums).unwrap_or(Vec::new()) {
-            if c.payload.len() == 1 && can_change(c.payload[0]) {
+            if c.payload.len() == 1 && can_change(c.payload[0], self.body.classes) {
                 let miss = self.ssa.block();
                 let out: Vec<int> = [];
                 for x in self.inside(v, ty, i, miss) {
@@ -1047,11 +1060,22 @@ impl Lower {
         return self.join(ends, ty);
     }
 
-    /// The indices on the way to the place `at`, the first one first; false when
-    /// one of them never has a value.
+    /// The indices on the way to the place `at`, the first one first, before them
+    /// the shared object it is in; false when one of them never has a value.
     fn indices(int at, Vec<int> out) -> bool {
         return match self.body.exprs[at].kind {
-            Kind::Field(x, _) => self.indices(x, out),
+            Kind::Field(x, _) => {
+                if !is_shared(self.body.exprs[x].ty, self.body.classes) {
+                    return self.indices(x, out);
+                }
+                match self.look(x) {
+                    Option::Some(v) => {
+                        out.push(v);
+                        true
+                    },
+                    Option::None => false,
+                }
+            },
             Kind::Index(x, i) => {
                 if !self.indices(x, out) {
                     return false;
@@ -1068,9 +1092,96 @@ impl Lower {
         };
     }
 
+    /// The value of the static at word `at`, with an owner more.
+    fn static_(int at, Type ty) -> Val {
+        if ty == Type::Unit {
+            return Val::Unit;
+        }
+        let types = slots_of(ty, self.body.enums);
+        let words: Vec<int> = [];
+        for t in types {
+            words.push(self.ssa.value(t));
+        }
+        // The first word comes last: what it is depends on the tag.
+        let k = words.len() - 1;
+        while k >= 0 {
+            self.ssa.put(words[k], Op::LoadStatic { slot: at + k });
+            k -= 1;
+        }
+        return self.held(words, ty);
+    }
+
+    /// The words of a static as they are: `count` sees numbers.
+    fn raw(int at, int n) -> Vec<int> {
+        let out: Vec<int> = [];
+        for k in 0..n {
+            out.push(self.ssa.emit(Ty::I64, Op::LoadStatic { slot: at + k }));
+        }
+        return out;
+    }
+
+    /// Puts `v` into the static at word `at` and lets go of what was there.
+    fn put_static(int at, Val v, Type ty) {
+        let types = slots_of(ty, self.body.enums);
+        let words = self.slots(v, ty);
+        let old = self.raw(at, types.len());
+        let k = 0;
+        for w in words {
+            self.ssa.emit(Ty::Bool, Op::StoreStatic { slot: at + k, value: w });
+            k += 1;
+        }
+        k = 0;
+        for t in types {
+            if is_heap_word(t) {
+                self.release(old[k], t, Option::None);
+            }
+            k += 1;
+        }
+        let heap = heap_cases(ty, self.body.enums);
+        if types.len() == 2 && !is_heap_word(types[0]) && heap != 0 {
+            let is = self
+                .ssa
+                .cmp(
+                    CmpOp::Ne,
+                    Ty::I64,
+                    self
+                        .ssa
+                        .bin(
+                            BinOp::BitAnd,
+                            Ty::I64,
+                            self.ssa.int(heap),
+                            self.ssa.bin(BinOp::Shl, Ty::I64, self.ssa.int(1), old[1]),
+                        ),
+                    self.ssa.int(0),
+                );
+            self.release(old[0], types[0], Option::Some(is));
+        }
+    }
+
+    fn release(int v, Ty ty, Option<int> guard) {
+        self
+            .ssa
+            .emit(
+                Ty::Bool,
+                Op::RcDec {
+                    src: if ty == Ty::I64 {
+                        v
+                    } else {
+                        self.ssa.emit(ty, Op::Cast { kind: CastKind::Word, to: ty, src: v })
+                    },
+                    guard: guard,
+                },
+            );
+    }
+
     /// The object `at` names, a local or a part of one, to be written to. `path`
     /// has its indices; those of the place are taken from its end.
     fn place(int at, Vec<int> path) -> int {
+        if is_shared(self.body.exprs[at].ty, self.body.classes) {
+            let v = path[path.len() - 1];
+            path.pop();
+            return v;
+        }
         return match self.body.exprs[at].kind {
             Kind::Local(l) => {
                 let v = self.ssa.read(l, Ty::HeapRef);
@@ -1081,6 +1192,32 @@ impl Lower {
                     self.ssa.write(l, v);
                 }
                 v
+            },
+            Kind::Static(_, i) => {
+                // The static itself has no second owner after this.
+                let ty = self.body.exprs[at].ty;
+                let slot = self.known.placed[i];
+                let old = self
+                    .ssa
+                    .emit(
+                        Ty::HeapRef,
+                        Op::Cast {
+                            kind: CastKind::Word,
+                            to: Ty::HeapRef,
+                            src: self.raw(slot, 1)[0],
+                        },
+                    );
+                self.put_static(slot, Val::Word(self.copy(old, ty)), ty);
+                self
+                    .ssa
+                    .emit(
+                        Ty::HeapRef,
+                        Op::Cast {
+                            kind: CastKind::Word,
+                            to: Ty::HeapRef,
+                            src: self.raw(slot, 1)[0],
+                        },
+                    )
             },
             Kind::Index(x, _) => {
                 let i = path[path.len() - 1];
@@ -1457,7 +1594,7 @@ impl Lower {
         }
         let path: Vec<int> = [];
         let made: Option<int> = Option::None;
-        if root(self.body, args[0]) >= 0 {
+        if root(self.body, args[0]) != -1 {
             if !self.indices(args[0], path) {
                 return Val::Never;
             }
@@ -1602,6 +1739,9 @@ impl Lower {
     fn assign(int place, int v, Gives gives) -> Val {
         let l = match self.body.exprs[place].kind {
             Kind::Local(l) => l,
+            Kind::Static(_, i) => {
+                return self.assign_static(place, self.known.placed[i], v, gives);
+            },
             default => {
                 return self.assign_part(place, v, gives);
             },
@@ -1633,6 +1773,27 @@ impl Lower {
                 default => new_,
             },
         );
+    }
+
+    fn assign_static(int place, int at, int v, Gives gives) -> Val {
+        let old = Val::Unit;
+        if gives == Gives::Old {
+            old = self.value(place, false);
+        }
+        let new_ = self.part(v);
+        if new_ == Val::Never {
+            return Val::Never;
+        }
+        let ty = self.body.exprs[place].ty;
+        if ty == Type::Unit {
+            return Val::Unit;
+        }
+        self.put_static(at, new_, ty);
+        return if gives == Gives::Old {
+            old
+        } else {
+            new_
+        };
     }
 
     /// Of a field or an element.
@@ -1867,7 +2028,7 @@ impl Lower {
 
     fn bin(int at, Bin op, int a, int b) -> Val {
         let of = self.body.exprs[a].ty;
-        if is_tuple(of) || can_change(of) || is_enum(of) && numbers(of, self.body.enums).is_none() {
+        if is_tuple(of) || is_compound(of) || is_enum(of) && numbers(of, self.body.enums).is_none() {
             return self.enums(at, a, b, op == Bin::Ne);
         }
         let x = match self.operand(a) {
@@ -2238,7 +2399,7 @@ impl Lower {
             // A deep recursion then runs in one frame.
             self.tails.push(self.known.labels[f]);
         }
-        let (words, again) = match self.arguments(args, self.known.effects[f], false) {
+        let (words, again, held) = match self.arguments(args, self.known.effects[f], false) {
             Option::Some(all) => all,
             Option::None => {
                 return Val::Never;
@@ -2270,6 +2431,7 @@ impl Lower {
             );
         self.located(at, from);
         let v = self.form(ty, out, 0, false);
+        self.let_go(held);
         return if again && !returned {
             self.copied(v, ty)
         } else {
@@ -2279,22 +2441,27 @@ impl Lower {
 
     /// The words of `args` for a function with this effect, and whether what it
     /// gives may be the object of a parameter that is written to again. With
-    /// `by_value` each argument is one word. None where one has no value.
-    fn arguments(Vec<int> args, Effect effect, bool by_value) -> Option<(Vec<int>, bool)> {
+    /// `by_value` each argument is one word. The last are the objects of statics
+    /// that `let_go` is for after the call. None where one has no value.
+    fn arguments(
+        Vec<int> args,
+        Effect effect,
+        bool by_value,
+    ) -> Option<(Vec<int>, bool, Vec<int>)> {
         let words: Vec<int> = [];
         // The arguments the call writes to are made ready last: another one
         // may change them.
-        let late: Vec<(int, int)> = [];
+        let late: Vec<(int, int, int)> = [];
         let paths: Vec<Vec<int>> = [];
         let i = 0;
         for a in args {
             let to = root(self.body, a);
-            if has(effect.writes, i) && to >= 0 {
+            if has(effect.writes, i) && to != -1 {
                 let path: Vec<int> = [];
                 if !self.indices(a, path) {
                     return Option::None;
                 }
-                late.push((words.len(), a));
+                late.push((words.len(), a, i));
                 paths.push(path);
                 words.push(0);
             } else {
@@ -2303,6 +2470,12 @@ impl Lower {
                 } else {
                     self.argument(a, effect, i, args)
                 };
+                if effect.replaces {
+                    // What it is loaded from may be let go of in the call.
+                    for w in flat(given) {
+                        self.risky.insert(w, true);
+                    }
+                }
                 match given {
                     Val::Word(v) => words
                         .push(
@@ -2327,9 +2500,29 @@ impl Lower {
         }
         // The result may be a parameter's object that is written to again.
         let again = false;
+        let held: Vec<int> = [];
         i = 0;
         for x in late {
-            words[x[0]] = self.place(x[1], paths[i]);
+            let path = paths[i];
+            let v = self.place(x[1], path);
+            if root(self.body, x[1]) < -1 {
+                again = again || has(effect.gives, x[2]);
+                if effect.replaces {
+                    // The function may put another object there, and has this one
+                    // until it ends. With a second owner a write to the static
+                    // would copy one that was shared, so this is a new one then.
+                    self.held.insert(v, true);
+                    self.ssa.emit(Ty::Bool, Op::RcInc { src: v, guard: Option::None });
+                    path = paths[i];
+                    let mine = self.place(x[1], path);
+                    self.held.insert(mine, true);
+                    self.ssa.emit(Ty::Bool, Op::RcInc { src: mine, guard: Option::None });
+                    self.ssa.emit(Ty::Bool, Op::RcDec { src: v, guard: Option::None });
+                    held.push(mine);
+                    v = mine;
+                }
+            }
+            words[x[0]] = v;
             i += 1;
         }
         i = 0;
@@ -2341,7 +2534,13 @@ impl Lower {
             }
             i += 1;
         }
-        return Option::Some((words, again));
+        return Option::Some((words, again, held));
+    }
+
+    fn let_go(Vec<int> held) {
+        for v in held {
+            self.ssa.emit(Ty::Bool, Op::RcDec { src: v, guard: Option::None });
+        }
     }
 
     /// The argument `a` as the one word that a function value takes.
@@ -2367,7 +2566,9 @@ impl Lower {
                 return Val::Never;
             },
         };
-        let (words, again) = match self.arguments(args, by_value(self.body, args), true) {
+        // The function may put another one where it came from.
+        self.risky.insert(callee, true);
+        let (words, again, held) = match self.arguments(args, by_value(self.body, args), true) {
             Option::Some(all) => all,
             Option::None => {
                 return Val::Never;
@@ -2401,6 +2602,7 @@ impl Lower {
         while let Option::Some(p) = pins.pop() {
             let _ = self.ssa.emit(Ty::Bool, Op::CowUnpin { src: p[0], saved: p[1] });
         }
+        self.let_go(held);
         let out = self.payload(v, ty);
         return if again && !returned {
             self.copied(self.unboxed(out, ty), ty)
