@@ -3660,8 +3660,14 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
             let mut read = self.synth(b, span, HirKind::Local(e), err_ty);
             // `?` converting through `impl Into<FnErr> for Err`.
             if let Some(conv) = self.checker.try_into_at(span.0, span.1).cloned() {
-                let callee = Callee::Named { name: conv.fqn, def: None, overload: None };
-                read = self.synth(b, span, HirKind::Call { callee, args: vec![read] }, Some(conv.target));
+                // A scalar's own conversion is its cast (#3788).
+                let kind = if crate::codegen::is_primitive_into(&conv.fqn) {
+                    HirKind::Cast { value: read }
+                } else {
+                    let callee = Callee::Named { name: conv.fqn, def: None, overload: None };
+                    HirKind::Call { callee, args: vec![read] }
+                };
+                read = self.synth(b, span, kind, Some(conv.target));
             }
             let pat = self.variant_pat(enum_name, miss, HirPatFields::Tuple(vec![HirPat::Bind(e)]));
             // An `Err` reaching the end of `main` fails the program (#1353).

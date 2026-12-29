@@ -139,6 +139,15 @@ fn into_primitive_fqn(from: &str, to: &str) -> String {
     format!("Into__{}__to_{}__into", from, to)
 }
 
+/// Whether `fqn` is a scalar's own `Into` method: a cast, whose entry takes
+/// its value boxed.
+pub(crate) fn is_primitive_into(fqn: &str) -> bool {
+    fqn.strip_prefix("Into__")
+        .and_then(|s| s.strip_suffix("__into"))
+        .and_then(|s| s.split_once("__to_"))
+        .is_some_and(|(from, to)| is_primitive_cast(from, to))
+}
+
 fn is_instance_method_fqn(checker: &Checker, name: &str) -> bool {
     checker.generics().instance_of_method(name).is_some()
 }
