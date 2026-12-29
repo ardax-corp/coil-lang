@@ -2167,8 +2167,12 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
             b.scopes.pop();
         }
         // The value of a block is its last expression unless it is a
-        // `;`-terminated statement.
-        let tail = match items.last().map(|n| n.1.as_ref()) {
+        // `;`-terminated statement (a value block's are wrapped, #3785).
+        let mut last = items.last();
+        while let Some(Expression::Statement(e)) = last.map(|n| n.1.as_ref()) {
+            last = Some(e);
+        }
+        let tail = match last.map(|n| n.1.as_ref()) {
             Some(Expression::ExprStatement(_)) | None => None,
             Some(_) => self.pop_tail(b, &mut stmts),
         };
