@@ -45,9 +45,10 @@ roots="--root src --root ../syntax/src --root ../mir/src --root ../../../coil-st
 coil test tests $roots
 coil --allow-read --allow-env $roots tools/dump.coil -- FILE.coil
 cargo build --release -p coil
-cargo build --release -p compiler --example mir_section
+cargo build --release -p compiler --example mir_section --example compile_time
 python3 tools/compare.py --every 10
 python3 tools/errors.py
+python3 tools/bench.py
 ```
 
 `compare.py` gives the corpus to both compilers. The typed trees must be equal,
@@ -55,3 +56,7 @@ the verifier must take the MIR, and each program must print the same with that
 MIR in place of the Rust compiler's. MIR text is not compared: the Rust
 compiler folds constants even at `-O 0`. `errors.py` compares the errors on the
 `compile_fail` files.
+
+`tools/bench.py` times both compilers from source to MIR on generated programs.
+Its numbers favour this one: the Rust compiler also checks classes, traits,
+generics and effects, and compiles the runtime with every program.

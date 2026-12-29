@@ -1,0 +1,49 @@
+// How long files take to compile, for `tools/bench.py`.
+//
+// bench RUNS FILE...: a line for each file with the best of RUNS in
+// nanoseconds: parsed, checked, compiled to MIR. Each counts the ones before.
+use clock::mono_nanos;
+use compiler::check::check;
+use compiler::compile::compile;
+use env::args;
+use io::file::read_text;
+use io::sync::print;
+use string::format;
+use conv::parse_int;
+use syntax::parser::parse;
+
+fn main() {
+    let argv = args().unwrap_or(Vec::new());
+    let runs = parse_int(argv[1]).unwrap_or(1);
+    let i = 2;
+    while i < argv.len() {
+        let source = read_text(argv[i])?;
+        let best = [9223372036854775807, 9223372036854775807, 9223372036854775807];
+        for _ in 0..runs {
+            let start = mono_nanos();
+            let parsed = parse(source);
+            let after = mono_nanos();
+            best[0] = least(best[0], after - start);
+            let checked = check(parsed.tree, parsed.next_id);
+            best[1] = least(best[1], mono_nanos() - start);
+            start = mono_nanos();
+            let program = compile(source, 0);
+            best[2] = least(best[2], mono_nanos() - start);
+            for f in program.functions {
+                if let Result::Err(why) = f.code {
+                    panic f.name + ": " + why;
+                }
+            }
+        }
+        print(format("%i %i %i\n", best[0], best[1], best[2]))?;
+        i += 1;
+    }
+}
+
+fn least(int a, int b) -> int {
+    return if a < b {
+        a
+    } else {
+        b
+    };
+}
