@@ -19,6 +19,7 @@ gets a path like `a/b`.
 |--------|------|
 | `compiler::load` | the program's file and the modules it names, parsed |
 | `compiler::check` | names and types; errors with the codes and words of the Rust compiler |
+| `compiler::cover` | which patterns of a `match` are never reached and which values are left |
 | `compiler::constant` | values known when compiling: constants, and whether a loop can end |
 | `compiler::build` | the typed tree (`compiler::hir`), with `while`, `+=` and `++` spelled out |
 | `compiler::assigned` | reads of a local that has no value yet |
@@ -45,13 +46,23 @@ is `return Err(e)`. A constant may stand below its first use, which the Rust
 compiler refuses. The built-in modules (`string`, `io`) are not known yet: a
 function that calls one is left out.
 
-An enum is one of the program's or an `Option` or `Result`, with at most one
-payload a case. It is two words everywhere, the payload and the tag, also as a
-parameter and for `Option` of a number enum, where the Rust compiler makes an
-object. `Option<string>`, `Result<(), string>` and `Result<string, string>` are
-one word, with the case in the pointer. An enum whose cases have numbers (`Low = 3`) is its number. Guards,
-`A | B` patterns, cases with named fields, generic enums and enums with a
-`drop` are still refused. `tools/compare.py --why` counts what the corpus needs next.
+An enum is one of the program's or an `Option` or `Result`. Its form follows from its cases:
+
+- At most one payload a case, and at least one with a payload: two words everywhere, the payload
+  and the tag, also as a parameter and for `Option` of a number enum, where the Rust compiler
+  makes an object. As a payload of another enum it is boxed.
+- `Option` and `Result` of what is one pointer (a string, a class, a `Vec`, an enum of the
+  program): one word, with the case in the pointer.
+- A case with more than one payload, or no payload at all: an object. A case without payload is
+  one object that is never freed, and only the test for a case loads its payload.
+- Cases with numbers (`Low = 3`): the number.
+
+An enum object never changes. What a pattern binds is borrowed from it where it is only looked
+at, and has its own count otherwise. Payloads may have names, and an enum may hold itself.
+`==` and `!=` compare what two enums hold, `x == E::Plain` only looks at the case. Enums with a class
+in them are not compared yet: two instances are equal where they are one object. Guards,
+`A | B` patterns, generic enums, `()` among several payloads and enums with a `drop` or an `==`
+of their own are still refused. `tools/compare.py --why` counts what the corpus needs next.
 
 A class has fields of those types, `pub` or not. An object is a heap object of a
 word a field, and after those the tag of each field whose enum takes two words.
@@ -69,8 +80,7 @@ Classes and `Vec`s are values: a second name is a second value. An object is cop
 is written to while something else owns it, which its count says. A parameter that a
 function writes to is the caller's object: `compiler::writes` finds those, through
 all the calls a program makes, and the caller makes sure it is the only owner first.
-Writes this does not tell apart yet refuse their function: to a constant or a name
-bound in a pattern, and two written arguments that are the same object.
+Writes this does not tell apart yet refuse their function: to a constant, and two written arguments that are the same object.
 This also holds for a value that comes out of an `if`, a `match` or `??`, where the
 Rust compiler has a bug (#3796), and out of a call (#3800).
 
