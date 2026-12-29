@@ -1,8 +1,8 @@
 # compiler
 
 Coil source to MIR, on the parser in [`syntax`](../syntax) and the MIR data in
-[`mir`](../mir). It compiles functions of numbers, strings, enums
-of those and control flow. A function with anything else in it is left out with
+[`mir`](../mir). It compiles functions of numbers, strings, enums,
+classes and control flow. A function with anything else in it is left out with
 the reason, not reported as wrong, so it can run over any program.
 
 ```coil
@@ -23,6 +23,7 @@ gets a path like `a/b`.
 | `compiler::build` | the typed tree (`compiler::hir`), with `while`, `+=` and `++` spelled out |
 | `compiler::assigned` | reads of a local that has no value yet |
 | `compiler::print` | the typed tree as `coil dissect --hir` prints it |
+| `compiler::writes` | which parameters a function writes to, and what it keeps or gives back |
 | `compiler::lower` | the typed tree to MIR, through `compiler::ssa`, which places the phis |
 | `compiler::counts` | who owns each object: the reference counts |
 | `compiler::tidy` | copies, phis of one value and empty blocks removed, numbers in order |
@@ -32,9 +33,10 @@ gets a path like `a/b`.
 ## What it takes
 
 Functions whose parameters, result and locals are `int`, `float`, `bool`,
-`byte`, `string`, `()` or an enum of those, made of `let`, `const`, assignments,
+`byte`, `string`, `()`, a class or an enum of those, made of `let`, `const`, assignments,
 arithmetic, joins, comparisons, `.len()` of a string, `.show()`, casts, calls of such functions, `if`, `while`, `for` over a range,
-`match`, `if let`, `while let`, `?`, `??`, `break`, `continue` and `return`.
+`match`, `if let`, `while let`, `?`, `??`, `break`, `continue`, `return` and `panic`; and of `new`
+with its arguments in order or by name, fields read and written, and methods and static functions of a class.
 
 Functions, enums and constants may stand in other modules. A `const`, or a
 `static let` that nothing writes, is its value where it is used. `test` blocks
@@ -50,6 +52,21 @@ object. `Option<string>`, `Result<(), string>` and `Result<string, string>` are
 one word, with the case in the pointer. An enum whose cases have numbers (`Low = 3`) is its number. Guards,
 `A | B` patterns, cases with named fields, generic enums and enums with a
 `drop` are still refused. `tools/compare.py --why` counts what the corpus needs next.
+
+A class has fields of those types, `pub` or not. An object is a heap object of a
+word a field, and after those the tag of each field whose enum takes two words.
+Generic, `shared`, `view` and `readonly` classes, and those with attributes other than
+`derive`, with a `drop`, an invariant, a constant, a static or a default value of a
+field are left out, with the functions that name them.
+
+Classes are values: a second name is a second value. An object is copied only when it
+is written to while something else owns it, which its count says. A parameter that a
+function writes to is the caller's object: `compiler::writes` finds those, through
+all the calls a program makes, and the caller makes sure it is the only owner first.
+Writes this does not tell apart yet refuse their function: to a constant or a name
+bound in a pattern, and two written arguments that are the same object.
+This also holds for a value that comes out of an `if`, a `match` or `??`, where the
+Rust compiler has a bug (#3796).
 
 The counts follow `docs/internals/memory.md`: a parameter is the caller's, a
 result is given away with a count, and the last use lets go. What an unwinding
@@ -71,6 +88,7 @@ coil --allow-read --allow-env $roots tools/dump.coil -- FILE.coil
 cargo build --release -p coil
 cargo build --release -p compiler --example mir_section --example compile_time
 python3 tools/compare.py --every 10
+python3 tools/programs.py /tmp/programs && python3 tools/compare.py /tmp/programs
 python3 tools/errors.py
 python3 tools/bench.py
 ```
@@ -81,10 +99,11 @@ MIR in place of the Rust compiler's. A function takes the place of the one
 with the same parameters and result: of `name$words` where `name` takes its
 enums as objects. Where there is no such body it is put beside it, as
 `name$coil`, for our other functions to call. A program that leaves objects
-behind where the Rust compiler's does not is a difference too: today those are the
-three test files of `tests/strings` that go on after a panic.
+behind where the Rust compiler's does not is a difference too: today that is
+`tests/errors/panic_in_child_task.coil`, which goes on after a panic.
 MIR text is not compared: the Rust
-compiler folds constants even at `-O 0`. `errors.py` compares the errors on the
+compiler folds constants even at `-O 0`. `programs.py` writes random programs of
+objects for it, to find missing copies and wrong counts. `errors.py` compares the errors on the
 `compile_fail` files; after a wrong import this compiler stops at that mistake,
 without the ones that follow from it.
 

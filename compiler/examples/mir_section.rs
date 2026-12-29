@@ -4,11 +4,12 @@
 //! - `mir_section read OUT_DIR < LIST`: for the n-th `.ccoil` of the list,
 //!   writes its section to `OUT_DIR/<n>.cnmir` and to `OUT_DIR/<n>.txt` each
 //!   body's text and what the verifier says of it, and to `OUT_DIR/<n>.strings`
-//!   the number of string literals.
+//!   the number of string literals and the highest number of a class.
 //! - `mir_section hosts`: the names of the runtime's functions, by number.
-//! - `mir_section pack ARCHIVE SECTION OUT [STRINGS]`: `ARCHIVE` with its section
+//! - `mir_section pack ARCHIVE SECTION OUT [STRINGS TYPES]`: `ARCHIVE` with its section
 //!   replaced and the literals of `STRINGS` after its own, each written as its
-//!   length in bytes, a new line and the bytes.
+//!   length in bytes, a new line and the bytes, and its classes with those of
+//!   `TYPES`, a line of word kinds for each.
 
 use compiler::native_mir::archive;
 use std::fmt::Write as _;
@@ -17,6 +18,10 @@ use std::io::BufRead;
 fn load(path: &str) -> common::ArchivedProgram {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
     common::decode_archived_program(&bytes).unwrap_or_else(|e| panic!("{path}: {e:?}"))
+}
+
+fn last_type(program: &common::ArchivedProgram) -> u32 {
+    program.class_word_kinds.iter().map(|c| c.type_id).max().unwrap_or(0)
 }
 
 fn text(section: &[u8]) -> Result<String, String> {
@@ -42,7 +47,7 @@ fn main() {
                 let text = text(&program.native_mir).unwrap_or_else(|e| panic!("{e}"));
                 std::fs::write(format!("{dir}/{n}.cnmir"), &program.native_mir).expect("write the section");
                 std::fs::write(format!("{dir}/{n}.txt"), text).expect("write the text");
-                std::fs::write(format!("{dir}/{n}.strings"), program.strings.len().to_string()).expect("write the count");
+                std::fs::write(format!("{dir}/{n}.strings"), format!("{} {}", program.strings.len(), last_type(&program))).expect("write the count");
             }
         }
         ["hosts"] => {
@@ -50,15 +55,21 @@ fn main() {
                 println!("{}", n.name);
             }
         }
-        ["pack", archive, section, out, ref strings @ ..] if strings.len() < 2 => {
+        ["pack", archive, section, out, ref more @ ..] if matches!(more.len(), 0 | 2) => {
             let mut program = load(archive);
-            if let [file] = strings {
-                let text = std::fs::read_to_string(file).expect("the strings");
+            if let [strings, types] = more {
+                let text = std::fs::read_to_string(strings).expect("the strings");
                 let mut rest = text.as_str();
                 while let Some((len, more)) = rest.split_once('\n') {
                     let (string, more) = more.split_at(len.parse().expect("a length"));
                     program.strings.push(string.into());
                     rest = more;
+                }
+                let last = last_type(&program);
+                let rows = std::fs::read_to_string(types).expect("the types");
+                for (type_id, row) in (last + 1..).zip(rows.lines()) {
+                    let kinds = row.split_whitespace().map(|k| k.parse().expect("a kind")).collect();
+                    program.class_word_kinds.push(common::ClassWordKinds { type_id, kinds });
                 }
             }
             program.native_mir = std::fs::read(section).expect("the section");
@@ -66,6 +77,6 @@ fn main() {
             let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&program).expect("encode the archive");
             std::fs::write(out, bytes).expect("write the archive");
         }
-        _ => panic!("usage: mir_section read OUT_DIR | hosts | pack ARCHIVE SECTION OUT [STRINGS]"),
+        _ => panic!("usage: mir_section read OUT_DIR | hosts | pack ARCHIVE SECTION OUT [STRINGS TYPES]"),
     }
 }

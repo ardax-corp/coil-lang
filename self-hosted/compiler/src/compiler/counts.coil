@@ -1,5 +1,5 @@
-// Who owns which object: the reference counts of a function's strings and of
-// the enums that hold them.
+// Who owns which object: the reference counts of a function's strings, class
+// objects and the enums that hold them.
 //
 // A parameter is the caller's, which keeps it alive. A call gives its result
 // away with one count. What the runtime makes is counted right after it. Such
@@ -7,10 +7,18 @@
 // or it moves: into the result, or into a phi. A phi of nothing but
 // parameters and literals counts nothing. (The conventions are those of
 // `docs/internals/memory.md`.)
+//
+// An object of a class is copied by a write where its count says that it has
+// another owner. So it gets one count for each place that names it past the
+// write, and is marked as shared each time it gets a second one. A field that is
+// read and used right away needs no count of its own: the object it is in keeps
+// it.
 use collections::map::HashMap;
 use collections::sort;
 use compiler::ssa::Ssa;
 use compiler::ssa::is_phi;
+use compiler::tidy::renamed;
+use compiler::tidy::renamed_term;
 use compiler::tidy::retargeted;
 use mir::func::Block;
 use mir::func::Func;
@@ -36,13 +44,25 @@ class Mixed {
 
 /// Puts the counts into `blocks`, which are those of `s` with their values
 /// replaced by what they are the same as.
+/// `read`: words like those of `mixed`, as a local was read. Those that are not
+/// phis have what they are from where they come from.
+/// `classes`: the words that may be objects of classes.
 /// `gives`: the result holds an object, whose count it takes along.
-fn count(Ssa s, Vec<Block> blocks, HashMap<int, Mixed> mixed, bool gives) -> Func {
+fn count(
+    Ssa s,
+    Vec<Block> blocks,
+    HashMap<int, Mixed> mixed,
+    HashMap<int, Mixed> read,
+    HashMap<int, bool> classes,
+    bool gives,
+) -> Func {
     let c = new Counter(
         s,
         blocks,
         gives,
         HashMap::new(),
+        HashMap::new(),
+        Vec::new(),
         Vec::new(),
         Vec::new(),
         Vec::new(),
@@ -50,13 +70,22 @@ fn count(Ssa s, Vec<Block> blocks, HashMap<int, Mixed> mixed, bool gives) -> Fun
         Vec::new(),
         HashMap::new(),
         HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        Vec::new(),
     );
     for v in mixed.keys() {
-        if let Option::Some(m) = mixed.get(v) {
-            c.mixed.insert(s.actual(v), new Mixed(s.actual(m.tag), m.heap));
+        // A phi that was one value on every way has that value's own tag.
+        if s.actual(v) == v {
+            if let Option::Some(m) = mixed.get(v) {
+                c.mixed.insert(v, new Mixed(s.actual(m.tag), m.heap));
+            }
         }
     }
-    if c.look() {
+    for v in classes.keys() {
+        c.classes.insert(s.actual(v), true);
+    }
+    if c.look(read) {
         c.liveness();
         c.place();
     }
@@ -69,14 +98,23 @@ const NO_ROOT: int = -1;
 
 const NOT_KNOWN: int = -2;
 
+/// Counts for one more owner, and the word that it has.
+class Owner {
+    pub insts: Vec<Inst>,
+    pub value: int,
+}
+
 class Counter {
     pub ssa: Ssa,
     pub blocks: Vec<Block>,
     pub gives: bool,
     pub mixed: HashMap<int, Mixed>,
+    pub classes: HashMap<int, bool>,
     /// What defines each value; none for a parameter.
     pub ops: Vec<Option<Op>>,
     pub block_of: Vec<int>,
+    /// How often each value is read.
+    pub uses: Vec<int>,
     /// The value that stands for the object a value names.
     pub roots: Vec<int>,
     /// The number of each root this function owns, or -1.
@@ -86,14 +124,21 @@ class Counter {
     pub guards: HashMap<int, int>,
     /// What tests a tag, by the block and value it stands behind.
     pub tests: HashMap<int, Vec<Inst>>,
+    /// What stands for a loaded word once it has an owner.
+    pub second: HashMap<int, int>,
+    /// The values that are made from the loaded word itself.
+    pub marks: HashMap<int, bool>,
+    /// What a phi takes in place of a value, by the phi and the block.
+    pub taken_as: Vec<(int, int, int)>,
 }
 
 impl Counter {
     /// Finds the roots; false when there are none this function owns.
-    pub fn look() -> bool {
+    pub fn look(HashMap<int, Mixed> read) -> bool {
         for t in self.ssa.func.types {
             self.ops.push(Option::None);
             self.block_of.push(-1);
+            self.uses.push(0);
             self.roots.push(NOT_KNOWN);
             self.owned.push(-1);
         }
@@ -102,6 +147,32 @@ impl Counter {
                 for v in defines(x) {
                     self.block_of[v] = b.id;
                     self.ops[v] = Option::Some(x.op);
+                }
+                for v in reads(x.op) {
+                    self.uses[v] += 1;
+                }
+            }
+            if let Option::Some(t) = b.term {
+                for v in t.uses() {
+                    self.uses[v] += 1;
+                }
+            }
+        }
+        for v in read.keys() {
+            if let Option::Some(m) = read.get(v) {
+                let tag = self.ssa.actual(m.tag);
+                if self.phi_args(v).len() > 0 &&
+                   !self.mixed.contains(v) &&
+                   self.before(self.block_of[tag], self.block_of[v]) {
+                    self.mixed.insert(v, new Mixed(tag, m.heap));
+                }
+            }
+        }
+        // A number that is put in a case is still only a number.
+        for v in self.mixed.keys() {
+            if let Option::Some(m) = self.mixed.get(v) {
+                if self.known(m.tag, m.heap) == Option::Some(false) {
+                    self.mixed.remove(v);
                 }
             }
         }
@@ -118,6 +189,45 @@ impl Counter {
             self.owners();
         }
         return some;
+    }
+
+    /// Whether every way to block `b` goes through `a`, -1 for the parameters. A
+    /// number that a loop counts and a case took later is not a payload before.
+    fn before(int a, int b) -> bool {
+        if a < 0 || a == b {
+            return true;
+        }
+        let seen: HashMap<int, bool> = HashMap::new();
+        let work: Vec<int> = [0];
+        while work.len() > 0 {
+            let at = work[work.len() - 1];
+            work.pop();
+            if at == a || seen.contains(at) {
+                continue;
+            }
+            if at == b {
+                return false;
+            }
+            seen.insert(at, true);
+            for to in self.successors(at) {
+                work.push(to);
+            }
+        }
+        return true;
+    }
+
+    /// Whether the tag is one with an object, where it is a constant.
+    fn known(int tag, int heap) -> Option<bool> {
+        return match self.ops[tag] {
+            Option::Some(op) => match op {
+                Op::Const { value } => match value {
+                    Const::I64(n) => Option::Some((heap >> n) & 1 == 1),
+                    default => Option::None,
+                },
+                default => Option::None,
+            },
+            Option::None => Option::None,
+        };
     }
 
     /// A phi of payload words has its tags from a phi beside it. The phis
@@ -143,8 +253,22 @@ impl Counter {
                         }
                     }
                 }
+                if self.known(tag, m.heap) == Option::Some(false) {
+                    continue;
+                }
                 self.mixed.insert(a.value, new Mixed(tag, m.heap));
                 work.push(a.value);
+            }
+        }
+        work = self.classes.keys();
+        while work.len() > 0 {
+            let v = work[work.len() - 1];
+            work.pop();
+            for a in self.phi_args(v) {
+                if !self.classes.contains(a.value) {
+                    self.classes.insert(a.value, true);
+                    work.push(a.value);
+                }
             }
         }
     }
@@ -189,6 +313,17 @@ impl Counter {
                     NO_ROOT
                 },
                 Op::Phi { ty: _, args: _ } => own,
+                Op::Alloc { kind: _, elems: _, kinds: _ } => own,
+                Op::Cow { src, unique: _, field } => if field.is_some() {
+                    self.root(src)
+                } else {
+                    own
+                },
+                Op::ProductLoad { object, slot: _ } => if own >= 0 && self.passing(v, object) {
+                    self.root(object)
+                } else {
+                    own
+                },
                 Op::Call {
                     hi: _,
                     more: _,
@@ -206,6 +341,170 @@ impl Counter {
         };
         self.roots[v] = r;
         return r;
+    }
+
+    /// Whether the field `v` of `object` is only looked at, before anything
+    /// can change the object it is in.
+    fn passing(int v, int object) -> bool {
+        let names: HashMap<int, bool> = HashMap::new();
+        names.insert(v, true);
+        let left = self.uses[v];
+        let met = false;
+        let still = true;
+        for x in self.blocks[self.block_of[v]].insts {
+            if !met {
+                met = x.dest == v;
+                continue;
+            }
+            if left == 0 {
+                break;
+            }
+            let hits = 0;
+            for r in reads(x.op) {
+                if names.contains(r) {
+                    hits += 1;
+                }
+            }
+            if hits > 0 {
+                left -= hits;
+                if !still {
+                    return false;
+                }
+                match x.op {
+                    Op::Cast { kind: _, to: _, src: _ } => {
+                        names.insert(x.dest, true);
+                        left += self.uses[x.dest];
+                    },
+                    Op::Bin {
+                        op: _,
+                        ty: _,
+                        lhs: _,
+                        rhs: _,
+                    } => {
+                        names.insert(x.dest, true);
+                        left += self.uses[x.dest];
+                    },
+                    Op::Cmp {
+                        op: _,
+                        ty: _,
+                        lhs: _,
+                        rhs: _,
+                    } => {},
+                    Op::ArrayLen { array: _ } => {},
+                    Op::StrEq {
+                        lhs: _,
+                        rhs: _,
+                        ne: _,
+                        strings: _,
+                    } => {},
+                    Op::HostInvoke {
+                        hi: _,
+                        id: _,
+                        layout: _,
+                        args: _,
+                    } => {},
+                    Op::ProductLoad { object: _, slot: _ } => {},
+                    Op::HeapFieldStore {
+                        object: _,
+                        value,
+                        index: _,
+                        scalar: _,
+                        owned: _,
+                    } => {
+                        if names.contains(value) {
+                            return false;
+                        }
+                    },
+                    Op::Cow { src: _, unique: _, field } => {
+                        if field.is_none() {
+                            return false;
+                        }
+                    },
+                    Op::Call {
+                        hi: _,
+                        more: _,
+                        target: _,
+                        args,
+                    } => {
+                        // It may change the object by another argument.
+                        for a in args {
+                            if !names.contains(a) && self.holds(a, object) {
+                                return false;
+                            }
+                        }
+                    },
+                    default => {
+                        return false;
+                    },
+                }
+            }
+            still = still &&
+                    match x.op {
+                Op::Call {
+                    hi: _,
+                    more: _,
+                    target: _,
+                    args: _,
+                } => false,
+                Op::HeapFieldStore {
+                    object: _,
+                    value: _,
+                    index: _,
+                    scalar,
+                    owned: _,
+                } => scalar,
+                Op::Cow { src: _, unique: _, field: _ } => false,
+                default => true,
+            };
+        }
+        return left == 0;
+    }
+
+    /// Whether `v` names `object` or an object that it is in.
+    fn holds(int v, int object) -> bool {
+        let outer = self.path(v);
+        let inner = self.path(object);
+        if outer.len() > inner.len() {
+            return false;
+        }
+        let i = 1;
+        while i <= outer.len() {
+            if outer[outer.len() - i] != inner[inner.len() - i] {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    /// The fields that lead to `v`, the last first, and the value they start at.
+    fn path(int v) -> Vec<int> {
+        let fields: Vec<int> = [];
+        let at = v;
+        while let Option::Some(op) = self.ops[at] {
+            match op {
+                Op::ProductLoad { object, slot } => {
+                    fields.push(slot);
+                    at = object;
+                },
+                Op::Cast { kind: _, to: _, src } => {
+                    at = src;
+                },
+                Op::Bin {
+                    op: _,
+                    ty: _,
+                    lhs,
+                    rhs: _,
+                } => {
+                    at = lhs;
+                },
+                default => {
+                    break;
+                },
+            }
+        }
+        fields.push(at);
+        return fields;
     }
 
     /// Every root is owned but the parameters, and the phis of those.
@@ -372,6 +671,7 @@ impl Counter {
         for e in edges {
             on_edge.push(self.edge(ends[e[0]], e[0], e[1]));
         }
+        self.retake();
         let b = 0;
         while b < ends.len() {
             self.block(b, ends[b]);
@@ -395,6 +695,7 @@ impl Counter {
             }
         }
         self.put_tests();
+        self.rename();
     }
 
     fn successors(int b) -> Vec<int> {
@@ -422,7 +723,11 @@ impl Counter {
             if gone.contains(r) {
                 gone.remove(r);
             } else {
-                out.push(self.inc(r));
+                let more = self.again(v);
+                out = joined(out, more.insts);
+                if more.value != v {
+                    self.take(from, to, v, more.value);
+                }
             }
         }
         let rest = sort(gone.keys());
@@ -432,11 +737,61 @@ impl Counter {
         return out;
     }
 
+    /// The phi of `to` that takes `v` from `from` takes `new_`.
+    fn take(int from, int to, int v, int new_) {
+        for x in self.blocks[to].insts {
+            if let Op::Phi { ty: _, args } = x.op {
+                if self.owned[x.dest] < 0 {
+                    continue;
+                }
+                for a in args {
+                    if a.block == from && a.value == v && !self.is_taken(x.dest, from) {
+                        self.taken_as.push((x.dest, from, new_));
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_taken(int phi, int from) -> bool {
+        for t in self.taken_as {
+            if t[0] == phi && t[1] == from {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// The phis with what they take in place of what they took.
+    fn retake() {
+        for t in self.taken_as {
+            let b = self.block_of[t[0]];
+            let i = 0;
+            while self.blocks[b].insts[i].dest != t[0] {
+                i += 1;
+            }
+            if let Op::Phi { ty, args } = self.blocks[b].insts[i].op {
+                let out: Vec<PhiArg> = [];
+                for a in args {
+                    out.push(
+                        if a.block == t[1] {
+                            new PhiArg(a.block, t[2])
+                        } else {
+                            a
+                        },
+                    );
+                }
+                self.blocks[b].insts[i] = new Inst(t[0], Op::Phi { ty: ty, args: out });
+            }
+        }
+    }
+
     fn block(int b, HashMap<int, bool> live) {
         // From the end; `out` is the other way round.
         let out: Vec<Inst> = [];
         if let Option::Some(t) = self.blocks[b].term {
-            if let Term::Return { lo: _, hi: _, more: _ } = t {
+            if let Term::Return { lo, hi, more } = t {
                 for v in t.uses() {
                     let r = self.root(v);
                     if r < 0 {
@@ -449,7 +804,13 @@ impl Counter {
                     if mine && !self.gives {
                         out.push(self.dec(r));
                     } else if self.gives && !mine {
-                        out.push(self.inc(r));
+                        let more_ = self.again(v);
+                        out = joined(out, turned(more_.insts));
+                        if lo == Option::Some(v) {
+                            self.blocks[b].term = Option::Some(
+                                Term::Return { lo: Option::Some(more_.value), hi: hi, more: more },
+                            );
+                        }
                     }
                 }
             }
@@ -461,6 +822,80 @@ impl Counter {
             let used: Vec<int> = [];
             if !is_phi(x.op) {
                 used = reads(x.op);
+            }
+            // What the instruction takes over or, for a copy, lets go of.
+            let moved = NO_ROOT;
+            let first: Vec<Inst> = [];
+            match x.op {
+                Op::HeapFieldStore {
+                    object,
+                    value,
+                    index,
+                    scalar,
+                    owned,
+                } => {
+                    let word = value;
+                    let r = if scalar {
+                        NO_ROOT
+                    } else {
+                        self.root(value)
+                    };
+                    if r >= 0 && owned.is_none() {
+                        // The runtime sees whether the word is an object, and
+                        // counts it.
+                        if self.owned[r] < 0 || live.contains(r) {
+                            let more = self.marked(value);
+                            first = turned(more.insts);
+                            word = more.value;
+                        }
+                    } else if r >= 0 {
+                        moved = r;
+                        if self.owned[moved] < 0 || live.contains(moved) {
+                            let more = self.again(value);
+                            first = turned(more.insts);
+                            word = more.value;
+                        } else {
+                            live.insert(moved, true);
+                        }
+                    }
+                    if word != value {
+                        x = new Inst(
+                            x.dest,
+                            Op::HeapFieldStore {
+                                object: object,
+                                value: word,
+                                index: index,
+                                scalar: scalar,
+                                owned: if owned.is_some() {
+                                    Option::Some(word)
+                                } else {
+                                    Option::None
+                                },
+                            },
+                        );
+                    }
+                },
+                Op::Cow { src, unique, field } => {
+                    if field.is_none() {
+                        // The runtime copies an object that has another owner.
+                        let r = self.root(src);
+                        if r >= 0 && (self.owned[r] < 0 || live.contains(r)) {
+                            let more = self.again(src);
+                            first = turned(more.insts);
+                            out.push(
+                                new Inst(
+                                    self.ssa.value(Ty::Bool),
+                                    Op::RcDec { src: more.value, guard: self.guard(r) },
+                                ),
+                            );
+                            x = new Inst(
+                                x.dest,
+                                Op::Cow { src: more.value, unique: unique, field: field },
+                            );
+                        }
+                    }
+                },
+                default => {},
             }
             for v in used {
                 let r = self.owner(v);
@@ -475,12 +910,22 @@ impl Counter {
                         out.push(self.dec(v));
                     }
                     live.remove(v);
-                    if is_fresh(x.op) {
+                    if is_load(x.op) {
+                        let more = self.again(v);
+                        out = joined(out, turned(more.insts));
+                        if more.value != v {
+                            self.second.insert(v, more.value);
+                            for m in more.insts {
+                                self.marks.insert(m.dest, true);
+                            }
+                        }
+                    } else if is_fresh(x.op) {
                         out.push(self.inc(v));
                     }
                 }
             }
             out.push(x);
+            out = joined(out, first);
         }
         // A phi nothing uses is let go after the last one.
         let phis: Vec<Inst> = [];
@@ -501,6 +946,118 @@ impl Counter {
         return new Inst(self.ssa.value(Ty::Bool), Op::RcInc { src: r, guard: self.guard(r) });
     }
 
+    /// One more owner of the object that `v` names.
+    fn again(int v) -> Owner {
+        let out = self.marked(v);
+        out
+            .insts
+            .push(
+                new Inst(
+                    self.ssa.value(Ty::Bool),
+                    Op::RcInc { src: out.value, guard: self.guard(self.root(v)) },
+                ),
+            );
+        return out;
+    }
+
+    /// An object of a class is marked as having another owner, so that a write
+    /// looks at its count. The second owner gets what the mark gives: the runtime
+    /// copies an object that a `mut` borrow of a caller still writes.
+    fn marked(int v) -> Owner {
+        let out: Vec<Inst> = [];
+        let r = self.root(v);
+        if !self.classes.contains(r) {
+            return new Owner(out, v);
+        }
+        let ty = self.ssa.func.types[r];
+        let src = r;
+        let guard = self.guard(r);
+        if let Option::Some(g) = guard {
+            let none = self.make(out, Ty::I64, Op::Const { value: Const::I64(0) });
+            src = self.make(out, ty, Op::Select { ty: ty, cond: g, yes: r, no: none });
+        }
+        if ty != Ty::HeapRef {
+            src = self.make(
+                out,
+                Ty::HeapRef,
+                Op::Cast { kind: CastKind::Word, to: Ty::HeapRef, src: src },
+            );
+        }
+        let word = self.make(
+            out,
+            Ty::HeapRef,
+            Op::Cow { src: src, unique: false, field: Option::None },
+        );
+        if ty != Ty::HeapRef {
+            word = self.make(out, ty, Op::Cast { kind: CastKind::Word, to: ty, src: word });
+        }
+        if let Option::Some(g) = guard {
+            word = self.make(out, ty, Op::Select { ty: ty, cond: g, yes: word, no: r });
+        }
+        return new Owner(out, self.like(out, v, r, word));
+    }
+
+    /// The word made of `word` as `v` is made of `r`.
+    fn like(Vec<Inst> out, int v, int r, int word) -> int {
+        if v == r {
+            return word;
+        }
+        return match self.ops[v] {
+            Option::Some(op) => match op {
+                Op::Cast { kind, to, src } => {
+                    let x = self.like(out, src, r, word);
+                    self.make(out, to, Op::Cast { kind: kind, to: to, src: x })
+                },
+                Op::Bin {
+                    op: o,
+                    ty,
+                    lhs,
+                    rhs,
+                } => {
+                    let x = self.like(out, lhs, r, word);
+                    self.make(out, ty, Op::Bin { op: o, ty: ty, lhs: x, rhs: rhs })
+                },
+                default => panic "a second owner of a word that is only looked at",
+            },
+            Option::None => panic "a second owner of a word that is only looked at",
+        };
+    }
+
+    fn make(Vec<Inst> out, Ty ty, Op op) -> int {
+        let v = self.ssa.value(ty);
+        out.push(new Inst(v, op));
+        return v;
+    }
+
+    /// Those that come after the mark of what was loaded read what it gave.
+    fn rename() {
+        if self.second.len() == 0 {
+            return;
+        }
+        let to: Vec<int> = [];
+        for t in self.ssa.func.types {
+            to.push(to.len());
+        }
+        for v in self.second.keys() {
+            to[v] = self.second.get(v).unwrap_or(v);
+        }
+        let b = 0;
+        while b < self.blocks.len() {
+            let i = 0;
+            while i < self.blocks[b].insts.len() {
+                let x = self.blocks[b].insts[i];
+                if !self.marks.contains(x.dest) {
+                    self.blocks[b].insts[i] = new Inst(x.dest, renamed(x.op, to));
+                }
+                i += 1;
+            }
+            if let Option::Some(t) = self.blocks[b].term {
+                self.blocks[b].term = Option::Some(renamed_term(t, to));
+            }
+            b += 1;
+        }
+    }
+
     fn dec(int r) -> Inst {
         return new Inst(self.ssa.value(Ty::Bool), Op::RcDec { src: r, guard: self.guard(r) });
     }
@@ -513,6 +1070,9 @@ impl Counter {
                 return Option::None;
             },
         };
+        if self.known(m.tag, m.heap).is_some() {
+            return Option::None;
+        }
         if let Option::Some(g) = self.guards.get(r) {
             return Option::Some(g);
         }
@@ -613,8 +1173,28 @@ fn is_fresh(Op op) -> bool {
             layout: _,
             args: _,
         } => true,
+        Op::Alloc { kind: _, elems: _, kinds: _ } => true,
+        Op::Cow { src: _, unique: _, field: _ } => true,
         default => false,
     };
+}
+
+/// Whether it names what another object has: a second owner.
+fn is_load(Op op) -> bool {
+    return match op {
+        Op::ProductLoad { object: _, slot: _ } => true,
+        default => false,
+    };
+}
+
+fn turned(Vec<Inst> a) -> Vec<Inst> {
+    let out: Vec<Inst> = [];
+    let i = a.len() - 1;
+    while i >= 0 {
+        out.push(a[i]);
+        i -= 1;
+    }
+    return out;
 }
 
 fn joined(Vec<Inst> a, Vec<Inst> b) -> Vec<Inst> {

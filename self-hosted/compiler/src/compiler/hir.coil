@@ -3,6 +3,7 @@
 // of `compiler/src/hir/mod.rs`.
 use compiler::check::Local;
 use compiler::constant::Known;
+use compiler::types::ClassDef;
 use compiler::types::EnumDef;
 use compiler::types::Ty;
 
@@ -12,12 +13,15 @@ class Body {
     pub name: string,
     /// The name of a `test`.
     pub test: Option<string>,
+    /// Whether it is a method of a class.
+    pub method: bool,
     pub params: int,
     /// The parameters first.
     pub locals: Vec<Local>,
     pub returns: Ty,
     /// The enums of the program.
     pub enums: Vec<EnumDef>,
+    pub classes: Vec<ClassDef>,
     pub exprs: Vec<Node>,
     pub root: int,
 }
@@ -64,6 +68,13 @@ enum Kind {
     Return(Option<int>),
     /// The case with this tag of the enum that is the node's type.
     Make(int, Vec<int>),
+    /// A field of an object, by its place in the class.
+    Field(int, int),
+    /// An object of the class that is the node's type: the values as they are
+    /// written, and the field of each.
+    New(Vec<int>, Vec<int>),
+    /// Ends the program with a message.
+    Panic(int),
     Match(int, Vec<Arm>),
 }
 

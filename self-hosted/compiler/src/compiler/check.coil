@@ -13,12 +13,16 @@ use compiler::load::written;
 use compiler::constant::eval;
 use compiler::constant::peel;
 use compiler::types::Case;
+use compiler::types::ClassDef;
 use compiler::types::EnumDef;
+use compiler::types::Field;
 use compiler::types::Ty;
 use compiler::types::Types;
 use compiler::types::cases;
 use compiler::types::enum_name;
+use compiler::types::has_class;
 use compiler::types::has_form;
+use compiler::types::is_class;
 use compiler::types::is_enum;
 use compiler::types::numbers;
 use compiler::types::same;
@@ -32,16 +36,21 @@ use syntax::ast::Binding;
 use syntax::ast::BindingKind;
 use syntax::ast::BinaryOp;
 use syntax::ast::Block;
+use syntax::ast::Class;
+use syntax::ast::ClassField;
+use syntax::ast::ClassKind;
 use syntax::ast::Condition;
 use syntax::ast::CasePayload;
 use syntax::ast::Enum;
 use syntax::ast::Expr;
+use syntax::ast::FieldModifier;
 use syntax::ast::ExprKind;
 use syntax::ast::File;
 use syntax::ast::For;
 use syntax::ast::Function;
 use syntax::ast::Ident;
 use syntax::ast::IfExpr;
+use syntax::ast::Impl;
 use syntax::ast::Item;
 use syntax::ast::ItemKind;
 use syntax::ast::Let;
@@ -61,7 +70,7 @@ use syntax::ast::While;
 use syntax::diagnostic::Diagnostic;
 use syntax::dump::binary;
 use syntax::text::unescape;
-use text::{Joined, Searchable};
+use text::{Joined, Searchable, Text};
 
 enum LocalKind {
     Param,
@@ -83,6 +92,11 @@ class Signature {
     pub module: int,
     /// The name of a `test`, as it is written.
     pub test: Option<string>,
+    /// The class it is a method of, or -1. The first parameter of a method
+    /// that is not static is `self`.
+    pub owner: int,
+    pub is_static: bool,
+    pub public: bool,
     pub params: Vec<Ty>,
     pub returns: Ty,
     /// Why no call of it can be checked.
@@ -104,6 +118,7 @@ class Constant {
 class Names {
     pub functions: HashMap<string, int>,
     pub enums: HashMap<string, int>,
+    pub classes: HashMap<string, int>,
     pub constants: HashMap<string, int>,
     pub modules: HashMap<string, int>,
     /// The macros of `tests` that the compiler knows.
@@ -117,6 +132,7 @@ class Names {
 impl Names {
     pub static fn empty() -> Names {
         return new Names(
+            HashMap::new(),
             HashMap::new(),
             HashMap::new(),
             HashMap::new(),
@@ -139,10 +155,11 @@ fn beyond(ItemKind k) -> Option<string> {
         } else {
             Option::None
         },
-        ItemKind::Class(_) => Option::Some("a class"),
+        // `declare_class` and `declare_methods` say why they leave one out.
+        ItemKind::Class(_) => Option::None,
         ItemKind::Enum(_) => Option::None,
         ItemKind::Trait(_) => Option::Some("a trait"),
-        ItemKind::Impl(_) => Option::Some("an impl"),
+        ItemKind::Impl(_) => Option::None,
         ItemKind::TypeAlias(_) => Option::Some("a type alias"),
         ItemKind::Binding(_) => Option::None,
         ItemKind::Use(_) => Option::None,
@@ -198,7 +215,10 @@ class Checked {
     /// The tag of the case an expression makes or a pattern takes, or that a
     /// `return` and the end of a body put their value in.
     pub case_of: Vec<int>,
+    /// The place of the field an expression names in its class.
+    pub field_of: Vec<int>,
     pub enums: Vec<EnumDef>,
+    pub classes: Vec<ClassDef>,
     pub constants: Vec<Constant>,
     /// The text of each module.
     pub sources: Vec<string>,
@@ -206,6 +226,22 @@ class Checked {
     pub skipped: Vec<string>,
     /// The mistakes in each module.
     pub diagnostics: Vec<Vec<Diagnostic>>,
+}
+
+impl Checked {
+    /// The place of field `name` in class `ty`.
+    pub fn field_named(Ty ty, string name) -> int {
+        let at = 0;
+        if let Ty::Class(class, _) = ty {
+            for f in self.classes[class].fields {
+                if f.name == name {
+                    return at;
+                }
+                at += 1;
+            }
+        }
+        panic "a field of no class";
+    }
 }
 
 fn check(Program program) -> Checked {
@@ -233,9 +269,15 @@ fn check(Program program) -> Checked {
         Vec::new(),
         Vec::new(),
         Vec::new(),
+        Vec::new(),
+        HashMap::new(),
+        HashMap::new(),
+        Vec::new(),
+        -1,
     );
     let i = 0;
     while i < next_id {
+        c.field_of.push(-1);
         c.node_types.push(Ty::Unknown);
         c.local_of.push(-1);
         c.callee_of.push(-1);
@@ -329,7 +371,9 @@ fn check(Program program) -> Checked {
         c.local_of,
         c.callee_of,
         c.case_of,
+        c.field_of,
         c.enums,
+        c.classes,
         c.constants,
         sources,
         c.skipped,
@@ -385,6 +429,7 @@ static let ATTRIBUTES: Vec<string> = [
 fn declares(Names there, string name) -> bool {
     return there.functions.contains(name) ||
            there.enums.contains(name) ||
+           there.classes.contains(name) ||
            there.constants.contains(name) ||
            there.others.contains(name);
 }
@@ -483,9 +528,95 @@ fn gives_value(Stmt s) -> bool {
         StmtKind::Let(_) => false,
         StmtKind::Item(_) => false,
         StmtKind::Defer(_) => false,
-        StmtKind::Expr(e) => s.end == e.end,
+        StmtKind::Expr(e) => match e.kind {
+            // Nothing runs after it.
+            ExprKind::Panic(_) => true,
+            default => s.end == e.end,
+        },
         default => true,
     };
+}
+
+/// The names a type cannot have, in any letter case.
+const TAKEN: string = "int float float32 bool byte string void Option Result IoError TtyError StringError ThreadError ChannelError LockError EnvError ErrorKind";
+
+/// And those it cannot have as they are spelled here.
+const RESERVED: string = "GeneratorStep Range RangeInclusive ArrayIter Matrix Root Weak Vec";
+
+/// What to say of a class or an enum with the name of a built-in type.
+fn built_in(string name) -> Option<string> {
+    for known in TAKEN.split(" ") {
+        if known == name {
+            return Option::Some("`" + name + "` is a built-in type; pick a different name");
+        }
+        if known != "EnvError" && known.to_lower() == name.to_lower() {
+            return Option::Some(
+                "built-in type names match in any letter case, so `" + name +
+                "` names the built-in `" + known + "`; pick a different name",
+            );
+        }
+    }
+    for known in RESERVED.split(" ") {
+        if known == name {
+            return Option::Some("`" + name + "` is a built-in type; pick a different name");
+        }
+    }
+    return Option::None;
+}
+
+/// Why the compiler leaves out class `c`; none if it does not.
+fn left_out(Item item, Class c) -> Option<string> {
+    for a in item.attrs {
+        if a.name.text != "derive" && a.name.text != "allow" && a.name.text != "doc" {
+            return Option::Some("a class with attributes");
+        }
+    }
+    if c.type_params.len() > 0 {
+        return Option::Some("a generic class");
+    }
+    let plain = match c.kind {
+        ClassKind::Plain => true,
+        default => false,
+    };
+    if !plain {
+        return Option::Some("a shared or view class");
+    }
+    if c.is_readonly {
+        return Option::Some("a readonly class");
+    }
+    if c.invariants.len() > 0 {
+        return Option::Some("a class with invariants");
+    }
+    for f in c.fields {
+        let own = match f.modifier {
+            FieldModifier::Instance => true,
+            default => false,
+        };
+        if !own || f.init.is_some() || f.borrow || f.attrs.len() > 0 {
+            return Option::Some("a class with a static, const or default field");
+        }
+    }
+    return Option::None;
+}
+
+/// `C` of `a::b::C`.
+fn short(string name) -> string {
+    let parts = name.split("::");
+    return parts[parts.len() - 1];
+}
+
+/// Whether a trait every program has declares a method `name`.
+fn of_a_trait(string name) -> bool {
+    let all = [
+        "show", "hash", "eq", "ne", "lt", "le", "gt", "ge", "cmp", "clone", "len", "iter", "next",
+        "drop",
+    ];
+    for x in all {
+        if x == name {
+            return true;
+        }
+    }
+    return false;
 }
 
 class Checker {
@@ -519,6 +650,14 @@ class Checker {
     pub case_of: Vec<int>,
     /// The expressions of the function whose values are enums.
     pub sums: Vec<int>,
+    pub classes: Vec<ClassDef>,
+    /// The methods of classes, by the number of the class and `.name`.
+    pub methods: HashMap<string, int>,
+    /// The names of the types that have instances of traits.
+    pub instances: HashMap<string, bool>,
+    pub field_of: Vec<int>,
+    /// The class whose method is being checked, or -1.
+    pub owner: int,
 }
 
 impl Checker {
@@ -536,6 +675,7 @@ impl Checker {
             self.module_by_path.insert(m.path, i);
             bases.push(self.enums.len());
             self.declare_enums(m);
+            self.declare_classes(m);
             let tests = 0;
             for item in m.tree.items {
                 self.declare_item(item, m.path, tests);
@@ -609,6 +749,30 @@ impl Checker {
         }
         self.own_methods(modules);
         i = 0;
+        for m in modules {
+            self.enter(i);
+            self.diagnostics = found[i];
+            for item in m.tree.items {
+                if let ItemKind::Class(c) = item.kind {
+                    self.declare_fields(c);
+                }
+            }
+            found[i] = self.diagnostics;
+            self.diagnostics = Vec::new();
+            i += 1;
+        }
+        self.spread_refusals();
+        i = 0;
+        for m in modules {
+            self.enter(i);
+            for item in m.tree.items {
+                if let ItemKind::Impl(x) = item.kind {
+                    self.declare_methods(item, x);
+                }
+            }
+            i += 1;
+        }
+        i = 0;
         while i < self.functions.len() {
             self.enter(self.functions[i].module);
             self.signature(i);
@@ -656,6 +820,7 @@ impl Checker {
         }
         if self.names.functions.contains(name) ||
            self.names.enums.contains(name) ||
+           self.names.classes.contains(name) ||
            self.names.constants.contains(name) ||
            self.names.others.contains(name) {
             return;
@@ -671,6 +836,11 @@ impl Checker {
             }
             if let Option::Some(i) = there.enums.get(item) {
                 self.names.enums.insert(name, i);
+                return;
+            }
+            if let Option::Some(i) = there.classes.get(item) {
+                self.names.classes.insert(name, i);
+                self.other(name);
                 return;
             }
             if let Option::Some(i) = there.constants.get(item) {
@@ -760,6 +930,9 @@ impl Checker {
                             },
                             self.module,
                             Option::None,
+                            -1,
+                            true,
+                            true,
                             Vec::new(),
                             Ty::Unknown,
                             refusal,
@@ -789,6 +962,9 @@ impl Checker {
                             "__zs_test_" + tests.show(),
                             self.module,
                             Option::Some(title),
+                            -1,
+                            true,
+                            true,
                             Vec::new(),
                             Ty::Result(Ty::Unit, Ty::String),
                             refusal,
@@ -828,6 +1004,11 @@ impl Checker {
             },
             ItemKind::Class(c) => {
                 self.other(c.name.text);
+                if let Option::Some(why) = left_out(item, c) {
+                    if self.module == 0 {
+                        self.skipped.push(why);
+                    }
+                }
             },
             ItemKind::Trait(t) => {
                 self.other(t.name.text);
@@ -1002,6 +1183,182 @@ impl Checker {
         }
     }
 
+    fn declare_classes(Module m) {
+        for item in m.tree.items {
+            if let ItemKind::Class(c) = item.kind {
+                let refusal = left_out(item, c);
+                self.built_in(c.name.text, item.start, item.end);
+                if self.names.classes.contains(c.name.text) {
+                    self.report(
+                        "E0119",
+                        "Duplicate class `" + c.name.text + "`",
+                        item.start,
+                        item.end,
+                        Option::Some(
+                            "a class named `" + c.name.text + "` was already declared in this module; remove or rename this declaration",
+                        ),
+                    );
+                }
+                self.names.classes.insert(c.name.text, self.classes.len());
+                self
+                    .classes
+                    .push(
+                        new ClassDef(
+                            if m.path == "" {
+                                c.name.text
+                            } else {
+                                m.path + "::" + c.name.text
+                            },
+                            Vec::new(),
+                            refusal,
+                        ),
+                    );
+            }
+        }
+    }
+
+    fn declare_fields(Class c) {
+        let at = self.names.classes.get(c.name.text).unwrap_or(0);
+        if self.classes[at].fields.len() > 0 {
+            // The second of a name.
+            return;
+        }
+        let seen: HashMap<string, bool> = HashMap::new();
+        for f in c.fields {
+            if seen.contains(f.name.text) {
+                self.report(
+                    "E0208",
+                    "Duplicate field `" + f.name.text + "`",
+                    f.start,
+                    f.end,
+                    Option::Some("record fields must have unique names"),
+                );
+            }
+            seen.insert(f.name.text, true);
+            let ty = self.type_of(f.ty).unwrap_or(Ty::Unit);
+            if ty == Ty::Unit && self.classes[at].refusal.is_none() {
+                self.classes[at].refusal = Option::Some("a class with a field of another type");
+            }
+            self.classes[at].fields.push(new Field(f.name.text, ty, f.public));
+        }
+    }
+
+    /// A class with a field of a class that is refused is refused too.
+    fn spread_refusals() {
+        let again = true;
+        while again {
+            again = false;
+            let i = 0;
+            while i < self.classes.len() {
+                for f in self.classes[i].fields {
+                    if self.classes[i].refusal.is_none() && self.refused(f.ty) {
+                        self.classes[i].refusal = Option::Some(
+                            "a class with a field of another type",
+                        );
+                        again = true;
+                    }
+                }
+                i += 1;
+            }
+        }
+        let i = 0;
+        while i < self.enums.len() {
+            for c in self.enums[i].cases {
+                for p in c.payload {
+                    if self.refused(p) {
+                        self.enums[i].refusal = Option::Some("the type of a payload");
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// Whether a class in `t` is refused.
+    fn refused(Ty t) -> bool {
+        return match t {
+            Ty::Class(i, _) => self.classes[i].refusal.is_some(),
+            Ty::Option(e) => self.refused(e),
+            Ty::Result(e, f) => self.refused(e) || self.refused(f),
+            Ty::Enum(i, _) => {
+                let any = false;
+                for c in self.enums[i].cases {
+                    for p in c.payload {
+                        if let Ty::Class(k, _) = p {
+                            any = any || self.classes[k].refusal.is_some();
+                        }
+                    }
+                }
+                any
+            },
+            default => false,
+        };
+    }
+
+    /// The methods of an `impl` of a class.
+    fn declare_methods(Item item, Impl x) {
+        let own = -1;
+        if let TypeKind::Named(path, args) = x.target.kind {
+            self
+                .instances
+                .insert(
+                    path.segments[path.segments.len() - 1].text,
+                    x.of.is_some() ||
+                    self.instances.contains(path.segments[path.segments.len() - 1].text),
+                );
+            if args.len() == 0 && x.type_params.len() == 0 {
+                own = self.class_at(path, path.segments.len()).unwrap_or(-1);
+            }
+        }
+        if x.of.is_some() || own < 0 || self.classes[own].refusal.is_some() {
+            if self.module == 0 {
+                self
+                    .skipped
+                    .push(
+                        if x.of.is_some() {
+                            "an impl of a trait"
+                        } else if own < 0 {
+                            "an impl of another type"
+                        } else {
+                            "an impl of " + self.classes[own].refusal.unwrap_or("")
+                        },
+                    );
+            }
+            return;
+        }
+        let class = self.classes[own].name;
+        for m in x.members {
+            if let ItemKind::Function(f) = m.kind {
+                let refusal: Option<string> = Option::None;
+                if m.attrs.len() > 0 || item.attrs.len() > 0 {
+                    refusal = Option::Some("attributes");
+                }
+                let key = own.show() + "." + f.name.text;
+                if let Option::Some(at) = self.methods.get(key) {
+                    self.functions[at].refusal = Option::Some("an overloaded function");
+                    refusal = Option::Some("an overloaded function");
+                }
+                self.methods.insert(key, self.functions.len());
+                self
+                    .functions
+                    .push(
+                        new Signature(
+                            class + "::" + f.name.text,
+                            self.module,
+                            Option::None,
+                            own,
+                            f.is_static,
+                            m.public,
+                            Vec::new(),
+                            Ty::Unknown,
+                            refusal,
+                            f,
+                        ),
+                    );
+            }
+        }
+    }
+
     /// Refuses the enums with a `drop`, which needs the object even where the
     /// cases are plain, or with a `==` of their own. By name alone: the `impl`
     /// may stand in another module than the enum.
@@ -1014,7 +1371,11 @@ impl Checker {
                         for f in x.members {
                             if let ItemKind::Function(f) = f.kind {
                                 let name = f.name.text;
-                                if name == "drop" || name == "eq" || name == "ne" {
+                                if name == "drop" {
+                                    own.insert(path.segments[path.segments.len() - 1].text, name);
+                                    break;
+                                }
+                                if name == "eq" || name == "ne" {
                                     own.insert(path.segments[path.segments.len() - 1].text, name);
                                 }
                             }
@@ -1031,6 +1392,23 @@ impl Checker {
             }
             i += 1;
         }
+        i = 0;
+        while i < self.classes.len() {
+            let parts = self.classes[i].name.split("::");
+            if own.get(parts[parts.len() - 1]) == Option::Some("drop") {
+                self.classes[i].refusal = Option::Some("a class with a `drop`");
+            }
+            i += 1;
+        }
+    }
+
+    /// Reports a type with the name of a built-in one.
+    fn built_in(string name, int start, int end) -> bool {
+        let help = built_in(name);
+        if help.is_some() {
+            self.report("E0200", "Cannot redeclare built-in type `" + name + "`", start, end, help);
+        }
+        return help.is_some();
     }
 
     /// Reports the first thing wrong with a declaration.
@@ -1044,6 +1422,9 @@ impl Checker {
                 end,
                 Option::Some("give it another name"),
             );
+            return true;
+        }
+        if self.built_in(name, start, end) {
             return true;
         }
         if self.names.enums.contains(name) {
@@ -1190,6 +1571,10 @@ impl Checker {
             refusal = Option::Some("effects");
         }
         let params: Vec<Ty> = [];
+        if !self.functions[at].is_static {
+            let own = self.functions[at].owner;
+            params.push(Ty::Class(own, self.classes[own].name));
+        }
         for p in f.params.params {
             let ty = match p.ty {
                 Option::Some(t) => self.type_of(t),
@@ -1243,6 +1628,8 @@ impl Checker {
                 self.named_type(path.text(), args)
             } else if args.len() > 0 {
                 Option::None
+            } else if let Option::Some(i) = self.class_at(path, path.segments.len()) {
+                self.whole_class(i)
             } else {
                 self.enum_at(path, path.segments.len())?;
                 self.whole_enum(self.enum_at(path, path.segments.len()).unwrap_or(0))
@@ -1256,6 +1643,25 @@ impl Checker {
             return Option::None;
         }
         return Option::Some(Ty::Enum(i, self.enums[i].name));
+    }
+
+    fn whole_class(int i) -> Option<Ty> {
+        if self.classes[i].refusal.is_some() {
+            return Option::None;
+        }
+        return Option::Some(Ty::Class(i, self.classes[i].name));
+    }
+
+    /// The class the first `n` names of a path name.
+    fn class_at(Path path, int n) -> Option<int> {
+        let name = path.segments[n - 1].text;
+        if n == 1 {
+            return self.names.classes.get(name);
+        }
+        return match self.module_at(path, n - 1) {
+            Option::Some(there) => there.classes.get(name),
+            Option::None => Option::None,
+        };
     }
 
     /// The module the first `n` names of a path name.
@@ -1302,6 +1708,9 @@ impl Checker {
             if let Option::Some(i) = self.names.enums.get(name) {
                 return self.whole_enum(i);
             }
+            if let Option::Some(i) = self.names.classes.get(name) {
+                return self.whole_class(i);
+            }
             return scalar(name);
         }
         if self.names.others.contains(name) || self.names.enums.contains(name) {
@@ -1329,6 +1738,7 @@ impl Checker {
         self.returns = returns;
         self.loops = 0;
         self.sums = Vec::new();
+        self.owner = -1;
     }
 
     pub fn function(int at) {
@@ -1338,7 +1748,12 @@ impl Checker {
         if sig.refusal.is_some() {
             return;
         }
+        self.owner = sig.owner;
         let i = 0;
+        if !sig.is_static {
+            self.declare_local("self", sig.params[0], LocalKind::Param);
+            i = 1;
+        }
         for p in sig.decl.params.params {
             let name = match p.name {
                 Option::Some(n) => n.text,
@@ -1351,6 +1766,9 @@ impl Checker {
             self.block(body, Ty::Unknown);
             if !self.leaves(body) {
                 self.falls_off(sig.decl.name.text, body);
+            } else if let Ty::Var(_) = self.good() {
+                // It never returns.
+                self.types.unify(self.good(), Ty::Unit);
             }
         } else {
             self.refuse("a function without a body");
@@ -1427,6 +1845,7 @@ impl Checker {
             },
             ExprKind::Block(b) => self.leaves(b),
             ExprKind::Raise(_) => true,
+            ExprKind::Panic(_) => true,
             ExprKind::Match(_, arms) => {
                 let all = arms.len() > 0;
                 for a in arms {
@@ -1484,9 +1903,13 @@ impl Checker {
     // ----------------------------------------------------------------- locals
 
     fn bind(int node, string name, Ty ty, LocalKind kind) {
+        self.declare_local(name, ty, kind);
+        self.local_of[node] = self.locals.len() - 1;
+    }
+
+    fn declare_local(string name, Ty ty, LocalKind kind) {
         self.locals.push(new Local(name, ty, kind));
         self.scope.push(self.locals.len() - 1);
-        self.local_of[node] = self.locals.len() - 1;
     }
 
     /// The local `name` is, or -1.
@@ -1801,13 +2224,20 @@ impl Checker {
             ExprKind::Match(x, arms) => self.match_(e, x, arms, want),
             ExprKind::Lambda(_) => self.refuse("a lambda"),
             ExprKind::Path(p) => self.make(e, p, Vec::new(), want),
-            ExprKind::Field(_, _) => self.refuse("a field or method"),
+            ExprKind::Field(x, name) => self.field(e, x, name.text),
             ExprKind::Index(_, _) => self.refuse("an index"),
-            ExprKind::New(_, _) => self.refuse("new"),
+            ExprKind::New(path, args) => self.new_(e, path, args.unwrap_or(Vec::new())),
             ExprKind::Array(_) => self.refuse("an array"),
             ExprKind::Try(x) => self.try_(x),
             ExprKind::Range(_, _, _) => self.refuse("a range as a value"),
-            ExprKind::Panic(_) => self.refuse("panic"),
+            ExprKind::Panic(x) => {
+                let ty = self.types.resolve(self.expr(x, Ty::Unknown));
+                if same(ty, Ty::String) {
+                    Ty::Never
+                } else {
+                    self.refuse("a panic with another type")
+                }
+            },
             ExprKind::Raise(x) => self.raise_(x),
             ExprKind::MacroCall(name, args) => self.macro_(e, name.text, args),
             default => self.refuse("another expression"),
@@ -2012,8 +2442,8 @@ impl Checker {
                     },
                     Ty::Unknown => ty,
                     Ty::Var(_) => self.refuse("an operand of no known type"),
-                    default => if is_enum(ty) {
-                        self.refuse("an operator on an enum")
+                    default => if is_enum(ty) || is_class(ty) {
+                        self.refuse("an operator on an enum or class")
                     } else {
                         self.report(
                             "E0102",
@@ -2032,8 +2462,8 @@ impl Checker {
             },
             UnaryOp::Not => {
                 let ty = self.types.resolve(self.expr(x, Ty::Unknown));
-                if is_enum(ty) {
-                    self.refuse("an operator on an enum");
+                if is_enum(ty) || is_class(ty) {
+                    self.refuse("an operator on an enum or class");
                 } else if same(ty, Ty::Float) || same(ty, Ty::String) {
                     self.report(
                         "E0119",
@@ -2101,6 +2531,9 @@ impl Checker {
         }
         if same(ty, Ty::Unit) {
             self.refuse("a comparison of ()");
+        }
+        if has_class(ty, self.enums) {
+            self.refuse("a comparison of objects");
         }
         if is_enum(ty) && !(self.is_numbers(ty) && (op == BinaryOp::Eq || op == BinaryOp::Ne)) {
             self.refuse("a comparison of enums");
@@ -2172,8 +2605,8 @@ impl Checker {
             } else {
                 self.cannot_apply(op, sign, ty, start, end)
             },
-            default => if is_enum(ty) {
-                self.refuse("an operator on an enum")
+            default => if is_enum(ty) || is_class(ty) {
+                self.refuse("an operator on an enum or class")
             } else {
                 self.cannot_apply(op, sign, ty, start, end)
             },
@@ -2270,7 +2703,19 @@ impl Checker {
             self.node_types[x.id] = ty;
             return ty;
         }
-        return self.refuse("an assignment to a field or element");
+        if let ExprKind::Field(of, name) = x.kind {
+            let base = peel(of);
+            // What the assignment changes is a local, whole or in part.
+            let ty = match base.kind {
+                ExprKind::Name(_) => self.place(base),
+                ExprKind::Field(_, _) => self.place(base),
+                default => self.refuse("an assignment to a part of a value"),
+            };
+            let out = self.field_type(x, ty, name.text);
+            self.node_types[x.id] = out;
+            return out;
+        }
+        return self.refuse("an assignment to an element");
     }
 
     fn adjust(Expr e, Adjust a) -> Ty {
@@ -2291,6 +2736,11 @@ impl Checker {
                 if let Option::Some(there) = self.module_at(p, n - 1) {
                     if let Option::Some(at) = there.functions.get(p.segments[n - 1].text) {
                         return self.called(e, p.text(), at, args);
+                    }
+                }
+                if n > 1 {
+                    if let Option::Some(i) = self.class_at(p, n - 1) {
+                        return self.static_method(e, p, i, args);
                     }
                 }
                 return self.make(e, p, args, want);
@@ -2338,13 +2788,59 @@ impl Checker {
         return self.called(e, name, at, args);
     }
 
+    /// `Class::name(args)`
+    fn static_method(Expr e, Path path, int class, Vec<Arg> args) -> Ty {
+        let name = path.segments[path.segments.len() - 1].text;
+        let at = match self.methods.get(class.show() + "." + name) {
+            Option::Some(at) => at,
+            Option::None => {
+                return self.refuse("a path");
+            },
+        };
+        let of = path.segments[path.segments.len() - 2].text;
+        if !self.functions[at].is_static {
+            return self.report(
+                "E0119",
+                "`" + of + "::" + name + "` is an instance method; call it on a value (`obj." + name +
+                "(...)`)",
+                e.start,
+                e.end,
+                Option::Some(
+                    "or declare `static fn " + name + "` to call it as `" + of + "::" + name + "`",
+                ),
+            );
+        }
+        self.may_use(e, "method", name, class, self.functions[at].public);
+        return self.called(e, path.text(), at, args);
+    }
+
+    /// Reports the use of a private member outside of the class's methods.
+    fn may_use(Expr e, string what, string name, int of_class, bool open) {
+        if open || of_class == self.owner {
+            return;
+        }
+        let of = short(self.classes[of_class].name);
+        self.report(
+            "E0128",
+            "cannot access private " + what + " `" + name + "` of `" + of + "`",
+            e.start,
+            e.end,
+            Option::Some("declare it `pub` to use it outside `" + of + "`'s impl"),
+        );
+        return;
+    }
+
     /// A call of function `at`.
     fn called(Expr e, string name, int at, Vec<Arg> args) -> Ty {
+        return self.call_with(e, name, at, 0, args);
+    }
+
+    /// A call whose first `i` arguments are checked.
+    fn call_with(Expr e, string name, int at, int i, Vec<Arg> args) -> Ty {
         let sig = self.functions[at];
         if sig.refusal.is_some() {
             return self.refuse("a call of a function that is refused");
         }
-        let i = 0;
         for a in args {
             if a.name.is_some() || a.spread {
                 return self.refuse("a named argument");
@@ -2383,6 +2879,9 @@ impl Checker {
     /// `x.len()` of a string and `x.show()` of a plain value.
     fn method(Expr e, Expr x, string name, Vec<Arg> args) -> Ty {
         let ty = self.types.resolve(self.expr(x, Ty::Unknown));
+        if let Ty::Class(i, full) = ty {
+            return self.method_of(e, i, name, args);
+        }
         let plain = match ty {
             Ty::Int => true,
             Ty::Float => true,
@@ -2401,6 +2900,185 @@ impl Checker {
             return Ty::Int;
         }
         return self.refuse("a call of a method");
+    }
+
+    /// `x.name(args)` of an `x` of class `class`.
+    fn method_of(Expr e, int class, string name, Vec<Arg> args) -> Ty {
+        let of = short(self.classes[class].name);
+        for f in self.classes[class].fields {
+            if f.name == name {
+                return self.refuse("a call of a value");
+            }
+        }
+        if let Option::Some(at) = self.methods.get(class.show() + "." + name) {
+            if self.functions[at].is_static || self.names.methods.contains(name) {
+                return self.refuse("a call of a method");
+            }
+            self.may_use(e, "method", name, class, self.functions[at].public);
+            return self.call_with(e, of + "::" + name, at, 1, args);
+        }
+        if self.names.methods.contains(name) ||
+           self.instances.get(of) == Option::Some(true) ||
+           self.names.others.contains("*") ||
+           of_a_trait(name) {
+            return self.refuse("a call of a method");
+        }
+        return self.report(
+            "E0101",
+            "Cannot find method `" + name + "` on class `" + of + "`",
+            e.start,
+            e.end,
+            Option::None,
+        );
+    }
+
+    /// `x.name`
+    fn field(Expr e, Expr x, string name) -> Ty {
+        return self.field_type(e, self.expr(x, Ty::Unknown), name);
+    }
+
+    /// The type of field `name` of a value of type `of`, which `e` names.
+    fn field_type(Expr e, Ty of, string name) -> Ty {
+        let class = match self.types.resolve(of) {
+            Ty::Class(i, _) => i,
+            default => {
+                return self.refuse("a field of another type");
+            },
+        };
+        let i = 0;
+        let all: Vec<string> = [];
+        for f in self.classes[class].fields {
+            if f.name == name {
+                self.may_use(e, "field", name, class, f.public);
+                self.field_of[e.id] = i;
+                return f.ty;
+            }
+            all.push(f.name);
+            i += 1;
+        }
+        return self.report(
+            "E0207",
+            "Cannot find field `" + name + "` on class `" + short(self.classes[class].name) + "`",
+            e.start,
+            e.end,
+            Option::Some("the class has fields: " + all.join(", ")),
+        );
+    }
+
+    /// `new C(args)`: a value for each field.
+    fn new_(Expr e, Path path, Vec<Arg> args) -> Ty {
+        let class = match self.class_at(path, path.segments.len()) {
+            Option::Some(i) => i,
+            Option::None => {
+                return self.refuse("new of another type");
+            },
+        };
+        let def = self.classes[class];
+        if let Option::Some(why) = def.refusal {
+            return self.refuse(why);
+        }
+        let named = false;
+        for a in args {
+            if a.spread {
+                return self.refuse("a spread argument");
+            }
+            named = named || a.name.is_some();
+        }
+        if named {
+            return self.new_named(e, path, class, args);
+        }
+        if args.len() != def.fields.len() {
+            return self.report(
+                "E0204",
+                "Constructor `" + path.text() + "` expects " + def.fields.len().show() +
+                " arguments, got " + args.len().show(),
+                e.start,
+                e.end,
+                Option::Some("pass one argument per class field, in declaration order"),
+            );
+        }
+        let i = 0;
+        for a in args {
+            let want = def.fields[i].ty;
+            let found = self.expr(a.value, want);
+            self.coerce(want, found, a.value, a.value.start, a.value.end, "constructor argument");
+            i += 1;
+        }
+        return Ty::Class(class, def.name);
+    }
+
+    /// `new C(a, y: b)`: a value for each field, by its name from some point.
+    fn new_named(Expr e, Path path, int class, Vec<Arg> args) -> Ty {
+        let def = self.classes[class];
+        let what = "`new " + path.text() + "`";
+        let given: Vec<bool> = [];
+        let all: Vec<string> = [];
+        for f in def.fields {
+            given.push(false);
+            all.push(f.name);
+        }
+        let i = 0;
+        let named = false;
+        for a in args {
+            let at = i;
+            i += 1;
+            if let Option::Some(n) = a.name {
+                named = true;
+                at = 0;
+                while at < all.len() && all[at] != n.text {
+                    at += 1;
+                }
+                if at == all.len() {
+                    self.report(
+                        "E0207",
+                        "Class `" + short(def.name) + "` has no field `" + n.text + "`",
+                        a.start,
+                        a.end,
+                        Option::Some("expected one of: " + all.join(", ")),
+                    );
+                    continue;
+                }
+                if given[at] {
+                    self.report(
+                        "E0208",
+                        "Duplicate named argument `" + n.text + "` in " + what,
+                        a.start,
+                        a.end,
+                        Option::None,
+                    );
+                    continue;
+                }
+            } else if named {
+                return self.report(
+                    "E0119",
+                    "Positional argument after named argument in " + what,
+                    a.start,
+                    a.end,
+                    Option::Some("all positional arguments must come before named arguments"),
+                );
+            }
+            if at >= all.len() {
+                continue;
+            }
+            given[at] = true;
+            let want = def.fields[at].ty;
+            let found = self.expr(a.value, want);
+            self.coerce(want, found, a.value, a.value.start, a.value.end, "constructor argument");
+        }
+        i = 0;
+        for there in given {
+            if !there {
+                return self.report(
+                    "E0204",
+                    "Constructor `" + path.text() + "` is missing field `" + all[i] + "`",
+                    e.start,
+                    e.end,
+                    Option::Some("pass one argument per class field"),
+                );
+            }
+            i += 1;
+        }
+        return Ty::Class(class, def.name);
     }
 
     fn cast(Expr e, Expr x, Type t) -> Ty {

@@ -22,12 +22,20 @@ fn body_text(Body body) -> string {
     let params: Vec<string> = [];
     let i = 0;
     while i < body.params {
-        params.push(p.local(i) + ": " + ty_text(body.locals[i].ty));
+        let ty = ty_text(body.locals[i].ty);
+        if i == 0 && body.locals[0].name == "self" {
+            ty = last(ty);
+        }
+        params.push(p.local(i) + ": " + ty);
         i += 1;
     }
     let head = match body.test {
         Option::Some(name) => "Test test " + quoted(name),
-        Option::None => "Function " + body.name,
+        Option::None => if body.method {
+            "Method " + body.name
+        } else {
+            "Function " + body.name
+        },
     };
     p
         .lines
@@ -37,6 +45,12 @@ fn body_text(Body body) -> string {
         );
     p.node(body.root, "  ");
     return p.lines.join("\n") + "\n";
+}
+
+/// `C` of `a::b::C`.
+fn last(string name) -> string {
+    let parts = name.split("::");
+    return parts[parts.len() - 1];
 }
 
 class Printer {
@@ -207,6 +221,21 @@ impl Printer {
             Kind::Make(tag, args) => {
                 below = args;
                 "make " + self.case(n.ty, tag)
+            },
+            Kind::Field(x, i) => {
+                below = [x];
+                match self.body.exprs[x].ty {
+                    Ty::Class(c, _) => "field ." + self.body.classes[c].fields[i].name,
+                    default => panic "a field of no object",
+                }
+            },
+            Kind::New(args, _) => {
+                below = args;
+                "make class " + last(ty_text(n.ty))
+            },
+            Kind::Panic(x) => {
+                below = [x];
+                "builtin Panic { explicit: true }"
             },
             Kind::Match(x, a) => {
                 below = [x];

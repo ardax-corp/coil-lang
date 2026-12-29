@@ -1,0 +1,261 @@
+// What a function does with its parameters' objects.
+//
+// A class is a value: `let b = a` gives a second one. The object is copied
+// only when one of two names writes to it. A parameter is the exception: a
+// write through it is a write to what the caller passed. The caller makes that
+// its own first, and the function writes in place. A parameter that is assigned
+// as a whole is a local like any other.
+use compiler::check::LocalKind;
+use compiler::hir::Body;
+use compiler::hir::Kind;
+use compiler::hir::Pat;
+use compiler::types::has_class;
+use compiler::types::is_class;
+
+/// Bit `i` of each is for parameter `i`.
+class Effect {
+    /// It writes to the object in place.
+    pub writes: int,
+    /// It puts the object into another one.
+    pub keeps: int,
+    /// Its result may be the object, or an enum with it.
+    pub gives: int,
+}
+
+/// More parameters than bits.
+const MOST: int = 60;
+
+fn has(int bits, int i) -> bool {
+    return i < MOST && (bits >> i) & 1 == 1;
+}
+
+/// The effects of each function; none for the ones without a body.
+fn effects(Vec<Option<Body>> bodies) -> Vec<Effect> {
+    let e = new Effects(Vec::new(), Vec::new(), true);
+    for b in bodies {
+        e.all.push(new Effect(0, 0, 0));
+        let names: Vec<int> = [];
+        if let Option::Some(body) = b {
+            let i = 0;
+            for l in body.locals {
+                names
+                    .push(
+                        if i < body.params && i < MOST && has_class(l.ty, body.enums) {
+                            1 << i
+                        } else {
+                            0
+                        },
+                    );
+                i += 1;
+            }
+        }
+        e.names.push(names);
+    }
+    while e.changed {
+        e.changed = false;
+        let f = 0;
+        for b in bodies {
+            if let Option::Some(body) = b {
+                e.walk(f, body);
+            }
+            f += 1;
+        }
+    }
+    return e.all;
+}
+
+class Effects {
+    pub all: Vec<Effect>,
+    /// The parameters whose object each local may name, by function.
+    pub names: Vec<Vec<int>>,
+    pub changed: bool,
+}
+
+impl Effects {
+    /// One round over function `f`.
+    pub fn walk(int f, Body body) {
+        let writes = 0;
+        let whole = 0;
+        let keeps = 0;
+        let gives = self.of(f, body, body.root);
+        for node in body.exprs {
+            match node.kind {
+                Kind::Let(l, init) => {
+                    if let Option::Some(x) = init {
+                        self.name(f, l, self.of(f, body, x));
+                    }
+                },
+                Kind::Assign(place, value, _) => {
+                    if let Kind::Local(l) = body.exprs[place].kind {
+                        whole = whole | bit(body, l);
+                        self.name(f, l, self.of(f, body, value));
+                    } else {
+                        writes = writes | bit(body, root(body, place));
+                        keeps = keeps | self.of(f, body, value);
+                    }
+                },
+                Kind::New(args, _) => {
+                    for a in args {
+                        keeps = keeps | self.of(f, body, a);
+                    }
+                },
+                Kind::Call(g, _, args) => {
+                    let i = 0;
+                    for a in args {
+                        if has(self.all[g].writes, i) {
+                            writes = writes | bit(body, root(body, a));
+                        }
+                        if has(self.all[g].keeps, i) {
+                            keeps = keeps | self.of(f, body, a);
+                        }
+                        i += 1;
+                    }
+                },
+                Kind::Match(x, arms) => {
+                    let held = self.of(f, body, x);
+                    for a in arms {
+                        self.pattern(f, a.pat, held);
+                    }
+                },
+                Kind::Return(value) => {
+                    if let Option::Some(x) = value {
+                        gives = gives | self.of(f, body, x);
+                    }
+                },
+                default => {},
+            }
+        }
+        writes = writes & ~whole;
+        let e = self.all[f];
+        if e.writes != writes || e.keeps != keeps || e.gives != gives {
+            self.all[f] = new Effect(writes, keeps, gives);
+            self.changed = true;
+        }
+    }
+
+    fn pattern(int f, Pat p, int held) {
+        match p {
+            Pat::Bind(l) => self.name(f, l, held),
+            Pat::Case(_, parts) => {
+                for x in parts {
+                    self.pattern(f, x, held);
+                }
+            },
+            default => {},
+        }
+    }
+
+    fn name(int f, int l, int held) {
+        if (self.names[f][l] | held) != self.names[f][l] {
+            self.names[f][l] = self.names[f][l] | held;
+            self.changed = true;
+        }
+    }
+
+    /// The parameters whose object the value of `at` may be or hold.
+    fn of(int f, Body body, int at) -> int {
+        let out = 0;
+        match body.exprs[at].kind {
+            Kind::Local(l) => {
+                out = self.names[f][l];
+            },
+            Kind::Block(_, tail) => {
+                if let Option::Some(x) = tail {
+                    out = self.of(f, body, x);
+                }
+            },
+            Kind::If(_, then, other) => {
+                if let Option::Some(x) = other {
+                    out = self.of(f, body, then) | self.of(f, body, x);
+                }
+            },
+            Kind::Match(_, arms) => {
+                for a in arms {
+                    out = out | self.of(f, body, a.body);
+                }
+            },
+            Kind::Make(_, args) => {
+                for a in args {
+                    out = out | self.of(f, body, a);
+                }
+            },
+            Kind::Assign(_, value, _) => {
+                out = self.of(f, body, value);
+            },
+            Kind::Call(g, _, args) => {
+                let i = 0;
+                for a in args {
+                    if has(self.all[g].gives, i) {
+                        out = out | self.of(f, body, a);
+                    }
+                    i += 1;
+                }
+            },
+            default => {},
+        }
+        return out;
+    }
+}
+
+/// The bit of local `l`, 0 where it is no parameter.
+fn bit(Body body, int l) -> int {
+    return if l >= 0 && l < body.params && l < MOST {
+        1 << l
+    } else {
+        0
+    };
+}
+
+/// The local that `at` is or is a part of, or -1.
+fn root(Body body, int at) -> int {
+    return match body.exprs[at].kind {
+        Kind::Local(l) => l,
+        Kind::Field(x, _) => root(body, x),
+        default => -1,
+    };
+}
+
+/// Why the body has writes the compiler does not do; none if it has none.
+fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
+    if body.params > MOST {
+        return Option::Some("too many parameters");
+    }
+    for node in body.exprs {
+        let to: Vec<int> = [];
+        match node.kind {
+            Kind::Assign(place, _, _) => {
+                if let Kind::Field(_, _) = body.exprs[place].kind {
+                    to.push(root(body, place));
+                }
+            },
+            Kind::Call(f, _, args) => {
+                let i = 0;
+                for a in args {
+                    let l = root(body, a);
+                    if has(all[f].writes, i) && l >= 0 {
+                        for x in to {
+                            if x == l {
+                                return Option::Some("two arguments that are written of one object");
+                            }
+                        }
+                        to.push(l);
+                        if has(all[f].gives, i) && !is_class(node.ty) {
+                            return Option::Some("a result that holds what the call wrote");
+                        }
+                    }
+                    i += 1;
+                }
+            },
+            default => {},
+        }
+        for l in to {
+            if l >= 0 && body.locals[l].kind == LocalKind::Pattern {
+                return Option::Some("a write to what a pattern bound");
+            }
+            if l >= 0 && body.locals[l].kind == LocalKind::Const {
+                return Option::Some("a write to a constant");
+            }
+        }
+    }
+    return Option::None;
+}

@@ -11,6 +11,7 @@ use mir::func::Func;
 use mir::func::Layout;
 use mir::func::Loc;
 use mir::func::Section;
+use mir::inst::AllocKind;
 use mir::inst::BinOp;
 use mir::inst::CastKind;
 use mir::inst::CmpOp;
@@ -33,8 +34,9 @@ class Spliced {
 /// name. Where that one takes its enums as objects, the `$words` form beside it
 /// is the one like ours; a function that has no form like ours is put beside
 /// it, for our other functions. One that calls a function that is not there is
-/// left out. `strings` is how many literals the archive has: ours come after.
-fn splice(Program program, Section section, int strings) -> Spliced {
+/// left out. `strings` is how many literals the archive has and `types` the
+/// highest number of its types: ours come after.
+fn splice(Program program, Section section, int strings, int types) -> Spliced {
     let place: HashMap<string, int> = HashMap::new();
     let next = 0;
     let i = 0;
@@ -117,7 +119,7 @@ fn splice(Program program, Section section, int strings) -> Spliced {
                 } else {
                     own[n]
                 };
-                let func = linked(code.mir, labels, file_of(section.bodies[like]), strings);
+                let func = linked(code.mir, labels, file_of(section.bodies[like]), strings, types);
                 if own[n] < 0 {
                     section
                         .bodies
@@ -172,11 +174,12 @@ fn file_of(Body b) -> int {
 }
 
 /// A function in the form of `like`, a payload and a tag, that calls `f`,
-/// whose result is one word, at `label`. None where the forms differ in more.
+/// whose result is one word, at `label`. None where the forms differ in more: a
+/// twin with a `bool` beside its payload gives the field of an object for it.
 fn in_words(Func like, Func f, int label) -> Option<Func> {
     let ret = f.ret.unwrap_or(Ty::Bottom);
     if ret != Ty::NicheOpt && ret != Ty::NicheRes ||
-       like.ret_hi.is_none() ||
+       like.ret_hi != Option::Some(Ty::I64) ||
        like.params.len() != f.params.len() ||
        word_class(like.ret.unwrap_or(Ty::Bottom)) != Ty::I64 {
         return Option::None;
@@ -244,8 +247,9 @@ fn callable(Func f, Vec<int> labels) -> bool {
     return true;
 }
 
-/// `f` with its calls pointed at `labels` and its literals `strings` further.
-fn linked(Func f, Vec<int> labels, int file, int strings) -> Func {
+/// `f` with its calls pointed at `labels`, its literals `strings` further and
+/// its classes behind type `types`.
+fn linked(Func f, Vec<int> labels, int file, int strings, int types) -> Func {
     let b = 0;
     while b < f.blocks.len() {
         let i = 0;
@@ -258,6 +262,17 @@ fn linked(Func f, Vec<int> labels, int file, int strings) -> Func {
                 );
             } else if let Op::String { index } = x.op {
                 f.blocks[b].insts[i] = new Inst(x.dest, Op::String { index: index + strings });
+            } else if let Op::Alloc { kind, elems, kinds } = x.op {
+                if let AllocKind::Object(class, n) = kind {
+                    f.blocks[b].insts[i] = new Inst(
+                        x.dest,
+                        Op::Alloc {
+                            kind: AllocKind::Object(types + 1 + class, n),
+                            elems: elems,
+                            kinds: kinds,
+                        },
+                    );
+                }
             }
             i += 1;
         }

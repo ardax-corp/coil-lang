@@ -97,6 +97,12 @@ impl Walk {
                 self.expr(b);
             },
             Kind::Call(_, _, args) => self.all(args),
+            Kind::New(args, _) => self.all(args),
+            Kind::Field(x, _) => self.expr(x),
+            Kind::Panic(x) => {
+                self.expr(x);
+                self.gone();
+            },
             Kind::Make(_, args) => self.all(args),
             Kind::Block(stmts, tail) => {
                 self.all(stmts);
