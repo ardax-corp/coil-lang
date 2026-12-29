@@ -2547,7 +2547,8 @@ impl Compiler {
     /// a later module), which [`Self::swap_module_ctx`] hands the
     /// context's checker before the clone compiles (#3207).
     fn ctx_knows_tys(&self, ctx: &ModuleCtx, tys: &[Ty]) -> bool {
-        ctx.knows_tys(tys) || Self::knows_tys_in(&self.checker, tys)
+        (ctx.knows_tys(tys) || Self::knows_tys_in(&self.checker, tys))
+            && !tys.iter().any(|t| t.any(|t| matches!(t, Ty::Con(name) if ctx.checker.names_other_type(name))))
     }
 
     /// Whether every type in `tys` means the same in this module as where
