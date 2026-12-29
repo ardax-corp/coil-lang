@@ -120,7 +120,7 @@ fn place(body: &HirBody, v: HirId) -> Place {
 
 /// The nodes whose value `v` may be: through a block's tail, both arms of
 /// an `if`, each `match` arm, a named argument.
-fn value_places(body: &HirBody, v: HirId) -> Vec<HirId> {
+pub(super) fn value_places(body: &HirBody, v: HirId) -> Vec<HirId> {
     let (mut out, mut work) = (Vec::new(), vec![v]);
     while let Some(at) = work.pop() {
         match &body.expr(at).kind {
