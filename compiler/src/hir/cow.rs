@@ -2035,13 +2035,11 @@ impl Plan {
                             if (u.opaque | u.inner) & bit == 0 {
                                 return false;
                             }
-                            match place_path(body, f, named_value(body, a)) {
-                                Some((x, p)) if x == b.root => {
-                                    prefix_of(&p, &b.path) && (u.opaque & bit != 0 || p.len() < b.path.len())
-                                }
-                                Some((x, _)) => aliases(f, body, x, b.root),
-                                None => false,
-                            }
+                            // An object inside the borrowed one (an element
+                            // of it, through any name) is neither.
+                            reaches_root(f, body, named_value(body, a), b.root, &|p| {
+                                prefix_of(p, &b.path) && (u.opaque & bit != 0 || p.len() < b.path.len())
+                            })
                         })
                 })
         };
@@ -2638,6 +2636,41 @@ fn iterator_loop(body: &HirBody, id: HirId) -> bool {
 /// Elements match any index.
 fn prefix_of(a: &[Option<String>], b: &[Option<String>]) -> bool {
     a.len() <= b.len() && a.iter().zip(b).all(|(x, y)| x.is_none() || y.is_none() || x == y)
+}
+
+/// Whether the place `v`, read as a place below `root` through the bindings
+/// it goes by (`e` of `for e in m`, `let m = mut a.f`: `a.f[_]`), has steps
+/// that satisfy `at`.
+fn reaches_root(f: &Facts<'_>, body: &HirBody, v: HirId, root: LocalId, at: &dyn Fn(&[Option<String>]) -> bool) -> bool {
+    let mut seen = HashSet::default();
+    let mut work: Vec<(LocalId, Vec<Option<String>>)> = place_path(body, f, v).into_iter().collect();
+    while let Some((l, steps)) = work.pop() {
+        if l == root {
+            if at(&steps) {
+                return true;
+            }
+            continue;
+        }
+        // A local given a place below itself (`n = n.next`) has endless
+        // names: past a few steps, any of them may do.
+        if steps.len() > 8 {
+            return true;
+        }
+        if !seen.insert((l, steps.clone())) {
+            continue;
+        }
+        let inits = f.inits.get(&l).into_iter().flatten().map(|&s| (s, false));
+        // An array loop binds an element; a pattern may bind the whole value.
+        let bound = f.bound.get(&l).map(|&(s, binder)| (s, matches!(body.expr(binder).kind, HirKind::ForIn { .. })));
+        for (s, element) in inits.chain(bound) {
+            if let Some((m, mut path)) = place_path(body, f, s) {
+                path.extend(element.then_some(None));
+                path.extend(steps.iter().cloned());
+                work.push((m, path));
+            }
+        }
+    }
+    false
 }
 
 /// Whether `x` is bound from a place rooted at `root` (directly or
