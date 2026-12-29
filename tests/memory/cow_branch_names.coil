@@ -15,14 +15,22 @@ class B {
 
 fn joined(bool c) -> int {
     let f = new A(1);
-    let r = if c { f } else { new A(9) };
+    let r = if c {
+        f
+    } else {
+        new A(9)
+    };
     f.n = 5;
     return r.n;
 }
 
 fn joined_written(bool c) -> int {
     let f = new A(1);
-    let r = if c { f } else { new A(9) };
+    let r = if c {
+        f
+    } else {
+        new A(9)
+    };
     r.n = 5;
     return f.n;
 }
@@ -59,7 +67,11 @@ fn nested(bool c, bool d) -> int {
     let f = new A(1);
     let g = new A(2);
     let r = if c {
-        if d { f } else { g }
+        if d {
+            f
+        } else {
+            g
+        }
     } else {
         new A(3)
     };
@@ -71,14 +83,22 @@ fn nested(bool c, bool d) -> int {
 fn assigned(bool c) -> int {
     let f = new A(1);
     let r = new A(0);
-    r = if c { f } else { r };
+    r = if c {
+        f
+    } else {
+        r
+    };
     f.n = 5;
     return r.n;
 }
 
 fn stored(bool c) -> int {
     let f = new A(1);
-    let r = if c { f } else { new A(9) };
+    let r = if c {
+        f
+    } else {
+        new A(9)
+    };
     let v: Vec<A> = [];
     v.push(r);
     f.n = 5;
@@ -88,7 +108,11 @@ fn stored(bool c) -> int {
 fn scrutinee(bool c) -> int {
     let f = Option::Some(new A(1));
     let g = Option::Some(new A(2));
-    let t = match if c { f } else { g } {
+    let t = match if c {
+        f
+    } else {
+        g
+    } {
         Option::Some(a) => a,
         Option::None => new A(3),
     };
@@ -121,7 +145,11 @@ fn element() -> int {
 }
 
 fn pick(bool c, A a, A b) -> A {
-    let r = if c { a } else { b };
+    let r = if c {
+        a
+    } else {
+        b
+    };
     return r;
 }
 
@@ -135,7 +163,11 @@ fn returned() -> int {
 
 fn vectors(bool c) -> string {
     let xs: Vec<int> = [1, 2];
-    let ys = if c { xs } else { Vec::from([3]) };
+    let ys = if c {
+        xs
+    } else {
+        Vec::from([3])
+    };
     ys.push(4);
     return xs.len().show() + " " + ys.len().show();
 }
@@ -145,7 +177,11 @@ fn looped(int n) -> string {
     let cur = new A(0);
     for i in 0..n {
         cur.n += i;
-        best = if i % 2 == 0 { cur } else { best };
+        best = if i % 2 == 0 {
+            cur
+        } else {
+            best
+        };
     }
     return best.n.show() + " " + cur.n.show();
 }

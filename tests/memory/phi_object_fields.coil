@@ -81,7 +81,8 @@ fn same(int n) -> int {
     while i < n {
         let r = locate(i) ?? fallback;
         if r.lo < 0 {
-            // The shared default: writing it shows in the next miss.
+            // The shared default: writing it shows in the next miss, not in
+            // `r`.
             fallback.hi = fallback.hi - 1;
             total = total + r.hi;
         }

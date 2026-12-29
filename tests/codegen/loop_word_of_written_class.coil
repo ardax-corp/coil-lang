@@ -34,7 +34,11 @@ fn chk(int n, A a) -> Result<A, string> {
 
 fn go(int x) -> string {
     for i in 0..4 {
-        let a = if x % 2 == 0 { new A(5, "w") } else { new A(5, "w") };
+        let a = if x % 2 == 0 {
+            new A(5, "w")
+        } else {
+            new A(5, "w")
+        };
     }
     let a = new A(x, "q");
     a.n = x + 1;
