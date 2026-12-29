@@ -1252,7 +1252,7 @@ impl<'pratt> Pratt<'pratt> {
                 // `*`/`+`/assignment so `c = m as byte` stays `c = (m as byte)`.
                 postfix(
                     Precedence::Cast as u16,
-                    op!("as").ignore_then(self.type_annotation()),
+                    keyword!("as").ignore_then(self.type_annotation()),
                     |lhs, ty, e| (e.span(), Box::new(Expression::Cast(lhs, ty))),
                 ),
             ))
@@ -4186,27 +4186,17 @@ impl<'pratt> Pratt<'pratt> {
     ) -> impl Parser<'pratt, &'pratt str, Output<'pratt>, extra::Err<Rich<'pratt, char>>> + Clone + 'pratt
     {
         use chumsky::Parser;
-        // The elements after the first one's comma, if it is a tuple; the
-        // group's other expressions (`(f x)`) otherwise.
+        // The elements after the first one's comma, if it is a tuple.
         let tuple_rest = op!(',').ignore_then(
             expr.clone()
                 .separated_by(op!(','))
                 .allow_trailing()
                 .collect::<Vec<_>>(),
         );
-        let inside = expr
-            .clone()
-            .then(choice((
-                tuple_rest.map(Ok),
-                expr.repeated().collect::<Vec<_>>().map(Err),
-            )))
-            .map_with(|(first, rest), e| match rest {
-                Ok(more) => Ok(std::iter::once(first).chain(more).collect::<Vec<_>>()),
-                Err(more) => Err((
-                    e.span(),
-                    Box::new(Expression::Fragment(std::iter::once(first).chain(more).collect())),
-                )),
-            });
+        let inside = expr.then(tuple_rest.or_not()).map_with(|(first, rest), e| match rest {
+            Some(more) => Ok(std::iter::once(first).chain(more).collect::<Vec<_>>()),
+            None => Err((e.span(), Box::new(Expression::Fragment(vec![first])))),
+        });
         op!('(')
             .ignore_then(choice((
                 op!(')').map(|_| Ok(Vec::new())),
