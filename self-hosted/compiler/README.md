@@ -19,6 +19,7 @@ gets a path like `a/b`.
 |--------|------|
 | `compiler::load` | the program's file and the modules it names, parsed |
 | `compiler::builtin` | the modules the compiler answers itself (`string`, `io`), as Coil declarations |
+| `compiler::derive` | the impls that `derive` asks for and the text every type has, as Coil source |
 | `compiler::check` | names and types; errors with the codes and words of the Rust compiler |
 | `compiler::traits` | the traits of a program and which impl a type has |
 | `compiler::cover` | which patterns of a `match` are never reached and which values are left |
@@ -54,7 +55,8 @@ compiler refuses.
 prelude has of numbers and hashes, but for those that are generic. Each has a number in
 `mir::host`, and calling it is one instruction. A `Stream` is a number that
 has no methods. `string::format` is taken apart here, as in the Rust
-compiler: each piece is added to one buffer. `%v` takes numbers, bools, bytes and strings only.
+compiler: each piece is added to one buffer. `%v` takes any value that has a text: where the
+type is not a number, a bool or a string it is a call of `Show`.
 The modules `thread` and `prelude::task` are left out with the functions that use them.
 
 A function that ends in a call of itself is a loop, also where its
@@ -74,10 +76,9 @@ An enum is one of the program's or an `Option` or `Result`. Its form follows fro
 
 An enum object never changes. What a pattern binds is borrowed from it where it is only looked
 at, and has its own count otherwise. Payloads may have names, and an enum may hold itself.
-`==` and `!=` compare what two enums hold, `x == E::Plain` only looks at the case. Enums with a class
-in them are not compared yet: two instances are equal where they are one object. Guards,
-`A | B` patterns, `()` among several payloads and enums with a `drop` or an `==`
-of their own are still refused. `tools/compare.py --why` counts what the corpus needs next.
+`==` and `!=` compare what two enums hold, `x == E::Plain` only looks at the case. Guards,
+`A | B` patterns, `()` among several payloads and enums with a `drop`
+are still refused. `tools/compare.py --why` counts what the corpus needs next.
 
 A tuple is the words of its items, at most 16: each a register of its own as a local, a
 parameter and a result, so making one and taking it apart costs nothing. A tuple of two
@@ -106,8 +107,15 @@ parameter bound by it. The checker leaves the function of the trait in the typed
 `compiler::mono` puts the one of the impl in its place once the type is known, so no call is looked
 up when the program runs. The traits of the language (`Eq`, `Ord`, `Add` to `Rem`, `Show`, `Length`, `Hash`,
 `Into`, `Default`) are a module of `compiler::builtin`; numbers, strings and bools have them without an impl.
-`derive`, impls for `Vec` and the like, traits with constants or types in them, and the
-text of a class or an enum in `%v` are left out.
+Traits with constants or types in them are left out.
+
+`compiler::derive` writes the impls of `derive` as Coil, and the loader parses them after the
+file they belong to. An error in one is told at the type, and only where the file has no error
+of its own. A class or an enum without type parameters has a text without asking, as in the Rust compiler.
+A function written this way is checked in every program and compiled only where something calls it.
+
+`==` of a class, a `Vec`, an `Option`, a `Result` or a tuple goes through the impls of what is
+in it, also through type parameters. Where nothing in it has one of its own it is one call of the runtime.
 
 A `Vec` has elements of all those types and of other `Vec`s. An element whose enum takes
 two words is two words there too; those of bytes and bools are one byte each. Its methods are

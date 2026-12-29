@@ -20,9 +20,11 @@ use compiler::hir::Un;
 use compiler::hir::VecFn;
 use compiler::hir::below;
 use compiler::hir::is_total;
+use compiler::hir::un_text;
 use compiler::hir::vec_method;
 use compiler::types::Ty;
 use compiler::types::cases;
+use compiler::types::is_enum;
 use compiler::types::is_tuple;
 use compiler::types::is_vec;
 use conv::parse_float;
@@ -370,7 +372,17 @@ impl Builder {
             },
             ExprKind::Field(x, _) => {
                 let v = self.expr(x);
-                self.add(ty, e.start, e.end, Kind::Field(v, self.checked.field_of[e.id]))
+                let i = self.checked.field_of[e.id];
+                self.add(
+                    ty,
+                    e.start,
+                    e.end,
+                    if is_enum(self.body.exprs[v].ty) {
+                        Kind::Part(v, self.checked.case_of[e.id], i)
+                    } else {
+                        Kind::Field(v, i)
+                    },
+                )
             },
             ExprKind::Index(x, i) => {
                 let v = self.expr(x);
@@ -853,6 +865,10 @@ impl Builder {
             UnaryOp::BitNot => Un::BitNot,
             default => Un::Not,
         };
+        let at = self.checked.callee_of[e.id];
+        if at >= 0 {
+            return self.given(e, self.add(ty, e.start, e.end, Kind::Over(un_text(to), at, [v])));
+        }
         return self.wrapped(self.add(ty, e.start, e.end, Kind::Un(to, v)));
     }
 

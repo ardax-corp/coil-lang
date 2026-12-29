@@ -12,6 +12,7 @@ use compiler::hir::literal;
 use compiler::mono::instances;
 use compiler::load::load;
 use compiler::lower::OUTSIDE;
+use compiler::derive::in_file;
 use compiler::lower::Tables;
 use compiler::lower::lower;
 use mir::host::HOSTS;
@@ -138,7 +139,7 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
     let program = load(source, find);
     let found: Vec<Found> = [];
     for m in program.modules {
-        found.push(new Found(m.path, m.source, m.diagnostics));
+        found.push(new Found(m.path, m.source, in_file(m.diagnostics, m.derived)));
     }
     if any_error(found) {
         return new Program(Vec::new(), Vec::new(), Vec::new(), Vec::new(), found);
@@ -149,6 +150,7 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
         for d in list {
             found[m].diagnostics.push(d);
         }
+        found[m].diagnostics = in_file(found[m].diagnostics, program.modules[m].derived);
         m += 1;
     }
     if any_error(found) {
@@ -241,7 +243,7 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
                 f.name,
                 f.module,
                 made.types[i],
-                if i < trees.len() && (why[i].is_none() || f.type_params.len() > 0) {
+                if i < trees.len() && (why[i].is_none() || made.refusals[i].is_none()) {
                     trees[i]
                 } else {
                     Option::None

@@ -5,7 +5,7 @@
 // this checker does not know yet is no mistake: the function that has it is
 // refused with the reason (`Checked.refusals`) and the others go on.
 use collections::sort;
-use compiler::types::holds_class;
+use compiler::types::is_beyond;
 use compiler::types::as_params;
 use compiler::types::is_generic;
 use compiler::types::is_open;
@@ -19,6 +19,8 @@ use compiler::load::Program;
 use compiler::load::written;
 use compiler::constant::eval;
 use compiler::constant::peel;
+use compiler::derive::can_derive;
+use compiler::derive::derives;
 use compiler::cover::Shape;
 use compiler::cover::any;
 use compiler::cover::useful;
@@ -270,8 +272,9 @@ class Checked {
     pub enums: Vec<EnumDef>,
     pub classes: Vec<ClassDef>,
     pub constants: Vec<Constant>,
-    /// The text of each module.
+    /// The text of each module, and where that ends which it has in its file.
     pub sources: Vec<string>,
+    pub ends: Vec<int>,
     /// The kinds of the declarations it did not look into.
     pub skipped: Vec<string>,
     /// The mistakes in each module.
@@ -280,6 +283,16 @@ class Checked {
 }
 
 impl Checked {
+    /// Whether only calls need function `at`: `derive` or the compiler wrote it.
+    pub fn is_spare(int at) -> bool {
+        let f = self.functions[at];
+        return f.native == "" &&
+               match f.decl.body {
+            Option::Some(b) => b.start >= self.ends[f.module],
+            Option::None => false,
+        };
+    }
+
     /// The place of field `name` in class `ty`.
     pub fn field_named(Ty ty, string name) -> int {
         let at = 0;
@@ -297,6 +310,16 @@ impl Checked {
 
 fn check(Program program) -> Checked {
     let next_id = program.next_id;
+    let ends: Vec<int> = [];
+    for m in program.modules {
+        ends.push(
+            if m.native {
+                0
+            } else {
+                m.source.len()
+            },
+        );
+    }
     let c = new Checker(
         Vec::new(),
         Names::empty(),
@@ -334,6 +357,9 @@ fn check(Program program) -> Checked {
         Traits::empty(),
         Names::empty(),
         Option::None,
+        HashMap::new(),
+        written(program.modules),
+        ends,
     );
     let i = 0;
     while i < next_id {
@@ -346,7 +372,7 @@ fn check(Program program) -> Checked {
     }
     let sources: Vec<string> = [];
     for m in program.modules {
-        sources.push(m.source);
+        sources.push(m.whole);
     }
     let found = c.declare(program.modules);
     c.declare_values(program.modules, found);
@@ -460,6 +486,7 @@ fn check(Program program) -> Checked {
         c.classes,
         c.constants,
         sources,
+        ends,
         c.skipped,
         found,
         c.traits,
@@ -527,6 +554,20 @@ static let ATTRIBUTES: Vec<string> = [
     "Sensitive",
     "Show",
 ];
+
+/// Whether the attribute changes nothing about its type. What a `derive` writes
+/// is in the module already, but for a trait it does not know.
+fn is_told(Attribute a) -> bool {
+    if a.name.text == "derive" {
+        for name in derives([a]) {
+            if !can_derive(name) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return a.name.text == "allow" || a.name.text == "doc";
+}
 
 /// Whether the module itself declares `name`.
 fn declares(Names there, string name) -> bool {
@@ -726,7 +767,7 @@ fn head(Ty t) -> string {
 /// Why the compiler leaves out class `c`; none if it does not.
 fn left_out(Item item, Class c) -> Option<string> {
     for a in item.attrs {
-        if a.name.text != "derive" && a.name.text != "allow" && a.name.text != "doc" {
+        if !is_told(a) {
             return Option::Some("a class with attributes");
         }
     }
@@ -835,6 +876,12 @@ class Checker {
     pub prelude: Names,
     /// The type whose function of a trait the next call is.
     pub own_type: Option<Ty>,
+    /// The case that locals are known to be of, in the arm for it.
+    pub narrow: HashMap<int, int>,
+    /// The names the program assigns to.
+    pub changed: HashMap<string, bool>,
+    /// Where the text of each module's file ends and what derive wrote begins.
+    pub ends: Vec<int>,
 }
 
 impl Checker {
@@ -931,6 +978,7 @@ impl Checker {
             self.enter(i);
             self.diagnostics = found[i];
             for item in m.tree.items {
+                self.may_derive(item);
                 if let ItemKind::Class(c) = item.kind {
                     self.declare_fields(c);
                 }
@@ -1413,13 +1461,6 @@ impl Checker {
     /// Checks the constants, each after the ones it is made of, and finds
     /// their values.
     pub fn declare_values(Vec<Module> modules, Vec<Vec<Diagnostic>> found) {
-        let changed: HashMap<string, bool> = HashMap::new();
-        for x in self.constants {
-            if let BindingKind::StaticLet = x.decl.kind {
-                changed = written(modules);
-                break;
-            }
-        }
         let wait: Vec<int> = [];
         let i = 0;
         for x in self.constants {
@@ -1463,7 +1504,7 @@ impl Checker {
                             self.refusal = Option::Some("a constant that is computed");
                         }
                     }
-                    if changed.contains(x.name) {
+                    if self.changed.contains(x.name) {
                         if let BindingKind::StaticLet = x.decl.kind {
                             self.refusal = Option::Some("a static that changes");
                         }
@@ -1480,6 +1521,31 @@ impl Checker {
         }
     }
 
+    /// Reports what `derive` names that is no trait it knows and no macro.
+    fn may_derive(Item item) {
+        for a in item.attrs {
+            for x in a.args {
+                if let AttrValue::Name(name) = x.value {
+                    if a.name.text == "derive" &&
+                       !can_derive(name) &&
+                       !self.names.others.contains(name) &&
+                       !self.names.others.contains("*") {
+                        self.report(
+                            "E0119",
+                            "Cannot derive unknown or non-derivable trait `" + name + "`",
+                            item.start,
+                            item.end,
+                            Option::Some(
+                                "built-in derives are: Show, Eq, Ord, Default, Hash, Send, Sensitive; or import a `derive " +
+                                name + "` with `use`",
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// The names first: a payload may be an enum declared below.
     fn declare_enums(Module m) {
         for item in m.tree.items {
@@ -1492,7 +1558,7 @@ impl Checker {
                     refusal = Option::Some("an enum in error");
                 }
                 for a in item.attrs {
-                    if a.name.text != "repr" {
+                    if a.name.text != "repr" && !is_told(a) {
                         refusal = Option::Some("attributes");
                     }
                 }
@@ -1598,7 +1664,13 @@ impl Checker {
         let params: Vec<string> = [];
         if let TypeKind::Named(path, args) = x.target.kind {
             let last = path.segments[path.segments.len() - 1].text;
-            self.instances.insert(last, x.of.is_some() || self.instances.contains(last));
+            let is_derived = item.start >= self.ends[self.module];
+            self
+                .instances
+                .insert(
+                    last,
+                    x.of.is_some() && !is_derived || self.instances.get(last) == Option::Some(true),
+                );
             if x.of.is_some() {
                 self.declare_instance(item, x);
                 return;
@@ -2439,6 +2511,10 @@ impl Checker {
         if self.types.unify(want, found) {
             return true;
         }
+        if self.is_numbers(found) && same(self.types.resolve(want), Ty::Int) {
+            // It is the number.
+            return true;
+        }
         if self.is_numbers(want) || self.is_numbers(found) {
             // It is its number where an `int` is expected.
             self.refuse("an enum as its number");
@@ -3154,6 +3230,10 @@ impl Checker {
         return match op {
             UnaryOp::Neg => {
                 let ty = self.types.resolve(self.expr(x, want));
+                if let Option::Some(at) = self.operator_of("Neg", "neg", ty) {
+                    self.operator(e, at, ty);
+                    return ty;
+                }
                 match ty {
                     Ty::Int => ty,
                     Ty::Float => ty,
@@ -3177,7 +3257,11 @@ impl Checker {
                 }
             },
             UnaryOp::BitNot => {
-                let ty = self.expr(x, Ty::Unknown);
+                let ty = self.types.resolve(self.expr(x, Ty::Unknown));
+                if let Option::Some(at) = self.operator_of("BitNot", "bitnot", ty) {
+                    self.operator(e, at, ty);
+                    return ty;
+                }
                 self.expect(ty, Ty::Int, x.start, x.end, "operand of `~`");
                 Ty::Int
             },
@@ -3273,15 +3357,35 @@ impl Checker {
             self.operator(e, at, ty);
             return Ty::Bool;
         }
-        if is_generic(ty) {
+        let equality = op == BinaryOp::Eq || op == BinaryOp::Ne;
+        if is_generic(ty) && !(equality && self.can_equal(ty)) {
             self.refuse("an operator on a type parameter");
         }
-        if self.has_own(ty, Vec::new()) {
-            self.refuse("a comparison of what has its own `==` in it");
-        }
         // Two instances of a class are equal where they are one object.
-        if has_changing(ty, self.enums) || holds_class(ty, self.enums) {
-            self.refuse("a comparison of objects");
+        if can_change(ty) && !equality {
+            let sign = binary(op);
+            self.report(
+                "E0102",
+                "cannot compare operands of type `" + ty_text(ty) + "` with `" + sign + "`",
+                e.start,
+                e.end,
+                Option::Some(
+                    "`" + sign +
+                    "` takes `int` / `float` / `byte` / `string` operands, or a type with a `" +
+                    operator_function(op).unwrap_or(("", ""))[0] +
+                    "` instance (`#[derive(Eq, Ord)]`)",
+                ),
+            );
+        }
+        if has_handle(ty) {
+            self.refuse("a comparison of handles");
+        }
+        if equality && (is_generic(ty) || self.has_own(ty, Vec::new()) || is_beyond(ty, self.enums)) {
+            // What it does for these types `mono` finds.
+            let of = self.prelude.traits.get("Eq").unwrap_or(-1);
+            let method = operator_function(op).unwrap_or(("", ""))[1];
+            self.operator(e, self.traits.all[of].methods.get(method).unwrap_or(-1), ty);
+            return Ty::Bool;
         }
         if is_enum(ty) && op != BinaryOp::Eq && op != BinaryOp::Ne {
             self.refuse("an order of enums");
@@ -3300,6 +3404,19 @@ impl Checker {
             );
         }
         return Ty::Bool;
+    }
+
+    /// Whether the type parameters in `t` have `Eq`.
+    fn can_equal(Ty t) -> bool {
+        if is_param(t) {
+            return self.has(t, self.prelude.traits.get("Eq").unwrap_or(-1));
+        }
+        for x in parts(t) {
+            if !self.can_equal(x) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /// Whether something in a value of type `t` has an instance of `Eq`.
@@ -3359,8 +3476,9 @@ impl Checker {
                 }
             }
         } else {
-            if is_vec(self.types.resolve(a)) || is_vec(self.types.resolve(b)) {
-                return self.refuse("an operator on the elements of a Vec");
+            let (left, right) = (self.types.resolve(a), self.types.resolve(b));
+            if is_vec(left) || is_vec(right) || is_tuple(left) || is_tuple(right) {
+                return self.refuse("an operator on the elements of a Vec or tuple");
             }
             let pair = self.byte_operands(l, a, r, b);
             if !self.expect(pair[0], pair[1], start, end, "operands of " + sign) {
@@ -3871,6 +3989,12 @@ impl Checker {
     /// compiler's own.
     fn overloaded(BinaryOp op, Ty ty) -> Option<int> {
         let (name, method) = operator_function(op)?;
+        return self.operator_of(name, method, ty);
+    }
+
+    /// The function `method` of the trait `name` of the language, if that is what
+    /// the operator of the trait does to `ty`.
+    fn operator_of(string name, string method, Ty ty) -> Option<int> {
         let of = self.prelude.traits.get(name)?;
         let own = match ty {
             Ty::Param(_, _) => self.has(ty, of),
@@ -4025,7 +4149,9 @@ impl Checker {
             },
         };
         if want == "" {
-            if !is_plain(found) || same(found, Ty::Unit) {
+            let show = self.prelude.traits.get("Show").unwrap_or(-1);
+            if same(found, Ty::Unit) ||
+               !is_plain(found) && !self.has(found, show) && !is_tuple(found) {
                 self.refuse("the text of a value");
             }
             return;
@@ -4162,8 +4288,10 @@ impl Checker {
 
     /// `x.name(args)` of a `Vec` of `of`.
     fn vec_method(Expr e, Ty of, string name, Vec<Arg> args) -> Ty {
-        if self.names.methods.contains(name) {
-            return self.refuse("a call of a method");
+        for t in self.traits.by_method.get(name).unwrap_or(Vec::new()) {
+            if self.traits.for_type(t, Ty::Vec(of)).len() > 0 {
+                return self.trait_method(e, Ty::Vec(of), name, args).unwrap_or(Ty::Unknown);
+            }
         }
         let takes: Vec<Ty> = [];
         let gives = Ty::Unit;
@@ -4182,7 +4310,9 @@ impl Checker {
         } else if name == "len" || name == "capacity" {
             gives = Ty::Int;
         } else if name != "clear" {
-            if self.instances.contains("Vec") || self.names.others.contains("*") || of_a_trait(name) {
+            if self.instances.get("Vec") == Option::Some(true) ||
+               self.names.others.contains("*") ||
+               of_a_trait(name) {
                 return self.refuse("a call of a method");
             }
             return self.report(
@@ -4274,7 +4404,29 @@ impl Checker {
 
     /// `x.name`
     fn field(Expr e, Expr x, string name) -> Ty {
-        return self.field_type(e, self.expr(x, Ty::Unknown), name);
+        let of = self.types.resolve(self.expr(x, Ty::Unknown));
+        if is_enum(of) {
+            if let Option::Some(tag) = self.narrow.get(self.name_at(x)) {
+                let i = 0;
+                for n in self.field_names(of, tag) {
+                    if n == name {
+                        self.field_of[e.id] = i;
+                        self.case_of[e.id] = tag;
+                        return self.types.resolve(self.payload(of, tag)[i]);
+                    }
+                    i += 1;
+                }
+            }
+        }
+        return self.field_type(e, of, name);
+    }
+
+    /// The local that `x` is only the name of, or -1.
+    fn name_at(Expr x) -> int {
+        return match peel(x).kind {
+            ExprKind::Name(_) => self.local_of[peel(x).id],
+            default => -1,
+        };
     }
 
     /// The type of field `name` of a value of type `of`, which `e` names.
@@ -4820,6 +4972,10 @@ impl Checker {
 
     fn match_(Expr e, Expr x, Vec<MatchArm> arms, Ty want) -> Ty {
         let of = self.scrutinee(x);
+        let named = self.name_at(x);
+        if named >= 0 && (!is_enum(of) || self.changed.contains(self.locals[named].name)) {
+            named = -1;
+        }
         let ty = Ty::Never;
         let before: Vec<Vec<Shape>> = [];
         let total = false;
@@ -4866,7 +5022,14 @@ impl Checker {
             if !wrong {
                 before.push([self.shape(a.pattern)]);
             }
+            let own = self.narrow;
+            if named >= 0 {
+                if let Option::Some(tag) = self.record_case(a.pattern) {
+                    self.narrow.insert(named, tag);
+                }
+            }
             let found = self.expr(a.body, want);
+            self.narrow = own;
             self.leave_scope(depth);
             if same(ty, Ty::Never) {
                 ty = found;
@@ -4881,6 +5044,15 @@ impl Checker {
             self.missing(e, of, before);
         }
         return ty;
+    }
+
+    /// The tag of the case with named payloads that `p` takes.
+    fn record_case(Pattern p) -> Option<int> {
+        return match p.kind {
+            PatternKind::Group(x) => self.record_case(x),
+            PatternKind::Case(_, CasePayload::Record(_)) => Option::Some(self.case_of[p.id]),
+            default => Option::None,
+        };
     }
 
     /// Reports the values no pattern matches.
@@ -5351,6 +5523,18 @@ impl Checker {
 }
 
 /// A number, a `bool`, a `byte` or a string.
+fn has_handle(Ty t) -> bool {
+    if let Ty::Handle(_) = t {
+        return true;
+    }
+    for x in parts(t) {
+        if has_handle(x) {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn is_plain(Ty t) -> bool {
     return match t {
         Ty::Int => true,

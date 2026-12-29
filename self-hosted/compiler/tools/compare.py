@@ -97,8 +97,9 @@ def byte(literal):
 
 def unnamed(text):
     """The text with `named x` left out over the value it names, and a value that
-    was bound to `arg0` first, to keep the order of the arguments, in its place."""
-    if "named " not in text:
+    was bound to `arg0` first, to keep the order of the arguments, in its place;
+    also without the steps from an enum with numbers to its number."""
+    if "named " not in text and "builtin Retype" not in text:
         return text
     rows = [(len(x) - len(x.lstrip()), x.lstrip()) for x in text.split("\n")]
 
@@ -113,7 +114,7 @@ def unnamed(text):
     def plain(nodes, bound):
         out = []
         for head, below in nodes:
-            if head.startswith("named "):
+            if head.startswith(("named ", "builtin Retype ")):
                 out += plain(below, bound)
             elif (m := re.match(r"local (arg\d+%\d+)", head)) and m[1] in bound:
                 out += bound[m[1]]

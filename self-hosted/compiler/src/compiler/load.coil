@@ -1,6 +1,9 @@
 // The modules of a program: its file and every file those name with `use`.
 use collections::map::HashMap;
-use compiler::builtin::{PRELUDE_TRAITS, declarations};
+use compiler::builtin::PRELUDE_TRAITS;
+use compiler::builtin::declarations;
+use compiler::derive::Derived;
+use compiler::derive::derived;
 use syntax::ast::Expr;
 use syntax::ast::ExprKind;
 use syntax::ast::File;
@@ -14,6 +17,9 @@ class Module {
     /// `a::b`, and `""` for the program's file.
     pub path: string,
     pub source: string,
+    /// The source, then what `derive` wrote.
+    pub whole: string,
+    pub derived: Vec<Derived>,
     pub tree: File,
     pub imports: Vec<Import>,
     pub diagnostics: Vec<Diagnostic>,
@@ -148,6 +154,8 @@ fn load(string source, string -> Option<string> find) -> Program {
         }
         i += 1;
     }
+    // `string::format` is known without a `use`.
+    l.module(["string"], find);
     l.module(PRELUDE_TRAITS.split("::"), find);
     let state: Vec<int> = [];
     for m in l.modules {
@@ -229,9 +237,33 @@ impl Loader {
     pub fn add(string path, string source, bool native) -> int {
         let parsed = parse_at(source, 0, self.next_id);
         self.next_id = parsed.next_id;
+        let whole = source + "\n";
+        let more = derived(parsed.tree.items, source, whole.len(), native);
+        if more.text != "" {
+            let behind = parse_at(more.text, whole.len(), self.next_id);
+            self.next_id = behind.next_id;
+            whole += more.text;
+            for item in behind.tree.items {
+                parsed.tree.items.push(item);
+            }
+            for d in behind.diagnostics {
+                parsed.diagnostics.push(d);
+            }
+        }
         self
             .modules
-            .push(new Module(path, source, parsed.tree, Vec::new(), parsed.diagnostics, native));
+            .push(
+                new Module(
+                    path,
+                    source,
+                    whole,
+                    more.parts,
+                    parsed.tree,
+                    Vec::new(),
+                    parsed.diagnostics,
+                    native,
+                ),
+            );
         self.known.insert(path, self.modules.len() - 1);
         return self.modules.len() - 1;
     }

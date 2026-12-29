@@ -159,6 +159,87 @@ trait Length<T> { fn len(T value) -> int {} }
 trait Into<S, T> { fn into(S value) -> T {} }
 trait Hash<T> { fn hash(T value) -> int {} }
 trait Default<T> { static fn default() -> T {} }
+fn hash_string(string s) -> int {}
+fn hash_combine(int acc, int h) -> int {}
+fn float_bits(float x) -> int {}
+impl Hash for int { pub fn hash(int x) -> int { return x; } }
+impl Hash for byte { pub fn hash(byte x) -> int { return x as int; } }
+impl Hash for bool { pub fn hash(bool x) -> int { return if x { 1 } else { 0 }; } }
+impl Hash for float { pub fn hash(float x) -> int { return float_bits(x); } }
+impl Hash for string { pub fn hash(string x) -> int { return hash_string(x); } }
+impl Hash for Option<T: Hash> {
+    pub fn hash(Option<T> x) -> int {
+        return match x { Option::Some(v) => hash_combine(1, v.hash()), Option::None => 0 };
+    }
+}
+impl Hash for Result<T: Hash, E: Hash> {
+    pub fn hash(Result<T, E> x) -> int {
+        return match x { Result::Ok(v) => v.hash(), Result::Err(e) => hash_combine(1, e.hash()) };
+    }
+}
+impl Default for int { pub static fn default() -> int { return 0; } }
+impl Default for byte { pub static fn default() -> byte { return 0; } }
+impl Default for float { pub static fn default() -> float { return 0.0; } }
+impl Default for bool { pub static fn default() -> bool { return false; } }
+impl Default for string { pub static fn default() -> string { return \"\"; } }
+trait __Same<T> { fn __same(T a, T b) -> bool {} }
+impl __Same for Option<T: Eq> {
+    pub fn __same(Option<T> a, Option<T> b) -> bool {
+        return match a {
+            Option::Some(x) => match b { Option::Some(y) => x == y, Option::None => false },
+            Option::None => match b { Option::Some(_) => false, Option::None => true },
+        };
+    }
+}
+impl __Same for Result<T: Eq, E: Eq> {
+    pub fn __same(Result<T, E> a, Result<T, E> b) -> bool {
+        return match a {
+            Result::Ok(x) => match b { Result::Ok(y) => x == y, Result::Err(_) => false },
+            Result::Err(x) => match b { Result::Ok(_) => false, Result::Err(y) => x == y },
+        };
+    }
+}
+impl __Same for Vec<T: Eq> {
+    pub fn __same(Vec<T> a, Vec<T> b) -> bool {
+        if a.len() != b.len() { return false; }
+        let i = 0;
+        for x in a {
+            if x != b[i] { return false; }
+            i += 1;
+        }
+        return true;
+    }
+}
+impl Show for Option<T: Show> {
+    pub fn show(Option<T> x) -> string {
+        return match x { Option::Some(v) => \"Some(\" + v.show() + \")\", Option::None => \"None\" };
+    }
+}
+impl Show for Result<T: Show, E: Show> {
+    pub fn show(Result<T, E> x) -> string {
+        return match x {
+            Result::Ok(v) => \"Ok(\" + v.show() + \")\",
+            Result::Err(e) => \"Err(\" + e.show() + \")\",
+        };
+    }
+}
+impl Show for Vec<T: Show> {
+    pub fn show(Vec<T> x) -> string {
+        let all: Vec<string> = [];
+        for v in x { all.push(v.show()); }
+        let n = all.len();
+        if n == 0 { return \"[]\"; }
+        while n > 1 {
+            let i = 0;
+            while i < n {
+                all[i / 2] = if i + 1 < n { all[i] + \", \" + all[i + 1] } else { all[i] };
+                i += 2;
+            }
+            n = (n + 1) / 2;
+        }
+        return \"[\" + all[0] + \"]\";
+    }
+}
 ";
 
 /// A module.

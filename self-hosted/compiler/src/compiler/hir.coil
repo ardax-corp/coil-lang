@@ -82,6 +82,9 @@ enum Kind {
     Make(int, Vec<int>),
     /// A field of an object, by its place in the class.
     Field(int, int),
+    /// What a case with this tag holds at a place: `e.x` where `e` is known to
+    /// be `E::Case { x: _ }`.
+    Part(int, int, int),
     /// An object of the class that is the node's type: the values as they are
     /// written, and the field of each.
     New(Vec<int>, Vec<int>),
@@ -173,6 +176,9 @@ fn below(Kind k) -> Vec<int> {
             out = args;
         },
         Kind::Field(a, _) => {
+            out = [a];
+        },
+        Kind::Part(a, _, _) => {
             out = [a];
         },
         Kind::New(args, _) => {
@@ -317,6 +323,14 @@ enum Un {
     Neg,
     BitNot,
     Not,
+}
+
+fn un_text(Un op) -> string {
+    return match op {
+        Un::Neg => "Neg",
+        Un::BitNot => "BitNot",
+        Un::Not => "Not",
+    };
 }
 
 fn bin_text(Bin op) -> string {

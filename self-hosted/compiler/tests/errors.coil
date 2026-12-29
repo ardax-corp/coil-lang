@@ -352,3 +352,20 @@ test("generic functions and classes") {
         "E0119 Type parameter `T` is used as `int`; a type parameter stands for any type",
     );
 }
+
+test("errors in what derive writes") {
+    let found = errors("class In { pub n: int, } #[derive(Ord, Eq)] class Out { pub a: In, }");
+    assert!(found.contains("E0102 cannot compare operands of type `In` with `<`"));
+    // Told once, though four functions have it.
+    assert!(found.split("`<`").len() == 2);
+}
+
+test("a derive that nothing has") {
+    assert!(
+        errors("#[derive(Eq, Clone)] class A { pub n: int, }") ==
+        "E0119 Cannot derive unknown or non-derivable trait `Clone`",
+    );
+    assert!(
+        errors("use other::Own; #[derive(Own)] class A { pub n: int, }").contains("derive") == false,
+    );
+}

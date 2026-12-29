@@ -22,6 +22,31 @@ TYPES = """use io::sync::print;
 use task::{scope, Scope, TaskError};
 use string::{format, from_bytes, slice_bytes, to_bytes, StringError};
 
+#[derive(Eq, Hash)]
+class Q { pub n: int, pub s: string, pub o: Option<int>, }
+#[derive(Show, Eq, Ord, Hash)]
+enum C { Low, At(int, string), Of(Q), Two { a: int, b: string }, }
+#[derive(Eq)]
+class G<T> { pub x: T, pub all: Vec<T>, pub c: C, }
+#[derive(Show, Eq, Ord, Default)]
+class J { pub n: int, pub s: string, }
+trait Sized<T> { fn size(T t) -> int; fn more(T t, int k) -> int { return t.size() * 2 + k; } }
+impl Lt for Q { pub fn lt(Q t, Q o) -> bool { return t.n < o.n; } }
+impl Le for Q { pub fn le(Q t, Q o) -> bool { return t.n <= o.n; } }
+impl Gt for Q { pub fn gt(Q t, Q o) -> bool { return t.n > o.n; } }
+impl Ge for Q { pub fn ge(Q t, Q o) -> bool { return t.s >= o.s; } }
+impl Ord for Q {}
+impl Default for Q { pub static fn default() -> Q { return new Q(7, "d", None); } }
+impl Q { pub fn me() -> Q { return self; } }
+impl Show for Q { pub fn show(Q t) -> string { return "q" + t.n.show() + t.s; } }
+impl Sized for Q { pub fn size(Q t) -> int { return t.n + t.s.len(); } }
+impl Sized for C { pub fn size(C t) -> int { return match t { C::Of(q) => q.more(1), C::At(n, s) => n + s.len(), default => 3 }; } pub fn more(C t, int k) -> int { return k; } }
+impl Sized for string { pub fn size(string t) -> int { return t.len(); } }
+impl Add for Q { pub fn add(Q t, Q o) -> Q { return new Q(t.n + o.n, t.s + o.s, o.o); } }
+fn total<T: Sized>(Vec<T> v) -> int { let n = 0; for x in v { n += x.more(n % 7); } return n; }
+fn most<T: Ord>(T a, T b) -> T { if a < b { return b; } return a; }
+fn alike<T: Eq>(Vec<T> v, T x) -> int { let n = 0; for y in v { if x == y { n += 1; } } return n; }
+fn told<T: Show>(T a, Option<T> b) -> string { return a.show() + b.show(); }
 enum E { X(int), Y(A), Z, S(string), }
 enum F { M(A, int), N(string, E, A), V { a: A, s: string, v: Vec<A> }, K(E), U, R(F, F), O(Option<A>), T((A, int, string), int), }
 enum P { I(int), S(string), B(P, P), W(string, int), N, }
@@ -404,9 +429,10 @@ class Function:
             some += [f"{b}.item.n += 1;", f"{b}.item.bump({self.int()});", f"touch({b}.item);", f"for z in {b}.all {{ z.n += 1; {b}.n += z.n; }}"]
         line = self.r.choice(some)
         if line in ("PUT", "BOTH"):
+            line = f"{b}.put({x})" if line == "PUT" else f"{b}.both({self.int()}).both({self.value_s(0)}).item[0][0]"
             old = self.fresh("A" if kind == "L" else "S")
             self.names["A" if kind == "L" else "S"].append(old)
-            return [f"let {old} = {b}.put({x});"] if line == "PUT" else [f"let {old} = {b}.both({self.int()}).both({self.value_s(0)}).item[0][0];"]
+            return [f"let {old} = {line};"]
         return [line]
 
     def value(self, kind):
@@ -501,6 +527,60 @@ class Function:
         return f"fn {name}(int x) -> string {{\n    " + "\n    ".join(lines) + "\n    return acc;\n}\n"
 
 
+def extra(r, i):
+    """A function about traits: comparing, showing and adding values of derived types."""
+    def q():
+        return r.choice([f"new Q({num()}, {word()}, {r.choice(['None', f'Some({num()})'])})", "a", "b", "(a + b)", "most(a, b)", "a.me()"])
+    def num():
+        return r.choice(["x", "a.n", "b.n", str(r.randint(0, 3))])
+    def word():
+        return r.choice(['"u"', '"v"', "a.s", "b.s"])
+    def c():
+        return r.choice(["C::Low", f"C::At({num()}, {word()})", f"C::Of({q()})", f"C::Two {{ a: {num()}, b: {word()} }}", "c", "d", "most(c, d)"])
+    def line():
+        two = r.choice([q, c])
+        l, m = two(), two()
+        sign = r.choice(["==", "!=", "<", "<=", ">", ">="])
+        kind = r.choice("ABCDEFGHIJK")
+        if kind == "A":
+            return f"acc = acc + ({l} {sign} {m}).show();"
+        if kind == "B":
+            return f'acc = acc + format("%v %v %v", {l}, ({num()}, {m}), Some({l}));'
+        if kind == "C":
+            t = "Q" if two is q else "C"
+            return f"{{ let v: Vec<{t}> = [{l}, {m}, {l}]; acc = acc + total(v).show() + alike(v, {m}).show() + format(\"%v\", v); }}"
+        if kind == "D":
+            return f"acc = acc + ({l}.hash() == {m}.hash()).show();"
+        if kind == "E":
+            return f"acc = acc + told({l}, Some({m}));"
+        if kind == "F":
+            return f"acc = acc + (Some({l}) == Some({m})).show() + (({l}, {num()}) == ({m}, 1)).show();"
+        if kind == "G":
+            return f"acc = acc + (g {r.choice(['==', '!='])} h).show(); g.x = {q()}; h.c = {c()};"
+        if kind == "H":
+            return f"a = {q()};"
+        if kind == "I":
+            return f"{{ let z = {q()}; z.n += 1; b = z + a; h.all.push(z); }}"
+        if kind == "K":
+            return f'j = new J({num()}, {word()}); acc = acc + (j {sign} k).show() + most(j, k).show(); k = j; j.n += 1;'
+        return f"d = {c()};"
+    body = "\n    ".join(line() for _ in range(r.randint(6, 14)))
+    return f"""fn t{i}(int x) -> string {{
+    let acc = "";
+    let a = new Q(x, "a", None);
+    let b = new Q(1, "b", Some(x));
+    let c = C::At(x, "c");
+    let d = C::Of(b);
+    let g = new G(a, [a], c);
+    let j: J = Default::default();
+    let k = new J(x, "a");
+    let h = new G(b, [b, a], d);
+    {body}
+    return acc + a.show() + b.show() + c.show() + d.show();
+}}
+"""
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("folder", type=Path)
@@ -513,6 +593,8 @@ def main():
         r = random.Random(seed)
         functions = [Function(r).text(f"f{i}") for i in range(args.functions)]
         calls = [f"    run(fn () => shown(f{i}({x})));" for i in range(args.functions) for x in (0, 5)]
+        functions += [extra(r, i) for i in range(args.functions // 3)]
+        calls += [f"    run(fn () => shown(t{i}({x})));" for i in range(args.functions // 3) for x in (0, 1)]
         text = TYPES + PANICS + "".join(functions) + "\nfn main() {\n" + "\n".join(calls) + "\n}\n"
         (args.folder / f"program_{seed}.coil").write_text(text)
 
