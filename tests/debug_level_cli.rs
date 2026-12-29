@@ -137,3 +137,36 @@ fn default_run_takes_a_debug_level() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A `const` is computed while compiling from the bodies' symbols, which
+/// `-g0` leaves out of the program only (#3795).
+#[test]
+fn a_const_is_computed_at_every_debug_level() {
+    let (bin, dir) = setup("const");
+    std::fs::write(
+        dir.join("const.coil"),
+        "fn squares(int n) -> Vec<int> {
+    let out: Vec<int> = Vec::new();
+    for i in 0..n {
+        out.push(i * i);
+    }
+    return out;
+}
+
+const LIST = readonly [1, 2, 3];
+const SQUARES = readonly squares(5);
+
+fn main() {
+    if LIST[1] != 2 || SQUARES[4] != 16 {
+        panic(\"wrong\");
+    }
+}
+",
+    )
+    .unwrap();
+    for level in ["0", "1", "2"] {
+        let out = coil(&bin).current_dir(&dir).args(["-g", level, "const.coil"]).output().expect("coil");
+        assert!(out.status.success(), "-g {level}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
