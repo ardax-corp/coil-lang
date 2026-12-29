@@ -335,3 +335,83 @@ test("sends reach the yield they answer") {
     assert!((resume g).expect_yield() == 18);
     (resume g with -100).expect_return();
 }
+
+test("a hand loop, past the end and with a word too early") {
+    let take = fn (int n) {
+        let g = upto(3);
+        let sum = 0;
+        let i = 0;
+        while i < n {
+            sum = sum + (resume g).expect_yield();
+            i = i + 1;
+        }
+        sum
+    };
+    assert!(take(0) == 0);
+    assert!(take(3) == 3);
+    let past = outcome(fn () use (take) {
+        take(4)
+    });
+    assert!(past != "ok" && past != "other", past);
+    let twice = outcome(fn () {
+        let g = upto(1);
+        let _ = (resume g).expect_yield();
+        (resume g).expect_return();
+        (resume g).expect_return();
+        0
+    });
+    assert!(twice == "resumed after completion", twice);
+    let early = outcome(fn () {
+        let g = echo(1);
+        (resume g with 2).expect_yield()
+    });
+    assert!(early != "ok" && early != "other" && early != twice, early);
+}
+
+test("a loop that makes its generator afresh each time") {
+    let seen: Vec<int> = Vec::new();
+    for n in 0..4 {
+        let g = upto(n + 1);
+        seen.push((resume g).expect_yield());
+        if n % 2 == 1 {
+            seen.push((resume g).expect_yield() * 10);
+        }
+    }
+    let want: Vec<int> = [0, 0, 10, 0, 0, 10];
+    assert!(seen == want);
+}
+
+gen fn words(Vec<string> xs) {
+    let all = "";
+    for x in xs {
+        all = all + x;
+        yield (x, all.len());
+    }
+}
+
+gen fn squares_over(int n, int least) {
+    for v in upto(n) {
+        if v * v > least {
+            yield v * v;
+        }
+    }
+}
+
+test("tuples, and a generator that reads another") {
+    let xs: Vec<string> = ["a", "bc", "def"];
+    let kept = "";
+    let sum = 0;
+    for (w, n) in words(xs) {
+        // The generator goes on with the vector it was given.
+        xs.push("x");
+        kept = kept + w + w + ",";
+        sum = sum * 10 + n;
+    }
+    assert!(sum == 136);
+    assert!(kept == "aa,bcbc,defdef,", kept);
+    let total = 0;
+    for v in squares_over(8, 10) {
+        total = total + v;
+    }
+    assert!(total == 16 + 25 + 36 + 49);
+}
