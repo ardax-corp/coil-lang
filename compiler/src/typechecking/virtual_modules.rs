@@ -1037,6 +1037,7 @@ impl VirtualModules {
                 ("copy", common::MEM_COPY_NATIVE),
                 ("heap", common::MEM_HEAP_NATIVE),
                 ("shares", common::MEM_SHARES_NATIVE),
+                ("cyclic", common::MEM_CYCLIC_NATIVE),
                 ("layout", common::MEM_LAYOUT_NATIVE),
             ]),
         );

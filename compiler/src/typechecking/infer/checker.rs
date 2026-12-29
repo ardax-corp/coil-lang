@@ -1378,7 +1378,7 @@ impl Checker {
                 self.gate_raw_memory(range.clone());
                 Ty::fun(&[], int())
             }
-            "mem_shares" => {
+            "mem_shares" | "mem_cyclic" => {
                 self.gate_raw_memory(range.clone());
                 Ty::fun(&[], boolean())
             }

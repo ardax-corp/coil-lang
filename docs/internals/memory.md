@@ -314,15 +314,33 @@ the runtime; a program that does neither emits the plain header update.
 
 A write to a shared value copies it, so only an identity object can close a cycle: a `shared` or
 `drop` class whose type graph reaches back to itself, or one holding a function or a coroutine. The
-compiler marks those types (`TYPE_CYCLIC` in the program's class tables).
+compiler marks those types (`TYPE_CYCLIC` in the program's class tables), and the classes whose
+fields can reach one (`TYPE_HOLDS`).
 
-Counting uses synchronous trial deletion (Bacon and Rajan), `cycles` in `rt.coil`. From each live
-object of a marked type it walks what that object reaches and takes the owners it finds off a copy
-of each count. One with owners left has one outside the heap (a frame, a static, the runtime), so
+Counting uses synchronous trial deletion (Bacon and Rajan), `cycles` in `rt.coil`. A cycle turns
+into garbage when the last owner outside it lets go, so a collection starts from the objects that
+lost an owner since the last one and still have one. A count that goes down to such a value sets a
+mark in the object's header (`GEN_MARKED`, a bit of the generation byte), in the `release` hook, the
+runtime (`cy_mark`) and wasm code alike. A store that moves the frame's owner into an object counts
+nothing, but may put the last owner of a cycle inside it (`x.next = x`, `x` dead after): it marks
+the stored object. A program with no cyclic type marks nothing (`mem::raw::cyclic()` is a constant
+of the program), nor does a count of a new object whose class holds none.
+
+The collection reads each object's header for the mark, takes it off, and passes by the objects
+whose class cannot hold a cycle. With no object left there is no walk: a graph that only lives on
+costs a look at its headers (#3728). `gc::collect()`, a walk with a depth limit (`max_depth`) and one
+with a strategy's `cycle_keep` or `cycle_walk` start from every live object of a cyclic type
+instead. When garbage stays for a reason that is no count (a generator whose frame cannot be read,
+a pinned object, a `drop` another thread must run), the walk puts the marks back, so the next one
+looks again.
+
+From each of those objects it walks what that object reaches and takes the owners it finds off a
+copy of each count. One with owners left has one outside the heap (a frame, a static, the runtime), so
 it lives with all it reaches, as does what lies past the depth limit (`max_depth`). The rest own
 only each other: their `drop`s run first, with the whole set still owned, a suspended generator
 among them is closed, and what is still garbage after that is freed. The pass uses scratch space
-linear in the objects it walks and the links between them, and changes no header. Without a depth
+linear in the objects it walks and the links between them, and changes no count. It passes by
+strings and objects of a class that holds no cycle: they go when their owner does. Without a depth
 limit it reads each object once: it records the links it finds (`cy_links`) and marks what lives by
 those.
 
@@ -415,8 +433,7 @@ After a collection a thread may allocate as many bytes as let the heap grow by t
 Counting frees what no cycle holds, so its garbage shows as growth. A thread that spent its room
 first measures the heap (`cycles_early`): until it holds that much more than the last collection
 left, or than the least seen since, no walk is made and the thread gets the rest as room, at least
-a quarter. A program that only makes and frees other objects does not walk the ones that live on
-(#3728). `gc::collect` always collects, and so does a heap with a `capacity`.
+a quarter. `gc::collect` always collects, and so does a heap with a `capacity`.
 
 ## The allocator
 
@@ -447,7 +464,8 @@ pointer, length and capacity.
 - **`COIL_RT_COUNT_CHECK=1`** (CI's opt-in `harness rc-check` cells): the runtime is compiled with
   a check at the program's end (`COUNT_CHECK` in `rt.coil`): a live object whose count is 0 or
   past its range is reported, and the program fails. Cycles are collected every 64 KiB, so a
-  count that is too low shows as an object freed while in use. The `rc-check-gc` and
+  count that is too low shows as an object freed while in use. Each of those collections also walks
+  from every object of a cyclic type and fails when that finds garbage the marks missed. The `rc-check-gc` and
   `rc-check-arena` cells run the corpus under those strategies.
 - **`COIL_RC_LEAKS=1`** (the `leak-smoke` cell): at exit the program prints what is still allocated
   that no static reaches (`coil rc-leaks: N objects, B bytes (kinds)`; under another strategy than

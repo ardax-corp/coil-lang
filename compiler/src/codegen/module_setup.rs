@@ -146,8 +146,8 @@ impl Compiler {
     /// The finalizer registry: `(gc_register_finalizer, type id, drop
     /// entry)` for each class with a `drop`, and for each class whose
     /// objects can close a reference cycle ([`Self::cyclic_classes`],
-    /// `CYCLIC_TYPE_FLAG`, no entry without a `drop`) and for each `shared
-    /// class` (`IDENTITY_TYPE_FLAG`: copy-on-write never copies its objects,
+    /// `CYCLIC_TYPE_FLAG`, no entry without a `drop`), for each that holds
+    /// one of those (`HOLDS_CYCLIC_TYPE_FLAG`) and for each `shared class` (`IDENTITY_TYPE_FLAG`: copy-on-write never copies its objects,
     /// which a generic body cannot tell apart from a plain class's), in
     /// type-id order (archives stay reproducible).
     fn finalizer_registry(&self) -> Vec<(usize, u32, Option<crate::bodies::Label>)> {
@@ -155,8 +155,9 @@ impl Compiler {
             return Vec::new();
         };
         let cyclic = self.cyclic_classes();
+        let holds = self.classes_that_hold(&cyclic);
         let shared: Vec<String> = self.checker.class_names().into_iter().filter(|c| self.checker.is_shared_class(c)).collect();
-        let mut owners: Vec<String> = self.checker.classes_with_drop().cloned().chain(cyclic.iter().cloned()).chain(shared.iter().cloned()).collect();
+        let mut owners: Vec<String> = self.checker.classes_with_drop().cloned().chain(cyclic.iter().cloned()).chain(holds.iter().cloned()).chain(shared.iter().cloned()).collect();
         owners.sort_by_key(|o| self.checker.class_type_id(o));
         owners.dedup();
         owners
@@ -175,10 +176,13 @@ impl Compiler {
                 if cyclic.contains(&owner) {
                     type_id |= common::CYCLIC_TYPE_FLAG;
                 }
+                if holds.contains(&owner) {
+                    type_id |= common::HOLDS_CYCLIC_TYPE_FLAG;
+                }
                 if shared.contains(&owner) {
                     type_id |= common::IDENTITY_TYPE_FLAG;
                 }
-                (label.is_some() || type_id & (common::CYCLIC_TYPE_FLAG | common::IDENTITY_TYPE_FLAG) != 0).then_some((native, type_id, label))
+                (label.is_some() || type_id & (common::CYCLIC_TYPE_FLAG | common::HOLDS_CYCLIC_TYPE_FLAG | common::IDENTITY_TYPE_FLAG) != 0).then_some((native, type_id, label))
             })
             .collect()
     }
@@ -201,6 +205,21 @@ impl Compiler {
             }
         }
         out
+    }
+
+    /// The classes of `cyclic` and those whose field types reach one: a
+    /// cycle collection looks into no other class's objects.
+    fn classes_that_hold(&self, cyclic: &std::collections::BTreeSet<String>) -> std::collections::BTreeSet<String> {
+        if cyclic.is_empty() {
+            return Default::default();
+        }
+        let holds = |class: &String| {
+            let mut seen = rustc_hash::FxHashSet::default();
+            // No class has the empty name: the walk goes on to the end.
+            self.type_reach_class(class, "", &mut seen);
+            seen.iter().any(|c| cyclic.contains(c))
+        };
+        self.checker.class_names().into_iter().filter(|c| cyclic.contains(c) || holds(c)).collect()
     }
 
     /// Whether the fields of class `name` reach class `target`, and whether
