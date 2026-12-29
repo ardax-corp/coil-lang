@@ -1,0 +1,120 @@
+// `xs.map(fn (x) => ..)` and `xs.fold(..)` splice another module's loop and
+// the lambda into the caller (#3727). What runs, how often and in which
+// order stays the same, whatever the items are.
+// Needs the stdlib.
+use collections::vec::VecOps;
+use string::format;
+use tests::assert;
+
+class Point {
+    pub x: int,
+    pub name: string,
+}
+
+fn text(Vec<int> xs) -> string {
+    let out = "";
+    for (i, x) in xs.enumerate() {
+        out = if i == 0 {
+            format("%i", x)
+        } else {
+            format("%s %i", out, x)
+        };
+    }
+    return out;
+}
+
+test("map and fold over ints") {
+    let xs: Vec<int> = [1, 2, 3, 4];
+    let k = 10;
+    let total = 0;
+    for r in 0..3 {
+        let ys = xs.map(fn (int x) use (k) => x * k);
+        total = total + ys.fold(r, fn (int a, int x) => a + x);
+    }
+    assert!(total == 303);
+    assert!(text(xs) == "1 2 3 4");
+}
+
+test("map to another type") {
+    let xs: Vec<int> = [1, 2, 3];
+    let names = xs.map(fn (int x) => format("n%i", x));
+    assert!(names.len() == 3 && names[0] == "n1" && names[2] == "n3");
+    let floats = xs.map(fn (int x) => x as float / 2.0);
+    assert!(floats[2] == 1.5);
+    let bytes = xs.map(fn (int x) => x as byte);
+    assert!(bytes[1] == 2 as byte);
+    let flags = xs.map(fn (int x) => x > 1);
+    assert!(!flags[0] && flags[1]);
+    let pairs = xs.map(fn (int x) => (x, x * x));
+    let (a, b) = pairs[2];
+    assert!(a == 3 && b == 9);
+    let some = xs.map(
+        fn (int x) => if x == 2 {
+            Option::None
+        } else {
+            Option::Some(x)
+        },
+    );
+    assert!(some[0] == Option::Some(1) && some[1] == Option::None);
+}
+
+test("objects and strings") {
+    let ps: Vec<Point> = [new Point(1, "a"), new Point(2, "b")];
+    // A lambda writes through its parameter, as any function does.
+    let moved = ps.map(fn (Point p) {
+        p.x = p.x + 10;
+        return p;
+    });
+    assert!(ps[0].x == 11 && ps[1].x == 12);
+    assert!(moved[0].x == 11 && moved[1].name == "b");
+    assert!(ps.fold("", fn (string s, Point p) => s + p.name) == "ab");
+    let same = ps.map(fn (Point p) => p);
+    same[0].x = 7;
+    assert!(ps[0].x == 11 && ps.len() == 2);
+    let words: Vec<string> = ["x", "yy", "zzz"];
+    let long = words.filter(fn (string w) => w.len() > 1);
+    assert!(long.len() == 2 && long[0] == "yy");
+    let grown = words
+        .fold(
+            Vec::new(),
+            fn (Vec<int> v, string w) {
+                v.push(w.len());
+                return v;
+            },
+        );
+    assert!(text(grown) == "1 2 3");
+}
+
+test("the start value is not written") {
+    let base: Vec<int> = [9];
+    let xs: Vec<int> = [1, 2];
+    let out = xs.fold(base, fn (Vec<int> v, int x) {
+        v.push(x);
+        return v;
+    });
+    assert!(text(out) == "9 1 2" && text(base) == "9");
+}
+
+test("filter, any, all, count and partition") {
+    let xs: Vec<int> = [5, 8, 1, 9];
+    let lim = 4;
+    assert!(text(xs.filter(fn (int x) use (lim) => x > lim)) == "5 8 9");
+    assert!(xs.any(fn (int x) => x == 1) && !xs.any(fn (int x) => x == 2));
+    assert!(xs.all(fn (int x) => x > 0) && !xs.all(fn (int x) => x > 1));
+    assert!(xs.count(fn (int x) => x % 2 == 1) == 3);
+    let split = xs.partition(fn (int x) => x > 6);
+    assert!(text(split.matched()) == "8 9" && text(split.rest()) == "5 1");
+}
+
+test("chains and lambdas inside lambdas") {
+    let xs: Vec<int> = [1, 2, 3];
+    let sum = xs
+        .map(fn (int x) => x + 1)
+        .filter(fn (int x) => x > 2)
+        .fold(0, fn (int a, int x) => a * 10 + x);
+    assert!(sum == 34);
+    let nested = xs.map(fn (int x) use (xs) => xs.fold(x, fn (int a, int y) => a + y));
+    assert!(text(nested) == "7 8 9");
+    let empty: Vec<int> = Vec::new();
+    assert!(empty.map(fn (int x) => x / 0).len() == 0);
+}

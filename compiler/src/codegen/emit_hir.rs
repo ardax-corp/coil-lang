@@ -1464,16 +1464,63 @@ impl Compiler {
             .with_loop_inert(inert))
     }
 
-    /// A core `Option` / `Result` method as other modules splice it: its
+    /// Whether the generic method `body` takes a function and means the same
+    /// in every module: a loop over `Vec`s that calls it (`map`, `fold`,
+    /// `filter`), naming no type, function or constant of its module, and
+    /// with no operator at a type parameter, which its bound's impl answers.
+    fn hir_takes_callback(&self, body: &HirBody) -> bool {
+        let ty = |t: &Option<Ty>| t.as_ref().map(|t| apply_ty_prune(self.checker.subst(), t));
+        if !body.params.iter().any(|&p| matches!(ty(&body.local(p).ty), Some(Ty::Fun(..)))) {
+            return false;
+        }
+        let anywhere = |t: &Ty| {
+            !t.any(|t| match t {
+                Ty::Con(n) => n != "Vec" && n != "unit" && crate::hir::classify::primitive(t).is_none(),
+                Ty::Var(_) | Ty::App(..) | Ty::Fun(..) | Ty::Tuple(_) | Ty::Readonly(_) | Ty::Never => false,
+                _ => true,
+            })
+        };
+        let closed = |e: HirId| ty(&body.expr(e).ty).is_some_and(|t| !t.has_var());
+        let is_vec = |e: HirId| {
+            let t = ty(&body.expr(e).ty);
+            t.as_ref().is_some_and(|t| matches!(crate::typechecking::ty::strip_readonly(t), Ty::App(head, _) if matches!(&**head, Ty::Con(n) if n == "Vec")))
+        };
+        body.exprs.iter().map(|e| &e.ty).chain(body.locals.iter().map(|l| &l.ty)).all(|t| ty(t).is_some_and(|t| anywhere(&t)))
+            && body.exprs.iter().all(|e| match &e.kind {
+                HirKind::Call { callee: Callee::Value(_), .. } => true,
+                HirKind::Call { callee: Callee::Named { name, .. }, .. } => matches!(name.as_str(), "Vec::new" | "Vec::with_capacity"),
+                HirKind::Call { callee: Callee::Method { name }, args } => matches!(name.as_str(), "len" | "push") && args.first().is_some_and(|&a| is_vec(a)),
+                HirKind::Bin { op, lhs, rhs } => !matches!(op, crate::hir::BinOp::Overloaded(_)) && closed(*lhs) && closed(*rhs),
+                HirKind::Un { operand, .. } => closed(*operand),
+                HirKind::Builtin { .. }
+                | HirKind::Lit(_)
+                | HirKind::Local(_)
+                | HirKind::Index { .. }
+                | HirKind::Logic { .. }
+                | HirKind::Block { .. }
+                | HirKind::Let { .. }
+                | HirKind::Assign { .. }
+                | HirKind::If { .. }
+                | HirKind::Loop { .. }
+                | HirKind::Break
+                | HirKind::Continue
+                | HirKind::Return(_) => true,
+                _ => false,
+            })
+    }
+
+    /// A core `Option` / `Result` method, or any generic method that takes
+    /// a function (`map`, `fold`, #3727), as other modules splice it: its
     /// types resolved (type parameters left open, for
     /// [`Self::hir_core_method_at`]), no span-keyed node, and no call but
-    /// one through a parameter (`f(x)`).
+    /// one through a parameter (`f(x)`) or of `Vec`'s own operations.
     fn hir_core_method_body(&self, body: &HirBody) -> Option<HirBody> {
         use crate::hir::BodyKind;
         if body.kind != BodyKind::Method || body.is_coro || !body.captures.is_empty() || body.result_mode {
             return None;
         }
-        if !matches!(body.name.strip_prefix("core::")?.split_once("::")?.0, "Option" | "Result") {
+        let core = body.name.strip_prefix("core::").and_then(|n| n.split_once("::")).is_some_and(|(owner, _)| matches!(owner, "Option" | "Result"));
+        if !core && !self.hir_takes_callback(body) {
             return None;
         }
         for e in &body.exprs {
@@ -1483,6 +1530,7 @@ impl Compiler {
                 // The copy-on-write ops the module's rewrite gave it travel
                 // with it, as any spliced callee's do.
                 HirKind::Builtin { op: Builtin::Cow { .. } | Builtin::CowPin | Builtin::CowUnpin, .. } => {}
+                HirKind::Call { .. } if !core => {}
                 HirKind::Call { .. } | HirKind::Builtin { .. } | HirKind::Lambda { .. } | HirKind::Unsupported(_) => return None,
                 _ => {}
             }
@@ -1899,10 +1947,17 @@ impl Compiler {
         // Other modules splice core's `Option` / `Result` methods at their
         // calls' types, as built (before this body's own rewrites).
         if base.is_ok()
-            && let Some(key) = hir.name.strip_prefix("core::")
+            && !self.compiling_mono_clone
+            && let Some(key) = match hir.name.strip_prefix("core::") {
+                Some(key) => Some(key.to_string()),
+                None => self.current_function_table_key.clone(),
+            }
             && let Some(body) = self.hir_core_method_body(hir)
         {
-            self.hir_core_methods.insert(key.to_string(), body);
+            if !hir.name.starts_with("core::") {
+                self.note_splice_file(&key);
+            }
+            self.hir_core_methods.insert(key, body);
         }
         let (plan, spliced, before_frees, freed) = match (base, rewrite) {
             (Ok(base), Some(HirRewrite { body, freed, emit, before, spliced })) => {
@@ -2878,6 +2933,7 @@ impl Compiler {
         growth: usize,
         checked: bool,
     ) -> Option<(HirBody, HirEmit, Spliced)> {
+        let own_file = Some(self.loc_from_span(SimpleSpan::from(0..1))).filter(|l| l.is_known()).map(|l| l.file);
         use crate::hir::{BodyKind, inline};
         // The module path a body's names resolve in.
         let home = |b: &HirBody| {
@@ -2964,7 +3020,8 @@ impl Compiler {
                 }
             })
             .collect();
-        // Core prelude methods, as their generic body at the call's types.
+        // Core prelude methods, and other modules' that take a function,
+        // as their generic body at the call's types.
         let core_insts: HashMap<u32, crate::hir::HirBody> = emit
             .plan
             .calls
@@ -2973,6 +3030,10 @@ impl Compiler {
             .filter_map(|(&id, call)| {
                 let base = call.key.split("$inst$").next().unwrap_or(&call.key);
                 let generic = self.hir_core_methods.get(base)?;
+                // This module's own splice as its clones and instances do.
+                if !generic.name.starts_with("core::") && self.hir_fn_names.contains_key(&generic.name) {
+                    return None;
+                }
                 Some((id, self.hir_core_method_at(generic, hir, HirId(id))?))
             })
             .collect();
@@ -3085,12 +3146,15 @@ impl Compiler {
                     at.iter().any(|&k| b.params.get(k).is_some_and(|&p| crate::hir::slice_sroa::reads_only(b, p)))
                 })
         };
+        // So is a call that passes a lambda: spliced, the callee's calls of
+        // it splice too (`xs.map(fn (x) => x + 1)`, #3727).
+        let takes_lambda = |id: HirId| matches!(&hir.expr(id).kind, HirKind::Call { args, .. } if args.iter().any(|&a| matches!(hir.expr(a).kind, HirKind::Lambda { .. })));
         let fit = same(|id: HirId, callee, foreign: bool, cross: bool| {
             // Another module's callee, past the cross-module limit, is
             // weighed by that limit: the level's own is for this module's
             // callees (`-Os`'s 40 refused a 55-node `KeyIndex::find`, #2248).
             let weigh = |b: &HirBody| {
-                let own = if reads_slice(id, b) { budget_of(b).max(base * factors.inline) } else { budget_of(b) };
+                let own = if reads_slice(id, b) || takes_lambda(id) { budget_of(b).max(base * factors.inline) } else { budget_of(b) };
                 if cross { own.max(cross_budget) } else { own }
             };
             let over = |b: &HirBody| cross && over_cross(b, cross_size(b)) && !(reads_slice(id, b) && cross_size(b) <= cross_base * factors.inline);
@@ -3140,7 +3204,11 @@ impl Compiler {
             if short {
                 return Ok(());
             }
-            // Unless it only reads a slice the call passes: spliced, the
+            // Unless it takes a lambda.
+            if takes_lambda(id) && !par_calls.contains(&id.0) {
+                return Ok(());
+            }
+            // Or it only reads a slice the call passes: spliced, the
             // slice is never built (string-slices step 3).
             if !shape.small_loop() && !reads_slice(id, callee) {
                 return Err("long loop".to_string());
@@ -3155,7 +3223,12 @@ impl Compiler {
         };
         let callee_for = |id: HirId| -> Result<(&crate::hir::HirBody, inline::Shape), String> {
             if let Some((lambda, outer)) = lambda_calls.get(&id.0) {
-                return self.hir_lambda_shape(hir, id, lambda, budget).map(|shape| (lambda, shape.with_outer(outer.clone())));
+                // Called in another module's spliced code, its own is in
+                // this module's file all the same.
+                let own = own_file.filter(|_| hir.expr(id).scope != 0);
+                return self
+                    .hir_lambda_shape(hir, id, lambda, budget)
+                    .map(|shape| (lambda, shape.with_outer(outer.clone()).with_file(own)));
             }
             let Some(call) = emit.plan.calls.get(&id.0) else {
                 return Err("not-planned".to_string());
@@ -3414,12 +3487,19 @@ impl Compiler {
                 }
             }
             let inert = self.hir_loop_inert(callee, &heap);
+            let base_key = call.key.split("$inst$").next().unwrap_or(&call.key);
+            // Known for a method that takes a function (not for core's,
+            // whose code never traps): its frame and place in a trace.
+            let callback_file = core.and_then(|_| self.hir_splice_files.get(base_key).copied());
             let (callee, shape) = fit(id, callee, core.is_some(), false)?;
             let shape = shape
                 .with_heap_result(!scalar(&hir.expr(id).ty))
                 .with_heap_locals(heap)
                 .with_loop_inert(inert)
-                .with_foreign(core.is_some());
+                .with_foreign(core.is_some())
+                .with_file(callback_file)
+                .with_callback(takes_lambda(id));
+            let shape = if callback_file.is_some() { shape.with_frame(base_key) } else { shape };
             long_loop(id, callee, &shape)?;
             // A pure callee with a loop, called on values that do not change
             // in the caller: LICM hoists the call out of the caller's loop,

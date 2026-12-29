@@ -34,6 +34,9 @@ pub struct Shape {
     heap_locals: Vec<LocalId>,
     /// The callee is another module's: its nodes take the call's span.
     foreign: bool,
+    /// The call passes a lambda, which the callee's loop calls: the loop
+    /// splices outside a loop too, as each trip saves the call.
+    callback: bool,
     /// A foreign callee's source file: its nodes keep their own place in
     /// it ([`super::HirExpr::src`]).
     file: Option<u32>,
@@ -75,6 +78,11 @@ impl Shape {
 
     pub fn with_foreign(mut self, foreign: bool) -> Self {
         self.foreign = foreign;
+        self
+    }
+
+    pub fn with_callback(mut self, callback: bool) -> Self {
+        self.callback = callback;
         self
     }
 
@@ -212,6 +220,7 @@ pub fn inlinable(callee: &HirBody, budget: usize) -> Result<Shape, &'static str>
         heap_result: false,
         heap_locals: Vec::new(),
         foreign: false,
+        callback: false,
         file: None,
         frame: None,
         looping,
@@ -888,7 +897,7 @@ pub fn inline_calls<'a>(
         };
         let mut out = Vec::with_capacity(stmts.len());
         let here = looped[i];
-        let callee_here = |id: HirId| callee_of(id).filter(|(_, shape)| here || !shape.looping || shape.small_loop());
+        let callee_here = |id: HirId| callee_of(id).filter(|(_, shape)| here || !shape.looping || shape.small_loop() || shape.callback);
         for s in stmts {
             let s = b.statement(s, &callee_here, growth, &mut out);
             if let Some(s) = s {
@@ -1154,6 +1163,8 @@ impl Inliner<'_> {
             HirKind::Un { operand: x, .. } | HirKind::Cast { value: x } | HirKind::Field { base: x, .. } => {
                 self.search(*x, callee_of, found, spills)
             }
+            // A copy-on-write op runs on what its operand left.
+            HirKind::Builtin { op: Builtin::Cow { .. }, args } => seq(args, found, spills),
             // The scrutinee or condition runs first; the arms and branches
             // are not pure, which the enclosing operand checks.
             HirKind::Match { scrutinee: x, .. } | HirKind::If { cond: x, .. } => {
@@ -1379,14 +1390,18 @@ impl Inliner<'_> {
         // The spliced nodes are in a scope of their own, at the call (#2578);
         // the callee's own scopes nest in it.
         let call_scope = self.body.expr(call).scope;
-        // A foreign callee's place is known only with its file.
-        let file = shape.file.filter(|_| shape.foreign);
+        // A foreign callee's place is known only with its file; a lambda of
+        // this module called in such code names this one.
+        let file = shape.file;
         let at_call = shape.foreign && file.is_none();
         let ret = match shape.ret.or(shape.result) {
             Some(r) if !at_call => callee.expr(r).src.unwrap_or(callee.expr(r).span),
             _ => span,
         };
-        self.body.inline_scopes.push(HirInlineScope { callee: shape.frame.clone().unwrap_or_else(|| callee.name.clone()), call: span, call_scope, ret, at_call, file });
+        // A call in another module's spliced code is where that code has it.
+        let in_file = (call_scope as usize).checked_sub(1).and_then(|k| self.body.inline_scopes.get(k)).is_some_and(|s| s.file.is_some());
+        let at = self.body.expr(call).src.filter(|_| in_file).unwrap_or(span);
+        self.body.inline_scopes.push(HirInlineScope { callee: shape.frame.clone().unwrap_or_else(|| callee.name.clone()), call: at, call_scope, ret, at_call, file });
         let here = self.body.inline_scopes.len() as u32;
         let soff = here;
         for inner in &callee.inline_scopes {
@@ -1432,6 +1447,7 @@ impl Inliner<'_> {
                 }
                 let bind = self.body.push_new(HirKind::Let { local, init: Some(a) }, Some(ty::unit()), span);
                 self.body.exprs[bind.0 as usize].scope = call_scope;
+                self.body.exprs[bind.0 as usize].src = (at != span).then_some(at);
                 hoisted.push(bind);
             }
         }
@@ -1464,6 +1480,7 @@ impl Inliner<'_> {
                         });
                         let bind = self.body.push_new(HirKind::Let { local, init: Some(r) }, Some(ty::unit()), span);
                         self.body.exprs[bind.0 as usize].scope = call_scope;
+                        self.body.exprs[bind.0 as usize].src = (at != span).then_some(at);
                         out.push(bind);
                         self.body.exprs[call.0 as usize].kind = HirKind::Local(local);
                     }
