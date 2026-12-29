@@ -494,6 +494,48 @@ fn param_writes(bodies: &[NativeBody], by_label: &HashMap<Label, usize>) -> Vec<
     writes
 }
 
+/// Per body, whether the object it returns may be one an argument names:
+/// the caller has another name for it then. An object the body makes, or
+/// one a call that makes its own gives it, is nobody else's.
+fn hands_back(bodies: &[NativeBody], by_label: &HashMap<Label, usize>) -> Vec<bool> {
+    let mut back = vec![false; bodies.len()];
+    // The callers whose result is a callee's.
+    let mut passed_on: HashMap<usize, Vec<usize>> = HashMap::default();
+    for (bi, b) in bodies.iter().enumerate() {
+        let f = &b.mir;
+        let defs = f.defs();
+        let mut work: Vec<ValueId> = f.blocks.iter().filter_map(|b| if let Some(Terminator::Return { lo, .. }) = &b.term { *lo } else { None }).collect();
+        let mut seen: HashSet<ValueId> = work.iter().copied().collect();
+        while let Some(v) = work.pop() {
+            let from = match defs.get(&v).map(|(_, i)| *i) {
+                Some(MirInst::Alloc { .. } | MirInst::Const { .. }) => continue,
+                Some(MirInst::Cast { src, .. } | MirInst::Cow { src, .. }) => vec![*src],
+                Some(MirInst::GcBarrier { object, .. }) => vec![*object],
+                Some(MirInst::Bin { lhs, rhs, .. }) => vec![*lhs, *rhs],
+                Some(MirInst::Phi { args, .. }) => args.iter().map(|&(_, a)| a).collect(),
+                Some(MirInst::Call { target, .. }) if by_label.contains_key(target) => {
+                    passed_on.entry(by_label[target]).or_default().push(bi);
+                    continue;
+                }
+                _ => {
+                    back[bi] = true;
+                    break;
+                }
+            };
+            work.extend(from.into_iter().filter(|a| seen.insert(*a)));
+        }
+    }
+    let mut work: Vec<usize> = (0..bodies.len()).filter(|&b| back[b]).collect();
+    while let Some(t) = work.pop() {
+        for &b in passed_on.get(&t).into_iter().flatten() {
+            if !std::mem::replace(&mut back[b], true) {
+                work.push(b);
+            }
+        }
+    }
+    back
+}
+
 /// The first stores of a fresh class instance: one in each field, in the
 /// allocation's block, before anything else reads the object.
 struct Init {
@@ -640,8 +682,9 @@ impl Versions {
 }
 
 /// `values`: the classes whose instances are no more than their words
-/// (`MirFunc::value_objects`). `writes`: [`param_writes`].
-fn read_body(at: usize, name: &str, f: &MirFunc, by_label: &HashMap<Label, usize>, values: &BTreeMap<u32, ValueClass>, writes: &[Vec<Writes>]) -> Body {
+/// (`MirFunc::value_objects`). `writes`: [`param_writes`]; `back`:
+/// [`hands_back`].
+fn read_body(at: usize, name: &str, f: &MirFunc, by_label: &HashMap<Label, usize>, values: &BTreeMap<u32, ValueClass>, writes: &[Vec<Writes>], back: &[bool]) -> Body {
     let twin = twinnable(name, f);
     let defs = f.defs();
     // `v` is `0` through `Word` casts: a `None`.
@@ -1133,18 +1176,21 @@ fn read_body(at: usize, name: &str, f: &MirFunc, by_label: &HashMap<Label, usize
             gives.push((bi, at_end));
         }
     }
-    check_names(f, &mut nodes, &member, &written, &reads, &born);
+    let own_result: Vec<bool> = calls.iter().map(|c| c.callee.is_some_and(|t| !back[t])).collect();
+    check_names(f, &mut nodes, &member, &written, &reads, &born, &own_result);
     let wide_ret = twin && f.ret_ty.is_some_and(object_word) && f.ret_hi_ty.is_none() && f.ret_more_tys.is_empty();
     let wanted = wanted(&nodes);
     Body { nodes, member, calls, rets, params, writes: writes[at].clone(), gives, phis, outs: out_at, tests, inits, twinnable: twin, wide_ret, wanted }
 }
 
 /// Keep what more than one name may write or see written: an object a φ
-/// passes on, still read past the φ, when either is written, and a
+/// passes on, still read past the φ or passed to another φ beside it, when
+/// either is written (the φ also by way of the φs it goes on to), and a
 /// parameter a written φ may hold (the caller would not see the write).
 /// A copy whose source nothing else names or reads again is the object
-/// itself ([`Src::Copy`]'s `share`).
-fn check_names(f: &MirFunc, nodes: &mut [Node], member: &HashMap<ValueId, usize>, written: &[bool], reads: &[(usize, usize, isize)], born: &[(usize, isize)]) {
+/// itself ([`Src::Copy`]'s `share`). `own_result`: per call, whether its
+/// result is never one of its arguments' objects.
+fn check_names(f: &MirFunc, nodes: &mut [Node], member: &HashMap<ValueId, usize>, written: &[bool], reads: &[(usize, usize, isize)], born: &[(usize, isize)], own_result: &[bool]) {
     let copies: Vec<(usize, ValueId)> = nodes.iter().enumerate().filter_map(|(n, node)| if let Src::Copy { dest, .. } = node.src { Some((n, dest)) } else { None }).collect();
     if copies.is_empty() && !written.contains(&true) {
         return;
@@ -1173,6 +1219,8 @@ fn check_names(f: &MirFunc, nodes: &mut [Node], member: &HashMap<ValueId, usize>
     };
     // Each object φ: its block, and the objects it joins.
     let mut phis: BTreeMap<usize, (usize, Vec<usize>)> = BTreeMap::new();
+    // The φs an object goes to over one edge: more than one is as many names.
+    let mut beside: BTreeMap<(usize, BlockId, usize), Vec<usize>> = BTreeMap::new();
     let mut shared: HashSet<usize> = HashSet::default();
     let mut copied: HashMap<ValueId, (usize, isize, usize)> = HashMap::default();
     for (bi, b) in f.blocks.iter().enumerate() {
@@ -1181,6 +1229,11 @@ fn check_names(f: &MirFunc, nodes: &mut [Node], member: &HashMap<ValueId, usize>
                 MirInst::Phi { dest, args, .. } => {
                     if let Some(&z) = member.get(dest) {
                         phis.insert(z, (bi, args.iter().filter_map(|(_, a)| member.get(a).copied()).collect()));
+                        for (p, a) in args {
+                            if let Some(&a) = member.get(a) {
+                                beside.entry((bi, *p, a)).or_default().push(z);
+                            }
+                        }
                     }
                 }
                 MirInst::Cow { src, unique: false, .. } => shared.extend(member.get(src)),
@@ -1193,12 +1246,16 @@ fn check_names(f: &MirFunc, nodes: &mut [Node], member: &HashMap<ValueId, usize>
             }
         }
     }
-    // Objects a call may hand back, under another name.
+    // The objects each call may hand back, under another name: by call, and
+    // how many calls each goes to.
+    let mut handed: Vec<Vec<usize>> = Vec::new();
+    let mut names: HashMap<usize, usize> = HashMap::default();
     for i in f.blocks.iter().flat_map(|b| &b.insts) {
-        if let MirInst::Call { dest, args, .. } = i
-            && f.ty(*dest).is_heap_word()
-        {
-            shared.extend(args.iter().filter_map(|a| member.get(a)));
+        let MirInst::Call { dest, args, .. } = i else { continue };
+        let own = own_result[handed.len()] || !object_word(f.ty(*dest));
+        handed.push(if own { Vec::new() } else { args.iter().filter_map(|a| member.get(a).copied()).collect() });
+        for &a in handed.last().expect("just pushed") {
+            *names.entry(a).or_default() += 1;
         }
     }
     if written.contains(&true) {
@@ -1215,9 +1272,27 @@ fn check_names(f: &MirFunc, nodes: &mut [Node], member: &HashMap<ValueId, usize>
                 break;
             }
         }
+        // Written itself, or as a φ it goes on to.
+        let mut later: Vec<bool> = written.to_vec();
+        loop {
+            let mut grew = false;
+            for (&z, (_, args)) in &phis {
+                for &a in args {
+                    grew |= later[z] && !std::mem::replace(&mut later[a], true);
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        for zs in beside.values().filter(|zs| zs.len() > 1 && zs.iter().any(|&z| later[z])) {
+            for &z in zs {
+                nodes[z].other = true;
+            }
+        }
         for (&z, (bi, args)) in &phis {
             for &a in args {
-                if a != z && (written[z] || written[a]) && (from_param.contains(&a) || live(a, *bi, 0)) {
+                if a != z && (later[z] || written[a]) && (from_param.contains(&a) || live(a, *bi, 0)) {
                     nodes[a].other = true;
                     nodes[z].other = true;
                 }
@@ -1227,20 +1302,27 @@ fn check_names(f: &MirFunc, nodes: &mut [Node], member: &HashMap<ValueId, usize>
     'copies: for (n, dest) in copies {
         let Some(&(b, i, src)) = copied.get(&dest) else { continue };
         // What the source may be: one object at a time, no other name's.
+        // One a call handed back is what it was given, whose name ends there.
         let mut of = vec![src];
+        let mut given: HashSet<usize> = HashSet::default();
         let mut at = 0;
         while at < of.len() {
             let a = of[at];
             at += 1;
             let own = match nodes[a].src {
-                Src::Alloc { .. } | Src::Call(_) | Src::Copy { .. } => true,
+                Src::Alloc { .. } | Src::Copy { .. } => true,
+                Src::Call(c) => {
+                    given.extend(&handed[c]);
+                    of.extend(handed[c].iter().filter(|x| !of.contains(x)).copied().collect::<Vec<_>>());
+                    true
+                }
                 Src::Phi(_) => phis.get(&a).is_some_and(|(bi, args)| {
                     of.extend(args.iter().filter(|x| !of.contains(x)).copied().collect::<Vec<_>>());
                     args.iter().all(|&x| x == a || !live(x, *bi, 0))
                 }),
                 _ => false,
             };
-            if !own || shared.contains(&a) || a != n && live(a, b, i + 1) {
+            if !own || shared.contains(&a) || names.get(&a).copied().unwrap_or(0) > usize::from(given.contains(&a)) || a != n && live(a, b, i + 1) {
                 continue 'copies;
             }
         }
@@ -1779,7 +1861,8 @@ impl<'a> Program<'a> {
         // order.
         values.retain(|_, v| v.drops.count_ones() <= 1);
         let writes = param_writes(bodies, &by_label);
-        let info: Vec<Body> = bodies.iter().enumerate().map(|(bi, b)| read_body(bi, &b.name, &b.mir, &by_label, &values, &writes)).collect();
+        let back = hands_back(bodies, &by_label);
+        let info: Vec<Body> = bodies.iter().enumerate().map(|(bi, b)| read_body(bi, &b.name, &b.mir, &by_label, &values, &writes, &back)).collect();
         // Shapes: unify every edge words could cross, and each fresh
         // tuple's items with what they are made of.
         let mut cls = Classes { parent: Vec::new(), data: Vec::new(), index: HashMap::default() };
