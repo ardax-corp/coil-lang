@@ -1,0 +1,337 @@
+// A generator needs no stack of its own (#3740): its body goes on from the
+// `yield` it waits at with every value that lives past it, however many are
+// alive at once and however deep they resume each other. A simple one runs
+// in place in the loop that reads it, with the same results.
+use tests::assert;
+use gc::collect;
+use task::{scope, Scope, TaskError};
+
+shared class Log {
+    pub text: string,
+}
+
+impl Log {
+    pub fn say(string s) {
+        self.text = self.text + s;
+    }
+}
+
+class Loud {
+    pub name: string,
+    pub log: Log,
+}
+
+impl Loud {
+    pub fn drop() {
+        self.log.say("-" + self.name);
+    }
+}
+
+gen fn upto(int n) {
+    let i = 0;
+    while i < n {
+        yield i;
+        i = i + 1;
+    }
+}
+
+// Yields in branches and nested loops, with numbers of each kind, a string
+// and a vector kept across them.
+gen fn shapes(int n, float scale, string tag) {
+    let total = 0;
+    let half = scale;
+    let odd = false;
+    let seen: Vec<int> = [0];
+    let i = 0;
+    while i < n {
+        odd = !odd;
+        if odd {
+            let j = 0;
+            while j < i {
+                yield total + j;
+                total = total + j;
+                j = j + 1;
+            }
+        } else {
+            half = half * 0.5;
+            let v = seen.len();
+            if half < 1.0 {
+                v = -1;
+            }
+            let _ = yield v;
+        }
+        seen.push(i);
+        i = i + 1;
+    }
+    yield tag.len() + seen.len();
+    if odd {
+        let _ = yield 1;
+    } else {
+        let _ = yield 0;
+    }
+}
+
+fn shapes_listed(int n, float scale, string tag) -> Vec<int> {
+    let out: Vec<int> = Vec::new();
+    let total = 0;
+    let half = scale;
+    for i in 0..n {
+        if i % 2 == 0 {
+            for j in 0..i {
+                out.push(total + j);
+                total = total + j;
+            }
+        } else {
+            half = half * 0.5;
+            if half < 1.0 {
+                out.push(-1);
+            } else {
+                out.push(i + 1);
+            }
+        }
+    }
+    out.push(tag.len() + n + 1);
+    out.push(n % 2);
+    return out;
+}
+
+test("values of each kind live past every yield") {
+    let got: Vec<int> = Vec::new();
+    for x in shapes(9, 20.0, "tag") {
+        got.push(x);
+        if got.len() % 5 == 0 {
+            collect();
+        }
+    }
+    assert!(got == shapes_listed(9, 20.0, "tag"));
+}
+
+test("the same by hand, two at once") {
+    let want = shapes_listed(7, 3.0, "abcd");
+    let a = shapes(7, 3.0, "abcd");
+    let b = shapes(7, 3.0, "abcd");
+    let _ = (resume b).expect_yield();
+    let i = 0;
+    while i < want.len() {
+        assert!((resume a).expect_yield() == want[i]);
+        if i + 1 < want.len() {
+            assert!((resume b).expect_yield() == want[i + 1]);
+        }
+        i = i + 1;
+    }
+}
+
+test("many generators wait at once") {
+    let all: Vec<coroutine<int>> = Vec::new();
+    for i in 0..30000 {
+        let g = upto(3);
+        let _ = resume g;
+        all.push(g);
+    }
+    let sum = 0;
+    for g in all {
+        sum = sum + (resume g).expect_yield();
+    }
+    assert!(sum == 30000);
+}
+
+gen fn countdown(int n) {
+    yield n;
+    if n > 0 {
+        yield from countdown(n - 1);
+    }
+}
+
+test("generators that resume each other go deep") {
+    let sum = 0;
+    let n = 0;
+    for v in countdown(300) {
+        sum = sum + v;
+        n = n + 1;
+    }
+    assert!(n == 301);
+    assert!(sum == 45150);
+}
+
+gen fn grows(int n) {
+    let xs: Vec<int> = Vec::new();
+    for i in 0..n {
+        xs.push(i);
+        yield xs;
+    }
+}
+
+test("a yielded vector is not the one the generator goes on with") {
+    let kept: Vec<Vec<int>> = Vec::new();
+    for xs in grows(4) {
+        kept.push(xs);
+    }
+    for i in 0..4 {
+        assert!(kept[i].len() == i + 1);
+        assert!(kept[i][i] == i);
+    }
+    let first = 0;
+    for xs in grows(5) {
+        let own = xs;
+        own.push(100);
+        first = first + own.len();
+    }
+    assert!(first == 20);
+}
+
+gen fn loud(Log log, int n) {
+    let outer = new Loud("outer", log);
+    for i in 0..n {
+        let inner = new Loud(i.show(), log);
+        yield i;
+        log.say("+");
+    }
+    log.say(outer.name);
+}
+
+test("a loop left early drops what its generator held") {
+    let log = new Log("");
+    for i in loud(log, 5) {
+        log.say(i.show());
+        if i == 1 {
+            break;
+        }
+    }
+    log.say("|");
+    assert!(log.text == "0+-01-1-outer|", log.text);
+}
+
+// `loud` as a function, which says what it yields.
+fn loud_said(Log log, int n) {
+    let outer = new Loud("outer", log);
+    for i in 0..n {
+        let inner = new Loud(i.show(), log);
+        log.say(i.show());
+        log.say("+");
+    }
+    log.say(outer.name);
+}
+
+test("a loop run to its end drops as a function does") {
+    let log = new Log("");
+    for i in loud(log, 3) {
+        log.say(i.show());
+    }
+    log.say("|");
+    let plain = new Log("");
+    loud_said(plain, 3);
+    plain.say("|");
+    assert!(log.text == plain.text, log.text);
+}
+
+fn first_over(int limit) -> int {
+    for v in upto(100) {
+        if v * v > limit {
+            return v;
+        }
+    }
+    return -1;
+}
+
+test("break, continue and return in the loop") {
+    assert!(first_over(50) == 8);
+    assert!(first_over(100000) == -1);
+    let sum = 0;
+    for v in upto(20) {
+        if v % 3 != 0 {
+            continue;
+        }
+        if v > 12 {
+            break;
+        }
+        sum = sum + v;
+    }
+    assert!(sum == 30);
+}
+
+test("loops over generators in loops over generators") {
+    let sum = 0;
+    for a in upto(10) {
+        for b in upto(a) {
+            for c in upto(b) {
+                sum = sum + a * b + c;
+            }
+        }
+    }
+    let want = 0;
+    for a in 0..10 {
+        for b in 0..a {
+            for c in 0..b {
+                want = want + a * b + c;
+            }
+        }
+    }
+    assert!(sum == want);
+}
+
+test("one that never yields, and one whose argument has an effect") {
+    let log = new Log("");
+    let n = fn () use (log) {
+        log.say("arg");
+        3
+    };
+    let seen = 0;
+    for v in upto(0) {
+        seen = seen + 1;
+    }
+    for v in upto(n()) {
+        seen = seen + 1;
+    }
+    assert!(seen == 3);
+    assert!(log.text == "arg");
+}
+
+gen fn divides(int n) {
+    let i = 3;
+    while true {
+        yield n / i;
+        i = i - 1;
+    }
+}
+
+fn outcome(unit -> int body) -> string {
+    return match scope(fn (Scope s) use (body) {
+        let _ = s.spawn(body);
+        0
+    }) {
+        Result::Ok(v) => "ok",
+        Result::Err(TaskError::Panicked(m)) => m,
+        Result::Err(_) => "other",
+    };
+}
+
+test("a panic in a generator is its resumer's") {
+    let log = new Log("");
+    let said = outcome(fn () use (log) {
+        for v in divides(12) {
+            log.say(v.show() + ",");
+        }
+        0
+    });
+    assert!(log.text == "4,6,12,", log.text);
+    assert!(said != "ok" && said != "other", said);
+}
+
+gen fn echo(int start) {
+    let last = start;
+    while last >= 0 {
+        let got = match yield last * 2 {
+            Some(v) => v,
+            None => 1,
+        };
+        last = last + got;
+    }
+}
+
+test("sends reach the yield they answer") {
+    let g = echo(5);
+    assert!((resume g).expect_yield() == 10);
+    assert!((resume g with 3).expect_yield() == 16);
+    assert!((resume g).expect_yield() == 18);
+    (resume g with -100).expect_return();
+}
