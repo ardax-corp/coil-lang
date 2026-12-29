@@ -7,14 +7,15 @@ use compiler::hir::Kind;
 use compiler::hir::Pat;
 use compiler::hir::Un;
 use compiler::hir::bin_text;
+use compiler::types::Niche;
 use compiler::types::Ty;
 use compiler::types::cases;
 use compiler::types::enum_name;
 use compiler::types::is_enum;
 use compiler::types::is_pair;
-use compiler::types::numbers;
+use compiler::types::niche;
 use compiler::types::ty_text;
-use text::{Joined, Searchable};
+use text::{Joined, Searchable, Text};
 
 /// `names` are the program's functions, by number.
 fn body_text(Body body, Vec<string> names) -> string {
@@ -46,18 +47,14 @@ impl Printer {
         return self.body.locals[l].name + "%" + l.show();
     }
 
-    /// The Rust compiler has no pair for an `Option` of a number enum, only
-    /// for the other enums.
     pub fn layout(Ty t) -> string {
-        if let Ty::Option(inner) = t {
-            if numbers(inner, self.body.enums).is_some() {
-                return "";
-            }
-        }
-        if !is_pair(t, self.body.enums) {
-            return "";
-        }
-        return " [pair " + enum_name(t) + "]";
+        return if niche(t) != Niche::No {
+            " [niche " + enum_name(t) + "]"
+        } else if is_pair(t, self.body.enums) {
+            " [pair " + enum_name(t) + "]"
+        } else {
+            ""
+        };
     }
 
     fn case(Ty t, int tag) -> string {
@@ -96,6 +93,7 @@ impl Printer {
             Kind::Int(k) => "lit " + k.show(),
             Kind::Float(x) => "lit " + float_text(x),
             Kind::Bool(v) => "lit " + v.show(),
+            Kind::Str(s) => "lit " + quoted(s),
             Kind::Unit => "make tuple",
             Kind::Local(l) => "local " + self.local(l),
             Kind::Bin(op, a, b) => {
@@ -133,6 +131,14 @@ impl Printer {
             Kind::Call(f, args) => {
                 below = args;
                 "call " + self.names[f]
+            },
+            Kind::Len(x) => {
+                below = [x];
+                "call .len"
+            },
+            Kind::Show(x) => {
+                below = [x];
+                "call .show"
             },
             Kind::Range(a, b, inclusive) => {
                 below = [a, b];
@@ -227,4 +233,35 @@ fn float_text(float x) -> string {
     } else {
         s + ".0"
     };
+}
+
+/// A string as the source could write it.
+fn quoted(string s) -> string {
+    let out = "\"";
+    let from = 0;
+    let i = 0;
+    while i < s.len() {
+        let b = s[i];
+        let code = if b == 34 as byte {
+            "\\\""
+        } else if b == 92 as byte {
+            "\\\\"
+        } else if b == 10 as byte {
+            "\\n"
+        } else if b == 13 as byte {
+            "\\r"
+        } else if b == 9 as byte {
+            "\\t"
+        } else if b == 0 as byte {
+            "\\0"
+        } else {
+            ""
+        };
+        if code != "" {
+            out = out + s.slice(from, i).unwrap_or("") + code;
+            from = i + 1;
+        }
+        i += 1;
+    }
+    return out + s.slice(from, s.len()).unwrap_or("") + "\"";
 }

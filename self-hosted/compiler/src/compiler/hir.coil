@@ -30,6 +30,7 @@ enum Kind {
     Int(int),
     Float(float),
     Bool(bool),
+    Str(string),
     Unit,
     Local(int),
     Bin(Bin, int, int),
@@ -40,6 +41,10 @@ enum Kind {
     Cast(int),
     /// A function of the program and its arguments.
     Call(int, Vec<int>),
+    /// The length of a string.
+    Len(int),
+    /// The text of a number, a bool or a string.
+    Show(int),
     Range(int, int, bool),
     /// Statements, then the value.
     Block(Vec<int>, Option<int>),
@@ -101,6 +106,7 @@ enum Bin {
     FloatDiv,
     FloatRem,
     FloatPow,
+    StrConcat,
     Shl,
     Shr,
     BitAnd,
@@ -134,6 +140,7 @@ fn bin_text(Bin op) -> string {
         Bin::FloatDiv => "FloatDiv",
         Bin::FloatRem => "FloatRem",
         Bin::FloatPow => "FloatPow",
+        Bin::StrConcat => "StrConcat",
         Bin::Shl => "Shl",
         Bin::Shr => "Shr",
         Bin::BitAnd => "BitAnd",

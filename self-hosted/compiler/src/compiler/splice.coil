@@ -1,13 +1,16 @@
 // Puts compiled functions in the place of the ones another compiler made of
 // the same source: how a compiler that takes only some functions runs them.
 use collections::map::HashMap;
-use compiler::compile::Compiled;
+use compiler::compile::Program;
+use compiler::lower::RUNTIME;
 use mir::func::Body;
 use mir::func::Func;
 use mir::func::Loc;
 use mir::func::Section;
 use mir::inst::Inst;
 use mir::inst::Op;
+use mir::inst::Ty;
+use mir::inst::word_class;
 use mir::verify::verify;
 
 class Spliced {
@@ -18,53 +21,105 @@ class Spliced {
     pub refused: Vec<string>,
 }
 
-/// `section` with each of `functions` that it has by name replaced. Where that
-/// one takes its enums as objects, the `$words` form beside it is the one like
-/// ours. A function that calls one that is not there stays.
-fn splice(Vec<Compiled> functions, Section section) -> Spliced {
+/// `section` with the functions of `program` in the place of those it has by
+/// name. Where that one takes its enums as objects, the `$words` form beside it
+/// is the one like ours; a function that has no form like ours is put beside
+/// it, for our other functions. One that calls a function that is not there is
+/// left out. `strings` is how many literals the archive has: ours come after.
+fn splice(Program program, Section section, int strings) -> Spliced {
     let place: HashMap<string, int> = HashMap::new();
+    let next = 0;
     let i = 0;
     while i < section.bodies.len() {
         place.insert(section.bodies[i].name, i);
+        let entry = section.bodies[i].entry.unwrap_or(-1);
+        if entry >= next {
+            next = entry + 1;
+        }
         i += 1;
     }
-    // Where each function's own form is.
+    let refused: Vec<string> = [];
     let own: Vec<int> = [];
+    let taken: Vec<bool> = [];
     let labels: Vec<int> = [];
-    for f in functions {
+    for f in program.functions {
         let at = place.get(f.name).unwrap_or(-1);
+        let good = false;
+        let label = -1;
         if let Result::Ok(code) = f.code {
+            // A function the archive does not have is one nothing calls.
+            good = at >= 0;
             if at >= 0 && !same_form(section.bodies[at].func, code.mir) {
                 at = place.get(f.name + "$words").unwrap_or(-1);
                 if at >= 0 && !same_form(section.bodies[at].func, code.mir) {
                     at = -1;
                 }
             }
+            if let Result::Err(why) = verify(code.mir) {
+                refused.push(f.name + ": " + why);
+                good = false;
+            }
+        }
+        if at >= 0 {
+            label = section.bodies[at].entry.unwrap_or(-1);
+        } else if good {
+            label = next;
+            next += 1;
         }
         own.push(at);
+        taken.push(good);
+        labels.push(label);
+    }
+    let count = program.functions.len();
+    for name in RUNTIME {
         labels
             .push(
-                if at < 0 {
-                    -1
-                } else {
-                    section.bodies[at].entry.unwrap_or(-1)
+                match place.get(name) {
+                    Option::Some(at) => section.bodies[at].entry.unwrap_or(-1),
+                    Option::None => -1,
                 },
             );
     }
-    let n = 0;
-    let names: Vec<string> = [];
-    let refused: Vec<string> = [];
-    for f in functions {
-        if let Result::Ok(code) = f.code {
-            let b = own[n];
-            if b >= 0 {
-                let mir = code.mir;
-                if let Result::Err(why) = verify(mir) {
-                    refused.push(f.name + ": " + why);
-                } else if let Option::Some(linked) = link(mir, labels, file_of(section.bodies[b])) {
-                    section.bodies[b].func = linked;
-                    names.push(f.name);
+    // Leaving out one that has no other form leaves out those that call it.
+    let again = true;
+    while again {
+        again = false;
+        let n = 0;
+        for f in program.functions {
+            if let Result::Ok(code) = f.code {
+                if taken[n] && !callable(code.mir, labels) {
+                    taken[n] = false;
+                    if own[n] < 0 {
+                        labels[n] = -1;
+                        again = true;
+                    }
                 }
+            }
+            n += 1;
+        }
+    }
+    let names: Vec<string> = [];
+    let n = 0;
+    while n < count {
+        let f = program.functions[n];
+        if taken[n] {
+            if let Result::Ok(code) = f.code {
+                let like = if own[n] < 0 {
+                    place.get(f.name).unwrap_or(0)
+                } else {
+                    own[n]
+                };
+                let func = linked(code.mir, labels, file_of(section.bodies[like]), strings);
+                if own[n] < 0 {
+                    section
+                        .bodies
+                        .push(
+                            new Body(f.name + "$coil", Option::None, Option::Some(labels[n]), func),
+                        );
+                } else {
+                    section.bodies[own[n]].func = func;
+                }
+                names.push(f.name);
             }
         }
         n += 1;
@@ -74,12 +129,12 @@ fn splice(Vec<Compiled> functions, Section section) -> Spliced {
 
 /// Whether a call of one can call the other.
 fn same_form(Func a, Func b) -> bool {
-    if a.params.len() != b.params.len() || a.ret_hi != b.ret_hi || a.ret != b.ret {
+    if a.params.len() != b.params.len() || !same(a.ret, b.ret) || !same(a.ret_hi, b.ret_hi) {
         return false;
     }
     let i = 0;
     while i < a.params.len() {
-        if a.ty(a.params[i]) != b.ty(b.params[i]) {
+        if word_class(a.ty(a.params[i])) != word_class(b.ty(b.params[i])) {
             return false;
         }
         i += 1;
@@ -97,21 +152,54 @@ fn file_of(Body b) -> int {
     return 0;
 }
 
-/// `f` with its calls pointed at `labels`; none when one is missing.
-fn link(Func f, Vec<int> labels, int file) -> Option<Func> {
+fn same(Option<Ty> a, Option<Ty> b) -> bool {
+    return match a {
+        Option::Some(x) => match b {
+            Option::Some(y) => word_class(x) == word_class(y),
+            Option::None => false,
+        },
+        Option::None => b.is_none(),
+    };
+}
+
+/// Whether all that `f` calls has a label.
+fn callable(Func f, Vec<int> labels) -> bool {
+    for b in f.blocks {
+        for x in b.insts {
+            if let Op::Call {
+                hi: _,
+                more: _,
+                target,
+                args: _,
+            } = x.op {
+                if labels[target] < 0 {
+                    return false;
+                }
+            }
+        }
+    }
+    for t in f.tail_targets {
+        if labels[t] < 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// `f` with its calls pointed at `labels` and its literals `strings` further.
+fn linked(Func f, Vec<int> labels, int file, int strings) -> Func {
     let b = 0;
     while b < f.blocks.len() {
         let i = 0;
         while i < f.blocks[b].insts.len() {
             let x = f.blocks[b].insts[i];
             if let Op::Call { hi, more, target, args } = x.op {
-                if labels[target] < 0 {
-                    return Option::None;
-                }
                 f.blocks[b].insts[i] = new Inst(
                     x.dest,
                     Op::Call { hi: hi, more: more, target: labels[target], args: args },
                 );
+            } else if let Op::String { index } = x.op {
+                f.blocks[b].insts[i] = new Inst(x.dest, Op::String { index: index + strings });
             }
             i += 1;
         }
@@ -127,5 +215,5 @@ fn link(Func f, Vec<int> labels, int file) -> Option<Func> {
         f.value_locs[v].loc.file = file;
         v += 1;
     }
-    return Option::Some(f);
+    return f;
 }

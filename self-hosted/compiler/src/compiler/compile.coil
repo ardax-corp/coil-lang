@@ -1,4 +1,5 @@
 // The whole way: source text to MIR.
+use collections::map::HashMap;
 use compiler::build::build;
 use compiler::check::check;
 use compiler::hir::Body;
@@ -9,11 +10,14 @@ use mir::text::func_text;
 use syntax::diagnostic::Diagnostic;
 use syntax::diagnostic::Severity;
 use syntax::parser::parse;
+use syntax::text::unescape;
 use text::Joined;
 use compiler::hir::Kind;
 
 class Program {
     pub functions: Vec<Compiled>,
+    /// The string literals. `Op::String` names one by its place here.
+    pub strings: Vec<string>,
     /// The kinds of the declarations that were left out.
     pub skipped: Vec<string>,
     pub diagnostics: Vec<Diagnostic>,
@@ -64,7 +68,7 @@ class Code {
 fn compile(string source, int file) -> Program {
     let parsed = parse(source);
     if has_error(parsed.diagnostics) {
-        return new Program(Vec::new(), Vec::new(), parsed.diagnostics);
+        return new Program(Vec::new(), Vec::new(), Vec::new(), parsed.diagnostics);
     }
     let checked = check(parsed.tree, parsed.next_id);
     let found = parsed.diagnostics;
@@ -72,7 +76,7 @@ fn compile(string source, int file) -> Program {
         found.push(d);
     }
     if has_error(found) {
-        return new Program(Vec::new(), checked.skipped, found);
+        return new Program(Vec::new(), Vec::new(), checked.skipped, found);
     }
     let names: Vec<string> = [];
     let labels: Vec<int> = [];
@@ -94,6 +98,18 @@ fn compile(string source, int file) -> Program {
         i += 1;
     }
     let cycle = cycles(bodies);
+    let strings: Vec<string> = [];
+    let string_at: HashMap<string, int> = HashMap::new();
+    for b in bodies {
+        for node in b.map(fn (Body x) => x.exprs).unwrap_or(Vec::new()) {
+            if let Kind::Str(s) = node.kind {
+                if !string_at.contains(s) {
+                    string_at.insert(s, strings.len());
+                    strings.push(unescape(s));
+                }
+            }
+        }
+    }
     let out: Vec<Compiled> = [];
     i = 0;
     while i < names.len() {
@@ -101,14 +117,16 @@ fn compile(string source, int file) -> Program {
             new Compiled(
                 names[i],
                 match bodies[i] {
-                    Option::Some(b) => Result::Ok(new Code(b, lower(b, i, labels, cycle, file))),
+                    Option::Some(b) => Result::Ok(
+                        new Code(b, lower(b, i, labels, cycle, file, string_at)),
+                    ),
                     Option::None => Result::Err(checked.refusals[i].unwrap_or("")),
                 },
             ),
         );
         i += 1;
     }
-    return new Program(out, checked.skipped, found);
+    return new Program(out, strings, checked.skipped, found);
 }
 
 fn has_error(Vec<Diagnostic> list) -> bool {

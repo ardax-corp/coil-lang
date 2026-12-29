@@ -1,6 +1,9 @@
 // What compiled functions compute, by walking their MIR.
-use compiler::compile::{Program, compile};
+use compiler::compile::Program;
+use compiler::compile::compile;
+use compiler::lower::RUNTIME;
 use mir::func::Func;
+use mir::host::host_name;
 use mir::inst::BinOp;
 use mir::inst::CastKind;
 use mir::inst::CmpOp;
@@ -12,8 +15,63 @@ use mir::inst::UnaryOp;
 use mir::verify::verify;
 use tests::assert;
 
+fn need(bool ok, string why) {
+    if !ok {
+        panic why;
+    }
+}
+
+/// The strings a program has made, each with its count. A word that names one is
+/// twice its place from 1, so that its low bit is free.
+class Heap {
+    pub texts: Vec<string>,
+    pub counts: Vec<int>,
+}
+
+/// The count of a literal, which nothing lets go of.
+const FOREVER: int = -1;
+
+impl Heap {
+    pub fn add(string s, int count) -> int {
+        self.texts.push(s);
+        self.counts.push(count);
+        return self.texts.len() * 2;
+    }
+
+    pub fn get(int word) -> string {
+        let i = word / 2 - 1;
+        need(self.counts[i] != 0, "a string that is gone");
+        return self.texts[i];
+    }
+
+    pub fn count(int word, int by) {
+        let i = (word & ~1) / 2 - 1;
+        if i < 0 || self.counts[i] == FOREVER {
+            return;
+        }
+        need(self.counts[i] + by >= 0, "a string let go twice");
+        self.counts[i] = self.counts[i] + by;
+    }
+}
+
 /// The result of the function `name` of `source` on `args`.
 fn run(string source, string name, Vec<int> args) -> int {
+    return result(source, name, args, new Heap(Vec::new(), Vec::new()));
+}
+
+/// The string `name` makes of `args`, once every other one is let go.
+fn text(string source, string name, Vec<int> args) -> string {
+    let heap = new Heap(Vec::new(), Vec::new());
+    let word = result(source, name, args, heap);
+    let out = heap.get(word);
+    heap.count(word, -1);
+    for c in heap.counts {
+        need(c == 0 || c == FOREVER, "a string is left");
+    }
+    return out;
+}
+
+fn result(string source, string name, Vec<int> args, Heap heap) -> int {
     let program = compile(source, 0);
     for d in program.diagnostics {
         panic d.message;
@@ -36,12 +94,22 @@ fn run(string source, string name, Vec<int> args) -> int {
     while program.functions[i].name != name {
         i += 1;
     }
-    return call(program, i, args)[0];
+    return call(program, i, args, heap)[0];
 }
 
 /// The words of the result. Floats are not walked: a bool is 0 or 1, all else
 /// an int.
-fn call(Program program, int at, Vec<int> args) -> Vec<int> {
+fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
+    if at >= program.functions.len() {
+        let which = RUNTIME[at - program.functions.len()];
+        let shown = if which == "Show__bool__show" {
+            (args[0] == 1).show()
+        } else {
+            need(which == "Show__int__show", "a type the test does not know");
+            args[0].show()
+        };
+        return [heap.add(shown, 1), 0];
+    }
     let f = match program.functions[at].code {
         Result::Ok(c) => c.mir,
         Result::Err(why) => panic why,
@@ -88,12 +156,38 @@ fn call(Program program, int at, Vec<int> args) -> Vec<int> {
                     target,
                     args: list,
                 } => {
-                    let words = call(program, target, read(v, list));
+                    let words = call(program, target, read(v, list), heap);
                     if let Option::Some(h) = hi {
                         v[h] = words[1];
                     }
                     words[0]
                 },
+                Op::String { index } => heap.add(program.strings[index], FOREVER),
+                Op::ArrayLen { array } => heap.get(v[array]).len(),
+                Op::StrEq {
+                    lhs,
+                    rhs,
+                    ne,
+                    strings: _,
+                } => ((heap.get(v[lhs]) == heap.get(v[rhs])) != ne) as int,
+                Op::HostInvoke {
+                    hi: _,
+                    id,
+                    layout: _,
+                    args: list,
+                } => host(host_name(id), read(v, list), heap),
+                Op::Select {
+                    ty: _,
+                    cond,
+                    yes,
+                    no,
+                } => if v[cond] == 1 {
+                    v[yes]
+                } else {
+                    v[no]
+                },
+                Op::RcInc { src, guard } => counted(heap, v[src], word_of(v, guard), 1),
+                Op::RcDec { src, guard } => counted(heap, v[src], word_of(v, guard), -1),
                 default => panic "an operation the test does not know",
             };
         }
@@ -117,6 +211,36 @@ fn call(Program program, int at, Vec<int> args) -> Vec<int> {
             },
         }
     }
+}
+
+fn word_of(Vec<int> v, Option<int> x) -> Option<int> {
+    return match x {
+        Option::Some(i) => Option::Some(v[i]),
+        Option::None => Option::None,
+    };
+}
+
+fn counted(Heap heap, int word, Option<int> guard, int by) -> int {
+    if guard != Option::Some(0) {
+        heap.count(word, by);
+    }
+    return 0;
+}
+
+fn host(string name, Vec<int> args, Heap heap) -> int {
+    let a = heap.get(args[0]);
+    let b = heap.get(args[1]);
+    if name == "string_concat" {
+        return heap.add(a + b, 0);
+    }
+    need(name == "string_compare", "something the test does not know");
+    return if a == b {
+        0
+    } else if a < b {
+        -1
+    } else {
+        1
+    };
 }
 
 fn read(Vec<int> v, Vec<int> list) -> Vec<int> {
@@ -291,4 +415,67 @@ fn s(int n) -> int { if let Err(e) = sure(n) { return e; } return 1; }";
     assert!(run(source, "d", [9, 0]) == -9);
     assert!(run(source, "s", [0]) == -5);
     assert!(run(source, "s", [1]) == 1);
+}
+
+test("strings are joined, compared and let go") {
+    let source = "
+fn rep(string s, int n) -> string { let out = \"\"; for i in 0..n { out = out + s; } return out; }
+fn pick(bool c, string a, string b) -> string { return if c { a } else { b }; }
+fn f(int n) -> string {
+    let a = \"a\" + n.show();
+    if n == 0 { return a; }
+    let b = a;
+    b += \"b\";
+    if n == 1 { return \"one\"; }
+    if b == \"a2b\" { return pick(n > 1, b, a); }
+    rep(a, 2);
+    return rep(b, n) + pick(a < b, a, b) + rep(b, 2).len().show();
+}";
+    assert!(text(source, "f", [0]) == "a0");
+    assert!(text(source, "f", [1]) == "one");
+    assert!(text(source, "f", [2]) == "a2b");
+    assert!(text(source, "f", [3]) == "a3ba3ba3ba36");
+}
+
+test("an enum counts its strings only in the cases that have one") {
+    let source = "
+enum Mix { Num(int), Text(string), Empty }
+fn mix(int n) -> Mix { return match n % 3 { 0 => Mix::Num(n), 1 => Mix::Text(\"t\" + n.show()), default => Mix::Empty }; }
+fn show(Mix m) -> string { return match m { Mix::Num(n) => n.show(), Mix::Text(s) => s, Mix::Empty => \"-\" }; }
+fn f(int n) -> string {
+    let out = \"\";
+    let last = Mix::Empty;
+    for i in 0..n {
+        out = out + show(last);
+        let m = mix(i);
+        last = if i == 3 { Mix::Text(out) } else { m };
+    }
+    return out + show(last);
+}";
+    assert!(text(source, "f", [1]) == "-0");
+    assert!(text(source, "f", [6]) == "-0t1--0t1-t4-");
+}
+
+test("an Option and a Result of strings are one word") {
+    let source = "
+fn opt(int n) -> Option<string> { return if n > 2 { Some(n.show()) } else if n == 1 { Some(\"one\") } else { None }; }
+fn res(int n) -> Result<string, string> { if n == 0 { return Err(\"e\" + n.show()); } return \"v\" + n.show(); }
+fn two(int n) -> Result<string, string> { let a = res(n)?; let b = res(n - 1)?; return a + b; }
+fn unit(int n) -> Result<(), string> { two(n)?; }
+fn f(int n) -> string {
+    let a = opt(n) ?? \"none\";
+    let b = match two(n) { Ok(s) => s, Err(e) => e + \"!\" };
+    let c = match unit(n) { Ok(_) => \"fine\", Err(e) => e };
+    return a + b + c;
+}";
+    assert!(text(source, "f", [0]) == "nonee0!e0");
+    assert!(text(source, "f", [1]) == "onee0!e0");
+    assert!(text(source, "f", [3]) == "3v3v2fine");
+}
+
+test("escapes in literals, and a literal of one byte beside a byte") {
+    let source = "
+fn is_tab(byte b) -> bool { return b == \"\\t\"; }
+fn f(int n) -> string { return \"\\t\\x41\\u{e9}\" + is_tab(n as byte).show(); }";
+    assert!(text(source, "f", [8]) == "\tA\u{e9}false");
 }

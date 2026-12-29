@@ -5,6 +5,7 @@ enum Ty {
     Float,
     Bool,
     Byte,
+    String,
     Unit,
     /// The type of an expression that never has a value: a `return`.
     Never,
@@ -31,6 +32,7 @@ fn ty_text(Ty t) -> string {
         Ty::Float => "float",
         Ty::Bool => "bool",
         Ty::Byte => "byte",
+        Ty::String => "string",
         Ty::Unit => "unit",
         Ty::Never => "never",
         Ty::Range(e) => "Range<" + ty_text(e) + ">",
@@ -108,16 +110,45 @@ fn numbers(Ty t, Vec<EnumDef> enums) -> Option<Vec<int>> {
     };
 }
 
+/// How one word is an `Option` or a `Result` of objects.
+enum Niche {
+    No,
+    /// The payload of tag 1, or 0 for tag 0, which has none.
+    One,
+    /// The payload of either tag, the low bit set for tag 1.
+    Both,
+}
+
+fn niche(Ty t) -> Niche {
+    return match t {
+        Ty::Option(e) => if e == Ty::String {
+            Niche::One
+        } else {
+            Niche::No
+        },
+        Ty::Result(e, f) => if f != Ty::String {
+            Niche::No
+        } else if e == Ty::Unit {
+            Niche::One
+        } else if e == Ty::String {
+            Niche::Both
+        } else {
+            Niche::No
+        },
+        default => Niche::No,
+    };
+}
+
 /// Whether a value is a payload word and a tag: an enum whose cases hold no
-/// more than one number each, and one of them does.
+/// more than one number or string each, and one of them does.
 fn is_pair(Ty t, Vec<EnumDef> enums) -> bool {
-    if numbers(t, enums).is_some() {
+    if numbers(t, enums).is_some() || niche(t) != Niche::No {
         return false;
     }
     let found = false;
     for c in cases(t, enums).unwrap_or(Vec::new()) {
         for p in c.payload {
-            if c.payload.len() > 1 || !(p == Ty::Unit || is_number(p, enums)) {
+            if c.payload.len() > 1 || !(p == Ty::Unit || p == Ty::String || is_number(p, enums)) {
                 return false;
             }
             found = found || p != Ty::Unit;
@@ -137,7 +168,9 @@ fn is_number(Ty t, Vec<EnumDef> enums) -> bool {
 
 /// Whether the compiler has a form for values of the type.
 fn has_form(Ty t, Vec<EnumDef> enums) -> bool {
-    return !is_enum(t) || !is_open(t) && (numbers(t, enums).is_some() || is_pair(t, enums));
+    return !is_enum(t) ||
+           !is_open(t) &&
+           (numbers(t, enums).is_some() || niche(t) != Niche::No || is_pair(t, enums));
 }
 
 /// What each type variable stands for.
