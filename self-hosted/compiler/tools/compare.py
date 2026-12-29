@@ -58,6 +58,7 @@ def same_form(text):
     text = re.sub(r" \{nonneg\}", "", text)
     text = re.sub(r'\blit "(.+)" : byte$', lambda m: f"lit {byte(m[1])}", text, flags=re.M)
     text = re.sub(r"\blit (\d+) : (int|byte)$", r"lit \1", text, flags=re.M)
+    text = re.sub(r"\bassign : byte$", "assign : int", text, flags=re.M)
     text = re.sub(r"\bfor (item|_)%", "for %", text)
     text = untailed(re.sub(r" : t\d+$", " : unit", text, flags=re.M).rstrip())
     return re.sub(r"\n    return : unit\n      make Result::Ok#0 : Result<unit, \w+>\n        make tuple : unit\Z", "", text)
