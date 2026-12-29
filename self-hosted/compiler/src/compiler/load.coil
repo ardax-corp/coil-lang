@@ -1,19 +1,25 @@
 // The modules of a program: its file and every file those name with `use`.
 use collections::map::HashMap;
+use compiler::builtin::PRELUDE_TRAITS;
 use compiler::builtin::declarations;
+use compiler::derive::Derived;
+use compiler::derive::derived;
 use syntax::ast::Expr;
 use syntax::ast::ExprKind;
 use syntax::ast::File;
 use syntax::ast::ItemKind;
 use syntax::diagnostic::Diagnostic;
 use syntax::parser::parse_at;
-use text::Joined;
+use text::{Joined, Searchable};
 use syntax::walk::{Node, children, roots};
 
 class Module {
     /// `a::b`, and `""` for the program's file.
     pub path: string,
     pub source: string,
+    /// The source, then what `derive` wrote.
+    pub whole: string,
+    pub derived: Vec<Derived>,
     pub tree: File,
     pub imports: Vec<Import>,
     pub diagnostics: Vec<Diagnostic>,
@@ -148,6 +154,9 @@ fn load(string source, string -> Option<string> find) -> Program {
         }
         i += 1;
     }
+    // `string::format` is known without a `use`.
+    l.module(["string"], find);
+    l.module(PRELUDE_TRAITS.split("::"), find);
     let state: Vec<int> = [];
     for m in l.modules {
         state.push(FRESH);
@@ -228,9 +237,33 @@ impl Loader {
     pub fn add(string path, string source, bool native) -> int {
         let parsed = parse_at(source, 0, self.next_id);
         self.next_id = parsed.next_id;
+        let whole = source + "\n";
+        let more = derived(parsed.tree.items, source, whole.len(), native);
+        if more.text != "" {
+            let behind = parse_at(more.text, whole.len(), self.next_id);
+            self.next_id = behind.next_id;
+            whole += more.text;
+            for item in behind.tree.items {
+                parsed.tree.items.push(item);
+            }
+            for d in behind.diagnostics {
+                parsed.diagnostics.push(d);
+            }
+        }
         self
             .modules
-            .push(new Module(path, source, parsed.tree, Vec::new(), parsed.diagnostics, native));
+            .push(
+                new Module(
+                    path,
+                    source,
+                    whole,
+                    more.parts,
+                    parsed.tree,
+                    Vec::new(),
+                    parsed.diagnostics,
+                    native,
+                ),
+            );
         self.known.insert(path, self.modules.len() - 1);
         return self.modules.len() - 1;
     }
@@ -259,21 +292,7 @@ impl Loader {
 fn written(Vec<Module> modules) -> HashMap<string, bool> {
     let out: HashMap<string, bool> = HashMap::new();
     for m in modules {
-        let work = roots(m.tree);
-        while work.len() > 0 {
-            let n = work[work.len() - 1];
-            work.pop();
-            if let Node::Expr(e) = n {
-                match e.kind {
-                    ExprKind::Assign(target, _, _) => base(target, out),
-                    ExprKind::Adjust(a) => base(a.target, out),
-                    default => (),
-                }
-            }
-            for c in children(n) {
-                work.push(c);
-            }
-        }
+        written_below(roots(m.tree), out);
         for i in m.imports {
             if out.contains(i.name) {
                 out.insert(i.item, true);
@@ -281,6 +300,24 @@ fn written(Vec<Module> modules) -> HashMap<string, bool> {
         }
     }
     return out;
+}
+
+/// The same for what is in `work`, put into `out`.
+fn written_below(Vec<Node> work, HashMap<string, bool> out) {
+    while work.len() > 0 {
+        let n = work[work.len() - 1];
+        work.pop();
+        if let Node::Expr(e) = n {
+            match e.kind {
+                ExprKind::Assign(target, _, _) => base(target, out),
+                ExprKind::Adjust(a) => base(a.target, out),
+                default => (),
+            }
+        }
+        for c in children(n) {
+            work.push(c);
+        }
+    }
 }
 
 fn base(Expr e, HashMap<string, bool> out) {

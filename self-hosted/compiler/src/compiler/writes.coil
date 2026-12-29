@@ -209,6 +209,11 @@ impl Effects {
                     out = self.of(f, body, x);
                 }
             },
+            Kind::Part(x, _, _) => {
+                if has_changing(body.exprs[at].ty, body.enums) {
+                    out = self.of(f, body, x);
+                }
+            },
             Kind::Assign(_, value, _) => {
                 out = self.of(f, body, value);
             },

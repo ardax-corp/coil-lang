@@ -5,6 +5,7 @@ use compiler::check::global;
 use compiler::constant::Known;
 use compiler::check::gives_value;
 use compiler::check::literal;
+use compiler::check::short;
 use compiler::constant::peel;
 use compiler::check::Local;
 use compiler::check::LocalKind;
@@ -19,9 +20,11 @@ use compiler::hir::Un;
 use compiler::hir::VecFn;
 use compiler::hir::below;
 use compiler::hir::is_total;
+use compiler::hir::un_text;
 use compiler::hir::vec_method;
 use compiler::types::Ty;
 use compiler::types::cases;
+use compiler::types::is_enum;
 use compiler::types::is_tuple;
 use compiler::types::is_vec;
 use conv::parse_float;
@@ -37,11 +40,13 @@ use syntax::ast::FieldInit;
 use syntax::ast::IfExpr;
 use syntax::ast::ItemKind;
 use syntax::ast::MatchArm;
+use syntax::ast::Path;
 use syntax::ast::Pattern;
 use syntax::ast::PatternKind;
 use syntax::ast::Stmt;
 use syntax::ast::StmtKind;
 use syntax::ast::UnaryOp;
+use syntax::dump::binary;
 use syntax::text::unescape;
 use text::{Searchable, Text};
 
@@ -356,8 +361,7 @@ impl Builder {
                         Kind::Call(
                             self.checked.callee_of[e.id],
                             match peel(f).kind {
-                                ExprKind::Path(_) => self.checked.functions[self.checked.callee_of[e.id]]
-                                    .name,
+                                ExprKind::Path(p) => self.called(p, self.checked.callee_of[e.id]),
                                 default => spelled(f),
                             },
                             words,
@@ -368,7 +372,17 @@ impl Builder {
             },
             ExprKind::Field(x, _) => {
                 let v = self.expr(x);
-                self.add(ty, e.start, e.end, Kind::Field(v, self.checked.field_of[e.id]))
+                let i = self.checked.field_of[e.id];
+                self.add(
+                    ty,
+                    e.start,
+                    e.end,
+                    if is_enum(self.body.exprs[v].ty) {
+                        Kind::Part(v, self.checked.case_of[e.id], i)
+                    } else {
+                        Kind::Field(v, i)
+                    },
+                )
             },
             ExprKind::Index(x, i) => {
                 let v = self.expr(x);
@@ -421,6 +435,20 @@ impl Builder {
             },
             ExprKind::MacroCall(_, args) => self.assert_(e, args),
             default => panic "an expression the checker took",
+        };
+    }
+
+    /// How the tree names function `at` that is called as `p`.
+    fn called(Path p, int at) -> string {
+        let f = self.checked.functions[at];
+        if f.of_trait < 0 {
+            return f.name;
+        }
+        let owner = p.segments[p.segments.len() - 2].text;
+        return if owner == short(self.checked.traits.all[f.of_trait].name) {
+            p.leaf().text
+        } else {
+            owner + "::" + p.leaf().text
         };
     }
 
@@ -837,6 +865,10 @@ impl Builder {
             UnaryOp::BitNot => Un::BitNot,
             default => Un::Not,
         };
+        let at = self.checked.callee_of[e.id];
+        if at >= 0 {
+            return self.given(e, self.add(ty, e.start, e.end, Kind::Over(un_text(to), at, [v])));
+        }
         return self.wrapped(self.add(ty, e.start, e.end, Kind::Un(to, v)));
     }
 
@@ -852,6 +884,10 @@ impl Builder {
                 new Arm(Pat::Case(0, []), b),
             ];
             return self.add(ty, e.start, e.end, Kind::Match(a, arms));
+        }
+        let at = self.checked.callee_of[e.id];
+        if at >= 0 {
+            return self.given(e, self.add(ty, e.start, e.end, Kind::Over(binary(op), at, [a, b])));
         }
         let kind = match op {
             BinaryOp::And => Kind::And(a, b),

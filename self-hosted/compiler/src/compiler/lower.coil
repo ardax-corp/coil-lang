@@ -839,6 +839,13 @@ impl Lower {
                 Val::Boxed(of) => self.item(of, i, node.ty),
                 default => Val::Never,
             },
+            Kind::Part(x, tag, i) => match self.loose(x, false) {
+                Val::Never => Val::Never,
+                v => {
+                    let of = self.body.exprs[x].ty;
+                    self.inside(v, of, tag, -1)[i]
+                },
+            },
             Kind::Array(items) => self.array(node.ty, items),
             Kind::Vec(f, args) => self.vec(at, f, args, node.ty),
             Kind::Panic(x) => {
@@ -873,6 +880,7 @@ impl Lower {
             Kind::Show(x) => self.show(at, x),
             Kind::Global(_, v) => self.known(node.ty, v),
             Kind::Call(f, _, args) => self.call(at, f, args, returned),
+            Kind::Over(_, _, _) => panic "an operator that `mono` left",
             Kind::Range(_, _, _) => panic "a range outside a for",
             Kind::Block(stmts, tail) => {
                 for s in stmts {
@@ -1796,7 +1804,7 @@ impl Lower {
 
     fn bin(int at, Bin op, int a, int b) -> Val {
         let of = self.body.exprs[a].ty;
-        if is_tuple(of) || is_enum(of) && numbers(of, self.body.enums).is_none() {
+        if is_tuple(of) || can_change(of) || is_enum(of) && numbers(of, self.body.enums).is_none() {
             return self.enums(at, a, b, op == Bin::Ne);
         }
         let x = match self.operand(a) {
@@ -2152,6 +2160,12 @@ impl Lower {
         if self.known.natives[f] == "format" {
             return self.format(at, args);
         }
+        if self.known.natives[f] == "float_bits" {
+            return match self.operand(args[0]) {
+                Option::Some(v) => Val::Word(self.retyped(v, Ty::I64)),
+                Option::None => Val::Never,
+            };
+        }
         if returned && f == self.own && self.top >= 0 && self.passes_on(args) {
             return self.again(args);
         }
@@ -2373,6 +2387,7 @@ impl Lower {
             Kind::Bool(_) => true,
             Kind::Local(_) => true,
             Kind::Item(x, _) => self.eager(x),
+            Kind::Part(x, _, _) => self.eager(x),
             Kind::Global(_, _) => true,
             Kind::Bin(op, a, b) => match op {
                 Bin::IntDiv => self.safe_divisor(b) && self.eager(a),
@@ -2622,28 +2637,7 @@ impl Lower {
                     miss
                 };
                 let of = all[tag].payload;
-                let found = match v {
-                    Val::Many(items) => items,
-                    Val::Boxed(w) => if is_tuple(ty) {
-                        let items: Vec<Val> = [];
-                        for x in of {
-                            items.push(self.item(w, items.len(), x));
-                        }
-                        items
-                    } else {
-                        self.payloads(w, tag, all[tag], sure)
-                    },
-                    Val::Pair(w, t) => {
-                        self.unless(t, tag, sure);
-                        self.lone(w, of)
-                    },
-                    Val::Word(w) => if is_object(ty, self.body.enums) {
-                        self.payloads(w, tag, all[tag], sure)
-                    } else {
-                        self.in_niche(w, ty, tag, of, sure)
-                    },
-                    default => panic "a match on ()",
-                };
+                let found = self.inside(v, ty, tag, sure);
                 let i = 0;
                 for p in parts {
                     self.test(p, found[i], of[i], miss, names);
@@ -2651,6 +2645,34 @@ impl Lower {
                 }
             },
         }
+    }
+
+    /// What `v` holds where it is of case `tag`; the function goes on in `miss`
+    /// where it is of another, -1 where it cannot be.
+    fn inside(Val v, Type ty, int tag, int miss) -> Vec<Val> {
+        let c = cases(ty, self.body.enums).unwrap_or(Vec::new())[tag];
+        return match v {
+            Val::Many(items) => items,
+            Val::Boxed(w) => if is_tuple(ty) {
+                let items: Vec<Val> = [];
+                for x in c.payload {
+                    items.push(self.item(w, items.len(), x));
+                }
+                items
+            } else {
+                self.payloads(w, tag, c, miss)
+            },
+            Val::Pair(w, t) => {
+                self.unless(t, tag, miss);
+                self.lone(w, c.payload)
+            },
+            Val::Word(w) => if is_object(ty, self.body.enums) {
+                self.payloads(w, tag, c, miss)
+            } else {
+                self.in_niche(w, ty, tag, c.payload, miss)
+            },
+            default => panic "a match on ()",
+        };
     }
 
     /// Goes on where `v` is `n`, and in `miss` where it is not.

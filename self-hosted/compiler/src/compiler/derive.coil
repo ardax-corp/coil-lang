@@ -1,0 +1,575 @@
+// What `derive` writes for a class or an enum: the text of its impls, as the
+// language itself gives it, which is parsed like the rest of the module.
+use syntax::ast::AttrValue;
+use syntax::ast::Attribute;
+use syntax::ast::Class;
+use syntax::ast::Enum;
+use syntax::ast::Expr;
+use syntax::ast::ExprKind;
+use syntax::ast::Item;
+use syntax::ast::ItemKind;
+use syntax::ast::Type;
+use syntax::ast::TypeKind;
+use syntax::ast::TypeParam;
+use syntax::ast::Variant;
+use syntax::ast::VariantPayload;
+use syntax::diagnostic::Diagnostic;
+use text::{Joined, Text};
+
+/// The text written for one type, which stands at `at` in all of it.
+class Derived {
+    pub at: int,
+    pub end: int,
+    /// Where the type is.
+    pub from: int,
+    pub to: int,
+}
+
+class Written {
+    pub text: string,
+    pub parts: Vec<Derived>,
+}
+
+/// Those of `list` that are not in what `derive` wrote. If there are none, a
+/// type cannot derive what it is said to, which is told where the type is.
+fn in_file(Vec<Diagnostic> list, Vec<Derived> parts) -> Vec<Diagnostic> {
+    let own: Vec<Diagnostic> = [];
+    let moved: Vec<Diagnostic> = [];
+    for d in list {
+        let at = -1;
+        for i in 0..parts.len() {
+            if d.start >= parts[i].at && d.start < parts[i].end {
+                at = i;
+            }
+        }
+        if at < 0 {
+            own.push(d);
+            continue;
+        }
+        d.start = parts[at].from;
+        d.end = parts[at].to;
+        let known = false;
+        for x in moved {
+            known = known || x.start == d.start && x.message == d.message;
+        }
+        if !known {
+            moved.push(d);
+        }
+    }
+    return if own.len() > 0 {
+        own
+    } else {
+        moved
+    };
+}
+
+/// The impls for the types among `items`, whose text is `source`. `at` is where
+/// the first will stand. The enums of a `native` module, one of the compiler's
+/// own, are shown as the case alone.
+fn derived(Vec<Item> items, string source, int at, bool native) -> Written {
+    let out: Vec<string> = [];
+    let parts: Vec<Derived> = [];
+    let shown: Vec<string> = [];
+    for item in items {
+        if let ItemKind::Impl(x) = item.kind {
+            if let Option::Some(of) = x.of {
+                if of.leaf().text == "Show" {
+                    if let TypeKind::Named(path, _) = x.target.kind {
+                        shown.push(path.leaf().text);
+                    }
+                }
+            }
+        }
+    }
+    let combines = false;
+    for item in items {
+        if let Option::Some(t) = shape(item, source) {
+            let text = "";
+            let has_show = false;
+            for name in shown {
+                has_show = has_show || name == t.name;
+            }
+            for name in derives(item.attrs) {
+                has_show = has_show || name == "Show";
+                if name == "Hash" && !combines {
+                    combines = true;
+                    text += "use prelude::hash::combine as __coil_hash_combine;\n";
+                }
+                text += t.of(name);
+            }
+            if !has_show && t.params.len() == 0 {
+                text += if native && !t.is_class {
+                    t.show("")
+                } else {
+                    t.default_show()
+                };
+            }
+            if text != "" {
+                parts.push(new Derived(at, at + text.len(), item.start, item.end));
+                at += text.len();
+                out.push(text);
+            }
+        }
+    }
+    return new Written(out.join(""), parts);
+}
+
+fn shape(Item item, string source) -> Option<Shape> {
+    return match item.kind {
+        ItemKind::Class(c) => Option::Some(of_class(c, source)),
+        ItemKind::Enum(e) => Option::Some(of_enum(e, item.attrs, source)),
+        default => Option::None,
+    };
+}
+
+/// Whether `derive` knows the trait; another one is a macro of the program.
+fn can_derive(string name) -> bool {
+    let all = ["Show", "Eq", "Ord", "Hash", "Default", "Send", "Sensitive"];
+    for x in all {
+        if x == name {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn derives(Vec<Attribute> attrs) -> Vec<string> {
+    let out: Vec<string> = [];
+    for a in attrs {
+        if a.name.text == "derive" {
+            for x in a.args {
+                if let AttrValue::Name(n) = x.value {
+                    out.push(n);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// A class, or a case of an enum.
+class Part {
+    pub name: string,
+    pub fields: Vec<string>,
+    /// The types of the fields, as they are written.
+    pub types: Vec<string>,
+    /// Whether the fields have no names: `B(int)`.
+    pub tuple: bool,
+}
+
+class Shape {
+    pub name: string,
+    pub params: Vec<string>,
+    pub is_class: bool,
+    /// The cases, or the class itself.
+    pub parts: Vec<Part>,
+    /// The type of the values: `enum E { A = 1 }`.
+    pub value: string,
+}
+
+fn names(Vec<TypeParam> params) -> Vec<string> {
+    let out: Vec<string> = [];
+    for p in params {
+        out.push(p.name.text);
+    }
+    return out;
+}
+
+fn written(Type t, string source) -> string {
+    return source.slice(t.start, t.end).unwrap_or("");
+}
+
+fn of_class(Class c, string source) -> Shape {
+    let all = new Part(c.name.text, [], [], false);
+    for f in c.fields {
+        all.fields.push(f.name.text);
+        all.types.push(written(f.ty, source));
+    }
+    return new Shape(c.name.text, names(c.type_params), true, [all], "");
+}
+
+fn of_enum(Enum e, Vec<Attribute> attrs, string source) -> Shape {
+    let out = new Shape(e.name.text, names(e.type_params), false, [], "");
+    for v in e.variants {
+        let part = new Part(v.name.text, [], [], false);
+        match v.payload {
+            VariantPayload::Unit => {},
+            VariantPayload::Tuple(types) => {
+                part.tuple = true;
+                for t in types {
+                    part.fields.push("p" + part.fields.len().show());
+                    part.types.push(written(t, source));
+                }
+            },
+            VariantPayload::Record(fields) => {
+                for f in fields {
+                    part.fields.push(f.name.text);
+                    part.types.push(written(f.ty, source));
+                }
+            },
+        }
+        if out.value == "" {
+            out.value = value_type(v);
+        }
+        out.parts.push(part);
+    }
+    for a in attrs {
+        if a.name.text == "repr" && a.args.len() > 0 {
+            if let AttrValue::Name(n) = a.args[0].value {
+                out.value = n;
+            }
+        }
+    }
+    return out;
+}
+
+fn value_type(Variant v) -> string {
+    return match v.value {
+        Option::Some(x) => literal_type(x),
+        Option::None => "",
+    };
+}
+
+fn literal_type(Expr x) -> string {
+    return match x.kind {
+        ExprKind::Str(_) => "string",
+        ExprKind::Float(_) => "float",
+        ExprKind::Bool(_) => "bool",
+        ExprKind::Byte(_) => "byte",
+        ExprKind::Group(y) => literal_type(y),
+        ExprKind::Unary(_, y) => literal_type(y),
+        default => "int",
+    };
+}
+
+impl Shape {
+    pub fn of(string name) -> string {
+        return if name == "Show" {
+            self.show(self.name + "::")
+        } else if name == "Eq" {
+            self.eq()
+        } else if name == "Ord" {
+            self.order("Lt", "<", "<", "false") + self.order("Le", "<", "<=", "true") +
+            self.order("Gt", ">", ">", "false") + self.order("Ge", ">", ">=", "true") +
+            "impl Ord for " + self.head("Ord + Eq") + " {}\n"
+        } else if name == "Hash" {
+            self.hash()
+        } else if name == "Default" {
+            self.default_()
+        } else {
+            // `Send` and `Sensitive` have no functions.
+            ""
+        };
+    }
+
+    fn head(string bound) -> string {
+        let all: Vec<string> = [];
+        for p in self.params {
+            all.push(p + ": " + bound);
+        }
+        return self.name + if all.len() > 0 {
+            "<" + all.join(", ") + ">"
+        } else {
+            ""
+        };
+    }
+
+    /// The type with its type parameters.
+    fn whole() -> string {
+        return self.name + if self.params.len() > 0 {
+            "<" + self.params.join(", ") + ">"
+        } else {
+            ""
+        };
+    }
+
+    /// `bind` goes before the names of what a tuple case holds; nothing is bound
+    /// where it is "".
+    fn pattern(Part p, string bind) -> string {
+        let all: Vec<string> = [];
+        for f in p.fields {
+            all.push(
+                if !p.tuple {
+                    f + ": _"
+                } else if bind == "" {
+                    "_"
+                } else {
+                    bind + f
+                },
+            );
+        }
+        let name = self.name + "::" + p.name;
+        return if p.fields.len() == 0 {
+            name
+        } else if p.tuple {
+            name + "(" + all.join(", ") + ")"
+        } else {
+            name + " { " + all.join(", ") + " }"
+        };
+    }
+
+    /// Reads the fields of `p` from `x`, or what `pattern` bound.
+    fn read(Part p, string x, string bind) -> Vec<string> {
+        let out: Vec<string> = [];
+        for f in p.fields {
+            out.push(
+                if p.tuple {
+                    bind + f
+                } else {
+                    x + "." + f
+                },
+            );
+        }
+        return out;
+    }
+
+    /// `before` goes before the name of each case.
+    pub fn show(string before) -> string {
+        let x = "__show_" + self.name;
+        let body = "";
+        if self.value != "" {
+            body = self.as_value("__show_n_" + self.name, x) + "return __show_n_" + self.name +
+                   ".show();";
+        } else if self.is_class {
+            body = "return " + self.text(self.parts[0], self.name, x) + ";";
+        } else {
+            body = "return match " + x + " {\n";
+            for p in self.parts {
+                body += self.pattern(p, "s_") + " => " + self.text(p, before + p.name, x) + ",\n";
+            }
+            body += "};";
+        }
+        return self.method("Show", "Show", "show(" + self.whole() + " " + x + ") -> string", body);
+    }
+
+    fn text(Part p, string name, string x) -> string {
+        let all: Vec<string> = [];
+        for f in p.fields {
+            all.push(
+                if p.tuple {
+                    "%v"
+                } else {
+                    f + ": %v"
+                },
+            );
+        }
+        let text = if p.tuple {
+            name + "(" + all.join(", ") + ")"
+        } else if self.is_class || all.len() > 0 {
+            name + " { " + all.join(", ") + " }"
+        } else {
+            name
+        };
+        let args = "";
+        for v in self.read(p, x, "s_") {
+            args += ", " + v;
+        }
+        return "string::format(\"" + text + "\"" + args + ")";
+    }
+
+    /// What a type shows without a `derive` or an `impl`: its name.
+    pub fn default_show() -> string {
+        let x = "__show_" + self.name;
+        if self.value != "" {
+            return self.show(self.name + "::");
+        }
+        let body = "return \"" + self.name + "\";";
+        if !self.is_class {
+            if self.parts.len() == 0 {
+                return "";
+            }
+            body = "return match " + x + " {\n";
+            for p in self.parts {
+                body += self.pattern(p, "") + " => \"" + self.name + "::" + p.name + "\",\n";
+            }
+            body += "};";
+        }
+        return self.method("Show", "Show", "show(" + self.name + " " + x + ") -> string", body);
+    }
+
+    fn eq() -> string {
+        let a = "__eq_a_" + self.name;
+        let b = "__eq_b_" + self.name;
+        let body = "";
+        if self.value != "" {
+            body = self.values("__eq_", "==", a, b);
+        } else if self.is_class {
+            body = "return " + self.equal(self.parts[0], a, b) + ";";
+        } else {
+            body = "return match " + a + " {\n";
+            for p in self.parts {
+                body += self.pattern(p, "a_") + " => match " + b + " {\n" + self.pattern(p, "b_") +
+                        " => " + self.equal(p, a, b) + ",\ndefault => false,\n},\n";
+            }
+            body += "default => false,\n};";
+        }
+        let params = "(" + self.whole() + " " + a + ", " + self.whole() + " " + b + ") -> bool";
+        return "impl Eq for " + self.head("Eq") + " {\n    pub fn eq" + params + " {\n" + body +
+               "\n    }\n    pub fn ne" + params + " {\nreturn !(" + a + " == " + b + ");\n}\n}\n";
+    }
+
+    fn equal(Part p, string a, string b) -> string {
+        let out = "";
+        let rights = self.read(p, b, "b_");
+        let i = 0;
+        for l in self.read(p, a, "a_") {
+            let one = "(" + l + " == " + rights[i] + ")";
+            out = if i == 0 {
+                one
+            } else {
+                "(" + out + " && " + one + ")"
+            };
+            i += 1;
+        }
+        return if out == "" {
+            "true"
+        } else {
+            out
+        };
+    }
+
+    /// `of` compares field by field with `op`, then the places of the cases;
+    /// values with `sign`. `same` is the answer for two equal ones.
+    fn order(string of, string op, string sign, string same) -> string {
+        let method = of.to_lower();
+        let start = "__ord_" + method + "_";
+        let a = start + "a_" + self.name;
+        let b = start + "b_" + self.name;
+        let body = "";
+        if self.value != "" {
+            body = self.values(start, sign, a, b);
+        } else if self.is_class {
+            body = "return " + self.before(self.parts[0], op, same, a, b) + ";";
+        } else {
+            body = "return match " + a + " {\n";
+            let i = 0;
+            for p in self.parts {
+                body += self.pattern(p, "a_") + " => match " + b + " {\n";
+                let j = 0;
+                for q in self.parts {
+                    body += if j == i {
+                        self.pattern(q, "b_") + " => " + self.before(p, op, same, a, b)
+                    } else {
+                        self.pattern(q, "") + " => " + ((j > i) == (op == "<")).show()
+                    } + ",\n";
+                    j += 1;
+                }
+                body += "default => false,\n},\n";
+                i += 1;
+            }
+            body += "default => false,\n};";
+        }
+        return self.method(
+            of,
+            "Ord + Eq",
+            method + "(" + self.whole() + " " + a + ", " + self.whole() + " " + b + ") -> bool",
+            body,
+        );
+    }
+
+    /// `(a.x < b.x) || ((a.x == b.x) && …)`
+    fn before(Part p, string op, string same, string a, string b) -> string {
+        let left = self.read(p, a, "a_");
+        let right = self.read(p, b, "b_");
+        let out = same;
+        let i = left.len() - 1;
+        while i >= 0 {
+            out = "((" + left[i] + " " + op + " " + right[i] + ") || ((" + left[i] + " == " +
+                  right[i] + ") && " + out + "))";
+            i -= 1;
+        }
+        return out;
+    }
+
+    fn hash() -> string {
+        let x = "__hash_" + self.name;
+        let body = "";
+        if self.value != "" {
+            let n = "__hash_n_" + self.name;
+            body = self.as_value(n, x) + "return " + n + ".hash();";
+        } else if self.is_class {
+            body = "return " + self.combined("0", self.parts[0], x) + ";";
+        } else {
+            body = "return match " + x + " {\n";
+            let i = 0;
+            for p in self.parts {
+                body += self.pattern(p, "h_") + " => " + self.combined(i.show(), p, x) + ",\n";
+                i += 1;
+            }
+            body += "default => 0,\n};";
+        }
+        return self.method("Hash", "Hash", "hash(" + self.whole() + " " + x + ") -> int", body);
+    }
+
+    fn combined(string first, Part p, string x) -> string {
+        let out = first;
+        for v in self.read(p, x, "h_") {
+            out = if out == "0" {
+                v + ".hash()"
+            } else {
+                "__coil_hash_combine(" + out + ", " + v + ".hash())"
+            };
+        }
+        return out;
+    }
+
+    fn default_() -> string {
+        let value = "0";
+        if self.parts.len() > 0 {
+            let p = self.parts[0];
+            let all: Vec<string> = [];
+            let i = 0;
+            for t in p.types {
+                all.push(
+                    if p.tuple || self.is_class {
+                        ""
+                    } else {
+                        p.fields[i] + ": "
+                    } + empty(t),
+                );
+                i += 1;
+            }
+            value = if self.is_class {
+                "new " + self.name + "(" + all.join(", ") + ")"
+            } else if all.len() == 0 {
+                self.name + "::" + p.name
+            } else if p.tuple {
+                self.name + "::" + p.name + "(" + all.join(", ") + ")"
+            } else {
+                self.name + "::" + p.name + " { " + all.join(", ") + " }"
+            };
+        }
+        return "impl Default for " + self.head("Default") + " {\n    pub static fn default() -> " +
+               self.whole() + " {\nreturn " + value + ";\n}\n}\n";
+    }
+
+    fn method(string of, string bound, string head, string body) -> string {
+        return "impl " + of + " for " + self.head(bound) + " {\n    pub fn " + head + " {\n" + body +
+               "\n}\n}\n";
+    }
+
+    fn as_value(string name, string x) -> string {
+        return "let " + name + ": " + self.value + " = " + x + ";\n";
+    }
+
+    fn values(string start, string op, string a, string b) -> string {
+        let l = start + "al_" + self.name;
+        let r = start + "bl_" + self.name;
+        return self.as_value(l, a) + self.as_value(r, b) + "return " + l + " " + op + " " + r + ";";
+    }
+}
+
+/// The default value of a field of type `t`.
+fn empty(string t) -> string {
+    return if t == "int" || t == "byte" {
+        "0"
+    } else if t == "float" {
+        "0.0"
+    } else if t == "bool" {
+        "false"
+    } else if t == "string" {
+        "\"\""
+    } else {
+        t + "::default()"
+    };
+}

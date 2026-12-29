@@ -352,3 +352,47 @@ test("generic functions and classes") {
         "E0119 Type parameter `T` is used as `int`; a type parameter stands for any type",
     );
 }
+
+test("errors in what derive writes") {
+    let found = errors("class In { pub n: int, } #[derive(Ord, Eq)] class Out { pub a: In, }");
+    assert!(found.contains("E0102 cannot compare operands of type `In` with `<`"));
+    // Told once, though four functions have it.
+    assert!(found.split("`<`").len() == 2);
+}
+
+test("a derive that nothing has") {
+    assert!(
+        errors("#[derive(Eq, Clone)] class A { pub n: int, }") ==
+        "E0119 Cannot derive unknown or non-derivable trait `Clone`",
+    );
+    assert!(
+        errors("use other::Own; #[derive(Own)] class A { pub n: int, }").contains("derive") == false,
+    );
+}
+
+test("types that lack a trait") {
+    assert!(
+        errors("fn add<T: Num>(T a) -> T { return a; } fn f() -> string { return add(\"a\"); }") ==
+        "E0119 No instance for `Num<string>`",
+    );
+    assert!(
+        errors("#[derive(Ord)] class K { pub n: int, }") ==
+        "E0119 Instance of `Ord` for `K` requires superclass instance `Eq<K>`",
+    );
+    assert!(
+        errors(
+            "class W { pub n: int, } impl Into<W> for int { pub fn into(int n) -> W { return new W(n); } }",
+        ) == "E0119 Orphan instance `Into<int, W>` is not allowed in the entry file: neither the trait `Into` nor `int` is defined here",
+    );
+    assert!(
+        errors(
+            "#[derive(Eq)] class Box<T> { pub v: T, } fn f<T>(Box<T> a, Box<T> b) -> bool { return a != b; }",
+        ) == "E0119 `!=` on `Box<T>` needs `Eq` for `T`, and `T` has no `Eq` bound",
+    );
+}
+
+test("casts to what is no number") {
+    assert!(
+        errors("class C { pub n: int, } fn f(int n) { let c = n as C; }") == "E0102 cannot cast `int` to `C`: `C` is not a cast target (`int`, `float`, `byte`, `bool` or a byte array `[byte; N]`)",
+    );
+}

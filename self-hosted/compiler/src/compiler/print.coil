@@ -9,10 +9,12 @@ use compiler::hir::Node;
 use compiler::hir::Pat;
 use compiler::hir::Un;
 use compiler::hir::bin_text;
+use compiler::hir::un_text;
 use compiler::hir::vec_text;
 use compiler::types::Niche;
 use compiler::types::Ty;
 use compiler::types::as_params;
+use compiler::types::can_change;
 use compiler::types::cases;
 use compiler::types::enum_name;
 use compiler::types::element;
@@ -53,7 +55,11 @@ fn body_text(Body body) -> string {
         .lines
         .push(
             head + "(" + params.join(", ") + ") -> " + ty_text(body.returns) +
-            p.layout(body.returns),
+            p.layout(body.returns) + (if body.generic > 0 && !body.method {
+                " generic"
+            } else {
+                ""
+            }),
         );
     p.node(body.root, "  ");
     return p.lines.join("\n") + "\n";
@@ -160,7 +166,9 @@ impl Printer {
             Kind::Local(l) => "local " + self.local(l),
             Kind::Bin(op, a, b) => {
                 below = [a, b];
-                if is_enum(self.body.exprs[a].ty) || is_tuple(self.body.exprs[a].ty) {
+                if is_enum(self.body.exprs[a].ty) ||
+                   is_tuple(self.body.exprs[a].ty) ||
+                   can_change(self.body.exprs[a].ty) {
                     "bin overloaded `" + (if op == Bin::Eq {
                         "=="
                     } else {
@@ -180,11 +188,7 @@ impl Printer {
             },
             Kind::Un(op, x) => {
                 below = [x];
-                match op {
-                    Un::Neg => "un Neg",
-                    Un::BitNot => "un BitNot",
-                    Un::Not => "un Not",
-                }
+                "un " + un_text(op)
             },
             Kind::Cast(x) => {
                 below = [x];
@@ -194,6 +198,14 @@ impl Printer {
             Kind::Call(_, name, args) => {
                 below = args;
                 "call " + name
+            },
+            Kind::Over(sign, _, args) => {
+                below = args;
+                if args.len() == 1 {
+                    "un " + sign
+                } else {
+                    "bin overloaded `" + sign + "`"
+                }
             },
             Kind::Len(x) => {
                 below = [x];
@@ -230,7 +242,15 @@ impl Printer {
                 } else {
                     "let "
                 };
-                word + self.local(l) + ": " + ty_text(self.body.locals[l].ty)
+                let ty = self.body.locals[l].ty;
+                if let Option::Some(x) = init {
+                    let given = self.body.exprs[x].ty;
+                    if ty == Ty::Int && is_enum(given) {
+                        // An enum with numbers, which is one.
+                        ty = given;
+                    }
+                }
+                word + self.local(l) + ": " + ty_text(ty)
             },
             Kind::Apart(p, x) => {
                 below = [x];
@@ -286,6 +306,11 @@ impl Printer {
                     Ty::Class(c, _, _) => "field ." + self.body.classes[c].fields[i].name,
                     default => panic "a field of no object",
                 }
+            },
+            Kind::Part(x, tag, i) => {
+                below = [x];
+                let all = cases(self.body.exprs[x].ty, self.body.enums).unwrap_or(Vec::new());
+                "field ." + all[tag].fields[i]
             },
             Kind::New(args, _) => {
                 below = args;
