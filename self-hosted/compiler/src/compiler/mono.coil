@@ -310,6 +310,7 @@ impl Mono {
             0,
             true,
             [],
+            HashMap::new(),
         );
         let args: Vec<int> = [];
         for t in takes {
@@ -678,8 +679,21 @@ impl Mono {
         return match t {
             Ty::Class(i, _, _) => self.class_for(i, all),
             Ty::Enum(i, _, _) => self.enum_for(i, all),
+            Ty::Assoc(of, name, _) => self.named_by(of, name, all[0]),
             default => rebuilt(t, all),
         };
+    }
+
+    /// The type `name` of the instance of trait `of` for `t`.
+    fn named_by(int of, string name, Ty t) -> Ty {
+        if let Option::Some(found) = self.instance(of, [t]) {
+            let (at, own) = found;
+            if let Option::Some(ty) = self.traits.instances[at].types.get(name) {
+                return self.ty(ty, own);
+            }
+        }
+        self.missing = true;
+        return Ty::Unknown;
     }
 
     fn class_for(int i, Vec<Ty> args) -> Ty {
@@ -822,6 +836,7 @@ fn is_settled(Ty t) -> bool {
     return is_scalar(t) ||
            match t {
         Ty::Param(_, _) => false,
+        Ty::Assoc(_, _, _) => false,
         Ty::Class(_, _, args) => args.len() == 0,
         Ty::Enum(_, _, args) => args.len() == 0,
         default => {

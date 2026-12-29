@@ -446,3 +446,67 @@ test("function values") {
         ) == "E0107 Cannot pass a tuple element to `a function value`: it mutates its first argument; a tuple cannot be changed in place",
     );
 }
+
+test("a for over what has no iterator") {
+    let class = "class A { pub n: int, } ";
+    assert!(errors(class + "fn f(A a) { for x in a { } }") == "E0119 type `A` is not iterable");
+    assert!(
+        errors(
+            class + "impl IntoIterator for A { type Item = int; type IntoIter = A; pub fn into_iter(A a) -> A { return a; } } fn f(A a) { for x in a { } }",
+        ) == "E0119 type `A` is IntoIterator but its IntoIter is not Iterator",
+    );
+}
+
+test("the types of a trait") {
+    let source = "class A { pub n: int, } trait Collect<C> { type Elem; fn head(C xs) -> Elem {} } ";
+    assert!(
+        errors(source + "impl Collect for A { fn head(A a) -> int { return a.n; } }") ==
+        "E0119 Instance of `Collect` for `A` is missing associated type `Elem`",
+    );
+    assert!(
+        errors(
+            source + "impl Collect for A { type Elem = int; type Other = int; fn head(A a) -> int { return a.n; } }",
+        ) == "E0119 Unknown associated type `Other` in instance of `Collect`",
+    );
+    assert!(
+        errors(
+            source +
+            "impl Collect for A { type Elem = int; fn head(A a) -> string { return \"a\"; } }",
+        ) == "E0102 method `head` in instance of `Collect` has type `A -> string`, but the trait declares `A -> int`",
+    );
+    assert!(
+        errors(source + "fn f<C: Collect>(C xs) -> C::Other { return xs.head(); }") == "E0119 Cannot project associated type `Other` from `C` (no in-scope trait bound declares it)",
+    );
+    assert!(
+        errors(source + "fn f<C: Collect>(C xs) -> C::Elem { return 1; }") == "E0119 Associated type `C::Elem` is used as `int`; it stands for whatever type the instance picks",
+    );
+}
+
+test("the functions of an impl of a trait") {
+    let source = "class A { pub n: int, } trait Shape<T> { fn area(T t) -> int; fn name(T t) -> string; fn twice(T t) -> int { return t.area() * 2; } } ";
+    let area = "pub fn area(A a) -> int { return a.n; } ";
+    let name = "pub fn name(A a) -> string { return \"a\"; } ";
+    assert!(errors(source + "impl Shape for A { " + area + name + "}") == "");
+    assert!(
+        errors(source + "impl Shape for A { " + area + "}") ==
+        "E0119 Instance of `Shape` for `A` is missing method `name`",
+    );
+    assert!(
+        errors(source + "impl Shape for A { }") ==
+        "E0119 Instance of `Shape` for `A` is missing methods `area`, `name`",
+    );
+    assert!(
+        errors(source + "impl Shape for A { " + area + name + "fn edge(A a) -> int { return 1; } }") ==
+        "E0119 Unknown method `edge` in instance of `Shape`",
+    );
+    let whole = "impl Shape for A { " + area + name + "} ";
+    assert!(
+        errors(source + whole + whole) ==
+        "E0119 Overlapping instance `Shape<A>` conflicts with existing `Shape<A>`",
+    );
+}
+
+test("a main with parameters") {
+    assert!(errors("fn main(int x) { }") == "E0119 `main` takes no parameters");
+    assert!(errors("class A { } impl A { fn main(int x) { } } fn main() { }") == "");
+}

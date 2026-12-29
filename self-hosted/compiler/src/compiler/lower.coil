@@ -3149,8 +3149,15 @@ fn arith(Bin op) -> BinOp {
     };
 }
 
-/// The bits of a literal's value, which is not negative.
+/// The bits of `x`.
 fn float_bits(float x) -> int {
+    if x != x {
+        return 0x7ff8 << 48;
+    }
+    if x < 0.0 || x == 0.0 && 1.0 / x < 0.0 {
+        // The sign is the highest bit.
+        return float_bits(-x) | (1 << 63);
+    }
     if x == 0.0 {
         return 0;
     }

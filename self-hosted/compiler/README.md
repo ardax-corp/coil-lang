@@ -40,7 +40,7 @@ gets a path like `a/b`.
 
 Functions whose parameters, result and locals are `int`, `float`, `bool`,
 `byte`, `string`, `()`, a class, a `Vec`, a tuple, a function or an enum of those, made of `let`, `const`, assignments,
-arithmetic, joins, comparisons, `.len()` of a string, `.show()`, casts, calls of such functions, `if`, `while`, `for` over a range,
+arithmetic, joins, comparisons, `.len()` of a string, `.show()`, casts, calls of such functions, `if`, `while`, `for` over a range, a `Vec` and what has an iterator,
 `match`, `if let`, `while let`, `?`, `??`, `break`, `continue`, `return` and `panic`; and of `new`
 with its arguments in order or by name, fields read and written, and methods and static functions of a class or an enum.
 
@@ -53,8 +53,9 @@ compiler refuses.
 `compiler::builtin` holds the functions of `string`, `string::formatting`, `io`,
 `io::fs`, `io::tty`, `io::net::tcp`, `io::net::udp`, `clock`, `entropy`, `env`, `gc` and what the
 prelude has of numbers and hashes, but for those that are generic. Each has a number in
-`mir::host`, and calling it is one instruction. A `Stream` is a number that
-has no methods. `string::format` is taken apart here, as in the Rust
+`mir::host`, and calling it is one instruction. A `Stream` is a number;
+its methods are those of `io::Read`, `io::Write` and `io::Close`, which are Coil source here
+(`stream_io`). `string::format` is taken apart here, as in the Rust
 compiler: each piece is added to one buffer. `%v` takes any value that has a text: where the
 type is not a number, a bool or a string it is a call of `Show`.
 The modules `thread` and `prelude::task` are left out with the functions that use them.
@@ -135,6 +136,12 @@ The counts follow `docs/internals/memory.md`: a parameter is the caller's, a
 result is given away with a count, and the last use lets go. What a function owns
 while something in it may panic is also in a word of its frame (`homestore`), and its cleanup
 body lets go of those when a panic that is caught further out passes it.
+
+A type that an instance names (`type Item = T;`) is `Ty::Assoc` where only a call tells the instance, as in
+`C::Elem`. The checker puts a variable in its place in each call and fills it in once the type it hangs on is known;
+`mono` finds what is left. A `for` over a value with an iterator becomes a loop around a `match` of `next`; a local that is
+itself the iterator is the one that moves on. `Body.turns` keeps what was written, for the text of the tree. The element may
+also be taken apart, `for (k, v) in …`, which the Rust compiler refuses.
 
 A function value is an object of a function and what it holds, each with a count of its own. The
 call of one goes by the type alone, so every argument and the result is one word: a

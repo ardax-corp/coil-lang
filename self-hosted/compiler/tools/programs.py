@@ -82,6 +82,14 @@ impl Box<T> {
     pub fn both<U>(U y) -> Box<(T, U)> { return new Box((self.item, y), None, Vec::new(), self.n); }
     pub fn turn() { if self.all.len() > 1 { let x = self.all[0]; self.all[0] = self.item; self.item = x; } }
 }
+class Walk<T> { pub v: Vec<T>, pub at: int, }
+class Bag<T> { pub v: Vec<T>, }
+class Steps { pub a: A, pub left: int, }
+impl Iterator for Walk<T> { type Item = T; pub fn next(Walk<T> w) -> Option<T> { if w.at >= w.v.len() { return None; } w.at += 1; return Some(w.v[w.at - 1]); } }
+impl IntoIterator for Bag<T> { type Item = T; type IntoIter = Walk<T>; pub fn into_iter(Bag<T> b) -> Walk<T> { return new Walk(b.v, 0); } }
+impl Iterator for Steps { type Item = A; pub fn next(Steps s) -> Option<A> { if s.left <= 0 { return None; } s.left -= 1; s.a.bump(s.left); return Some(s.a); } }
+fn gather<I: Iterator>(I it) -> Vec<I::Item> { let out: Vec<I::Item> = Vec::new(); for x in it { out.push(x); } return out; }
+fn first_of<I: Iterator>(I it, I::Item or) -> I::Item { for x in it { return x; } return or; }
 fn id<T>(T x) -> T { return x; }
 fn flip<T, U>(T a, U b) -> (U, T) { return (b, a); }
 fn fill<T>(Vec<T> v, T x, int n) { while v.len() < n { v.push(x); } }
@@ -530,6 +538,17 @@ class Function:
             self.names[OF[kind]].append(z)
             body = self.block(0, self.r.randint(1, 3))
             self.names[OF[kind]].remove(z)
+            turns = self.r.random()
+            if turns < 0.2:
+                return [f"for {z} in new Bag({p}) {{", *body, "}"]
+            if turns < 0.4:
+                return [f"for {z} in new Walk({p}, {self.r.randint(0, 1)}) {{", *body, "}"]
+            if turns < 0.5:
+                return ["{", f"let w = new Walk({p}, 0);", f"for {z} in w {{", *body, "    break;", "}", f"acc = acc + gather(w).len().show() + w.at.show();", "}"]
+            if turns < 0.6 and p != "self.v":
+                return [f"{p} = gather(new Walk({p}, 0));"]
+            if turns < 0.7 and kind == "V":
+                return ["{", f"let w = new Steps({self.value_a()}, 3);", f"for {z} in w {{", *body, "}", "acc = acc + w.a.show() + first_of(w, w.a).show();", "}"]
             return [f"for {z} in {p} {{", *body, "}"]
         if what < 0.93 and deep:
             i = self.fresh("i")
@@ -649,6 +668,9 @@ def maps(r, i):
             lambda: f"for i in 0..{r.randint(3, 40)} {{ m.insert((i * 7 % 30).show(), new A(i, \"i\")); if i % 3 == 0 {{ m.remove((i % 9).show()); }} }}",
             lambda: f"for i in 0..{r.randint(3, 40)} {{ k.insert(i * {num()} % 11, i); }} k.remove({num()}); acc = acc + format(\"%v%v\", k.keys(), k.values());",
             lambda: f"if {num()} > 2 {{ {m()}.clear(); }}",
+            lambda: f"for z in {m()} {{ z.value.n += {num()}; acc = acc + z.key + z.value.show(); }}",
+            lambda: f"for z in {p()} {{ z.value.push({a()}); acc = acc + z.key.show() + z.value.len().show(); }}",
+            lambda: f"for z in s {{ if z.key < {c()} {{ continue; }} acc = acc + of(z.value); }}",
         ])()
     body = "\n    ".join(line() for _ in range(r.randint(8, 18)))
     return f"""fn m{i}(int x) -> string {{
