@@ -461,8 +461,10 @@ pub fn build(input: &Input) -> Result<Output, String> {
     let program = &all[..];
     // The C signatures the program calls with, each a function.
     let mut c_calls: Vec<(compiler::native_mir::MirExternSig, Call)> = Vec::new();
-    // Each C function's type, when every call of it has the same.
-    let mut c_types: HashMap<String, Option<FuncType>> = HashMap::new();
+    // The wasm types each C function is called with: two declarations of one
+    // may differ (#3776). Each has a table slot of its own.
+    let mut c_types: HashMap<String, Vec<FuncType>> = HashMap::new();
+    let mut extern_slots = HashMap::new();
     for sig in program.iter().flat_map(|b| &b.mir.blocks).flat_map(|b| &b.insts).filter_map(|i| if let MirInst::ExternCall { sig, .. } = i { Some(sig) } else { None }) {
         let key = emit::extern_key(sig);
         let k = match c_calls.iter().position(|(s, _)| *s == key) {
@@ -479,9 +481,13 @@ pub fn build(input: &Input) -> Result<Output, String> {
             },
         };
         let ty = c_calls[k].1.c_type()?.0;
-        let one = c_types.entry(sig.symbol.clone()).or_insert_with(|| Some(ty.clone()));
-        if one.as_ref() != Some(&ty) {
-            *one = None;
+        let types = c_types.entry(sig.symbol.clone()).or_default();
+        let slot = types.iter().position(|t| *t == ty).unwrap_or_else(|| {
+            types.push(ty);
+            types.len() - 1
+        });
+        if slot > 0 {
+            extern_slots.insert(compiler::native_mir::MirExternSig::clone(sig), slot as u32);
         }
     }
     let ffi = program.iter().flat_map(|b| &b.mir.blocks).flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::ExternCall { .. } | MirInst::Ffi { .. }));
@@ -497,6 +503,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
     // Globals: the shadow stack pointer and the stack budget.
     let mut env = emit::Env::new(helper_idx.clone(), emit::Globals { custom_strategy: input.custom_strategy, fold_mul, depth, sp, data_at: data_base });
     env.externs = c_calls.iter().enumerate().map(|(k, (sig, _))| (sig.clone(), first_call + k as u32)).collect();
+    env.extern_slots = extern_slots;
     env.threads = input.threads;
     let traces = input.memory.traces();
     env.traces = traces;
@@ -739,16 +746,20 @@ pub fn build(input: &Input) -> Result<Output, String> {
     for (stem, symbol) in input.c.iter().flat_map(|c| c.functions) {
         let m = c_module.as_ref().expect("its module");
         let (index, actual) = m.func(symbol).map_err(|_| format!("the C function `{symbol}` of `{stem}` is not in the linked module (is it in the library `--link-static` names?)"))?;
-        let f = match c_types.get(symbol.as_str()) {
-            Some(Some(d)) if d != actual => {
-                let body = ccall::adapter_body(d, actual, index).ok_or_else(|| format!("the C function `{symbol}` of `{stem}` is `{actual:?}` on wasm32, which its declaration (`{d:?}`) cannot call: declare its C types"))?;
-                adapters.push((d.clone(), body));
-                extra + adapters.len() as u32 - 1
-            }
-            _ => index,
-        };
         linked.push((stem, symbol, table_base + elems.len() as u32));
-        elems.push(f);
+        let types = c_types.get(symbol.as_str()).map_or(&[][..], Vec::as_slice);
+        if types.is_empty() {
+            elems.push(index);
+        }
+        for d in types {
+            if d == actual {
+                elems.push(index);
+                continue;
+            }
+            let body = ccall::adapter_body(d, actual, index).ok_or_else(|| format!("the C function `{symbol}` of `{stem}` is `{actual:?}` on wasm32, which its declaration (`{d:?}`) cannot call: declare its C types"))?;
+            adapters.push((d.clone(), body));
+            elems.push(extra + adapters.len() as u32 - 1);
+        }
     }
     // Slot 0 holds no function: a call would trap.
     linked.extend(input.c.iter().flat_map(|c| c.uncalled).map(|(stem, symbol)| (stem.as_str(), symbol.as_str(), 0)));

@@ -131,6 +131,11 @@ pub struct Env {
     /// The function that makes an extern call of each C signature
     /// ([`extern_key`]), on the runtime written in Coil (`crate::externs`).
     pub externs: HashMap<compiler::native_mir::MirExternSig, u32>,
+    /// Extern signatures whose C function another declaration gives another
+    /// wasm type (an address as `int` there, as `ptr<byte>` here): how many
+    /// table slots after the function's own the adapter of this one's type
+    /// is.
+    pub extern_slots: HashMap<compiler::native_mir::MirExternSig, u32>,
     pub ctx_bail: u32,
     pub ctx_ret_hi: u32,
     pub ctx_gc_due: u32,
@@ -197,6 +202,7 @@ impl Env {
             used: Default::default(),
             hosts: Default::default(),
             externs: Default::default(),
+            extern_slots: Default::default(),
             hash_seed: NATIVE_CTX_HASH_SEED as u32,
             string: [HEADER_KIND_OFFSET as u32, u32::from(KIND_STRING), STRING_SLOTS.hash_at, STRING_SLOTS.hash_set.trailing_zeros()],
             fold_mul: g.fold_mul,
@@ -2031,6 +2037,9 @@ impl<'a> Lower<'a> {
                 self.ctx();
                 self.get(args[2]);
                 self.c.raw(enc::I32_WRAP_I64);
+                if let Some(&after) = self.env.extern_slots.get(sig) {
+                    self.c.i32_const(after as i32).raw(enc::I32_ADD);
+                }
                 for a in &args[3..] {
                     self.get(*a);
                 }
