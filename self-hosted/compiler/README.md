@@ -1,0 +1,57 @@
+# compiler
+
+Coil source to MIR, on the parser in [`syntax`](../syntax) and the MIR data in
+[`mir`](../mir). It compiles functions of numbers and control flow. A function
+with anything else in it is left out with the reason, not reported as wrong,
+so it can run over any program.
+
+```coil
+use compiler::compile::compile;
+
+let program = compile(source, 0);
+if program.diagnostics.len() == 0 {
+    print(program.report())?;
+}
+```
+
+| Module | Does |
+|--------|------|
+| `compiler::check` | names and types; errors with the codes and words of the Rust compiler |
+| `compiler::constant` | conditions known when compiling: whether a loop can end |
+| `compiler::build` | the typed tree (`compiler::hir`), with `while`, `+=` and `++` spelled out |
+| `compiler::print` | the typed tree as `coil dissect --hir` prints it |
+| `compiler::lower` | the typed tree to MIR, through `compiler::ssa`, which places the phis |
+| `compiler::tidy` | copies, phis of one value and empty blocks removed, numbers in order |
+| `compiler::compile` | all of that |
+| `compiler::splice` | puts compiled functions into the MIR another compiler made of the program |
+
+## What it takes
+
+Functions whose parameters, result and locals are `int`, `float`, `bool`,
+`byte` or `()`, made of `let`, `const`, assignments, arithmetic, casts, calls
+of such functions, `if`, `while`, `for` over a range, `break`, `continue` and
+`return`. `tools/compare.py --why` counts what the corpus needs next.
+
+A construct the checker does not know refuses its function (`Checker.refuse`),
+and errors found in a refused function are dropped: they may come from what it
+did not understand.
+
+## Working on it
+
+From this directory, with `coil-stdlib` beside `coil-lang`:
+
+```sh
+roots="--root src --root ../syntax/src --root ../mir/src --root ../../../coil-stdlib/src"
+coil test tests $roots
+coil --allow-read --allow-env $roots tools/dump.coil -- FILE.coil
+cargo build --release -p coil
+cargo build --release -p compiler --example mir_section
+python3 tools/compare.py --every 10
+python3 tools/errors.py
+```
+
+`compare.py` gives the corpus to both compilers. The typed trees must be equal,
+the verifier must take the MIR, and each program must print the same with that
+MIR in place of the Rust compiler's. MIR text is not compared: the Rust
+compiler folds constants even at `-O 0`. `errors.py` compares the errors on the
+`compile_fail` files.

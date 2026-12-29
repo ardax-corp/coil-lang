@@ -5,3 +5,5 @@ The parts of the toolchain that are written in Coil, on the branch
 
 - [`syntax`](syntax): lexer, parser, syntax tree and error text.
 - [`mir`](mir): MIR, its binary form and its checks.
+- [`compiler`](compiler): checker and lowering to MIR, for functions of
+  numbers and control flow so far.
