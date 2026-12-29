@@ -38,25 +38,35 @@ class Import {
 
 /// The modules the compiler itself has.
 static let BUILTIN: Vec<string> = [
+    "arbitrary",
     "clock",
+    "coil_rt",
     "core",
+    "derive",
     "entropy",
     "env",
     "ffi",
+    "ffi_buffers",
     "gc",
     "io",
     "key_index",
     "macro",
     "mem",
+    "mem_arena",
+    "mem_gc",
+    "mem_rc",
+    "mem_region",
     "prelude",
     "process",
     "signal",
     "simd",
+    "stream_io",
     "string",
     "symbol",
     "target",
     "task",
     "thread",
+    "thread_locks",
     "types",
 ];
 
@@ -109,7 +119,8 @@ fn load(string source, string -> Option<string> find) -> Program {
                     let whole = path.join("::");
                     let own = is_builtin(path[0]);
                     let at = l.module(path, find);
-                    if at < 0 {
+                    // The compiler's own module `simd` comes before `simd.coil`.
+                    if at < 0 && !(own && path.len() == 2) {
                         path.pop();
                         at = l.module(path, find);
                     }
