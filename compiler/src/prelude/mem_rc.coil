@@ -18,6 +18,7 @@ use mem::os::protect;
 use mem::raw::heap;
 use mem::raw::layout;
 use mem::raw::shares;
+use mem::raw::cyclic;
 use mem::raw::load8;
 use mem::raw::load32;
 use mem::raw::load64;
@@ -95,6 +96,10 @@ fn release(int s) {
     if c <= 1 {
         release_last(s);
         return;
+    }
+    // What is left of a cycle may have lost the last owner outside it.
+    if cyclic() {
+        store8(wrapping_add(o, LAYOUT_HEADER_GEN), LAYOUT_GEN_MARKED);
     }
     store32(wrapping_add(o, LAYOUT_HEADER_COUNT), wrapping_add(c, -1));
 }
@@ -353,6 +358,9 @@ fn tree(int s) {
                 } else {
                     let cc = load32(wrapping_add(a, LAYOUT_HEADER_COUNT));
                     if cc > 1 && cc != LAYOUT_COUNT_IMMORTAL {
+                        if cyclic() {
+                            store8(wrapping_add(a, LAYOUT_HEADER_GEN), LAYOUT_GEN_MARKED);
+                        }
                         store32(wrapping_add(a, LAYOUT_HEADER_COUNT), wrapping_add(cc, -1));
                     } else if cc == 1 {
                         let ak = 0;

@@ -1,0 +1,254 @@
+// @skip memory-arena the cycle collector runs only in a Counting program
+// @skip memory-gc the tracing collector finds garbage by its roots
+// A collection starts from the objects that lost an owner and live (#3728).
+// Each case here lets go of the last owner outside a cycle another way:
+// the garbage must be found on allocation pressure alone, with no
+// `gc::collect()`, and what still lives must stay whole.
+use tests::assert;
+use gc::{collect, heap_bytes};
+
+// What 20,000 rounds may leave behind: each leaves over 300 bytes, so
+// garbage no collection finds passes it several times.
+const ROOM = 3000000;
+
+const ROUNDS = 20000;
+
+shared class Node {
+    pub id: int,
+    pub load: Vec<int>,
+    pub next: Option<Node>,
+    pub all: Vec<Node>,
+}
+
+fn node(int id) -> Node {
+    let load = Vec::from([id, id + 1, id + 2, id + 3, id + 4, id + 5, id + 6, id + 7]);
+    return new Node(id, load, Option::None, Vec::new());
+}
+
+shared class Holder {
+    pub nodes: Vec<Node>,
+}
+
+shared class Task {
+    pub load: Vec<int>,
+    pub run: Option<fn() -> int>,
+}
+
+// Runs `make` over and over and checks the heap stays small.
+fn bounded(fn(int) -> () make) -> bool {
+    let before = heap_bytes();
+    let i = 0;
+    while i < ROUNDS {
+        make(i);
+        i += 1;
+    }
+    return heap_bytes() - before < ROOM;
+}
+
+fn self_link(int i) {
+    let x = node(i);
+    x.next = Option::Some(x);
+}
+
+test("an object whose last use stores it in itself") {
+    assert!(bounded(self_link));
+}
+
+fn self_push(int i) {
+    let x = node(i);
+    x.all.push(x);
+}
+
+test("an object whose last use puts it in its own list") {
+    assert!(bounded(self_push));
+}
+
+fn self_index(int i) {
+    let x = node(i);
+    x.all = Vec::from([node(0)]);
+    x.all[0] = x;
+}
+
+test("an object whose last use replaces an element of its own list") {
+    assert!(bounded(self_index));
+}
+
+fn give(Node p, Node child) {
+    child.next = Option::Some(p);
+    p.all.push(child);
+}
+
+fn parent(int i) {
+    let p = node(i);
+    give(p, node(i + 1));
+    give(p, node(i + 2));
+}
+
+test("children that name their parent") {
+    assert!(bounded(parent));
+}
+
+fn popped(int i) {
+    let h = new Holder(Vec::new());
+    let x = node(i);
+    x.next = Option::Some(node(i));
+    h.nodes.push(x);
+    let y = h.nodes[0];
+    y.all.push(y);
+    let _ = h.nodes.pop();
+}
+
+test("a list outside lets the last owner go") {
+    assert!(bounded(popped));
+}
+
+fn held_by_freed(int i) {
+    let x = node(i);
+    x.next = Option::Some(x);
+    let h = new Holder(Vec::from([x]));
+    h.nodes[0].id = i + 1;
+}
+
+test("an object that is freed held the last owner outside") {
+    assert!(bounded(held_by_freed));
+}
+
+fn closure(int i) {
+    let t = new Task(Vec::from([i, i, i, i, i, i, i, i, i, i, i, i]), Option::None);
+    let f = fn () use (t) => t.load.len();
+    t.run = Option::Some(f);
+}
+
+test("a closure that names its holder") {
+    assert!(bounded(closure));
+}
+
+static let kept: Option<Node> = Option::None;
+
+fn replaced(int i) {
+    let x = node(i);
+    x.next = Option::Some(x);
+    kept = Option::Some(x);
+}
+
+test("a static held the last owner outside") {
+    assert!(bounded(replaced));
+    match kept {
+        Option::Some(x) => {
+            assert!(x.id == ROUNDS - 1 && x.load.len() == 8);
+        },
+        Option::None => {
+            assert!(false);
+        },
+    }
+}
+
+fn ring(int i, int n) -> Node {
+    let first = node(i);
+    let last = first;
+    let k = 1;
+    while k < n {
+        let x = node(i + k);
+        last.next = Option::Some(x);
+        last = x;
+        k += 1;
+    }
+    last.next = Option::Some(first);
+    return first;
+}
+
+fn walk(Node from, int n) -> int {
+    let sum = 0;
+    let at = from;
+    let k = 0;
+    while k < n {
+        sum += at.id + at.load[7];
+        match at.next {
+            Option::Some(x) => {
+                at = x;
+            },
+            Option::None => {},
+        }
+        k += 1;
+    }
+    return sum;
+}
+
+test("a ring that lives through many collections, then goes") {
+    let before = heap_bytes();
+    let round = 0;
+    while round < 20 {
+        let live = ring(round, 100);
+        let i = 0;
+        while i < 2000 {
+            let r = ring(i, 3);
+            assert!(walk(r, 3) == 6 * i + 6 + 21);
+            i += 1;
+        }
+        assert!(walk(live, 100) == 200 * round + 9900 + 700);
+        round += 1;
+    }
+    assert!(heap_bytes() - before < 4 * ROOM);
+}
+
+test("a ring in a list that is used on and on") {
+    let before = heap_bytes();
+    let live: Vec<Node> = Vec::new();
+    let i = 0;
+    while i < ROUNDS {
+        if live.len() == 10 {
+            live.clear();
+        }
+        live.push(ring(i, 2));
+        i += 1;
+    }
+    assert!(live.len() == 10 && walk(live[9], 2) == 4 * (ROUNDS - 1) + 2 + 14);
+    assert!(heap_bytes() - before < ROOM);
+}
+
+static let gone: int = 0;
+
+class Guard {
+    pub other: Option<Guard>,
+    pub load: Vec<int>,
+}
+
+impl Guard {
+    fn drop() {
+        gone += 1;
+    }
+}
+
+fn guards(int i) {
+    let a = new Guard(Option::None, Vec::from([i, i, i, i, i, i, i, i]));
+    let b = new Guard(Option::Some(a), Vec::from([i, i, i, i, i, i, i, i]));
+    a.other = Option::Some(b);
+}
+
+test("garbage with a drop runs it once and goes") {
+    gone = 0;
+    assert!(bounded(guards));
+    collect();
+    assert!(gone == 2 * ROUNDS);
+}
+
+shared class Owner {
+    pub load: Vec<int>,
+    pub steps: Option<coroutine<int>>,
+}
+
+gen fn counts(Owner of) {
+    yield of.load.len();
+    yield 1;
+}
+
+fn suspended(int i) {
+    let o = new Owner(Vec::from([i, i, i, i, i, i, i, i, i, i, i, i]), Option::None);
+    let g = counts(o);
+    let _ = (resume g).expect_yield();
+    o.steps = Option::Some(g);
+}
+
+test("a suspended generator that names its holder") {
+    assert!(bounded(suspended));
+}

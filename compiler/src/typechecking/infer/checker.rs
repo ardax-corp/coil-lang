@@ -144,8 +144,8 @@ impl Checker {
             module_item_names: HashMap::default(),
             module_private_imports: HashMap::default(),
             import_locals: HashMap::default(),
-            imported_enum_keys: HashMap::default(),
-            imported_class_keys: HashMap::default(),
+            imported_enum_keys: Default::default(),
+            imported_class_keys: Default::default(),
             module_class_names: HashMap::default(),
             module_trait_names: Default::default(),
             def_interner,
@@ -174,7 +174,8 @@ impl Checker {
             dload_host_stems: Vec::new(),
             ffi_exec_names: HashSet::default(),
             current_match_lhs: None,
-            classes: HashMap::default(),
+            classes: Default::default(),
+            checked: Default::default(),
             class_type_ids: HashMap::default(),
             next_class_type_id: 1,
             record_type_ids: HashMap::default(),
@@ -250,12 +251,12 @@ impl Checker {
             view_classes: HashSet::default(),
             borrow_fields: HashMap::default(),
             impl_owner: None,
-            enums: BTreeMap::new(),
+            enums: Default::default(),
             enum_tags: BTreeMap::new(),
             enum_tag_leaves: HashMap::default(),
-            enum_payloads: BTreeMap::new(),
+            enum_payloads: Default::default(),
             enum_arities: BTreeMap::new(),
-            enum_scalar: BTreeMap::new(),
+            enum_scalar: Default::default(),
             bare_constructs_by_span: HashMap::default(),
             qualified_trait_calls_by_span: HashMap::default(),
             qualified_value_calls_by_span: HashMap::default(),
@@ -1378,7 +1379,7 @@ impl Checker {
                 self.gate_raw_memory(range.clone());
                 Ty::fun(&[], int())
             }
-            "mem_shares" => {
+            "mem_shares" | "mem_cyclic" => {
                 self.gate_raw_memory(range.clone());
                 Ty::fun(&[], boolean())
             }
@@ -22680,6 +22681,31 @@ impl Checker {
     /// A class object type. An `impl` block on an enum leaves a field-less
     /// entry in `classes` (it hosts the methods), but the enum keeps its own
     /// representation, so it is not a class here.
+    /// Whether `name` is an enum: [`Self::enum_variants`] knows it.
+    pub fn is_enum(&self, name: &str) -> bool {
+        let key = self.registry_enum_key(name);
+        self.enums.contains_key(&key) && self.enum_tags.contains_key(&key) && self.enum_payloads.contains_key(&key)
+    }
+
+    /// The stamps of the tables that say what a class or an enum is.
+    pub(crate) fn type_tables(&self) -> [u64; 5] {
+        [self.classes.stamp(), self.enums.stamp(), self.enum_payloads.stamp(), self.enum_scalar.stamp(), self.generics.generic_type_ctors.stamp()]
+    }
+
+    /// The stamps of the types this module's `use`s name.
+    pub(crate) fn use_tables(&self) -> [u64; 2] {
+        [self.imported_class_keys.stamp(), self.imported_enum_keys.stamp()]
+    }
+
+    /// The module being checked or compiled; empty for the entry file.
+    pub(crate) fn module_name(&self) -> &str {
+        &self.current_module
+    }
+
+    pub(crate) fn checked(&self) -> &std::cell::RefCell<crate::hir::classify::Checked> {
+        &self.checked
+    }
+
     pub fn is_class(&self, name: &str) -> bool {
         self.resolve_class_key(name).is_some_and(|key| !self.enums.contains_key(&key))
     }

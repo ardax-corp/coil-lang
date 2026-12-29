@@ -208,6 +208,9 @@ struct ForwardGeneratorUse {
     at: Option<Range<usize>>,
 }
 
+/// The fields of each class.
+type ClassFields = rustc_hash::FxHashMap<String, Vec<(Visibility, String, Ty)>>;
+
 /// The typechecker. Owns the environment, the fresh-variable counter, the
 /// running substitution, and the accumulated diagnostic messages.
 #[derive(Clone)]
@@ -262,11 +265,11 @@ pub struct Checker {
     /// Local name -> enum key of every `use` of another module's enum, bound
     /// before enums are registered so a payload type that names one resolves
     /// to it (#1947).
-    imported_enum_keys: HashMap<String, String>,
+    imported_enum_keys: crate::typechecking::stamped::Stamped<HashMap<String, String>>,
     /// Local name -> class key of every `use` of another module's class,
     /// bound before enums are registered so a payload type that names one
     /// resolves to it, as a field type does (#2780).
-    imported_class_keys: HashMap<String, String>,
+    imported_class_keys: crate::typechecking::stamped::Stamped<HashMap<String, String>>,
     /// Every top-level class and enum name of the current file -> its number of type
     /// parameters, collected before any signature or enum payload is parsed:
     /// a forward reference to one is the module's own `m::Name` before the
@@ -359,7 +362,9 @@ pub struct Checker {
     current_match_lhs: Option<Ty>,
 
     /// Class declarations: name → list of (visibility, field name, type).
-    classes: rustc_hash::FxHashMap<String, Vec<(Visibility, String, Ty)>>,
+    classes: crate::typechecking::stamped::Stamped<ClassFields>,
+    /// What `hir::classify` found out of the types in the tables.
+    checked: std::cell::RefCell<crate::hir::classify::Checked>,
     /// Compile-time type ids for class instances (`InitTyped`). Never 0.
     class_type_ids: rustc_hash::FxHashMap<String, u32>,
     next_class_type_id: u32,
@@ -633,16 +638,16 @@ pub struct Checker {
 
     // Enum registry: Vec preserves source-declaration order for tags;
     // BTreeMap indexes variant name → tag.
-    enums: BTreeMap<String, Vec<String>>,
+    enums: crate::typechecking::stamped::Stamped<BTreeMap<String, Vec<String>>>,
     enum_tags: BTreeMap<String, BTreeMap<String, u32>>,
     /// The module-qualified keys of [`Self::enum_tags`] by their last
     /// `::` segment (`m::E` under `E`), kept in step by
     /// [`Checker::insert_enum_tags`] and [`Checker::remove_enum_tags`].
     enum_tag_leaves: HashMap<String, BTreeSet<String>>,
-    enum_payloads: BTreeMap<String, Vec<EnumVariantPayloadTy>>,
+    enum_payloads: crate::typechecking::stamped::Stamped<BTreeMap<String, Vec<EnumVariantPayloadTy>>>,
     enum_arities: BTreeMap<String, Vec<usize>>,
     /// Present only for scalar-backed enums (unboxed Int/Float/String/Bool).
-    enum_scalar: BTreeMap<String, Vec<crate::typechecking::ty::ScalarBacking>>,
+    enum_scalar: crate::typechecking::stamped::Stamped<BTreeMap<String, Vec<crate::typechecking::ty::ScalarBacking>>>,
 
     /// Bare `Some`/`Ok`/`Red` (Call or Identifier) resolved to `Enum::Case`.
     bare_constructs_by_span: HashMap<(usize, usize), (String, String)>,

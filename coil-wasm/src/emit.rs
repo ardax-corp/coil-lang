@@ -120,6 +120,10 @@ pub struct Env {
     /// the runtime written in Coil): each body keeps the words an object
     /// may be in a frame on the shadow stack ([`crate::roots`]).
     pub traces: bool,
+    /// The program's types can close a cycle and its objects are counted
+    /// (`mem::raw::cyclic()`): a count that goes down marks an object that
+    /// lives.
+    pub cycles: bool,
     /// The helpers the code calls, by name ([`Env::helper`]).
     pub used: std::cell::RefCell<std::collections::BTreeSet<String>>,
     /// The host natives the code calls through `coil_native_host`.
@@ -189,6 +193,7 @@ impl Env {
             threads: false,
             capped: false,
             traces: false,
+            cycles: false,
             used: Default::default(),
             hosts: Default::default(),
             externs: Default::default(),
@@ -1010,10 +1015,29 @@ impl<'a> Lower<'a> {
             runtime(self, 3);
             self.c.else_();
             self.c.local_get(o).local_get(c).i32_const(1).i32_sub().i32_store(e.header_count);
+            if e.cycles {
+                self.c.local_get(o).i32_const(i32::from(common::rt_layout::GEN_MARKED)).i32_store8(common::rt_layout::HEADER_GEN_OFFSET as u32);
+            }
             self.c.end();
         } else {
             self.c.local_get(o).local_get(c).i32_const(1).i32_add().i32_store(e.header_count);
         }
+        self.c.end();
+    }
+
+    /// A store moved the frame's owner of the word in `w` into an object: in
+    /// a program whose types can close a cycle, the object it names is marked
+    /// as one that lost an owner is, since that may have been the last one
+    /// outside.
+    fn mark_moved(&mut self, w: u32) {
+        if !self.env.cycles {
+            return;
+        }
+        let scratch = self.u0;
+        self.in_span(w, scratch);
+        self.c.if_();
+        self.c.local_get(w).raw(enc::I32_WRAP_I64).i32_const(-2).raw(enc::I32_AND);
+        self.c.i32_const(i32::from(common::rt_layout::GEN_MARKED)).i32_store8(common::rt_layout::HEADER_GEN_OFFSET as u32);
         self.c.end();
     }
 
@@ -2243,9 +2267,11 @@ impl<'a> Lower<'a> {
                         self.get(*value);
                         self.c.i64_store(0);
                         let plan = common::rt_layout::field_transfer(*value, *owned);
+                        let l = self.l(*value);
                         if plan.acquire {
-                            let l = self.l(*value);
                             self.rc_inline(l, false);
+                        } else {
+                            self.mark_moved(l);
                         }
                         if plan.discharge {
                             self.release_owned(*owned);
@@ -2322,9 +2348,11 @@ impl<'a> Lower<'a> {
                         self.get(*value);
                         self.c.i64_store(8 * index);
                         let plan = common::rt_layout::field_transfer(*value, *owned);
+                        let l = self.l(*value);
                         if plan.acquire {
-                            let l = self.l(*value);
                             self.rc_inline(l, false);
+                        } else {
+                            self.mark_moved(l);
                         }
                         if plan.discharge {
                             self.release_owned(*owned);
@@ -2385,6 +2413,8 @@ impl<'a> Lower<'a> {
                     let v = self.l(*value);
                     if plan.acquire {
                         self.rc_inline(v, false);
+                    } else {
+                        self.mark_moved(v);
                     }
                     if plan.discharge {
                         self.release_owned(*owned);
@@ -2403,6 +2433,9 @@ impl<'a> Lower<'a> {
                         self.c.drop_().end();
                     }
                     self.release_owned(*owned);
+                } else if !matches!(vt, MirTy::F64 | MirTy::Bool) {
+                    let v = self.l(*value);
+                    self.mark_moved(v);
                 }
                 // Another name of this storage has its old length.
                 self.drop_views();

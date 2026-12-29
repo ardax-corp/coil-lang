@@ -733,6 +733,11 @@ host_natives! {
     /// drives, the task waits for the page's next frame; elsewhere it yields
     /// as `task_yield`. `HostOp::Task`.
     302 "task_next_frame" (0) SUSPEND, NO_CAP => TASK_NEXT_FRAME_ID;
+    /// `mem::raw::cyclic()` (archive 11.1, #3728): whether the program has a
+    /// type whose objects can close a reference cycle: a count that goes
+    /// down then marks an object that lives on (`GEN_MARKED`). Native code
+    /// makes it a constant of the program.
+    303 "mem_cyclic" (0) HOST, NO_CAP, LEAF => MEM_CYCLIC_ID, MEM_CYCLIC_NATIVE;
 }
 
 /// The number twin of a native that copies its last argument for another
@@ -800,6 +805,9 @@ pub const EARLY_DROP_FLAG: u32 = 1 << 15;
 /// 9): the cycle collector starts from them. The drop entry is `0` for a
 /// class with no `drop` (archive minor 6).
 pub const CYCLIC_TYPE_FLAG: u32 = 1 << 16;
+/// The same for a class that cannot close one but whose fields can reach a
+/// class that can: a cycle collection looks into its objects.
+pub const HOLDS_CYCLIC_TYPE_FLAG: u32 = 1 << 18;
 
 /// Set on the `type_id` argument of `gc_register_finalizer` for a `shared
 /// class`: an identity, whose objects copy-on-write never copies (a generic
@@ -876,7 +884,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 303);
+    assert!(HOST_NATIVES.len() == 304);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");

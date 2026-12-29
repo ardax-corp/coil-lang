@@ -165,6 +165,8 @@ pub const fn layout_value(which: i64) -> i64 {
         l::CHUNK_SLOT_MAGIC => 40,
         l::CTX_FAST => 400,
         l::CTX_FAST_LEN => 408,
+        l::HEADER_GEN => 2,
+        l::GEN_MARKED => GEN_MARKED as i64,
         _ => -1,
     }
 }
@@ -211,6 +213,13 @@ pub const FLAG_XHEAP: u8 = 1 << 6;
 
 /// The generation byte of an object in a nursery chunk.
 const GEN_YOUNG: u8 = 1;
+/// The same byte of a counted object that lost an owner and still has one
+/// (a program whose types can close a reference cycle marks it): what may
+/// have left a cycle nothing outside owns. The tests of the byte
+/// ([`HEADER_MASK`]) look at [`GEN_YOUNG`]'s bit alone.
+pub const GEN_MARKED: u8 = GEN_YOUNG | 2;
+/// Byte offset of the generation byte.
+pub const HEADER_GEN_OFFSET: i32 = at(l::HEADER_GEN);
 
 /// A count that never changes: interned and constant objects that live as
 /// long as the program.
