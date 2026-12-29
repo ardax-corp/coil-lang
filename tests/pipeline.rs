@@ -3787,19 +3787,20 @@ class Point {
     pub x: int,
     pub y: int,
 }
-fn take(Point p) -> int {
-    return p.x;
+fn take(Vec<Point> ps) -> int {
+    return ps[0].x;
 }
 fn main() {
     let p = new Point(5, 6);
-    write(stdout(), to_bytes(format("%i", take(p))));
+    write(stdout(), to_bytes(format("%i", take([p]))));
 }
 "#;
     let output = run_example_src(src);
     assert_eq!(output, "5");
 
     let mut pipeline = test_pipeline();
-    // `take` inlined, `p` is scalar-replaced: keep the call.
+    // `take` inlined, `p` is scalar-replaced: keep the call. The vector
+    // holds the object itself.
     pipeline.set_inline_max_cost(0);
     let compiled = compile(&mut pipeline, src).expect("named local class");
     assert_eq!(
@@ -5452,9 +5453,8 @@ fn main() {
 "#;
     let mut pipeline = test_pipeline();
     let compiled = compile(&mut pipeline, src).expect("compile");
-    let ids = body_ids(&pipeline.program_debug());
-    let core: Vec<u32> = ids.iter().filter(|(n, _)| n.contains("map_or") || n.contains("unwrap_or")).map(|(_, &id)| id).collect();
-    let left: Vec<&MirInst> = compiled.insts("main").filter(|i| matches!(i, MirInst::Call { target, .. } if core.contains(&target.0))).collect();
+    let core: Vec<_> = compiled.bodies.iter().filter(|b| b.name.contains("map_or") || b.name.contains("unwrap_or")).filter_map(|b| b.entry).collect();
+    let left: Vec<&MirInst> = compiled.insts("main").filter(|i| matches!(i, MirInst::Call { target, .. } if core.contains(target))).collect();
     assert!(left.is_empty(), "main still calls core Option methods: {left:?}");
     assert_eq!(run_example_src(src), "41");
 }
@@ -5587,11 +5587,12 @@ fn main() {{
     }
 }
 
-/// The MIR calls `caller` still makes to bodies whose name ends in `callee`.
-fn calls_left(pipeline: &Pipeline, compiled: &Compiled, caller: &str, callee: &str) -> usize {
-    let ids = body_ids(&pipeline.program_debug());
-    let targets: Vec<u32> = ids.iter().filter(|(n, _)| n.rsplit("::").next() == Some(callee)).map(|(_, &id)| id).collect();
-    compiled.insts(caller).filter(|i| matches!(i, MirInst::Call { target, .. } if targets.contains(&target.0))).count()
+/// The MIR calls `caller` still makes to bodies whose name ends in
+/// `callee`, their twins (`name$words`) included.
+fn calls_left(compiled: &Compiled, caller: &str, callee: &str) -> usize {
+    let named = |n: &str| n.rsplit("::").next().and_then(|n| n.split('$').next()) == Some(callee);
+    let targets: Vec<_> = compiled.bodies.iter().filter(|b| named(&b.name)).filter_map(|b| b.entry).collect();
+    compiled.insts(caller).filter(|i| matches!(i, MirInst::Call { target, .. } if targets.contains(target))).count()
 }
 
 /// A call in an `else if` condition inside a loop splices like one in an
@@ -5626,7 +5627,7 @@ fn main() {
 "#;
     let mut pipeline = test_pipeline();
     let compiled = compile(&mut pipeline, src).expect("compile");
-    assert_eq!(calls_left(&pipeline, &compiled, "count", "is_d"), 0, "the `else if` call should splice");
+    assert_eq!(calls_left(&compiled, "count", "is_d"), 0, "the `else if` call should splice");
     assert_eq!(run_example_src(src), "14");
 }
 
@@ -5689,9 +5690,9 @@ fn main() {
 "#;
     let mut pipeline = test_pipeline();
     let compiled = compile(&mut pipeline, src).expect("compile");
-    assert_eq!(calls_left(&pipeline, &compiled, "word", "skip"), 0, "a scan outside a loop should splice");
-    assert_eq!(calls_left(&pipeline, &compiled, "main", "count_to"), 0, "a loop to a given bound should splice");
-    assert!(calls_left(&pipeline, &compiled, "main", "total") > 0, "a walk over a whole vector keeps its call");
+    assert_eq!(calls_left(&compiled, "word", "skip"), 0, "a scan outside a loop should splice");
+    assert_eq!(calls_left(&compiled, "main", "count_to"), 0, "a loop to a given bound should splice");
+    assert!(calls_left(&compiled, "main", "total") > 0, "a walk over a whole vector keeps its call");
     assert_eq!(run_example_src(src), "2 2 1 15 195");
 }
 
