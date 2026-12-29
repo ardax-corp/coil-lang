@@ -145,7 +145,8 @@ fn the_compiled_runtime_is_cached() {
     let package = || {
         let app = exe(&dir, "app");
         let mut cmd = Command::new(&bin);
-        cmd.arg("package").arg(dir.join("app.coil")).args(["-o"]).arg(&app);
+        // A kept package would not need the runtime again.
+        cmd.args(["package", "--no-build-cache"]).arg(dir.join("app.coil")).args(["-o"]).arg(&app);
         let made = cmd.env("XDG_CACHE_HOME", dir.join("cache")).output().expect("spawn coil package");
         assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
         let run = Command::new(&app).output().expect("run the packaged program");

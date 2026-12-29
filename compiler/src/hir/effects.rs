@@ -652,10 +652,10 @@ impl ProgramEffects {
         body.exprs.iter().any(|e| matches!(e.kind, HirKind::Builtin { op: Builtin::RegionEnter, .. }))
     }
 
-    /// `body` with a free at the end of each `Stream` local's scope, for a
+    /// `body` with a free at the end of each stream or generator local's scope, for a
     /// body [`Self::early_frees`] does not run on.
-    pub fn keep_streams(body: &HirBody) -> Option<HirBody> {
-        early_free::keep_streams(body)
+    pub fn keep_closing(body: &HirBody) -> Option<HirBody> {
+        early_free::keep_closing(body)
     }
 
     /// Body `index` of `module` with its copy-on-write ops ([`cow`]), when

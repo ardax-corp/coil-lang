@@ -40,15 +40,108 @@ pub fn classify(checker: &Checker, ty: &Ty) -> Option<ValueClass> {
     // Only an aggregate asks it level by level.
     let aggregate = matches!(strip_readonly(&ty), Ty::Tuple(_) | Ty::Array { .. } | Ty::Record { .. }) || coil_ty::vec_element_ty(&ty).is_some();
     if !aggregate {
-        return classify_in(checker, &ty, &mut Vec::new());
+        return classify_in(checker, &ty, &mut Seen::default());
     }
     // The node table is made the first time `params_closed` is asked.
     CLOSED.with(|c| c.borrow_mut().push(ClosedMemo { root: &ty as *const Ty, nodes: None, closed: rustc_hash::FxHashMap::default() }));
     let was = MEMO_ON.with(|m| m.replace(true));
-    let class = classify_in(checker, &ty, &mut Vec::new());
+    let class = classify_in(checker, &ty, &mut Seen::default());
     MEMO_ON.with(|m| m.set(was));
     CLOSED.with(|c| c.borrow_mut().pop());
     class
+}
+
+/// The user types whose fields are being checked, and what is known of
+/// others while they are ([`Seen::check`]).
+#[derive(Default)]
+pub struct Seen {
+    /// The types being checked, outermost first.
+    open: Vec<String>,
+    /// The outermost of `open` that the check of the innermost has met so
+    /// far, which it took for one it may handle.
+    met: Option<usize>,
+    /// Types found good as long as those of `open` from an index on are.
+    assumed: Vec<(String, usize)>,
+}
+
+/// What [`Seen::check`] found out for good, by a type's key. The names in a
+/// type's fields are read in the module being compiled, through its `use`s,
+/// so each module has its own.
+#[derive(Default, Clone)]
+pub struct Checked {
+    /// The type tables it was read from ([`Checker::type_tables`]).
+    tables: [u64; 5],
+    /// By the stamps of a module's `use` tables, with its name.
+    modules: rustc_hash::FxHashMap<[u64; 2], (String, rustc_hash::FxHashMap<String, bool>)>,
+}
+
+impl Checked {
+    fn module(&mut self, checker: &Checker) -> &mut rustc_hash::FxHashMap<String, bool> {
+        let tables = checker.type_tables();
+        if self.tables != tables {
+            self.tables = tables;
+            self.modules.clear();
+        }
+        let name = checker.module_name();
+        let (known, types) = self.modules.entry(checker.use_tables()).or_default();
+        if known != name {
+            *known = name.to_string();
+            types.clear();
+        }
+        types
+    }
+}
+
+impl Seen {
+    /// Whether every field of the type `key` is one the lowering handles
+    /// (`fields`). A type that `is_same` as one being checked is taken for
+    /// good, as the check of that one decides it. So an answer reached that
+    /// way stands only while the other does; the rest are kept, or a type
+    /// reached along many paths would be checked once for each (#3574).
+    fn check(&mut self, checker: &Checker, key: String, is_same: impl Fn(&str) -> bool, fields: impl FnOnce(&mut Self) -> bool) -> bool {
+        let met = |met: Option<usize>, at: usize| Some(met.map_or(at, |m| m.min(at)));
+        if let Some(at) = self.open.iter().position(|k| is_same(k)) {
+            self.met = met(self.met, at);
+            return true;
+        }
+        if let Some(&good) = checker.checked().borrow_mut().module(checker).get(&key) {
+            return good;
+        }
+        if let Some(&(_, at)) = self.assumed.iter().find(|(k, _)| *k == key) {
+            self.met = met(self.met, at);
+            return true;
+        }
+        let (at, known, outer) = (self.open.len(), self.assumed.len(), self.met.take());
+        self.open.push(key);
+        let good = fields(self);
+        let key = self.open.pop().unwrap_or_default();
+        let on = self.met.filter(|&m| m < at);
+        self.met = match on {
+            Some(m) => met(outer, m),
+            None => outer,
+        };
+        match on {
+            None => {
+                let mut checked = checker.checked().borrow_mut();
+                let types = checked.module(checker);
+                // What stood while this type did.
+                for (k, _) in self.assumed.drain(known..) {
+                    if good {
+                        types.insert(k, true);
+                    }
+                }
+                types.insert(key, good);
+            }
+            Some(m) if good => {
+                for (_, on) in &mut self.assumed[known..] {
+                    *on = (*on).min(m);
+                }
+                self.assumed.push((key, m));
+            }
+            Some(_) => self.assumed.truncate(known),
+        }
+        good
+    }
 }
 
 /// Types of more nodes than this keep [`params_closed`] per node.
@@ -92,7 +185,7 @@ fn collect_nodes(ty: &Ty, nodes: &mut rustc_hash::FxHashSet<usize>) {
     })
 }
 
-fn classify_in(checker: &Checker, ty: &Ty, seen: &mut Vec<String>) -> Option<ValueClass> {
+fn classify_in(checker: &Checker, ty: &Ty, seen: &mut Seen) -> Option<ValueClass> {
     let ty = strip_readonly(ty);
     if is_scalar(ty) {
         return Some(ValueClass::Scalar);
@@ -103,12 +196,12 @@ fn classify_in(checker: &Checker, ty: &Ty, seen: &mut Vec<String>) -> Option<Val
     match ty {
         Ty::Con(n) if n == coil_ty::STRING => Some(ValueClass::Opaque),
         // A foreign pointer: one word, only moved and passed to `extern`s.
-        Ty::Con(n) if n == "ptr" && !checker.is_class(n) && checker.enum_variants(n).is_none() => Some(ValueClass::Opaque),
+        Ty::Con(n) if n == "ptr" && !checker.is_class(n) && !checker.is_enum(n) => Some(ValueClass::Opaque),
         // A C function pointer (`extern fn(...)`, #3272): its address word.
         // A typed C pointer (`ptr<T>`) is the same word.
         Ty::Con(n) if n.starts_with(coil_ty::EXTERN_FN_PREFIX) || n.starts_with(coil_ty::PTR_TO_PREFIX) => Some(ValueClass::Opaque),
         // Host handles (`io` streams, threads, channels, locks): one word.
-        Ty::Con(n) if n == coil_ty::STREAM && !checker.is_class(n) && checker.enum_variants(n).is_none() => {
+        Ty::Con(n) if n == coil_ty::STREAM && !checker.is_class(n) && !checker.is_enum(n) => {
             Some(ValueClass::Opaque)
         }
         Ty::Constructor { owner, .. } => classify_in(checker, owner, seen),
@@ -156,7 +249,7 @@ fn classify_in(checker: &Checker, ty: &Ty, seen: &mut Vec<String>) -> Option<Val
             // across instances (fields are only read inside them).
             // (A generic enum with an `impl` has a class key too; it is
             // still an enum.)
-            if is_generic_class(checker, name) && checker.enum_variants(name).is_none() {
+            if is_generic_class(checker, name) && !checker.is_enum(name) {
                 return Some(ValueClass::Opaque);
             }
             let option = common::is_builtin_option_enum(name);
@@ -200,7 +293,7 @@ fn classify_in(checker: &Checker, ty: &Ty, seen: &mut Vec<String>) -> Option<Val
         Ty::Con(name) if is_generic_class(checker, name) => Some(ValueClass::Opaque),
         // A scalar-backed enum is its backing word, only moved and matched.
         Ty::Con(name) if checker.is_scalar_enum(name) => Some(ValueClass::Opaque),
-        Ty::Con(name) if checker.is_class(name) && checker.enum_variants(name).is_none() => object_class(checker, name, seen),
+        Ty::Con(name) if checker.is_class(name) && !checker.is_enum(name) => object_class(checker, name, seen),
         Ty::Con(name) => user_enum(checker, name, seen),
         // A type parameter inside a generic class's shared method body: one
         // boxed word, only moved.
@@ -224,7 +317,7 @@ pub fn poly_fun(ty: &Ty) -> bool {
 /// one word.
 /// The result may also be a closed enum: a call through the function
 /// returns a one-word enum as that word, any other boxed.
-fn fun_words(checker: &Checker, ty: &Ty, seen: &mut Vec<String>) -> bool {
+fn fun_words(checker: &Checker, ty: &Ty, seen: &mut Seen) -> bool {
     fun_words_in(checker, ty, seen, false)
 }
 
@@ -244,7 +337,7 @@ fn fun_words(checker: &Checker, ty: &Ty, seen: &mut Vec<String>) -> bool {
 /// result), a value read from a nested open enum, whose generics are
 /// clone-only (#2153, #2493, #2509), and a lambda's capture of the
 /// enclosing body's value (#2770).
-pub(super) fn fun_words_in(checker: &Checker, ty: &Ty, seen: &mut Vec<String>, open_enum: bool) -> bool {
+pub(super) fn fun_words_in(checker: &Checker, ty: &Ty, seen: &mut Seen, open_enum: bool) -> bool {
     match strip_readonly(ty) {
         // `() -> T` takes a unit parameter, and `T -> ()` returns one.
         Ty::Fun(param, ret) => {
@@ -262,7 +355,7 @@ pub(super) fn fun_words_in(checker: &Checker, ty: &Ty, seen: &mut Vec<String>, o
 /// knows only a ground instance of its type; else its value at that type is
 /// its adapter there (#2755).
 pub fn plain_sig(checker: &Checker, params: &[Ty], ret: &Ty) -> bool {
-    let word = |t: &Ty| crate::layout::is_unit(strip_readonly(t)) || plain_word(checker, t, &mut Vec::new(), false);
+    let word = |t: &Ty| crate::layout::is_unit(strip_readonly(t)) || plain_word(checker, t, &mut Seen::default(), false);
     params.iter().all(word) && word(ret)
 }
 
@@ -293,10 +386,10 @@ pub fn plain_generic_fn(checker: &Checker, name: &str) -> bool {
 ///   (`Option<fn(T) -> T>`): the boxed object in every instance, since a
 ///   function is no niche payload (`layout::niche_heap_only`) and never
 ///   closed (no pair).
-fn plain_word(checker: &Checker, t: &Ty, seen: &mut Vec<String>, open_enum: bool) -> bool {
+fn plain_word(checker: &Checker, t: &Ty, seen: &mut Seen, open_enum: bool) -> bool {
     let class_word = |t: &Ty| match strip_readonly(t) {
         Ty::App(head, args) => {
-            matches!(head.as_ref(), Ty::Con(name) if is_generic_class(checker, name) && checker.enum_variants(name).is_none())
+            matches!(head.as_ref(), Ty::Con(name) if is_generic_class(checker, name) && !checker.is_enum(name))
                 && args.iter().all(params_closed)
         }
         Ty::Array { element, .. } => params_closed(element),
@@ -310,7 +403,7 @@ fn plain_word(checker: &Checker, t: &Ty, seen: &mut Vec<String>, open_enum: bool
     if word {
         return true;
     }
-    let item = |t: &Ty, seen: &mut Vec<String>| crate::layout::is_unit(strip_readonly(t)) || plain_word(checker, t, seen, open_enum);
+    let item = |t: &Ty, seen: &mut Seen| crate::layout::is_unit(strip_readonly(t)) || plain_word(checker, t, seen, open_enum);
     if let Ty::Tuple(items) = strip_readonly(t)
         && !items.is_empty()
     {
@@ -381,7 +474,7 @@ fn params_closed_of(ty: &Ty) -> bool {
 /// A tuple, array or `Vec` whose element types are closed but for type
 /// parameters (elements are classified where they are read). With `unit`,
 /// an item may be `()`.
-fn aggregate<'t>(checker: &Checker, mut items: impl Iterator<Item = &'t Ty>, unit: bool, seen: &mut Vec<String>) -> Option<ValueClass> {
+fn aggregate<'t>(checker: &Checker, mut items: impl Iterator<Item = &'t Ty>, unit: bool, seen: &mut Seen) -> Option<ValueClass> {
     items
         .all(|t| {
             (params_closed(t)
@@ -399,12 +492,12 @@ fn aggregate<'t>(checker: &Checker, mut items: impl Iterator<Item = &'t Ty>, uni
 /// whatever its type arguments, as a local of that type is (#2852).
 fn generic_object(checker: &Checker, ty: &Ty) -> bool {
     matches!(strip_readonly(ty), Ty::App(head, _) if matches!(head.as_ref(), Ty::Con(name)
-        if is_generic_class(checker, name) && checker.enum_variants(name).is_none() && coil_ty::vec_element_ty(ty).is_none()))
+        if is_generic_class(checker, name) && !checker.is_enum(name) && coil_ty::vec_element_ty(ty).is_none()))
 }
 
 /// A monomorphic function type of plain words: its value is one closure
 /// word, stored in an aggregate as that word.
-pub(super) fn mono_fun(checker: &Checker, ty: &Ty, seen: &mut Vec<String>) -> bool {
+pub(super) fn mono_fun(checker: &Checker, ty: &Ty, seen: &mut Seen) -> bool {
     matches!(strip_readonly(ty), Ty::Fun(..)) && !ty.has_free_var() && fun_words(checker, ty, seen)
 }
 
@@ -414,7 +507,7 @@ pub(super) fn mono_fun(checker: &Checker, ty: &Ty, seen: &mut Vec<String>) -> bo
 /// An open `Option` / `Result` (`Vec<unit -> Result<T, E>>`) is its one
 /// object word here too: a ground caller reaches the mono clone, so every
 /// closure the shared body sees was made where the enum is open (#2153).
-pub(super) fn open_fun(checker: &Checker, ty: &Ty, seen: &mut Vec<String>) -> bool {
+pub(super) fn open_fun(checker: &Checker, ty: &Ty, seen: &mut Seen) -> bool {
     matches!(strip_readonly(ty), Ty::Fun(..)) && fun_words_in(checker, ty, seen, true)
 }
 
@@ -432,7 +525,7 @@ pub fn is_generic_class(checker: &Checker, name: &str) -> bool {
 /// `Option<fn() -> string>` is an enum value (#1991), and so is
 /// `Option<fn(T) -> T>`: no niche, the boxed object in every instance
 /// ([`plain_word`], #2493, #2571).
-fn payload_closed(checker: &Checker, ty: &Ty, seen: &mut Vec<String>) -> bool {
+fn payload_closed(checker: &Checker, ty: &Ty, seen: &mut Seen) -> bool {
     params_closed(ty) || holds_packs(ty) || fun_words(checker, ty, seen)
 }
 
@@ -454,7 +547,7 @@ fn holds_packs(ty: &Ty) -> bool {
 
 /// A user class the lowering builds and reads: not generic, with every
 /// field type closed.
-fn object_class(checker: &Checker, name: &str, seen: &mut Vec<String>) -> Option<ValueClass> {
+fn object_class(checker: &Checker, name: &str, seen: &mut Seen) -> Option<ValueClass> {
     let key = checker.resolve_class_key(name)?;
     let ctors = &checker.generics().generic_type_ctors;
     if ctors.contains_key(&key) || ctors.contains_key(name) {
@@ -464,21 +557,17 @@ fn object_class(checker: &Checker, name: &str, seen: &mut Vec<String>) -> Option
     // reaches it again: assume the object word while its fields are
     // checked (#1989).
     let marker = format!("class {key}");
-    if seen.contains(&marker) {
-        return Some(ValueClass::Object);
-    }
-    let fields = checker.class_fields(&key)?;
-    seen.push(marker);
-    let ok = fields.iter().all(|(_, ty)| closed_field(checker, ty, seen));
-    seen.pop();
-    ok.then_some(ValueClass::Object)
+    let good = seen.check(checker, marker.clone(), |k| k == marker, |seen| {
+        checker.class_fields(&key).is_some_and(|fields| fields.iter().all(|(_, ty)| closed_field(checker, ty, seen)))
+    });
+    good.then_some(ValueClass::Object)
 }
 
 /// A class field type the lowering stores as one known word: closed, an
 /// existential, a monomorphic function, a `forall` function (one `PolyFn`
 /// word, #2725), or a `Vec` / `Option` / `Result` of those (`Vec<Comp>`,
 /// `Option<fn() -> string>`, #1988, #1991).
-pub(super) fn closed_field(checker: &Checker, ty: &Ty, seen: &mut Vec<String>) -> bool {
+pub(super) fn closed_field(checker: &Checker, ty: &Ty, seen: &mut Seen) -> bool {
     if crate::layout::ty_is_closed(ty) || is_existential(ty) || mono_fun(checker, ty, seen) || matches!(strip_readonly(ty), Ty::Forall { .. }) {
         return true;
     }
@@ -509,29 +598,25 @@ pub fn is_vec(body: &HirBody, checker: &Checker, id: HirId) -> bool {
 
 /// A user enum the lowering builds and matches: not scalar-backed, not a
 /// class, not builtin, with every payload field a handled non-unit type.
-fn user_enum(checker: &Checker, name: &str, seen: &mut Vec<String>) -> Option<ValueClass> {
+fn user_enum(checker: &Checker, name: &str, seen: &mut Seen) -> Option<ValueClass> {
     if common::is_builtin_option_enum(name)
         || common::is_builtin_result_enum(name)
         || common::is_builtin_ffi_enum(name)
         || checker.is_scalar_enum(name)
         // An enum with an `impl` also has a class key; it is still an enum.
-        || (checker.is_class(name) && checker.enum_variants(name).is_none())
+        || (checker.is_class(name) && !checker.is_enum(name))
     {
         return None;
     }
-    if seen.iter().any(|s| s == name) {
-        return Some(ValueClass::Enum);
-    }
-    let variants = checker.enum_variants(name)?;
-    if variants.is_empty() {
-        return None;
-    }
-    seen.push(name.to_string());
-    let ok = variants.iter().all(|(_, _, payload)| {
-        payload.iter().all(|field| closed_field(checker, field, seen) && classify_in(checker, field, seen).is_some())
+    let good = seen.check(checker, name.to_string(), |k| k == name, |seen| {
+        checker.enum_variants(name).is_some_and(|variants| {
+            !variants.is_empty()
+                && variants.iter().all(|(_, _, payload)| {
+                    payload.iter().all(|field| closed_field(checker, field, seen) && classify_in(checker, field, seen).is_some())
+                })
+        })
     });
-    seen.pop();
-    ok.then_some(ValueClass::Enum)
+    good.then_some(ValueClass::Enum)
 }
 
 /// `enum_name::variant`'s payload types at a ground instance of a generic
@@ -547,8 +632,8 @@ pub fn generic_enum_payload(checker: &Checker, enum_name: &str, variant: &str, a
 
 /// An instance of a generic user enum (`Tree<int>`, or `Tree<T>` in a
 /// shared body): laid out as a closed enum with its parameters bound.
-fn generic_user_enum(checker: &Checker, name: &str, args: &[Ty], seen: &mut Vec<String>) -> Option<ValueClass> {
-    if checker.is_class(name) && checker.enum_variants(name).is_none() {
+fn generic_user_enum(checker: &Checker, name: &str, args: &[Ty], seen: &mut Seen) -> Option<ValueClass> {
+    if checker.is_class(name) && !checker.is_enum(name) {
         return None;
     }
     // Open only in type parameters: a shared generic body's instance,
@@ -562,27 +647,21 @@ fn generic_user_enum(checker: &Checker, name: &str, args: &[Ty], seen: &mut Vec<
     // (#3613).
     let key = format!("{name}<{args:?}>");
     let prefix = format!("{name}<");
-    if seen.iter().any(|k| k.starts_with(&prefix)) {
-        return Some(ValueClass::Enum);
-    }
-    let variants = checker.enum_variants(name)?;
-    if variants.is_empty() {
-        return None;
-    }
-    // A nested open enum's instance in a shared body was made where its
-    // parameters are open (its generics are clone-only).
-    let open = args.iter().any(Ty::has_var)
-        && crate::layout::nested_open_type(checker, &Ty::App(Box::new(Ty::Con(name.to_string())), args.to_vec()));
-    seen.push(key);
-    let ok = variants.iter().all(|(variant, _, _)| {
-        generic_enum_payload(checker, name, variant, args).is_some_and(|payload| {
-            payload
-                .iter()
-                .all(|field| generic_enum_field(checker, field, open, seen) && classify_in(checker, field, seen).is_some())
+    let good = seen.check(checker, key, |k| k.starts_with(&prefix), |seen| {
+        let Some(variants) = checker.enum_variants(name).filter(|v| !v.is_empty()) else { return false };
+        // A nested open enum's instance in a shared body was made where its
+        // parameters are open (its generics are clone-only).
+        let open = args.iter().any(Ty::has_var)
+            && crate::layout::nested_open_type(checker, &Ty::App(Box::new(Ty::Con(name.to_string())), args.to_vec()));
+        variants.iter().all(|(variant, _, _)| {
+            generic_enum_payload(checker, name, variant, args).is_some_and(|payload| {
+                payload
+                    .iter()
+                    .all(|field| generic_enum_field(checker, field, open, seen) && classify_in(checker, field, seen).is_some())
+            })
         })
     });
-    seen.pop();
-    ok.then_some(ValueClass::Enum)
+    good.then_some(ValueClass::Enum)
 }
 
 /// A payload field of a generic user enum's instance (its parameters
@@ -604,7 +683,7 @@ fn generic_user_enum(checker: &Checker, name: &str, args: &[Ty], seen: &mut Vec<
 /// its generics are clone-only, so a shared body's instance was made
 /// where the parameter is open and the closure returns the open enum's
 /// object (#2493).
-fn generic_enum_field(checker: &Checker, field: &Ty, open: bool, seen: &mut Vec<String>) -> bool {
+fn generic_enum_field(checker: &Checker, field: &Ty, open: bool, seen: &mut Seen) -> bool {
     params_closed(field) || fun_holder(checker, field, open, seen) || !field.has_free_var() && closed_field(checker, field, seen)
 }
 
@@ -612,9 +691,9 @@ fn generic_enum_field(checker: &Checker, field: &Ty, open: bool, seen: &mut Vec<
 /// otherwise words closed but for type parameters, as a function, an
 /// element of a `Vec` or array, a tuple item, or an `Option` / `Result`
 /// payload: one word each, the same on both sides of a shared body.
-pub(super) fn fun_holder(checker: &Checker, ty: &Ty, open: bool, seen: &mut Vec<String>) -> bool {
+pub(super) fn fun_holder(checker: &Checker, ty: &Ty, open: bool, seen: &mut Seen) -> bool {
     let t = strip_readonly(ty);
-    let part = |p: &Ty, seen: &mut Vec<String>| {
+    let part = |p: &Ty, seen: &mut Seen| {
         crate::layout::is_unit(strip_readonly(p)) || params_closed(p) || fun_holder(checker, p, open, seen)
     };
     if let Some(element) = coil_ty::vec_element_ty(t) {
