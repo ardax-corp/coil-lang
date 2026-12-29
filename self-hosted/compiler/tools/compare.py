@@ -28,6 +28,8 @@ PACKAGE = Path(__file__).resolve().parent.parent
 REPO = PACKAGE.parent.parent
 RELEASE = REPO / "target/release"
 GRANTS = ["-A", "--allow-libc", "--allow-memory", "--allow-ffi-exec"]
+# Programs whose output depends on a bug of the Rust compiler.
+KNOWN = {"phi_object_fields.coil": "#3796"}
 HEAD = re.compile(r"^\S.*$", re.M)
 
 
@@ -44,7 +46,8 @@ def same_form(text):
     as a string), how a loop without a name calls it, which words an enum is,
     types left open in functions that never return, which case an enum's type was
     narrowed to, whether a statement ends, the module a case is written with, in
-    what order the locals were numbered, whether the last statement of a `()`
+    what order the locals were numbered, how a class is spelled where one is made or its
+    function called, whether the last statement of a `()`
     block is its value, and the `return Ok(())` at the end of a body."""
     text = re.sub(r"enum ([\w:]+) \{(?:[^{}]|\{[^{}]*\})*\}", r"\1", text)
     text = re.sub(r" \[(pair|niche)[ :\w]+\]", "", text)
@@ -53,6 +56,8 @@ def same_form(text):
     text = re.sub(r"\A(.*\n  block) : \w+$", r"\1 : unit", text, flags=re.M)
     text = re.sub(r" : never$", " : unit", text, flags=re.M)
     text = re.sub(r"\b(?:\w+::)+(\w+::\w+#)", r"\1", text)
+    text = re.sub(r"\bmake class [\w:]+ :", "make class :", text)
+    text = re.sub(r"\bcall (?:\w+::)+(\w+ :)", r"call \1", text)
     order = {}
     text = re.sub(r"%(\d+)", lambda m: f"%{order.setdefault(m[1], len(order))}", text)
     text = re.sub(r" \{nonneg\}", "", text)
@@ -60,7 +65,8 @@ def same_form(text):
     text = re.sub(r"\blit (\d+) : (int|byte)$", r"lit \1", text, flags=re.M)
     text = re.sub(r"\bassign : byte$", "assign : int", text, flags=re.M)
     text = re.sub(r"\bfor (item|_)%", "for %", text)
-    text = untailed(re.sub(r" : t\d+$", " : unit", text, flags=re.M).rstrip())
+    text = unnamed(text)
+    text = untailed(re.sub(r"( :| ->) t\d+$", r"\1 unit", text, flags=re.M).rstrip())
     return re.sub(r"\n    return : unit\n      make Result::Ok#0 : Result<unit, \w+>\n        make tuple : unit\Z", "", text)
 
 
@@ -72,6 +78,45 @@ def byte(literal):
     if raw.startswith("\\u"):
         return int(raw[3:-1], 16)
     return {"\\n": 10, "\\r": 13, "\\t": 9, "\\0": 0, "\\e": 27}.get(raw, ord(raw[-1]))
+
+
+def unnamed(text):
+    """The text with `named x` left out over the value it names, and a value that
+    was bound to `arg0` first, to keep the order of the arguments, in its place."""
+    if "named " not in text:
+        return text
+    rows = [(len(x) - len(x.lstrip()), x.lstrip()) for x in text.split("\n")]
+
+    def tree(at, pad):
+        nodes = []
+        while at < len(rows) and rows[at][0] >= pad:
+            below, after = tree(at + 1, rows[at][0] + 1)
+            nodes.append((rows[at][1], below))
+            at = after
+        return nodes, at
+
+    def plain(nodes, bound):
+        out = []
+        for head, below in nodes:
+            if head.startswith("named "):
+                out += plain(below, bound)
+            elif (m := re.match(r"local (arg\d+%\d+)", head)) and m[1] in bound:
+                out += bound[m[1]]
+            elif head.startswith("block") and below and re.match(r"let arg\d+%", below[0][0]):
+                inner = dict(bound)
+                for h, b in below:
+                    if m := re.match(r"let (arg\d+%\d+)", h):
+                        inner[m[1]] = plain(b, inner)
+                    else:
+                        out += plain(b, inner)
+            else:
+                out.append((head, plain(below, bound)))
+        return out
+
+    def flat(nodes, pad):
+        return [y for head, below in nodes for y in [" " * pad + head, *flat(below, pad + 2)]]
+
+    return "\n".join(flat(plain(tree(0, 0)[0], {}), 0))
 
 
 def untailed(text):
@@ -96,7 +141,7 @@ def functions(text):
     """The HIR of each function, by name."""
     out, starts = {}, [m for m in HEAD.finditer(text)] 
     for m, end in zip(starts, [m.start() for m in starts[1:]] + [len(text)]):
-        if name := re.match(r"Function ([\w:]+)\(|Test (test .*)\(\)", m.group()):
+        if name := re.match(r"(?:Function|Method) ([\w:]+)\(|Test (test .*)\(\)", m.group()):
             out.setdefault(name[1] or name[2], same_form(text[m.start():end]))
     return out
 
@@ -202,13 +247,15 @@ def main():
             if not names:
                 return i, out
             new = tmp / f"{i}.new.ccoil"
-            packed = subprocess.run([RELEASE / "examples/mir_section", "pack", tmp / f"{i}.ccoil", section, new, tmp / f"coil/{i}.strings"], capture_output=True, text=True)
+            packed = subprocess.run([RELEASE / "examples/mir_section", "pack", tmp / f"{i}.ccoil", section, new, tmp / f"coil/{i}.strings", tmp / f"coil/{i}.types"], capture_output=True, text=True)
             if packed.returncode:
                 return i, out + [("not packed", packed.stderr)]
             leaks = dict(os.environ, COIL_RC_LEAKS="1")
             a, b, again = (quiet([RELEASE / "coil", "run", *GRANTS, x], cwd=f.parent, env=leaks) for x in (tmp / f"{i}.ccoil", new, tmp / f"{i}.ccoil"))
             if a is None or again is None or (a.stdout, a.returncode) != (again.stdout, again.returncode):
                 out.append(("run differs each time", None))
+            elif f.name in KNOWN:
+                out.append(("other run for a known reason", KNOWN[f.name]))
             elif b is None or (a.stdout, a.returncode) != (b.stdout, b.returncode):
                 out.append(("other run", f"{', '.join(names)}\n" + ("no end" if b is None else (b.stdout + b.stderr).decode(errors="replace")[:600])))
             elif b"rc-leaks" in b.stderr and b"rc-leaks" not in a.stderr:

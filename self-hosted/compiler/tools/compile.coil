@@ -4,10 +4,12 @@
 // OUT_DIR/<n>.hir with the HIR of the functions it takes, OUT_DIR/<n>.no with
 // a line `name: why` for each of the others, OUT_DIR/<n>.err with what is
 // wrong with the program, and, where the Rust compiler left its MIR section at
-// RUST_DIR/<n>.cnmir and the number of its literals at RUST_DIR/<n>.strings,
+// RUST_DIR/<n>.cnmir and the number of its literals and the highest number of its
+// types at RUST_DIR/<n>.strings,
 // OUT_DIR/<n>.cnmir with these functions in it instead,
 // OUT_DIR/<n>.strings with their literals, each after its length in bytes and
-// a new line, OUT_DIR/<n>.in with their names and OUT_DIR/<n>.bad with what the verifier
+// a new line, OUT_DIR/<n>.types with a line for each of their classes, the kinds of
+// its words, OUT_DIR/<n>.in with their names and OUT_DIR/<n>.bad with what the verifier
 // refuses.
 use compiler::compile::compile_with;
 use compiler::print::body_text;
@@ -84,13 +86,26 @@ fn main() {
         if let Result::Ok(bytes) = read_bytes(section) {
             if let Result::Ok(read) = read_section(bytes) {
                 let has = read_text(format("%s/%i.strings", rust, n))?;
-                let count = parse_int(has).unwrap_or(0);
-                let done = splice(program, read, count);
+                let counts = has.split(" ");
+                let done = splice(
+                    program,
+                    read,
+                    parse_int(counts[0]).unwrap_or(0),
+                    parse_int(counts[1]).unwrap_or(0),
+                );
                 let strings: Vec<string> = [];
                 for t in program.strings {
                     strings.push(format("%i\n%s", t.len(), t));
                 }
                 write_text(format("%s/%i.strings", out, n), strings.join(""))?;
+                let types: Vec<string> = [];
+                for row in program.classes {
+                    for kind in row {
+                        types.push(kind.show() + " ");
+                    }
+                    types.push("\n");
+                }
+                write_text(format("%s/%i.types", out, n), types.join(""))?;
                 write_text(format("%s/%i.in", out, n), done.names.join("\n"))?;
                 write_text(format("%s/%i.bad", out, n), done.refused.join("\n"))?;
                 write_bytes(format("%s/%i.cnmir", out, n), write_section(done.section))?;
