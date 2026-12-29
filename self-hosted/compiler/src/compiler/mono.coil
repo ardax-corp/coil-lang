@@ -308,6 +308,10 @@ impl Mono {
                         },
                         words[0],
                     )
+                } else if method == "shl" && args[0] == Ty::Byte {
+                    // It keeps the low 8 bits.
+                    let wide = add(b, at, Ty::Byte, Kind::Bin(op, words[0], words[1]));
+                    Kind::Bin(Bin::BitAnd, wide, add(b, at, Ty::Byte, Kind::Int(255)))
                 } else {
                     Kind::Bin(op, words[0], words[1])
                 };

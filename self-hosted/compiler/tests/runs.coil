@@ -1694,3 +1694,14 @@ fn less(int n) -> int { return n - 1; }
 fn f(int n) -> int { let l: int = Level::High; return area(Shape::Box { w: n, h: 2 }) * 100 + less(l) + (-(new V(n))).x; }";
     assert!(run(source, "f", [3]) == 605);
 }
+
+test("a byte shifted through a bound keeps its low 8 bits") {
+    let source = "
+fn left<T: Shl>(T a, int n) -> T { return a << n; }
+fn or<T: BitOr>(T a, T b) -> T { return a | b; }
+fn f(int n) -> int {
+    let b: byte = 200;
+    return left(b, n) as int + left(1, n) * 1000 + or(b, 5 as byte) as int * 100000;
+}";
+    assert!(run(source, "f", [3]) == 20508064);
+}

@@ -121,9 +121,9 @@ impl Traits {
                   name == "Shr" ||
                   name == "BitAnd" ||
                   name == "BitOr" ||
-                  name == "BitXor" ||
-                  name == "BitNot" ||
-                  name == "Integral" {
+                  name == "BitXor" {
+            t == Ty::Int || t == Ty::Byte
+        } else if name == "BitNot" || name == "Integral" {
             t == Ty::Int
         } else if name == "Num" ||
                   name == "Sub" ||
