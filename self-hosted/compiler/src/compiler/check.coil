@@ -66,7 +66,11 @@ fn beyond(ItemKind k) -> Option<string> {
     return match k {
         ItemKind::Error => Option::None,
         ItemKind::Function(_) => Option::None,
-        ItemKind::Stmt(_) => Option::None,
+        ItemKind::Stmt(s) => if is_macro(s) {
+            Option::Some("a macro call")
+        } else {
+            Option::None
+        },
         ItemKind::Class(_) => Option::Some("a class"),
         ItemKind::Enum(_) => Option::Some("an enum"),
         ItemKind::Trait(_) => Option::Some("a trait"),
@@ -81,6 +85,16 @@ fn beyond(ItemKind k) -> Option<string> {
         ItemKind::Test(_, _) => Option::Some("a test"),
         ItemKind::Comptime(_) => Option::Some("a comptime block"),
         ItemKind::ComptimeIf(_) => Option::Some("a comptime if"),
+    };
+}
+
+fn is_macro(Stmt s) -> bool {
+    return match s.kind {
+        StmtKind::Expr(e) => match e.kind {
+            ExprKind::MacroCall(_, _) => true,
+            default => false,
+        },
+        default => false,
     };
 }
 
@@ -311,16 +325,21 @@ impl Checker {
                         }
                     }
                 },
-                ItemKind::Stmt(_) => {
-                    self.report(
-                        "E0800",
-                        "only declarations can appear at the top level",
-                        item.start,
-                        item.end,
-                        Option::Some(
-                            "put it in a function: `fn main() { … }` is where a program starts",
-                        ),
-                    );
+                ItemKind::Stmt(s) => {
+                    if is_macro(s) {
+                        // It may declare anything.
+                        self.other("*");
+                    } else {
+                        self.report(
+                            "E0800",
+                            "only declarations can appear at the top level",
+                            item.start,
+                            item.end,
+                            Option::Some(
+                                "put it in a function: `fn main() { … }` is where a program starts",
+                            ),
+                        );
+                    }
                 },
                 ItemKind::TypeAlias(t) => self.other(t.name.text),
                 ItemKind::Binding(b) => self.other(b.name.text),
