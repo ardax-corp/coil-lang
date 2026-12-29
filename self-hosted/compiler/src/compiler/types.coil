@@ -17,6 +17,8 @@ enum Ty {
     Result(Ty, Ty),
     /// An enum of the program: its number and name.
     Enum(int, string),
+    /// A class of the program: its number and name.
+    Class(int, string),
     /// Not known yet: `Types` may bind it.
     Var(int),
     /// Of an expression in error, which fits every other type.
@@ -41,6 +43,7 @@ fn ty_text(Ty t) -> string {
         Ty::Option(t) => "Option<" + ty_text(t) + ">",
         Ty::Result(t, e) => "Result<" + ty_text(t) + ", " + ty_text(e) + ">",
         Ty::Enum(_, name) => name,
+        Ty::Class(_, name) => name,
         Ty::Var(_) => "_",
         Ty::Unknown => "?",
     };
@@ -72,6 +75,66 @@ class EnumDef {
 class Case {
     pub name: string,
     pub payload: Vec<Ty>,
+}
+
+class ClassDef {
+    pub name: string,
+    pub fields: Vec<Field>,
+    /// Why no value of it can be compiled.
+    pub refusal: Option<string>,
+}
+
+class Field {
+    pub name: string,
+    pub ty: Ty,
+    pub public: bool,
+}
+
+/// Where the tag of each field stands that is a pair, which are behind all
+/// fields; -1 for the others.
+fn tags(ClassDef c, Vec<EnumDef> enums) -> Vec<int> {
+    let out: Vec<int> = [];
+    let next = c.fields.len();
+    for f in c.fields {
+        if is_pair(f.ty, enums) {
+            out.push(next);
+            next += 1;
+        } else {
+            out.push(-1);
+        }
+    }
+    return out;
+}
+
+/// Whether a value is a pointer to an object.
+fn is_object(Ty t) -> bool {
+    return match t {
+        Ty::String => true,
+        Ty::Class(_, _) => true,
+        default => false,
+    };
+}
+
+fn is_class(Ty t) -> bool {
+    return match t {
+        Ty::Class(_, _) => true,
+        default => false,
+    };
+}
+
+/// Whether a value may be a class's object, or an enum with one.
+fn has_class(Ty t, Vec<EnumDef> enums) -> bool {
+    if is_class(t) {
+        return true;
+    }
+    for c in cases(t, enums).unwrap_or(Vec::new()) {
+        for p in c.payload {
+            if is_class(p) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 /// The cases of an enum type; none for another type.
@@ -126,16 +189,16 @@ enum Niche {
 
 fn niche(Ty t) -> Niche {
     return match t {
-        Ty::Option(e) => if e == Ty::String {
+        Ty::Option(e) => if is_object(e) {
             Niche::One
         } else {
             Niche::No
         },
-        Ty::Result(e, f) => if f != Ty::String {
+        Ty::Result(e, f) => if !is_object(f) {
             Niche::No
         } else if e == Ty::Unit {
             Niche::One
-        } else if e == Ty::String {
+        } else if is_object(e) {
             Niche::Both
         } else {
             Niche::No
@@ -145,7 +208,7 @@ fn niche(Ty t) -> Niche {
 }
 
 /// Whether a value is a payload word and a tag: an enum whose cases hold no
-/// more than one number or string each, and one of them does.
+/// more than one number or object each, and one of them does.
 fn is_pair(Ty t, Vec<EnumDef> enums) -> bool {
     if numbers(t, enums).is_some() || niche(t) != Niche::No {
         return false;
@@ -153,7 +216,7 @@ fn is_pair(Ty t, Vec<EnumDef> enums) -> bool {
     let found = false;
     for c in cases(t, enums).unwrap_or(Vec::new()) {
         for p in c.payload {
-            if c.payload.len() > 1 || !(p == Ty::Unit || p == Ty::String || is_number(p, enums)) {
+            if c.payload.len() > 1 || !(p == Ty::Unit || is_object(p) || is_number(p, enums)) {
                 return false;
             }
             found = found || p != Ty::Unit;

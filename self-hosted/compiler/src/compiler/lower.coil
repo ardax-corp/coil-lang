@@ -17,6 +17,15 @@ use compiler::tidy::holds;
 use compiler::tidy::numbered;
 use compiler::tidy::settled;
 use compiler::types::EnumDef;
+use compiler::types::ClassDef;
+use compiler::types::tags;
+use compiler::types::has_class;
+use compiler::types::is_class;
+use compiler::types::is_object;
+use compiler::types::is_number;
+use compiler::writes::Effect;
+use compiler::writes::has;
+use compiler::writes::root;
 use compiler::types::Ty as Type;
 use compiler::types::cases;
 use compiler::types::Niche;
@@ -30,17 +39,19 @@ use mir::func::LocOf;
 use mir::host::host_id;
 use syntax::text::unescape;
 use compiler::constant::Known;
-use mir::inst::{BinOp, CastKind, CmpOp, Const, Op, PhiArg, Term, Ty, UnaryOp, is_heap_word};
+use mir::inst::{AllocKind, BinOp, CastKind, CmpOp, Const, Op, PhiArg, Term, Ty, UnaryOp, is_heap_word};
 
 /// The function `body` in MIR. `labels` are the entry labels of the program's
 /// functions, by number, and `cycle` the numbers of the cycles they are in;
-/// `own` is this function's number, `file` that of the source file and
+/// `own` is this function's number, `effects` has what each does with its
+/// parameters, `file` that of the source file and
 /// `strings` has the numbers of the program's string literals.
 fn lower(
     Body body,
     int own,
     Vec<int> labels,
     Vec<int> cycle,
+    Vec<Effect> effects,
     int file,
     HashMap<string, int> strings,
 ) -> Func {
@@ -49,11 +60,14 @@ fn lower(
         own,
         labels,
         cycle,
+        effects,
         Vec::new(),
         file,
         Ssa::begin(body.name),
         Vec::new(),
         strings,
+        HashMap::new(),
+        HashMap::new(),
         HashMap::new(),
     );
     let i = 0;
@@ -65,6 +79,8 @@ fn lower(
             let tag = l.ssa.param(Ty::I64);
             l.ssa.write(second(i), tag);
             l.mixed(ty, v, tag);
+        } else {
+            l.mixed(ty, v, v);
         }
         i += 1;
     }
@@ -90,13 +106,26 @@ fn lower(
                 Val::Word(v)
             },
         ),
-        Val::Pair(a, b) => l.give(Val::Pair(a, b)),
+        Val::Pair(a, b) => l.give(
+            if body.returns == Type::Unit {
+                Val::Unit
+            } else {
+                Val::Pair(a, b)
+            },
+        ),
     }
     l.ssa.func.tail_targets = l.tails;
     let blocks = settled(l.ssa);
     let ret = word(body.returns, body.enums);
     return numbered(
-        count(l.ssa, blocks, l.tags, is_heap_word(ret) || heap_cases(body.returns, body.enums) != 0),
+        count(
+            l.ssa,
+            blocks,
+            l.tags,
+            l.read,
+            l.classes,
+            is_heap_word(ret) || heap_cases(body.returns, body.enums) != 0,
+        ),
     );
 }
 
@@ -106,6 +135,7 @@ fn word(Type t, Vec<EnumDef> enums) -> Ty {
         Type::Float => Ty::F64,
         Type::Bool => Ty::Bool,
         Type::String => Ty::HeapRef,
+        Type::Class(_, _) => Ty::HeapRef,
         default => if niche(t) == Niche::One {
             Ty::NicheOpt
         } else if niche(t) == Niche::Both {
@@ -136,7 +166,7 @@ fn payload_word(Type t, Vec<EnumDef> enums) -> Ty {
     return found.unwrap_or(Ty::I64);
 }
 
-/// A bit for each case that holds a string, where others hold numbers; 0 where
+/// A bit for each case that holds an object, where others hold numbers; 0 where
 /// the payload word is of one type.
 fn heap_cases(Type t, Vec<EnumDef> enums) -> int {
     if !is_pair(t, enums) || payload_word(t, enums) != Ty::I64 {
@@ -146,7 +176,7 @@ fn heap_cases(Type t, Vec<EnumDef> enums) -> int {
     let bit = 1;
     for c in cases(t, enums).unwrap_or(Vec::new()) {
         for p in c.payload {
-            if p == Type::String {
+            if is_object(p) {
                 out = out | bit;
             }
         }
@@ -163,6 +193,46 @@ static let RUNTIME: Vec<string> = [
     "Show__bool__show",
     "Show__byte__show",
 ];
+
+/// The kinds of the words of a class's object, for the runtime: 1 for a number,
+/// 2 for a pointer, 4 for a word that is one in some cases. For each 4 the slot
+/// of its tag, in two bytes, and a bit for each case with a pointer, in eight,
+/// come behind the others.
+fn word_kinds(ClassDef c, Vec<EnumDef> enums) -> Vec<int> {
+    let out: Vec<int> = [];
+    let rest: Vec<int> = [];
+    let slots = tags(c, enums);
+    let i = 0;
+    for f in c.fields {
+        let heap = heap_cases(f.ty, enums);
+        if heap != 0 {
+            out.push(4);
+            rest.push(slots[i] & 255);
+            rest.push(slots[i] >> 8);
+            for b in 0..8 {
+                rest.push((heap >> b * 8) & 255);
+            }
+        } else {
+            out.push(
+                if is_heap_word(word(f.ty, enums)) {
+                    2
+                } else {
+                    1
+                },
+            );
+        }
+        i += 1;
+    }
+    for s in slots {
+        if s >= 0 {
+            out.push(1);
+        }
+    }
+    for b in rest {
+        out.push(b);
+    }
+    return out;
+}
 
 /// The slot of the tag of pair `l`.
 fn second(int l) -> int {
@@ -197,6 +267,7 @@ class Lower {
     pub own: int,
     pub labels: Vec<int>,
     pub cycle: Vec<int>,
+    pub effects: Vec<Effect>,
     /// The functions a `return` calls, of those.
     pub tails: Vec<int>,
     pub file: int,
@@ -205,6 +276,10 @@ class Lower {
     pub strings: HashMap<string, int>,
     /// The tag of each payload word that is an object in some cases only.
     pub tags: HashMap<int, Mixed>,
+    /// The same for what was read of a local.
+    pub read: HashMap<int, Mixed>,
+    /// The words that may be a class's object.
+    pub classes: HashMap<int, bool>,
 }
 
 impl Lower {
@@ -237,8 +312,11 @@ impl Lower {
         self.ssa.end(Term::Return { lo: Option::Some(w), hi: hi, more: [] });
     }
 
-    /// `v` is the payload word of a `ty` and `tag` its tag.
+    /// `v` is a `ty`, or the payload word of one and `tag` its tag.
     pub fn mixed(Type ty, int v, int tag) {
+        if has_class(ty, self.body.enums) {
+            self.classes.insert(v, true);
+        }
         let heap = heap_cases(ty, self.body.enums);
         if heap != 0 {
             self.tags.insert(v, new Mixed(tag, heap));
@@ -306,7 +384,26 @@ impl Lower {
             ),
             Kind::Bool(v) => Val::Word(self.ssa.emit(Ty::Bool, Op::Const { value: Const::Bool(v) })),
             Kind::Unit => Val::Unit,
-            Kind::Local(l) => self.local(l),
+            Kind::Local(l) => if self.in_place(l) && !returned {
+                // The function goes on to write to the parameter's object.
+                Val::Word(self.copy(self.ssa.read(l, Ty::HeapRef), node.ty))
+            } else {
+                self.local(l)
+            },
+            Kind::Field(x, i) => self.field(x, i, node.ty),
+            Kind::New(args, at) => self.new_(node.ty, args, at),
+            Kind::Panic(x) => {
+                match self.operand(x) {
+                    Option::Some(v) => {
+                        let from = self.ssa.func.types.len();
+                        self.ssa.emit(Ty::Bool, Op::Panic { msg: v, explicit: true });
+                        self.located(at, from);
+                        self.ssa.end(Term::Unreachable);
+                    },
+                    Option::None => {},
+                }
+                Val::Never
+            },
             Kind::Bin(op, a, b) => self.bin(at, op, a, b),
             Kind::And(a, b) => self.logic(true, a, b),
             Kind::Or(a, b) => self.logic(false, a, b),
@@ -374,10 +471,174 @@ impl Lower {
         let v = self.ssa.read(l, self.word(ty));
         if self.is_pair(ty) {
             let tag = self.ssa.read(second(l), Ty::I64);
+            let heap = heap_cases(ty, self.body.enums);
+            if heap != 0 {
+                self.read.insert(v, new Mixed(tag, heap));
+            }
+            if has_class(ty, self.body.enums) {
+                self.classes.insert(v, true);
+            }
+            return Val::Pair(v, tag);
+        }
+        self.mixed(ty, v, v);
+        return Val::Word(v);
+    }
+
+    // ---------------------------------------------------------------- objects
+
+    /// Whether `l` is a parameter the function writes to for its caller.
+    fn in_place(int l) -> bool {
+        return l < self.body.params && has(self.effects[self.own].writes, l);
+    }
+
+    /// The object `v` with no other owner: `v` itself where the one who asks
+    /// is its last, else a copy.
+    fn copy(int v, Type ty) -> int {
+        let own = self.ssa.emit(Ty::HeapRef, Op::Cow { src: v, unique: true, field: Option::None });
+        self.mixed(ty, own, own);
+        return own;
+    }
+
+    /// The object `at` names, a local or a part of one, to be written to.
+    fn place(int at) -> int {
+        return match self.body.exprs[at].kind {
+            Kind::Local(l) => {
+                let v = self.ssa.read(l, Ty::HeapRef);
+                let ty = self.body.locals[l].ty;
+                self.mixed(ty, v, v);
+                if !self.in_place(l) {
+                    v = self.copy(v, ty);
+                    self.ssa.write(l, v);
+                }
+                v
+            },
+            Kind::Field(x, i) => {
+                let of = self.place(x);
+                self
+                    .ssa
+                    .emit(Ty::HeapRef, Op::Cow { src: of, unique: true, field: Option::Some(i) });
+                let v = self.ssa.emit(Ty::HeapRef, Op::ProductLoad { object: of, slot: i });
+                self.mixed(self.body.exprs[at].ty, v, v);
+                v
+            },
+            default => panic "a place the compiler does not know",
+        };
+    }
+
+    fn class_of(Type ty) -> ClassDef {
+        return match ty {
+            Type::Class(i, _) => self.body.classes[i],
+            default => panic "an object of no class",
+        };
+    }
+
+    /// `x` where the function only looks into it: no second name is made.
+    fn look(int x) -> Option<int> {
+        if let Kind::Local(l) = self.body.exprs[x].kind {
+            return match self.local(l) {
+                Val::Word(v) => Option::Some(v),
+                default => panic "an object of no one word",
+            };
+        }
+        return self.operand(x);
+    }
+
+    /// Field `i` of the object `x`.
+    fn field(int x, int i, Type ty) -> Val {
+        let of = match self.look(x) {
+            Option::Some(v) => v,
+            Option::None => {
+                return Val::Never;
+            },
+        };
+        let slot = tags(self.class_of(self.body.exprs[x].ty), self.body.enums)[i];
+        if slot >= 0 {
+            let tag = self.ssa.emit(Ty::I64, Op::ProductLoad { object: of, slot: slot });
+            let v = self.ssa.emit(self.word(ty), Op::ProductLoad { object: of, slot: i });
             self.mixed(ty, v, tag);
             return Val::Pair(v, tag);
         }
+        let v = self.ssa.emit(self.word(ty), Op::ProductLoad { object: of, slot: i });
+        self.mixed(ty, v, v);
         return Val::Word(v);
+    }
+
+    /// Puts `v` into field `i` of `object`, whose tag is at `slot`.
+    fn put(int object, int i, int slot, Val v, Type ty) {
+        let plain = !is_heap_word(self.word(ty)) && heap_cases(ty, self.body.enums) == 0;
+        match v {
+            Val::Word(x) => self.put_word(object, i, x, plain),
+            Val::Pair(x, tag) => {
+                self.put_word(object, i, x, plain);
+                self.put_word(object, slot, tag, true);
+            },
+            default => panic "a field without a value",
+        }
+    }
+
+    /// The store of an object takes over its count. A word that is an object
+    /// only in some cases is counted by the runtime, which sees what it is.
+    fn put_word(int object, int i, int v, bool plain) {
+        self
+            .ssa
+            .emit(
+                self.ssa.ty(v),
+                Op::HeapFieldStore {
+                    object: object,
+                    value: v,
+                    index: i,
+                    scalar: plain,
+                    owned: if plain || self.ssa.ty(v) == Ty::I64 {
+                        Option::None
+                    } else {
+                        Option::Some(v)
+                    },
+                },
+            );
+    }
+
+    fn new_(Type ty, Vec<int> args, Vec<int> at) -> Val {
+        let def = self.class_of(ty);
+        let slots = tags(def, self.body.enums);
+        let words: Vec<Val> = [];
+        for a in args {
+            let v = self.value(a, false);
+            if v == Val::Never {
+                return v;
+            }
+            words.push(v);
+        }
+        let which = match ty {
+            Type::Class(i, _) => i,
+            default => 0,
+        };
+        let count = def.fields.len();
+        for s in slots {
+            if s >= 0 {
+                count += 1;
+            }
+        }
+        // Two bits a word, for as many as an `int` has room for.
+        let kinds = 0;
+        let row = word_kinds(def, self.body.enums);
+        let i = 0;
+        while i < count && i < 32 {
+            kinds = kinds | (row[i] & 3) << i * 2;
+            i += 1;
+        }
+        let out = self
+            .ssa
+            .emit(
+                Ty::HeapRef,
+                Op::Alloc { kind: AllocKind::Object(which, count), elems: [], kinds: kinds },
+            );
+        self.mixed(ty, out, out);
+        i = 0;
+        for v in words {
+            self.put(out, at[i], slots[at[i]], v, def.fields[at[i]].ty);
+            i += 1;
+        }
+        return Val::Word(out);
     }
 
     fn let_(int l, Option<int> init) -> Val {
@@ -404,7 +665,10 @@ impl Lower {
     fn assign(int place, int v, Gives gives) -> Val {
         let l = match self.body.exprs[place].kind {
             Kind::Local(l) => l,
-            default => panic "an assignment to no local",
+            Kind::Field(x, i) => {
+                return self.assign_field(place, x, i, v, gives);
+            },
+            default => panic "an assignment to no place",
         };
         let ty = self.body.locals[l].ty;
         if ty == Type::Unit {
@@ -433,6 +697,24 @@ impl Lower {
                 default => new_,
             },
         );
+    }
+
+    fn assign_field(int place, int x, int i, int v, Gives gives) -> Val {
+        let old = Val::Unit;
+        if gives == Gives::Old {
+            old = self.value(place, false);
+        }
+        let new_ = self.value(v, false);
+        if new_ == Val::Never {
+            return Val::Never;
+        }
+        let slot = tags(self.class_of(self.body.exprs[x].ty), self.body.enums)[i];
+        self.put(self.place(x), i, slot, new_, self.body.exprs[place].ty);
+        return if gives == Gives::Old {
+            old
+        } else {
+            new_
+        };
     }
 
     fn return_(Option<int> v) -> Val {
@@ -618,18 +900,51 @@ impl Lower {
             self.tails.push(self.labels[f]);
         }
         let words: Vec<int> = [];
+        let effect = self.effects[f];
+        // The arguments the call writes to are made ready last: another one
+        // may change them.
+        let late: Vec<(int, int)> = [];
+        let i = 0;
         for a in args {
-            match self.value(a, false) {
-                Val::Word(v) => words.push(v),
-                Val::Pair(v, tag) => {
-                    words.push(v);
-                    words.push(tag);
-                },
-                Val::Never => {
-                    return Val::Never;
-                },
-                Val::Unit => words.push(self.ssa.int(0)),
+            let to = root(self.body, a);
+            if has(effect.writes, i) && to >= 0 {
+                late.push((words.len(), a));
+                words.push(0);
+            } else {
+                match self.argument(a, effect, i, args) {
+                    Val::Word(v) => words
+                        .push(
+                            if has(effect.writes, i) {
+                                self.copy(v, self.body.exprs[a].ty)
+                            } else {
+                                v
+                            },
+                        ),
+                    Val::Pair(v, tag) => {
+                        words.push(v);
+                        words.push(tag);
+                    },
+                    Val::Never => {
+                        return Val::Never;
+                    },
+                    Val::Unit => words.push(self.ssa.int(0)),
+                }
             }
+            i += 1;
+        }
+        // The result may be a parameter's object that is written to again.
+        let again = false;
+        for x in late {
+            words[x[0]] = self.place(x[1]);
+        }
+        i = 0;
+        for a in args {
+            if has(effect.writes, i) && has(effect.gives, i) {
+                if let Kind::Local(l) = self.body.exprs[a].kind {
+                    again = again || self.in_place(l);
+                }
+            }
+            i += 1;
         }
         let from = self.ssa.func.types.len();
         let ty = self.body.exprs[at].ty;
@@ -644,10 +959,39 @@ impl Lower {
             self.mixed(ty, v, t);
             return Val::Pair(v, t);
         }
+        self.mixed(ty, v, v);
+        if again && !returned {
+            return Val::Word(self.copy(v, ty));
+        }
         return if ty == Type::Unit {
             Val::Unit
         } else {
             Val::Word(v)
+        };
+    }
+
+    /// The value of `a`, argument `i` of a call. A parameter of this function
+    /// that it writes to goes as it is, unless the call may keep it or give it
+    /// back, or writes to it by another argument.
+    fn argument(int a, Effect effect, int i, Vec<int> args) -> Val {
+        let l = match self.body.exprs[a].kind {
+            Kind::Local(l) => l,
+            default => {
+                return self.value(a, false);
+            },
+        };
+        let kept = has(effect.keeps, i) || has(effect.gives, i);
+        let j = 0;
+        for other in args {
+            if has(effect.writes, j) && root(self.body, other) == l {
+                kept = true;
+            }
+            j += 1;
+        }
+        return if kept {
+            self.value(a, false)
+        } else {
+            self.local(l)
         };
     }
 
@@ -810,6 +1154,7 @@ impl Lower {
         }
         let v = self.ssa.phi(self.ssa.ty(lo[0].value), lo);
         if hi.len() < ends.len() {
+            self.mixed(ty, v, v);
             return Val::Word(v);
         }
         let tag = self.ssa.phi(Ty::I64, hi);

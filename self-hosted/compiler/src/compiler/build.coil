@@ -43,10 +43,12 @@ fn build(Checked checked, int at) -> Body {
     let body = new Body(
         sig.name,
         sig.test,
+        sig.owner >= 0,
         sig.params.len(),
         checked.locals[at],
         sig.returns,
         checked.enums,
+        checked.classes,
         Vec::new(),
         0,
     );
@@ -269,6 +271,14 @@ impl Builder {
             ExprKind::Call(f, args) => {
                 if let ExprKind::Field(x, name) = peel(f).kind {
                     let v = self.expr(x);
+                    let at = self.checked.callee_of[e.id];
+                    if at >= 0 {
+                        let words: Vec<int> = [v];
+                        for a in args {
+                            words.push(self.expr(a.value));
+                        }
+                        return self.add(ty, e.start, e.end, Kind::Call(at, "." + name.text, words));
+                    }
                     let kind = if name.text == "len" {
                         Kind::Len(v)
                     } else {
@@ -299,6 +309,27 @@ impl Builder {
                         )
                     },
                 )
+            },
+            ExprKind::Field(x, _) => {
+                let v = self.expr(x);
+                self.add(ty, e.start, e.end, Kind::Field(v, self.checked.field_of[e.id]))
+            },
+            ExprKind::New(_, args) => {
+                let words: Vec<int> = [];
+                let at: Vec<int> = [];
+                for a in args.unwrap_or(Vec::new()) {
+                    let i = words.len();
+                    if let Option::Some(name) = a.name {
+                        i = self.checked.field_named(ty, name.text);
+                    }
+                    words.push(self.expr(a.value));
+                    at.push(i);
+                }
+                self.add(ty, e.start, e.end, Kind::New(words, at))
+            },
+            ExprKind::Panic(x) => {
+                let why = self.expr(x);
+                self.add(Ty::Never, e.start, e.end, Kind::Panic(why))
             },
             ExprKind::Cast(x, _) => {
                 let v = self.expr(x);
@@ -690,6 +721,10 @@ impl Builder {
 
     fn target(Expr target, Ty ty) -> int {
         let x = peel(target);
+        if let ExprKind::Field(of, _) = x.kind {
+            let base = self.target(of, self.checked.types[peel(of).id]);
+            return self.add(ty, x.start, x.end, Kind::Field(base, self.checked.field_of[x.id]));
+        }
         return self.add(ty, x.start, x.end, Kind::Local(self.checked.local_of[x.id]));
     }
 }

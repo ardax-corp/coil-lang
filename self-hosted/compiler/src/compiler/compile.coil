@@ -7,6 +7,10 @@ use compiler::constant::Known;
 use compiler::hir::Body;
 use compiler::load::load;
 use compiler::lower::lower;
+use compiler::lower::word_kinds;
+use compiler::writes::Effect;
+use compiler::writes::effects;
+use compiler::writes::unwritable;
 use compiler::print::body_text;
 use mir::func::Func;
 use mir::text::func_text;
@@ -43,6 +47,9 @@ class Program {
     pub functions: Vec<Compiled>,
     /// The string literals. `Op::String` names one by its place here.
     pub strings: Vec<string>,
+    /// What the words of each class's object are (`compiler::lower::word_kinds`).
+    /// `AllocKind::Object` names one by its place here.
+    pub classes: Vec<Vec<int>>,
     /// The kinds of the declarations of the program's file that were left out.
     pub skipped: Vec<string>,
     /// By module, the program's file first.
@@ -111,7 +118,7 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
         found.push(new Found(m.path, m.source, m.diagnostics));
     }
     if any_error(found) {
-        return new Program(Vec::new(), Vec::new(), Vec::new(), found);
+        return new Program(Vec::new(), Vec::new(), Vec::new(), Vec::new(), found);
     }
     let checked = check(program);
     let m = 0;
@@ -122,7 +129,7 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
         m += 1;
     }
     if any_error(found) {
-        return new Program(Vec::new(), Vec::new(), checked.skipped, found);
+        return new Program(Vec::new(), Vec::new(), Vec::new(), checked.skipped, found);
     }
     let labels: Vec<int> = [];
     let bodies: Vec<Option<Body>> = [];
@@ -149,8 +156,10 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
         i += 1;
     }
     if any_error(found) {
-        return new Program(Vec::new(), Vec::new(), checked.skipped, found);
+        return new Program(Vec::new(), Vec::new(), Vec::new(), checked.skipped, found);
     }
+    let known = effects(bodies);
+    let why = left_out(bodies, known, checked.refusals);
     let cycle = cycles(bodies);
     let strings: Vec<string> = [];
     let string_at: HashMap<string, int> = HashMap::new();
@@ -181,15 +190,60 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
                 f.module,
                 match bodies[i] {
                     Option::Some(b) => Result::Ok(
-                        new Code(b, lower(b, i, labels, cycle, f.module, string_at)),
+                        new Code(b, lower(b, i, labels, cycle, known, f.module, string_at)),
                     ),
-                    Option::None => Result::Err(checked.refusals[i].unwrap_or("")),
+                    Option::None => Result::Err(why[i].unwrap_or("")),
                 },
             ),
         );
         i += 1;
     }
-    return new Program(out, strings, checked.skipped, found);
+    let classes: Vec<Vec<int>> = [];
+    for c in checked.classes {
+        classes.push(word_kinds(c, checked.enums));
+    }
+    return new Program(out, strings, classes, checked.skipped, found);
+}
+
+/// Takes out the bodies with writes the compiler does not do, and those that
+/// call them. Gives why each function has no body.
+fn left_out(
+    Vec<Option<Body>> bodies,
+    Vec<Effect> known,
+    Vec<Option<string>> before,
+) -> Vec<Option<string>> {
+    let why: Vec<Option<string>> = [];
+    let i = 0;
+    for b in bodies {
+        let reason = before[i];
+        if let Option::Some(body) = b {
+            reason = unwritable(body, known);
+        }
+        why.push(reason);
+        i += 1;
+    }
+    let again = true;
+    while again {
+        again = false;
+        i = 0;
+        while i < bodies.len() {
+            if let Option::Some(body) = bodies[i] {
+                for n in body.exprs {
+                    if let Kind::Call(f, _, _) = n.kind {
+                        if why[f].is_some() && why[i].is_none() {
+                            why[i] = Option::Some("a call of a function that is refused");
+                        }
+                    }
+                }
+                if why[i].is_some() {
+                    bodies[i] = Option::None;
+                    again = true;
+                }
+            }
+            i += 1;
+        }
+    }
+    return why;
 }
 
 fn any_error(Vec<Found> found) -> bool {
