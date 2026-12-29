@@ -4196,6 +4196,15 @@
         (if-let uimm12 (uimm12_scaled_from_i64 offset ty))
         (AMode.UnsignedOffset val uimm12))
 
+;; A load or store off the pinned register addresses it directly rather
+;; than through a copy into a temporary.
+(rule 6 (amode_no_more_iconst ty (get_pinned_reg _) offset)
+        (if-let simm9 (simm9_from_i64 offset))
+        (AMode.Unscaled (preg_to_reg (preg_pinned)) simm9))
+(rule 7 (amode_no_more_iconst ty (get_pinned_reg _) offset)
+        (if-let uimm12 (uimm12_scaled_from_i64 offset ty))
+        (AMode.UnsignedOffset (preg_to_reg (preg_pinned)) uimm12))
+
 ;; Optimizations where addition can fold some operations into the `amode`.
 ;;
 ;; Note that here these take higher priority than constants because an

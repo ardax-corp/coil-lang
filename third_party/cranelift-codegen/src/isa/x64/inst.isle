@@ -589,6 +589,11 @@
 (rule amode_imm_reg_base 0 (amode_imm_reg flags base offset)
         (Amode.ImmReg offset base flags))
 
+;; A load or store off the pinned register addresses it directly rather
+;; than through a copy into a temporary.
+(rule amode_imm_reg_pinned 2 (amode_imm_reg flags (get_pinned_reg _) offset)
+        (Amode.ImmReg offset (preg_to_reg (preg_pinned)) flags))
+
 ;; Only fold an `i32` sum into the amode if it has a transitively unique use.
 ;; This accounts for uses on loop backedges that lowering has not seen yet,
 ;; and avoids extending the live ranges of `x` and `y`.
@@ -3982,6 +3987,14 @@
 (rule 1 (is_nonzero_cmp (uextend _ (fcmp _ cc a b))) (emit_fcmp cc a b))
 (rule 1 (is_nonzero_cmp (uextend _ (icmp _ cc a b))) (emit_cmp cc a b))
 (rule 0 (is_nonzero_cmp val) (is_nonzero val))
+
+;; A word loaded only to test it compares in memory (`cmp $0, mem`).
+(rule 8 (is_nonzero (sinkable_load_64 load))
+      (CondResult.CC (x64_cmpq_mi_sxb (sink_load_64_to_gpr_mem_64 load) 0) (CC.NZ)))
+
+;; The stack pointer compares as `rsp`, not a copy of it.
+(rule 7 (emit_cmp cc (get_stack_pointer _) b @ (value_type $I64))
+      (CondResult.CC (x64_cmp $I64 (gpr_new (preg_to_reg (preg_rsp))) b) cc))
 
 (decl is_nonzero_band (Type Value Value) CondResult)
 (rule 0 (is_nonzero_band ty a b) (CondResult.CC (x64_test ty a b) (CC.NZ)))
