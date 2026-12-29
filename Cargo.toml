@@ -61,7 +61,8 @@ libc = "0.2"
 coil-test = { path = "coil-test" }
 coil-dissect = { path = "coil-dissect" }
 
-# Cranelift with Coil's lowering rules (third_party/README.md).
+# Cranelift with Coil's lowering rules
+# (third_party/cranelift-codegen/README.md).
 [patch.crates-io]
 cranelift-codegen = { path = "third_party/cranelift-codegen" }
 
