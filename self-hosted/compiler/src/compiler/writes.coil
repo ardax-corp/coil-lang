@@ -305,8 +305,7 @@ fn into_tuples(Body body, Vec<Option<Body>> bodies, Vec<Effect> all) -> Vec<Diag
                             node,
                             a,
                             if i == 0 && name[0] == "." {
-                                "Cannot call `" + name +
-                                ()` on a tuple element: it mutates `self`"
+                                "Cannot call `" + name + "()` on a tuple element: it mutates `self`"
                             } else {
                                 "Cannot pass a tuple element to `" + name +
                                 "`: it mutates parameter `" + named(bodies[f], i) + "`"
