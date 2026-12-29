@@ -1,0 +1,54 @@
+// Reads and writes back the MIR sections `tools/compare.py` prepared.
+//
+// check OUT_DIR LIST: for the n-th section in the file LIST, writes
+// OUT_DIR/<n>.cnmir with the section written again and OUT_DIR/<n>.txt with
+// each body's text and what the verifier says of it, or OUT_DIR/<n>.err with
+// the error it met.
+use env::args;
+use io::file::{read_bytes, read_text, write_bytes, write_text};
+use mir::func::Func;
+use mir::read::read_section;
+use mir::text::func_text;
+use mir::verify::verify;
+use mir::write::write_section;
+use string::format;
+use text::{Joined, Searchable};
+
+fn main() {
+    let argv = args().unwrap_or(Vec::new());
+    let dir = argv[argv.len() - 2];
+    let files = read_text(argv[argv.len() - 1])?;
+    let i = 0;
+    for f in files.split("\n") {
+        if f == "" {
+            continue;
+        }
+        match read_section(read_bytes(f)?) {
+            Result::Ok(s) => {
+                write_bytes(format("%s/%i.cnmir", dir, i), write_section(s))?;
+                let out: Vec<string> = Vec::new();
+                for b in s.bodies {
+                    out.push(func_report(b.func));
+                }
+                write_text(format("%s/%i.txt", dir, i), out.join(""))?;
+            },
+            Result::Err(why) => {
+                write_text(format("%s/%i.err", dir, i), why)?;
+            },
+        }
+        i += 1;
+    }
+}
+
+/// A body, then the pads that run its `defer`s.
+fn func_report(Func f) -> string {
+    let verdict = match verify(f) {
+        Result::Ok(_) => "ok",
+        Result::Err(why) => "refused: " + why,
+    };
+    let out = func_text(f) + "\n" + verdict + "\n";
+    if let Option::Some(pad) = f.cleanup {
+        return out + func_report(pad);
+    }
+    return out;
+}
