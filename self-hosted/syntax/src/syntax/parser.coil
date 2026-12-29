@@ -343,6 +343,8 @@ class Parser {
     /// Reading the condition of an `if` or the like, where `a::B {}` is a
     /// path and the block after it.
     no_record: bool,
+    /// Reading the type of an `as`.
+    in_cast: bool,
     /// Recovering from an error: see the top of the file.
     failed: bool,
     /// The lexer found a string or comment with no end, so what follows it
@@ -389,6 +391,7 @@ impl Parser {
             0,
             first_id,
             0,
+            false,
             false,
             false,
             lexed.errors.len() > 0,
@@ -1083,7 +1086,7 @@ impl Parser {
         }
         if is_word(t) {
             let path = self.path("a type");
-            let args = self.type_args();
+            let args = if self.in_cast { self.cast_type_args() } else { self.type_args() };
             return self.type_node(start, TypeKind::Named(path, args));
         }
         let help = "";
@@ -1151,6 +1154,30 @@ impl Parser {
             }
         }
         self.close(Tok::Gt, ">", open, "`,`");
+        return args;
+    }
+
+    /// The type arguments in `value as T`, where a `<` may also compare: it
+    /// opens a list when one can be read.
+    fn cast_type_args() -> Vec<Type> {
+        if self.failed || !self.at(Tok::Lt) {
+            return Vec::new();
+        }
+        let pos = self.pos;
+        let id = self.next_id;
+        let reported = self.diagnostics.len();
+        let depth = self.depth;
+        let args = self.type_args();
+        if self.failed || self.diagnostics.len() > reported {
+            self.failed = false;
+            self.pos = pos;
+            self.next_id = id;
+            self.depth = depth;
+            while self.diagnostics.len() > reported {
+                self.diagnostics.pop();
+            }
+            return Vec::new();
+        }
         return args;
     }
 
@@ -1670,7 +1697,10 @@ impl Parser {
                     break;
                 }
                 self.advance();
+                let outer = self.in_cast;
+                self.in_cast = true;
                 let ty = self.ty();
+                self.in_cast = outer;
                 lhs = self.expr_node(start, ExprKind::Cast(lhs, ty));
                 continue;
             }
@@ -1681,18 +1711,15 @@ impl Parser {
                 }
                 let at = self.pos;
                 self.pos = at + op.width;
-                let rhs = self.operators(if op.right { op.precedence } else { op.precedence + 1 });
+                let rhs = self.operators(op.precedence + 1);
                 if self.failed && self.pos == at + op.width {
                     break;
                 }
-                lhs = self.expr_node(
-                    start,
-                    match op.op {
-                        InfixOp::Binary(b) => ExprKind::Binary(b, lhs, rhs),
-                        InfixOp::Assign(b) => ExprKind::Assign(lhs, b, rhs),
-                        InfixOp::Range(inclusive) => ExprKind::Range(lhs, rhs, inclusive),
-                    },
-                );
+                if op.right {
+                    lhs = self.right_chain(lhs, op, rhs);
+                    continue;
+                }
+                lhs = self.expr_node(start, infix_kind(op.op, lhs, rhs));
                 if op.precedence == P_RANGE && (self.at(Tok::DotDot) || self.at(Tok::DotDotEq)) {
                     self.fail("a range has two ends", "a second range operator", "");
                 }
@@ -1701,6 +1728,38 @@ impl Parser {
             }
         }
         return lhs;
+    }
+
+    /// `a op b`, with the operators of the same precedence after it: they
+    /// group from the right. Read in a loop, since a chain may be long.
+    fn right_chain(Expr a, Infix first, Expr b) -> Expr {
+        let operands: Vec<Expr> = [a, b];
+        let ops: Vec<InfixOp> = [first.op];
+        while !self.failed {
+            let next = self.infix();
+            if let Option::Some(op) = next {
+                if op.precedence != first.precedence {
+                    break;
+                }
+                let at = self.pos + op.width;
+                self.pos = at;
+                let e = self.operators(op.precedence + 1);
+                if self.failed && self.pos == at {
+                    break;
+                }
+                ops.push(op.op);
+                operands.push(e);
+            } else {
+                break;
+            }
+        }
+        let i = ops.len() - 1;
+        let out = operands[i + 1];
+        while i >= 0 {
+            out = self.expr_node(operands[i].start, infix_kind(ops[i], operands[i], out));
+            i -= 1;
+        }
+        return out;
     }
 
     /// An expression inside brackets, where `a::B {}` is a value again.
@@ -2452,7 +2511,8 @@ impl Parser {
         if t == Tok::Return && next != Tok::Dot && next != Tok::Eq && next != Tok::ColonColon {
             self.advance();
             let value: Option<Expr> = Option::None;
-            if starts_expr(self.kind()) && !(self.first_on_line(self.pos) && starts_stmt(self.kind())) {
+            let next_line = self.first_on_line(self.pos) && (starts_stmt(self.kind()) || !starts_expr(self.kind()));
+            if !self.at(Tok::Semi) && !self.at(Tok::RBrace) && !self.at(Tok::Eof) && !next_line {
                 value = Option::Some(self.expr());
             }
             self.expect_semi("a `return`");
@@ -2596,6 +2656,7 @@ impl Parser {
         let pattern = self.pattern(false);
         let destructures = match pattern.kind {
             PatternKind::Bind(_) => false,
+            PatternKind::Wildcard => false,
             default => true,
         };
         let ty: Option<Type> = Option::None;
@@ -2724,6 +2785,17 @@ impl Parser {
         self.expect(Tok::In, "`in` and the values to go through");
         let iter = if self.failed { self.expr_node(self.here(), ExprKind::Error) } else { self.head() };
         let contracts = self.contracts(true, "a loop");
+        for c in contracts {
+            if is_decreases(c) {
+                self.report(
+                    "a `for` loop has no `decreases` clause",
+                    c.start,
+                    c.end,
+                    "",
+                    "it ends when its items do; `decreases` is for `while`",
+                );
+            }
+        }
         let body = self.body_block("for", false);
         return self.stmt_node(start, StmtKind::For(new For(pattern, borrow, iter, contracts, body)));
     }
@@ -3296,10 +3368,7 @@ impl Parser {
         let type_params = self.type_param_list();
         let invariants = self.contracts(true, "a class");
         for c in invariants {
-            if match c.kind {
-                ContractKind::Decreases => true,
-                default => false,
-            } {
+            if is_decreases(c) {
                 self.report("a class has no `decreases` clause", c.start, c.end, "", "it takes `invariant`");
             }
         }
@@ -3773,8 +3842,23 @@ impl Parser {
     }
 }
 
+fn infix_kind(InfixOp op, Expr a, Expr b) -> ExprKind {
+    return match op {
+        InfixOp::Binary(o) => ExprKind::Binary(o, a, b),
+        InfixOp::Assign(o) => ExprKind::Assign(a, o, b),
+        InfixOp::Range(inclusive) => ExprKind::Range(a, b, inclusive),
+    };
+}
+
 fn assign_op(BinaryOp op, int width) -> Option<Infix> {
     return Option::Some(new Infix(InfixOp::Assign(Option::Some(op)), P_ASSIGN, true, width));
+}
+
+fn is_decreases(Contract c) -> bool {
+    return match c.kind {
+        ContractKind::Decreases => true,
+        default => false,
+    };
 }
 
 fn is_effect(string s) -> bool {
