@@ -80,6 +80,130 @@ impl LineMap {
     }
 }
 
+/// `at` as a line and a column, both from 1; columns count characters.
+fn line_column(string source, LineMap lines, int at) -> (int, int) {
+    let line = lines.line(at);
+    return (line + 1, chars(source, lines.starts[line], at) + 1);
+}
+
+/// `list` as text: each with the lines of `source` it is about. `name` is the
+/// file's. Positions count from byte `offset`, where `source` starts.
+fn render(Vec<Diagnostic> list, string source, string name, int offset) -> string {
+    let lines = LineMap::of(source);
+    let out = "";
+    for d in list {
+        out = out + render_one(d, source, lines, name, offset);
+    }
+    return out;
+}
+
+fn render_one(Diagnostic d, string source, LineMap lines, string name, int offset) -> string {
+    let (row, column) = line_column(source, lines, d.start - offset);
+    // The labels by line, the diagnostic's own first among those of a line.
+    let labels: Vec<Label> = [new Label(d.start - offset, d.end - offset, d.label)];
+    for l in d.related {
+        let at = labels.len();
+        let line = lines.line(l.start - offset);
+        while at > 0 && lines.line(labels[at - 1].start) > line {
+            at -= 1;
+        }
+        labels.insert(at, new Label(l.start - offset, l.end - offset, l.message));
+    }
+    let last = lines.line(labels[labels.len() - 1].start) + 1;
+    let width = format("%i", last).len() + 2;
+    let margin = repeat(" ", width) + "│";
+    let word = match d.severity {
+        Severity::Error => "Error",
+        Severity::Warning => "Warning",
+        Severity::Note => "Note",
+    };
+    let out = format("%s: [%s] %s\n", word, d.code, d.message);
+    out = out + repeat(" ", width) + format("╭─[ %s:%i:%i ]\n", name, row, column) + margin + "\n";
+    let shown = -1;
+    for l in labels {
+        let line = lines.line(l.start);
+        let from = lines.starts[line];
+        let to = if line + 1 < lines.starts.len() { lines.starts[line + 1] - 1 } else { source.len() };
+        if line != shown {
+            if shown >= 0 && line > shown + 1 {
+                out = out + repeat(" ", width) + "┆\n";
+            }
+            let number = format("%i", line + 1);
+            out = out + repeat(" ", width - 1 - number.len()) + number + " │ " + untab(slice(source, from, to)) + "\n";
+            shown = line;
+        }
+        // A range over several lines is marked on its first.
+        let end = if l.end < to { l.end } else { to };
+        let left = column_width(source, from, l.start);
+        let size = column_width(source, l.start, end);
+        if size < 1 {
+            size = 1;
+        }
+        let middle = size / 2;
+        let gap = margin + " " + repeat(" ", left);
+        if l.message == "" {
+            out = out + gap + repeat("─", size) + "\n";
+        } else {
+            out = out + gap + repeat("─", middle) + "┬" + repeat("─", size - middle - 1) + "\n";
+            out = out + gap + repeat(" ", middle) + "╰── " + l.message + "\n";
+        }
+    }
+    if let Option::Some(h) = d.help {
+        out = out + margin + "\n" + margin + " Help: " + h + "\n";
+    }
+    return out + repeat("─", width) + "╯\n";
+}
+
+fn repeat(string s, int n) -> string {
+    let out = "";
+    let i = 0;
+    while i < n {
+        out = out + s;
+        i += 1;
+    }
+    return out;
+}
+
+/// How many characters `source[start..end]` holds.
+fn chars(string source, int start, int end) -> int {
+    let n = 0;
+    let i = start;
+    while i < end && i < source.len() {
+        if !is_continuation(source, i) {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+/// How wide `source[start..end]` prints, a tab being four spaces.
+fn column_width(string source, int start, int end) -> int {
+    let n = chars(source, start, end);
+    let i = start;
+    while i < end && i < source.len() {
+        if source[i] as int == 9 {
+            n += 3;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+fn untab(string s) -> string {
+    let out = "";
+    let from = 0;
+    let i = 0;
+    while i < s.len() {
+        if s[i] as int == 9 {
+            out = out + slice(s, from, i) + "    ";
+            from = i + 1;
+        }
+        i += 1;
+    }
+    return if from == 0 { s } else { out + slice(s, from, s.len()) };
+}
+
 /// `source[start..end]`, moved out to whole characters.
 fn slice(string source, int start, int end) -> string {
     let a = start;

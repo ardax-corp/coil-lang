@@ -1,0 +1,419 @@
+// Going through a tree without knowing every node: `children` gives the nodes
+// right below one, in the order of the source.
+use syntax::ast::{
+    Arg,
+    Block,
+    CasePayload,
+    Condition,
+    Constraint,
+    Contract,
+    Expr,
+    ExprKind,
+    FieldInit,
+    FieldPattern,
+    File,
+    Item,
+    ItemKind,
+    ParamList,
+    Pattern,
+    PatternKind,
+    QuotePart,
+    RecordField,
+    Stmt,
+    StmtKind,
+    Type,
+    TypeKind,
+    VariantPayload,
+};
+
+/// A node with an id. Those of parameters, fields and cases stand inside
+/// others and are passed over: their types and values are children of the
+/// declaration.
+enum Node {
+    Expr(Expr),
+    Type(Type),
+    Pattern(Pattern),
+    Stmt(Stmt),
+    Block(Block),
+    Item(Item),
+}
+
+/// The id, start and end of a node.
+fn place(Node n) -> (int, int, int) {
+    return match n {
+        Node::Expr(x) => (x.id, x.start, x.end),
+        Node::Type(x) => (x.id, x.start, x.end),
+        Node::Pattern(x) => (x.id, x.start, x.end),
+        Node::Stmt(x) => (x.id, x.start, x.end),
+        Node::Block(x) => (x.id, x.start, x.end),
+        Node::Item(x) => (x.id, x.start, x.end),
+    };
+}
+
+/// The declarations of a file as nodes.
+fn roots(File f) -> Vec<Node> {
+    let below = new Below(Vec::new());
+    for x in f.items {
+        below.nodes.push(Node::Item(x));
+    }
+    return below.nodes;
+}
+
+fn children(Node n) -> Vec<Node> {
+    let below = new Below(Vec::new());
+    match n {
+        Node::Expr(x) => below.of_expr(x),
+        Node::Type(x) => below.of_type(x),
+        Node::Pattern(x) => below.of_pattern(x),
+        Node::Stmt(x) => below.of_stmt(x),
+        Node::Block(x) => below.of_block(x),
+        Node::Item(x) => below.of_item(x),
+    }
+    return below.nodes;
+}
+
+/// The children found so far.
+class Below {
+    pub nodes: Vec<Node>,
+}
+
+impl Below {
+    fn expr(Expr e) {
+        self.nodes.push(Node::Expr(e));
+    }
+
+    fn maybe_expr(Option<Expr> e) {
+        if let Option::Some(x) = e {
+            self.expr(x);
+        }
+    }
+
+    fn exprs(Vec<Expr> list) {
+        for x in list {
+            self.expr(x);
+        }
+    }
+
+    fn ty(Type t) {
+        self.nodes.push(Node::Type(t));
+    }
+
+    fn maybe_type(Option<Type> t) {
+        if let Option::Some(x) = t {
+            self.ty(x);
+        }
+    }
+
+    fn types(Vec<Type> list) {
+        for x in list {
+            self.ty(x);
+        }
+    }
+
+    fn pattern(Pattern p) {
+        self.nodes.push(Node::Pattern(p));
+    }
+
+    fn patterns(Vec<Pattern> list) {
+        for x in list {
+            self.pattern(x);
+        }
+    }
+
+    fn block(Block b) {
+        self.nodes.push(Node::Block(b));
+    }
+
+    fn args(Vec<Arg> list) {
+        for x in list {
+            self.expr(x.value);
+        }
+    }
+
+    fn inits(Vec<FieldInit> list) {
+        for x in list {
+            self.expr(x.value);
+        }
+    }
+
+    fn params(ParamList list) {
+        for x in list.params {
+            self.maybe_type(x.ty);
+        }
+    }
+
+    fn contracts(Vec<Contract> list) {
+        for x in list {
+            self.expr(x.expr);
+        }
+    }
+
+    fn constraints(Vec<Constraint> list) {
+        for x in list {
+            self.types(x.args);
+        }
+    }
+
+    fn condition(Condition c) {
+        match c {
+            Condition::Test(e) => self.expr(e),
+            Condition::Let(p, e) => {
+                self.pattern(p);
+                self.expr(e);
+            },
+        }
+    }
+
+    fn field_patterns(Vec<FieldPattern> list) {
+        for x in list {
+            if let Option::Some(p) = x.pattern {
+                self.pattern(p);
+            }
+        }
+    }
+
+    fn record(Vec<RecordField> list) {
+        for x in list {
+            self.ty(x.ty);
+        }
+    }
+
+    pub fn of_expr(Expr e) {
+        match e.kind {
+            ExprKind::Unary(_, a) => self.expr(a),
+            ExprKind::Binary(_, a, b) => {
+                self.expr(a);
+                self.expr(b);
+            },
+            ExprKind::Assign(a, _, b) => {
+                self.expr(a);
+                self.expr(b);
+            },
+            ExprKind::Adjust(a) => self.expr(a.target),
+            ExprKind::Range(a, b, _) => {
+                self.expr(a);
+                self.expr(b);
+            },
+            ExprKind::Call(f, args) => {
+                self.expr(f);
+                self.args(args);
+            },
+            ExprKind::Index(a, i) => {
+                self.expr(a);
+                self.expr(i);
+            },
+            ExprKind::Field(a, _) => self.expr(a),
+            ExprKind::OptionalField(a, _) => self.expr(a),
+            ExprKind::Try(a) => self.expr(a),
+            ExprKind::Cast(a, t) => {
+                self.expr(a);
+                self.ty(t);
+            },
+            ExprKind::New(_, args) => {
+                if let Option::Some(a) = args {
+                    self.args(a);
+                }
+            },
+            ExprKind::Array(v) => self.exprs(v),
+            ExprKind::Tuple(v) => self.exprs(v),
+            ExprKind::Group(a) => self.expr(a),
+            ExprKind::Record(f) => self.inits(f),
+            ExprKind::Construct(_, f) => self.inits(f),
+            ExprKind::Match(v, arms) => {
+                self.expr(v);
+                for a in arms {
+                    self.pattern(a.pattern);
+                    self.maybe_expr(a.guard);
+                    self.expr(a.body);
+                }
+            },
+            ExprKind::If(i) => {
+                self.condition(i.cond);
+                self.block(i.then);
+                self.maybe_expr(i.otherwise);
+            },
+            ExprKind::Block(b) => self.block(b),
+            ExprKind::Lambda(l) => {
+                self.params(l.params);
+                self.expr(l.body);
+            },
+            ExprKind::Raise(a) => self.expr(a),
+            ExprKind::Panic(a) => self.expr(a),
+            ExprKind::Yield(a) => self.expr(a),
+            ExprKind::YieldFrom(a) => self.expr(a),
+            ExprKind::Resume(a, w) => {
+                self.expr(a);
+                self.maybe_expr(w);
+            },
+            ExprKind::MacroCall(_, args) => self.args(args),
+            ExprKind::Quote(_, parts) => {
+                for p in parts {
+                    match p {
+                        QuotePart::Splice(x) => self.expr(x),
+                        QuotePart::Repeat(x, _) => self.expr(x),
+                        default => {},
+                    }
+                }
+            },
+            ExprKind::Comptime(b) => self.block(b),
+            default => {},
+        }
+    }
+
+    pub fn of_type(Type t) {
+        match t.kind {
+            TypeKind::Named(_, args) => self.types(args),
+            TypeKind::Array(e, n) => {
+                self.ty(e);
+                self.maybe_expr(n);
+            },
+            TypeKind::Tuple(ts) => self.types(ts),
+            TypeKind::Group(x) => self.ty(x),
+            TypeKind::Arrow(a, r) => {
+                self.ty(a);
+                self.ty(r);
+            },
+            TypeKind::Fn(ps, r) => {
+                self.params(ps);
+                self.ty(r);
+            },
+            TypeKind::ExternFn(ps, r) => {
+                self.params(ps);
+                self.maybe_type(r);
+            },
+            TypeKind::Forall(_, x) => self.ty(x),
+            TypeKind::Readonly(x) => self.ty(x),
+            TypeKind::Error => {},
+        }
+    }
+
+    pub fn of_pattern(Pattern p) {
+        match p.kind {
+            PatternKind::Or(ps) => self.patterns(ps),
+            PatternKind::Group(q) => self.pattern(q),
+            PatternKind::Tuple(ps) => self.patterns(ps),
+            PatternKind::Record(fs) => self.field_patterns(fs),
+            PatternKind::Case(_, payload) => match payload {
+                CasePayload::Unit => {},
+                CasePayload::Tuple(ps) => self.patterns(ps),
+                CasePayload::Record(fs) => self.field_patterns(fs),
+            },
+            default => {},
+        }
+    }
+
+    pub fn of_stmt(Stmt s) {
+        match s.kind {
+            StmtKind::Let(l) => {
+                self.pattern(l.pattern);
+                self.maybe_type(l.ty);
+                self.maybe_expr(l.init);
+            },
+            StmtKind::Item(i) => self.nodes.push(Node::Item(i)),
+            StmtKind::Return(v) => self.maybe_expr(v),
+            StmtKind::For(f) => {
+                self.pattern(f.pattern);
+                self.expr(f.iter);
+                self.contracts(f.contracts);
+                self.block(f.body);
+            },
+            StmtKind::While(w) => {
+                self.condition(w.cond);
+                self.contracts(w.contracts);
+                self.block(w.body);
+            },
+            StmtKind::Defer(d) => self.block(d.body),
+            StmtKind::Region(r) => self.block(r.body),
+            StmtKind::Block(b) => self.block(b),
+            StmtKind::Expr(e) => self.expr(e),
+            StmtKind::ComptimeIf(bs) => {
+                for b in bs {
+                    self.maybe_expr(b.cond);
+                    self.block(b.body);
+                }
+            },
+            default => {},
+        }
+    }
+
+    pub fn of_block(Block b) {
+        for s in b.stmts {
+            self.nodes.push(Node::Stmt(s));
+        }
+        self.maybe_expr(b.tail);
+    }
+
+    pub fn of_item(Item x) {
+        match x.kind {
+            ItemKind::Function(f) => {
+                self.params(f.params);
+                self.maybe_type(f.returns);
+                self.constraints(f.constraints);
+                self.contracts(f.contracts);
+                if let Option::Some(b) = f.body {
+                    self.block(b);
+                }
+            },
+            ItemKind::Class(c) => {
+                self.contracts(c.invariants);
+                for f in c.fields {
+                    self.ty(f.ty);
+                    self.maybe_expr(f.init);
+                }
+            },
+            ItemKind::Enum(e) => {
+                for v in e.variants {
+                    match v.payload {
+                        VariantPayload::Unit => {},
+                        VariantPayload::Tuple(ts) => self.types(ts),
+                        VariantPayload::Record(fs) => self.record(fs),
+                    }
+                    self.maybe_expr(v.value);
+                }
+            },
+            ItemKind::Trait(t) => self.items(t.members),
+            ItemKind::Impl(i) => {
+                self.types(i.of_args);
+                self.ty(i.target);
+                self.items(i.members);
+            },
+            ItemKind::TypeAlias(a) => self.maybe_type(a.ty),
+            ItemKind::Binding(b) => {
+                self.maybe_type(b.ty);
+                self.expr(b.init);
+            },
+            ItemKind::ExternBlock(e) => {
+                for f in e.functions {
+                    self.params(f.params);
+                    self.maybe_type(f.returns);
+                }
+            },
+            ItemKind::ExternStruct(e) => self.record(e.fields),
+            ItemKind::Macro(m) => {
+                self.params(m.params);
+                self.maybe_type(m.returns);
+                self.constraints(m.constraints);
+                self.block(m.body);
+            },
+            ItemKind::Test(n, b) => {
+                self.expr(n);
+                self.block(b);
+            },
+            ItemKind::Comptime(b) => self.block(b),
+            ItemKind::ComptimeIf(bs) => {
+                for b in bs {
+                    self.maybe_expr(b.cond);
+                    self.items(b.body);
+                }
+            },
+            ItemKind::Stmt(s) => self.nodes.push(Node::Stmt(s)),
+            default => {},
+        }
+    }
+
+    fn items(Vec<Item> list) {
+        for x in list {
+            self.nodes.push(Node::Item(x));
+        }
+    }
+}

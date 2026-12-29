@@ -1,0 +1,14 @@
+// Reads one source file and prints its errors: check FILE.
+use env::args;
+use io::file::read_text;
+use io::sync::print;
+use syntax::diagnostic::render;
+use syntax::parser::parse;
+
+fn main() {
+    let argv = args().unwrap_or(Vec::new());
+    let file = argv[argv.len() - 1];
+    let source = read_text(file)?;
+    let parsed = parse(source);
+    print(render(parsed.diagnostics, source, file, 0))?;
+}

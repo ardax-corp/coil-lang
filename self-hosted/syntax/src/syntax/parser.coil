@@ -441,15 +441,23 @@ impl Parser {
         return if self.pos == 0 { self.offset } else { self.toks.ends[self.pos - 1] };
     }
 
+    /// The start of a node that began at the token at `start` and ends
+    /// before the current one. A node without a token, where one was
+    /// expected, is an empty range after the last token, inside its parent.
+    fn start_of(int start) -> int {
+        let end = self.before();
+        return if start > end { end } else { start };
+    }
+
     fn advance() {
         if self.pos + 1 < self.toks.kinds.len() {
             self.pos += 1;
         }
     }
 
-    /// Takes the token `t` if it is next.
+    /// Takes the token `t` if it is next, and all is well.
     fn eat(Tok t) -> bool {
-        if self.toks.kinds[self.pos] == t {
+        if self.toks.kinds[self.pos] == t && !self.failed {
             self.advance();
             return true;
         }
@@ -609,7 +617,13 @@ impl Parser {
             return;
         }
         // On the same line something else went wrong.
-        self.unexpected("`;`", "");
+        let help = "";
+        if self.toks.kinds[self.pos - 1] == Tok::Question {
+            help = "Coil has no `a ? b : c`; write `if a { b } else { c }`";
+        } else if self.at(Tok::Arrow) {
+            help = "a lambda is written `fn (int x) => x + 1`";
+        }
+        self.unexpected("`;`", help);
     }
 
     /// Reports that `t` is missing right after the token before.
@@ -622,6 +636,13 @@ impl Parser {
             format("`%s` is missing after this", t),
             format("%s ends with `%s`", after, t),
         );
+    }
+
+    /// Whether a list that `close` ends is over: there, or where nothing of it
+    /// can follow.
+    fn at_end_of(Tok close) -> bool {
+        let t = self.kind();
+        return t == close || t == Tok::Semi || t == Tok::RBrace || t == Tok::Eof;
     }
 
     /// The closing bracket of a list that `open` started.
@@ -658,7 +679,8 @@ impl Parser {
         if self.at(close) || self.at(Tok::Eof) || !self.first_on_line(self.pos) {
             return false;
         }
-        if !self.at_word() && !self.at(Tok::Hash) && !self.at(Tok::Doc) {
+        let t = self.kind();
+        if !is_word(t) && t != Tok::Hash && t != Tok::Doc && t != Tok::Int && t != Tok::Byte && t != Tok::LParen {
             return false;
         }
         let at = self.before();
@@ -687,11 +709,21 @@ impl Parser {
         }
     }
 
-    /// Skips one token, or a bracketed group whole.
+    /// Skips one token, or a bracketed group whole. A `(` or `[` that is not
+    /// closed ends before the `;` or `}` after it.
     fn skip_tree() {
         let depth = 0;
+        let braces = 0;
         while !self.at(Tok::Eof) {
             let t = self.kind();
+            if depth > 0 && braces == 0 && (t == Tok::Semi || t == Tok::RBrace) {
+                return;
+            }
+            if t == Tok::LBrace {
+                braces += 1;
+            } else if t == Tok::RBrace {
+                braces -= 1;
+            }
             if t == Tok::LParen || t == Tok::LBracket || t == Tok::LBrace {
                 depth += 1;
             } else if t == Tok::RParen || t == Tok::RBracket || t == Tok::RBrace {
@@ -737,6 +769,13 @@ impl Parser {
         while !self.at(Tok::Eof) {
             if member && self.at(Tok::RBrace) {
                 return;
+            }
+            // Past a `}` or `;` in the first column, whatever it is.
+            if self.pos > began && !member && self.first_on_line(self.pos) && self.indent(self.here()) == 0 {
+                let last = self.toks.kinds[self.pos - 1];
+                if self.at_word() && (last == Tok::RBrace || last == Tok::Semi) {
+                    return;
+                }
             }
             if self.pos > began && self.first_on_line(self.pos) && starts_item(self.kind()) {
                 return;
@@ -813,7 +852,7 @@ impl Parser {
             self.advance();
             segments.push(self.take_ident());
         }
-        return new Path(start, self.before(), segments);
+        return new Path(self.start_of(start), self.before(), segments);
     }
 
     /// The `///` lines here.
@@ -954,7 +993,7 @@ impl Parser {
                 args = self.attribute_args();
             }
             self.close(Tok::RBracket, "]", open, "");
-            attrs.push(new Attribute(start, self.before(), name, args));
+            attrs.push(new Attribute(self.start_of(start), self.before(), name, args));
         }
         return attrs;
     }
@@ -1021,7 +1060,7 @@ impl Parser {
     // ----------------------------------------------------------------- types
 
     fn type_node(int start, TypeKind kind) -> Type {
-        return new Type(self.id(), start, self.before(), kind);
+        return new Type(self.id(), self.start_of(start), self.before(), kind);
     }
 
     /// A type: `T`, or `T -> R`.
@@ -1147,7 +1186,7 @@ impl Parser {
         }
         let open = self.pos;
         self.advance();
-        while !self.failed && !self.at(Tok::Gt) {
+        while !self.failed && !self.at_end_of(Tok::Gt) {
             args.push(self.ty());
             if !self.eat(Tok::Comma) {
                 break;
@@ -1211,7 +1250,7 @@ impl Parser {
         }
         let open = self.pos;
         self.advance();
-        while !self.failed && !self.at(Tok::Gt) {
+        while !self.failed && !self.at_end_of(Tok::Gt) {
             params.push(self.type_param());
             if !self.eat(Tok::Comma) {
                 break;
@@ -1277,16 +1316,19 @@ impl Parser {
         let open = self.pos;
         let params: Vec<Param> = Vec::new();
         if !self.expect(Tok::LParen, "`(` and the parameters") {
-            return new ParamList(start, self.before(), params);
+            return new ParamList(self.start_of(start), self.before(), params);
         }
-        while !self.failed && !self.at(Tok::RParen) && !self.at(Tok::Eof) {
+        while !self.failed && !self.at_end_of(Tok::RParen) {
             params.push(self.param(in_type));
             if !self.eat(Tok::Comma) {
                 break;
             }
         }
+        if self.at(Tok::Eq) && !in_type {
+            self.unexpected("`,` or `)`", "a parameter has no default value; let it be an `Option<T>`, or write a second function");
+        }
         self.close(Tok::RParen, ")", open, "`,`");
-        return new ParamList(start, self.before(), params);
+        return new ParamList(self.start_of(start), self.before(), params);
     }
 
     fn param(bool in_type) -> Param {
@@ -1294,7 +1336,7 @@ impl Parser {
         let docs = self.docs();
         if self.eat(Tok::Ellipsis) {
             let name = self.ident("a name after `...`");
-            return new Param(self.id(), start, self.before(), docs, Option::None, Option::Some(name), true, false);
+            return new Param(self.id(), self.start_of(start), self.before(), docs, Option::None, Option::Some(name), true, false);
         }
         // `name: Type`, as other languages write it.
         if self.at_word() && self.peek(1) == Tok::Colon {
@@ -1309,13 +1351,13 @@ impl Parser {
                 format("write `%s %s`", written, name.text),
                 "function parameters are written `Type name`",
             );
-            return new Param(self.id(), start, self.before(), docs, Option::Some(ty), Option::Some(name), false, false);
+            return new Param(self.id(), self.start_of(start), self.before(), docs, Option::Some(ty), Option::Some(name), false, false);
         }
         let ty = self.ty();
         let rest = !self.failed && self.eat(Tok::Ellipsis);
         if self.at_word() && !self.failed {
             let name = self.take_ident();
-            return new Param(self.id(), start, self.before(), docs, Option::Some(ty), Option::Some(name), rest, false);
+            return new Param(self.id(), self.start_of(start), self.before(), docs, Option::Some(ty), Option::Some(name), rest, false);
         }
         if rest {
             self.unexpected("a name after `...`", "");
@@ -1326,7 +1368,7 @@ impl Parser {
                 self.nameless(ty);
             }
         }
-        return new Param(self.id(), start, self.before(), docs, Option::Some(ty), Option::None, rest, false);
+        return new Param(self.id(), self.start_of(start), self.before(), docs, Option::Some(ty), Option::None, rest, false);
     }
 
     /// A parameter that is one word: a name with no type, or a type with no
@@ -1362,7 +1404,7 @@ impl Parser {
     // -------------------------------------------------------------- patterns
 
     fn pattern_node(int start, PatternKind kind) -> Pattern {
-        return new Pattern(self.id(), start, self.before(), kind);
+        return new Pattern(self.id(), self.start_of(start), self.before(), kind);
     }
 
     /// The pattern of a `match` arm, `if let` or `while let` (`refutable`),
@@ -1494,7 +1536,7 @@ impl Parser {
         let open = self.pos;
         self.advance();
         let elems: Vec<Pattern> = Vec::new();
-        while !self.failed && !self.at(Tok::RParen) {
+        while !self.failed && !self.at_end_of(Tok::RParen) {
             elems.push(self.pattern(refutable));
             if !self.eat(Tok::Comma) {
                 break;
@@ -1553,7 +1595,7 @@ impl Parser {
     // ----------------------------------------------------------- expressions
 
     fn expr_node(int start, ExprKind kind) -> Expr {
-        return new Expr(self.id(), start, self.before(), kind);
+        return new Expr(self.id(), self.start_of(start), self.before(), kind);
     }
 
     pub fn expr() -> Expr {
@@ -1867,7 +1909,7 @@ impl Parser {
     /// Expressions with `,` between them, up to `close`.
     fn expr_list(Tok close) -> Vec<Expr> {
         let elems: Vec<Expr> = Vec::new();
-        while !self.failed && !self.at(close) {
+        while !self.failed && !self.at_end_of(close) {
             elems.push(self.nested_expr());
             if self.failed || !self.eat(Tok::Comma) {
                 break;
@@ -1890,7 +1932,7 @@ impl Parser {
         }
         self.advance();
         let elems: Vec<Expr> = Vec::from([first]);
-        while !self.failed && !self.at(Tok::RParen) {
+        while !self.failed && !self.at_end_of(Tok::RParen) {
             elems.push(self.nested_expr());
             if self.failed || !self.eat(Tok::Comma) {
                 break;
@@ -1904,7 +1946,7 @@ impl Parser {
         let open = self.pos;
         self.advance();
         let args: Vec<Arg> = Vec::new();
-        while !self.failed && !self.at(Tok::RParen) {
+        while !self.failed && !self.at_end_of(Tok::RParen) {
             let start = self.here();
             let name: Option<Ident> = Option::None;
             let spread = false;
@@ -1915,7 +1957,7 @@ impl Parser {
                 self.advance();
             }
             let value = self.nested_expr();
-            args.push(new Arg(start, self.before(), name, spread, value));
+            args.push(new Arg(self.start_of(start), self.before(), name, spread, value));
             if self.failed || !self.eat(Tok::Comma) {
                 break;
             }
@@ -2120,7 +2162,7 @@ impl Parser {
         if !self.expect(Tok::LParen, "`(` and the captured names") {
             return captures;
         }
-        while !self.failed && !self.at(Tok::RParen) {
+        while !self.failed && !self.at_end_of(Tok::RParen) {
             let borrow = self.at(Tok::Mut) && is_word(self.peek(1));
             if borrow {
                 self.advance();
@@ -2161,6 +2203,11 @@ impl Parser {
         while !self.at(Tok::RBrace) && !self.at(Tok::Eof) {
             let began = self.pos;
             arms.push(self.match_arm());
+            if !self.failed && self.at(Tok::Semi) {
+                self.report("arms of a `match` are separated by `,`", self.here(), self.toks.ends[self.pos], "", "write `,` for this `;`");
+                self.advance();
+                continue;
+            }
             if !self.separator(Tok::RBrace, "arm of a `match`") && !self.failed && !self.at(Tok::RBrace) {
                 self.close(Tok::RBrace, "}", open, "`,`");
             }
@@ -2253,7 +2300,7 @@ impl Parser {
             self.unexpected(format("`{` and the body of the `%s`", of), format("a body has braces: `%s … { … }`", of));
         }
         if self.failed {
-            return new Block(self.id(), self.here(), self.here(), Vec::new(), Option::None);
+            return new Block(self.id(), self.before(), self.before(), Vec::new(), Option::None);
         }
         return self.block(tail);
     }
@@ -2359,7 +2406,7 @@ impl Parser {
     // ------------------------------------------------------------ statements
 
     fn stmt_node(int start, StmtKind kind) -> Stmt {
-        return new Stmt(self.id(), start, self.before(), kind);
+        return new Stmt(self.id(), self.start_of(start), self.before(), kind);
     }
 
     /// `{ … }`. With `tail`, an expression before the `}` is its value.
@@ -2367,18 +2414,19 @@ impl Parser {
         let start = self.here();
         let open = self.pos;
         if !self.expect(Tok::LBrace, "`{`") {
-            return new Block(self.id(), start, start, Vec::new(), Option::None);
+            return new Block(self.id(), self.before(), self.before(), Vec::new(), Option::None);
         }
         let saved = self.no_record;
         self.no_record = false;
         if !self.enter() {
             self.leave();
-            return new Block(self.id(), start, start, Vec::new(), Option::None);
+            return new Block(self.id(), self.before(), self.before(), Vec::new(), Option::None);
         }
         let b = self.block_items(start, tail);
         self.leave();
         self.no_record = saved;
         self.close_block(open);
+        b.start = self.start_of(start);
         b.end = self.before();
         return b;
     }
@@ -2453,7 +2501,7 @@ impl Parser {
             }
             stmts.push(s);
         }
-        return new Block(self.id(), start, self.before(), stmts, value);
+        return new Block(self.id(), self.start_of(start), self.before(), stmts, value);
     }
 
     /// A declaration starts here that no block holds: the block's `}` is
@@ -2499,7 +2547,7 @@ impl Parser {
             return self.expr_stmt(tail);
         }
         let next = self.peek(1);
-        if t == Tok::Let && (is_word(next) || next == Tok::LParen || next == Tok::LBrace) {
+        if t == Tok::Let && (is_word(next) || next == Tok::LParen || next == Tok::LBrace || next == Tok::Int || next == Tok::Str) {
             return self.let_stmt();
         }
         if t == Tok::If && starts_expr(next) {
@@ -2724,13 +2772,17 @@ impl Parser {
             return self.stmt_node(e.start, StmtKind::Expr(e));
         }
         if at_end && !has_effect(e) {
+            let no_value = "this block has no value; a function gives its result with `return value;`";
             let at = self.before();
             self.report(
                 format("expected `;`, found %s", self.describe(self.pos)),
                 at - 1,
                 at,
                 "`;` is missing after this",
-                "this block has no value; a function gives its result with `return value;`",
+                match e.kind {
+                    ExprKind::Name(word) => foreign_word(word).unwrap_or(no_value),
+                    default => no_value,
+                },
             );
             return self.stmt_node(e.start, StmtKind::Expr(e));
         }
@@ -2738,16 +2790,16 @@ impl Parser {
         if let ExprKind::Name(word) = e.kind {
             if !self.first_on_line(self.pos) && starts_expr(self.kind()) {
                 let help = foreign_word(word).unwrap_or("");
-                if help == "" && self.at_word() && (self.peek(1) == Tok::Eq || self.peek(1) == Tok::Semi) {
-                    help = format("declare a variable with `let %s: %s = …;`", self.token_text(self.pos), word);
+                if word == "else" {
+                    self.report("this `else` follows no `if`", e.start, e.end, "", "both bodies have braces: `if a { … } else { … }`");
+                } else if help != "" {
+                    self.report(format("Coil has no `%s`", word), e.start, e.end, "", help);
+                } else {
+                    if self.at_word() && (self.peek(1) == Tok::Eq || self.peek(1) == Tok::Semi) {
+                        help = format("declare a variable with `let %s: %s = …;`", self.token_text(self.pos), word);
+                    }
+                    self.unexpected(format("`;` or an operator after `%s`", word), help);
                 }
-                self.report(
-                    format("unexpected %s after `%s`", self.describe(self.pos), word),
-                    e.start,
-                    if help == "" { self.toks.ends[self.pos] } else { e.end },
-                    if help == "" { "" } else { format("Coil has no `%s` statement", word) },
-                    help,
-                );
                 self.failed = true;
                 return self.stmt_node(e.start, StmtKind::Expr(e));
             }
@@ -2774,11 +2826,21 @@ impl Parser {
         }
         // `for (let i = 0; i < n; i++)`
         if self.at(Tok::LParen) && !self.for_tuple() {
-            self.fail(
-                "C-style `for` loops were removed",
+            let end = self.matching(self.pos);
+            self.report(
+                "Coil has no C-style `for` loop",
+                start,
+                if end > 0 { self.toks.ends[end] } else { self.toks.ends[self.pos] },
                 "",
                 "use `while`, or `for i in 0..n { … }`",
             );
+            if end < 0 || self.toks.kinds[end + 1] != Tok::LBrace {
+                self.failed = true;
+                return self.stmt_node(start, StmtKind::Error);
+            }
+            // What the body says is still worth reading.
+            self.pos = end + 1;
+            self.block(false);
             return self.stmt_node(start, StmtKind::Error);
         }
         let pattern = self.pattern(false);
@@ -2879,7 +2941,7 @@ impl Parser {
                 self.advance();
                 message = Option::Some(self.string_text("the message of the clause, a string"));
             }
-            list.push(new Contract(start, self.before(), kind, e, message));
+            list.push(new Contract(self.start_of(start), self.before(), kind, e, message));
         }
         return list;
     }
@@ -2955,7 +3017,7 @@ impl Parser {
     }
 
     fn item_node(int start, Vec<string> docs, Vec<Attribute> attrs, bool public, ItemKind kind) -> Item {
-        return new Item(self.id(), start, self.before(), docs, attrs, public, kind);
+        return new Item(self.id(), self.start_of(start), self.before(), docs, attrs, public, kind);
     }
 
     fn item_after(int start, Vec<string> docs, Vec<Attribute> given, bool member) -> Item {
@@ -3314,7 +3376,7 @@ impl Parser {
             }
         }
         self.close(Tok::RBrace, "}", open, "`,`");
-        return Option::Some(new Effects(start, self.before(), false, names));
+        return Option::Some(new Effects(self.start_of(start), self.before(), false, names));
     }
 
     fn type_alias(bool member) -> ItemKind {
@@ -3442,7 +3504,7 @@ impl Parser {
         if !self.failed && self.eat(Tok::Eq) {
             init = Option::Some(self.expr());
         }
-        return new ClassField(self.id(), start, self.before(), docs, attrs, public, borrow, modifier, name, ty, init);
+        return new ClassField(self.id(), self.start_of(start), self.before(), docs, attrs, public, borrow, modifier, name, ty, init);
     }
 
     fn enum_decl() -> ItemKind {
@@ -3480,7 +3542,7 @@ impl Parser {
             let open = self.pos;
             self.advance();
             let types: Vec<Type> = Vec::new();
-            while !self.failed && !self.at(Tok::RParen) {
+            while !self.failed && !self.at_end_of(Tok::RParen) {
                 types.push(self.ty());
                 if self.failed || !self.eat(Tok::Comma) {
                     break;
@@ -3514,7 +3576,7 @@ impl Parser {
                 );
             }
         }
-        return new Variant(self.id(), start, self.before(), docs, attrs, name, payload, value);
+        return new Variant(self.id(), self.start_of(start), self.before(), docs, attrs, name, payload, value);
     }
 
     /// `{ name: Type, … }`.
@@ -3631,8 +3693,9 @@ impl Parser {
             let end = if self.at_word() && self.peek(1) == Tok::Lt { self.matching_angle(self.pos + 1) } else { -1 };
             let target = if end > 0 && self.has_bounds(self.pos + 1, end) {
                 let head = self.path("a type");
+                let bare = self.type_node(target_start, TypeKind::Named(head, Vec::new()));
                 params = self.type_param_list();
-                self.type_node(target_start, TypeKind::Named(head, Vec::new()))
+                bare
             } else {
                 self.ty()
             };
@@ -3764,7 +3827,7 @@ impl Parser {
         let params: Vec<Param> = Vec::new();
         let variadic = false;
         self.expect(Tok::LParen, "`(` and the parameters");
-        while !self.failed && !self.at(Tok::RParen) {
+        while !self.failed && !self.at_end_of(Tok::RParen) {
             let at = self.here();
             if self.at(Tok::Ellipsis) {
                 self.advance();
@@ -3794,13 +3857,13 @@ impl Parser {
             }
         }
         self.close(Tok::RParen, ")", open, "`,`");
-        let list = new ParamList(params_start, self.before(), params);
+        let list = new ParamList(self.start_of(params_start), self.before(), params);
         let returns = self.returns();
         if self.at(Tok::LBrace) && !self.failed {
             self.unexpected("`;`", "a function of an `extern` block is only declared; the library defines it");
         }
         self.expect_semi("a function of an `extern` block");
-        return new ExternFunction(self.id(), start, self.before(), attrs, name, list, variadic, returns);
+        return new ExternFunction(self.id(), self.start_of(start), self.before(), attrs, name, list, variadic, returns);
     }
 
     fn macro_decl(MacroKind kind) -> ItemKind {
@@ -3829,7 +3892,7 @@ impl Parser {
             self.advance();
             let open = self.pos;
             self.expect(Tok::LParen, "`(` and the helper attributes");
-            while !self.failed && !self.at(Tok::RParen) {
+            while !self.failed && !self.at_end_of(Tok::RParen) {
                 helpers.push(self.ident("the name of a helper attribute"));
                 if !self.eat(Tok::Comma) {
                     break;
