@@ -93,7 +93,7 @@ fn compile(string source, int file) -> Program {
             );
         i += 1;
     }
-    let reach = reaches(bodies);
+    let cycle = cycles(bodies);
     let out: Vec<Compiled> = [];
     i = 0;
     while i < names.len() {
@@ -101,9 +101,7 @@ fn compile(string source, int file) -> Program {
             new Compiled(
                 names[i],
                 match bodies[i] {
-                    Option::Some(b) => Result::Ok(
-                        new Code(b, lower(b, labels, column(reach, i), file)),
-                    ),
+                    Option::Some(b) => Result::Ok(new Code(b, lower(b, i, labels, cycle, file))),
                     Option::None => Result::Err(checked.refusals[i].unwrap_or("")),
                 },
             ),
@@ -122,9 +120,16 @@ fn has_error(Vec<Diagnostic> list) -> bool {
     return false;
 }
 
-/// For each function the ones its body, and the bodies of those, call.
-fn reaches(Vec<Option<Body>> bodies) -> Vec<Vec<bool>> {
+/// For each function the number of its cycle: two that can call each other,
+/// through others too, have one number. (Tarjan's algorithm.)
+fn cycles(Vec<Option<Body>> bodies) -> Vec<int> {
     let calls: Vec<Vec<int>> = [];
+    let cycle: Vec<int> = [];
+    // When a function was first met, from 1, and the first met of those on the
+    // stack that it reaches.
+    let met: Vec<int> = [];
+    let low: Vec<int> = [];
+    let at: Vec<int> = [];
     for b in bodies {
         let out: Vec<int> = [];
         if let Option::Some(body) = b {
@@ -135,36 +140,49 @@ fn reaches(Vec<Option<Body>> bodies) -> Vec<Vec<bool>> {
             }
         }
         calls.push(out);
+        cycle.push(-1);
+        met.push(0);
+        low.push(0);
+        at.push(0);
     }
-    let all: Vec<Vec<bool>> = [];
-    let i = 0;
-    while i < bodies.len() {
-        let seen: Vec<bool> = [];
-        for b in bodies {
-            seen.push(false);
+    let clock = 0;
+    let stack: Vec<int> = [];
+    let path: Vec<int> = [];
+    let root = 0;
+    while root < bodies.len() {
+        if met[root] == 0 {
+            path.push(root);
         }
-        let work: Vec<int> = calls[i];
-        while work.len() > 0 {
-            let f = work[work.len() - 1];
-            work.pop();
-            if seen[f] {
+        while path.len() > 0 {
+            let f = path[path.len() - 1];
+            if met[f] == 0 {
+                clock += 1;
+                met[f] = clock;
+                low[f] = clock;
+                stack.push(f);
+            }
+            if at[f] < calls[f].len() {
+                let g = calls[f][at[f]];
+                if met[g] == 0 {
+                    // Its result is read when it is done: `at` stays.
+                    path.push(g);
+                    continue;
+                }
+                if cycle[g] < 0 && low[g] < low[f] {
+                    low[f] = low[g];
+                }
+                at[f] += 1;
                 continue;
             }
-            seen[f] = true;
-            for g in calls[f] {
-                work.push(g);
+            path.pop();
+            if low[f] == met[f] {
+                while cycle[f] < 0 {
+                    cycle[stack[stack.len() - 1]] = f;
+                    stack.pop();
+                }
             }
         }
-        all.push(seen);
-        i += 1;
+        root += 1;
     }
-    return all;
-}
-
-fn column(Vec<Vec<bool>> rows, int at) -> Vec<bool> {
-    let out: Vec<bool> = [];
-    for r in rows {
-        out.push(r[at]);
-    }
-    return out;
+    return cycle;
 }
