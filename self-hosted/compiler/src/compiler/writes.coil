@@ -1,6 +1,6 @@
 // What a function does with its parameters' objects.
 //
-// A class is a value: `let b = a` gives a second one. The object is copied
+// A class or `Vec` is a value: `let b = a` gives a second one. The object is copied
 // only when one of two names writes to it. A parameter is the exception: a
 // write through it is a write to what the caller passed. The caller makes that
 // its own first, and the function writes in place. A parameter that is assigned
@@ -9,8 +9,10 @@ use compiler::check::LocalKind;
 use compiler::hir::Body;
 use compiler::hir::Kind;
 use compiler::hir::Pat;
-use compiler::types::has_class;
-use compiler::types::is_class;
+use compiler::hir::VecFn;
+use compiler::hir::vec_writes;
+use compiler::types::can_change;
+use compiler::types::has_changing;
 
 /// Bit `i` of each is for parameter `i`.
 class Effect {
@@ -40,7 +42,7 @@ fn effects(Vec<Option<Body>> bodies) -> Vec<Effect> {
             for l in body.locals {
                 names
                     .push(
-                        if i < body.params && i < MOST && has_class(l.ty, body.enums) {
+                        if i < body.params && i < MOST && has_changing(l.ty, body.enums) {
                             1 << i
                         } else {
                             0
@@ -97,6 +99,19 @@ impl Effects {
                 Kind::New(args, _) => {
                     for a in args {
                         keeps = keeps | self.of(f, body, a);
+                    }
+                },
+                Kind::Array(args) => {
+                    for a in args {
+                        keeps = keeps | self.of(f, body, a);
+                    }
+                },
+                Kind::Vec(g, args) => {
+                    if vec_writes(g) {
+                        writes = writes | bit(body, root(body, args[0]));
+                    }
+                    if g == VecFn::Push || g == VecFn::Insert {
+                        keeps = keeps | self.of(f, body, args[args.len() - 1]);
                     }
                 },
                 Kind::Call(g, _, args) => {
@@ -211,6 +226,7 @@ fn root(Body body, int at) -> int {
     return match body.exprs[at].kind {
         Kind::Local(l) => l,
         Kind::Field(x, _) => root(body, x),
+        Kind::Index(x, _) => root(body, x),
         default => -1,
     };
 }
@@ -224,8 +240,16 @@ fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
         let to: Vec<int> = [];
         match node.kind {
             Kind::Assign(place, _, _) => {
-                if let Kind::Field(_, _) = body.exprs[place].kind {
-                    to.push(root(body, place));
+                match body.exprs[place].kind {
+                    Kind::Local(_) => {},
+                    default => {
+                        to.push(root(body, place));
+                    },
+                }
+            },
+            Kind::Vec(g, args) => {
+                if vec_writes(g) {
+                    to.push(root(body, args[0]));
                 }
             },
             Kind::Call(f, _, args) => {
@@ -239,7 +263,7 @@ fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
                             }
                         }
                         to.push(l);
-                        if has(all[f].gives, i) && !is_class(node.ty) {
+                        if has(all[f].gives, i) && !can_change(node.ty) {
                             return Option::Some("a result that holds what the call wrote");
                         }
                     }
@@ -258,4 +282,30 @@ fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
         }
     }
     return Option::None;
+}
+
+/// Whether one of the nodes from `from` to `to` writes to a part of local `l`.
+fn writes_to(Body body, Vec<Effect> all, int from, int to, int l) -> bool {
+    let at = from;
+    while at <= to {
+        let hit = match body.exprs[at].kind {
+            Kind::Assign(place, _, _) => root(body, place) == l,
+            Kind::Vec(g, args) => vec_writes(g) && root(body, args[0]) == l,
+            Kind::Call(f, _, args) => {
+                let i = 0;
+                let any = false;
+                for a in args {
+                    any = any || has(all[f].writes, i) && root(body, a) == l;
+                    i += 1;
+                }
+                any
+            },
+            default => false,
+        };
+        if hit {
+            return true;
+        }
+        at += 1;
+    }
+    return false;
 }

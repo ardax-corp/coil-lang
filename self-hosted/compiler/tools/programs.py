@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Write random programs of classes, enums and strings into a folder.
+"""Write random programs of classes, enums, strings and Vecs into a folder.
 
 Each makes objects, gives them second names, puts them into each other, writes
 to them directly and through functions, in branches and loops, and prints all it
 has. `compare.py FOLDER` then runs them with both compilers: a missing copy or a
-wrong count shows as another output, a crash or an object left behind.
+wrong count shows as another output, a crash or an object left behind. Some
+functions panic at an index; each runs as a task, so the program goes on and
+what the function had must be let go.
 
 No object with a name of its own is the value of a branch: the Rust compiler
-does not copy it there (#3796).
+does not copy it there (#3796), and no function that writes a parameter gets the
+result of another one (#3800).
 """
 
 import argparse
@@ -15,10 +18,11 @@ import random
 from pathlib import Path
 
 TYPES = """use io::sync::print;
+use task::{scope, Scope, TaskError};
 
 enum E { X(int), Y(A), Z, S(string), }
 class A { pub n: int, pub s: string, }
-class B { pub a: A, pub o: Option<A>, pub e: E, pub r: Result<A, string>, pub n: int, pub t: string, }
+class B { pub a: A, pub o: Option<A>, pub e: E, pub r: Result<A, string>, pub n: int, pub t: string, pub v: Vec<A>, pub w: Vec<E>, }
 class D { pub b: B, pub c: B, pub k: int, }
 impl A {
     pub fn show() -> string { return self.n.show() + self.s; }
@@ -31,12 +35,13 @@ impl B {
     pub fn show() -> string {
         let o = match self.o { Option::Some(a) => a.show(), Option::None => "-" };
         let r = match self.r { Result::Ok(a) => a.show(), Result::Err(s) => s + "!" };
-        return "<" + self.a.show() + "," + o + "," + of(self.e) + "," + r + "," + self.n.show() + self.t + ">";
+        return "<" + self.a.show() + "," + o + "," + of(self.e) + "," + r + "," + self.n.show() + self.t + all_a(self.v) + all_e(self.w) + ">";
     }
     pub fn take(A a) { self.a = a; self.n = self.n + 1; }
     pub fn maybe(Option<A> a) { self.o = a; }
     pub fn first() -> A { return self.a; }
     pub fn deep(int k) { self.a.bump(k); self.a.s = self.t; }
+    pub fn add(A a) { self.v.push(a); self.w.push(E::Y(a)); self.v[0].n += 2; }
     pub fn swap(E e) -> E { let old = self.e; self.e = e; return old; }
 }
 fn of(E e) -> string { return match e { E::X(n) => n.show(), E::Y(a) => "y" + a.show(), E::Z => "z", E::S(s) => s }; }
@@ -47,10 +52,27 @@ fn pick(bool c, A a, A b) -> A { return if c { a } else { b }; }
 fn pick_b(bool c, B a, B b) -> B { if c { return a; } return b; }
 fn get(int n) -> Option<A> { if n % 3 == 0 { return None; } return Some(new A(n, "g")); }
 fn chk(int n, A a) -> Result<A, string> { if n % 2 == 0 { return Err("e" + n.show()); } return Ok(a); }
-fn mk(int n) -> B { return new B(new A(n, "a" + n.show()), None, E::Z, Err("r"), n, "t"); }
+fn mk(int n) -> B { return new B(new A(n, "a" + n.show()), None, E::Z, Err("r"), n, "t", [new A(1, "v")], []); }
+fn all_a(Vec<A> v) -> string { let t = "["; for a in v { t = t + a.show() + " "; } return t + "]"; }
+fn all_e(Vec<E> v) -> string { let t = "{"; for e in v { t = t + of(e) + " "; } return t + "}"; }
+fn all_s(Vec<string> v) -> string { let t = "("; for s in v { t = t + s + " "; } return t + ")"; }
+fn more(Vec<A> v, A a) { v.push(a); a.n = a.n + 1; v[0].s = a.s; }
+fn turn(Vec<A> v) { let a = v[0]; v[0] = v[v.len() - 1]; v[v.len() - 1] = a; a.n = 77; }
+fn same(Vec<A> v) -> Vec<A> { return v; }
 fn view(A a, B b) -> int { return a.n * 3 + b.a.n; }
 """
-SPELLED = {"O": ": Option<A>"}
+PANICS = """fn shown(string s) -> int { let _ = print(s + "\\n"); return 0; }
+fn run(unit -> int body) {
+    match scope(fn (Scope s) use (body) { let _ = s.spawn(body); 0 }) {
+        Result::Err(TaskError::Panicked(m)) => { let _ = print(m + "\\n"); },
+        Result::Ok(_) => {},
+        default => { let _ = print("other\\n"); },
+    }
+}
+"""
+SPELLED = {"O": ": Option<A>", "V": ": Vec<A>", "W": ": Vec<E>", "T": ": Vec<string>"}
+# What the elements of each kind of Vec are.
+OF = {"V": "A", "W": "E", "T": "S"}
 
 
 class Function:
@@ -58,7 +80,7 @@ class Function:
 
     def __init__(self, r):
         self.r = r
-        self.names = {k: [] for k in "ABDEOS"}
+        self.names = {k: [] for k in "ABDEOSVWT"}
         self.ints = ["x"]
         self.count = 0
 
@@ -108,6 +130,11 @@ class Function:
         p = self.place_a()
         return p + ".me()" if p and self.r.random() < 0.7 else f"new A({self.int()}, {self.value_s(1)})"
 
+    def given_a(self):
+        """An `A` for a function that writes it."""
+        p = self.place_a()
+        return p if p and self.r.random() < 0.7 else f"new A({self.int()}, {self.value_s(1)})"
+
     def value_a(self, deep=2):
         some = [f"new A({self.int()}, {self.value_s(1)})"]
         if p := self.place_a():
@@ -125,7 +152,7 @@ class Function:
         return self.r.choice(some)
 
     def value_b(self, deep=2):
-        parts = [self.value_a(0), self.value_o(), self.value_e(), self.value_r(), self.int(), self.value_s(1)]
+        parts = [self.value_a(0), self.value_o(), self.value_e(), self.value_r(), self.int(), self.value_s(1), self.value_v(), self.value_w()]
         some = [f"mk({self.int()})", f"new B({', '.join(parts)})"]
         if q := self.place_b():
             some += [q] * 3
@@ -146,6 +173,58 @@ class Function:
         if q := self.place_b():
             some.append(q + field)
         return self.r.choice(some)
+
+    def value_vec(self, kind):
+        many = self.r.randint(0, 3)
+        made = [self.value(OF[kind]) for _ in range(many)]
+        some = [f"[{', '.join(made)}]" if many else "Vec::new()"]
+        if kind == "T":
+            return self.r.choice(some + self.names["T"])
+        return self.held(some, kind, {"V": ".v", "W": ".w"}[kind])
+
+    def value_v(self):
+        some = [f"same({self.one('V')})"] if self.names["V"] else []
+        return self.r.choice([self.value_vec("V")] * 3 + some)
+
+    def value_w(self):
+        return self.value_vec("W")
+
+    def value_t(self):
+        return self.value_vec("T")
+
+    def vec(self):
+        """A place with a Vec, and its kind."""
+        some = [(n, k) for k in "VWT" for n in self.names[k]]
+        if q := self.place_b():
+            some += [(q + ".v", "V"), (q + ".w", "W")]
+        return self.r.choice(some) if some else (None, None)
+
+    def write_vec(self):
+        p, kind = self.vec()
+        if not p:
+            return []
+        value = self.value(OF[kind])
+        at = self.r.choice(["0", f"{p}.len() - 1", str(self.r.randint(0, 2))])
+        some = [f"{p}.push({value});"] * 3 + [f"{p}.insert(0, {value});", f"{p}.clear();", f"{p} = {self.value(kind)};"]
+        some += [f"{p}[{at}] = {value};"] * 2 + [f"{p}[{at}] = {p}[0];", f"{p}.push({p}[{at}]);"]
+        if kind == "V":
+            some += [f"{p}[{at}].bump({self.int()});", f"{p}[{at}].s = {self.value_s()};", f"{p}[{at}].n += 1;"]
+            some += [f"more({p}, {self.given_a()});", f"turn({p});", f"touch({p}[{at}]);", "OLD", "TAKE"]
+        line = self.r.choice(some)
+        if line in ("OLD", "TAKE"):
+            name = self.fresh("O" if line == "OLD" else "A")
+            if line == "OLD":
+                self.names["O"].append(name)
+                return [f"let {name} = {p}.{self.r.choice(['pop()', 'remove(0)'])};"]
+            line = f"let {name} = {p}[{at}];"
+            safe = f"if {p}.len() == 0 {{ {p}.push({self.made_a()}); }}"
+            self.names["A"].append(name)
+            return [safe, line] if at == "0" else [line]
+        # Most of the time the index is one of the Vec's.
+        if "[" in line and self.r.random() < 0.9:
+            need = 0 if at != "2" and at != "1" else int(at)
+            return [f"if {p}.len() > {need} {{ {line} }}"]
+        return [line]
 
     def value_o(self):
         return self.held(["Option::None", f"Option::Some({self.value_a(0)})", f"get({self.int()})"], "O", ".o")
@@ -179,10 +258,10 @@ class Function:
             some += [f"{q}.r = {self.value_r()};", f"{q}.t = {self.value_s()};", f"{q}.take({self.value_a()});"]
             some += [f"{q}.maybe({self.value_o()});", f"{q}.deep({self.int()});", f"{q}.swap({self.value_e()});"]
             if self.names["A"]:
-                some += [f"both({self.one('A')}, {q});", f"acc = acc + view({self.one('A')}, {q}).show();"]
+                some += [f"{q}.add({self.one('A')});", f"both({self.one('A')}, {q});", f"acc = acc + view({self.one('A')}, {q}).show();"]
         if self.names["D"]:
             d = self.one("D")
-            some += [f"{d}.b = {self.value_b()};", f"{d}.c = {self.value_b()};", f"dig({d}, {self.value_a()});"]
+            some += [f"{d}.b = {self.value_b()};", f"{d}.c = {self.value_b()};", f"dig({d}, {self.given_a()});"]
         if not some:
             return []
         line = self.r.choice(some)
@@ -194,18 +273,27 @@ class Function:
 
     def statement(self, deep):
         what = self.r.random()
-        kind = self.r.choice("AABBDEOS")
+        kind = self.r.choice("AABBDEOSVVWT")
         if what < 0.25:
             value, name = self.value(kind), self.fresh(kind)
             self.names[kind].append(name)
             return [f"let {name}{SPELLED.get(kind, '')} = {value};"]
         if what < 0.35 and self.names[kind]:
             return [f"{self.one(kind)} = {self.value(kind)};"]
-        if what < 0.75:
+        if what < 0.6:
             return self.write()
+        if what < 0.75:
+            return self.write_vec()
         if what < 0.85 and deep:
             head = f"if {self.test()} {{"
             return [head, *self.block(deep - 1, self.r.randint(1, 3)), "} else {", *self.block(deep - 1, self.r.randint(1, 2)), "}"]
+        if what < 0.89 and deep and self.vec()[0]:
+            p, kind = self.vec()
+            z = self.fresh(OF[kind])
+            self.names[OF[kind]].append(z)
+            body = self.block(0, self.r.randint(1, 3))
+            self.names[OF[kind]].remove(z)
+            return [f"for {z} in {p} {{", *body, "}"]
         if what < 0.93 and deep:
             i = self.fresh("i")
             self.ints.append(i)
@@ -220,11 +308,11 @@ class Function:
             return [f"if let Option::Some(z) = {name} {{ acc = acc + z.show(); }}"]
         if kind == "D":
             return [f"acc = acc + {name}.b.show() + {name}.c.show();"]
-        return [f"acc = acc + {dict(E=f'of({name})', S=name).get(kind, name + '.show()')};"]
+        return [f"acc = acc + {dict(E=f'of({name})', S=name, V=f'all_a({name})', W=f'all_e({name})', T=f'all_s({name})').get(kind, name + '.show()')};"]
 
     def text(self, name):
         lines = ['let acc = "";']
-        for _ in range(self.r.randint(4, 14)):
+        for _ in range(self.r.randint(8, 20)):
             lines += self.statement(2)
         for kind, names in self.names.items():
             for n in names:
@@ -243,8 +331,8 @@ def main():
     for seed in range(args.first, args.first + args.programs):
         r = random.Random(seed)
         functions = [Function(r).text(f"f{i}") for i in range(args.functions)]
-        calls = [f'    let _ = print(f{i}({x}) + "\\n");' for i in range(args.functions) for x in (0, 5)]
-        text = TYPES + "".join(functions) + "\nfn main() {\n" + "\n".join(calls) + "\n}\n"
+        calls = [f"    run(fn () => shown(f{i}({x})));" for i in range(args.functions) for x in (0, 5)]
+        text = TYPES + PANICS + "".join(functions) + "\nfn main() {\n" + "\n".join(calls) + "\n}\n"
         (args.folder / f"program_{seed}.coil").write_text(text)
 
 

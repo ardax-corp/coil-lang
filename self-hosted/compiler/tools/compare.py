@@ -43,7 +43,8 @@ def quiet(cmd, **kw):
 def same_form(text):
     """The text without what only later passes read, or no pass does: whether a
     number is an `int` or a `byte` before it is one word (a `byte` may be written
-    as a string), how a loop without a name calls it, which words an enum is,
+    as a string), which numbers and indices were proved to be in range,
+    an array literal that is assigned to a `Vec` is one, how a loop without a name calls it, which words an enum is,
     types left open in functions that never return, which case an enum's type was
     narrowed to, whether a statement ends, the module a case is written with, in
     what order the locals were numbered, how a class is spelled where one is made or its
@@ -60,10 +61,11 @@ def same_form(text):
     text = re.sub(r"\bcall (?:\w+::)+(\w+ :)", r"call \1", text)
     order = {}
     text = re.sub(r"%(\d+)", lambda m: f"%{order.setdefault(m[1], len(order))}", text)
-    text = re.sub(r" \{nonneg\}", "", text)
+    text = re.sub(r" \{(?:nonneg|in-bounds)\}", "", text)
     text = re.sub(r'\blit "(.+)" : byte$', lambda m: f"lit {byte(m[1])}", text, flags=re.M)
     text = re.sub(r"\blit (\d+) : (int|byte)$", r"lit \1", text, flags=re.M)
     text = re.sub(r"\bassign : byte$", "assign : int", text, flags=re.M)
+    text = re.sub(r"\bassign : \[(.+); \d+\]$", r"assign : Vec<\1>", text, flags=re.M)
     text = re.sub(r"\bfor (item|_)%", "for %", text)
     text = unnamed(text)
     text = untailed(re.sub(r"( :| ->) t\d+$", r"\1 unit", text, flags=re.M).rstrip())

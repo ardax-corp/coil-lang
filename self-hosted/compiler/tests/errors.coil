@@ -100,7 +100,7 @@ test("no mistake is found in what the compiler does not know") {
         "
 use io::thing;
 fn a() -> int { return thing(1); }
-fn b(Vec<int> s) -> int { return s; }
+fn b((int, int) s) -> int { return s; }
 fn c() { panic a(); }
 fn d() -> int { return c(); }",
     );
