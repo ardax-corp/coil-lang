@@ -1,0 +1,181 @@
+// A program's functions in MIR. Fields have the names of
+// `compiler/src/mir/func.rs`.
+use mir::inst::{Inst, Term, Ty};
+
+/// The bodies of a program, as an archive keeps them (`mir::read`).
+class Section {
+    pub scopes: Vec<InlineScope>,
+    pub bodies: Vec<Body>,
+}
+
+/// A call whose callee was inlined. A location's `scope` is a scope's
+/// position here, counted from 1.
+class InlineScope {
+    pub callee: string,
+    pub call: Loc,
+    pub at_call: bool,
+}
+
+/// A range of bytes in a source file.
+class Loc {
+    pub file: int,
+    pub start: int,
+    pub end: int,
+    /// The inlined call it is in, 0 for none.
+    pub scope: int,
+}
+
+class Body {
+    pub name: string,
+    /// Its number in the program's tables.
+    pub id: Option<int>,
+    /// The label calls name it by.
+    pub entry: Option<int>,
+    pub func: Func,
+}
+
+/// How a result comes back.
+enum Layout {
+    Word = 0,
+    /// A payload and a tag.
+    TwoSlot = 1,
+    /// One word that packs a pointer with a case.
+    HeapNiche = 2,
+}
+
+/// Why no engine makes code of a body.
+enum Refusal {
+    NoNativeCode = 0,
+    ExistentialPack = 1,
+}
+
+class Block {
+    pub id: int,
+    pub insts: Vec<Inst>,
+    pub term: Option<Term>,
+}
+
+/// The location of the value or block `key`.
+class LocOf {
+    pub key: int,
+    pub loc: Loc,
+}
+
+/// A local and a value it was bound to.
+class Bind {
+    pub local: int,
+    pub value: int,
+}
+
+/// A function. A list named a set is sorted and has no value twice.
+class Func {
+    pub name: string,
+    pub entry: int,
+    /// The type of each value.
+    pub types: Vec<Ty>,
+    pub params: Vec<int>,
+    /// The words of the result.
+    pub ret: Option<Ty>,
+    pub ret_hi: Option<Ty>,
+    pub ret_more: Vec<Ty>,
+    pub layout: Layout,
+    /// Block `bb1` is `blocks[1]`.
+    pub blocks: Vec<Block>,
+    /// Sorted by key.
+    pub value_locs: Vec<LocOf>,
+    /// Where a call or a check reports, when its value has another location.
+    pub op_locs: Vec<LocOf>,
+    pub term_locs: Vec<LocOf>,
+    /// The last value of each local, sorted by local.
+    pub debug_slots: Vec<Bind>,
+    /// The locals that held an object, and those that held another word.
+    pub heap_slots: Vec<int>,
+    pub word_slots: Vec<int>,
+    /// Every value a local was bound to, in the order they were bound.
+    pub local_binds: Vec<Bind>,
+    pub refusal: Option<Refusal>,
+    pub flags: Flags,
+    /// The labels a call of this body may tail-call.
+    pub tail_targets: Vec<int>,
+    pub sets: Sets,
+    /// The types of the frame words `HomeLoad` reads.
+    pub homes: Vec<Ty>,
+    /// The frame word of the first home, when another body's frame has it.
+    pub home_base: Option<int>,
+    /// Runs the armed `defer`s when a panic passes this body.
+    pub cleanup: Option<Func>,
+    /// The function that returns this one's two words unboxed.
+    pub pair_twin: Option<int>,
+}
+
+class Flags {
+    pub debug_keep: bool,
+    pub keep_lines: bool,
+    pub opaque_words: bool,
+    pub lengths_steady: bool,
+}
+
+/// What passes know of some values. Each is a set of values.
+class Sets {
+    pub pure_calls: Vec<int>,
+    pub invariant_loads: Vec<int>,
+    pub byte_loads: Vec<int>,
+    pub prefetch_loads: Vec<int>,
+    pub region_allocs: Vec<int>,
+    pub steady_calls: Vec<int>,
+    pub bound_words: Vec<int>,
+}
+
+impl Func {
+    /// A function with no blocks and no result.
+    pub static fn named(string name) -> Func {
+        return new Func(
+            name,
+            0,
+            Vec::new(),
+            Vec::new(),
+            Option::None,
+            Option::None,
+            Vec::new(),
+            Layout::Word,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Option::None,
+            new Flags(false, false, false, false),
+            Vec::new(),
+            new Sets(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            Vec::new(),
+            Option::None,
+            Option::None,
+            Option::None,
+        );
+    }
+
+    /// The type of value `v`, `Bottom` for one that is not declared.
+    pub fn ty(int v) -> Ty {
+        if v < 0 || v >= self.types.len() {
+            return Ty::Bottom;
+        }
+        return self.types[v];
+    }
+
+    /// A new value of type `t`.
+    pub fn value(Ty t) -> int {
+        self.types.push(t);
+        return self.types.len() - 1;
+    }
+}
