@@ -446,7 +446,15 @@ pub mod layout {
     /// those (`docs/internals/memory.md`, "Cycles").
     pub const HEADER_GEN: i64 = 149;
     pub const GEN_MARKED: i64 = 150;
-    pub const ENTRIES: i64 = 151;
+    /// Byte offsets in a generator object of its state (new, suspended,
+    /// running, done) and its record, and in the record of a state
+    /// machine's code (0: it has a stack of its own) and of its body's
+    /// words.
+    pub const CORO_PHASE: i64 = 151;
+    pub const CORO_RECORD: i64 = 152;
+    pub const GEN_CODE: i64 = 153;
+    pub const GEN_WORDS: i64 = 154;
+    pub const ENTRIES: i64 = 155;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -601,6 +609,10 @@ pub mod layout {
         "CTX_FAST_LEN",
         "HEADER_GEN",
         "GEN_MARKED",
+        "CORO_PHASE",
+        "CORO_RECORD",
+        "GEN_CODE",
+        "GEN_WORDS",
     ];
 }
 
