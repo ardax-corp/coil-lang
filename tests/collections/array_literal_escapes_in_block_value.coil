@@ -1,0 +1,71 @@
+// A block's value is a call that takes a local array literal (#3787).
+use tests::assert;
+
+class Arm {
+    pub n: int,
+}
+
+enum Cond {
+    Test(int),
+    Other(int),
+}
+
+fn total(Vec<Arm> arms) -> int {
+    let s = 0;
+    for a in arms {
+        s += a.n;
+    }
+    return s;
+}
+
+fn sum(Vec<int> xs) -> int {
+    let s = 0;
+    for x in xs {
+        s += x;
+    }
+    return s;
+}
+
+fn pick(Cond c) -> int {
+    return match c {
+        Cond::Test(n) => n,
+        Cond::Other(n) => {
+            let arms: Vec<Arm> = [new Arm(n), new Arm(2)];
+            total(arms)
+        },
+    };
+}
+
+fn ints(int n) -> int {
+    let r = if n > 0 {
+        let xs: Vec<int> = [n, n + 1, n + 2];
+        xs[1] = xs[0] * 10;
+        sum(xs)
+    } else {
+        0
+    };
+    return r + 1;
+}
+
+fn kept(int n) -> Vec<int> {
+    let r = if n > 0 {
+        let xs: Vec<int> = [n, 2, 3];
+        xs[2] = xs[0] + xs[1];
+        xs
+    } else {
+        let none: Vec<int> = [0];
+        none
+    };
+    r.push(9);
+    return r;
+}
+
+test("in a match arm") {
+    assert!(pick(Cond::Other(3)) == 5 && pick(Cond::Test(4)) == 4);
+}
+
+test("in an `if` and a plain block") {
+    assert!(ints(1) == 15 && ints(0) == 1);
+    let v = kept(5);
+    assert!(v.len() == 4 && v[2] == 7 && v[3] == 9);
+}

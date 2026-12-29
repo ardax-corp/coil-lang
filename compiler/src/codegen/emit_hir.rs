@@ -7039,7 +7039,8 @@ impl Compiler {
             Some(ValueClass::Enum) => {
                 (self.hir_boxed_enum_word(&recv_ty) || self.hir_niche_word(&recv_ty)) && self.checker.has_impl(owner)
             }
-            _ => false,
+            // A scalar enum's word is its backing value.
+            _ => crate::layout::is_scalar_enum_ty(&self.checker, &recv_ty),
         };
         if !shared && !receiver {
             return Err("method-receiver");
