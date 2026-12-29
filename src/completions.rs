@@ -31,8 +31,8 @@ pub(crate) fn coil_command() -> Command {
 fn helper_spec(helper: &str, leading: &[&str]) -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let name = format!("coil-{helper}");
-    // `lsp` and `doc` are spool's; the rest are built with coil.
-    let path = if matches!(helper, "lsp" | "doc") {
+    // `lsp`, `doc` and `verify` are spool's; the rest are built with coil.
+    let path = if matches!(helper, "lsp" | "doc" | "verify") {
         coil_cli::installed_tool(&name)?
     } else {
         coil_cli::sibling_bin(&exe, &name)

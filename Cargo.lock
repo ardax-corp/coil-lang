@@ -442,18 +442,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "coil-verify"
-version = "0.1.0"
-dependencies = [
- "clap",
- "coil-args",
- "coil-build-id",
- "compiler",
- "comptime",
- "reporting",
-]
-
-[[package]]
 name = "coil-wasm"
 version = "0.1.0"
 dependencies = [

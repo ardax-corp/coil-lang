@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Download coil-fmt, coil-doc and coil-lsp, which ardax-corp/spool builds and
+# Download coil-fmt, coil-doc, coil-lsp and coil-verify, which ardax-corp/spool builds and
 # releases (its tools/), into DIR. `spool setup` does the same for users; this
 # is for CI and for work on coil without spool.
 #
@@ -47,4 +47,4 @@ fi
 
 mkdir -p "$dest"
 tar -xzf "$tmp/$asset" -C "$dest"
-echo "installed $("$dest/coil-fmt" --version), $("$dest/coil-doc" --version) and $("$dest/coil-lsp" --version) in $dest"
+echo "installed $("$dest/coil-fmt" --version), $("$dest/coil-doc" --version), $("$dest/coil-lsp" --version) and $("$dest/coil-verify" --version) in $dest"

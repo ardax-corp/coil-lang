@@ -11,7 +11,6 @@ members = [
     "coil-embed",
     "coil-host",
     "coil-test",
-    "coil-verify",
     "coil-debug",
     "coil-dissect",
     "comptime",
@@ -24,7 +23,7 @@ members = [
 exclude = ["third_party"]
 # Plain `cargo build` / `cargo test` at the repo root builds all CLI binaries
 # (coil + helpers), not only the root package.
-default-members = [".", "coil-embed", "coil-load", "coil-debug", "coil-dissect", "coil-test", "coil-verify"]
+default-members = [".", "coil-embed", "coil-load", "coil-debug", "coil-dissect", "coil-test"]
 
 [package]
 name = "coil"

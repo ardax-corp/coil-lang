@@ -716,7 +716,7 @@ fn main() {
         #[cfg(target_family = "wasm")]
         Command::Test => run_test_in_process(),
         Command::Mutate => dispatch_helper_as("mutate", "test", &["mutate"]),
-        Command::Verify => dispatch_helper("verify"),
+        Command::Verify => dispatch_spool_tool("verify"),
         #[cfg(not(target_family = "wasm"))]
         Command::Dissect { .. } => dispatch_helper("dissect"),
         #[cfg(target_family = "wasm")]

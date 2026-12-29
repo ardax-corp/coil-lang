@@ -1,5 +1,5 @@
 //! Integration tests for `coil` helper re-exec (`coil-{debug,dissect,test}`) and
-//! of the tools spool installs (`coil-{fmt,lsp,doc}`).
+//! of the tools spool installs (`coil-{fmt,lsp,doc,verify}`).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -67,7 +67,7 @@ fn run_with_home(bin: &Path, home: &Path, args: &[&str]) -> Output {
 fn missing_tool_says_how_to_install_it() {
     let cwd = scratch_dir("missing");
     let isolated = isolated_coil(&cwd);
-    for sub in ["fmt", "lsp", "doc"] {
+    for sub in ["fmt", "lsp", "doc", "verify"] {
         let out = run_with_home(&isolated, &cwd.join("home"), &[sub, "x.coil"]);
         assert!(!out.status.success(), "expected failure when coil-{sub} is absent");
         let err = String::from_utf8_lossy(&out.stderr);

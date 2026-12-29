@@ -249,7 +249,7 @@ pub fn dispatch_wire() -> ! {
 }
 
 /// `coil {sub} ARGS` served by `coil-{sub}` of ardax-corp/spool (`fmt`,
-/// `doc`, `lsp`).
+/// `doc`, `lsp`, `verify`).
 pub fn dispatch_spool_tool(sub: &str) -> ! {
     dispatch_tool(
         &format!("coil-{sub}"),

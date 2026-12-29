@@ -309,7 +309,7 @@ are never mutated: the site walker does not visit them.
 
 ## Static verification
 
-`coil verify FILE` (the `coil-verify` helper) proves clauses instead of
+`coil verify FILE` (`coil-verify`, which [spool](https://github.com/ardax-corp/spool) builds in `tools/coil-verify`) proves clauses instead of
 testing them. It compiles the file with every check on, captures the entry
 module's HIR (`compiler::verify::start_verify_capture`), and turns each
 reachable contract panic into an SMT-LIB query (`compiler/src/verify/
@@ -388,7 +388,7 @@ share their operands and do not copy them.
     usual, and so are the fields of an ordinary object one holds. A
     `readonly C` parameter of an ordinary class is not frozen: the caller
     may hold a writable alias of it.
-    `coil-verify/tests/fixtures/readonly.coil` has the cases.
+    spool's `tools/coil-verify/tests/fixtures/readonly.coil` has the cases.
   - Floats and anything else are fresh constants.
 - Own `requires`: the function's own checks end their failing path without
   a goal, so they are assumptions.
@@ -423,7 +423,7 @@ caller's `call to f: requires c.x > 0` after `new C(1)` is not proved).
 
 ### Readonly class fields: measurements (#1560)
 
-`coil-verify/tests/fixtures/readonly.coil`: 0 of 9 goals proved before, 5
+spool's `tools/coil-verify/tests/fixtures/readonly.coil`: 0 of 9 goals proved before, 5
 after, and the proof drops 4 checks (two `ensures` across a call, the
 loop's `ensures` and its invariant). Of the 5, `span` (a field read only
 on the right of `&&` in its `requires`) needed the generation fix alone;

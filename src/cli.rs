@@ -34,7 +34,7 @@ pub(crate) enum Command {
     /// Re-exec `coil-test` (every flag is forwarded and parsed there).
     Test,
     Mutate,
-    /// Re-exec `coil-verify` (every flag is forwarded and parsed there).
+    /// Run spool's `coil-verify` (every flag is forwarded and parsed there).
     Verify,
     Package {
         filename: String,
@@ -249,7 +249,7 @@ enum RawCommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
-    /// Prove contracts with an SMT solver (re-execs `coil-verify`)
+    /// Prove contracts with an SMT solver (runs `coil-verify`)
     #[command(disable_help_flag = true)]
     Verify {
         /// Forwarded to `coil-verify` (`coil verify --help` lists them)

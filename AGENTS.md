@@ -60,7 +60,7 @@ Codegen / match: `.claude/skills/coil-contributor/reference.md`.
 
 ## Binaries
 
-`cargo build` builds `coil` + `coil-debug` / `coil-dissect` / `coil-test` / `coil-verify` / `coil-embed`, and the static library `coil-load` (a host application that loads a `.ccoil`'s compiled code, `docs/internals/embedding.md`). `coil fmt`, `coil doc` and `coil lsp` run `coil-fmt`, `coil-doc` and `coil-lsp`, which spool builds and `spool setup` installs (found beside `coil`, in `$COIL_HOME/bin`, then on `PATH`). `coil test` re-execs `coil-test` and `coil mutate` re-execs `coil-test mutate` (test-only features live there, never in `coil`). `coil-embed` is the runner for packaged apps (`coil package --no-aot`).
+`cargo build` builds `coil` + `coil-debug` / `coil-dissect` / `coil-test` / `coil-embed`, and the static library `coil-load` (a host application that loads a `.ccoil`'s compiled code, `docs/internals/embedding.md`). `coil fmt`, `coil doc`, `coil lsp` and `coil verify` run `coil-fmt`, `coil-doc`, `coil-lsp` and `coil-verify`, which spool builds and `spool setup` installs (found beside `coil`, in `$COIL_HOME/bin`, then on `PATH`). `coil test` re-execs `coil-test` and `coil mutate` re-execs `coil-test mutate` (test-only features live there, never in `coil`). `coil-embed` is the runner for packaged apps (`coil package --no-aot`).
 
 ## Commands (reference; CI runs these)
 
