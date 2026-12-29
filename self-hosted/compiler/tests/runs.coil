@@ -1,0 +1,252 @@
+// What compiled functions compute, by walking their MIR.
+use compiler::compile::{Program, compile};
+use mir::func::Func;
+use mir::inst::BinOp;
+use mir::inst::CastKind;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::UnaryOp;
+use mir::verify::verify;
+use tests::assert;
+
+/// The result of the function `name` of `source` on `args`.
+fn run(string source, string name, Vec<int> args) -> int {
+    let program = compile(source, 0);
+    for d in program.diagnostics {
+        panic d.message;
+    }
+    let i = 0;
+    while i < program.functions.len() {
+        match program.functions[i].code {
+            Result::Ok(c) => {
+                if let Result::Err(why) = verify(c.mir) {
+                    panic why;
+                }
+            },
+            Result::Err(why) => {
+                panic program.functions[i].name + ": " + why;
+            },
+        }
+        i += 1;
+    }
+    i = 0;
+    while program.functions[i].name != name {
+        i += 1;
+    }
+    return call(program, i, args);
+}
+
+/// Floats are not walked: a bool is 0 or 1, all else an int.
+fn call(Program program, int at, Vec<int> args) -> int {
+    let f = match program.functions[at].code {
+        Result::Ok(c) => c.mir,
+        Result::Err(why) => panic why,
+    };
+    let v: Vec<int> = [];
+    for t in f.types {
+        v.push(0);
+    }
+    let i = 0;
+    for p in f.params {
+        v[p] = args[i];
+        i += 1;
+    }
+    let from = -1;
+    let b = 0;
+    while true {
+        let next: Vec<int> = v;
+        for x in f.blocks[b].insts {
+            // Phis read what was there before the block.
+            v[x.dest] = match x.op {
+                Op::Phi { ty: _, args: list } => next[incoming(list, from)],
+                Op::Const { value } => constant(value),
+                Op::Bin {
+                    op,
+                    ty: _,
+                    lhs,
+                    rhs,
+                } => arith(op, v[lhs], v[rhs]),
+                Op::Cmp {
+                    op,
+                    ty: _,
+                    lhs,
+                    rhs,
+                } => compare(op, v[lhs], v[rhs]) as int,
+                Op::Unary { op, src } => if op == UnaryOp::Not {
+                    1 - v[src]
+                } else {
+                    -v[src]
+                },
+                Op::Cast { kind: _, to: _, src } => v[src],
+                Op::Call {
+                    hi: _,
+                    more: _,
+                    target,
+                    args: list,
+                } => call(program, target, read(v, list)),
+                default => panic "an operation the test does not know",
+            };
+        }
+        from = b;
+        match f.blocks[b].term.unwrap_or(Term::Unreachable) {
+            Term::Jump(to) => {
+                b = to;
+            },
+            Term::Br { cond, taken, not_taken } => {
+                b = if v[cond] == 1 {
+                    taken
+                } else {
+                    not_taken
+                };
+            },
+            Term::Return { lo, hi: _, more: _ } => {
+                return v[lo.unwrap_or(0)];
+            },
+            default => {
+                panic "the end of a function that returns";
+            },
+        }
+    }
+}
+
+fn read(Vec<int> v, Vec<int> list) -> Vec<int> {
+    let out: Vec<int> = [];
+    for x in list {
+        out.push(v[x]);
+    }
+    return out;
+}
+
+fn incoming(Vec<PhiArg> args, int from) -> int {
+    for a in args {
+        if a.block == from {
+            return a.value;
+        }
+    }
+    panic "a phi without the edge taken";
+}
+
+fn constant(Const c) -> int {
+    return match c {
+        Const::I64(n) => n,
+        Const::Bool(x) => x as int,
+        default => panic "a constant the test does not know",
+    };
+}
+
+fn arith(BinOp op, int a, int b) -> int {
+    return match op {
+        BinOp::Add => a + b,
+        BinOp::Sub => a - b,
+        BinOp::Mul => a * b,
+        BinOp::Div => a / b,
+        BinOp::Rem => a % b,
+        BinOp::Pow => a ** b,
+        BinOp::Shl => a << b,
+        BinOp::Shr => a >> b,
+        BinOp::BitAnd => a & b,
+        BinOp::BitOr => a | b,
+        BinOp::Xor => a ^ b,
+        default => panic "an operator the test does not know",
+    };
+}
+
+fn compare(CmpOp op, int a, int b) -> bool {
+    return match op {
+        CmpOp::Eq => a == b,
+        CmpOp::Ne => a != b,
+        CmpOp::Lt => a < b,
+        CmpOp::Le => a <= b,
+        CmpOp::Gt => a > b,
+        CmpOp::Ge => a >= b,
+        default => panic "a comparison the test does not know",
+    };
+}
+
+test("loops, calls and recursion") {
+    let source = "
+fn gcd(int a, int b) -> int { while b != 0 { let t = a % b; a = b; b = t; } return a; }
+fn lcm(int a, int b) -> int { return a / gcd(a, b) * b; }
+fn even(int n) -> bool { if n == 0 { return true; } return odd(n - 1); }
+fn odd(int n) -> bool { if n == 0 { return false; } return even(n - 1); }
+fn both(int n) -> int { return if even(n) { lcm(n, 9) } else { -n }; }";
+    assert!(run(source, "both", [12]) == 36);
+    assert!(run(source, "both", [7]) == -7);
+}
+
+test("a for with break, continue and an assigned variable") {
+    let source = "
+fn f(int n) -> int {
+    let sum = 0;
+    for i in 0..n {
+        if i % 3 == 0 { continue; }
+        if i > 10 { break; }
+        i *= 2;
+        sum += i;
+    }
+    for _ in 1..=n { sum += 1; }
+    return sum;
+}";
+    assert!(run(source, "f", [4]) == 10);
+    assert!(run(source, "f", [100]) == 174);
+}
+
+test("a range to the largest int ends") {
+    let source = "
+fn f(int lo) -> int {
+    let n = 0;
+    for i in lo..=9223372036854775807 { n += 1; }
+    return n;
+}";
+    assert!(run(source, "f", [9223372036854775805]) == 3);
+}
+
+test("what the right of && and || does happens only when it is needed") {
+    let source = "
+fn check(int a, int b) -> bool { return a != 0 && b / a > 2 || a == 0; }
+fn f(int a, int b) -> int { return check(a, b) as int; }";
+    assert!(run(source, "f", [0, 5]) == 1);
+    assert!(run(source, "f", [2, 6]) == 1);
+    assert!(run(source, "f", [2, 5]) == 0);
+}
+
+test("bytes wrap") {
+    let source = "
+fn f(int n) -> int {
+    let b = n as byte;
+    b += 200;
+    b <<= 1;
+    return b as int;
+}";
+    assert!(run(source, "f", [100]) == 88);
+}
+
+test("steps give the old or the new value") {
+    let source = "
+fn f(int n) -> int {
+    let a = n++;
+    let b = ++n;
+    return a * 100 + b * 10 + n--;
+}";
+    assert!(run(source, "f", [1]) == 133);
+}
+
+test("a tail call of a function in the same cycle can take its frame") {
+    let program = compile(
+        "
+fn down(int n) -> int { if n == 0 { return 0; } return down(n - 1); }
+fn once(int n) -> int { return down(n); }",
+        0,
+    );
+    let count: Vec<int> = [];
+    for f in program.functions {
+        if let Result::Ok(c) = f.code {
+            count.push(c.mir.tail_targets.len());
+        }
+    }
+    assert!(count[0] == 1);
+    assert!(count[1] == 0);
+}

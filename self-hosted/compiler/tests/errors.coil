@@ -1,0 +1,71 @@
+// What the checker says of a wrong program, and what it leaves alone.
+use compiler::compile::compile;
+use tests::assert;
+use text::Joined;
+
+/// `CODE message` of each error of `source`.
+fn errors(string source) -> string {
+    let out: Vec<string> = [];
+    for d in compile(source, 0).diagnostics {
+        out.push(d.code + " " + d.message);
+    }
+    return out.join("\n");
+}
+
+test("types that do not match") {
+    assert!(
+        errors("fn f(int n) -> bool { return n; }") ==
+        "E0102 Type mismatch: expected `bool`, found `int`",
+    );
+    assert!(
+        errors("fn f(int n) -> int { let x = n; x = 1.5; return x; }") ==
+        "E0102 Type mismatch: expected `int`, found `float`",
+    );
+    assert!(
+        errors("fn f() -> int { return !1.0 as int; }") ==
+        "E0119 Logical NOT requires a `bool` or `int` operand",
+    );
+}
+
+test("names that are not there") {
+    assert!(errors("fn f() -> int { return n; }") == "E0100 Cannot find value `n` in this scope");
+    assert!(errors("fn f() -> int { return g(); }") == "E0101 Cannot find function `g`");
+    assert!(
+        errors("trait A<T> { fn size(T s) -> int {} } fn f() -> int { return size(1); }") ==
+        "E0153 `size` is a method of trait `A`, not a function",
+    );
+}
+
+test("a function that ends without its result") {
+    let why = "E0111 function `f` reaches the end without returning a value of type `int`";
+    assert!(errors("fn f(int n) -> int { if n > 1 { return n; } }") == why);
+    assert!(errors("fn f(int n) -> int { while true { if n > 1 { break; } } }") == why);
+    assert!(errors("fn f(int n) -> int { const on = true; while on && 1 < 2 { n += 1; } }") == "");
+}
+
+test("numbers out of range") {
+    assert!(
+        errors("fn f(int n) -> int { return n >> -1; }") == "E0131 shift count -1 is out of range",
+    );
+    assert!(
+        errors("fn f() -> byte { return -1 as byte; }") ==
+        "E0102 byte literal out of range: `-1` is not in 0..=255",
+    );
+}
+
+test("no mistake is found in what the compiler does not know") {
+    let program = compile(
+        "
+use other::thing;
+fn a() -> int { return thing(1); }
+fn b(string s) -> int { return s; }
+fn c() { panic a(); }
+fn d() -> int { return c(); }",
+        0,
+    );
+    assert!(program.diagnostics.len() == 0);
+    for f in program.functions {
+        assert!(f.code.is_err());
+    }
+    assert!(program.skipped.len() == 1);
+}
