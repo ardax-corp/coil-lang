@@ -631,6 +631,14 @@ fn host(string name, Vec<int> args, Heap heap) -> int {
     if name.starts_with("vec_") {
         return host_vec(name, args, heap);
     }
+    if name == "stdin" {
+        return 0;
+    }
+    if name == "read" {
+        // One byte, where a program would look for it.
+        heap.store(args[1], 0, 114);
+        return heap.object([0, 0, 0]);
+    }
     let a = heap.get(args[0]);
     if name == "string_byte_at" {
         let i = args[1];
@@ -1287,4 +1295,217 @@ fn h(int n) -> string { let c = new C(1, \"x\"); return step(n, c, Option::Some(
     assert!(text(source, "f", [3]) == "b.a..");
     assert!(run(source, "g", [4]) == 551);
     assert!(text(source, "h", [4]) == "xc51");
+}
+
+// What the Rust compiler got wrong once, so that it is not carried over. The
+// numbers are the issues; each has a program in `tests/` of the repository too.
+test("a value through a branch is a second value") {
+    // #3796: `r` saw what was written to `f` after it was bound.
+    let source = "
+class A { pub n: int, }
+class B { pub a: A, pub other: A, }
+fn joined(int n) -> int { let f = new A(1); let r = if n > 0 { f } else { new A(9) }; f.n = 5; return r.n; }
+fn written(int n) -> int { let f = new A(1); let r = if n > 0 { f } else { new A(9) }; r.n = 5; return f.n; }
+fn choose(int n, Option<A> o) -> int { let f = new A(1); let r = o ?? f; f.n = 5; return r.n; }
+fn fallback(int n) -> int { return choose(n, Option::None) * 10 + choose(n, Option::Some(new A(4))); }
+fn matched(int n) -> int {
+    let b = new B(new A(1), new A(2));
+    let r = match n { 0 => b.a, 1 => b.other, default => new A(3) };
+    b.a.n = 10;
+    b.other.n = 20;
+    return r.n;
+}
+fn stored(int n) -> int {
+    let f = new A(1);
+    let r = if n > 0 { f } else { new A(9) };
+    let v: Vec<A> = [];
+    v.push(r);
+    f.n = 5;
+    return v[0].n;
+}
+fn stepped(int n) -> int { let b = new B(new A(n), new A(2)); let a = b.a; let r = a; b.a.n = 5; return r.n; }
+fn pick(bool c, A a, A b) -> A { let r = if c { a } else { b }; return r; }
+fn returned(int n) -> int { let a = new A(1); let r = pick(n > 0, a, new A(2)); r.n = 7; return a.n; }
+fn vecs(int n) -> int {
+    let xs: Vec<int> = [1, 2];
+    let ys = if n > 0 { xs } else { Vec::new() };
+    ys.push(4);
+    return xs.len() * 10 + ys.len();
+}";
+    assert!(run(source, "joined", [1]) == 1);
+    assert!(run(source, "joined", [0]) == 9);
+    assert!(run(source, "written", [1]) == 1);
+    assert!(run(source, "fallback", [0]) == 14);
+    assert!(run(source, "matched", [0]) == 1);
+    assert!(run(source, "matched", [1]) == 2);
+    assert!(run(source, "stored", [1]) == 1);
+    assert!(run(source, "stepped", [1]) == 1);
+    assert!(run(source, "returned", [1]) == 1);
+    assert!(run(source, "vecs", [1]) == 23);
+}
+
+test("a value kept from an earlier round of a loop") {
+    // #3802: the next round's writes to `cur` showed in what was kept.
+    let source = "
+class A { pub n: int, }
+fn best(int n) -> int {
+    let best = new A(0);
+    let cur = new A(0);
+    for i in 0..n { cur.n += i; if i % 2 == 0 { best = cur; } }
+    return best.n * 100 + cur.n;
+}
+fn lengths(int n) -> int {
+    let prev: Vec<int> = [];
+    let cur: Vec<int> = [];
+    let sum = 0;
+    for i in 0..n { cur.push(1); sum += prev.len(); prev = cur; }
+    return sum;
+}
+fn last(int n) -> int {
+    let last: Vec<int> = [];
+    let cur: Vec<int> = [];
+    for i in 0..n { cur.push(i); if i == 3 { break; } last = cur; }
+    return last.len() * 10 + cur.len();
+}";
+    assert!(run(source, "best", [6]) == 1015);
+    assert!(run(source, "lengths", [4]) == 6);
+    assert!(run(source, "last", [9]) == 34);
+}
+
+test("a field that a call gives back, passed on to a call that writes it") {
+    // #3800: the write showed in the object the field is in.
+    let source = "
+class A { pub n: int, }
+class B { pub a: A, pub xs: Vec<int>, }
+fn first(B b) -> A { return b.a; }
+fn list(B b) -> Vec<int> { return b.xs; }
+fn grow(Vec<A> v, A a) { v.push(a); a.n += 1; }
+fn append(Vec<int> xs, int x) -> int { xs.push(x); return xs.len(); }
+fn f(int n) -> int {
+    let b = new B(new A(n), [1]);
+    let v: Vec<A> = [];
+    grow(v, first(b));
+    return b.a.n * 1000 + v[0].n * 100 + append(list(b), 2) * 10 + b.xs.len();
+}";
+    assert!(run(source, "f", [1]) == 1121);
+}
+
+test("a function that writes to a copy of its parameter") {
+    // #3808: such a function was refused a tuple's item, which stays as it is.
+    let source = "
+class A { pub n: int, }
+fn one(A a) -> int { let b = a; b.n += 1; return b.n; }
+fn two(Vec<int> v) -> int { let w = v; w.push(1); return w.len(); }
+fn f(int n) -> int { let t = (new A(n), 2); let got = one(t[0]); return got * 10 + t[0].n; }
+fn g(int n) -> int { let v: Vec<int> = [n]; let t = (v, 2); let got = two(t[0]); return got * 10 + t[0].len(); }";
+    assert!(run(source, "f", [1]) == 21);
+    assert!(run(source, "g", [1]) == 21);
+}
+
+test("an enum of a written object crosses a loop") {
+    // #3798: the Rust compiler stopped with an index out of bounds.
+    let source = "
+enum E { X(int), Y(A), }
+class A { pub n: int, pub s: string, }
+class B { pub a: A, pub e: E, pub r: Result<A, string>, }
+fn of(E e) -> string { return match e { E::X(n) => n.show(), E::Y(a) => a.n.show() + a.s }; }
+fn chk(int n, A a) -> Result<A, string> { if n % 2 == 0 { return Err(\"e\"); } return Ok(a); }
+fn f(int x) -> string {
+    let a = new A(x, \"q\");
+    a.n = x + 1;
+    let e = E::Y(a);
+    for i in 0..1 {
+        let b = new B(new A(i, \"w\"), e, chk(a.n, a));
+        for j in 0..4 { if j == 2 { break; } }
+    }
+    return of(e);
+}";
+    assert!(text(source, "f", [5]) == "6q");
+}
+
+test("an index with an effect in a compound assignment happens once") {
+    // #3763: `v[next(c)] += x` ran the index twice, or was refused.
+    let source = "
+class C { pub n: int, }
+fn next(C c) -> int { c.n += 1; return c.n - 1; }
+fn f(int n) -> int {
+    let c = new C(0);
+    let v: Vec<int> = [1, 2, 3];
+    let w = v;
+    v[next(c)] += 10;
+    v[next(c)] += v[0];
+    return v[0] * 10000 + v[1] * 100 + w[0] * 10 + c.n;
+}
+fn bytes(int n) -> int { let c = new C(0); let v: Vec<byte> = [250, 2]; v[next(c)] += 10; return (v[0] as int) * 10 + c.n; }";
+    assert!(run(source, "f", [0]) == 111312);
+    assert!(run(source, "bytes", [0]) == 41);
+}
+
+test("? hands a scalar error on, and a match arm may be an if of statements") {
+    // #3788 and #3785.
+    let source = "
+fn half(int n) -> Result<int, bool> { if n % 2 == 1 { return Err(true); } return Ok(n / 2); }
+fn quarter(int n) -> Result<int, bool> { let h = half(n)?; return half(h); }
+fn f(int n) -> int { return match quarter(n) { Ok(v) => v, Err(e) => if e { -1 } else { -2 } }; }
+class C { pub n: int, }
+fn one(C c) -> int { c.n += 1; return 1; }
+fn two(C c) -> string { c.n += 10; return \"\"; }
+fn g(int n) -> int {
+    let c = new C(0);
+    match n { 0 => { if c.n == 0 { one(c); } else { two(c); } }, default => { two(c); } };
+    return c.n;
+}";
+    assert!(run(source, "f", [8]) == 2);
+    assert!(run(source, "f", [6]) == -1);
+    assert!(run(source, "g", [0]) == 1);
+    assert!(run(source, "g", [1]) == 10);
+}
+
+test("a let that names only a type of two words") {
+    // #3792: refused where every path gives it a value before a read.
+    let source = "
+fn f(int n) -> int { let x: Option<int>; if n > 0 { x = Option::Some(n); } else { x = Option::None; } return x ?? 7; }
+enum E { A, B(int), }
+fn g(int n) -> int { let e: E; if n > 0 { e = E::B(n); } else { e = E::A; } return match e { E::A => -1, E::B(k) => k }; }";
+    assert!(run(source, "f", [3]) == 3);
+    assert!(run(source, "f", [0]) == 7);
+    assert!(run(source, "g", [3]) == 3);
+    assert!(run(source, "g", [0]) == -1);
+}
+
+test("nested patterns share the arm that catches the rest") {
+    // #3764 and #3770.
+    let source = "
+fn rest(int n) -> int { return n * 100; }
+fn f(int n, Option<Option<int>> o) -> int {
+    return match o { Option::Some(Option::Some(1)) => 1, Option::Some(Option::Some(k)) => k + 1, default => rest(n) };
+}
+fn g(int n) -> int { return f(n, Option::Some(Option::Some(n))) * 1000 + f(n, Option::Some(Option::None)) + f(n, Option::None); }";
+    assert!(run(source, "g", [1]) == 1200);
+    assert!(run(source, "g", [4]) == 5800);
+}
+
+test("a Vec literal as the last argument of a block's call") {
+    // #3787: refused as a value that leaves its block.
+    let source = "
+fn sum(Vec<int> v, int n) -> int { let t = n; for x in v { t += x; } return t; }
+fn f(int n) -> int { return match n { 0 => { let k = n + 1; sum([k, 2], n) }, default => sum([n], 1) }; }";
+    assert!(run(source, "f", [0]) == 3);
+    assert!(run(source, "f", [4]) == 5);
+}
+
+test("a Vec that a function reads into is the caller's") {
+    // #3807: with another name for the Vec, the bytes went to a copy that was thrown away.
+    let source = "
+use io::{read, stdin};
+fn fill(Vec<byte> buf) { let _ = read(stdin(), buf); }
+fn f(int n) -> int {
+    let a: Vec<byte> = [1, 2];
+    fill(a);
+    let b: Vec<byte> = [1, 2];
+    let keep = b;
+    fill(b);
+    return (a[0] as int) * 10000 + (b[0] as int) * 10 + (keep[0] as int);
+}";
+    assert!(run(source, "f", [0]) == 1141141);
 }
