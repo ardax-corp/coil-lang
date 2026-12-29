@@ -4982,7 +4982,7 @@ impl Compiler {
                 // Lambdas inside it are planned in its frame.
                 let plan = self
                     .plan_hir_body_ret(lam, rep)
-                    .and_then(|mut plan| self.plan_hir_lambdas(module, lam, &mut plan).map(|()| plan));
+                    .and_then(|mut plan| common::deep_stack(|| self.plan_hir_lambdas(module, lam, &mut plan)).map(|()| plan));
                 self.hir_lambda_dicts = prev_dicts;
                 self.hir_dict_owner = prev_owner;
                 self.hir_body_frame = prev_frame;

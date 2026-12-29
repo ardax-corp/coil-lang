@@ -151,6 +151,10 @@ fn fresh_diag_name(next: &mut u32) -> String {
 }
 
 fn format_ty_renamed(ty: &Ty, rename: &mut HashMap<TyVarId, String>, next: &mut u32) -> String {
+    common::deep_stack(|| format_ty_level(ty, rename, next))
+}
+
+fn format_ty_level(ty: &Ty, rename: &mut HashMap<TyVarId, String>, next: &mut u32) -> String {
     match ty {
         Ty::Var(v) => rename
             .entry(*v)
