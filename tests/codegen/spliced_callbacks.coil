@@ -35,6 +35,28 @@ test("map and fold over ints") {
     assert!(text(xs) == "1 2 3 4");
 }
 
+test("a lambda with early returns") {
+    let xs: Vec<int> = [1, 2, 3, 4, 5, 6];
+    let floor = 2;
+    let ys = xs.map(fn (int x) use (floor) {
+        if x < floor {
+            return 0;
+        }
+        if x % 2 == 0 {
+            return x / 2;
+        }
+        return x * 3 + 1;
+    });
+    assert!(text(ys) == "0 1 10 2 16 3");
+    let halves = xs.map(fn (int x) {
+        if x % 2 == 1 {
+            return Option::None;
+        }
+        return Option::Some(x / 2);
+    });
+    assert!(halves[0] == Option::None && halves[5] == Option::Some(3));
+}
+
 test("map to another type") {
     let xs: Vec<int> = [1, 2, 3];
     let names = xs.map(fn (int x) => format("n%i", x));

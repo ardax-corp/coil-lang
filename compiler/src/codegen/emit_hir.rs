@@ -1354,7 +1354,6 @@ impl Compiler {
     /// never writes its copy of, so it holds at the call the value the
     /// lambda copied (`fn (float c) use (amount) => c + amount`, #3682).
     fn hir_lambda_callee(&self, module: &crate::hir::HirModule, hir: &HirBody, local: LocalId) -> Option<(HirBody, Vec<(LocalId, LocalId)>)> {
-        use crate::hir::BodyKind;
         if hir.local(local).captured {
             return None;
         }
@@ -1369,26 +1368,11 @@ impl Compiler {
         let HirKind::Lambda { body } = hir.expr(init).kind else {
             return None;
         };
-        let lambda = module.bodies.get(body)?;
-        if lambda.kind != BodyKind::Lambda || lambda.is_coro || lambda.result_mode {
-            return None;
-        }
-        let bound_once = |l: LocalId| {
-            let lets = hir.exprs.iter().filter(|e| matches!(e.kind, HirKind::Let { local, .. } if local == l)).count();
-            (lets == 1 || (lets == 0 && hir.params.contains(&l))) && !crate::hir::inline::rebinds(hir, l)
-        };
-        let scalar = |t: &Option<Ty>| {
-            t.as_ref().is_some_and(|t| matches!(classify::classify(&self.checker, &apply_ty_prune(self.checker.subst(), t)), Some(ValueClass::Scalar)))
-        };
-        for &(outer, inner) in &lambda.captures {
-            if !scalar(&hir.local(outer).ty) || hir.local(outer).borrow || !bound_once(outer) || crate::hir::inline::rebinds(lambda, inner) {
-                return None;
-            }
-        }
+        let (out, outer) = self.hir_lambda_body_in(module, hir, body)?;
         // A capturing lambda is an object the local keeps alive until its
         // last read: one also passed on as a value (to C, which keeps it)
         // stays a call, so that read still comes after (#3682).
-        if !lambda.captures.is_empty() {
+        if !outer.is_empty() {
             let callees: HashSet<HirId> = hir
                 .exprs
                 .iter()
@@ -1403,6 +1387,30 @@ impl Compiler {
                 .enumerate()
                 .any(|(i, e)| matches!(e.kind, HirKind::Local(l) if l == local) && !callees.contains(&HirId(i as u32)));
             if escapes {
+                return None;
+            }
+        }
+        Some((out, outer))
+    }
+
+    /// The lambda `body` of `module`, built in `hir`, as its calls in `hir`
+    /// splice it: closed at its own types, with one exit, and the captures
+    /// `(inner, outer)` it reads from `hir`'s locals.
+    fn hir_lambda_body_in(&self, module: &crate::hir::HirModule, hir: &HirBody, body: usize) -> Option<(HirBody, Vec<(LocalId, LocalId)>)> {
+        use crate::hir::BodyKind;
+        let lambda = module.bodies.get(body)?;
+        if lambda.kind != BodyKind::Lambda || lambda.is_coro || lambda.result_mode {
+            return None;
+        }
+        let bound_once = |l: LocalId| {
+            let lets = hir.exprs.iter().filter(|e| matches!(e.kind, HirKind::Let { local, .. } if local == l)).count();
+            (lets == 1 || (lets == 0 && hir.params.contains(&l))) && !crate::hir::inline::rebinds(hir, l)
+        };
+        let scalar = |t: &Option<Ty>| {
+            t.as_ref().is_some_and(|t| matches!(classify::classify(&self.checker, &apply_ty_prune(self.checker.subst(), t)), Some(ValueClass::Scalar)))
+        };
+        for &(outer, inner) in &lambda.captures {
+            if !scalar(&hir.local(outer).ty) || hir.local(outer).borrow || !bound_once(outer) || crate::hir::inline::rebinds(lambda, inner) {
                 return None;
             }
         }
@@ -1432,7 +1440,8 @@ impl Compiler {
         if out.exprs.iter().any(|e| open(&e.ty)) || out.locals.iter().any(|l| open(&l.ty)) || open(&out.ret) {
             return None;
         }
-        Some((out, outer))
+        // Guard returns (`if x < 0 { return 0; }`) fold into its result.
+        Some((crate::hir::inline::one_exit(out)?, outer))
     }
 
     /// How the lambda body `lambda` splices at `call` in `hir`: scalar
@@ -3146,9 +3155,24 @@ impl Compiler {
                     at.iter().any(|&k| b.params.get(k).is_some_and(|&p| crate::hir::slice_sroa::reads_only(b, p)))
                 })
         };
-        // So is a call that passes a lambda: spliced, the callee's calls of
-        // it splice too (`xs.map(fn (x) => x + 1)`, #3727).
-        let takes_lambda = |id: HirId| matches!(&hir.expr(id).kind, HirKind::Call { args, .. } if args.iter().any(|&a| matches!(hir.expr(a).kind, HirKind::Lambda { .. })));
+        // So is a call that passes lambdas which splice where they are
+        // called: spliced, so are they (`xs.map(fn (x) => x + 1)`, #3727).
+        let lambda_args: HashSet<u32> = hir
+            .exprs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let HirKind::Call { args, .. } = &e.kind else { return None };
+                let mut lambdas = args.iter().filter_map(|&a| if let HirKind::Lambda { body } = hir.expr(a).kind { Some(body) } else { None }).peekable();
+                lambdas.peek()?;
+                let splices = |body: usize| {
+                    self.hir_lambda_body_in(module, hir, body)
+                        .is_some_and(|(lambda, _)| self.hir_lambda_shape(hir, HirId(i as u32), &lambda, budget).is_ok())
+                };
+                lambdas.all(splices).then_some(i as u32)
+            })
+            .collect();
+        let takes_lambda = |id: HirId| lambda_args.contains(&id.0);
         let fit = same(|id: HirId, callee, foreign: bool, cross: bool| {
             // Another module's callee, past the cross-module limit, is
             // weighed by that limit: the level's own is for this module's
