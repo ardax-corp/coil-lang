@@ -1,4 +1,5 @@
 // What the checker says of a wrong program, and what it leaves alone.
+use text::Searchable;
 use compiler::compile::{compile, compile_with};
 use tests::assert;
 use text::Joined;
@@ -80,6 +81,49 @@ test("patterns of cases that are not there") {
     assert!(
         errors(start + "E::B(x, y) => 1 }; }") ==
         "E0119 Constructor pattern `E::B` expects 1 sub-patterns, got 2",
+    );
+}
+
+test("a case that two enums have") {
+    let start = "enum A { X(int), Ok } enum B { X(int) } fn f() -> ";
+    assert!(errors(start + "A { return X(1); }") == "E0201 Ambiguous constructor `X`");
+    assert!(errors(start + "A { return Ok; }") == "E0201 Ambiguous constructor `Ok`");
+    assert!(errors(start + "A { return A::X(1); }") == "");
+}
+
+test("cases with names") {
+    let start = "enum T { A { a: int, b: string }, B(int, int) } fn f(T t) -> ";
+    assert!(
+        errors(start + "T { return T::A { a: 1 }; }") ==
+        "E0206 Missing field `b` in record constructor `T::A`",
+    );
+    assert!(
+        errors(start + "T { return T::A { a: 1, b: t, c: 2 }; }")
+            .contains("E0207 Unknown field `c` in record constructor `T::A`"),
+    );
+    assert!(
+        errors(start + "T { return T::A(1); }") ==
+        "E0205 Constructor `T::A` payload shape mismatch (declared as record, called as tuple)",
+    );
+    assert!(
+        errors(start + "T { return T::B { a: 1 }; }") ==
+        "E0205 Constructor `T::B` payload shape mismatch (declared as tuple, called as record)",
+    );
+    assert!(
+        errors(start + "T { return T::B(1); }") ==
+        "E0204 Constructor `T::B` expects 2 arguments, got 1",
+    );
+    let match_ = start + "int { return match t { ";
+    assert!(
+        errors(match_ + "T::A { a } => a, T::B(x, _) => x }; }") ==
+        "E0206 Missing field `b` in record pattern `T::A`",
+    );
+    assert!(
+        errors(match_ + "T::A(a, _) => a, T::B(x, _) => x }; }") == "E0205 Constructor pattern `T::A` payload shape mismatch (declared as record, pattern uses tuple)",
+    );
+    assert!(
+        errors(match_ + "T::A { a: 1, b: _ } => 1, T::B(x, _) => x }; }") ==
+        "E0209 Non-exhaustive match: variants not covered: `A(..)`",
     );
 }
 

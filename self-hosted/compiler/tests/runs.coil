@@ -4,6 +4,7 @@ use compiler::compile::Program;
 use compiler::compile::compile;
 use compiler::compile::compile_with;
 use compiler::lower::RUNTIME;
+use mir::func::Block;
 use mir::func::Func;
 use mir::host::host_name;
 use mir::inst::AllocKind;
@@ -31,7 +32,8 @@ class Heap {
     pub words: Vec<Vec<int>>,
     pub counts: Vec<int>,
     pub shared: Vec<bool>,
-    /// How many words an element has, 0 for what is no `Vec`.
+    /// How many words an element has, 0 for what is no `Vec` and less for an
+    /// enum: -1 for its first case, -2 for the next.
     pub widths: Vec<int>,
 }
 
@@ -61,6 +63,45 @@ impl Heap {
         return v;
     }
 
+    /// An enum of case `tag`. It takes a count of each payload that is not
+    /// given to it in the bits of `owned`.
+    pub fn case_(int tag, Vec<int> words, int owned) -> int {
+        let v = self.object(words);
+        self.widths[self.widths.len() - 1] = -1 - tag;
+        if words.len() == 0 {
+            self.counts[self.counts.len() - 1] = FOREVER;
+        }
+        let i = 0;
+        for w in words {
+            if owned >> i & 1 == 0 {
+                self.count(w, 1);
+            }
+            i += 1;
+        }
+        return v;
+    }
+
+    /// Whether two words are the same number or equal strings or enums.
+    pub fn equal(int a, int b) -> bool {
+        if a == b || self.at(a) < 0 || self.at(b) < 0 {
+            return a == b;
+        }
+        let i = self.there(a);
+        let j = self.there(b);
+        if self.widths[i] != self.widths[j] || self.texts[i] != self.texts[j] {
+            return false;
+        }
+        need(self.words[i].len() == self.words[j].len(), "a case of two shapes");
+        let k = 0;
+        while k < self.words[i].len() {
+            if !self.equal(self.words[i][k], self.words[j][k]) {
+                return false;
+            }
+            k += 1;
+        }
+        return true;
+    }
+
     pub fn len(int word) -> int {
         let i = self.there(word);
         return if self.widths[i] == 0 {
@@ -74,6 +115,21 @@ impl Heap {
     pub fn element(int word, int i) -> int {
         need(i >= 0 && i < self.len(word), "an index out of bounds");
         return i * self.widths[self.there(word)];
+    }
+
+    /// A payload of an enum that may be of another case, which the test at the
+    /// block's end finds out.
+    pub fn peek(int word, int i) -> int {
+        let words = self.words[self.there(word)];
+        return if i < words.len() {
+            words[i]
+        } else {
+            0
+        };
+    }
+
+    pub fn size(int word) -> int {
+        return self.words[self.there(word)].len();
     }
 
     pub fn width(int word) -> int {
@@ -310,7 +366,7 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                     rhs,
                     ne,
                     strings: _,
-                } => ((heap.get(v[lhs]) == heap.get(v[rhs])) != ne) as int,
+                } => (heap.equal(v[lhs], v[rhs]) != ne) as int,
                 Op::HostInvoke {
                     hi: _,
                     id,
@@ -337,7 +393,23 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                     },
                     AllocKind::Array => heap.array(read(v, elems), 1),
                     AllocKind::Lanes(_, _) => heap.array(read(v, elems), 2),
+                    AllocKind::Enum(tag) => heap.case_(tag, read(v, elems), 0),
                     default => panic "an object the test does not know",
+                },
+                Op::AllocAt {
+                    slot: _,
+                    owned,
+                    kind,
+                    elems,
+                    kinds: _,
+                } => match kind {
+                    AllocKind::Enum(tag) => heap.case_(tag, read(v, elems), owned),
+                    default => panic "an object the test does not know",
+                },
+                Op::MatchPayload { scrutinee, index } => if from_test(f.blocks[b], x.dest) {
+                    heap.peek(v[scrutinee], index)
+                } else {
+                    heap.load(v[scrutinee], index)
                 },
                 Op::Index { array, index, unchecked: _ } => heap.load(
                     v[array],
@@ -447,6 +519,21 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                     not_taken
                 };
             },
+            Term::JumpIfMatch {
+                scrutinee,
+                tag,
+                payloads,
+                taken,
+                not_taken,
+            } => {
+                let hit = heap.width(v[scrutinee]) == -1 - tag;
+                need(!hit || heap.size(v[scrutinee]) == payloads.len(), "a test of half a case");
+                b = if hit {
+                    taken
+                } else {
+                    not_taken
+                };
+            },
             Term::Return { lo, hi, more: _ } => {
                 return [v[lo.unwrap_or(0)], v[hi.unwrap_or(0)]];
             },
@@ -455,6 +542,26 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
             },
         }
     }
+}
+
+/// Whether the payload `v` is loaded for the test that ends the block.
+fn from_test(Block b, int v) -> bool {
+    if let Option::Some(
+        Term::JumpIfMatch {
+            scrutinee: _,
+            tag: _,
+            payloads,
+            taken: _,
+            not_taken: _,
+        },
+    ) = b.term {
+        for p in payloads {
+            if p == v {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 fn word_of(Vec<int> v, Option<int> x) -> Option<int> {
@@ -965,4 +1072,50 @@ test(\"two\") { assert!(1 == 2, \"not two\"); }";
 fn failure(string source, string name) -> string {
     let heap = empty();
     return heap.get(result(source, name, [], heap));
+}
+
+test("enums of several payloads, named ones and enums in themselves") {
+    let source = "
+class C { pub n: int, }
+enum T { Leaf, Node(T, int, T), Named { left: string, right: C }, One(E), }
+enum E { Num(int), Text(string), Tree(T), }
+enum P { Nil, Cons(int, P), }
+enum K { Num(int), Text(string), }
+fn put(T t, int n) -> T {
+    return match t {
+        T::Node(l, m, r) => if n < m { T::Node(put(l, n), m, r) } else { T::Node(l, m, put(r, n)) },
+        default => T::Node(t, n, T::Leaf),
+    };
+}
+fn show(T t) -> string {
+    return match t {
+        T::Leaf => \".\",
+        T::Node(T::Leaf, n, T::Leaf) => n.show(),
+        T::Node(l, n, r) => \"(\" + show(l) + n.show() + show(r) + \")\",
+        T::Named { right, left } => left + right.n.show(),
+        T::One(E::Num(n)) => \"#\" + n.show(),
+        T::One(E::Text(s)) => s,
+        T::One(E::Tree(u)) => \"<\" + show(u) + \">\",
+    };
+}
+fn raised(T t) -> int { return match t { T::Named { right: c, left: _ } => { c.n += 1; c.n }, default => 0 }; }
+fn f(int n) -> string {
+    let t = T::Leaf;
+    for i in 0..n { t = put(t, i * 5 % 7); }
+    let c = new C(n);
+    let k = T::Named { left: \"k\" + n.show(), right: c };
+    c.n = 40;
+    let r = raised(k);
+    let e = E::Tree(t);
+    return show(t) + show(k) + r.show() + show(T::One(e)) + show(T::One(E::Num(n))) + show(T::One(E::Text(\"t\")));
+}
+fn g(int n) -> bool { let a = P::Cons(n, P::Cons(3, P::Nil)); return a == P::Cons(4, P::Cons(3, P::Nil)) && a != P::Nil; }
+fn h(int n) -> bool { return Some(K::Num(n)) == Some(K::Num(4)) || K::Text(n.show()) == K::Text(\"5\") || K::Num(6) == K::Num(n); }";
+    assert!(text(source, "f", [4]) == "(.0((13.)5.))k445<(.0((13.)5.))>#4t");
+    assert!(run(source, "g", [4]) == 1);
+    assert!(run(source, "g", [5]) == 0);
+    assert!(run(source, "h", [3]) == 0);
+    assert!(run(source, "h", [4]) == 1);
+    assert!(run(source, "h", [5]) == 1);
+    assert!(run(source, "h", [6]) == 1);
 }
