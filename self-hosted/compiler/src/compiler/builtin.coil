@@ -362,3 +362,12 @@ fn native_writes(string native) -> int {
     }
     return 0;
 }
+
+/// Bit `i` for each parameter `i` that it puts into another one.
+fn native_keeps(string native) -> int {
+    return if native == "map_put" {
+        12
+    } else {
+        0
+    };
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write random programs of classes, enums, tuples, strings, Vecs and generics into a folder.
+"""Write random programs of classes, enums, tuples, strings, Vecs, maps and generics into a folder.
 
 Each makes objects, gives them second names, puts them into each other, writes
 to them directly and through functions, in branches and loops, and prints all it
@@ -18,7 +18,8 @@ import argparse
 import random
 from pathlib import Path
 
-TYPES = """use io::sync::print;
+TYPES = """use collections::map::HashMap;
+use io::sync::print;
 use task::{scope, Scope, TaskError};
 use string::{format, from_bytes, slice_bytes, to_bytes, StringError};
 
@@ -164,6 +165,12 @@ fn bytes(string s, int x) -> string {
     if x == 7 { c.push(255); }
     return match from_bytes(b) { Result::Ok(t) => t, Result::Err(_) => "b" } + match from_bytes(c) { Result::Ok(t) => t, Result::Err(_) => "c" };
 }
+fn show_m(HashMap<string, A> m) -> string { return format("%i%v", m.len(), m.keys()) + all_a(m.values()); }
+fn show_q(HashMap<Q, Vec<A>> m) -> string { let t = format("%i%v", m.len(), m.keys()); for v in m.values() { t = t + all_a(v); } return t; }
+fn show_c(HashMap<C, E> m) -> string { return format("%i%v", m.len(), m.keys()) + all_e(m.values()); }
+fn set(HashMap<string, A> m, string k, A a) -> int { a.n += 1; m.insert(k, a); a.n += 1; return m.len(); }
+fn with(HashMap<string, A> m, string k, A a) -> HashMap<string, A> { m.insert(k, a); return m; }
+class Maps { pub m: HashMap<string, A>, pub q: HashMap<Q, Vec<A>>, }
 fn view(A a, B b) -> int { return a.n * 3 + b.a.n; }
 """
 PANICS = """fn shown(string s) -> int { let _ = print(s + "\\n"); return 0; }
@@ -581,6 +588,62 @@ def extra(r, i):
 """
 
 
+def maps(r, i):
+    """A function about maps: writing to them, to what they give, and to their copies."""
+    def num():
+        return r.choice(["x", "a.n", "b.n", str(r.randint(0, 5))])
+    def word():
+        return r.choice(['"u"', '"v"', '"w"', "a.s", "b.s", f"{num()}.show()"])
+    def a():
+        return r.choice([f"new A({num()}, {word()})", "a", "b", f"{m()}.get_or({word()}, a.me())"])
+    def q():
+        return f"new Q({num()} % 3, {word()}, None)"
+    def c():
+        return r.choice(["C::Low", f"C::At({num()} % 3, {word()})", f"C::Of({q()})"])
+    def e():
+        return r.choice(["E::Z", f"E::X({num()})", f"E::Y({a()})", f"E::S({word()})"])
+    def m():
+        return r.choice(["m", "n", "o.m"])
+    def p():
+        return r.choice(["p", "o.q"])
+    def line():
+        return r.choice([
+            lambda: f"{m()}.insert({word()}, {a()});",
+            lambda: f"acc = acc + {m()}.insert({word()}, {a()}).show();",
+            lambda: f"{m()}.remove({word()});",
+            lambda: f"{m()} = {m()};",
+            lambda: f"a = {a()}; a.n += 1;",
+            lambda: f"b = {m()}.or_insert({word()}, {a()}); b.n += 1;",
+            lambda: f"{m()}.and_update({word()}, {a()});",
+            lambda: f"acc = acc + set({m()}, {word()}, {r.choice(['a', 'b', 'new A(1, "n")'])}).show();",
+            lambda: f"{{ let z = {m()}; {m()}.insert({word()}, {a()}); acc = acc + show_m(z); }}",
+            lambda: f"acc = acc + show_m(with({r.choice(['m', 'n'])}, {word()}, {a()}));",
+            lambda: f"{{ let v = {p()}.get_or({q()}, Vec::new()); v.push({a()}); {p()}.insert({q()}, v); v.push(b); }}",
+            lambda: f"{p()} = {p()};",
+            lambda: f"{p()}.remove({q()});",
+            lambda: f"s.insert({c()}, {e()});",
+            lambda: f"acc = acc + s.contains({c()}).show() + of(s.get_or({c()}, {e()}));",
+            lambda: f"for i in 0..{r.randint(3, 40)} {{ m.insert((i * 7 % 30).show(), new A(i, \"i\")); if i % 3 == 0 {{ m.remove((i % 9).show()); }} }}",
+            lambda: f"for i in 0..{r.randint(3, 40)} {{ k.insert(i * {num()} % 11, i); }} k.remove({num()}); acc = acc + format(\"%v%v\", k.keys(), k.values());",
+            lambda: f"if {num()} > 2 {{ {m()}.clear(); }}",
+        ])()
+    body = "\n    ".join(line() for _ in range(r.randint(8, 18)))
+    return f"""fn m{i}(int x) -> string {{
+    let acc = "";
+    let a = new A(x, "a");
+    let b = new A(1, "b");
+    let m: HashMap<string, A> = HashMap::new();
+    let n = m;
+    let p: HashMap<Q, Vec<A>> = HashMap::new();
+    let s: HashMap<C, E> = HashMap::new();
+    let k: HashMap<int, int> = HashMap::new();
+    let o = new Maps(m, p);
+    {body}
+    return acc + a.show() + b.show() + show_m(m) + show_m(n) + show_m(o.m) + show_q(p) + show_q(o.q) + show_c(s);
+}}
+"""
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("folder", type=Path)
@@ -595,6 +658,8 @@ def main():
         calls = [f"    run(fn () => shown(f{i}({x})));" for i in range(args.functions) for x in (0, 5)]
         functions += [extra(r, i) for i in range(args.functions // 3)]
         calls += [f"    run(fn () => shown(t{i}({x})));" for i in range(args.functions // 3) for x in (0, 1)]
+        functions += [maps(r, i) for i in range(args.functions // 3)]
+        calls += [f"    run(fn () => shown(m{i}({x})));" for i in range(args.functions // 3) for x in (0, 4)]
         text = TYPES + PANICS + "".join(functions) + "\nfn main() {\n" + "\n".join(calls) + "\n}\n"
         (args.folder / f"program_{seed}.coil").write_text(text)
 
