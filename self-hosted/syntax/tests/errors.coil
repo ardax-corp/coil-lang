@@ -177,3 +177,13 @@ test("two values in parentheses, and a word that begins with `as`") {
     assert!(code("fn main() { let n = 41; let m = n assert; }") == "E0001");
     assert!(code("fn main() { let m = (1, 2); let k = m[0] as byte; }") == "");
 }
+
+test("members may stand in the first column while the brackets match") {
+    let s = "impl A {\npub fn one() { g(); }\nfn two() {}\n}\nclass B {\npub n: int,\n}\ntrait C {\nfn m();\n}\nextern \"c\" {\nfn k(int a) -> int;\n}\nfn main() {\nconst a: int = 1;\nif b {\nc();\n}\n}\n";
+    same(errors(s), "");
+    // One `}` short, so the first column decides again.
+    same(
+        errors("impl A {\n    fn one() {\n        g();\n}\n\nfn k() {}\n"),
+        "2:14 this `{` has no matching `}`\n",
+    );
+}
