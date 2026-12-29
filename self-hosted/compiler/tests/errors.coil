@@ -414,3 +414,35 @@ test("contracts") {
         "E0101 Cannot find function `old`",
     );
 }
+
+test("function values") {
+    let ap = "fn ap(int -> int f, int n) -> int { return f(n); } ";
+    assert!(
+        errors(ap + "fn f(int k) -> int { return ap(fn (int x) => x + k, 1); }") ==
+        "E0100 cannot capture `k` without `use (k)`",
+    );
+    assert!(
+        errors(ap + "fn f() -> int { return ap(fn (int x) use (z) => 1, 1); }") ==
+        "E0100 Cannot find value `z` in this scope",
+    );
+    assert!(
+        errors(ap + "fn f() -> int { return ap(fn (float x) => 1, 1); }") ==
+        "E0102 Type mismatch: expected `int`, found `float`",
+    );
+    assert!(
+        errors(ap + "fn f() -> int { return ap(fn (int x) { let y = x; }, 1); }") ==
+        "E0102 Type mismatch: expected `int`, found `unit`",
+    );
+    assert!(
+        errors("fn f(int k) -> int { return k(3); }") ==
+        "E0119 `k` is not a function: it has type `int`",
+    );
+    assert!(
+        errors("fn f() -> int { let h = fn (int x) => x; return h(1, 2); }") == "E0119 Function `h` was called with too many arguments (it accepts 1, but argument #2 was given)",
+    );
+    assert!(
+        errors(
+            "class A { pub n: int, } fn f(A -> int g) -> int { let t = (new A(1), 2); return g(t[0]); }",
+        ) == "E0107 Cannot pass a tuple element to `a function value`: it mutates its first argument; a tuple cannot be changed in place",
+    );
+}
