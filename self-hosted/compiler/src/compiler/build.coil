@@ -1,6 +1,8 @@
 // From the syntax tree and what the checker found to HIR.
 use collections::map::HashMap;
 use compiler::check::Checked;
+use compiler::check::Inner;
+use compiler::check::VALUE;
 use compiler::check::global;
 use compiler::constant::Known;
 use compiler::check::gives_value;
@@ -69,8 +71,20 @@ fn build(Checked checked, int at) -> Body {
         HashMap::new(),
         Vec::new(),
         0,
+        0,
+        false,
+        Vec::new(),
     );
-    let b = new Builder(checked, body, sig.module, -1, body.locals.len() - 1);
+    let b = new Builder(
+        checked,
+        body,
+        sig.module,
+        -1,
+        body.locals.len() - 1,
+        0,
+        Vec::new(),
+        Vec::new(),
+    );
     if let Option::Some(block) = sig.decl.body {
         let clauses = sig.decl.contracts;
         let first = b.before(clauses);
@@ -97,6 +111,11 @@ class Builder {
     pub result: int,
     /// The one the checker made for it.
     pub first_result: int,
+    /// How many locals after the parameters of a lambda it may hold, and the
+    /// ones its body names, in that order: it holds only those.
+    pub around: int,
+    pub named: Vec<int>,
+    pub outer: Vec<Local>,
 }
 
 impl Builder {
@@ -111,8 +130,92 @@ impl Builder {
         return if self.result >= 0 && l == self.first_result {
             self.result
         } else {
-            l
+            self.held(l)
         };
+    }
+
+    /// Where the local `l` of a lambda is. What it holds moves to the front
+    /// where its body names it, and what the body never names is not held.
+    fn held(int l) -> int {
+        let first = self.body.params;
+        if l < first || l >= first + self.around {
+            return l;
+        }
+        let i = 0;
+        while i < self.named.len() {
+            if self.named[i] == l {
+                return first + i;
+            }
+            i += 1;
+        }
+        self.named.push(l);
+        self.body.locals[first + i] = self.outer[l - first];
+        return first + i;
+    }
+
+    fn function_value(Expr e, Ty ty) -> int {
+        let at = self.checked.callee_of[e.id];
+        let name = match e.kind {
+            ExprKind::Name(_) => {
+                let path = self.checked.functions[at].name.split("::");
+                path[path.len() - 1]
+            },
+            default => spelled(e),
+        };
+        return self.given(e, self.add(ty, e.start, e.end, Kind::Fn(at, name)));
+    }
+
+    /// The lambda `e` as a body of its own, and the locals it holds.
+    fn lambda(Expr e, Inner x, Ty ty) -> int {
+        let body = new Body(
+            x.name,
+            Option::None,
+            false,
+            x.lambda.params.params.len(),
+            x.locals,
+            x.returns,
+            self.body.enums,
+            self.body.classes,
+            self.body.generic,
+            HashMap::new(),
+            Vec::new(),
+            0,
+            0,
+            true,
+            Vec::new(),
+        );
+        let outer: Vec<Local> = [];
+        for i in 0..x.held.len() {
+            outer.push(x.locals[body.params + i]);
+        }
+        let inner = new Builder(
+            self.checked,
+            body,
+            self.module,
+            -1,
+            x.locals.len() - 1,
+            x.held.len(),
+            Vec::new(),
+            outer,
+        );
+        inner.body.root = if let ExprKind::Block(block) = x.lambda.body.kind {
+            inner.block(block, false)
+        } else {
+            inner.expr(x.lambda.body)
+        };
+        let held: Vec<int> = [];
+        for n in inner.named {
+            let l = self.held(x.held[n - inner.body.params]);
+            held.push(self.add(self.body.locals[l].ty, e.start, e.end, Kind::Local(l)));
+        }
+        inner.body.captures = held.len();
+        self.body.lambdas.push(inner.body);
+        return self.add(
+            ty,
+            e.start,
+            e.end,
+            Kind::Lambda(self.body.lambdas.len() - 1, x.name, held),
+        );
     }
 
     /// The call `at` with what the type parameters of the function are there.
@@ -130,6 +233,9 @@ impl Builder {
         let i = 0;
         for s in b.stmts {
             i += 1;
+            if self.is_other_name(s) {
+                continue;
+            }
             let x = self.stmt(s);
             if i == b.stmts.len() && b.tail.is_none() && (gives_value(s) || body && is_expr(s)) {
                 tail = Option::Some(x);
@@ -336,6 +442,18 @@ impl Builder {
         return self.expr(e);
     }
 
+    /// Whether `s` only gives a generic function another name.
+    fn is_other_name(Stmt s) -> bool {
+        if let StmtKind::Let(l) = s.kind {
+            if let Option::Some(e) = l.init {
+                return self.checked.callee_of[e.id] >= 0 &&
+                       is_name(e) &&
+                       self.checked.types[e.id] == Ty::Unit;
+            }
+        }
+        return false;
+    }
+
     fn stmt(Stmt s) -> int {
         return match s.kind {
             StmtKind::Let(l) => {
@@ -444,14 +562,19 @@ impl Builder {
                 }
                 self.add(ty, e.start, e.end, Kind::Make(0, words))
             },
-            ExprKind::Path(_) => self.add(
-                ty,
-                e.start,
-                e.end,
-                Kind::Make(self.checked.case_of[e.id], Vec::new()),
-            ),
+            ExprKind::Path(_) => if self.checked.callee_of[e.id] >= 0 {
+                self.function_value(e, ty)
+            } else {
+                self.add(ty, e.start, e.end, Kind::Make(self.checked.case_of[e.id], Vec::new()))
+            },
+            ExprKind::Lambda(_) => match self.checked.lambdas.get(e.id) {
+                Option::Some(x) => self.lambda(e, x, ty),
+                Option::None => panic "a lambda the checker took",
+            },
             ExprKind::Construct(_, given) => self.construct(e, given, ty),
-            ExprKind::Name(_) => if self.checked.case_of[e.id] >= 0 {
+            ExprKind::Name(_) => if self.checked.callee_of[e.id] >= 0 {
+                self.function_value(e, ty)
+            } else if self.checked.case_of[e.id] >= 0 {
                 self.add(ty, e.start, e.end, Kind::Make(self.checked.case_of[e.id], Vec::new()))
             } else if self.checked.local_of[e.id] < -1 {
                 let c = self.checked.constants[global(self.checked.local_of[e.id])];
@@ -481,7 +604,20 @@ impl Builder {
             ExprKind::Call(f, args) => {
                 if self.checked.local_of[e.id] >= 0 {
                     // `old(x)`
-                    return self.add(ty, e.start, e.end, Kind::Local(self.checked.local_of[e.id]));
+                    return self.add(
+                        ty,
+                        e.start,
+                        e.end,
+                        Kind::Local(self.held(self.checked.local_of[e.id])),
+                    );
+                }
+                if self.checked.callee_of[e.id] == VALUE {
+                    let of = self.expr(f);
+                    let words: Vec<int> = [];
+                    for a in args {
+                        words.push(self.expr(a.value));
+                    }
+                    return self.add(ty, e.start, e.end, Kind::CallValue(of, words));
                 }
                 if let ExprKind::Field(x, name) = peel(f).kind {
                     let v = self.expr(x);
@@ -490,6 +626,13 @@ impl Builder {
                         let words: Vec<int> = [v];
                         for a in args {
                             words.push(self.expr(a.value));
+                        }
+                        if name.text == "unwrap_or" &&
+                           is_builtin(self.body.exprs[v].ty) &&
+                           words.len() == 2 &&
+                           self.is_literal_value(words[1]) {
+                            // It can wait for the case that needs it.
+                            return self.value_or(e, v, words[1], ty);
                         }
                         return self.given(
                             e,
@@ -535,7 +678,12 @@ impl Builder {
                             self.checked.callee_of[e.id],
                             match peel(f).kind {
                                 ExprKind::Path(p) => self.called(p, self.checked.callee_of[e.id]),
-                                default => spelled(f),
+                                default => if self.checked.callee_of[peel(f).id] >= 0 {
+                                    // By another name.
+                                    self.checked.functions[self.checked.callee_of[e.id]].name
+                                } else {
+                                    spelled(f)
+                                },
                             },
                             words,
                         )
@@ -1049,14 +1197,7 @@ impl Builder {
         let a = self.expr(l);
         let b = self.expr(r);
         if op == BinaryOp::Coalesce {
-            // match l { Some(val) => val, None => r }
-            let val = self.temp("val", ty);
-            let hit = self.add(ty, e.start, e.end, Kind::Local(val));
-            let arms: Vec<Arm> = [
-                new Arm(Pat::Case(1, [Pat::Bind(val)]), hit),
-                new Arm(Pat::Case(0, []), b),
-            ];
-            return self.add(ty, e.start, e.end, Kind::Match(a, arms));
+            return self.value_or(e, a, b, ty);
         }
         let at = self.checked.callee_of[e.id];
         if at >= 0 {
@@ -1068,6 +1209,27 @@ impl Builder {
             default => Kind::Bin(resolved(op, self.body.exprs[a].ty), a, b),
         };
         return self.wrapped(self.add(ty, e.start, e.end, kind));
+    }
+
+    /// Whether `x` is a literal or a negated one.
+    fn is_literal_value(int x) -> bool {
+        return match self.body.exprs[x].kind {
+            Kind::Un(Un::Neg, y) => is_literal(self.body.exprs[y].kind),
+            default => is_literal(self.body.exprs[x].kind),
+        };
+    }
+
+    /// match a { Some(val) => val, None => b }
+    fn value_or(Expr e, int a, int b, Ty ty) -> int {
+        let val = self.temp("val", ty);
+        let hit = self.add(ty, e.start, e.end, Kind::Local(val));
+        let (good, bad) = if let Ty::Result(_, _) = self.body.exprs[a].ty {
+            (0, Pat::Case(1, [Pat::Any]))
+        } else {
+            (1, Pat::Case(0, []))
+        };
+        let arms: Vec<Arm> = [new Arm(Pat::Case(good, [Pat::Bind(val)]), hit), new Arm(bad, b)];
+        return self.add(ty, e.start, e.end, Kind::Match(a, arms));
     }
 
     /// `+ - * <<` and negation of a `byte` keep the low 8 bits.
@@ -1275,6 +1437,14 @@ fn plain(Pat p) -> bool {
     };
 }
 
+fn is_builtin(Ty t) -> bool {
+    return match t {
+        Ty::Option(_) => true,
+        Ty::Result(_, _) => true,
+        default => false,
+    };
+}
+
 fn is_literal(Kind k) -> bool {
     return match k {
         Kind::Int(_) => true,
@@ -1377,6 +1547,14 @@ fn resolved(BinaryOp op, Ty ty) -> Bin {
 fn is_expr(Stmt s) -> bool {
     return match s.kind {
         StmtKind::Expr(_) => true,
+        default => false,
+    };
+}
+
+fn is_name(Expr e) -> bool {
+    return match e.kind {
+        ExprKind::Name(_) => true,
+        ExprKind::Path(_) => true,
         default => false,
     };
 }

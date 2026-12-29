@@ -53,8 +53,14 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
     // One made of a function, whatever it is made for.
     let like: HashMap<string, int> = HashMap::new();
     let next = 0;
+    // Only a function with a number of its own can be a value.
+    let number = 0;
     let i = 0;
     while i < section.bodies.len() {
+        let id = section.bodies[i].id.unwrap_or(-1);
+        if id >= number {
+            number = id + 1;
+        }
         place.insert(section.bodies[i].name, i);
         like.insert(section.bodies[i].name.split("$")[0], i);
         let entry = section.bodies[i].entry.unwrap_or(-1);
@@ -136,6 +142,22 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
         }
     }
     let names: Vec<string> = [];
+    // What a value of a function names has a number of its own.
+    let values: Vec<bool> = [];
+    for t in taken {
+        values.push(false);
+    }
+    let n = 0;
+    for f in program.functions {
+        if let Result::Ok(code) = f.code {
+            if taken[n] {
+                for t in named(code.mir) {
+                    values[t] = true;
+                }
+            }
+        }
+        n += 1;
+    }
     let n = 0;
     while n < count {
         let f = program.functions[n];
@@ -157,13 +179,22 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
                                 } else {
                                     f.name + "$coil" + n.show()
                                 },
-                                Option::None,
+                                if values[n] {
+                                    Option::Some(number)
+                                } else {
+                                    Option::None
+                                },
                                 Option::Some(labels[n]),
                                 func,
                             ),
                         );
+                    number += 1;
                 } else {
                     section.bodies[own[n]].func = func;
+                    if values[n] && section.bodies[own[n]].id.is_none() {
+                        section.bodies[own[n]].id = Option::Some(number);
+                        number += 1;
+                    }
                 }
                 names.push(f.name);
                 // Where callers take the case in a word of its own.
@@ -320,6 +351,21 @@ fn same(Option<Ty> a, Option<Ty> b) -> bool {
     };
 }
 
+/// The functions that `f` makes values of.
+fn named(Func f) -> Vec<int> {
+    let out: Vec<int> = [];
+    for b in f.blocks {
+        for x in b.insts {
+            if let Op::Alloc { kind, elems: _, kinds: _ } = x.op {
+                if let AllocKind::Fn(target, _, _) = kind {
+                    out.push(target);
+                }
+            }
+        }
+    }
+    return out;
+}
+
 /// Whether all that `f` calls has a label.
 fn callable(Func f, Vec<int> labels) -> bool {
     for b in f.blocks {
@@ -332,6 +378,13 @@ fn callable(Func f, Vec<int> labels) -> bool {
             } = x.op {
                 if labels[target] < 0 {
                     return false;
+                }
+            }
+            if let Op::Alloc { kind, elems: _, kinds: _ } = x.op {
+                if let AllocKind::Fn(target, _, _) = kind {
+                    if labels[target] < 0 {
+                        return false;
+                    }
                 }
             }
         }
@@ -360,6 +413,16 @@ fn linked(Func f, Vec<int> labels, int file, int strings, int types) -> Func {
             } else if let Op::String { index } = x.op {
                 f.blocks[b].insts[i] = new Inst(x.dest, Op::String { index: index + strings });
             } else if let Op::Alloc { kind, elems, kinds } = x.op {
+                if let AllocKind::Fn(target, takes, filled) = kind {
+                    f.blocks[b].insts[i] = new Inst(
+                        x.dest,
+                        Op::Alloc {
+                            kind: AllocKind::Fn(labels[target], takes, filled),
+                            elems: elems,
+                            kinds: kinds,
+                        },
+                    );
+                }
                 if let AllocKind::Object(class, n) = kind {
                     f.blocks[b].insts[i] = new Inst(
                         x.dest,

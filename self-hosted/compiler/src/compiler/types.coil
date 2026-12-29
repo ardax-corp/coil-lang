@@ -19,6 +19,8 @@ enum Ty {
     Vec(Ty),
     /// One item or more.
     Tuple(Vec<Ty>),
+    /// A function as a value: what it takes and what it gives.
+    Fn(Vec<Ty>, Ty),
     /// An enum of the program: its number and name, and the types its
     /// parameters stand for.
     Enum(int, string, Vec<Ty>),
@@ -59,6 +61,22 @@ fn ty_text(Ty t) -> string {
                 out.push(ty_text(x));
             }
             "(" + out.join(", ") + ")"
+        },
+        Ty::Fn(takes, gives) => {
+            let out = if takes.len() == 0 {
+                "unit -> "
+            } else {
+                ""
+            };
+            for x in takes {
+                let text = ty_text(x);
+                out += if is_fn(x) {
+                    "(" + text + ") -> "
+                } else {
+                    text + " -> "
+                };
+            }
+            out + ty_text(gives)
         },
         Ty::Enum(_, name, args) => with_args(name, args),
         Ty::Class(_, name, args) => with_args(name, args),
@@ -101,6 +119,7 @@ fn same_head(Ty a, Ty b) -> bool {
         },
         Ty::Vec(_) => is_vec(b),
         Ty::Tuple(_) => is_tuple(b),
+        Ty::Fn(_, _) => is_fn(b),
         Ty::Enum(i, _, _) => match b {
             Ty::Enum(j, _, _) => i == j,
             default => false,
@@ -122,6 +141,14 @@ fn parts(Ty t) -> Vec<Ty> {
         Ty::Result(e, f) => [e, f],
         Ty::Vec(e) => [e],
         Ty::Tuple(items) => items,
+        Ty::Fn(takes, gives) => {
+            let out: Vec<Ty> = [];
+            for x in takes {
+                out.push(x);
+            }
+            out.push(gives);
+            out
+        },
         Ty::Enum(_, _, args) => args,
         Ty::Class(_, _, args) => args,
         default => Vec::new(),
@@ -137,6 +164,14 @@ fn rebuilt(Ty t, Vec<Ty> of) -> Ty {
         Ty::Result(_, _) => Ty::Result(of[0], of[1]),
         Ty::Vec(_) => Ty::Vec(of[0]),
         Ty::Tuple(_) => Ty::Tuple(of),
+        Ty::Fn(_, _) => {
+            let last = of.len() - 1;
+            let takes: Vec<Ty> = [];
+            for i in 0..last {
+                takes.push(of[i]);
+            }
+            Ty::Fn(takes, of[last])
+        },
         Ty::Enum(i, name, _) => Ty::Enum(i, name, of),
         Ty::Class(i, name, _) => Ty::Class(i, name, of),
         default => t,
@@ -268,6 +303,23 @@ fn tails(ClassDef c, Vec<EnumDef> enums) -> Vec<Vec<int>> {
     return out;
 }
 
+fn is_fn(Ty t) -> bool {
+    return match t {
+        Ty::Fn(_, _) => true,
+        default => false,
+    };
+}
+
+/// Whether a function is in it.
+fn has_fn(Ty t) -> bool {
+    for x in parts(t) {
+        if has_fn(x) {
+            return true;
+        }
+    }
+    return is_fn(t);
+}
+
 fn is_tuple(Ty t) -> bool {
     return match t {
         Ty::Tuple(_) => true,
@@ -332,6 +384,7 @@ fn is_object(Ty t, Vec<EnumDef> enums) -> bool {
     return match t {
         Ty::String => true,
         Ty::Handle(_) => true,
+        Ty::Fn(_, _) => true,
         Ty::Enum(_, _, _) => numbers(t, enums).is_none() && !is_pair(t, enums),
         default => can_change(t),
     };
@@ -608,6 +661,7 @@ fn is_loose(Ty declared, Vec<Ty> args, Vec<EnumDef> enums) -> bool {
         Ty::Vec(e) => is_loose(e, args, enums),
         Ty::Class(_, _, _) => false,
         Ty::Enum(_, _, _) => false,
+        Ty::Fn(_, _) => false,
         default => is_generic(declared),
     };
 }
@@ -643,6 +697,9 @@ fn is_apart(Ty t, Vec<ClassDef> classes, Vec<EnumDef> enums) -> bool {
     let own = match t {
         Ty::Class(i, _, _) => classes[i].apart,
         Ty::Enum(i, _, _) => enums[i].apart,
+        // That is an object there.
+        Ty::Option(e) => is_fn(e),
+        Ty::Result(e, f) => is_fn(e) || is_fn(f),
         default => false,
     };
     if own {
@@ -681,10 +738,19 @@ fn has_form(Ty t, Vec<EnumDef> enums) -> bool {
     if parts(t).len() > 0 && is_open(t) {
         return false;
     }
-    if !is_enum(t) && !is_vec(t) && !is_tuple(t) {
+    if !is_enum(t) && !is_vec(t) && !is_tuple(t) && !is_fn(t) {
         return true;
     }
     return match t {
+        // Each value it takes or gives is one word.
+        Ty::Fn(takes, gives) => {
+            for x in takes {
+                if !passes(x, enums) {
+                    return false;
+                }
+            }
+            gives == Ty::Unit || passes(gives, enums)
+        },
         Ty::Vec(e) => (is_object(e, enums) ||
                        is_number(e, enums) ||
                        is_enum(e) ||
@@ -712,6 +778,11 @@ fn has_form(Ty t, Vec<EnumDef> enums) -> bool {
             niche(t, enums) != Niche::No || is_pair(t, enums)
         },
     };
+}
+
+/// Whether a function that is a value can take it.
+fn passes(Ty t, Vec<EnumDef> enums) -> bool {
+    return t != Ty::Unit && t != Ty::Never && !is_range(t) && is_payload(t, enums);
 }
 
 /// How many words a value is where it is not in an object.

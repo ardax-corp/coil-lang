@@ -240,7 +240,7 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
         let f = checked.functions[from];
         out.push(
             new Compiled(
-                f.name,
+                made.names.get(i).unwrap_or(f.name),
                 f.module,
                 made.types[i],
                 if i < trees.len() && (why[i].is_none() || made.refusals[i].is_none()) {
@@ -330,7 +330,8 @@ fn left_out(
         while i < bodies.len() {
             if let Option::Some(body) = bodies[i] {
                 for n in body.exprs {
-                    if let Kind::Call(f, _, _) = n.kind {
+                    let f = names_function(n.kind);
+                    if f >= 0 {
                         if why[f].is_some() && why[i].is_none() {
                             why[i] = Option::Some("a call of a function that is refused");
                         }
@@ -345,6 +346,16 @@ fn left_out(
         }
     }
     return why;
+}
+
+/// The function that `kind` calls or has the value of, or -1.
+fn names_function(Kind kind) -> int {
+    return match kind {
+        Kind::Call(f, _, _) => f,
+        Kind::Lambda(f, _, _) => f,
+        Kind::Fn(f, _) => f,
+        default => -1,
+    };
 }
 
 fn any_error(Vec<Found> found) -> bool {

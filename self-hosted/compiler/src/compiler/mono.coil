@@ -31,6 +31,8 @@ use compiler::types::niche;
 use compiler::types::numbers;
 use compiler::types::is_refused;
 use compiler::types::parts;
+use compiler::types::passes;
+use compiler::types::words;
 use compiler::types::rebuilt;
 use compiler::types::same_head;
 use compiler::types::spread_apart;
@@ -57,6 +59,8 @@ class Instances {
     pub refusals: Vec<Option<string>>,
     pub classes: Vec<ClassDef>,
     pub enums: Vec<EnumDef>,
+    /// The name of each lambda, and of each function in its form as a value.
+    pub names: HashMap<int, string>,
 }
 
 /// Makes the functions for all calls that the ones without type parameters
@@ -64,7 +68,15 @@ class Instances {
 fn instances(Checked checked, Vec<Option<Body>> bodies) -> Instances {
     let m = new Mono(
         bodies,
-        new Instances(bodies, [], [], checked.refusals, checked.classes, checked.enums),
+        new Instances(
+            bodies,
+            [],
+            [],
+            checked.refusals,
+            checked.classes,
+            checked.enums,
+            HashMap::new(),
+        ),
         HashMap::new(),
         HashMap::new(),
         HashMap::new(),
@@ -172,7 +184,7 @@ impl Mono {
     /// Function `at` made of `b`, or why there is none.
     pub fn whole(int at, Body b, Vec<Ty> args) -> Option<Body> {
         self.missing = false;
-        let out = self.made(b, args);
+        let out = self.made(b, self.out.from[at], args);
         if self.missing {
             self.out.refusals[at] = Option::Some("a function of a trait that a type does not have");
             return Option::None;
@@ -181,7 +193,7 @@ impl Mono {
     }
 
     /// `b` for these types, its calls of functions made for theirs.
-    pub fn made(Body b, Vec<Ty> args) -> Body {
+    pub fn made(Body b, int from, Vec<Ty> args) -> Body {
         if args.len() == 0 && self.is_done(b) {
             return b;
         }
@@ -195,6 +207,29 @@ impl Mono {
         let i = 0;
         for n in b.exprs {
             let ty = self.ty(n.ty, args);
+            if let Kind::Lambda(at, name, held) = n.kind {
+                n = new Node(
+                    ty,
+                    n.start,
+                    n.end,
+                    Kind::Lambda(self.lambda(b.lambdas[at], from, args), name, held),
+                );
+                b.exprs[i] = n;
+            }
+            if let Kind::Fn(f, name) = n.kind {
+                let of: Vec<Ty> = [];
+                for t in b.given.get(i).unwrap_or(Vec::new()) {
+                    of.push(self.ty(t, args));
+                }
+                b.exprs[i] = new Node(
+                    ty,
+                    n.start,
+                    n.end,
+                    Kind::Fn(self.as_value(self.function(f, of), name, ty, n), name),
+                );
+                i += 1;
+                continue;
+            }
             if let Kind::Call(f, name, words) = n.kind {
                 if self.functions[f].native == "format" {
                     for j in 1..words.len() {
@@ -217,12 +252,84 @@ impl Mono {
             }
             i += 1;
         }
+        b.lambdas = Vec::new();
         return b;
+    }
+
+    /// The function for lambda `b` of function `from` for these types.
+    fn lambda(Body b, int from, Vec<Ty> args) -> int {
+        let at = self.out.bodies.len();
+        self.args.insert(at, args);
+        self.todo.push(at);
+        self.out.bodies.push(Option::Some(b));
+        self.out.refusals.push(Option::None);
+        self.out.from.push(from);
+        self.out.names.insert(at, b.name);
+        let names: Vec<string> = [];
+        for t in args {
+            names.push(ty_text(t));
+        }
+        self.out.types.push(names.join(", "));
+        return at;
+    }
+
+    /// Function `f` in the form that a call of a value calls: itself where each
+    /// value it takes or gives is one word, else one that calls it.
+    fn as_value(int f, string name, Ty ty, Node of) -> int {
+        let (takes, gives) = match ty {
+            Ty::Fn(takes, gives) => (takes, gives),
+            default => panic "a function of another type",
+        };
+        let single = words(gives, self.out.enums) == 1;
+        for t in takes {
+            single = single && words(t, self.out.enums) == 1;
+        }
+        if single {
+            return f;
+        }
+        if let Option::Some(at) = self.known.get("value " + f.show()) {
+            return at;
+        }
+        let locals: Vec<Local> = [];
+        for t in takes {
+            locals.push(new Local("a" + locals.len().show(), t, LocalKind::Param));
+        }
+        let b = new Body(
+            name,
+            Option::None,
+            false,
+            takes.len(),
+            locals,
+            gives,
+            [],
+            [],
+            0,
+            HashMap::new(),
+            [],
+            0,
+            0,
+            true,
+            [],
+        );
+        let args: Vec<int> = [];
+        for t in takes {
+            args.push(add(b, of, t, Kind::Local(args.len())));
+        }
+        let call = add(b, of, gives, Kind::Call(f, name, args));
+        b.root = add(b, of, gives, Kind::Block([], Option::Some(call)));
+        let at = self.out.bodies.len();
+        self.known.insert("value " + f.show(), at);
+        self.out.bodies.push(Option::Some(b));
+        self.out.refusals.push(Option::None);
+        self.out.from.push(self.out.from[f]);
+        self.out.names.insert(at, name);
+        self.out.types.push("a call of a value");
+        return at;
     }
 
     /// Whether nothing in `b` is generic, nor a call that depends on a type.
     fn is_done(Body b) -> bool {
-        if b.given.len() > 0 || !is_settled(b.returns) {
+        if b.given.len() > 0 || b.lambdas.len() > 0 || !is_settled(b.returns) {
             return false;
         }
         for l in b.locals {
@@ -234,10 +341,16 @@ impl Mono {
             if !is_settled(n.ty) {
                 return false;
             }
-            if let Kind::Call(f, _, _) = n.kind {
-                if f == self.format {
+            match n.kind {
+                Kind::Call(f, _, _) => {
+                    if f == self.format {
+                        return false;
+                    }
+                },
+                Kind::Fn(_, _) => {
                     return false;
-                }
+                },
+                default => {},
             }
         }
         return true;
@@ -368,7 +481,8 @@ impl Mono {
         return match t {
             Ty::Int => 1,
             Ty::String => 2,
-            Ty::Enum(_, _, _) => if self.has_own(t, Vec::new()) {
+            Ty::Enum(_, _, _) => if self.instance(self.functions[self.eq].of_trait, [t]).is_some() ||
+                                    self.has_own(t, Vec::new()) {
                 0
             } else if numbers(t, self.out.enums).is_some() {
                 1
@@ -651,6 +765,17 @@ impl Mono {
         if !self.fits(b.returns) {
             return Option::Some("the type of the result");
         }
+        if b.by_value {
+            let all: Vec<Ty> = [b.returns];
+            for i in 0..b.params {
+                all.push(b.locals[i].ty);
+            }
+            for t in all {
+                if t != Ty::Unit && !passes(t, self.out.enums) {
+                    return Option::Some("a function value of these");
+                }
+            }
+        }
         for l in b.locals {
             if !self.fits(l.ty) {
                 return Option::Some("the type of a local");
@@ -777,6 +902,7 @@ fn mark(Ty t) -> string {
         Ty::Result(e, f) => "Result" + marks([e, f]),
         Ty::Vec(e) => "Vec" + marks([e]),
         Ty::Tuple(items) => "Tuple" + marks(items),
+        Ty::Fn(_, _) => "Fn" + marks(parts(t)),
         default => ty_text(t),
     };
 }

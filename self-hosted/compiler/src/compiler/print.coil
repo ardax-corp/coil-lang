@@ -18,6 +18,7 @@ use compiler::types::can_change;
 use compiler::types::cases;
 use compiler::types::enum_name;
 use compiler::types::element;
+use compiler::types::has_fn;
 use compiler::types::is_enum;
 use compiler::types::is_pair;
 use compiler::types::is_tuple;
@@ -29,6 +30,10 @@ use text::{Joined, Searchable, Text};
 
 /// Its type parameters are `t0`, `t1`.
 fn body_text(Body body) -> string {
+    let before = "";
+    for b in body.lambdas {
+        before += body_text(b) + "\n";
+    }
     if body.generic > 0 {
         body = renamed(body);
     }
@@ -38,14 +43,21 @@ fn body_text(Body body) -> string {
     while i < body.params {
         let ty = ty_text(body.locals[i].ty);
         if i == 0 && body.locals[0].name == "self" {
-            ty = last(name_of(body.locals[0].ty));
+            let name = name_of(body.locals[0].ty);
+            ty = if is_enum(body.locals[0].ty) {
+                last(name) + ty.slice(name.len(), ty.len()).unwrap_or("")
+            } else {
+                last(name)
+            };
         }
         params.push(p.local(i) + ": " + ty);
         i += 1;
     }
     let head = match body.test {
         Option::Some(name) => "Test test " + quoted(name),
-        Option::None => if body.method {
+        Option::None => if body.by_value {
+            "Lambda " + body.name
+        } else if body.method {
             "Method " + body.name
         } else {
             "Function " + body.name
@@ -55,14 +67,28 @@ fn body_text(Body body) -> string {
         .lines
         .push(
             head + "(" + params.join(", ") + ") -> " + ty_text(body.returns) +
-            p.layout(body.returns) + (if body.generic > 0 && !body.method {
+            p.layout(body.returns) + (if body.generic > 0 && !body.method && !body.by_value {
                 " generic"
             } else {
                 ""
             }),
         );
+    if body.captures > 0 {
+        let held: Vec<string> = [];
+        for l in body.params..body.params + body.captures {
+            held.push(p.local(l));
+        }
+        p.lines.push("  captures " + held.join(", "));
+    }
     p.node(body.root, "  ");
-    return p.lines.join("\n") + "\n";
+    let out = before + p.lines.join("\n") + "\n";
+    return match body.test {
+        // Its lambdas are named after the test, not the function it is.
+        Option::Some(name) => out
+            .split(body.name + "::<lambda@")
+            .join("test " + quoted(name) + "::<lambda@"),
+        Option::None => out,
+    };
 }
 
 fn renamed(Body body) -> Body {
@@ -89,6 +115,10 @@ fn renamed(Body body) -> Body {
     return body;
 }
 
+fn holds_fn(Ty t) -> bool {
+    return is_enum(t) && has_fn(t);
+}
+
 /// `C` of `a::b::C`.
 fn last(string name) -> string {
     let parts = name.split("::");
@@ -106,7 +136,10 @@ impl Printer {
     }
 
     pub fn layout(Ty t) -> string {
-        return if niche(t, self.body.enums) != Niche::No {
+        return if holds_fn(t) {
+            // It is an object there.
+            ""
+        } else if niche(t, self.body.enums) != Niche::No {
             " [niche " + enum_name(t) + "]"
         } else if is_pair(t, self.body.enums) {
             " [pair " + enum_name(t) + "]"
@@ -346,6 +379,17 @@ impl Printer {
                 below = [x];
                 is_blame = true;
                 "builtin Panic { explicit: true }"
+            },
+            Kind::Lambda(_, name, _) => {
+                "lambda " + name
+            },
+            Kind::Fn(_, name) => "global " + name,
+            Kind::CallValue(f, args) => {
+                below = [f];
+                for a in args {
+                    below.push(a);
+                }
+                "call value"
             },
             Kind::Match(x, a) => {
                 below = [x];

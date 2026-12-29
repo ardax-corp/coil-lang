@@ -206,6 +206,31 @@ impl Default for byte { pub static fn default() -> byte { return 0; } }
 impl Default for float { pub static fn default() -> float { return 0.0; } }
 impl Default for bool { pub static fn default() -> bool { return false; } }
 impl Default for string { pub static fn default() -> string { return \"\"; } }
+impl Option<T> {
+    pub fn is_some() -> bool { return match self { Option::Some(_) => true, Option::None => false }; }
+    pub fn is_none() -> bool { return match self { Option::Some(_) => false, Option::None => true }; }
+    pub fn unwrap_or(T fallback) -> T { return match self { Option::Some(v) => v, Option::None => fallback }; }
+    pub fn unwrap_or_else(fn() -> T f) -> T { return match self { Option::Some(v) => v, Option::None => f() }; }
+    pub fn map<U>(T -> U f) -> Option<U> { return match self { Option::Some(v) => Option::Some(f(v)), Option::None => Option::None }; }
+    pub fn map_or<U>(U fallback, T -> U f) -> U { return match self { Option::Some(v) => f(v), Option::None => fallback }; }
+    pub fn and_then<U>(T -> Option<U> f) -> Option<U> { return match self { Option::Some(v) => f(v), Option::None => Option::None }; }
+    pub fn or(Option<T> other) -> Option<T> { return match self { Option::Some(v) => Option::Some(v), Option::None => other }; }
+    pub fn or_else(fn() -> Option<T> f) -> Option<T> { return match self { Option::Some(v) => Option::Some(v), Option::None => f() }; }
+    pub fn filter(T -> bool pred) -> Option<T> { let keep = match self { Option::Some(v) => pred(v), Option::None => false }; if keep { return self; } return Option::None; }
+    pub fn ok_or<E>(E err) -> Result<T, E> { return match self { Option::Some(v) => Result::Ok(v), Option::None => Result::Err(err) }; }
+}
+impl Result<T, E> {
+    pub fn is_ok() -> bool { return match self { Result::Ok(_) => true, Result::Err(_) => false }; }
+    pub fn is_err() -> bool { return match self { Result::Ok(_) => false, Result::Err(_) => true }; }
+    pub fn ok() -> Option<T> { return match self { Result::Ok(v) => Option::Some(v), Result::Err(_) => Option::None }; }
+    pub fn err() -> Option<E> { return match self { Result::Ok(_) => Option::None, Result::Err(e) => Option::Some(e) }; }
+    pub fn unwrap_or(T fallback) -> T { return match self { Result::Ok(v) => v, Result::Err(_) => fallback }; }
+    pub fn unwrap_or_else(E -> T f) -> T { return match self { Result::Ok(v) => v, Result::Err(e) => f(e) }; }
+    pub fn map<U>(T -> U f) -> Result<U, E> { return match self { Result::Ok(v) => Result::Ok(f(v)), Result::Err(e) => Result::Err(e) }; }
+    pub fn map_err<F>(E -> F f) -> Result<T, F> { return match self { Result::Ok(v) => Result::Ok(v), Result::Err(e) => Result::Err(f(e)) }; }
+    pub fn and_then<U>(T -> Result<U, E> f) -> Result<U, E> { return match self { Result::Ok(v) => f(v), Result::Err(e) => Result::Err(e) }; }
+    pub fn or_else<F>(E -> Result<T, F> f) -> Result<T, F> { return match self { Result::Ok(v) => Result::Ok(v), Result::Err(e) => f(e) }; }
+}
 trait __Same<T> { fn __same(T a, T b) -> bool {} }
 impl __Same for Option<T: Eq> {
     pub fn __same(Option<T> a, Option<T> b) -> bool {
