@@ -10,7 +10,8 @@ what the function had must be let go.
 
 No object with a name of its own is the value of a branch: the Rust compiler
 does not copy it there (#3796), and no function that writes a parameter gets the
-result of another one (#3800).
+result of another one (#3800). No item of a tuple is given to one that writes to
+a copy of its parameter (#3808).
 """
 
 import argparse
@@ -19,6 +20,7 @@ from pathlib import Path
 
 TYPES = """use io::sync::print;
 use task::{scope, Scope, TaskError};
+use string::{format, from_bytes, slice_bytes, to_bytes, StringError};
 
 enum E { X(int), Y(A), Z, S(string), }
 enum F { M(A, int), N(string, E, A), V { a: A, s: string, v: Vec<A> }, K(E), U, R(F, F), O(Option<A>), T((A, int, string), int), }
@@ -100,6 +102,24 @@ fn more_g(Vec<(A, int, string)> v, A a) { v.push((a, a.n, "m")); a.n += 1; v[0] 
 fn more(Vec<A> v, A a) { v.push(a); a.n = a.n + 1; v[0].s = a.s; }
 fn turn(Vec<A> v) { let a = v[0]; v[0] = v[v.len() - 1]; v[v.len() - 1] = a; a.n = 77; }
 fn same(Vec<A> v) -> Vec<A> { return v; }
+fn down(int n, A a, string s, Option<A> o) -> A {
+    if n <= 0 { return o ?? a; }
+    let b = a;
+    b.n += n;
+    if n % 3 == 0 { return down(n - 1, b, format("%i%s", n, s), Some(a)); }
+    return match o { Option::Some(c) => down(n - 2, c, s + "d", None), Option::None => down(n - 1, new A(a.n, s), a.s, Some(b)) };
+}
+fn deeper(int n, Vec<A> v, A a) -> int { if n <= 0 || v.len() > 9 { return v.len(); } v.push(a); a.n += 1; return deeper(n - 1, v, a); }
+fn piece(string s, int from, int to) -> string {
+    return match slice_bytes(s, from, to) { Result::Ok(t) => t, Result::Err(StringError::NotCharBoundary) => "cut", Result::Err(_) => "bad" };
+}
+fn bytes(string s, int x) -> string {
+    let b = to_bytes(s);
+    let c = b;
+    b.push((x % 60 + 40) as byte);
+    if x == 7 { c.push(255); }
+    return match from_bytes(b) { Result::Ok(t) => t, Result::Err(_) => "b" } + match from_bytes(c) { Result::Ok(t) => t, Result::Err(_) => "c" };
+}
 fn view(A a, B b) -> int { return a.n * 3 + b.a.n; }
 """
 PANICS = """fn shown(string s) -> int { let _ = print(s + "\\n"); return 0; }
@@ -160,7 +180,17 @@ class Function:
             some.append(self.one("S"))
         if deep:
             some.append(f"{self.value_s(0)} + {self.value_s(0)}")
+            some += [self.format(), self.format(), f"bytes({self.value_s(0)}, {self.int()})", f"piece({self.value_s(0)}, 0, {self.int()} % 3)"]
         return self.r.choice(some)
+
+    def format(self):
+        text, given = "", []
+        for _ in range(self.r.randint(0, 4)):
+            spec, value = self.r.choice([("%s", None), ("%s", None), ("%v", None), ("%i", 0), ("%v", 0), ("%x", 0), ("%u", 0), ("%b", 0), ("%z", 1), ("%f", 2), ("%%", 3)])
+            text += self.r.choice(["", "", "-", "é"]) + spec
+            if value != 3:
+                given.append({None: self.value_s(0), 0: self.int(), 1: f"({self.int()} < {self.int()})", 2: f"({self.int()} as float / 4.0)"}[value])
+        return "format(" + ", ".join([f'"{text}"', *given]) + ")"
 
     def place_a(self):
         some = self.names["A"] + [b + ".a" for b in self.names["B"]]
@@ -197,6 +227,7 @@ class Function:
             some.append(f"pick({self.test()}, {self.value_a(0)}, {self.value_a(0)})")
             some.append(f"if {self.test()} {{ {self.made_a()} }} else {{ {self.made_a()} }}")
             some.append(f"get({self.int()}) ?? {self.made_a()}")
+            some.append(f"down({self.int()}, {self.given_a()}, {self.value_s(0)}, {self.value_o()})")
             if self.names["E"]:
                 some.append(f"match {self.one('E')} {{ E::Y(z) => z.me(), default => {self.made_a()} }}")
             if self.names["O"]:
@@ -279,7 +310,7 @@ class Function:
         some += [f"{p}[{at}] = {value};"] * 2 + [f"{p}[{at}] = {p}[0];", f"{p}.push({p}[{at}]);"]
         if kind == "V":
             some += [f"{p}[{at}].bump({self.int()});", f"{p}[{at}].s = {self.value_s()};", f"{p}[{at}].n += 1;"]
-            some += [f"more({p}, {self.given_a()});", f"turn({p});", f"touch({p}[{at}]);", "OLD", "TAKE"]
+            some += [f"more({p}, {self.given_a()});", f"turn({p});", f"acc = acc + deeper(3, {p}, {self.given_a()}).show();", f"touch({p}[{at}]);", "OLD", "TAKE"]
         if kind == "I":
             some += [f"more_g({p}, {self.given_a()});"] * 2
         line = self.r.choice(some)

@@ -18,8 +18,10 @@ gets a path like `a/b`.
 | Module | Does |
 |--------|------|
 | `compiler::load` | the program's file and the modules it names, parsed |
+| `compiler::builtin` | the modules the compiler answers itself (`string`, `io`), as Coil declarations |
 | `compiler::check` | names and types; errors with the codes and words of the Rust compiler |
 | `compiler::cover` | which patterns of a `match` are never reached and which values are left |
+| `compiler::format` | the pieces of the text `string::format` is given |
 | `compiler::constant` | values known when compiling: constants, and whether a loop can end |
 | `compiler::build` | the typed tree (`compiler::hir`), with `while`, `+=` and `++` spelled out |
 | `compiler::assigned` | reads of a local that has no value yet |
@@ -43,8 +45,19 @@ Functions, enums and constants may stand in other modules. A `const`, or a
 `static let` that nothing writes, is its value where it is used. `test` blocks
 are functions, `assert!` is what the macro of `tests` expands to, and `raise e`
 is `return Err(e)`. A constant may stand below its first use, which the Rust
-compiler refuses. The built-in modules (`string`, `io`) are not known yet: a
-function that calls one is left out.
+compiler refuses.
+
+`compiler::builtin` holds the functions of `string`, `string::formatting`, `io`,
+`io::fs`, `io::tty`, `io::net::tcp`, `io::net::udp`, `clock`, `entropy`, `env`, `gc` and what the
+prelude has of numbers and hashes, but for those that are generic. Each has a number in
+`mir::host`, and calling it is one instruction. A `Stream` is a number that
+has no methods. `string::format` is taken apart here, as in the Rust
+compiler: each piece is added to one buffer. `%v` takes numbers, bools, bytes and strings only.
+The modules `thread` and `prelude::task` are left out with the functions that use them.
+
+A function that ends in a call of itself is a loop, also where its
+arguments are objects. Of two functions that call each other, only
+calls that own nothing take the caller's frame.
 
 An enum is one of the program's or an `Option` or `Result`. Its form follows from its cases:
 
