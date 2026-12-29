@@ -1,0 +1,202 @@
+use mir::func::Bind;
+use mir::func::Block;
+use mir::func::Body;
+use mir::func::Func;
+use mir::func::InlineScope;
+use mir::func::Loc;
+use mir::func::LocOf;
+use mir::func::Section;
+use mir::inst::AllocKind;
+use mir::inst::BinOp;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::LaneExpr;
+use mir::inst::LaneVal;
+use mir::inst::Op;
+use mir::inst::ScanStream;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::VecExpr;
+use mir::inst::VecKind;
+use mir::inst::VecStore;
+use mir::read::read_section;
+use mir::text::func_text;
+use mir::write::write_section;
+use tests::assert;
+
+/// `fn(n) { sum = 0; while sum < n { sum += 3 } sum }` and a few operations
+/// with parts of their own.
+fn sample() -> Func {
+    let f = Func::named("sample");
+    let n = f.value(Ty::I64);
+    f.params = [n];
+    f.ret = Option::Some(Ty::I64);
+    let zero = f.value(Ty::I64);
+    let sum = f.value(Ty::I64);
+    let more = f.value(Ty::Bool);
+    let three = f.value(Ty::I64);
+    let next = f.value(Ty::I64);
+    f.blocks = [
+        new Block(
+            0,
+            [new Inst(zero, Op::Const { value: Const::I64(-9223372036854775807 - 1) })],
+            Option::Some(Term::Jump(1)),
+        ),
+        new Block(
+            1,
+            [
+                new Inst(
+                    sum,
+                    Op::Phi {
+                        ty: Ty::I64,
+                        args: [new mir::inst::PhiArg(0, zero), new mir::inst::PhiArg(2, next)],
+                    },
+                ),
+                new Inst(more, Op::Cmp { op: CmpOp::Lt, ty: Ty::I64, lhs: sum, rhs: n }),
+            ],
+            Option::Some(Term::Br { cond: more, taken: 2, not_taken: 3 }),
+        ),
+        new Block(
+            2,
+            [
+                new Inst(three, Op::Const { value: Const::I64(3) }),
+                new Inst(next, Op::Bin { op: BinOp::Add, ty: Ty::I64, lhs: sum, rhs: three }),
+            ],
+            Option::Some(Term::Jump(1)),
+        ),
+        new Block(
+            3,
+            [],
+            Option::Some(Term::Return { lo: Option::Some(sum), hi: Option::None, more: [] }),
+        ),
+    ];
+    f.value_locs = [new LocOf(2, new Loc(0, 10, 20, 0)), new LocOf(5, new Loc(0, 21, 30, 1))];
+    f.local_binds = [new Bind(0, n)];
+    f.cleanup = Option::Some(Func::named("pad"));
+    return f;
+}
+
+fn section(Func f) -> Section {
+    let scopes: Vec<InlineScope> = [new InlineScope("callee", new Loc(0, 1, 2, 0), true)];
+    return new Section(scopes, [new Body(f.name, Option::Some(4), Option::None, f)]);
+}
+
+test("a section comes back") {
+    let bytes = write_section(section(sample()));
+    let s = read_section(bytes)?;
+    assert!(s.scopes[0].callee == "callee");
+    assert!(s.scopes[0].at_call);
+    let f = s.bodies[0].func;
+    assert!(f.value_locs[1].loc.scope == 1);
+    assert!(f.cleanup.is_some());
+    assert!(func_text(f) == func_text(sample()));
+    assert!(write_section(s) == bytes);
+}
+
+test("a function as text") {
+    let want = "func @sample(v0: i64) -> i64 {
+bb0:
+    v1 = iconst.i64 -9223372036854775808
+    jump bb1
+bb1:
+    v2 = phi.i64 [bb0: v1, bb2: v5]
+    v3 = icmp.slt v2, v0
+    brif v3, bb2, bb3
+bb2:
+    v4 = iconst.i64 3
+    v5 = iadd v2, v4
+    jump bb1
+bb3:
+    return v2
+}";
+    assert!(func_text(sample()) == want, func_text(sample()));
+}
+
+test("vector loops and predicates come back") {
+    let f = Func::named("lanes");
+    let xs = f.value(Ty::HeapRef);
+    let n = f.value(Ty::I64);
+    let at = f.value(Ty::I64);
+    let pos = f.value(Ty::I64);
+    let hit = f.value(Ty::I64);
+    let two = f.value(Ty::F64);
+    let array = f.value(Ty::HeapRef);
+    f.params = [xs, n];
+    let lane = VecExpr::Bin { kind: 1, lhs: VecExpr::Index, rhs: VecExpr::Splat { v: n, ty: 0 } };
+    let scan = LaneExpr::Or(
+        LaneExpr::Not(LaneExpr::Const(true)),
+        LaneExpr::Cmp(CmpOp::ULt, LaneVal::Stream(0), LaneVal::Scalar(0)),
+    );
+    f.blocks = [
+        new Block(
+            0,
+            [
+                new Inst(
+                    at,
+                    Op::VecLoop {
+                        pos: Option::Some(pos),
+                        stop: Option::None,
+                        from: n,
+                        to: n,
+                        kind: VecKind::Store([new VecStore(xs, n, 0, lane)]),
+                    },
+                ),
+                new Inst(
+                    hit,
+                    Op::ByteScan {
+                        from: n,
+                        bound: n,
+                        inclusive: true,
+                        backward: false,
+                        streams: [new ScanStream(xs, n)],
+                        scalars: [n],
+                        expr: scan,
+                    },
+                ),
+                new Inst(two, Op::Const { value: Const::F64(-4611686018427387904) }),
+                new Inst(array, Op::Alloc { kind: AllocKind::Lanes(-1, 3), elems: [], kinds: 2 }),
+            ],
+            Option::None,
+        ),
+    ];
+    let bytes = write_section(section(f));
+    let back = read_section(bytes)?;
+    assert!(write_section(back) == bytes);
+    let want = "func @lanes(v0: heapref, v1: i64) {
+bb0:
+    v2 = vecloop v1..v1 Store { stores: [(ValueId(0), ValueId(1), 0, Bin { kind: 1, lhs: Index, rhs: Splat { v: ValueId(1), ty: 0 } })] } pos v3
+    v4 = bytescan v1..=v1 (!true | (s0 icmp.ult k0)) [s0=v0@v1, k0=v1]
+    v5 = fconst.f64 bits=13835058055282163712
+    v6 = alloc.lanes[2] 18446744073709551615/5
+    unreachable
+}";
+    assert!(func_text(back.bodies[0].func) == want, func_text(back.bodies[0].func));
+}
+
+test("a section cut short is an error") {
+    let bytes = write_section(section(sample()));
+    let n = 0;
+    while n < bytes.len() {
+        let part: Vec<byte> = Vec::new();
+        for b in bytes {
+            if part.len() < n {
+                part.push(b);
+            }
+        }
+        assert!(read_section(part).is_err());
+        n += 1;
+    }
+    bytes.push(0);
+    assert!(read_section(bytes).is_err());
+}
+
+test("another format is an error") {
+    let bytes = write_section(section(sample()));
+    bytes[5] = 34;
+    let why = match read_section(bytes) {
+        Result::Ok(_) => "",
+        Result::Err(e) => e,
+    };
+    assert!(why == "MIR format 34, this package reads 35", why);
+}
