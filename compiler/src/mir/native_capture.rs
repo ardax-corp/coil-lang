@@ -9,7 +9,9 @@ use std::cell::RefCell;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::MirFunc;
+use super::inline_scopes::InlineScopes;
 use crate::bodies::Label;
+use crate::opt::OptimizeOptions;
 
 /// One function body's MIR.
 #[derive(Clone, Debug)]
@@ -26,6 +28,16 @@ struct Capture {
     bodies: Vec<NativeBody>,
     /// Keep each body as lowered, with no MIR pass run on it.
     raw: bool,
+    /// The options the bodies were compiled with, and the program's inline
+    /// scopes: for the generators that run in place, once every body is here.
+    opts: Option<OptimizeOptions>,
+    scopes: Option<InlineScopes>,
+}
+
+impl Capture {
+    fn new(raw: bool) -> Self {
+        Self { bodies: Vec::new(), raw, opts: None, scopes: None }
+    }
 }
 
 thread_local! {
@@ -77,7 +89,7 @@ pub fn native_memory() -> common::MemoryStrategy {
 
 /// Start capturing for a backend that optimizes (drops an earlier capture).
 pub fn start_native_capture() {
-    NATIVE_CAPTURE.with(|c| *c.borrow_mut() = Some(Capture { bodies: Vec::new(), raw: false }));
+    NATIVE_CAPTURE.with(|c| *c.borrow_mut() = Some(Capture::new(false)));
 }
 
 /// Start capturing bodies as lowered from HIR, with no MIR pass run on them
@@ -85,7 +97,7 @@ pub fn start_native_capture() {
 /// its output is the reference the optimized engines are compared against. A
 /// bug in a pass cannot then hide on both sides of the comparison.
 pub fn start_raw_capture() {
-    NATIVE_CAPTURE.with(|c| *c.borrow_mut() = Some(Capture { bodies: Vec::new(), raw: true }));
+    NATIVE_CAPTURE.with(|c| *c.borrow_mut() = Some(Capture::new(true)));
 }
 
 /// Run `f` with the capture closed: a program compiled inside another
@@ -115,8 +127,8 @@ pub(crate) fn capture_open() -> bool {
 
 /// End the capture and return its bodies.
 pub fn take_native_capture() -> Vec<NativeBody> {
-    let (bodies, raw) = NATIVE_CAPTURE.with(|c| c.borrow_mut().take()).map(|c| (c.bodies, c.raw)).unwrap_or_default();
-    finished(bodies, raw, native_memory())
+    let Some(c) = NATIVE_CAPTURE.with(|c| c.borrow_mut().take()) else { return Vec::new() };
+    finished(c.bodies, c.raw, native_memory(), c.opts.as_ref().map(|o| (o, c.scopes.as_ref())))
 }
 
 /// The bodies captured so far, with the capture left open: compile-time
@@ -131,7 +143,7 @@ pub fn peek_native_capture() -> Vec<NativeBody> {
 /// (WebAssembly) has no place for.
 fn for_evaluation(bodies: Vec<NativeBody>, raw: bool) -> Vec<NativeBody> {
     let twins = WIDE_TWINS.with(|t| t.replace(false));
-    let bodies = finished(bodies, raw, common::MemoryStrategy::Counting);
+    let bodies = finished(bodies, raw, common::MemoryStrategy::Counting, None);
     set_wide_twins(twins);
     bodies
 }
@@ -140,13 +152,17 @@ fn for_evaluation(bodies: Vec<NativeBody>, raw: bool) -> Vec<NativeBody> {
 /// one-word result object; an optimized one passes and returns small
 /// objects of immediates in registers ([`super::wide_ret`]). A `memory`
 /// strategy that keeps no counts gets no count operations, and one that
-/// counts only some objects no reuse.
-fn finished(mut bodies: Vec<NativeBody>, raw: bool, memory: common::MemoryStrategy) -> Vec<NativeBody> {
+/// counts only some objects no reuse. With `opts` a generator read where it
+/// is made runs there ([`super::generator_inline`]).
+fn finished(mut bodies: Vec<NativeBody>, raw: bool, memory: common::MemoryStrategy, opts: Option<(&OptimizeOptions, Option<&InlineScopes>)>) -> Vec<NativeBody> {
     if !raw {
         if WIDE_TWINS.with(std::cell::Cell::get) {
             super::wide_ret::wide_call_twins(&mut bodies);
         }
         super::generator_protocol::specialize(&mut bodies);
+        if let Some((opts, scopes)) = opts {
+            super::generator_inline::inline(&mut bodies, opts, scopes);
+        }
     }
     // Frames own their words (reference counts plan step 4); a tail call
     // enters its callee's twin that owns its parameters.
@@ -180,7 +196,7 @@ fn finished(mut bodies: Vec<NativeBody>, raw: bool, memory: common::MemoryStrate
 /// finishes an optimized capture's, without the MIR passes: what the
 /// `#[no_alloc]` check reads, the same at every optimization level.
 pub(crate) fn finish_for_check(bodies: Vec<NativeBody>, memory: common::MemoryStrategy) -> Vec<NativeBody> {
-    finished(bodies, false, memory)
+    finished(bodies, false, memory, None)
 }
 
 /// A raw capture for compile-time evaluation, closed when this drops, so a
@@ -194,7 +210,7 @@ impl ComptimeCapture {
     pub fn open() -> Self {
         let owner = !capture_open();
         if owner {
-            NATIVE_CAPTURE.with(|c| *c.borrow_mut() = Some(Capture { bodies: Vec::new(), raw: true }));
+            NATIVE_CAPTURE.with(|c| *c.borrow_mut() = Some(Capture::new(true)));
         }
         Self { owner }
     }
@@ -224,10 +240,14 @@ impl Drop for ComptimeCapture {
 /// takes the passes: its pad reads only the homes the body stores, and
 /// every pass keeps a `HomeStore` where it is, ahead of what may panic
 /// after it (#3201).
-pub fn capture_native_bodies<'a>(bodies: impl Iterator<Item = (&'a str, Option<Label>, MirFunc)>, opts: &crate::opt::OptimizeOptions) {
+pub fn capture_native_bodies<'a>(bodies: impl Iterator<Item = (&'a str, Option<Label>, MirFunc)>, opts: &OptimizeOptions, scopes: Option<&InlineScopes>) {
     NATIVE_CAPTURE.with(|c| {
         if let Some(capture) = c.borrow_mut().as_mut() {
             let raw = capture.raw;
+            if !raw {
+                capture.opts = Some(opts.clone());
+                capture.scopes = scopes.cloned();
+            }
             let first = capture.bodies.len();
             capture.bodies.extend(bodies.map(|(name, entry, mut mir)| {
                 super::specialize::check_lowered(&mir);
@@ -318,7 +338,7 @@ fn hoist_across_calls(bodies: &mut [NativeBody]) {
 }
 
 /// Whether native code takes `func` through the dense passes.
-fn optimizable(func: &MirFunc) -> bool {
+pub(super) fn optimizable(func: &MirFunc) -> bool {
     let yields = func.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, super::MirInst::Yield { .. }));
     !yields && !func.debug_keep && !func.keep_lines && func.emit_refusal.is_none()
 }

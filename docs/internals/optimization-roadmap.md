@@ -34,7 +34,9 @@ listed under the prove rule below.
 
 `specialize::optimize_mir` (`compiler/src/mir/specialize.rs`) runs these in
 order on each body native code takes (`native_capture`). A generator, a
-debugger's or a coverage build's body keeps its MIR as lowered, and the wasm
+debugger's or a coverage build's body keeps its MIR as lowered (a generator
+[read where it is made](native.md#generators-in-place) takes the passes as
+part of its reader), and the wasm
 engine's reference capture runs no pass. A body with a `defer` takes them
 (#3201).
 

@@ -167,6 +167,10 @@ pub const fn layout_value(which: i64) -> i64 {
         l::CTX_FAST_LEN => 408,
         l::HEADER_GEN => 2,
         l::GEN_MARKED => GEN_MARKED as i64,
+        l::CORO_PHASE => 12,
+        l::CORO_RECORD => 16,
+        l::GEN_CODE => 56,
+        l::GEN_WORDS => 112,
         _ => -1,
     }
 }
@@ -401,6 +405,35 @@ const STRING_BYTES: usize = 48;
 /// Byte offset of a generator's state byte, and the state of a finished one.
 pub const CORO_STATE_OFFSET: i32 = at(l::CORO_STATE_AT);
 pub const CORO_DONE: i64 = layout_value(l::CORO_DONE);
+/// A generator object's state and its record ([`gen_record`]).
+pub const CORO_PHASE_OFFSET: i32 = at(l::CORO_PHASE);
+pub const CORO_RECORD_OFFSET: i32 = at(l::CORO_RECORD);
+
+/// The values of a generator object's state (`CORO_*` in `rt.coil`).
+pub mod coro_phase {
+    pub const SUSPENDED: i64 = 1;
+    pub const RUNNING: i64 = 2;
+    pub const DONE: i64 = 3;
+}
+
+/// The record of a generator that ran (`FIBER_*` in `rt.coil`), as the code
+/// of a state machine and of its resumers knows it.
+pub mod gen_record {
+    use super::{at, l};
+    /// The code of a state machine: `code(ctx, words) -> word`; 0 for a
+    /// generator with a stack of its own.
+    pub const CODE: i32 = at(l::GEN_CODE);
+    /// Its body's words, which that code takes.
+    pub const WORDS: i32 = at(l::GEN_WORDS);
+    /// Before those words: the word a resume sends, 1 when it sent none,
+    /// the address and mask of the frame's counted homes, and the `yield`
+    /// it waits at (0: it runs, or is done).
+    pub const SEND: i32 = -40;
+    pub const MISSING: i32 = -32;
+    pub const HOMES: i32 = -24;
+    pub const MASK: i32 = -16;
+    pub const AT: i32 = -8;
+}
 
 /// Offset of the cells' address in a lock object.
 pub const MUTEX_CELLS: i32 = at(l::MUTEX_CELLS);

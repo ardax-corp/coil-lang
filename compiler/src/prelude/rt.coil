@@ -17148,21 +17148,20 @@ fn host_fs(int ctx, int id, int how, int args, int n) -> int {
 }
 
 // ---------------------------------------------------------------------
-// Generators (step 6 of the plan): a generator's body runs on a stack of
-// its own. A resume moves to that stack (`coil_rt_fiber_start` the first
-// time, `coil_rt_fiber_switch` after); a yield moves back to the
-// resumer's; the body's return ends the fiber.
+// Generators (step 6 of the plan): native code compiles a generator's body
+// to a state machine (coil-native's `steps.rs`), which a resume calls with
+// the record that keeps its frame and a yield returns from (`step`). One a
+// debugger stops in, or with a frame too big for its entry to say, runs on
+// a stack of its own: a resume moves to that stack (`coil_rt_fiber_start`
+// the first time, `coil_rt_fiber_switch` after), a yield moves back to the
+// resumer's, and the body's return ends the fiber.
 
-// A generator object: its kind byte, its body's entry id, its state, its
-// fiber record (0 until the first resume), the count of words its body
-// takes and, past the byte native code reads for done
-// (`LAYOUT_CORO_STATE_AT`), those words (which it owns until the first
-// resume).
+// A generator object: its kind byte, its body's entry id, its state
+// (`LAYOUT_CORO_PHASE`), its fiber record (`LAYOUT_CORO_RECORD`; 0 until
+// the first resume), the count of words its body takes and, past the byte
+// native code reads for done (`LAYOUT_CORO_STATE_AT`), those words (which
+// it owns until the first resume).
 const CORO_ENTRY = 8;
-
-const CORO_STATE = 12;
-
-const CORO_FIBER = 16;
 
 const CORO_COUNT = 24;
 
@@ -17176,22 +17175,22 @@ const CORO_DONE = 3;
 
 // A fiber record, in the C heap: the resumer's stack pointer, the
 // fiber's, the word a yield or the body's return gave, the done flag (the
-// first four are `coil_rt_fiber_start`'s), its stack, the word a resume
-// sends, whether it sent none, whether the resume closes it, the fiber
-// that ran before it, whether its body has `defer`s, the counted words of
-// the frame it waits in as its yield gave them (their address, 0 when the
-// body cannot say, and which), then its body's words.
+// first four are `coil_rt_fiber_start`'s), its stack (0: none), whether
+// the resume closes it, the fiber that ran before it, a state machine's
+// code (`LAYOUT_GEN_CODE`; 0: it has a stack), whether its body has
+// `defer`s, the word a resume sends, whether it sent none, the counted
+// words of the frame it waits in as its yield gave them (their address, 0
+// when the body cannot say, and which), the yield a state machine waits at
+// (0: it runs, or is done), then its body's words (`LAYOUT_GEN_WORDS`). A
+// state machine finds the last five before those words, and keeps the rest
+// of its frame after them.
 const FIBER_VALUE = 16;
 
 const FIBER_DONE = 24;
 
 const FIBER_STACK = 32;
 
-const FIBER_SEND = 40;
-
-const FIBER_MISSING = 48;
-
-const FIBER_CLOSING = 56;
+const FIBER_CLOSING = 40;
 
 // On wasm, with it: the generator's own frames wait on a task, or those of
 // a generator it resumed.
@@ -17199,17 +17198,28 @@ const GEN_WAITS = 2;
 
 const GEN_INNER = 4;
 
-const FIBER_PREV = 64;
+const FIBER_PREV = 48;
 
-const FIBER_CLEANUP = 72;
+const FIBER_CLEANUP = 64;
 
-const FIBER_HOMES = 80;
+const FIBER_SEND = 72;
 
-const FIBER_MASK = 88;
+const FIBER_MISSING = 80;
 
-const FIBER_WORDS = 96;
+const FIBER_HOMES = 88;
 
-const FIBER_BYTES = 224;
+const FIBER_MASK = 96;
+
+const FIBER_AT = 104;
+
+const FIBER_BYTES = 240;
+
+// `ENTRY_GENERATOR` of a body that yields: 1 when it takes a stack of its
+// own; above it, 2 more than the words of its frame past its parameters,
+// in units of `GEN_FRAME_UNIT`.
+const GEN_STACK = 1;
+
+const GEN_FRAME_UNIT = 4;
 
 // A generator's stack, the guard at
 // its low end and the room native code's stack check keeps above it.
@@ -17241,12 +17251,20 @@ fn coro_take_words(int o, int to) {
     store64(wrapping_add(o, CORO_COUNT), 0);
 }
 
-// The bytes the words of body entry `e` on generator `o`'s take past the
-// `FN_ENTRY_WORDS` a record has room for.
+// The bytes the words of body entry `e` on generator `o`'s, and its frame
+// as a state machine after them, take past the `FN_ENTRY_WORDS` a record
+// has room for.
 #[no_alloc]
 fn coro_extra(int o, int e) -> int {
     let n = load64(wrapping_add(o, CORO_COUNT));
     let arity = load32(wrapping_add(e, ENTRY_ARITY)) & 65535;
+    let gen = load8(wrapping_add(e, ENTRY_GENERATOR));
+    if gen > GEN_STACK {
+        arity = wrapping_add(
+            arity,
+            wrapping_mul(wrapping_sub(gen, wrapping_add(GEN_STACK, 1)), GEN_FRAME_UNIT),
+        );
+    }
     if arity > n {
         n = arity;
     }
@@ -17260,7 +17278,7 @@ fn coro_extra(int o, int e) -> int {
 // whether it is done.
 #[no_alloc]
 fn coro_set(int o, int st) {
-    store32(wrapping_add(o, CORO_STATE), st);
+    store32(wrapping_add(o, LAYOUT_CORO_PHASE), st);
     if st == CORO_DONE {
         store8(wrapping_add(o, LAYOUT_CORO_STATE_AT), LAYOUT_CORO_DONE);
     }
@@ -17380,7 +17398,7 @@ comptime if target::os() == "wasi" {
         let v = coil_rt_call2(
             load64(wrapping_add(e, ENTRY_CODE)),
             ctx,
-            wrapping_add(f, FIBER_WORDS),
+            wrapping_add(f, LAYOUT_GEN_WORDS),
         );
         store32(wrapping_add(ctx, coil_wasm_park_at(PK_RESUME)), 0);
         let parked = wrapping_add(ctx, coil_wasm_park_at(PK_PARKED));
@@ -17504,6 +17522,16 @@ fn fiber_park_free(int f) -> int {
 // stale (the other side may have moved what they show).
 #[no_alloc]
 fn fiber_run(int ctx, int o, int f, int first) -> int {
+    comptime if target::os() != "wasi" {
+        if load64(wrapping_add(f, FIBER_STACK)) == 0 {
+            if load64(wrapping_add(f, FIBER_CLOSING)) != 0 {
+                // It unwinds from the yield it waits at (`gen_yield`).
+                store64(wrapping_add(ctx, LAYOUT_CTX_TRAP), 11);
+                store64(wrapping_add(ctx, LAYOUT_CTX_BAIL), LAYOUT_BAIL_PANIC);
+            }
+            return step(ctx, o, f);
+        }
+    }
     let rt = state(ctx);
     let limit = load64(wrapping_add(ctx, LAYOUT_CTX_STACK_LIMIT));
     let real = limit_real(ctx);
@@ -17524,7 +17552,7 @@ fn fiber_run(int ctx, int o, int f, int first) -> int {
                 wrapping_add(base, GEN_STACK_BYTES),
                 load64(wrapping_add(e, ENTRY_CODE)),
                 ctx,
-                wrapping_add(f, FIBER_WORDS),
+                wrapping_add(f, LAYOUT_GEN_WORDS),
             );
         } else {
             coil_rt_fiber_switch(f, load64(wrapping_add(f, 8)));
@@ -17549,12 +17577,37 @@ fn fiber_run(int ctx, int o, int f, int first) -> int {
     let v = load64(wrapping_add(f, FIBER_VALUE));
     if load64(wrapping_add(f, FIBER_DONE)) != 0 {
         coro_set(o, CORO_DONE);
-        store64(wrapping_add(o, CORO_FIBER), 0);
+        store64(wrapping_add(o, LAYOUT_CORO_RECORD), 0);
         let _ = fiber_free(ctx, f);
     } else {
         coro_set(o, CORO_SUSPENDED);
     }
     return v;
+}
+
+comptime if target::os() != "wasi" {
+    // Run generator `o`, a state machine with record `f`, on this stack to
+    // its next yield or its body's return: the word that gives. It is done
+    // when the record names no yield after.
+    #[no_alloc]
+    fn step(int ctx, int o, int f) -> int {
+        store32(wrapping_add(o, LAYOUT_CORO_PHASE), CORO_RUNNING);
+        let v = coil_rt_call2(
+            load64(wrapping_add(f, LAYOUT_GEN_CODE)),
+            ctx,
+            wrapping_add(f, LAYOUT_GEN_WORDS),
+        );
+        let epoch = wrapping_add(ctx, LAYOUT_CTX_GC_EPOCH);
+        store64(epoch, wrapping_add(load64(epoch), 1));
+        if load64(wrapping_add(f, FIBER_AT)) != 0 {
+            store32(wrapping_add(o, LAYOUT_CORO_PHASE), CORO_SUSPENDED);
+            return v;
+        }
+        coro_set(o, CORO_DONE);
+        store64(wrapping_add(o, LAYOUT_CORO_RECORD), 0);
+        free(f);
+        return v;
+    }
 }
 
 // `coil_native_resume(ctx, handle, send, has_send)`: run generator
@@ -17566,13 +17619,13 @@ fn resume(int ctx, int handle, int send, int has_send) -> int {
     comptime if target::os() == "wasi" {
         if o != 0 && load64(ws(WS_GEN)) == 2 {
             // Its task went on (`wasm_park_how`), and it with it.
-            return fiber_run(ctx, o, load64(wrapping_add(o, CORO_FIBER)), 0);
+            return fiber_run(ctx, o, load64(wrapping_add(o, LAYOUT_CORO_RECORD)), 0);
         }
     }
-    if o == 0 || load32(wrapping_add(o, CORO_STATE)) == CORO_RUNNING {
+    if o == 0 || load32(wrapping_add(o, LAYOUT_CORO_PHASE)) == CORO_RUNNING {
         return fail_msg(ctx, MSG_BAD_HANDLE);
     }
-    let st = load32(wrapping_add(o, CORO_STATE));
+    let st = load32(wrapping_add(o, LAYOUT_CORO_PHASE));
     if st == CORO_DONE {
         return fail_msg(ctx, MSG_RESUMED);
     }
@@ -17587,9 +17640,11 @@ fn resume(int ctx, int handle, int send, int has_send) -> int {
         }
         let s = 0;
         comptime if target::os() != "wasi" {
-            s = gen_stack(ctx);
-            if s == 0 {
-                return bail(ctx);
+            if load8(wrapping_add(e, ENTRY_GENERATOR)) == GEN_STACK {
+                s = gen_stack(ctx);
+                if s == 0 {
+                    return bail(ctx);
+                }
             }
         }
         let f = calloc(1, wrapping_add(FIBER_BYTES, coro_extra(o, e)));
@@ -17598,17 +17653,20 @@ fn resume(int ctx, int handle, int send, int has_send) -> int {
         }
         let _ = gc_tag(f, BT_FIBER);
         store64(wrapping_add(f, FIBER_STACK), s);
+        if s == 0 {
+            store64(wrapping_add(f, LAYOUT_GEN_CODE), load64(wrapping_add(e, ENTRY_CODE)));
+        }
         store64(wrapping_add(f, FIBER_CLEANUP), load8(wrapping_add(e, 11)));
         if load8(wrapping_add(e, 11)) != 0 {
             store64(wrapping_add(state(ctx), RT_CLOSEABLE), 1);
         }
         // The body owns its words from here on; those past them up to its
         // arity are 0, as the runtime passes them.
-        coro_take_words(o, wrapping_add(f, FIBER_WORDS));
-        store64(wrapping_add(o, CORO_FIBER), f);
+        coro_take_words(o, wrapping_add(f, LAYOUT_GEN_WORDS));
+        store64(wrapping_add(o, LAYOUT_CORO_RECORD), f);
         return fiber_run(ctx, o, f, 1);
     }
-    let f = load64(wrapping_add(o, CORO_FIBER));
+    let f = load64(wrapping_add(o, LAYOUT_CORO_RECORD));
     store64(wrapping_add(f, FIBER_SEND), send);
     let missing = 0;
     if has_send == 0 {
@@ -17627,7 +17685,7 @@ fn coro_done(int ctx, int handle) -> int {
     if o == 0 {
         return 0;
     }
-    if load32(wrapping_add(o, CORO_STATE)) == CORO_DONE {
+    if load32(wrapping_add(o, LAYOUT_CORO_PHASE)) == CORO_DONE {
         return 1;
     }
     return 0;
@@ -17741,8 +17799,8 @@ fn run_pads_after(int ctx, int mark) -> int {
 // Whether generator `o` is suspended with `defer`s its close would run.
 #[no_alloc]
 fn closeable(int o) -> bool {
-    let f = load64(wrapping_add(o, CORO_FIBER));
-    return load32(wrapping_add(o, CORO_STATE)) == CORO_SUSPENDED &&
+    let f = load64(wrapping_add(o, LAYOUT_CORO_RECORD));
+    return load32(wrapping_add(o, LAYOUT_CORO_PHASE)) == CORO_SUSPENDED &&
            f != 0 &&
            load64(wrapping_add(f, FIBER_CLEANUP)) != 0;
 }
@@ -17752,14 +17810,14 @@ fn closeable(int o) -> bool {
 // unless a `defer` panicked. 1 when one did.
 #[no_alloc]
 fn coro_close(int ctx, int o) -> int {
-    let f = load64(wrapping_add(o, CORO_FIBER));
-    if load32(wrapping_add(o, CORO_STATE)) != CORO_SUSPENDED || f == 0 {
+    let f = load64(wrapping_add(o, LAYOUT_CORO_RECORD));
+    if load32(wrapping_add(o, LAYOUT_CORO_PHASE)) != CORO_SUSPENDED || f == 0 {
         return 0;
     }
     if load64(wrapping_add(f, FIBER_CLEANUP)) == 0 {
         // Nothing to unwind: its stack goes with it.
         coro_set(o, CORO_DONE);
-        store64(wrapping_add(o, CORO_FIBER), 0);
+        store64(wrapping_add(o, LAYOUT_CORO_RECORD), 0);
         return fiber_free(ctx, f);
     }
     let rt = state(ctx);
@@ -17802,13 +17860,19 @@ fn coro_close(int ctx, int o) -> int {
 // owner; a suspended one closes.
 #[no_alloc]
 fn coro_free(int ctx, int o) -> int {
-    let st = load32(wrapping_add(o, CORO_STATE));
+    let st = load32(wrapping_add(o, LAYOUT_CORO_PHASE));
     if st == CORO_NEW {
         drop_words(ctx, coro_words(o), load64(wrapping_add(o, CORO_COUNT)), 2863311530);
         if load64(wrapping_add(o, CORO_COUNT)) > FN_ENTRY_WORDS {
             free(coro_words(o));
         }
         return 0;
+    }
+    let f = load64(wrapping_add(o, LAYOUT_CORO_RECORD));
+    if st == CORO_DONE && f != 0 {
+        // A resumer native code ran itself left its record.
+        store64(wrapping_add(o, LAYOUT_CORO_RECORD), 0);
+        return fiber_free(ctx, f);
     }
     return coro_close(ctx, o);
 }
@@ -19457,7 +19521,7 @@ fn task_spawn(int ctx, int s, int scope, int g) -> int {
     }
     let e = entry_of(ctx, load32(wrapping_add(o, CORO_ENTRY)));
     if e == 0 ||
-       load32(wrapping_add(o, CORO_STATE)) != CORO_NEW ||
+       load32(wrapping_add(o, LAYOUT_CORO_PHASE)) != CORO_NEW ||
        load64(wrapping_add(o, CORO_COUNT)) < (load32(wrapping_add(e, ENTRY_ARITY)) >> 16) {
         return bail(ctx);
     }
@@ -19549,7 +19613,7 @@ fn task_join(int ctx, int s, int id) -> int {
     return sched_block(ctx, s, TB_JOIN, id);
 }
 
-// The scheduler natives (`HostOp::Task`, ids 144 to 158, and 302).
+// The scheduler natives (`HostOp::Task`, ids 144 to 158, 302 and 304).
 #[no_alloc]
 fn host_task(int ctx, int id, int how, int args, int n) -> int {
     let _ = note_host(ctx, id);
@@ -19589,6 +19653,13 @@ fn host_task(int ctx, int id, int how, int args, int n) -> int {
             let _ = coro_close(ctx, o);
         }
         return 0;
+    }
+    // A generator run in place, resumed when it could not be.
+    if id == 304 {
+        if a0 == 0 {
+            return fail_msg(ctx, MSG_RESUMED);
+        }
+        return fail_msg(ctx, MSG_EARLY_SEND);
     }
     return task_native(ctx, id, a0, a1);
 }
@@ -23609,8 +23680,8 @@ fn cy_place(int ctx, int w, int o) -> int {
 // of its frame own objects, or 0.
 #[no_alloc]
 fn cy_fiber(int o) -> int {
-    let f = load64(wrapping_add(o, CORO_FIBER));
-    if load32(wrapping_add(o, CORO_STATE)) != CORO_SUSPENDED || f == 0 {
+    let f = load64(wrapping_add(o, LAYOUT_CORO_RECORD));
+    if load32(wrapping_add(o, LAYOUT_CORO_PHASE)) != CORO_SUSPENDED || f == 0 {
         return 0;
     }
     let homes = load64(wrapping_add(f, FIBER_HOMES));
@@ -23625,7 +23696,8 @@ fn cy_fiber(int o) -> int {
 #[no_alloc]
 fn cy_child(int ctx, int o, int at, int i) -> int {
     if load8(o) == KIND_CORO {
-        if (load64(wrapping_add(load64(wrapping_add(o, CORO_FIBER)), FIBER_MASK)) >> i) & 1 == 0 {
+        if (load64(wrapping_add(load64(wrapping_add(o, LAYOUT_CORO_RECORD)), FIBER_MASK)) >> i) & 1 ==
+           0 {
             return 0;
         }
     } else if !x_names(o, i) {
@@ -23690,7 +23762,7 @@ fn cy_goes(int o) -> bool {
 fn cy_owes(int ctx, int o) -> bool {
     let k = load8(o);
     if k == KIND_CORO {
-        return load32(wrapping_add(o, CORO_STATE)) == CORO_SUSPENDED;
+        return load32(wrapping_add(o, LAYOUT_CORO_PHASE)) == CORO_SUSPENDED;
     }
     return (k == KIND_INSTANCE || k == KIND_ENUM) && owes_drop(ctx, o);
 }
@@ -32026,7 +32098,7 @@ fn obj_gone(int o) -> int {
         if load64(wrapping_add(o, CORO_COUNT)) > FN_ENTRY_WORDS {
             free(coro_words(o));
         }
-        let f = load64(wrapping_add(o, CORO_FIBER));
+        let f = load64(wrapping_add(o, LAYOUT_CORO_RECORD));
         if f != 0 {
             if load64(wrapping_add(f, FIBER_STACK)) != 0 {
                 let _ = stack_drop(load64(wrapping_add(f, FIBER_STACK)), GEN_STACK_BYTES);

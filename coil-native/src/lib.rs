@@ -18,6 +18,7 @@ pub mod stops;
 pub mod coil_jit;
 pub mod runtime_surface;
 pub mod section;
+mod steps;
 
 pub use coil_jit::{BindExtern, CoilImage, CoilJit, coil_image, exit_process, is_coil_image, jit_coil, load_coil, process_function};
 pub use func_cache::FuncCache;
@@ -330,7 +331,7 @@ fn define_linked<M: Module>(
         bytes[at + 6..at + 8].copy_from_slice(&reads.to_le_bytes());
         bytes[at + 8] = if body.mir.ret_hi_ty.is_some() { 2 } else { 1 };
         bytes[at + 9] = u8::from(plan.runtime_reach.contains(&i));
-        bytes[at + entry::GENERATOR] = u8::from(is_generator(&body.mir));
+        bytes[at + entry::GENERATOR] = if is_generator(&body.mir) { steps::Frame::entry_byte(plan.steps.get(&i)) } else { 0 };
         bytes[at + entry::CLEANUP] = u8::from(body.mir.cleanup.is_some());
         let twin = twin_of(bodies, body_ids, plan, i);
         let off = entry::TWIN;
@@ -1768,6 +1769,8 @@ struct Plan {
     /// 6, [`frame_allocs_of`]): born immortal in a stack slot of the body,
     /// never the heap's. None under the arena or the tracing collector.
     frame_allocs: HashMap<usize, HashSet<ValueId>>,
+    /// The generators compiled as state machines ([`steps`]).
+    steps: HashMap<usize, steps::Frame>,
 }
 
 /// [`Plan::frame_allocs`]: the allocations of each body in `compile` that
@@ -1816,6 +1819,15 @@ fn frame_allocs_of(
         .collect()
 }
 
+/// [`Plan::steps`]. `COIL_GEN_STEPS=0` leaves every generator on a stack of
+/// its own.
+fn steps_of(bodies: &[NativeBody], compile: &[usize]) -> HashMap<usize, steps::Frame> {
+    if std::env::var_os("COIL_GEN_STEPS").is_some_and(|v| v == "0") {
+        return HashMap::default();
+    }
+    compile.iter().filter(|&&i| is_generator(&bodies[i].mir)).filter_map(|&i| Some((i, steps::Frame::of(&bodies[i].mir)?))).collect()
+}
+
 /// What [`define_all`] made: the declared ids, the bodies defined, the
 /// and the panic sites their code names.
 type Defined = (Ids, Vec<usize>, Vec<NativeSite>);
@@ -1856,7 +1868,7 @@ fn define_all<M: Module>(
         };
         for &i in &plan.compile {
             let body = &bodies[i];
-            ctx.func.signature = impl_signature(&*module, &body.mir, plan.tail_conv.contains(&i));
+            ctx.func.signature = impl_signature(&*module, &body.mir, plan.tail_conv.contains(&i), plan.steps.contains_key(&i));
             let labels = value_labels(&body.mir, locals.get(body.name.as_str()).copied().unwrap_or_default());
             let has_labels = !labels.is_empty();
             if has_labels {
@@ -1875,6 +1887,7 @@ fn define_all<M: Module>(
                 lower.body_index = Some(i);
                 lower.pins = plan.pins.contains(&i);
                 lower.stops = stops;
+                lower.steps = plan.steps.get(&i).map(|frame| Steps { frame, words: None, resumed: Vec::new() });
                 let r = lower.body(&body.mir);
                 if r.is_ok() {
                     lower.b.finalize(fcfg);
@@ -1934,10 +1947,12 @@ fn define_all<M: Module>(
                 module.clear_context(&mut ctx);
             }
 
-            ctx.func.signature = entry_signature(&*module);
-            build_entry(module, &mut ctx.func, &mut fbc, &ids, ids.imp[&i], &body.mir);
-            submit(Job::take(ids.entry[&i], i, " entry", &mut ctx));
-            module.clear_context(&mut ctx);
+            if !plan.steps.contains_key(&i) {
+                ctx.func.signature = entry_signature(&*module);
+                build_entry(module, &mut ctx.func, &mut fbc, &ids, ids.imp[&i], &body.mir);
+                submit(Job::take(ids.entry[&i], i, " entry", &mut ctx));
+                module.clear_context(&mut ctx);
+            }
             defined.push(i);
         }
         // The code of the function values those bodies make, once each.
@@ -3083,6 +3098,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
     let region_alloc = if arena { None } else { hook(compiler::macros::MEM_REGION_ALLOC) };
     // A frame object is born with the immortal count, and only a counting
     // program's objects are born without it.
+    let steps = steps_of(bodies, &compile);
     let frame_allocs = if arena { HashMap::default() } else { frame_allocs_of(bodies, &compile, &by_label, &tail_sites) };
     let calls = |name: &str| {
         let id = common::host_native_id(name).map(|id| id as u16);
@@ -3100,7 +3116,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
             mir: b.mir.clone(),
         })
         .collect();
-    Plan { embed: false, byte_hooks: false, rt_inline: false, wait_records: false, count_spills: false, cow_sites: None, stops: None, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, cycles: !arena && may_cycle(bodies), cyclic_types: cyclic_types(bodies), hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc, defer_rt: false, probes: false, func_cache: None, frame_allocs }
+    Plan { embed: false, byte_hooks: false, rt_inline: false, wait_records: false, count_spills: false, cow_sites: None, stops: None, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, cycles: !arena && may_cycle(bodies), cyclic_types: cyclic_types(bodies), hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc, defer_rt: false, probes: false, func_cache: None, frame_allocs, steps }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -5758,16 +5774,18 @@ fn cl_ty(t: MirTy) -> Type {
     if t == MirTy::F64 { types::F64 } else { types::I64 }
 }
 
-fn impl_signature(module: &impl Module, f: &MirFunc, tail: bool) -> Signature {
+fn impl_signature(module: &impl Module, f: &MirFunc, tail: bool, steps: bool) -> Signature {
+    if steps {
+        // Its context and its record's words ([`steps`]).
+        return entry_signature(module);
+    }
     let mut sig = module.make_signature();
     if tail {
         sig.call_conv = CallConv::Tail;
     }
     // No context word: a coil body reads the context from the pinned
     // register, which its caller (another body, an entry or a pad) set.
-    for &p in &f.params {
-        sig.params.push(AbiParam::new(cl_ty(ty_of(f, p))));
-    }
+    sig.params.extend(f.params.iter().map(|&p| AbiParam::new(cl_ty(ty_of(f, p)))));
     sig.returns.push(AbiParam::new(cl_ty(f.ret_ty.unwrap_or(MirTy::I64))));
     if let Some(h) = f.ret_hi_ty {
         sig.returns.push(AbiParam::new(cl_ty(h)));
@@ -5793,10 +5811,12 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
     let mut entry = HashMap::default();
     let mut pad = HashMap::default();
     for &i in compile {
-        let sig = impl_signature(module, &bodies[i].mir, plan.tail_conv.contains(&i));
-        imp.insert(i, module.declare_function(&format!("coil_impl_{i}"), Linkage::Local, &sig).map_err(e)?);
+        let sig = impl_signature(module, &bodies[i].mir, plan.tail_conv.contains(&i), plan.steps.contains_key(&i));
+        let id = module.declare_function(&format!("coil_impl_{i}"), Linkage::Local, &sig).map_err(e)?;
+        imp.insert(i, id);
         let esig = entry_signature(module);
-        entry.insert(i, module.declare_function(&format!("coil_entry_{i}"), Linkage::Local, &esig).map_err(e)?);
+        // A state machine takes what an entry does.
+        entry.insert(i, if plan.steps.contains_key(&i) { id } else { module.declare_function(&format!("coil_entry_{i}"), Linkage::Local, &esig).map_err(e)? });
         if bodies[i].mir.cleanup.is_some() {
             pad.insert(i, module.declare_function(&format!("coil_pad_{i}"), Linkage::Local, &esig).map_err(e)?);
         }
@@ -7533,6 +7553,15 @@ fn build_entry(
 // ---------------------------------------------------------------------------
 // Body lowering
 
+/// A generator's body while it lowers as a state machine ([`steps`]).
+struct Steps<'a> {
+    frame: &'a steps::Frame,
+    /// Its record's words.
+    words: Option<cranelift_codegen::ir::Value>,
+    /// Where each `yield` lowered so far goes on: number 1 first.
+    resumed: Vec<Block>,
+}
+
 /// A stopped frame at its exact wait or direct scalar call site.
 #[derive(Clone, Copy)]
 struct WaitRecord {
@@ -7720,6 +7749,8 @@ struct Lower<'a> {
     /// Two numeric loop phis updated together by a packed operation.
     vector_phis: HashMap<(ValueId, ValueId), Variable>,
     homes_ptr: Option<cranelift_codegen::ir::Value>,
+    /// Lowering a generator as a state machine ([`steps`]).
+    steps: Option<Steps<'a>>,
     /// The [`Self::push_call`] record of this frame.
     calls_slot: Option<cranelift_codegen::ir::StackSlot>,
     /// `gc::root` handles the body makes: kept alive until it returns
@@ -8204,6 +8235,7 @@ impl<'a> Lower<'a> {
             vectors: HashMap::default(),
             vector_phis: HashMap::default(),
             homes_ptr: None,
+            steps: None,
             root_handles: Vec::new(),
             keep_slot: None,
             in_range: HashSet::default(),
@@ -10520,16 +10552,188 @@ impl<'a> Lower<'a> {
     /// collector sees what the frame owns while it is suspended.
     fn note_gen_frame(&mut self, f: &MirFunc) {
         let Some(mask) = f.counted_homes() else { return };
-        let homes = match self.homes_slot {
-            Some(slot) => self.b.ins().stack_addr(types::I64, slot, 0),
+        let homes = match self.homes_addr() {
+            Some(at) => at,
             None if mask == 0 => self.b.ins().iconst(types::I64, GEN_FRAME_EMPTY as i64),
             None => return,
         };
         let mask = self.b.ins().iconst(types::I64, mask as i64);
+        if let Some(words) = self.steps.as_ref().and_then(|s| s.words) {
+            // Said once, in its record: its homes stay where they are.
+            self.b.ins().store(MemFlagsData::trusted(), homes, words, gen_record::HOMES);
+            self.b.ins().store(MemFlagsData::trusted(), mask, words, gen_record::MASK);
+            return;
+        }
         let cx = self.cx();
         self.b.ins().store(MemFlagsData::trusted(), homes, cx, NATIVE_CTX_GEN_HOMES);
         let cx = self.cx();
         self.b.ins().store(MemFlagsData::trusted(), mask, cx, NATIVE_CTX_GEN_MASK);
+    }
+
+    /// Run generator `h` until its next yield or its body's return: the
+    /// word that gives. `send`: the word it gets, and whether there is one.
+    /// A state machine that waits at a yield is called from here; what else
+    /// a handle may be is the runtime's.
+    fn resume(&mut self, h: cranelift_codegen::ir::Value, send: Option<(cranelift_codegen::ir::Value, cranelift_codegen::ir::Value)>) -> cranelift_codegen::ir::Value {
+        let t = MemFlagsData::trusted();
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let (sent, has) = send.unwrap_or((zero, zero));
+        let [some, waits, fast, slow, over, on, join] = std::array::from_fn(|_| self.b.create_block());
+        for b in [slow, over] {
+            self.b.set_cold_block(b);
+        }
+        self.b.append_block_param(join, types::I64);
+        let prev = self.push_call();
+        self.b.ins().brif(h, some, &[], slow, &[]);
+        self.b.switch_to_block(some);
+        let phase = self.b.ins().uload32(t, h, CORO_PHASE_OFFSET);
+        let suspended = self.b.ins().icmp_imm_s(IntCC::Equal, phase, coro_phase::SUSPENDED);
+        self.b.ins().brif(suspended, waits, &[], slow, &[]);
+        self.b.switch_to_block(waits);
+        let record = self.b.ins().load(types::I64, t, h, CORO_RECORD_OFFSET);
+        let code = self.b.ins().load(types::I64, t, record, gen_record::CODE);
+        self.b.ins().brif(code, fast, &[], slow, &[]);
+        self.b.switch_to_block(fast);
+        let phase = |this: &mut Self, p: i64| {
+            let p = this.b.ins().iconst(types::I64, p);
+            this.b.ins().istore32(t, p, h, CORO_PHASE_OFFSET);
+        };
+        phase(self, coro_phase::RUNNING);
+        let words = self.b.ins().iadd_imm_s(record, i64::from(gen_record::WORDS));
+        let missing = match send {
+            Some(_) => self.b.ins().bxor_imm_u(has, 1),
+            None => self.b.ins().iconst(types::I64, 1),
+        };
+        self.b.ins().store(t, sent, words, gen_record::SEND);
+        self.b.ins().store(t, missing, words, gen_record::MISSING);
+        let cx = self.cx();
+        let call = self.b.ins().call_indirect(self.entry_sig, code, &[cx, words]);
+        let w = self.b.inst_results(call)[0];
+        let at = self.b.ins().load(types::I64, t, words, gen_record::AT);
+        self.b.ins().brif(at, on, &[], over, &[]);
+        self.b.switch_to_block(on);
+        phase(self, coro_phase::SUSPENDED);
+        self.b.ins().jump(join, &[w.into()]);
+        // Its body returned, or unwound. The record goes with the object.
+        self.b.switch_to_block(over);
+        phase(self, coro_phase::DONE);
+        let done = self.b.ins().iconst(types::I64, CORO_DONE);
+        self.b.ins().istore8(t, done, h, CORO_STATE_OFFSET);
+        self.b.ins().jump(join, &[w.into()]);
+        self.b.switch_to_block(slow);
+        let cx = self.cx();
+        let call = self.b.ins().call(self.resume, &[cx, h, sent, has]);
+        let w = self.b.inst_results(call)[0];
+        self.b.ins().jump(join, &[w.into()]);
+        self.b.switch_to_block(join);
+        let w = self.b.block_params(join)[0];
+        self.pop_call(prev);
+        self.bail_on_helper();
+        self.drop_views();
+        w
+    }
+
+    /// Give word `v` at the `yield` with dest `at`: the word the next resume
+    /// sends, and 1 when it sent none. A close unwinds from here: the
+    /// context's bail flag is set.
+    fn gen_yield(&mut self, f: &MirFunc, at: ValueId, v: cranelift_codegen::ir::Value) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
+        let t = MemFlagsData::trusted();
+        if self.steps.is_some() {
+            return self.steps_yield(f, at, v);
+        }
+        self.note_gen_frame(f);
+        let roots = self.epoch_mark();
+        let prev = self.push_call();
+        let cx = self.cx();
+        let call = self.b.ins().call(self.gen_yield, &[cx, v]);
+        self.pop_call(prev);
+        let sent = self.b.inst_results(call)[0];
+        let cx = self.cx();
+        let missing = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_RET_HI);
+        self.epoch_check(roots);
+        (sent, missing)
+    }
+
+    /// The first run of a state machine: its parameters, and its homes,
+    /// which start zeroed.
+    fn steps_start(&mut self, f: &MirFunc) {
+        let t = MemFlagsData::trusted();
+        let words = self.steps.as_ref().and_then(|s| s.words).expect("a state machine's record");
+        for (i, &p) in f.params.iter().enumerate() {
+            let w = self.b.ins().load(types::I64, t, words, (i * 8) as i32);
+            let x = param_word(&mut self.b, ty_of(f, p), w);
+            self.set(f, p, x);
+            self.view_of(f, p);
+        }
+        if let Some(homes) = self.homes_ptr {
+            let zero = self.b.ins().iconst(types::I64, 0);
+            for i in 0..f.homes.len() {
+                self.b.ins().store(t, zero, homes, (i * 8) as i32);
+            }
+        }
+        self.note_gen_frame(f);
+    }
+
+    /// The entry of a state machine: on from the `yield` its record waits
+    /// at. The record says 0 meanwhile, as it does once the body is done.
+    fn steps_dispatch(&mut self, start: Block) {
+        let t = MemFlagsData::trusted();
+        let s = self.steps.as_ref().expect("a state machine");
+        let (words, resumed) = (s.words.expect("its record"), s.resumed.clone());
+        let at = self.b.ins().load(types::I64, t, words, gen_record::AT);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        self.b.ins().store(t, zero, words, gen_record::AT);
+        if let [only] = resumed[..] {
+            self.b.ins().brif(at, only, &[], start, &[]);
+            return;
+        }
+        let mut switch = cranelift_frontend::Switch::new();
+        for (k, &to) in resumed.iter().enumerate() {
+            switch.set_entry(k as u128 + 1, to);
+        }
+        switch.emit(&mut self.b, at, start);
+    }
+
+    /// [`Self::gen_yield`] of a state machine: keep what lives, return the
+    /// word, and go on in a block the entry goes to.
+    fn steps_yield(&mut self, f: &MirFunc, at: ValueId, v: cranelift_codegen::ir::Value) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
+        let t = MemFlagsData::trusted();
+        let s = self.steps.as_ref().expect("a state machine");
+        let (frame, words, number) = (s.frame, s.words.expect("its record"), s.resumed.len() as i64 + 1);
+        let live: Vec<(ValueId, i32)> = frame.live[&at].iter().filter_map(|v| Some((*v, *frame.at.get(v)?))).collect();
+        for &(x, to) in live.iter().filter(|(_, to)| *to >= frame.homes) {
+            let w = self.get(f, x);
+            self.b.ins().store(t, w, words, to);
+        }
+        let number = self.b.ins().iconst(types::I64, number);
+        self.b.ins().store(t, number, words, gen_record::AT);
+        let out = self.coerce(v, self.ret);
+        self.leave();
+        self.b.ins().return_(&[out]);
+        let on = self.b.create_block();
+        self.steps.as_mut().expect("a state machine").resumed.push(on);
+        self.b.switch_to_block(on);
+        // What the MIR block took so far was the last run's.
+        self.block_views.clear();
+        self.vectors.clear();
+        for c in frame.live[&at].iter().filter_map(|v| frame.consts.get(v)) {
+            self.inst(f, c).expect("a constant");
+        }
+        for (x, from) in live {
+            let ty = if from >= frame.homes { cl_ty(ty_of(f, x)) } else { types::I64 };
+            let mut w = self.b.ins().load(ty, t, words, from);
+            if from < frame.homes {
+                w = param_word(&mut self.b, ty_of(f, x), w);
+            }
+            self.set(f, x, w);
+            if let Some(var) = self.single_var(x) {
+                let s = self.b.ins().fdemote(types::F32, w);
+                self.b.def_var(var, s);
+            }
+        }
+        let sent = self.b.ins().load(types::I64, t, words, gen_record::SEND);
+        let missing = self.b.ins().load(types::I64, t, words, gen_record::MISSING);
+        (sent, missing)
     }
 
     /// The runtime context: the pinned register once the body set it.
@@ -10738,6 +10942,10 @@ impl<'a> Lower<'a> {
             self.product_views.insert(o, vars);
         }
         self.fixed_views = instance_views(f, &self.product_views);
+        if let Some(s) = &self.steps {
+            // A `yield` drops every view, so one it keeps is tested again.
+            self.fixed_views.retain(|v, _| !s.frame.live.values().any(|l| l.contains(v)));
+        }
         self.fixed_reads.clear();
         for blk in &f.blocks {
             for inst in &blk.insts {
@@ -10864,10 +11072,11 @@ impl<'a> Lower<'a> {
             .filter(|v| !in_loop.contains(v) && !(self.byte_read.contains(v) && !self.stored.contains(v)))
             .collect();
         let entry = self.b.current_block().expect("entry block");
-        let params: Vec<_> = self.b.block_params(entry)[usize::from(self.is_pad)..].to_vec();
+        let own_ctx = self.is_pad || self.steps.is_some();
+        let params: Vec<_> = self.b.block_params(entry)[usize::from(own_ctx)..].to_vec();
         // The context lives in the pinned register for the whole body, so it
         // is never spilled and reloaded around calls.
-        if self.is_pad {
+        if own_ctx {
             self.ctx = self.b.block_params(entry)[0];
             self.saved_pin = Some(self.b.ins().get_pinned_reg(types::I64));
             self.b.ins().set_pinned_reg(self.ctx);
@@ -10885,11 +11094,22 @@ impl<'a> Lower<'a> {
                     self.b.ins().stack_store(types::I64, unbound, slot, k as i32 * 8);
                 }
             }
-            for (&p, &x) in f.params.iter().zip(&params) {
-                self.set(f, p, x);
-                self.view_of(f, p);
+            if let Some(s) = &mut self.steps {
+                s.words = Some(params[0]);
+                if !f.homes.is_empty() {
+                    let at = s.frame.homes;
+                    self.homes_ptr = Some(self.b.ins().iadd_imm_s(params[0], i64::from(at)));
+                    if self.plan.active_records {
+                        self.active_mask = exact_counted_homes(f);
+                    }
+                }
+            } else {
+                for (&p, &x) in f.params.iter().zip(&params) {
+                    self.set(f, p, x);
+                    self.view_of(f, p);
+                }
             }
-            if !f.homes.is_empty() {
+            if !f.homes.is_empty() && self.steps.is_none() {
                 // Homes start zeroed (every `defer` disarmed), as frame
                 // words past the registers do.
                 let slot = self.b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
@@ -10936,13 +11156,32 @@ impl<'a> Lower<'a> {
             Some(_) => compiler::native_mir::long_headers(f).into_iter().filter(|h| !headers.contains(h)).collect(),
             None => HashSet::default(),
         };
+        if self.steps.is_some() {
+            // Its parameters are not at hand yet.
+            self.fixed_strs.clear();
+        }
         let mut fixed: Vec<ValueId> = self.fixed_strs.iter().copied().collect();
         fixed.sort_unstable();
         for s in fixed {
             self.str_bytes(f, s);
         }
         let first = self.blocks[f.entry.index()];
-        self.b.ins().jump(first, &[]);
+        // A state machine goes on where its record says, once every place
+        // is known (below).
+        let begin = match self.steps {
+            None => {
+                self.b.ins().jump(first, &[]);
+                None
+            }
+            Some(_) => {
+                let from = self.b.current_block().expect("the prologue");
+                let start = self.b.create_block();
+                self.b.switch_to_block(start);
+                self.steps_start(f);
+                self.b.ins().jump(first, &[]);
+                Some((from, start))
+            }
+        };
         let viewed: HashSet<ValueId> = self.views.keys().copied().collect();
         self.byte_views = byte_views(f, &viewed, &self.byte_read);
         // With stops each value is a word of its own, at its own op.
@@ -10950,6 +11189,11 @@ impl<'a> Lower<'a> {
         if !plain {
             self.singles = single_values(f);
             self.declare_vector_phis(f, &preds);
+            if let Some(s) = &self.steps {
+                // A pair a `yield` keeps goes in words.
+                let kept: HashSet<ValueId> = s.frame.live.values().flatten().copied().collect();
+                self.vector_phis.retain(|(lo, hi), _| !kept.contains(lo) && !kept.contains(hi));
+            }
         }
         self.loop_refills = loop_refills(f, refills, &viewed, &self.lazy_views);
         self.def_blocks = f.blocks.iter().flat_map(|b| b.insts.iter().map(move |i| (i.dest(), b.id))).collect();
@@ -10998,6 +11242,11 @@ impl<'a> Lower<'a> {
             self.blocks = saved;
         }
 
+        if let Some((from, start)) = begin {
+            self.b.switch_to_block(from);
+            self.steps_dispatch(start);
+        }
+
         // Bail or panic (`coil_native_unwind` decides), return a dummy word.
         self.b.switch_to_block(self.bail);
         let p = self.b.block_params(self.bail).to_vec();
@@ -11009,9 +11258,10 @@ impl<'a> Lower<'a> {
         self.b.ins().call(self.unwind, &[cx, p[0], p[1]]);
         // After a panic, this frame's armed `defer`s run once the
         // runtime reported it: hand it the pad and the homes.
-        if let (Some(pad), Some(slot)) = (self.pad_fn, self.homes_slot) {
+        if let Some(pad) = self.pad_fn
+            && let Some(at) = self.homes_addr()
+        {
             let fp = self.b.ins().func_addr(types::I64, pad);
-            let at = self.b.ins().stack_addr(types::I64, slot, 0);
             let n = self.b.ins().iconst(types::I64, f.homes.len() as i64);
             let cx = self.cx();
             self.b.ins().call(self.defer, &[cx, fp, at, n]);
@@ -11598,27 +11848,14 @@ impl<'a> Lower<'a> {
                 self.view_of(f, *dest);
             }
             MirInst::ResumeCoro { dest, handle, send } => {
-                // A generator's body runs on the runtime, in a nested execution
-                // that ends at its next yield or return.
                 let h = self.get(f, *handle);
                 let h = self.coerce(h, types::I64);
-                let (sv, has) = match send {
-                    Some(s) => {
-                        let v = self.get(f, *s);
-                        (self.coerce(v, types::I64), 1)
-                    }
-                    None => (self.b.ins().iconst(types::I64, 0), 0),
-                };
-                let has = self.b.ins().iconst(types::I64, has);
-                let roots = self.epoch_mark();
-                let prev = self.push_call();
-                let cx = self.cx();
-                let call = self.b.ins().call(self.resume, &[cx, h, sv, has]);
-                self.pop_call(prev);
-                let w = self.b.inst_results(call)[0];
-                self.epoch_check(roots);
-                self.bail_on_helper();
-                self.drop_views();
+                let send = send.map(|s| {
+                    let v = self.get(f, s);
+                    let v = self.coerce(v, types::I64);
+                    (v, self.b.ins().iconst(types::I64, 1))
+                });
+                let w = self.resume(h, send);
                 self.set_word(f, *dest, w);
                 self.view_of(f, *dest);
             }
@@ -11690,15 +11927,7 @@ impl<'a> Lower<'a> {
                 let has = self.b.block_params(lp)[1];
                 let h = self.get(f, *value);
                 let h = self.coerce(h, types::I64);
-                let roots = self.epoch_mark();
-                let prev = self.push_call();
-                let cx = self.cx();
-                let call = self.b.ins().call(self.resume, &[cx, h, send, has]);
-                self.pop_call(prev);
-                let w = self.b.inst_results(call)[0];
-                self.epoch_check(roots);
-                self.bail_on_helper();
-                self.drop_views();
+                let w = self.resume(h, Some((send, has)));
                 let h = self.get(f, *value);
                 let h = self.coerce(h, types::I64);
                 let cx = self.cx();
@@ -11706,16 +11935,8 @@ impl<'a> Lower<'a> {
                 let done = self.b.inst_results(call)[0];
                 self.b.ins().brif(done, exit, &[], more, &[]);
                 self.b.switch_to_block(more);
-                self.note_gen_frame(f);
-                let roots = self.epoch_mark();
-                let prev = self.push_call();
-                let cx = self.cx();
-                let call = self.b.ins().call(self.gen_yield, &[cx, w]);
-                self.pop_call(prev);
-                let sent = self.b.inst_results(call)[0];
-                let missing = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, NATIVE_CTX_RET_HI);
+                let (sent, missing) = self.gen_yield(f, *dest, w);
                 let has = self.b.ins().bxor_imm_u(missing, 1);
-                self.epoch_check(roots);
                 // A close unwinds from the yield (`coil_native_yield`),
                 // the delegate suspended above this frame first.
                 self.close_delegate(f, *value);
@@ -11730,19 +11951,10 @@ impl<'a> Lower<'a> {
                 // words while it is away (they are this call's roots).
                 let v = self.get(f, *value);
                 let v = self.coerce(v, types::I64);
-                self.note_gen_frame(f);
-                let roots = self.epoch_mark();
-                let prev = self.push_call();
-                let cx = self.cx();
-                let call = self.b.ins().call(self.gen_yield, &[cx, v]);
-                self.pop_call(prev);
-                let w = self.b.inst_results(call)[0];
+                let (w, hi) = self.gen_yield(f, *dest, v);
                 if let Some(flag) = missing {
-                    let cx = self.cx();
-                    let hi = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, NATIVE_CTX_RET_HI);
                     self.set(f, *flag, hi);
                 }
-                self.epoch_check(roots);
                 // A close unwinds from the yield (`coil_native_yield`).
                 self.bail_on_helper();
                 self.drop_views();
@@ -13502,7 +13714,7 @@ impl<'a> Lower<'a> {
         {
             return None;
         }
-        let slot = self.homes_slot?;
+        let base = self.homes_addr()?;
         let counted = f.counted_homes()?;
         let mut mask = 0u64;
         for &(_, h) in &proof.slots {
@@ -13515,14 +13727,14 @@ impl<'a> Lower<'a> {
         let mut armed = self.b.ins().iconst(types::I64, mask as i64);
         let zero = self.b.ins().iconst(types::I64, 0);
         for &(owner, h) in &proof.slots {
-            let word = self.b.ins().stack_load(types::I64, types::I64, slot, i32::from(h) * 8);
+            let word = self.b.ins().load(types::I64, MemFlagsData::trusted(), base, i32::from(h) * 8);
             let expected = self.get(f, owner);
             let same = self.b.ins().icmp(IntCC::Equal, word, expected);
             let live = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, 0);
             let ok = self.b.ins().band(same, live);
             armed = self.b.ins().select(ok, armed, zero);
         }
-        Some(WaitRecord { base: self.b.ins().stack_addr(types::I64, slot, 0), mask: armed, tag, callee })
+        Some(WaitRecord { base, mask: armed, tag, callee })
     }
 
     /// [`value_signature`] of a call.
@@ -13593,7 +13805,7 @@ impl<'a> Lower<'a> {
             self.b.ins().stack_store(types::I64, mask, slot, 24);
         } else if active {
             site |= ACTIVE_HOMES_TAG as i64;
-            let base = self.b.ins().stack_addr(types::I64, self.homes_slot.unwrap(), 0);
+            let base = self.homes_addr().expect("a body with counted homes");
             let mask = self.b.ins().iconst(types::I64, self.active_mask as i64);
             self.b.ins().stack_store(types::I64, base, slot, 16);
             self.b.ins().stack_store(types::I64, mask, slot, 24);
@@ -13610,6 +13822,11 @@ impl<'a> Lower<'a> {
     fn pop_call(&mut self, prev: cranelift_codegen::ir::Value) {
         let cx = self.cx();
         self.b.ins().store(MemFlagsData::trusted(), prev, cx, NATIVE_CTX_CALLS);
+    }
+
+    /// Where the homes are, when the body has some.
+    fn homes_addr(&mut self) -> Option<cranelift_codegen::ir::Value> {
+        self.homes_ptr.or_else(|| Some(self.b.ins().stack_addr(types::I64, self.homes_slot?, 0)))
     }
 
     /// Base address and offset of home `h`.

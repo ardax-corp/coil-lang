@@ -214,7 +214,7 @@ native code makes it and raises the message with `TRAP_MESSAGE`.
 Native recursion runs on the machine stack. A native call made on a thread's own
 stack switches to that thread's deep stack (256 MiB reserved on 64-bit, 32 MiB
 otherwise). A task fiber has
-the same size and a generator fiber 8 MiB. `NativeCtx::stack_limit` sits
+the same size, and a generator that needs a stack of its own 8 MiB. `NativeCtx::stack_limit` sits
 `NATIVE_STACK_GUARD` (128 KiB) above the stack's end; past it native code panics with
 `TRAP_STACK` and the stack overflow message. Every function
 entry makes the compare, which is how a speculative auto-par job is cancelled at no
@@ -507,17 +507,72 @@ that waits suspends its fiber back to that loop.
 
 ## Generators
 
-Native code makes generators (`Alloc` of `MirAllocKind::Coro`: `ALLOC_CORO`), checks
-them (`coil_native_coro_done`) and resumes them (`coil_native_resume`). A generator's
-body compiles too (`NativeEntry::generator`, `AotEntry` byte `generator`); no call
-enters it. Its first resume makes a fiber for it and runs
-the body there on the generator's saved arguments. `Yield` calls `coil_native_yield`,
-which suspends the fiber with the value and its call's context, and the
-`ObjCoroutine` owns the fiber. The frame's words stay on the fiber's stack, owned by
-the frame's counts; the generator's saved words are cleared once it starts, and only an
-unstarted generator owns its arguments. The next resume sends its word. A resume of a finished or invalid handle panics at native code's own
-site. `yield from h` in a native body is a loop of resume, done check and yield, the
-sends passed through.
+A generator runs in one of three ways, the first that fits (#3740):
+
+1. **In place.** The body that makes it is the only one that reads it: no object, no
+   call. MIR, for every engine; below, "Generators in place".
+2. **As a state machine.** Its body returns at each `yield` and goes on from there when
+   it is entered again (`coil-native/src/steps.rs`).
+3. **On a stack of its own** (8 MiB reserved): a body a debugger steps through, one that
+   keeps more than 1012 words past its `yield`s, and every body under
+   `COIL_GEN_STEPS=0`, which a test of this way sets.
+
+Native code makes the object (`Alloc` of `MirAllocKind::Coro`: `ALLOC_CORO`) and asks
+whether it is done (`coil_native_coro_done`). `AotEntry`'s byte `generator` says how its
+body runs: 0 for no generator, 1 for a stack of its own, more for the size of a state
+machine's record. No call enters the body. The first resume is the runtime's
+(`coil_native_resume`): it makes the record (`gen_record` in `common/src/rt_layout.rs`),
+which takes over the generator's arguments; until then the object owns them.
+
+A state machine keeps in its record what lives past its `yield`s, each value in one word
+(`Frame`): the words after the arguments, and the homes its cleanup pad reads. `Yield`
+stores what is live there and the number of the `yield` (`gen_record::AT`), and returns
+the word. The entry takes the number, 0 for the start, and branches to the block behind
+that `yield`, which loads the words again. A constant is made again and takes no word. A
+later resume is native code's own: it checks that the generator waits, sets the phase,
+stores the word sent and calls `gen_record::CODE`. Everything else, such as the panic of a
+resume of a finished or invalid handle, is the runtime's. A step costs about 115
+instructions, against 308 on a stack.
+
+On a stack of its own, `Yield` calls `coil_native_yield`, which switches back to the
+resumer's stack with the word.
+
+`yield from h` in a native body is a loop of resume, done check and yield, the sends
+passed through.
+
+### Generators in place
+
+```coil
+gen fn upto(int n) {
+    let i = 0;
+    while i < n {
+        yield i;
+        i = i + 1;
+    }
+}
+
+fn main() {
+    let sum = 0;
+    for x in upto(10) {
+        sum = sum + x;
+    }
+}
+```
+
+is one loop, as if `main` counted. `mir/generator_inline.rs` puts a copy of the
+generator's body at each resume, after `generator_protocol` chose the words that cross
+and before counts are inserted: a `yield` is a jump to what follows the resume, and the
+next resume jumps behind that `yield`. The reading body then goes through the MIR passes
+once more. A state word says which `yield` it waits at, tested only where several can be:
+the pass follows the states over the flow and copies small blocks, so that a `for` over a
+generator with one `yield` has no state word left.
+
+The handle must stay in the body that makes it. Not in place: a generator with
+`yield from`, a `defer` or a value with a `drop` (a loop left early would run those at
+another time), one that would give a loop two entries (WebAssembly has no such loop), one
+that makes another of itself, and one of more than 160 instructions with a second reader. Panics
+report the same frames as a call, through an inline scope. A resume past the end calls
+`coro_refuse`, which raises the runtime's message. `COIL_GEN_INLINE=0` turns the pass off.
 
 ### Generator steps
 
@@ -579,9 +634,7 @@ When every sender supplies a fresh scalar `Some` or no reply, and each
 receiving yield only tests the tag or projects the scalar, MIR removes
 both the sender's allocation and the receiver's `None` construction.
 A two-result `yield.recv` receives the raw word and a missing-reply bit.
-Fibers carry `Option<u64>` across suspension. Parked frames distinguish
-a missing reply when resuming the call. Both paths deliver the bit in
-`NativeCtx.ret_hi`, so sending zero, false or a zero float is unambiguous.
+The record of a suspended generator holds the word and the bit, so sending zero, false or a zero float is unambiguous.
 
 When the option itself escapes or contains an object, the general path
 still uses the option layout and fills in `None` for a missing reply.
@@ -592,10 +645,10 @@ Open generic generators still use per-type clones at ground calls, including
 method calls and calls past the clone budget (#2738, #2748).
 
 A generator body with `defer`s compiles (`NativeEntry::cleanup`, `AotEntry` byte
-`cleanup`). A close resumes the fiber with `GEN_CLOSING` set; `coil_native_yield` sees
-it and unwinds with `TRAP_CLOSE`, the frames hand their pads over as for a panic, and
+`cleanup`). A close resumes the body with the context already bailing with `TRAP_CLOSE`:
+it unwinds from its `yield`, the frames hand their pads over as for a panic, and
 the pads run once the coroutine is finished, inside out. A generator collected while
-suspended drops its fiber unwound.
+suspended drops its frame unwound.
 
 ## Vector loops
 

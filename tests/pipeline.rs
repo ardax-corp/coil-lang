@@ -6146,6 +6146,50 @@ fn generator_protocol_removes_step_wrappers_for_delegation_and_objects() {
     }
 }
 
+/// A generator whose handle never leaves the body that makes it runs there
+/// (#3740): in a `for`, and resumed by hand.
+#[test]
+fn a_generator_read_where_it_is_made_needs_no_object() {
+    let src = r#"
+use io::sync::println;
+gen fn upto(int n) {
+    let i = 0;
+    while i < n {
+        yield i;
+        i = i + 1;
+    }
+}
+fn looped(int n) -> int {
+    let sum = 0;
+    for x in upto(n) {
+        sum = sum + x;
+    }
+    return sum;
+}
+fn by_hand(int n) -> int {
+    let h = upto(n);
+    let sum = 0;
+    let i = 0;
+    while i < n {
+        sum = sum + (resume h).expect_yield();
+        i = i + 1;
+    }
+    return sum;
+}
+fn main() {
+    let _ = println((looped(10) + by_hand(10)).show());
+}
+"#;
+    let compiled = compile(&mut test_pipeline(), src).expect("generators in place");
+    for name in ["looped", "by_hand"] {
+        assert!(
+            !compiled.insts(name).any(|i| matches!(i, MirInst::Alloc { .. } | MirInst::ResumeCoro { .. } | MirInst::HostInvoke { .. })),
+            "{}",
+            compiled.body(name)
+        );
+    }
+}
+
 /// The backend claims a finalizer at its call boundary. Keep both calls
 /// in the existing explicit-drop lifecycle case, even at high budgets.
 #[test]

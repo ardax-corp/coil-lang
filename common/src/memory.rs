@@ -446,7 +446,15 @@ pub mod layout {
     /// those (`docs/internals/memory.md`, "Cycles").
     pub const HEADER_GEN: i64 = 149;
     pub const GEN_MARKED: i64 = 150;
-    pub const ENTRIES: i64 = 151;
+    /// Byte offsets in a generator object of its state (new, suspended,
+    /// running, done) and its record, and in the record of a state
+    /// machine's code (0: it has a stack of its own) and of its body's
+    /// words.
+    pub const CORO_PHASE: i64 = 151;
+    pub const CORO_RECORD: i64 = 152;
+    pub const GEN_CODE: i64 = 153;
+    pub const GEN_WORDS: i64 = 154;
+    pub const ENTRIES: i64 = 155;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -601,6 +609,10 @@ pub mod layout {
         "CTX_FAST_LEN",
         "HEADER_GEN",
         "GEN_MARKED",
+        "CORO_PHASE",
+        "CORO_RECORD",
+        "GEN_CODE",
+        "GEN_WORDS",
     ];
 }
 
@@ -801,7 +813,7 @@ pub const RUNTIME_HOST_FAMILIES: &[(&str, &str, &[&str])] = &[
         "map_compact", "map_clear", "map_put", "map_word_mode",
     ]),
     ("coil_native_host_task", "coil_rt::host_task", &[
-        "clock_sleep_ms", "coro_close", "task_scope_open", "task_scope_close", "task_scope_error",
+        "clock_sleep_ms", "coro_close", "coro_refuse", "task_scope_open", "task_scope_close", "task_scope_error",
         "task_spawn", "task_join", "task_error", "task_sleep", "task_yield", "task_next_frame", "task_cancel",
         "task_shield_enter", "task_shield_exit", "task_cond_new", "task_cond_wait", "task_cond_notify",
     ]),
