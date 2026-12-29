@@ -2,6 +2,7 @@
 // `while` is a loop with a test, `x += 1` is `x = x + 1`. Names are the ones
 // of `compiler/src/hir/mod.rs`.
 use compiler::check::Local;
+use compiler::constant::Known;
 use compiler::types::EnumDef;
 use compiler::types::Ty;
 
@@ -9,6 +10,8 @@ use compiler::types::Ty;
 /// place there.
 class Body {
     pub name: string,
+    /// The name of a `test`.
+    pub test: Option<string>,
     pub params: int,
     /// The parameters first.
     pub locals: Vec<Local>,
@@ -39,8 +42,10 @@ enum Kind {
     Un(Un, int),
     /// To the type of the node.
     Cast(int),
-    /// A function of the program and its arguments.
-    Call(int, Vec<int>),
+    /// A constant of a module: its name and value.
+    Global(string, Known),
+    /// A function of the program, how the program names it, and its arguments.
+    Call(int, string, Vec<int>),
     /// The length of a string.
     Len(int),
     /// The text of a number, a bool or a string.

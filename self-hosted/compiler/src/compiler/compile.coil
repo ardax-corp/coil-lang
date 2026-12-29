@@ -1,37 +1,66 @@
 // The whole way: source text to MIR.
 use collections::map::HashMap;
 use compiler::build::build;
+use compiler::assigned::unassigned;
 use compiler::check::check;
+use compiler::constant::Known;
 use compiler::hir::Body;
+use compiler::load::load;
 use compiler::lower::lower;
 use compiler::print::body_text;
 use mir::func::Func;
 use mir::text::func_text;
 use syntax::diagnostic::Diagnostic;
 use syntax::diagnostic::Severity;
-use syntax::parser::parse;
+use syntax::diagnostic::render;
 use syntax::text::unescape;
-use text::Joined;
+use text::{Joined, Searchable};
 use compiler::hir::Kind;
+
+class Compiled {
+    /// With its module's path: `a::b::f`.
+    pub name: string,
+    /// Its module's place in the program; 0 for the program's file.
+    pub module: int,
+    /// The function, or why the compiler does not take it yet.
+    pub code: Result<Code, string>,
+}
+
+class Code {
+    pub hir: Body,
+    pub mir: Func,
+}
+
+/// The mistakes in a module.
+class Found {
+    /// `a::b`, and `""` for the program's file.
+    pub module: string,
+    pub source: string,
+    pub diagnostics: Vec<Diagnostic>,
+}
 
 class Program {
     pub functions: Vec<Compiled>,
     /// The string literals. `Op::String` names one by its place here.
     pub strings: Vec<string>,
-    /// The kinds of the declarations that were left out.
+    /// The kinds of the declarations of the program's file that were left out.
     pub skipped: Vec<string>,
-    pub diagnostics: Vec<Diagnostic>,
+    /// By module, the program's file first.
+    pub found: Vec<Found>,
 }
 
 impl Program {
-    /// Each function's typed tree and MIR, or why it has none.
+    /// Each function's typed tree and MIR, or why it has none, but for those of
+    /// other modules.
     pub fn report() -> string {
-        let names = self.names();
         let out: Vec<string> = [];
         for f in self.functions {
+            if f.module > 0 {
+                continue;
+            }
             out.push(
                 match f.code {
-                    Result::Ok(c) => body_text(c.hir, names) + func_text(c.mir) + "\n",
+                    Result::Ok(c) => body_text(c.hir) + func_text(c.mir) + "\n",
                     Result::Err(why) => "// " + f.name + ": not yet: " + why + "\n",
                 },
             );
@@ -42,51 +71,64 @@ impl Program {
         return out.join("");
     }
 
-    pub fn names() -> Vec<string> {
+    /// The mistakes in the program's file `file`, then those in its modules.
+    pub fn errors(string file) -> string {
         let out: Vec<string> = [];
-        for f in self.functions {
-            out.push(f.name);
+        for f in self.found {
+            out.push(
+                render(
+                    f.diagnostics,
+                    f.source,
+                    if f.module == "" {
+                        file
+                    } else {
+                        f.module.replace_all("::", "/") + ".coil"
+                    },
+                    0,
+                ),
+            );
         }
-        return out;
+        return out.join("");
     }
 }
 
-class Compiled {
-    pub name: string,
-    /// The function, or why the compiler does not take it yet.
-    pub code: Result<Code, string>,
+/// Compiles `source` as a program of one file.
+fn compile(string source) -> Program {
+    return compile_with(source, alone);
 }
 
-class Code {
-    pub hir: Body,
-    pub mir: Func,
+fn alone(string path) -> Option<string> {
+    return Option::None;
 }
 
-/// Compiles the functions of `source`, the program's file number `file`. A
-/// call's target is the called function's place in `functions`. A program with
-/// an error has no functions.
-fn compile(string source, int file) -> Program {
-    let parsed = parse(source);
-    if has_error(parsed.diagnostics) {
-        return new Program(Vec::new(), Vec::new(), Vec::new(), parsed.diagnostics);
+/// Compiles the functions of `source` and of the modules it names, whose text
+/// `find` gives for a path like `a/b`. A call's target is the called
+/// function's place in `functions`. A program with an error has no functions.
+fn compile_with(string source, string -> Option<string> find) -> Program {
+    let program = load(source, find);
+    let found: Vec<Found> = [];
+    for m in program.modules {
+        found.push(new Found(m.path, m.source, m.diagnostics));
     }
-    let checked = check(parsed.tree, parsed.next_id);
-    let found = parsed.diagnostics;
-    for d in checked.diagnostics {
-        found.push(d);
+    if any_error(found) {
+        return new Program(Vec::new(), Vec::new(), Vec::new(), found);
     }
-    if has_error(found) {
+    let checked = check(program);
+    let m = 0;
+    for list in checked.diagnostics {
+        for d in list {
+            found[m].diagnostics.push(d);
+        }
+        m += 1;
+    }
+    if any_error(found) {
         return new Program(Vec::new(), Vec::new(), checked.skipped, found);
     }
-    let names: Vec<string> = [];
     let labels: Vec<int> = [];
-    for f in checked.functions {
-        labels.push(names.len());
-        names.push(f.name);
-    }
     let bodies: Vec<Option<Body>> = [];
     let i = 0;
-    while i < names.len() {
+    while i < checked.functions.len() {
+        labels.push(i);
         bodies
             .push(
                 if checked.refusals[i].is_some() {
@@ -97,28 +139,49 @@ fn compile(string source, int file) -> Program {
             );
         i += 1;
     }
+    i = 0;
+    for b in bodies {
+        if let Option::Some(body) = b {
+            for d in unassigned(body) {
+                found[checked.functions[i].module].diagnostics.push(d);
+            }
+        }
+        i += 1;
+    }
+    if any_error(found) {
+        return new Program(Vec::new(), Vec::new(), checked.skipped, found);
+    }
     let cycle = cycles(bodies);
     let strings: Vec<string> = [];
     let string_at: HashMap<string, int> = HashMap::new();
     for b in bodies {
         for node in b.map(fn (Body x) => x.exprs).unwrap_or(Vec::new()) {
-            if let Kind::Str(s) = node.kind {
+            let text: Option<string> = match node.kind {
+                Kind::Str(s) => Option::Some(unescape(s)),
+                Kind::Global(_, v) => match v {
+                    Known::Str(s) => Option::Some(s),
+                    default => Option::None,
+                },
+                default => Option::None,
+            };
+            if let Option::Some(s) = text {
                 if !string_at.contains(s) {
                     string_at.insert(s, strings.len());
-                    strings.push(unescape(s));
+                    strings.push(s);
                 }
             }
         }
     }
     let out: Vec<Compiled> = [];
     i = 0;
-    while i < names.len() {
+    for f in checked.functions {
         out.push(
             new Compiled(
-                names[i],
+                f.name,
+                f.module,
                 match bodies[i] {
                     Option::Some(b) => Result::Ok(
-                        new Code(b, lower(b, i, labels, cycle, file, string_at)),
+                        new Code(b, lower(b, i, labels, cycle, f.module, string_at)),
                     ),
                     Option::None => Result::Err(checked.refusals[i].unwrap_or("")),
                 },
@@ -127,6 +190,15 @@ fn compile(string source, int file) -> Program {
         i += 1;
     }
     return new Program(out, strings, checked.skipped, found);
+}
+
+fn any_error(Vec<Found> found) -> bool {
+    for f in found {
+        if has_error(f.diagnostics) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn has_error(Vec<Diagnostic> list) -> bool {
@@ -152,7 +224,7 @@ fn cycles(Vec<Option<Body>> bodies) -> Vec<int> {
         let out: Vec<int> = [];
         if let Option::Some(body) = b {
             for n in body.exprs {
-                if let Kind::Call(f, _) = n.kind {
+                if let Kind::Call(f, _, _) = n.kind {
                     out.push(f);
                 }
             }

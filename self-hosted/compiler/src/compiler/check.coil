@@ -5,6 +5,11 @@
 // this checker does not know yet is no mistake: the function that has it is
 // refused with the reason (`Checked.refusals`) and the others go on.
 use compiler::constant::Known;
+use compiler::constant::value;
+use compiler::load::Import;
+use compiler::load::Module;
+use compiler::load::Program;
+use compiler::load::written;
 use compiler::constant::eval;
 use compiler::constant::peel;
 use compiler::types::Case;
@@ -21,6 +26,8 @@ use compiler::types::ty_text;
 use collections::map::HashMap;
 use syntax::ast::Adjust;
 use syntax::ast::Arg;
+use syntax::ast::AttrValue;
+use syntax::ast::Attribute;
 use syntax::ast::Binding;
 use syntax::ast::BindingKind;
 use syntax::ast::BinaryOp;
@@ -33,10 +40,14 @@ use syntax::ast::ExprKind;
 use syntax::ast::File;
 use syntax::ast::For;
 use syntax::ast::Function;
+use syntax::ast::Ident;
 use syntax::ast::IfExpr;
+use syntax::ast::Item;
 use syntax::ast::ItemKind;
 use syntax::ast::Let;
 use syntax::ast::MatchArm;
+use syntax::ast::Param;
+use syntax::ast::ParamList;
 use syntax::ast::Path;
 use syntax::ast::Pattern;
 use syntax::ast::PatternKind;
@@ -50,6 +61,7 @@ use syntax::ast::While;
 use syntax::diagnostic::Diagnostic;
 use syntax::dump::binary;
 use syntax::text::unescape;
+use text::{Joined, Searchable};
 
 enum LocalKind {
     Param,
@@ -66,12 +78,54 @@ class Local {
 }
 
 class Signature {
+    /// With its module's path: `a::b::f`.
     pub name: string,
+    pub module: int,
+    /// The name of a `test`, as it is written.
+    pub test: Option<string>,
     pub params: Vec<Ty>,
     pub returns: Ty,
     /// Why no call of it can be checked.
     pub refusal: Option<string>,
     pub decl: Function,
+}
+
+/// A `const` or `static` of a module.
+class Constant {
+    pub name: string,
+    pub module: int,
+    pub ty: Ty,
+    pub value: Option<Known>,
+    pub refusal: Option<string>,
+    pub decl: Binding,
+}
+
+/// What the names of a module stand for, imported ones too.
+class Names {
+    pub functions: HashMap<string, int>,
+    pub enums: HashMap<string, int>,
+    pub constants: HashMap<string, int>,
+    pub modules: HashMap<string, int>,
+    /// The macros of `tests` that the compiler knows.
+    pub macros: HashMap<string, string>,
+    /// Names of other declarations, and of what was not found.
+    pub others: HashMap<string, bool>,
+    /// The trait of each trait method of the file.
+    pub methods: HashMap<string, string>,
+}
+
+impl Names {
+    pub static fn empty() -> Names {
+        return new Names(
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        );
+    }
 }
 
 /// What the compiler does not do with a declaration; none for the ones it
@@ -90,13 +144,13 @@ fn beyond(ItemKind k) -> Option<string> {
         ItemKind::Trait(_) => Option::Some("a trait"),
         ItemKind::Impl(_) => Option::Some("an impl"),
         ItemKind::TypeAlias(_) => Option::Some("a type alias"),
-        ItemKind::Binding(_) => Option::Some("a const or static"),
-        ItemKind::Use(_) => Option::Some("a use"),
+        ItemKind::Binding(_) => Option::None,
+        ItemKind::Use(_) => Option::None,
         ItemKind::Mod(_) => Option::Some("a mod"),
         ItemKind::ExternBlock(_) => Option::Some("an extern block"),
         ItemKind::ExternStruct(_) => Option::Some("an extern struct"),
         ItemKind::Macro(_) => Option::Some("a macro"),
-        ItemKind::Test(_, _) => Option::Some("a test"),
+        ItemKind::Test(_, _) => Option::None,
         ItemKind::Comptime(_) => Option::Some("a comptime block"),
         ItemKind::ComptimeIf(_) => Option::Some("a comptime if"),
     };
@@ -145,18 +199,24 @@ class Checked {
     /// `return` and the end of a body put their value in.
     pub case_of: Vec<int>,
     pub enums: Vec<EnumDef>,
+    pub constants: Vec<Constant>,
+    /// The text of each module.
+    pub sources: Vec<string>,
     /// The kinds of the declarations it did not look into.
     pub skipped: Vec<string>,
-    pub diagnostics: Vec<Diagnostic>,
+    /// The mistakes in each module.
+    pub diagnostics: Vec<Vec<Diagnostic>>,
 }
 
-/// `next_id` is `Parsed.next_id` of the file.
-fn check(File file, int next_id) -> Checked {
+fn check(Program program) -> Checked {
+    let next_id = program.next_id;
     let c = new Checker(
         Vec::new(),
+        Names::empty(),
+        Vec::new(),
         HashMap::new(),
-        HashMap::new(),
-        HashMap::new(),
+        Vec::new(),
+        0,
         Vec::new(),
         Vec::new(),
         Types::empty(),
@@ -171,7 +231,6 @@ fn check(File file, int next_id) -> Checked {
         Ty::Unit,
         0,
         Vec::new(),
-        HashMap::new(),
         Vec::new(),
         Vec::new(),
     );
@@ -183,9 +242,12 @@ fn check(File file, int next_id) -> Checked {
         c.case_of.push(-1);
         i += 1;
     }
-    c.declare(file);
-    let found = c.diagnostics;
-    c.diagnostics = Vec::new();
+    let sources: Vec<string> = [];
+    for m in program.modules {
+        sources.push(m.source);
+    }
+    let found = c.declare(program.modules);
+    c.declare_values(program.modules, found);
     let open: Vec<Vec<int>> = [];
     let mistakes: Vec<Vec<Diagnostic>> = [];
     let locals: Vec<Vec<Local>> = [];
@@ -234,7 +296,7 @@ fn check(File file, int next_id) -> Checked {
         // What it met after a refusal may be no mistake.
         if refusals[f].is_none() {
             for d in mistakes[f] {
-                found.push(d);
+                found[c.functions[f].module].push(d);
             }
         }
         f += 1;
@@ -268,6 +330,8 @@ fn check(File file, int next_id) -> Checked {
         c.callee_of,
         c.case_of,
         c.enums,
+        c.constants,
+        sources,
         c.skipped,
         found,
     );
@@ -289,6 +353,69 @@ fn names_result(Expr e) -> bool {
 }
 
 /// Names every module has that are no functions of the file.
+/// The attributes and the traits `derive` knows that add no names.
+static let ATTRIBUTES: Vec<string> = [
+    "allocator",
+    "allow",
+    "cold",
+    "derive",
+    "doc",
+    "fresh",
+    "hot",
+    "inline",
+    "memory",
+    "memory_strategy",
+    "no_alloc",
+    "noescape",
+    "realtime",
+    "repr",
+    "test",
+    "Arbitrary",
+    "Clone",
+    "Default",
+    "Eq",
+    "Hash",
+    "Ord",
+    "Send",
+    "Sensitive",
+    "Show",
+];
+
+/// Whether the module itself declares `name`.
+fn declares(Names there, string name) -> bool {
+    return there.functions.contains(name) ||
+           there.enums.contains(name) ||
+           there.constants.contains(name) ||
+           there.others.contains(name);
+}
+
+/// Whether the attribute may be a macro of the program, which can declare
+/// anything.
+fn generates(Attribute a) -> bool {
+    if !is_builtin(a.name.text) {
+        return true;
+    }
+    if a.name.text == "derive" {
+        for x in a.args {
+            if let AttrValue::Name(n) = x.value {
+                if !is_builtin(n) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn is_builtin(string name) -> bool {
+    for x in ATTRIBUTES {
+        if x == name {
+            return true;
+        }
+    }
+    return false;
+}
+
 static let PRELUDE: Vec<string> = [
     "dot",
     "matmul",
@@ -323,6 +450,32 @@ fn scalar(string name) -> Option<Ty> {
     return Option::None;
 }
 
+/// Why a constant waits for the ones it is made of.
+const NOT_YET: string = "a constant not known yet";
+
+/// How `local_of` names constant `i`.
+fn global(int i) -> int {
+    return -2 - i;
+}
+
+/// A test as the function it is.
+fn of_test(Expr name, Block body) -> Function {
+    let none: Vec<Param> = [];
+    return new Function(
+        new Ident(name.start, name.end, "test"),
+        false,
+        false,
+        false,
+        Vec::new(),
+        new ParamList(name.end, name.end, none),
+        Option::None,
+        Vec::new(),
+        Option::None,
+        Vec::new(),
+        Option::Some(body),
+    );
+}
+
 /// Whether the last statement is the value of its block: any but a
 /// declaration or an `e;`.
 fn gives_value(Stmt s) -> bool {
@@ -337,11 +490,13 @@ fn gives_value(Stmt s) -> bool {
 
 class Checker {
     pub functions: Vec<Signature>,
-    pub by_name: HashMap<string, int>,
-    /// Names of declarations that are not functions, and imported names.
-    pub others: HashMap<string, bool>,
-    /// The trait of each trait method of the file.
-    pub methods: HashMap<string, string>,
+    /// The names of the module being checked.
+    pub names: Names,
+    /// Those of each module.
+    pub all_names: Vec<Names>,
+    pub module_by_path: HashMap<string, int>,
+    pub constants: Vec<Constant>,
+    pub module: int,
     /// What declarations there are that the compiler takes no notice of.
     pub skipped: Vec<string>,
     pub diagnostics: Vec<Diagnostic>,
@@ -361,7 +516,6 @@ class Checker {
     pub returns: Ty,
     pub loops: int,
     pub enums: Vec<EnumDef>,
-    pub enum_by_name: HashMap<string, int>,
     pub case_of: Vec<int>,
     /// The expressions of the function whose values are enums.
     pub sums: Vec<int>,
@@ -370,79 +524,452 @@ class Checker {
 impl Checker {
     // ----------------------------------------------------------- declarations
 
-    pub fn declare(File file) {
-        self.declare_enums(file);
-        for item in file.items {
-            if let Option::Some(what) = beyond(item.kind) {
-                self.skipped.push(what);
-            }
-            match item.kind {
-                ItemKind::Function(f) => self.signature(f),
-                ItemKind::Class(c) => self.other(c.name.text),
-                ItemKind::Enum(e) => self.other(e.name.text),
-                ItemKind::Trait(t) => {
-                    self.other(t.name.text);
-                    for m in t.members {
-                        if let ItemKind::Function(f) = m.kind {
-                            self.methods.insert(f.name.text, t.name.text);
-                        }
-                    }
-                },
-                ItemKind::Stmt(s) => {
-                    if is_macro(s) {
-                        // It may declare anything.
-                        self.other("*");
-                    } else {
-                        self.report(
-                            "E0800",
-                            "only declarations can appear at the top level",
-                            item.start,
-                            item.end,
-                            Option::Some(
-                                "put it in a function: `fn main() { … }` is where a program starts",
-                            ),
-                        );
-                    }
-                },
-                ItemKind::TypeAlias(t) => self.other(t.name.text),
-                ItemKind::Binding(b) => self.other(b.name.text),
-                ItemKind::Macro(m) => self.other(m.name.text),
-                ItemKind::ExternStruct(s) => self.other(s.name.text),
-                ItemKind::ExternBlock(b) => {
-                    for f in b.functions {
-                        self.other(f.name.text);
-                    }
-                },
-                ItemKind::Use(u) => {
-                    for n in u.names {
-                        self.other(
-                            match n.rename {
-                                Option::Some(r) => r.text,
-                                Option::None => n.path.leaf().text,
-                            },
-                        );
-                    }
-                    if u.glob {
-                        self.other("*");
-                    }
-                },
-                // Generated or conditional declarations: any name may be one.
-                ItemKind::Comptime(_) => self.other("*"),
-                ItemKind::ComptimeIf(_) => self.other("*"),
-                default => (),
-            }
-            if item.attrs.len() > 0 {
-                if let ItemKind::Function(f) = item.kind {
-                    self.functions[self.functions.len() - 1].refusal = Option::Some("attributes");
+    /// Declares every name of every module, then what the names mean, which
+    /// may be in other modules and further down. Gives the mistakes of each.
+    pub fn declare(Vec<Module> modules) -> Vec<Vec<Diagnostic>> {
+        let found: Vec<Vec<Diagnostic>> = [];
+        let bases: Vec<int> = [];
+        let i = 0;
+        for m in modules {
+            self.module = i;
+            self.names = Names::empty();
+            self.module_by_path.insert(m.path, i);
+            bases.push(self.enums.len());
+            self.declare_enums(m);
+            let tests = 0;
+            for item in m.tree.items {
+                self.declare_item(item, m.path, tests);
+                if let ItemKind::Test(_, _) = item.kind {
+                    tests += 1;
                 }
             }
+            if tests > 0 && i == 0 {
+                for item in m.tree.items {
+                    if let ItemKind::Function(f) = item.kind {
+                        if f.name.text == "main" {
+                            self.report(
+                                "E0119",
+                                "test files with `test(...)` cases must not define `main`",
+                                item.start,
+                                item.end,
+                                Option::Some(
+                                    "remove `fn main`; the test harness provides a virtual main",
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            self.all_names.push(self.names);
+            found.push(self.diagnostics);
+            self.diagnostics = Vec::new();
+            i += 1;
+        }
+        let own = self.all_names;
+        i = 0;
+        for m in modules {
+            self.names = own[i];
+            self.module = i;
+            self.diagnostics = found[i];
+            let paths: HashMap<string, string> = HashMap::new();
+            for x in m.imports {
+                let other = paths.get(x.name).unwrap_or(x.path);
+                if other != x.path {
+                    self.report(
+                        "E0133",
+                        "`" + x.name + "` is imported twice: as `" + other + "` and as `" + x.path +
+                        "`",
+                        x.start,
+                        x.end,
+                        Option::Some(
+                            "import one of them under another name, e.g. `use " + x.path +
+                            " as other`",
+                        ),
+                    );
+                }
+                paths.insert(x.name, x.path);
+                self.import(modules, own, x);
+            }
+            found[i] = self.diagnostics;
+            self.diagnostics = Vec::new();
+            self.all_names[i] = self.names;
+            i += 1;
+        }
+        i = 0;
+        for m in modules {
+            self.enter(i);
+            let at = bases[i];
+            for item in m.tree.items {
+                if let ItemKind::Enum(e) = item.kind {
+                    self.declare_cases(at, e);
+                    at += 1;
+                }
+            }
+            i += 1;
+        }
+        self.own_methods(modules);
+        i = 0;
+        while i < self.functions.len() {
+            self.enter(self.functions[i].module);
+            self.signature(i);
+            i += 1;
+        }
+        i = 0;
+        while i < self.constants.len() {
+            self.enter(self.constants[i].module);
+            if let Option::Some(t) = self.constants[i].decl.ty {
+                match self.type_of(t) {
+                    Option::Some(ty) => {
+                        self.constants[i].ty = ty;
+                    },
+                    Option::None => {
+                        self.constants[i].refusal = Option::Some("the type of a constant");
+                    },
+                }
+            }
+            i += 1;
+        }
+        return found;
+    }
+
+    fn enter(int module) {
+        self.module = module;
+        self.names = self.all_names[module];
+    }
+
+    /// Makes `x.name` stand for what it is in its module. `own` has the names
+    /// each module declares itself.
+    fn import(Vec<Module> modules, Vec<Names> own, Import x) {
+        let name = x.name;
+        if declares(own[self.module], name) {
+            self.report(
+                "E0133",
+                "`" + name + "` is both imported (as `" + x.path + "`) and declared in this module",
+                x.start,
+                x.end,
+                Option::Some(
+                    "rename the local `" + name +
+                    "`, or import the other one under another name, e.g. `use " + x.path +
+                    " as other`",
+                ),
+            );
+        }
+        if self.names.functions.contains(name) ||
+           self.names.enums.contains(name) ||
+           self.names.constants.contains(name) ||
+           self.names.others.contains(name) {
+            return;
+        }
+        let from = x.module;
+        let item = x.item;
+        let steps = 0;
+        while from >= 0 && steps < 20 {
+            let there = own[from];
+            if let Option::Some(i) = there.functions.get(item) {
+                self.names.functions.insert(name, i);
+                return;
+            }
+            if let Option::Some(i) = there.enums.get(item) {
+                self.names.enums.insert(name, i);
+                return;
+            }
+            if let Option::Some(i) = there.constants.get(item) {
+                self.names.constants.insert(name, i);
+                return;
+            }
+            if there.others.contains(item) {
+                if modules[from].path == "tests" && item == "assert" {
+                    self.names.macros.insert(name, item);
+                }
+                self.other(name);
+                return;
+            }
+            // It may pass on what it imports.
+            let next = -1;
+            for y in modules[from].imports {
+                if y.public && y.name == item {
+                    next = y.module;
+                    item = y.item;
+                }
+            }
+            if next < 0 && x.item == item && modules[from].path == x.path {
+                self.names.modules.insert(name, from);
+                self.other(name);
+                return;
+            }
+            if next < 0 && there.others.contains("*") {
+                self.other(name);
+                return;
+            }
+            from = next;
+            steps += 1;
+        }
+        self.other(name);
+        if x.module >= 0 && from < 0 {
+            let there = modules[x.module].path;
+            self.report(
+                "E0100",
+                "module `" + there + "` has no item `" + x.item + "`",
+                x.start,
+                x.end,
+                Option::Some(
+                    "`" + there + "` declares nothing named `" + x.item + "`; check the spelling",
+                ),
+            );
+        } else if !x.builtin && from < 0 {
+            self.report(
+                "E0900",
+                "Module not found: `use " + x.path + "`",
+                x.start,
+                x.end,
+                Option::None,
+            );
+        }
+    }
+
+    fn declare_item(Item item, string path, int tests) {
+        if let Option::Some(what) = beyond(item.kind) {
+            if self.module == 0 {
+                self.skipped.push(what);
+            }
+        }
+        for a in item.attrs {
+            if generates(a) {
+                self.other("*");
+            }
+        }
+        match item.kind {
+            ItemKind::Function(f) => {
+                let refusal: Option<string> = Option::None;
+                if item.attrs.len() > 0 {
+                    refusal = Option::Some("attributes");
+                }
+                if let Option::Some(at) = self.names.functions.get(f.name.text) {
+                    self.functions[at].refusal = Option::Some("an overloaded function");
+                    refusal = Option::Some("an overloaded function");
+                }
+                self.names.functions.insert(f.name.text, self.functions.len());
+                self
+                    .functions
+                    .push(
+                        new Signature(
+                            if path == "" {
+                                f.name.text
+                            } else {
+                                path + "::" + f.name.text
+                            },
+                            self.module,
+                            Option::None,
+                            Vec::new(),
+                            Ty::Unknown,
+                            refusal,
+                            f,
+                        ),
+                    );
+            },
+            ItemKind::Test(name, body) => {
+                let refusal: Option<string> = Option::None;
+                if item.attrs.len() > 0 {
+                    refusal = Option::Some("attributes");
+                }
+                if self.module > 0 {
+                    refusal = Option::Some("a test of another module");
+                }
+                let title = match name.kind {
+                    ExprKind::Str(s) => s,
+                    default => {
+                        refusal = Option::Some("the name of a test");
+                        ""
+                    },
+                };
+                self
+                    .functions
+                    .push(
+                        new Signature(
+                            "__zs_test_" + tests.show(),
+                            self.module,
+                            Option::Some(title),
+                            Vec::new(),
+                            Ty::Result(Ty::Unit, Ty::String),
+                            refusal,
+                            of_test(name, body),
+                        ),
+                    );
+            },
+            ItemKind::Binding(b) => {
+                if self.names.constants.contains(b.name.text) {
+                    self.report(
+                        "E0109",
+                        "Duplicate constant `" + b.name.text + "`",
+                        item.start,
+                        item.end,
+                        Option::Some(
+                            "a constant named `" + b.name.text + "` was already declared in this module; remove or rename this declaration",
+                        ),
+                    );
+                }
+                self.names.constants.insert(b.name.text, self.constants.len());
+                self
+                    .constants
+                    .push(
+                        new Constant(
+                            b.name.text,
+                            self.module,
+                            Ty::Unknown,
+                            Option::None,
+                            if item.attrs.len() > 0 {
+                                Option::Some("attributes")
+                            } else {
+                                Option::None
+                            },
+                            b,
+                        ),
+                    );
+            },
+            ItemKind::Class(c) => {
+                self.other(c.name.text);
+            },
+            ItemKind::Trait(t) => {
+                self.other(t.name.text);
+                for m in t.members {
+                    if let ItemKind::Function(f) = m.kind {
+                        self.names.methods.insert(f.name.text, t.name.text);
+                    }
+                }
+            },
+            ItemKind::Stmt(s) => {
+                if is_macro(s) {
+                    // It may declare anything.
+                    self.other("*");
+                } else {
+                    self.report(
+                        "E0800",
+                        "only declarations can appear at the top level",
+                        item.start,
+                        item.end,
+                        Option::Some(
+                            "put it in a function: `fn main() { … }` is where a program starts",
+                        ),
+                    );
+                }
+            },
+            ItemKind::TypeAlias(t) => {
+                self.other(t.name.text);
+            },
+            ItemKind::Macro(m) => {
+                self.other(m.name.text);
+            },
+            ItemKind::ExternStruct(s) => {
+                self.other(s.name.text);
+            },
+            ItemKind::ExternBlock(b) => {
+                for f in b.functions {
+                    self.other(f.name.text);
+                }
+            },
+            ItemKind::Use(u) => {
+                if u.glob {
+                    self.other("*");
+                    let path: Vec<string> = [];
+                    for p in u.prefix {
+                        path.push(p.text);
+                    }
+                    self.report(
+                        "E0124",
+                        "wildcard import `use " + path.join("::") + "::*` is not allowed",
+                        item.start,
+                        item.end,
+                        Option::Some(
+                            "list names explicitly, e.g. `use " + path.join("::") +
+                            "::{name1, name2}`; prelude is auto-imported",
+                        ),
+                    );
+                }
+            },
+            // Generated or conditional declarations: any name may be one.
+            ItemKind::Comptime(_) => {
+                self.other("*");
+            },
+            ItemKind::ComptimeIf(_) => {
+                self.other("*");
+            },
+            default => {},
+        }
+    }
+
+    /// Checks the constants, each after the ones it is made of, and finds
+    /// their values.
+    pub fn declare_values(Vec<Module> modules, Vec<Vec<Diagnostic>> found) {
+        let changed: HashMap<string, bool> = HashMap::new();
+        for x in self.constants {
+            if let BindingKind::StaticLet = x.decl.kind {
+                changed = written(modules);
+                break;
+            }
+        }
+        let wait: Vec<int> = [];
+        let i = 0;
+        for x in self.constants {
+            wait.push(i);
+            i += 1;
+        }
+        let before = wait.len() + 1;
+        while wait.len() < before {
+            before = wait.len();
+            let next: Vec<int> = [];
+            for at in wait {
+                let x = self.constants[at];
+                self.enter(x.module);
+                self.begin(x.refusal, Ty::Unknown);
+                let ty = self.expr(x.decl.init, x.ty);
+                if x.decl.ty.is_some() {
+                    self.coerce(
+                        x.ty,
+                        ty,
+                        x.decl.init,
+                        x.decl.init.start,
+                        x.decl.init.end,
+                        "const binding",
+                    );
+                    ty = x.ty;
+                }
+                if self.refusal == Option::Some(NOT_YET) {
+                    next.push(at);
+                } else {
+                    if self.refusal.is_none() {
+                        for d in self.diagnostics {
+                            found[x.module].push(d);
+                        }
+                        self.constants[at].value = value(
+                            x.decl.init,
+                            self.known,
+                            self.local_of,
+                            self.node_types,
+                        );
+                        if self.constants[at].value.is_none() {
+                            self.refusal = Option::Some("a constant that is computed");
+                        }
+                    }
+                    if changed.contains(x.name) {
+                        if let BindingKind::StaticLet = x.decl.kind {
+                            self.refusal = Option::Some("a static that changes");
+                        }
+                    }
+                    self.constants[at].ty = self.types.resolve(ty);
+                    self.constants[at].refusal = self.refusal;
+                }
+                self.diagnostics = Vec::new();
+            }
+            wait = next;
+        }
+        for at in wait {
+            self.constants[at].refusal = Option::Some("a constant of itself");
         }
     }
 
     /// The names first: a payload may be an enum declared below.
-    fn declare_enums(File file) {
-        let decls: Vec<Enum> = [];
-        for item in file.items {
+    fn declare_enums(Module m) {
+        for item in m.tree.items {
             if let ItemKind::Enum(e) = item.kind {
                 let refusal: Option<string> = Option::None;
                 if e.type_params.len() > 0 {
@@ -456,31 +983,53 @@ impl Checker {
                         refusal = Option::Some("attributes");
                     }
                 }
-                self.enum_by_name.insert(e.name.text, self.enums.len());
-                self.enums.push(new EnumDef(e.name.text, Vec::new(), Option::None, refusal));
-                decls.push(e);
+                self.names.enums.insert(e.name.text, self.enums.len());
+                self
+                    .enums
+                    .push(
+                        new EnumDef(
+                            if m.path == "" {
+                                e.name.text
+                            } else {
+                                m.path + "::" + e.name.text
+                            },
+                            Vec::new(),
+                            Option::None,
+                            refusal,
+                        ),
+                    );
             }
         }
-        let i = 0;
-        for e in decls {
-            self.declare_cases(i, e);
-            i += 1;
-        }
-        // Where the cases are plain, a `drop` still needs the object.
-        for item in file.items {
-            if let ItemKind::Impl(x) = item.kind {
-                for m in x.members {
-                    if let ItemKind::Function(f) = m.kind {
-                        if f.name.text == "drop" {
-                            if let TypeKind::Named(path, _) = x.target.kind {
-                                if let Option::Some(i) = self.enum_by_name.get(path.text()) {
-                                    self.enums[i].refusal = Option::Some("an enum with a drop");
+    }
+
+    /// Refuses the enums with a `drop`, which needs the object even where the
+    /// cases are plain, or with a `==` of their own. By name alone: the `impl`
+    /// may stand in another module than the enum.
+    fn own_methods(Vec<Module> modules) {
+        let own: HashMap<string, string> = HashMap::new();
+        for m in modules {
+            for item in m.tree.items {
+                if let ItemKind::Impl(x) = item.kind {
+                    if let TypeKind::Named(path, _) = x.target.kind {
+                        for f in x.members {
+                            if let ItemKind::Function(f) = f.kind {
+                                let name = f.name.text;
+                                if name == "drop" || name == "eq" || name == "ne" {
+                                    own.insert(path.segments[path.segments.len() - 1].text, name);
                                 }
                             }
                         }
                     }
                 }
             }
+        }
+        let i = 0;
+        while i < self.enums.len() {
+            let parts = self.enums[i].name.split("::");
+            if let Option::Some(name) = own.get(parts[parts.len() - 1]) {
+                self.enums[i].refusal = Option::Some("an enum with its own `" + name + "`");
+            }
+            i += 1;
         }
     }
 
@@ -497,7 +1046,7 @@ impl Checker {
             );
             return true;
         }
-        if self.enum_by_name.contains(name) {
+        if self.names.enums.contains(name) {
             self.report(
                 "E0200",
                 "Duplicate enum `" + name + "`",
@@ -616,11 +1165,15 @@ impl Checker {
     }
 
     fn other(string name) {
-        self.others.insert(name, true);
+        self.names.others.insert(name, true);
     }
 
-    fn signature(Function f) {
-        let refusal: Option<string> = Option::None;
+    fn signature(int at) {
+        let f = self.functions[at].decl;
+        if self.functions[at].test.is_some() {
+            return;
+        }
+        let refusal = self.functions[at].refusal;
         if f.is_gen {
             refusal = Option::Some("a generator");
         }
@@ -662,12 +1215,9 @@ impl Checker {
                 refusal = Option::Some("a main that can fail");
             }
         }
-        if let Option::Some(at) = self.by_name.get(f.name.text) {
-            self.functions[at].refusal = Option::Some("an overloaded function");
-            refusal = Option::Some("an overloaded function");
-        }
-        self.by_name.insert(f.name.text, self.functions.len());
-        self.functions.push(new Signature(f.name.text, params, returns, refusal, f));
+        self.functions[at].params = params;
+        self.functions[at].returns = returns;
+        self.functions[at].refusal = refusal;
     }
 
     /// None for a type the compiler has no form for.
@@ -689,8 +1239,58 @@ impl Checker {
             } else {
                 Option::None
             },
-            TypeKind::Named(path, args) => self.named_type(path.text(), args),
+            TypeKind::Named(path, args) => if path.segments.len() == 1 {
+                self.named_type(path.text(), args)
+            } else if args.len() > 0 {
+                Option::None
+            } else {
+                self.enum_at(path, path.segments.len())?;
+                self.whole_enum(self.enum_at(path, path.segments.len()).unwrap_or(0))
+            },
             default => Option::None,
+        };
+    }
+
+    fn whole_enum(int i) -> Option<Ty> {
+        if self.enums[i].refusal.is_some() {
+            return Option::None;
+        }
+        return Option::Some(Ty::Enum(i, self.enums[i].name));
+    }
+
+    /// The module the first `n` names of a path name.
+    fn module_at(Path path, int n) -> Option<Names> {
+        let whole = "";
+        let i = 0;
+        while i < n {
+            let part = path.segments[i].text;
+            if i == 0 {
+                if let Option::Some(m) = self.names.modules.get(part) {
+                    if n == 1 {
+                        return Option::Some(self.all_names[m]);
+                    }
+                }
+            } else {
+                whole = whole + "::";
+            }
+            whole = whole + part;
+            i += 1;
+        }
+        return match self.module_by_path.get(whole) {
+            Option::Some(m) => Option::Some(self.all_names[m]),
+            Option::None => Option::None,
+        };
+    }
+
+    /// The enum the first `n` names of a path name.
+    fn enum_at(Path path, int n) -> Option<int> {
+        let name = path.segments[n - 1].text;
+        if n == 1 {
+            return self.names.enums.get(name);
+        }
+        return match self.module_at(path, n - 1) {
+            Option::Some(there) => there.enums.get(name),
+            Option::None => Option::None,
         };
     }
 
@@ -699,15 +1299,12 @@ impl Checker {
             if name == "string" {
                 return Option::Some(Ty::String);
             }
-            if let Option::Some(i) = self.enum_by_name.get(name) {
-                if self.enums[i].refusal.is_some() {
-                    return Option::None;
-                }
-                return Option::Some(Ty::Enum(i, name));
+            if let Option::Some(i) = self.names.enums.get(name) {
+                return self.whole_enum(i);
             }
             return scalar(name);
         }
-        if self.others.contains(name) || self.enum_by_name.contains(name) {
+        if self.names.others.contains(name) || self.names.enums.contains(name) {
             return Option::None;
         }
         let parts: Vec<Ty> = [];
@@ -723,16 +1320,21 @@ impl Checker {
         return Option::None;
     }
 
-    pub fn function(int at) {
-        let sig = self.functions[at];
+    fn begin(Option<string> refusal, Ty returns) {
         self.locals = Vec::new();
         self.scope = Vec::new();
         self.known = HashMap::new();
         self.open = Vec::new();
-        self.refusal = sig.refusal;
-        self.returns = sig.returns;
+        self.refusal = refusal;
+        self.returns = returns;
         self.loops = 0;
         self.sums = Vec::new();
+    }
+
+    pub fn function(int at) {
+        let sig = self.functions[at];
+        self.enter(sig.module);
+        self.begin(sig.refusal, sig.returns);
         if sig.refusal.is_some() {
             return;
         }
@@ -748,7 +1350,7 @@ impl Checker {
         if let Option::Some(body) = sig.decl.body {
             self.block(body, Ty::Unknown);
             if !self.leaves(body) {
-                self.falls_off(sig.name, body);
+                self.falls_off(sig.decl.name.text, body);
             }
         } else {
             self.refuse("a function without a body");
@@ -824,6 +1426,7 @@ impl Checker {
                 Option::None => false,
             },
             ExprKind::Block(b) => self.leaves(b),
+            ExprKind::Raise(_) => true,
             ExprKind::Match(_, arms) => {
                 let all = arms.len() > 0;
                 for a in arms {
@@ -1205,8 +1808,8 @@ impl Checker {
             ExprKind::Try(x) => self.try_(x),
             ExprKind::Range(_, _, _) => self.refuse("a range as a value"),
             ExprKind::Panic(_) => self.refuse("panic"),
-            ExprKind::Raise(_) => self.refuse("raise"),
-            ExprKind::MacroCall(_, _) => self.refuse("a macro"),
+            ExprKind::Raise(x) => self.raise_(x),
+            ExprKind::MacroCall(name, args) => self.macro_(e, name.text, args),
             default => self.refuse("another expression"),
         };
         self.node_types[e.id] = ty;
@@ -1214,6 +1817,45 @@ impl Checker {
             self.sums.push(e.id);
         }
         return ty;
+    }
+
+    /// `raise e` is `return Err(e)`.
+    fn raise_(Expr x) -> Ty {
+        let failure = match self.types.resolve(self.returns) {
+            Ty::Result(_, f) => f,
+            default => {
+                return self.refuse("a raise");
+            },
+        };
+        let found = self.expr(x, failure);
+        self.coerce(failure, found, x, x.start, x.end, "raise");
+        return Ty::Never;
+    }
+
+    /// `assert!(cond)` and `assert!(cond, message)` of `tests`:
+    /// `if true != cond { raise message; }`.
+    fn macro_(Expr e, string name, Vec<Arg> args) -> Ty {
+        if !self.names.macros.contains(name) || args.len() == 0 || args.len() > 2 {
+            return self.refuse("a macro");
+        }
+        for a in args {
+            if a.name.is_some() || a.spread {
+                return self.refuse("a named argument");
+            }
+        }
+        let cond = args[0].value;
+        let found = self.expr(cond, Ty::Unknown);
+        self.expect(Ty::Bool, found, e.start, e.end, "comparison operands");
+        if args.len() == 2 {
+            self.raise_(args[1].value);
+        } else if !same(self.types.resolve(self.good()), self.types.resolve(self.returns)) {
+            if !self.types.unify(self.returns, Ty::Result(self.good(), Ty::String)) {
+                self.refuse("an assert where errors are no strings");
+            }
+        } else {
+            self.refuse("a raise");
+        }
+        return Ty::Unit;
     }
 
     fn int(Expr e, int n, Ty want) -> Ty {
@@ -1308,8 +1950,11 @@ impl Checker {
             self.local_of[e.id] = l;
             return self.locals[l].ty;
         }
-        if self.by_name.contains(name) {
+        if self.names.functions.contains(name) {
             return self.refuse("a function as a value");
+        }
+        if let Option::Some(i) = self.names.constants.get(name) {
+            return self.constant(e, i);
         }
         if let Option::Some(c) = self.bare_case(name) {
             return self.construct(e, c[0], c[1], Vec::new(), Ty::Unknown);
@@ -1326,9 +1971,24 @@ impl Checker {
         );
     }
 
+    fn constant(Expr e, int i) -> Ty {
+        let x = self.constants[i];
+        if x.refusal.is_none() && x.value.is_none() {
+            return self.refuse(NOT_YET);
+        }
+        if let Option::Some(why) = x.refusal {
+            return self.refuse(why);
+        }
+        self.local_of[e.id] = global(i);
+        if let Option::Some(v) = x.value {
+            self.known.insert(global(i), v);
+        }
+        return x.ty;
+    }
+
     /// Whether `name` may be declared where this checker does not look.
     fn foreign(string name) -> bool {
-        if self.others.contains(name) || self.others.contains("*") {
+        if self.names.others.contains(name) || self.names.others.contains("*") {
             return true;
         }
         for x in PRELUDE {
@@ -1569,12 +2229,28 @@ impl Checker {
         return place;
     }
 
+    fn fixed(string name, Expr x) -> Ty {
+        return self.report(
+            "E0107",
+            "Cannot assign to constant `" + name + "`",
+            x.start,
+            x.end,
+            Option::Some("constants are immutable after their initializer"),
+        );
+    }
+
     /// The type of what is assigned to.
     fn place(Expr target) -> Ty {
         let x = peel(target);
         if let ExprKind::Name(name) = x.kind {
             let l = self.lookup(name);
             if l < 0 {
+                if let Option::Some(c) = self.names.constants.get(name) {
+                    if let BindingKind::StaticLet = self.constants[c].decl.kind {
+                        return self.refuse("a static that changes");
+                    }
+                    return self.fixed(name, x);
+                }
                 if self.foreign(name) {
                     return self.refuse("a name from elsewhere");
                 }
@@ -1587,13 +2263,7 @@ impl Checker {
                 );
             }
             if self.locals[l].kind == LocalKind::Const {
-                return self.report(
-                    "E0107",
-                    "Cannot assign to constant `" + name + "`",
-                    x.start,
-                    x.end,
-                    Option::Some("constants are immutable after their initializer"),
-                );
+                return self.fixed(name, x);
             }
             self.local_of[x.id] = l;
             let ty = self.locals[l].ty;
@@ -1617,6 +2287,12 @@ impl Checker {
         let name = match peel(callee).kind {
             ExprKind::Name(n) => n,
             ExprKind::Path(p) => {
+                let n = p.segments.len();
+                if let Option::Some(there) = self.module_at(p, n - 1) {
+                    if let Option::Some(at) = there.functions.get(p.segments[n - 1].text) {
+                        return self.called(e, p.text(), at, args);
+                    }
+                }
                 return self.make(e, p, args, want);
             },
             ExprKind::Field(x, method) => {
@@ -1626,10 +2302,10 @@ impl Checker {
                 return self.refuse("a call of a value");
             },
         };
-        if self.lookup(name) >= 0 {
+        if self.lookup(name) >= 0 || self.names.constants.contains(name) {
             return self.refuse("a call of a value");
         }
-        let at = match self.by_name.get(name) {
+        let at = match self.names.functions.get(name) {
             Option::Some(i) => i,
             Option::None => {
                 if let Option::Some(c) = self.bare_case(name) {
@@ -1638,7 +2314,7 @@ impl Checker {
                 if self.foreign(name) {
                     return self.refuse("a name from elsewhere");
                 }
-                if let Option::Some(t) = self.methods.get(name) {
+                if let Option::Some(t) = self.names.methods.get(name) {
                     return self.report(
                         "E0153",
                         "`" + name + "` is a method of trait `" + t + "`, not a function",
@@ -1659,6 +2335,11 @@ impl Checker {
                 );
             },
         };
+        return self.called(e, name, at, args);
+    }
+
+    /// A call of function `at`.
+    fn called(Expr e, string name, int at, Vec<Arg> args) -> Ty {
         let sig = self.functions[at];
         if sig.refusal.is_some() {
             return self.refuse("a call of a function that is refused");
@@ -1710,7 +2391,7 @@ impl Checker {
             Ty::String => true,
             default => false,
         };
-        if args.len() > 0 || self.methods.contains(name) || !plain {
+        if args.len() > 0 || self.names.methods.contains(name) || !plain {
             return self.refuse("a call of a method");
         }
         if name == "show" {
@@ -1736,6 +2417,17 @@ impl Checker {
             }
         }
         let from = self.types.resolve(self.expr(x, Ty::Unknown));
+        if same(to, Ty::String) && !same(from, Ty::Unknown) {
+            return self.report(
+                "E0102",
+                "cannot cast `" + ty_text(from) + "` to `string`: `string` is not a cast target (`int`, `float`, `byte`, `bool` or a byte array `[byte; N]`)",
+                t.start,
+                t.end,
+                Option::Some(
+                    "`x.show()` makes a string of a value (`format(\"%v\", x)` inside a template)",
+                ),
+            );
+        }
         let known = match from {
             Ty::Int => !same(to, Ty::Unit),
             Ty::Unknown => true,
@@ -1802,17 +2494,18 @@ impl Checker {
 
     /// The type and tag of the case `path` names, its type arguments open.
     fn case_at(Path path) -> Option<(Ty, int)> {
-        if path.segments.len() != 2 {
+        let n = path.segments.len();
+        if n < 2 {
             return Option::None;
         }
         let name = path.segments[0].text;
-        let ty = match self.enum_by_name.get(name) {
+        let ty = match self.enum_at(path, n - 1) {
             Option::Some(i) => if self.enums[i].refusal.is_some() {
                 Ty::Unknown
             } else {
-                Ty::Enum(i, name)
+                Ty::Enum(i, self.enums[i].name)
             },
-            Option::None => if self.others.contains(name) {
+            Option::None => if n > 2 || self.names.others.contains(name) {
                 Ty::Unknown
             } else if name == "Option" {
                 Ty::Option(self.types.fresh())
@@ -1822,15 +2515,15 @@ impl Checker {
                 Ty::Unknown
             },
         };
-        return self.tagged(ty, path.segments[1].text);
+        return self.tagged(ty, path.segments[n - 1].text);
     }
 
     /// A case by its name alone: `Some`, or one that a single enum of the
     /// file has.
     fn bare_case(string name) -> Option<(Ty, int)> {
         let found: Option<(Ty, int)> = Option::None;
-        let i = 0;
-        for e in self.enums {
+        for i in self.names.enums.values() {
+            let e = self.enums[i];
             for c in e.cases {
                 if c.name == name {
                     if found.is_some() || e.refusal.is_some() {
@@ -1839,9 +2532,8 @@ impl Checker {
                     found = self.tagged(Ty::Enum(i, e.name), name);
                 }
             }
-            i += 1;
         }
-        if found.is_some() || self.others.contains(name) {
+        if found.is_some() || self.names.others.contains(name) {
             return found;
         }
         if name == "Some" || name == "None" {
@@ -2038,7 +2730,9 @@ impl Checker {
                     }
                 }
                 let l = self.lookup(name);
-                if l >= 0 && self.locals[l].kind == LocalKind::Const || self.others.contains(name) {
+                if l >= 0 && self.locals[l].kind == LocalKind::Const ||
+                   self.names.others.contains(name) ||
+                   self.names.constants.contains(name) {
                     self.refuse("a constant in a pattern");
                 }
                 self.bind(p.id, name, of, LocalKind::Pattern);
@@ -2082,13 +2776,19 @@ impl Checker {
     /// Whether the path names an enum whose cases are all known.
     fn knows_enum(Path path) -> bool {
         let name = path.segments[0].text;
-        if path.segments.len() != 2 {
+        if path.segments.len() < 2 {
             return false;
         }
-        if let Option::Some(i) = self.enum_by_name.get(name) {
+        if path.segments.len() > 2 {
+            return match self.enum_at(path, path.segments.len() - 1) {
+                Option::Some(i) => self.enums[i].refusal.is_none(),
+                Option::None => false,
+            };
+        }
+        if let Option::Some(i) = self.names.enums.get(name) {
             return self.enums[i].refusal.is_none();
         }
-        return !self.others.contains(name) && (name == "Option" || name == "Result");
+        return !self.names.others.contains(name) && (name == "Option" || name == "Result");
     }
 
     fn is_upper(string name) -> bool {

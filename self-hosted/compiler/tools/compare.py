@@ -40,22 +40,28 @@ def quiet(cmd, **kw):
 
 def same_form(text):
     """The text without what only later passes read, or no pass does: whether a
-    number is an `int` or a `byte` before it is one word (a `byte` may be written as
-    a string), how a loop without
-    a name calls it, which words an enum is, types left open in functions that never return, which
-    case an enum's type was narrowed to, in what order the locals were numbered,
-    and whether the last statement of a `()` block is its value."""
-    text = re.sub(r"enum (\w+) \{(?:[^{}]|\{[^{}]*\})*\}", r"\1", text)
-    text = re.sub(r" \[(pair|niche)[ \w]+\]", "", text)
+    number is an `int` or a `byte` before it is one word (a `byte` may be written
+    as a string), how a loop without a name calls it, which words an enum is,
+    types left open in functions that never return, which case an enum's type was
+    narrowed to, whether a statement ends, the module a case is written with, in
+    what order the locals were numbered, whether the last statement of a `()`
+    block is its value, and the `return Ok(())` at the end of a body."""
+    text = re.sub(r"enum ([\w:]+) \{(?:[^{}]|\{[^{}]*\})*\}", r"\1", text)
+    text = re.sub(r" \[(pair|niche)[ :\w]+\]", "", text)
     text = re.sub(r"::v\d+\b", "", text).replace(" result-mode", "")
     text = text.replace("lit () : unit", "make tuple : unit")
+    text = re.sub(r"\A(.*\n  block) : \w+$", r"\1 : unit", text, flags=re.M)
+    text = re.sub(r" : never$", " : unit", text, flags=re.M)
+    text = re.sub(r"\b(?:\w+::)+(\w+::\w+#)", r"\1", text)
     order = {}
     text = re.sub(r"%(\d+)", lambda m: f"%{order.setdefault(m[1], len(order))}", text)
     text = re.sub(r" \{nonneg\}", "", text)
     text = re.sub(r'\blit "(.+)" : byte$', lambda m: f"lit {byte(m[1])}", text, flags=re.M)
     text = re.sub(r"\blit (\d+) : (int|byte)$", r"lit \1", text, flags=re.M)
+    text = re.sub(r"\bassign : byte$", "assign : int", text, flags=re.M)
     text = re.sub(r"\bfor (item|_)%", "for %", text)
-    return untailed(re.sub(r" : t\d+$", " : unit", text, flags=re.M).rstrip())
+    text = untailed(re.sub(r" : t\d+$", " : unit", text, flags=re.M).rstrip())
+    return re.sub(r"\n    return : unit\n      make Result::Ok#0 : Result<unit, \w+>\n        make tuple : unit\Z", "", text)
 
 
 def byte(literal):
@@ -90,8 +96,8 @@ def functions(text):
     """The HIR of each function, by name."""
     out, starts = {}, [m for m in HEAD.finditer(text)] 
     for m, end in zip(starts, [m.start() for m in starts[1:]] + [len(text)]):
-        if name := re.match(r"Function ([\w:]+)\(", m.group()):
-            out.setdefault(name.group(1), same_form(text[m.start():end]))
+        if name := re.match(r"Function ([\w:]+)\(|Test (test .*)\(\)", m.group()):
+            out.setdefault(name[1] or name[2], same_form(text[m.start():end]))
     return out
 
 
@@ -133,14 +139,18 @@ def main():
         (tmp / "rust").mkdir()
         (tmp / "coil").mkdir()
 
+        # Both runs below are of the compiler as it is now.
+        if subprocess.run([RELEASE / "coil", "compile", "-A", "--root", "src", "--root", "../syntax/src", "--root", "../mir/src", "--root", stdlib,
+                           "tools/compile.coil", "-o", tmp / "compile.ccoil"], cwd=PACKAGE).returncode:
+            sys.exit("no compiler")
+
         def compile_all(rust):
             listing = tmp / "list"
             listing.write_text("".join(f"{f}\n" for f in files))
-            done = subprocess.run([RELEASE / "coil", "-A", "--root", "src", "--root", "../syntax/src", "--root", "../mir/src", "--root", stdlib,
-                                   "tools/compile.coil", "--", tmp / "coil", rust, listing], cwd=PACKAGE)
+            done = subprocess.run([RELEASE / "coil", "run", "-A", tmp / "compile.ccoil", "--", "--root", stdlib, "--root", REPO / "examples/src", tmp / "coil", rust, listing], cwd=PACKAGE)
             if done.returncode:
                 last = tmp / "coil/last"
-                sys.exit(f"stopped at {last.read_text()}" if last.exists() else "no compiler")
+                sys.exit(f"stopped at {last.read_text()}" if last.exists() else "not started")
 
         # The Rust compiler is the slow one: give it only the files where
         # there is something to compare.
@@ -182,7 +192,7 @@ def main():
                 elif want[name] == text:
                     out.append(("same HIR", None))
                 else:
-                    out.append(("other HIR", differ(want[name], text)))
+                    out.append(("other HIR", f"{name}: {differ(want[name], text)}"))
             section = tmp / f"coil/{i}.cnmir"
             if args.no_run or not section.exists():
                 return i, out

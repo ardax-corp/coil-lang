@@ -1,16 +1,33 @@
-// What the compiler makes of a file: dump FILE prints the HIR and MIR of each
-// function it takes and why it refuses the others.
-use compiler::compile::compile;
+// What the compiler makes of a file: dump [--root DIR]... FILE prints the HIR
+// and MIR of each function it takes and why it refuses the others.
+use compiler::compile::compile_with;
 use env::args;
 use io::file::read_text;
 use io::sync::print;
-use syntax::diagnostic::render;
 
 fn main() {
     let argv = args().unwrap_or(Vec::new());
     let file = argv[argv.len() - 1];
     let source = read_text(file)?;
-    let program = compile(source, 0);
-    print(render(program.diagnostics, source, file, 0))?;
+    let roots: Vec<string> = [];
+    let i = 0;
+    while i + 1 < argv.len() {
+        if argv[i] == "--root" {
+            roots.push(argv[i + 1]);
+        }
+        i += 1;
+    }
+    let program = compile_with(source, fn (string path) use (roots) => find(roots, path));
+    print(program.errors(file))?;
     print(program.report())?;
+}
+
+/// The text of the first file of that path under `roots`.
+fn find(Vec<string> roots, string path) -> Option<string> {
+    for r in roots {
+        if let Result::Ok(text) = read_text(r + "/" + path + ".coil") {
+            return Option::Some(text);
+        }
+    }
+    return Option::None;
 }

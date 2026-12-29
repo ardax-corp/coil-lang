@@ -1,0 +1,204 @@
+// Reads of a local before the program gives it a value: `let s: string;` has
+// none. Numbers and bools start as zero and `false`.
+use compiler::hir::Body;
+use compiler::hir::Kind;
+use compiler::types::Ty;
+use syntax::diagnostic::Diagnostic;
+
+/// The mistakes in `body`, one for each local.
+fn unassigned(Body body) -> Vec<Diagnostic> {
+    let any = false;
+    for node in body.exprs {
+        if let Kind::Let(l, init) = node.kind {
+            any = any || init.is_none() && !is_scalar(body.locals[l].ty);
+        }
+    }
+    if !any {
+        return Vec::new();
+    }
+    let bare: Vec<bool> = [];
+    for _ in body.locals {
+        bare.push(false);
+    }
+    let w = new Walk(body, bare, Vec::new(), Vec::new());
+    w.expr(body.root);
+    return w.found;
+}
+
+fn is_scalar(Ty t) -> bool {
+    return match t {
+        Ty::Int => true,
+        Ty::Float => true,
+        Ty::Bool => true,
+        Ty::Byte => true,
+        Ty::Unit => true,
+        default => false,
+    };
+}
+
+class Walk {
+    pub body: Body,
+    /// The locals that have no value on some way here. None where no way
+    /// leads.
+    pub bare: Vec<bool>,
+    /// What is bare at the breaks of each loop around.
+    pub exits: Vec<Vec<bool>>,
+    pub found: Vec<Diagnostic>,
+}
+
+impl Walk {
+    pub fn expr(int at) {
+        let node = self.body.exprs[at];
+        match node.kind {
+            Kind::Local(l) => {
+                if self.bare[l] {
+                    self.bare[l] = false;
+                    let d = Diagnostic::error(
+                        "E0132",
+                        "`" + self.body.locals[l].name + "` may be read before it is assigned",
+                        node.start,
+                        node.end,
+                    );
+                    d.help = Option::Some(
+                        "assign it on every path before this read, or give the `let` a value",
+                    );
+                    self.found.push(d);
+                }
+            },
+            Kind::Let(l, init) => match init {
+                Option::Some(x) => {
+                    self.expr(x);
+                    self.bare[l] = false;
+                },
+                Option::None => {
+                    self.bare[l] = !is_scalar(self.body.locals[l].ty);
+                },
+            },
+            Kind::Assign(place, value, _) => {
+                self.expr(value);
+                if let Kind::Local(l) = self.body.exprs[place].kind {
+                    self.bare[l] = false;
+                } else {
+                    self.expr(place);
+                }
+            },
+            Kind::Bin(_, a, b) => {
+                self.expr(a);
+                self.expr(b);
+            },
+            Kind::And(a, b) => self.maybe(a, b),
+            Kind::Or(a, b) => self.maybe(a, b),
+            Kind::Un(_, x) => self.expr(x),
+            Kind::Cast(x) => self.expr(x),
+            Kind::Len(x) => self.expr(x),
+            Kind::Show(x) => self.expr(x),
+            Kind::Range(a, b, _) => {
+                self.expr(a);
+                self.expr(b);
+            },
+            Kind::Call(_, _, args) => self.all(args),
+            Kind::Make(_, args) => self.all(args),
+            Kind::Block(stmts, tail) => {
+                self.all(stmts);
+                if let Option::Some(x) = tail {
+                    self.expr(x);
+                }
+            },
+            Kind::If(cond, then, other) => {
+                self.expr(cond);
+                let before = self.bare;
+                self.expr(then);
+                let after = self.bare;
+                self.bare = before;
+                if let Option::Some(x) = other {
+                    if self.body.exprs[cond].kind == Kind::Bool(true) {
+                        // `while true` leaves by its breaks alone.
+                        self.gone();
+                    } else {
+                        self.expr(x);
+                    }
+                }
+                self.join(after);
+            },
+            Kind::Loop(x) => {
+                self.exits.push(self.none());
+                self.expr(x);
+                self.bare = self.exits[self.exits.len() - 1];
+                self.exits.pop();
+            },
+            Kind::ForIn(_, range, x) => {
+                self.expr(range);
+                let before = self.bare;
+                self.exits.push(self.none());
+                self.expr(x);
+                self.exits.pop();
+                self.bare = before;
+            },
+            Kind::Break => {
+                let top = self.exits.len() - 1;
+                let i = 0;
+                while i < self.bare.len() {
+                    self.exits[top][i] = self.exits[top][i] || self.bare[i];
+                    i += 1;
+                }
+                self.gone();
+            },
+            Kind::Continue => self.gone(),
+            Kind::Return(value) => {
+                if let Option::Some(x) = value {
+                    self.expr(x);
+                }
+                self.gone();
+            },
+            Kind::Match(of, arms) => {
+                self.expr(of);
+                let before = self.bare;
+                let after = self.none();
+                for a in arms {
+                    self.bare = before;
+                    self.expr(a.body);
+                    self.join(after);
+                    after = self.bare;
+                }
+                self.bare = after;
+            },
+            default => {},
+        }
+    }
+
+    fn all(Vec<int> xs) {
+        for x in xs {
+            self.expr(x);
+        }
+    }
+
+    /// `b` may not be reached.
+    fn maybe(int a, int b) {
+        self.expr(a);
+        let before = self.bare;
+        self.expr(b);
+        self.bare = before;
+    }
+
+    /// Another way leads here too.
+    fn join(Vec<bool> other) {
+        let i = 0;
+        while i < other.len() {
+            self.bare[i] = self.bare[i] || other[i];
+            i += 1;
+        }
+    }
+
+    /// No way leads here.
+    fn gone() {
+        self.bare = self.none();
+    }
+
+    fn none() -> Vec<bool> {
+        let out: Vec<bool> = [];
+        for _ in self.bare {
+            out.push(false);
+        }
+        return out;
+    }
+}

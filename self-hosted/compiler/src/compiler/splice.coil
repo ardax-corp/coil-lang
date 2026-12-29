@@ -3,12 +3,20 @@
 use collections::map::HashMap;
 use compiler::compile::Program;
 use compiler::lower::RUNTIME;
+use compiler::ssa::Ssa;
+use compiler::tidy::numbered;
+use compiler::tidy::settled;
 use mir::func::Body;
 use mir::func::Func;
+use mir::func::Layout;
 use mir::func::Loc;
 use mir::func::Section;
+use mir::inst::BinOp;
+use mir::inst::CastKind;
+use mir::inst::CmpOp;
 use mir::inst::Inst;
 use mir::inst::Op;
+use mir::inst::Term;
 use mir::inst::Ty;
 use mir::inst::word_class;
 use mir::verify::verify;
@@ -120,6 +128,17 @@ fn splice(Program program, Section section, int strings) -> Spliced {
                     section.bodies[own[n]].func = func;
                 }
                 names.push(f.name);
+                // Where callers take the case in a word of its own.
+                let other = place.get(f.name + "$words").unwrap_or(-1);
+                if other >= 0 && other != own[n] {
+                    if let Option::Some(twin) = in_words(
+                        section.bodies[other].func,
+                        func,
+                        labels[n],
+                    ) {
+                        section.bodies[other].func = twin;
+                    }
+                }
             }
         }
         n += 1;
@@ -150,6 +169,45 @@ fn file_of(Body b) -> int {
         }
     }
     return 0;
+}
+
+/// A function in the form of `like`, a payload and a tag, that calls `f`,
+/// whose result is one word, at `label`. None where the forms differ in more.
+fn in_words(Func like, Func f, int label) -> Option<Func> {
+    let ret = f.ret.unwrap_or(Ty::Bottom);
+    if ret != Ty::NicheOpt && ret != Ty::NicheRes ||
+       like.ret_hi.is_none() ||
+       like.params.len() != f.params.len() ||
+       word_class(like.ret.unwrap_or(Ty::Bottom)) != Ty::I64 {
+        return Option::None;
+    }
+    let s = Ssa::begin(like.name);
+    let args: Vec<int> = [];
+    let i = 0;
+    while i < f.params.len() {
+        if word_class(like.ty(like.params[i])) != word_class(f.ty(f.params[i])) {
+            return Option::None;
+        }
+        args.push(s.param(f.ty(f.params[i])));
+        i += 1;
+    }
+    s.func.ret = like.ret;
+    s.func.ret_hi = like.ret_hi;
+    s.func.layout = Layout::TwoSlot;
+    let out = s.emit(ret, Op::Call { hi: Option::None, more: [], target: label, args: args });
+    let bits = s.emit(Ty::I64, Op::Cast { kind: CastKind::Word, to: Ty::I64, src: out });
+    let payload = bits;
+    let tag = 0;
+    if ret == Ty::NicheRes {
+        tag = s.bin(BinOp::BitAnd, Ty::I64, bits, s.int(1));
+        payload = s.bin(BinOp::Xor, Ty::I64, bits, tag);
+    } else {
+        let some = s.cmp(CmpOp::Ne, Ty::I64, bits, s.int(0));
+        tag = s.emit(Ty::I64, Op::Cast { kind: CastKind::Word, to: Ty::I64, src: some });
+    }
+    s.end(Term::Return { lo: Option::Some(payload), hi: Option::Some(tag), more: [] });
+    s.func.blocks = settled(s);
+    return Option::Some(numbered(s.func));
 }
 
 fn same(Option<Ty> a, Option<Ty> b) -> bool {

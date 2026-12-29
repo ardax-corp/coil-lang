@@ -1,5 +1,7 @@
 // From the syntax tree and what the checker found to HIR.
 use compiler::check::Checked;
+use compiler::check::global;
+use compiler::constant::Known;
 use compiler::check::gives_value;
 use compiler::constant::peel;
 use compiler::check::Local;
@@ -33,13 +35,14 @@ use syntax::ast::Stmt;
 use syntax::ast::StmtKind;
 use syntax::ast::UnaryOp;
 use syntax::text::unescape;
-use text::Searchable;
+use text::{Searchable, Text};
 
 /// The body of function `at`, which the checker took.
 fn build(Checked checked, int at) -> Body {
     let sig = checked.functions[at];
     let body = new Body(
         sig.name,
+        sig.test,
         sig.params.len(),
         checked.locals[at],
         sig.returns,
@@ -47,7 +50,7 @@ fn build(Checked checked, int at) -> Body {
         Vec::new(),
         0,
     );
-    let b = new Builder(checked, body);
+    let b = new Builder(checked, body, sig.module);
     if let Option::Some(block) = sig.decl.body {
         b.body.root = b.block(block, true);
         if checked.case_of[block.id] >= 0 {
@@ -60,6 +63,8 @@ fn build(Checked checked, int at) -> Body {
 class Builder {
     pub checked: Checked,
     pub body: Body,
+    /// The module it stands in.
+    pub module: int,
 }
 
 impl Builder {
@@ -236,6 +241,14 @@ impl Builder {
             ),
             ExprKind::Name(_) => if self.checked.case_of[e.id] >= 0 {
                 self.add(ty, e.start, e.end, Kind::Make(self.checked.case_of[e.id], Vec::new()))
+            } else if self.checked.local_of[e.id] < -1 {
+                let c = self.checked.constants[global(self.checked.local_of[e.id])];
+                self.add(
+                    ty,
+                    e.start,
+                    e.end,
+                    Kind::Global(spelled(e), c.value.unwrap_or(Known::Int(0))),
+                )
             } else {
                 self.add(ty, e.start, e.end, Kind::Local(self.checked.local_of[e.id]))
             },
@@ -275,7 +288,15 @@ impl Builder {
                     if tag >= 0 {
                         Kind::Make(tag, words)
                     } else {
-                        Kind::Call(self.checked.callee_of[e.id], words)
+                        Kind::Call(
+                            self.checked.callee_of[e.id],
+                            match peel(f).kind {
+                                ExprKind::Path(_) => self.checked.functions[self.checked.callee_of[e.id]]
+                                    .name,
+                                default => spelled(f),
+                            },
+                            words,
+                        )
                     },
                 )
             },
@@ -292,8 +313,41 @@ impl Builder {
             ExprKind::Block(b) => self.block(b, false),
             ExprKind::Match(x, arms) => self.match_(e, x, arms, ty),
             ExprKind::Try(x) => self.try_(e, x, ty),
+            ExprKind::Raise(x) => {
+                let why = self.expr(x);
+                self.raise_(why, e.start, e.end)
+            },
+            ExprKind::MacroCall(_, args) => self.assert_(e, args),
             default => panic "an expression the checker took",
         };
+    }
+
+    /// `return Err(why)`
+    fn raise_(int why, int start, int end) -> int {
+        let out = self.add(self.body.returns, start, end, Kind::Make(1, [why]));
+        return self.add(Ty::Never, start, end, Kind::Return(Option::Some(out)));
+    }
+
+    /// `if true != cond { raise message; }`
+    fn assert_(Expr e, Vec<Arg> args) -> int {
+        let yes = self.add(Ty::Bool, e.start, e.end, Kind::Bool(true));
+        let cond = self.expr(args[0].value);
+        let test = self.add(Ty::Bool, e.start, e.end, Kind::Bin(Bin::Ne, yes, cond));
+        let why = if args.len() > 1 {
+            self.expr(args[1].value)
+        } else {
+            let a = args[0].value;
+            let text = self.checked.sources[self.module].slice(a.start, a.end).unwrap_or("");
+            self.add(
+                Ty::String,
+                e.start,
+                e.end,
+                Kind::Str("Assertion: '" + escape(text) + "' failed"),
+            )
+        };
+        let out = self.raise_(why, e.start, e.end);
+        let then = self.add(Ty::Never, e.start, e.end, Kind::Block([], Option::Some(out)));
+        return self.add(Ty::Unit, e.start, e.end, Kind::If(test, then, Option::None));
     }
 
     fn if_(Expr e, IfExpr x, Ty ty) -> int {
@@ -638,6 +692,20 @@ impl Builder {
         let x = peel(target);
         return self.add(ty, x.start, x.end, Kind::Local(self.checked.local_of[x.id]));
     }
+}
+
+/// `text` as a string literal has it.
+fn escape(string text) -> string {
+    return text.replace_all("\\", "\\\\").replace_all("\"", "\\\"");
+}
+
+/// A called function as the program writes it.
+fn spelled(Expr f) -> string {
+    return match peel(f).kind {
+        ExprKind::Name(n) => n,
+        ExprKind::Path(p) => p.text(),
+        default => "",
+    };
 }
 
 /// Whether it looks into no payload.

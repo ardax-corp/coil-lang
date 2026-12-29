@@ -28,16 +28,9 @@ use mir::func::Func;
 use mir::func::Loc;
 use mir::func::LocOf;
 use mir::host::host_id;
-use mir::inst::BinOp;
-use mir::inst::CastKind;
-use mir::inst::CmpOp;
-use mir::inst::Const;
-use mir::inst::Op;
-use mir::inst::PhiArg;
-use mir::inst::Term;
-use mir::inst::Ty;
-use mir::inst::UnaryOp;
-use mir::inst::is_heap_word;
+use syntax::text::unescape;
+use compiler::constant::Known;
+use mir::inst::{BinOp, CastKind, CmpOp, Const, Op, PhiArg, Term, Ty, UnaryOp, is_heap_word};
 
 /// The function `body` in MIR. `labels` are the entry labels of the program's
 /// functions, by number, and `cycle` the numbers of the cycles they are in;
@@ -320,14 +313,20 @@ impl Lower {
             Kind::Un(op, x) => self.unary(at, op, x),
             Kind::Cast(x) => self.cast(x, node.ty),
             Kind::Str(s) => Val::Word(
-                self.ssa.emit(Ty::HeapRef, Op::String { index: self.strings.get(s).unwrap_or(0) }),
+                self
+                    .ssa
+                    .emit(
+                        Ty::HeapRef,
+                        Op::String { index: self.strings.get(unescape(s)).unwrap_or(0) },
+                    ),
             ),
             Kind::Len(x) => match self.operand(x) {
                 Option::Some(v) => Val::Word(self.ssa.emit(Ty::I64, Op::ArrayLen { array: v })),
                 Option::None => Val::Never,
             },
             Kind::Show(x) => self.show(at, x),
-            Kind::Call(f, args) => self.call(at, f, args, returned),
+            Kind::Global(_, v) => self.known(node.ty, v),
+            Kind::Call(f, _, args) => self.call(at, f, args, returned),
             Kind::Range(_, _, _) => panic "a range outside a for",
             Kind::Block(stmts, tail) => {
                 for s in stmts {
@@ -479,6 +478,22 @@ impl Lower {
         };
         self.located(at, from);
         return Val::Word(out);
+    }
+
+    /// The value of a constant.
+    fn known(Type ty, Known v) -> Val {
+        return Val::Word(
+            match v {
+                Known::Int(n) => self.ssa.emit(self.word(ty), Op::Const { value: Const::I64(n) }),
+                Known::Bool(b) => self.ssa.emit(Ty::Bool, Op::Const { value: Const::Bool(b) }),
+                Known::Float(x) => self
+                    .ssa
+                    .emit(Ty::F64, Op::Const { value: Const::F64(float_bits(x)) }),
+                Known::Str(s) => self
+                    .ssa
+                    .emit(Ty::HeapRef, Op::String { index: self.strings.get(s).unwrap_or(0) }),
+            },
+        );
     }
 
     /// The text of `x`. A string is its own.
@@ -691,6 +706,7 @@ impl Lower {
             Kind::Float(_) => true,
             Kind::Bool(_) => true,
             Kind::Local(_) => true,
+            Kind::Global(_, _) => true,
             Kind::Bin(op, a, b) => match op {
                 Bin::IntDiv => self.safe_divisor(b) && self.eager(a),
                 Bin::IntRem => self.safe_divisor(b) && self.eager(a),

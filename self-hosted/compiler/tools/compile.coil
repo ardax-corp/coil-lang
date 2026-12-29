@@ -1,6 +1,6 @@
 // Compiles what it can of many files, for `tools/compare.py`.
 //
-// compile OUT_DIR RUST_DIR LIST: for the n-th file of LIST, writes
+// compile [--root DIR]... OUT_DIR RUST_DIR LIST: for the n-th file of LIST, writes
 // OUT_DIR/<n>.hir with the HIR of the functions it takes, OUT_DIR/<n>.no with
 // a line `name: why` for each of the others, OUT_DIR/<n>.err with what is
 // wrong with the program, and, where the Rust compiler left its MIR section at
@@ -9,7 +9,7 @@
 // OUT_DIR/<n>.strings with their literals, each after its length in bytes and
 // a new line, OUT_DIR/<n>.in with their names and OUT_DIR/<n>.bad with what the verifier
 // refuses.
-use compiler::compile::compile;
+use compiler::compile::compile_with;
 use compiler::print::body_text;
 use compiler::splice::splice;
 use conv::parse_int;
@@ -18,13 +18,20 @@ use io::file::{read_bytes, read_text, write_bytes, write_text};
 use mir::read::read_section;
 use mir::write::write_section;
 use string::format;
-use syntax::diagnostic::render;
 use text::{Joined, Searchable};
 
 fn main() {
     let argv = args().unwrap_or(Vec::new());
     let out = argv[argv.len() - 3];
     let rust = argv[argv.len() - 2];
+    let roots: Vec<string> = [];
+    let i = 0;
+    while i + 3 < argv.len() {
+        if argv[i] == "--root" {
+            roots.push(argv[i + 1]);
+        }
+        i += 1;
+    }
     let n = -1;
     let list = read_text(argv[argv.len() - 1])?;
     for file in list.split("\n") {
@@ -34,22 +41,41 @@ fn main() {
         }
         write_text(format("%s/last", out), file)?;
         let source = read_text(file)?;
-        let program = compile(source, 0);
-        let names = program.names();
+        let parts = file.split("/");
+        parts.pop();
+        let folder = parts.join("/");
+        let program = compile_with(
+            source,
+            fn (string path) use (roots, folder) => find(roots, folder, path),
+        );
         let hir: Vec<string> = [];
         let no: Vec<string> = [];
+        // Whether it takes any function of the file itself.
+        let own = false;
         for f in program.functions {
+            if f.module == 0 && f.code.is_ok() {
+                own = true;
+            }
             match f.code {
-                Result::Ok(c) => hir.push(body_text(c.hir, names)),
-                Result::Err(why) => no.push(f.name + ": " + why),
+                Result::Ok(c) => {
+                    hir.push(body_text(c.hir));
+                },
+                Result::Err(why) => {
+                    if f.module == 0 {
+                        no.push(f.name + ": " + why);
+                    }
+                },
             }
         }
         for what in program.skipped {
             no.push("item: " + what);
         }
+        if !own {
+            hir = Vec::new();
+        }
         write_text(format("%s/%i.hir", out, n), hir.join(""))?;
         write_text(format("%s/%i.no", out, n), no.join("\n"))?;
-        write_text(format("%s/%i.err", out, n), render(program.diagnostics, source, file, 0))?;
+        write_text(format("%s/%i.err", out, n), program.errors(file))?;
         let section = format("%s/%i.cnmir", rust, n);
         if hir.len() == 0 {
             continue;
@@ -71,4 +97,18 @@ fn main() {
             }
         }
     }
+}
+
+/// The text of the module at `path`, beside the program's file or under the
+/// first of `roots` that has it.
+fn find(Vec<string> roots, string folder, string path) -> Option<string> {
+    for r in roots {
+        if let Result::Ok(text) = read_text(r + "/" + path + ".coil") {
+            return Option::Some(text);
+        }
+    }
+    if let Result::Ok(text) = read_text(folder + "/" + path + ".coil") {
+        return Option::Some(text);
+    }
+    return Option::None;
 }
