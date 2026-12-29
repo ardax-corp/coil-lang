@@ -103,7 +103,7 @@ fn renamed(Op op, Vec<int> to) -> Op {
         },
         Op::Call { hi, more, target, args } => Op::Call {
             hi: other(hi, to),
-            more: more,
+            more: each(more, to),
             target: target,
             args: each(args, to),
         },
@@ -198,7 +198,7 @@ fn renamed(Op op, Vec<int> to) -> Op {
             shape,
         } => Op::LaneIndex {
             hi: to[hi],
-            more: more,
+            more: each(more, to),
             array: to[array],
             index: to[index],
             shape: shape,
@@ -215,7 +215,7 @@ fn renamed(Op op, Vec<int> to) -> Op {
             index: to[index],
             lo: to[lo],
             hi: to[hi],
-            more: more,
+            more: each(more, to),
             shape: shape,
         },
         Op::LanePush {
@@ -224,7 +224,13 @@ fn renamed(Op op, Vec<int> to) -> Op {
             hi,
             more,
             shape,
-        } => Op::LanePush { array: to[array], lo: to[lo], hi: to[hi], more: more, shape: shape },
+        } => Op::LanePush {
+            array: to[array],
+            lo: to[lo],
+            hi: to[hi],
+            more: each(more, to),
+            shape: shape,
+        },
         Op::Panic { msg, explicit } => Op::Panic { msg: to[msg], explicit: explicit },
         Op::RcInc { src, guard } => Op::RcInc { src: to[src], guard: other(guard, to) },
         Op::HomeStore { home, value } => Op::HomeStore { home: home, value: to[value] },
@@ -271,7 +277,7 @@ fn renamed_term(Term t, Vec<int> to) -> Term {
         Term::Return { lo, hi, more } => Term::Return {
             lo: other(lo, to),
             hi: other(hi, to),
-            more: more,
+            more: each(more, to),
         },
         default => t,
     };

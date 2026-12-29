@@ -2,7 +2,7 @@
 
 Coil source to MIR, on the parser in [`syntax`](../syntax) and the MIR data in
 [`mir`](../mir). It compiles functions of numbers, strings, enums,
-classes and control flow. A function with anything else in it is left out with
+classes, tuples and control flow. A function with anything else in it is left out with
 the reason, not reported as wrong, so it can run over any program.
 
 ```coil
@@ -34,7 +34,7 @@ gets a path like `a/b`.
 ## What it takes
 
 Functions whose parameters, result and locals are `int`, `float`, `bool`,
-`byte`, `string`, `()`, a class, a `Vec` or an enum of those, made of `let`, `const`, assignments,
+`byte`, `string`, `()`, a class, a `Vec`, a tuple or an enum of those, made of `let`, `const`, assignments,
 arithmetic, joins, comparisons, `.len()` of a string, `.show()`, casts, calls of such functions, `if`, `while`, `for` over a range,
 `match`, `if let`, `while let`, `?`, `??`, `break`, `continue`, `return` and `panic`; and of `new`
 with its arguments in order or by name, fields read and written, and methods and static functions of a class.
@@ -64,8 +64,16 @@ in them are not compared yet: two instances are equal where they are one object.
 `A | B` patterns, generic enums, `()` among several payloads and enums with a `drop` or an `==`
 of their own are still refused. `tools/compare.py --why` counts what the corpus needs next.
 
+A tuple is the words of its items, at most 16: each a register of its own as a local, a
+parameter and a result, so making one and taking it apart costs nothing. A tuple of two
+numbers, or of 3 to 16 numbers and single objects at any depth, also is its words as a field
+and as an element of a `Vec`. Other tuples there, and all as a payload of an enum, are one
+object that never changes, as the Rust compiler has them. `==` compares item by item. Tuples of
+one item, with `()` in them or in an order (`a < b`) are refused.
+
 A class has fields of those types, `pub` or not. An object is a heap object of a
-word a field, and after those the tag of each field whose enum takes two words.
+word a field, and after those the tag of each field whose enum takes two words and the further
+words of tuples.
 Generic, `shared`, `view` and `readonly` classes, and those with attributes other than
 `derive`, with a `drop`, an invariant, a constant, a static or a default value of a
 field are left out, with the functions that name them.
@@ -123,5 +131,6 @@ objects for it, to find missing copies and wrong counts. `errors.py` compares th
 without the ones that follow from it.
 
 `tools/bench.py` times both compilers from source to MIR on generated programs.
-Its numbers favour this one: the Rust compiler also checks classes, traits,
+With `--objects` those have classes, enums, strings and `Vec`s, and `--cost` adds the peak memory
+and the instructions. Its numbers favour this one: the Rust compiler also checks classes, traits,
 generics and effects, and compiles the runtime with every program.

@@ -2,8 +2,11 @@
 //
 // bench RUNS FILE...: a line for each file with the best of RUNS in
 // nanoseconds: parsed, checked, compiled to MIR. Each counts the ones before.
+// With RUNS 0 it compiles the one FILE once and does nothing else, for a count
+// of instructions and memory.
 use clock::mono_nanos;
 use compiler::check::check;
+use compiler::compile::Program;
 use compiler::compile::compile;
 use env::args;
 use io::file::read_text;
@@ -15,6 +18,10 @@ use compiler::load::load;
 fn main() {
     let argv = args().unwrap_or(Vec::new());
     let runs = parse_int(argv[1]).unwrap_or(1);
+    if runs == 0 {
+        need_all(compile(read_text(argv[2])?));
+        return;
+    }
     let i = 2;
     while i < argv.len() {
         let source = read_text(argv[i])?;
@@ -29,14 +36,18 @@ fn main() {
             start = mono_nanos();
             let program = compile(source);
             best[2] = least(best[2], mono_nanos() - start);
-            for f in program.functions {
-                if let Result::Err(why) = f.code {
-                    panic f.name + ": " + why;
-                }
-            }
+            need_all(program);
         }
         print(format("%i %i %i\n", best[0], best[1], best[2]))?;
         i += 1;
+    }
+}
+
+fn need_all(Program program) {
+    for f in program.functions {
+        if let Result::Err(why) = f.code {
+            panic f.name + ": " + why;
+        }
     }
 }
 

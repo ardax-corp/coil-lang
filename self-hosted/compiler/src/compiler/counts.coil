@@ -21,12 +21,14 @@ use collections::map::HashMap;
 use collections::sort;
 use compiler::ssa::Ssa;
 use compiler::ssa::is_phi;
+use compiler::tidy::holds;
 use compiler::tidy::renamed;
 use compiler::tidy::renamed_term;
 use compiler::tidy::retargeted;
 use mir::func::Block;
 use mir::func::Func;
 use mir::host::host_id;
+use mir::host::host_name;
 use mir::inst::AllocKind;
 use mir::inst::BinOp;
 use mir::inst::CastKind;
@@ -53,6 +55,7 @@ class Mixed {
 /// `read`: words like those of `mixed`, as a local was read. Those that are not
 /// phis have what they are from where they come from.
 /// `classes`: the words that may be objects of classes.
+/// `lasting`: the words loaded from tuples, which never change.
 /// `gives`: the result holds an object, whose count it takes along.
 fn count(
     Ssa s,
@@ -60,12 +63,14 @@ fn count(
     HashMap<int, Mixed> mixed,
     HashMap<int, Mixed> read,
     HashMap<int, bool> classes,
+    HashMap<int, bool> lasting,
     bool gives,
 ) -> Func {
     let c = new Counter(
         s,
         blocks,
         gives,
+        HashMap::new(),
         HashMap::new(),
         HashMap::new(),
         Vec::new(),
@@ -93,6 +98,9 @@ fn count(
     }
     for v in classes.keys() {
         c.classes.insert(s.actual(v), true);
+    }
+    for v in lasting.keys() {
+        c.lasting.insert(s.actual(v), true);
     }
     if c.look(read) {
         c.liveness();
@@ -127,6 +135,7 @@ class Counter {
     pub gives: bool,
     pub mixed: HashMap<int, Mixed>,
     pub classes: HashMap<int, bool>,
+    pub lasting: HashMap<int, bool>,
     /// What defines each value; none for a parameter.
     pub ops: Vec<Option<Op>>,
     pub block_of: Vec<int>,
@@ -346,7 +355,13 @@ impl Counter {
                 } else {
                     own
                 },
-                Op::ProductLoad { object, slot: _ } => self.root_in(v, object, own),
+                Op::ProductLoad { object, slot: _ } => if own >= 0 &&
+                                                          self.lasting.contains(v) &&
+                                                          self.lent(v, object) {
+                    self.root(object)
+                } else {
+                    self.root_in(v, object, own)
+                },
                 Op::MatchPayload { scrutinee, index: _ } => if own >= 0 && self.lent(v, scrutinee) {
                     self.root(scrutinee)
                 } else {
@@ -400,7 +415,7 @@ impl Counter {
         let still = true;
         for x in self.blocks[self.block_of[v]].insts {
             if !met {
-                met = x.dest == v;
+                met = x.dest == v || holds(defines(x), v);
                 continue;
             }
             if left == 0 {
@@ -450,7 +465,7 @@ impl Counter {
                         layout: _,
                         args,
                     } => {
-                        if id == host_id("vec_insert") && names.contains(args[2]) {
+                        if host_name(id) == "vec_insert" && names.contains(args[2]) {
                             return false;
                         }
                     },
@@ -481,11 +496,11 @@ impl Counter {
                         array: _,
                         index: _,
                         lo,
-                        hi: _,
-                        more: _,
+                        hi,
+                        more,
                         shape: _,
                     } => {
-                        if names.contains(lo) {
+                        if self.any_of(names, lo, hi, more) {
                             return false;
                         }
                     },
@@ -497,11 +512,11 @@ impl Counter {
                     Op::LanePush {
                         array: _,
                         lo,
-                        hi: _,
-                        more: _,
+                        hi,
+                        more,
                         shape: _,
                     } => {
-                        if names.contains(lo) {
+                        if self.any_of(names, lo, hi, more) {
                             return false;
                         }
                     },
@@ -575,13 +590,22 @@ impl Counter {
                     id,
                     layout: _,
                     args: _,
-                } => id != host_id("vec_drain") && id != host_id("vec_clear"),
+                } => host_name(id) != "vec_drain" && host_name(id) != "vec_clear",
                 Op::Cow { src: _, unique: _, field: _ } => false,
                 Op::CowIndex { array: _, index: _ } => false,
                 default => true,
             };
         }
         return left == 0;
+    }
+
+    fn any_of(HashMap<int, bool> names, int lo, int hi, Vec<int> more) -> bool {
+        for v in more {
+            if names.contains(v) {
+                return true;
+            }
+        }
+        return names.contains(lo) || names.contains(hi);
     }
 
     /// Whether the payload `v` of the enum `object` is only looked at. The enum
@@ -592,6 +616,12 @@ impl Counter {
             match op {
                 Op::MatchPayload { scrutinee, index: _ } => {
                     at = scrutinee;
+                },
+                Op::ProductLoad { object: of, slot: _ } => {
+                    if !self.lasting.contains(at) {
+                        break;
+                    }
+                    at = of;
                 },
                 Op::Cast { kind: _, to: _, src } => {
                     at = src;
@@ -1102,8 +1132,10 @@ impl Counter {
         // From the end; `out` is the other way round.
         let out: Vec<Inst> = [];
         if let Option::Some(t) = self.blocks[b].term {
-            if let Term::Return { lo, hi, more } = t {
+            if let Term::Return { lo: _, hi, more: _ } = t {
+                let words: Vec<int> = [];
                 for v in t.uses() {
+                    words.push(v);
                     let r = self.root(v);
                     if r < 0 {
                         continue;
@@ -1117,12 +1149,27 @@ impl Counter {
                     } else if self.gives && !mine {
                         let more_ = self.again(v);
                         out = joined(out, turned(more_.insts));
-                        if lo == Option::Some(v) {
-                            self.blocks[b].term = Option::Some(
-                                Term::Return { lo: Option::Some(more_.value), hi: hi, more: more },
-                            );
-                        }
+                        words[words.len() - 1] = more_.value;
                     }
+                }
+                if words.len() > 0 {
+                    let rest: Vec<int> = [];
+                    let k = 2;
+                    while k < words.len() {
+                        rest.push(words[k]);
+                        k += 1;
+                    }
+                    self.blocks[b].term = Option::Some(
+                        Term::Return {
+                            lo: Option::Some(words[0]),
+                            hi: if hi.is_some() {
+                                Option::Some(words[1])
+                            } else {
+                                Option::None
+                            },
+                            more: rest,
+                        },
+                    );
                 }
             }
         }
@@ -1433,7 +1480,10 @@ impl Counter {
                     phis = false;
                 }
                 out.push(x);
-                let test = self.tests.get(x.dest).unwrap_or(Vec::new());
+                let test: Vec<Inst> = [];
+                for v in defines(x) {
+                    test = joined(test, self.tests.get(v).unwrap_or(Vec::new()));
+                }
                 if phis {
                     late = joined(late, test);
                 } else {
@@ -1536,31 +1586,49 @@ fn kept(Op op) -> Vec<int> {
         Op::LanePush {
             array: _,
             lo,
-            hi: _,
-            more: _,
+            hi,
+            more,
             shape: _,
-        } => [lo],
+        } => before(lo, hi, more),
         Op::LaneStore {
             array: _,
             index: _,
             lo,
-            hi: _,
-            more: _,
+            hi,
+            more,
             shape: _,
-        } => [lo],
+        } => before(lo, hi, more),
         Op::Alloc { kind: _, elems, kinds: _ } => elems,
         Op::HostInvoke {
             hi: _,
             id,
             layout: _,
             args,
-        } => if id == host_id("vec_insert") {
+        } => if host_name(id) == "vec_insert" {
             [args[2]]
         } else {
             []
         },
         default => [],
     };
+}
+
+fn before(int lo, int hi, Vec<int> more) -> Vec<int> {
+    let out: Vec<int> = [lo, hi];
+    for v in more {
+        out.push(v);
+    }
+    return out;
+}
+
+fn past(Vec<int> words) -> Vec<int> {
+    let out: Vec<int> = [];
+    let i = 2;
+    while i < words.len() {
+        out.push(words[i]);
+        i += 1;
+    }
+    return out;
 }
 
 /// Whether the object takes over a count of the value.
@@ -1651,7 +1719,7 @@ fn only_looks(Op op, int v) -> bool {
             id,
             layout: _,
             args,
-        } => id != host_id("vec_insert") || args[2] != v,
+        } => host_name(id) != "vec_insert" || args[2] != v,
         Op::Call {
             hi: _,
             more: _,
@@ -1702,23 +1770,23 @@ fn keeping(Op op, Vec<int> to) -> Op {
         Op::LanePush {
             array,
             lo: _,
-            hi,
-            more,
+            hi: _,
+            more: _,
             shape,
-        } => Op::LanePush { array: array, lo: to[0], hi: hi, more: more, shape: shape },
+        } => Op::LanePush { array: array, lo: to[0], hi: to[1], more: past(to), shape: shape },
         Op::LaneStore {
             array,
             index,
             lo: _,
-            hi,
-            more,
+            hi: _,
+            more: _,
             shape,
         } => Op::LaneStore {
             array: array,
             index: index,
             lo: to[0],
-            hi: hi,
-            more: more,
+            hi: to[1],
+            more: past(to),
             shape: shape,
         },
         Op::Alloc { kind, elems: _, kinds } => Op::Alloc { kind: kind, elems: to, kinds: kinds },
@@ -1827,10 +1895,10 @@ fn may_panic(Op op) -> bool {
             id,
             layout: _,
             args: _,
-        } => id != host_id("string_byte_at") &&
-             id != host_id("string_compare") &&
-             id != host_id("string_concat") &&
-             id != host_id("vec_reserve"),
+        } => host_name(id) != "string_byte_at" &&
+             host_name(id) != "string_compare" &&
+             host_name(id) != "string_concat" &&
+             host_name(id) != "vec_reserve",
         Op::Panic { msg: _, explicit: _ } => true,
         Op::Index { array: _, index: _, unchecked } => !unchecked,
         Op::CowIndex { array: _, index: _ } => true,

@@ -305,7 +305,7 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
             need(which == "Show__int__show", "a type the test does not know");
             args[0].show()
         };
-        return [heap.add(shown, 1), 0];
+        return [heap.add(shown, 1)];
     }
     let f = match program.functions[at].code {
         Result::Ok(c) => c.mir,
@@ -349,13 +349,18 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                 Op::Cast { kind: _, to: _, src } => v[src],
                 Op::Call {
                     hi,
-                    more: _,
+                    more,
                     target,
                     args: list,
                 } => {
                     let words = call(program, target, read(v, list), heap);
                     if let Option::Some(h) = hi {
                         v[h] = words[1];
+                    }
+                    let k = 2;
+                    for m in more {
+                        v[m] = words[k];
+                        k += 1;
                     }
                     words[0]
                 },
@@ -392,7 +397,7 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                         heap.object(words)
                     },
                     AllocKind::Array => heap.array(read(v, elems), 1),
-                    AllocKind::Lanes(_, _) => heap.array(read(v, elems), 2),
+                    AllocKind::Lanes(_, n) => heap.array(read(v, elems), 2 + n),
                     AllocKind::Enum(tag) => heap.case_(tag, read(v, elems), 0),
                     default => panic "an object the test does not know",
                 },
@@ -417,13 +422,18 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                 ),
                 Op::LaneIndex {
                     hi,
-                    more: _,
+                    more,
                     array,
                     index,
                     shape: _,
                 } => {
                     let at = heap.element(v[array], v[index]);
                     v[hi] = heap.load(v[array], at + 1);
+                    let k = at + 2;
+                    for m in more {
+                        v[m] = heap.load(v[array], k);
+                        k += 1;
+                    }
                     heap.load(v[array], at)
                 },
                 Op::StoreIndex {
@@ -445,14 +455,16 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                     index,
                     lo,
                     hi,
-                    more: _,
+                    more,
                     shape: _,
                 } => {
                     let at = heap.element(v[array], v[index]);
-                    heap.count(v[lo], 1);
-                    heap.count(heap.load(v[array], at), -1);
-                    heap.store(v[array], at, v[lo]);
-                    heap.store(v[array], at + 1, v[hi]);
+                    for w in lane(v, lo, hi, more) {
+                        heap.count(w, 1);
+                        heap.count(heap.load(v[array], at), -1);
+                        heap.store(v[array], at, w);
+                        at += 1;
+                    }
                     0
                 },
                 Op::ArrayPush { array, value, owned: _ } => {
@@ -463,12 +475,13 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                     array,
                     lo,
                     hi,
-                    more: _,
+                    more,
                     shape: _,
                 } => {
-                    heap.count(v[lo], 1);
-                    heap.push(v[array], v[lo]);
-                    heap.push(v[array], v[hi]);
+                    for w in lane(v, lo, hi, more) {
+                        heap.count(w, 1);
+                        heap.push(v[array], w);
+                    }
                     v[array]
                 },
                 Op::CowIndex { array, index } => {
@@ -534,14 +547,22 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                     not_taken
                 };
             },
-            Term::Return { lo, hi, more: _ } => {
-                return [v[lo.unwrap_or(0)], v[hi.unwrap_or(0)]];
+            Term::Return { lo, hi, more } => {
+                return lane(v, lo.unwrap_or(0), hi.unwrap_or(0), more);
             },
             default => {
                 panic "the end of a function that returns";
             },
         }
     }
+}
+
+fn lane(Vec<int> v, int lo, int hi, Vec<int> more) -> Vec<int> {
+    let out: Vec<int> = [v[lo], v[hi]];
+    for m in more {
+        out.push(v[m]);
+    }
+    return out;
 }
 
 /// Whether the payload `v` is loaded for the test that ends the block.
@@ -627,11 +648,11 @@ fn host_vec(string name, Vec<int> args, Heap heap) -> int {
         return 0;
     }
     if name == "vec_rotate_in" {
-        // Pairs only.
-        let tag = heap.remove(v, heap.len(v) * 2 - 1);
-        let word = heap.remove(v, heap.len(v) * 2);
-        heap.insert(v, args[1] * 2, tag);
-        heap.insert(v, args[1] * 2, word);
+        let wide = heap.width(v);
+        for i in 0..wide {
+            let word = heap.remove(v, heap.size(v) - 1);
+            heap.insert(v, args[1] * wide, word);
+        }
         return 0;
     }
     let from = 0;
@@ -1118,4 +1139,74 @@ fn h(int n) -> bool { return Some(K::Num(n)) == Some(K::Num(4)) || K::Text(n.sho
     assert!(run(source, "h", [4]) == 1);
     assert!(run(source, "h", [5]) == 1);
     assert!(run(source, "h", [6]) == 1);
+}
+
+test("tuples") {
+    let source = "
+class C { pub n: int, pub t: (int, string, bool), pub p: (int, int), pub m: (Option<int>, string), }
+enum E { One((string, int), int), None }
+fn turn((string, int, string) t, int n) -> (string, int, string) {
+    let i = 0;
+    while i < n { t = (t[2], t[1] + i, t[0]); i += 1; }
+    return t;
+}
+fn twice(string s) -> (string, (string, int)) { return (s, (s, s.len())); }
+fn sum(Vec<((int, string), int)> v) -> string {
+    let n = 0;
+    let out = \"\";
+    for ((a, s), b) in v { n += a * b; out = out + s; }
+    v[0] = ((n, \"z\"), 0);
+    v.insert(1, ((7, \"i\"), 1));
+    return out + n.show() + v.len().show();
+}
+fn part(E e) -> int { return match e { E::One((s, 3), n) => s.len() * 100 + n, E::One(t, _) => t[1], E::None => 0 }; }
+fn some(int n) -> Option<(string, int)> { if n == 0 { return Option::None; } return Option::Some((\"s\" + n.show(), n)); }
+fn last(int n) -> Option<int> { let (s, m) = some(n)?; return Option::Some(s.len() + m); }
+fn f(int n) -> string {
+    let (a, (b, c)) = twice(\"t\" + n.show());
+    let t = turn((a, c, \"u\" + b), n);
+    let v: Vec<((int, string), int)> = [((n, t[0]), 2), ((1, t[2]), t[1])];
+    let c = new C(n, (n, \"c\", true), (1, 2), (Option::Some(n), a));
+    let d = c;
+    c.t = (c.t[0] + 1, c.t[1] + \"d\", c.t[2] == false);
+    c.p = (c.p[1], c.p[0]);
+    d.m = (c.m[0], \"m\");
+    return sum(v) + v[0][0][1] + c.t[1] + d.t[1] + c.t[0].show() + c.t[2].show() + c.p[0].show() + d.p[0].show() + c.m[1] + d.m[1];
+}
+fn g(int n) -> int {
+    let known = part(E::One((\"ab\", n), 5));
+    let first: (int, string);
+    if n > 3 { first = (n, \"\"); } else { first = (1, \"abc\"); }
+    return known * 100 + (last(n) ?? 50) * 10 + first[0] + first[1].len();
+}
+fn h(int n) -> bool { return (n, (\"a\" + n.show(), true)) == (4, (\"a4\", true)) || (n, 1) != (n, 1); }";
+    assert!(text(source, "f", [3]) == "ut3t3113zcdc4false21t3m");
+    assert!(run(source, "g", [3]) == 20554);
+    assert!(run(source, "g", [0]) == 504);
+    assert!(run(source, "g", [4]) == 464);
+    assert!(run(source, "h", [4]) == 1);
+    assert!(run(source, "h", [5]) == 0);
+}
+
+test("tuples of objects that a call writes and gives back") {
+    let source = "
+class C { pub n: int, }
+enum E { X(int), S(string), Z }
+fn made(int n, string s) -> (C, E, int) { return (new C(n), if n > 2 { E::S(s + n.show()) } else { E::X(n) }, n); }
+fn write(C c) -> (C, int) { c.n += 1; return (c, c.n); }
+fn of(E e) -> string { return match e { E::X(n) => n.show(), E::S(s) => s, E::Z => \"z\" }; }
+fn f(int n) -> string {
+    let (c, e, m) = made(n, \"e\" + n.show());
+    let (d, k) = write(c);
+    c.n = 50;
+    let all: Vec<(C, E, int)> = [made(1, \"\"), made(4, \"four\")];
+    let last = all;
+    all[0] = (c, e, m);
+    c.n = 60;
+    let out = \"\";
+    for (x, y, z) in all { out = out + x.n.show() + of(y) + z.show(); }
+    return out + d.n.show() + k.show() + of(last[0][1]);
+}";
+    assert!(text(source, "f", [3]) == "50e3334four44441");
+    assert!(text(source, "f", [2]) == "50224four44331");
 }

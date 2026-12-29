@@ -8,11 +8,18 @@
 use compiler::check::LocalKind;
 use compiler::hir::Body;
 use compiler::hir::Kind;
+use compiler::hir::Node;
 use compiler::hir::Pat;
 use compiler::hir::VecFn;
+use compiler::hir::vec_text;
 use compiler::hir::vec_writes;
+use compiler::types::Ty;
+use compiler::types::EnumDef;
+use compiler::types::leaves;
 use compiler::types::can_change;
 use compiler::types::has_changing;
+use syntax::diagnostic::Diagnostic;
+use text::Joined;
 
 /// Bit `i` of each is for parameter `i`.
 class Effect {
@@ -132,6 +139,7 @@ impl Effects {
                         self.pattern(f, a.pat, held);
                     }
                 },
+                Kind::Apart(p, x) => self.pattern(f, p, self.of(f, body, x)),
                 Kind::Return(value) => {
                     if let Option::Some(x) = value {
                         gives = gives | self.of(f, body, x);
@@ -194,6 +202,11 @@ impl Effects {
                     out = out | self.of(f, body, a);
                 }
             },
+            Kind::Item(x, _) => {
+                if has_changing(body.exprs[at].ty, body.enums) {
+                    out = self.of(f, body, x);
+                }
+            },
             Kind::Assign(_, value, _) => {
                 out = self.of(f, body, value);
             },
@@ -231,6 +244,131 @@ fn root(Body body, int at) -> int {
     };
 }
 
+/// The item of a tuple that `at` is or is a part of, or -1.
+fn item_in(Body body, int at) -> int {
+    return match body.exprs[at].kind {
+        Kind::Item(_, _) => at,
+        Kind::Field(x, _) => item_in(body, x),
+        Kind::Index(x, _) => item_in(body, x),
+        default => -1,
+    };
+}
+
+fn named(Option<Body> body, int param) -> string {
+    return match body {
+        Option::Some(b) => b.locals[param].name,
+        Option::None => "",
+    };
+}
+
+/// Whether every object in a value of this type that can change can be copied.
+fn copies(Ty t, Vec<EnumDef> enums) -> bool {
+    for x in leaves(t) {
+        if has_changing(x, enums) && !can_change(x) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The writes to a part of a tuple, which is a mistake.
+fn into_tuples(Body body, Vec<Option<Body>> bodies, Vec<Effect> all) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = [];
+    for node in body.exprs {
+        match node.kind {
+            Kind::Assign(place, _, _) => into_tuple(
+                out,
+                body,
+                node,
+                place,
+                "Cannot assign through a tuple element",
+            ),
+            Kind::Vec(g, args) => {
+                if vec_writes(g) {
+                    let name = "`" + vec_text(g) + "()`";
+                    into_tuple(
+                        out,
+                        body,
+                        node,
+                        args[0],
+                        "Cannot call " + name + " on a tuple element: it changes the `Vec`",
+                    );
+                }
+            },
+            Kind::Call(f, name, args) => {
+                let i = 0;
+                for a in args {
+                    if has(all[f].writes, i) {
+                        into_tuple(
+                            out,
+                            body,
+                            node,
+                            a,
+                            if i == 0 && name[0] == "." {
+                                "Cannot call `" + name +
+                                ()` on a tuple element: it mutates `self`"
+                            } else {
+                                "Cannot pass a tuple element to `" + name +
+                                "`: it mutates parameter `" + named(bodies[f], i) + "`"
+                            },
+                        );
+                    }
+                    i += 1;
+                }
+            },
+            default => {},
+        }
+    }
+    return out;
+}
+
+fn into_tuple(Vec<Diagnostic> out, Body body, Node node, int place, string message) {
+    let at = item_in(body, place);
+    if at < 0 {
+        return;
+    }
+    let help = "`let c = t[0]; c.x = 9; t = (c, t[1]);`";
+    if let Kind::Item(x, i) = body.exprs[at].kind {
+        if let Kind::Local(l) = body.exprs[x].kind {
+            let t = body.locals[l].name;
+            let e = if t == "e" {
+                "x"
+            } else {
+                "e"
+            };
+            let parts: Vec<string> = [];
+            for _ in items_of(body.exprs[x].ty) {
+                let k = parts.len();
+                parts
+                    .push(
+                        if k == i {
+                            e
+                        } else {
+                            t + "[" + k.show() + "]"
+                        },
+                    );
+            }
+            help = "`let " + e + " = " + t + "[" + i.show() + "]; …change " + e + "…; " + t +
+                   " = (" + parts.join(", ") + ");`";
+        }
+    }
+    let d = Diagnostic::error(
+        "E0107",
+        message + "; a tuple cannot be changed in place",
+        node.start,
+        node.end,
+    );
+    d.help = Option::Some("bind the element, change it and build a new tuple: " + help);
+    out.push(d);
+}
+
+fn items_of(Ty t) -> Vec<Ty> {
+    return match t {
+        Ty::Tuple(items) => items,
+        default => Vec::new(),
+    };
+}
+
 /// Why the body has writes the compiler does not do; none if it has none.
 fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
     if body.params > MOST {
@@ -263,7 +401,7 @@ fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
                             }
                         }
                         to.push(l);
-                        if has(all[f].gives, i) && !can_change(node.ty) {
+                        if has(all[f].gives, i) && !copies(node.ty, body.enums) {
                             return Option::Some("a result that holds what the call wrote");
                         }
                     }

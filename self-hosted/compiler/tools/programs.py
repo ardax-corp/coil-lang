@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write random programs of classes, enums, strings and Vecs into a folder.
+"""Write random programs of classes, enums, tuples, strings and Vecs into a folder.
 
 Each makes objects, gives them second names, puts them into each other, writes
 to them directly and through functions, in branches and loops, and prints all it
@@ -21,10 +21,10 @@ TYPES = """use io::sync::print;
 use task::{scope, Scope, TaskError};
 
 enum E { X(int), Y(A), Z, S(string), }
-enum F { M(A, int), N(string, E, A), V { a: A, s: string, v: Vec<A> }, K(E), U, R(F, F), O(Option<A>), }
+enum F { M(A, int), N(string, E, A), V { a: A, s: string, v: Vec<A> }, K(E), U, R(F, F), O(Option<A>), T((A, int, string), int), }
 enum P { I(int), S(string), B(P, P), W(string, int), N, }
 class A { pub n: int, pub s: string, }
-class B { pub a: A, pub o: Option<A>, pub e: E, pub r: Result<A, string>, pub n: int, pub t: string, pub v: Vec<A>, pub w: Vec<E>, pub f: F, }
+class B { pub a: A, pub o: Option<A>, pub e: E, pub r: Result<A, string>, pub n: int, pub t: string, pub v: Vec<A>, pub w: Vec<E>, pub f: F, pub g: (A, int, string), pub h: ((A, string), E, int), }
 class D { pub b: B, pub c: B, pub k: int, }
 impl A {
     pub fn show() -> string { return self.n.show() + self.s; }
@@ -37,7 +37,7 @@ impl B {
     pub fn show() -> string {
         let o = match self.o { Option::Some(a) => a.show(), Option::None => "-" };
         let r = match self.r { Result::Ok(a) => a.show(), Result::Err(s) => s + "!" };
-        return "<" + self.a.show() + "," + o + "," + of(self.e) + "," + r + "," + self.n.show() + self.t + all_a(self.v) + all_e(self.w) + off(self.f) + ">";
+        return "<" + self.a.show() + "," + o + "," + of(self.e) + "," + r + "," + self.n.show() + self.t + all_a(self.v) + all_e(self.w) + off(self.f) + of_g(self.g) + of_h(self.h) + ">";
     }
     pub fn take(A a) { self.a = a; self.n = self.n + 1; }
     pub fn maybe(Option<A> a) { self.o = a; }
@@ -59,6 +59,7 @@ fn off(F f) -> string {
         F::R(f, g) => "r" + off(f) + "/" + off(g),
         F::O(Some(a)) => "o" + a.show(),
         F::O(None) => "o-",
+        F::T(g, m) => "t" + of_g(g) + m.show(),
         F::U => "u",
     };
 }
@@ -69,10 +70,11 @@ fn turned(F f) -> F {
         F::V { a, s: _, v } => { v.push(a); F::R(F::M(a, v.len()), F::V { v: v, a: v[0], s: "z" }) },
         F::R(g, h) => if off(g).len() > 60 { h } else { F::R(turned(h), g) },
         F::K(e) => F::N("k", e, new A(4, "k")),
+        F::T(g, n) => { let (a, m, s) = g; a.n += m; F::T((a, n, s + "f"), g[0].n) },
         default => f,
     };
 }
-fn in_f(F f, A or) -> A { return match f { F::M(a, _) => a, F::N(_, _, a) => a, F::V { a, v: _, s: _ } => a, F::R(g, _) => in_f(g, or), default => or }; }
+fn in_f(F f, A or) -> A { return match f { F::M(a, _) => a, F::N(_, _, a) => a, F::V { a, v: _, s: _ } => a, F::T(g, _) => g[0], F::R(g, _) => in_f(g, or), default => or }; }
 fn text(P p) -> string { return match p { P::I(n) => n.show(), P::S(s) => s, P::B(a, b) => "(" + text(a) + text(b) + ")", P::W(s, n) => s + n.show(), P::N => "n" }; }
 fn both_p(P p) -> P { return match p { P::B(a, P::N) => a, P::B(P::S(s), b) => P::B(b, P::W(s, 1)), P::W(s, n) => P::B(P::S(s), P::I(n)), default => P::B(p, p) }; }
 fn touch(A a) { a.n = a.n + 10; }
@@ -82,10 +84,19 @@ fn pick(bool c, A a, A b) -> A { return if c { a } else { b }; }
 fn pick_b(bool c, B a, B b) -> B { if c { return a; } return b; }
 fn get(int n) -> Option<A> { if n % 3 == 0 { return None; } return Some(new A(n, "g")); }
 fn chk(int n, A a) -> Result<A, string> { if n % 2 == 0 { return Err("e" + n.show()); } return Ok(a); }
-fn mk(int n) -> B { return new B(new A(n, "a" + n.show()), None, E::Z, Err("r"), n, "t", [new A(1, "v")], [], F::U); }
+fn mk(int n) -> B { return new B(new A(n, "a" + n.show()), None, E::Z, Err("r"), n, "t", [new A(1, "v")], [], F::U, (new A(n, "g"), n, "h"), ((new A(2, "i"), "j"), E::X(n), 3)); }
 fn all_a(Vec<A> v) -> string { let t = "["; for a in v { t = t + a.show() + " "; } return t + "]"; }
 fn all_e(Vec<E> v) -> string { let t = "{"; for e in v { t = t + of(e) + " "; } return t + "}"; }
 fn all_s(Vec<string> v) -> string { let t = "("; for s in v { t = t + s + " "; } return t + ")"; }
+fn all_g(Vec<(A, int, string)> v) -> string { let t = "|"; for (a, n, s) in v { t = t + a.show() + n.show() + s + " "; } return t + "|"; }
+fn all_h(Vec<((A, string), E, int)> v) -> string { let t = "/"; for h in v { t = t + of_h(h) + " "; } return t + "/"; }
+fn of_g((A, int, string) g) -> string { return "g" + g[0].show() + g[1].show() + g[2]; }
+fn of_h(((A, string), E, int) h) -> string { let ((a, s), e, n) = h; return "h" + a.show() + s + of(e) + n.show(); }
+fn next_g((A, int, string) g) -> (A, int, string) { let (a, n, s) = g; a.n += n; return (a, (n + 1) % 50, g[0].s); }
+fn next_h(((A, string), E, int) h, A a) -> ((A, string), E, int) { h = ((a, h[0][1]), E::Y(h[0][0]), h[2] + 1); a.n = 1; return h; }
+fn twice(A a, string s) -> ((A, string), E, int) { return ((a, s), E::Y(a), a.n); }
+fn may_g(int n, A a) -> Option<(A, int, string)> { if n % 2 == 0 { return None; } return Some((a, n, a.s)); }
+fn more_g(Vec<(A, int, string)> v, A a) { v.push((a, a.n, "m")); a.n += 1; v[0] = (a, 1, v[v.len() - 1][2]); }
 fn more(Vec<A> v, A a) { v.push(a); a.n = a.n + 1; v[0].s = a.s; }
 fn turn(Vec<A> v) { let a = v[0]; v[0] = v[v.len() - 1]; v[v.len() - 1] = a; a.n = 77; }
 fn same(Vec<A> v) -> Vec<A> { return v; }
@@ -100,9 +111,9 @@ fn run(unit -> int body) {
     }
 }
 """
-SPELLED = {"O": ": Option<A>", "V": ": Vec<A>", "W": ": Vec<E>", "T": ": Vec<string>"}
+SPELLED = {"O": ": Option<A>", "V": ": Vec<A>", "W": ": Vec<E>", "T": ": Vec<string>", "I": ": Vec<(A, int, string)>", "J": ": Vec<((A, string), E, int)>"}
 # What the elements of each kind of Vec are.
-OF = {"V": "A", "W": "E", "T": "S"}
+OF = {"V": "A", "W": "E", "T": "S", "I": "G", "J": "H"}
 
 
 class Function:
@@ -110,7 +121,7 @@ class Function:
 
     def __init__(self, r):
         self.r = r
-        self.names = {k: [] for k in "ABDEFOPSVWT"}
+        self.names = {k: [] for k in "ABDEFGHIJOPSVWT"}
         self.ints = ["x"]
         self.count = 0
 
@@ -134,6 +145,9 @@ class Function:
     def test(self):
         if self.names["P"] and self.r.random() < 0.3:
             return f"{self.one('P')} {self.r.choice(['==', '!='])} {self.value_p()}"
+        if self.names["P"] and self.r.random() < 0.3:
+            left, right = (f"({self.value_s(0)}, {self.int()}, {self.one('P')})" for _ in range(2))
+            return f"{left} {self.r.choice(['==', '!='])} {right}"
         return f"{self.int()} % {self.r.randint(2, 4)} == {self.r.randint(0, 1)}"
 
     def value_s(self, deep=2):
@@ -175,6 +189,10 @@ class Function:
             some.append(q + ".first()")
         if self.names["F"]:
             some.append(f"in_f({self.one('F')}, new A(3, {self.value_s(0)}))")
+        if self.names["G"]:
+            some += [self.one("G") + "[0]"] * 2
+        if self.names["H"]:
+            some += [self.one("H") + "[0][0]"] * 2
         if deep:
             some.append(f"pick({self.test()}, {self.value_a(0)}, {self.value_a(0)})")
             some.append(f"if {self.test()} {{ {self.made_a()} }} else {{ {self.made_a()} }}")
@@ -186,7 +204,7 @@ class Function:
         return self.r.choice(some)
 
     def value_b(self, deep=2):
-        parts = [self.value_a(0), self.value_o(), self.value_e(), self.value_r(), self.int(), self.value_s(1), self.value_v(), self.value_w(), self.value_f()]
+        parts = [self.value_a(0), self.value_o(), self.value_e(), self.value_r(), self.int(), self.value_s(1), self.value_v(), self.value_w(), self.value_f(), self.value_g(0), self.value_h(0)]
         some = [f"mk({self.int()})", f"new B({', '.join(parts)})"]
         if q := self.place_b():
             some += [q] * 3
@@ -212,8 +230,8 @@ class Function:
         many = self.r.randint(0, 3)
         made = [self.value(OF[kind]) for _ in range(many)]
         some = [f"[{', '.join(made)}]" if many else "Vec::new()"]
-        if kind == "T":
-            return self.r.choice(some + self.names["T"])
+        if kind in "TIJ":
+            return self.r.choice(some + self.names[kind])
         return self.held(some, kind, {"V": ".v", "W": ".w"}[kind])
 
     def value_v(self):
@@ -226,9 +244,27 @@ class Function:
     def value_t(self):
         return self.value_vec("T")
 
+    def value_i(self):
+        return self.value_vec("I")
+
+    def value_j(self):
+        return self.value_vec("J")
+
+    def value_g(self, deep=1):
+        some = [f"({self.value_a(0)}, {self.int()}, {self.value_s(1)})"]
+        if deep:
+            some += [f"next_g({self.value_g(0)})", f"may_g({self.int()}, {self.value_a(0)}) ?? ({self.made_a()}, 1, \"d\")"]
+        return self.held(some, "G", ".g")
+
+    def value_h(self, deep=1):
+        some = [f"(({self.value_a(0)}, {self.value_s(1)}), {self.value_e()}, {self.int()})", f"twice({self.value_a(0)}, {self.value_s(0)})"]
+        if deep:
+            some.append(f"next_h({self.value_h(0)}, {self.given_a()})")
+        return self.held(some, "H", ".h")
+
     def vec(self):
         """A place with a Vec, and its kind."""
-        some = [(n, k) for k in "VWT" for n in self.names[k]]
+        some = [(n, k) for k in "VWTIJ" for n in self.names[k]]
         if q := self.place_b():
             some += [(q + ".v", "V"), (q + ".w", "W")]
         return self.r.choice(some) if some else (None, None)
@@ -244,6 +280,8 @@ class Function:
         if kind == "V":
             some += [f"{p}[{at}].bump({self.int()});", f"{p}[{at}].s = {self.value_s()};", f"{p}[{at}].n += 1;"]
             some += [f"more({p}, {self.given_a()});", f"turn({p});", f"touch({p}[{at}]);", "OLD", "TAKE"]
+        if kind == "I":
+            some += [f"more_g({p}, {self.given_a()});"] * 2
         line = self.r.choice(some)
         if line in ("OLD", "TAKE"):
             name = self.fresh("O" if line == "OLD" else "A")
@@ -268,7 +306,7 @@ class Function:
 
     def value_f(self, deep=1):
         some = ["F::U", f"F::M({self.value_a(0)}, {self.int()})", f"F::N({self.value_s(1)}, {self.value_e()}, {self.value_a(0)})"]
-        some += [f"F::V {{ a: {self.value_a(0)}, s: {self.value_s(0)}, v: {self.value_vec('V')} }}", f"F::K({self.value_e()})", f"F::O({self.value_o()})"]
+        some += [f"F::V {{ a: {self.value_a(0)}, s: {self.value_s(0)}, v: {self.value_vec('V')} }}", f"F::K({self.value_e()})", f"F::T({self.value_g(0)}, {self.int()})", f"F::O({self.value_o()})"]
         if deep:
             some += [f"F::R({self.value_f(0)}, {self.value_f(0)})", f"turned({self.value_f(0)})"]
         return self.held(some, "F", ".f")
@@ -301,7 +339,7 @@ class Function:
             some += [f"{p}.n = {self.int()};", f"{p}.n += {self.int()} % 5;", f"{p}.s = {self.value_s()};"]
             some += [f"{p}.bump({self.int()});", f"{p}.put({self.value_s()});", f"touch({p});"]
         if q:
-            some += [f"{q}.a = {self.value_a()};", f"{q}.o = {self.value_o()};", f"{q}.e = {self.value_e()};", f"{q}.f = {self.value_f()};"]
+            some += [f"{q}.a = {self.value_a()};", f"{q}.o = {self.value_o()};", f"{q}.e = {self.value_e()};", f"{q}.f = {self.value_f()};", f"{q}.g = {self.value_g()};", f"{q}.h = {self.value_h()};"]
             some += [f"{q}.r = {self.value_r()};", f"{q}.t = {self.value_s()};", f"{q}.take({self.value_a()});"]
             some += [f"{q}.maybe({self.value_o()});", f"{q}.deep({self.int()});", f"{q}.swap({self.value_e()});"]
             if self.names["A"]:
@@ -320,7 +358,7 @@ class Function:
 
     def statement(self, deep):
         what = self.r.random()
-        kind = self.r.choice("AABBDEFFOPSVVWT")
+        kind = self.r.choice("AABBDEFFGGHHIJOPSVVWT")
         if what < 0.25:
             value, name = self.value(kind), self.fresh(kind)
             self.names[kind].append(name)
@@ -331,6 +369,12 @@ class Function:
             return self.write()
         if what < 0.75:
             return self.write_vec()
+        if what < 0.79 and self.names["G"]:
+            a, n, s = self.fresh("A"), self.fresh("i"), self.fresh("S")
+            of = self.one("G")
+            self.names["A"].append(a)
+            self.names["S"].append(s)
+            return [f"let ({a}, {n}, {s}) = {of};", f"{a}.n += {n};"]
         if what < 0.85 and deep:
             head = f"if {self.test()} {{"
             return [head, *self.block(deep - 1, self.r.randint(1, 3)), "} else {", *self.block(deep - 1, self.r.randint(1, 2)), "}"]
@@ -355,7 +399,7 @@ class Function:
             return [f"if let Option::Some(z) = {name} {{ acc = acc + z.show(); }}"]
         if kind == "D":
             return [f"acc = acc + {name}.b.show() + {name}.c.show();"]
-        return [f"acc = acc + {dict(E=f'of({name})', F=f'off({name})', P=f'text({name})', S=name, V=f'all_a({name})', W=f'all_e({name})', T=f'all_s({name})').get(kind, name + '.show()')};"]
+        return [f"acc = acc + {dict(E=f'of({name})', F=f'off({name})', P=f'text({name})', S=name, V=f'all_a({name})', W=f'all_e({name})', T=f'all_s({name})', G=f'of_g({name})', H=f'of_h({name})', I=f'all_g({name})', J=f'all_h({name})').get(kind, name + '.show()')};"]
 
     def text(self, name):
         lines = ['let acc = "";']
