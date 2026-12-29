@@ -1,0 +1,54 @@
+// #3768: a parenthesised value packs as the trait object the place expects,
+// as the bare value does.
+use tests::assert;
+
+trait Weigh<S> {
+    fn weight(S x) -> int {}
+}
+
+impl Weigh for int {
+    pub fn weight(int x) -> int {
+        return x % 7;
+    }
+}
+
+impl Weigh for string {
+    pub fn weight(string x) -> int {
+        return x.len();
+    }
+}
+
+class Holder {
+    pub w: Weigh,
+}
+
+fn taken(Weigh w) -> int {
+    return w.weight();
+}
+
+fn returned(int x) -> Weigh {
+    return x + 1;
+}
+
+test("in array literals") {
+    let x = 5;
+    let same: Vec<Weigh> = [0, x];
+    assert!(same[1].weight() == 5);
+    let folded: Vec<Weigh> = [0, 3 - 1];
+    assert!(folded[1].weight() == 2);
+    let mixed: Vec<Weigh> = [x - 1, "abc", x];
+    assert!(mixed[0].weight() + mixed[1].weight() * 10 + mixed[2].weight() * 100 == 534);
+    mixed.push(x + 1);
+    assert!(mixed[3].weight() == 6);
+}
+
+test("in a let, a store, a call, a field and a return") {
+    let x = 5;
+    let w: Weigh = x;
+    assert!(w.weight() == 5);
+    w = "ab";
+    assert!(w.weight() == 2);
+    assert!(taken(x) == 5);
+    assert!(new Holder(x - 2).w.weight() == 3);
+    assert!(returned(1).weight() == 2);
+}

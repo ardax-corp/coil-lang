@@ -5629,7 +5629,9 @@ impl Checker {
                 &self.subst,
                 &t,
             ));
-            seen.push((t_pruned.clone(), self.ids.id_of_output(item), (item.0.start, item.0.end)));
+            // HIR has no node for the parentheses of `(x)`.
+            let value = unwrap_expr_wrappers(item);
+            seen.push((t_pruned.clone(), self.ids.id_of_output(value), (value.0.start, value.0.end)));
             if mismatch.is_some() || to_trait_object {
                 continue;
             }
@@ -10982,6 +10984,9 @@ impl Checker {
                                 class: class.clone(),
                                 value_ty: lookup_ty,
                             };
+                            // The value inside `(x)`: HIR has no node for
+                            // the parentheses.
+                            let expr = unwrap_expr_wrappers(expr);
                             self.existential_packs.insert(self.ids.id_of_output(expr), (expr.0.start, expr.0.end), pack);
                         }
                         expected

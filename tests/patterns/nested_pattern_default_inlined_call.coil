@@ -1,0 +1,44 @@
+// #3764: a `default` arm after a nested payload pattern runs from the inner
+// and the outer match; a callee inlined into its body is there in both.
+use tests::assert;
+
+enum Sh {
+    B0,
+}
+
+enum Tr {
+    L(int),
+    W(Option<Sh>),
+}
+
+fn last<T>(T a, T b) -> T {
+    return b;
+}
+
+fn score(Tr t, int k, int a) -> int {
+    return match t {
+        Tr::W(Option::Some(z)) => -2,
+        default => k | last(a, a),
+    };
+}
+
+fn looped(int a) -> int {
+    let s = 0;
+    for k in 1..3 {
+        let v = Option::Some(4);
+        s = s + match Tr::L(v.unwrap_or(1)) {
+            Tr::W(Option::Some(z)) => match 0 {
+                default => -2,
+            },
+            default => k | last(a, a),
+        };
+    }
+    return s;
+}
+
+test("the default body from either match") {
+    assert!(looped(4) == 11);
+    assert!(score(Tr::L(1), 1, 4) == 5);
+    assert!(score(Tr::W(Option::None), 2, 4) == 6);
+    assert!(score(Tr::W(Option::Some(Sh::B0)), 2, 4) == -2);
+}

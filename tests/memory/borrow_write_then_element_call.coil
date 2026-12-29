@@ -1,0 +1,67 @@
+// #3767: a write to a place while a `mut` borrow of it lives shows through
+// the borrow, also when an element of the borrowed value goes to a call the
+// compiler does not see into.
+use tests::assert;
+
+class P {
+    pub a: int,
+}
+
+class Holder {
+    pub items: Vec<P>,
+}
+
+trait W<S> {
+    fn w(S x) -> int {}
+}
+
+impl W for int {
+    pub fn w(int x) -> int {
+        return x % 7;
+    }
+}
+
+impl W for P {
+    pub fn w(P x) -> int {
+        return x.a;
+    }
+}
+
+fn one<T: W>(T a) -> int {
+    return a.w();
+}
+
+class Ints {
+    pub v: Vec<int>,
+}
+
+test("numbers") {
+    let v: Vec<int> = [0, 1, 2, 3];
+    let q = new Ints(v);
+    let m = mut v;
+    let last = v.pop();
+    let sum = 0;
+    for e in m {
+        sum += e.w();
+    }
+    assert!(sum == 3);
+    assert!(m.len() == 3);
+    assert!(q.v.len() == 4);
+}
+
+test("objects") {
+    let v = Vec::from([new P(1), new P(2)]);
+    let q = new Holder(v);
+    let m = mut v;
+    v[0].a = 5;
+    let sum = 0;
+    for e in m {
+        sum += one(e);
+    }
+    assert!(sum == 7);
+    let last = v.pop();
+    assert!(one(m[0]) == 5);
+    assert!(m.len() == 1);
+    assert!(q.items.len() == 2);
+    assert!(q.items[0].a == 1);
+}
