@@ -113,14 +113,14 @@ fn field_and_variant_attrs_parse() {
 #[test]
 fn format_round_trips_derive_and_quote() {
     let src = "derive D(TypeDecl t) -> Items attrs(h) {\n    return quote items { impl X for ${t.name} {} };\n}\n";
-    let out = crate::format_source(src).expect("format");
+    let out = reprint(src);
     assert_eq!(out, src);
 }
 
 #[test]
 fn format_keeps_method_attributes_before_pub() {
     let src = "impl C {\n    #[twice]\n    pub fn get() -> int {\n        return 1;\n    }\n}\n";
-    assert_eq!(crate::format_source(src).expect("format"), src);
+    assert_eq!(reprint(src), src);
 }
 
 /// Synthetic trees (built-in derives) have no `Group`: the formatter must
@@ -188,6 +188,6 @@ fn bang_needs_paren_right_after_it() {
 #[test]
 fn format_round_trips_fn_macro_and_call() {
     let src = "macro twice(Expr e) -> Code {\n    return quote expr { ${e} * 2 };\n}\n\nfn main() {\n    let x = twice!(1 + 2, [a, b]);\n    log!();\n}\n";
-    let out = crate::format_source(src).expect("format");
+    let out = reprint(src);
     assert_eq!(out, src);
 }

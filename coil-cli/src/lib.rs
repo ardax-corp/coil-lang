@@ -185,48 +185,79 @@ pub fn dispatch_helper_as(sub: &str, helper: &str, leading: &[&str]) -> ! {
     }
 }
 
-/// Where `coil wire` finds wire: beside this coil, then in
-/// `$COIL_HOME/bin` (where `spool setup` installs it), then on `path`.
-pub fn find_wire(exe: &Path, coil_home: Option<&Path>, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    let name = format!("wire{}", std::env::consts::EXE_SUFFIX);
-    let beside = sibling_bin(exe, "wire");
+/// Where coil finds the program `name` that is not built with it (`wire`,
+/// `coil-fmt`): beside this coil, then in `$COIL_HOME/bin` (where `spool
+/// setup` installs them), then on `path`.
+pub fn find_tool(name: &str, exe: &Path, coil_home: Option<&Path>, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let beside = sibling_bin(exe, name);
     if beside.is_file() {
         return Some(beside);
     }
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     if let Some(home) = coil_home {
-        let p = home.join("bin").join(&name);
+        let p = home.join("bin").join(&file);
         if p.is_file() {
             return Some(p);
         }
     }
-    std::env::split_paths(path?).map(|dir| dir.join(&name)).find(|p| p.is_file())
+    std::env::split_paths(path?).map(|dir| dir.join(&file)).find(|p| p.is_file())
 }
 
-/// `coil wire ARGS`: run wire (a separate program, ardax-corp/wire) with
-/// ARGS and exit with its status. wire is not built from coil's sources,
-/// so there is no build-id check.
-pub fn dispatch_wire() -> ! {
+/// [`find_tool`] for the running coil and its environment.
+pub fn installed_tool(name: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().unwrap_or_default();
     let home = std::env::var_os("COIL_HOME").map(PathBuf::from).or_else(|| {
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
         Some(PathBuf::from(home).join(".coil"))
     });
-    let path = std::env::var_os("PATH");
-    let Some(wire) = find_wire(&exe, home.as_deref(), path.as_deref()) else {
-        eprintln!(
-            "`coil wire` runs wire, the build tool, which is not installed:\n\
-             `spool setup` installs it into ~/.coil/bin (https://github.com/ardax-corp/wire)"
-        );
+    find_tool(name, &exe, home.as_deref(), std::env::var_os("PATH").as_deref())
+}
+
+/// `coil {sub} ARGS`: run the program `name` with ARGS and exit with its
+/// status, or say `missing` when it is not installed. It is not built from
+/// coil's sources, so it gets no build id to check, only this coil's path.
+fn dispatch_tool(name: &str, missing: &str) -> ! {
+    let Some(tool) = installed_tool(name) else {
+        eprintln!("{missing}");
         exit(1);
     };
-    let status = Command::new(&wire).args(std::env::args().skip(2)).status();
-    match status {
+    let mut command = Command::new(&tool);
+    command.args(std::env::args_os().skip(2));
+    if let Ok(exe) = std::env::current_exe() {
+        command.env(coil_build_id::PARENT_EXE_ENV, exe);
+    }
+    match command.status() {
+        Ok(s) if s.code().is_none() => {
+            eprintln!("coil: `{name}` was terminated by {}", signal_name(&s));
+            exit(1)
+        }
         Ok(s) => exit(s.code().unwrap_or(1)),
         Err(e) => {
-            eprintln!("coil: failed to run `{}`: {e}", wire.display());
+            eprintln!("coil: failed to run `{}`: {e}", tool.display());
             exit(1);
         }
     }
+}
+
+/// `coil wire ARGS`: wire, the build tool (ardax-corp/wire).
+pub fn dispatch_wire() -> ! {
+    dispatch_tool(
+        "wire",
+        "`coil wire` runs wire, the build tool, which is not installed:\n\
+         `spool setup` installs it into ~/.coil/bin (https://github.com/ardax-corp/wire)",
+    )
+}
+
+/// `coil {sub} ARGS` served by `coil-{sub}` of ardax-corp/spool (`fmt`,
+/// `doc`, `lsp`).
+pub fn dispatch_spool_tool(sub: &str) -> ! {
+    dispatch_tool(
+        &format!("coil-{sub}"),
+        &format!(
+            "`coil {sub}` runs `coil-{sub}`, which is not installed:\n\
+             `spool setup --tools-only` installs it into ~/.coil/bin (https://github.com/ardax-corp/spool)"
+        ),
+    )
 }
 
 /// Whether `coil test` args already ask for one worker (`-j 1`, `-j1`,
@@ -310,8 +341,8 @@ mod tests {
     }
 
     #[test]
-    fn find_wire_looks_beside_coil_then_coil_home_then_path() {
-        let base = std::env::temp_dir().join(format!("coil_find_wire_{}", std::process::id()));
+    fn find_tool_looks_beside_coil_then_coil_home_then_path() {
+        let base = std::env::temp_dir().join(format!("coil_find_tool_{}", std::process::id()));
         let name = format!("wire{}", std::env::consts::EXE_SUFFIX);
         let (bin, home, on_path) = (base.join("bin"), base.join("home"), base.join("path"));
         for d in [&bin, &home.join("bin"), &on_path] {
@@ -319,13 +350,13 @@ mod tests {
         }
         let exe = bin.join(format!("coil{}", std::env::consts::EXE_SUFFIX));
         let path = std::env::join_paths([&on_path]).unwrap();
-        assert_eq!(find_wire(&exe, Some(&home), Some(&path)), None);
+        assert_eq!(find_tool("wire", &exe, Some(&home), Some(&path)), None);
         std::fs::write(on_path.join(&name), "").unwrap();
-        assert_eq!(find_wire(&exe, Some(&home), Some(&path)), Some(on_path.join(&name)));
+        assert_eq!(find_tool("wire", &exe, Some(&home), Some(&path)), Some(on_path.join(&name)));
         std::fs::write(home.join("bin").join(&name), "").unwrap();
-        assert_eq!(find_wire(&exe, Some(&home), Some(&path)), Some(home.join("bin").join(&name)));
+        assert_eq!(find_tool("wire", &exe, Some(&home), Some(&path)), Some(home.join("bin").join(&name)));
         std::fs::write(bin.join(&name), "").unwrap();
-        assert_eq!(find_wire(&exe, Some(&home), Some(&path)), Some(bin.join(&name)));
+        assert_eq!(find_tool("wire", &exe, Some(&home), Some(&path)), Some(bin.join(&name)));
         let _ = std::fs::remove_dir_all(&base);
     }
 

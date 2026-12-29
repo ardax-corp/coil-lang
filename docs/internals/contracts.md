@@ -36,7 +36,7 @@ its expression or message.
 `requires`, `ensures` and `result` are contextual words, so code that names
 a variable `result` keeps working. `coil fmt` puts each clause on its own
 line, one level in, with the body brace on its own line
-(`parser/src/fmt.rs`, `fmt_function_expr`).
+(`fmt_function_expr` in `coil-fmt`, ardax-corp/spool).
 
 The AST keeps each clause as `parser::ast::Contract`: its kind, expression,
 the expression's source text (the default failure message) and the

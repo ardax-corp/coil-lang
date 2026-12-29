@@ -182,7 +182,7 @@ halfword products to keep adjacent bytes independent. Signed reductions
 widen before adding. On x86-64 without SSSE3 the shuffle uses its Coil
 definition to avoid a helper call. The same applies to 64-bit comparisons
 without SSE4.2. The checked-in unrolled definitions can be regenerated with
-`python3 scripts/gen_simd_lanes.py` after building `coil-fmt`.
+`python3 scripts/gen_simd_lanes.py` with `coil-fmt` on `PATH`.
 
 Contiguous accesses test the array representation and both endpoints.
 The fast path emits one unaligned Cranelift vector load or store. The

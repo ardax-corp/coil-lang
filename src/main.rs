@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::exit;
 
 use coil_cli::{
-    LoadErr, dispatch_helper, dispatch_helper_as, load_archive_bytes, try_load_archive,
+    LoadErr, dispatch_helper, dispatch_helper_as, dispatch_spool_tool, load_archive_bytes, try_load_archive,
 };
 use coil_args::RunEngine;
 use coil_host::{bind_cli_roots, engine};
@@ -722,9 +722,9 @@ fn main() {
         #[cfg(target_family = "wasm")]
         Command::Dissect { .. } => run_dissect_in_process(),
         Command::Debug { .. } => dispatch_helper("debug"),
-        Command::Fmt => dispatch_helper("fmt"),
-        Command::Lsp => dispatch_helper("lsp"),
-        Command::Doc => dispatch_helper("doc"),
+        Command::Fmt => dispatch_spool_tool("fmt"),
+        Command::Lsp => dispatch_spool_tool("lsp"),
+        Command::Doc => dispatch_spool_tool("doc"),
         Command::Wire => coil_cli::dispatch_wire(),
         command => {
             let format = config.format;

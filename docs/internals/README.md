@@ -64,9 +64,9 @@ How coil is structured for contributors. End-user language docs live in [coil-we
 | [Array pins](array-pin.md) | Array-handle pins: nothing of them survives at run time |
 | [Debugger](debugger.md) | `coil debug` — GDB-style REPL / batch debugger |
 | [Test runner](test-runner.md) | `coil test` — `coil-test` helper: discovery, `compile_fail/`, seeded order, a process per case, `-j`, line coverage (`--coverage`, lcov); `coil mutate` mutation testing |
-| [Formatter](fmt.md) | `coil fmt` — AST pretty-printer for `.coil` |
-| [`coil doc`](coil-doc.md) | Documentation generator: extraction, link resolution, themes (minijinja), config, `show` / `search` |
-| [LSP](lsp.md) | `coil lsp` — language server |
+| [Formatter](https://github.com/ardax-corp/spool/blob/main/tools/docs/fmt.md) | `coil fmt` (in ardax-corp/spool, `tools/`) |
+| [`coil doc`](https://github.com/ardax-corp/spool/blob/main/tools/docs/coil-doc.md) | Documentation generator (in ardax-corp/spool, `tools/`): extraction, link resolution, themes (minijinja), config, `show` / `search` |
+| [LSP](https://github.com/ardax-corp/spool/blob/main/tools/docs/lsp.md) | `coil lsp` — language server (in ardax-corp/spool, `tools/`) |
 | [Fuzzing](fuzzing.md) | `scripts/fuzz/`: random programs with a Python model of the language, run on every engine and option and compared (`fuzz.py`, `gen.py`, AST reducer `reduce.py`); mutated sources for front-end crashes (`mutate.py`) |
 | [Test health report](test-health-report.md) | Historical flaky/broken-test notes |
 | [String table migration](string-table-migration.md) | Completed migration note (retired `print` keyword) |
