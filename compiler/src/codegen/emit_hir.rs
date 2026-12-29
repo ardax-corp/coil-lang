@@ -11928,8 +11928,10 @@ impl Compiler {
         if query::has_nested_test(arms) {
             self.hir_check_value(hir, emit, scrutinee, &BOXED)?;
             let ty = Self::hir_ty(hir, scrutinee).ok_or("match-type")?;
+            // One kept in a word of its own is tested and bound as that word.
+            let layout = self.value_layout(ty);
             for arm in arms {
-                self.hir_check_seq_pattern(hir, &arm.pat, Some(ty), ValueLayout::Boxed)?;
+                self.hir_check_seq_pattern(hir, &arm.pat, Some(ty), layout)?;
                 match want {
                     Some(want) => self.hir_check_value(hir, emit, arm.body, want)?,
                     None => self.hir_check_effect(hir, emit, arm.body)?,
