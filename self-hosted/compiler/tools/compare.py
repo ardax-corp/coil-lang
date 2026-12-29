@@ -77,13 +77,13 @@ def same_form(text):
         left = dict.fromkeys(re.findall(r"\bt\d+\b", text))
         if len(left) == 1:
             text = re.sub(r"\bt\d+\b", f"T{len(named) - 1}", text)
-    if len(named) == 1 or not named and len(set(re.findall(r"[<(\s](t\d+)(?:[>,]| : )", text))) == 1:
+    if len(named) == 1 or not named and len(set(re.findall(r"[<(\s](t\d+)(?:[>,]| : | ->)", text))) == 1:
         # The one of the class, where the type of a field has parts.
-        text = re.sub(r"(?<=[<(\s])t\d+(?=[>,]| : )", "T0", text)
+        text = re.sub(r"(?<=[<(\s])t\d+(?=[>,]| : | ->)", "T0", text)
     if not named:
         # Those of the class, in the order they come.
-        for n, t in enumerate(dict.fromkeys(re.findall(r"(?<=[<(\s])t\d+(?=[>,]| : )", text))):
-            text = re.sub(rf"(?<=[<(\s]){t}(?=[>,]| : )", f"T{n}", text)
+        for n, t in enumerate(dict.fromkeys(re.findall(r"(?<=[<(\s])t\d+(?=[>,]| : | ->)", text))):
+            text = re.sub(rf"(?<=[<(\s]){t}(?=[>,]| : | ->)", f"T{n}", text)
     text = re.sub(r"\A(.*) generic$", r"\1", text, flags=re.M)
     text = untailed(re.sub(r"( :| ->) t\d+$", r"\1 unit", text, flags=re.M).rstrip())
     return re.sub(r"\n    return : unit\n      make Result::Ok#0 : Result<unit, \w+>\n        make tuple : unit\Z", "", text)
@@ -157,12 +157,70 @@ def untailed(text):
     return "\n".join(out)
 
 
+def ranked(text):
+    """The text with the lambdas of each function numbered in the order it makes
+    them: the number is a place, another one for what a macro was given."""
+    order = {}
+    for m in re.finditer(r"(?m)^ +lambda (.*)::<lambda@(\d+)> : ", text):
+        inner = order.setdefault(m[1], {})
+        inner.setdefault(m[2], len(inner))
+
+    def name(m):
+        of, out = m[1], m[1]
+        for n in re.findall(r"@(\d+)", m[2]):
+            out += f"::<lambda@{order.get(of, {}).get(n, n)}>"
+            of += f"::<lambda@{n}>"
+        return m[0].replace(m[1] + m[2], out)
+
+    return re.sub(r"(?m)^(?: +lambda |Lambda )(.*?)((?:::<lambda@\d+>)+)(?= : |\()", name, text)
+
+
+def by_name(text, others):
+    """The text with each other name of a generic function, `let f = id;`, as
+    what it names: the type of the name is open there. `others` are those of
+    each function, for the lambdas that hold them."""
+    head = text.split("\n", 1)[0]
+    mine = {}
+    if m := re.match(r"Lambda (.*)::<lambda@\d+>\(", head):
+        held = re.search(r"(?m)^  captures (.*)$", text)
+        names = [x.strip() for x in held[1].split(",")] if held else []
+        for x in names:
+            if x.split("%")[0] in others.get(m[1], {}):
+                mine[x] = others[m[1]][x.split("%")[0]]
+        left = ", ".join(x for x in names if x not in mine)
+        if mine:
+            text = text.replace(held[0] + "\n", f"  captures {left}\n" if left else "", 1)
+    left, done = mine, dict(mine)
+    while True:
+        for x, of in left.items():
+            text = re.sub(rf"\bcall value : (.*)\n +local {re.escape(x)} : .*", rf"call {of[7:]} : \1", text)
+            text = re.sub(rf"\blocal {re.escape(x)} :", f"{of} :", text)
+        left = {}
+        # Another name of another name comes next.
+        for m in re.finditer(r"^ +let (\w+%\d+): (.*) : unit\n +(global [\w:]+) : .*\n", text, re.M):
+            if m[1][0] == "_":
+                # The result of one that never returns is open.
+                text = text.replace(m[0], re.sub(r"-> t\d+ :", "-> unit :", m[0]), 1)
+            elif re.search(r"\bt\d+\b", m[2]) and " -> " in m[2]:
+                text = text.replace(m[0], "", 1)
+                left[m[1]] = done[m[1]] = m[3]
+        if not left:
+            break
+    mine = done
+    if m := re.match(r"(?:Function|Method|Lambda|Test) (.*?)\(", head):
+        others[m[1]] = {x.split("%")[0]: of for x, of in mine.items()}
+    return text
+
+
 def functions(text):
     """The HIR of each function, by name."""
-    out, starts = {}, [m for m in HEAD.finditer(text)] 
-    for m, end in zip(starts, [m.start() for m in starts[1:]] + [len(text)]):
-        if name := re.match(r"(?:Function|Method) ([\w:]+)\(|Test (test .*)\(\)", m.group()):
-            out.setdefault(name[1] or name[2], same_form(text[m.start():end]))
+    text = ranked(text)
+    out, starts, others = {}, list(HEAD.finditer(text)), {}
+    parts = [text[m.start():end] for m, end in zip(starts, [m.start() for m in starts[1:]] + [len(text)])]
+    # A lambda comes after what makes it here.
+    for x in sorted(parts, key=lambda x: x.split("\n", 1)[0].count("::<lambda@")):
+        if name := re.match(r"(?:Function|Method|Lambda) (.*?)\(|Test (test .*)\(\)", x):
+            out.setdefault(name[1] or name[2], same_form(by_name(x, others)))
     return out
 
 

@@ -54,6 +54,25 @@ enum P { I(int), S(string), B(P, P), W(string, int), N, }
 class A { pub n: int, pub s: string, }
 class B { pub a: A, pub o: Option<A>, pub e: E, pub r: Result<A, string>, pub n: int, pub t: string, pub v: Vec<A>, pub w: Vec<E>, pub f: F, pub g: (A, int, string), pub h: ((A, string), E, int), }
 class D { pub b: B, pub c: B, pub k: int, }
+class Calls { pub f: int -> A, pub all: Vec<int -> A>, pub a: A, }
+fn kept(Calls o, A q) -> A { o.a = q; q.n += 1; return q; }
+fn kept_too(Calls o, A q) -> A { q.n += 2; let c = q; o.a = c; return c; }
+fn kept_in(Calls o, A q) -> A { let c = o.a; o.a = q; return c; }
+class Log { pub t: string, }
+fn pinned(fn(Calls, A) -> A f, Calls o, A q, Log log) { let z = f(o, q); q.n += 1; z.n += 5; let y = f(o, q); q.n += 3; o.a.n += 7; log.t = z.show() + y.show() + q.show() + o.a.show(); }
+fn ident<T>(T x) -> T { return x; }
+fn joined<T: Show>(T x, T y) -> string { return x.show() + y.show(); }
+fn two<T>(T x) -> (T, T) { return (x, x); }
+fn w0(string s) -> Option<int> { if s.len() > 1 { return Some(s.len()); } return None; }
+fn lone(string s) -> Result<int, string> { if s.len() > 1 { return Err(s + "?"); } return Ok(s.len()); }
+fn touched(A q) -> A { q.n += 10; return q; }
+fn same_a(A q) -> A { return q; }
+fn passed(A -> A f, A q) -> A { return f(q); }
+fn chain(A -> A f, A -> A g) -> (A -> A) { return fn (A q) use (f, g) => g(f(q)); }
+fn shown_o(int -> Option<int> f, int x) -> string { return match f(x) { Some(q) => q.show(), None => "-" } + (f(x + 3) ?? 1).show(); }
+fn shown_r(string -> Result<int, string> f, string s) -> string { return match f(s) { Ok(q) => q.show(), Err(e) => e }; }
+fn pair_e(E -> (A, int, string) f, E e) -> (A, int, string) { return f(e); }
+fn to_e(fn(A, int) -> E f, A q, int k) -> E { return f(q, k); }
 class Box<T> { pub item: T, pub old: Option<T>, pub all: Vec<T>, pub n: int, }
 enum Tree<T> { Leaf, One(T), Node(Tree<T>, T, Tree<T>), }
 impl Box<T> {
@@ -141,7 +160,7 @@ fn of_g((A, int, string) g) -> string { return "g" + g[0].show() + g[1].show() +
 fn of_h(((A, string), E, int) h) -> string { let ((a, s), e, n) = h; return "h" + a.show() + s + of(e) + n.show(); }
 fn next_g((A, int, string) g) -> (A, int, string) { let (a, n, s) = g; a.n += n; return (a, (n + 1) % 50, g[0].s); }
 fn next_h(((A, string), E, int) h, A a) -> ((A, string), E, int) { h = ((a, h[0][1]), E::Y(h[0][0]), h[2] + 1); a.n = 1; return h; }
-fn twice(A a, string s) -> ((A, string), E, int) { return ((a, s), E::Y(a), a.n); }
+fn twice(A a, string s) -> ((A, string), E, int) { return ((a, s), E::Y(new A(a.n, s)), a.n); }
 fn may_g(int n, A a) -> Option<(A, int, string)> { if n % 2 == 0 { return None; } return Some((a, n, a.s)); }
 fn more_g(Vec<(A, int, string)> v, A a) { v.push((a, a.n, "m")); a.n += 1; v[0] = (a, 1, v[v.len() - 1][2]); }
 fn more(Vec<A> v, A a) { v.push(a); a.n = a.n + 1; v[0].s = a.s; }
@@ -349,7 +368,11 @@ class Function:
     def value_h(self, deep=1):
         some = [f"(({self.value_a(0)}, {self.value_s(1)}), {self.value_e()}, {self.int()})", f"twice({self.value_a(0)}, {self.value_s(0)})"]
         if deep:
-            some.append(f"next_h({self.value_h(0)}, {self.given_a()})")
+            h, a = self.value_h(0), self.given_a()
+            if a.split(".")[0] in h:
+                # What `h` holds would show the write: see #3817.
+                a = "new A(4, \"h\")"
+            some.append(f"next_h({h}, {a})")
         return self.held(some, "H", ".h")
 
     def vec(self):
@@ -644,6 +667,102 @@ def maps(r, i):
 """
 
 
+def values(r, i):
+    """A function about functions as values: what they hold, change, take and give.
+    What `pinned` does ends in `log`: see #3819 for one that returns a string."""
+    def num():
+        return r.choice(["x", "a.n", "b.n", str(r.randint(0, 5))])
+    def word():
+        return r.choice(['"u"', '"v"', "a.s", "b.s", f"{num()}.show()"])
+    def a():
+        return r.choice([f"new A({num()}, {word()})", "a.me()", "b.me()", f"o.f({num()})", f"h({num()})"])
+    def e():
+        return r.choice(["E::Z", f"E::X({num()})", f"E::Y({a()})", f"E::S({word()})", "e"])
+    def held():
+        return r.sample(["a", "b", "e", "t", "u", "w", "v", "o", "h"], r.randint(0, 5))
+    def of_int(but=""):
+        """An `int -> A`. One for `o.f` does not capture `o`: see #3818."""
+        use = [x for x in held() if x != but]
+        steps = []
+        if "a" in use:
+            steps += ["a.n += i;", "a.s = a.s + \"!\";", "z = a;", "return a;"]
+        if "b" in use:
+            steps += ["let c = b; c.n += 1; z.n += b.n;", "z = b; z.n += 2;"]
+        if "e" in use:
+            steps += ["z.n += of(e).len();", "e = E::Y(z);"]
+        if "t" in use:
+            steps += ["z.n += t[1]; z.s = t[0].s;", "t = (z, i, t[2]);"]
+        if "u" in use:
+            steps += ["z.n += match u { Ok(q) => q, Err(q) => q.len() };", "u = Err(z.s);"]
+        if "w" in use:
+            steps += ["z.s = w;", "if let Some(q) = w0(w) { z.n += q; }"]
+        if "v" in use:
+            steps += ["v.push(z); z.n += v.len();", "if v.len() > 0 { v[0].n += 1; z = v[0]; }"]
+        if "o" in use:
+            steps += ["o.a.n += 1; z.n += o.a.n;", "z = o.f(z.n);"]
+        if "h" in use:
+            steps += ["z = h(i);", "{ let y = h(1); y.n += 1; z.n += y.n; }"]
+        body = " ".join(r.choice(steps) for _ in range(r.randint(1, 4)) if steps)
+        use = f" use ({', '.join(use)})" if use else ""
+        return f"fn (int i){use} {{ let z = new A(i, \"z\"); {body} return z; }}"
+    def fa(given=""):
+        """An `A -> A` that does not capture the value it is called with in the
+        same line: the Rust compiler lets it see the write (#3816)."""
+        return r.choice([f for f in [
+            "touched", "same_a", "(touched)", "fn (A q) => q", "fn (A q) { q.n += 1; return q; }",
+            "fn (A q) use (a) { a.n += q.n; return a; }", "fn (A q) use (b) => b",
+            "fn (A q) use (v) { v.push(q); q.n += v.len(); return v[0]; }",
+        ] if not given or f"use ({given})" not in f])
+    def line():
+        return r.choice([
+            lambda: f"h = {of_int()};",
+            lambda: f"o.f = {r.choice([of_int("o"), 'h'])};",
+            lambda: f"let g = {of_int()}; acc = acc + g({num()}).show() + g({num()}).show(); h = g;",
+            lambda: f"o.all.push({r.choice(['h', 'o.f', of_int()])});",
+            lambda: "for g in o.all { a = g(a.n); }",
+            lambda: f"acc = acc + o.f({num()}).show() + h({num()}).show();",
+            lambda: f"{{ let c = {a()}; let d = c; let g = {fa()}; let k = g(c); k.n += 1; acc = acc + c.show() + d.show() + k.show(); }}",
+            lambda: f"a = passed({fa("b")}, b);",
+            lambda: f"b = passed(chain({fa("a")}, {fa("a")}), a);",
+            lambda: f"acc = acc + shown_o(fn (int i) use (x) => if i > x {{ Some(i) }} else {{ None }}, {num()});",
+            lambda: f"acc = acc + shown_r({r.choice(['lone', 'fn (string s) use (x) { if s.len() > x { return Err(s); } return Ok(x); }'])}, {word()});",
+            lambda: f"t = pair_e(fn (E q) use (a, b, x) => (a, x + of(q).len(), {word()}), {e()});",
+            lambda: f"e = to_e(fn (A q, int k) => {r.choice(['E::Y(q)', 'E::X(q.n + k)', 'E::S(q.s)', 'E::Z'])}, a.me(), {num()});",
+            lambda: f"acc = acc + Some({num()}).map(fn (int q) use (a) => a.n + q).unwrap_or({num()}).show();",
+            lambda: f"a = Some({a()}).map(touched).unwrap_or_else(fn () use (b) => b);",
+            lambda: f"acc = acc + match lone({word()}).map(fn (int q) use (a) {{ a.n += q; return a; }}) {{ Ok(q) => q.show(), Err(s) => s }};",
+            lambda: f"b = Some({num()}).map_or(b.me(), fn (int q) use (a) {{ a.n = q; return a; }});",
+            lambda: f"b.n = match lone({word()}).map_err(fn (string s) => s.len()) {{ Ok(q) => q, Err(q) => q * 100 }};",
+            lambda: f"a = {a()}; a.n += 1;",
+            lambda: f"{{ let log = new Log(\"\"); pinned({r.choice(['kept', 'kept_too', 'kept_in', 'fn (Calls c, A q) { c.a = q; return new A(1, q.s); }'])}, o, {r.choice(['a', 'b', 'o.a', 'v[0]', 'new A(3, w)'])}, log); acc = acc + log.t + o.a.show(); }}",
+            lambda: f"let f = ident; let z = f({a()}); z.n += f({num()}); acc = acc + f({word()}) + of(f({e()})) + z.show();",
+            lambda: f"let f = joined; let g = f; acc = acc + f({num()}, {num()}) + g({a()}, {a()}) + f({word()}, {word()});",
+            lambda: f"let f = two; let z = f({a()}); let c = z[0]; c.n += 1; let y = f({num()}); acc = acc + c.show() + z[0].show() + z[1].show() + (y[0] + y[1]).show();",
+            lambda: "v.push(b); b.n += 1;",
+            lambda: f"u = lone({word()}); w = {word()};",
+        ])()
+    lines = []
+    for _ in range(r.randint(8, 16)):
+        text = line()
+        lines.append(f"{{ {text} }}" if text.startswith("let ") else text)
+    body = "\n    ".join(lines)
+    return f"""fn v{i}(int x) -> string {{
+    let acc = "";
+    let a = new A(x, "a");
+    let b = new A(1, "b");
+    let e = E::Y(a);
+    let t = (b, x, "t");
+    let u: Result<int, string> = Ok(x);
+    let w = "w";
+    let v: Vec<A> = [a];
+    let h = fn (int i) use (a) => a;
+    let o = new Calls(h, [h], b);
+    {body}
+    return acc + a.show() + b.show() + of(e).show() + t[0].show() + t[1].show() + t[2] + w + v.len().show() + o.a.show() + h(2).show();
+}}
+"""
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("folder", type=Path)
@@ -660,6 +779,8 @@ def main():
         calls += [f"    run(fn () => shown(t{i}({x})));" for i in range(args.functions // 3) for x in (0, 1)]
         functions += [maps(r, i) for i in range(args.functions // 3)]
         calls += [f"    run(fn () => shown(m{i}({x})));" for i in range(args.functions // 3) for x in (0, 4)]
+        functions += [values(r, i) for i in range(args.functions // 3)]
+        calls += [f"    run(fn () => shown(v{i}({x})));" for i in range(args.functions // 3) for x in (0, 3)]
         text = TYPES + PANICS + "".join(functions) + "\nfn main() {\n" + "\n".join(calls) + "\n}\n"
         (args.folder / f"program_{seed}.coil").write_text(text)
 
