@@ -1,0 +1,27 @@
+// A class of the program may have the name of a class that a library's
+// generic method builds: each module reads the name as its own class (#3754).
+// `VecOps::partition` returns its module's `Partitioned<T>`.
+// Needs the stdlib.
+use collections::vec::VecOps;
+use tests::assert;
+
+class Partitioned {
+    pub n: int,
+}
+
+test("a library method that builds a class of that name") {
+    let mine = new Partitioned(3);
+    let xs: Vec<int> = [5, 8, 1, 9];
+    let split = xs.partition(fn (int x) => x > 6);
+    assert!(split.matched().len() == 2 && split.rest()[0] == 5);
+    assert!(mine.n == 3);
+}
+
+test("the same method over the program's class") {
+    let xs: Vec<Partitioned> = [new Partitioned(1), new Partitioned(2), new Partitioned(3)];
+    let split = xs.partition(fn (Partitioned p) => p.n > 1);
+    assert!(split.matched().len() == 2 && split.matched()[1].n == 3);
+    assert!(split.rest().len() == 1 && split.rest()[0].n == 1);
+    let ns = xs.map(fn (Partitioned p) => p.n * 2);
+    assert!(ns.len() == 3 && ns[2] == 6);
+}
