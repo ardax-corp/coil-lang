@@ -145,6 +145,12 @@ impl Code {
         uleb(&mut self.b, u64::from(offset));
         self
     }
+    /// `i64.load16_u` with alignment 1.
+    pub fn i64_load16_u(&mut self, offset: u32) -> &mut Self {
+        self.op(0x33).op(0);
+        uleb(&mut self.b, u64::from(offset));
+        self
+    }
     /// `i64.load32_u` with alignment 1.
     pub fn i64_load32_u(&mut self, offset: u32) -> &mut Self {
         self.op(0x35).op(0);
@@ -186,6 +192,12 @@ impl Code {
     /// `i64.store32` with alignment 1 at `offset`.
     pub fn i64_store32(&mut self, offset: u32) -> &mut Self {
         self.op(0x3e).op(0);
+        uleb(&mut self.b, u64::from(offset));
+        self
+    }
+    /// `i64.store16` with alignment 1 at `offset`.
+    pub fn i64_store16(&mut self, offset: u32) -> &mut Self {
+        self.op(0x3d).op(0);
         uleb(&mut self.b, u64::from(offset));
         self
     }

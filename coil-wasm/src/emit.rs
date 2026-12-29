@@ -2060,8 +2060,8 @@ impl<'a> Lower<'a> {
                 if matches!(
                         (*native_id, args.len()),
                         (common::MEM_HEAP_ID, 0)
-                            | (common::MEM_LOAD8_ID | common::MEM_LOAD32_ID | common::MEM_LOAD64_ID, 1)
-                            | (common::MEM_STORE8_ID | common::MEM_STORE32_ID | common::MEM_STORE64_ID | common::MEM_FETCH_ADD64_ID, 2)
+                            | (common::MEM_LOAD8_ID | common::MEM_LOAD16_ID | common::MEM_LOAD32_ID | common::MEM_LOAD64_ID, 1)
+                            | (common::MEM_STORE8_ID | common::MEM_STORE16_ID | common::MEM_STORE32_ID | common::MEM_STORE64_ID | common::MEM_FETCH_ADD64_ID, 2)
                             | (common::MEM_CAS64_ID, 3)
                     ) =>
             {
@@ -2078,6 +2078,10 @@ impl<'a> Lower<'a> {
                     common::MEM_LOAD8_ID => {
                         addr(self);
                         self.c.i64_load8_u(0);
+                    }
+                    common::MEM_LOAD16_ID => {
+                        addr(self);
+                        self.c.i64_load16_u(0);
                     }
                     common::MEM_LOAD32_ID => {
                         addr(self);
@@ -2120,6 +2124,7 @@ impl<'a> Lower<'a> {
                         self.get(args[1]);
                         match id {
                             common::MEM_STORE8_ID => self.c.i64_store8(0),
+                            common::MEM_STORE16_ID => self.c.i64_store16(0),
                             common::MEM_STORE32_ID => self.c.i64_store32(0),
                             _ => self.c.i64_store(0),
                         };
