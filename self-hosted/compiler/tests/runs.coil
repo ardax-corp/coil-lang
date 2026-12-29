@@ -1,6 +1,7 @@
 // What compiled functions compute, by walking their MIR.
 use compiler::compile::Program;
 use compiler::compile::compile;
+use compiler::compile::compile_with;
 use compiler::lower::RUNTIME;
 use mir::func::Func;
 use mir::host::host_name;
@@ -71,10 +72,35 @@ fn text(string source, string name, Vec<int> args) -> string {
     return out;
 }
 
+const SHAPES: string = "
+const SIDES: int = -4 + 7;
+const HIDDEN: string = \"h\";
+enum Shape { Dot, Line(int) }
+fn double(int n) -> int { return n * 2; }
+fn size(Shape s) -> int { return match s { Shape::Dot => 0, Shape::Line(n) => double(n) }; }
+fn name(int n) -> string { return HIDDEN + n.show(); }
+";
+
+/// The modules the programs here can name.
+fn module(string path) -> Option<string> {
+    if path == "shapes" {
+        return Option::Some(SHAPES);
+    }
+    if path == "deep/unit" {
+        return Option::Some("use shapes::SIDES; const UNIT: int = SIDES * 2;");
+    }
+    if path == "tests" {
+        return Option::Some("macro assert(Expr c) -> Code { return quote stmts {}; }");
+    }
+    return Option::None;
+}
+
 fn result(string source, string name, Vec<int> args, Heap heap) -> int {
-    let program = compile(source, 0);
-    for d in program.diagnostics {
-        panic d.message;
+    let program = compile_with(source, module);
+    for found in program.found {
+        for d in found.diagnostics {
+            panic d.message;
+        }
     }
     let i = 0;
     while i < program.functions.len() {
@@ -370,7 +396,6 @@ test("a tail call of a function in the same cycle can take its frame") {
         "
 fn down(int n) -> int { if n == 0 { return 0; } return down(n - 1); }
 fn once(int n) -> int { return down(n); }",
-        0,
     );
     let count: Vec<int> = [];
     for f in program.functions {
@@ -478,4 +503,51 @@ test("escapes in literals, and a literal of one byte beside a byte") {
 fn is_tab(byte b) -> bool { return b == \"\\t\"; }
 fn f(int n) -> string { return \"\\t\\x41\\u{e9}\" + is_tab(n as byte).show(); }";
     assert!(text(source, "f", [8]) == "\tA\u{e9}false");
+}
+
+test("functions, enums and constants of other modules") {
+    let source = "
+use shapes::{size, name as called, Shape};
+use deep::unit::UNIT;
+fn double(int n) -> int { return n + 1; }
+fn f(int n) -> int { return size(Shape::Line(n)) + size(shapes::Shape::Dot) + double(UNIT) + shapes::size(Shape::Line(1)); }
+fn g(int n) -> string { return called(n); }";
+    assert!(run(source, "f", [5]) == 10 + 7 + 2);
+    assert!(text(source, "g", [5]) == "h5");
+}
+
+test("constants") {
+    let source = "
+const A: int = B * 2;
+const B: int = 3;
+const SMALL: byte = 200;
+const YES: bool = A > 5 && !false;
+static let NAME: string = \"a\\n\" + \"b\";
+fn f(int n) -> int { return if YES { A + n + SMALL as int } else { 0 }; }
+fn g(int n) -> string { return NAME + n.show(); }";
+    assert!(run(source, "f", [1]) == 207);
+    assert!(text(source, "g", [1]) == "a\nb1");
+}
+
+test("raise is a return of the error") {
+    let source = "
+fn half(int n) -> Result<int, string> { if n % 2 == 1 { raise n.show() + \" is odd\"; } return n / 2; }
+fn f(int n) -> string { return match half(n) { Ok(h) => h.show(), Err(e) => e }; }";
+    assert!(text(source, "f", [6]) == "3");
+    assert!(text(source, "f", [7]) == "7 is odd");
+}
+
+test("a test block is a function that fails with the text of its assertion") {
+    let source = "
+use tests::assert;
+test(\"one\") { assert!(1 == 1); assert!(\"a\" == \"b\"); }
+test(\"two\") { assert!(1 == 2, \"not two\"); }";
+    assert!(failure(source, "__zs_test_0") == "Assertion: '\"a\" == \"b\"' failed");
+    assert!(failure(source, "__zs_test_1") == "not two");
+}
+
+/// The error of the test function `name`.
+fn failure(string source, string name) -> string {
+    let heap = new Heap(Vec::new(), Vec::new());
+    return heap.get(result(source, name, [], heap));
 }

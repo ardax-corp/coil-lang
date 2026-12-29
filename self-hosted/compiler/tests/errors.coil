@@ -1,12 +1,12 @@
 // What the checker says of a wrong program, and what it leaves alone.
-use compiler::compile::compile;
+use compiler::compile::{compile, compile_with};
 use tests::assert;
 use text::Joined;
 
 /// `CODE message` of each error of `source`.
 fn errors(string source) -> string {
     let out: Vec<string> = [];
-    for d in compile(source, 0).diagnostics {
+    for d in compile(source).found[0].diagnostics {
         out.push(d.code + " " + d.message);
     }
     return out.join("\n");
@@ -98,18 +98,17 @@ test("enums that cannot be") {
 test("no mistake is found in what the compiler does not know") {
     let program = compile(
         "
-use other::thing;
+use io::thing;
 fn a() -> int { return thing(1); }
 fn b(Vec<int> s) -> int { return s; }
 fn c() { panic a(); }
 fn d() -> int { return c(); }",
-        0,
     );
-    assert!(program.diagnostics.len() == 0);
+    assert!(program.found[0].diagnostics.len() == 0);
     for f in program.functions {
         assert!(f.code.is_err());
     }
-    assert!(program.skipped.len() == 1);
+    assert!(program.skipped.len() == 0);
 }
 
 test("strings where something else goes") {
@@ -124,5 +123,52 @@ test("strings where something else goes") {
     );
     assert!(
         errors("fn f(string s) -> int { return s as int; }") == "E0102 cannot cast `string` to `int`: only `int`, `float`, `byte` and `bool` values convert with `as`",
+    );
+}
+
+test("imports that find nothing or a name twice") {
+    assert!(errors("use other::thing;") == "E0900 Module not found: `use other::thing`");
+    assert!(errors("use io::thing;") == "");
+    assert!(
+        errors("use io::f; fn f() {}") ==
+        "E0133 `f` is both imported (as `io::f`) and declared in this module",
+    );
+    assert!(
+        errors("use io::{f, g as f};") == "E0133 `f` is imported twice: as `io::f` and as `io::g`",
+    );
+    assert!(errors("use io::*;") == "E0124 wildcard import `use io::*` is not allowed");
+}
+
+test("imports that lead back") {
+    let program = compile_with(
+        "use a::f;",
+        fn (string path) => match path.len() {
+            default => if path == "a" {
+                Option::Some("use b::g; use a::h; fn f() {} fn h() {}")
+            } else if path == "b" {
+                Option::Some("use a::f; fn g() {} fn i() { missing(); }")
+            } else {
+                Option::None
+            },
+        },
+    );
+    assert!(program.found[1].diagnostics[0].message == "import cycle: `a -> b -> a`");
+    assert!(program.found[1].diagnostics[1].message == "module `a` imports itself");
+}
+
+test("constants") {
+    assert!(errors("const A: int = 1; const A: int = 2;") == "E0109 Duplicate constant `A`");
+    assert!(errors("const A: int = 1; fn f() { A = 2; }") == "E0107 Cannot assign to constant `A`");
+    assert!(errors("static let A: int = 1; fn f() { A = 2; }") == "");
+    assert!(
+        errors("const A: int = true; fn f() -> int { return A; }") ==
+        "E0102 Type mismatch: expected `int`, found `bool`",
+    );
+}
+
+test("a test file with a main") {
+    assert!(
+        errors("test(\"a\") {} fn main() {}") ==
+        "E0119 test files with `test(...)` cases must not define `main`",
     );
 }
