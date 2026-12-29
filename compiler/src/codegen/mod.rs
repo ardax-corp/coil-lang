@@ -555,7 +555,7 @@ pub struct Compiler {
     debug_locs: Vec<DebugLoc>,
     /// The inline scopes lowering met, in the order it met them, and each
     /// one's id ([`Compiler::intern_inline_scope`]).
-    inline_scopes: std::cell::RefCell<(Vec<common::InlineScope>, HashMap<common::InlineScope, u32>)>,
+    inline_scopes: crate::mir::InlineScopes,
     /// Host calls that need a capability (`open`, `env::exit`, …), by the
     /// [`DebugLoc`] on their `HostInvoke` op. Checked against the grants
     /// for the calls reachable from `main` / tests

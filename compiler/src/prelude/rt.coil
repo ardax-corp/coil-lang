@@ -19613,7 +19613,7 @@ fn task_join(int ctx, int s, int id) -> int {
     return sched_block(ctx, s, TB_JOIN, id);
 }
 
-// The scheduler natives (`HostOp::Task`, ids 144 to 158, and 302).
+// The scheduler natives (`HostOp::Task`, ids 144 to 158, 302 and 304).
 #[no_alloc]
 fn host_task(int ctx, int id, int how, int args, int n) -> int {
     let _ = note_host(ctx, id);
@@ -19653,6 +19653,13 @@ fn host_task(int ctx, int id, int how, int args, int n) -> int {
             let _ = coro_close(ctx, o);
         }
         return 0;
+    }
+    // A generator run in place, resumed when it could not be.
+    if id == 304 {
+        if a0 == 0 {
+            return fail_msg(ctx, MSG_RESUMED);
+        }
+        return fail_msg(ctx, MSG_EARLY_SEND);
     }
     return task_native(ctx, id, a0, a1);
 }
@@ -23689,7 +23696,8 @@ fn cy_fiber(int o) -> int {
 #[no_alloc]
 fn cy_child(int ctx, int o, int at, int i) -> int {
     if load8(o) == KIND_CORO {
-        if (load64(wrapping_add(load64(wrapping_add(o, LAYOUT_CORO_RECORD)), FIBER_MASK)) >> i) & 1 == 0 {
+        if (load64(wrapping_add(load64(wrapping_add(o, LAYOUT_CORO_RECORD)), FIBER_MASK)) >> i) & 1 ==
+           0 {
             return 0;
         }
     } else if !x_names(o, i) {

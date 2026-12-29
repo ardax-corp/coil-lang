@@ -230,12 +230,11 @@ impl Compiler {
     /// `loc`, or for code inlining spliced in, the call it replaced in the
     /// body it was spliced into, with the outermost callee's name.
     fn call_site(&self, mut loc: DebugLoc) -> (DebugLoc, Option<String>) {
-        let scopes = self.inline_scopes.borrow();
         let mut callee = None;
         let mut guard = 0;
         while loc.scope != 0 && guard < 64 {
-            let Some(s) = scopes.0.get(loc.scope as usize - 1) else { break };
-            callee = Some(s.callee.clone());
+            let Some(s) = self.inline_scopes.get(loc.scope) else { break };
+            callee = Some(s.callee);
             loc = s.call;
             guard += 1;
         }

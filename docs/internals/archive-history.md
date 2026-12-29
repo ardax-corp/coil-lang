@@ -10,6 +10,9 @@ its own, `FORMAT` in `compiler/src/mir/archive.rs` (35 today; a reader takes
 
 ## Major 11
 
+Minor 2 adds host native 304, `coro_refuse` (#3740): the panic of a resume
+that a generator run in the body that reads it cannot answer.
+
 Minor 1 adds host native 303, `mem_cyclic` (`mem::raw::cyclic()`, #3728),
 and `HOLDS_CYCLIC_TYPE_FLAG` on the type ids `gc_register_finalizer` takes:
 a class whose fields can reach one that closes a reference cycle. The cycle

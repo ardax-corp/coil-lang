@@ -738,6 +738,10 @@ host_natives! {
     /// down then marks an object that lives on (`GEN_MARKED`). Native code
     /// makes it a constant of the program.
     303 "mem_cyclic" (0) HOST, NO_CAP, LEAF => MEM_CYCLIC_ID, MEM_CYCLIC_NATIVE;
+    /// The panic of a resume a generator run in place cannot answer (archive
+    /// 11.2, #3740): of one that is done (0), or with a word for one that has
+    /// not started (1). `HostOp::Task`. Compiler-emitted only.
+    304 "coro_refuse" (1) SUSPEND, NO_CAP => CORO_REFUSE_ID;
 }
 
 /// The number twin of a native that copies its last argument for another
@@ -884,7 +888,7 @@ pub const PACKED_VEC_ARITH: &str = "packed_vec_arith";
 // Every row's id is its index (so its consts name their row), and the
 // table only grows.
 const _: () = {
-    assert!(HOST_NATIVES.len() == 304);
+    assert!(HOST_NATIVES.len() == 305);
     let mut i = 0;
     while i < HOST_NATIVES.len() {
         assert!(HOST_NATIVES[i].id as usize == i, "a host native's id is not its index");
@@ -1031,7 +1035,7 @@ const ENTERS_RUNTIME: &[&str] = &[
     "gc_region_exit", "coro_close", "entropy_bytes", "lock_acquire", "rw_acquire_read",
     "rw_acquire_write", "startup_restore", "thread_freeze", "thread_send_word",
     "thread_try_send_word", "thread_mutex_word", "thread_rwlock_word", "lock_store_word",
-    "rw_store_word", "io_wait_fd", "io_wait_handle", "task_next_frame",
+    "rw_store_word", "io_wait_fd", "io_wait_handle", "task_next_frame", "coro_refuse",
 ];
 
 /// Whether a call of host native `id` may run Coil code (a `drop`, a task,

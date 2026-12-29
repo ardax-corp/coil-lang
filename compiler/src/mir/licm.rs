@@ -1749,6 +1749,7 @@ bb5:
             capture_native_bodies(
                 [("f", Some(Label(6)), caller.clone()), ("wrap", Some(Label(7)), wrapper.clone()), ("leaf", Some(Label(8)), leaf)].into_iter(),
                 &Default::default(),
+                None,
             );
             let bodies = take_native_capture();
             let f = &bodies[0].mir;

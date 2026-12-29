@@ -130,7 +130,7 @@ source you wrote.
   frame that runs an op has ended every frame of its stack that lies below it. A
   tail call ends its frame too, and says so (`EVENT_LEAVE`): the callee's record
   may lie below. Each
-  task and generator has a stack of its own: which one runs, what resumed a
+  task and, in a program with stops, generator has a stack of its own: which one runs, what resumed a
   generator, the tasks and the heap's objects are functions of `rt.coil`
   (`common::RUNTIME_DEBUG_ENTRIES`), which only a program with stops exports.
 - **Threads.** Only the thread that runs `main` stops; the hook lets others run on.

@@ -342,20 +342,12 @@ impl Compiler {
     /// The id ([`DebugLoc::scope`]) of inline scope `scope`, the same for the
     /// same scope.
     pub(crate) fn intern_inline_scope(&self, scope: common::InlineScope) -> u32 {
-        let mut table = self.inline_scopes.borrow_mut();
-        let (list, ids) = &mut *table;
-        if let Some(&id) = ids.get(&scope) {
-            return id;
-        }
-        list.push(scope.clone());
-        let id = list.len() as u32;
-        ids.insert(scope, id);
-        id
+        self.inline_scopes.intern(scope)
     }
 
     /// The inline scopes the bodies' locations name, by id - 1.
     pub fn inline_scopes(&self) -> Vec<common::InlineScope> {
-        self.inline_scopes.borrow().0.clone()
+        self.inline_scopes.list()
     }
 
     fn intern_source_file(&mut self) -> u32 {
@@ -9220,7 +9212,7 @@ impl Compiler {
         // A panic site names a location: each one the bodies use, once.
         // An inline scope's call is a location the report shows too. The
         // table is of spans: a line does not depend on the scope.
-        let calls: Vec<DebugLoc> = self.inline_scopes.borrow().0.iter().map(|s| s.call).collect();
+        let calls: Vec<DebugLoc> = self.inline_scopes.list().iter().map(|s| s.call).collect();
         let mut locs: Vec<DebugLoc> = self
             .bodies
             .funcs()
@@ -9262,7 +9254,7 @@ impl Compiler {
             let bodies = self.bodies.take_mir().filter(|(name, _, _)| {
                 !crate::macros::is_count_hook(name) || selected.contains(name)
             });
-            crate::mir::capture_native_bodies(bodies, &self.opt_options);
+            crate::mir::capture_native_bodies(bodies, &self.opt_options, Some(&self.inline_scopes));
         }
         // The counting hooks (memory strategies, step 3a) are native code's
         // to emit at each count change, not the program's: once captured
