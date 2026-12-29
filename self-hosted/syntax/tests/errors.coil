@@ -184,6 +184,6 @@ test("members may stand in the first column while the brackets match") {
     // One `}` short, so the first column decides again.
     same(
         errors("impl A {\n    fn one() {\n        g();\n}\n\nfn k() {}\n"),
-        "1:8 this `{` has no matching `}`\n",
+        "2:14 this `{` has no matching `}`\n",
     );
 }
