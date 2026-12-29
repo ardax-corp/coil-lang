@@ -43,9 +43,13 @@ fn main() {
     }
 }
 
+/// The compiler's own modules have functions without a body.
 fn need_all(Program program) {
     for f in program.functions {
         if let Result::Err(why) = f.code {
+            if why == "a function of the runtime" {
+                continue;
+            }
             panic f.name + ": " + why;
         }
     }

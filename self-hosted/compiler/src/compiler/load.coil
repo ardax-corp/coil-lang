@@ -292,21 +292,7 @@ impl Loader {
 fn written(Vec<Module> modules) -> HashMap<string, bool> {
     let out: HashMap<string, bool> = HashMap::new();
     for m in modules {
-        let work = roots(m.tree);
-        while work.len() > 0 {
-            let n = work[work.len() - 1];
-            work.pop();
-            if let Node::Expr(e) = n {
-                match e.kind {
-                    ExprKind::Assign(target, _, _) => base(target, out),
-                    ExprKind::Adjust(a) => base(a.target, out),
-                    default => (),
-                }
-            }
-            for c in children(n) {
-                work.push(c);
-            }
-        }
+        written_below(roots(m.tree), out);
         for i in m.imports {
             if out.contains(i.name) {
                 out.insert(i.item, true);
@@ -314,6 +300,24 @@ fn written(Vec<Module> modules) -> HashMap<string, bool> {
         }
     }
     return out;
+}
+
+/// The same for what is in `work`, put into `out`.
+fn written_below(Vec<Node> work, HashMap<string, bool> out) {
+    while work.len() > 0 {
+        let n = work[work.len() - 1];
+        work.pop();
+        if let Node::Expr(e) = n {
+            match e.kind {
+                ExprKind::Assign(target, _, _) => base(target, out),
+                ExprKind::Adjust(a) => base(a.target, out),
+                default => (),
+            }
+        }
+        for c in children(n) {
+            work.push(c);
+        }
+    }
 }
 
 fn base(Expr e, HashMap<string, bool> out) {

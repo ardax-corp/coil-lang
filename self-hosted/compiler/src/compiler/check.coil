@@ -17,6 +17,8 @@ use compiler::load::Import;
 use compiler::load::Module;
 use compiler::load::Program;
 use compiler::load::written;
+use compiler::load::written_below;
+use syntax::walk::Node;
 use compiler::constant::eval;
 use compiler::constant::peel;
 use compiler::derive::can_derive;
@@ -358,7 +360,7 @@ fn check(Program program) -> Checked {
         Names::empty(),
         Option::None,
         HashMap::new(),
-        written(program.modules),
+        Option::None,
         ends,
     );
     let i = 0;
@@ -878,8 +880,8 @@ class Checker {
     pub own_type: Option<Ty>,
     /// The case that locals are known to be of, in the arm for it.
     pub narrow: HashMap<int, int>,
-    /// The names the program assigns to.
-    pub changed: HashMap<string, bool>,
+    /// The names the function assigns to, once something asked.
+    pub changed: Option<HashMap<string, bool>>,
     /// Where the text of each module's file ends and what derive wrote begins.
     pub ends: Vec<int>,
 }
@@ -1461,6 +1463,13 @@ impl Checker {
     /// Checks the constants, each after the ones it is made of, and finds
     /// their values.
     pub fn declare_values(Vec<Module> modules, Vec<Vec<Diagnostic>> found) {
+        let changed: HashMap<string, bool> = HashMap::new();
+        for x in self.constants {
+            if let BindingKind::StaticLet = x.decl.kind {
+                changed = written(modules);
+                break;
+            }
+        }
         let wait: Vec<int> = [];
         let i = 0;
         for x in self.constants {
@@ -1504,7 +1513,7 @@ impl Checker {
                             self.refusal = Option::Some("a constant that is computed");
                         }
                     }
-                    if self.changed.contains(x.name) {
+                    if changed.contains(x.name) {
                         if let BindingKind::StaticLet = x.decl.kind {
                             self.refusal = Option::Some("a static that changes");
                         }
@@ -2336,6 +2345,7 @@ impl Checker {
         self.locals = Vec::new();
         self.scope = Vec::new();
         self.known = HashMap::new();
+        self.changed = Option::None;
         self.open = Vec::new();
         self.refusal = refusal;
         self.returns = returns;
@@ -4406,7 +4416,11 @@ impl Checker {
     fn field(Expr e, Expr x, string name) -> Ty {
         let of = self.types.resolve(self.expr(x, Ty::Unknown));
         if is_enum(of) {
-            if let Option::Some(tag) = self.narrow.get(self.name_at(x)) {
+            let at = self.name_at(x);
+            if let Option::Some(tag) = self.narrow.get(at) {
+                if self.assigns(self.locals[at].name) {
+                    return self.field_type(e, of, name);
+                }
                 let i = 0;
                 for n in self.field_names(of, tag) {
                     if n == name {
@@ -4419,6 +4433,18 @@ impl Checker {
             }
         }
         return self.field_type(e, of, name);
+    }
+
+    /// Whether the function being checked has an assignment to `name`.
+    fn assigns(string name) -> bool {
+        if self.changed.is_none() {
+            let found: HashMap<string, bool> = HashMap::new();
+            if let Option::Some(body) = self.functions[self.at].decl.body {
+                written_below([Node::Block(body)], found);
+            }
+            self.changed = Option::Some(found);
+        }
+        return self.changed.unwrap_or(HashMap::new()).contains(name);
     }
 
     /// The local that `x` is only the name of, or -1.
@@ -4973,7 +4999,7 @@ impl Checker {
     fn match_(Expr e, Expr x, Vec<MatchArm> arms, Ty want) -> Ty {
         let of = self.scrutinee(x);
         let named = self.name_at(x);
-        if named >= 0 && (!is_enum(of) || self.changed.contains(self.locals[named].name)) {
+        if named >= 0 && !is_enum(of) {
             named = -1;
         }
         let ty = Ty::Never;

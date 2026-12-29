@@ -177,6 +177,9 @@ impl Mono {
 
     /// `b` for these types, its calls of functions made for theirs.
     pub fn made(Body b, Vec<Ty> args) -> Body {
+        if args.len() == 0 && self.is_done(b) {
+            return b;
+        }
         let locals: Vec<Local> = [];
         for l in b.locals {
             locals.push(new Local(l.name, self.ty(l.ty, args), l.kind));
@@ -210,6 +213,29 @@ impl Mono {
             i += 1;
         }
         return b;
+    }
+
+    /// Whether nothing in `b` is generic, nor a call that depends on a type.
+    fn is_done(Body b) -> bool {
+        if b.given.len() > 0 || !is_settled(b.returns) {
+            return false;
+        }
+        for l in b.locals {
+            if !is_settled(l.ty) {
+                return false;
+            }
+        }
+        for n in b.exprs {
+            if !is_settled(n.ty) {
+                return false;
+            }
+            if let Kind::Call(f, _, _) = n.kind {
+                if f == self.format {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     /// What `format` writes for the value `x`, of type `ty`: itself, or the
@@ -569,8 +595,39 @@ impl Mono {
     }
 
     fn fits(Ty t) -> bool {
-        return has_form(t, self.out.enums) && !is_refused(t, self.out.classes, self.out.enums);
+        return is_scalar(t) ||
+               has_form(t, self.out.enums) && !is_refused(t, self.out.classes, self.out.enums);
     }
+}
+
+/// Whether `t` is one of the types that most expressions have.
+fn is_scalar(Ty t) -> bool {
+    return match t {
+        Ty::Int => true,
+        Ty::Unit => true,
+        Ty::Bool => true,
+        Ty::String => true,
+        Ty::Float => true,
+        default => false,
+    };
+}
+
+/// Whether `t` has no type parameters and nothing that a generic type was
+/// given types for.
+fn is_settled(Ty t) -> bool {
+    return is_scalar(t) ||
+           match t {
+        Ty::Param(_, _) => false,
+        Ty::Class(_, _, args) => args.len() == 0,
+        Ty::Enum(_, _, args) => args.len() == 0,
+        default => {
+            let all = true;
+            for x in parts(t) {
+                all = all && is_settled(x);
+            }
+            all
+        },
+    };
 }
 
 /// Adds an expression to `b` that stands where `of` does.

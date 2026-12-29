@@ -185,7 +185,7 @@ def main():
                        cwd=PACKAGE, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         def times(tool):
-            out = subprocess.run([tool, str(args.runs), *files], check=True, capture_output=True, text=True).stdout
+            out = subprocess.run([tool, str(args.runs), *files], check=True, stdout=subprocess.PIPE, text=True).stdout
             return [[int(n) / 1e6 for n in line.split()] for line in out.splitlines()]
 
         tools = [tmp / "bench", RELEASE / "examples/compile_time"]
