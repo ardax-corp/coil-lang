@@ -17,6 +17,8 @@ enum Ty {
     Option(Ty),
     Result(Ty, Ty),
     Vec(Ty),
+    /// `[T; N]`: a `Vec` that never has another length.
+    Array(Ty, int),
     /// One item or more.
     Tuple(Vec<Ty>),
     /// A function as a value: what it takes and what it gives.
@@ -58,6 +60,7 @@ fn ty_text(Ty t) -> string {
         Ty::Option(t) => "Option<" + ty_text(t) + ">",
         Ty::Result(t, e) => "Result<" + ty_text(t) + ", " + ty_text(e) + ">",
         Ty::Vec(e) => "Vec<" + ty_text(e) + ">",
+        Ty::Array(e, n) => "[" + ty_text(e) + "; " + n.show() + "]",
         Ty::Tuple(items) => {
             let out: Vec<string> = [];
             for x in items {
@@ -121,7 +124,11 @@ fn same_head(Ty a, Ty b) -> bool {
             Ty::Result(_, _) => true,
             default => false,
         },
-        Ty::Vec(_) => is_vec(b),
+        Ty::Vec(_) => is_vec(b) && !is_array(b),
+        Ty::Array(_, n) => match b {
+            Ty::Array(_, m) => n == m,
+            default => false,
+        },
         Ty::Tuple(_) => is_tuple(b),
         Ty::Fn(_, _) => is_fn(b),
         Ty::Enum(i, _, _) => match b {
@@ -148,6 +155,7 @@ fn parts(Ty t) -> Vec<Ty> {
         Ty::Option(e) => [e],
         Ty::Result(e, f) => [e, f],
         Ty::Vec(e) => [e],
+        Ty::Array(e, _) => [e],
         Ty::Tuple(items) => items,
         Ty::Fn(takes, gives) => {
             let out: Vec<Ty> = [];
@@ -172,6 +180,7 @@ fn rebuilt(Ty t, Vec<Ty> of) -> Ty {
         Ty::Option(_) => Ty::Option(of[0]),
         Ty::Result(_, _) => Ty::Result(of[0], of[1]),
         Ty::Vec(_) => Ty::Vec(of[0]),
+        Ty::Array(_, n) => Ty::Array(of[0], n),
         Ty::Tuple(_) => Ty::Tuple(of),
         Ty::Fn(_, _) => {
             let last = of.len() - 1;
@@ -292,6 +301,9 @@ class ClassDef {
     /// has one form there for all types, with `Option<T>` as an object; here it
     /// has the form of what `T` is.
     pub apart: bool,
+    /// Whether its objects are places, not values: a `shared class`. A second
+    /// name of one is the same object, and nothing copies it.
+    pub shared: bool,
 }
 
 class Field {
@@ -409,7 +421,7 @@ fn is_object(Ty t, Vec<EnumDef> enums) -> bool {
         Ty::Handle(_) => true,
         Ty::Fn(_, _) => true,
         Ty::Enum(_, _, _) => numbers(t, enums).is_none() && !is_pair(t, enums),
-        default => can_change(t),
+        default => is_compound(t),
     };
 }
 
@@ -429,36 +441,58 @@ fn is_param(Ty t) -> bool {
     };
 }
 
+/// Whether it is a `Vec` or an array: past the types they are the same.
 fn is_vec(Ty t) -> bool {
     return match t {
         Ty::Vec(_) => true,
+        default => is_array(t),
+    };
+}
+
+fn is_array(Ty t) -> bool {
+    return match t {
+        Ty::Array(_, _) => true,
+        default => false,
+    };
+}
+
+/// Whether it has parts: a class, a `Vec` or an array.
+fn is_compound(Ty t) -> bool {
+    return is_class(t) || is_vec(t);
+}
+
+/// Whether it is an object of a `shared class`.
+fn is_shared(Ty t, Vec<ClassDef> classes) -> bool {
+    return match t {
+        Ty::Class(i, _, _) => classes[i].shared,
         default => false,
     };
 }
 
 /// Whether a part of a value can be written: such an object has to be copied
 /// before a write that another owner would see.
-fn can_change(Ty t) -> bool {
-    return is_class(t) || is_vec(t);
+fn can_change(Ty t, Vec<ClassDef> classes) -> bool {
+    return is_compound(t) && !is_shared(t, classes);
 }
 
-/// The type of the elements of a `Vec`.
+/// The type of the elements of a `Vec` or array.
 fn element(Ty t) -> Ty {
     return match t {
         Ty::Vec(e) => e,
+        Ty::Array(e, _) => e,
         default => Ty::Unknown,
     };
 }
 
 /// Whether a word of a value may be an object that can change. An enum that is
 /// an object of its own cannot, whatever is in it.
-fn has_changing(Ty t, Vec<EnumDef> enums) -> bool {
-    if can_change(t) {
+fn has_changing(Ty t, Vec<ClassDef> classes, Vec<EnumDef> enums) -> bool {
+    if can_change(t, classes) {
         return true;
     }
     if let Ty::Tuple(items) = t {
         for x in items {
-            if has_changing(x, enums) {
+            if has_changing(x, classes, enums) {
                 return true;
             }
         }
@@ -469,7 +503,7 @@ fn has_changing(Ty t, Vec<EnumDef> enums) -> bool {
     }
     for c in cases(t, enums).unwrap_or(Vec::new()) {
         for p in c.payload {
-            if !is_pair(p, enums) && !is_tuple(p) && has_changing(p, enums) {
+            if !is_pair(p, enums) && !is_tuple(p) && has_changing(p, classes, enums) {
                 return true;
             }
         }
@@ -478,8 +512,7 @@ fn has_changing(Ty t, Vec<EnumDef> enums) -> bool {
 }
 
 /// Whether `==` of two values is more than the runtime does: where a `Vec` has
-/// floats inside of its elements, which it compares by their bits, by which -0.0
-/// is not 0.0.
+/// floats, which it compares by their bits, by which -0.0 is not 0.0.
 fn is_beyond(Ty t, Vec<EnumDef> enums) -> bool {
     // With whether each is inside of an element.
     let left: Vec<(Ty, bool)> = [(t, false)];
@@ -495,9 +528,10 @@ fn is_beyond(Ty t, Vec<EnumDef> enums) -> bool {
                 }
             },
             Ty::Vec(e) => {
-                if e != Ty::Float {
-                    left.push((e, true));
-                }
+                left.push((e, true));
+            },
+            Ty::Array(e, _) => {
+                left.push((e, true));
             },
             Ty::Enum(i, _, _) => {
                 let key = i * 2 + if inside {
@@ -684,6 +718,7 @@ fn is_loose(Ty declared, Vec<Ty> args, Vec<EnumDef> enums) -> bool {
     return match declared {
         Ty::Param(i, _) => is_two(args[i], enums) || is_enum(args[i]) || is_tuple(args[i]),
         Ty::Vec(e) => is_loose(e, args, enums),
+        Ty::Array(e, _) => is_loose(e, args, enums),
         Ty::Class(_, _, _) => false,
         Ty::Enum(_, _, _) => false,
         Ty::Fn(_, _) => false,
@@ -756,6 +791,12 @@ fn is_refused(Ty t, Vec<ClassDef> classes, Vec<EnumDef> enums) -> bool {
     return false;
 }
 
+/// Whether the compiler has a form for a `Vec` of these.
+fn is_element(Ty e, Vec<EnumDef> enums) -> bool {
+    return (is_object(e, enums) || is_number(e, enums) || is_enum(e) || is_tuple(e) || is_param(e)) &&
+           has_form(e, enums);
+}
+
 /// Whether the compiler has a form for values of the type. One with a type
 /// parameter may have one: `mono` looks again at what stands for it. An enum of the
 /// program has one where nothing refused it.
@@ -776,12 +817,8 @@ fn has_form(Ty t, Vec<EnumDef> enums) -> bool {
             }
             gives == Ty::Unit || passes(gives, enums)
         },
-        Ty::Vec(e) => (is_object(e, enums) ||
-                       is_number(e, enums) ||
-                       is_enum(e) ||
-                       is_tuple(e) ||
-                       is_param(e)) &&
-                      has_form(e, enums),
+        Ty::Vec(e) => is_element(e, enums),
+        Ty::Array(e, _) => is_element(e, enums),
         Ty::Tuple(items) => {
             for x in items {
                 if x == Ty::Unit || x == Ty::Never || is_range(x) || !is_payload(x, enums) {

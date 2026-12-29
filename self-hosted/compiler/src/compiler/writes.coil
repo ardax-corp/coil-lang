@@ -8,6 +8,7 @@
 use compiler::builtin::native_keeps;
 use compiler::builtin::native_writes;
 use compiler::check::LocalKind;
+use compiler::check::global;
 use compiler::hir::Body;
 use compiler::hir::Kind;
 use compiler::hir::Node;
@@ -20,6 +21,7 @@ use compiler::types::EnumDef;
 use compiler::types::leaves;
 use compiler::types::can_change;
 use compiler::types::has_changing;
+use compiler::types::is_shared;
 use syntax::diagnostic::Diagnostic;
 use text::Joined;
 
@@ -31,6 +33,9 @@ class Effect {
     pub keeps: int,
     /// Its result may be the object, or an enum with it.
     pub gives: int,
+    /// It may put another object in the place of one in a static or in an object
+    /// of a `shared class`.
+    pub replaces: bool,
 }
 
 /// More parameters than bits.
@@ -52,6 +57,7 @@ fn effects(Vec<Option<Body>> bodies, Vec<string> natives) -> Vec<Effect> {
                     native_writes(natives[e.all.len()]),
                     native_keeps(natives[e.all.len()]),
                     0,
+                    false,
                 ),
             );
         let names: Vec<int> = [];
@@ -60,7 +66,9 @@ fn effects(Vec<Option<Body>> bodies, Vec<string> natives) -> Vec<Effect> {
             for l in body.locals {
                 names
                     .push(
-                        if i < body.params && i < MOST && has_changing(l.ty, body.enums) {
+                        if i < body.params &&
+                           i < MOST &&
+                           has_changing(l.ty, body.classes, body.enums) {
                             1 << i
                         } else {
                             0
@@ -98,6 +106,7 @@ impl Effects {
         let whole = 0;
         let keeps = 0;
         let gives = self.of(f, body, body.root);
+        let replaces = self.all[f].replaces;
         for node in body.exprs {
             match node.kind {
                 Kind::Let(l, init) => {
@@ -106,6 +115,7 @@ impl Effects {
                     }
                 },
                 Kind::Assign(place, value, _) => {
+                    replaces = replaces || root(body, place) < -1;
                     if let Kind::Local(l) = body.exprs[place].kind {
                         whole = whole | bit(body, l);
                         self.name(f, l, self.of(f, body, value));
@@ -126,6 +136,7 @@ impl Effects {
                 },
                 Kind::Vec(g, args) => {
                     if vec_writes(g) {
+                        replaces = replaces || root(body, args[0]) < -1;
                         writes = writes | bit(body, root(body, args[0]));
                     }
                     if g == VecFn::Push || g == VecFn::Insert {
@@ -133,9 +144,11 @@ impl Effects {
                     }
                 },
                 Kind::Call(g, _, args) => {
+                    replaces = replaces || self.all[g].replaces;
                     let i = 0;
                     for a in args {
                         if has(self.all[g].writes, i) {
+                            replaces = replaces || root(body, a) < -1;
                             writes = writes | bit(body, root(body, a));
                         }
                         if has(self.all[g].keeps, i) {
@@ -145,8 +158,9 @@ impl Effects {
                     }
                 },
                 Kind::CallValue(_, args) => {
+                    replaces = true;
                     for a in args {
-                        if can_change(body.exprs[a].ty) {
+                        if can_change(body.exprs[a].ty, body.classes) {
                             writes = writes | bit(body, root(body, a));
                         }
                         keeps = keeps | self.of(f, body, a);
@@ -174,8 +188,8 @@ impl Effects {
         }
         writes = writes & ~whole;
         let e = self.all[f];
-        if e.writes != writes || e.keeps != keeps || e.gives != gives {
-            self.all[f] = new Effect(writes, keeps, gives);
+        if e.writes != writes || e.keeps != keeps || e.gives != gives || e.replaces != replaces {
+            self.all[f] = new Effect(writes, keeps, gives, replaces);
             self.changed = true;
         }
     }
@@ -227,12 +241,12 @@ impl Effects {
                 }
             },
             Kind::Item(x, _) => {
-                if has_changing(body.exprs[at].ty, body.enums) {
+                if has_changing(body.exprs[at].ty, body.classes, body.enums) {
                     out = self.of(f, body, x);
                 }
             },
             Kind::Part(x, _, _) => {
-                if has_changing(body.exprs[at].ty, body.enums) {
+                if has_changing(body.exprs[at].ty, body.classes, body.enums) {
                     out = self.of(f, body, x);
                 }
             },
@@ -266,15 +280,15 @@ fn by_value(Body body, Vec<int> args) -> Effect {
     let i = 0;
     for a in args {
         let ty = body.exprs[a].ty;
-        if can_change(ty) {
+        if can_change(ty, body.classes) {
             writes = writes | 1 << i;
         }
-        if has_changing(ty, body.enums) {
+        if has_changing(ty, body.classes, body.enums) {
             keeps = keeps | 1 << i;
         }
         i += 1;
     }
-    return new Effect(writes, keeps, keeps);
+    return new Effect(writes, keeps, keeps, true);
 }
 
 /// The bit of local `l`, 0 where it is no parameter.
@@ -286,10 +300,23 @@ fn bit(Body body, int l) -> int {
     };
 }
 
-/// The local that `at` is or is a part of, or -1.
+/// `root` of what is in an object of a `shared class`: less than any static.
+const IN_SHARED: int = -1000000000;
+
+/// The local that `at` is or is a part of, less than -1 for a static or a part of
+/// a shared object, or -1.
 fn root(Body body, int at) -> int {
+    let x = match body.exprs[at].kind {
+        Kind::Field(x, _) => x,
+        Kind::Index(x, _) => x,
+        default => at,
+    };
+    if x != at && is_shared(body.exprs[x].ty, body.classes) {
+        return IN_SHARED;
+    }
     return match body.exprs[at].kind {
         Kind::Local(l) => l,
+        Kind::Static(_, i) => global(i),
         Kind::Field(x, _) => root(body, x),
         Kind::Index(x, _) => root(body, x),
         default => -1,
@@ -300,7 +327,11 @@ fn root(Body body, int at) -> int {
 fn item_in(Body body, int at) -> int {
     return match body.exprs[at].kind {
         Kind::Item(_, _) => at,
-        Kind::Field(x, _) => item_in(body, x),
+        Kind::Field(x, _) => if is_shared(body.exprs[x].ty, body.classes) {
+            -1
+        } else {
+            item_in(body, x)
+        },
         Kind::Index(x, _) => item_in(body, x),
         default => -1,
     };
@@ -342,7 +373,7 @@ fn into_tuples(Body body, Vec<Option<Body>> bodies, Vec<Effect> all) -> Vec<Diag
             Kind::CallValue(_, args) => {
                 let i = 0;
                 for a in args {
-                    if can_change(body.exprs[a].ty) {
+                    if can_change(body.exprs[a].ty, body.classes) {
                         into_tuple(
                             out,
                             body,
@@ -469,7 +500,7 @@ fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
                 let i = 0;
                 for a in args {
                     let l = root(body, a);
-                    if has(effect.writes, i) && l >= 0 {
+                    if has(effect.writes, i) && l != -1 {
                         for x in to {
                             if x == l {
                                 return Option::Some("two arguments that are written of one object");
@@ -501,7 +532,7 @@ fn writes_to(Body body, Vec<Effect> all, int from, int to, int l) -> bool {
             Kind::CallValue(_, args) => {
                 let any = false;
                 for a in args {
-                    any = any || can_change(body.exprs[a].ty) && root(body, a) == l;
+                    any = any || can_change(body.exprs[a].ty, body.classes) && root(body, a) == l;
                 }
                 any
             },

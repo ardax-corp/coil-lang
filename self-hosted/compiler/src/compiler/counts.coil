@@ -57,7 +57,9 @@ class Mixed {
 /// `read`: words like those of `mixed`, as a local was read. Those that are not
 /// phis have what they are from where they come from.
 /// `classes`: the words that may be objects of classes.
-/// `lasting`: the words loaded from tuples, which never change.
+/// `lasting`: the words loaded from tuples, which never change. `held`: those
+/// whose owners are counted already. `risky`: those given to a call that may let
+/// go of what they were loaded from.
 /// `gives`: the result holds an object, whose count it takes along.
 fn count(
     Ssa s,
@@ -66,6 +68,8 @@ fn count(
     HashMap<int, Mixed> read,
     HashMap<int, bool> classes,
     HashMap<int, bool> lasting,
+    HashMap<int, bool> held,
+    HashMap<int, bool> risky,
     bool gives,
 ) -> Func {
     let c = new Counter(
@@ -89,7 +93,11 @@ fn count(
         HashMap::new(),
         Vec::new(),
         Vec::new(),
+        HashMap::new(),
     );
+    for v in risky.keys() {
+        c.risky.insert(s.actual(v), true);
+    }
     for v in mixed.keys() {
         // A phi that was one value on every way has that value's own tag.
         if s.actual(v) == v {
@@ -104,7 +112,7 @@ fn count(
     for v in lasting.keys() {
         c.lasting.insert(s.actual(v), true);
     }
-    if c.look(read) {
+    if c.look(read, held) {
         c.liveness();
         c.find_homes();
         c.place();
@@ -163,17 +171,22 @@ class Counter {
     /// What reads each value, and whether a `return` does. Empty until needed.
     pub readers: Vec<Vec<Inst>>,
     pub handed: Vec<bool>,
+    /// What a call it is given to may let go of, unless it has a count.
+    pub risky: HashMap<int, bool>,
 }
 
 impl Counter {
     /// Finds the roots; false when there are none this function owns.
-    pub fn look(HashMap<int, Mixed> read) -> bool {
+    pub fn look(HashMap<int, Mixed> read, HashMap<int, bool> held) -> bool {
         for t in self.ssa.func.types {
             self.ops.push(Option::None);
             self.block_of.push(-1);
             self.uses.push(0);
             self.roots.push(NOT_KNOWN);
             self.owned.push(-1);
+        }
+        for v in held.keys() {
+            self.roots[self.ssa.actual(v)] = NO_ROOT;
         }
         for b in self.blocks {
             for x in b.insts {
@@ -370,6 +383,11 @@ impl Counter {
                     own
                 },
                 Op::Index { array, index: _, unchecked: _ } => self.root_in(v, array, own),
+                Op::LoadStatic { slot: _ } => if own >= 0 && self.glanced(v) {
+                    NO_ROOT
+                } else {
+                    own
+                },
                 Op::LaneIndex {
                     hi: _,
                     more: _,
@@ -411,6 +429,54 @@ impl Counter {
         } else {
             own
         };
+    }
+
+    /// Whether the word `v` of a static is only looked at, before anything can
+    /// change the static.
+    fn glanced(int v) -> bool {
+        let left = self.uses[v];
+        let met = false;
+        for x in self.blocks[self.block_of[v]].insts {
+            if !met {
+                met = x.dest == v;
+                continue;
+            }
+            if left == 0 {
+                break;
+            }
+            let looks = match x.op {
+                Op::Const { value: _ } => true,
+                Op::String { index: _ } => true,
+                Op::LoadStatic { slot: _ } => true,
+                Op::Cmp {
+                    op: _,
+                    ty: _,
+                    lhs: _,
+                    rhs: _,
+                } => true,
+                Op::ArrayLen { array: _ } => true,
+                Op::StrEq {
+                    lhs: _,
+                    rhs: _,
+                    ne: _,
+                    strings: _,
+                } => true,
+                Op::Index { array: _, index: _, unchecked: _ } => !is_heap_word(
+                    self.ssa.func.types[x.dest],
+                ),
+                Op::ProductLoad { object: _, slot: _ } => !is_heap_word(self.ssa.func.types[x.dest]),
+                default => false,
+            };
+            if !looks {
+                return false;
+            }
+            for r in reads(x.op) {
+                if r == v {
+                    left -= 1;
+                }
+            }
+        }
+        return left == 0;
     }
 
     /// Whether the field or element `v` of `object` is only looked at, before anything
@@ -550,10 +616,14 @@ impl Counter {
                         dicts: _,
                         pair: _,
                     } => {
-                        if self.holds(callee, object) && !names.contains(callee) {
+                        if self.holds(callee, object) && !names.contains(callee) ||
+                           names.contains(callee) && self.risky.contains(callee) {
                             return false;
                         }
                         for a in args {
+                            if names.contains(a) && self.risky.contains(a) {
+                                return false;
+                            }
                             if !names.contains(a) && self.holds(a, object) {
                                 return false;
                             }
@@ -567,6 +637,9 @@ impl Counter {
                     } => {
                         // It may change the object by another argument.
                         for a in args {
+                            if names.contains(a) && self.risky.contains(a) {
+                                return false;
+                            }
                             if !names.contains(a) && self.holds(a, object) {
                                 return false;
                             }
@@ -622,6 +695,8 @@ impl Counter {
                 } => host_name(id) != "vec_drain" && host_name(id) != "vec_clear",
                 Op::Cow { src: _, unique: _, field: _ } => false,
                 Op::CowIndex { array: _, index: _ } => false,
+                Op::StoreStatic { slot: _, value: _ } => false,
+                Op::RcDec { src: _, guard: _ } => false,
                 default => true,
             };
         }
@@ -1454,7 +1529,15 @@ impl Counter {
             while i < self.blocks[b].insts.len() {
                 let x = self.blocks[b].insts[i];
                 if !self.marks.contains(x.dest) {
+                    // What it makes itself keeps its name.
+                    let made = defines(x);
+                    for v in made {
+                        to[v] = v;
+                    }
                     self.blocks[b].insts[i] = new Inst(x.dest, renamed(x.op, to));
+                    for v in made {
+                        to[v] = self.second.get(v).unwrap_or(v);
+                    }
                 }
                 i += 1;
             }
@@ -1630,6 +1713,7 @@ fn kept(Op op) -> Vec<int> {
             [value]
         },
         Op::ArrayPush { array: _, value, owned: _ } => [value],
+        Op::StoreStatic { slot: _, value } => [value],
         Op::LanePush {
             array: _,
             lo,
@@ -1697,6 +1781,7 @@ fn takes_count(Op op) -> bool {
             owned,
         } => owned.is_some(),
         Op::ArrayPush { array: _, value: _, owned } => owned.is_some(),
+        Op::StoreStatic { slot: _, value: _ } => true,
         default => false,
     };
 }
@@ -1820,6 +1905,7 @@ fn keeping(Op op, Vec<int> to) -> Op {
             value: to[0],
             owned: with(owned, to[0]),
         },
+        Op::StoreStatic { slot, value: _ } => Op::StoreStatic { slot: slot, value: to[0] },
         Op::LanePush {
             array,
             lo: _,
@@ -1887,6 +1973,7 @@ fn is_fresh(Op op) -> bool {
 fn is_load(Op op) -> bool {
     return match op {
         Op::ProductLoad { object: _, slot: _ } => true,
+        Op::LoadStatic { slot: _ } => true,
         Op::MatchPayload { scrutinee: _, index: _ } => true,
         Op::Index { array: _, index: _, unchecked: _ } => true,
         Op::LaneIndex {

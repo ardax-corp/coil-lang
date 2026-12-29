@@ -114,6 +114,8 @@ fn renamed(Op op, Vec<int> to) -> Op {
             pair: pair,
         },
         Op::String { index: _ } => op,
+        Op::LoadStatic { slot: _ } => op,
+        Op::StoreStatic { slot, value } => Op::StoreStatic { slot: slot, value: to[value] },
         Op::ArrayLen { array } => Op::ArrayLen { array: to[array] },
         Op::StrEq { lhs, rhs, ne, strings } => Op::StrEq {
             lhs: to[lhs],

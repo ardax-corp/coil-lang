@@ -34,6 +34,7 @@ use compiler::types::is_tuple;
 use compiler::types::is_vec;
 use compiler::types::parts;
 use compiler::types::ty_text;
+use compiler::types::with;
 use conv::parse_float;
 use syntax::ast::Adjust;
 use syntax::ast::Arg;
@@ -89,9 +90,17 @@ fn build(Checked checked, int at) -> Body {
         0,
         Vec::new(),
         Vec::new(),
+        Option::None,
     );
-    if let Option::Some(block) = sig.decl.body {
-        let clauses = sig.decl.contracts;
+    if sig.makes >= 0 {
+        let init = checked.constants[sig.makes].decl.init;
+        let v = b.expr(init);
+        b.body.root = b.add(Ty::Never, init.start, init.end, Kind::Return(Option::Some(v)));
+    } else if let Option::Some(block) = sig.decl.body {
+        let clauses: Vec<Contract> = sig.decl.contracts;
+        for c in checked.kept(sig) {
+            clauses.push(c);
+        }
         let first = b.before(clauses);
         b.body.root = b.block(block, true);
         if checked.case_of[block.id] >= 0 {
@@ -121,16 +130,25 @@ class Builder {
     pub around: int,
     pub named: Vec<int>,
     pub outer: Vec<Local>,
+    /// While an invariant is built: the local that is its `self`, and what the
+    /// type parameters of the class are there.
+    pub stands: Option<(int, Vec<Ty>)>,
 }
 
 impl Builder {
-    fn add(Ty ty, int start, int end, Kind kind) -> int {
+    pub fn add(Ty ty, int start, int end, Kind kind) -> int {
+        if let Option::Some(x) = self.stands {
+            ty = with(ty, x[1]);
+        }
         self.body.exprs.push(new Node(ty, start, end, kind));
         return self.body.exprs.len() - 1;
     }
 
     /// The local that the name `id` is.
     fn local(int id) -> int {
+        if let Option::Some(x) = self.stands {
+            return x[0];
+        }
         let l = self.checked.local_of[id];
         return if self.result >= 0 && l == self.first_result {
             self.result
@@ -203,6 +221,7 @@ impl Builder {
             x.held.len(),
             Vec::new(),
             outer,
+            Option::None,
         );
         inner.body.root = if let ExprKind::Block(block) = x.lambda.body.kind {
             inner.block(block, false)
@@ -282,9 +301,21 @@ impl Builder {
         return out;
     }
 
-    /// `if !clause { panic "contract violated: …"; }`
-    fn clause(Contract c, string keyword) -> int {
+    /// The check of an invariant of the class of local `l`.
+    fn rule(Contract c, int l, string who) -> int {
+        let was = self.stands;
+        self.stands = Option::Some((l, parts(self.body.locals[l].ty)));
         let test = self.expr(c.expr);
+        self.stands = was;
+        return self.failing(c, test, "invariant", who);
+    }
+
+    fn clause(Contract c, string keyword) -> int {
+        return self.failing(c, self.expr(c.expr), keyword, self.body.name);
+    }
+
+    /// `if !test { panic "contract violated: …"; }`
+    fn failing(Contract c, int test, string keyword, string who) -> int {
         let not = self.add(Ty::Bool, c.start, c.end, Kind::Un(Un::Not, test));
         let text = self.checked.sources[self.module].slice(c.expr.start, c.expr.end).unwrap_or("");
         let note = match c.message {
@@ -297,7 +328,7 @@ impl Builder {
             c.end,
             Kind::Str(
                 "contract violated: " + keyword + " " + text.replace_all("\\", "\\\\") + note +
-                " in " + self.body.name,
+                " in " + who,
             ),
         );
         let fails = self.add(
@@ -330,8 +361,10 @@ impl Builder {
     pub fn after(Vec<Contract> clauses) {
         let ensures: Vec<Contract> = [];
         for c in clauses {
-            if let ContractKind::Ensures = c.kind {
-                ensures.push(c);
+            match c.kind {
+                ContractKind::Ensures => ensures.push(c),
+                ContractKind::Invariant => ensures.push(c),
+                default => {},
             }
         }
         if ensures.len() == 0 {
@@ -393,7 +426,14 @@ impl Builder {
         let stmts: Vec<int> = [];
         stmts.push(self.add(Ty::Unit, start, end, Kind::Let(self.result, Option::Some(value))));
         for c in clauses {
-            stmts.push(self.clause(c, "ensures"));
+            stmts
+                .push(
+                    if let ContractKind::Ensures = c.kind {
+                        self.clause(c, "ensures")
+                    } else {
+                        self.rule(c, 0, self.body.name)
+                    },
+                );
         }
         let tail = self.add(ty, start, end, Kind::Local(self.result));
         return self.add(ty, start, end, Kind::Block(stmts, Option::Some(tail)));
@@ -632,7 +672,7 @@ impl Builder {
         return id;
     }
 
-    fn expr(Expr e) -> int {
+    pub fn expr(Expr e) -> int {
         let ty = self.checked.types[e.id];
         return match e.kind {
             ExprKind::Group(x) => self.expr(x),
@@ -671,12 +711,16 @@ impl Builder {
                 self.add(ty, e.start, e.end, Kind::Make(self.checked.case_of[e.id], Vec::new()))
             } else if self.checked.local_of[e.id] < -1 {
                 let c = self.checked.constants[global(self.checked.local_of[e.id])];
-                self.add(
-                    ty,
-                    e.start,
-                    e.end,
-                    Kind::Global(spelled(e), c.value.unwrap_or(Known::Int(0))),
-                )
+                if c.made_by >= 0 {
+                    self.static_(e, ty)
+                } else {
+                    self.add(
+                        ty,
+                        e.start,
+                        e.end,
+                        Kind::Global(spelled(e), c.value.unwrap_or(Known::Int(0))),
+                    )
+                }
             } else {
                 self.add(ty, e.start, e.end, Kind::Local(self.local(e.id)))
             },
@@ -803,8 +847,27 @@ impl Builder {
                 if is_tuple(self.body.exprs[v].ty) {
                     return self.add(ty, e.start, e.end, Kind::Item(v, literal(i).unwrap_or(0)));
                 }
+                let of = self.body.exprs[v];
+                let lets: Vec<int> = [];
+                if let Kind::Array(_) = of.kind {
+                    let l = self.temp("$lit", of.ty);
+                    self.body.locals[l].kind = LocalKind::Let;
+                    lets.push(self.add(Ty::Unit, of.start, of.end, Kind::Let(l, Option::Some(v))));
+                    v = self.add(of.ty, of.start, of.end, Kind::Local(l));
+                } else if let Kind::Block(made, tail) = of.kind {
+                    // An index into that.
+                    if self.binds_literal(made) {
+                        lets = made;
+                        v = tail.unwrap_or(v);
+                    }
+                }
                 let at = self.expr(i);
-                self.add(ty, e.start, e.end, Kind::Index(v, at))
+                let out = self.add(ty, e.start, e.end, Kind::Index(v, at));
+                if lets.len() == 0 {
+                    out
+                } else {
+                    self.add(ty, e.start, e.end, Kind::Block(lets, Option::Some(out)))
+                }
             },
             ExprKind::Array(items) => {
                 let words: Vec<int> = [];
@@ -813,7 +876,7 @@ impl Builder {
                 }
                 self.add(ty, e.start, e.end, Kind::Array(words))
             },
-            ExprKind::New(_, args) => {
+            ExprKind::New(path, args) => {
                 let words: Vec<int> = [];
                 let at: Vec<int> = [];
                 for a in args.unwrap_or(Vec::new()) {
@@ -824,7 +887,12 @@ impl Builder {
                     words.push(self.expr(a.value));
                     at.push(i);
                 }
-                self.add(ty, e.start, e.end, Kind::New(words, at))
+                let made = self.add(ty, e.start, e.end, Kind::New(words, at));
+                if self.checked.local_of[e.id] >= 0 {
+                    self.with_rules(e, made, ty, path.text())
+                } else {
+                    made
+                }
             },
             ExprKind::Panic(x) => {
                 let why = self.expr(x);
@@ -850,6 +918,22 @@ impl Builder {
             ExprKind::MacroCall(_, args) => self.assert_(e, args),
             default => panic "an expression the checker took",
         };
+    }
+
+    /// `{ let self = made; checks; self }`
+    fn with_rules(Expr e, int made, Ty ty, string name) -> int {
+        let l = self.held(self.checked.local_of[e.id]);
+        let stmts: Vec<int> = [];
+        stmts.push(self.add(Ty::Unit, e.start, e.end, Kind::Let(l, Option::Some(made))));
+        if let Ty::Class(i, _, _) = ty {
+            if let Option::Some(r) = self.checked.rules.get(i) {
+                for c in r.clauses {
+                    stmts.push(self.rule(c, l, "new " + name));
+                }
+            }
+        }
+        let tail = self.add(ty, e.start, e.end, Kind::Local(l));
+        return self.add(ty, e.start, e.end, Kind::Block(stmts, Option::Some(tail)));
     }
 
     /// How the tree names function `at` that is called as `p`.
@@ -963,6 +1047,16 @@ impl Builder {
     // ------------------------------------------------------------------ enums
 
     /// A local the program has no name for.
+    fn binds_literal(Vec<int> stmts) -> bool {
+        if stmts.len() != 1 {
+            return false;
+        }
+        return match self.body.exprs[stmts[0]].kind {
+            Kind::Let(l, _) => self.body.locals[l].name == "$lit",
+            default => false,
+        };
+    }
+
     fn temp(string name, Ty ty) -> int {
         self.body.locals.push(new Local(name, ty, LocalKind::Pattern));
         return self.body.locals.len() - 1;
@@ -1462,10 +1556,19 @@ impl Builder {
                 p = b;
             }
         }
-        if found.len() == 0 {
+        let stmts: Vec<int> = [];
+        let base = self.body.exprs[r];
+        if !self.only_fields(r) {
+            // `f().n += 1` is one call of `f`.
+            let from = self.add(base.ty, base.start, base.end, base.kind);
+            let t = self.temp("base", base.ty);
+            stmts.push(self.add(Ty::Unit, base.start, base.end, Kind::Let(t, Option::Some(from))));
+            self.body.exprs[r] = new Node(base.ty, base.start, base.end, Kind::Local(t));
+            self.body.exprs[p] = self.body.exprs[r];
+        }
+        if found.len() == 0 && stmts.len() == 0 {
             return id;
         }
-        let stmts: Vec<int> = [];
         let n = found.len() - 1;
         while n >= 0 {
             // The innermost index runs first.
@@ -1496,6 +1599,7 @@ impl Builder {
     fn repeats(int at) -> bool {
         return match self.body.exprs[at].kind {
             Kind::Local(_) => true,
+            Kind::Static(_, _) => true,
             Kind::Int(_) => true,
             Kind::Bin(_, a, b) => self.repeats(a) && self.repeats(b),
             Kind::Un(_, x) => self.repeats(x),
@@ -1508,9 +1612,19 @@ impl Builder {
     fn only_fields(int at) -> bool {
         return match self.body.exprs[at].kind {
             Kind::Local(_) => true,
+            Kind::Static(_, _) => true,
             Kind::Field(x, _) => self.only_fields(x),
             default => false,
         };
+    }
+
+    fn static_(Expr e, Ty ty) -> int {
+        return self.add(
+            ty,
+            e.start,
+            e.end,
+            Kind::Static(spelled(e), global(self.checked.local_of[e.id])),
+        );
     }
 
     fn target(Expr target, Ty ty) -> int {
@@ -1526,6 +1640,12 @@ impl Builder {
             }
             let at = self.expr(i);
             return self.add(ty, x.start, x.end, Kind::Index(base, at));
+        }
+        if self.checked.local_of[x.id] < -1 {
+            return self.static_(x, ty);
+        }
+        if self.checked.local_of[x.id] < 0 {
+            return self.expr(x);
         }
         return self.add(ty, x.start, x.end, Kind::Local(self.local(x.id)));
     }
