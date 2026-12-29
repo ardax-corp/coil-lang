@@ -3733,9 +3733,8 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
     /// `Ok(t) => match t { None => a, Some(n) => b }, Err(e) => c`.
     /// Outer variants are disjoint, so only arm order within a variant
     /// matters. A regrouped variant that is not exhaustive on its own takes
-    /// the trailing catch-all as its last inner arm, sharing the body (the
-    /// arm runs from either match), when that body is shareable; else the
-    /// arms are left as is.
+    /// the trailing catch-all as its last inner arm, with a copy of the body,
+    /// when that body is shareable; else the arms are left as is.
     fn split_nested(&self, b: &mut BodyBuilder, span: Span, sty: Option<&Ty>, ty: Option<Ty>, mut arms: Vec<HirArm>) -> Vec<HirArm> {
         if !arms.iter().any(|a| nested_payload(&a.pat).is_some_and(|p| !irrefutable(p))) {
             return arms;
@@ -3808,10 +3807,13 @@ impl<'c, 'm, 'ast> Cx<'c, 'm, 'ast> {
                 });
             }
             if fallthrough {
-                let shared = catch_all.as_ref().expect("checked shareable catch-all");
+                // A copy: a node with two parents would get what a later pass
+                // binds ahead of it (an inlined callee's result) in one of
+                // the two arms only.
+                let shared = catch_all.as_ref().expect("checked shareable catch-all").body;
                 inner.push(HirArm {
                     pat: HirPat::Wild,
-                    body: shared.body,
+                    body: super::inline::deep_copy(&mut b.body, shared),
                 });
             }
             let (enum_name, tag) = outer.expect("a group has an arm");

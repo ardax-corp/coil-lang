@@ -644,7 +644,7 @@ fn fold_rest(
 }
 
 /// A fresh copy of the subtree at `id`.
-fn deep_copy(b: &mut HirBody, id: HirId) -> HirId {
+pub(super) fn deep_copy(b: &mut HirBody, id: HirId) -> HirId {
     // Walks recurse through here once per level of the tree.
     common::deep_stack(|| {
         let mut map = rustc_hash::FxHashMap::default();
@@ -653,7 +653,13 @@ fn deep_copy(b: &mut HirBody, id: HirId) -> HirId {
         }
         let mut e = b.expr(id).clone();
         e.kind = map_ids(&e.kind, &|x| map.get(&x).copied().unwrap_or(x), &|l| l);
-        b.push(e)
+        let copy = b.push(e);
+        // A mono clone writes its key into the copy too.
+        if let Some((_, name)) = b.fn_key_sites.iter().find(|(site, _)| *site == id) {
+            let name = name.clone();
+            b.fn_key_sites.push((copy, name));
+        }
+        copy
     })
 }
 
