@@ -4,6 +4,9 @@
 // Mistakes are reported with the codes and words of the Rust compiler. What
 // this checker does not know yet is no mistake: the function that has it is
 // refused with the reason (`Checked.refusals`) and the others go on.
+use collections::sort;
+use compiler::types::holds_class;
+use compiler::types::is_open;
 use compiler::constant::Known;
 use compiler::constant::value;
 use compiler::load::Import;
@@ -12,6 +15,9 @@ use compiler::load::Program;
 use compiler::load::written;
 use compiler::constant::eval;
 use compiler::constant::peel;
+use compiler::cover::Shape;
+use compiler::cover::any;
+use compiler::cover::useful;
 use compiler::types::Case;
 use compiler::types::ClassDef;
 use compiler::types::EnumDef;
@@ -24,6 +30,7 @@ use compiler::types::can_change;
 use compiler::types::has_changing;
 use compiler::types::has_form;
 use compiler::types::is_enum;
+use compiler::types::is_payload;
 use compiler::types::is_vec;
 use compiler::types::numbers;
 use compiler::types::same;
@@ -44,7 +51,9 @@ use syntax::ast::Condition;
 use syntax::ast::CasePayload;
 use syntax::ast::Enum;
 use syntax::ast::Expr;
+use syntax::ast::FieldInit;
 use syntax::ast::FieldModifier;
+use syntax::ast::FieldPattern;
 use syntax::ast::ExprKind;
 use syntax::ast::File;
 use syntax::ast::For;
@@ -219,6 +228,9 @@ class Checked {
     pub case_of: Vec<int>,
     /// The place of the field an expression names in its class.
     pub field_of: Vec<int>,
+    /// The locals of `E::Case { a, b }`, for each payload, -1 where it has a
+    /// pattern.
+    pub bound: HashMap<int, Vec<int>>,
     pub enums: Vec<EnumDef>,
     pub classes: Vec<ClassDef>,
     pub constants: Vec<Constant>,
@@ -276,6 +288,7 @@ fn check(Program program) -> Checked {
         HashMap::new(),
         Vec::new(),
         -1,
+        HashMap::new(),
     );
     let i = 0;
     while i < next_id {
@@ -376,6 +389,7 @@ fn check(Program program) -> Checked {
         c.callee_of,
         c.case_of,
         c.field_of,
+        c.bound,
         c.enums,
         c.classes,
         c.constants,
@@ -662,6 +676,9 @@ class Checker {
     pub field_of: Vec<int>,
     /// The class whose method is being checked, or -1.
     pub owner: int,
+    /// The locals that a pattern with names binds without a pattern of their own,
+    /// for each payload; -1 for the others.
+    pub bound: HashMap<int, Vec<int>>,
 }
 
 impl Checker {
@@ -1247,7 +1264,7 @@ impl Checker {
         }
     }
 
-    /// A class with a field of a class that is refused is refused too.
+    /// What has a part that is refused is refused too.
     fn spread_refusals() {
         let again = true;
         while again {
@@ -1264,44 +1281,32 @@ impl Checker {
                 }
                 i += 1;
             }
-        }
-        let i = 0;
-        while i < self.enums.len() {
-            for c in self.enums[i].cases {
-                for p in c.payload {
-                    if self.refused(p) {
-                        self.enums[i].refusal = Option::Some("the type of a payload");
+            i = 0;
+            while i < self.enums.len() {
+                for c in self.enums[i].cases {
+                    for p in c.payload {
+                        if self.enums[i].refusal.is_none() &&
+                           (self.refused(p) ||
+                            !is_payload(p, self.enums) ||
+                            p == Ty::Unit && c.payload.len() > 1) {
+                            self.enums[i].refusal = Option::Some("the type of a payload");
+                            again = true;
+                        }
                     }
                 }
+                i += 1;
             }
-            i += 1;
         }
     }
 
-    /// Whether a class in `t` is refused.
+    /// Whether a class or an enum in `t` is refused.
     fn refused(Ty t) -> bool {
         return match t {
             Ty::Class(i, _) => self.classes[i].refusal.is_some(),
             Ty::Option(e) => self.refused(e),
             Ty::Vec(e) => self.refused(e),
             Ty::Result(e, f) => self.refused(e) || self.refused(f),
-            Ty::Enum(i, _) => {
-                let any = false;
-                for c in self.enums[i].cases {
-                    for p in c.payload {
-                        any = any ||
-                              match p {
-                            Ty::Class(_, _) => self.refused(p),
-                            Ty::Vec(x) => match x {
-                                Ty::Class(_, _) => self.refused(x),
-                                default => false,
-                            },
-                            default => false,
-                        };
-                    }
-                }
-                any
-            },
+            Ty::Enum(i, _) => self.enums[i].refusal.is_some(),
             default => false,
         };
     }
@@ -1525,6 +1530,7 @@ impl Checker {
         let values: Vec<int> = [];
         for v in e.variants {
             let payload: Vec<Ty> = [];
+            let names: Vec<string> = [];
             match v.payload {
                 VariantPayload::Unit => (),
                 VariantPayload::Tuple(types) => {
@@ -1537,8 +1543,16 @@ impl Checker {
                         }
                     }
                 },
-                VariantPayload::Record(_) => {
-                    self.enums[at].refusal = Option::Some("a case with named fields");
+                VariantPayload::Record(fields) => {
+                    for f in fields {
+                        names.push(f.name.text);
+                        match self.any_type(f.ty) {
+                            Option::Some(ty) => payload.push(ty),
+                            Option::None => {
+                                self.enums[at].refusal = Option::Some("the type of a payload");
+                            },
+                        }
+                    }
                 },
             }
             if let Option::Some(x) = v.value {
@@ -1548,7 +1562,13 @@ impl Checker {
                     self.enums[at].refusal = Option::Some("an enum of other values than int");
                 }
             }
-            all.push(new Case(v.name.text, payload));
+            if payload.len() > 30 {
+                self.enums[at].refusal = Option::Some("a case with many payloads");
+            }
+            all.push(new Case(v.name.text, payload, names));
+        }
+        if all.len() == 0 {
+            self.enums[at].refusal = Option::Some("an enum without cases");
         }
         self.enums[at].cases = all;
         if values.len() == all.len() && all.len() > 0 {
@@ -2273,6 +2293,7 @@ impl Checker {
             ExprKind::Match(x, arms) => self.match_(e, x, arms, want),
             ExprKind::Lambda(_) => self.refuse("a lambda"),
             ExprKind::Path(p) => self.make(e, p, Vec::new(), want),
+            ExprKind::Construct(p, given) => self.construct_named(e, p, given),
             ExprKind::Field(x, name) => self.field(e, x, name.text),
             ExprKind::Index(x, i) => {
                 let of = self.expr(x, Ty::Unknown);
@@ -2444,6 +2465,9 @@ impl Checker {
         if let Option::Some(i) = self.names.constants.get(name) {
             return self.constant(e, i);
         }
+        if self.is_ambiguous(name, e) {
+            return Ty::Unknown;
+        }
         if let Option::Some(c) = self.bare_case(name) {
             return self.construct(e, c[0], c[1], Vec::new(), Ty::Unknown);
         }
@@ -2590,11 +2614,12 @@ impl Checker {
         if same(ty, Ty::Unit) {
             self.refuse("a comparison of ()");
         }
-        if has_changing(ty, self.enums) {
+        // Two instances of a class are equal where they are one object.
+        if has_changing(ty, self.enums) || holds_class(ty, self.enums) {
             self.refuse("a comparison of objects");
         }
-        if is_enum(ty) && !(self.is_numbers(ty) && (op == BinaryOp::Eq || op == BinaryOp::Ne)) {
-            self.refuse("a comparison of enums");
+        if is_enum(ty) && op != BinaryOp::Eq && op != BinaryOp::Ne {
+            self.refuse("an order of enums");
         }
         if same(ty, Ty::Bool) && op != BinaryOp::Eq && op != BinaryOp::Ne {
             let sign = binary(op);
@@ -2913,6 +2938,9 @@ impl Checker {
         let at = match self.names.functions.get(name) {
             Option::Some(i) => i,
             Option::None => {
+                if self.is_ambiguous(name, e) {
+                    return Ty::Unknown;
+                }
                 if let Option::Some(c) = self.bare_case(name) {
                     return self.construct(e, c[0], c[1], args, want);
                 }
@@ -3442,6 +3470,37 @@ impl Checker {
         return self.tagged(ty, path.segments[n - 1].text);
     }
 
+    /// Reports the case `name` that stands alone where more than one enum has
+    /// one of that name.
+    fn is_ambiguous(string name, Expr e) -> bool {
+        let of: Vec<string> = [];
+        for i in self.names.enums.values() {
+            for c in self.enums[i].cases {
+                if c.name == name {
+                    of.push(self.enums[i].name + "::" + name);
+                }
+            }
+        }
+        if name == "Some" || name == "None" {
+            of.push("Option::" + name);
+        }
+        if name == "Ok" || name == "Err" {
+            of.push("Result::" + name);
+        }
+        if of.len() < 2 {
+            return false;
+        }
+        of = sort(of);
+        self.report(
+            "E0201",
+            "Ambiguous constructor `" + name + "`",
+            e.start,
+            e.end,
+            Option::Some("use a qualified constructor (" + of.join(" or ") + ")"),
+        );
+        return true;
+    }
+
     /// A case by its name alone: `Some`, or one that a single enum of the
     /// file has.
     fn bare_case(string name) -> Option<(Ty, int)> {
@@ -3487,6 +3546,14 @@ impl Checker {
         };
     }
 
+    /// The names of the payload of a case that has them.
+    fn field_names(Ty ty, int tag) -> Vec<string> {
+        return match cases(self.types.resolve(ty), self.enums) {
+            Option::Some(all) => all[tag].fields,
+            Option::None => Vec::new(),
+        };
+    }
+
     fn make(Expr e, Path path, Vec<Arg> args, Ty want) -> Ty {
         return match self.case_at(path) {
             Option::Some(c) => self.construct(e, c[0], c[1], args, want),
@@ -3496,6 +3563,23 @@ impl Checker {
 
     fn construct(Expr e, Ty ty, int tag, Vec<Arg> args, Ty want) -> Ty {
         let payload = self.payload(ty, tag);
+        if args.len() > 0 && !is_open(ty) {
+            let name = "`" + enum_name(self.types.resolve(ty)) + "::" + self.case_name(ty, tag) +
+                       "`";
+            if payload.len() == 0 || self.field_names(ty, tag).len() > 0 {
+                return self.other_shape(e, name, ty, tag, "tuple");
+            }
+            if payload.len() != args.len() {
+                return self.report(
+                    "E0204",
+                    "Constructor " + name + " expects " + payload.len().show() + " arguments, got " +
+                    args.len().show(),
+                    e.start,
+                    e.end,
+                    Option::Some("the declared payload has " + payload.len().show() + " parts"),
+                );
+            }
+        }
         if payload.len() != args.len() {
             return self.refuse("a case without its payload");
         }
@@ -3524,6 +3608,108 @@ impl Checker {
         return ty;
     }
 
+    fn case_name(Ty ty, int tag) -> string {
+        return cases(self.types.resolve(ty), self.enums).unwrap_or(Vec::new())[tag].name;
+    }
+
+    /// How the case `tag` is declared.
+    fn declared(Ty ty, int tag) -> string {
+        return if self.field_names(ty, tag).len() > 0 {
+            "record"
+        } else if self.payload(ty, tag).len() > 0 {
+            "tuple"
+        } else {
+            "unit"
+        };
+    }
+
+    /// Reports a case that is made in another way than it is declared.
+    fn other_shape(Expr e, string name, Ty ty, int tag, string called) -> Ty {
+        let is = self.declared(ty, tag);
+        return self.report(
+            "E0205",
+            "Constructor " + name + " payload shape mismatch (declared as " + is + ", called as " +
+            called + ")",
+            e.start,
+            e.end,
+            Option::Some(
+                "use " + (if is == "record" {
+                    "record"
+                } else {
+                    "tuple / unit"
+                }) + " syntax for " + name,
+            ),
+        );
+    }
+
+    /// `E::Case { a: x, b: y }`.
+    fn construct_named(Expr e, Path path, Vec<FieldInit> given) -> Ty {
+        let c = match self.case_at(path) {
+            Option::Some(c) => c,
+            Option::None => {
+                return self.refuse("a path");
+            },
+        };
+        let payload = self.payload(c[0], c[1]);
+        let names = self.field_names(c[0], c[1]);
+        if names.len() == 0 {
+            return self.other_shape(e, "`" + path.text() + "`", c[0], c[1], "record");
+        }
+        let what = "`" + path.text() + "`";
+        let seen: HashMap<string, bool> = HashMap::new();
+        for f in given {
+            if seen.contains(f.name.text) {
+                return self.report(
+                    "E0208",
+                    "Duplicate field `" + f.name.text + "` in record constructor " + what,
+                    e.start,
+                    e.end,
+                    Option::Some("each field must be supplied exactly once"),
+                );
+            }
+            seen.insert(f.name.text, true);
+        }
+        let i = 0;
+        for n in names {
+            if !seen.contains(n) {
+                return self.report(
+                    "E0206",
+                    "Missing field `" + n + "` in record constructor " + what,
+                    e.start,
+                    e.end,
+                    Option::Some("add `" + n + ": <expr>` to the call site"),
+                );
+            }
+            for f in given {
+                if f.name.text == n {
+                    let found = self.expr(f.value, payload[i]);
+                    self.coerce(
+                        payload[i],
+                        found,
+                        f.value,
+                        f.value.start,
+                        f.value.end,
+                        "constructor `" + path.text() + "." + n + "` argument",
+                    );
+                }
+            }
+            i += 1;
+        }
+        for f in given {
+            if at_name(names, f.name.text) < 0 {
+                return self.report(
+                    "E0207",
+                    "Unknown field `" + f.name.text + "` in record constructor " + what,
+                    e.start,
+                    e.end,
+                    Option::Some("the declared fields are: `" + names.join("`, `") + "`"),
+                );
+            }
+        }
+        self.case_of[e.id] = c[1];
+        return c[0];
+    }
+
     /// The type of what a pattern is matched with.
     fn scrutinee(Expr e) -> Ty {
         let ty = self.types.resolve(self.expr(e, Ty::Unknown));
@@ -3536,7 +3722,7 @@ impl Checker {
     fn match_(Expr e, Expr x, Vec<MatchArm> arms, Ty want) -> Ty {
         let of = self.scrutinee(x);
         let ty = Ty::Never;
-        let before: Vec<Pattern> = [];
+        let before: Vec<Vec<Shape>> = [];
         let total = false;
         let wrong = false;
         for a in arms {
@@ -3569,7 +3755,7 @@ impl Checker {
                     );
                 }
                 total = true;
-            } else if !wrong && !self.useful(before, bare(a.pattern)) {
+            } else if !wrong && !useful(before, [self.shape(a.pattern)]) {
                 self.report(
                     "E0210",
                     "Unreachable arm: this pattern is matched by an earlier arm",
@@ -3578,7 +3764,9 @@ impl Checker {
                     Option::None,
                 );
             }
-            before.push(bare(a.pattern));
+            if !wrong {
+                before.push([self.shape(a.pattern)]);
+            }
             let found = self.expr(a.body, want);
             self.leave_scope(depth);
             if same(ty, Ty::Never) {
@@ -3597,7 +3785,7 @@ impl Checker {
     }
 
     /// Reports the values no pattern matches.
-    fn missing(Expr e, Ty of, Vec<Pattern> rows) {
+    fn missing(Expr e, Ty of, Vec<Vec<Shape>> rows) {
         if same(of, Ty::Int) {
             self.report(
                 "E0209",
@@ -3610,13 +3798,20 @@ impl Checker {
         }
         let tag = 0;
         let left = "";
-        for c in cases(of, self.enums).unwrap_or(Vec::new()) {
-            let own = self.of_case(rows, tag);
+        let all = cases(of, self.enums).unwrap_or(Vec::new());
+        for c in all {
+            let named = false;
+            for r in rows {
+                if let Shape::Case(t, _, _) = r[0] {
+                    named = named || t == tag;
+                }
+            }
+            let left_over = useful(rows, [Shape::Case(tag, all.len(), any(c.payload.len()))]);
             tag += 1;
-            if own.len() > 0 && (c.payload.len() == 0 || self.covers(self.parts(own))) {
+            if !left_over {
                 continue;
             }
-            let shown = if own.len() > 0 {
+            let shown = if named {
                 "`" + c.name + "(..)`"
             } else {
                 "`" + c.name + "`"
@@ -3686,9 +3881,7 @@ impl Checker {
                 match payload {
                     CasePayload::Unit => self.take_or(p, c, Vec::new(), of),
                     CasePayload::Tuple(parts) => self.take_or(p, c, parts, of),
-                    CasePayload::Record(_) => {
-                        self.refuse("a pattern with named fields");
-                    },
+                    CasePayload::Record(fields) => self.take_named(p, path, c, fields, of),
                 }
             },
             default => {
@@ -3737,6 +3930,92 @@ impl Checker {
         }
     }
 
+    /// `E::Case { a, b: p }`: every name the case has, in any order.
+    fn take_named(Pattern p, Path path, Option<(Ty, int)> found, Vec<FieldPattern> parts, Ty of) {
+        let c = match found {
+            Option::Some(c) => c,
+            Option::None => {
+                self.refuse("a pattern of another enum");
+                return;
+            },
+        };
+        let names = self.field_names(c[0], c[1]);
+        if names.len() == 0 {
+            self.refuse("a pattern with names for a case without");
+            return;
+        }
+        if !self.types.unify(of, c[0]) {
+            self.refuse("a pattern of another type");
+            return;
+        }
+        self.case_of[p.id] = c[1];
+        self.node_types[p.id] = c[0];
+        let what = "`" + enum_name(self.types.resolve(c[0])) + "::" +
+                   path.segments[path.segments.len() - 1].text + "`";
+        let payload = self.payload(c[0], c[1]);
+        let seen: HashMap<string, bool> = HashMap::new();
+        for f in parts {
+            if seen.contains(f.name.text) {
+                self.report(
+                    "E0208",
+                    "Duplicate field `" + f.name.text + "` in record pattern " + what,
+                    p.start,
+                    p.end,
+                    Option::Some("each field must appear exactly once"),
+                );
+                return;
+            }
+            seen.insert(f.name.text, true);
+        }
+        let locals: Vec<int> = [];
+        for n in names {
+            locals.push(-1);
+        }
+        let i = 0;
+        for n in names {
+            if !seen.contains(n) {
+                self.report(
+                    "E0206",
+                    "Missing field `" + n + "` in record pattern " + what,
+                    p.start,
+                    p.end,
+                    Option::Some("add `" + n + ": _` (or `" + n + ": binding`) to the pattern"),
+                );
+                i += 1;
+                continue;
+            }
+            for f in parts {
+                if f.name.text == n {
+                    match f.pattern {
+                        Option::Some(x) => self.pattern(x, self.types.resolve(payload[i])),
+                        Option::None => {
+                            self.declare_local(
+                                n,
+                                self.types.resolve(payload[i]),
+                                LocalKind::Pattern,
+                            );
+                            locals[i] = self.locals.len() - 1;
+                        },
+                    }
+                }
+            }
+            i += 1;
+        }
+        for f in parts {
+            if at_name(names, f.name.text) < 0 {
+                self.report(
+                    "E0207",
+                    "Unknown field `" + f.name.text + "` in record pattern " + what,
+                    p.start,
+                    p.end,
+                    Option::Some("the declared fields are: `" + names.join("`, `") + "`"),
+                );
+                return;
+            }
+        }
+        self.bound.insert(p.id, locals);
+    }
+
     fn take(Pattern p, (Ty, int) c, Vec<Pattern> parts, Ty of) {
         if !self.types.unify(of, c[0]) {
             self.refuse("a pattern of another type");
@@ -3745,6 +4024,26 @@ impl Checker {
         self.case_of[p.id] = c[1];
         self.node_types[p.id] = c[0];
         let payload = self.payload(c[0], c[1]);
+        if self.field_names(c[0], c[1]).len() > 0 {
+            if parts.len() == 0 {
+                self.refuse("a pattern without the names of its case");
+                return;
+            }
+            let name = "`" + enum_name(self.types.resolve(c[0])) + "::" + self.case_name(
+                c[0],
+                c[1],
+            ) + "`";
+            self.report(
+                "E0205",
+                "Constructor pattern " + name +
+                " payload shape mismatch (declared as record, pattern uses tuple)",
+                p.start,
+                p.end,
+                Option::Some("check the variant's declared payload shape"),
+            );
+            self.after_mistake(parts);
+            return;
+        }
         if payload.len() != parts.len() {
             let name = "`" + enum_name(self.types.resolve(c[0])) + "::" +
                        cases(c[0], self.enums).unwrap_or(Vec::new())[c[1]].name + "`";
@@ -3771,6 +4070,7 @@ impl Checker {
                     Option::Some("check the variant's declared payload shape"),
                 );
             }
+            self.after_mistake(parts);
             return;
         }
         let i = 0;
@@ -3780,8 +4080,13 @@ impl Checker {
         }
     }
 
-    // Which values patterns match. A payload has one part: other enums have
-    // no form yet.
+    /// Declares the names of a pattern that does not fit, so that they are not
+    /// reported as well.
+    fn after_mistake(Vec<Pattern> parts) {
+        for x in parts {
+            self.pattern(x, Ty::Unknown);
+        }
+    }
 
     fn is_total(Pattern p) -> bool {
         return match p.kind {
@@ -3800,80 +4105,44 @@ impl Checker {
         };
     }
 
-    /// Whether `p` matches a value that none of `rows` does.
-    fn useful(Vec<Pattern> rows, Pattern p) -> bool {
-        if self.is_total(p) {
-            return !self.covers(rows);
-        }
-        for r in rows {
-            if self.is_total(r) {
-                return false;
-            }
-        }
-        let tag = self.case_of[p.id];
-        if tag < 0 {
-            let n = number(p);
-            for r in rows {
-                if n.is_some() && number(r) == n {
-                    return false;
+    /// What `p` looks at, for `cover`.
+    fn shape(Pattern p) -> Shape {
+        return match p.kind {
+            PatternKind::Group(x) => self.shape(x),
+            PatternKind::Int(n) => Shape::Int(n),
+            PatternKind::Byte(n) => Shape::Int(n),
+            default => {
+                let tag = self.case_of[p.id];
+                if tag < 0 {
+                    Shape::Any
+                } else {
+                    let all = cases(self.types.resolve(self.node_types[p.id]), self.enums)
+                        .unwrap_or(Vec::new());
+                    Shape::Case(tag, all.len(), self.part_shapes(p, all[tag]))
                 }
-            }
-            return true;
-        }
-        let own = self.of_case(rows, tag);
-        let part = self.parts([p]);
-        return own.len() == 0 || part.len() > 0 && self.useful(self.parts(own), part[0]);
+            },
+        };
     }
 
-    /// Whether `rows` match every value.
-    fn covers(Vec<Pattern> rows) -> bool {
-        let count = 0;
-        for r in rows {
-            if self.is_total(r) {
-                return true;
-            }
-            if self.case_of[r.id] >= 0 && count == 0 {
-                count = cases(self.types.resolve(self.node_types[r.id]), self.enums)
-                    .unwrap_or(Vec::new())
-                    .len();
-            }
-        }
-        let tag = 0;
-        while tag < count {
-            let own = self.of_case(rows, tag);
-            if own.len() == 0 {
-                return false;
-            }
-            let inner = self.parts(own);
-            if inner.len() > 0 && !self.covers(inner) {
-                return false;
-            }
-            tag += 1;
-        }
-        return count > 0;
-    }
-
-    /// The patterns among `rows` for the case `tag`.
-    fn of_case(Vec<Pattern> rows, int tag) -> Vec<Pattern> {
-        let out: Vec<Pattern> = [];
-        for r in rows {
-            if self.case_of[r.id] == tag {
-                out.push(r);
-            }
-        }
-        return out;
-    }
-
-    /// The patterns of the payloads.
-    fn parts(Vec<Pattern> rows) -> Vec<Pattern> {
-        let out: Vec<Pattern> = [];
-        for r in rows {
-            if let PatternKind::Case(_, payload) = r.kind {
-                if let CasePayload::Tuple(p) = payload {
-                    if p.len() > 0 {
-                        out.push(bare(p[0]));
+    fn part_shapes(Pattern p, Case c) -> Vec<Shape> {
+        let out = any(c.payload.len());
+        if let PatternKind::Case(_, payload) = p.kind {
+            match payload {
+                CasePayload::Unit => (),
+                CasePayload::Tuple(parts) => {
+                    let i = 0;
+                    for x in parts {
+                        out[i] = self.shape(x);
+                        i += 1;
                     }
-                }
+                },
+                CasePayload::Record(parts) => {
+                    for f in parts {
+                        if let Option::Some(x) = f.pattern {
+                            out[at_name(c.fields, f.name.text)] = self.shape(x);
+                        }
+                    }
+                },
             }
         }
         return out;
@@ -3948,21 +4217,16 @@ fn is_plain(Ty t) -> bool {
     };
 }
 
-/// `p` without parentheses around it.
-fn bare(Pattern p) -> Pattern {
-    return match p.kind {
-        PatternKind::Group(x) => bare(x),
-        default => p,
-    };
-}
-
-/// The number a pattern matches.
-fn number(Pattern p) -> Option<int> {
-    return match p.kind {
-        PatternKind::Int(n) => Option::Some(n),
-        PatternKind::Byte(n) => Option::Some(n),
-        default => Option::None,
-    };
+/// Where `name` is in `names`, or -1.
+fn at_name(Vec<string> names, string name) -> int {
+    let i = 0;
+    for n in names {
+        if n == name {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
 }
 
 fn is_shift(BinaryOp op) -> bool {

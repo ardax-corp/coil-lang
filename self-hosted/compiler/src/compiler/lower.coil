@@ -10,6 +10,7 @@ use compiler::hir::Body;
 use compiler::hir::Gives;
 use compiler::hir::Kind;
 use compiler::hir::Pat;
+use compiler::hir::is_total;
 use compiler::hir::Un;
 use compiler::hir::VecFn;
 use compiler::hir::vec_writes;
@@ -18,6 +19,7 @@ use compiler::ssa::Ssa;
 use compiler::tidy::holds;
 use compiler::tidy::numbered;
 use compiler::tidy::settled;
+use compiler::types::Case;
 use compiler::types::EnumDef;
 use compiler::types::ClassDef;
 use compiler::types::tags;
@@ -33,6 +35,7 @@ use compiler::writes::writes_to;
 use compiler::types::Ty as Type;
 use compiler::types::cases;
 use compiler::types::Niche;
+use compiler::types::is_enum;
 use compiler::types::is_pair;
 use compiler::types::niche;
 use compiler::types::numbers;
@@ -92,7 +95,7 @@ fn lower(
     if is_pair(body.returns, body.enums) {
         l.ssa.func.ret_hi = Option::Some(Ty::I64);
         l.ssa.func.layout = Layout::TwoSlot;
-    } else if niche(body.returns) != Niche::No {
+    } else if niche(body.returns, body.enums) != Niche::No {
         l.ssa.func.layout = Layout::HeapNiche;
     }
     match l.value(body.root, false) {
@@ -117,6 +120,7 @@ fn lower(
                 Val::Pair(a, b)
             },
         ),
+        Val::Boxed(_) => panic "a payload as a value",
     }
     l.ssa.func.tail_targets = l.tails;
     let blocks = settled(l.ssa);
@@ -138,18 +142,26 @@ fn word(Type t, Vec<EnumDef> enums) -> Ty {
     return match t {
         Type::Float => Ty::F64,
         Type::Bool => Ty::Bool,
-        Type::String => Ty::HeapRef,
-        Type::Class(_, _) => Ty::HeapRef,
-        Type::Vec(_) => Ty::HeapRef,
-        default => if niche(t) == Niche::One {
+        default => if is_object(t, enums) {
+            Ty::HeapRef
+        } else if niche(t, enums) == Niche::One {
             Ty::NicheOpt
-        } else if niche(t) == Niche::Both {
+        } else if niche(t, enums) == Niche::Both {
             Ty::NicheRes
         } else if is_pair(t, enums) {
             payload_word(t, enums)
         } else {
             Ty::I64
         },
+    };
+}
+
+/// The type of the word that holds a payload: a pair is an object there.
+fn stored_word(Type t, Vec<EnumDef> enums) -> Ty {
+    return if is_pair(t, enums) {
+        Ty::HeapRef
+    } else {
+        word(t, enums)
     };
 }
 
@@ -161,7 +173,7 @@ fn payload_word(Type t, Vec<EnumDef> enums) -> Ty {
             if p == Type::Unit {
                 continue;
             }
-            let w = word(p, enums);
+            let w = stored_word(p, enums);
             if found.unwrap_or(w) != w {
                 return Ty::I64;
             }
@@ -181,7 +193,7 @@ fn heap_cases(Type t, Vec<EnumDef> enums) -> int {
     let bit = 1;
     for c in cases(t, enums).unwrap_or(Vec::new()) {
         for p in c.payload {
-            if is_object(p) {
+            if is_heap_word(stored_word(p, enums)) {
                 out = out | bit;
             }
         }
@@ -204,7 +216,7 @@ fn shape(Type t, Vec<EnumDef> enums) -> LaneShape {
             out.payload_mask = out.payload_mask | bit;
             if p == Type::Unit {
                 out.unit_mask = out.unit_mask | bit;
-            } else if is_object(p) {
+            } else if is_heap_word(stored_word(p, enums)) {
                 out.tag_mask = out.tag_mask | bit;
             }
         }
@@ -275,6 +287,8 @@ enum Val {
     Word(int),
     /// An enum's payload word and its tag.
     Pair(int, int),
+    /// The object that holds such an enum where it is a payload.
+    Boxed(int),
 }
 
 /// Where a path ends and with what.
@@ -376,6 +390,140 @@ impl Lower {
             Ty::NicheRes => self.retyped(self.ssa.int(0), ty),
             default => self.ssa.int(0),
         };
+    }
+
+    /// `v` of type `ty` as the one word that it is as a payload.
+    fn stored(Val v, Type ty) -> int {
+        return match v {
+            Val::Word(w) => w,
+            Val::Boxed(w) => w,
+            Val::Pair(w, tag) => self.box(w, tag, ty),
+            default => self.ssa.int(0),
+        };
+    }
+
+    /// An object for the payload word `w` and its `tag`.
+    fn box(int w, int tag, Type ty) -> int {
+        let ends: Vec<End> = [];
+        let all = cases(ty, self.body.enums).unwrap_or(Vec::new());
+        let i = 0;
+        for c in all {
+            let next = -1;
+            if i + 1 < all.len() {
+                let into = self.ssa.block();
+                next = self.ssa.block();
+                self.ssa.branch(self.ssa.cmp(CmpOp::Eq, Ty::I64, tag, self.ssa.int(i)), into, next);
+                self.ssa.seal(into);
+                self.ssa.seal(next);
+                self.switch(into);
+            }
+            let words: Vec<int> = [];
+            for p in c.payload {
+                words.push(self.retyped(w, stored_word(p, self.body.enums)));
+            }
+            let made = self.object(i, words);
+            ends.push(new End(self.ssa.current, Val::Word(made)));
+            if next >= 0 {
+                self.switch(next);
+            }
+            i += 1;
+        }
+        return only(self.join(ends, Type::Unknown));
+    }
+
+    /// An enum that is an object, of case `tag` with these payloads.
+    fn object(int tag, Vec<int> words) -> int {
+        let kinds = 0;
+        let i = 0;
+        for w in words {
+            kinds = kinds | (if is_heap_word(self.ssa.ty(w)) {
+                2
+            } else {
+                1
+            }) << i * 2;
+            i += 1;
+        }
+        return self
+            .ssa
+            .emit(
+                Ty::HeapRef,
+                Op::Alloc { kind: AllocKind::Enum(tag), elems: words, kinds: kinds },
+            );
+    }
+
+    /// The value of type `ty` that is the payload `v`.
+    fn unboxed(Val v, Type ty) -> Val {
+        let object = match v {
+            Val::Boxed(x) => x,
+            default => {
+                return v;
+            },
+        };
+        let w = self.word(ty);
+        let all = cases(ty, self.body.enums).unwrap_or(Vec::new());
+        let ends: Vec<End> = [];
+        let i = 0;
+        for c in all {
+            let miss = -1;
+            if i + 1 < all.len() {
+                miss = self.ssa.block();
+            }
+            let parts = self.payloads(object, i, c, miss);
+            ends.push(
+                new End(
+                    self.ssa.current,
+                    Val::Pair(
+                        if parts.len() > 0 {
+                            self.retyped(self.stored(parts[0], c.payload[0]), w)
+                        } else {
+                            self.zero(w)
+                        },
+                        self.ssa.int(i),
+                    ),
+                ),
+            );
+            if miss >= 0 {
+                self.ssa.seal(miss);
+                self.switch(miss);
+            }
+            i += 1;
+        }
+        return self.join(ends, ty);
+    }
+
+    /// The payloads of `object`, an enum of case `tag`. Where it is of another
+    /// one the function goes on in `miss`; -1 where it cannot be.
+    fn payloads(int object, int tag, Case c, int miss) -> Vec<Val> {
+        let words: Vec<int> = [];
+        for p in c.payload {
+            words.push(self.ssa.value(stored_word(p, self.body.enums)));
+        }
+        if miss >= 0 {
+            let hit = self.ssa.block();
+            self.ssa.test_case(object, tag, words, hit, miss);
+            self.ssa.seal(hit);
+            self.switch(hit);
+        }
+        let out: Vec<Val> = [];
+        let i = 0;
+        for p in c.payload {
+            self.ssa.put(words[i], Op::MatchPayload { scrutinee: object, index: i });
+            out.push(self.payload(words[i], p));
+            i += 1;
+        }
+        return out;
+    }
+
+    /// What the word `w` of a payload of type `ty` is.
+    fn payload(int w, Type ty) -> Val {
+        if ty == Type::Unit {
+            return Val::Unit;
+        }
+        if self.is_pair(ty) {
+            return Val::Boxed(w);
+        }
+        self.mixed(ty, w, w);
+        return Val::Word(w);
     }
 
     /// Writes the value to local `l`.
@@ -1042,14 +1190,15 @@ impl Lower {
             Option::Some(i) => i,
             Option::None => self.ssa.bin(BinOp::Sub, Ty::I64, n, self.ssa.int(1)),
         };
-        let x = only(self.load(v, i, of, true));
+        let x = self.load(v, i, of, true);
         let next = self.ssa.bin(BinOp::Add, Ty::I64, i, self.ssa.int(1));
         self.host("vec_drain", Ty::I64, [v, i, next]);
         let w = self.word(ty);
+        let found = self.retyped(self.stored(x, of), w);
         let hit = if self.is_pair(ty) {
-            Val::Pair(self.retyped(x, w), self.ssa.int(1))
+            Val::Pair(found, self.ssa.int(1))
         } else {
-            Val::Word(self.retyped(x, w))
+            Val::Word(found)
         };
         let ends: Vec<End> = [new End(self.ssa.current, hit)];
         self.switch(none);
@@ -1163,11 +1312,9 @@ impl Lower {
 
     fn return_(Option<int> v) -> Val {
         if let Option::Some(x) = v {
-            match self.value(x, true) {
-                Val::Never => (),
-                Val::Unit => self.give(Val::Unit),
-                Val::Word(w) => self.give(Val::Word(w)),
-                Val::Pair(w, tag) => self.give(Val::Pair(w, tag)),
+            let out = self.value(x, true);
+            if out != Val::Never {
+                self.give(out);
             }
         } else {
             self.give(Val::Unit);
@@ -1177,7 +1324,179 @@ impl Lower {
 
     // -------------------------------------------------------------- operators
 
+    /// `a == b`, or `a != b` with `ne`, of enums that are no numbers.
+    fn enums(int at, int a, int b, bool ne) -> Val {
+        let ty = self.body.exprs[a].ty;
+        // A case without payload needs no object to compare with.
+        let plain = self.plain_case(b);
+        let of = a;
+        if plain < 0 {
+            plain = self.plain_case(a);
+            if plain >= 0 {
+                of = b;
+            }
+        }
+        let x = self.unboxed(self.value(of, false), ty);
+        if x == Val::Never {
+            return x;
+        }
+        let same = -1;
+        if plain >= 0 {
+            let from = self.ssa.func.types.len();
+            same = self.is_case(x, ty, plain);
+            self.located(at, from);
+        } else {
+            let y = self.unboxed(self.value(b, false), ty);
+            if y == Val::Never {
+                return y;
+            }
+            let from = self.ssa.func.types.len();
+            let miss = self.ssa.block();
+            self.equal(x, y, ty, miss);
+            same = self.not_by(miss);
+            self.located(at, from);
+        }
+        if ne {
+            same = self.ssa.emit(Ty::Bool, Op::Unary { op: UnaryOp::Not, src: same });
+        }
+        return Val::Word(same);
+    }
+
+    /// The case that `at` makes, if it has no payload; or -1.
+    fn plain_case(int at) -> int {
+        if let Kind::Make(tag, args) = self.body.exprs[at].kind {
+            if args.len() == 0 {
+                return tag;
+            }
+        }
+        return -1;
+    }
+
+    /// Whether `v` is the case `tag`, one without payload.
+    fn is_case(Val v, Type ty, int tag) -> int {
+        let w = match v {
+            Val::Pair(_, of) => {
+                return self.ssa.cmp(CmpOp::Eq, Ty::I64, of, self.ssa.int(tag));
+            },
+            default => only(v),
+        };
+        if niche(ty, self.body.enums) != Niche::No {
+            return self.ssa.cmp(CmpOp::Eq, Ty::I64, self.retyped(w, Ty::I64), self.ssa.int(0));
+        }
+        let miss = self.ssa.block();
+        self.payloads(w, tag, new Case("", [], []), miss);
+        return self.not_by(miss);
+    }
+
+    /// Whether the function came here and not to `miss`.
+    fn not_by(int miss) -> int {
+        let ends: Vec<End> = [];
+        let yes = self.ssa.emit(Ty::Bool, Op::Const { value: Const::Bool(true) });
+        ends.push(new End(self.ssa.current, Val::Word(yes)));
+        self.ssa.seal(miss);
+        self.switch(miss);
+        ends.push(new End(miss, Val::Word(self.zero(Ty::Bool))));
+        return only(self.join(ends, Type::Bool));
+    }
+
+    /// Goes on where two values of type `ty` are equal, and in `miss` where
+    /// they are not.
+    fn equal(Val a, Val b, Type ty, int miss) {
+        let which = niche(ty, self.body.enums);
+        match a {
+            Val::Unit => (),
+            Val::Pair(x, s) => match b {
+                Val::Pair(y, t) => {
+                    self.hit(self.ssa.cmp(CmpOp::Eq, Ty::I64, s, t), miss);
+                    self.equal_payloads(x, y, s, ty, miss);
+                },
+                default => panic "a comparison of two forms",
+            },
+            Val::Boxed(x) => {
+                self.hit(self.equal_objects(x, only(b)), miss);
+            },
+            Val::Word(x) => if which != Niche::No {
+                self.equal_niches(x, only(b), ty, which == Niche::Both, miss);
+            } else if ty != Type::String && is_object(ty, self.body.enums) {
+                self.hit(self.equal_objects(x, only(b)), miss);
+            } else {
+                self.hit(self.compare(CmpOp::Eq, x, only(b)), miss);
+            },
+            Val::Never => (),
+        }
+    }
+
+    /// `equal` of what is in them, for objects of any shape.
+    fn equal_objects(int x, int y) -> int {
+        return self.ssa.emit(Ty::Bool, Op::StrEq { lhs: x, rhs: y, ne: false, strings: false });
+    }
+
+    /// `equal` for the payload words `x` and `y` of two pairs with `tag`.
+    fn equal_payloads(int x, int y, int tag, Type ty, int miss) {
+        let done = self.ssa.block();
+        let i = 0;
+        for c in cases(ty, self.body.enums).unwrap_or(Vec::new()) {
+            if c.payload.len() > 0 && c.payload[0] != Type::Unit {
+                let next = self.ssa.block();
+                self.unless(tag, i, next);
+                let a = self.lone(x, c.payload);
+                let b = self.lone(y, c.payload);
+                self.equal(a[0], b[0], c.payload[0], miss);
+                self.ssa.jump(done);
+                self.ssa.seal(next);
+                self.switch(next);
+            }
+            i += 1;
+        }
+        self.ssa.jump(done);
+        self.ssa.seal(done);
+        self.switch(done);
+    }
+
+    /// `equal` for enums that are one word: the same word, or two objects of
+    /// one case that are equal.
+    fn equal_niches(int x, int y, Type ty, bool both, int miss) {
+        let of = cases(ty, self.body.enums).unwrap_or(Vec::new());
+        let p = self.retyped(x, Ty::I64);
+        let q = self.retyped(y, Ty::I64);
+        let done = self.ssa.block();
+        let other = self.ssa.block();
+        self.ssa.branch(self.ssa.cmp(CmpOp::Eq, Ty::I64, p, q), done, other);
+        self.ssa.seal(other);
+        self.switch(other);
+        if both {
+            let one = self.ssa.int(1);
+            let s = self.ssa.bin(BinOp::BitAnd, Ty::I64, p, one);
+            let t = self.ssa.bin(BinOp::BitAnd, Ty::I64, q, one);
+            self.hit(self.ssa.cmp(CmpOp::Eq, Ty::I64, s, t), miss);
+            p = self.ssa.bin(BinOp::Xor, Ty::I64, p, s);
+            q = self.ssa.bin(BinOp::Xor, Ty::I64, q, s);
+        } else {
+            self.hit(self.ssa.cmp(CmpOp::Ne, Ty::I64, p, self.ssa.int(0)), miss);
+            self.hit(self.ssa.cmp(CmpOp::Ne, Ty::I64, q, self.ssa.int(0)), miss);
+        }
+        let a = self.retyped(p, Ty::HeapRef);
+        let b = self.retyped(q, Ty::HeapRef);
+        let strings = of[1].payload[0] == Type::String &&
+                      (!both || of[0].payload[0] == Type::String);
+        self.hit(
+            if strings {
+                self.compare(CmpOp::Eq, a, b)
+            } else {
+                self.equal_objects(a, b)
+            },
+            miss,
+        );
+        self.ssa.jump(done);
+        self.ssa.seal(done);
+        self.switch(done);
+    }
+
     fn bin(int at, Bin op, int a, int b) -> Val {
+        let of = self.body.exprs[a].ty;
+        if is_enum(of) && numbers(of, self.body.enums).is_none() {
+            return self.enums(at, a, b, op == Bin::Ne);
+        }
         let x = match self.operand(a) {
             Option::Some(v) => v,
             Option::None => {
@@ -1377,7 +1696,7 @@ impl Lower {
                     Val::Never => {
                         return Val::Never;
                     },
-                    Val::Unit => words.push(self.ssa.int(0)),
+                    default => words.push(self.ssa.int(0)),
                 }
             }
             i += 1;
@@ -1614,25 +1933,38 @@ impl Lower {
         return Val::Pair(v, tag);
     }
 
-    /// The case `tag` of `ty`: its number, or its payload and tag.
+    /// The case `tag` of `ty`: its number, its payload and tag, or an object.
     fn make(Type ty, int tag, Vec<int> args) -> Val {
         if let Option::Some(all) = numbers(ty, self.body.enums) {
             return Val::Word(self.ssa.int(all[tag]));
         }
+        let of = cases(ty, self.body.enums).unwrap_or(Vec::new())[tag].payload;
+        let words: Vec<int> = [];
+        let i = 0;
+        for a in args {
+            let v = if self.is_pair(of[i]) {
+                self.boxed(a)
+            } else {
+                self.value(a, false)
+            };
+            if v == Val::Never {
+                return v;
+            }
+            if v != Val::Unit {
+                words.push(self.stored(v, of[i]));
+            }
+            i += 1;
+        }
+        if is_object(ty, self.body.enums) {
+            return Val::Word(self.object(tag, words));
+        }
+        let which = niche(ty, self.body.enums);
         let w = self.word(ty);
         let lo = -1;
-        for a in args {
-            match self.value(a, false) {
-                Val::Never => {
-                    return Val::Never;
-                },
-                Val::Word(v) => {
-                    lo = v;
-                },
-                default => (),
-            }
+        if words.len() > 0 {
+            lo = words[0];
         }
-        if niche(ty) == Niche::Both && tag == 1 {
+        if which == Niche::Both && tag == 1 {
             // The low bit of a pointer is free.
             lo = self.ssa.bin(BinOp::Xor, Ty::I64, self.retyped(lo, Ty::I64), self.ssa.int(1));
         }
@@ -1641,10 +1973,32 @@ impl Lower {
         } else {
             self.retyped(lo, w)
         };
-        if niche(ty) != Niche::No {
+        if which != Niche::No {
             return Val::Word(lo);
         }
         return Val::Pair(lo, self.ssa.int(tag));
+    }
+
+    /// The pair `at` as a payload. One that is made there is made as an object.
+    fn boxed(int at) -> Val {
+        if let Kind::Make(tag, args) = self.body.exprs[at].kind {
+            let of = cases(self.body.exprs[at].ty, self.body.enums).unwrap_or(Vec::new());
+            let words: Vec<int> = [];
+            for a in args {
+                let part = of[tag].payload[0];
+                let v = if self.is_pair(part) {
+                    self.boxed(a)
+                } else {
+                    self.value(a, false)
+                };
+                if v == Val::Never {
+                    return v;
+                }
+                words.push(self.stored(v, part));
+            }
+            return Val::Boxed(self.object(tag, words));
+        }
+        return self.value(at, false);
     }
 
     /// Tests the arms' patterns in turn. Where the last arm is reached it
@@ -1652,93 +2006,133 @@ impl Lower {
     fn match_(int x, Vec<Arm> arms, bool returned, Type ty) -> Val {
         let of = self.body.exprs[x].ty;
         let v = self.value(x, false);
-        let word = -1;
-        let test = -1;
-        match v {
-            Val::Never => {
-                return Val::Never;
-            },
-            Val::Word(w) => {
-                word = w;
-                test = match niche(of) {
-                    Niche::No => w,
-                    Niche::One => self.retyped(w, Ty::I64),
-                    Niche::Both => self
-                        .ssa
-                        .bin(BinOp::BitAnd, Ty::I64, self.retyped(w, Ty::I64), self.ssa.int(1)),
-                };
-            },
-            Val::Pair(w, tag) => {
-                word = w;
-                test = tag;
-            },
-            Val::Unit => panic "a match on ()",
+        if v == Val::Never {
+            return v;
         }
         let ends: Vec<End> = [];
         let i = 0;
         for a in arms {
             i += 1;
-            let key: Option<int> = match a.pat {
-                Pat::Int(n) => Option::Some(n),
-                Pat::Case(tag, _) => Option::Some(
-                    match numbers(of, self.body.enums) {
-                        Option::Some(all) => all[tag],
-                        Option::None => tag,
-                    },
-                ),
-                default => Option::None,
-            };
-            let next = -1;
-            if let Option::Some(n) = key {
-                if i < arms.len() {
-                    // A pointer is the only case that is not 0.
-                    let c = if n == 1 && niche(of) == Niche::One {
-                        self.ssa.cmp(CmpOp::Ne, Ty::I64, test, self.ssa.int(0))
-                    } else {
-                        self.ssa.cmp(CmpOp::Eq, Ty::I64, test, self.ssa.int(n))
-                    };
-                    let into = self.ssa.block();
-                    next = self.ssa.block();
-                    self.ssa.branch(c, into, next);
-                    self.ssa.seal(into);
-                    self.ssa.seal(next);
-                    self.switch(into);
-                }
+            let miss = -1;
+            if i < arms.len() && !is_total(a.pat) {
+                miss = self.ssa.block();
             }
-            match a.pat {
-                Pat::Bind(l) => self.store(l, v),
-                Pat::Case(tag, parts) => {
-                    if parts.len() > 0 {
-                        if let Pat::Bind(l) = parts[0] {
-                            let of_part = self.body.locals[l].ty;
-                            if of_part != Type::Unit {
-                                let part = word;
-                                if tag == 1 && niche(of) == Niche::Both {
-                                    part = self
-                                        .ssa
-                                        .bin(
-                                            BinOp::Xor,
-                                            Ty::I64,
-                                            self.retyped(word, Ty::I64),
-                                            self.ssa.int(1),
-                                        );
-                                }
-                                self.ssa.write(l, self.retyped(part, self.word(of_part)));
-                            }
-                        }
-                    }
-                },
-                default => (),
+            let names: Vec<(int, Val)> = [];
+            self.test(a.pat, v, of, miss, names);
+            for n in names {
+                self.store(n[0], self.unboxed(n[1], self.body.locals[n[0]].ty));
             }
             let val = self.arm(a.body, returned);
             ends.push(new End(self.ssa.current, val));
-            if next < 0 {
+            if miss < 0 {
                 // Nothing gets to the arms after it.
                 break;
             }
-            self.switch(next);
+            self.ssa.seal(miss);
+            self.switch(miss);
         }
         return self.join(ends, ty);
+    }
+
+    /// Goes on where `v` of type `ty` matches `pat`, and in `miss` where it does
+    /// not; -1 where it does. `names` gets the locals it binds and their values.
+    fn test(Pat pat, Val v, Type ty, int miss, Vec<(int, Val)> names) {
+        match pat {
+            Pat::Any => {},
+            Pat::Bind(l) => {
+                if v != Val::Unit {
+                    names.push((l, v));
+                }
+            },
+            Pat::Int(n) => self.unless(only(v), n, miss),
+            Pat::Case(tag, parts) => {
+                if let Option::Some(all) = numbers(ty, self.body.enums) {
+                    self.unless(only(v), all[tag], miss);
+                    return;
+                }
+                let all = cases(ty, self.body.enums).unwrap_or(Vec::new());
+                let sure = if all.len() == 1 {
+                    -1
+                } else {
+                    miss
+                };
+                let of = all[tag].payload;
+                let found = match v {
+                    Val::Boxed(w) => self.payloads(w, tag, all[tag], sure),
+                    Val::Pair(w, t) => {
+                        self.unless(t, tag, sure);
+                        self.lone(w, of)
+                    },
+                    Val::Word(w) => if is_object(ty, self.body.enums) {
+                        self.payloads(w, tag, all[tag], sure)
+                    } else {
+                        self.in_niche(w, ty, tag, of, sure)
+                    },
+                    default => panic "a match on ()",
+                };
+                let i = 0;
+                for p in parts {
+                    self.test(p, found[i], of[i], miss, names);
+                    i += 1;
+                }
+            },
+        }
+    }
+
+    /// Goes on where `v` is `n`, and in `miss` where it is not.
+    fn unless(int v, int n, int miss) {
+        if miss >= 0 {
+            self.hit(self.ssa.cmp(CmpOp::Eq, Ty::I64, v, self.ssa.int(n)), miss);
+        }
+    }
+
+    fn hit(int cond, int miss) {
+        let into = self.ssa.block();
+        self.ssa.branch(cond, into, miss);
+        self.ssa.seal(into);
+        self.switch(into);
+    }
+
+    /// The payload in the payload word `w`, of a case that has `of`.
+    fn lone(int w, Vec<Type> of) -> Vec<Val> {
+        let out: Vec<Val> = [];
+        for p in of {
+            out.push(
+                if p == Type::Unit {
+                    Val::Unit
+                } else {
+                    self.payload(self.retyped(w, stored_word(p, self.body.enums)), p)
+                },
+            );
+        }
+        return out;
+    }
+
+    /// The payload of case `tag` of an enum that is the one word `w`.
+    fn in_niche(int w, Type ty, int tag, Vec<Type> of, int miss) -> Vec<Val> {
+        let both = niche(ty, self.body.enums) == Niche::Both;
+        if miss >= 0 {
+            let bits = self.retyped(w, Ty::I64);
+            let test = if both {
+                self.ssa.bin(BinOp::BitAnd, Ty::I64, bits, self.ssa.int(1))
+            } else {
+                bits
+            };
+            // A pointer is the only case that is not 0.
+            self.hit(
+                if tag == 1 && !both {
+                    self.ssa.cmp(CmpOp::Ne, Ty::I64, test, self.ssa.int(0))
+                } else {
+                    self.ssa.cmp(CmpOp::Eq, Ty::I64, test, self.ssa.int(tag))
+                },
+                miss,
+            );
+        }
+        let part = w;
+        if tag == 1 && both {
+            part = self.ssa.bin(BinOp::Xor, Ty::I64, self.retyped(w, Ty::I64), self.ssa.int(1));
+        }
+        return self.lone(part, of);
     }
 
     fn arm(int at, bool returned) -> Val {
@@ -1874,6 +2268,7 @@ impl Lower {
 fn only(Val v) -> int {
     return match v {
         Val::Word(x) => x,
+        Val::Boxed(x) => x,
         default => panic "a value of no one word",
     };
 }

@@ -1,0 +1,125 @@
+// Which values the patterns of a `match` leave.
+
+/// What a pattern looks at.
+enum Shape {
+    Any,
+    Int(int),
+    /// A case, how many its enum has, and the patterns of its payload.
+    Case(int, int, Vec<Shape>),
+}
+
+/// Whether a list of values, one for each pattern of `row`, exists that `row`
+/// matches and none of `rows` does.
+fn useful(Vec<Vec<Shape>> rows, Vec<Shape> row) -> bool {
+    if row.len() == 0 {
+        return rows.len() == 0;
+    }
+    return match row[0] {
+        Shape::Int(n) => {
+            let left: Vec<Vec<Shape>> = [];
+            for r in rows {
+                let hit = match r[0] {
+                    Shape::Any => true,
+                    Shape::Int(m) => m == n,
+                    default => false,
+                };
+                if hit {
+                    left.push(tail(r));
+                }
+            }
+            useful(left, tail(row))
+        },
+        Shape::Case(tag, _, parts) => useful(
+            with_case(rows, tag, parts.len()),
+            before(parts, tail(row)),
+        ),
+        default => {
+            let seen = arities(rows);
+            for x in seen {
+                if x < 0 {
+                    // A case that no row names: rows that take any are left.
+                    return useful(with_any(rows), tail(row));
+                }
+            }
+            if seen.len() == 0 {
+                return useful(with_any(rows), tail(row));
+            }
+            let tag = 0;
+            for n in seen {
+                if useful(with_case(rows, tag, n), before(any(n), tail(row))) {
+                    return true;
+                }
+                tag += 1;
+            }
+            false
+        },
+    };
+}
+
+/// The number of payloads of each case that heads a row, -1 for the others;
+/// none when no case does.
+fn arities(Vec<Vec<Shape>> rows) -> Vec<int> {
+    let out: Vec<int> = [];
+    for r in rows {
+        if let Shape::Case(tag, count, parts) = r[0] {
+            while out.len() < count {
+                out.push(-1);
+            }
+            out[tag] = parts.len();
+        }
+    }
+    return out;
+}
+
+/// The rows that match case `tag`, its `n` payloads in its place.
+fn with_case(Vec<Vec<Shape>> rows, int tag, int n) -> Vec<Vec<Shape>> {
+    let out: Vec<Vec<Shape>> = [];
+    for r in rows {
+        match r[0] {
+            Shape::Any => out.push(before(any(n), tail(r))),
+            Shape::Case(t, _, parts) => {
+                if t == tag {
+                    out.push(before(parts, tail(r)));
+                }
+            },
+            default => (),
+        }
+    }
+    return out;
+}
+
+fn with_any(Vec<Vec<Shape>> rows) -> Vec<Vec<Shape>> {
+    let out: Vec<Vec<Shape>> = [];
+    for r in rows {
+        if let Shape::Any = r[0] {
+            out.push(tail(r));
+        }
+    }
+    return out;
+}
+
+fn any(int n) -> Vec<Shape> {
+    let out: Vec<Shape> = [];
+    for i in 0..n {
+        out.push(Shape::Any);
+    }
+    return out;
+}
+
+fn tail(Vec<Shape> row) -> Vec<Shape> {
+    let out: Vec<Shape> = [];
+    let i = 1;
+    while i < row.len() {
+        out.push(row[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn before(Vec<Shape> a, Vec<Shape> b) -> Vec<Shape> {
+    let out = a;
+    for x in b {
+        out.push(x);
+    }
+    return out;
+}

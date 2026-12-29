@@ -65,7 +65,7 @@ impl Printer {
     }
 
     pub fn layout(Ty t) -> string {
-        return if niche(t) != Niche::No {
+        return if niche(t, self.body.enums) != Niche::No {
             " [niche " + enum_name(t) + "]"
         } else if is_pair(t, self.body.enums) {
             " [pair " + enum_name(t) + "]"
@@ -219,7 +219,12 @@ impl Printer {
             },
             Kind::Make(tag, args) => {
                 below = args;
-                "make " + self.case(n.ty, tag)
+                let names = cases(n.ty, self.body.enums).unwrap_or(Vec::new())[tag].fields;
+                "make " + self.case(n.ty, tag) + if names.len() > 0 {
+                    " {" + names.join(", ") + "}"
+                } else {
+                    ""
+                }
             },
             Kind::Field(x, i) => {
                 below = [x];
