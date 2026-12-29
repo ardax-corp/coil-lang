@@ -71,7 +71,8 @@ MIR in place of the Rust compiler's. A function takes the place of the one
 with the same parameters and result: of `name$words` where `name` takes its
 enums as objects. Where there is no such body it is put beside it, as
 `name$coil`, for our other functions to call. A program that leaves objects
-behind where the Rust compiler's does not is a difference too.
+behind where the Rust compiler's does not is a difference too: today those are the
+three test files of `tests/strings` that go on after a panic.
 MIR text is not compared: the Rust
 compiler folds constants even at `-O 0`. `errors.py` compares the errors on the
 `compile_fail` files.
