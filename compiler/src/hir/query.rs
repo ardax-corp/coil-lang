@@ -8,7 +8,7 @@ use crate::typechecking::infer::Checker;
 use crate::typechecking::subst::apply_ty_prune;
 use crate::typechecking::ty::{self as coil_ty, Ty, strip_readonly};
 use crate::typechecking::AggregateArithInfo;
-use super::classify::{fun_words_in, mono_fun, open_fun, poly_fun, primitive};
+use super::classify::{Seen, fun_words_in, mono_fun, open_fun, poly_fun, primitive};
 
 /// The class `let x = new C(..)` keeps in frame slots instead of a heap
 /// object: no `fn drop()` and 1 to 32 fields, none of them a `()` (which no
@@ -1189,7 +1189,7 @@ fn indirect_callee_in(body: &HirBody, checker: &Checker, f: HirId, seen: &mut Ve
         let index = matches!(body.expr(f).kind, HirKind::Index { .. });
         return body.expr(f).ty.as_ref().is_some_and(|t| {
             let t = apply_ty_prune(checker.subst(), t);
-            mono_fun(checker, &t, &mut Vec::new()) || index && open_fun(checker, &t, &mut Vec::new())
+            mono_fun(checker, &t, &mut Seen::default()) || index && open_fun(checker, &t, &mut Seen::default())
         });
     }
     // A field holding a function, called in place as `(o.f)(x)` (#2472):
@@ -1201,14 +1201,14 @@ fn indirect_callee_in(body: &HirBody, checker: &Checker, f: HirId, seen: &mut Ve
     if let HirKind::Call { .. } = body.expr(f).kind {
         return body.expr(f).ty.as_ref().is_some_and(|t| {
             let t = apply_ty_prune(checker.subst(), t);
-            matches!(strip_readonly(&t), Ty::Fun(..)) && fun_words_in(checker, &t, &mut Vec::new(), false)
+            matches!(strip_readonly(&t), Ty::Fun(..)) && fun_words_in(checker, &t, &mut Seen::default(), false)
         }) && returned_closure(body, checker, f, seen);
     }
     // A lambda literal called in place (#1799), as a `let` bound to it.
     if let HirKind::Lambda { .. } = body.expr(f).kind {
         return body.expr(f).ty.as_ref().is_some_and(|t| {
             let t = apply_ty_prune(checker.subst(), t);
-            matches!(strip_readonly(&t), Ty::Fun(..)) && fun_words_in(checker, &t, &mut Vec::new(), true)
+            matches!(strip_readonly(&t), Ty::Fun(..)) && fun_words_in(checker, &t, &mut Seen::default(), true)
         });
     }
     let HirKind::Local(local) = body.expr(f).kind else {
@@ -1237,7 +1237,7 @@ fn indirect_callee_in(body: &HirBody, checker: &Checker, f: HirId, seen: &mut Ve
                 && fun_words_in(
                     checker,
                     &t,
-                    &mut Vec::new(),
+                    &mut Seen::default(),
                     info.kind == LocalKind::Param
                         // A lambda's capture holds the enclosing body's word: in a
                         // shared body, made where the enum is open (#2770).
@@ -1303,7 +1303,7 @@ fn field_fun(body: &HirBody, checker: &Checker, field: HirId) -> bool {
         .is_some_and(|t| crate::layout::nested_open_type(checker, &apply_ty_prune(checker.subst(), t)));
     body.expr(field).ty.as_ref().is_some_and(|t| {
         let t = apply_ty_prune(checker.subst(), t);
-        matches!(strip_readonly(&t), Ty::Fun(..)) && fun_words_in(checker, &t, &mut Vec::new(), nested)
+        matches!(strip_readonly(&t), Ty::Fun(..)) && fun_words_in(checker, &t, &mut Seen::default(), nested)
     })
 }
 
@@ -1322,7 +1322,7 @@ fn closure_word(body: &HirBody, checker: &Checker, value: HirId, seen: &mut Vec<
         // An element of a shared generic body's `Vec<unit -> T>` too (#2136).
         HirKind::Index { .. } => body.expr(value).ty.as_ref().is_some_and(|t| {
             let t = apply_ty_prune(checker.subst(), t);
-            mono_fun(checker, &t, &mut Vec::new()) || open_fun(checker, &t, &mut Vec::new())
+            mono_fun(checker, &t, &mut Seen::default()) || open_fun(checker, &t, &mut Seen::default())
         }),
         // A `match` or `if` whose every branch gives one, or leaves (#2565):
         // the word of the branch taken.
@@ -1354,7 +1354,7 @@ fn returned_closure(body: &HirBody, checker: &Checker, call: HirId, seen: &mut V
                 || polyfn_callee(body, checker, *g)
                     && body.expr(call).ty.as_ref().is_some_and(|t| {
                         let t = apply_ty_prune(checker.subst(), t);
-                        mono_fun(checker, &t, &mut Vec::new())
+                        mono_fun(checker, &t, &mut Seen::default())
                     })
         }
         // A non-generic function's returned closure. A generic one's at a
@@ -1370,7 +1370,7 @@ fn returned_closure(body: &HirBody, checker: &Checker, call: HirId, seen: &mut V
                     || generic_passes_closure(body, checker, name, args)
                     || body.expr(call).ty.as_ref().is_some_and(|t| {
                         let t = apply_ty_prune(checker.subst(), t);
-                        mono_fun(checker, &t, &mut Vec::new())
+                        mono_fun(checker, &t, &mut Seen::default())
                     }))
         }
         // A ground method's returned closure (#1007): not a bound or
@@ -1393,7 +1393,7 @@ fn returned_closure(body: &HirBody, checker: &Checker, call: HirId, seen: &mut V
                     Ty::Con(owner)
                         if body.expr(call).ty.as_ref().is_some_and(|t| {
                             let t = apply_ty_prune(checker.subst(), t);
-                            mono_fun(checker, &t, &mut Vec::new())
+                            mono_fun(checker, &t, &mut Seen::default())
                         }) =>
                     {
                         Some(owner)

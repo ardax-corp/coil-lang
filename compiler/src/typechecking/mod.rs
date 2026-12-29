@@ -20,6 +20,7 @@ pub mod kind;
 pub mod pretty;
 pub mod purity;
 pub mod resolve;
+pub mod stamped;
 pub mod subst;
 pub mod ty;
 pub mod unify;
