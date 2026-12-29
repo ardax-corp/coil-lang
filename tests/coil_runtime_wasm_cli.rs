@@ -885,6 +885,38 @@ fn signals_are_unsupported() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Raw loads and stores of every width, at any alignment (#3772: 16 bits
+/// could not be packaged).
+#[test]
+fn raw_memory_of_every_width() {
+    let Some(node) = node() else { return };
+    let dir = scratch("raw_widths");
+    let file = dir.join("app.coil");
+    let source = r#"use io::sync::println;
+use mem::os::{map, page_size};
+use mem::raw::{load8, load16, load32, load64, store8, store16, store32, store64};
+use string::format;
+
+fn main() {
+    let p = map(page_size());
+    store64(p, -2);
+    let _ = println(format("%i %i %i %i", load8(p), load16(p), load32(p), load64(p)));
+    store64(p, 0);
+    store8(p, 74565);
+    store16(p + 1, 92041);
+    store32(p + 4, 2864434397);
+    let _ = println(format("%i %i %i %i", load8(p), load16(p + 1), load8(p + 3), load32(p + 4)));
+}
+"#;
+    std::fs::write(&file, source).unwrap();
+    let out = dir.join("app.wasm");
+    let made = package_with(&file, &out, &["--allow-memory"]);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let ran = run_module(&node, &out, &dir);
+    assert_eq!(text(&ran.stdout), "254 65534 4294967294 -2\n69 26505 0 2864434397\n", "{}", text(&ran.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A strategy of the program's own: the runtime calls its hooks for the
 /// objects' slots, buffers and the cycle pass, and their memory natives
 /// answer.
