@@ -28,7 +28,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::func::{MirBlock, MirFunc};
 use super::inst::{BlockId, MirConst, MirInst, Terminator, ValueId};
-use super::licm::{natural_loops, LoopInfo};
+use super::licm::{natural_loops, Dominators, LoopInfo};
 use super::ty::MirTy;
 
 /// The most ops a loop may hold to be copied.
@@ -108,6 +108,9 @@ fn apply(func: &mut MirFunc, plan: &Plan) {
     let header = plan.header;
     let in_loop: HashSet<BlockId> = plan.blocks.iter().copied().collect();
     let defined: HashSet<ValueId> = plan.blocks.iter().flat_map(|&b| func.block(b).insts.iter().flat_map(|i| i.dests())).collect();
+    // Blocks only the loop leads to: they may read what it defines.
+    let doms = Dominators::new(func, &func.preds());
+    let after: HashSet<BlockId> = func.blocks.iter().map(|b| b.id).filter(|&b| !in_loop.contains(&b) && doms.dominates(header, b)).collect();
     let (bmap, vmap) = clone_region(func, &plan.blocks);
     let map = |v: ValueId| vmap.get(&v).copied().unwrap_or(v);
     // The flag picks the copy: the loop as it was when set, the copy
@@ -210,10 +213,13 @@ fn apply(func: &mut MirFunc, plan: &Plan) {
     }
     // Lay out the loop's way in just ahead of it, and the copy with its
     // way in right after it: a value is still defined in a block laid out
-    // ahead of those that read it.
+    // ahead of those that read it. A block the loop exits to may lie among
+    // the loop's own (a `break` arm); it reads the copy's values too, so it
+    // goes after the copy.
     let last = func.blocks.iter().rposition(|b| in_loop.contains(&b.id)).expect("the loop has blocks");
     let added: HashSet<BlockId> = copies.iter().copied().chain(ways_in).collect();
     let mut order: Vec<BlockId> = Vec::with_capacity(func.blocks.len());
+    let mut late = Vec::new();
     for (i, blk) in func.blocks.iter().enumerate() {
         if added.contains(&blk.id) {
             continue;
@@ -221,10 +227,15 @@ fn apply(func: &mut MirFunc, plan: &Plan) {
         if blk.id == header {
             order.push(ways_in[0]);
         }
+        if i < last && after.contains(&blk.id) {
+            late.push(blk.id);
+            continue;
+        }
         order.push(blk.id);
         if i == last {
             order.push(ways_in[1]);
             order.extend(plan.blocks.iter().map(|b| bmap[b]));
+            order.append(&mut late);
         }
     }
     func.relayout(&order);
