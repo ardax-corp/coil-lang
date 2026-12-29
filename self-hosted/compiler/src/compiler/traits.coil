@@ -1,6 +1,6 @@
 // The traits of a program and which types have them.
 use collections::map::HashMap;
-use compiler::types::{Ty, parts, same_head};
+use compiler::types::{Ty, has_assoc, parts, rebuilt, same_head};
 
 class Trait {
     /// With its module's path.
@@ -10,6 +10,10 @@ class Trait {
     pub params: Vec<string>,
     /// Its functions, by name.
     pub methods: HashMap<string, int>,
+    /// Their names in the order they stand.
+    pub order: Vec<string>,
+    /// The names of the types that each instance has: `type Item;`
+    pub types: Vec<string>,
     /// The traits a type with this one has too.
     pub above: Vec<int>,
     /// Whether it is one every program has.
@@ -26,7 +30,51 @@ class Instance {
     pub params: Vec<string>,
     pub bounds: Vec<Bound>,
     pub methods: HashMap<string, int>,
+    /// `type Item = T;`
+    pub types: HashMap<string, Ty>,
     pub refusal: Option<string>,
+}
+
+impl Instance {
+    /// `t` of a function of the trait with the types this instance names in it.
+    pub fn named(Ty t) -> Ty {
+        if !has_assoc(t) {
+            return t;
+        }
+        if let Ty::Assoc(of, name, own) = t {
+            if of == self.of && is_alike(own, self.args[0]) {
+                return self.types.get(name).unwrap_or(t);
+            }
+        }
+        let out: Vec<Ty> = [];
+        for x in parts(t) {
+            out.push(self.named(x));
+        }
+        return rebuilt(t, out);
+    }
+}
+
+/// Whether the two are one type, whatever its parameters are called.
+fn is_alike(Ty a, Ty b) -> bool {
+    if a == b {
+        return true;
+    }
+    if let Ty::Param(i, _) = a {
+        if let Ty::Param(j, _) = b {
+            return i == j;
+        }
+    }
+    let of = parts(a);
+    let other = parts(b);
+    if of.len() == 0 || of.len() != other.len() || !same_head(a, b) {
+        return false;
+    }
+    for i in 0..of.len() {
+        if !is_alike(of[i], other[i]) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /// Type parameter `param` has the trait `of`.
@@ -65,6 +113,7 @@ impl Traits {
 
     pub fn method(int of, string name, int function) {
         self.all[of].methods.insert(name, function);
+        self.all[of].order.push(name);
         let list = self.by_method.get(name).unwrap_or(Vec::new());
         list.push(of);
         self.by_method.insert(name, list);

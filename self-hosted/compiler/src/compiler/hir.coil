@@ -38,6 +38,21 @@ class Body {
     pub by_value: bool,
     /// The lambdas in it that are in no other.
     pub lambdas: Vec<Body>,
+    /// The `for`s it had over values with an iterator, by what stands for each.
+    pub turns: HashMap<int, Turn>,
+}
+
+/// A `for` over a value with an iterator, as it was written.
+class Turn {
+    pub pat: Pat,
+    /// The type of an element.
+    pub item: Ty,
+    pub over: int,
+    pub body: int,
+    /// The functions that give the iterator, where the value is none itself, and
+    /// each element.
+    pub into: Option<string>,
+    pub next: string,
 }
 
 class Node {

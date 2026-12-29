@@ -7,6 +7,7 @@ use compiler::hir::Body;
 use compiler::hir::Kind;
 use compiler::hir::Node;
 use compiler::hir::Pat;
+use compiler::hir::Turn;
 use compiler::hir::Un;
 use compiler::hir::bin_text;
 use compiler::hir::un_text;
@@ -18,12 +19,16 @@ use compiler::types::can_change;
 use compiler::types::cases;
 use compiler::types::enum_name;
 use compiler::types::element;
+use compiler::types::has_assoc;
 use compiler::types::has_fn;
 use compiler::types::is_enum;
+use compiler::types::is_fn;
 use compiler::types::is_pair;
 use compiler::types::is_tuple;
 use compiler::types::is_two;
 use compiler::types::niche;
+use compiler::types::parts;
+use compiler::types::rebuilt;
 use compiler::types::ty_text;
 use compiler::types::with;
 use text::{Joined, Searchable, Text};
@@ -102,8 +107,13 @@ fn renamed(Body body) -> Body {
         l.ty = with(l.ty, args);
     }
     let i = 0;
+    let named: Vec<string> = [];
+    for mut l in body.locals {
+        l.ty = numbered(l.ty, named, names.len());
+    }
+    body.returns = numbered(body.returns, named, names.len());
     for n in body.exprs {
-        let ty = with(n.ty, args);
+        let ty = numbered(with(n.ty, args), named, names.len());
         if n.kind == Kind::Local(0) && body.locals[0].name == "self" {
             if let Ty::Class(c, name, _) = ty {
                 ty = Ty::Class(c, name, Vec::new());
@@ -113,6 +123,30 @@ fn renamed(Body body) -> Body {
         i += 1;
     }
     return body;
+}
+
+/// `t` with the types that instances name as more type parameters after the
+/// first `n`, as the Rust compiler has them.
+fn numbered(Ty t, Vec<string> named, int n) -> Ty {
+    if !has_assoc(t) {
+        return t;
+    }
+    if let Ty::Assoc(_, _, _) = t {
+        let text = ty_text(t);
+        let i = 0;
+        while i < named.len() && named[i] != text {
+            i += 1;
+        }
+        if i == named.len() {
+            named.push(text);
+        }
+        return Ty::Param(n + i, "t" + (n + i).show());
+    }
+    let out: Vec<Ty> = [];
+    for x in parts(t) {
+        out.push(numbered(x, named, n));
+    }
+    return rebuilt(t, out);
 }
 
 fn holds_fn(Ty t) -> bool {
@@ -183,6 +217,20 @@ impl Printer {
         };
     }
 
+    /// A `for` over a value with an iterator.
+    fn turn(Turn f, string pad) {
+        self
+            .lines
+            .push(
+                pad + "for " + self.pattern(f.pat, f.item) + " in (Custom { into_iter_fqn: " + match f.into {
+                    Option::Some(name) => "Some(\"" + name + "\")",
+                    Option::None => "None",
+                } + ", next_fqn: Some(\"" + f.next + "\"), counted: None }) : unit",
+            );
+        self.node(f.over, pad + "  ");
+        self.node(f.body, pad + "  ");
+    }
+
     pub fn node(int at, string pad) {
         let n = self.body.exprs[at];
         let below: Vec<int> = [];
@@ -191,6 +239,10 @@ impl Printer {
         let layout = self.layout(n.ty);
         let arms: Vec<Arm> = [];
         let item: Option<int> = Option::None;
+        if let Option::Some(f) = self.body.turns.get(at) {
+            self.turn(f, pad);
+            return;
+        }
         let head = match n.kind {
             Kind::Int(k) => "lit " + k.show(),
             Kind::Float(x) => "lit " + float_text(x),
@@ -201,6 +253,7 @@ impl Printer {
             Kind::Bin(op, a, b) => {
                 below = [a, b];
                 if is_enum(self.body.exprs[a].ty) ||
+                   is_fn(self.body.exprs[a].ty) ||
                    is_tuple(self.body.exprs[a].ty) ||
                    can_change(self.body.exprs[a].ty) {
                     "bin overloaded `" + (if op == Bin::Eq {

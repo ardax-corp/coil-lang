@@ -1998,3 +1998,88 @@ fn r(int n) -> int {
     assert!(run(source, "r", [6]) == 430);
     assert!(run(source, "r", [3]) == 530);
 }
+
+test("a for over what has an iterator") {
+    let source = "
+class A { pub n: int, }
+class Up { pub at: int, pub end: int, }
+impl Iterator for Up {
+    type Item = int;
+    pub fn next(Up u) -> Option<int> {
+        if u.at >= u.end { return None; }
+        u.at += 1;
+        return Some(u.at - 1);
+    }
+}
+class Walk<T> { pub all: Vec<T>, pub at: int, }
+impl Iterator for Walk<T> {
+    type Item = T;
+    pub fn next(Walk<T> w) -> Option<T> {
+        if w.at >= w.all.len() { return None; }
+        w.at += 1;
+        return Some(w.all[w.at - 1]);
+    }
+}
+class Bag<T> { pub all: Vec<T>, }
+impl IntoIterator for Bag<T> {
+    type Item = T;
+    type IntoIter = Walk<T>;
+    pub fn into_iter(Bag<T> b) -> Walk<T> { return new Walk(b.all, 0); }
+}
+fn moves(int n) -> int {
+    let u = new Up(0, n);
+    let s = 0;
+    for x in u { s = s * 10 + x; if x == 1 { break; } }
+    s = s * 100 + u.at;
+    for x in u { if x == 3 { continue; } s = s * 10 + x; }
+    return s;
+}
+fn objects(int n) -> int {
+    let b = new Bag([new A(n), new A(n + 1)]);
+    let s = 0;
+    for a in b { a.n += 1; s = s * 10 + a.n; }
+    for a in b { s = s * 10 + a.n; }
+    return s;
+}
+fn pairs(int n) -> int {
+    let s = 0;
+    for (a, k) in new Bag([(new A(1), n), (new A(2), 4)]) { s += a.n * k; }
+    for (i, _) in new Walk([(5, true)], 0) { s += i * 100; }
+    return s;
+}
+fn count<I: Iterator>(I it) -> int { let n = 0; for _ in it { n += 1; } return n; }
+fn all<I: Iterator>(I it) -> Vec<I::Item> {
+    let out: Vec<I::Item> = Vec::new();
+    for x in it { out.push(x); }
+    return out;
+}
+fn first<I: Iterator>(I it, I::Item other) -> I::Item { for x in it { return x; } return other; }
+fn bounded(int n) -> int {
+    let u = new Up(0, n);
+    let a = count(u) * 10 + u.at;
+    return a * 1000 + all(new Walk([\"a\", \"bcd\"], 0))[1].len() * 100 +
+        first(new Up(n, n), 7) * 10 + first(new Walk([2], 0), 1);
+}";
+    assert!(run(source, "moves", [5]) == 10224);
+    assert!(run(source, "objects", [3]) == 4534);
+    assert!(run(source, "pairs", [3]) == 511);
+    assert!(run(source, "bounded", [4]) == 44372);
+}
+
+test("a type that an instance names") {
+    let source = "
+trait Collect<C> { type Elem; fn head(C xs) -> Elem {} fn twice(C xs) -> (Elem, Elem) { return (xs.head(), xs.head()); } }
+class Ints { pub all: Vec<int>, }
+class Text { pub s: string, }
+impl Collect for Ints { type Elem = int; fn head(Ints xs) -> Elem { return xs.all[0]; } }
+impl Collect for Text { type Elem = string; fn head(Text xs) -> string { return xs.s; } }
+fn head<C: Collect>(C xs) -> C::Elem { let e: C::Elem = xs.head(); return e; }
+fn or<C: Collect>(C xs, C::Elem other, bool no) -> C::Elem { if no { return other; } return head(xs); }
+fn f(int n) -> int {
+    let i = new Ints([n]);
+    let t = new Text(\"abc\");
+    let (a, b) = i.twice();
+    return head(i) + a * b * 10 + head(t).len() * 100 + or(t, \"x\", true).len() * 1000 + or(i, 5, false) * 10000;
+}";
+    assert!(run(source, "f", [2]) == 21342);
+}

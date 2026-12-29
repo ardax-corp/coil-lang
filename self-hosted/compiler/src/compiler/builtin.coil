@@ -180,6 +180,8 @@ trait Ge<T> { fn ge(T a, T b) -> bool {} }
 trait Ord<T: Lt + Le + Gt + Ge + Eq> {}
 trait Show<T> { fn show(T value) -> string {} }
 trait Length<T> { fn len(T value) -> int {} }
+trait Iterator<I> { type Item; fn next(I it) -> Option<Item> {} }
+trait IntoIterator<T> { type Item; type IntoIter; fn into_iter(T value) -> IntoIter {} }
 trait Into<S, T> { fn into(S value) -> T {} }
 trait Hash<T> { fn hash(T value) -> int {} }
 trait Default<T> { static fn default() -> T {} }

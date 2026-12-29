@@ -19,6 +19,7 @@ use compiler::hir::Gives;
 use compiler::hir::Kind;
 use compiler::hir::Node;
 use compiler::hir::Pat;
+use compiler::hir::Turn;
 use compiler::hir::Un;
 use compiler::hir::VecFn;
 use compiler::hir::below;
@@ -28,8 +29,11 @@ use compiler::hir::vec_method;
 use compiler::types::Ty;
 use compiler::types::cases;
 use compiler::types::is_enum;
+use compiler::types::is_param;
 use compiler::types::is_tuple;
 use compiler::types::is_vec;
+use compiler::types::parts;
+use compiler::types::ty_text;
 use conv::parse_float;
 use syntax::ast::Adjust;
 use syntax::ast::Arg;
@@ -74,6 +78,7 @@ fn build(Checked checked, int at) -> Body {
         0,
         false,
         Vec::new(),
+        HashMap::new(),
     );
     let b = new Builder(
         checked,
@@ -183,6 +188,7 @@ impl Builder {
             0,
             true,
             Vec::new(),
+            HashMap::new(),
         );
         let outer: Vec<Local> = [];
         for i in 0..x.held.len() {
@@ -517,26 +523,113 @@ impl Builder {
             },
             StmtKind::For(f) => {
                 let range = self.expr(f.iter);
+                let pat = if let PatternKind::Tuple(_) = f.pattern.kind {
+                    self.parts(f.pattern)
+                } else {
+                    Pat::Bind(self.checked.local_of[f.pattern.id])
+                };
                 let body = self.block(f.body, false);
-                self.add(
-                    Ty::Unit,
-                    s.start,
-                    s.end,
-                    Kind::ForIn(
-                        if let PatternKind::Tuple(_) = f.pattern.kind {
-                            self.parts(f.pattern)
-                        } else {
-                            Pat::Bind(self.checked.local_of[f.pattern.id])
-                        },
-                        range,
-                        body,
-                    ),
-                )
+                if let Option::Some(types) = self.checked.given.get(f.pattern.id) {
+                    return self.turns(s, range, pat, body, types);
+                }
+                self.add(Ty::Unit, s.start, s.end, Kind::ForIn(pat, range, body))
             },
             StmtKind::Block(b) => self.block(b, false),
             StmtKind::Expr(e) => self.expr(e),
             default => panic "a statement the checker took",
         };
+    }
+
+    /// A `for` over a value that says itself what comes next:
+    /// `let it = into_iter(x); loop { match next(it) { Some(pat) => body, None => break } }`
+    fn turns(Stmt s, int over, Pat pat, int body, Vec<Ty> types) -> int {
+        let item = types[types.len() - 1];
+        if let Pat::Bind(l) = pat {
+            if self.body.locals[l].name == "_" {
+                self.body.locals[l].name = "item";
+            }
+        }
+        let own = types[types.len() - 2];
+        let first = over;
+        if types.len() == 3 {
+            first = self.trait_call(s, "IntoIterator", "into_iter", over, types[0], own);
+        }
+        let l = -1;
+        let before: Vec<int> = [];
+        if types.len() == 2 {
+            if let Kind::Local(at) = self.body.exprs[over].kind {
+                // It is what moves on.
+                l = at;
+            }
+        }
+        if l < 0 {
+            l = self.body.locals.len();
+            self.body.locals.push(new Local("for$it", own, LocalKind::Let));
+            before.push(self.add(Ty::Unit, s.start, s.end, Kind::Let(l, Option::Some(first))));
+        }
+        let it = self.add(own, s.start, s.end, Kind::Local(l));
+        let gives = Ty::Option(item);
+        let call = self.trait_call(s, "Iterator", "next", it, own, gives);
+        let takes: Vec<int> = [];
+        let of = call;
+        if !is_param(own) {
+            let next = self.body.locals.len();
+            self.body.locals.push(new Local("for$next", gives, LocalKind::Let));
+            takes.push(self.add(Ty::Unit, s.start, s.end, Kind::Let(next, Option::Some(call))));
+            of = self.add(gives, s.start, s.end, Kind::Local(next));
+        }
+        let out = self.add(Ty::Never, s.start, s.end, Kind::Break);
+        let arms: Vec<Arm> = [new Arm(Pat::Case(1, [pat]), body), new Arm(Pat::Any, out)];
+        let test = self.matched(of, arms, Ty::Unit, s.start, s.end);
+        takes.push(test);
+        let turn = if is_param(own) {
+            test
+        } else {
+            self.add(Ty::Unit, s.start, s.end, Kind::Block(takes, Option::None))
+        };
+        before.push(self.add(Ty::Unit, s.start, s.end, Kind::Loop(turn)));
+        let all = self.add(Ty::Unit, s.start, s.end, Kind::Block(before, Option::None));
+        if types.len() == 3 || !is_param(own) && parts(own).len() > 0 {
+            self
+                .body
+                .turns
+                .insert(
+                    all,
+                    new Turn(
+                        pat,
+                        item,
+                        over,
+                        body,
+                        if types.len() == 3 {
+                            Option::Some(self.instance_name("IntoIterator", "into_iter", types[0]))
+                        } else {
+                            Option::None
+                        },
+                        self.instance_name("Iterator", "next", own),
+                    ),
+                );
+        }
+        return all;
+    }
+
+    /// How the Rust compiler names the function `name` of trait `of` for `ty`.
+    fn instance_name(string of, string name, Ty ty) -> string {
+        let at = self.checked.functions[self.checked.language(of, name)].of_trait;
+        let x = self.checked.traits.instances[self.checked.traits.for_type(at, ty)[0]];
+        return of + "__" + ty_text(x.args[0]) + "__" + name;
+    }
+
+    /// The call `x.name()` of the trait `of` of the language on `x` of type `own`.
+    fn trait_call(Stmt s, string of, string name, int x, Ty own, Ty gives) -> int {
+        let at = self.checked.language(of, name);
+        let text = if is_param(own) {
+            "." + name
+        } else {
+            self.instance_name(of, name, own)
+        };
+        let id = self.add(gives, s.start, s.end, Kind::Call(at, text, [x]));
+        self.body.given.insert(id, [own]);
+        return id;
     }
 
     fn expr(Expr e) -> int {

@@ -29,6 +29,9 @@ enum Ty {
     /// A type parameter of the function or type it stands in: its place among
     /// those, with the ones of the `impl` first, and its name.
     Param(int, string),
+    /// What an instance of a trait names: the trait, the name and the type the
+    /// instance is for, `C::Elem`. Of a type that is known it is that type.
+    Assoc(int, string, Ty),
     /// An object of the runtime, which all who have it share: a `Stream`.
     Handle(string),
     /// Not known yet: `Types` may bind it.
@@ -81,6 +84,7 @@ fn ty_text(Ty t) -> string {
         Ty::Enum(_, name, args) => with_args(name, args),
         Ty::Class(_, name, args) => with_args(name, args),
         Ty::Param(_, name) => name,
+        Ty::Assoc(_, name, of) => ty_text(of) + "::" + name,
         Ty::Handle(name) => name,
         Ty::Var(_) => "_",
         Ty::Unknown => "?",
@@ -128,6 +132,10 @@ fn same_head(Ty a, Ty b) -> bool {
             Ty::Class(j, _, _) => i == j,
             default => false,
         },
+        Ty::Assoc(i, name, _) => match b {
+            Ty::Assoc(j, other, _) => i == j && name == other,
+            default => false,
+        },
         default => a == b,
     };
 }
@@ -151,6 +159,7 @@ fn parts(Ty t) -> Vec<Ty> {
         },
         Ty::Enum(_, _, args) => args,
         Ty::Class(_, _, args) => args,
+        Ty::Assoc(_, _, of) => [of],
         default => Vec::new(),
     };
 }
@@ -174,6 +183,7 @@ fn rebuilt(Ty t, Vec<Ty> of) -> Ty {
         },
         Ty::Enum(i, name, _) => Ty::Enum(i, name, of),
         Ty::Class(i, name, _) => Ty::Class(i, name, of),
+        Ty::Assoc(i, name, _) => Ty::Assoc(i, name, of[0]),
         default => t,
     };
 }
@@ -201,6 +211,19 @@ fn is_generic(Ty t) -> bool {
     }
     for x in parts(t) {
         if is_generic(x) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether a type that an instance of a trait names is in it.
+fn has_assoc(Ty t) -> bool {
+    if let Ty::Assoc(_, _, _) = t {
+        return true;
+    }
+    for x in parts(t) {
+        if has_assoc(x) {
             return true;
         }
     }
@@ -397,9 +420,11 @@ fn is_class(Ty t) -> bool {
     };
 }
 
+/// Whether it stands for a type that only a call tells.
 fn is_param(Ty t) -> bool {
     return match t {
         Ty::Param(_, _) => true,
+        Ty::Assoc(_, _, _) => true,
         default => false,
     };
 }
