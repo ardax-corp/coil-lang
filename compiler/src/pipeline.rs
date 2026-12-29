@@ -1996,7 +1996,8 @@ impl Pipeline {
             constants: std::sync::Arc::new(self.compiler_lazy().constants().to_vec()),
             strings: std::sync::Arc::new(self.compiler_lazy().strings().to_vec()),
             static_slot_count: self.compiler_lazy().static_slot_count(),
-            program_debug: self.program_debug(),
+            // The evaluator finds each body by its symbol, whatever `-g` keeps.
+            program_debug: self.program_debug_full(),
             class_word_kinds: self.class_word_kinds(),
             static_word_kinds: std::sync::Arc::new(kinds.clone()),
             mir: std::sync::Arc::new(if host.runs_mir() { crate::mir::peek_native_capture() } else { Vec::new() }),

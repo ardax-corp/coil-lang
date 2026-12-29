@@ -1,0 +1,8 @@
+// @expected E0132 — an `Option` local read before every path assigns it (#3792).
+fn main() {
+    let o: Option<int>;
+    if 1 > 2 {
+        o = Some(1);
+    }
+    let _ = o;
+}
