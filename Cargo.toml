@@ -61,9 +61,12 @@ libc = "0.2"
 coil-test = { path = "coil-test" }
 coil-dissect = { path = "coil-dissect" }
 
-# Memory for each definition of a variable, not for each pair of a variable
-# and a block (third_party/cranelift-frontend/README.md).
+# Copies of Cranelift crates with changes; each one's README lists them.
 [patch.crates-io]
+# Lowering rules for the context register and stack addresses.
+cranelift-codegen = { path = "third_party/cranelift-codegen" }
+# Memory for each definition of a variable, not for each pair of a variable
+# and a block.
 cranelift-frontend = { path = "third_party/cranelift-frontend" }
 
 [features]
