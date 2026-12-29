@@ -1,0 +1,16 @@
+// What the compiler makes of a file: dump FILE prints the HIR and MIR of each
+// function it takes and why it refuses the others.
+use compiler::compile::compile;
+use env::args;
+use io::file::read_text;
+use io::sync::print;
+use syntax::diagnostic::render;
+
+fn main() {
+    let argv = args().unwrap_or(Vec::new());
+    let file = argv[argv.len() - 1];
+    let source = read_text(file)?;
+    let program = compile(source, 0);
+    print(render(program.diagnostics, source, file, 0))?;
+    print(program.report())?;
+}
