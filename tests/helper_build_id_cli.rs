@@ -1,4 +1,4 @@
-//! `coil` refuses a helper (`coil-test`, `coil-fmt`, …) built from other
+//! `coil` refuses a helper (`coil-test`, `coil-debug`, …) built from other
 //! sources than itself (#1598): a stale `coil-test` compiles with an older
 //! compiler, so `coil test` and `coil <file>` would disagree.
 //!
@@ -57,13 +57,6 @@ fn coil_test_refuses_a_stale_coil_test() {
     // `coil mutate` is served by `coil-test` too.
     let out = coil_with_fake_id(&["mutate", "--operators", "nope"]);
     assert_refused(&out, &helper, "coil-test");
-}
-
-#[test]
-fn coil_fmt_refuses_a_stale_coil_fmt() {
-    let helper = build_helper(&coil_bin(), "coil-fmt");
-    let out = coil_with_fake_id(&["fmt", "missing.coil"]);
-    assert_refused(&out, &helper, "coil-fmt");
 }
 
 #[test]

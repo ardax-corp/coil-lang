@@ -68,9 +68,9 @@ fn an_allowed_block_runs_as_a_block() {
 
 #[test]
 fn allow_names_a_warning_or_a_rewrite() {
-    for bad in ["#[allow(E0100)] {}", "#[allow(nothing)] {}", "#[allow] {}", "#[inline] {}", "#[memory(Arena)] {}"] {
+    for bad in ["#[allow(E0100)] {}", "#[allow(Nothing)] {}", "#[allow] {}", "#[inline] {}", "#[memory(Arena)] {}"] {
         let (messages, ok) = compile(&format!("fn main() {{ {bad} }}"), false);
         assert!(!ok, "{bad}: {messages:?}");
     }
-    assert!(!compile("#[allow(nothing)] class A { pub n: int, } fn main() {}", false).1);
+    assert!(!compile("#[allow(Nothing)] class A { pub n: int, } fn main() {}", false).1);
 }

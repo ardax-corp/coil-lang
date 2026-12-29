@@ -30,7 +30,13 @@ pub(crate) fn coil_command() -> Command {
 #[cfg(not(target_family = "wasm"))]
 fn helper_spec(helper: &str, leading: &[&str]) -> Option<String> {
     let exe = std::env::current_exe().ok()?;
-    let path = coil_cli::sibling_bin(&exe, &format!("coil-{helper}"));
+    let name = format!("coil-{helper}");
+    // `lsp`, `doc` and `verify` are spool's; the rest are built with coil.
+    let path = if matches!(helper, "lsp" | "doc" | "verify") {
+        coil_cli::installed_tool(&name)?
+    } else {
+        coil_cli::sibling_bin(&exe, &name)
+    };
     if !path.is_file() {
         return None;
     }

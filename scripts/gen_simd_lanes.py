@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Regenerate the unrolled Coil expressions recognized by coil-native/src/packed.rs.
 
-Run from the repository root with a built coil-fmt. Expansion keeps the
+Run from the repository root with coil-fmt on PATH
+(`spool setup` or scripts/install_coil_tools.sh). Expansion keeps the
 16-element tuple out of arithmetic bodies (it would be heap allocated).
 The checked-in Coil source works without Python or any SIMD runtime.
 """
@@ -116,7 +117,7 @@ fn splat{width}(int value) -> {ty} {{
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
-    parser.add_argument("--fmt", default="target/debug/coil-fmt")
+    parser.add_argument("--fmt", default="coil-fmt")
     args = parser.parse_args()
     original = SOURCE.read_text()
     start = original.index(START)

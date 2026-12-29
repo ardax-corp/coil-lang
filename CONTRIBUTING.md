@@ -7,7 +7,7 @@ checkout. Substitute `.deps/coil-stdlib/src` for the CI layout.
 
 ```bash
 cargo clippy --workspace --lib --tests --bins -- -D warnings   # lint gate
-cargo build -p coil-fmt && ./target/debug/coil-fmt --check examples tests compiler/src/prelude comptime/tests
+coil-fmt --check examples tests compiler/src/prelude comptime/tests   # from `spool setup` or scripts/install_coil_tools.sh
 cargo test -p <crate> <filter>                 # the tests nearest your change
 cargo build  # driver and matching helpers
 ./target/debug/coil test --root ../coil-stdlib/src --root examples/src path/to/touched.coil   # .coil tests you added or changed

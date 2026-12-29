@@ -1,5 +1,5 @@
 //! The goals and queries the encoder builds, without a solver
-//! (`coil-verify/tests` runs them through z3).
+//! (spool's `tools/coil-verify/tests` runs them through z3).
 
 use super::*;
 use crate::typechecking::infer::Checker;

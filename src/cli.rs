@@ -34,7 +34,7 @@ pub(crate) enum Command {
     /// Re-exec `coil-test` (every flag is forwarded and parsed there).
     Test,
     Mutate,
-    /// Re-exec `coil-verify` (every flag is forwarded and parsed there).
+    /// Run spool's `coil-verify` (every flag is forwarded and parsed there).
     Verify,
     Package {
         filename: String,
@@ -249,7 +249,7 @@ enum RawCommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
-    /// Prove contracts with an SMT solver (re-execs `coil-verify`)
+    /// Prove contracts with an SMT solver (runs `coil-verify`)
     #[command(disable_help_flag = true)]
     Verify {
         /// Forwarded to `coil-verify` (`coil verify --help` lists them)
@@ -426,7 +426,7 @@ enum RawCommand {
         /// Entry `.coil` file (omit with `--dap`)
         file: Option<String>,
     },
-    /// Format `.coil` sources (re-execs `coil-fmt`)
+    /// Format `.coil` sources (runs spool's `coil-fmt`)
     Fmt {
         /// Exit 1 if files would change (no writes)
         #[arg(long)]
@@ -457,7 +457,7 @@ enum RawCommand {
         #[arg(long, value_name = "FILE", value_hint = clap::ValueHint::FilePath)]
         spec: Option<String>,
     },
-    /// Start the Coil language server over stdin/stdout (re-execs `coil-lsp`)
+    /// Start the Coil language server over stdin/stdout (runs spool's `coil-lsp`)
     #[command(disable_help_flag = true)]
     Lsp {
         /// Forwarded to `coil-lsp`: `--root DIR`, host grants, `--stdio`
@@ -466,7 +466,7 @@ enum RawCommand {
         args: Vec<String>,
     },
     /// Generate documentation from `///` comments: HTML, Markdown, man pages
-    /// or JSON; `coil doc show NAME` in the terminal (re-execs `coil-doc`)
+    /// or JSON; `coil doc show NAME` in the terminal (runs spool's `coil-doc`)
     #[command(disable_help_flag = true)]
     Doc {
         /// Forwarded to `coil-doc` (`coil doc --help` lists them)

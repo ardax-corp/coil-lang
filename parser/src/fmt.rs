@@ -1,10 +1,7 @@
-//! Source pretty-printer for coil `.coil` files.
-//!
-//! Comments are parser trivia, so the formatter reads them from
-//! [`crate::comments::collect`] and reattaches them by byte position:
-//! a comment on its own line leads the next item, a comment after code on
-//! the same line trails it. Single blank lines between items are kept.
-//! `///` docs are part of the AST and are emitted with their declaration.
+//! Prints a syntax tree back as Coil, without its source text: `coil dissect
+//! --expand` and `--ast`, and trees shown in messages. It knows no comments,
+//! blank lines or number spellings. The formatter (`coil-fmt`) is in
+//! ardax-corp/spool, `tools/`.
 
 use crate::ast::{
     AdjustOp, AssignOp, Attribute, QuotePart, EnumConstructPayload, EnumVariantPayload, Expression,
@@ -12,52 +9,13 @@ use crate::ast::{
     PatternPayload, RecordFieldDecl,
     RecordFieldValue, TypeParam, Visibility, WhereConstraint,
 };
-use crate::comments::{self, Comment};
-use crate::Pratt;
 use chumsky::span::SimpleSpan;
-use reporting::Message;
 
 const INDENT: &str = "    ";
 /// Soft line-wrap budget (characters from start of line).
 const MAX_WIDTH: usize = 100;
 
-pub fn format_source(src: &str) -> Result<String, Message> {
-    let ast = Pratt::default().parse(src)?;
-    let comments = comments::collect(src);
-    let expected = comments.len();
-    let mut f = Formatter::new(src, comments);
-    f.fmt_expression(ast.1.as_ref());
-    f.flush_comments(usize::MAX);
-    let out = restore_int_spellings(src, f.finish());
-    // Never hand back code that lost a comment or no longer parses.
-    let kept = comments::collect(&out).len();
-    let reparse = Pratt::default().parse(&out).err();
-    if kept != expected || reparse.is_some() {
-        let why = match reparse {
-            Some(err) => {
-                let line = out[..err.range().start.min(out.len())].matches('\n').count() + 1;
-                format!("output line {line} does not parse: {}", err.message())
-            }
-            None => format!("{expected} comments became {kept}"),
-        };
-        return Err(Message::error(
-            reporting::ErrorCode::ParseError,
-            format!("coil fmt bug, file left unchanged: {why}"),
-            0..0,
-        ));
-    }
-    Ok(out)
-}
-
-/// Format a source range while preserving the formatter's whole-file parse
-/// guarantees. The current formatter returns the complete formatted document;
-/// callers can diff it against the requested range.
-pub fn format_range(src: &str, _range: std::ops::Range<usize>) -> Result<String, Message> {
-    format_source(src)
-}
-
-/// Format an AST without its source text (no comments, no blank-line
-/// preservation). Prefer [`format_source`].
+/// Print `expr` as source.
 pub fn format_program(expr: &Expression<'_>) -> String {
     format_program_noted(expr, Vec::new())
 }
@@ -66,104 +24,17 @@ pub fn format_program(expr: &Expression<'_>) -> String {
 /// items: `notes[i]` leads item `i` of the program (`coil dissect --expand`
 /// names the macro or `comptime` block an item came from).
 pub fn format_program_noted(expr: &Expression<'_>, notes: Vec<Option<String>>) -> String {
-    let mut f = Formatter::new("", Vec::new());
-    f.item_notes = notes;
+    let mut f = Formatter { item_notes: notes, ..Formatter::default() };
     f.fmt_expression(expr);
     f.finish()
 }
 
-/// The formatter prints an integer from its value; put back each literal's
-/// own spelling (`0xff`, `1_000`, #1849). The output keeps the source's
-/// literals in order, so the n-th integer of each is the same literal; when
-/// the two lists differ the output stays decimal.
-fn restore_int_spellings(src: &str, out: String) -> String {
-    let theirs = int_tokens(src);
-    if theirs.iter().all(|r| src[r.clone()].bytes().all(|b| b.is_ascii_digit())) {
-        return out;
-    }
-    let ours = int_tokens(&out);
-    let same = ours.len() == theirs.len()
-        && ours.iter().zip(&theirs).all(|(o, t)| {
-            let value = crate::int_literal_value(&src[t.clone()]);
-            value.is_some() && value == crate::int_literal_value(&out[o.clone()])
-        });
-    if !same {
-        return out;
-    }
-    let mut restored = String::with_capacity(out.len());
-    let mut last = 0;
-    for (o, t) in ours.iter().zip(&theirs) {
-        restored.push_str(&out[last..o.start]);
-        restored.push_str(&src[t.clone()]);
-        last = o.end;
-    }
-    restored.push_str(&out[last..]);
-    restored
-}
-
-/// Byte ranges of the integer literals in `text`, outside comments and
-/// strings. A float (`1.5`) is not one; a tuple index (`t.0`) is, on both
-/// sides alike.
-fn int_tokens(text: &str) -> Vec<std::ops::Range<usize>> {
-    let comments = comments::collect(text);
-    let bytes = text.as_bytes();
-    let mut next_comment = comments.iter().peekable();
-    let mut found = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        while next_comment.peek().is_some_and(|c| c.span.end <= i) {
-            next_comment.next();
-        }
-        if let Some(c) = next_comment.peek()
-            && c.span.start == i
-        {
-            i = c.span.end;
-            continue;
-        }
-        let b = bytes[i];
-        if b == b'"' {
-            i += 1;
-            while i < bytes.len() && bytes[i] != b'"' {
-                i += if bytes[i] == b'\\' { 2 } else { 1 };
-            }
-            i += 1;
-        } else if b == b'/' && bytes[i..].starts_with(b"///") {
-            i = text[i..].find('\n').map_or(text.len(), |n| i + n);
-        } else if b.is_ascii_alphabetic() || b == b'_' {
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-        } else if b.is_ascii_digit() {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
-                i += 1;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-            } else {
-                found.push(start..i);
-            }
-        } else {
-            i += 1;
-        }
-    }
-    found
-}
-
-struct Formatter<'s> {
+#[derive(Default)]
+struct Formatter {
     indent: usize,
     out: String,
     /// When true, never insert soft wraps (used to measure flat width).
     flat: bool,
-    src: &'s str,
-    comments: Vec<Comment<'s>>,
-    /// First comment not yet emitted.
-    next_comment: usize,
-    /// End of the last source element emitted (blank-line detection).
-    last_end: usize,
     /// Inside a type annotation (`[T; N]` vs the array literal `[a, b]`).
     type_ctx: bool,
     /// Scratch formatter from [`Self::measure`]: patterns measure flat, so a
@@ -176,33 +47,10 @@ struct Formatter<'s> {
     item_notes: Vec<Option<String>>,
 }
 
-impl<'s> Formatter<'s> {
-    fn new(src: &'s str, comments: Vec<Comment<'s>>) -> Self {
-        Self {
-            indent: 0,
-            out: String::new(),
-            flat: false,
-            src,
-            comments,
-            next_comment: 0,
-            last_end: 0,
-            type_ctx: false,
-            measuring: false,
-            trailing: 0,
-            item_notes: Vec::new(),
-        }
-    }
-
-    /// Scratch formatter for measuring flat width. It has no comments, so
-    /// callers must not choose a flat layout that spans pending comments
-    /// (see [`Self::has_comment_in`]).
-    fn measure(indent: usize) -> Formatter<'static> {
-        Formatter {
-            indent,
-            flat: true,
-            measuring: true,
-            ..Formatter::new("", Vec::new())
-        }
+impl Formatter {
+    /// Scratch formatter for measuring flat width.
+    fn measure(indent: usize) -> Formatter {
+        Formatter { indent, flat: true, measuring: true, ..Formatter::default() }
     }
 
     fn finish(mut self) -> String {
@@ -215,203 +63,11 @@ impl<'s> Formatter<'s> {
         self.out
     }
 
-    // ---- comments and blank lines -------------------------------------
-
-    /// Comments are sorted and disjoint, so both starts and ends are sorted.
-    fn comment_starting_at(&self, pos: usize) -> Option<&Comment<'s>> {
-        let i = self.comments.binary_search_by_key(&pos, |c| c.span.start).ok()?;
-        self.comments.get(i)
-    }
-
-    fn comment_ending_at(&self, pos: usize) -> Option<&Comment<'s>> {
-        let i = self.comments.binary_search_by_key(&pos, |c| c.span.end).ok()?;
-        self.comments.get(i)
-    }
-
-    fn pending(&self) -> Option<&Comment<'s>> {
-        self.comments.get(self.next_comment)
-    }
-
-    /// First byte of real code in `span`: node spans can start or end with
-    /// the whitespace and comments the parser skipped as padding.
-    fn content_start(&self, span: SimpleSpan) -> usize {
-        let bytes = self.src.as_bytes();
-        let mut pos = span.start.min(bytes.len());
-        loop {
-            while pos < span.end && bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
-                pos += 1;
-            }
-            match self.comment_starting_at(pos) {
-                Some(c) if pos < span.end => pos = c.span.end,
-                _ => return pos,
-            }
-        }
-    }
-
-    /// End of real code in `span` (see [`Self::content_start`]).
-    fn content_end(&self, span: SimpleSpan) -> usize {
-        let bytes = self.src.as_bytes();
-        let mut pos = span.end.min(bytes.len());
-        loop {
-            while pos > span.start && bytes.get(pos - 1).is_some_and(u8::is_ascii_whitespace) {
-                pos -= 1;
-            }
-            match self.comment_ending_at(pos) {
-                Some(c) if pos > span.start => pos = c.span.start,
-                _ => return pos,
-            }
-        }
-    }
-
-    /// Byte offset of a `&str` borrowed from the source.
-    fn offset_of(&self, text: &str) -> Option<usize> {
-        let base = self.src.as_ptr() as usize;
-        let ptr = text.as_ptr() as usize;
-        (ptr >= base && ptr + text.len() <= base + self.src.len()).then(|| ptr - base)
-    }
-
-    /// Position of the `close` delimiter after `from`, skipping whitespace,
-    /// comments and a trailing comma.
-    fn closing_after(&self, from: usize, close: u8) -> Option<usize> {
-        let bytes = self.src.as_bytes();
-        let mut pos = from;
-        loop {
-            match bytes.get(pos) {
-                Some(b) if *b == close => return Some(pos),
-                Some(b) if b.is_ascii_whitespace() || *b == b',' || *b == b';' => pos += 1,
-                Some(_) => pos = self.comment_starting_at(pos)?.span.end,
-                None => return None,
-            }
-        }
-    }
-
-    /// Position of the `open` delimiter before `to`, skipping whitespace and
-    /// comments.
-    fn opening_before(&self, to: usize, open: u8) -> Option<usize> {
-        let bytes = self.src.as_bytes();
-        let mut pos = to;
-        while pos > 0 {
-            let b = bytes[pos - 1];
-            if b.is_ascii_whitespace() {
-                pos -= 1;
-            } else if b == open {
-                return Some(pos - 1);
-            } else {
-                pos = self.comment_ending_at(pos)?.span.start;
-            }
-        }
-        None
-    }
-
-    /// End of a node, including the closing brace of a bare block (block
-    /// spans cover only their statements).
-    fn node_end(&self, node: &Output<'_>) -> usize {
-        let end = self.content_end(node.0);
-        match node.1.as_ref() {
-            Expression::Block(_) => self.closing_after(end, b'}').map_or(end, |close| close + 1),
-            _ => end,
-        }
-    }
-
-    fn has_comment_in(&self, start: usize, end: usize) -> bool {
-        self.comments[self.next_comment..]
-            .iter()
-            .any(|c| c.span.start >= start && c.span.start < end)
-    }
-
-    /// Whether the output is at the start of a block / list (no blank line
-    /// belongs there).
-    fn at_open(&self) -> bool {
-        let trimmed = self.out.trim_end_matches(' ');
-        trimmed.is_empty()
-            || trimmed.ends_with("\n\n")
-            || trimmed.ends_with("{\n")
-            || trimmed.ends_with("(\n")
-            || trimmed.ends_with("[\n")
-            || trimmed.ends_with("<\n")
-    }
-
-    /// Keep one blank line where the source had at least one between the last
-    /// emitted element and `start`.
-    fn blank_line_before(&mut self, start: usize) {
-        let gap = self.src.get(self.last_end..start).unwrap_or("");
-        if gap.matches('\n').count() >= 2 && !self.at_open() {
-            self.out.push('\n');
-        }
-    }
-
-    /// Emit every pending comment that starts before `pos`, each on its own
-    /// line at the current indent. Call at the start of a line.
-    fn leading_comments(&mut self, pos: usize) {
-        while let Some(c) = self.pending() {
-            if c.span.start >= pos {
-                break;
-            }
-            let (start, end, text) = (c.span.start, c.span.end, c.text);
-            if !self.out.is_empty() && !self.out.ends_with('\n') {
-                self.out.push('\n');
-            }
-            self.blank_line_before(start);
-            self.write_indent();
-            self.push_str(text);
-            self.newline();
-            self.last_end = end;
-            self.next_comment += 1;
-        }
-    }
-
-    /// Append the comment that follows `end` on the same source line.
-    fn trailing_comment(&mut self, end: usize) {
-        let Some(c) = self.pending() else {
-            return;
-        };
-        // Same source line, past nothing but separators, and last on its
-        // line: `return 1; }, // c` belongs to the arm, not to the statement
-        // inside its block, and `a, /* x */ b` to `b`.
-        let same_line = c.span.start >= end
-            && self
-                .src
-                .get(end..c.span.start)
-                .is_some_and(|gap| gap.chars().all(|ch| matches!(ch, ' ' | '\t' | ',' | ';')))
-            && self.src[c.span.end..]
-                .split('\n')
-                .next()
-                .is_some_and(|rest| rest.trim().is_empty());
-        if same_line {
-            let (end, text) = (c.span.end, c.text);
-            self.push_str(" ");
-            self.push_str(text);
-            self.last_end = end;
-            self.next_comment += 1;
-        }
-    }
-
-    /// Emit all remaining comments before `pos` (end of a body or the file).
-    fn flush_comments(&mut self, pos: usize) {
-        self.leading_comments(pos);
-    }
-
-    /// One element of a multi-line body: leading comments and blank line,
-    /// indent, `emit`, trailing comment, newline.
-    fn body_item(&mut self, span: SimpleSpan, emit: impl FnOnce(&mut Self)) {
-        let start = self.content_start(span);
-        let end = self.content_end(span);
-        self.leading_comments(start);
-        self.blank_line_before(start);
+    /// One element of a multi-line body on a line of its own.
+    fn body_item(&mut self, emit: impl FnOnce(&mut Self)) {
         self.write_indent();
         self.with_trailing(0, emit);
-        self.last_end = end.max(self.last_end);
-        self.trailing_comment(end);
         self.newline();
-    }
-
-    /// Comments between the last body element and its closing delimiter.
-    fn body_close(&mut self, last: Option<SimpleSpan>, close: u8) {
-        if let Some(last) = last
-            && let Some(pos) = self.closing_after(self.content_end(last), close)
-        {
-            self.leading_comments(pos);
-        }
     }
 
     fn push_str(&mut self, s: &str) {
@@ -556,13 +212,8 @@ impl<'s> Formatter<'s> {
                 Expression::Argument { docs, .. } if !docs.is_empty()
             )
         });
-        let first = self.content_start(items[0].0);
-        let close_at = self
-            .closing_after(self.content_end(items[items.len() - 1].0), close.as_bytes()[0])
-            .unwrap_or(first);
-        let has_comments = self.has_comment_in(first, close_at);
 
-        if !has_docs && !has_comments && self.fits_flat(&flat) {
+        if !has_docs && self.fits_flat(&flat) {
             self.push_str(open);
             let was = self.flat;
             self.flat = true;
@@ -582,7 +233,7 @@ impl<'s> Formatter<'s> {
 
         self.push_str(open);
         self.newline();
-        if !has_comments && !has_docs && items.iter().all(|item| is_short_literal(item.1.as_ref())) {
+        if !has_docs && items.iter().all(|item| is_short_literal(item.1.as_ref())) {
             // Many short literals (`[0, 1, 2, …]`): fill lines instead of one
             // item per line.
             self.with_indent(|f| {
@@ -608,12 +259,11 @@ impl<'s> Formatter<'s> {
         }
         self.with_indent(|f| {
             for item in items {
-                f.body_item(item.0, |f| {
+                f.body_item(|f| {
                     f.fmt_value(item);
                     f.push_str(",");
                 });
             }
-            f.body_close(items.last().map(|i| i.0), close.as_bytes()[0]);
         });
         self.write_indent();
         self.push_str(close);
@@ -679,16 +329,7 @@ impl<'s> Formatter<'s> {
             f.push_str(" }");
             f.out
         };
-        let spans: Vec<SimpleSpan> = items
-            .iter()
-            .map(|field| self.field_span(field.name, field.value.0))
-            .collect();
-        let has_comments = self.has_comment_in(
-            self.content_start(spans[0]),
-            self.closing_after(self.content_end(spans[spans.len() - 1]), b'}')
-                .unwrap_or(0),
-        );
-        if !has_comments && self.fits_flat(&flat) {
+        if self.fits_flat(&flat) {
             self.push_str("{ ");
             let was = self.flat;
             self.flat = true;
@@ -707,25 +348,17 @@ impl<'s> Formatter<'s> {
         self.push_str("{");
         self.newline();
         self.with_indent(|f| {
-            for (field, span) in items.iter().zip(&spans) {
-                f.body_item(*span, |f| {
+            for field in items {
+                f.body_item(|f| {
                     f.push_str(field.name);
                     f.push_str(": ");
                     f.fmt_output(&field.value);
                     f.push_str(",");
                 });
             }
-            f.body_close(spans.last().copied(), b'}');
         });
         self.write_indent();
         self.push_str("}");
-    }
-
-    /// Span of `name: value` from the name's source slice (falls back to the
-    /// value alone for synthetic names).
-    fn field_span(&self, name: &str, value: SimpleSpan) -> SimpleSpan {
-        let start = self.offset_of(name).map_or(value.start, |o| o.min(value.start));
-        SimpleSpan::from(start..value.end)
     }
 
     /// Class / enum-style body: always multiline when non-empty, trailing commas.
@@ -738,12 +371,11 @@ impl<'s> Formatter<'s> {
         self.newline();
         self.with_indent(|f| {
             for item in items {
-                f.body_item(item.0, |f| {
+                f.body_item(|f| {
                     f.fmt_expression(item.1.as_ref());
                     f.push_str(",");
                 });
             }
-            f.body_close(items.last().map(|i| i.0), b'}');
         });
         self.write_indent();
         self.push_str("}");
@@ -1259,20 +891,15 @@ impl<'s> Formatter<'s> {
                 self.fmt_condition(scrutinee);
                 self.push_str(" {");
                 self.newline();
-                let spans: Vec<SimpleSpan> = arms
-                    .iter()
-                    .map(|arm| SimpleSpan::from(arm.pattern.0.start..self.node_end(&arm.body)))
-                    .collect();
                 self.with_indent(|f| {
-                    for (arm, span) in arms.iter().zip(&spans) {
-                        f.body_item(*span, |f| {
+                    for arm in arms {
+                        f.body_item(|f| {
                             f.fmt_pattern(&arm.pattern);
                             f.push_str(" => ");
                             f.fmt_match_arm_body(&arm.body);
                             f.push_str(",");
                         });
                     }
-                    f.body_close(spans.last().copied(), b'}');
                 });
                 self.write_indent();
                 self.push_str("}");
@@ -1681,9 +1308,8 @@ impl<'s> Formatter<'s> {
                 self.newline();
                 self.with_indent(|f| {
                     for decl in declarations {
-                        f.body_item(decl.span, |f| f.fmt_extern_function(decl));
+                        f.body_item(|f| f.fmt_extern_function(decl));
                     }
-                    f.body_close(declarations.last().map(|d| d.span), b'}');
                 });
                 self.write_indent();
                 self.push_str("}");
@@ -1694,6 +1320,7 @@ impl<'s> Formatter<'s> {
 
     fn fmt_statement_line(&mut self, s: &Output<'_>) {
         match s.1.as_ref() {
+            Expression::Statement(inner) => self.fmt_statement_line(inner),
             Expression::ExprStatement(_) => self.fmt_expression(s.1.as_ref()),
             other => {
                 let semi = stmt_needs_semicolon(other);
@@ -1705,69 +1332,17 @@ impl<'s> Formatter<'s> {
         }
     }
 
-    /// A block statement without indent / newline (see [`Self::body_item`]).
-    ///
-    /// `is_last`: the value-producing tail of a match-arm / lambda body
-    /// (`{ let a = x + 1; a }`) has no `;` in the source and must not gain
-    /// one; that would turn the block's value into `unit`.
-    fn fmt_block_stmt(&mut self, item: &Output<'_>, is_last: bool) {
-        match item.1.as_ref() {
-            Expression::Statement(s) => self.fmt_statement_line(s),
-            other => {
-                let tail = is_last && !self.src.is_empty() && !self.semicolon_after(item.0);
-                let semi = stmt_needs_semicolon(other) && !tail && !self.closes_with_brace(item.0);
-                self.with_trailing(usize::from(semi), |f| f.fmt_expression(other));
-                if semi {
-                    self.push_str(";");
-                }
-            }
-        }
-    }
-
-    /// Whether the source of the node at `span` ends with `}` and no `;`
-    /// follows: an item (`fn`, `class`, `extern "c" { … }`) in a `comptime
-    /// if` body, which takes none, or a block-like statement written
-    /// without one. Gaining a `;` would not parse in the first case.
-    fn closes_with_brace(&self, span: SimpleSpan) -> bool {
-        if self.src.is_empty() || self.semicolon_after(span) {
-            return false;
-        }
-        let end = self.content_end(span);
-        end > 0 && self.src.as_bytes().get(end - 1) == Some(&b'}')
-    }
-
-    /// Whether the source has a `;` ending the node at `span`.
-    fn semicolon_after(&self, span: SimpleSpan) -> bool {
-        let end = self.content_end(span);
-        if end > 0 && self.src.as_bytes().get(end - 1) == Some(&b';') {
-            return true;
-        }
-        self.closing_after(end, b';').is_some()
-    }
-
     fn fmt_block_braced(&mut self, items: &[Output<'_>]) {
-        let open = items
-            .first()
-            .and_then(|first| self.opening_before(self.content_start(first.0), b'{'));
-        let comments_inside = open.is_some_and(|open| {
-            self.closing_after(self.content_end(items[items.len() - 1].0), b'}')
-                .is_some_and(|close| self.has_comment_in(open, close))
-        });
-        if items.is_empty() && !comments_inside {
+        if items.is_empty() {
             self.push_str("{}");
             return;
         }
         self.push_str("{");
-        if let Some(open) = open {
-            // `fn f() { // why` keeps its comment on the brace line.
-            self.trailing_comment(open + 1);
-        }
         self.newline();
         self.with_indent(|f| {
-            for (i, item) in items.iter().enumerate() {
-                f.body_item(item.0, |f| f.fmt_block_stmt(item, i + 1 == items.len()));
+            for item in items {
+                f.body_item(|f| f.fmt_statement_line(item));
             }
-            f.body_close(items.last().map(|i| i.0), b'}');
         });
         self.write_indent();
         self.push_str("}");
@@ -1780,46 +1355,25 @@ impl<'s> Formatter<'s> {
         }
     }
 
-    /// Top level: one blank line between items (a run of `use`s is one
-    /// item). A comment after an item is separated by a blank line; after a
-    /// comment the source spacing is kept, so a comment directly above an
-    /// item stays attached and a header block stays one block.
+    /// Top level: one blank line between items (a run of `use`s is one item).
     fn fmt_program(&mut self, items: &[Output<'_>]) {
-        // `None` before the first element, else whether it was a comment.
-        let mut prev: Option<bool> = None;
         let mut i = 0;
         while i < items.len() {
-            let start = self.content_start(items[i].0);
-            self.top_level_comments(start, &mut prev);
-            self.top_level_separator(prev, start);
-            let last = if is_use_item(items[i].1.as_ref()) {
-                let run_start = i;
-                i += 1;
-                // A comment or a blank line between two `use`s ends the run:
-                // import groups the author separated stay separated.
-                while i < items.len()
-                    && is_use_item(items[i].1.as_ref())
-                    && !self
-                        .pending()
-                        .is_some_and(|c| c.span.start < self.content_start(items[i].0))
-                    && !self
-                        .src
-                        .get(self.content_end(items[i - 1].0)..self.content_start(items[i].0))
-                        .is_some_and(|gap| gap.matches('\n').count() >= 2)
-                {
-                    i += 1;
-                }
+            if i > 0 {
+                self.newline();
+            }
+            if is_use_item(items[i].1.as_ref()) {
                 // `use a::{b, c};` is a fragment of `use`s: group them with
                 // their plain neighbours.
                 let mut uses = Vec::new();
-                for item in &items[run_start..i] {
-                    match item.1.as_ref() {
+                while i < items.len() && is_use_item(items[i].1.as_ref()) {
+                    match items[i].1.as_ref() {
                         Expression::Fragment(parts) => uses.extend(parts.iter().cloned()),
-                        _ => uses.push(item.clone()),
+                        _ => uses.push(items[i].clone()),
                     }
+                    i += 1;
                 }
                 self.fmt_use_group(&uses);
-                &items[i - 1]
             } else {
                 if let Some(Some(note)) = self.item_notes.get(i).cloned() {
                     for line in note.lines() {
@@ -1830,44 +1384,8 @@ impl<'s> Formatter<'s> {
                 }
                 self.fmt_expression(items[i].1.as_ref());
                 i += 1;
-                &items[i - 1]
-            };
-            let end = self.content_end(last.0);
-            self.last_end = end;
-            self.trailing_comment(end);
-            self.newline();
-            prev = Some(false);
-        }
-        self.top_level_comments(usize::MAX, &mut prev);
-    }
-
-    fn top_level_comments(&mut self, before: usize, prev: &mut Option<bool>) {
-        while let Some(c) = self.pending() {
-            if c.span.start >= before {
-                break;
             }
-            let (start, end, text) = (c.span.start, c.span.end, c.text);
-            self.top_level_separator(*prev, start);
-            self.push_str(text);
             self.newline();
-            self.last_end = end;
-            self.next_comment += 1;
-            *prev = Some(true);
-        }
-    }
-
-    fn top_level_separator(&mut self, prev: Option<bool>, start: usize) {
-        let source_blank = self
-            .src
-            .get(self.last_end..start)
-            .is_some_and(|gap| gap.matches('\n').count() >= 2);
-        let blank = match prev {
-            None => false,
-            Some(false) => true,
-            Some(true) => source_blank,
-        };
-        if blank {
-            self.out.push('\n');
         }
     }
 
@@ -2052,9 +1570,8 @@ impl<'s> Formatter<'s> {
         self.newline();
         self.with_indent(|f| {
             for item in items {
-                f.body_item(item.0, |f| f.fmt_expression(item.1.as_ref()));
+                f.body_item(|f| f.fmt_expression(item.1.as_ref()));
             }
-            f.body_close(items.last().map(|i| i.0), b'}');
         });
         self.write_indent();
         self.push_str("}");
@@ -2118,16 +1635,7 @@ impl<'s> Formatter<'s> {
             f.push_str(" }");
             f.out
         };
-        let spans: Vec<SimpleSpan> = fields
-            .iter()
-            .map(|rf| self.field_span(rf.name, rf.value.0))
-            .collect();
-        let has_comments = self.has_comment_in(
-            self.content_start(spans[0]),
-            self.closing_after(self.content_end(spans[spans.len() - 1]), b'}')
-                .unwrap_or(0),
-        );
-        if !has_comments && self.fits_flat(&flat) {
+        if self.fits_flat(&flat) {
             self.push_str("{ ");
             let was = self.flat;
             self.flat = true;
@@ -2146,15 +1654,14 @@ impl<'s> Formatter<'s> {
         self.push_str("{");
         self.newline();
         self.with_indent(|f| {
-            for (rf, span) in fields.iter().zip(&spans) {
-                f.body_item(*span, |f| {
+            for rf in fields {
+                f.body_item(|f| {
                     f.push_str(rf.name);
                     f.push_str(": ");
                     f.fmt_type(&rf.value);
                     f.push_str(",");
                 });
             }
-            f.body_close(spans.last().copied(), b'}');
         });
         self.write_indent();
         self.push_str("}");
@@ -2504,20 +2011,12 @@ impl<'s> Formatter<'s> {
     }
 
     /// Whether a call's only argument `arg` can open on the call's line: a
-    /// lambda with a block body and no comment around it.
+    /// lambda with a block body.
     fn hugs_lambda(&self, arg: &Output<'_>) -> bool {
         let Expression::Lambda { body, .. } = strip_groups(arg).1.as_ref() else {
             return false;
         };
-        if !matches!(body.1.as_ref(), Expression::Block(_)) {
-            return false;
-        }
-        let start = self.content_start(arg.0);
-        let end = self.content_end(arg.0);
-        let open = self.opening_before(start, b'(').unwrap_or(start);
-        let close = self.closing_after(end, b')').unwrap_or(end);
-        // Comments inside the lambda stay with its body.
-        !self.has_comment_in(open, start) && !self.has_comment_in(end, close)
+        matches!(body.1.as_ref(), Expression::Block(_))
     }
 
     fn emit_chain_field(&mut self, part: &ChainPart<'_>) {
@@ -2746,7 +2245,7 @@ impl<'s> Formatter<'s> {
     /// comments inside, and every payload in it is short: at most four
     /// shorthand fields or tuple elements, three once a field binds a
     /// sub-pattern (`r: _`). Otherwise each element goes on its own line with
-    /// a trailing comma, keeping its comments.
+    /// a trailing comma.
     fn fmt_pattern(&mut self, pattern: &(SimpleSpan, Pattern<'_>)) {
         let flat = pattern.1.to_string();
         if self.measuring {
@@ -2762,56 +2261,37 @@ impl<'s> Formatter<'s> {
             self.push_str(&flat);
             return;
         };
-        let (open, close, spans): (u8, u8, Vec<SimpleSpan>) = match payload {
-            PatternPayload::Unit => (0, 0, Vec::new()),
-            PatternPayload::Tuple(parts) => (b'(', b')', parts.iter().map(|p| p.0).collect()),
-            PatternPayload::Record(fields) => (
-                b'{',
-                b'}',
-                fields.iter().map(|f| self.field_span(f.name, f.pattern.0)).collect(),
-            ),
+        let empty = match payload {
+            PatternPayload::Unit => true,
+            PatternPayload::Tuple(parts) => parts.is_empty(),
+            PatternPayload::Record(fields) => fields.is_empty(),
         };
-        let open_at = spans
-            .first()
-            .and_then(|first| self.opening_before(self.content_start(*first), open));
-        let close_at = spans
-            .last()
-            .and_then(|last| self.closing_after(self.content_end(*last), close));
-        let has_comments = match (open_at, close_at) {
-            (Some(open_at), Some(close_at)) => self.has_comment_in(open_at, close_at),
-            _ => false,
-        };
-        if spans.is_empty()
-            || (!has_comments && pattern_is_short(&pattern.1) && self.fits_flat(&flat))
-        {
+        if empty || (pattern_is_short(&pattern.1) && self.fits_flat(&flat)) {
             self.push_str(&flat);
             return;
         }
+        let record = matches!(payload, PatternPayload::Record(_));
         if !enum_name.is_empty() {
             self.push_str(enum_name);
             self.push_str("::");
         }
         self.push_str(variant_name);
-        self.push_str(if open == b'{' { " {" } else { "(" });
-        if let Some(open_at) = open_at {
-            // `S::B { // why` keeps its comment on the opening line.
-            self.trailing_comment(open_at + 1);
-        }
+        self.push_str(if record { " {" } else { "(" });
         self.newline();
         self.with_indent(|f| {
             match payload {
                 PatternPayload::Unit => {}
                 PatternPayload::Tuple(parts) => {
-                    for (part, span) in parts.iter().zip(&spans) {
-                        f.body_item(*span, |f| {
+                    for part in parts {
+                        f.body_item(|f| {
                             f.fmt_pattern(part);
                             f.push_str(",");
                         });
                     }
                 }
                 PatternPayload::Record(fields) => {
-                    for (field, span) in fields.iter().zip(&spans) {
-                        f.body_item(*span, |f| {
+                    for field in fields {
+                        f.body_item(|f| {
                             f.push_str(field.name);
                             if !is_shorthand_field(field) {
                                 f.push_str(": ");
@@ -2822,10 +2302,9 @@ impl<'s> Formatter<'s> {
                     }
                 }
             }
-            f.body_close(spans.last().copied(), close);
         });
         self.write_indent();
-        self.push_str(if close == b'}' { "}" } else { ")" });
+        self.push_str(if record { "}" } else { ")" });
     }
 
     fn fmt_let_pattern(&mut self, pattern: &LetPattern<'_>) {
@@ -3216,842 +2695,43 @@ fn compound_op(op: AssignOp) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::Expression;
     use crate::Pratt;
 
-    fn parse_program(src: &str) -> Expression<'_> {
-        Pratt::default()
-            .parse(src)
-            .expect("parse failed")
-            .1
-            .as_ref()
-            .clone()
-    }
-
-    fn parse_exprs(src: &str) -> Vec<Expression<'_>> {
-        match parse_program(src) {
-            Expression::Program(items) => items.iter().map(|(_, e)| e.as_ref().clone()).collect(),
-            other => vec![other],
-        }
-    }
-
-    fn round_trip(src: &str) {
-        let ast1 = parse_exprs(src);
-        let formatted = format_source(src).expect("format failed");
-        let ast2 = parse_exprs(&formatted);
-        assert_eq!(ast1, ast2, "formatted:\n{formatted}");
-    }
-
-    #[test]
-    fn int_literals_keep_their_spelling() {
-        let src = "const M: int = 0xff_ff;\n\nfn f(int n) -> int {\n    let s = \"0x10 // 7\";\n    let a: [int; 0b11] = [1_000, 0o17, 2];\n    return match n {\n        0x0f => g(1.5),\n        -0b1 => n,\n        _ => 42,\n    };\n}\n";
-        assert_eq!(format_source(src).unwrap(), src);
-        round_trip(src);
-    }
-
-    #[test]
-    fn extern_fn_keeps_its_keyword() {
-        let src = "/// Called by the host each frame.\n#[cold]\nextern fn tick(float dt) -> int {\n    return 1;\n}\n";
-        assert_eq!(format_source(src).unwrap(), src);
-        round_trip(src);
-    }
-
-    #[test]
-    fn comptime_keeps_its_operand_parens() {
-        let src = "fn f() -> int {\n    let a = comptime sq(2) + 1;\n    return comptime (a + 1) * comptime sq(3);\n}\n";
-        assert_eq!(format_source(src).unwrap(), src);
-    }
-
-    #[test]
-    fn comptime_value_block_round_trips() {
-        let src = "fn f() -> int {\n    let n = comptime {\n        let a = sq(3);\n        return a + 1;\n    };\n    return n;\n}\n";
-        assert_eq!(format_source(src).unwrap(), src);
-    }
-
-    #[test]
-    fn comptime_block_round_trips() {
-        let src = "use gen::adder;\n\ncomptime {\n    let n = 40;\n    return adder(\"f\", n);\n}\n\nfn main() {}\n";
-        assert_eq!(format_source(src).unwrap(), src);
-    }
-
-    /// An item in a `comptime if` body keeps its indent after its attributes.
-    #[test]
-    fn comptime_if_indents_items_with_attributes() {
-        let src = "comptime if target::os() == \"linux\" {\n    #[no_alloc]\n    fn f() -> int {\n        return 1;\n    }\n\n    #[derive(Show)]\n    class C {\n        pub x: int,\n    }\n}\n";
-        assert_eq!(format_source(src).unwrap(), src);
-    }
-
-    /// `extern` blocks and structs in a `comptime if` body stay items: no
-    /// `;` after the block's `}`.
-    #[test]
-    fn comptime_if_keeps_extern_items() {
-        let src = "comptime if target::os() == \"linux\" {\n    extern struct P {\n        x: int32,\n    };\n\n    extern \"c\" {\n        fn labs(int x) -> int;\n    }\n\n    fn s() -> string {\n        return \"/\";\n    }\n\n    // A note.\n    fn f() -> int {\n        return labs(-1);\n    }\n} else {\n    fn f() -> int {\n        return 1;\n    }\n}\n";
-        assert_eq!(format_source(src).unwrap(), src);
-        round_trip(src);
-    }
-
-    #[test]
-    fn short_constructor_patterns_stay_on_one_line() {
-        let src = "fn f(S s) -> int {\n    let t = S::C { r: 1 };\n    return match s {\n        S::C { r: _ } => 1,\n        S::B { a, b, c, d } => 2,\n        S::B { a: x, b: y, c: z } => 3,\n        S::T(a, b, c, d) => 4,\n    };\n}\n";
-        assert_eq!(format_source(src).unwrap(), src);
-        round_trip(src);
-    }
-
-    #[test]
-    fn long_constructor_patterns_put_one_element_per_line() {
-        let src = "fn f(S s) -> int {\n    return match s {\n        S::B{a, b, c, d, e} => 1,\n        S::B{a: x, b, c, d} => 2,\n        S::T(a, b, c, d, S::U(e)) => 3,\n    };\n}\n";
-        let want = "fn f(S s) -> int {\n    return match s {\n        S::B {\n            a,\n            b,\n            c,\n            d,\n            e,\n        } => 1,\n        S::B {\n            a: x,\n            b,\n            c,\n            d,\n        } => 2,\n        S::T(\n            a,\n            b,\n            c,\n            d,\n            S::U(e),\n        ) => 3,\n    };\n}\n";
-        assert_eq!(format_source(src).unwrap(), want);
-        round_trip(want);
-    }
-
-    #[test]
-    fn broken_pattern_keeps_the_call_around_its_match() {
-        let src = "fn f(Vec<int> lines, S a) {\n    lines.push(match a {\n        S::T(\n            a,\n            b,\n            c,\n            d,\n            e,\n        ) => a,\n    });\n}\n";
-        assert_eq!(format_source(src).unwrap(), src);
-    }
-
-    #[test]
-    fn comments_inside_patterns_stay_with_their_elements() {
-        let src = "fn f(S s) -> int {\n    return match s {\n        S::B { // why\n            a, // first\n            // lead\n            b,\n            // before close\n        } => 1,\n        S::T(a, /* x */ b) => 2,\n        S::N(S::B { a }, S::T(x, // inner\n            y)) => 3,\n    };\n}\n";
-        let want = "fn f(S s) -> int {\n    return match s {\n        S::B { // why\n            a, // first\n            // lead\n            b,\n            // before close\n        } => 1,\n        S::T(\n            a,\n            /* x */\n            b,\n        ) => 2,\n        S::N(\n            S::B { a },\n            S::T(\n                x, // inner\n                y,\n            ),\n        ) => 3,\n    };\n}\n";
-        assert_eq!(format_source(src).unwrap(), want);
-        round_trip(want);
-    }
-
-    #[test]
-    fn format_fib_like_function() {
-        let src = r#"fn fib(int n) -> int {
-    if n <= 2 {
-        return 1;
-    }
-    return fib(n - 1) + fib(n - 2);
-}"#;
-        round_trip(src);
-        let formatted = format_source(src).unwrap();
-        assert!(formatted.contains("if n <= 2"));
-        assert!(formatted.contains("return fib(n - 1) + fib(n - 2);"));
-    }
-
-    #[test]
-    fn format_simple_main_with_calls() {
-        let src = r#"fn main() {
-    write_all(stdout(), to_bytes(format("%i", fib(32))));
-    return;
-}"#;
-        round_trip(src);
-    }
-
-    #[test]
-    fn readonly_types_and_expressions_round_trip() {
-        let src = "/// A value.\nreadonly class Point {\n    pub x: int,\n}\n\nclass H {\n    pub p: readonly Point,\n    pub ps: Vec<readonly Point>,\n}\n\nfn f(readonly Point p, readonly (int -> int) g, readonly Point -> int h) -> readonly Vec<int> {\n    let q: readonly Point = readonly p.inner;\n    let r = readonly (a + b);\n    return readonly xs;\n}\n";
-        assert_eq!(format_source(src).unwrap(), src);
-        round_trip(src);
-    }
-
-    #[test]
-    fn typeof_shows_the_operand_it_takes() {
-        // #1773: `typeof` is a unary prefix, so `typeof(x) == "T"` is
-        // `(typeof x) == "T"` and prints as `typeof x == "T"`. A looser
-        // operand keeps its parentheses.
-        let src = "\
-fn main() {
-    let x = 1;
-    let a = typeof(x) == \"int\";
-    let b = typeof x as float;
-    let c = typeof 0..3;
-    let d = (typeof x) == \"int\";
-    let e = typeof (x);
-    let f = typeof (1, 2);
-    let g = typeof -x;
-    let h = typeof (x == \"int\");
-    let i = typeof p.f(1) + \"!\";
-}
-";
-        let expected = "\
-fn main() {
-    let x = 1;
-    let a = typeof x == \"int\";
-    let b = typeof x as float;
-    let c = typeof 0..3;
-    let d = (typeof x) == \"int\";
-    let e = typeof x;
-    let f = typeof (1, 2);
-    let g = typeof -x;
-    let h = typeof (x == \"int\");
-    let i = typeof p.f(1) + \"!\";
-}
-";
-        let formatted = format_source(src).unwrap();
-        assert_eq!(formatted, expected);
-        round_trip(&formatted);
-        assert_eq!(format_source(&formatted).unwrap(), formatted);
-    }
-
-    #[test]
-    fn format_is_idempotent() {
-        let src = "fn main() { return; }\n";
-        let once = format_source(src).unwrap();
-        let twice = format_source(&once).unwrap();
-        assert_eq!(once, twice);
-    }
-
-    #[test]
-    fn gen_fn_round_trips() {
-        round_trip("gen fn count() {\n    yield 1;\n}\n");
-    }
-
-    #[test]
-    fn comments_are_preserved() {
-        let src = "fn main() {\n    // hello\n    return;\n}\n";
-        round_trip(src);
-        let formatted = format_source(src).unwrap();
-        assert!(formatted.contains("// hello"));
-    }
-
-    #[test]
-    fn method_doc_comment_lines_share_one_indent() {
-        let src = "class C {\n    pub v: int,\n}\n\nimpl C {\n    /// First line.\n    /// Second line.\n    pub fn get() -> int {\n        return self.v;\n    }\n}\n";
-        assert_eq!(format_source(src).expect("formats"), src);
-    }
-
-    #[test]
-    fn long_binary_chain_fills_lines_under_its_first_operand() {
-        let src = "fn f(string a, string b) -> string {\n    return \"aaaaaaaaaaaaaaaaaaaa\" + a + \"bbbbbbbbbbbbbbbbbbbbbbbb\" + b + \"cccccccccccccccccccccc\" + a + \"dddddddd\";\n}\n";
-        let want = "fn f(string a, string b) -> string {\n    return \"aaaaaaaaaaaaaaaaaaaa\" + a + \"bbbbbbbbbbbbbbbbbbbbbbbb\" + b + \"cccccccccccccccccccccc\" +\n           a + \"dddddddd\";\n}\n";
-        assert!(want.lines().all(|l| l.len() <= MAX_WIDTH));
-        let got = format_source(src).expect("formats");
-        assert_eq!(got, want);
-        assert_eq!(format_source(&got).expect("formats"), got, "idempotent");
-    }
-
-    #[test]
-    fn binary_chain_ending_in_a_block_stays_inline() {
-        let src = "fn f(Option<int> o) -> int {\n    let acc = 1;\n    acc = acc + match o {\n        Option::Some(v) => v,\n        Option::None => 0,\n    };\n    return acc;\n}\n";
-        assert_eq!(format_source(src).expect("formats"), src);
-    }
-
-    #[test]
-    fn doc_comments_attach_and_round_trip() {
-        let src = "/// Adds one.\n/// More detail.\nfn add(int x) -> int {\n    return x + 1;\n}\n";
-        round_trip(src);
-        let formatted = format_source(src).unwrap();
-        assert!(formatted.contains("/// Adds one."));
-        assert!(formatted.contains("/// More detail."));
-        let once = format_source(src).unwrap();
-        let twice = format_source(&once).unwrap();
-        assert_eq!(once, twice);
-    }
-
-    #[test]
-    fn parameter_docs_force_multiline_and_round_trip() {
-        let src = "fn add(\n/// Left operand.\nint left,\n/// Right operand.\nint right,\n) -> int {\n    return left + right;\n}\n";
-        let once = format_source(src).unwrap();
-        assert!(once.contains("/// Left operand."));
-        assert!(once.contains("/// Right operand."));
-        assert!(once.contains("int left,"));
-        assert_eq!(once, format_source(&once).unwrap());
-    }
-
-    #[test]
-    fn keeps_empty_call_parens_on_paths() {
-        let src = "fn main() {\n    let v: Vec<int> = Vec::new();\n    let n = Option::None;\n    let m = Option::None();\n    let t = clock::mono_nanos();\n    let f = Vec::new;\n    let g = Src::inc;\n    let h = Src::fresh();\n}\n";
-        let formatted = format_source(src).unwrap();
-        assert_eq!(formatted, src);
-        round_trip(src);
-    }
-
-    #[test]
-    fn groups_use_statements_by_namespace() {
-        let src = "use io::stdout;\nuse io::open;\nfn main() { return; }\n";
-        let formatted = format_source(src).unwrap();
-        assert!(formatted.contains("use io::{stdout, open};"));
-        assert!(formatted.contains("};\n\nfn main"));
-        assert!(!formatted.contains("stdout;\n\nuse"));
-        Pratt::default()
-            .parse(&formatted)
-            .expect("grouped use parses");
-    }
-
-    #[test]
-    fn brace_group_use_formats_without_comma_after_semicolon() {
-        let src = "use io::{stdout, open};\nfn main() { return; }\n";
-        let formatted = format_source(src).unwrap();
-        assert!(
-            formatted.contains("use io::{stdout, open};"),
-            "expected regrouped brace import, got:\n{formatted}"
-        );
-        assert!(
-            !formatted.contains(";,"),
-            "must not emit comma after semicolon:\n{formatted}"
-        );
-        Pratt::default()
-            .parse(&formatted)
-            .expect("brace-group format must reparse");
-        assert_eq!(formatted, format_source(&formatted).unwrap());
-    }
-
-    #[test]
-    fn brace_group_use_with_aliases_round_trips() {
-        let src = "use io::{stdout as out, open as o};\nfn main() { return; }\n";
-        let formatted = format_source(src).unwrap();
-        assert!(
-            formatted.contains("use io::{stdout as out, open as o};"),
-            "expected aliased brace import, got:\n{formatted}"
-        );
-        assert!(
-            !formatted.contains(";,"),
-            "must not emit comma after semicolon:\n{formatted}"
-        );
-        Pratt::default()
-            .parse(&formatted)
-            .expect("aliased brace-group format must reparse");
-        assert_eq!(formatted, format_source(&formatted).unwrap());
-    }
-
-    #[test]
-    fn groups_deep_use_statements_only_past_three_segments() {
-        let deep = "use a::b::c::one;\nuse a::b::d::two;\nfn main() { return; }\n";
-        let formatted = format_source(deep).unwrap();
-        assert!(formatted.contains("use a::{b::c::one, b::d::two};"));
-        Pratt::default()
-            .parse(&formatted)
-            .expect("deep grouped use parses");
-
-        let shallow = "use a::b::one;\nuse a::c::two;\nfn main() { return; }\n";
-        let formatted = format_source(shallow).unwrap();
-        assert!(!formatted.contains("use a::{"));
-        assert!(formatted.contains("use a::b::one;\nuse a::c::two;"));
-        Pratt::default()
-            .parse(&formatted)
-            .expect("shallow use parses");
-    }
-
-    #[test]
-    fn orphan_doc_comment_is_error() {
-        let err = Pratt::default()
-            .parse("/// orphan\n")
-            .expect_err("should fail");
-        let msg = format!("{err:?}");
-        assert!(
-            msg.contains("doc comment")
-                || msg.contains("Parse error")
-                || msg.contains("unexpected")
-                || err.code() == Some(reporting::ErrorCode::ParseError),
-            "{msg}"
-        );
-    }
-
-    #[test]
-    fn duplicate_record_fields_are_not_formatted() {
-        let err = format_source("fn main() { let x = { foo: 1, foo: 2 }; }\n")
-            .expect_err("duplicate fields must not format");
-        assert_eq!(err.code(), Some(reporting::ErrorCode::DuplicateField));
-        assert!(
-            err.message().contains("Duplicate field `foo`"),
-            "got {}",
-            err.message()
-        );
-    }
-
-    #[test]
-    fn duplicate_class_fields_are_not_formatted() {
-        for src in [
-            "class C { pub x: int, pub x: int }\nfn main() {}\n",
-            "class C { pub x: int, pub static x: int = 0 }\nfn main() {}\n",
-            "class C { const X: int = 1, const X: int = 2 }\nfn main() {}\n",
-        ] {
-            let err = format_source(src).expect_err("duplicate class fields must not format");
-            assert_eq!(err.code(), Some(reporting::ErrorCode::DuplicateField), "{src}");
-            assert!(
-                err.message().contains("Duplicate field `x`")
-                    || err.message().contains("Duplicate field `X`"),
-                "got {}",
-                err.message()
-            );
-        }
-    }
-
-    #[test]
-    fn duplicate_construct_and_enum_fields_are_not_formatted() {
-        let construct = format_source(
-            "enum E { Foo { x: int, y: int } }\nfn main() { E::Foo { x: 1, x: 2 }; }\n",
-        )
-        .expect_err("duplicate construct fields must not format");
-        assert_eq!(construct.code(), Some(reporting::ErrorCode::DuplicateField));
-        assert!(
-            construct.message().contains("Duplicate field `x`"),
-            "got {}",
-            construct.message()
-        );
-
-        let enum_decl = format_source("enum E { Foo { x: int, x: int } }\n")
-            .expect_err("duplicate enum field decls must not format");
-        assert_eq!(enum_decl.code(), Some(reporting::ErrorCode::DuplicateField));
-        assert!(
-            enum_decl.message().contains("Duplicate field `x`"),
-            "got {}",
-            enum_decl.message()
-        );
-    }
-
-    #[test]
-    fn item_docs_reads_attached_lines() {
-        use crate::ast::item_docs;
-        let src = "/// Hello\n/// World\nfn f() { return; }\n";
-        let ast = Pratt::default().parse(src).unwrap();
-        let Expression::Program(items) = ast.1.as_ref() else {
-            panic!("expected program");
+    /// The tree of `src` printed; printing what that parses to again must
+    /// give the same text.
+    fn print(src: &str) -> String {
+        let show = |src: &str| {
+            let ast = Pratt::default().parse(src).unwrap_or_else(|e| panic!("{}\n{src}", e.message()));
+            format_program(&ast.1)
         };
-        let docs = item_docs(items[0].1.as_ref()).expect("docs");
-        assert_eq!(docs, ["Hello", "World"]);
+        let out = show(src);
+        assert_eq!(show(&out), out);
+        out
     }
 
     #[test]
-    fn short_receiver_keeps_its_call_and_lambda_on_one_line() {
-        // #1774: `s`, `.spawn(` and `fn () {` used to land on three lines.
-        let src = "fn main() {\n    s.spawn(fn () {\n        let first_value_with_a_long_name = 41 + 1;\n        let second_value_with_a_long_name = first_value_with_a_long_name;\n        0\n    });\n    self.push(first_argument_with_a_long_name, second_argument_with_a_long_name, third_argument_xyz_long);\n    s.run(\n        // why\n        fn () {\n            let first_value_with_a_long_name = 41 + 1;\n            let second_value_with_a_long_name = first_value_with_a_long_name;\n        },\n    );\n    holder.spawn(fn () {\n        let first_value_with_a_long_name = 41 + 1;\n        let second_value_with_a_long_name = first_value_with_a_long_name;\n    });\n}\n";
-        let want = "fn main() {\n    s.spawn(fn () {\n        let first_value_with_a_long_name = 41 + 1;\n        let second_value_with_a_long_name = first_value_with_a_long_name;\n        0\n    });\n    self.push(\n        first_argument_with_a_long_name,\n        second_argument_with_a_long_name,\n        third_argument_xyz_long,\n    );\n    s.run(\n        // why\n        fn () {\n            let first_value_with_a_long_name = 41 + 1;\n            let second_value_with_a_long_name = first_value_with_a_long_name;\n        },\n    );\n    holder\n        .spawn(\n            fn () {\n                let first_value_with_a_long_name = 41 + 1;\n                let second_value_with_a_long_name = first_value_with_a_long_name;\n            },\n        );\n}\n";
-        let formatted = format_source(src).unwrap();
-        assert_eq!(formatted, want);
-        assert_eq!(format_source(&formatted).unwrap(), formatted);
-    }
-
-    #[test]
-    fn free_call_hugs_its_sole_block_lambda() {
-        // #1796: `scope(` and `fn (Scope s) {` used to land on two lines.
-        let src = "fn main() {\n    let r = scope(\n        fn (Scope s) {\n            let first_value_with_a_long_name = 41 + 1;\n            let second_value_with_a_long_name = first_value_with_a_long_name;\n            0\n        },\n    );\n    task::scope(fn (Scope s) {\n        let first_value_with_a_long_name = 41 + 1;\n        let second_value_with_a_long_name = first_value_with_a_long_name;\n    });\n    run(\n        // why\n        fn () {\n            let first_value_with_a_long_name = 41 + 1;\n            let second_value_with_a_long_name = first_value_with_a_long_name;\n        },\n    );\n    both(1, fn () {\n        let first_value_with_a_long_name = 41 + 1;\n        let second_value_with_a_long_name = first_value_with_a_long_name;\n    });\n    short(fn () { 0 });\n}\n";
-        let want = "fn main() {\n    let r = scope(fn (Scope s) {\n        let first_value_with_a_long_name = 41 + 1;\n        let second_value_with_a_long_name = first_value_with_a_long_name;\n        0\n    });\n    task::scope(fn (Scope s) {\n        let first_value_with_a_long_name = 41 + 1;\n        let second_value_with_a_long_name = first_value_with_a_long_name;\n    });\n    run(\n        // why\n        fn () {\n            let first_value_with_a_long_name = 41 + 1;\n            let second_value_with_a_long_name = first_value_with_a_long_name;\n        },\n    );\n    both(\n        1,\n        fn () {\n            let first_value_with_a_long_name = 41 + 1;\n            let second_value_with_a_long_name = first_value_with_a_long_name;\n        },\n    );\n    short(fn () {\n        0\n    });\n}\n";
-        let formatted = format_source(src).unwrap();
-        assert_eq!(formatted, want);
-        assert_eq!(format_source(&formatted).unwrap(), formatted);
-    }
-
-    #[test]
-    fn wraps_long_and_chain_with_hanging_indent() {
-        let src = "\
-fn main() {
-    if (object.veryLongPropertyName == other.notSoLongName && object.shortName == other.somewhatLongerNameButStillGrowing && object.extraFlag == other.anotherFlag) {
-        return;
-    }
-}
-";
-        let formatted = format_source(src).unwrap();
-        assert!(
-            formatted.contains("&&\n"),
-            "expected soft wrap before continuation:\n{formatted}"
-        );
-        assert!(
-            formatted.contains("object.veryLongPropertyName == other.notSoLongName &&"),
-            "&& should trail the previous line:\n{formatted}"
-        );
-        let once = format_source(src).unwrap();
-        let twice = format_source(&once).unwrap();
-        assert_eq!(once, twice);
-    }
-
-    #[test]
-    fn wraps_long_method_chain() {
-        let src = "\
-fn main() {
-    let x = builder.withVeryLongConfigurationOption(1).withAnotherQuiteLongOption(2).withYetAnotherOption(3).build();
-    return;
-}
-";
-        let formatted = format_source(src).unwrap();
-        assert!(
-            formatted.contains("\n") && formatted.contains(".with"),
-            "expected wrapped method chain:\n{formatted}"
-        );
-        assert!(
-            formatted.lines().any(|l| l.trim_start().starts_with('.')),
-            "continuation lines should start with '.':\n{formatted}"
-        );
-        let once = format_source(src).unwrap();
-        let twice = format_source(&once).unwrap();
-        assert_eq!(once, twice);
-    }
-
-    #[test]
-    fn keeps_short_and_on_one_line() {
-        let src = "fn main() {\n    if (a == 1 && b == 2) {\n        return;\n    }\n}\n";
-        let formatted = format_source(src).unwrap();
-        assert!(
-            formatted.contains("a == 1 && b == 2"),
-            "short condition should stay flat:\n{formatted}"
-        );
-        assert!(
-            !formatted.contains("&&\n"),
-            "should not wrap short &&:\n{formatted}"
-        );
-    }
-
-    #[test]
-    fn wraps_long_or_and_null_coalesce_chains() {
-        let or_src = "\
-fn main() {
-    if (object.veryLongPropertyName == other.notSoLongName || object.shortName == other.somewhatLongerNameButStillGrowing || object.extraFlag == other.anotherFlag) {
-        return;
-    }
-}
-";
-        let or_fmt = format_source(or_src).unwrap();
-        assert!(
-            or_fmt.contains("||\n"),
-            "expected soft wrap before || continuation:\n{or_fmt}"
-        );
-        assert_eq!(or_fmt, format_source(&or_fmt).unwrap());
-
-        let coalesce_src = "\
-fn main() {
-    let x = object.veryLongOptionalProperty ?? other.alsoQuiteLongFallbackValue ?? yetAnotherFallbackValue;
-    return;
-}
-";
-        let coalesce_fmt = format_source(coalesce_src).unwrap();
-        assert!(
-            coalesce_fmt.contains("??\n"),
-            "expected soft wrap before ?? continuation:\n{coalesce_fmt}"
-        );
-        assert_eq!(coalesce_fmt, format_source(&coalesce_fmt).unwrap());
-    }
-
-    #[test]
-    fn wraps_long_call_args_with_trailing_commas() {
-        let src = "\
-fn main() {
-    write_all(stdout(), to_bytes(format(\"%s %s %s %s\", \"alpha-alpha-alpha\", \"beta-beta-beta-beta\", \"gamma-gamma-gamma\", \"delta-delta-delta-delta\")));
-    return;
-}
-";
-        let formatted = format_source(src).unwrap();
-        assert!(
-            formatted.contains(",\n"),
-            "expected wrapped args with commas:\n{formatted}"
-        );
-        // Last wrapped arg should still have a trailing comma before the closing paren.
-        let broken = formatted
-            .lines()
-            .filter(|l| l.contains('"') && l.trim_end().ends_with(','))
-            .count();
-        assert!(
-            broken >= 2,
-            "expected multiple trailing-comma argument lines:\n{formatted}"
-        );
-        round_trip(&formatted);
-    }
-
-    #[test]
-    fn wraps_long_array_and_dict_with_trailing_commas() {
-        let src = "\
-fn main() {
-    let a = [\"one-long-string-value\", \"two-long-string-value\", \"three-long-string-value\", \"four-long-string-value\"];
-    let d = { alpha: 1, beta: 2, gamma: 3, delta: 4, epsilon: 5, zeta: 6, eta: 7, theta: 8, iota: 9, kappa: 10 };
-    return;
-}
-";
-        let formatted = format_source(src).unwrap();
-        assert!(
-            formatted.contains("[\n") || formatted.contains("{\n"),
-            "expected wrapped collection:\n{formatted}"
-        );
-        assert!(
-            formatted.contains(",\n"),
-            "expected trailing commas on wrapped items:\n{formatted}"
-        );
-        round_trip(&formatted);
-    }
-
-    #[test]
-    fn class_fields_keep_trailing_commas() {
-        let src = "\
-class Point {
-    pub x: int,
-    pub y: int
-}
-fn main() { return; }
-";
-        let formatted = format_source(src).unwrap();
-        assert!(
-            formatted.contains("pub x: int,") && formatted.contains("pub y: int,"),
-            "class fields need trailing commas:\n{formatted}"
-        );
-        round_trip(&formatted);
-    }
-
-    #[test]
-    fn one_tuple_keeps_trailing_comma() {
-        let src = "fn main() {\n    let t = (1,);\n    return;\n}\n";
-        let formatted = format_source(src).unwrap();
-        assert!(
-            formatted.contains("(1,)"),
-            "1-tuple must keep trailing comma:\n{formatted}"
-        );
-        round_trip(src);
-    }
-
-    /// Already-formatted input must come back byte-identical.
-    fn stable(src: &str) {
-        let formatted = format_source(src).expect("format failed");
-        assert_eq!(formatted, src, "formatted:\n{formatted}");
-    }
-
-    #[test]
-    fn header_comment_block_stays_one_block() {
-        stable("// one\n// two\n//\n// four\n\nuse io::stdout;\n");
-    }
-
-    #[test]
-    fn trailing_comments_stay_on_their_line() {
-        stable(
-            "fn f(int a) -> int { // why\n    let x = a + 1; // step\n    return x; // done\n}\n",
-        );
-    }
-
-    #[test]
-    fn single_blank_lines_are_kept_and_runs_collapse() {
-        let src = "fn main() {\n    let a = 1;\n\n\n\n    let b = 2;\n    let c = 3;\n}\n";
+    fn items_get_a_blank_line_and_uses_are_grouped() {
+        let out = print("use a::b; use a::c; fn f(int x) -> int { return x + 1; } class P { x: int, }");
         assert_eq!(
-            format_source(src).unwrap(),
-            "fn main() {\n    let a = 1;\n\n    let b = 2;\n    let c = 3;\n}\n"
+            out,
+            "use a::{b, c};\n\nfn f(int x) -> int {\n    return x + 1;\n}\n\nclass P {\n    x: int,\n}\n"
         );
     }
 
     #[test]
-    fn comments_in_bodies_and_lists() {
-        stable(concat!(
-            "class P {\n",
-            "    // lead\n",
-            "    pub x: int, // trail\n",
-            "}\n",
-            "\n",
-            "fn main() {\n",
-            "    let xs = [\n",
-            "        1, // one\n",
-            "        // before two\n",
-            "        2,\n",
-            "    ];\n",
-            "    /* closing */\n",
-            "}\n",
+    fn notes_lead_their_item() {
+        let ast = Pratt::default().parse("fn f() {} fn g() {}").expect("parses");
+        let out = format_program_noted(&ast.1, vec![None, Some("from m!".to_string())]);
+        assert_eq!(out, "fn f() {}\n\n// from m!\nfn g() {}\n");
+    }
+
+    #[test]
+    fn long_lists_and_patterns_break() {
+        let long = "abcdefghijklmnopqrstuvwxyz";
+        let out = print(&format!(
+            "fn f(E e) {{ g({long}1, {long}2, {long}3, {long}4); match e {{ E::A({long}1, {long}2, {long}3, {long}4) => 1, _ => 2, }} }}"
         ));
-    }
-
-    #[test]
-    fn comment_forces_list_to_break() {
-        let formatted = format_source("fn main() {\n    let xs = [1, /* one */ 2];\n}\n").unwrap();
-        assert!(formatted.contains("[\n"), "list must break around its comment:\n{formatted}");
-        assert!(formatted.contains("/* one */"));
-    }
-
-    #[test]
-    fn arm_trailing_comment_stays_on_the_arm() {
-        let src = "fn f(int y) -> int {\n    return match y {\n        1 => {\n            return 1;\n        }, // arm\n        _ => y,\n    };\n}\n";
-        let formatted = format_source(src).unwrap();
-        assert!(formatted.contains("}, // arm"), "{formatted}");
-    }
-
-    #[test]
-    fn block_tail_value_gets_no_semicolon() {
-        let src = "fn f(int y) -> int {\n    return match y {\n        _ => {\n            let a = y + 1;\n            a\n        }\n    };\n}\n";
-        let formatted = format_source(src).unwrap();
-        assert!(formatted.contains("            a\n"), "tail `a` must stay bare:\n{formatted}");
-    }
-
-    #[test]
-    fn hidden_bindings_round_trip() {
-        stable("/// Limit.\n#[doc(hidden)]\nconst LIMIT: int = 4;\n\n#[doc(hidden)]\nstatic let COUNT: int = 0;\n");
-    }
-
-    #[test]
-    fn static_decl_and_fixed_array_types_round_trip() {
-        stable("static let hits: int = 0;\n\nfn sum3([int; 3] xs) -> int {\n    return xs[0];\n}\n");
-    }
-
-    /// `static const` is the deprecated spelling of a module `const`
-    /// (#1558): `coil fmt` rewrites it.
-    #[test]
-    fn static_const_formats_as_const() {
-        let src = "static const LIMIT: int = 10;\n\nstatic const TABLE = [1, 2];\n";
-        assert_eq!(format_source(src).unwrap(), "const LIMIT: int = 10;\n\nconst TABLE = [1, 2];\n");
-    }
-
-    #[test]
-    fn empty_block_is_compact() {
-        stable("fn g() {}\n");
-    }
-
-    #[test]
-    fn statement_match_drops_semicolon_and_every_arm_has_a_comma() {
-        let src = "fn f(int d) {\n    match d {\n        1 => {},\n        default => {}\n    };\n}\n";
-        assert_eq!(
-            format_source(src).unwrap(),
-            "fn f(int d) {\n    match d {\n        1 => {},\n        default => {},\n    }\n}\n"
-        );
-    }
-
-    #[test]
-    fn value_match_keeps_its_semicolon() {
-        stable("fn f(int d) -> int {\n    return match d {\n        default => 1,\n    };\n}\n");
-    }
-
-    #[test]
-    fn redundant_parens_are_removed() {
-        let src = "fn main() {\n    let w = ((1 + 2));\n    let a = (x);\n    if (a > 1) {\n        return;\n    }\n    f((2 * 2 + 3), (y).z);\n    return (a);\n}\n";
-        assert_eq!(
-            format_source(src).unwrap(),
-            "fn main() {\n    let w = 1 + 2;\n    let a = x;\n    if a > 1 {\n        return;\n    }\n    f(2 * 2 + 3, y.z);\n    return a;\n}\n"
-        );
-    }
-
-    #[test]
-    fn meaningful_parens_are_kept() {
-        stable("fn main() {\n    let z = (1 + 2) * 3;\n    let n = (1).to_string();\n    let t = (1, 2);\n    let u = (1,);\n}\n");
-    }
-
-    #[test]
-    fn brace_group_uses_join_their_run() {
-        let src = "use io::{stdout};\nuse io::sync::{write_all};\nuse string::{format, to_bytes};\nfn main() {}\n";
-        assert_eq!(
-            format_source(src).unwrap(),
-            "use io::stdout;\nuse io::sync::write_all;\nuse string::{format, to_bytes};\n\nfn main() {}\n"
-        );
-    }
-
-    #[test]
-    fn blank_line_between_use_groups_is_kept() {
-        stable("use io::stdout;\n\nuse string::format;\n\nfn main() {}\n");
-    }
-
-    #[test]
-    fn long_literal_lists_fill_lines() {
-        let items: Vec<String> = (0..60).map(|n| n.to_string()).collect();
-        let src = format!("fn main() {{\n    let a = [{}];\n}}\n", items.join(", "));
-        let formatted = format_source(&src).unwrap();
-        let lines: Vec<&str> = formatted.lines().collect();
-        assert!(lines.len() < 10, "packed, not one per line:\n{formatted}");
-        assert!(lines.iter().all(|l| l.len() <= MAX_WIDTH), "{formatted}");
-        stable(&formatted);
-    }
-
-    #[test]
-    fn long_literal_receiver_keeps_its_method_on_the_same_line() {
-        // #1505: no space is allowed between a literal (or a `.field`) and
-        // the `.` after it, so a chain must not break there.
-        let long = "x".repeat(110);
-        let chain = ".show().len()".repeat(7);
-        for line in [
-            format!("    let b = t.len() == \"{long}\".len();"),
-            format!("    assert!(t.len() == \"{long}\".len());"),
-            format!("    let n = 1234567{chain};"),
-            format!("    let n = 12345.5{chain};"),
-            format!("    let n = (\"a\"){chain};"),
-            format!("    let n = x?{chain};"),
-            format!("    let n = holder.field_with_a_rather_long_name{chain};"),
-            format!("    let n = a.long_field_name_one.long_field_name_two.long_field_name_three.f{chain};"),
-        ] {
-            let src = format!("fn main() {{\n{line}\n}}\n");
-            let once = format_source(&src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
-            assert_eq!(format_source(&once).unwrap(), once);
-        }
-    }
-
-    /// How many `Try`, `Access` and `OptionalAccess` nodes `src` parses to.
-    /// Parens only add `Group` nodes, so equal counts mean the same reading.
-    fn shape(src: &str) -> [usize; 3] {
-        let ast = Pratt::default()
-            .parse(src)
-            .unwrap_or_else(|e| panic!("{src}: {e:?}"));
-        let text = format!("{:?}", ast.1);
-        ["Try(", " Access(", "OptionalAccess("].map(|k| {
-            text.match_indices(k).count()
-                + usize::from(k == " Access(") * text.match_indices("(Access(").count()
-        })
-    }
-
-    #[test]
-    fn parens_around_a_field_callee_stay() {
-        // #2472: `(o.f)(1)` calls the function the field `f` holds;
-        // `o.f(1)` is the method call.
-        let chain = ".show().len()".repeat(7);
-        for (body, kept) in [
-            ("(o.f)(1)".to_string(), "(o.f)(1)"),
-            ("((o.f))(1)".to_string(), "(o.f)(1)"),
-            ("(a.b.f)(x)".to_string(), "(a.b.f)(x)"),
-            ("(o.f)(1)(2)".to_string(), "(o.f)(1)(2)"),
-            ("(o.f)(1).show()".to_string(), "(o.f)(1).show()"),
-            ("(self.f)(self.v)".to_string(), "(self.f)(self.v)"),
-            ("(o?.f)(1)".to_string(), "(o?.f)(1)"),
-            ("g((o.f)(1), (o.f)(2))".to_string(), "g((o.f)(1), (o.f)(2))"),
-            (format!("(o.f)(1){chain}"), "(o.f)(1)"),
-        ] {
-            let src = format!("fn main() {{\n    let n = {body};\n}}\n");
-            let once = format_source(&src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
-            assert!(once.contains(kept), "{src}\n=>\n{once}");
-            stable(&once);
-        }
-        // A statement, too.
-        stable("fn main() {\n    (o.f)(1);\n}\n");
-        // Parens around any other callee are still dropped, and a method
-        // call stays one.
-        for (body, want) in [("(f)(1)", "f(1)"), ("(m::f)(1)", "m::f(1)"), ("(fs[0])(1)", "fs[0](1)"), ("o.f(1)", "o.f(1)")] {
-            let src = format!("fn main() {{\n    let n = {body};\n}}\n");
-            let once = format_source(&src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
-            assert!(once.contains(&format!("let n = {want};")), "{src}\n=>\n{once}");
-        }
-    }
-
-    #[test]
-    fn member_after_try_keeps_its_meaning() {
-        // #1540: `r? .len()` is `(r?).len()`; printing it as `r?.len()`
-        // would turn it into optional access.
-        let chain = ".show().len()".repeat(7);
-        for body in [
-            "r? .len()".to_string(),
-            "r?\n        .len()".to_string(),
-            "r? .text".to_string(),
-            "r? .text.len()".to_string(),
-            format!("r? .text{chain}"),
-            format!("r? {chain}"),
-        ] {
-            let src = format!("fn main() {{\n    let n = {body};\n}}\n");
-            let once = format_source(&src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
-            assert_eq!(shape(&once), shape(&src), "meaning changed:\n{src}\n=>\n{once}");
-            assert!(once.contains("(r?)"), "{once}");
-            stable(&once);
-        }
-        // Unbroken `?.` is optional access and stays as written.
-        stable("fn main() {\n    let n = r?.text;\n}\n");
-        let src = format!("fn main() {{\n    let n = r?{chain};\n}}\n");
-        let once = format_source(&src).unwrap();
-        assert_eq!(shape(&once), shape(&src), "meaning changed:\n{once}");
-        assert!(!once.contains("(r?)"), "{once}");
-    }
-
-    #[test]
-    fn long_signature_wraps_parameters_not_the_return_type() {
-        // #1743: `(params) -> Ret {` is measured as a whole; when it does not
-        // fit, the parameters go one per line and `-> Ret {` stays together.
-        let src = "fn lock_write_all(string path, Vec<string> packages, Vec<string> allow_include, Vec<string> scripts) -> Result<int, string> {\n    return Result::Ok(0);\n}\n\nfn lock_count_entries(string path, Vec<string> packages, Vec<string> allow_include, Vec<string> sc) {\n}\n";
-        let expected = "\
-fn lock_write_all(
-    string path,
-    Vec<string> packages,
-    Vec<string> allow_include,
-    Vec<string> scripts,
-) -> Result<int, string> {
-    return Result::Ok(0);
-}
-
-fn lock_count_entries(
-    string path,
-    Vec<string> packages,
-    Vec<string> allow_include,
-    Vec<string> sc,
-) {}
-";
-        let formatted = format_source(src).unwrap();
-        assert_eq!(formatted, expected);
-        assert!(formatted.lines().all(|l| l.len() <= MAX_WIDTH), "{formatted}");
-        assert_eq!(format_source(&formatted).unwrap(), formatted);
+        assert!(out.lines().all(|l| l.len() <= MAX_WIDTH), "{out}");
+        assert!(out.contains(&format!("    g(\n        {long}1,\n")), "{out}");
     }
 }

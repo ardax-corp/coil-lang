@@ -18,7 +18,8 @@ doesn't install a package.
 In coil-lang, `cargo build` builds the driver and sibling helpers. Use
 `export PATH="$PWD/target/debug:$PATH"` in that shell. For a release build
 use `target/release` throughout. Building just `--bin coil` can leave
-`coil-test`, `coil-doc` or `coil-debug` missing or from a different build.
+`coil-test` or `coil-debug` missing or from a different build. `coil-fmt`,
+`coil-doc`, `coil-lsp` and `coil-verify` come from spool (`spool setup --tools-only`).
 The rolling edge kit can lag main. Reproduce recent features with a matching
 checkout build before changing code to satisfy an older diagnostic.
 
