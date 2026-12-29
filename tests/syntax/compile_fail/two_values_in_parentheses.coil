@@ -1,0 +1,5 @@
+// @expected E0001 — two expressions in parentheses with nothing between them (#3775).
+fn main() {
+    let n = 41;
+    let m = (1 n + 1);
+}
