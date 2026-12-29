@@ -1,0 +1,587 @@
+// MIR as text, in the form `coil dissect` prints.
+use mir::func::Func;
+use mir::host::host_name;
+use mir::inst::AllocKind;
+use mir::inst::CastKind;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::LaneExpr;
+use mir::inst::LaneShape;
+use mir::inst::LaneVal;
+use mir::inst::Op;
+use mir::inst::PRODUCT_TAG;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::UnaryOp;
+use mir::inst::VecExpr;
+use mir::inst::VecKind;
+use mir::inst::VecStore;
+use mir::inst::bin_text;
+use mir::inst::cmp_text;
+use mir::inst::ffi_text;
+use mir::inst::ty_text;
+use string::format;
+use text::Joined;
+
+/// The function, without a line end after its last `}`.
+fn func_text(Func f) -> string {
+    let params: Vec<string> = Vec::new();
+    for p in f.params {
+        params.push(format("v%i: %s", p, ty_text(f.ty(p))));
+    }
+    let head = "func @" + f.name + "(" + params.join(", ") + ")";
+    if let Option::Some(t) = f.ret {
+        head = head + " -> " + ty_text(t);
+        if let Option::Some(hi) = f.ret_hi {
+            head = head + ", " + ty_text(hi);
+            for more in f.ret_more {
+                head = head + ", " + ty_text(more);
+            }
+        }
+    }
+    let lines: Vec<string> = [head + " {"];
+    for b in f.blocks {
+        lines.push(format("bb%i:", b.id));
+        for i in b.insts {
+            lines.push("    " + inst_text(f, i));
+        }
+        lines.push("    " + term_text(b.term));
+    }
+    lines.push("}");
+    return lines.join("\n");
+}
+
+fn term_text(Option<Term> term) -> string {
+    // The text has no form of its own for a block that does not end.
+    return match term.unwrap_or(Term::Unreachable) {
+        Term::Jump(b) => format("jump bb%i", b),
+        Term::Br { cond, taken, not_taken } => format(
+            "brif v%i, bb%i, bb%i",
+            cond,
+            taken,
+            not_taken,
+        ),
+        Term::Return { lo, hi, more } => match lo {
+            Option::Some(v) => format("return v%i", v) + second(hi) + (if hi.is_some() {
+                rest(more)
+            } else {
+                ""
+            }),
+            Option::None => "return",
+        },
+        Term::Unreachable => "unreachable",
+        Term::JumpIfMatch {
+            scrutinee,
+            tag,
+            payloads,
+            taken,
+            not_taken,
+        } => format("jumpifmatch v%i, %i", scrutinee, tag) + rest(payloads) +
+             format(", bb%i, bb%i", taken, not_taken),
+    };
+}
+
+/// `, v3`, or nothing.
+fn second(Option<int> v) -> string {
+    if let Option::Some(x) = v {
+        return format(", v%i", x);
+    }
+    return "";
+}
+
+/// `, v3, v4`.
+fn rest(Vec<int> vs) -> string {
+    let out = "";
+    for v in vs {
+        out += format(", v%i", v);
+    }
+    return out;
+}
+
+/// ` v3, v4`.
+fn operands(Vec<int> vs) -> string {
+    let out = "";
+    let before = " v";
+    for v in vs {
+        out = out + before + v.show();
+        before = ", v";
+    }
+    return out;
+}
+
+/// The digits of `x` read as an unsigned number.
+fn unsigned(int x) -> string {
+    if x >= 0 {
+        return x.show();
+    }
+    // `x` is `2 * half + low`; its last digit apart, the rest fits an `int`.
+    let half = x >> 1 & 0x7fffffffffffffff;
+    let last = half % 5 * 2 + (x & 1);
+    return (half / 5).show() + last.show();
+}
+
+fn shape_text(LaneShape s) -> string {
+    return unsigned(s.tag_mask) + "/" + unsigned(s.payload_mask) + "/" + unsigned(s.unit_mask);
+}
+
+fn inst_text(Func f, Inst i) -> string {
+    let d = "v" + i.dest.show();
+    return match i.op {
+        Op::Const { value } => d + (match value {
+            Const::I64(x) => " = iconst.i64 " + x.show(),
+            Const::F64(bits) => " = fconst.f64 bits=" + unsigned(bits),
+            Const::Bool(b) => " = bconst " + b.show(),
+        }),
+        Op::Bin { op, ty, lhs, rhs } => format(
+            "%s = %s v%i, v%i",
+            d,
+            bin_text(op, ty == Ty::F64),
+            lhs,
+            rhs,
+        ),
+        Op::Cmp { op, ty, lhs, rhs } => format(
+            "%s = %s v%i, v%i",
+            d,
+            cmp_text(op, ty == Ty::F64),
+            lhs,
+            rhs,
+        ),
+        Op::Unary { op, src } => format("%s = %s v%i", d, unary_text(op, f.ty(src)), src),
+        Op::Cast { kind, to, src } => {
+            let name = match kind {
+                CastKind::IntToFloat => "fcvt",
+                CastKind::FloatToInt => "ftrunc",
+                CastKind::RoundF32 => "fround32",
+                CastKind::Word => "word",
+            };
+            format("%s = %s.%s.%s v%i", d, name, ty_text(to), ty_text(f.ty(src)), src)
+        },
+        Op::Phi { ty, args } => {
+            let parts: Vec<string> = Vec::new();
+            for a in args {
+                parts.push(format("bb%i: v%i", a.block, a.value));
+            }
+            d + " = phi." + ty_text(ty) + " [" + parts.join(", ") + "]"
+        },
+        Op::Select { ty, cond, yes, no } => format(
+            "%s = select.%s v%i, v%i, v%i",
+            d,
+            ty_text(ty),
+            cond,
+            yes,
+            no,
+        ),
+        Op::Call { hi, more, target, args } => d + second(hi) + rest(more) + format(
+            " = call.%s %i",
+            ty_text(f.ty(i.dest)),
+            target,
+        ) + operands(args),
+        Op::CallIndirect { callee, args, dicts, pair } => {
+            let out = " = callind." + ty_text(f.ty(i.dest)) + " v" + callee.show() + rest(args);
+            if dicts != 0 {
+                out = out + " dicts " + dicts.show();
+            }
+            if let Option::Some(p) = pair {
+                format("%s, v%i%s unpair %i", d, p.hi, out, p.unpair)
+            } else {
+                d + out
+            }
+        },
+        Op::HostInvoke { hi, id, layout, args } => {
+            let name = host_name(id);
+            if layout != 0 {
+                name = name + ".L" + layout.show();
+            }
+            d + second(hi) + " = host." + name + operands(args)
+        },
+        Op::Ffi { op, operand, args } => d + " = ffi." + ffi_text(op) + " " + operand.show() +
+                                         rest(args),
+        Op::ExternCall { sig, args } => d + " = extern " + sig.symbol + rest(args),
+        Op::Index { array, index, unchecked } => format(
+            "%s = index%s v%i, v%i",
+            d,
+            flag(unchecked, ".u"),
+            array,
+            index,
+        ),
+        Op::StoreIndex {
+            array,
+            index,
+            value,
+            unchecked,
+            scalar,
+            owned,
+        } => {
+            let kind = if scalar {
+                ".num"
+            } else {
+                flag(owned.is_some(), ".owned")
+            };
+            format(
+                "%s = storeindex%s%s v%i, v%i, v%i",
+                d,
+                kind,
+                flag(unchecked, ".u"),
+                array,
+                index,
+                value,
+            ) + second(owned)
+        },
+        Op::ArrayLen { array } => format("%s = arraylen v%i", d, array),
+        Op::ArrayPush { array, value, owned } => format(
+            "%s = arraypush%s v%i, v%i",
+            d,
+            flag(owned.is_some(), ".owned"),
+            array,
+            value,
+        ) + second(owned),
+        Op::LaneIndex {
+            hi,
+            more,
+            array,
+            index,
+            shape,
+        } => {
+            let types = ty_text(f.ty(i.dest)) + "." + ty_text(f.ty(hi));
+            for w in more {
+                types = types + "." + ty_text(f.ty(w));
+            }
+            let plain = shape.tag_mask == 0 && shape.payload_mask == 0 && shape.unit_mask == 0;
+            d + format(", v%i", hi) + rest(more) + " = laneindex." + types +
+            format(" v%i, v%i", array, index) + flag(!plain, ", " + shape_text(shape))
+        },
+        Op::LaneStore {
+            array,
+            index,
+            lo,
+            hi,
+            more,
+            shape,
+        } => format("%s = lanestore v%i, v%i, v%i, v%i", d, array, index, lo, hi) + rest(more) +
+             ", " + shape_text(shape),
+        Op::LanePush {
+            array,
+            lo,
+            hi,
+            more,
+            shape,
+        } => format("%s = lanepush v%i, v%i, v%i", d, array, lo, hi) + rest(more) + ", " +
+             shape_text(shape),
+        Op::LanesToWords { array, shape } => format("%s = lanestowords v%i, ", d, array) +
+                                             shape_text(shape),
+        Op::ProductLoad { object, slot } => format("%s = productload v%i, %i", d, object, slot),
+        Op::HeapFieldStore {
+            object,
+            value,
+            index,
+            scalar,
+            owned,
+        } => {
+            let kind = if scalar {
+                "num"
+            } else if owned.is_some() {
+                "owned"
+            } else {
+                "slot"
+            };
+            format("%s = heapsetfield.%s v%i, v%i, %i", d, kind, object, value, index) +
+            second(owned)
+        },
+        Op::MatchPayload { scrutinee, index } => format(
+            "%s = matchpayload v%i, %i",
+            d,
+            scrutinee,
+            index,
+        ),
+        Op::Alloc { kind, elems, kinds } => d + " = alloc." + alloc_text(kind, "", elems, kinds),
+        Op::AllocAt {
+            slot,
+            owned,
+            kind,
+            elems,
+            kinds,
+        } => {
+            let at = match slot {
+                Option::Some(s) => format(" v%i,", s),
+                Option::None => " -,",
+            };
+            if owned != 0 {
+                at += format(" owned %i,", owned);
+            }
+            d + " = allocat." + alloc_text(kind, at, elems, kinds)
+        },
+        Op::String { index } => format("%s = string %i", d, index),
+        Op::Stringify { src, tag } => match tag {
+            Option::Some(t) => format("%s = stringify.typed %i, v%i", d, t, src),
+            Option::None => format("%s = stringify v%i", d, src),
+        },
+        Op::StrEq { lhs, rhs, ne, strings } => {
+            let name = if ne {
+                "strne"
+            } else {
+                "streq"
+            };
+            format("%s = %s%s v%i, v%i", d, name, flag(strings, ".str"), lhs, rhs)
+        },
+        Op::Cow { src, unique, field } => match field {
+            Option::Some(k) => format("%s = cow.unique_field v%i %i", d, src, k),
+            Option::None => if unique {
+                format("%s = cow.unique v%i", d, src)
+            } else {
+                format("%s = cow.share v%i", d, src)
+            },
+        },
+        Op::CowIndex { array, index } => format("%s = cow.unique_index v%i, v%i", d, array, index),
+        Op::CowPin { src } => format("%s = cow.pin v%i", d, src),
+        Op::CowUnpin { src, saved } => format("%s = cow.unpin v%i, v%i", d, src, saved),
+        Op::RcInc { src, guard } => format("%s = rc.inc v%i", d, src) + guarded(guard),
+        Op::RcDec { src, guard } => format("%s = rc.dec v%i", d, src) + guarded(guard),
+        Op::RcReuse { src, moved } => format("%s = rc.reuse v%i", d, src) +
+                                      flag(moved != 0, ", moved " + moved.show()),
+        Op::GcBarrier { object } => format("%s = gcbarrier.safepoint v%i", d, object),
+        Op::FreeEarly { value, deep } => format("%s = free%s v%i", d, flag(deep, ".deep"), value),
+        Op::ClearWord { value } => format("%s = clearword v%i", d, value),
+        Op::KeepAlive { value } => format("%s = keepalive v%i", d, value),
+        Op::LoadStatic { slot } => format("%s = loadstatic %i", d, slot),
+        Op::StoreStatic { slot, value } => format("%s = storestatic %i, v%i", d, slot, value),
+        Op::HomeLoad { home } => format("%s = homeload %i", d, home),
+        Op::HomeStore { home, value } => format("%s = homestore %i, v%i", d, home, value),
+        Op::CodePtr { target } => format("%s = codeptr %i", d, target),
+        Op::Panic { msg, explicit } => format("%s = panic%s v%i", d, flag(!explicit, ".check"), msg),
+        Op::Print { src } => format("%s = print v%i", d, src),
+        Op::Probe { id } => format("%s = probe %i", d, id),
+        Op::ResumeCoro { handle, send } => format("%s = resumecoro v%i", d, handle) + second(send),
+        Op::DoneCoro { handle } => format("%s = donecoro v%i", d, handle),
+        Op::Yield { value, from, receive, missing } => {
+            let word = from && receive && f.ty(i.dest) == Ty::I64;
+            d + second(missing) + " = yield" + flag(from, "from") + flag(word, ".word") +
+            flag(receive, ".recv") + " v" + value.show()
+        },
+        Op::YieldWord { index, value } => format("%s = yieldword %i, v%i", d, index, value),
+        Op::ResumeWord { index } => format("%s = resumeword %i", d, index),
+        Op::ByteScan {
+            from,
+            bound,
+            inclusive,
+            backward,
+            streams,
+            scalars,
+            expr,
+        } => {
+            let range = if backward {
+                " down to >" + flag(inclusive, "=")
+            } else {
+                ".." + flag(inclusive, "=")
+            };
+            let parts: Vec<string> = Vec::new();
+            for s in streams {
+                parts.push(format("s%i=v%i@v%i", parts.len(), s.array, s.index));
+            }
+            let out = format("%s = bytescan v%i%sv%i %s [", d, from, range, bound, lane_text(expr)) +
+                      parts.join(", ");
+            let k = 0;
+            for v in scalars {
+                out += format(", k%i=v%i", k, v);
+                k += 1;
+            }
+            out + "]"
+        },
+        Op::VecLoop {
+            pos,
+            stop,
+            from,
+            to,
+            kind,
+        } => {
+            let out = format("%s = vecloop v%i..v%i %s", d, from, to, vec_kind_text(kind));
+            if let Option::Some(p) = pos {
+                out += format(" pos v%i", p);
+            }
+            if let Option::Some(s) = stop {
+                out += format(" stop v%i", s);
+            }
+            out
+        },
+    };
+}
+
+fn flag(bool on, string text) -> string {
+    if on {
+        return text;
+    }
+    return "";
+}
+
+fn guarded(Option<int> guard) -> string {
+    if let Option::Some(g) = guard {
+        return format(" if v%i", g);
+    }
+    return "";
+}
+
+fn unary_text(UnaryOp op, Ty of) -> string {
+    if op == UnaryOp::Neg {
+        if of == Ty::F64 {
+            return "fneg";
+        }
+        return "ineg";
+    }
+    if of == Ty::Bool {
+        return "bnot";
+    }
+    return "lnot";
+}
+
+/// `at`: where an `AllocAt` puts it.
+fn alloc_text(AllocKind kind, string at, Vec<int> elems, int kinds) -> string {
+    let name = "array";
+    let what = "";
+    match kind {
+        AllocKind::Array => {},
+        AllocKind::Lanes(mask, more) => {
+            name = "lanes";
+            what = " " + unsigned(mask);
+            if more != 0 {
+                what += format("/%i", 2 + more);
+            }
+        },
+        AllocKind::Enum(tag) => {
+            name = "tuple";
+            if tag != PRODUCT_TAG {
+                name = "enum";
+                what = format(" %i", tag);
+            }
+        },
+        AllocKind::Object(type_id, nfields) => {
+            name = "object";
+            what = format(" %i, %i", type_id, nfields);
+        },
+        AllocKind::Fn(target, operand, mask) => {
+            name = "fn";
+            what = format(" %i, %i", target, operand);
+            if mask != 0 {
+                what += format(", mask %i", mask);
+            }
+        },
+        AllocKind::DropEnum(tag, type_id) => {
+            name = "dropenum";
+            what = format(" %i, %i", tag, type_id);
+        },
+        AllocKind::PolyFn(target) => {
+            name = "polyfn";
+            what = format(" %i", target);
+        },
+        AllocKind::PolyFnCapture(target, params) => {
+            name = "polyfncap";
+            what = format(" %i", target);
+            if params != 0 {
+                what += format(", params %i", params);
+            }
+        },
+        AllocKind::Coro(target) => {
+            name = "coro";
+            what = format(" %i", target);
+        },
+    }
+    if kinds != 0 {
+        name += format("[%i]", kinds);
+    }
+    if what == "" {
+        return name + at + operands(elems);
+    }
+    return name + at + what + rest(elems);
+}
+
+fn lane_val_text(LaneVal v) -> string {
+    return match v {
+        LaneVal::Stream(s) => "s" + s.show(),
+        LaneVal::Scalar(k) => "k" + k.show(),
+    };
+}
+
+fn lane_text(LaneExpr e) -> string {
+    return match e {
+        LaneExpr::Const(b) => b.show(),
+        LaneExpr::Cmp(op, lhs, rhs) => "(" + lane_val_text(lhs) + " " + cmp_text(op, false) + " " +
+                                       lane_val_text(rhs) + ")",
+        LaneExpr::And(a, b) => "(" + lane_text(a) + " & " + lane_text(b) + ")",
+        LaneExpr::Or(a, b) => "(" + lane_text(a) + " | " + lane_text(b) + ")",
+        LaneExpr::Not(a) => "!" + lane_text(a),
+    };
+}
+
+fn vec_text(VecExpr e) -> string {
+    return match e {
+        VecExpr::Splat { v, ty } => format("Splat { v: ValueId(%i), ty: %i }", v, ty),
+        VecExpr::Index => "Index",
+        VecExpr::Load { array, off, ty } => format(
+            "Load { array: ValueId(%i), off: ValueId(%i), ty: %i }",
+            array,
+            off,
+            ty,
+        ),
+        VecExpr::Bin { kind, lhs, rhs } => format(
+            "Bin { kind: %i, lhs: %s, rhs: %s }",
+            kind,
+            vec_text(lhs),
+            vec_text(rhs),
+        ),
+        VecExpr::Unary { kind, src } => format("Unary { kind: %i, src: %s }", kind, vec_text(src)),
+        VecExpr::Select { mask, yes, no } => format(
+            "Select { mask: %s, then: %s, els: %s }",
+            vec_text(mask),
+            vec_text(yes),
+            vec_text(no),
+        ),
+        VecExpr::Fma { ty, a, b, c } => format(
+            "Fma { ty: %i, a: %s, b: %s, c: %s }",
+            ty,
+            vec_text(a),
+            vec_text(b),
+            vec_text(c),
+        ),
+    };
+}
+
+fn stores_text(Vec<VecStore> stores) -> string {
+    let parts: Vec<string> = Vec::new();
+    for s in stores {
+        parts
+            .push(
+                format(
+                    "(ValueId(%i), ValueId(%i), %i, %s)",
+                    s.array,
+                    s.off,
+                    s.ty,
+                    vec_text(s.value),
+                ),
+            );
+    }
+    return "[" + parts.join(", ") + "]";
+}
+
+fn vec_kind_text(VecKind kind) -> string {
+    return match kind {
+        VecKind::Reduce {
+            init,
+            ty,
+            fold,
+            term,
+            stores,
+        } => format(
+            "Reduce { init: ValueId(%i), ty: %i, fold: %i, term: %s, stores: %s }",
+            init,
+            ty,
+            fold,
+            vec_text(term),
+            stores_text(stores),
+        ),
+        VecKind::Store(stores) => "Store { stores: " + stores_text(stores) + " }",
+        VecKind::Push { out, ty, value } => format(
+            "Push { out: ValueId(%i), ty: %i, value: %s }",
+            out,
+            ty,
+            vec_text(value),
+        ),
+    };
+}
