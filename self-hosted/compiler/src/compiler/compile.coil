@@ -1,6 +1,7 @@
 // The whole way: source text to MIR.
 use collections::map::HashMap;
 use compiler::build::build;
+use compiler::assigned::unassigned;
 use compiler::check::check;
 use compiler::constant::Known;
 use compiler::hir::Body;
@@ -137,6 +138,18 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
                 },
             );
         i += 1;
+    }
+    i = 0;
+    for b in bodies {
+        if let Option::Some(body) = b {
+            for d in unassigned(body) {
+                found[checked.functions[i].module].diagnostics.push(d);
+            }
+        }
+        i += 1;
+    }
+    if any_error(found) {
+        return new Program(Vec::new(), Vec::new(), checked.skipped, found);
     }
     let cycle = cycles(bodies);
     let strings: Vec<string> = [];

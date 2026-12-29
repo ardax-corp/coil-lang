@@ -172,3 +172,30 @@ test("a test file with a main") {
         "E0119 test files with `test(...)` cases must not define `main`",
     );
 }
+
+test("a local read before it has a value") {
+    let why = "E0132 `s` may be read before it is assigned";
+    assert!(errors("fn f() -> string { let s: string; return s; }") == why);
+    assert!(
+        errors(
+            "fn f(bool b) -> string { let s: string; if b { s = \"a\"; } let t = s; return s + t; }",
+        ) == why,
+    );
+    assert!(
+        errors(
+            "fn f(int n) -> string { let s: string; while n > 0 { s = \"a\"; n -= 1; } return s; }",
+        ) == why,
+    );
+    assert!(
+        errors(
+            "fn f(int n) -> string { let s: string; while true { if n > 9 { s = \"a\"; break; } n += 1; } return s; }",
+        ) == "",
+    );
+    assert!(
+        errors(
+            "fn f(int n) -> string { let s: string; match n { 0 => { return \"z\"; }, 1 => { s = \"a\"; }, default => { s = \"b\"; } } return s; }",
+        ) == "",
+    );
+    // A number starts as 0.
+    assert!(errors("fn f() -> int { let n: int; return n; }") == "");
+}

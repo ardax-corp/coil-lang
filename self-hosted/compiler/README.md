@@ -21,6 +21,7 @@ gets a path like `a/b`.
 | `compiler::check` | names and types; errors with the codes and words of the Rust compiler |
 | `compiler::constant` | values known when compiling: constants, and whether a loop can end |
 | `compiler::build` | the typed tree (`compiler::hir`), with `while`, `+=` and `++` spelled out |
+| `compiler::assigned` | reads of a local that has no value yet |
 | `compiler::print` | the typed tree as `coil dissect --hir` prints it |
 | `compiler::lower` | the typed tree to MIR, through `compiler::ssa`, which places the phis |
 | `compiler::counts` | who owns each object: the reference counts |
