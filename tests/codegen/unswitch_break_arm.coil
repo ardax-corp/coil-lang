@@ -44,6 +44,12 @@ fn found(Vec<int> xs, int limit, bool twice) -> int {
 
 fn main() {
     let _ = println(
-        format("%i %i %i %i", count([1, 2, 3], 4, 5), found([1, 2, 3], 1, false), found([1, 2, 3], 3, true), count([1, 2, 3], 4, 6)),
+        format(
+            "%i %i %i %i",
+            count([1, 2, 3], 4, 5),
+            found([1, 2, 3], 1, false),
+            found([1, 2, 3], 3, true),
+            count([1, 2, 3], 4, 6),
+        ),
     );
 }
