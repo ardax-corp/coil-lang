@@ -1,0 +1,78 @@
+// A small class instance crosses a direct call as its fields' words. An
+// `Option` of one also needs its `Some` flag wherever the value is read
+// before the return, and a store that builds an object around another reads
+// the other one's words.
+// Both stopped compilation at `-O 0` (#3769).
+use tests::assert;
+
+class Span {
+    pub at: int,
+    pub len: int,
+}
+
+class Inner {
+    pub a: int,
+    pub all: Vec<int>,
+}
+
+impl Inner {
+    pub fn set(int k, int v) -> bool {
+        if k >= 0 {
+            self.all[k] = v;
+        }
+        return false;
+    }
+}
+
+class Bag {
+    pub m: Inner,
+    pub v: Vec<int>,
+    pub n: int,
+}
+
+impl Bag {
+    pub fn count(int x) -> int {
+        return self.n + x;
+    }
+}
+
+fn at_of(Option<Span> s) -> int {
+    return match s {
+        Option::Some(x) => x.at,
+        Option::None => -1,
+    };
+}
+
+fn find(int n) -> Option<Span>
+    ensures at_of(result) < 100
+{
+    let at = n - 3;
+    if at < 0 {
+        return Option::None;
+    }
+    return Option::Some(new Span(at, n));
+}
+
+fn fill(int n) -> int {
+    let i = new Inner(4, [1, 2]);
+    let xs: Vec<int> = [7];
+    let b = new Bag(i, xs, n);
+    b.m.set(0, 3);
+    b.v.push(if n > 3 {
+        xs[0]
+    } else {
+        -1
+    });
+    return b.count(1) + b.v[1] * 100 + b.m.all[0] * 1000 + i.all[0] * 10000;
+}
+
+test("the flag is there before the return") {
+    assert!(at_of(find(5)) == 2);
+    assert!(find(5).is_some());
+    assert!(find(1).is_none());
+}
+
+test("an object built around one, both written later") {
+    assert!(fill(2) == 12903);
+    assert!(fill(5) == 13706);
+}

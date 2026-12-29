@@ -942,7 +942,10 @@ fn read_body(at: usize, name: &str, f: &MirFunc, by_label: &HashMap<Label, usize
                 reads.extend(args.iter().filter_map(|(p, a)| Some((*member.get(a)?, p.index(), END))));
             } else if let MirInst::FreeEarly { value, .. } | MirInst::ClearWord { value, .. } | MirInst::KeepAlive { value, .. } = i {
                 frees.extend(member.get(value).map(|&n| (n, bi, ii as isize)));
-            } else if !init_of.contains_key(&i.dest()) {
+            } else if let (true, MirInst::HeapFieldStore { value, .. }) = (init_of.contains_key(&i.dest()), i) {
+                // A store that builds an object reads only what it stores.
+                reads.extend(member.get(value).map(|&n| (n, bi, ii as isize)));
+            } else {
                 reads.extend(i.operands().iter().filter_map(|a| Some((*member.get(a)?, bi, ii as isize))));
             }
         }
@@ -2563,14 +2566,15 @@ impl<'a> Program<'a> {
                         at.entry(*anchor).or_default().extend(casts);
                         if l.niche || l.res.is_some() {
                             // `Some`'s (`Ok`'s) flag: where the tuple was
-                            // made, or, read by nothing but a return, at the
-                            // end of its block.
+                            // made, or, read by nothing but one return, at
+                            // the end of its block.
                             let t = new_value(&mut f, MirTy::Bool);
                             let flag = MirInst::Const { dest: t, c: MirConst::Bool(true) };
-                            let ret = info.rets.iter().find(|(_, r)| matches!(r, RetSite::Node(m) if *m == n)).map(|(bi, _)| *bi);
-                            match ret.filter(|_| !node.uses.iter().any(|u| matches!(u, Use::Test | Use::ErrBit { .. } | Use::Match { .. }))) {
-                                Some(bi) => tail.entry(bi).or_default().push(flag),
-                                None => at.entry(*anchor).or_default().push(flag),
+                            let mut rets = info.rets.iter().filter(|(_, r)| matches!(r, RetSite::Node(m) if *m == n)).map(|(bi, _)| *bi);
+                            let unread = node.uses.iter().all(|u| matches!(u, Use::Ret | Use::Load { .. } | Use::ErrPayload { .. } | Use::Drop { .. }));
+                            match (rets.next(), rets.next()) {
+                                (Some(bi), None) if unread => tail.entry(bi).or_default().push(flag),
+                                _ => at.entry(*anchor).or_default().push(flag),
                             }
                             ws.push(t);
                         }

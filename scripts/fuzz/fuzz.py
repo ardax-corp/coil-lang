@@ -147,18 +147,19 @@ class Outcome:
 
 
 def run_cmd(cmd, timeout, cwd=None, env=None):
-    try:
-        p = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           timeout=timeout, start_new_session=True)
-        return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
-    except subprocess.TimeoutExpired as e:
+    # Files, not pipes: the programs print with `io::write`, which does not
+    # wait for a full pipe but drops the line (`IoError::WouldBlock`).
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=out, stderr=err, start_new_session=True)
         try:
-            os.killpg(e.pid if hasattr(e, "pid") else 0, signal.SIGKILL)
-        except Exception:
-            pass
-        out = (e.stdout or b"").decode("utf-8", "replace")
-        err = (e.stderr or b"").decode("utf-8", "replace")
-        return None, out, err
+            code = p.wait(timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+            code = None
+        out.seek(0)
+        err.seek(0)
+        return code, out.read().decode("utf-8", "replace"), err.read().decode("utf-8", "replace")
 
 
 def classify(code, out, err, compile_phase=False):
