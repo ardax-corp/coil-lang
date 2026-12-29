@@ -1,0 +1,73 @@
+// The first argument of `string::format`, taken apart when compiling.
+use string::slice_bytes;
+
+/// A part of the text it gives.
+enum Piece {
+    /// `%%` is one `%` here.
+    Text(string),
+    /// The character after the `%`: how the next argument is written.
+    Spec(string),
+}
+
+/// The pieces of `text`, no two `Text`s side by side. A `%` at its end stands
+/// for itself.
+fn pieces(string text) -> Vec<Piece> {
+    let out: Vec<Piece> = [];
+    let run = "";
+    let from = 0;
+    let i = 0;
+    while i < text.len() {
+        if text[i] != "%" || i + 1 == text.len() {
+            i += 1;
+            continue;
+        }
+        run = run + cut(text, from, i);
+        let end = i + 2;
+        // The bytes of one character.
+        while end < text.len() && (text[end] as int) & 192 == 128 {
+            end += 1;
+        }
+        let spec = cut(text, i + 1, end);
+        if spec == "%" {
+            run = run + "%";
+        } else {
+            if run.len() > 0 {
+                out.push(Piece::Text(run));
+                run = "";
+            }
+            out.push(Piece::Spec(spec));
+        }
+        i = end;
+        from = end;
+    }
+    run = run + cut(text, from, text.len());
+    if run.len() > 0 {
+        out.push(Piece::Text(run));
+    }
+    return out;
+}
+
+fn cut(string text, int from, int to) -> string {
+    return match slice_bytes(text, from, to) {
+        Result::Ok(s) => s,
+        Result::Err(_) => panic "a cut in a character",
+    };
+}
+
+/// The type an argument for `spec` has, "" for one of any type with a text.
+/// None where there is no such specifier.
+fn takes(string spec) -> Option<string> {
+    return if spec == "i" || spec == "u" || spec == "x" || spec == "b" || spec == "p" {
+        Option::Some("int")
+    } else if spec == "f" {
+        Option::Some("float")
+    } else if spec == "s" {
+        Option::Some("string")
+    } else if spec == "z" {
+        Option::Some("bool")
+    } else if spec == "v" {
+        Option::Some("")
+    } else {
+        Option::None
+    };
+}

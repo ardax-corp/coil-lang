@@ -1,10 +1,14 @@
 // The whole way: source text to MIR.
 use collections::map::HashMap;
 use compiler::build::build;
+use compiler::builtin::native_writes;
+use compiler::format::Piece;
+use compiler::format::pieces;
 use compiler::assigned::unassigned;
 use compiler::check::check;
 use compiler::constant::Known;
 use compiler::hir::Body;
+use compiler::hir::literal;
 use compiler::load::load;
 use compiler::lower::OUTSIDE;
 use compiler::lower::Tables;
@@ -137,12 +141,14 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
     }
     let labels: Vec<int> = [];
     let bodies: Vec<Option<Body>> = [];
+    let natives: Vec<string> = [];
     let i = 0;
     while i < checked.functions.len() {
         labels.push(i);
+        natives.push(checked.functions[i].native);
         bodies
             .push(
-                if checked.refusals[i].is_some() {
+                if checked.refusals[i].is_some() || natives[i] != "" {
                     Option::None
                 } else {
                     Option::Some(build(checked, i))
@@ -162,7 +168,7 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
     if any_error(found) {
         return new Program(Vec::new(), Vec::new(), Vec::new(), checked.skipped, found);
     }
-    let known = effects(bodies);
+    let known = effects(bodies, natives);
     i = 0;
     for b in bodies {
         if let Option::Some(body) = b {
@@ -182,19 +188,13 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
     string_at.insert(OUTSIDE, 0);
     strings.push(OUTSIDE);
     for b in bodies {
-        for node in b.map(fn (Body x) => x.exprs).unwrap_or(Vec::new()) {
-            let text: Option<string> = match node.kind {
-                Kind::Str(s) => Option::Some(unescape(s)),
-                Kind::Global(_, v) => match v {
-                    Known::Str(s) => Option::Some(s),
-                    default => Option::None,
-                },
-                default => Option::None,
-            };
-            if let Option::Some(s) = text {
-                if !string_at.contains(s) {
-                    string_at.insert(s, strings.len());
-                    strings.push(s);
+        if let Option::Some(body) = b {
+            for node in body.exprs {
+                for text in texts(body, node.kind, natives) {
+                    if !string_at.contains(text) {
+                        string_at.insert(text, strings.len());
+                        strings.push(text);
+                    }
                 }
             }
         }
@@ -203,7 +203,7 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
     for h in HOSTS {
         hosts.insert(h, hosts.len());
     }
-    let tables = new Tables(labels, cycle, known, string_at, hosts);
+    let tables = new Tables(labels, cycle, known, string_at, hosts, natives);
     let out: Vec<Compiled> = [];
     i = 0;
     for f in checked.functions {
@@ -213,7 +213,7 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
                 f.module,
                 match bodies[i] {
                     Option::Some(b) => Result::Ok(new Code(b, lower(b, i, tables, f.module))),
-                    Option::None => Result::Err(why[i].unwrap_or("")),
+                    Option::None => Result::Err(why[i].unwrap_or("a function of the runtime")),
                 },
             ),
         );
@@ -224,6 +224,33 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
         classes.push(word_kinds(c, checked.enums));
     }
     return new Program(out, strings, classes, checked.skipped, found);
+}
+
+/// The strings that the code of `kind` names.
+fn texts(Body body, Kind kind, Vec<string> natives) -> Vec<string> {
+    let out: Vec<string> = [];
+    match kind {
+        Kind::Str(s) => {
+            out.push(unescape(s));
+        },
+        Kind::Global(_, v) => {
+            if let Known::Str(s) = v {
+                out.push(s);
+            }
+        },
+        Kind::Call(f, _, args) => {
+            if natives[f] == "format" {
+                out.push("");
+                for p in pieces(literal(body, args[0])) {
+                    if let Piece::Text(s) = p {
+                        out.push(s);
+                    }
+                }
+            }
+        },
+        default => {},
+    }
+    return out;
 }
 
 /// Takes out the bodies with writes the compiler does not do, and those that

@@ -1,0 +1,198 @@
+// The modules that the compiler has itself: what they declare, and which
+// function of the runtime each of their functions is. What is not here yet is
+// a name that a function is left out for.
+
+const STRING: string = "enum StringError { InvalidUtf8, NotCharBoundary }
+fn format(string text) -> string {}
+fn from_bytes(Vec<byte> bytes) -> Result<string, StringError> {}
+fn slice_bytes(string s, int start, int end) -> Result<string, StringError> {}
+fn to_bytes(string s) -> Vec<byte> {}
+";
+
+const IO: string = "class Stream {}
+enum IoError {
+    WouldBlock,
+    NotFound,
+    PermissionDenied,
+    AlreadyClosed,
+    InvalidInput,
+    Other,
+    NotADirectory,
+    AlreadyExists,
+    TimedOut,
+    Truncated,
+    Protocol,
+    TooManyOpenFiles,
+}
+fn stdin() -> Stream {}
+fn stdout() -> Stream {}
+fn stderr() -> Stream {}
+fn capture_begin() -> () {}
+fn capture_end() -> (string, string) {}
+fn open(string path, string mode) -> Result<Stream, IoError> {}
+fn close(Stream s) -> Result<(), IoError> {}
+fn read(Stream s, Vec<byte> buf) -> Result<Option<int>, IoError> {}
+fn write(Stream s, Vec<byte> buf) -> Result<int, IoError> {}
+fn write_from(Stream s, Vec<byte> buf, int offset) -> Result<int, IoError> {}
+fn wait_readable(Stream s) -> Result<(), IoError> {}
+fn wait_writable(Stream s) -> Result<(), IoError> {}
+fn wait_fd(int fd, int timeout_ms) -> Result<(), IoError> {}
+fn wait_handle(int handle, int timeout_ms) -> Result<(), IoError> {}
+fn result_unit_probe(int n) -> Result<(), IoError> {}
+";
+
+const FS: string = "use io::IoError;
+fn copy(string from, string to) -> Result<(), IoError> {}
+fn create_dir(string path) -> Result<(), IoError> {}
+fn create_dir_all(string path) -> Result<(), IoError> {}
+fn exists(string path) -> Result<bool, IoError> {}
+fn is_dir(string path) -> Result<bool, IoError> {}
+fn is_file(string path) -> Result<bool, IoError> {}
+fn is_symlink(string path) -> Result<bool, IoError> {}
+fn list_dir(string path) -> Result<Vec<string>, IoError> {}
+fn read_link(string path) -> Result<string, IoError> {}
+fn realpath(string path) -> Result<string, IoError> {}
+fn remove_dir(string path) -> Result<(), IoError> {}
+fn remove_dir_all(string path) -> Result<(), IoError> {}
+fn remove_file(string path) -> Result<(), IoError> {}
+fn rename(string from, string to) -> Result<(), IoError> {}
+fn symlink(string target, string link) -> Result<(), IoError> {}
+";
+
+const TTY: string = "use io::{IoError, Stream};
+enum TtyError { NotATerminal, Io(IoError) }
+fn is_tty(Stream s) -> bool {}
+fn size(Stream s) -> Result<(int, int), TtyError> {}
+fn enter_raw(Stream s, bool keep_signals, bool keep_output) -> Result<(), TtyError> {}
+fn leave_raw(Stream s) -> Result<(), TtyError> {}
+fn is_raw(Stream s) -> bool {}
+fn read_timeout(Stream s, Vec<byte> buf, int timeout_ms) -> Result<Option<int>, TtyError> {}
+fn resized() -> bool {}
+fn enable_vt(Stream s) -> bool {}
+";
+
+const TCP: string = "use io::{IoError, Stream};
+fn accept(Stream listener) -> Result<Stream, IoError> {}
+fn connect(string host, int port) -> Result<Stream, IoError> {}
+fn connect_timeout(string host, int port, int ms) -> Result<Stream, IoError> {}
+fn listen(string host, int port) -> Result<Stream, IoError> {}
+fn local_addr(Stream s) -> Result<(string, int), IoError> {}
+fn peer_addr(Stream s) -> Result<(string, int), IoError> {}
+fn set_nodelay(Stream s, bool enabled) -> Result<(), IoError> {}
+fn shutdown(Stream s, int how) -> Result<(), IoError> {}
+";
+
+const UDP: string = "use io::{IoError, Stream};
+fn bind(string host, int port) -> Result<Stream, IoError> {}
+fn connect(string host, int port) -> Result<Stream, IoError> {}
+fn local_port(Stream s) -> Result<int, IoError> {}
+fn recv_from(Stream s, Vec<byte> buf) -> Result<(int, string, int), IoError> {}
+fn send_to(Stream s, Vec<byte> buf, string host, int port) -> Result<int, IoError> {}
+";
+
+const CLOCK: string = "fn wall_nanos() -> int {}
+fn mono_nanos() -> int {}
+fn sleep_ms(int ms) -> () {}
+";
+
+const ENTROPY: string = "fn bytes(int n) -> Vec<byte> {}
+";
+
+const ENV: string = "enum EnvError { InvalidInput, NotFound, Other }
+fn args() -> Result<Vec<string>, EnvError> {}
+fn var(string name) -> Result<string, EnvError> {}
+fn set_var(string name, string value) -> Result<(), EnvError> {}
+fn remove_var(string name) -> Result<(), EnvError> {}
+fn cwd() -> Result<string, EnvError> {}
+fn set_cwd(string path) -> Result<(), EnvError> {}
+fn exit(int code) -> () {}
+";
+
+const GC: string = "fn heap_bytes() -> int {}
+fn collect() -> int {}
+fn set_auto_collect(bool on) -> bool {}
+";
+
+const SYMBOL: string = "fn next_id() -> int {}
+";
+
+const NUM: string = "fn sqrt(float x) -> float {}
+fn wrapping_add(int a, int b) -> int {}
+fn wrapping_sub(int a, int b) -> int {}
+fn wrapping_mul(int a, int b) -> int {}
+fn wrapping_neg(int a) -> int {}
+fn mul_fits(int a, int b) -> bool {}
+";
+
+const HASH: string = "fn combine(int acc, int h) -> int {}
+";
+
+/// A module.
+class Own {
+    pub path: string,
+    /// What the names of its functions have before them in `mir::host::HOSTS`.
+    pub prefix: string,
+    pub text: string,
+}
+
+static let MODULES: Vec<Own> = [
+    new Own("string", "", STRING),
+    new Own("io", "", IO),
+    new Own("io::fs", "fs_", FS),
+    new Own("io::tty", "tty_", TTY),
+    new Own("io::net::tcp", "tcp_", TCP),
+    new Own("io::net::udp", "udp_", UDP),
+    new Own("clock", "clock_", CLOCK),
+    new Own("entropy", "entropy_", ENTROPY),
+    new Own("env", "env_", ENV),
+    new Own("gc", "gc_", GC),
+    new Own("symbol", "symbol_", SYMBOL),
+    new Own("prelude::num", "num_", NUM),
+    new Own("prelude::hash", "hash_", HASH),
+];
+
+/// The functions of `string` and `io` that have another name there.
+static let RENAMED: Vec<(string, string)> = [
+    ("slice_bytes", "string_slice_bytes"),
+    ("wait_readable", "await_readable"),
+    ("wait_writable", "await_writable"),
+    ("wait_fd", "io_wait_fd"),
+    ("wait_handle", "io_wait_handle"),
+    ("capture_begin", "io_capture_begin"),
+    ("capture_end", "io_capture_end"),
+];
+
+/// The declarations of the module `path`.
+fn declarations(string path) -> Option<string> {
+    for m in MODULES {
+        if m.path == path {
+            return Option::Some(m.text);
+        }
+    }
+    return Option::None;
+}
+
+/// The function of the runtime that is `name` of the module `path`. `format` is
+/// none: the compiler writes it out.
+fn native(string path, string name) -> string {
+    for m in MODULES {
+        if m.path == path && m.prefix != "" {
+            return m.prefix + name;
+        }
+    }
+    for x in RENAMED {
+        if x[0] == name {
+            return x[1];
+        }
+    }
+    return name;
+}
+
+/// Bit `i` for each parameter `i` that the function writes to.
+fn native_writes(string native) -> int {
+    return if native == "read" || native == "tty_read_timeout" || native == "udp_recv_from" {
+        2
+    } else {
+        0
+    };
+}

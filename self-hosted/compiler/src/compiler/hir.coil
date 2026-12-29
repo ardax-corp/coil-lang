@@ -6,6 +6,7 @@ use compiler::constant::Known;
 use compiler::types::ClassDef;
 use compiler::types::EnumDef;
 use compiler::types::Ty;
+use syntax::text::unescape;
 
 /// The expressions of a body stand in `exprs`; they name each other by their
 /// place there.
@@ -355,6 +356,14 @@ fn may_trap(Body body, int at) -> bool {
             default => false,
         },
         default => false,
+    };
+}
+
+/// The text of a string literal.
+fn literal(Body body, int at) -> string {
+    return match body.exprs[at].kind {
+        Kind::Str(s) => unescape(s),
+        default => panic "no string literal",
     };
 }
 

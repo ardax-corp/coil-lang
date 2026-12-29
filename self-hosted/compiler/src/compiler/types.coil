@@ -23,6 +23,8 @@ enum Ty {
     Enum(int, string),
     /// A class of the program: its number and name.
     Class(int, string),
+    /// An object of the runtime, which all who have it share: a `Stream`.
+    Handle(string),
     /// Not known yet: `Types` may bind it.
     Var(int),
     /// Of an expression in error, which fits every other type.
@@ -56,6 +58,7 @@ fn ty_text(Ty t) -> string {
         },
         Ty::Enum(_, name) => name,
         Ty::Class(_, name) => name,
+        Ty::Handle(name) => name,
         Ty::Var(_) => "_",
         Ty::Unknown => "?",
     };
@@ -104,6 +107,8 @@ class ClassDef {
     pub fields: Vec<Field>,
     /// Why no value of it can be compiled.
     pub refusal: Option<string>,
+    /// Whether its instances are `Ty::Handle`s.
+    pub native: bool,
 }
 
 class Field {
@@ -201,6 +206,7 @@ fn is_plain_number(Ty t) -> bool {
 fn is_object(Ty t, Vec<EnumDef> enums) -> bool {
     return match t {
         Ty::String => true,
+        Ty::Handle(_) => true,
         Ty::Enum(_, _) => numbers(t, enums).is_none() && !is_pair(t, enums),
         default => can_change(t),
     };
@@ -271,6 +277,9 @@ fn holds_class(Ty t, Vec<EnumDef> enums) -> bool {
         at += 1;
         match of {
             Ty::Class(_, _) => {
+                return true;
+            },
+            Ty::Handle(_) => {
                 return true;
             },
             Ty::Vec(e) => {
