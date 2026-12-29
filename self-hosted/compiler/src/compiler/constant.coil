@@ -1,0 +1,82 @@
+// What the checker knows of a condition: whether a loop can end.
+use collections::map::HashMap;
+use syntax::ast::{BinaryOp, Expr, ExprKind, UnaryOp};
+
+/// `e` without parentheses around it.
+fn peel(Expr e) -> Expr {
+    return match e.kind {
+        ExprKind::Group(x) => peel(x),
+        default => e,
+    };
+}
+
+/// A value known when the program is compiled.
+enum Known {
+    Bool(bool),
+    Int(int),
+}
+
+/// The value of `e`, if it is made of literals and constants. `known` has the
+/// constants' values by local, `local_of` the locals names stand for.
+/// Arithmetic is not followed.
+fn eval(Expr e, HashMap<int, Known> known, Vec<int> local_of) -> Option<Known> {
+    return match peel(e).kind {
+        ExprKind::Bool(v) => Option::Some(Known::Bool(v)),
+        ExprKind::Int(v) => Option::Some(Known::Int(v)),
+        ExprKind::Name(_) => known.get(local_of[peel(e).id]),
+        ExprKind::Unary(op, x) => if op == UnaryOp::Not {
+            match eval(x, known, local_of) {
+                Option::Some(v) => match v {
+                    Known::Bool(b) => Option::Some(Known::Bool(!b)),
+                    Known::Int(_) => Option::None,
+                },
+                Option::None => Option::None,
+            }
+        } else {
+            Option::None
+        },
+        ExprKind::Binary(op, l, r) => {
+            if let Option::Some(a) = eval(l, known, local_of) {
+                if let Option::Some(b) = eval(r, known, local_of) {
+                    return both(op, a, b);
+                }
+                // The right side decides nothing after these.
+                if op == BinaryOp::And && a == Known::Bool(false) ||
+                   op == BinaryOp::Or && a == Known::Bool(true) {
+                    return Option::Some(a);
+                }
+            }
+            Option::None
+        },
+        default => Option::None,
+    };
+}
+
+fn both(BinaryOp op, Known a, Known b) -> Option<Known> {
+    if op == BinaryOp::Eq {
+        return Option::Some(Known::Bool(a == b));
+    }
+    if op == BinaryOp::Ne {
+        return Option::Some(Known::Bool(a != b));
+    }
+    return match a {
+        Known::Bool(x) => match b {
+            Known::Bool(y) => match op {
+                BinaryOp::And => Option::Some(Known::Bool(x && y)),
+                BinaryOp::Or => Option::Some(Known::Bool(x || y)),
+                default => Option::None,
+            },
+            Known::Int(_) => Option::None,
+        },
+        Known::Int(x) => match b {
+            Known::Int(y) => match op {
+                BinaryOp::Lt => Option::Some(Known::Bool(x < y)),
+                BinaryOp::Le => Option::Some(Known::Bool(x <= y)),
+                BinaryOp::Gt => Option::Some(Known::Bool(x > y)),
+                BinaryOp::Ge => Option::Some(Known::Bool(x >= y)),
+                default => Option::None,
+            },
+            Known::Bool(_) => Option::None,
+        },
+    };
+}

@@ -1,0 +1,1372 @@
+// Names and types: which local or function each name is, and the type of
+// each expression.
+//
+// Mistakes are reported with the codes and words of the Rust compiler. What
+// this checker does not know yet is no mistake: the function that has it is
+// refused with the reason (`Checked.refusals`) and the others go on.
+use compiler::constant::Known;
+use compiler::constant::eval;
+use compiler::constant::peel;
+use compiler::types::Ty;
+use compiler::types::Types;
+use compiler::types::same;
+use compiler::types::ty_text;
+use collections::map::HashMap;
+use syntax::ast::Adjust;
+use syntax::ast::Arg;
+use syntax::ast::Binding;
+use syntax::ast::BindingKind;
+use syntax::ast::BinaryOp;
+use syntax::ast::Block;
+use syntax::ast::Condition;
+use syntax::ast::Expr;
+use syntax::ast::ExprKind;
+use syntax::ast::File;
+use syntax::ast::For;
+use syntax::ast::Function;
+use syntax::ast::IfExpr;
+use syntax::ast::ItemKind;
+use syntax::ast::Let;
+use syntax::ast::PatternKind;
+use syntax::ast::Stmt;
+use syntax::ast::StmtKind;
+use syntax::ast::Type;
+use syntax::ast::TypeKind;
+use syntax::ast::UnaryOp;
+use syntax::ast::While;
+use syntax::diagnostic::Diagnostic;
+use syntax::dump::binary;
+
+enum LocalKind {
+    Param,
+    Let,
+    Const,
+    /// Bound by a `for`.
+    Pattern,
+}
+
+class Local {
+    pub name: string,
+    pub ty: Ty,
+    pub kind: LocalKind,
+}
+
+class Signature {
+    pub name: string,
+    pub params: Vec<Ty>,
+    pub returns: Ty,
+    /// Why no call of it can be checked.
+    pub refusal: Option<string>,
+    pub decl: Function,
+}
+
+/// What the compiler does not do with a declaration; none for the ones it
+/// compiles or need no code.
+fn beyond(ItemKind k) -> Option<string> {
+    return match k {
+        ItemKind::Error => Option::None,
+        ItemKind::Function(_) => Option::None,
+        ItemKind::Stmt(_) => Option::None,
+        ItemKind::Class(_) => Option::Some("a class"),
+        ItemKind::Enum(_) => Option::Some("an enum"),
+        ItemKind::Trait(_) => Option::Some("a trait"),
+        ItemKind::Impl(_) => Option::Some("an impl"),
+        ItemKind::TypeAlias(_) => Option::Some("a type alias"),
+        ItemKind::Binding(_) => Option::Some("a const or static"),
+        ItemKind::Use(_) => Option::Some("a use"),
+        ItemKind::Mod(_) => Option::Some("a mod"),
+        ItemKind::ExternBlock(_) => Option::Some("an extern block"),
+        ItemKind::ExternStruct(_) => Option::Some("an extern struct"),
+        ItemKind::Macro(_) => Option::Some("a macro"),
+        ItemKind::Test(_, _) => Option::Some("a test"),
+        ItemKind::Comptime(_) => Option::Some("a comptime block"),
+        ItemKind::ComptimeIf(_) => Option::Some("a comptime if"),
+    };
+}
+
+/// The number written, with its sign.
+fn literal(Expr e) -> Option<int> {
+    return match peel(e).kind {
+        ExprKind::Int(n) => Option::Some(n),
+        ExprKind::Unary(op, x) => if op == UnaryOp::Neg {
+            match literal(x) {
+                Option::Some(n) => Option::Some(-n),
+                Option::None => Option::None,
+            }
+        } else {
+            Option::None
+        },
+        default => Option::None,
+    };
+}
+
+/// What the checker found. The tables are indexed by node id; -1 where a node
+/// names nothing.
+class Checked {
+    pub functions: Vec<Signature>,
+    /// The locals of each function, in the order they are declared.
+    pub locals: Vec<Vec<Local>>,
+    /// Why each function has no body to compile.
+    pub refusals: Vec<Option<string>>,
+    pub types: Vec<Ty>,
+    /// The local a name reads or a pattern binds.
+    pub local_of: Vec<int>,
+    /// The function a call calls.
+    pub callee_of: Vec<int>,
+    /// The kinds of the declarations it did not look into.
+    pub skipped: Vec<string>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// `next_id` is `Parsed.next_id` of the file.
+fn check(File file, int next_id) -> Checked {
+    let c = new Checker(
+        Vec::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        Vec::new(),
+        Vec::new(),
+        Types::empty(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        HashMap::new(),
+        Vec::new(),
+        Option::None,
+        Ty::Unit,
+        0,
+    );
+    let i = 0;
+    while i < next_id {
+        c.node_types.push(Ty::Unknown);
+        c.local_of.push(-1);
+        c.callee_of.push(-1);
+        i += 1;
+    }
+    c.declare(file);
+    let found = c.diagnostics;
+    c.diagnostics = Vec::new();
+    let open: Vec<Vec<int>> = [];
+    let mistakes: Vec<Vec<Diagnostic>> = [];
+    let locals: Vec<Vec<Local>> = [];
+    let refusals: Vec<Option<string>> = [];
+    let f = 0;
+    while f < c.functions.len() {
+        c.function(f);
+        locals.push(c.locals);
+        refusals.push(c.refusal);
+        open.push(c.open);
+        mistakes.push(c.diagnostics);
+        c.diagnostics = Vec::new();
+        f += 1;
+    }
+    // What a function without a declared result returns is known from its
+    // body only.
+    let again = true;
+    while again {
+        again = false;
+        f = 0;
+        while f < c.functions.len() {
+            for g in open[f] {
+                if refusals[f].is_none() && refusals[g].is_some() {
+                    refusals[f] = Option::Some("a call of a function that is refused");
+                    again = true;
+                }
+            }
+            f += 1;
+        }
+    }
+    f = 0;
+    while f < c.functions.len() {
+        // What it met after a refusal may be no mistake.
+        if refusals[f].is_none() {
+            for d in mistakes[f] {
+                found.push(d);
+            }
+        }
+        f += 1;
+    }
+    // A type is known once every function that uses it is checked.
+    f = 0;
+    while f < c.functions.len() {
+        c.functions[f].returns = c.types.resolve(c.functions[f].returns);
+        for mut l in locals[f] {
+            l.ty = c.types.resolve(l.ty);
+            if let Ty::Var(_) = l.ty {
+                refusals[f] = Option::Some("a local of no known type");
+            }
+        }
+        f += 1;
+    }
+    let types: Vec<Ty> = [];
+    for t in c.node_types {
+        types.push(c.types.resolve(t));
+    }
+    return new Checked(
+        c.functions,
+        locals,
+        refusals,
+        types,
+        c.local_of,
+        c.callee_of,
+        c.skipped,
+        found,
+    );
+}
+
+/// Names every module has that are no functions of the file.
+static let PRELUDE: Vec<string> = [
+    "dot",
+    "matmul",
+    "cross",
+    "matrix",
+    "intersect",
+    "diff",
+    "black_box",
+    "fn_key",
+    "Some",
+    "None",
+    "Ok",
+    "Err",
+    "done",
+    "cancel",
+    "self",
+];
+
+fn scalar(string name) -> Option<Ty> {
+    if name == "int" {
+        return Option::Some(Ty::Int);
+    }
+    if name == "float" {
+        return Option::Some(Ty::Float);
+    }
+    if name == "bool" {
+        return Option::Some(Ty::Bool);
+    }
+    if name == "byte" {
+        return Option::Some(Ty::Byte);
+    }
+    return Option::None;
+}
+
+/// Whether the last statement is the value of its block: any but a
+/// declaration or an `e;`.
+fn gives_value(Stmt s) -> bool {
+    return match s.kind {
+        StmtKind::Let(_) => false,
+        StmtKind::Item(_) => false,
+        StmtKind::Defer(_) => false,
+        StmtKind::Expr(e) => s.end == e.end,
+        default => true,
+    };
+}
+
+class Checker {
+    pub functions: Vec<Signature>,
+    pub by_name: HashMap<string, int>,
+    /// Names of declarations that are not functions, and imported names.
+    pub others: HashMap<string, bool>,
+    /// The trait of each trait method of the file.
+    pub methods: HashMap<string, string>,
+    /// What declarations there are that the compiler takes no notice of.
+    pub skipped: Vec<string>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub types: Types,
+    pub node_types: Vec<Ty>,
+    pub local_of: Vec<int>,
+    pub callee_of: Vec<int>,
+    /// The locals of the function being checked.
+    pub locals: Vec<Local>,
+    /// The locals in scope, the innermost last.
+    pub scope: Vec<int>,
+    /// The constants among them that the checker can tell the value of.
+    pub known: HashMap<int, Known>,
+    /// The functions it calls that declare no result.
+    pub open: Vec<int>,
+    pub refusal: Option<string>,
+    pub returns: Ty,
+    pub loops: int,
+}
+
+impl Checker {
+    // ----------------------------------------------------------- declarations
+
+    pub fn declare(File file) {
+        for item in file.items {
+            if let Option::Some(what) = beyond(item.kind) {
+                self.skipped.push(what);
+            }
+            match item.kind {
+                ItemKind::Function(f) => self.signature(f),
+                ItemKind::Class(c) => self.other(c.name.text),
+                ItemKind::Enum(e) => self.other(e.name.text),
+                ItemKind::Trait(t) => {
+                    self.other(t.name.text);
+                    for m in t.members {
+                        if let ItemKind::Function(f) = m.kind {
+                            self.methods.insert(f.name.text, t.name.text);
+                        }
+                    }
+                },
+                ItemKind::Stmt(_) => {
+                    self.report(
+                        "E0800",
+                        "only declarations can appear at the top level",
+                        item.start,
+                        item.end,
+                        Option::Some(
+                            "put it in a function: `fn main() { … }` is where a program starts",
+                        ),
+                    );
+                },
+                ItemKind::TypeAlias(t) => self.other(t.name.text),
+                ItemKind::Binding(b) => self.other(b.name.text),
+                ItemKind::Macro(m) => self.other(m.name.text),
+                ItemKind::ExternStruct(s) => self.other(s.name.text),
+                ItemKind::ExternBlock(b) => {
+                    for f in b.functions {
+                        self.other(f.name.text);
+                    }
+                },
+                ItemKind::Use(u) => {
+                    for n in u.names {
+                        self.other(
+                            match n.rename {
+                                Option::Some(r) => r.text,
+                                Option::None => n.path.leaf().text,
+                            },
+                        );
+                    }
+                    if u.glob {
+                        self.other("*");
+                    }
+                },
+                // Generated or conditional declarations: any name may be one.
+                ItemKind::Comptime(_) => self.other("*"),
+                ItemKind::ComptimeIf(_) => self.other("*"),
+                default => (),
+            }
+            if item.attrs.len() > 0 {
+                if let ItemKind::Function(f) = item.kind {
+                    self.functions[self.functions.len() - 1].refusal = Option::Some("attributes");
+                }
+            }
+        }
+    }
+
+    fn other(string name) {
+        self.others.insert(name, true);
+    }
+
+    fn signature(Function f) {
+        let refusal: Option<string> = Option::None;
+        if f.is_gen {
+            refusal = Option::Some("a generator");
+        }
+        if f.exported {
+            refusal = Option::Some("an exported function");
+        }
+        if f.type_params.len() > 0 || f.constraints.len() > 0 {
+            refusal = Option::Some("a generic function");
+        }
+        if f.contracts.len() > 0 {
+            refusal = Option::Some("contracts");
+        }
+        if f.effects.is_some() {
+            refusal = Option::Some("effects");
+        }
+        let params: Vec<Ty> = [];
+        for p in f.params.params {
+            let ty = match p.ty {
+                Option::Some(t) => self.type_of(t),
+                Option::None => Option::None,
+            };
+            if p.rest || p.borrow || ty.is_none() {
+                refusal = Option::Some("the type of a parameter");
+            }
+            params.push(ty.unwrap_or(Ty::Unknown));
+        }
+        let returns = match f.returns {
+            Option::Some(t) => match self.type_of(t) {
+                Option::Some(ty) => ty,
+                Option::None => {
+                    refusal = Option::Some("the type of the result");
+                    Ty::Unknown
+                },
+            },
+            Option::None => self.types.fresh(),
+        };
+        if let Option::Some(at) = self.by_name.get(f.name.text) {
+            self.functions[at].refusal = Option::Some("an overloaded function");
+            refusal = Option::Some("an overloaded function");
+        }
+        self.by_name.insert(f.name.text, self.functions.len());
+        self.functions.push(new Signature(f.name.text, params, returns, refusal, f));
+    }
+
+    /// None for a type the checker does not know.
+    fn type_of(Type t) -> Option<Ty> {
+        return match t.kind {
+            TypeKind::Group(x) => self.type_of(x),
+            TypeKind::Tuple(items) => if items.len() == 0 {
+                Option::Some(Ty::Unit)
+            } else {
+                Option::None
+            },
+            TypeKind::Named(path, args) => if args.len() > 0 {
+                Option::None
+            } else {
+                scalar(path.text())
+            },
+            default => Option::None,
+        };
+    }
+
+    pub fn function(int at) {
+        let sig = self.functions[at];
+        self.locals = Vec::new();
+        self.scope = Vec::new();
+        self.known = HashMap::new();
+        self.open = Vec::new();
+        self.refusal = sig.refusal;
+        self.returns = sig.returns;
+        self.loops = 0;
+        if sig.refusal.is_some() {
+            return;
+        }
+        let i = 0;
+        for p in sig.decl.params.params {
+            let name = match p.name {
+                Option::Some(n) => n.text,
+                Option::None => "_",
+            };
+            self.bind(p.id, name, sig.params[i], LocalKind::Param);
+            i += 1;
+        }
+        if let Option::Some(body) = sig.decl.body {
+            self.block(body, Ty::Unknown);
+            if !self.leaves(body) {
+                self.falls_off(sig.name, body);
+            }
+        } else {
+            self.refuse("a function without a body");
+        }
+    }
+
+    /// The end of the body can be reached.
+    fn falls_off(string name, Block body) {
+        let ret = self.types.resolve(self.returns);
+        if let Ty::Var(_) = ret {
+            self.types.unify(ret, Ty::Unit);
+            return;
+        }
+        if same(ret, Ty::Unit) || same(ret, Ty::Unknown) {
+            return;
+        }
+        let start = body.end - 1;
+        if body.stmts.len() > 0 {
+            start = body.stmts[0].start;
+        }
+        let want = ty_text(ret);
+        self.report(
+            "E0111",
+            "function `" + name + "` reaches the end without returning a value of type `" + want +
+            "`",
+            start,
+            body.end,
+            Option::None,
+        );
+    }
+
+    /// Whether every way through the block returns, or never ends.
+    fn leaves(Block b) -> bool {
+        for s in b.stmts {
+            let out = match s.kind {
+                StmtKind::Return(_) => true,
+                StmtKind::Block(x) => self.leaves(x),
+                StmtKind::While(w) => self.endless(w.cond) && !breaks(w.body),
+                StmtKind::Expr(e) => self.expr_leaves(e),
+                default => false,
+            };
+            if out {
+                return true;
+            }
+        }
+        return match b.tail {
+            Option::Some(e) => self.expr_leaves(e),
+            Option::None => false,
+        };
+    }
+
+    /// Whether the condition holds each time.
+    fn endless(Condition c) -> bool {
+        return match c {
+            Condition::Test(e) => eval(e, self.known, self.local_of) ==
+                                  Option::Some(Known::Bool(true)),
+            Condition::Let(_, _) => false,
+        };
+    }
+
+    fn expr_leaves(Expr e) -> bool {
+        return match peel(e).kind {
+            ExprKind::If(x) => match x.otherwise {
+                Option::Some(o) => self.leaves(x.then) && self.expr_leaves(o),
+                Option::None => false,
+            },
+            ExprKind::Block(b) => self.leaves(b),
+            default => false,
+        };
+    }
+
+    // --------------------------------------------------------------- mistakes
+
+    /// The function has something the compiler does not know yet.
+    fn refuse(string what) -> Ty {
+        if self.refusal.is_none() {
+            self.refusal = Option::Some(what);
+        }
+        return Ty::Unknown;
+    }
+
+    fn report(string code, string message, int start, int end, Option<string> help) -> Ty {
+        let d = Diagnostic::error(code, message, start, end);
+        d.help = help;
+        self.diagnostics.push(d);
+        return Ty::Unknown;
+    }
+
+    /// Reports a value of type `found` where `want` is expected.
+    fn expect(Ty want, Ty found, int start, int end, string context) -> bool {
+        if self.types.unify(want, found) {
+            return true;
+        }
+        let a = ty_text(self.types.resolve(want));
+        let b = ty_text(self.types.resolve(found));
+        self.report(
+            "E0102",
+            "Type mismatch: expected `" + a + "`, found `" + b + "`",
+            start,
+            end,
+            Option::Some("while checking `" + context + "`"),
+        );
+        return false;
+    }
+
+    // ----------------------------------------------------------------- locals
+
+    fn bind(int node, string name, Ty ty, LocalKind kind) {
+        self.locals.push(new Local(name, ty, kind));
+        self.scope.push(self.locals.len() - 1);
+        self.local_of[node] = self.locals.len() - 1;
+    }
+
+    /// The local `name` is, or -1.
+    fn lookup(string name) -> int {
+        let i = self.scope.len() - 1;
+        while i >= 0 {
+            let l = self.scope[i];
+            if self.locals[l].name == name {
+                return l;
+            }
+            i -= 1;
+        }
+        return -1;
+    }
+
+    fn leave_scope(int depth) {
+        while self.scope.len() > depth {
+            self.scope.pop();
+        }
+    }
+
+    // ------------------------------------------------------------- statements
+
+    /// The type of the block's value, checked against `want`.
+    fn block(Block b, Ty want) -> Ty {
+        let depth = self.scope.len();
+        let ty = Ty::Unit;
+        let i = 0;
+        for s in b.stmts {
+            i += 1;
+            ty = self.stmt(s, i == b.stmts.len() && gives_value(s), want);
+        }
+        if let Option::Some(e) = b.tail {
+            ty = self.effect(e, want);
+        }
+        self.leave_scope(depth);
+        self.node_types[b.id] = ty;
+        return ty;
+    }
+
+    /// With `last`, its type is the block's.
+    fn stmt(Stmt s, bool last, Ty want) -> Ty {
+        return match s.kind {
+            StmtKind::Let(l) => self.let_(l, s),
+            StmtKind::Item(item) => match item.kind {
+                ItemKind::Binding(b) => self.const_(b, s),
+                default => self.refuse("a declaration in a body"),
+            },
+            StmtKind::Return(value) => self.return_(value, s),
+            StmtKind::Break => self.jump(),
+            StmtKind::Continue => self.jump(),
+            StmtKind::For(f) => self.for_(f, s),
+            StmtKind::While(w) => self.while_(w),
+            StmtKind::Block(b) => if last {
+                self.block(b, want)
+            } else {
+                self.block(b, Ty::Unknown);
+                Ty::Unit
+            },
+            StmtKind::Expr(e) => {
+                let ty = self.effect(
+                    e,
+                    if last {
+                        want
+                    } else {
+                        Ty::Unknown
+                    },
+                );
+                if last || same(ty, Ty::Never) {
+                    ty
+                } else {
+                    Ty::Unit
+                }
+            },
+            StmtKind::Error => Ty::Unknown,
+            StmtKind::Defer(_) => self.refuse("defer"),
+            StmtKind::Region(_) => self.refuse("region"),
+            StmtKind::ComptimeIf(_) => self.refuse("comptime"),
+        };
+    }
+
+    /// A statement: an `if` needs no `else`.
+    fn effect(Expr e, Ty want) -> Ty {
+        if let ExprKind::If(x) = e.kind {
+            let ty = self.if_(x, want);
+            self.node_types[e.id] = ty;
+            return ty;
+        }
+        return self.expr(e, want);
+    }
+
+    fn let_(Let l, Stmt s) -> Ty {
+        let want = match l.ty {
+            Option::Some(t) => match self.type_of(t) {
+                Option::Some(ty) => ty,
+                Option::None => self.refuse("the type of a local"),
+            },
+            Option::None => Ty::Unknown,
+        };
+        let ty = match l.init {
+            Option::Some(e) => {
+                let found = self.expr(e, want);
+                if l.ty.is_some() {
+                    self.coerce(want, found, e, s.start, s.end, "let binding");
+                    want
+                } else {
+                    found
+                }
+            },
+            Option::None => if l.ty.is_some() {
+                want
+            } else {
+                self.types.fresh()
+            },
+        };
+        match l.pattern.kind {
+            PatternKind::Bind(name) => self.bind(l.pattern.id, name, ty, LocalKind::Let),
+            PatternKind::Wildcard => self.bind(l.pattern.id, "_", ty, LocalKind::Let),
+            default => {
+                self.refuse("a pattern in a let");
+            },
+        }
+        return Ty::Unit;
+    }
+
+    fn const_(Binding b, Stmt s) -> Ty {
+        let want = match b.ty {
+            Option::Some(t) => match self.type_of(t) {
+                Option::Some(ty) => ty,
+                Option::None => self.refuse("the type of a local"),
+            },
+            Option::None => Ty::Unknown,
+        };
+        if let BindingKind::Const = b.kind {
+            let found = self.expr(b.init, want);
+            if b.ty.is_some() {
+                self.coerce(want, found, b.init, s.start, s.end, "const binding");
+                found = want;
+            }
+            let value = eval(b.init, self.known, self.local_of);
+            self.bind(s.id, b.name.text, found, LocalKind::Const);
+            if let Option::Some(v) = value {
+                self.known.insert(self.local_of[s.id], v);
+            }
+            return Ty::Unit;
+        }
+        return self.refuse("a static in a body");
+    }
+
+    fn return_(Option<Expr> value, Stmt s) -> Ty {
+        if let Option::Some(e) = value {
+            let found = self.expr(e, self.returns);
+            self.coerce(self.returns, found, e, e.start, e.end, "return value");
+        } else {
+            self.expect(self.returns, Ty::Unit, s.start, s.end, "return value");
+        }
+        return Ty::Never;
+    }
+
+    fn jump() -> Ty {
+        if self.loops == 0 {
+            // The Rust compiler reports it after the checker.
+            self.refuse("a break or continue outside a loop");
+        }
+        return Ty::Unit;
+    }
+
+    fn while_(While w) -> Ty {
+        if w.contracts.len() > 0 {
+            self.refuse("contracts");
+        }
+        self.test(w.cond, "while condition");
+        self.loops += 1;
+        self.block(w.body, Ty::Unknown);
+        self.loops -= 1;
+        return if self.endless(w.cond) && !breaks(w.body) {
+            Ty::Never
+        } else {
+            Ty::Unit
+        };
+    }
+
+    fn test(Condition cond, string context) {
+        match cond {
+            Condition::Test(e) => {
+                let found = self.expr(e, Ty::Bool);
+                self.expect(Ty::Bool, found, e.start, e.end, context);
+            },
+            Condition::Let(_, _) => {
+                self.refuse("a let in a condition");
+            },
+        }
+    }
+
+    fn for_(For f, Stmt s) -> Ty {
+        if f.contracts.len() > 0 {
+            self.refuse("contracts");
+        }
+        if f.borrow {
+            return self.refuse("a for that borrows");
+        }
+        let item = match peel(f.iter).kind {
+            ExprKind::Range(lo, hi, inclusive) => self.range(f.iter, lo, hi, inclusive),
+            default => self.refuse("a for over a value"),
+        };
+        let depth = self.scope.len();
+        match f.pattern.kind {
+            PatternKind::Bind(name) => self.bind(f.pattern.id, name, item, LocalKind::Pattern),
+            PatternKind::Wildcard => self.bind(f.pattern.id, "_", item, LocalKind::Pattern),
+            default => {
+                self.refuse("a pattern in a for");
+            },
+        }
+        self.loops += 1;
+        self.block(f.body, Ty::Unknown);
+        self.loops -= 1;
+        self.leave_scope(depth);
+        return Ty::Unit;
+    }
+
+    /// The type of the elements of `lo..hi`.
+    fn range(Expr whole, Expr lo, Expr hi, bool inclusive) -> Ty {
+        let a = self.expr(lo, Ty::Unknown);
+        let b = self.expr(hi, Ty::Unknown);
+        self.expect(a, b, whole.start, whole.end, "range bounds");
+        let item = self.types.resolve(a);
+        if !same(item, Ty::Int) {
+            return self.refuse("a range of another type than int");
+        }
+        let ty = if inclusive {
+            Ty::RangeInclusive(item)
+        } else {
+            Ty::Range(item)
+        };
+        self.node_types[whole.id] = ty;
+        self.node_types[peel(whole).id] = ty;
+        return item;
+    }
+
+    // ------------------------------------------------------------ expressions
+
+    /// The type of `e`. `want` is the type its place has, `Unknown` for any:
+    /// it makes a literal a `byte`, and is not checked here.
+    fn expr(Expr e, Ty want) -> Ty {
+        let ty = match e.kind {
+            ExprKind::Int(n) => self.int(e, n, want),
+            ExprKind::Float(_) => Ty::Float,
+            ExprKind::Byte(_) => Ty::Byte,
+            ExprKind::Bool(_) => Ty::Bool,
+            ExprKind::Name(name) => self.name(e, name),
+            ExprKind::Group(x) => self.expr(x, want),
+            ExprKind::Unary(op, x) => self.unary(e, op, x, want),
+            ExprKind::Binary(op, l, r) => self.binary(e, op, l, r, want),
+            ExprKind::Assign(target, op, value) => self.assign(e, target, op, value),
+            ExprKind::Adjust(a) => self.adjust(e, a),
+            ExprKind::Call(f, args) => self.call(e, f, args),
+            ExprKind::Cast(x, t) => self.cast(e, x, t),
+            ExprKind::If(x) => if x.otherwise.is_none() {
+                // One that is no value is a statement.
+                self.report(
+                    "E0137",
+                    "`if` used as a value has no `else`",
+                    e.start,
+                    e.end,
+                    Option::Some(
+                        "add an `else { … }` branch that gives the value when the condition is false",
+                    ),
+                )
+            } else {
+                self.if_(x, want)
+            },
+            ExprKind::Block(b) => self.block(b, want),
+            ExprKind::Tuple(items) => if items.len() == 0 {
+                Ty::Unit
+            } else {
+                self.refuse("a tuple")
+            },
+            ExprKind::Error => Ty::Unknown,
+            ExprKind::Str(_) => self.refuse("a string"),
+            ExprKind::Match(_, _) => self.refuse("match"),
+            ExprKind::Lambda(_) => self.refuse("a lambda"),
+            ExprKind::Path(_) => self.refuse("a path"),
+            ExprKind::Field(_, _) => self.refuse("a field or method"),
+            ExprKind::Index(_, _) => self.refuse("an index"),
+            ExprKind::New(_, _) => self.refuse("new"),
+            ExprKind::Array(_) => self.refuse("an array"),
+            ExprKind::Try(_) => self.refuse("`?`"),
+            ExprKind::Range(_, _, _) => self.refuse("a range as a value"),
+            ExprKind::Panic(_) => self.refuse("panic"),
+            ExprKind::Raise(_) => self.refuse("raise"),
+            ExprKind::MacroCall(_, _) => self.refuse("a macro"),
+            default => self.refuse("another expression"),
+        };
+        self.node_types[e.id] = ty;
+        return ty;
+    }
+
+    fn int(Expr e, int n, Ty want) -> Ty {
+        if same(self.types.resolve(want), Ty::Byte) {
+            return self.byte_literal(e, n);
+        }
+        return Ty::Int;
+    }
+
+    fn byte_literal(Expr e, int n) -> Ty {
+        if n >= 0 && n <= 255 {
+            return Ty::Byte;
+        }
+        return self.report(
+            "E0102",
+            "byte literal out of range: `" + n.show() + "` is not in 0..=255",
+            e.start,
+            e.end,
+            Option::Some("a `byte` must be an integer between 0 and 255"),
+        );
+    }
+
+    /// `e` of type `found` where a value of type `want` goes: an integer
+    /// literal there is a `byte`.
+    fn coerce(Ty want, Ty found, Expr e, int start, int end, string context) {
+        if same(self.types.resolve(want), Ty::Byte) {
+            if same(self.types.resolve(found), Ty::Int) {
+                if same(self.retype(e, found), Ty::Byte) {
+                    return;
+                }
+            }
+        }
+        self.expect(want, found, start, end, context);
+    }
+
+    /// An `int` operand beside a `byte`: a literal is a `byte` too.
+    fn retype(Expr e, Ty found) -> Ty {
+        return match e.kind {
+            ExprKind::Int(n) => {
+                let ty = self.byte_literal(e, n);
+                self.node_types[e.id] = ty;
+                ty
+            },
+            ExprKind::Group(x) => {
+                let ty = self.retype(x, found);
+                self.node_types[e.id] = ty;
+                ty
+            },
+            ExprKind::Unary(_, _) => self.refuse("a negative literal beside a byte"),
+            default => found,
+        };
+    }
+
+    fn name(Expr e, string name) -> Ty {
+        let l = self.lookup(name);
+        if l >= 0 {
+            self.local_of[e.id] = l;
+            return self.locals[l].ty;
+        }
+        if self.by_name.contains(name) {
+            return self.refuse("a function as a value");
+        }
+        if self.foreign(name) {
+            return self.refuse("a name from elsewhere");
+        }
+        return self.report(
+            "E0100",
+            "Cannot find value `" + name + "` in this scope",
+            e.start,
+            e.end,
+            Option::None,
+        );
+    }
+
+    /// Whether `name` may be declared where this checker does not look.
+    fn foreign(string name) -> bool {
+        if self.others.contains(name) || self.others.contains("*") {
+            return true;
+        }
+        for x in PRELUDE {
+            if x == name {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn unary(Expr e, UnaryOp op, Expr x, Ty want) -> Ty {
+        return match op {
+            UnaryOp::Neg => {
+                let ty = self.types.resolve(self.expr(x, want));
+                match ty {
+                    Ty::Int => ty,
+                    Ty::Float => ty,
+                    Ty::Byte => match peel(x).kind {
+                        ExprKind::Int(_) => self.refuse("a negative literal beside a byte"),
+                        default => ty,
+                    },
+                    Ty::Unknown => ty,
+                    Ty::Var(_) => self.refuse("an operand of no known type"),
+                    default => self.report(
+                        "E0102",
+                        "cannot apply unary `-` to a value of type `" + ty_text(ty) + "`",
+                        e.start,
+                        e.end,
+                        Option::Some("unary `-` takes `int`, `float` or `byte`"),
+                    ),
+                }
+            },
+            UnaryOp::BitNot => {
+                let ty = self.expr(x, Ty::Unknown);
+                self.expect(ty, Ty::Int, x.start, x.end, "operand of `~`");
+                Ty::Int
+            },
+            UnaryOp::Not => {
+                let ty = self.types.resolve(self.expr(x, Ty::Unknown));
+                if same(ty, Ty::Float) {
+                    self.report(
+                        "E0119",
+                        "Logical NOT requires a `bool` or `int` operand",
+                        x.start,
+                        x.end,
+                        Option::Some("found `float`; use `~` for bitwise negation on integers"),
+                    );
+                } else if !same(ty, Ty::Int) {
+                    self.expect(ty, Ty::Bool, x.start, x.end, "operand of `!`");
+                }
+                Ty::Bool
+            },
+            default => self.refuse("another operator"),
+        };
+    }
+
+    fn binary(Expr e, BinaryOp op, Expr l, Expr r, Ty want) -> Ty {
+        return match op {
+            BinaryOp::And => self.logic(l, r),
+            BinaryOp::Or => self.logic(l, r),
+            BinaryOp::Coalesce => self.refuse("`??`"),
+            BinaryOp::Lt => self.compare(e, op, l, r),
+            BinaryOp::Le => self.compare(e, op, l, r),
+            BinaryOp::Gt => self.compare(e, op, l, r),
+            BinaryOp::Ge => self.compare(e, op, l, r),
+            BinaryOp::Eq => self.compare(e, op, l, r),
+            BinaryOp::Ne => self.compare(e, op, l, r),
+            default => {
+                let a = self.expr(l, want);
+                // The count of a shift is an `int` whatever is shifted.
+                let b = self.expr(
+                    r,
+                    if is_shift(op) {
+                        Ty::Unknown
+                    } else {
+                        want
+                    },
+                );
+                self.arith(op, l, a, r, b, e.start, e.end, "`" + binary(op) + "`")
+            },
+        };
+    }
+
+    fn logic(Expr l, Expr r) -> Ty {
+        let a = self.expr(l, Ty::Unknown);
+        self.expect(Ty::Bool, a, l.start, l.end, "left of logical");
+        let b = self.expr(r, Ty::Unknown);
+        self.expect(Ty::Bool, b, r.start, r.end, "right of logical");
+        return Ty::Bool;
+    }
+
+    fn compare(Expr e, BinaryOp op, Expr l, Expr r) -> Ty {
+        let a = self.expr(l, Ty::Unknown);
+        let b = self.expr(r, Ty::Unknown);
+        let pair = self.byte_operands(l, a, r, b);
+        if !self.expect(pair[0], pair[1], e.start, e.end, "comparison operands") {
+            return Ty::Bool;
+        }
+        let ty = self.types.resolve(pair[0]);
+        if let Ty::Var(_) = ty {
+            self.refuse("an operand of no known type");
+        }
+        if same(ty, Ty::Unit) {
+            self.refuse("a comparison of ()");
+        }
+        if same(ty, Ty::Bool) && op != BinaryOp::Eq && op != BinaryOp::Ne {
+            let sign = binary(op);
+            self.report(
+                "E0102",
+                "cannot compare operands of type `bool` with `" + sign + "`",
+                e.start,
+                e.end,
+                Option::Some("`" + sign + "` takes `int` / `float` / `byte` / `string` operands"),
+            );
+        }
+        return Ty::Bool;
+    }
+
+    /// The operands' types, an integer literal beside a `byte` made one.
+    fn byte_operands(Expr l, Ty a, Expr r, Ty b) -> (Ty, Ty) {
+        let x = self.types.resolve(a);
+        let y = self.types.resolve(b);
+        if same(x, Ty::Byte) && same(y, Ty::Int) {
+            return (x, self.retype(r, y));
+        }
+        if same(y, Ty::Byte) && same(x, Ty::Int) {
+            return (self.retype(l, x), y);
+        }
+        return (a, b);
+    }
+
+    fn arith(BinaryOp op, Expr l, Ty a, Expr r, Ty b, int start, int end, string sign) -> Ty {
+        let ty = a;
+        if is_shift(op) {
+            self.expect(Ty::Int, b, start, end, "shift count of " + sign);
+            if let Option::Some(n) = literal(r) {
+                if n < 0 || n > 63 {
+                    self.report(
+                        "E0131",
+                        "shift count " + n.show() + " is out of range",
+                        start,
+                        end,
+                        Option::Some("a shift count must be in 0..=63"),
+                    );
+                }
+            }
+        } else {
+            let pair = self.byte_operands(l, a, r, b);
+            if !self.expect(pair[0], pair[1], start, end, "operands of " + sign) {
+                return Ty::Unknown;
+            }
+            ty = pair[0];
+        }
+        ty = self.types.resolve(ty);
+        if same(ty, Ty::Byte) && op == BinaryOp::Pow {
+            return self.refuse("a power of a byte");
+        }
+        return match ty {
+            Ty::Int => ty,
+            Ty::Byte => ty,
+            Ty::Unknown => ty,
+            Ty::Var(_) => self.refuse("an operand of no known type"),
+            Ty::Float => if is_bitwise(op) {
+                self.cannot_apply(sign, ty, start, end)
+            } else {
+                ty
+            },
+            default => self.cannot_apply(sign, ty, start, end),
+        };
+    }
+
+    fn cannot_apply(string sign, Ty ty, int start, int end) -> Ty {
+        return self.report(
+            "E0102",
+            "cannot apply " + sign + " to operands of type `" + ty_text(ty) + "`",
+            start,
+            end,
+            Option::None,
+        );
+    }
+
+    fn assign(Expr e, Expr target, Option<BinaryOp> op, Expr value) -> Ty {
+        let place = self.place(target);
+        if let Option::Some(o) = op {
+            let found = self.expr(
+                value,
+                if is_shift(o) {
+                    Ty::Unknown
+                } else {
+                    place
+                },
+            );
+            let ty = self.arith(
+                o,
+                target,
+                place,
+                value,
+                found,
+                e.start,
+                e.end,
+                "`" + binary(o) + "=`",
+            );
+            return place;
+        }
+        let found = self.expr(value, place);
+        self.coerce(place, found, value, e.start, e.end, "assignment");
+        return place;
+    }
+
+    /// The type of what is assigned to.
+    fn place(Expr target) -> Ty {
+        let x = peel(target);
+        if let ExprKind::Name(name) = x.kind {
+            let l = self.lookup(name);
+            if l < 0 {
+                if self.foreign(name) {
+                    return self.refuse("a name from elsewhere");
+                }
+                return self.report(
+                    "E0106",
+                    "Cannot assign to undeclared variable `" + name + "`",
+                    x.start,
+                    x.end,
+                    Option::Some("try declaring it first with `let " + name + ";`"),
+                );
+            }
+            if self.locals[l].kind == LocalKind::Const {
+                return self.report(
+                    "E0107",
+                    "Cannot assign to constant `" + name + "`",
+                    x.start,
+                    x.end,
+                    Option::Some("constants are immutable after their initializer"),
+                );
+            }
+            self.local_of[x.id] = l;
+            let ty = self.locals[l].ty;
+            self.node_types[x.id] = ty;
+            return ty;
+        }
+        return self.refuse("an assignment to a field or element");
+    }
+
+    fn adjust(Expr e, Adjust a) -> Ty {
+        let ty = self.types.resolve(self.place(a.target));
+        return match ty {
+            Ty::Int => ty,
+            Ty::Float => ty,
+            Ty::Unknown => ty,
+            default => self.refuse("`++` or `--` of another type"),
+        };
+    }
+
+    fn call(Expr e, Expr callee, Vec<Arg> args) -> Ty {
+        let name = match peel(callee).kind {
+            ExprKind::Name(n) => n,
+            default => {
+                return self.refuse("a call of a method or value");
+            },
+        };
+        if self.lookup(name) >= 0 {
+            return self.refuse("a call of a method or value");
+        }
+        let at = match self.by_name.get(name) {
+            Option::Some(i) => i,
+            Option::None => {
+                if self.foreign(name) {
+                    return self.refuse("a name from elsewhere");
+                }
+                if let Option::Some(t) = self.methods.get(name) {
+                    return self.report(
+                        "E0153",
+                        "`" + name + "` is a method of trait `" + t + "`, not a function",
+                        e.start,
+                        e.end,
+                        Option::Some(
+                            "call it as a method: `a." + name + "()`, or name the trait: `" + t +
+                            "::" + name + "(a)`",
+                        ),
+                    );
+                }
+                return self.report(
+                    "E0101",
+                    "Cannot find function `" + name + "`",
+                    e.start,
+                    e.end,
+                    Option::None,
+                );
+            },
+        };
+        let sig = self.functions[at];
+        if sig.refusal.is_some() {
+            return self.refuse("a call of a function that is refused");
+        }
+        let i = 0;
+        for a in args {
+            if a.name.is_some() || a.spread {
+                return self.refuse("a named argument");
+            }
+            if i >= sig.params.len() {
+                return self.report(
+                    "E0119",
+                    "Function `" + name + "` was called with too many arguments (it accepts " +
+                    sig.params.len().show() + ", but argument #" + (i + 1).show() + " was given)",
+                    e.start,
+                    e.end,
+                    Option::Some("check the function signature or the number of arguments"),
+                );
+            }
+            let found = self.expr(a.value, sig.params[i]);
+            self.coerce(
+                sig.params[i],
+                found,
+                a.value,
+                a.value.start,
+                a.value.end,
+                "function argument",
+            );
+            i += 1;
+        }
+        if i < sig.params.len() {
+            return self.refuse("a partial application");
+        }
+        if sig.decl.returns.is_none() {
+            self.open.push(at);
+        }
+        self.callee_of[e.id] = at;
+        return sig.returns;
+    }
+
+    fn cast(Expr e, Expr x, Type t) -> Ty {
+        let to = match self.type_of(t) {
+            Option::Some(ty) => ty,
+            Option::None => {
+                return self.refuse("a cast to another type");
+            },
+        };
+        let from = self.types.resolve(self.expr(x, Ty::Unknown));
+        let known = match from {
+            Ty::Int => !same(to, Ty::Unit),
+            Ty::Unknown => true,
+            Ty::Float => same(to, Ty::Int) || same(to, from),
+            Ty::Bool => same(to, Ty::Int) || same(to, from),
+            Ty::Byte => same(to, Ty::Int) || same(to, from),
+            default => false,
+        };
+        if !known {
+            return self.refuse("a cast between these types");
+        }
+        if same(to, Ty::Byte) && same(from, Ty::Int) {
+            if let Option::Some(n) = literal(x) {
+                if n < 0 || n > 255 {
+                    return self.report(
+                        "E0102",
+                        "byte literal out of range: `" + n.show() + "` is not in 0..=255",
+                        e.start,
+                        e.end,
+                        Option::Some(
+                            "literal `int as byte` must be in 0..=255; non-literal ints wrap at runtime",
+                        ),
+                    );
+                }
+            }
+        }
+        return to;
+    }
+
+    fn if_(IfExpr x, Ty want) -> Ty {
+        self.test(x.cond, "if condition");
+        let a = self.block(x.then, want);
+        let other = match x.otherwise {
+            Option::Some(o) => o,
+            Option::None => {
+                return if same(a, Ty::Never) {
+                    a
+                } else {
+                    Ty::Unit
+                };
+            },
+        };
+        let b = self.effect(other, want);
+        if same(a, Ty::Never) {
+            return b;
+        }
+        if same(b, Ty::Never) {
+            return a;
+        }
+        self.expect(a, b, other.start, other.end, "if branch");
+        return a;
+    }
+}
+
+fn is_shift(BinaryOp op) -> bool {
+    return op == BinaryOp::Shl || op == BinaryOp::Shr;
+}
+
+fn is_bitwise(BinaryOp op) -> bool {
+    return is_shift(op) ||
+           op == BinaryOp::BitAnd ||
+           op == BinaryOp::BitOr ||
+           op == BinaryOp::BitXor;
+}
+
+/// Whether the body of a loop has a `break` of that loop.
+fn breaks(Block b) -> bool {
+    for s in b.stmts {
+        let found = match s.kind {
+            StmtKind::Break => true,
+            StmtKind::Block(x) => breaks(x),
+            StmtKind::Expr(e) => expr_breaks(e),
+            default => false,
+        };
+        if found {
+            return true;
+        }
+    }
+    return match b.tail {
+        Option::Some(e) => expr_breaks(e),
+        Option::None => false,
+    };
+}
+
+fn expr_breaks(Expr e) -> bool {
+    return match peel(e).kind {
+        ExprKind::Block(b) => breaks(b),
+        ExprKind::If(x) => {
+            if breaks(x.then) {
+                return true;
+            }
+            match x.otherwise {
+                Option::Some(o) => expr_breaks(o),
+                Option::None => false,
+            }
+        },
+        default => false,
+    };
+}
