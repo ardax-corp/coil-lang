@@ -2,6 +2,7 @@
 use collections::map::HashMap;
 use compiler::builtin::PRELUDE_TRAITS;
 use compiler::builtin::declarations;
+use compiler::builtin::home;
 use compiler::derive::Derived;
 use compiler::derive::derived;
 use syntax::ast::Expr;
@@ -130,6 +131,9 @@ fn load(string source, string -> Option<string> find) -> Program {
                     let at = l.module(path, find);
                     if at < 0 {
                         path.pop();
+                        if path.len() == 1 {
+                            path = [home(path[0], item_name)];
+                        }
                         // The compiler's own module `simd` comes before `simd.coil`.
                         if !own || path.len() != 1 || declarations(path[0]).is_some() {
                             at = l.module(path, find);
@@ -153,6 +157,10 @@ fn load(string source, string -> Option<string> find) -> Program {
             }
         }
         i += 1;
+        if i == l.modules.len() && l.known.get("io").unwrap_or(-1) >= 0 {
+            // The methods of a `Stream`.
+            l.module(["stream_io"], find);
+        }
     }
     // `string::format` is known without a `use`.
     l.module(["string"], find);

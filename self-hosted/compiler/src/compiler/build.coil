@@ -928,7 +928,36 @@ impl Builder {
             let arms: Vec<Arm> = [new Arm(pat, then), new Arm(Pat::Any, rest)];
             return self.matched(cond, arms, whole, e.start, e.end);
         }
+        if whole == Ty::Unit {
+            self.unused(then);
+            self.unused(other.unwrap_or(then));
+        }
         return self.add(whole, e.start, e.end, Kind::If(cond, then, other));
+    }
+
+    /// Makes the `match` that block `at` ends in a statement: nothing reads
+    /// its value.
+    fn unused(int at) {
+        let n = self.body.exprs[at];
+        if let Kind::Block(stmts, tail) = n.kind {
+            let last = tail.unwrap_or(-1);
+            if last < 0 || n.ty == Ty::Unit || n.ty == Ty::Never {
+                return;
+            }
+            if let Kind::Match(_, _) = self.body.exprs[last].kind {
+                let all: Vec<int> = [];
+                for s in stmts {
+                    all.push(s);
+                }
+                all.push(last);
+                self.body.exprs[at] = new Node(
+                    n.ty,
+                    n.start,
+                    n.end,
+                    Kind::Block(all, Option::None),
+                );
+            }
+        }
     }
 
     // ------------------------------------------------------------------ enums

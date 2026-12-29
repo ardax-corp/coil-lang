@@ -505,3 +505,8 @@ test("the functions of an impl of a trait") {
         "E0119 Overlapping instance `Shape<A>` conflicts with existing `Shape<A>`",
     );
 }
+
+test("a main with parameters") {
+    assert!(errors("fn main(int x) { }") == "E0119 `main` takes no parameters");
+    assert!(errors("class A { } impl A { fn main(int x) { } } fn main() { }") == "");
+}

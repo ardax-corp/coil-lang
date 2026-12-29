@@ -42,6 +42,58 @@ fn wait_handle(int handle, int timeout_ms) -> Result<(), IoError> {}
 fn result_unit_probe(int n) -> Result<(), IoError> {}
 ";
 
+/// The traits of what can be read, written and closed, and those of a `Stream`.
+const STREAM_IO: string = "use io::{Stream, IoError, read as stream_read, write as stream_write, write_from as stream_write_from, close as stream_close, wait_readable as stream_wait_readable, wait_writable as stream_wait_writable};
+trait Read<S> {
+    fn read(S s, Vec<byte> buf) -> Result<Option<int>, IoError> {}
+    fn wait_readable(S s) -> Result<unit, IoError> {}
+}
+trait Write<S> {
+    fn write(S s, Vec<byte> buf) -> Result<int, IoError> {}
+    fn wait_writable(S s) -> Result<unit, IoError> {}
+    fn write_from(S s, Vec<byte> buf, int offset) -> Result<int, IoError> {
+        if offset == 0 {
+            return s.write(buf);
+        }
+        let rest: Vec<byte> = [];
+        for i in offset..buf.len() {
+            rest.push(buf[i]);
+        }
+        return s.write(rest);
+    }
+    fn flush(S s) -> Result<unit, IoError> {
+        return Ok(());
+    }
+}
+trait Close<S> {
+    fn close(S s) -> Result<unit, IoError> {}
+}
+impl Read for Stream {
+    fn read(Stream s, Vec<byte> buf) -> Result<Option<int>, IoError> {
+        return stream_read(s, buf);
+    }
+    fn wait_readable(Stream s) -> Result<unit, IoError> {
+        return stream_wait_readable(s);
+    }
+}
+impl Write for Stream {
+    fn write(Stream s, Vec<byte> buf) -> Result<int, IoError> {
+        return stream_write(s, buf);
+    }
+    fn wait_writable(Stream s) -> Result<unit, IoError> {
+        return stream_wait_writable(s);
+    }
+    fn write_from(Stream s, Vec<byte> buf, int offset) -> Result<int, IoError> {
+        return stream_write_from(s, buf, offset);
+    }
+}
+impl Close for Stream {
+    fn close(Stream s) -> Result<unit, IoError> {
+        return stream_close(s);
+    }
+}
+";
+
 const FS: string = "use io::IoError;
 fn copy(string from, string to) -> Result<(), IoError> {}
 fn create_dir(string path) -> Result<(), IoError> {}
@@ -304,6 +356,7 @@ class Own {
 static let MODULES: Vec<Own> = [
     new Own("string", "", STRING),
     new Own("io", "", IO),
+    new Own("stream_io", "", STREAM_IO),
     new Own("io::fs", "fs_", FS),
     new Own("io::tty", "tty_", TTY),
     new Own("io::net::tcp", "tcp_", TCP),
@@ -329,6 +382,15 @@ static let RENAMED: Vec<(string, string)> = [
     ("capture_begin", "io_capture_begin"),
     ("capture_end", "io_capture_end"),
 ];
+
+/// The module that has `item` where the program says `module::item`.
+fn home(string module, string item) -> string {
+    return if module == "io" && (item == "Read" || item == "Write" || item == "Close") {
+        "stream_io"
+    } else {
+        module
+    };
+}
 
 /// The declarations of the module `path`.
 fn declarations(string path) -> Option<string> {

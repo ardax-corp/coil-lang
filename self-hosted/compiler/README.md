@@ -53,8 +53,9 @@ compiler refuses.
 `compiler::builtin` holds the functions of `string`, `string::formatting`, `io`,
 `io::fs`, `io::tty`, `io::net::tcp`, `io::net::udp`, `clock`, `entropy`, `env`, `gc` and what the
 prelude has of numbers and hashes, but for those that are generic. Each has a number in
-`mir::host`, and calling it is one instruction. A `Stream` is a number that
-has no methods. `string::format` is taken apart here, as in the Rust
+`mir::host`, and calling it is one instruction. A `Stream` is a number;
+its methods are those of `io::Read`, `io::Write` and `io::Close`, which are Coil source here
+(`stream_io`). `string::format` is taken apart here, as in the Rust
 compiler: each piece is added to one buffer. `%v` takes any value that has a text: where the
 type is not a number, a bool or a string it is a call of `Show`.
 The modules `thread` and `prelude::task` are left out with the functions that use them.

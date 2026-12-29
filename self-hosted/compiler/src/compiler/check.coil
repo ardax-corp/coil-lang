@@ -755,7 +755,7 @@ fn scalar(string name) -> Option<Ty> {
     if name == "byte" {
         return Option::Some(Ty::Byte);
     }
-    if name == "unit" {
+    if name == "unit" || name == "void" {
         return Option::Some(Ty::Unit);
     }
     return Option::None;
@@ -1105,6 +1105,7 @@ impl Checker {
             self.all_names[i] = self.names;
             i += 1;
         }
+        self.know_types(modules, own);
         i = 0;
         for m in modules {
             self.enter(i);
@@ -1206,6 +1207,27 @@ impl Checker {
             i += 1;
         }
         return found;
+    }
+
+    /// Makes the types of the compiler's modules known in all, like `IoError`.
+    fn know_types(Vec<Module> modules, Vec<Names> own) {
+        for i in 0..modules.len() {
+            if !modules[i].native {
+                continue;
+            }
+            for mut names in self.all_names {
+                for name in own[i].enums.keys() {
+                    if !declares(names, name) {
+                        names.enums.insert(name, own[i].enums.get(name).unwrap_or(-1));
+                    }
+                }
+                for name in own[i].classes.keys() {
+                    if !declares(names, name) {
+                        names.classes.insert(name, own[i].classes.get(name).unwrap_or(-1));
+                    }
+                }
+            }
+        }
     }
 
     /// Reports the functions of instances with another type than the trait says.
@@ -2829,6 +2851,17 @@ impl Checker {
             },
             Option::None => self.types.fresh(),
         };
+        if f.name.text == "main" && f.params.params.len() > 0 && self.functions[at].name == "main" {
+            self.report(
+                "E0119",
+                "`main` takes no parameters",
+                f.params.params[0].start,
+                f.params.params[f.params.params.len() - 1].end,
+                Option::Some(
+                    "write `fn main()`; read program arguments with `env::args()` (`use env::args;`)",
+                ),
+            );
+        }
         if let Ty::Result(_, _) = returns {
             if f.name.text == "main" {
                 refusal = Option::Some("a main that can fail");

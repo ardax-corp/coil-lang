@@ -818,6 +818,7 @@ fn constant(Const c) -> int {
     return match c {
         Const::I64(n) => n,
         Const::Bool(x) => x as int,
+        Const::F64(bits) => bits,
         default => panic "a constant the test does not know",
     };
 }
@@ -2082,4 +2083,51 @@ fn f(int n) -> int {
     return head(i) + a * b * 10 + head(t).len() * 100 + or(t, \"x\", true).len() * 1000 + or(i, 5, false) * 10000;
 }";
     assert!(run(source, "f", [2]) == 21342);
+}
+
+test("negative constants") {
+    let source = "
+const QUARTER = -0.25;
+const ZERO = -0.0;
+const BACK = -(-3.5);
+fn bits(int n) -> int { return if n == 0 { QUARTER.hash() } else if n == 1 { ZERO.hash() } else { BACK.hash() }; }";
+    assert!(run(source, "bits", [0]) == (0xbfd << 52));
+    assert!(run(source, "bits", [1]) == 1 << 63);
+    assert!(run(source, "bits", [2]) == 0x400c << 48);
+}
+
+test("what can be written to") {
+    let source = "
+use io::{Write, IoError};
+class Sink { pub all: Vec<byte>, pub calls: int, }
+impl Write for Sink {
+    pub fn write(Sink s, Vec<byte> buf) -> Result<int, IoError> {
+        s.calls += 1;
+        if buf.len() == 0 { raise IoError::InvalidInput; }
+        s.all.push(buf[0]);
+        return 1;
+    }
+    pub fn wait_writable(Sink s) -> Result<unit, IoError> { return Ok(()); }
+}
+trait Tag<T> { fn tag(T x) -> int {} }
+impl Tag for void { pub fn tag(() u) -> int { return 3; } }
+fn all<W: Write>(W w, Vec<byte> b) -> int {
+    let n = 0;
+    while n < b.len() {
+        match w.write_from(b, n) {
+            Ok(k) => { n += k; },
+            Err(_) => { return -1; },
+        }
+    }
+    return if w.flush().is_ok() { n } else { -2 };
+}
+fn f(int n) -> int {
+    let s = new Sink([], 0);
+    let b: Vec<byte> = [7, 8, 9];
+    let sent = all(s, b);
+    let none: Vec<byte> = [];
+    let bad = s.write(none).is_ok();
+    return sent * 1000 + s.all.len() * 100 + s.calls * 10 + (s.all[2] as int) + if bad { 1 } else { 0 } + n.show().len() + ().tag();
+}";
+    assert!(run(source, "f", [5]) == 3353);
 }
