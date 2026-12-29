@@ -1,0 +1,874 @@
+// The instructions of MIR: typed SSA over one-word values.
+//
+// A value (`v3`), a block (`bb1`), a local and a function's entry label are
+// dense `int`s, counted from 0 in each function (labels: in each program).
+// Cases and fields have the names of `compiler/src/mir/inst.rs`, which says
+// more about each.
+
+/// The type of a value. The numbers are the ones of the binary form.
+enum Ty {
+    I64 = 0,
+    F64 = 1,
+    Bool = 2,
+    /// A pointer to an object.
+    HeapRef = 3,
+    /// An `Option` of an object in one word: 0 for `None`.
+    NicheOpt = 4,
+    /// A `Result` of two objects in one word: the low bit marks an `Err`.
+    NicheRes = 5,
+    /// No value reaches it.
+    Bottom = 6,
+    /// Any word.
+    Value = 7,
+    /// An `I64` that may hold an object, which reference counting tests.
+    MaybeObj = 8,
+}
+
+fn ty_text(Ty t) -> string {
+    return match t {
+        Ty::I64 => "i64",
+        Ty::F64 => "f64",
+        Ty::Bool => "bool",
+        Ty::HeapRef => "heapref",
+        Ty::NicheOpt => "niche_opt",
+        Ty::NicheRes => "niche_res",
+        Ty::Bottom => "bottom",
+        Ty::Value => "value",
+        Ty::MaybeObj => "maybe_obj",
+    };
+}
+
+fn is_int(Ty t) -> bool {
+    return t == Ty::I64 || t == Ty::MaybeObj;
+}
+
+/// A pointer, or a pointer packed with a case.
+fn is_heap_word(Ty t) -> bool {
+    return t == Ty::HeapRef || t == Ty::NicheOpt || t == Ty::NicheRes;
+}
+
+fn is_numeric(Ty t) -> bool {
+    return t == Ty::I64 || t == Ty::MaybeObj || t == Ty::F64 || t == Ty::Bool;
+}
+
+/// The type of one known word: not `Bottom`, not `Value`.
+fn is_specialized(Ty t) -> bool {
+    return t != Ty::Bottom && t != Ty::Value;
+}
+
+/// The type operands are compared by: a `MaybeObj` is an `I64`.
+fn word_class(Ty t) -> Ty {
+    if t == Ty::MaybeObj {
+        return Ty::I64;
+    }
+    return t;
+}
+
+/// Whether a value of this type can stand where `other` is expected.
+fn fits(Ty t, Ty other) -> bool {
+    if t == other || t == Ty::Bottom || other == Ty::Value {
+        return true;
+    }
+    if other == Ty::MaybeObj {
+        return t == Ty::I64;
+    }
+    return t == Ty::HeapRef && (other == Ty::NicheOpt || other == Ty::NicheRes);
+}
+
+enum BinOp {
+    Add = 0,
+    Sub = 1,
+    Mul = 2,
+    Div = 3,
+    Rem = 4,
+    BitAnd = 5,
+    BitOr = 6,
+    Xor = 7,
+    Shl = 8,
+    Shr = 9,
+    Pow = 10,
+}
+
+/// The name of the operator, on floats or on integers.
+fn bin_text(BinOp op, bool float) -> string {
+    let name = match op {
+        BinOp::Add => "add",
+        BinOp::Sub => "sub",
+        BinOp::Mul => "mul",
+        BinOp::Div => "div",
+        BinOp::Rem => "rem",
+        BinOp::Pow => "pow",
+        BinOp::BitAnd => "iand",
+        BinOp::BitOr => "ior",
+        BinOp::Xor => "ixor",
+        BinOp::Shl => "ishl",
+        BinOp::Shr => "ishr",
+    };
+    if requires_int(op) {
+        return name;
+    }
+    if float {
+        return "f" + name;
+    }
+    return "i" + name;
+}
+
+/// Whether the operator has no float form.
+fn requires_int(BinOp op) -> bool {
+    let code: int = op;
+    return code >= 5 && code <= 9;
+}
+
+enum CmpOp {
+    Lt = 0,
+    Le = 1,
+    Gt = 2,
+    Ge = 3,
+    Eq = 4,
+    Ne = 5,
+    /// Compares two `int`s as unsigned 64-bit words, as the next three do.
+    ULt = 6,
+    ULe = 7,
+    UGt = 8,
+    UGe = 9,
+}
+
+fn cmp_text(CmpOp op, bool float) -> string {
+    return match op {
+        CmpOp::ULt => "icmp.ult",
+        CmpOp::ULe => "icmp.ule",
+        CmpOp::UGt => "icmp.ugt",
+        CmpOp::UGe => "icmp.uge",
+        CmpOp::Lt => if float {
+            "fcmp.olt"
+        } else {
+            "icmp.slt"
+        },
+        CmpOp::Le => if float {
+            "fcmp.ole"
+        } else {
+            "icmp.sle"
+        },
+        CmpOp::Gt => if float {
+            "fcmp.ogt"
+        } else {
+            "icmp.sgt"
+        },
+        CmpOp::Ge => if float {
+            "fcmp.oge"
+        } else {
+            "icmp.sge"
+        },
+        CmpOp::Eq => if float {
+            "fcmp.oeq"
+        } else {
+            "icmp.eq"
+        },
+        CmpOp::Ne => if float {
+            "fcmp.une"
+        } else {
+            "icmp.ne"
+        },
+    };
+}
+
+fn is_unsigned(CmpOp op) -> bool {
+    let code: int = op;
+    return code >= 6;
+}
+
+enum UnaryOp {
+    Neg = 0,
+    Not = 1,
+}
+
+enum CastKind {
+    IntToFloat = 0,
+    /// Truncates toward zero.
+    FloatToInt = 1,
+    /// The same bits under another type.
+    Word = 2,
+    /// Rounds an `F64` to the nearest `float32`.
+    RoundF32 = 3,
+}
+
+fn cast_allows(CastKind kind, Ty from, Ty to) -> bool {
+    return match kind {
+        CastKind::IntToFloat => is_int(from) && to == Ty::F64,
+        CastKind::FloatToInt => from == Ty::F64 && is_int(to),
+        CastKind::RoundF32 => from == Ty::F64 && to == Ty::F64,
+        CastKind::Word => word_cast(from, to),
+    };
+}
+
+fn word_cast(Ty from, Ty to) -> bool {
+    if is_int(from) && is_int(to) {
+        return from != to;
+    }
+    let a = word_class(from);
+    let b = word_class(to);
+    if a == Ty::I64 {
+        return is_heap_word(b) || b == Ty::Bool || b == Ty::F64;
+    }
+    if b == Ty::I64 {
+        return is_heap_word(a) || a == Ty::Bool || a == Ty::F64;
+    }
+    return (a == Ty::HeapRef && is_heap_word(b) && b != Ty::HeapRef) ||
+           (b == Ty::HeapRef && is_heap_word(a) && a != Ty::HeapRef);
+}
+
+enum FfiOp {
+    Load = 0,
+    Declare = 1,
+    Invoke = 2,
+    Addr = 3,
+}
+
+fn ffi_text(FfiOp op) -> string {
+    return match op {
+        FfiOp::Load => "load",
+        FfiOp::Declare => "declare",
+        FfiOp::Invoke => "invoke",
+        FfiOp::Addr => "addr",
+    };
+}
+
+/// A constant.
+enum Const {
+    I64(int),
+    /// The bits of a float.
+    F64(int),
+    Bool(bool),
+}
+
+/// The tag of a tuple, an object like an enum's case.
+const PRODUCT_TAG: int = 0xffffffff;
+
+/// What an allocation makes.
+enum AllocKind {
+    Array,
+    /// An array whose elements are pairs of words, or `2 + more` words. Bit
+    /// `i` of the mask marks a heap word.
+    Lanes(int, int),
+    /// A case with this tag, `PRODUCT_TAG` for a tuple.
+    Enum(int),
+    /// A class's type id and its count of fields.
+    Object(int, int),
+    /// A function value: its label, the count of captures and parameters
+    /// packed as the runtime has them, and the mask of filled parameters.
+    Fn(int, int, int),
+    /// A case of an enum with a `drop`: its tag and its type id.
+    DropEnum(int, int),
+    /// A generic function's value.
+    PolyFn(int),
+    /// The same with captures: its label and its count of parameters.
+    PolyFnCapture(int, int),
+    /// A suspended call of a generator.
+    Coro(int),
+}
+
+/// Which words of an array's element are pointers, and how its cases nest.
+class LaneShape {
+    pub tag_mask: int,
+    pub payload_mask: int,
+    pub unit_mask: int,
+}
+
+/// The struct types a C signature names.
+class CStruct {
+    pub id: int,
+    pub size: int,
+    pub align: int,
+    pub fields: Vec<CField>,
+}
+
+class CField {
+    pub offset: int,
+    pub tag: int,
+}
+
+/// The C function an `ExternCall` calls; types are FFI tags.
+class ExternSig {
+    pub symbol: string,
+    pub params: Vec<int>,
+    pub ret: int,
+    /// The arguments' types where the function is variadic.
+    pub variadic: Option<Vec<int>>,
+    pub structs: Vec<CStruct>,
+}
+
+/// An operand of a `ByteScan` predicate: a byte of a stream, or one of the
+/// instruction's scalars, by number.
+enum LaneVal {
+    Stream(int),
+    Scalar(int),
+}
+
+/// What a `ByteScan` tests at each byte.
+enum LaneExpr {
+    Const(bool),
+    Cmp(CmpOp, LaneVal, LaneVal),
+    And(LaneExpr, LaneExpr),
+    Or(LaneExpr, LaneExpr),
+    Not(LaneExpr),
+}
+
+/// An expression of a vector loop, over its lanes. A `ty` is the number of a
+/// lane type and a `kind` the number of an operator, as the backend has them.
+enum VecExpr {
+    Splat { v: int, ty: int },
+    Index,
+    Load { array: int, off: int, ty: int },
+    Bin { kind: int, lhs: VecExpr, rhs: VecExpr },
+    Unary { kind: int, src: VecExpr },
+    Select { mask: VecExpr, yes: VecExpr, no: VecExpr },
+    Fma { ty: int, a: VecExpr, b: VecExpr, c: VecExpr },
+}
+
+class VecStore {
+    pub array: int,
+    pub off: int,
+    pub ty: int,
+    pub value: VecExpr,
+}
+
+enum VecKind {
+    /// Folds `term` over the range, from `init`.
+    Reduce { init: int, ty: int, fold: int, term: VecExpr, stores: Vec<VecStore> },
+    Store(Vec<VecStore>),
+    /// Appends `value` of each index to `out`.
+    Push { out: int, ty: int, value: VecExpr },
+}
+
+/// The value a `Phi` takes when control comes from `block`.
+class PhiArg {
+    pub block: int,
+    pub value: int,
+}
+
+/// The second word of an indirect call's result, and the function that
+/// splits a boxed result into the two.
+class IndirectPair {
+    pub hi: int,
+    pub unpair: int,
+}
+
+/// An array a `ByteScan` reads, and where it starts in it.
+class ScanStream {
+    pub array: int,
+    pub index: int,
+}
+
+/// An instruction and the value it defines, also where that says nothing (a
+/// store's is its value or a `Bool`).
+class Inst {
+    pub dest: int,
+    pub op: Op,
+}
+
+/// What an instruction does. An operand is a value.
+enum Op {
+    Const { value: Const },
+    Bin { op: BinOp, ty: Ty, lhs: int, rhs: int },
+    Cmp { op: CmpOp, ty: Ty, lhs: int, rhs: int },
+    Unary { op: UnaryOp, src: int },
+    Cast { kind: CastKind, to: Ty, src: int },
+    /// First in its block, one argument for each edge into it.
+    Phi { ty: Ty, args: Vec<PhiArg> },
+    Select { ty: Ty, cond: int, yes: int, no: int },
+    /// Calls the function whose entry label is `target`. `hi` and `more` are
+    /// the words of its result past the first.
+    Call { hi: Option<int>, more: Vec<int>, target: int, args: Vec<int> },
+    /// Calls a function value. The first `dicts` arguments are trait
+    /// dictionaries.
+    CallIndirect { callee: int, args: Vec<int>, dicts: int, pair: Option<IndirectPair> },
+    /// Calls the runtime. `layout` says how an `Option` or `Result` comes
+    /// back.
+    HostInvoke { hi: Option<int>, id: int, layout: int, args: Vec<int> },
+    Ffi { op: FfiOp, operand: int, args: Vec<int> },
+    ExternCall { sig: ExternSig, args: Vec<int> },
+    Index { array: int, index: int, unchecked: bool },
+    /// `scalar`: the element is a number. `owned`: the value whose count the
+    /// store takes over.
+    StoreIndex {
+        array: int,
+        index: int,
+        value: int,
+        unchecked: bool,
+        scalar: bool,
+        owned: Option<int>,
+    },
+    ArrayLen { array: int },
+    ArrayPush { array: int, value: int, owned: Option<int> },
+    LaneIndex { hi: int, more: Vec<int>, array: int, index: int, shape: LaneShape },
+    LaneStore { array: int, index: int, lo: int, hi: int, more: Vec<int>, shape: LaneShape },
+    LanePush { array: int, lo: int, hi: int, more: Vec<int>, shape: LaneShape },
+    /// The array with one word for each element, its pairs boxed.
+    LanesToWords { array: int, shape: LaneShape },
+    /// Reads a field.
+    ProductLoad { object: int, slot: int },
+    HeapFieldStore { object: int, value: int, index: int, scalar: bool, owned: Option<int> },
+    /// A payload word of a matched case.
+    MatchPayload { scrutinee: int, index: int },
+    /// `kinds` has two bits for each word that say what it holds.
+    Alloc { kind: AllocKind, elems: Vec<int>, kinds: int },
+    /// An allocation in the memory `RcReuse` left in `slot`.
+    AllocAt { slot: Option<int>, owned: int, kind: AllocKind, elems: Vec<int>, kinds: int },
+    /// String literal number `index` of the program.
+    String { index: int },
+    Stringify { src: int, tag: Option<int> },
+    /// `strings`: both sides are known to be strings.
+    StrEq { lhs: int, rhs: int, ne: bool, strings: bool },
+    /// Marks an object shared, or with `unique` copies it if it is; `field`
+    /// makes that field's object unique in place.
+    Cow { src: int, unique: bool, field: Option<int> },
+    CowIndex { array: int, index: int },
+    CowPin { src: int },
+    CowUnpin { src: int, saved: int },
+    RcInc { src: int, guard: Option<int> },
+    RcDec { src: int, guard: Option<int> },
+    /// The memory of `src` when this was its last count, else 0. `moved` marks
+    /// the fields whose counts were taken over.
+    RcReuse { src: int, moved: int },
+    /// A place where the runtime may collect cycles.
+    GcBarrier { object: int },
+    FreeEarly { value: int, deep: bool },
+    ClearWord { value: int },
+    KeepAlive { value: int },
+    LoadStatic { slot: int },
+    StoreStatic { slot: int, value: int },
+    /// Reads and writes a frame word that outlives a panic (a `defer`'s).
+    HomeLoad { home: int },
+    HomeStore { home: int, value: int },
+    /// The address of a function's code.
+    CodePtr { target: int },
+    /// `explicit`: a `panic` of the source, not a check of the compiler's.
+    Panic { msg: int, explicit: bool },
+    Print { src: int },
+    /// Counts a run of a line, for coverage.
+    Probe { id: int },
+    ResumeCoro { handle: int, send: Option<int> },
+    DoneCoro { handle: int },
+    /// `from`: yields what another generator yields. `receive`: takes the
+    /// value sent back, with `missing` set when there was none.
+    Yield { value: int, from: bool, receive: bool, missing: Option<int> },
+    /// Word `index` of a yielded value past the first.
+    YieldWord { index: int, value: int },
+    ResumeWord { index: int },
+    /// The first position from `from` to `bound` where `expr` holds.
+    ByteScan {
+        from: int,
+        bound: int,
+        inclusive: bool,
+        backward: bool,
+        streams: Vec<ScanStream>,
+        scalars: Vec<int>,
+        expr: LaneExpr,
+    },
+    /// A counted loop in vector lanes. `pos` is the index it starts from,
+    /// `stop` where it ended early.
+    VecLoop { pos: Option<int>, stop: Option<int>, from: int, to: int, kind: VecKind },
+}
+
+/// How a block ends.
+enum Term {
+    Jump(int),
+    Br { cond: int, taken: int, not_taken: int },
+    /// No words: a function without a result.
+    Return { lo: Option<int>, hi: Option<int>, more: Vec<int> },
+    Unreachable,
+    /// Goes to `taken` where `scrutinee` is the case `tag`.
+    JumpIfMatch { scrutinee: int, tag: int, payloads: Vec<int>, taken: int, not_taken: int },
+}
+
+impl Term {
+    /// The blocks it goes to.
+    pub fn successors() -> Vec<int> {
+        return match self {
+            Term::Jump(b) => [b],
+            Term::Br { cond: _, taken, not_taken } => [taken, not_taken],
+            Term::JumpIfMatch {
+                scrutinee: _,
+                tag: _,
+                payloads: _,
+                taken,
+                not_taken,
+            } => [taken, not_taken],
+            default => Vec::new(),
+        };
+    }
+
+    /// The values it reads.
+    pub fn uses() -> Vec<int> {
+        return match self {
+            Term::Br { cond, taken: _, not_taken: _ } => [cond],
+            Term::JumpIfMatch {
+                scrutinee,
+                tag: _,
+                payloads: _,
+                taken: _,
+                not_taken: _,
+            } => [scrutinee],
+            Term::Return { lo, hi, more } => {
+                let out: Vec<int> = Vec::new();
+                if let Option::Some(v) = lo {
+                    out.push(v);
+                }
+                if let Option::Some(v) = hi {
+                    out.push(v);
+                }
+                for v in more {
+                    out.push(v);
+                }
+                out
+            },
+            default => Vec::new(),
+        };
+    }
+}
+
+/// The values `i` defines, `dest` first.
+fn defines(Inst i) -> Vec<int> {
+    let second: Option<int> = match i.op {
+        Op::Call {
+            hi,
+            more: _,
+            target: _,
+            args: _,
+        } => hi,
+        Op::HostInvoke {
+            hi,
+            id: _,
+            layout: _,
+            args: _,
+        } => hi,
+        Op::CallIndirect {
+            callee: _,
+            args: _,
+            dicts: _,
+            pair,
+        } => pair.map(fn (IndirectPair p) => p.hi),
+        Op::Yield {
+            value: _,
+            from: _,
+            receive: _,
+            missing,
+        } => missing,
+        Op::LaneIndex {
+            hi,
+            more: _,
+            array: _,
+            index: _,
+            shape: _,
+        } => Option::Some(hi),
+        Op::VecLoop {
+            pos,
+            stop: _,
+            from: _,
+            to: _,
+            kind: _,
+        } => pos,
+        default => Option::None,
+    };
+    let more: Vec<int> = match i.op {
+        Op::Call {
+            hi: _,
+            more,
+            target: _,
+            args: _,
+        } => more,
+        Op::LaneIndex {
+            hi: _,
+            more,
+            array: _,
+            index: _,
+            shape: _,
+        } => more,
+        Op::VecLoop {
+            pos: _,
+            stop,
+            from: _,
+            to: _,
+            kind: _,
+        } => with([], stop),
+        default => Vec::new(),
+    };
+    let out = with([i.dest], second);
+    for v in more {
+        out.push(v);
+    }
+    return out;
+}
+
+/// `vs` and then `v`, when there is one.
+fn with(Vec<int> vs, Option<int> v) -> Vec<int> {
+    if let Option::Some(x) = v {
+        vs.push(x);
+    }
+    return vs;
+}
+
+fn joined(Vec<int> a, Vec<int> b) -> Vec<int> {
+    for v in b {
+        a.push(v);
+    }
+    return a;
+}
+
+/// `vs` and then the value a store takes the count of, when that is not the
+/// stored one, the last of `vs`.
+fn with_owner(Vec<int> vs, Option<int> owned) -> Vec<int> {
+    if owned == Option::Some(vs[vs.len() - 1]) {
+        return vs;
+    }
+    return with(vs, owned);
+}
+
+/// The values an instruction reads. A `Phi` reads each in the block it comes
+/// from.
+fn reads(Op op) -> Vec<int> {
+    return match op {
+        Op::Const { value: _ } => [],
+        Op::Bin {
+            op: _,
+            ty: _,
+            lhs,
+            rhs,
+        } => [lhs, rhs],
+        Op::Cmp {
+            op: _,
+            ty: _,
+            lhs,
+            rhs,
+        } => [lhs, rhs],
+        Op::Unary { op: _, src } => [src],
+        Op::Cast { kind: _, to: _, src } => [src],
+        Op::Phi { ty: _, args } => {
+            let out: Vec<int> = [];
+            for a in args {
+                out.push(a.value);
+            }
+            out
+        },
+        Op::Select {
+            ty: _,
+            cond,
+            yes,
+            no,
+        } => [cond, yes, no],
+        Op::Call {
+            hi: _,
+            more: _,
+            target: _,
+            args,
+        } => args,
+        Op::CallIndirect {
+            callee,
+            args,
+            dicts: _,
+            pair: _,
+        } => joined([callee], args),
+        Op::HostInvoke {
+            hi: _,
+            id: _,
+            layout: _,
+            args,
+        } => args,
+        Op::Ffi { op: _, operand: _, args } => args,
+        Op::ExternCall { sig: _, args } => args,
+        Op::Index { array, index, unchecked: _ } => [array, index],
+        Op::StoreIndex {
+            array,
+            index,
+            value,
+            unchecked: _,
+            scalar: _,
+            owned,
+        } => with_owner([array, index, value], owned),
+        Op::ArrayLen { array } => [array],
+        Op::ArrayPush { array, value, owned } => with_owner([array, value], owned),
+        Op::LaneIndex {
+            hi: _,
+            more: _,
+            array,
+            index,
+            shape: _,
+        } => [array, index],
+        Op::LaneStore {
+            array,
+            index,
+            lo,
+            hi,
+            more,
+            shape: _,
+        } => joined([array, index, lo, hi], more),
+        Op::LanePush {
+            array,
+            lo,
+            hi,
+            more,
+            shape: _,
+        } => joined([array, lo, hi], more),
+        Op::LanesToWords { array, shape: _ } => [array],
+        Op::ProductLoad { object, slot: _ } => [object],
+        Op::HeapFieldStore {
+            object,
+            value,
+            index: _,
+            scalar: _,
+            owned,
+        } => with_owner([object, value], owned),
+        Op::MatchPayload { scrutinee, index: _ } => [scrutinee],
+        Op::Alloc { kind: _, elems, kinds: _ } => elems,
+        Op::AllocAt {
+            slot,
+            owned: _,
+            kind: _,
+            elems,
+            kinds: _,
+        } => joined(with([], slot), elems),
+        Op::String { index: _ } => [],
+        Op::Stringify { src, tag: _ } => [src],
+        Op::StrEq {
+            lhs,
+            rhs,
+            ne: _,
+            strings: _,
+        } => [lhs, rhs],
+        Op::Cow { src, unique: _, field: _ } => [src],
+        Op::CowIndex { array, index } => [array, index],
+        Op::CowPin { src } => [src],
+        Op::CowUnpin { src, saved } => [src, saved],
+        Op::RcInc { src, guard } => with([src], guard),
+        Op::RcDec { src, guard } => with([src], guard),
+        Op::RcReuse { src, moved: _ } => [src],
+        Op::GcBarrier { object } => [object],
+        Op::FreeEarly { value, deep: _ } => [value],
+        Op::ClearWord { value } => [value],
+        Op::KeepAlive { value } => [value],
+        Op::LoadStatic { slot: _ } => [],
+        Op::StoreStatic { slot: _, value } => [value],
+        Op::HomeLoad { home: _ } => [],
+        Op::HomeStore { home: _, value } => [value],
+        Op::CodePtr { target: _ } => [],
+        Op::Panic { msg, explicit: _ } => [msg],
+        Op::Print { src } => [src],
+        Op::Probe { id: _ } => [],
+        Op::ResumeCoro { handle, send } => with([handle], send),
+        Op::DoneCoro { handle } => [handle],
+        Op::Yield {
+            value,
+            from: _,
+            receive: _,
+            missing: _,
+        } => [value],
+        Op::YieldWord { index: _, value } => [value],
+        Op::ResumeWord { index: _ } => [],
+        Op::ByteScan {
+            from,
+            bound,
+            inclusive: _,
+            backward: _,
+            streams,
+            scalars,
+            expr: _,
+        } => {
+            let out: Vec<int> = [from, bound];
+            for s in streams {
+                out.push(s.array);
+                out.push(s.index);
+            }
+            joined(out, scalars)
+        },
+        Op::VecLoop {
+            pos: _,
+            stop: _,
+            from,
+            to,
+            kind,
+        } => match kind {
+            VecKind::Reduce {
+                init,
+                ty: _,
+                fold: _,
+                term,
+                stores,
+            } => joined([from, to, init], joined(vec_reads(term), store_reads(stores))),
+            VecKind::Store(stores) => joined([from, to], store_reads(stores)),
+            VecKind::Push { out, ty: _, value } => joined([from, to, out], vec_reads(value)),
+        },
+    };
+}
+
+fn vec_reads(VecExpr e) -> Vec<int> {
+    return match e {
+        VecExpr::Splat { v, ty: _ } => [v],
+        VecExpr::Index => [],
+        VecExpr::Load { array, off, ty: _ } => [array, off],
+        VecExpr::Bin { kind: _, lhs, rhs } => joined(vec_reads(lhs), vec_reads(rhs)),
+        VecExpr::Unary { kind: _, src } => vec_reads(src),
+        VecExpr::Select { mask, yes, no } => joined(
+            vec_reads(mask),
+            joined(vec_reads(yes), vec_reads(no)),
+        ),
+        VecExpr::Fma {
+            ty: _,
+            a,
+            b,
+            c,
+        } => joined(vec_reads(a), joined(vec_reads(b), vec_reads(c))),
+    };
+}
+
+fn store_reads(Vec<VecStore> stores) -> Vec<int> {
+    let out: Vec<int> = [];
+    for s in stores {
+        out.push(s.array);
+        out.push(s.off);
+        out = joined(out, vec_reads(s.value));
+    }
+    return out;
+}
+
+/// Whether a vector loop's lanes use their index.
+fn uses_index(VecKind kind) -> bool {
+    return match kind {
+        VecKind::Reduce {
+            init: _,
+            ty: _,
+            fold: _,
+            term,
+            stores,
+        } => vec_uses_index(term) || stores_use_index(stores),
+        VecKind::Store(stores) => stores_use_index(stores),
+        VecKind::Push { out: _, ty: _, value } => vec_uses_index(value),
+    };
+}
+
+fn stores_use_index(Vec<VecStore> stores) -> bool {
+    for s in stores {
+        if vec_uses_index(s.value) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn vec_uses_index(VecExpr e) -> bool {
+    return match e {
+        VecExpr::Splat { v: _, ty: _ } => false,
+        VecExpr::Index => true,
+        VecExpr::Load { array: _, off: _, ty: _ } => false,
+        VecExpr::Bin { kind: _, lhs, rhs } => vec_uses_index(lhs) || vec_uses_index(rhs),
+        VecExpr::Unary { kind: _, src } => vec_uses_index(src),
+        VecExpr::Select { mask, yes, no } => vec_uses_index(mask) ||
+                                             vec_uses_index(yes) ||
+                                             vec_uses_index(no),
+        VecExpr::Fma {
+            ty: _,
+            a,
+            b,
+            c,
+        } => vec_uses_index(a) || vec_uses_index(b) || vec_uses_index(c),
+    };
+}

@@ -1,0 +1,746 @@
+// Writes the MIR section `mir::read` reads.
+use mir::func::Bind;
+use mir::func::Func;
+use mir::func::Loc;
+use mir::func::LocOf;
+use mir::func::Section;
+use mir::inst::AllocKind;
+use mir::inst::Const;
+use mir::inst::ExternSig;
+use mir::inst::IndirectPair;
+use mir::inst::Inst;
+use mir::inst::LaneExpr;
+use mir::inst::LaneShape;
+use mir::inst::LaneVal;
+use mir::inst::Op;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::VecExpr;
+use mir::inst::VecKind;
+use mir::inst::VecStore;
+use mir::read::FORMAT;
+use mir::read::NONE;
+use mir::read::SLAB;
+use mir::read::SLAB_WIRE;
+use string::{slice_bytes, to_bytes};
+use text::Searchable;
+
+/// The bytes of a section. The sets and the lists by key of `s` are sorted.
+fn write_section(Section s) -> Vec<byte> {
+    let w = new Writer(to_bytes("CNMIR"));
+    w.u8(FORMAT);
+    w.u32(s.scopes.len());
+    for x in s.scopes {
+        w.str(x.callee);
+        w.loc(x.call);
+        w.u32(x.call.scope);
+        w.flag(x.at_call);
+    }
+    w.u32(s.bodies.len());
+    for b in s.bodies {
+        let f = b.func;
+        let name = b.name;
+        if b.id.is_none() && f.name == name && name.starts_with(SLAB) {
+            name = SLAB_WIRE + slice_bytes(name, SLAB.len(), name.len()).unwrap_or("");
+            f.name = name;
+        }
+        w.str(name);
+        w.opt_word(b.id);
+        w.opt_word(b.entry);
+        w.func(f);
+    }
+    return w.out;
+}
+
+class Writer {
+    pub out: Vec<byte>,
+}
+
+impl Writer {
+    pub fn u8(int x) {
+        self.out.push(x as byte);
+    }
+
+    pub fn u32(int x) {
+        let out = mut self.out;
+        out.push(x as byte);
+        out.push((x >> 8) as byte);
+        out.push((x >> 16) as byte);
+        out.push((x >> 24) as byte);
+    }
+
+    fn u64(int x) {
+        self.u32(x);
+        self.u32(x >> 32);
+    }
+
+    pub fn flag(bool x) {
+        self.u8(x as int);
+    }
+
+    pub fn str(string s) {
+        self.u32(s.len());
+        for b in to_bytes(s) {
+            self.out.push(b);
+        }
+    }
+
+    pub fn loc(Loc l) {
+        self.u32(l.file);
+        self.u32(l.start);
+        self.u32(l.end);
+    }
+
+    pub fn opt_word(Option<int> x) {
+        self.u32(x.unwrap_or(NONE));
+    }
+
+    fn opt(Option<int> x) {
+        if let Option::Some(v) = x {
+            self.u8(1);
+            self.u32(v);
+        } else {
+            self.u8(0);
+        }
+    }
+
+    fn words(Vec<int> xs) {
+        self.u32(xs.len());
+        for x in xs {
+            self.u32(x);
+        }
+    }
+
+    fn opt_ty(Option<Ty> t) {
+        if let Option::Some(x) = t {
+            self.u8(x);
+        } else {
+            self.u8(255);
+        }
+    }
+
+    fn types(Vec<Ty> ts) {
+        self.u32(ts.len());
+        for t in ts {
+            self.u8(t);
+        }
+    }
+
+    fn locs(Vec<LocOf> list) {
+        self.u32(list.len());
+        let scoped = 0;
+        for l in list {
+            self.u32(l.key);
+            self.loc(l.loc);
+            if l.loc.scope != 0 {
+                scoped += 1;
+            }
+        }
+        self.u32(scoped);
+        for l in list {
+            if l.loc.scope != 0 {
+                self.u32(l.key);
+                self.u32(l.loc.scope);
+            }
+        }
+    }
+
+    fn binds(Vec<Bind> list) {
+        self.u32(list.len());
+        for b in list {
+            self.u32(b.local);
+            self.u32(b.value);
+        }
+    }
+
+    pub fn func(Func f) {
+        self.str(f.name);
+        self.u32(f.entry);
+        self.types(f.types);
+        self.words(f.params);
+        self.opt_ty(f.ret);
+        self.opt_ty(f.ret_hi);
+        self.types(f.ret_more);
+        self.u8(f.layout);
+        self.u32(f.blocks.len());
+        for b in f.blocks {
+            self.u32(b.id);
+            self.u32(b.insts.len());
+            for i in b.insts {
+                self.inst(i);
+            }
+            self.term(b.term);
+        }
+        self.locs(f.value_locs);
+        self.locs(f.op_locs);
+        self.locs(f.term_locs);
+        self.binds(f.debug_slots);
+        self.words(f.heap_slots);
+        self.words(f.word_slots);
+        self.binds(f.local_binds);
+        if let Option::Some(why) = f.refusal {
+            self.u8(why);
+        } else {
+            self.u8(255);
+        }
+        let on = f.flags;
+        self.u8(
+            on.debug_keep as int | on.keep_lines as int << 1 | on.opaque_words as int << 2 |
+            on.lengths_steady as int << 3,
+        );
+        self.words(f.tail_targets);
+        self.words(f.sets.pure_calls);
+        self.words(f.sets.invariant_loads);
+        self.words(f.sets.byte_loads);
+        self.words(f.sets.prefetch_loads);
+        self.words(f.sets.region_allocs);
+        self.words(f.sets.steady_calls);
+        self.words(f.sets.bound_words);
+        self.types(f.homes);
+        self.flag(f.home_base.is_some());
+        self.u8(f.home_base.unwrap_or(0));
+        if let Option::Some(pad) = f.cleanup {
+            self.u8(1);
+            self.func(pad);
+        } else {
+            self.u8(0);
+        }
+        self.opt_word(f.pair_twin);
+    }
+
+    fn term(Option<Term> term) {
+        let t = match term {
+            Option::Some(t) => t,
+            Option::None => {
+                self.u8(5);
+                return;
+            },
+        };
+        match t {
+            Term::Jump(b) => self.op1(0, b),
+            Term::Br { cond, taken, not_taken } => self.op3(1, cond, taken, not_taken),
+            Term::Return { lo, hi, more } => {
+                self.u8(2);
+                self.opt(lo);
+                self.opt(hi);
+                self.words(more);
+            },
+            Term::Unreachable => self.u8(3),
+            Term::JumpIfMatch {
+                scrutinee,
+                tag,
+                payloads,
+                taken,
+                not_taken,
+            } => {
+                self.op2(4, scrutinee, tag);
+                self.words(payloads);
+                self.u32(taken);
+                self.u32(not_taken);
+            },
+        }
+    }
+
+    // An instruction's number and its first words.
+    fn op1(int tag, int a) {
+        self.u8(tag);
+        self.u32(a);
+    }
+
+    fn op2(int tag, int a, int b) {
+        self.op1(tag, a);
+        self.u32(b);
+    }
+
+    fn op3(int tag, int a, int b, int c) {
+        self.op2(tag, a, b);
+        self.u32(c);
+    }
+
+    fn op4(int tag, int a, int b, int c, int d) {
+        self.op3(tag, a, b, c);
+        self.u32(d);
+    }
+
+    /// The number of a store: `plain` counts nothing, `own` takes its value's
+    /// count and `from` that of another word, which ends the instruction.
+    fn store_tag(Option<int> owned, int value, int plain, int own, int from) -> int {
+        return match owned {
+            Option::None => plain,
+            Option::Some(o) => if o == value {
+                own
+            } else {
+                from
+            },
+        };
+    }
+
+    fn owner(Option<int> owned, int value) {
+        if let Option::Some(o) = owned {
+            if o != value {
+                self.u32(o);
+            }
+        }
+    }
+
+    fn inst(Inst i) {
+        let d = i.dest;
+        match i.op {
+            Op::Const { value } => {
+                match value {
+                    Const::I64(x) => {
+                        self.u8(0);
+                        self.u64(x);
+                    },
+                    Const::F64(bits) => {
+                        self.u8(1);
+                        self.u64(bits);
+                    },
+                    Const::Bool(b) => {
+                        self.u8(2);
+                        self.u64(b as int);
+                    },
+                }
+                self.u32(d);
+            },
+            Op::Bin { op, ty, lhs, rhs } => {
+                self.u8(3);
+                self.u8(op);
+                self.op3(ty, d, lhs, rhs);
+            },
+            Op::Cmp { op, ty, lhs, rhs } => {
+                self.u8(4);
+                self.u8(op);
+                self.op3(ty, d, lhs, rhs);
+            },
+            Op::Unary { op, src } => {
+                self.u8(5);
+                self.op2(op, d, src);
+            },
+            Op::Cast { kind, to, src } => {
+                self.u8(6);
+                self.u8(kind);
+                self.op2(to, d, src);
+            },
+            Op::Phi { ty, args } => {
+                self.u8(7);
+                self.op2(ty, d, args.len());
+                for a in args {
+                    self.u32(a.block);
+                    self.u32(a.value);
+                }
+            },
+            Op::Select { ty, cond, yes, no } => {
+                self.u8(70);
+                self.op4(ty, d, cond, yes, no);
+            },
+            Op::Call { hi, more, target, args } => {
+                self.op1(8, d);
+                self.opt(hi);
+                self.words(more);
+                self.u32(target);
+                self.words(args);
+            },
+            Op::CallIndirect { callee, args, dicts, pair } => {
+                if let Option::Some(p) = pair {
+                    self.op2(44, p.hi, p.unpair);
+                } else {
+                    self.u8(30);
+                }
+                self.u32(d);
+                self.u32(callee);
+                self.words(args);
+                self.u32(dicts);
+            },
+            Op::HostInvoke { hi, id, layout, args } => {
+                self.op1(28, d);
+                self.opt(hi);
+                self.u32(id);
+                self.u8(layout);
+                self.words(args);
+            },
+            Op::Ffi { op, operand, args } => {
+                self.u8(38);
+                self.op2(op, operand, d);
+                self.words(args);
+            },
+            Op::ExternCall { sig, args } => {
+                self.op1(51, d);
+                self.extern_sig(sig);
+                self.words(args);
+            },
+            Op::Index { array, index, unchecked } => {
+                self.op3(9, d, array, index);
+                self.flag(unchecked);
+            },
+            Op::StoreIndex {
+                array,
+                index,
+                value,
+                unchecked,
+                scalar,
+                owned,
+            } => {
+                let tag = if scalar {
+                    55
+                } else {
+                    self.store_tag(owned, value, 12, 61, 64)
+                };
+                self.op4(tag, d, array, index, value);
+                self.flag(unchecked);
+                self.owner(owned, value);
+            },
+            Op::ArrayLen { array } => self.op2(10, d, array),
+            Op::ArrayPush { array, value, owned } => {
+                self.op3(self.store_tag(owned, value, 17, 60, 63), d, array, value);
+                self.owner(owned, value);
+            },
+            Op::LaneIndex {
+                hi,
+                more,
+                array,
+                index,
+                shape,
+            } => {
+                self.op2(45, d, hi);
+                self.words(more);
+                self.u32(array);
+                self.u32(index);
+                self.shape(shape);
+            },
+            Op::LaneStore {
+                array,
+                index,
+                lo,
+                hi,
+                more,
+                shape,
+            } => {
+                self.op4(46, d, array, index, lo);
+                self.u32(hi);
+                self.words(more);
+                self.shape(shape);
+            },
+            Op::LanePush {
+                array,
+                lo,
+                hi,
+                more,
+                shape,
+            } => {
+                self.op4(47, d, array, lo, hi);
+                self.words(more);
+                self.shape(shape);
+            },
+            Op::LanesToWords { array, shape } => {
+                self.op2(48, d, array);
+                self.shape(shape);
+            },
+            Op::ProductLoad { object, slot } => self.op3(11, d, object, slot),
+            Op::HeapFieldStore {
+                object,
+                value,
+                index,
+                scalar,
+                owned,
+            } => {
+                let tag = if scalar {
+                    54
+                } else {
+                    self.store_tag(owned, value, 13, 62, 65)
+                };
+                self.op4(tag, d, object, value, index);
+                self.owner(owned, value);
+            },
+            Op::MatchPayload { scrutinee, index } => self.op3(18, d, scrutinee, index),
+            Op::Alloc { kind, elems, kinds } => {
+                self.op1(16, d);
+                self.alloc(kind, elems, kinds);
+            },
+            Op::AllocAt {
+                slot,
+                owned,
+                kind,
+                elems,
+                kinds,
+            } => {
+                self.op1(57, owned);
+                self.opt(slot);
+                self.u32(d);
+                self.alloc(kind, elems, kinds);
+            },
+            Op::String { index } => self.op2(19, d, index),
+            Op::Stringify { src, tag } => self.op3(22, d, src, tag.unwrap_or(NONE)),
+            Op::StrEq { lhs, rhs, ne, strings } => {
+                self.op3(21, d, lhs, rhs);
+                self.u8(ne as int | strings as int << 1);
+            },
+            Op::Cow { src, unique, field } => {
+                self.op2(14, d, src);
+                self.flag(unique);
+                self.opt_word(field);
+            },
+            Op::CowIndex { array, index } => self.op3(58, d, array, index),
+            Op::CowPin { src } => self.op2(49, d, src),
+            Op::CowUnpin { src, saved } => self.op3(50, d, src, saved),
+            Op::RcInc { src, guard } => {
+                self.op2(52, d, src);
+                self.opt(guard);
+            },
+            Op::RcDec { src, guard } => {
+                self.op2(53, d, src);
+                self.opt(guard);
+            },
+            Op::RcReuse { src, moved } => self.op3(56, d, src, moved),
+            Op::GcBarrier { object } => self.op2(15, d, object),
+            Op::FreeEarly { value, deep } => {
+                self.op2(24, d, value);
+                self.flag(deep);
+            },
+            Op::ClearWord { value } => self.op2(20, d, value),
+            Op::KeepAlive { value } => self.op2(31, d, value),
+            Op::LoadStatic { slot } => self.op2(25, d, slot),
+            Op::StoreStatic { slot, value } => self.op3(26, d, slot, value),
+            Op::HomeLoad { home } => self.op2(33, d, home),
+            Op::HomeStore { home, value } => self.op3(34, d, home, value),
+            Op::CodePtr { target } => self.op2(32, d, target),
+            Op::Panic { msg, explicit } => {
+                let tag = if explicit {
+                    29
+                } else {
+                    59
+                };
+                self.op2(tag, d, msg);
+            },
+            Op::Print { src } => self.op2(27, d, src),
+            Op::Probe { id } => self.op2(43, d, id),
+            Op::ResumeCoro { handle, send } => {
+                self.op2(35, d, handle);
+                self.opt(send);
+            },
+            Op::DoneCoro { handle } => self.op2(36, d, handle),
+            Op::Yield { value, from, receive, missing } => {
+                if let Option::Some(flag) = missing {
+                    self.op3(67, d, value, flag);
+                } else {
+                    self.op2(37, d, value);
+                    self.flag(from);
+                    self.flag(receive);
+                }
+            },
+            Op::YieldWord { index, value } => {
+                self.op1(68, d);
+                self.op1(index, value);
+            },
+            Op::ResumeWord { index } => {
+                self.op1(69, d);
+                self.u8(index);
+            },
+            Op::ByteScan {
+                from,
+                bound,
+                inclusive,
+                backward,
+                streams,
+                scalars,
+                expr,
+            } => {
+                self.op3(39, d, from, bound);
+                self.op1(inclusive as int | backward as int << 1, streams.len());
+                for s in streams {
+                    self.u32(s.array);
+                    self.u32(s.index);
+                }
+                self.words(scalars);
+                self.lane_expr(expr);
+            },
+            Op::VecLoop {
+                pos,
+                stop,
+                from,
+                to,
+                kind,
+            } => {
+                let tag = if stop.is_some() {
+                    66
+                } else {
+                    40
+                };
+                self.op1(tag, d);
+                self.opt(pos);
+                self.u32(from);
+                self.u32(to);
+                self.vec_kind(kind);
+                if let Option::Some(s) = stop {
+                    self.u32(s);
+                }
+            },
+        }
+    }
+
+    fn extern_sig(ExternSig sig) {
+        self.str(sig.symbol);
+        self.words(sig.params);
+        self.u32(sig.ret);
+        if let Option::Some(tags) = sig.variadic {
+            self.u8(1);
+            self.words(tags);
+        } else {
+            self.u8(0);
+        }
+        self.u32(sig.structs.len());
+        for s in sig.structs {
+            self.u32(s.id);
+            self.u32(s.size);
+            self.u32(s.align);
+            self.u32(s.fields.len());
+            for f in s.fields {
+                self.u32(f.offset);
+                self.u32(f.tag);
+            }
+        }
+    }
+
+    fn alloc(AllocKind kind, Vec<int> elems, int kinds) {
+        match kind {
+            AllocKind::Array => self.u8(0),
+            AllocKind::Lanes(mask, more) => {
+                self.u8(9);
+                self.u64(mask);
+                self.u8(more);
+            },
+            AllocKind::Enum(tag) => self.op1(2, tag),
+            AllocKind::Object(type_id, nfields) => self.op2(3, type_id, nfields),
+            AllocKind::Fn(target, operand, mask) => self.op3(4, target, operand, mask),
+            AllocKind::DropEnum(tag, type_id) => self.op2(7, tag, type_id),
+            AllocKind::PolyFn(target) => self.op1(5, target),
+            AllocKind::PolyFnCapture(target, params) => self.op2(6, target, params),
+            AllocKind::Coro(target) => self.op1(8, target),
+        }
+        self.words(elems);
+        self.u32(kinds);
+    }
+
+    fn shape(LaneShape s) {
+        self.u64(s.tag_mask);
+        self.u64(s.payload_mask);
+        self.u64(s.unit_mask);
+    }
+
+    fn lane_val(LaneVal v) {
+        match v {
+            LaneVal::Stream(s) => {
+                self.u8(0);
+                self.u8(s);
+            },
+            LaneVal::Scalar(k) => {
+                self.u8(1);
+                self.u8(k);
+            },
+        }
+    }
+
+    fn lane_expr(LaneExpr e) {
+        match e {
+            LaneExpr::Const(b) => {
+                self.u8(0);
+                self.flag(b);
+            },
+            LaneExpr::Cmp(op, lhs, rhs) => {
+                self.u8(1);
+                self.u8(op);
+                self.lane_val(lhs);
+                self.lane_val(rhs);
+            },
+            LaneExpr::And(a, b) => {
+                self.u8(2);
+                self.lane_expr(a);
+                self.lane_expr(b);
+            },
+            LaneExpr::Or(a, b) => {
+                self.u8(3);
+                self.lane_expr(a);
+                self.lane_expr(b);
+            },
+            LaneExpr::Not(a) => {
+                self.u8(4);
+                self.lane_expr(a);
+            },
+        }
+    }
+
+    fn vec_kind(VecKind kind) {
+        match kind {
+            VecKind::Reduce {
+                init,
+                ty,
+                fold,
+                term,
+                stores,
+            } => {
+                self.op1(0, init);
+                self.u8(ty);
+                self.u8(fold);
+                self.vec_expr(term);
+                self.vec_stores(stores);
+            },
+            VecKind::Store(stores) => {
+                self.u8(1);
+                self.vec_stores(stores);
+            },
+            VecKind::Push { out, ty, value } => {
+                self.op1(2, out);
+                self.u8(ty);
+                self.vec_expr(value);
+            },
+        }
+    }
+
+    fn vec_stores(Vec<VecStore> stores) {
+        self.u32(stores.len());
+        for s in stores {
+            self.u32(s.array);
+            self.u32(s.off);
+            self.u8(s.ty);
+            self.vec_expr(s.value);
+        }
+    }
+
+    fn vec_expr(VecExpr e) {
+        match e {
+            VecExpr::Splat { v, ty } => {
+                self.op1(0, v);
+                self.u8(ty);
+            },
+            VecExpr::Index => self.u8(1),
+            VecExpr::Load { array, off, ty } => {
+                self.op2(2, array, off);
+                self.u8(ty);
+            },
+            VecExpr::Bin { kind, lhs, rhs } => {
+                self.u8(3);
+                self.u8(kind);
+                self.vec_expr(lhs);
+                self.vec_expr(rhs);
+            },
+            VecExpr::Unary { kind, src } => {
+                self.u8(4);
+                self.u8(kind);
+                self.vec_expr(src);
+            },
+            VecExpr::Select { mask, yes, no } => {
+                self.u8(5);
+                self.vec_expr(mask);
+                self.vec_expr(yes);
+                self.vec_expr(no);
+            },
+            VecExpr::Fma { ty, a, b, c } => {
+                self.u8(6);
+                self.u8(ty);
+                self.vec_expr(a);
+                self.vec_expr(b);
+                self.vec_expr(c);
+            },
+        }
+    }
+}

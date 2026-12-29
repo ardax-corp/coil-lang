@@ -1,0 +1,87 @@
+use mir::func::Block;
+use mir::func::Func;
+use mir::inst::BinOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::verify::verify;
+use tests::assert;
+
+fn why(Func f) -> string {
+    return match verify(f) {
+        Result::Ok(_) => "",
+        Result::Err(e) => e,
+    };
+}
+
+fn one(int v) -> Inst {
+    return new Inst(v, Op::Const { value: Const::I64(1) });
+}
+
+fn returns(int v) -> Option<Term> {
+    return Option::Some(Term::Return { lo: Option::Some(v), hi: Option::None, more: [] });
+}
+
+/// `fn(c) { if c { v1 = 1 } else { v2 = 1 } phi }`, returning `result`.
+fn diamond(int result) -> Func {
+    let f = Func::named("diamond");
+    f.types = [Ty::Bool, Ty::I64, Ty::I64, Ty::I64];
+    f.params = [0];
+    f.ret = Option::Some(Ty::I64);
+    f.blocks = [
+        new Block(0, [], Option::Some(Term::Br { cond: 0, taken: 1, not_taken: 2 })),
+        new Block(1, [one(1)], Option::Some(Term::Jump(3))),
+        new Block(2, [one(2)], Option::Some(Term::Jump(3))),
+        new Block(
+            3,
+            [new Inst(3, Op::Phi { ty: Ty::I64, args: [new PhiArg(1, 1), new PhiArg(2, 2)] })],
+            returns(result),
+        ),
+    ];
+    return f;
+}
+
+test("a well formed function") {
+    assert!(why(diamond(3)) == "", why(diamond(3)));
+}
+
+test("a value read where it may not be defined") {
+    assert!(
+        why(diamond(1)) == "bb3 terminator reads v1 before its def dominates it",
+        why(diamond(1)),
+    );
+}
+
+test("a phi without one of its predecessors") {
+    let f = diamond(3);
+    f.blocks[3].insts = [new Inst(3, Op::Phi { ty: Ty::I64, args: [new PhiArg(1, 1)] })];
+    assert!(why(f) == "v3 phi does not list the block's predecessors", why(f));
+}
+
+test("operands of another type") {
+    let f = diamond(3);
+    f.types.push(Ty::I64);
+    f.blocks[3].insts.push(new Inst(4, Op::Bin { op: BinOp::Add, ty: Ty::I64, lhs: 3, rhs: 0 }));
+    assert!(why(f) == "v4 binop type", why(f));
+}
+
+test("a value defined twice") {
+    let f = diamond(3);
+    f.blocks[2].insts.push(one(1));
+    assert!(why(f) == "value v1 defined twice", why(f));
+}
+
+test("a block that does not end") {
+    let f = diamond(3);
+    f.blocks[1].term = Option::None;
+    assert!(why(f) == "bb1 has no terminator", why(f));
+}
+
+test("a jump to a missing block") {
+    let f = diamond(3);
+    f.blocks[1].term = Option::Some(Term::Jump(9));
+    assert!(why(f) == "bb1 jumps to missing bb9", why(f));
+}

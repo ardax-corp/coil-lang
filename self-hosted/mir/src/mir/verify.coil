@@ -1,0 +1,942 @@
+// Checks that a function is well formed: `verify` and `verify_dominance` of
+// `compiler/src/mir/func.rs`. A host call's types are not checked here: the
+// table of what each host function takes is the runtime's.
+use mir::func::Func;
+use mir::func::Layout;
+use mir::inst::AllocKind;
+use mir::inst::BinOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::LaneShape;
+use mir::inst::Op;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::UnaryOp;
+use mir::inst::VecKind;
+use mir::inst::cast_allows;
+use mir::inst::defines;
+use mir::inst::fits;
+use mir::inst::is_heap_word;
+use mir::inst::is_int;
+use mir::inst::is_numeric;
+use mir::inst::is_specialized;
+use mir::inst::is_unsigned;
+use mir::inst::reads;
+use mir::inst::requires_int;
+use mir::inst::ty_text;
+use mir::inst::uses_index;
+use mir::inst::word_class;
+use string::format;
+
+/// The most words past the second a call returns, or an array's element has.
+const MAX_MORE: int = 14;
+
+/// The most words past the first a generator yields.
+const MAX_YIELD_MORE: int = 15;
+
+/// The block of a value nothing has defined yet, and of a parameter.
+const UNDEFINED: int = -2;
+
+const PARAM: int = -1;
+
+/// The place after every instruction of a block.
+const LAST: int = 0x7fffffffffffffff;
+
+/// What is wrong with `f`.
+fn verify(Func f) -> Result<bool, string> {
+    let n = f.blocks.len();
+    if n == 0 {
+        raise "function has no blocks";
+    }
+    if f.entry >= n {
+        raise "entry block out of range";
+    }
+    if f.ret_more.len() > 0 && f.ret_hi.is_none() {
+        raise "result words past the second without a second";
+    }
+    if f.ret_more.len() > MAX_MORE {
+        raise format("function returns %i words", 2 + f.ret_more.len());
+    }
+    let v = new Verifier(f, preds(f), Vec::new(), Vec::new());
+    for _ in f.types {
+        v.block_of.push(UNDEFINED);
+        v.place.push(0);
+    }
+    for p in f.params {
+        if p >= f.types.len() || !is_specialized(f.types[p]) {
+            raise format("param v%i is not a specialized SSA type", p);
+        }
+        v.block_of[p] = PARAM;
+    }
+    for b in f.blocks {
+        v.block(b.id)?;
+    }
+    return v.dominance();
+}
+
+/// The blocks that go to each block, twice for a branch both of whose edges
+/// go there.
+fn preds(Func f) -> Vec<Vec<int>> {
+    let out: Vec<Vec<int>> = Vec::new();
+    for _ in f.blocks {
+        out.push(Vec::new());
+    }
+    for b in f.blocks {
+        if let Option::Some(t) = b.term {
+            for s in t.successors() {
+                if s < out.len() {
+                    out[s].push(b.id);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+class Verifier {
+    f: Func,
+    preds: Vec<Vec<int>>,
+    /// Where each value is defined: its block and its place in it.
+    pub block_of: Vec<int>,
+    pub place: Vec<int>,
+}
+
+impl Verifier {
+    /// The type operands are compared by.
+    fn ty(int v) -> Ty {
+        return word_class(self.f.ty(v));
+    }
+
+    fn is_word(int v) -> bool {
+        let t = self.ty(v);
+        return is_numeric(t) || is_heap_word(t);
+    }
+
+    fn all_words(Vec<int> vs) -> bool {
+        for v in vs {
+            if !self.is_word(v) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn all_specialized(Vec<int> vs) -> bool {
+        for v in vs {
+            if !is_specialized(self.ty(v)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Whether a value is a number of one type or another.
+    fn is_scalar(int v) -> bool {
+        return is_numeric(self.ty(v));
+    }
+
+    pub fn block(int id) -> Result<bool, string> {
+        let f = self.f;
+        if id >= f.blocks.len() || f.blocks[id].id != id {
+            raise format("block id mismatch at %i", id);
+        }
+        let b = f.blocks[id];
+        let phis = true;
+        let at = 0;
+        for i in b.insts {
+            if let Op::Phi { ty: _, args: _ } = i.op {
+                if !phis {
+                    raise format("phi after non-phi in bb%i", id);
+                }
+            } else {
+                phis = false;
+            }
+            for d in defines(i) {
+                if d >= f.types.len() {
+                    raise format("dest v%i has no type", d);
+                }
+                if self.block_of[d] != UNDEFINED {
+                    raise format("value v%i defined twice", d);
+                }
+                self.block_of[d] = id;
+                self.place[d] = at;
+            }
+            if let Option::Some(why) = self.inst(i, id) {
+                raise format("v%i %s", i.dest, why);
+            }
+            if !phis {
+                for v in reads(i.op) {
+                    if v >= f.types.len() || self.block_of[v] == UNDEFINED {
+                        raise format("v%i uses undefined v%i", i.dest, v);
+                    }
+                }
+            }
+            at += 1;
+        }
+        return match b.term {
+            Option::Some(t) => self.term(id, t)?,
+            Option::None => raise format("bb%i has no terminator", id),
+        };
+    }
+
+    fn term(int id, Term t) -> Result<bool, string> {
+        for v in t.uses() {
+            if v >= self.f.types.len() || self.block_of[v] == UNDEFINED {
+                raise format("bb%i terminator uses undefined v%i", id, v);
+            }
+        }
+        for s in t.successors() {
+            if s >= self.f.blocks.len() {
+                raise format("bb%i jumps to missing bb%i", id, s);
+            }
+        }
+        match t {
+            Term::Br { cond, taken: _, not_taken: _ } => {
+                if self.ty(cond) != Ty::Bool {
+                    raise format("br cond v%i is %s", cond, ty_text(self.ty(cond)));
+                }
+            },
+            Term::JumpIfMatch {
+                scrutinee,
+                tag: _,
+                payloads,
+                taken: _,
+                not_taken: _,
+            } => {
+                if !is_specialized(self.ty(scrutinee)) || !self.all_specialized(payloads) {
+                    raise format("bb%i matches a word of no known type", id);
+                }
+            },
+            Term::Return { lo, hi, more } => {
+                let f = self.f;
+                if hi.is_some() && (lo.is_none() || f.layout != Layout::TwoSlot) {
+                    raise "a second return word needs a first one and the twoslot layout";
+                }
+                if more.len() != f.ret_more.len() || (more.len() > 0 && hi.is_none()) {
+                    raise format(
+                        "return carries %i words past the second, the function %i",
+                        more.len(),
+                        f.ret_more.len(),
+                    );
+                }
+                self.returned(lo, f.ret)?;
+                self.returned(hi, f.ret_hi)?;
+                let k = 0;
+                for v in more {
+                    self.returned(Option::Some(v), Option::Some(f.ret_more[k]))?;
+                    k += 1;
+                }
+            },
+            default => {},
+        }
+        return true;
+    }
+
+    fn returned(Option<int> v, Option<Ty> t) -> Result<bool, string> {
+        if let Option::Some(x) = v {
+            if let Option::Some(want) = t {
+                if !fits(self.ty(x), want) {
+                    raise format("return v%i : %s vs %s", x, ty_text(self.ty(x)), ty_text(want));
+                }
+            }
+        }
+        return true;
+    }
+
+    /// `why`, unless `ok`.
+    fn need(bool ok, string why) -> Option<string> {
+        if ok {
+            return Option::None;
+        }
+        return Option::Some(why);
+    }
+
+    /// What is wrong with an instruction.
+    fn inst(Inst i, int block) -> Option<string> {
+        let d = self.ty(i.dest);
+        return match i.op {
+            Op::Const { value } => {
+                let want = match value {
+                    Const::I64(_) => Ty::I64,
+                    Const::F64(_) => Ty::F64,
+                    Const::Bool(_) => Ty::Bool,
+                };
+                self.need(d == want, "const type mismatch")
+            },
+            Op::Bin { op, ty, lhs, rhs } => self.bin(op, ty, d, self.ty(lhs), self.ty(rhs)),
+            Op::Cmp { op, ty, lhs, rhs } => {
+                let l = self.ty(lhs);
+                let r = self.ty(rhs);
+                let operands = if is_heap_word(ty) {
+                    heap_or_int(l) && heap_or_int(r)
+                } else {
+                    (is_int(ty) || ty == Ty::F64) && l == word_class(ty) && r == word_class(ty)
+                };
+                self.need(
+                    d == Ty::Bool && operands && (!is_unsigned(op) || ty == Ty::I64),
+                    "cmp type",
+                )
+            },
+            Op::Unary { op, src } => {
+                let t = self.ty(src);
+                if op == UnaryOp::Not {
+                    self.need(
+                        d == Ty::Bool && (t == Ty::Bool || is_int(t) || is_heap_word(t)),
+                        "not type",
+                    )
+                } else {
+                    self.need((is_int(t) || t == Ty::F64) && d == t, "neg type")
+                }
+            },
+            Op::Cast { kind, to, src } => self.need(
+                cast_allows(kind, self.f.ty(src), to) && self.f.ty(i.dest) == to,
+                "illegal cast",
+            ),
+            Op::Phi { ty, args } => {
+                let froms: Vec<int> = Vec::new();
+                let types = d == word_class(ty) && is_specialized(ty);
+                for a in args {
+                    froms.push(a.block);
+                    types = types && self.ty(a.value) == word_class(ty);
+                }
+                if !same_blocks(froms, self.preds[block]) {
+                    Option::Some("phi does not list the block's predecessors")
+                } else {
+                    self.need(types, "phi type")
+                }
+            },
+            Op::Select { ty, cond, yes, no } => self.need(
+                (ty == Ty::I64 || ty == Ty::F64 || ty == Ty::Bool) &&
+                self.ty(cond) == Ty::Bool &&
+                d == ty &&
+                self.ty(yes) == ty &&
+                self.ty(no) == ty,
+                "select type",
+            ),
+            Op::Call {
+                hi,
+                more,
+                target: _,
+                args,
+            } => {
+                let shape = more.len() <= MAX_MORE && (more.len() == 0 || hi.is_some());
+                self.need(shape && self.all_words(defines(i)) && self.all_words(args), "call type")
+            },
+            Op::CallIndirect { callee, args, dicts, pair } => {
+                let c = self.ty(callee);
+                let shape = dicts <= args.len() &&
+                            (dicts == 0 || pair.is_none()) &&
+                            (c == Ty::HeapRef || c == Ty::I64);
+                self.need(
+                    shape && self.all_words(defines(i)) && self.all_words(args),
+                    "indirect call type",
+                )
+            },
+            Op::HostInvoke {
+                hi,
+                id: _,
+                layout: _,
+                args: _,
+            } => match hi {
+                Option::Some(h) => self.need(self.ty(h) == Ty::I64, "host tag is not i64"),
+                Option::None => Option::None,
+            },
+            Op::Ffi { op: _, operand: _, args } => self.need(
+                d == Ty::HeapRef && self.all_words(args),
+                "ffi type",
+            ),
+            Op::ExternCall { sig, args } => {
+                let passed = match sig.variadic {
+                    Option::Some(tags) => tags.len(),
+                    Option::None => sig.params.len(),
+                };
+                self.need(
+                    args.len() == 3 + passed && self.is_word(i.dest) && self.all_words(args),
+                    "extern call type",
+                )
+            },
+            Op::Index { array, index, unchecked: _ } => self.need(
+                self.element(array, index) && self.is_word(i.dest),
+                "index type",
+            ),
+            Op::StoreIndex {
+                array,
+                index,
+                value,
+                unchecked: _,
+                scalar,
+                owned: _,
+            } => self.need(
+                self.element(array, index) &&
+                self.is_word(value) &&
+                d == self.ty(value) &&
+                (!scalar || self.is_scalar(value)),
+                "storeindex type",
+            ),
+            Op::ArrayLen { array } => self.need(
+                self.is_heap(array) && d == Ty::I64,
+                "arraylen type",
+            ),
+            Op::ArrayPush { array, value, owned: _ } => self.need(
+                self.is_heap(array) && d == Ty::HeapRef && self.is_word(value),
+                "arraypush type",
+            ),
+            Op::LaneIndex {
+                hi: _,
+                more,
+                array,
+                index,
+                shape,
+            } => self.need(
+                self.element(array, index) && self.lanes(defines(i), more.len(), shape),
+                "laneindex type",
+            ),
+            Op::LaneStore {
+                array,
+                index,
+                lo,
+                hi,
+                more,
+                shape,
+            } => self.need(
+                self.element(array, index) &&
+                d == Ty::Bool &&
+                self.lanes(words([lo, hi], more), more.len(), shape),
+                "lanestore type",
+            ),
+            Op::LanePush {
+                array,
+                lo,
+                hi,
+                more,
+                shape,
+            } => self.need(
+                self.is_heap(array) &&
+                d == Ty::HeapRef &&
+                self.lanes(words([lo, hi], more), more.len(), shape),
+                "lanepush type",
+            ),
+            Op::LanesToWords { array, shape: _ } => self.need(
+                self.is_heap(array) && d == Ty::HeapRef,
+                "lanestowords type",
+            ),
+            Op::ProductLoad { object, slot: _ } => self.need(
+                self.is_heap(object) && is_specialized(d),
+                "productload type",
+            ),
+            Op::HeapFieldStore {
+                object,
+                value,
+                index: _,
+                scalar,
+                owned: _,
+            } => self.need(
+                self.is_heap(object) &&
+                is_specialized(d) &&
+                d == self.ty(value) &&
+                (!scalar || self.is_scalar(value)),
+                "heapsetfield type",
+            ),
+            Op::MatchPayload { scrutinee, index: _ } => self.need(
+                is_specialized(self.ty(scrutinee)) && is_specialized(d),
+                "matchpayload type",
+            ),
+            Op::Alloc { kind, elems, kinds: _ } => {
+                let shape = match kind {
+                    AllocKind::Lanes(mask, more) => more <= MAX_MORE &&
+                                                    elems.len() % (2 + more) == 0 &&
+                                                    (more == 0 || mask >> 2 + more == 0),
+                    default => true,
+                };
+                self.need(shape && d == Ty::HeapRef && self.all_specialized(elems), "alloc type")
+            },
+            Op::AllocAt {
+                slot,
+                owned: _,
+                kind: _,
+                elems,
+                kinds: _,
+            } => {
+                let at = match slot {
+                    Option::Some(s) => self.ty(s) == Ty::I64,
+                    Option::None => true,
+                };
+                self.need(at && d == Ty::HeapRef && self.all_specialized(elems), "allocat type")
+            },
+            Op::String { index: _ } => self.need(d == Ty::HeapRef, "string type"),
+            Op::Stringify { src, tag: _ } => self.need(
+                d == Ty::HeapRef && is_specialized(self.ty(src)),
+                "stringify type",
+            ),
+            Op::StrEq {
+                lhs,
+                rhs,
+                ne: _,
+                strings: _,
+            } => self.need(d == Ty::Bool && self.is_heap(lhs) && self.is_heap(rhs), "streq type"),
+            Op::Cow { src, unique: _, field: _ } => self.need(
+                d == Ty::HeapRef && self.is_heap(src),
+                "cow type",
+            ),
+            Op::CowIndex { array, index } => self.need(
+                d == Ty::HeapRef && self.element(array, index),
+                "cow.unique_index type",
+            ),
+            Op::CowPin { src } => self.need(d == Ty::Bool && self.is_heap(src), "cow.pin type"),
+            Op::CowUnpin { src, saved } => self.need(
+                d == Ty::Bool && self.is_heap(src) && self.ty(saved) == Ty::Bool,
+                "cow.unpin type",
+            ),
+            Op::RcInc { src, guard } => self.need(self.count(d, src, guard), "rc.inc type"),
+            Op::RcDec { src, guard } => self.need(self.count(d, src, guard), "rc.dec type"),
+            Op::RcReuse { src, moved: _ } => self.need(
+                d == Ty::I64 && (self.is_heap(src) || self.ty(src) == Ty::Value),
+                "rc.reuse type",
+            ),
+            Op::GcBarrier { object } => self.need(
+                d == Ty::HeapRef && is_heap_word(self.ty(object)),
+                "gcbarrier type",
+            ),
+            Op::FreeEarly { value, deep: _ } => self.need(
+                d == Ty::Bool && heap_or_int(self.ty(value)),
+                "free type",
+            ),
+            Op::ClearWord { value } => self.need(
+                d == Ty::Bool && self.is_word(value),
+                "clearword type",
+            ),
+            Op::KeepAlive { value } => self.need(
+                d == Ty::Bool && self.is_word(value),
+                "keepalive type",
+            ),
+            Op::LoadStatic { slot: _ } => self.need(self.is_word(i.dest), "loadstatic type"),
+            Op::StoreStatic { slot: _, value } => self.need(
+                d == Ty::Bool && self.is_word(value),
+                "storestatic type",
+            ),
+            Op::HomeLoad { home } => self.need(
+                home < self.f.homes.len() && self.f.homes[home] == d,
+                "homeload type",
+            ),
+            Op::HomeStore { home, value } => {
+                let heap = home < self.f.homes.len() && is_heap_word(self.f.homes[home]);
+                self.need(
+                    d == Ty::Bool && self.is_word(value) && is_heap_word(self.ty(value)) == heap,
+                    "homestore type",
+                )
+            },
+            Op::CodePtr { target: _ } => self.need(d == Ty::I64, "codeptr type"),
+            Op::Panic { msg, explicit: _ } => self.need(
+                d == Ty::Bool && self.is_heap(msg),
+                "panic type",
+            ),
+            Op::Print { src } => self.need(
+                d == Ty::Bool && is_specialized(self.ty(src)),
+                "print type",
+            ),
+            Op::Probe { id: _ } => self.need(d == Ty::Bool, "probe type"),
+            Op::ResumeCoro { handle, send } => {
+                let sent = match send {
+                    Option::Some(s) => self.is_word(s),
+                    Option::None => true,
+                };
+                self.need(self.is_heap(handle) && self.is_word(i.dest) && sent, "resumecoro type")
+            },
+            Op::DoneCoro { handle } => self.need(
+                self.is_heap(handle) && d == Ty::Bool,
+                "donecoro type",
+            ),
+            Op::Yield { value, from, receive, missing } => {
+                let reply = match missing {
+                    Option::Some(flag) => !from &&
+                                          receive &&
+                                          d == Ty::I64 &&
+                                          self.ty(flag) == Ty::Bool,
+                    Option::None => true,
+                };
+                let back = if !receive {
+                    d == Ty::Bool
+                } else {
+                    !from || d == Ty::HeapRef || d == Ty::I64
+                };
+                self.need(
+                    reply &&
+                    back &&
+                    self.is_word(i.dest) &&
+                    self.is_word(value) &&
+                    (!from || self.is_heap(value)),
+                    "yield type",
+                )
+            },
+            Op::YieldWord { index, value } => self.need(
+                d == Ty::Bool && index >= 1 && index <= MAX_YIELD_MORE && self.is_word(value),
+                "yieldword type",
+            ),
+            Op::ResumeWord { index } => self.need(
+                index >= 1 && index <= MAX_YIELD_MORE && self.is_word(i.dest),
+                "resumeword type",
+            ),
+            Op::ByteScan {
+                from,
+                bound,
+                inclusive: _,
+                backward: _,
+                streams,
+                scalars,
+                expr: _,
+            } => {
+                let ok = d == Ty::I64 && self.all_ints([from, bound]) && self.all_ints(scalars);
+                for s in streams {
+                    ok = ok && is_heap_word(self.ty(s.array)) && self.ty(s.index) == Ty::I64;
+                }
+                self.need(ok, "bytescan type")
+            },
+            Op::VecLoop {
+                pos,
+                stop: _,
+                from,
+                to,
+                kind,
+            } => {
+                let result = match kind {
+                    VecKind::Reduce {
+                        init,
+                        ty: _,
+                        fold: _,
+                        term: _,
+                        stores: _,
+                    } => self.ty(init),
+                    VecKind::Store(_) => Ty::I64,
+                    VecKind::Push { out, ty: _, value: _ } => self.ty(out),
+                };
+                let range = words([from, to], defines(i));
+                range[2] = from;
+                self.need(
+                    d == result && self.all_ints(range) && pos.is_some() == uses_index(kind),
+                    "vecloop type",
+                )
+            },
+        };
+    }
+
+    fn is_heap(int v) -> bool {
+        return self.ty(v) == Ty::HeapRef;
+    }
+
+    fn element(int array, int index) -> bool {
+        return self.is_heap(array) && is_int(self.ty(index));
+    }
+
+    fn all_ints(Vec<int> vs) -> bool {
+        for v in vs {
+            if self.ty(v) != Ty::I64 {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn count(Ty dest, int src, Option<int> guard) -> bool {
+        let t = self.ty(src);
+        let guarded = match guard {
+            Option::Some(g) => self.ty(g) == Ty::Bool,
+            Option::None => true,
+        };
+        return dest == Ty::Bool && guarded && (is_heap_word(t) || is_int(t) || t == Ty::Value);
+    }
+
+    fn bin(BinOp op, Ty ty, Ty dest, Ty l, Ty r) -> Option<string> {
+        let bitwise = op == BinOp::BitAnd || op == BinOp::BitOr || op == BinOp::Xor;
+        let ok = if bitwise && (is_heap_word(ty) || is_heap_word(l) || is_heap_word(r)) {
+            // `word & 1` reads the case of a niche word.
+            heap_or_int(l) && heap_or_int(r)
+        } else if ty == Ty::Bool {
+            (op == BinOp::BitAnd || op == BinOp::BitOr) && l == Ty::Bool && r == Ty::Bool
+        } else {
+            is_numeric(ty) &&
+            (is_int(ty) || !requires_int(op)) &&
+            l == word_class(ty) &&
+            r == word_class(ty)
+        };
+        return self.need(ok && dest == word_class(ty), "binop type");
+    }
+
+    /// The words of an array's element, `more` of them past the second.
+    fn lanes(Vec<int> vs, int more, LaneShape shape) -> bool {
+        if more > MAX_MORE || !self.all_words(vs) {
+            return false;
+        }
+        if more == 0 {
+            return true;
+        }
+        let k = 0;
+        for v in vs {
+            let heap = shape.tag_mask >> k & 1 == 1;
+            if heap != self.is_heap(v) || (!heap && !self.is_scalar(v)) {
+                return false;
+            }
+            k += 1;
+        }
+        return shape.tag_mask >> k == 0 && nests(shape, k);
+    }
+
+    /// Every value is defined where it is read, on every way there.
+    pub fn dominance() -> Result<bool, string> {
+        let dom = dominators(self.f, self.preds);
+        for b in self.f.blocks {
+            let at = 0;
+            for i in b.insts {
+                if let Op::Phi { ty: _, args } = i.op {
+                    for a in args {
+                        if !self.reaches(dom, a.value, a.block, LAST) {
+                            raise format(
+                                "v%i phi reads v%i from bb%i, which its def does not dominate",
+                                i.dest,
+                                a.value,
+                                a.block,
+                            );
+                        }
+                    }
+                } else {
+                    for v in reads(i.op) {
+                        if !self.reaches(dom, v, b.id, at) {
+                            raise format(
+                                "v%i in bb%i reads v%i before its def dominates it",
+                                i.dest,
+                                b.id,
+                                v,
+                            );
+                        }
+                    }
+                }
+                at += 1;
+            }
+            if let Option::Some(t) = b.term {
+                for v in t.uses() {
+                    if !self.reaches(dom, v, b.id, LAST) {
+                        raise format(
+                            "bb%i terminator reads v%i before its def dominates it",
+                            b.id,
+                            v,
+                        );
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Whether value `v` is defined before place `at` of `block`.
+    fn reaches(Dominators dom, int v, int block, int at) -> bool {
+        let from = self.block_of[v];
+        if from == PARAM {
+            return true;
+        }
+        if from == block {
+            return self.place[v] < at;
+        }
+        return from != UNDEFINED && dom.dominates(from, block);
+    }
+}
+
+fn heap_or_int(Ty t) -> bool {
+    return is_heap_word(t) || is_int(t);
+}
+
+fn words(Vec<int> a, Vec<int> b) -> Vec<int> {
+    for v in b {
+        a.push(v);
+    }
+    return a;
+}
+
+/// Whether two lists hold the same blocks, as often, in any order.
+fn same_blocks(Vec<int> a, Vec<int> b) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for x in a {
+        let extra = 0;
+        for y in a {
+            extra += (x == y) as int;
+        }
+        for y in b {
+            extra -= (x == y) as int;
+        }
+        if extra != 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Whether the nesting of an element's tuples has `k` leaves. It is packed in
+/// pairs of bits: 1 opens a tuple, 2 is a leaf, 3 closes, 0 ends.
+fn nests(LaneShape shape, int k) -> bool {
+    if shape.payload_mask == 0 && shape.unit_mask == 0 {
+        return true;
+    }
+    let depth = 0;
+    let leaves = 0;
+    let i = 0;
+    while i < 64 {
+        let half = if i < 32 {
+            shape.payload_mask
+        } else {
+            shape.unit_mask
+        };
+        let bits = half >> 2 * (i % 32) & 3;
+        if bits == 0 {
+            break;
+        }
+        if bits == 1 {
+            depth += 1;
+        } else if bits == 2 {
+            leaves += 1;
+        } else {
+            depth -= 1;
+            if depth < 0 {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    return depth == 0 && leaves == k;
+}
+
+/// Which blocks every way to a block goes through.
+class Dominators {
+    /// A block's nearest dominator, `idom.len() - 1` (a root above the entry)
+    /// for one without.
+    idom: Vec<int>,
+    /// Where a walk of the dominator tree enters and leaves each block.
+    enter: Vec<int>,
+    leave: Vec<int>,
+}
+
+impl Dominators {
+    /// Whether `a` is on every way to `b`. A block nothing reaches is
+    /// dominated by all.
+    pub fn dominates(int a, int b) -> bool {
+        if self.enter[b] < 0 {
+            return true;
+        }
+        return self.enter[a] >= 0 &&
+               self.enter[a] <= self.enter[b] &&
+               self.leave[b] <= self.leave[a];
+    }
+}
+
+const NOWHERE: int = -1;
+
+/// Cooper, Harvey and Kennedy's algorithm. A block nothing goes to hangs from
+/// the root, as the entry does.
+fn dominators(Func f, Vec<Vec<int>> preds) -> Dominators {
+    let root = f.blocks.len();
+    let next: Vec<Vec<int>> = Vec::new();
+    let tops: Vec<int> = [f.entry];
+    for b in f.blocks {
+        next.push(
+            match b.term {
+                Option::Some(t) => t.successors(),
+                Option::None => Vec::new(),
+            },
+        );
+        if preds[b.id].len() == 0 && b.id != f.entry {
+            tops.push(b.id);
+        }
+    }
+    next.push(tops);
+    let post = walk(next, root);
+    let idom = filled(root + 1, NOWHERE);
+    idom[root] = root;
+    let changed = true;
+    while changed {
+        changed = false;
+        let i = post.order.len() - 2;
+        while i >= 0 {
+            let b = post.order[i];
+            let new_idom = NOWHERE;
+            if b == f.entry || preds[b].len() == 0 {
+                new_idom = root;
+            } else {
+                for p in preds[b] {
+                    if idom[p] == NOWHERE {
+                        continue;
+                    }
+                    let x = p;
+                    let y = new_idom;
+                    while y != NOWHERE && x != y {
+                        if post.leave[x] < post.leave[y] {
+                            x = idom[x];
+                        } else {
+                            y = idom[y];
+                        }
+                    }
+                    new_idom = x;
+                }
+            }
+            if idom[b] != new_idom {
+                idom[b] = new_idom;
+                changed = true;
+            }
+            i -= 1;
+        }
+    }
+    let children: Vec<Vec<int>> = Vec::new();
+    for _ in idom {
+        children.push(Vec::new());
+    }
+    let b = 0;
+    while b < root {
+        if idom[b] != NOWHERE {
+            children[idom[b]].push(b);
+        }
+        b += 1;
+    }
+    let tree = walk(children, root);
+    return new Dominators(idom, tree.enter, tree.leave);
+}
+
+/// The nodes a walk reached, in the order it left them, and when it entered
+/// and left each.
+class Walk {
+    pub order: Vec<int>,
+    pub enter: Vec<int>,
+    pub leave: Vec<int>,
+}
+
+/// Goes through the nodes `next` reaches from `root`, deep first.
+fn walk(Vec<Vec<int>> next, int root) -> Walk {
+    let w = new Walk(Vec::new(), filled(next.len(), NOWHERE), filled(next.len(), NOWHERE));
+    let at = filled(next.len(), 0);
+    let stack: Vec<int> = [root];
+    let time = 0;
+    w.enter[root] = 0;
+    while stack.len() > 0 {
+        let b = stack[stack.len() - 1];
+        if at[b] < next[b].len() {
+            let s = next[b][at[b]];
+            at[b] += 1;
+            if s < next.len() && w.enter[s] == NOWHERE {
+                time += 1;
+                w.enter[s] = time;
+                stack.push(s);
+            }
+        } else {
+            time += 1;
+            w.leave[b] = time;
+            w.order.push(b);
+            stack.pop();
+        }
+    }
+    return w;
+}
+
+fn filled(int n, int x) -> Vec<int> {
+    let out: Vec<int> = Vec::new();
+    while out.len() < n {
+        out.push(x);
+    }
+    return out;
+}

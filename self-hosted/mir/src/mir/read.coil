@@ -1,0 +1,1023 @@
+// Reads the MIR section of an archive (`compiler/src/mir/archive.rs` writes
+// it), little-endian.
+//
+// The reader checks once, at the end: past the first mistake every read gives
+// zeros and every list is empty, so what it returns is never used.
+use mir::func::Bind;
+use mir::func::Block;
+use mir::func::Body;
+use mir::func::Flags;
+use mir::func::Func;
+use mir::func::InlineScope;
+use mir::func::Layout;
+use mir::func::Loc;
+use mir::func::LocOf;
+use mir::func::Refusal;
+use mir::func::Section;
+use mir::func::Sets;
+use mir::inst::AllocKind;
+use mir::inst::BinOp;
+use mir::inst::CField;
+use mir::inst::CStruct;
+use mir::inst::CastKind;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::ExternSig;
+use mir::inst::FfiOp;
+use mir::inst::IndirectPair;
+use mir::inst::Inst;
+use mir::inst::LaneExpr;
+use mir::inst::LaneShape;
+use mir::inst::LaneVal;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::ScanStream;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::UnaryOp;
+use mir::inst::VecExpr;
+use mir::inst::VecKind;
+use mir::inst::VecStore;
+use string::{format, from_bytes, slice_bytes};
+use text::Searchable;
+
+/// The format this package reads and writes.
+const FORMAT: int = 35;
+
+/// The word that stands for none.
+const NONE: int = 0xffffffff;
+
+/// The allocator's functions that have no number are named by a module's old
+/// name in a section.
+const SLAB: string = "mem::slab::";
+
+const SLAB_WIRE: string = "mem_slab::";
+
+/// How deep a predicate or a vector expression may nest.
+const MAX_DEPTH: int = 64;
+
+// The cases of each enum by number.
+static let TYPES: Vec<Ty> = [
+    Ty::I64,
+    Ty::F64,
+    Ty::Bool,
+    Ty::HeapRef,
+    Ty::NicheOpt,
+    Ty::NicheRes,
+    Ty::Bottom,
+    Ty::Value,
+    Ty::MaybeObj,
+];
+
+static let LAYOUTS: Vec<Layout> = [Layout::Word, Layout::TwoSlot, Layout::HeapNiche];
+
+static let BIN_OPS: Vec<BinOp> = [
+    BinOp::Add,
+    BinOp::Sub,
+    BinOp::Mul,
+    BinOp::Div,
+    BinOp::Rem,
+    BinOp::BitAnd,
+    BinOp::BitOr,
+    BinOp::Xor,
+    BinOp::Shl,
+    BinOp::Shr,
+    BinOp::Pow,
+];
+
+static let CMP_OPS: Vec<CmpOp> = [
+    CmpOp::Lt,
+    CmpOp::Le,
+    CmpOp::Gt,
+    CmpOp::Ge,
+    CmpOp::Eq,
+    CmpOp::Ne,
+    CmpOp::ULt,
+    CmpOp::ULe,
+    CmpOp::UGt,
+    CmpOp::UGe,
+];
+
+static let CASTS: Vec<CastKind> = [
+    CastKind::IntToFloat,
+    CastKind::FloatToInt,
+    CastKind::Word,
+    CastKind::RoundF32,
+];
+
+static let FFI_OPS: Vec<FfiOp> = [FfiOp::Load, FfiOp::Declare, FfiOp::Invoke, FfiOp::Addr];
+
+/// The section that `bytes` hold.
+fn read_section(Vec<byte> bytes) -> Result<Section, string> {
+    let r = new Reader(bytes, 0, "");
+    for c in [67, 78, 77, 73, 82] {
+        if r.u8() != c {
+            raise "not a MIR section";
+        }
+    }
+    let version = r.u8();
+    if version != FORMAT {
+        raise format("MIR format %i, this package reads %i", version, FORMAT);
+    }
+    let scopes: Vec<InlineScope> = Vec::new();
+    let n = r.count();
+    while scopes.len() < n && r.ok() {
+        let callee = r.str();
+        let file = r.u32();
+        let start = r.u32();
+        let end = r.u32();
+        let scope = r.u32();
+        scopes.push(new InlineScope(callee, new Loc(file, start, end, scope), r.flag()));
+    }
+    let bodies: Vec<Body> = Vec::new();
+    n = r.count();
+    while bodies.len() < n && r.ok() {
+        let name = r.str();
+        let id = r.opt_word();
+        let entry = r.opt_word();
+        let f = r.func();
+        if id.is_none() && f.name == name && name.starts_with(SLAB_WIRE) {
+            name = SLAB + slice_bytes(name, SLAB_WIRE.len(), name.len()).unwrap_or("");
+            f.name = name;
+        }
+        bodies.push(new Body(name, id, entry, f));
+    }
+    if r.ok() && r.at != bytes.len() {
+        r.fail("trailing bytes");
+    }
+    if !r.ok() {
+        raise "MIR section: " + r.error;
+    }
+    return new Section(scopes, bodies);
+}
+
+class Reader {
+    bytes: Vec<byte>,
+    pub at: int,
+    /// The first mistake, empty for none.
+    pub error: string,
+}
+
+impl Reader {
+    pub fn ok() -> bool {
+        return self.error == "";
+    }
+
+    pub fn fail(string why) {
+        if self.error == "" {
+            self.error = format("%s at byte %i", why, self.at);
+        }
+        self.at = self.bytes.len();
+    }
+
+    pub fn u8() -> int {
+        let i = self.at;
+        if i >= self.bytes.len() {
+            self.fail("it ends too early");
+            return 0;
+        }
+        self.at = i + 1;
+        return self.bytes[i] as int;
+    }
+
+    pub fn u32() -> int {
+        let i = self.at;
+        if i + 4 > self.bytes.len() {
+            self.fail("it ends too early");
+            return 0;
+        }
+        self.at = i + 4;
+        let b = mut self.bytes;
+        return b[i] as int | (b[i + 1] as int) << 8 | (b[i + 2] as int) << 16 |
+               (b[i + 3] as int) << 24;
+    }
+
+    fn u64() -> int {
+        let low = self.u32();
+        return low | self.u32() << 32;
+    }
+
+    pub fn flag() -> bool {
+        return self.u8() != 0;
+    }
+
+    /// The length of a list. Each element has a byte or more, so one that is
+    /// longer than what is left is a mistake.
+    pub fn count() -> int {
+        let n = self.u32();
+        if n > self.bytes.len() - self.at {
+            self.fail("bad length");
+            return 0;
+        }
+        return n;
+    }
+
+    pub fn str() -> string {
+        let n = self.count();
+        let out: Vec<byte> = Vec::new();
+        let i = self.at;
+        while out.len() < n {
+            out.push(self.bytes[i]);
+            i += 1;
+        }
+        self.at = i;
+        return match from_bytes(out) {
+            Result::Ok(s) => s,
+            Result::Err(_) => {
+                self.fail("a name that is not UTF-8");
+                ""
+            },
+        };
+    }
+
+    /// A word, or none.
+    pub fn opt_word() -> Option<int> {
+        let x = self.u32();
+        if x == NONE {
+            return Option::None;
+        }
+        return Option::Some(x);
+    }
+
+    /// A word after a byte that says whether there is one.
+    fn opt() -> Option<int> {
+        let has = self.u8();
+        if has == 0 {
+            return Option::None;
+        }
+        if has != 1 {
+            self.fail("bad optional value");
+        }
+        return Option::Some(self.u32());
+    }
+
+    fn words() -> Vec<int> {
+        let n = self.count();
+        let out: Vec<int> = Vec::new();
+        while out.len() < n {
+            out.push(self.u32());
+        }
+        return out;
+    }
+
+    /// The number of a case, one of `n`.
+    fn case_of(int n, string what) -> int {
+        let i = self.u8();
+        if i >= n {
+            self.fail(format("bad %s %i", what, i));
+            return 0;
+        }
+        return i;
+    }
+
+    fn ty() -> Ty {
+        return TYPES[self.case_of(TYPES.len(), "type")];
+    }
+
+    fn opt_ty() -> Option<Ty> {
+        if self.at < self.bytes.len() && self.bytes[self.at] as int == 255 {
+            self.at += 1;
+            return Option::None;
+        }
+        return Option::Some(self.ty());
+    }
+
+    fn types() -> Vec<Ty> {
+        let n = self.count();
+        let out: Vec<Ty> = Vec::new();
+        while out.len() < n {
+            out.push(self.ty());
+        }
+        return out;
+    }
+
+    fn cmp_op() -> CmpOp {
+        return CMP_OPS[self.case_of(CMP_OPS.len(), "comparison")];
+    }
+
+    /// Locations by key, then the scopes of those that have one, in the same
+    /// order.
+    fn locs() -> Vec<LocOf> {
+        let n = self.count();
+        let out: Vec<LocOf> = Vec::new();
+        while out.len() < n {
+            let key = self.u32();
+            let file = self.u32();
+            let start = self.u32();
+            out.push(new LocOf(key, new Loc(file, start, self.u32(), 0)));
+        }
+        n = self.count();
+        let i = 0;
+        while n > 0 {
+            let key = self.u32();
+            let scope = self.u32();
+            while i < out.len() && out[i].key < key {
+                i += 1;
+            }
+            if i == out.len() || out[i].key != key {
+                self.fail("a scope of an unknown location");
+                break;
+            }
+            out[i].loc.scope = scope;
+            n -= 1;
+        }
+        return out;
+    }
+
+    fn binds() -> Vec<Bind> {
+        let n = self.count();
+        let out: Vec<Bind> = Vec::new();
+        while out.len() < n {
+            let local = self.u32();
+            out.push(new Bind(local, self.u32()));
+        }
+        return out;
+    }
+
+    pub fn func() -> Func {
+        let f = Func::named(self.str());
+        f.entry = self.u32();
+        f.types = self.types();
+        f.params = self.words();
+        f.ret = self.opt_ty();
+        f.ret_hi = self.opt_ty();
+        f.ret_more = self.types();
+        f.layout = LAYOUTS[self.case_of(LAYOUTS.len(), "layout")];
+        let n = self.count();
+        while f.blocks.len() < n {
+            f.blocks.push(self.block());
+        }
+        f.value_locs = self.locs();
+        f.op_locs = self.locs();
+        f.term_locs = self.locs();
+        f.debug_slots = self.binds();
+        f.heap_slots = self.words();
+        f.word_slots = self.words();
+        f.local_binds = self.binds();
+        f.refusal = match self.u8() {
+            0 => Option::Some(Refusal::NoNativeCode),
+            1 => Option::Some(Refusal::ExistentialPack),
+            255 => Option::None,
+            default => {
+                self.fail("bad refusal");
+                Option::None
+            },
+        };
+        let bits = self.u8();
+        f.flags = new Flags(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+        f.tail_targets = self.words();
+        f.sets.pure_calls = self.words();
+        f.sets.invariant_loads = self.words();
+        f.sets.byte_loads = self.words();
+        f.sets.prefetch_loads = self.words();
+        f.sets.region_allocs = self.words();
+        f.sets.steady_calls = self.words();
+        f.sets.bound_words = self.words();
+        f.homes = self.types();
+        let based = self.flag();
+        let base = self.u8();
+        if based {
+            f.home_base = Option::Some(base);
+        }
+        if self.flag() {
+            f.cleanup = Option::Some(self.func());
+        }
+        f.pair_twin = self.opt_word();
+        return f;
+    }
+
+    fn block() -> Block {
+        let id = self.u32();
+        let n = self.count();
+        let insts: Vec<Inst> = Vec::new();
+        while insts.len() < n {
+            insts.push(self.inst());
+        }
+        return new Block(id, insts, self.term());
+    }
+
+    fn term() -> Option<Term> {
+        return match self.u8() {
+            0 => Option::Some(Term::Jump(self.u32())),
+            1 => {
+                let cond = self.u32();
+                let taken = self.u32();
+                let not_taken = self.u32();
+                Option::Some(Term::Br { cond: cond, taken: taken, not_taken: not_taken })
+            },
+            2 => {
+                let lo = self.opt();
+                let hi = self.opt();
+                Option::Some(Term::Return { lo: lo, hi: hi, more: self.words() })
+            },
+            3 => Option::Some(Term::Unreachable),
+            4 => {
+                let scrutinee = self.u32();
+                let tag = self.u32();
+                let payloads = self.words();
+                let taken = self.u32();
+                let not_taken = self.u32();
+                Option::Some(
+                    Term::JumpIfMatch {
+                        scrutinee: scrutinee,
+                        tag: tag,
+                        payloads: payloads,
+                        taken: taken,
+                        not_taken: not_taken,
+                    },
+                )
+            },
+            5 => Option::None,
+            default => {
+                self.fail("bad terminator");
+                Option::None
+            },
+        };
+    }
+
+    fn inst() -> Inst {
+        let tag = self.u8();
+        // The common ones first: each part is a function of its own, so a
+        // read does not clear the frame of them all.
+        if tag <= 8 || tag == 70 {
+            return self.scalar_inst(tag);
+        }
+        if (tag >= 45 && tag <= 48) || tag == 39 || tag == 40 || tag == 66 {
+            return self.lane_inst(tag);
+        }
+        if tag == 16 || tag == 57 {
+            return self.alloc(tag == 57);
+        }
+        return self.word_inst(tag);
+    }
+
+    fn scalar_inst(int tag) -> Inst {
+        return match tag {
+            0 => {
+                let c = Const::I64(self.u64());
+                new Inst(self.u32(), Op::Const { value: c })
+            },
+            1 => {
+                let c = Const::F64(self.u64());
+                new Inst(self.u32(), Op::Const { value: c })
+            },
+            2 => {
+                let c = Const::Bool(self.u64() != 0);
+                new Inst(self.u32(), Op::Const { value: c })
+            },
+            3 => {
+                let op = BIN_OPS[self.case_of(BIN_OPS.len(), "operator")];
+                let ty = self.ty();
+                let dest = self.u32();
+                let lhs = self.u32();
+                new Inst(dest, Op::Bin { op: op, ty: ty, lhs: lhs, rhs: self.u32() })
+            },
+            4 => {
+                let op = self.cmp_op();
+                let ty = self.ty();
+                let dest = self.u32();
+                let lhs = self.u32();
+                new Inst(dest, Op::Cmp { op: op, ty: ty, lhs: lhs, rhs: self.u32() })
+            },
+            5 => {
+                let op = if self.case_of(2, "unary operator") == 0 {
+                    UnaryOp::Neg
+                } else {
+                    UnaryOp::Not
+                };
+                let dest = self.u32();
+                new Inst(dest, Op::Unary { op: op, src: self.u32() })
+            },
+            6 => {
+                let kind = CASTS[self.case_of(CASTS.len(), "cast")];
+                let to = self.ty();
+                let dest = self.u32();
+                new Inst(dest, Op::Cast { kind: kind, to: to, src: self.u32() })
+            },
+            7 => {
+                let ty = self.ty();
+                let dest = self.u32();
+                let n = self.count();
+                let args: Vec<PhiArg> = Vec::new();
+                while args.len() < n {
+                    let block = self.u32();
+                    args.push(new PhiArg(block, self.u32()));
+                }
+                new Inst(dest, Op::Phi { ty: ty, args: args })
+            },
+            8 => {
+                let dest = self.u32();
+                let hi = self.opt();
+                let more = self.words();
+                let target = self.u32();
+                new Inst(dest, Op::Call { hi: hi, more: more, target: target, args: self.words() })
+            },
+            default => {
+                let ty = self.ty();
+                let dest = self.u32();
+                let cond = self.u32();
+                let yes = self.u32();
+                new Inst(dest, Op::Select { ty: ty, cond: cond, yes: yes, no: self.u32() })
+            },
+        };
+    }
+
+    /// Every instruction left whose first word is its `dest`.
+    fn word_inst(int tag) -> Inst {
+        if tag == 38 {
+            let op = FFI_OPS[self.case_of(FFI_OPS.len(), "FFI operator")];
+            let operand = self.u32();
+            let dest = self.u32();
+            return new Inst(dest, Op::Ffi { op: op, operand: operand, args: self.words() });
+        }
+        let pair: Option<IndirectPair> = Option::None;
+        if tag == 44 {
+            let hi = self.u32();
+            pair = Option::Some(new IndirectPair(hi, self.u32()));
+        }
+        let dest = self.u32();
+        return match tag {
+            9 => {
+                let array = self.u32();
+                let index = self.u32();
+                new Inst(dest, Op::Index { array: array, index: index, unchecked: self.flag() })
+            },
+            10 => new Inst(dest, Op::ArrayLen { array: self.u32() }),
+            11 => {
+                let object = self.u32();
+                new Inst(dest, Op::ProductLoad { object: object, slot: self.u32() })
+            },
+            12 => self.store_index(dest, false, 0),
+            55 => self.store_index(dest, true, 0),
+            61 => self.store_index(dest, false, 1),
+            64 => self.store_index(dest, false, 2),
+            13 => self.set_field(dest, false, 0),
+            54 => self.set_field(dest, true, 0),
+            62 => self.set_field(dest, false, 1),
+            65 => self.set_field(dest, false, 2),
+            17 => self.push(dest, 0),
+            60 => self.push(dest, 1),
+            63 => self.push(dest, 2),
+            14 => {
+                let src = self.u32();
+                let unique = self.flag();
+                new Inst(dest, Op::Cow { src: src, unique: unique, field: self.opt_word() })
+            },
+            58 => {
+                let array = self.u32();
+                new Inst(dest, Op::CowIndex { array: array, index: self.u32() })
+            },
+            49 => new Inst(dest, Op::CowPin { src: self.u32() }),
+            50 => {
+                let src = self.u32();
+                new Inst(dest, Op::CowUnpin { src: src, saved: self.u32() })
+            },
+            52 => {
+                let src = self.u32();
+                new Inst(dest, Op::RcInc { src: src, guard: self.opt() })
+            },
+            53 => {
+                let src = self.u32();
+                new Inst(dest, Op::RcDec { src: src, guard: self.opt() })
+            },
+            56 => {
+                let src = self.u32();
+                new Inst(dest, Op::RcReuse { src: src, moved: self.u32() })
+            },
+            15 => new Inst(dest, Op::GcBarrier { object: self.u32() }),
+            18 => {
+                let scrutinee = self.u32();
+                new Inst(dest, Op::MatchPayload { scrutinee: scrutinee, index: self.u32() })
+            },
+            19 => new Inst(dest, Op::String { index: self.u32() }),
+            20 => new Inst(dest, Op::ClearWord { value: self.u32() }),
+            21 => {
+                let lhs = self.u32();
+                let rhs = self.u32();
+                let bits = self.u8();
+                new Inst(
+                    dest,
+                    Op::StrEq { lhs: lhs, rhs: rhs, ne: bits & 1 != 0, strings: bits & 2 != 0 },
+                )
+            },
+            22 => {
+                let src = self.u32();
+                new Inst(dest, Op::Stringify { src: src, tag: self.opt_word() })
+            },
+            24 => {
+                let value = self.u32();
+                new Inst(dest, Op::FreeEarly { value: value, deep: self.flag() })
+            },
+            25 => new Inst(dest, Op::LoadStatic { slot: self.u32() }),
+            26 => {
+                let slot = self.u32();
+                new Inst(dest, Op::StoreStatic { slot: slot, value: self.u32() })
+            },
+            27 => new Inst(dest, Op::Print { src: self.u32() }),
+            28 => {
+                let hi = self.opt();
+                let id = self.u32();
+                let layout = self.u8();
+                new Inst(
+                    dest,
+                    Op::HostInvoke { hi: hi, id: id, layout: layout, args: self.words() },
+                )
+            },
+            29 => new Inst(dest, Op::Panic { msg: self.u32(), explicit: true }),
+            59 => new Inst(dest, Op::Panic { msg: self.u32(), explicit: false }),
+            30 => self.call_indirect(dest, pair),
+            44 => self.call_indirect(dest, pair),
+            31 => new Inst(dest, Op::KeepAlive { value: self.u32() }),
+            32 => new Inst(dest, Op::CodePtr { target: self.u32() }),
+            33 => new Inst(dest, Op::HomeLoad { home: self.u32() }),
+            34 => {
+                let home = self.u32();
+                new Inst(dest, Op::HomeStore { home: home, value: self.u32() })
+            },
+            35 => {
+                let handle = self.u32();
+                new Inst(dest, Op::ResumeCoro { handle: handle, send: self.opt() })
+            },
+            36 => new Inst(dest, Op::DoneCoro { handle: self.u32() }),
+            37 => {
+                let value = self.u32();
+                let from = self.flag();
+                new Inst(
+                    dest,
+                    Op::Yield {
+                        value: value,
+                        from: from,
+                        receive: self.flag(),
+                        missing: Option::None,
+                    },
+                )
+            },
+            67 => {
+                let value = self.u32();
+                new Inst(
+                    dest,
+                    Op::Yield {
+                        value: value,
+                        from: false,
+                        receive: true,
+                        missing: Option::Some(self.u32()),
+                    },
+                )
+            },
+            68 => {
+                let index = self.u8();
+                new Inst(dest, Op::YieldWord { index: index, value: self.u32() })
+            },
+            69 => new Inst(dest, Op::ResumeWord { index: self.u8() }),
+            43 => new Inst(dest, Op::Probe { id: self.u32() }),
+            51 => self.extern_call(dest),
+            default => {
+                self.fail(format("bad instruction %i", tag));
+                new Inst(0, Op::Probe { id: 0 })
+            },
+        };
+    }
+
+    /// Whose count a store takes: 0 for none, 1 for its value's, 2 for that
+    /// of the word that follows.
+    fn owner(int form, int value) -> Option<int> {
+        if form == 0 {
+            return Option::None;
+        }
+        if form == 1 {
+            return Option::Some(value);
+        }
+        return Option::Some(self.u32());
+    }
+
+    fn store_index(int dest, bool scalar, int form) -> Inst {
+        let array = self.u32();
+        let index = self.u32();
+        let value = self.u32();
+        let unchecked = self.flag();
+        return new Inst(
+            dest,
+            Op::StoreIndex {
+                array: array,
+                index: index,
+                value: value,
+                unchecked: unchecked,
+                scalar: scalar,
+                owned: self.owner(form, value),
+            },
+        );
+    }
+
+    fn set_field(int dest, bool scalar, int form) -> Inst {
+        let object = self.u32();
+        let value = self.u32();
+        let index = self.u32();
+        return new Inst(
+            dest,
+            Op::HeapFieldStore {
+                object: object,
+                value: value,
+                index: index,
+                scalar: scalar,
+                owned: self.owner(form, value),
+            },
+        );
+    }
+
+    fn push(int dest, int form) -> Inst {
+        let array = self.u32();
+        let value = self.u32();
+        return new Inst(
+            dest,
+            Op::ArrayPush { array: array, value: value, owned: self.owner(form, value) },
+        );
+    }
+
+    fn call_indirect(int dest, Option<IndirectPair> pair) -> Inst {
+        let callee = self.u32();
+        let args = self.words();
+        return new Inst(
+            dest,
+            Op::CallIndirect { callee: callee, args: args, dicts: self.u32(), pair: pair },
+        );
+    }
+
+    fn extern_call(int dest) -> Inst {
+        let symbol = self.str();
+        let params = self.words();
+        let ret = self.u32();
+        let variadic: Option<Vec<int>> = Option::None;
+        if self.flag() {
+            variadic = Option::Some(self.words());
+        }
+        let structs: Vec<CStruct> = Vec::new();
+        let n = self.count();
+        while structs.len() < n {
+            let id = self.u32();
+            let size = self.u32();
+            let align = self.u32();
+            let fields: Vec<CField> = Vec::new();
+            let m = self.count();
+            while fields.len() < m {
+                let offset = self.u32();
+                fields.push(new CField(offset, self.u32()));
+            }
+            structs.push(new CStruct(id, size, align, fields));
+        }
+        return new Inst(
+            dest,
+            Op::ExternCall {
+                sig: new ExternSig(symbol, params, ret, variadic, structs),
+                args: self.words(),
+            },
+        );
+    }
+
+    fn alloc(bool at) -> Inst {
+        let owned = 0;
+        let slot: Option<int> = Option::None;
+        if at {
+            owned = self.u32();
+            slot = self.opt();
+        }
+        let dest = self.u32();
+        let kind = self.alloc_kind();
+        let elems = self.words();
+        let kinds = self.u32();
+        if at {
+            return new Inst(
+                dest,
+                Op::AllocAt { slot: slot, owned: owned, kind: kind, elems: elems, kinds: kinds },
+            );
+        }
+        return new Inst(dest, Op::Alloc { kind: kind, elems: elems, kinds: kinds });
+    }
+
+    fn alloc_kind() -> AllocKind {
+        let kind = self.u8();
+        if kind == 0 {
+            return AllocKind::Array;
+        }
+        if kind == 9 {
+            let mask = self.u64();
+            return AllocKind::Lanes(mask, self.u8());
+        }
+        let a = self.u32();
+        return match kind {
+            2 => AllocKind::Enum(a),
+            3 => AllocKind::Object(a, self.u32()),
+            4 => {
+                let operand = self.u32();
+                AllocKind::Fn(a, operand, self.u32())
+            },
+            5 => AllocKind::PolyFn(a),
+            6 => AllocKind::PolyFnCapture(a, self.u32()),
+            7 => AllocKind::DropEnum(a, self.u32()),
+            8 => AllocKind::Coro(a),
+            default => {
+                self.fail(format("bad allocation %i", kind));
+                AllocKind::Array
+            },
+        };
+    }
+
+    fn shape() -> LaneShape {
+        let tags = self.u64();
+        let payloads = self.u64();
+        return new LaneShape(tags, payloads, self.u64());
+    }
+
+    fn lane_inst(int tag) -> Inst {
+        let dest = self.u32();
+        return match tag {
+            45 => {
+                let hi = self.u32();
+                let more = self.words();
+                let array = self.u32();
+                let index = self.u32();
+                new Inst(
+                    dest,
+                    Op::LaneIndex {
+                        hi: hi,
+                        more: more,
+                        array: array,
+                        index: index,
+                        shape: self.shape(),
+                    },
+                )
+            },
+            46 => {
+                let array = self.u32();
+                let index = self.u32();
+                let lo = self.u32();
+                let hi = self.u32();
+                let more = self.words();
+                new Inst(
+                    dest,
+                    Op::LaneStore {
+                        array: array,
+                        index: index,
+                        lo: lo,
+                        hi: hi,
+                        more: more,
+                        shape: self.shape(),
+                    },
+                )
+            },
+            47 => {
+                let array = self.u32();
+                let lo = self.u32();
+                let hi = self.u32();
+                let more = self.words();
+                new Inst(
+                    dest,
+                    Op::LanePush { array: array, lo: lo, hi: hi, more: more, shape: self.shape() },
+                )
+            },
+            48 => {
+                let array = self.u32();
+                new Inst(dest, Op::LanesToWords { array: array, shape: self.shape() })
+            },
+            39 => self.byte_scan(dest),
+            default => self.vec_loop(dest, tag == 66),
+        };
+    }
+
+    fn byte_scan(int dest) -> Inst {
+        let from = self.u32();
+        let bound = self.u32();
+        let bits = self.u8();
+        let n = self.count();
+        let streams: Vec<ScanStream> = Vec::new();
+        while streams.len() < n {
+            let array = self.u32();
+            streams.push(new ScanStream(array, self.u32()));
+        }
+        let scalars = self.words();
+        return new Inst(
+            dest,
+            Op::ByteScan {
+                from: from,
+                bound: bound,
+                inclusive: bits & 1 != 0,
+                backward: bits & 2 != 0,
+                streams: streams,
+                scalars: scalars,
+                expr: self.lane_expr(0),
+            },
+        );
+    }
+
+    fn lane_val() -> LaneVal {
+        if self.case_of(2, "lane value") == 0 {
+            return LaneVal::Stream(self.u8());
+        }
+        return LaneVal::Scalar(self.u8());
+    }
+
+    fn lane_expr(int depth) -> LaneExpr {
+        if depth > MAX_DEPTH {
+            self.fail("a predicate that is too deep");
+        }
+        return match self.case_of(5, "predicate") {
+            0 => LaneExpr::Const(self.flag()),
+            1 => {
+                let op = self.cmp_op();
+                let lhs = self.lane_val();
+                LaneExpr::Cmp(op, lhs, self.lane_val())
+            },
+            2 => {
+                let a = self.lane_expr(depth + 1);
+                LaneExpr::And(a, self.lane_expr(depth + 1))
+            },
+            3 => {
+                let a = self.lane_expr(depth + 1);
+                LaneExpr::Or(a, self.lane_expr(depth + 1))
+            },
+            default => LaneExpr::Not(self.lane_expr(depth + 1)),
+        };
+    }
+
+    fn vec_loop(int dest, bool stops) -> Inst {
+        let pos = self.opt();
+        let from = self.u32();
+        let to = self.u32();
+        let kind = match self.case_of(3, "vector loop") {
+            0 => {
+                let init = self.u32();
+                let ty = self.u8();
+                let fold = self.u8();
+                let term = self.vec_expr(0);
+                VecKind::Reduce {
+                    init: init,
+                    ty: ty,
+                    fold: fold,
+                    term: term,
+                    stores: self.vec_stores(),
+                }
+            },
+            1 => VecKind::Store(self.vec_stores()),
+            default => {
+                let out = self.u32();
+                let ty = self.u8();
+                VecKind::Push { out: out, ty: ty, value: self.vec_expr(0) }
+            },
+        };
+        let stop: Option<int> = Option::None;
+        if stops {
+            stop = Option::Some(self.u32());
+        }
+        return new Inst(dest, Op::VecLoop { pos: pos, stop: stop, from: from, to: to, kind: kind });
+    }
+
+    fn vec_stores() -> Vec<VecStore> {
+        let n = self.count();
+        let out: Vec<VecStore> = Vec::new();
+        while out.len() < n {
+            let array = self.u32();
+            let off = self.u32();
+            let ty = self.u8();
+            out.push(new VecStore(array, off, ty, self.vec_expr(0)));
+        }
+        return out;
+    }
+
+    fn vec_expr(int depth) -> VecExpr {
+        if depth > MAX_DEPTH {
+            self.fail("a vector expression that is too deep");
+        }
+        // Past a mistake every read is 0: a `Splat`, which ends the recursion.
+        return match self.case_of(7, "vector expression") {
+            0 => {
+                let v = self.u32();
+                VecExpr::Splat { v: v, ty: self.u8() }
+            },
+            1 => VecExpr::Index,
+            2 => {
+                let array = self.u32();
+                let off = self.u32();
+                VecExpr::Load { array: array, off: off, ty: self.u8() }
+            },
+            3 => {
+                let kind = self.u8();
+                let lhs = self.vec_expr(depth + 1);
+                VecExpr::Bin { kind: kind, lhs: lhs, rhs: self.vec_expr(depth + 1) }
+            },
+            4 => {
+                let kind = self.u8();
+                VecExpr::Unary { kind: kind, src: self.vec_expr(depth + 1) }
+            },
+            5 => {
+                let mask = self.vec_expr(depth + 1);
+                let yes = self.vec_expr(depth + 1);
+                VecExpr::Select { mask: mask, yes: yes, no: self.vec_expr(depth + 1) }
+            },
+            default => {
+                let ty = self.u8();
+                let a = self.vec_expr(depth + 1);
+                let b = self.vec_expr(depth + 1);
+                VecExpr::Fma { ty: ty, a: a, b: b, c: self.vec_expr(depth + 1) }
+            },
+        };
+    }
+}
