@@ -144,7 +144,7 @@ test("no mistake is found in what the compiler does not know") {
         "
 use io::thing;
 fn a() -> int { return thing(1); }
-fn b((int, int) s) -> int { return s; }
+fn b([int; 2] s) -> int { return s; }
 fn c() { panic a(); }
 fn d() -> int { return c(); }",
     );
@@ -272,5 +272,37 @@ test("classes") {
     assert!(
         errors(source + "fn f(P p) { p.x = true; }") ==
         "E0102 Type mismatch: expected `int`, found `bool`",
+    );
+}
+
+test("tuples") {
+    let one = "E0119 tuple pattern has 3 elements, but value has type `(int, string)`";
+    assert!(errors("fn f((int, string) t) { let (a, b, c) = t; }") == one);
+    assert!(
+        errors("fn f(int n) { let (a, b) = n; }") ==
+        "E0119 cannot destructure type `int` with a tuple pattern",
+    );
+    assert!(
+        errors("fn f((int, string) t) -> int { return t[2]; }") ==
+        "E0400 tuple index 2 out of bounds for tuple of length 2",
+    );
+    assert!(errors("fn f((int, string) t) { t[0] = 1; }") == "E0107 Invalid assignment target");
+    assert!(
+        errors("fn f((int, int) t) { let (a, a) = t; }") ==
+        "E0108 Duplicate binder `a` in let pattern",
+    );
+    assert!(
+        errors("class C { pub n: int, } fn f((C, int) t) { t[0].n = 1; }") ==
+        "E0107 Cannot assign through a tuple element; a tuple cannot be changed in place",
+    );
+    assert!(
+        errors("fn f((Vec<int>, int) t) { t[0].push(1); }") == "E0107 Cannot call `.push()` on a tuple element: it changes the `Vec`; a tuple cannot be changed in place",
+    );
+    assert!(
+        errors("class C { pub n: int, } fn put(C c) { c.n = 1; } fn f((C, int) t) { put(t[0]); }") == "E0107 Cannot pass a tuple element to `put`: it mutates parameter `c`; a tuple cannot be changed in place",
+    );
+    assert!(
+        errors("fn f() { let t: (int, string) = (1, 2); }") ==
+        "E0102 Type mismatch: expected `(int, string)`, found `(int, int)`",
     );
 }
