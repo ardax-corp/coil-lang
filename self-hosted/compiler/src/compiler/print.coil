@@ -1,0 +1,156 @@
+// HIR as text, in the form of `coil dissect --hir`.
+use compiler::check::LocalKind;
+use compiler::hir::Body;
+use compiler::hir::Kind;
+use compiler::hir::Un;
+use compiler::hir::bin_text;
+use compiler::types::ty_text;
+use text::{Joined, Searchable};
+
+/// `names` are the program's functions, by number.
+fn body_text(Body body, Vec<string> names) -> string {
+    let p = new Printer(body, names, Vec::new());
+    let params: Vec<string> = [];
+    let i = 0;
+    while i < body.params {
+        params.push(p.local(i) + ": " + ty_text(body.locals[i].ty));
+        i += 1;
+    }
+    p
+        .lines
+        .push("Function " + body.name + "(" + params.join(", ") + ") -> " + ty_text(body.returns));
+    p.node(body.root, "  ");
+    return p.lines.join("\n") + "\n";
+}
+
+class Printer {
+    pub body: Body,
+    pub names: Vec<string>,
+    pub lines: Vec<string>,
+}
+
+impl Printer {
+    pub fn local(int l) -> string {
+        return self.body.locals[l].name + "%" + l.show();
+    }
+
+    pub fn node(int at, string pad) {
+        let n = self.body.exprs[at];
+        let below: Vec<int> = [];
+        let value: Option<int> = Option::None;
+        let layout = "";
+        let head = match n.kind {
+            Kind::Int(k) => "lit " + k.show(),
+            Kind::Float(x) => "lit " + float_text(x),
+            Kind::Bool(v) => "lit " + v.show(),
+            Kind::Unit => "make tuple",
+            Kind::Local(l) => "local " + self.local(l),
+            Kind::Bin(op, a, b) => {
+                below = [a, b];
+                "bin " + bin_text(op)
+            },
+            Kind::And(a, b) => {
+                below = [a, b];
+                "and"
+            },
+            Kind::Or(a, b) => {
+                below = [a, b];
+                "or"
+            },
+            Kind::Un(op, x) => {
+                below = [x];
+                match op {
+                    Un::Neg => "un Neg",
+                    Un::BitNot => "un BitNot",
+                    Un::Not => "un Not",
+                }
+            },
+            Kind::Cast(x) => {
+                below = [x];
+                "cast"
+            },
+            Kind::Call(f, args) => {
+                below = args;
+                "call " + self.names[f]
+            },
+            Kind::Range(a, b, inclusive) => {
+                below = [a, b];
+                layout = if inclusive {
+                    " [pair range_inclusive]"
+                } else {
+                    " [pair range]"
+                };
+                if inclusive {
+                    "make range inclusive"
+                } else {
+                    "make range"
+                }
+            },
+            Kind::Block(stmts, tail) => {
+                below = stmts;
+                value = tail;
+                "block"
+            },
+            Kind::Let(l, init) => {
+                if let Option::Some(x) = init {
+                    below = [x];
+                }
+                let word = if self.body.locals[l].kind == LocalKind::Const {
+                    "const "
+                } else {
+                    "let "
+                };
+                word + self.local(l) + ": " + ty_text(self.body.locals[l].ty)
+            },
+            Kind::Assign(place, v, _) => {
+                below = [place, v];
+                "assign"
+            },
+            Kind::If(cond, then, other) => {
+                below = [cond, then];
+                if let Option::Some(x) = other {
+                    below.push(x);
+                }
+                "if"
+            },
+            Kind::Loop(x) => {
+                below = [x];
+                "loop"
+            },
+            Kind::ForIn(l, range, x) => {
+                below = [range, x];
+                let inclusive = match self.body.exprs[range].kind {
+                    Kind::Range(_, _, i) => i,
+                    default => false,
+                };
+                "for " + self.local(l) + " in (Range { inclusive: " + inclusive.show() +
+                ", float: false })"
+            },
+            Kind::Break => "break",
+            Kind::Continue => "continue",
+            Kind::Return(v) => {
+                if let Option::Some(x) = v {
+                    below = [x];
+                }
+                "return"
+            },
+        };
+        self.lines.push(pad + head + " : " + ty_text(n.ty) + layout);
+        for x in below {
+            self.node(x, pad + "  ");
+        }
+        if let Option::Some(x) = value {
+            self.lines.push(pad + "  =>");
+            self.node(x, pad + "    ");
+        }
+    }
+}
+
+fn float_text(float x) -> string {
+    let s = x.show();
+    return if s.contains(".") || s.contains("e") {
+        s
+    } else {
+        s + ".0"
+    };
+}

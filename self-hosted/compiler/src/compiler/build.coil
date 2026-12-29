@@ -1,0 +1,352 @@
+// From the syntax tree and what the checker found to HIR.
+use compiler::check::Checked;
+use compiler::check::gives_value;
+use compiler::constant::peel;
+use compiler::hir::Bin;
+use compiler::hir::Body;
+use compiler::hir::Gives;
+use compiler::hir::Kind;
+use compiler::hir::Node;
+use compiler::hir::Un;
+use compiler::types::Ty;
+use conv::parse_float;
+use syntax::ast::{Adjust, Arg, BinaryOp, Block, Condition, Expr, ExprKind, IfExpr, ItemKind, Stmt, StmtKind, UnaryOp};
+use text::Searchable;
+
+/// The body of function `at`, which the checker took.
+fn build(Checked checked, int at) -> Body {
+    let sig = checked.functions[at];
+    let body = new Body(sig.name, sig.params.len(), checked.locals[at], sig.returns, Vec::new(), 0);
+    let b = new Builder(checked, body);
+    if let Option::Some(block) = sig.decl.body {
+        b.body.root = b.block(block, true);
+    }
+    return b.body;
+}
+
+class Builder {
+    pub checked: Checked,
+    pub body: Body,
+}
+
+impl Builder {
+    fn add(Ty ty, int start, int end, Kind kind) -> int {
+        self.body.exprs.push(new Node(ty, start, end, kind));
+        return self.body.exprs.len() - 1;
+    }
+
+    /// The last statement of a function's body is its tail with a `;` too.
+    pub fn block(Block b, bool body) -> int {
+        let stmts: Vec<int> = [];
+        let tail: Option<int> = Option::None;
+        let i = 0;
+        for s in b.stmts {
+            i += 1;
+            let x = self.stmt(s);
+            if i == b.stmts.len() && b.tail.is_none() && (gives_value(s) || body && is_expr(s)) {
+                tail = Option::Some(x);
+            } else {
+                stmts.push(x);
+            }
+        }
+        if let Option::Some(e) = b.tail {
+            tail = Option::Some(self.expr(e));
+        }
+        return self.add(self.checked.types[b.id], b.start, b.end, Kind::Block(stmts, tail));
+    }
+
+    fn stmt(Stmt s) -> int {
+        return match s.kind {
+            StmtKind::Let(l) => {
+                let init = match l.init {
+                    Option::Some(e) => Option::Some(self.expr(e)),
+                    Option::None => Option::None,
+                };
+                self.add(
+                    Ty::Unit,
+                    s.start,
+                    s.end,
+                    Kind::Let(self.checked.local_of[l.pattern.id], init),
+                )
+            },
+            StmtKind::Item(item) => match item.kind {
+                ItemKind::Binding(c) => {
+                    let init = self.expr(c.init);
+                    self.add(
+                        Ty::Unit,
+                        s.start,
+                        s.end,
+                        Kind::Let(self.checked.local_of[s.id], Option::Some(init)),
+                    )
+                },
+                default => panic "a declaration the checker took",
+            },
+            StmtKind::Return(value) => {
+                let v = match value {
+                    Option::Some(e) => Option::Some(self.expr(e)),
+                    Option::None => Option::Some(self.add(Ty::Unit, s.start, s.end, Kind::Unit)),
+                };
+                self.add(Ty::Never, s.start, s.end, Kind::Return(v))
+            },
+            StmtKind::Break => self.add(Ty::Never, s.start, s.end, Kind::Break),
+            StmtKind::Continue => self.add(Ty::Never, s.start, s.end, Kind::Continue),
+            StmtKind::While(w) => {
+                // loop { if cond { body } else { break } }
+                let cond = self.cond(w.cond);
+                let then = self.block(w.body, false);
+                let out = self.add(Ty::Never, s.start, s.end, Kind::Break);
+                let test = self.add(
+                    Ty::Unit,
+                    s.start,
+                    s.end,
+                    Kind::If(cond, then, Option::Some(out)),
+                );
+                let turn = self.add(Ty::Unit, s.start, s.end, Kind::Block([test], Option::None));
+                self.add(Ty::Unit, s.start, s.end, Kind::Loop(turn))
+            },
+            StmtKind::For(f) => {
+                let range = self.expr(f.iter);
+                let body = self.block(f.body, false);
+                self.add(
+                    Ty::Unit,
+                    s.start,
+                    s.end,
+                    Kind::ForIn(self.checked.local_of[f.pattern.id], range, body),
+                )
+            },
+            StmtKind::Block(b) => self.block(b, false),
+            StmtKind::Expr(e) => self.expr(e),
+            default => panic "a statement the checker took",
+        };
+    }
+
+    fn cond(Condition c) -> int {
+        return match c {
+            Condition::Test(e) => self.expr(e),
+            Condition::Let(_, _) => panic "a condition the checker took",
+        };
+    }
+
+    fn expr(Expr e) -> int {
+        let ty = self.checked.types[e.id];
+        return match e.kind {
+            ExprKind::Group(x) => self.expr(x),
+            ExprKind::Int(n) => self.add(ty, e.start, e.end, Kind::Int(n)),
+            ExprKind::Byte(n) => self.add(ty, e.start, e.end, Kind::Int(n)),
+            ExprKind::Float(text) => self.add(
+                ty,
+                e.start,
+                e.end,
+                Kind::Float(parse_float(text.replace_all("_", "")).unwrap_or(0.0)),
+            ),
+            ExprKind::Bool(v) => self.add(ty, e.start, e.end, Kind::Bool(v)),
+            ExprKind::Tuple(_) => self.add(ty, e.start, e.end, Kind::Unit),
+            ExprKind::Name(_) => self.add(
+                ty,
+                e.start,
+                e.end,
+                Kind::Local(self.checked.local_of[e.id]),
+            ),
+            ExprKind::Unary(op, x) => self.unary(e, op, x, ty),
+            ExprKind::Binary(op, l, r) => self.binary(e, op, l, r, ty),
+            ExprKind::Assign(target, op, value) => self.assign(e, target, op, value, ty),
+            ExprKind::Adjust(a) => self.adjust(e, a, ty),
+            ExprKind::Call(_, args) => {
+                let words: Vec<int> = [];
+                for a in args {
+                    words.push(self.expr(a.value));
+                }
+                self.add(ty, e.start, e.end, Kind::Call(self.checked.callee_of[e.id], words))
+            },
+            ExprKind::Cast(x, _) => {
+                let v = self.expr(x);
+                self.add(ty, e.start, e.end, Kind::Cast(v))
+            },
+            ExprKind::Range(lo, hi, inclusive) => {
+                let a = self.expr(lo);
+                let b = self.expr(hi);
+                self.add(ty, e.start, e.end, Kind::Range(a, b, inclusive))
+            },
+            ExprKind::If(x) => self.if_(e, x, ty),
+            ExprKind::Block(b) => self.block(b, false),
+            default => panic "an expression the checker took",
+        };
+    }
+
+    fn if_(Expr e, IfExpr x, Ty ty) -> int {
+        let cond = self.cond(x.cond);
+        let then = self.block(x.then, false);
+        let other: Option<int> = Option::None;
+        // Without an `else` the `if` can be passed by, even if its block
+        // returns.
+        let whole = Ty::Unit;
+        if let Option::Some(o) = x.otherwise {
+            other = Option::Some(self.expr(o));
+            whole = ty;
+        }
+        return self.add(whole, e.start, e.end, Kind::If(cond, then, other));
+    }
+
+    fn unary(Expr e, UnaryOp op, Expr x, Ty ty) -> int {
+        let v = self.expr(x);
+        let to = match op {
+            UnaryOp::Neg => Un::Neg,
+            UnaryOp::BitNot => Un::BitNot,
+            default => Un::Not,
+        };
+        return self.wrapped(self.add(ty, e.start, e.end, Kind::Un(to, v)));
+    }
+
+    fn binary(Expr e, BinaryOp op, Expr l, Expr r, Ty ty) -> int {
+        let a = self.expr(l);
+        let b = self.expr(r);
+        let kind = match op {
+            BinaryOp::And => Kind::And(a, b),
+            BinaryOp::Or => Kind::Or(a, b),
+            default => Kind::Bin(resolved(op, self.body.exprs[a].ty), a, b),
+        };
+        return self.wrapped(self.add(ty, e.start, e.end, kind));
+    }
+
+    /// `+ - * <<` and negation of a `byte` keep the low 8 bits.
+    fn wrapped(int at) -> int {
+        let node = self.body.exprs[at];
+        if node.ty != Ty::Byte {
+            return at;
+        }
+        let wraps = match node.kind {
+            Kind::Bin(op, _, _) => match op {
+                Bin::IntAdd => true,
+                Bin::IntSub => true,
+                Bin::IntMul => true,
+                Bin::Shl => true,
+                default => false,
+            },
+            Kind::Un(op, _) => match op {
+                Un::Neg => true,
+                default => false,
+            },
+            default => false,
+        };
+        if !wraps {
+            return at;
+        }
+        let mask = self.add(Ty::Byte, node.start, node.end, Kind::Int(255));
+        return self.add(Ty::Byte, node.start, node.end, Kind::Bin(Bin::BitAnd, at, mask));
+    }
+
+    /// The place is read and written: `x += e` is `x = x + e`.
+    fn assign(Expr e, Expr target, Option<BinaryOp> op, Expr value, Ty ty) -> int {
+        if let Option::Some(o) = op {
+            let old = self.target(target, ty);
+            let v = self.expr(value);
+            let sum = self.wrapped(
+                self.add(ty, e.start, e.end, Kind::Bin(resolved(o, ty), old, v)),
+            );
+            let place = self.target(target, ty);
+            return self.add(ty, e.start, e.end, Kind::Assign(place, sum, Gives::Nothing));
+        }
+        let place = self.target(target, ty);
+        let v = self.expr(value);
+        return self.add(ty, e.start, e.end, Kind::Assign(place, v, Gives::Nothing));
+    }
+
+    fn adjust(Expr e, Adjust a, Ty ty) -> int {
+        let old = self.target(a.target, ty);
+        let one = self.add(
+            ty,
+            e.start,
+            e.end,
+            if ty == Ty::Float {
+                Kind::Float(1.0)
+            } else {
+                Kind::Int(1)
+            },
+        );
+        let op = resolved(
+            if a.increment {
+                BinaryOp::Add
+            } else {
+                BinaryOp::Sub
+            },
+            ty,
+        );
+        let sum = self.add(ty, e.start, e.end, Kind::Bin(op, old, one));
+        let place = self.target(a.target, ty);
+        return self.add(
+            ty,
+            e.start,
+            e.end,
+            Kind::Assign(
+                place,
+                sum,
+                if a.prefix {
+                    Gives::New
+                } else {
+                    Gives::Old
+                },
+            ),
+        );
+    }
+
+    fn target(Expr target, Ty ty) -> int {
+        let x = peel(target);
+        return self.add(ty, x.start, x.end, Kind::Local(self.checked.local_of[x.id]));
+    }
+}
+
+/// The operator on operands of type `ty`.
+fn resolved(BinaryOp op, Ty ty) -> Bin {
+    let float = ty == Ty::Float;
+    return match op {
+        BinaryOp::Add => if float {
+            Bin::FloatAdd
+        } else {
+            Bin::IntAdd
+        },
+        BinaryOp::Sub => if float {
+            Bin::FloatSub
+        } else {
+            Bin::IntSub
+        },
+        BinaryOp::Mul => if float {
+            Bin::FloatMul
+        } else {
+            Bin::IntMul
+        },
+        BinaryOp::Div => if float {
+            Bin::FloatDiv
+        } else {
+            Bin::IntDiv
+        },
+        BinaryOp::Mod => if float {
+            Bin::FloatRem
+        } else {
+            Bin::IntRem
+        },
+        BinaryOp::Pow => if float {
+            Bin::FloatPow
+        } else {
+            Bin::IntPow
+        },
+        BinaryOp::Shl => Bin::Shl,
+        BinaryOp::Shr => Bin::Shr,
+        BinaryOp::BitAnd => Bin::BitAnd,
+        BinaryOp::BitOr => Bin::BitOr,
+        BinaryOp::BitXor => Bin::BitXor,
+        BinaryOp::Eq => Bin::Eq,
+        BinaryOp::Ne => Bin::Ne,
+        BinaryOp::Lt => Bin::Lt,
+        BinaryOp::Le => Bin::Le,
+        BinaryOp::Gt => Bin::Gt,
+        BinaryOp::Ge => Bin::Ge,
+        default => panic "an operator the checker took",
+    };
+}
+
+fn is_expr(Stmt s) -> bool {
+    return match s.kind {
+        StmtKind::Expr(_) => true,
+        default => false,
+    };
+}

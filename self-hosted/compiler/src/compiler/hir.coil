@@ -1,0 +1,151 @@
+// A function with its names and types known and its shorter forms spelled out:
+// `while` is a loop with a test, `x += 1` is `x = x + 1`. Names are the ones
+// of `compiler/src/hir/mod.rs`.
+use compiler::check::Local;
+use compiler::types::Ty;
+
+/// The expressions of a body stand in `exprs`; they name each other by their
+/// place there.
+class Body {
+    pub name: string,
+    pub params: int,
+    /// The parameters first.
+    pub locals: Vec<Local>,
+    pub returns: Ty,
+    pub exprs: Vec<Node>,
+    pub root: int,
+}
+
+class Node {
+    pub ty: Ty,
+    pub start: int,
+    pub end: int,
+    pub kind: Kind,
+}
+
+enum Kind {
+    Int(int),
+    Float(float),
+    Bool(bool),
+    Unit,
+    Local(int),
+    Bin(Bin, int, int),
+    And(int, int),
+    Or(int, int),
+    Un(Un, int),
+    /// To the type of the node.
+    Cast(int),
+    /// A function of the program and its arguments.
+    Call(int, Vec<int>),
+    Range(int, int, bool),
+    /// Statements, then the value.
+    Block(Vec<int>, Option<int>),
+    Let(int, Option<int>),
+    Assign(int, int, Gives),
+    If(int, int, Option<int>),
+    Loop(int),
+    /// A local, a range, the body.
+    ForIn(int, int, int),
+    Break,
+    Continue,
+    Return(Option<int>),
+}
+
+/// The value of an assignment.
+enum Gives {
+    Nothing,
+    /// `x++`: what the place held.
+    Old,
+    /// `++x`
+    New,
+}
+
+enum Bin {
+    IntAdd,
+    IntSub,
+    IntMul,
+    IntDiv,
+    IntRem,
+    IntPow,
+    FloatAdd,
+    FloatSub,
+    FloatMul,
+    FloatDiv,
+    FloatRem,
+    FloatPow,
+    Shl,
+    Shr,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+enum Un {
+    Neg,
+    BitNot,
+    Not,
+}
+
+fn bin_text(Bin op) -> string {
+    return match op {
+        Bin::IntAdd => "IntAdd",
+        Bin::IntSub => "IntSub",
+        Bin::IntMul => "IntMul",
+        Bin::IntDiv => "IntDiv",
+        Bin::IntRem => "IntRem",
+        Bin::IntPow => "IntPow",
+        Bin::FloatAdd => "FloatAdd",
+        Bin::FloatSub => "FloatSub",
+        Bin::FloatMul => "FloatMul",
+        Bin::FloatDiv => "FloatDiv",
+        Bin::FloatRem => "FloatRem",
+        Bin::FloatPow => "FloatPow",
+        Bin::Shl => "Shl",
+        Bin::Shr => "Shr",
+        Bin::BitAnd => "BitAnd",
+        Bin::BitOr => "BitOr",
+        Bin::BitXor => "BitXor",
+        Bin::Eq => "Eq",
+        Bin::Ne => "Ne",
+        Bin::Lt => "Lt",
+        Bin::Le => "Le",
+        Bin::Gt => "Gt",
+        Bin::Ge => "Ge",
+    };
+}
+
+/// Whether the operator itself, not its operands, can panic: integer
+/// arithmetic, and a shift whose count is not a literal in range.
+fn may_trap(Body body, int at) -> bool {
+    return match body.exprs[at].kind {
+        Kind::Bin(op, _, r) => match op {
+            Bin::IntAdd => true,
+            Bin::IntSub => true,
+            Bin::IntMul => true,
+            Bin::IntDiv => true,
+            Bin::IntRem => true,
+            Bin::IntPow => true,
+            Bin::Shl => !small(body, r),
+            Bin::Shr => !small(body, r),
+            default => false,
+        },
+        Kind::Un(op, _) => match op {
+            Un::Neg => body.exprs[at].ty != Ty::Float,
+            default => false,
+        },
+        default => false,
+    };
+}
+
+fn small(Body body, int count) -> bool {
+    return match body.exprs[count].kind {
+        Kind::Int(k) => k >= 0 && k < 64,
+        default => false,
+    };
+}
