@@ -68,6 +68,14 @@ def same_form(text):
     text = re.sub(r"\bassign : \[(.+); \d+\]$", r"assign : Vec<\1>", text, flags=re.M)
     text = re.sub(r"\bfor (item|_)%", "for %", text)
     text = unnamed(text)
+    # The type parameters, which its first line names.
+    named = dict.fromkeys(re.findall(r"\bt\d+\b", re.sub(r"\A(Function.*\)) -> t\d+$", r"\1", text.split("\n")[0])))
+    for n, t in enumerate(named):
+        text = re.sub(rf"\b{t}\b", f"T{n}", text)
+    if len(named) == 1 or not named and len(set(re.findall(r"[<(\s](t\d+)(?:[>,]| : )", text))) == 1:
+        # The one of the class, where the type of a field has parts.
+        text = re.sub(r"(?<=[<(\s])t\d+(?=[>,]| : )", "T0", text)
+    text = re.sub(r"\A(.*) generic$", r"\1", text, flags=re.M)
     text = untailed(re.sub(r"( :| ->) t\d+$", r"\1 unit", text, flags=re.M).rstrip())
     return re.sub(r"\n    return : unit\n      make Result::Ok#0 : Result<unit, \w+>\n        make tuple : unit\Z", "", text)
 

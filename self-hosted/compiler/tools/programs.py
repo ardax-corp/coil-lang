@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write random programs of classes, enums, tuples, strings and Vecs into a folder.
+"""Write random programs of classes, enums, tuples, strings, Vecs and generics into a folder.
 
 Each makes objects, gives them second names, puts them into each other, writes
 to them directly and through functions, in branches and loops, and prints all it
@@ -28,6 +28,25 @@ enum P { I(int), S(string), B(P, P), W(string, int), N, }
 class A { pub n: int, pub s: string, }
 class B { pub a: A, pub o: Option<A>, pub e: E, pub r: Result<A, string>, pub n: int, pub t: string, pub v: Vec<A>, pub w: Vec<E>, pub f: F, pub g: (A, int, string), pub h: ((A, string), E, int), }
 class D { pub b: B, pub c: B, pub k: int, }
+class Box<T> { pub item: T, pub old: Option<T>, pub all: Vec<T>, pub n: int, }
+enum Tree<T> { Leaf, One(T), Node(Tree<T>, T, Tree<T>), }
+impl Box<T> {
+    pub static fn of(T x) -> Box<T> { return new Box(x, None, [x], 1); }
+    pub fn put(T x) -> T { let was = self.item; self.old = Some(was); self.item = x; self.all.push(was); self.n += 1; return was; }
+    pub fn get() -> T { return self.item; }
+    pub fn both<U>(U y) -> Box<(T, U)> { return new Box((self.item, y), None, Vec::new(), self.n); }
+    pub fn turn() { if self.all.len() > 1 { let x = self.all[0]; self.all[0] = self.item; self.item = x; } }
+}
+fn id<T>(T x) -> T { return x; }
+fn flip<T, U>(T a, U b) -> (U, T) { return (b, a); }
+fn fill<T>(Vec<T> v, T x, int n) { while v.len() < n { v.push(x); } }
+fn at<T>(Vec<T> v, int i, T or) -> T { if i >= v.len() { return or; } return v[i]; }
+fn grow<T>(Tree<T> t, T x) -> Tree<T> { return match t { Tree::Leaf => Tree::One(x), Tree::One(y) => Tree::Node(Tree::Leaf, y, Tree::One(x)), Tree::Node(a, y, b) => Tree::Node(grow(b, x), y, a) }; }
+fn top<T>(Tree<T> t, T or) -> T { return match t { Tree::Leaf => or, Tree::One(x) => x, Tree::Node(Tree::One(x), _, _) => x, Tree::Node(_, x, _) => x }; }
+fn items<T>(Tree<T> t, Vec<T> into) { match t { Tree::Leaf => (), Tree::One(x) => into.push(x), Tree::Node(a, x, b) => { items(a, into); into.push(x); items(b, into); }, } }
+fn box_a(Box<A> b) -> string { return "b" + b.item.show() + all_a(b.all) + b.n.show() + match b.old { Some(a) => a.show(), None => "" }; }
+fn box_s(Box<string> b) -> string { return "b" + b.item + all_s(b.all) + b.n.show() + (b.old ?? ""); }
+fn tree_a(Tree<A> t) -> string { let v: Vec<A> = []; items(t, v); return "t" + all_a(v); }
 impl A {
     pub fn show() -> string { return self.n.show() + self.s; }
     pub fn bump(int k) { self.n = (self.n + k) % 97; if k % 2 == 0 { self.s = self.s + "+"; } }
@@ -131,7 +150,7 @@ fn run(unit -> int body) {
     }
 }
 """
-SPELLED = {"O": ": Option<A>", "V": ": Vec<A>", "W": ": Vec<E>", "T": ": Vec<string>", "I": ": Vec<(A, int, string)>", "J": ": Vec<((A, string), E, int)>"}
+SPELLED = {"O": ": Option<A>", "V": ": Vec<A>", "W": ": Vec<E>", "T": ": Vec<string>", "I": ": Vec<(A, int, string)>", "K": ": Tree<A>", "J": ": Vec<((A, string), E, int)>"}
 # What the elements of each kind of Vec are.
 OF = {"V": "A", "W": "E", "T": "S", "I": "G", "J": "H"}
 
@@ -141,7 +160,7 @@ class Function:
 
     def __init__(self, r):
         self.r = r
-        self.names = {k: [] for k in "ABDEFGHIJOPSVWT"}
+        self.names = {k: [] for k in "ABDEFGHIJKLMOPSVWT"}
         self.ints = ["x"]
         self.count = 0
 
@@ -164,7 +183,7 @@ class Function:
 
     def test(self):
         if self.names["P"] and self.r.random() < 0.3:
-            return f"{self.one('P')} {self.r.choice(['==', '!='])} {self.value_p()}"
+            return f"{self.one('P')} {self.r.choice(['==', '!='])} ({self.value_p()})"
         if self.names["P"] and self.r.random() < 0.3:
             left, right = (f"({self.value_s(0)}, {self.int()}, {self.one('P')})" for _ in range(2))
             return f"{left} {self.r.choice(['==', '!='])} {right}"
@@ -178,8 +197,11 @@ class Function:
             some.append(self.one("B") + ".t")
         if self.names["S"]:
             some.append(self.one("S"))
+        if self.names["M"]:
+            some += [self.one("M") + self.r.choice([".item", ".get()"])] * 2
         if deep:
             some.append(f"{self.value_s(0)} + {self.value_s(0)}")
+            some += [f"id({self.value_s(0)})", f"flip({self.int()}, {self.value_s(0)})[0]", f"at([{self.value_s(0)}], {self.int()}, {self.value_s(0)})"]
             some += [self.format(), self.format(), f"bytes({self.value_s(0)}, {self.int()})", f"piece({self.value_s(0)}, 0, {self.int()} % 3)"]
         return self.r.choice(some)
 
@@ -217,6 +239,10 @@ class Function:
             some += [p] * 4 + [p + ".me()", p + ".twin()"]
         if q := self.place_b():
             some.append(q + ".first()")
+        if self.names["L"]:
+            some += [self.one("L") + self.r.choice([".item", ".get()"])] * 2
+        if self.names["K"]:
+            some.append(f"top({self.one('K')}, {self.made_a()})")
         if self.names["F"]:
             some.append(f"in_f({self.one('F')}, new A(3, {self.value_s(0)}))")
         if self.names["G"]:
@@ -227,6 +253,7 @@ class Function:
             some.append(f"pick({self.test()}, {self.value_a(0)}, {self.value_a(0)})")
             some.append(f"if {self.test()} {{ {self.made_a()} }} else {{ {self.made_a()} }}")
             some.append(f"get({self.int()}) ?? {self.made_a()}")
+            some += [f"id({self.value_a(0)})", f"flip({self.value_a(0)}, {self.int()})[1]", f"at([{self.value_a(0)}, {self.made_a()}], {self.int()}, {self.value_a(0)})"]
             some.append(f"down({self.int()}, {self.given_a()}, {self.value_s(0)}, {self.value_o()})")
             if self.names["E"]:
                 some.append(f"match {self.one('E')} {{ E::Y(z) => z.me(), default => {self.made_a()} }}")
@@ -352,6 +379,36 @@ class Function:
         some = [f"Result::Ok({self.value_a(0)})", f"Result::Err({self.value_s(1)})", f"chk({self.int()}, {self.value_a(0)})"]
         return self.held(some, None, ".r")
 
+    def value_l(self, kind="L"):
+        x = self.value_a(0) if kind == "L" else self.value_s(0)
+        some = [f"Box::of({x})", f"new Box({x}, Option::None, Vec::new(), {self.int()})", f"id(Box::of({x}))"]
+        return self.r.choice(some + self.names[kind] * 2)
+
+    def value_m(self):
+        return self.value_l("M")
+
+    def value_k(self, deep=2):
+        some = ["Tree::Leaf", f"Tree::One({self.value_a(0)})"] + self.names["K"]
+        if deep:
+            some += [f"grow({self.value_k(deep - 1)}, {self.value_a(0)})"] * 2
+            some.append(f"Tree::Node({self.value_k(deep - 1)}, {self.value_a(0)}, {self.value_k(deep - 1)})")
+        return self.r.choice(some)
+
+    def write_box(self):
+        kind = self.r.choice([k for k in "LM" if self.names[k]] or ["L"])
+        if not self.names[kind]:
+            return []
+        b, x = self.one(kind), self.value("A" if kind == "L" else "S")
+        some = [f"{b}.item = {x};", f"{b}.turn();", f"{b}.all.push({x});", f"fill({b}.all, {x}, {self.r.randint(1, 4)});", f"{b}.old = Option::Some({x});", "PUT", "PUT", "BOTH"]
+        if kind == "L":
+            some += [f"{b}.item.n += 1;", f"{b}.item.bump({self.int()});", f"touch({b}.item);", f"for z in {b}.all {{ z.n += 1; {b}.n += z.n; }}"]
+        line = self.r.choice(some)
+        if line in ("PUT", "BOTH"):
+            old = self.fresh("A" if kind == "L" else "S")
+            self.names["A" if kind == "L" else "S"].append(old)
+            return [f"let {old} = {b}.put({x});"] if line == "PUT" else [f"let {old} = {b}.both({self.int()}).both({self.value_s(0)}).item[0][0];"]
+        return [line]
+
     def value(self, kind):
         return getattr(self, "value_" + kind.lower())()
 
@@ -389,7 +446,7 @@ class Function:
 
     def statement(self, deep):
         what = self.r.random()
-        kind = self.r.choice("AABBDEFFGGHHIJOPSVVWT")
+        kind = self.r.choice("AABBDEFFGGHHIJKKLLMOPSVVWT")
         if what < 0.25:
             value, name = self.value(kind), self.fresh(kind)
             self.names[kind].append(name)
@@ -398,7 +455,9 @@ class Function:
             return [f"{self.one(kind)} = {self.value(kind)};"]
         if what < 0.6:
             return self.write()
-        if what < 0.75:
+        if what < 0.66:
+            return self.write_box()
+        if what < 0.77:
             return self.write_vec()
         if what < 0.79 and self.names["G"]:
             a, n, s = self.fresh("A"), self.fresh("i"), self.fresh("S")
@@ -430,7 +489,7 @@ class Function:
             return [f"if let Option::Some(z) = {name} {{ acc = acc + z.show(); }}"]
         if kind == "D":
             return [f"acc = acc + {name}.b.show() + {name}.c.show();"]
-        return [f"acc = acc + {dict(E=f'of({name})', F=f'off({name})', P=f'text({name})', S=name, V=f'all_a({name})', W=f'all_e({name})', T=f'all_s({name})', G=f'of_g({name})', H=f'of_h({name})', I=f'all_g({name})', J=f'all_h({name})').get(kind, name + '.show()')};"]
+        return [f"acc = acc + {dict(E=f'of({name})', F=f'off({name})', P=f'text({name})', S=name, V=f'all_a({name})', W=f'all_e({name})', T=f'all_s({name})', G=f'of_g({name})', H=f'of_h({name})', I=f'all_g({name})', J=f'all_h({name})', K=f'tree_a({name})', L=f'box_a({name})', M=f'box_s({name})').get(kind, name + '.show()')};"]
 
     def text(self, name):
         lines = ['let acc = "";']

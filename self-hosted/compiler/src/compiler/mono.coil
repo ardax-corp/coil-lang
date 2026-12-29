@@ -1,0 +1,345 @@
+// A generic function has one typed tree. Here it becomes a function for each
+// list of types it is called with, and so do the classes and enums it works on:
+// what comes after this knows no type parameters.
+use collections::map::HashMap;
+use compiler::check::Checked;
+use compiler::check::Local;
+use compiler::hir::Body;
+use compiler::hir::Kind;
+use compiler::hir::Node;
+use compiler::types::Case;
+use compiler::types::ClassDef;
+use compiler::types::EnumDef;
+use compiler::types::Field;
+use compiler::types::Ty;
+use compiler::types::has_form;
+use compiler::types::is_loose;
+use compiler::types::is_refused;
+use compiler::types::parts;
+use compiler::types::rebuilt;
+use compiler::types::spread_apart;
+use compiler::types::spread_refusals;
+use compiler::types::ty_text;
+use text::Joined;
+
+/// How deep types in types go, and how long a type is as text, before the program
+/// is taken for one that makes new ones without end.
+const DEEPEST: int = 16;
+
+const LONGEST: int = 1000;
+
+/// The functions of a program that has generic ones: those without type
+/// parameters where they were, then one for each use of the others.
+class Instances {
+    pub bodies: Vec<Option<Body>>,
+    /// Which function of the program each is.
+    pub from: Vec<int>,
+    /// The types it is made for, as text.
+    pub types: Vec<string>,
+    /// Why each has no body.
+    pub refusals: Vec<Option<string>>,
+    pub classes: Vec<ClassDef>,
+    pub enums: Vec<EnumDef>,
+}
+
+/// Makes the functions for all calls that the ones without type parameters
+/// lead to.
+fn instances(Checked checked, Vec<Option<Body>> bodies) -> Instances {
+    let m = new Mono(
+        bodies,
+        new Instances(bodies, [], [], checked.refusals, checked.classes, checked.enums),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+    );
+    let i = 0;
+    while i < bodies.len() {
+        m.out.from.push(i);
+        m.out.types.push("");
+        i += 1;
+    }
+    if !has_generics(checked) {
+        return m.out;
+    }
+    i = 0;
+    while i < bodies.len() {
+        if let Option::Some(b) = bodies[i] {
+            m.out.bodies[i] = if b.generic > 0 {
+                Option::None
+            } else {
+                Option::Some(m.made(b, Vec::new()))
+            };
+        }
+        i += 1;
+    }
+    // The ones made for calls, whose calls make more.
+    while i < m.out.bodies.len() {
+        if let Option::Some(b) = m.out.bodies[i] {
+            m.out.bodies[i] = Option::Some(m.made(b, m.args_of(i)));
+        }
+        i += 1;
+    }
+    spread_refusals(m.out.classes, m.out.enums);
+    spread_apart(m.out.classes, m.out.enums);
+    i = 0;
+    while i < m.out.bodies.len() {
+        if let Option::Some(b) = m.out.bodies[i] {
+            b.classes = m.out.classes;
+            b.enums = m.out.enums;
+            m.out.refusals[i] = m.formless(b);
+            m.out.bodies[i] = if m.out.refusals[i].is_none() {
+                Option::Some(b)
+            } else {
+                Option::None
+            };
+        }
+        i += 1;
+    }
+    return m.out;
+}
+
+fn has_generics(Checked checked) -> bool {
+    for c in checked.classes {
+        if c.params.len() > 0 {
+            return true;
+        }
+    }
+    for e in checked.enums {
+        if e.params.len() > 0 {
+            return true;
+        }
+    }
+    for f in checked.functions {
+        if f.type_params.len() > 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+class Mono {
+    /// As they were checked.
+    pub bodies: Vec<Option<Body>>,
+    pub out: Instances,
+    /// The function, class or enum made for a generic one and its types.
+    pub known: HashMap<string, int>,
+    /// The types of each function that is made.
+    pub args: HashMap<int, Vec<Ty>>,
+    /// How deep the types of a class or an enum that is made go, by `mark`.
+    pub depths: HashMap<string, int>,
+}
+
+impl Mono {
+    pub fn args_of(int at) -> Vec<Ty> {
+        return self.args.get(at).unwrap_or(Vec::new());
+    }
+
+    /// `b` for these types, its calls of functions made for theirs.
+    pub fn made(Body b, Vec<Ty> args) -> Body {
+        let locals: Vec<Local> = [];
+        for l in b.locals {
+            locals.push(new Local(l.name, self.ty(l.ty, args), l.kind));
+        }
+        b.locals = locals;
+        b.returns = self.ty(b.returns, args);
+        b.generic = 0;
+        let i = 0;
+        for n in b.exprs {
+            let ty = self.ty(n.ty, args);
+            if let Kind::Call(f, name, words) = n.kind {
+                if let Option::Some(given) = b.given.get(i) {
+                    let of: Vec<Ty> = [];
+                    for t in given {
+                        of.push(self.ty(t, args));
+                    }
+                    b.exprs[i] = new Node(
+                        ty,
+                        n.start,
+                        n.end,
+                        Kind::Call(self.function(f, of), name, words),
+                    );
+                    i += 1;
+                    continue;
+                }
+            }
+            if ty != n.ty {
+                b.exprs[i] = new Node(ty, n.start, n.end, n.kind);
+            }
+            i += 1;
+        }
+        return b;
+    }
+
+    /// Function `f` for `args`.
+    fn function(int f, Vec<Ty> args) -> int {
+        let key = "fn " + f.show() + marks(args);
+        if let Option::Some(at) = self.known.get(key) {
+            return at;
+        }
+        let at = self.out.bodies.len();
+        self.known.insert(key, at);
+        self.args.insert(at, args);
+        let refusal = self.out.refusals[f];
+        if self.is_endless(args) {
+            refusal = Option::Some("types in types without end");
+        }
+        self
+            .out
+            .bodies
+            .push(
+                if refusal.is_none() {
+                    self.bodies[f]
+                } else {
+                    Option::None
+                },
+            );
+        self.out.refusals.push(refusal);
+        self.out.from.push(f);
+        let names: Vec<string> = [];
+        for t in args {
+            names.push(ty_text(t));
+        }
+        self.out.types.push(names.join(", "));
+        return at;
+    }
+
+    /// `t` with the type parameters replaced and each class and enum with
+    /// types the one made for them.
+    fn ty(Ty t, Vec<Ty> args) -> Ty {
+        if let Ty::Param(i, _) = t {
+            return args[i];
+        }
+        let of = parts(t);
+        if of.len() == 0 {
+            return t;
+        }
+        let all: Vec<Ty> = [];
+        for x in of {
+            all.push(self.ty(x, args));
+        }
+        return match t {
+            Ty::Class(i, _, _) => self.class_for(i, all),
+            Ty::Enum(i, _, _) => self.enum_for(i, all),
+            default => rebuilt(t, all),
+        };
+    }
+
+    fn class_for(int i, Vec<Ty> args) -> Ty {
+        let key = "class " + i.show() + marks(args);
+        let def = self.out.classes[i];
+        let name = ty_text(Ty::Class(i, def.name, args));
+        if let Option::Some(at) = self.known.get(key) {
+            return Ty::Class(at, name, []);
+        }
+        let at = self.out.classes.len();
+        self.known.insert(key, at);
+        self.out.classes.push(new ClassDef(name, [], [], def.refusal, def.native, false));
+        self.depths.insert("c" + at.show(), self.depth(args));
+        if self.is_endless(args) {
+            self.out.classes[at].refusal = Option::Some("types in types without end");
+            return Ty::Class(at, name, []);
+        }
+        let fields: Vec<Field> = [];
+        for f in def.fields {
+            if is_loose(f.ty, args, self.out.enums) {
+                self.out.classes[at].apart = true;
+            }
+            fields.push(new Field(f.name, self.ty(f.ty, args), f.public));
+        }
+        self.out.classes[at].fields = fields;
+        return Ty::Class(at, name, []);
+    }
+
+    fn enum_for(int i, Vec<Ty> args) -> Ty {
+        let key = "enum " + i.show() + marks(args);
+        let def = self.out.enums[i];
+        let name = ty_text(Ty::Enum(i, def.name, args));
+        if let Option::Some(at) = self.known.get(key) {
+            return Ty::Enum(at, name, []);
+        }
+        let at = self.out.enums.len();
+        self.known.insert(key, at);
+        self.out.enums.push(new EnumDef(name, [], [], def.numbers, def.refusal, false));
+        self.depths.insert("e" + at.show(), self.depth(args));
+        if self.is_endless(args) {
+            self.out.enums[at].refusal = Option::Some("types in types without end");
+            return Ty::Enum(at, name, []);
+        }
+        let cases: Vec<Case> = [];
+        for c in def.cases {
+            let payload: Vec<Ty> = [];
+            for p in c.payload {
+                if is_loose(p, args, self.out.enums) {
+                    self.out.enums[at].apart = true;
+                }
+                payload.push(self.ty(p, args));
+            }
+            cases.push(new Case(c.name, payload, c.fields));
+        }
+        self.out.enums[at].cases = cases;
+        return Ty::Enum(at, name, []);
+    }
+
+    fn is_endless(Vec<Ty> args) -> bool {
+        return self.depth(args) > DEEPEST || ty_text(Ty::Tuple(args)).len() > LONGEST;
+    }
+
+    /// How deep types go that have `args` in them.
+    fn depth(Vec<Ty> args) -> int {
+        let most = 0;
+        for t in args {
+            let n = match t {
+                Ty::Class(_, _, _) => self.depths.get(mark(t)).unwrap_or(0),
+                Ty::Enum(_, _, _) => self.depths.get(mark(t)).unwrap_or(0),
+                default => self.depth(parts(t)),
+            };
+            if n > most {
+                most = n;
+            }
+        }
+        return most + 1;
+    }
+
+    /// Why the compiler has no form for a value in `b`; none if it has for all.
+    pub fn formless(Body b) -> Option<string> {
+        if !self.fits(b.returns) {
+            return Option::Some("the type of the result");
+        }
+        for l in b.locals {
+            if !self.fits(l.ty) {
+                return Option::Some("the type of a local");
+            }
+        }
+        for n in b.exprs {
+            if !self.fits(n.ty) {
+                return Option::Some("the type of a value");
+            }
+        }
+        return Option::None;
+    }
+
+    fn fits(Ty t) -> bool {
+        return has_form(t, self.out.enums) && !is_refused(t, self.out.classes, self.out.enums);
+    }
+}
+
+/// Tells lists of types without parameters apart.
+fn marks(Vec<Ty> args) -> string {
+    let out: Vec<string> = [];
+    for t in args {
+        out.push(mark(t));
+    }
+    return "<" + out.join(",") + ">";
+}
+
+fn mark(Ty t) -> string {
+    return match t {
+        Ty::Class(i, _, _) => "c" + i.show(),
+        Ty::Enum(i, _, _) => "e" + i.show(),
+        Ty::Option(e) => "Option" + marks([e]),
+        Ty::Result(e, f) => "Result" + marks([e, f]),
+        Ty::Vec(e) => "Vec" + marks([e]),
+        Ty::Tuple(items) => "Tuple" + marks(items),
+        default => ty_text(t),
+    };
+}

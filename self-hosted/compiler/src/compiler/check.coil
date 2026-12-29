@@ -6,7 +6,11 @@
 // refused with the reason (`Checked.refusals`) and the others go on.
 use collections::sort;
 use compiler::types::holds_class;
+use compiler::types::as_params;
+use compiler::types::is_generic;
 use compiler::types::is_open;
+use compiler::types::is_param;
+use compiler::types::with;
 use compiler::constant::Known;
 use compiler::constant::value;
 use compiler::load::Import;
@@ -34,11 +38,13 @@ use compiler::types::is_payload;
 use compiler::types::is_tuple;
 use compiler::types::is_vec;
 use compiler::types::numbers;
+use compiler::types::parts;
 use compiler::builtin::native;
 use compiler::format::Piece;
 use compiler::format::pieces;
 use compiler::format::takes;
 use compiler::types::same;
+use compiler::types::spread_refusals;
 use compiler::types::ty_text;
 use collections::map::HashMap;
 use syntax::ast::Adjust;
@@ -79,6 +85,7 @@ use syntax::ast::Stmt;
 use syntax::ast::StmtKind;
 use syntax::ast::Type;
 use syntax::ast::TypeKind;
+use syntax::ast::TypeParam;
 use syntax::ast::UnaryOp;
 use syntax::ast::VariantPayload;
 use syntax::ast::While;
@@ -108,9 +115,13 @@ class Signature {
     pub module: int,
     /// The name of a `test`, as it is written.
     pub test: Option<string>,
-    /// The class it is a method of, or -1. The first parameter of a method
-    /// that is not static is `self`.
-    pub owner: int,
+    /// The type it is a method of, as `head` names it, or `""`. The first
+    /// parameter of a method that is not static is `self`.
+    pub owner: string,
+    /// That type as its methods see it.
+    pub of: Ty,
+    /// The names of its type parameters: those of the `impl`, then its own.
+    pub type_params: Vec<string>,
     pub is_static: bool,
     pub public: bool,
     pub params: Vec<Ty>,
@@ -235,6 +246,8 @@ class Checked {
     pub case_of: Vec<int>,
     /// The place of the field an expression names in its class.
     pub field_of: Vec<int>,
+    /// What the type parameters of a called function stand for in a call.
+    pub given: HashMap<int, Vec<Ty>>,
     /// The locals of `E::Case { a, b }`, for each payload, -1 where it has a
     /// pattern.
     pub bound: HashMap<int, Vec<int>>,
@@ -253,7 +266,7 @@ impl Checked {
     /// The place of field `name` in class `ty`.
     pub fn field_named(Ty ty, string name) -> int {
         let at = 0;
-        if let Ty::Class(class, _) = ty {
+        if let Ty::Class(class, _, _) = ty {
             for f in self.classes[class].fields {
                 if f.name == name {
                     return at;
@@ -291,12 +304,16 @@ fn check(Program program) -> Checked {
         Vec::new(),
         Vec::new(),
         Vec::new(),
+        Vec::new(),
         HashMap::new(),
         HashMap::new(),
         Vec::new(),
-        -1,
+        "",
+        0,
         HashMap::new(),
         false,
+        HashMap::new(),
+        HashMap::new(),
     );
     let i = 0;
     while i < next_id {
@@ -318,18 +335,26 @@ fn check(Program program) -> Checked {
     let locals: Vec<Vec<Local>> = [];
     let refusals: Vec<Option<string>> = [];
     let sums: Vec<Vec<int>> = [];
-    let f = 0;
-    while f < c.functions.len() {
-        c.function(f);
-        locals.push(c.locals);
-        refusals.push(c.refusal);
-        open.push(c.open);
-        mistakes.push(c.diagnostics);
-        sums.push(c.sums);
-        c.diagnostics = Vec::new();
-        f += 1;
+    let calls: Vec<Vec<int>> = [];
+    for _ in c.functions {
+        locals.push(Vec::new());
+        refusals.push(Option::None);
+        open.push(Vec::new());
+        mistakes.push(Vec::new());
+        sums.push(Vec::new());
+        calls.push(Vec::new());
     }
-    f = 0;
+    for f in in_order(c.functions) {
+        c.function(f);
+        locals[f] = c.locals;
+        refusals[f] = c.refusal;
+        open[f] = c.open;
+        mistakes[f] = c.diagnostics;
+        sums[f] = c.sums;
+        calls[f] = c.calls;
+        c.diagnostics = Vec::new();
+    }
+    let f = 0;
     while f < c.functions.len() {
         let odd = c.formless(c.functions[f].returns);
         for id in sums[f] {
@@ -339,6 +364,22 @@ fn check(Program program) -> Checked {
         }
         if refusals[f].is_none() {
             refusals[f] = odd;
+        }
+        f += 1;
+    }
+    let given: HashMap<int, Vec<Ty>> = HashMap::new();
+    f = 0;
+    while f < c.functions.len() {
+        for id in calls[f] {
+            let out: Vec<Ty> = [];
+            for t in c.given.get(id).unwrap_or(Vec::new()) {
+                let ty = c.types.resolve(t);
+                if is_open(ty) && refusals[f].is_none() {
+                    refusals[f] = Option::Some("a type parameter that nothing tells");
+                }
+                out.push(ty);
+            }
+            given.insert(id, out);
         }
         f += 1;
     }
@@ -374,11 +415,7 @@ fn check(Program program) -> Checked {
         c.functions[f].returns = c.types.resolve(c.functions[f].returns);
         for mut l in locals[f] {
             l.ty = c.types.resolve(l.ty);
-            let open = match l.ty {
-                Ty::Var(_) => true,
-                default => !has_form(l.ty, c.enums),
-            };
-            if open {
+            if refusals[f].is_none() && (is_open(l.ty) || !has_form(l.ty, c.enums)) {
                 refusals[f] = Option::Some("a local of no known type");
             }
         }
@@ -397,6 +434,7 @@ fn check(Program program) -> Checked {
         c.callee_of,
         c.case_of,
         c.field_of,
+        given,
         c.bound,
         c.enums,
         c.classes,
@@ -405,6 +443,24 @@ fn check(Program program) -> Checked {
         c.skipped,
         found,
     );
+}
+
+/// The functions in the order they are checked: first the generic ones without
+/// a declared result, as a call has to know what that is made of.
+fn in_order(Vec<Signature> functions) -> Vec<int> {
+    let first: Vec<int> = [];
+    let rest: Vec<int> = [];
+    for f in 0..functions.len() {
+        if functions[f].type_params.len() > 0 && functions[f].decl.returns.is_none() {
+            first.push(f);
+        } else {
+            rest.push(f);
+        }
+    }
+    for f in rest {
+        first.push(f);
+    }
+    return first;
 }
 
 /// `Ok(…)`, `Err(…)`, and those with their enum's name.
@@ -593,6 +649,47 @@ fn built_in(string name) -> Option<string> {
     return Option::None;
 }
 
+/// Whether each stands for any type.
+fn are_plain(Vec<TypeParam> params) -> bool {
+    for p in params {
+        if p.bounds.len() > 0 || p.kind.is_some() {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn names_of(Vec<TypeParam> params) -> Vec<string> {
+    let out: Vec<string> = [];
+    for p in params {
+        out.push(p.name.text);
+    }
+    return out;
+}
+
+/// The name of a class or an enum, with its module's path.
+fn name_of(Ty t) -> string {
+    return match t {
+        Ty::Class(_, name, _) => name,
+        Ty::Enum(_, name, _) => name,
+        Ty::Option(_) => "Option",
+        Ty::Result(_, _) => "Result",
+        default => ty_text(t),
+    };
+}
+
+/// Names the type whose methods a value of type `t` has.
+fn head(Ty t) -> string {
+    return match t {
+        Ty::Class(i, _, _) => "class " + i.show(),
+        Ty::Enum(i, _, _) => "enum " + i.show(),
+        Ty::Option(_) => "Option",
+        Ty::Result(_, _) => "Result",
+        Ty::Vec(_) => "Vec",
+        default => ty_text(t),
+    };
+}
+
 /// Why the compiler leaves out class `c`; none if it does not.
 fn left_out(Item item, Class c) -> Option<string> {
     for a in item.attrs {
@@ -600,8 +697,8 @@ fn left_out(Item item, Class c) -> Option<string> {
             return Option::Some("a class with attributes");
         }
     }
-    if c.type_params.len() > 0 {
-        return Option::Some("a generic class");
+    if !are_plain(c.type_params) {
+        return Option::Some("a class with a bound on a type parameter");
     }
     let plain = match c.kind {
         ClassKind::Plain => true,
@@ -679,19 +776,27 @@ class Checker {
     pub case_of: Vec<int>,
     /// The expressions of the function whose values are enums or `Vec`s.
     pub sums: Vec<int>,
+    /// Its calls of generic functions.
+    pub calls: Vec<int>,
     pub classes: Vec<ClassDef>,
-    /// The methods of classes, by the number of the class and `.name`.
+    /// The methods of types, by `head` of the type and `.name`.
     pub methods: HashMap<string, int>,
     /// The names of the types that have instances of traits.
     pub instances: HashMap<string, bool>,
     pub field_of: Vec<int>,
-    /// The class whose method is being checked, or -1.
-    pub owner: int,
+    /// The type whose method is being checked, as `head` names it, or `""`.
+    pub owner: string,
+    /// The function that is being checked.
+    pub at: int,
     /// The locals that a pattern with names binds without a pattern of their own,
     /// for each payload; -1 for the others.
     pub bound: HashMap<int, Vec<int>>,
     /// Whether the names being declared are those of the compiler's own modules.
     pub native: bool,
+    /// The type parameters in scope.
+    pub params: HashMap<string, Ty>,
+    /// What the type parameters of the function each call calls stand for there.
+    pub given: HashMap<int, Vec<Ty>>,
 }
 
 impl Checker {
@@ -796,15 +901,18 @@ impl Checker {
             self.diagnostics = Vec::new();
             i += 1;
         }
-        self.spread_refusals();
+        spread_refusals(self.classes, self.enums);
         i = 0;
         for m in modules {
             self.enter(i);
+            self.diagnostics = found[i];
             for item in m.tree.items {
                 if let ItemKind::Impl(x) = item.kind {
                     self.declare_methods(item, x);
                 }
             }
+            found[i] = self.diagnostics;
+            self.diagnostics = Vec::new();
             i += 1;
         }
         i = 0;
@@ -965,7 +1073,9 @@ impl Checker {
                             },
                             self.module,
                             Option::None,
-                            -1,
+                            "",
+                            Ty::Unknown,
+                            names_of(f.type_params),
                             true,
                             true,
                             Vec::new(),
@@ -1002,7 +1112,9 @@ impl Checker {
                             "__zs_test_" + tests.show(),
                             self.module,
                             Option::Some(title),
-                            -1,
+                            "",
+                            Ty::Unknown,
+                            Vec::new(),
                             true,
                             true,
                             Vec::new(),
@@ -1194,8 +1306,8 @@ impl Checker {
         for item in m.tree.items {
             if let ItemKind::Enum(e) = item.kind {
                 let refusal: Option<string> = Option::None;
-                if e.type_params.len() > 0 {
-                    refusal = Option::Some("a generic enum");
+                if !are_plain(e.type_params) {
+                    refusal = Option::Some("an enum with a bound on a type parameter");
                 }
                 if !m.native && self.enum_mistake(e, item.start, item.end) {
                     refusal = Option::Some("an enum in error");
@@ -1215,9 +1327,11 @@ impl Checker {
                             } else {
                                 m.path + "::" + e.name.text
                             },
+                            names_of(e.type_params),
                             Vec::new(),
                             Option::None,
                             refusal,
+                            false,
                         ),
                     );
             }
@@ -1252,9 +1366,11 @@ impl Checker {
                             } else {
                                 m.path + "::" + c.name.text
                             },
+                            names_of(c.type_params),
                             Vec::new(),
                             refusal,
                             m.native,
+                            false,
                         ),
                     );
             }
@@ -1267,6 +1383,7 @@ impl Checker {
             // The second of a name.
             return;
         }
+        self.enter_params(self.classes[at].params);
         let seen: HashMap<string, bool> = HashMap::new();
         for f in c.fields {
             if seen.contains(f.name.text) {
@@ -1285,114 +1402,94 @@ impl Checker {
             }
             self.classes[at].fields.push(new Field(f.name.text, ty, f.public));
         }
+        self.enter_params(Vec::new());
     }
 
-    /// What has a part that is refused is refused too.
-    fn spread_refusals() {
-        let again = true;
-        while again {
-            again = false;
-            let i = 0;
-            while i < self.classes.len() {
-                for f in self.classes[i].fields {
-                    if self.classes[i].refusal.is_none() && self.refused(f.ty) {
-                        self.classes[i].refusal = Option::Some(
-                            "a class with a field of another type",
-                        );
-                        again = true;
-                    }
-                }
-                i += 1;
-            }
-            i = 0;
-            while i < self.enums.len() {
-                for c in self.enums[i].cases {
-                    for p in c.payload {
-                        if self.enums[i].refusal.is_none() &&
-                           (self.refused(p) ||
-                            !is_payload(p, self.enums) ||
-                            p == Ty::Unit && c.payload.len() > 1) {
-                            self.enums[i].refusal = Option::Some("the type of a payload");
-                            again = true;
-                        }
-                    }
-                }
-                i += 1;
-            }
+    /// Makes these the type parameters in scope.
+    fn enter_params(Vec<string> names) {
+        self.params = HashMap::new();
+        for t in as_params(names) {
+            self.params.insert(ty_text(t), t);
         }
     }
 
-    /// Whether a class or an enum in `t` is refused.
-    fn refused(Ty t) -> bool {
-        return match t {
-            Ty::Class(i, _) => self.classes[i].refusal.is_some(),
-            Ty::Option(e) => self.refused(e),
-            Ty::Vec(e) => self.refused(e),
-            Ty::Result(e, f) => self.refused(e) || self.refused(f),
-            Ty::Enum(i, _) => self.enums[i].refusal.is_some(),
-            Ty::Tuple(items) => {
-                let any = false;
-                for x in items {
-                    any = any || self.refused(x);
-                }
-                any
-            },
-            default => false,
-        };
-    }
-
-    /// The methods of an `impl` of a class.
+    /// The methods of an `impl` of a class or an enum.
     fn declare_methods(Item item, Impl x) {
-        let own = -1;
+        let of = Ty::Unknown;
+        let params: Vec<string> = [];
         if let TypeKind::Named(path, args) = x.target.kind {
-            self
-                .instances
-                .insert(
-                    path.segments[path.segments.len() - 1].text,
-                    x.of.is_some() ||
-                    self.instances.contains(path.segments[path.segments.len() - 1].text),
-                );
-            if args.len() == 0 && x.type_params.len() == 0 {
-                own = self.class_at(path, path.segments.len()).unwrap_or(-1);
+            let last = path.segments[path.segments.len() - 1].text;
+            self.instances.insert(last, x.of.is_some() || self.instances.contains(last));
+            if args.len() == 0 {
+                params = names_of(x.type_params);
+                of = self.target_of(path, params);
             }
         }
-        if x.of.is_some() || own < 0 || self.classes[own].refusal.is_some() {
+        for p in x.type_params {
+            let name = p.name.text;
+            if x.of.is_none() && (name == "string" || scalar(name).is_some()) {
+                let owner = match x.target.kind {
+                    TypeKind::Named(path, _) => path.segments[path.segments.len() - 1].text,
+                    default => "",
+                };
+                self.report(
+                    "E0119",
+                    "`" + name + "` is a type; the `<…>` of an inherent `impl " + owner +
+                    "` declares type parameters",
+                    item.start,
+                    item.end,
+                    Option::Some(
+                        "write `impl " + owner + "<T>` to give every `" + owner + "` these methods",
+                    ),
+                );
+            }
+        }
+        if x.of.is_some() || of == Ty::Unknown {
             if self.module == 0 {
                 self
                     .skipped
                     .push(
                         if x.of.is_some() {
                             "an impl of a trait"
-                        } else if own < 0 {
-                            "an impl of another type"
                         } else {
-                            "an impl of " + self.classes[own].refusal.unwrap_or("")
+                            "an impl of another type"
                         },
                     );
             }
             return;
         }
-        let class = self.classes[own].name;
         for m in x.members {
             if let ItemKind::Function(f) = m.kind {
                 let refusal: Option<string> = Option::None;
                 if m.attrs.len() > 0 || item.attrs.len() > 0 {
                     refusal = Option::Some("attributes");
                 }
-                let key = own.show() + "." + f.name.text;
+                if !are_plain(x.type_params) {
+                    refusal = Option::Some("a bound on a type parameter");
+                }
+                let key = head(of) + "." + f.name.text;
                 if let Option::Some(at) = self.methods.get(key) {
                     self.functions[at].refusal = Option::Some("an overloaded function");
                     refusal = Option::Some("an overloaded function");
                 }
                 self.methods.insert(key, self.functions.len());
+                let all: Vec<string> = [];
+                for n in params {
+                    all.push(n);
+                }
+                for n in names_of(f.type_params) {
+                    all.push(n);
+                }
                 self
                     .functions
                     .push(
                         new Signature(
-                            class + "::" + f.name.text,
+                            name_of(of) + "::" + f.name.text,
                             self.module,
                             Option::None,
-                            own,
+                            head(of),
+                            of,
+                            all,
                             f.is_static,
                             m.public,
                             Vec::new(),
@@ -1404,6 +1501,26 @@ impl Checker {
                     );
             }
         }
+    }
+
+    /// The type of `impl Name<params>`, unknown for one whose methods the
+    /// compiler leaves out.
+    fn target_of(Path path, Vec<string> params) -> Ty {
+        if let Option::Some(i) = self.class_at(path, path.segments.len()) {
+            if self.classes[i].refusal.is_some() ||
+               self.classes[i].native ||
+               self.classes[i].params.len() != params.len() {
+                return Ty::Unknown;
+            }
+            return Ty::Class(i, self.classes[i].name, as_params(params));
+        }
+        if let Option::Some(i) = self.enum_at(path, path.segments.len()) {
+            if self.enums[i].refusal.is_some() || self.enums[i].params.len() != params.len() {
+                return Ty::Unknown;
+            }
+            return Ty::Enum(i, self.enums[i].name, as_params(params));
+        }
+        return Ty::Unknown;
     }
 
     /// Refuses the enums with a `drop`, which needs the object even where the
@@ -1557,6 +1674,7 @@ impl Checker {
     }
 
     fn declare_cases(int at, Enum e) {
+        self.enter_params(self.enums[at].params);
         let all: Vec<Case> = [];
         let values: Vec<int> = [];
         for v in e.variants {
@@ -1605,6 +1723,7 @@ impl Checker {
         if values.len() == all.len() && all.len() > 0 {
             self.enums[at].numbers = Option::Some(values);
         }
+        self.enter_params(Vec::new());
     }
 
     fn other(string name) {
@@ -1623,8 +1742,12 @@ impl Checker {
         if f.exported {
             refusal = Option::Some("an exported function");
         }
-        if f.type_params.len() > 0 || f.constraints.len() > 0 {
-            refusal = Option::Some("a generic function");
+        if !are_plain(f.type_params) || f.constraints.len() > 0 {
+            refusal = Option::Some("a bound on a type parameter");
+        }
+        self.enter_params(self.functions[at].type_params);
+        if self.params.keys().len() < self.functions[at].type_params.len() {
+            refusal = Option::Some("two type parameters of one name");
         }
         if f.contracts.len() > 0 {
             refusal = Option::Some("contracts");
@@ -1634,8 +1757,7 @@ impl Checker {
         }
         let params: Vec<Ty> = [];
         if !self.functions[at].is_static {
-            let own = self.functions[at].owner;
-            params.push(Ty::Class(own, self.classes[own].name));
+            params.push(self.functions[at].of);
         }
         for p in f.params.params {
             let ty = match p.ty {
@@ -1691,35 +1813,38 @@ impl Checker {
                 }
                 Option::Some(Ty::Tuple(out))
             },
-            TypeKind::Named(path, args) => if path.segments.len() == 1 {
-                self.named_type(path.text(), args)
-            } else if args.len() > 0 {
-                Option::None
-            } else if let Option::Some(i) = self.class_at(path, path.segments.len()) {
-                self.whole_class(i)
-            } else {
-                self.enum_at(path, path.segments.len())?;
-                self.whole_enum(self.enum_at(path, path.segments.len()).unwrap_or(0))
+            TypeKind::Named(path, args) => {
+                let of: Vec<Ty> = [];
+                for a in args {
+                    of.push(self.any_type(a)?);
+                }
+                if path.segments.len() == 1 {
+                    return self.named_type(path.text(), of);
+                }
+                if let Option::Some(i) = self.class_at(path, path.segments.len()) {
+                    return self.whole_class(i, of);
+                }
+                self.whole_enum(self.enum_at(path, path.segments.len())?, of)
             },
             default => Option::None,
         };
     }
 
-    fn whole_enum(int i) -> Option<Ty> {
-        if self.enums[i].refusal.is_some() {
+    fn whole_enum(int i, Vec<Ty> args) -> Option<Ty> {
+        if self.enums[i].refusal.is_some() || self.enums[i].params.len() != args.len() {
             return Option::None;
         }
-        return Option::Some(Ty::Enum(i, self.enums[i].name));
+        return Option::Some(Ty::Enum(i, self.enums[i].name, args));
     }
 
-    fn whole_class(int i) -> Option<Ty> {
-        if self.classes[i].refusal.is_some() {
+    fn whole_class(int i, Vec<Ty> args) -> Option<Ty> {
+        if self.classes[i].refusal.is_some() || self.classes[i].params.len() != args.len() {
             return Option::None;
         }
         if self.classes[i].native {
             return Option::Some(Ty::Handle(self.classes[i].name));
         }
-        return Option::Some(Ty::Class(i, self.classes[i].name));
+        return Option::Some(Ty::Class(i, self.classes[i].name, args));
     }
 
     /// The class the first `n` names of a path name.
@@ -1770,34 +1895,35 @@ impl Checker {
         };
     }
 
-    fn named_type(string name, Vec<Type> args) -> Option<Ty> {
+    fn named_type(string name, Vec<Ty> args) -> Option<Ty> {
         if args.len() == 0 {
             if name == "string" {
                 return Option::Some(Ty::String);
             }
-            if let Option::Some(i) = self.names.enums.get(name) {
-                return self.whole_enum(i);
+            if let Option::Some(t) = self.params.get(name) {
+                return Option::Some(t);
             }
-            if let Option::Some(i) = self.names.classes.get(name) {
-                return self.whole_class(i);
-            }
+        }
+        if let Option::Some(i) = self.names.enums.get(name) {
+            return self.whole_enum(i, args);
+        }
+        if let Option::Some(i) = self.names.classes.get(name) {
+            return self.whole_class(i, args);
+        }
+        if args.len() == 0 {
             return scalar(name);
         }
-        if self.names.others.contains(name) || self.names.enums.contains(name) {
+        if self.names.others.contains(name) || self.params.contains(name) {
             return Option::None;
         }
-        let parts: Vec<Ty> = [];
-        for a in args {
-            parts.push(self.any_type(a)?);
+        if name == "Option" && args.len() == 1 {
+            return Option::Some(Ty::Option(args[0]));
         }
-        if name == "Option" && parts.len() == 1 {
-            return Option::Some(Ty::Option(parts[0]));
+        if name == "Result" && args.len() == 2 {
+            return Option::Some(Ty::Result(args[0], args[1]));
         }
-        if name == "Result" && parts.len() == 2 {
-            return Option::Some(Ty::Result(parts[0], parts[1]));
-        }
-        if name == "Vec" && parts.len() == 1 {
-            return Option::Some(Ty::Vec(parts[0]));
+        if name == "Vec" && args.len() == 1 {
+            return Option::Some(Ty::Vec(args[0]));
         }
         return Option::None;
     }
@@ -1811,7 +1937,9 @@ impl Checker {
         self.returns = returns;
         self.loops = 0;
         self.sums = Vec::new();
-        self.owner = -1;
+        self.calls = Vec::new();
+        self.owner = "";
+        self.params = HashMap::new();
     }
 
     pub fn function(int at) {
@@ -1822,6 +1950,8 @@ impl Checker {
             return;
         }
         self.owner = sig.owner;
+        self.at = at;
+        self.enter_params(sig.type_params);
         let i = 0;
         if !sig.is_static {
             self.declare_local("self", sig.params[0], LocalKind::Param);
@@ -1845,6 +1975,14 @@ impl Checker {
             }
         } else {
             self.refuse("a function without a body");
+        }
+        // It called itself before its result was known.
+        if is_generic(self.types.resolve(sig.returns)) {
+            for f in self.open {
+                if f == at {
+                    self.refuse("a generic function without a declared result");
+                }
+            }
         }
     }
 
@@ -1974,8 +2112,26 @@ impl Checker {
             self.refuse("an enum as its number");
             return false;
         }
-        let a = ty_text(self.types.resolve(want));
-        let b = ty_text(self.types.resolve(found));
+        want = self.types.resolve(want);
+        found = self.types.resolve(found);
+        let a = ty_text(want);
+        let b = ty_text(found);
+        if is_param(want) || is_param(found) {
+            let (name, other) = if is_param(want) {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            self.report(
+                "E0119",
+                "Type parameter `" + name + "` is used as `" + other +
+                "`; a type parameter stands for any type",
+                start,
+                end,
+                Option::Some("while checking `" + context + "`"),
+            );
+            return false;
+        }
         self.report(
             "E0102",
             "Type mismatch: expected `" + a + "`, found `" + b + "`",
@@ -2443,7 +2599,7 @@ impl Checker {
             default => self.refuse("another expression"),
         };
         self.node_types[e.id] = ty;
-        if is_enum(ty) || is_vec(ty) || is_tuple(ty) {
+        if is_enum(ty) || parts(ty).len() > 0 {
             self.sums.push(e.id);
         }
         return ty;
@@ -2675,7 +2831,7 @@ impl Checker {
                     },
                     Ty::Unknown => ty,
                     Ty::Var(_) => self.refuse("an operand of no known type"),
-                    default => if is_enum(ty) || can_change(ty) || is_tuple(ty) {
+                    default => if is_enum(ty) || can_change(ty) || is_tuple(ty) || is_param(ty) {
                         self.refuse("an operator on an enum or class")
                     } else {
                         self.report(
@@ -2695,7 +2851,7 @@ impl Checker {
             },
             UnaryOp::Not => {
                 let ty = self.types.resolve(self.expr(x, Ty::Unknown));
-                if is_enum(ty) || can_change(ty) || is_tuple(ty) {
+                if is_enum(ty) || can_change(ty) || is_tuple(ty) || is_param(ty) {
                     self.refuse("an operator on an enum or class");
                 } else if same(ty, Ty::Float) || same(ty, Ty::String) {
                     self.report(
@@ -2764,6 +2920,9 @@ impl Checker {
         }
         if same(ty, Ty::Unit) {
             self.refuse("a comparison of ()");
+        }
+        if is_generic(ty) {
+            self.refuse("an operator on a type parameter");
         }
         // Two instances of a class are equal where they are one object.
         if has_changing(ty, self.enums) || holds_class(ty, self.enums) {
@@ -2845,7 +3004,7 @@ impl Checker {
             } else {
                 self.cannot_apply(op, sign, ty, start, end)
             },
-            default => if is_enum(ty) || can_change(ty) || is_tuple(ty) {
+            default => if is_enum(ty) || can_change(ty) || is_tuple(ty) || is_param(ty) {
                 self.refuse("an operator on an enum or class")
             } else {
                 self.cannot_apply(op, sign, ty, start, end)
@@ -3111,7 +3270,12 @@ impl Checker {
                 }
                 if n > 1 {
                     if let Option::Some(i) = self.class_at(p, n - 1) {
-                        return self.static_method(e, p, i, args);
+                        return self.static_method(e, p, "class " + i.show(), args);
+                    }
+                    if let Option::Some(i) = self.enum_at(p, n - 1) {
+                        if self.case_at(p).is_none() && self.enums[i].refusal.is_none() {
+                            return self.static_method(e, p, "enum " + i.show(), args);
+                        }
                     }
                 }
                 if n == 2 && p.segments[0].text == "Vec" && !self.names.others.contains("Vec") {
@@ -3166,9 +3330,9 @@ impl Checker {
     }
 
     /// `Class::name(args)`
-    fn static_method(Expr e, Path path, int class, Vec<Arg> args) -> Ty {
+    fn static_method(Expr e, Path path, string owner, Vec<Arg> args) -> Ty {
         let name = path.segments[path.segments.len() - 1].text;
-        let at = match self.methods.get(class.show() + "." + name) {
+        let at = match self.methods.get(owner + "." + name) {
             Option::Some(at) => at,
             Option::None => {
                 return self.refuse("a path");
@@ -3187,16 +3351,16 @@ impl Checker {
                 ),
             );
         }
-        self.may_use(e, "method", name, class, self.functions[at].public);
+        self.may_use(e, "method", name, self.functions[at].of, self.functions[at].public);
         return self.called(e, path.text(), at, args);
     }
 
     /// Reports the use of a private member outside of the class's methods.
-    fn may_use(Expr e, string what, string name, int of_class, bool open) {
-        if open || of_class == self.owner {
+    fn may_use(Expr e, string what, string name, Ty owner, bool open) {
+        if open || head(owner) == self.owner {
             return;
         }
-        let of = short(self.classes[of_class].name);
+        let of = short(name_of(owner));
         self.report(
             "E0128",
             "cannot access private " + what + " `" + name + "` of `" + of + "`",
@@ -3214,7 +3378,7 @@ impl Checker {
             self.format(e, args);
             return Ty::String;
         }
-        return self.call_with(e, name, at, 0, args);
+        return self.call_with(e, name, at, Option::None, args);
     }
 
     /// The arguments of `string::format`, each by its specifier in the first.
@@ -3353,45 +3517,62 @@ impl Checker {
         );
     }
 
-    /// A call whose first `i` arguments are checked.
-    fn call_with(Expr e, string name, int at, int i, Vec<Arg> args) -> Ty {
+    /// A call, of a method with `self` of type `of`.
+    fn call_with(Expr e, string name, int at, Option<Ty> of, Vec<Arg> args) -> Ty {
         let sig = self.functions[at];
         if sig.refusal.is_some() {
             return self.refuse("a call of a function that is refused");
+        }
+        let takes = sig.params;
+        let returns = sig.returns;
+        if sig.type_params.len() > 0 {
+            let given: Vec<Ty> = [];
+            for _ in sig.type_params {
+                given.push(self.types.fresh());
+            }
+            takes = Vec::new();
+            for p in sig.params {
+                takes.push(with(p, given));
+            }
+            returns = self.types.resolve(returns);
+            if sig.decl.returns.is_none() && is_open(returns) && at != self.at {
+                return self.refuse("a generic function without a declared result");
+            }
+            returns = with(returns, given);
+            self.given.insert(e.id, given);
+            self.calls.push(e.id);
+        }
+        let i = 0;
+        if let Option::Some(own) = of {
+            self.types.unify(takes[0], own);
+            i = 1;
         }
         for a in args {
             if a.name.is_some() || a.spread {
                 return self.refuse("a named argument");
             }
-            if i >= sig.params.len() {
+            if i >= takes.len() {
                 return self.report(
                     "E0119",
                     "Function `" + name + "` was called with too many arguments (it accepts " +
-                    sig.params.len().show() + ", but argument #" + (i + 1).show() + " was given)",
+                    takes.len().show() + ", but argument #" + (i + 1).show() + " was given)",
                     e.start,
                     e.end,
                     Option::Some("check the function signature or the number of arguments"),
                 );
             }
-            let found = self.expr(a.value, sig.params[i]);
-            self.coerce(
-                sig.params[i],
-                found,
-                a.value,
-                a.value.start,
-                a.value.end,
-                "function argument",
-            );
+            let found = self.expr(a.value, takes[i]);
+            self.coerce(takes[i], found, a.value, a.value.start, a.value.end, "function argument");
             i += 1;
         }
-        if i < sig.params.len() {
+        if i < takes.len() {
             return self.refuse("a partial application");
         }
         if sig.decl.returns.is_none() {
             self.open.push(at);
         }
         self.callee_of[e.id] = at;
-        return sig.returns;
+        return returns;
     }
 
     /// `Vec::new()` and `Vec::with_capacity(n)`.
@@ -3484,8 +3665,16 @@ impl Checker {
     /// `x.len()` of a string and `x.show()` of a plain value.
     fn method(Expr e, Expr x, string name, Vec<Arg> args) -> Ty {
         let ty = self.types.resolve(self.expr(x, Ty::Unknown));
-        if let Ty::Class(i, full) = ty {
-            return self.method_of(e, i, name, args);
+        if let Ty::Class(i, _, _) = ty {
+            for f in self.classes[i].fields {
+                if f.name == name {
+                    return self.refuse("a call of a value");
+                }
+            }
+            return self.method_of(e, ty, name, args);
+        }
+        if let Ty::Enum(_, _, _) = ty {
+            return self.method_of(e, ty, name, args);
         }
         if let Ty::Vec(of) = ty {
             return self.vec_method(e, of, name, args);
@@ -3502,25 +3691,21 @@ impl Checker {
         return self.refuse("a call of a method");
     }
 
-    /// `x.name(args)` of an `x` of class `class`.
-    fn method_of(Expr e, int class, string name, Vec<Arg> args) -> Ty {
-        let of = short(self.classes[class].name);
-        for f in self.classes[class].fields {
-            if f.name == name {
-                return self.refuse("a call of a value");
-            }
-        }
-        if let Option::Some(at) = self.methods.get(class.show() + "." + name) {
+    /// `x.name(args)` of an `x` of type `ty`.
+    fn method_of(Expr e, Ty ty, string name, Vec<Arg> args) -> Ty {
+        let of = short(name_of(ty));
+        if let Option::Some(at) = self.methods.get(head(ty) + "." + name) {
             if self.functions[at].is_static || self.names.methods.contains(name) {
                 return self.refuse("a call of a method");
             }
-            self.may_use(e, "method", name, class, self.functions[at].public);
-            return self.call_with(e, of + "::" + name, at, 1, args);
+            self.may_use(e, "method", name, ty, self.functions[at].public);
+            return self.call_with(e, of + "::" + name, at, Option::Some(ty), args);
         }
         if self.names.methods.contains(name) ||
            self.instances.get(of) == Option::Some(true) ||
            self.names.others.contains("*") ||
-           of_a_trait(name) {
+           of_a_trait(name) ||
+           is_enum(ty) {
             return self.refuse("a call of a method");
         }
         return self.report(
@@ -3539,8 +3724,9 @@ impl Checker {
 
     /// The type of field `name` of a value of type `of`, which `e` names.
     fn field_type(Expr e, Ty of, string name) -> Ty {
-        let class = match self.types.resolve(of) {
-            Ty::Class(i, _) => i,
+        let ty = self.types.resolve(of);
+        let class = match ty {
+            Ty::Class(i, _, _) => i,
             Ty::Vec(_) => {
                 return self.report(
                     "E0207",
@@ -3558,9 +3744,9 @@ impl Checker {
         let all: Vec<string> = [];
         for f in self.classes[class].fields {
             if f.name == name {
-                self.may_use(e, "field", name, class, f.public);
+                self.may_use(e, "field", name, ty, f.public);
                 self.field_of[e.id] = i;
-                return f.ty;
+                return with(f.ty, parts(ty));
             }
             all.push(f.name);
             i += 1;
@@ -3593,8 +3779,11 @@ impl Checker {
             }
             named = named || a.name.is_some();
         }
+        let made = self.made(class);
+        let own = parts(made);
         if named {
-            return self.new_named(e, path, class, args);
+            self.new_named(e, path, class, own, args);
+            return made;
         }
         if args.len() != def.fields.len() {
             return self.report(
@@ -3608,16 +3797,26 @@ impl Checker {
         }
         let i = 0;
         for a in args {
-            let want = def.fields[i].ty;
+            let want = with(def.fields[i].ty, own);
             let found = self.expr(a.value, want);
             self.coerce(want, found, a.value, a.value.start, a.value.end, "constructor argument");
             i += 1;
         }
-        return Ty::Class(class, def.name);
+        return made;
+    }
+
+    /// The class with type arguments that are not known yet.
+    fn made(int class) -> Ty {
+        let args: Vec<Ty> = [];
+        for _ in self.classes[class].params {
+            args.push(self.types.fresh());
+        }
+        return Ty::Class(class, self.classes[class].name, args);
     }
 
     /// `new C(a, y: b)`: a value for each field, by its name from some point.
-    fn new_named(Expr e, Path path, int class, Vec<Arg> args) -> Ty {
+    /// `own` is what the type parameters of the class stand for.
+    fn new_named(Expr e, Path path, int class, Vec<Ty> own, Vec<Arg> args) {
         let def = self.classes[class];
         let what = "`new " + path.text() + "`";
         let given: Vec<bool> = [];
@@ -3658,36 +3857,37 @@ impl Checker {
                     continue;
                 }
             } else if named {
-                return self.report(
+                self.report(
                     "E0119",
                     "Positional argument after named argument in " + what,
                     a.start,
                     a.end,
                     Option::Some("all positional arguments must come before named arguments"),
                 );
+                return;
             }
             if at >= all.len() {
                 continue;
             }
             given[at] = true;
-            let want = def.fields[at].ty;
+            let want = with(def.fields[at].ty, own);
             let found = self.expr(a.value, want);
             self.coerce(want, found, a.value, a.value.start, a.value.end, "constructor argument");
         }
         i = 0;
         for there in given {
             if !there {
-                return self.report(
+                self.report(
                     "E0204",
                     "Constructor `" + path.text() + "` is missing field `" + all[i] + "`",
                     e.start,
                     e.end,
                     Option::Some("pass one argument per class field"),
                 );
+                return;
             }
             i += 1;
         }
-        return Ty::Class(class, def.name);
     }
 
     fn cast(Expr e, Expr x, Type t) -> Ty {
@@ -3790,7 +3990,7 @@ impl Checker {
             Option::Some(i) => if self.enums[i].refusal.is_some() {
                 Ty::Unknown
             } else {
-                Ty::Enum(i, self.enums[i].name)
+                self.enum_made(i)
             },
             Option::None => if n > 2 || self.names.others.contains(name) {
                 Ty::Unknown
@@ -3803,6 +4003,15 @@ impl Checker {
             },
         };
         return self.tagged(ty, path.segments[n - 1].text);
+    }
+
+    /// Enum `i` with type arguments that are not known yet.
+    fn enum_made(int i) -> Ty {
+        let args: Vec<Ty> = [];
+        for _ in self.enums[i].params {
+            args.push(self.types.fresh());
+        }
+        return Ty::Enum(i, self.enums[i].name, args);
     }
 
     /// Reports the case `name` that stands alone where more than one enum has
@@ -3847,7 +4056,7 @@ impl Checker {
                     if found.is_some() || e.refusal.is_some() {
                         return Option::None;
                     }
-                    found = self.tagged(Ty::Enum(i, e.name), name);
+                    found = self.tagged(self.enum_made(i), name);
                 }
             }
         }

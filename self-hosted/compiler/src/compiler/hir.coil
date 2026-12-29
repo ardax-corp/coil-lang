@@ -1,6 +1,7 @@
 // A function with its names and types known and its shorter forms spelled out:
 // `while` is a loop with a test, `x += 1` is `x = x + 1`. Names are the ones
 // of `compiler/src/hir/mod.rs`.
+use collections::map::HashMap;
 use compiler::check::Local;
 use compiler::constant::Known;
 use compiler::types::ClassDef;
@@ -23,6 +24,11 @@ class Body {
     /// The enums of the program.
     pub enums: Vec<EnumDef>,
     pub classes: Vec<ClassDef>,
+    /// How many type parameters it has.
+    pub generic: int,
+    /// What those of the called function stand for, for each call of one that
+    /// has some.
+    pub given: HashMap<int, Vec<Ty>>,
     pub exprs: Vec<Node>,
     pub root: int,
 }

@@ -9,6 +9,7 @@ use compiler::check::check;
 use compiler::constant::Known;
 use compiler::hir::Body;
 use compiler::hir::literal;
+use compiler::mono::instances;
 use compiler::load::load;
 use compiler::lower::OUTSIDE;
 use compiler::lower::Tables;
@@ -34,11 +35,16 @@ class Compiled {
     pub name: string,
     /// Its module's place in the program; 0 for the program's file.
     pub module: int,
+    /// The types a generic function is made for: `int, Vec<string>`.
+    pub types: string,
+    /// Its typed tree as it is written, but for one made for types.
+    pub tree: Option<Body>,
     /// The function, or why the compiler does not take it yet.
     pub code: Result<Code, string>,
 }
 
 class Code {
+    /// Without type parameters.
     pub hir: Body,
     pub mir: Func,
 }
@@ -73,12 +79,21 @@ impl Program {
             if f.module > 0 {
                 continue;
             }
-            out.push(
-                match f.code {
-                    Result::Ok(c) => body_text(c.hir) + func_text(c.mir) + "\n",
-                    Result::Err(why) => "// " + f.name + ": not yet: " + why + "\n",
+            if let Option::Some(tree) = f.tree {
+                out.push(body_text(tree));
+            }
+            if f.types != "" {
+                out.push("// for " + f.types + "\n");
+            }
+            match f.code {
+                Result::Ok(c) => out.push(func_text(c.mir) + "\n"),
+                Result::Err(why) => {
+                    if f.tree.is_none() {
+                        out.push("// " + f.name + ": not yet: " + why + "\n");
+                    }
+                    ();
                 },
-            );
+            }
         }
         for what in self.skipped {
             out.push("// not yet: " + what + "\n");
@@ -168,12 +183,25 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
     if any_error(found) {
         return new Program(Vec::new(), Vec::new(), Vec::new(), checked.skipped, found);
     }
+    let trees = bodies;
+    let made = instances(checked, bodies);
+    bodies = made.bodies;
+    i = labels.len();
+    while i < bodies.len() {
+        labels.push(i);
+        natives.push("");
+        i += 1;
+    }
     let known = effects(bodies, natives);
     i = 0;
     for b in bodies {
         if let Option::Some(body) = b {
             for d in into_tuples(body, bodies, known) {
-                found[checked.functions[i].module].diagnostics.push(d);
+                let m = checked.functions[made.from[i]].module;
+                // Each function made of a generic one has its mistakes.
+                if !is_told(found[m].diagnostics, d) {
+                    found[m].diagnostics.push(d);
+                }
             }
         }
         i += 1;
@@ -181,7 +209,7 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
     if any_error(found) {
         return new Program(Vec::new(), Vec::new(), Vec::new(), checked.skipped, found);
     }
-    let why = left_out(bodies, known, checked.refusals);
+    let why = left_out(bodies, known, made.refusals);
     let cycle = cycles(bodies);
     let strings: Vec<string> = [];
     let string_at: HashMap<string, int> = HashMap::new();
@@ -206,11 +234,18 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
     let tables = new Tables(labels, cycle, known, string_at, hosts, natives);
     let out: Vec<Compiled> = [];
     i = 0;
-    for f in checked.functions {
+    for from in made.from {
+        let f = checked.functions[from];
         out.push(
             new Compiled(
                 f.name,
                 f.module,
+                made.types[i],
+                if i < trees.len() && (why[i].is_none() || f.type_params.len() > 0) {
+                    trees[i]
+                } else {
+                    Option::None
+                },
                 match bodies[i] {
                     Option::Some(b) => Result::Ok(new Code(b, lower(b, i, tables, f.module))),
                     Option::None => Result::Err(why[i].unwrap_or("a function of the runtime")),
@@ -220,10 +255,26 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
         i += 1;
     }
     let classes: Vec<Vec<int>> = [];
-    for c in checked.classes {
-        classes.push(word_kinds(c, checked.enums));
+    for c in made.classes {
+        classes
+            .push(
+                if c.params.len() > 0 {
+                    Vec::new()
+                } else {
+                    word_kinds(c, made.enums)
+                },
+            );
     }
     return new Program(out, strings, classes, checked.skipped, found);
+}
+
+fn is_told(Vec<Diagnostic> list, Diagnostic d) -> bool {
+    for x in list {
+        if x.start == d.start && x.message == d.message {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// The strings that the code of `kind` names.

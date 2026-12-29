@@ -19,10 +19,14 @@ enum Ty {
     Vec(Ty),
     /// One item or more.
     Tuple(Vec<Ty>),
-    /// An enum of the program: its number and name.
-    Enum(int, string),
-    /// A class of the program: its number and name.
-    Class(int, string),
+    /// An enum of the program: its number and name, and the types its
+    /// parameters stand for.
+    Enum(int, string, Vec<Ty>),
+    /// A class of the program, the same way.
+    Class(int, string, Vec<Ty>),
+    /// A type parameter of the function or type it stands in: its place among
+    /// those, with the ones of the `impl` first, and its name.
+    Param(int, string),
     /// An object of the runtime, which all who have it share: a `Stream`.
     Handle(string),
     /// Not known yet: `Types` may bind it.
@@ -56,42 +60,157 @@ fn ty_text(Ty t) -> string {
             }
             "(" + out.join(", ") + ")"
         },
-        Ty::Enum(_, name) => name,
-        Ty::Class(_, name) => name,
+        Ty::Enum(_, name, args) => with_args(name, args),
+        Ty::Class(_, name, args) => with_args(name, args),
+        Ty::Param(_, name) => name,
         Ty::Handle(name) => name,
         Ty::Var(_) => "_",
         Ty::Unknown => "?",
     };
 }
 
+fn with_args(string name, Vec<Ty> args) -> string {
+    if args.len() == 0 {
+        return name;
+    }
+    let out: Vec<string> = [];
+    for x in args {
+        out.push(ty_text(x));
+    }
+    return name + "<" + out.join(", ") + ">";
+}
+
+/// Whether the two are the same but for their parts.
+fn same_head(Ty a, Ty b) -> bool {
+    return match a {
+        Ty::Range(_) => match b {
+            Ty::Range(_) => true,
+            default => false,
+        },
+        Ty::RangeInclusive(_) => match b {
+            Ty::RangeInclusive(_) => true,
+            default => false,
+        },
+        Ty::Option(_) => match b {
+            Ty::Option(_) => true,
+            default => false,
+        },
+        Ty::Result(_, _) => match b {
+            Ty::Result(_, _) => true,
+            default => false,
+        },
+        Ty::Vec(_) => is_vec(b),
+        Ty::Tuple(_) => is_tuple(b),
+        Ty::Enum(i, _, _) => match b {
+            Ty::Enum(j, _, _) => i == j,
+            default => false,
+        },
+        Ty::Class(i, _, _) => match b {
+            Ty::Class(j, _, _) => i == j,
+            default => false,
+        },
+        default => a == b,
+    };
+}
+
+/// The types `t` is made of; none for one that has no parts.
+fn parts(Ty t) -> Vec<Ty> {
+    return match t {
+        Ty::Range(e) => [e],
+        Ty::RangeInclusive(e) => [e],
+        Ty::Option(e) => [e],
+        Ty::Result(e, f) => [e, f],
+        Ty::Vec(e) => [e],
+        Ty::Tuple(items) => items,
+        Ty::Enum(_, _, args) => args,
+        Ty::Class(_, _, args) => args,
+        default => Vec::new(),
+    };
+}
+
+/// `t` with these parts, as many as it has.
+fn rebuilt(Ty t, Vec<Ty> of) -> Ty {
+    return match t {
+        Ty::Range(_) => Ty::Range(of[0]),
+        Ty::RangeInclusive(_) => Ty::RangeInclusive(of[0]),
+        Ty::Option(_) => Ty::Option(of[0]),
+        Ty::Result(_, _) => Ty::Result(of[0], of[1]),
+        Ty::Vec(_) => Ty::Vec(of[0]),
+        Ty::Tuple(_) => Ty::Tuple(of),
+        Ty::Enum(i, name, _) => Ty::Enum(i, name, of),
+        Ty::Class(i, name, _) => Ty::Class(i, name, of),
+        default => t,
+    };
+}
+
 /// Whether it has a variable or a part in error.
 fn is_open(Ty t) -> bool {
-    return match t {
-        Ty::Var(_) => true,
-        Ty::Unknown => true,
-        Ty::Range(e) => is_open(e),
-        Ty::RangeInclusive(e) => is_open(e),
-        Ty::Option(e) => is_open(e),
-        Ty::Result(e, f) => is_open(e) || is_open(f),
-        Ty::Vec(e) => is_open(e),
-        Ty::Tuple(items) => {
-            let any = false;
-            for x in items {
-                any = any || is_open(x);
-            }
-            any
-        },
-        default => false,
-    };
+    if t == Ty::Unknown {
+        return true;
+    }
+    if let Ty::Var(_) = t {
+        return true;
+    }
+    for x in parts(t) {
+        if is_open(x) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether a type parameter is in it.
+fn is_generic(Ty t) -> bool {
+    if let Ty::Param(_, _) = t {
+        return true;
+    }
+    for x in parts(t) {
+        if is_generic(x) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// `t` with the type parameters replaced: parameter `i` by `args[i]`.
+fn with(Ty t, Vec<Ty> args) -> Ty {
+    if args.len() == 0 {
+        return t;
+    }
+    if let Ty::Param(i, _) = t {
+        return args[i];
+    }
+    let of = parts(t);
+    if of.len() == 0 {
+        return t;
+    }
+    let out: Vec<Ty> = [];
+    for x in of {
+        out.push(with(x, args));
+    }
+    return rebuilt(t, out);
+}
+
+/// The names as the parameters they are.
+fn as_params(Vec<string> names) -> Vec<Ty> {
+    let out: Vec<Ty> = [];
+    for n in names {
+        out.push(Ty::Param(out.len(), n));
+    }
+    return out;
 }
 
 class EnumDef {
     pub name: string,
+    /// The names of its type parameters.
+    pub params: Vec<string>,
     pub cases: Vec<Case>,
     /// `enum E { A = 3 }`: a value is the number.
     pub numbers: Option<Vec<int>>,
     /// Why no value of it can be compiled.
     pub refusal: Option<string>,
+    /// As for a class.
+    pub apart: bool,
 }
 
 /// A case of an enum and the types of its payload. Its tag is its place.
@@ -104,11 +223,17 @@ class Case {
 
 class ClassDef {
     pub name: string,
+    /// The names of its type parameters.
+    pub params: Vec<string>,
     pub fields: Vec<Field>,
     /// Why no value of it can be compiled.
     pub refusal: Option<string>,
     /// Whether its instances are `Ty::Handle`s.
     pub native: bool,
+    /// Whether the Rust compiler gives its objects other words. A generic one
+    /// has one form there for all types, with `Option<T>` as an object; here it
+    /// has the form of what `T` is.
+    pub apart: bool,
 }
 
 class Field {
@@ -207,14 +332,21 @@ fn is_object(Ty t, Vec<EnumDef> enums) -> bool {
     return match t {
         Ty::String => true,
         Ty::Handle(_) => true,
-        Ty::Enum(_, _) => numbers(t, enums).is_none() && !is_pair(t, enums),
+        Ty::Enum(_, _, _) => numbers(t, enums).is_none() && !is_pair(t, enums),
         default => can_change(t),
     };
 }
 
 fn is_class(Ty t) -> bool {
     return match t {
-        Ty::Class(_, _) => true,
+        Ty::Class(_, _, _) => true,
+        default => false,
+    };
+}
+
+fn is_param(Ty t) -> bool {
+    return match t {
+        Ty::Param(_, _) => true,
         default => false,
     };
 }
@@ -276,7 +408,7 @@ fn holds_class(Ty t, Vec<EnumDef> enums) -> bool {
         let of = left[at];
         at += 1;
         match of {
-            Ty::Class(_, _) => {
+            Ty::Class(_, _, _) => {
                 return true;
             },
             Ty::Handle(_) => {
@@ -285,7 +417,7 @@ fn holds_class(Ty t, Vec<EnumDef> enums) -> bool {
             Ty::Vec(e) => {
                 left.push(e);
             },
-            Ty::Enum(i, _) => {
+            Ty::Enum(i, _, _) => {
                 if seen.contains(i) {
                     continue;
                 }
@@ -308,10 +440,28 @@ fn cases(Ty t, Vec<EnumDef> enums) -> Option<Vec<Case>> {
     return match t {
         Ty::Option(e) => Option::Some([new Case("None", [], []), new Case("Some", [e], [])]),
         Ty::Result(e, f) => Option::Some([new Case("Ok", [e], []), new Case("Err", [f], [])]),
-        Ty::Enum(i, _) => Option::Some(enums[i].cases),
+        Ty::Enum(i, _, args) => Option::Some(
+            if args.len() == 0 {
+                enums[i].cases
+            } else {
+                cases_with(enums[i].cases, args)
+            },
+        ),
         Ty::Tuple(items) => Option::Some([new Case("", items, [])]),
         default => Option::None,
     };
+}
+
+fn cases_with(Vec<Case> cases, Vec<Ty> args) -> Vec<Case> {
+    let out: Vec<Case> = [];
+    for c in cases {
+        let payload: Vec<Ty> = [];
+        for p in c.payload {
+            payload.push(with(p, args));
+        }
+        out.push(new Case(c.name, payload, c.fields));
+    }
+    return out;
 }
 
 /// The name before the `::` of a case.
@@ -320,7 +470,7 @@ fn enum_name(Ty t) -> string {
         Ty::Option(_) => "Option",
         Ty::Result(_, _) => "Result",
         // `Kind` of `a::b::Kind`.
-        Ty::Enum(_, name) => {
+        Ty::Enum(_, name, _) => {
             let parts = name.split("::");
             parts[parts.len() - 1]
         },
@@ -332,7 +482,7 @@ fn is_enum(Ty t) -> bool {
     return match t {
         Ty::Option(_) => true,
         Ty::Result(_, _) => true,
-        Ty::Enum(_, _) => true,
+        Ty::Enum(_, _, _) => true,
         default => false,
     };
 }
@@ -340,7 +490,7 @@ fn is_enum(Ty t) -> bool {
 /// The numbers that stand for the cases, for an enum that declares them.
 fn numbers(Ty t, Vec<EnumDef> enums) -> Option<Vec<int>> {
     return match t {
-        Ty::Enum(i, _) => enums[i].numbers,
+        Ty::Enum(i, _, _) => enums[i].numbers,
         default => Option::None,
     };
 }
@@ -378,7 +528,7 @@ fn niche(Ty t, Vec<EnumDef> enums) -> Niche {
 /// the program or a tuple is made one for this.
 fn fills(Ty t, Vec<EnumDef> enums) -> bool {
     return match t {
-        Ty::Enum(_, _) => numbers(t, enums).is_none(),
+        Ty::Enum(_, _, _) => numbers(t, enums).is_none(),
         Ty::Tuple(_) => true,
         default => is_object(t, enums),
     };
@@ -407,17 +557,130 @@ fn is_number(Ty t, Vec<EnumDef> enums) -> bool {
     return is_plain_number(t) || numbers(t, enums).is_some();
 }
 
-/// Whether the compiler has a form for values of the type. An enum of the
+/// Refuses the classes and enums with a part that is refused or has no form.
+fn spread_refusals(Vec<ClassDef> classes, Vec<EnumDef> enums) {
+    let again = true;
+    while again {
+        again = false;
+        let i = 0;
+        while i < classes.len() {
+            for f in classes[i].fields {
+                if classes[i].refusal.is_none() &&
+                   (is_refused(f.ty, classes, enums) || !has_form(f.ty, enums)) {
+                    classes[i].refusal = Option::Some("a class with a field of another type");
+                    again = true;
+                }
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < enums.len() {
+            for c in enums[i].cases {
+                for p in c.payload {
+                    if enums[i].refusal.is_none() &&
+                       (is_refused(p, classes, enums) ||
+                        !is_payload(p, enums) ||
+                        p == Ty::Unit && c.payload.len() > 1) {
+                        enums[i].refusal = Option::Some("the type of a payload");
+                        again = true;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Whether a generic class or enum with `declared` in it has other words in the
+/// Rust compiler where the parameters are `args`.
+fn is_loose(Ty declared, Vec<Ty> args, Vec<EnumDef> enums) -> bool {
+    return match declared {
+        Ty::Param(i, _) => is_two(args[i], enums) || is_enum(args[i]) || is_tuple(args[i]),
+        Ty::Vec(e) => is_loose(e, args, enums),
+        Ty::Class(_, _, _) => false,
+        Ty::Enum(_, _, _) => false,
+        default => is_generic(declared),
+    };
+}
+
+/// A class with one in it that has other words is one too.
+fn spread_apart(Vec<ClassDef> classes, Vec<EnumDef> enums) {
+    let again = true;
+    while again {
+        again = false;
+        for mut c in classes {
+            for f in c.fields {
+                if !c.apart && is_apart(f.ty, classes, enums) {
+                    c.apart = true;
+                    again = true;
+                }
+            }
+        }
+        for mut e in enums {
+            for c in e.cases {
+                for p in c.payload {
+                    if !e.apart && is_apart(p, classes, enums) {
+                        e.apart = true;
+                        again = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether a class or an enum in `t` has other words in the Rust compiler.
+fn is_apart(Ty t, Vec<ClassDef> classes, Vec<EnumDef> enums) -> bool {
+    let own = match t {
+        Ty::Class(i, _, _) => classes[i].apart,
+        Ty::Enum(i, _, _) => enums[i].apart,
+        default => false,
+    };
+    if own {
+        return true;
+    }
+    for x in parts(t) {
+        if is_apart(x, classes, enums) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether a class or an enum in `t` is refused.
+fn is_refused(Ty t, Vec<ClassDef> classes, Vec<EnumDef> enums) -> bool {
+    let own = match t {
+        Ty::Class(i, _, _) => classes[i].refusal.is_some(),
+        Ty::Enum(i, _, _) => enums[i].refusal.is_some(),
+        default => false,
+    };
+    if own {
+        return true;
+    }
+    for x in parts(t) {
+        if is_refused(x, classes, enums) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether the compiler has a form for values of the type. One with a type
+/// parameter may have one: `mono` looks again at what stands for it. An enum of the
 /// program has one where nothing refused it.
 fn has_form(Ty t, Vec<EnumDef> enums) -> bool {
+    if parts(t).len() > 0 && is_open(t) {
+        return false;
+    }
     if !is_enum(t) && !is_vec(t) && !is_tuple(t) {
         return true;
     }
-    if is_open(t) {
-        return false;
-    }
     return match t {
-        Ty::Vec(e) => (is_object(e, enums) || is_number(e, enums) || is_enum(e) || is_tuple(e)) &&
+        Ty::Vec(e) => (is_object(e, enums) ||
+                       is_number(e, enums) ||
+                       is_enum(e) ||
+                       is_tuple(e) ||
+                       is_param(e)) &&
                       has_form(e, enums),
         Ty::Tuple(items) => {
             for x in items {
@@ -428,7 +691,7 @@ fn has_form(Ty t, Vec<EnumDef> enums) -> bool {
             // One item alone looks like the item to who calls a function.
             items.len() > 1 && words(t, enums) <= MOST_WORDS
         },
-        Ty::Enum(_, _) => true,
+        Ty::Enum(_, _, _) => true,
         default => {
             for c in cases(t, enums).unwrap_or(Vec::new()) {
                 for p in c.payload {
@@ -501,19 +764,19 @@ impl Types {
                 Option::Some(b) => self.resolve(b),
                 Option::None => t,
             },
-            Ty::Range(e) => Ty::Range(self.resolve(e)),
-            Ty::RangeInclusive(e) => Ty::RangeInclusive(self.resolve(e)),
             Ty::Option(e) => Ty::Option(self.resolve(e)),
-            Ty::Result(e, f) => Ty::Result(self.resolve(e), self.resolve(f)),
             Ty::Vec(e) => Ty::Vec(self.resolve(e)),
-            Ty::Tuple(items) => {
+            default => {
+                let of = parts(t);
+                if of.len() == 0 {
+                    return t;
+                }
                 let out: Vec<Ty> = [];
-                for x in items {
+                for x in of {
                     out.push(self.resolve(x));
                 }
-                Ty::Tuple(out)
+                rebuilt(t, out)
             },
-            default => t,
         };
     }
 
@@ -535,46 +798,21 @@ impl Types {
             self.bound[v] = Option::Some(x);
             return true;
         }
-        if let Ty::Option(e) = x {
-            if let Ty::Option(f) = y {
-                return self.unify(e, f);
-            }
+        if !same_head(x, y) {
+            return false;
         }
-        if let Ty::Result(e, g) = x {
-            if let Ty::Result(f, h) = y {
-                return self.unify(e, f) && self.unify(g, h);
-            }
+        let of = parts(x);
+        let other = parts(y);
+        if of.len() == 0 || of.len() != other.len() {
+            return false;
         }
-        if let Ty::Vec(e) = x {
-            if let Ty::Vec(f) = y {
-                return self.unify(e, f);
+        let i = 0;
+        while i < of.len() {
+            if !self.unify(of[i], other[i]) {
+                return false;
             }
+            i += 1;
         }
-        if let Ty::Tuple(e) = x {
-            if let Ty::Tuple(f) = y {
-                if e.len() != f.len() {
-                    return false;
-                }
-                let i = 0;
-                while i < e.len() {
-                    if !self.unify(e[i], f[i]) {
-                        return false;
-                    }
-                    i += 1;
-                }
-                return true;
-            }
-        }
-        if let Ty::Range(e) = x {
-            if let Ty::Range(f) = y {
-                return self.unify(e, f);
-            }
-        }
-        if let Ty::RangeInclusive(e) = x {
-            if let Ty::RangeInclusive(f) = y {
-                return self.unify(e, f);
-            }
-        }
-        return false;
+        return true;
     }
 }

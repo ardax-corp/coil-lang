@@ -1,4 +1,5 @@
 // From the syntax tree and what the checker found to HIR.
+use collections::map::HashMap;
 use compiler::check::Checked;
 use compiler::check::global;
 use compiler::constant::Known;
@@ -50,12 +51,14 @@ fn build(Checked checked, int at) -> Body {
     let body = new Body(
         sig.name,
         sig.test,
-        sig.owner >= 0,
+        sig.owner != "",
         sig.params.len(),
         checked.locals[at],
         sig.returns,
         checked.enums,
         checked.classes,
+        sig.type_params.len(),
+        HashMap::new(),
         Vec::new(),
         0,
     );
@@ -80,6 +83,14 @@ impl Builder {
     fn add(Ty ty, int start, int end, Kind kind) -> int {
         self.body.exprs.push(new Node(ty, start, end, kind));
         return self.body.exprs.len() - 1;
+    }
+
+    /// The call `at` with what the type parameters of the function are there.
+    fn given(Expr e, int at) -> int {
+        if let Option::Some(types) = self.checked.given.get(e.id) {
+            self.body.given.insert(at, types);
+        }
+        return at;
     }
 
     /// The last statement of a function's body is its tail with a `;` too.
@@ -302,7 +313,10 @@ impl Builder {
                         for a in args {
                             words.push(self.expr(a.value));
                         }
-                        return self.add(ty, e.start, e.end, Kind::Call(at, "." + name.text, words));
+                        return self.given(
+                            e,
+                            self.add(ty, e.start, e.end, Kind::Call(at, "." + name.text, words)),
+                        );
                     }
                     let kind = if name.text == "len" {
                         Kind::Len(v)
@@ -322,7 +336,7 @@ impl Builder {
                     words.push(self.expr(a.value));
                 }
                 let tag = self.checked.case_of[e.id];
-                self.add(
+                let id = self.add(
                     ty,
                     e.start,
                     e.end,
@@ -349,7 +363,8 @@ impl Builder {
                             words,
                         )
                     },
-                )
+                );
+                self.given(e, id)
             },
             ExprKind::Field(x, _) => {
                 let v = self.expr(x);
