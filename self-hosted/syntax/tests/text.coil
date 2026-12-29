@@ -1,0 +1,24 @@
+use syntax::text::{byte_value, unescape};
+use tests::assert;
+
+/// Fails unless the texts are equal, showing both.
+fn same(string got, string want) {
+    if got != want {
+        panic "expected\n" + want + "\ngot\n" + got;
+    }
+}
+
+test("the escapes of strings") {
+    same(unescape("a\\tb\\n\\\"\\\\\\x41\\u{e9}\\u{1F600}"), "a\tb\n\"\\A\u{e9}\u{1F600}");
+    same(unescape("plain é"), "plain é");
+}
+
+test("a backslash before anything else stays") {
+    same(unescape("\\q\\x4\\u{110000}\\"), "\\q\\x4\\u{110000}\\");
+}
+
+test("byte values") {
+    assert!(byte_value("a").unwrap_or(-1) == 97);
+    assert!(byte_value("\\0").unwrap_or(-1) == 0);
+    assert!(byte_value("é").is_err());
+}
