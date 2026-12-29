@@ -1124,6 +1124,16 @@ fn read_body(at: usize, name: &str, f: &MirFunc, by_label: &HashMap<Label, usize
                     }
                     continue;
                 }
+                // A φ of a plain word reads each operand at the end of the
+                // block it comes from (#3798).
+                MirInst::Phi { args, .. } => {
+                    for (b, a) in args {
+                        if let Some(n) = node_at(*a, b.index(), END, &mut nodes) {
+                            nodes[n].other = true;
+                        }
+                    }
+                    continue;
+                }
                 _ => {}
             }
             for o in i.operands() {
