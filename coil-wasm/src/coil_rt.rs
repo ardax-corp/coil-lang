@@ -500,6 +500,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
     env.threads = input.threads;
     let traces = input.memory.traces();
     env.traces = traces;
+    env.cycles = input.cycles && !traces;
     env.capped = inside;
     let blocks: Blocks = match traces {
         true => &common::RUNTIME_TRACE_ALLOC,
@@ -952,7 +953,7 @@ pub fn build(input: &Input) -> Result<Output, String> {
     let wasi_types: Vec<u32> = WASI.iter().map(|&(_, p, errno)| types.of(p.to_vec(), if errno { vec![enc::I32] } else { vec![] })).collect();
     let addrs = Addrs { global, state, environ, exports, messages, pow, ctx };
     let calls_out = calls_out(&bodies, &reached, &runtime, &rt_label, blocks);
-    let rt_env = RtEnv { runtime_idx: &runtime, rt_label: &rt_label, rt_func: &rt_func, code_index: &code_index, addrs, hash_func, umulh_func, sp, wasi: &wasi_func, depth: env.depth, park: env.park, traces, blocks, calls_out: &calls_out, threads, own_state, thread_slot };
+    let rt_env = RtEnv { runtime_idx: &runtime, rt_label: &rt_label, rt_func: &rt_func, code_index: &code_index, addrs, hash_func, umulh_func, sp, wasi: &wasi_func, cycles: env.cycles, depth: env.depth, park: env.park, traces, blocks, calls_out: &calls_out, threads, own_state, thread_slot };
     let mut rt_code: Vec<(u32, Vec<u8>)> = Vec::new();
     for &i in &reached {
         let b = &bodies[i];
@@ -1559,6 +1560,7 @@ struct ThreadOps {
 
 /// What lowering a runtime body needs of the module.
 struct RtEnv<'a> {
+    cycles: bool,
     runtime_idx: &'a HashMap<&'a str, usize>,
     rt_label: &'a HashMap<Label, usize>,
     rt_func: &'a HashMap<usize, u32>,
@@ -1974,6 +1976,11 @@ impl<'a> RtLower<'a> {
                 self.c.i64_load(common::rt_layout::NATIVE_CTX_HEAP as u32);
             }
             c::MEM_SHARES_ID => unit(self),
+            c::MEM_CYCLIC_ID => {
+                let on = i64::from(self.env.cycles);
+                self.known.insert(dest, on);
+                self.c.i64_const(on);
+            }
             c::MEM_LOAD8_ID => {
                 self.addr(args[0]);
                 self.mem(I64_LOAD8_U, 0);

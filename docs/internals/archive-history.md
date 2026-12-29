@@ -10,6 +10,11 @@ its own, `FORMAT` in `compiler/src/mir/archive.rs` (35 today; a reader takes
 
 ## Major 11
 
+Minor 1 adds host native 303, `mem_cyclic` (`mem::raw::cyclic()`, #3728),
+and `HOLDS_CYCLIC_TYPE_FLAG` on the type ids `gc_register_finalizer` takes:
+a class whose fields can reach one that closes a reference cycle. The cycle
+collector looks into every class of an archive without it.
+
 Minor 0 adds `externs` and `strategy_hooks` to the archive's record: the
 library and symbol of each C function the program declares, and the hooks
 its own memory strategy brings, with which `coil run` runs the archive on

@@ -7,7 +7,7 @@
 //
 // In this runtime the context's `trace` is a buffer the executable's entry
 // owns: its count of sites, its capacity, then the sites (`u32` each).
-use mem::raw::{layout, load8, load16, load32, load64, store8, store32, store64, cas64, fetch_add64};
+use mem::raw::{layout, cyclic, load8, load16, load32, load64, store8, store32, store64, cas64, fetch_add64};
 use target;
 use prelude::num::{mul_fits, wrapping_add, wrapping_mul, wrapping_neg, wrapping_sub};
 
@@ -4182,6 +4182,10 @@ const TYPE_CYCLIC = 8589934592;
 // Its `drop` keeps nothing of the object: it may run at a scope's end.
 const TYPE_EARLY = 17179869184;
 
+// Its objects can close a cycle or hold one that can. Type 0 (no type has
+// it) has it when a cyclic type came without: the program does not say.
+const TYPE_HOLDS = 34359738368;
+
 // `common::EARLY_DROP_FLAG`, `CYCLIC_TYPE_FLAG` and `IDENTITY_TYPE_FLAG`,
 // on a registered type id.
 const EARLY_DROP_FLAG = 32768;
@@ -4189,6 +4193,9 @@ const EARLY_DROP_FLAG = 32768;
 const CYCLIC_TYPE_FLAG = 65536;
 
 const IDENTITY_TYPE_FLAG = 131072;
+
+// `common::HOLDS_CYCLIC_TYPE_FLAG`, on one too.
+const HOLDS_CYCLIC_TYPE_FLAG = 262144;
 
 // The least a thread allocates between collections, and before it looks
 // again when other threads kept it from one.
@@ -8865,6 +8872,7 @@ fn drop_word(int ctx, int w) {
         return;
     }
     if c > 1 {
+        cy_mark(o);
         store32(wrapping_add(o, LAYOUT_HEADER_COUNT), wrapping_sub(c, 1));
         return;
     }
@@ -8901,6 +8909,17 @@ fn drop_words(int ctx, int at, int n, int kinds) {
     }
 }
 
+// Object `o` lost an owner and lives: it may be part of a cycle nothing
+// outside owns now, and the next collection starts from it. Not one
+// another thread may name, which no collection frees.
+#[inline(always)]
+#[no_alloc]
+fn cy_mark(int o) {
+    if cyclic() {
+        store8(wrapping_add(o, LAYOUT_HEADER_GEN), LAYOUT_GEN_MARKED);
+    }
+}
+
 // The object the word `w` names loses `n` owners at once, when this
 // thread's count says others are left; returns how many it lost.
 #[no_alloc]
@@ -8919,6 +8938,7 @@ fn drop_owners(int ctx, int w, int n) -> int {
     if c <= n || load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP != 0 {
         return 0;
     }
+    cy_mark(o);
     store32(wrapping_add(o, LAYOUT_HEADER_COUNT), wrapping_sub(c, n));
     return n;
 }
@@ -9236,6 +9256,7 @@ fn rc(int ctx, int word, int how) -> int {
         return 0;
     }
     if c > 1 {
+        cy_mark(o);
         store32(wrapping_add(o, LAYOUT_HEADER_COUNT), wrapping_sub(c, 1));
         return 0;
     }
@@ -12996,6 +13017,12 @@ fn register_type(int ctx, int word, int pc) -> int {
     if word & CYCLIC_TYPE_FLAG != 0 {
         flags = flags | TYPE_CYCLIC;
     }
+    if word & HOLDS_CYCLIC_TYPE_FLAG != 0 {
+        flags = flags | TYPE_HOLDS;
+    } else if word & CYCLIC_TYPE_FLAG != 0 {
+        // Compiled before the flag.
+        store64(load64(wrapping_add(rt, RT_TYPES)), TYPE_HOLDS);
+    }
     if word & EARLY_DROP_FLAG != 0 {
         flags = flags | TYPE_EARLY;
     }
@@ -13327,6 +13354,7 @@ fn call_drop(int ctx, int o) -> int {
         }
     }
     free(words);
+    cy_mark(o);
     store32(
         wrapping_add(o, LAYOUT_HEADER_COUNT),
         wrapping_sub(load32(wrapping_add(o, LAYOUT_HEADER_COUNT)), 1),
@@ -23494,6 +23522,7 @@ fn unown(int ctx, int w) -> int {
         if load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP != 0 {
             let _ = fetch_add64(o, -ONE_OWNER);
         } else {
+            cy_mark(o);
             store32(at, wrapping_sub(c, 1));
         }
     }
@@ -23766,6 +23795,52 @@ fn cy_expand(int ctx, int w, int from, int steps) -> int {
     return 0;
 }
 
+// Whether an object of type `ty` can be part of a cycle or hold one
+// (`TYPE_HOLDS`; an unknown type and a program that does not say: yes).
+#[inline(always)]
+#[no_alloc]
+fn cy_holds(int rt, int ty) -> bool {
+    let types = load64(wrapping_add(rt, RT_TYPES));
+    if ty <= 0 || ty >= LAYOUT_RECORD_TYPE_BASE || types == 0 {
+        return true;
+    }
+    let w = load64(types);
+    if ty < load64(wrapping_add(rt, RT_NTYPES)) {
+        w = w | load64(wrapping_add(types, wrapping_mul(ty, 8)));
+    }
+    return w & TYPE_HOLDS != 0;
+}
+
+// Whether the walk passes object `c` by: it owns nothing a cycle goes
+// through. When its owner is garbage it loses that owner as it goes.
+#[inline(always)]
+#[no_alloc]
+fn cy_pass(int ctx, int rt, int c) -> bool {
+    if HOOK_KEEP || HOOK_WALK {
+        return false;
+    }
+    let k = load8(c);
+    if k == KIND_STRING {
+        return true;
+    }
+    if k != KIND_INSTANCE {
+        return false;
+    }
+    let ty = drop_type(c);
+    // One with a `drop` runs it with the rest of the garbage.
+    return !cy_holds(rt, ty) && type_word(ctx, ty) & 4294967295 == 0;
+}
+
+// Whether a walk starts from marked object `o` (`cy_mark`).
+#[no_alloc]
+fn cy_starts(int rt, int o) -> bool {
+    let k = load8(o);
+    if k == KIND_INSTANCE {
+        return cy_holds(rt, drop_type(o));
+    }
+    return k != KIND_STRING && k != 0;
+}
+
 // Object `c`, which the object looked into owns, loses that owner on the
 // walk's count, and its place joins the links.
 #[inline(always)]
@@ -23803,7 +23878,8 @@ fn cy_links(int ctx, int w) {
                 if k != WORD_SCALAR && k != WORD_BYTE {
                     let c = find_object(rt, load64(wrapping_add(at, wrapping_mul(j, 8))));
                     if c != 0 &&
-                       load32(wrapping_add(c, LAYOUT_HEADER_COUNT)) != LAYOUT_COUNT_IMMORTAL {
+                       load32(wrapping_add(c, LAYOUT_HEADER_COUNT)) != LAYOUT_COUNT_IMMORTAL &&
+                       !cy_pass(ctx, rt, c) {
                         cy_link(ctx, w, c);
                     }
                 }
@@ -23814,7 +23890,7 @@ fn cy_links(int ctx, int w) {
             let n = load64(xcount);
             while j < n {
                 let c = cy_child(ctx, o, at, j);
-                if c != 0 {
+                if c != 0 && !cy_pass(ctx, rt, c) {
                     cy_link(ctx, w, c);
                 }
                 j = wrapping_add(j, 1);
@@ -24110,9 +24186,14 @@ fn leak_check(int ctx) -> int {
 }
 
 // Walk the heap: a block whose list holds the garbage, by address. With
-// `shared` 1 a job runs elsewhere (`cy_keep_drops`).
+// `shared` 1 a job runs elsewhere (`cy_keep_drops`). The walk starts from
+// the objects that lost an owner since the last one and live (`cy_mark`):
+// what became garbage was let go by its last owner outside, so one of
+// those reaches it, and with none there is nothing to walk. With `all` 1,
+// a depth limit or a strategy's say in it, it starts from every object that
+// can close a cycle.
 #[no_alloc]
-fn cy_walk(int ctx, int shared) -> int {
+fn cy_walk(int ctx, int shared, int all) -> int {
     let rt = state(ctx);
     let chunks = chunk_count(home(rt));
     let w = calloc(1, CY_BYTES);
@@ -24125,6 +24206,9 @@ fn cy_walk(int ctx, int shared) -> int {
     }
     store64(wrapping_add(w, CY_TABLE), table);
     let steps = load64(wrapping_add(home(rt), RT_MAX_DEPTH));
+    if steps != 0 || HOOK_KEEP || HOOK_WALK {
+        all = 1;
+    }
     let c = 0;
     while c < chunks {
         let chunk = chunk_at(home(rt), c);
@@ -24134,6 +24218,21 @@ fn cy_walk(int ctx, int shared) -> int {
             left = coil_rt_udiv(CHUNK, size);
         }
         let o = chunk;
+        while all == 0 && left > 0 {
+            if load8(wrapping_add(o, LAYOUT_HEADER_GEN)) == LAYOUT_GEN_MARKED {
+                let count = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
+                if count != 0 {
+                    store8(wrapping_add(o, LAYOUT_HEADER_GEN), LAYOUT_GEN_YOUNG);
+                    if count != LAYOUT_COUNT_IMMORTAL &&
+                       load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP == 0 &&
+                       cy_starts(rt, o) {
+                        let _ = cy_place(ctx, w, o);
+                    }
+                }
+            }
+            o = wrapping_add(o, size);
+            left = wrapping_sub(left, 1);
+        }
         while left > 0 {
             if load8(o) == KIND_INSTANCE && type_word(ctx, drop_type(o)) & TYPE_CYCLIC != 0 {
                 let count = load32(wrapping_add(o, LAYOUT_HEADER_COUNT));
@@ -24150,10 +24249,18 @@ fn cy_walk(int ctx, int shared) -> int {
         }
         c = wrapping_add(c, 1);
     }
+    let starts = load64(wrapping_add(w, 8));
+    if starts == 0 {
+        free(table);
+        return w;
+    }
     if steps == 0 {
         cy_links(ctx, w);
     }
     let xcount = wrapping_add(rt, RT_XCOUNT);
+    // Whether something no counted owner outside keeps stays: what keeps it
+    // may go with no count, so the next walk looks again.
+    let again = false;
     let i = 0;
     // One with an owner left lives, and one named by a static.
     let total = load64(wrapping_add(w, 8));
@@ -24162,11 +24269,16 @@ fn cy_walk(int ctx, int shared) -> int {
         let o = load64(wrapping_add(load64(w), wrapping_mul(i, 8)));
         let left = load64(wrapping_add(load64(wrapping_add(w, CY_COUNTS)), wrapping_mul(i, 8)));
         if left != 0 || !cy_goes(o) || (HOOK_KEEP && cy_kept(o, left)) {
+            if left == 0 && load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_XHEAP == 0 {
+                again = true;
+            }
             store64(wrapping_add(load64(wrapping_add(w, CY_COUNTS)), wrapping_mul(i, 8)), 0);
             let _ = cy_live(w, i);
         }
         i = wrapping_add(i, 1);
     }
+    let work = wrapping_add(w, CY_WORK);
+    let found = load64(wrapping_add(work, 8));
     let _ = cy_statics(ctx, w, ctx);
     let p = load64(wrapping_add(home(rt), RT_POOL));
     if p != 0 {
@@ -24186,7 +24298,9 @@ fn cy_walk(int ctx, int shared) -> int {
     if HOOK_WALK {
         let _ = cy_policy(ctx, w);
     }
-    let work = wrapping_add(w, CY_WORK);
+    if load64(wrapping_add(work, 8)) != found {
+        again = true;
+    }
     while load64(wrapping_add(work, 8)) > 0 {
         let top = wrapping_sub(load64(wrapping_add(work, 8)), 1);
         store64(wrapping_add(work, 8), top);
@@ -24216,6 +24330,17 @@ fn cy_walk(int ctx, int shared) -> int {
     }
     if shared != 0 {
         let _ = cy_keep_drops(ctx, w);
+    }
+    i = 0;
+    while shared != 0 && i < total && !again {
+        again = load64(wrapping_add(load64(wrapping_add(w, CY_COUNTS)), wrapping_mul(i, 8))) ==
+                CY_STAYS;
+        i = wrapping_add(i, 1);
+    }
+    i = 0;
+    while again && i < starts {
+        cy_mark(load64(wrapping_add(load64(w), wrapping_mul(i, 8))));
+        i = wrapping_add(i, 1);
     }
     c = 0;
     while c < chunks {
@@ -24487,7 +24612,23 @@ fn cycles(int ctx, int ask) -> int {
         if alone == 1 {
             shared = 1;
         }
-        let w = cy_walk(ctx, shared);
+        let every = 0;
+        if COUNT_CHECK && ask == 0 {
+            // A walk from every such object finds nothing the marks miss.
+            let f = cy_walk(ctx, shared, 1);
+            every = load64(wrapping_add(f, 8));
+            free(load64(f));
+            free(f);
+        }
+        let w = cy_walk(ctx, shared, ask);
+        if COUNT_CHECK && ask == 0 && every > load64(wrapping_add(w, 8)) {
+            put(em_text(MSG_CYCLE_CHECK));
+            let _ = put_int(every);
+            put(em_text(MSG_LEAK_COMMA));
+            let _ = put_int(load64(wrapping_add(w, 8)));
+            put(em_text(MSG_NEWLINE_TEXT));
+            exit(1);
+        }
         let all = load64(w);
         let n = load64(wrapping_add(w, 8));
         free(w);
@@ -25532,7 +25673,7 @@ fn host_mem(int ctx, int id, int how, int args, int n) -> int {
     if id == 281 {
         return state(ctx);
     }
-    if id == 282 {
+    if id == 282 || id == 303 {
         return 1;
     }
     if id == 283 {

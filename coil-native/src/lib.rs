@@ -1707,6 +1707,14 @@ struct Plan {
     /// those to the runtime's atomic ones, and the object test takes words
     /// in the published heaps' span too. Without one neither test is made.
     shares: bool,
+    /// The program has a type that can close a reference cycle and counts
+    /// its objects ([`may_cycle`]): one that loses an owner and lives, and
+    /// one a frame's owner is stored in, is marked ([`GEN_MARKED`]), and a
+    /// collection starts from the marked ones.
+    cycles: bool,
+    /// The classes that close no cycle but hold one that can or can
+    /// themselves ([`cyclic_types`]); `None` when the program does not say.
+    cyclic_types: Option<HashSet<u32>>,
     /// The counting hooks written in Coil (`mem_rc::retain`, `release`,
     /// `alloc`; memory strategies step 3): each count change of a word
     /// that is an object or null, and each young object native code makes,
@@ -3092,7 +3100,7 @@ fn plan_without(bodies: &[NativeBody], excluded: &HashMap<usize, String>, body_i
             mir: b.mir.clone(),
         })
         .collect();
-    Plan { embed: false, byte_hooks: false, rt_inline: false, wait_records: false, count_spills: false, cow_sites: None, stops: None, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc, defer_rt: false, probes: false, func_cache: None, frame_allocs }
+    Plan { embed: false, byte_hooks: false, rt_inline: false, wait_records: false, count_spills: false, cow_sites: None, stops: None, active_records: false, compile, by_label, refused, moves, may_gc, speculative, pcs, drops, runtime_reach, used_params, pair_ops, pair_access, tail_sites, tail_conv, pins, drop_polls, ffi_callbacks, shares, cycles: !arena && may_cycle(bodies), cyclic_types: cyclic_types(bodies), hooks, stack_hooks: compiler::macros::STACK_HOOKS.map(hook), slab_hooks: compiler::macros::SLAB_HOOKS.map(hook), rt_funcs, rt_host_calls: Default::default(), born_count, born_traced, stills, owned_types, region_alloc, defer_rt: false, probes: false, func_cache: None, frame_allocs }
 }
 
 /// [`Plan::hooks`]' increment hook, for [`Lower::emit_hook`].
@@ -3303,6 +3311,50 @@ fn types_with_drop(bodies: &[NativeBody]) -> HashSet<u32> {
         }
     }
     types
+}
+
+impl Plan {
+    /// The values of `f` no cycle can go through: new objects of a class
+    /// that neither closes one nor holds what can ([`Self::cyclic_types`]). A
+    /// count change of one marks nothing.
+    fn calm_values(&self, f: &MirFunc) -> HashSet<ValueId> {
+        let Some(types) = self.cyclic_types.as_ref().filter(|_| self.cycles) else { return HashSet::default() };
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter_map(|i| match i {
+                MirInst::Alloc { dest, kind: MirAllocKind::Object { type_id, .. }, .. }
+                    if (1..common::EARLY_DROP_FLAG).contains(type_id) && !types.contains(type_id) =>
+                {
+                    Some(*dest)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// The classes a cycle can go through or be reached from: the registered
+/// ones with `HOLDS_CYCLIC_TYPE_FLAG`. `None` for a program compiled before
+/// the flag (archive 11.0), whose cyclic classes come without it.
+fn cyclic_types(bodies: &[NativeBody]) -> Option<HashSet<u32>> {
+    let register = common::host_native_id("gc_register_finalizer").map(|id| id as u16);
+    let mut types = HashSet::default();
+    for b in bodies {
+        for inst in b.mir.blocks.iter().flat_map(|block| &block.insts) {
+            let MirInst::HostInvoke { native_id, args, .. } = inst else { continue };
+            if Some(*native_id) != register {
+                continue;
+            }
+            let word = args.first().and_then(|&a| const_i64(&b.mir, a))? as u32;
+            if word & common::HOLDS_CYCLIC_TYPE_FLAG != 0 {
+                types.insert(word & (common::EARLY_DROP_FLAG - 1));
+            } else if word & common::CYCLIC_TYPE_FLAG != 0 {
+                return None;
+            }
+        }
+    }
+    Some(types)
 }
 
 /// Whether every view holds across a call to host native `id`: a leaf
@@ -5686,7 +5738,7 @@ fn raw_mem_op(native_id: u16, args: usize) -> bool {
         common::MEM_LOAD8_ID | common::MEM_LOAD16_ID | common::MEM_LOAD32_ID | common::MEM_LOAD64_ID => args == 1,
         common::MEM_STORE8_ID | common::MEM_STORE16_ID | common::MEM_STORE32_ID | common::MEM_STORE64_ID | common::MEM_FETCH_ADD64_ID => args == 2,
         common::MEM_CAS64_ID => args == 3,
-        common::MEM_HEAP_ID | common::MEM_SHARES_ID | common::MEM_COUNTERS_ID | common::MEM_BUMPS_ID => args == 0,
+        common::MEM_HEAP_ID | common::MEM_SHARES_ID | common::MEM_CYCLIC_ID | common::MEM_COUNTERS_ID | common::MEM_BUMPS_ID => args == 0,
         common::MEM_COUNT_SHARED_ID => args == 2,
         common::MEM_RELEASE_LAST_ID => args == 1,
         _ => false,
@@ -7511,6 +7563,10 @@ struct Lower<'a> {
     /// The code of each function value this body makes, by its allocation,
     /// and what `FN_DIRECT_OFFSET` says of it ([`value_codes`]).
     value_codes: HashMap<ValueId, (FuncRef, u16)>,
+    /// The values no cycle can hold ([`Plan::calm_values`]), and whether the
+    /// count change being made is of one: it marks nothing.
+    calm: HashSet<ValueId>,
+    calm_count: bool,
     value_sigs: HashMap<(usize, usize, bool), cranelift_codegen::ir::SigRef>,
     /// [`entry_signature`], for a call of a body's entry by address.
     entry_sig: cranelift_codegen::ir::SigRef,
@@ -8061,6 +8117,8 @@ impl<'a> Lower<'a> {
             value_call,
             value_call_pair,
             value_codes,
+            calm: plan.calm_values(body),
+            calm_count: false,
             value_sigs: HashMap::default(),
             entry_sig,
             c_conv: module.isa().default_call_conv(),
@@ -11915,6 +11973,8 @@ impl<'a> Lower<'a> {
                         self.owned_moves_in(f, v, *value, *owned);
                     } else if plan.acquire {
                         self.emit_hook(RETAIN, v);
+                    } else {
+                        self.mark_moved(v, *value);
                     }
                     if plan.retire {
                         self.emit_hook(RELEASE, old);
@@ -12029,6 +12089,8 @@ impl<'a> Lower<'a> {
                             self.owned_moves_in(f, v, *value, *owned);
                         } else if plan.acquire {
                             self.emit_hook(RETAIN, v);
+                        } else {
+                            self.mark_moved(v, *value);
                         }
                         if plan.retire {
                             self.emit_hook(RELEASE, old);
@@ -12405,6 +12467,8 @@ impl<'a> Lower<'a> {
                         self.owned_moves_in(f, v, *value, moved);
                     } else if plan.acquire {
                         self.emit_hook(RETAIN, v);
+                    } else {
+                        self.mark_moved(v, *value);
                     }
                 } else if !matches!(vt, MirTy::F64 | MirTy::Bool) {
                     // A word that may name an object: the runtime counts it
@@ -13037,7 +13101,9 @@ impl<'a> Lower<'a> {
                     let s = self.get(f, event.source);
                     let s = self.coerce(s, types::I64);
                     if event.inline_eligible() {
+                        self.calm_count = self.calm.contains(&event.source);
                         self.emit_hook(if event.releases() { RELEASE } else { RETAIN }, s);
+                        self.calm_count = false;
                     } else {
                         let dec = self.b.ins().iconst(types::I64, i64::from(event.releases()));
                         let (call, join) = if let Some(g) = event.guard {
@@ -15953,6 +16019,11 @@ impl<'a> Lower<'a> {
                 self.set(f, dest, shares);
                 return;
             }
+            common::MEM_CYCLIC_ID => {
+                let cycles = self.b.ins().iconst(types::I64, i64::from(self.plan.cycles));
+                self.set(f, dest, cycles);
+                return;
+            }
             common::MEM_COUNTERS_ID | common::MEM_BUMPS_ID => {
                 let at = if native_id == common::MEM_COUNTERS_ID { NATIVE_CTX_ALLOC_COUNTS } else { NATIVE_CTX_ALLOC_BUMPS };
                 let cx = self.cx();
@@ -16830,7 +16901,7 @@ impl<'a> Lower<'a> {
     fn owned_moves_in(&mut self, f: &MirFunc, v: cranelift_codegen::ir::Value, value: ValueId, owned: Option<ValueId>) {
         match owned {
             None => self.emit_hook(RETAIN, v),
-            Some(o) if o == value => {}
+            Some(o) if o == value => self.mark_moved(v, value),
             Some(o) => {
                 let r = self.get(f, o);
                 let r = self.coerce(r, types::I64);
@@ -16842,8 +16913,27 @@ impl<'a> Lower<'a> {
                 self.emit_hook(RELEASE, r);
                 self.b.ins().jump(kept, &[]);
                 self.b.switch_to_block(kept);
+                self.mark_moved(v, value);
             }
         }
+    }
+
+    /// A store moved the frame's owner of `v` (the word of `value`) into an
+    /// object. No count goes down, but the last owner outside a cycle may be
+    /// inside it now (`x.next = x`, `x` dead after): in a program whose types
+    /// can close one ([`Plan::cycles`]), `v`'s object is marked as one that
+    /// lost an owner is.
+    fn mark_moved(&mut self, v: cranelift_codegen::ir::Value, value: ValueId) {
+        if !self.plan.cycles || self.calm.contains(&value) {
+            return;
+        }
+        let (object, join) = self.maybe_object(v);
+        self.b.switch_to_block(object);
+        let o = self.b.ins().band_imm_s(v, -2);
+        let mark = self.b.ins().iconst(types::I64, i64::from(GEN_MARKED));
+        self.b.ins().istore8(MemFlagsData::trusted(), mark, o, HEADER_GEN_OFFSET);
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(join);
     }
 
     /// After a helper stored a word and counted it: an owned store releases the
@@ -17117,6 +17207,11 @@ impl<'a> Lower<'a> {
                             common::MEM_SHARES_ID => {
                                 known.insert(*dest, i64::from(self.plan.shares));
                                 self.b.ins().iconst(types::I64, i64::from(self.plan.shares))
+                            }
+                            common::MEM_CYCLIC_ID => {
+                                let marks = i64::from(self.plan.cycles && !self.calm_count);
+                                known.insert(*dest, marks);
+                                self.b.ins().iconst(types::I64, marks)
                             }
                             common::MEM_LOAD8_ID => self.b.ins().uload8(types::I64, t, a[0], 0),
                             common::MEM_LOAD16_ID => self.b.ins().uload16(types::I64, t, a[0], 0),

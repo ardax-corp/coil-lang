@@ -441,7 +441,12 @@ pub mod layout {
     /// and of the table's length (`rt_layout::NATIVE_CTX_FAST`).
     pub const CTX_FAST: i64 = 147;
     pub const CTX_FAST_LEN: i64 = 148;
-    pub const ENTRIES: i64 = 149;
+    /// Byte offset of a header's generation byte, and its value on a counted
+    /// object that lost an owner and lives: a cycle collection starts from
+    /// those (`docs/internals/memory.md`, "Cycles").
+    pub const HEADER_GEN: i64 = 149;
+    pub const GEN_MARKED: i64 = 150;
+    pub const ENTRIES: i64 = 151;
 
     /// Each entry's name in a hook's source (`LAYOUT_<name>`), by index.
     pub const NAMES: [&str; ENTRIES as usize] = [
@@ -594,6 +599,8 @@ pub mod layout {
         "CHUNK_SLOT_MAGIC",
         "CTX_FAST",
         "CTX_FAST_LEN",
+        "HEADER_GEN",
+        "GEN_MARKED",
     ];
 }
 
@@ -818,6 +825,7 @@ pub const RUNTIME_HOST_FAMILIES: &[(&str, &str, &[&str])] = &[
         "mem_bumps", "mem_layout", "mem_region_enter", "mem_region_exit", "mem_region_refill", "mem_os_map",
         "mem_os_unmap", "mem_os_release", "mem_os_protect", "mem_os_page_size", "mem_release_word",
         "mem_release_tree", "mem_host_available", "mem_host_alloc", "mem_host_resize", "mem_host_free",
+        "mem_cyclic",
     ]),
     ("coil_native_host_net", "coil_rt::host_net", &[
         "tcp_connect", "tcp_connect_timeout", "tcp_listen", "tcp_accept", "tcp_peer_addr", "tcp_local_addr",
@@ -981,6 +989,7 @@ pub const RUNTIME_TEXTS: &[(&str, &str)] = &[
     ("WASI_DOT", "."),
     ("WASI_DEADLOCK", "task deadlock: every task is waiting on another task"),
     ("COUNT_CHECK", "coil: rc-check: live objects at the program's end with a count of 0 or past its range: "),
+    ("CYCLE_CHECK", "coil: rc-check: garbage a walk of the whole heap finds, more than one from the marked objects: "),
     ("NEWLINE_TEXT", "\n"),
     ("LEAK_OF", "coil rc-leaks: "),
     ("LEAK_OBJECTS", " objects, "),
