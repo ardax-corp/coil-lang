@@ -362,6 +362,10 @@ fn check(Program program) -> Checked {
         HashMap::new(),
         Option::None,
         ends,
+        false,
+        Vec::new(),
+        Vec::new(),
+        "",
     );
     let i = 0;
     while i < next_id {
@@ -884,6 +888,14 @@ class Checker {
     pub changed: Option<HashMap<string, bool>>,
     /// Where the text of each module's file ends and what derive wrote begins.
     pub ends: Vec<int>,
+    /// Whether an instance was left out, so a type may have a trait after all.
+    pub lost: bool,
+    /// Each instance, with the start and end of its `impl` and the module.
+    pub made: Vec<(int, int, int, int)>,
+    /// The calls of generic functions in the function being checked.
+    pub bounded: Vec<Expr>,
+    /// The path of the module.
+    pub path: string,
 }
 
 impl Checker {
@@ -1023,6 +1035,8 @@ impl Checker {
         i = 0;
         for m in modules {
             self.enter(i);
+            self.native = m.native;
+            self.path = m.path;
             self.diagnostics = found[i];
             for item in m.tree.items {
                 if let ItemKind::Impl(x) = item.kind {
@@ -1033,6 +1047,7 @@ impl Checker {
             self.diagnostics = Vec::new();
             i += 1;
         }
+        self.have_above(found);
         i = 0;
         while i < self.functions.len() {
             self.enter(self.functions[i].module);
@@ -1783,6 +1798,7 @@ impl Checker {
             why = Option::Some("an impl of a trait with other arguments");
         }
         if let Option::Some(reason) = why {
+            self.lost = true;
             if self.module == 0 {
                 self.skipped.push(reason);
             }
@@ -1828,7 +1844,125 @@ impl Checker {
                     );
             }
         }
-        self.traits.add(made);
+        self.is_home(item, of, types);
+        self.made.push((self.traits.add(made), item.start, item.end, self.module));
+    }
+
+    /// Reports an instance whose trait and types are all of other modules.
+    fn is_home(Item item, int of, Vec<Ty> types) {
+        if self.native || self.is_own(self.traits.all[of].name) && !self.traits.all[of].native {
+            return;
+        }
+        let foreign: Vec<string> = [];
+        let all: Vec<string> = [];
+        for t in types {
+            all.push(ty_text(t));
+            let own = match t {
+                Ty::Param(_, _) => true,
+                Ty::Class(i, name, _) => self.is_own(name) && !self.classes[i].native,
+                Ty::Enum(_, name, _) => self.is_own(name),
+                default => false,
+            };
+            if !own {
+                foreign.push(ty_text(t));
+            }
+        }
+        if foreign.len() == 0 {
+            return;
+        }
+        let trait_name = short(self.traits.all[of].name);
+        let here = if self.path == "" {
+            "in the entry file"
+        } else {
+            "in module `" + self.path + "`"
+        };
+        self.report(
+            "E0119",
+            "Orphan instance `" + trait_name + "<" + all.join(", ") + ">` is not allowed " + here +
+            ": neither the trait `" + trait_name + "` nor `" + foreign.join("`, `") +
+            "` is defined here",
+            item.start,
+            item.end,
+            Option::Some(
+                "define the trait in this module, or define the nominal head of every non-variable instance argument here",
+            ),
+        );
+    }
+
+    /// Whether the module declares what has this name.
+    fn is_own(string name) -> bool {
+        return name == if self.path == "" {
+            short(name)
+        } else {
+            self.path + "::" + short(name)
+        };
+    }
+
+    /// Reports the instances of a type that lacks one of a trait above.
+    fn have_above(Vec<Vec<Diagnostic>> found) {
+        for (at, start, end, module) in self.made {
+            let x = self.traits.instances[at];
+            let ty = x.args[0];
+            let known = match ty {
+                Ty::Class(_, _, _) => true,
+                Ty::Enum(_, _, _) => true,
+                default => false,
+            };
+            if self.lost || !known {
+                continue;
+            }
+            let above = self.traits.with_above(x.of);
+            let i = above.len() - 1;
+            while i > 0 {
+                if self.traits.for_type(above[i], ty).len() == 0 {
+                    let of = ty_text(ty);
+                    self.diagnostics = found[module];
+                    self.report(
+                        "E0119",
+                        "Instance of `" + short(self.traits.all[x.of].name) + "` for `" + of +
+                        "` requires superclass instance `" + short(self.traits.all[above[i]].name) +
+                        "<" + of + ">`",
+                        start,
+                        end,
+                        Option::None,
+                    );
+                    found[module] = self.diagnostics;
+                    self.diagnostics = Vec::new();
+                }
+                i -= 1;
+            }
+        }
+    }
+
+    /// Reports the calls in the function whose types lack a trait they need.
+    fn have_bounds() {
+        if self.lost {
+            return;
+        }
+        for e in self.bounded {
+            let given = self.given.get(e.id).unwrap_or(Vec::new());
+            for b in self.functions[self.callee_of[e.id]].bounds {
+                let ty = self.types.resolve(given[b.param]);
+                let known = match ty {
+                    Ty::Int => true,
+                    Ty::Float => true,
+                    Ty::Bool => true,
+                    Ty::Byte => true,
+                    Ty::String => true,
+                    default => false,
+                };
+                if known && !self.has(ty, b.of) {
+                    self.report(
+                        "E0119",
+                        "No instance for `" + short(self.traits.all[b.of].name) + "<" + ty_text(ty) +
+                        ">`",
+                        e.start,
+                        e.end,
+                        Option::None,
+                    );
+                }
+            }
+        }
     }
 
     /// The type an `impl` of a trait is for, then the other arguments of the
@@ -2346,6 +2480,7 @@ impl Checker {
         self.scope = Vec::new();
         self.known = HashMap::new();
         self.changed = Option::None;
+        self.bounded = Vec::new();
         self.open = Vec::new();
         self.refusal = refusal;
         self.returns = returns;
@@ -2390,6 +2525,7 @@ impl Checker {
         } else {
             self.refuse("a function without a body");
         }
+        self.have_bounds();
         // It called itself before its result was known.
         if is_generic(self.types.resolve(sig.returns)) {
             for f in self.open {
@@ -3364,6 +3500,9 @@ impl Checker {
             self.refuse("a comparison of ()");
         }
         if let Option::Some(at) = self.overloaded(op, ty) {
+            if op == BinaryOp::Eq || op == BinaryOp::Ne {
+                self.need_equal(e, binary(op), ty);
+            }
             self.operator(e, at, ty);
             return Ty::Bool;
         }
@@ -3427,6 +3566,28 @@ impl Checker {
             }
         }
         return true;
+    }
+
+    /// Reports a type parameter in `whole` that has no `Eq`.
+    fn need_equal(Expr e, string sign, Ty whole) {
+        let of = self.prelude.traits.get("Eq").unwrap_or(-1);
+        for t in parts(whole) {
+            if is_param(t) && !self.has(t, of) {
+                let name = ty_text(t);
+                self.report(
+                    "E0119",
+                    "`" + sign + "` on `" + ty_text(whole) + "` needs `Eq` for `" + name +
+                    "`, and `" + name + "` has no `Eq` bound",
+                    e.start,
+                    e.end,
+                    Option::Some(
+                        "add `Eq` to `" + name + "`'s bound (`" + name + ": Eq`, or `" + name +
+                        ": Ord`, which implies `Eq`)",
+                    ),
+                );
+                return;
+            }
+        }
     }
 
     /// Whether something in a value of type `t` has an instance of `Eq`.
@@ -4214,6 +4375,7 @@ impl Checker {
             }
             returns = with(returns, given);
             self.given.insert(e.id, given);
+            self.bounded.push(e);
             self.calls.push(e.id);
         }
         let i = 0;
@@ -4646,6 +4808,20 @@ impl Checker {
                 Option::Some(
                     "`x.show()` makes a string of a value (`format(\"%v\", x)` inside a template)",
                 ),
+            );
+        }
+        let object = match to {
+            Ty::Class(_, _, _) => true,
+            Ty::Tuple(_) => true,
+            default => false,
+        };
+        if object && is_plain(from) {
+            return self.report(
+                "E0102",
+                "cannot cast `" + ty_text(from) + "` to `" + ty_text(to) + "`: `" + ty_text(to) + "` is not a cast target (`int`, `float`, `byte`, `bool` or a byte array `[byte; N]`)",
+                t.start,
+                t.end,
+                Option::None,
             );
         }
         let known = match from {
