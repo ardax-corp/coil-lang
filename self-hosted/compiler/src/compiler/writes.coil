@@ -273,9 +273,6 @@ fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
             default => {},
         }
         for l in to {
-            if l >= 0 && body.locals[l].kind == LocalKind::Pattern {
-                return Option::Some("a write to what a pattern bound");
-            }
             if l >= 0 && body.locals[l].kind == LocalKind::Const {
                 return Option::Some("a write to a constant");
             }

@@ -84,6 +84,100 @@ enum Kind {
     Match(int, Vec<Arm>),
 }
 
+/// The expressions right in `k`.
+fn below(Kind k) -> Vec<int> {
+    let out: Vec<int> = [];
+    match k {
+        Kind::Bin(_, a, b) => {
+            out = [a, b];
+        },
+        Kind::And(a, b) => {
+            out = [a, b];
+        },
+        Kind::Or(a, b) => {
+            out = [a, b];
+        },
+        Kind::Un(_, a) => {
+            out = [a];
+        },
+        Kind::Cast(a) => {
+            out = [a];
+        },
+        Kind::Call(_, _, args) => {
+            out = args;
+        },
+        Kind::Len(a) => {
+            out = [a];
+        },
+        Kind::Show(a) => {
+            out = [a];
+        },
+        Kind::Range(a, b, _) => {
+            out = [a, b];
+        },
+        Kind::Block(stmts, tail) => {
+            out = stmts;
+            if let Option::Some(x) = tail {
+                out.push(x);
+            }
+        },
+        Kind::Let(_, init) => {
+            if let Option::Some(x) = init {
+                out.push(x);
+            }
+        },
+        Kind::Assign(a, b, _) => {
+            out = [a, b];
+        },
+        Kind::If(a, b, other) => {
+            out = [a, b];
+            if let Option::Some(x) = other {
+                out.push(x);
+            }
+        },
+        Kind::Loop(a) => {
+            out = [a];
+        },
+        Kind::ForIn(_, a, b) => {
+            out = [a, b];
+        },
+        Kind::Return(v) => {
+            if let Option::Some(x) = v {
+                out.push(x);
+            }
+        },
+        Kind::Make(_, args) => {
+            out = args;
+        },
+        Kind::Field(a, _) => {
+            out = [a];
+        },
+        Kind::New(args, _) => {
+            out = args;
+        },
+        Kind::Index(a, b) => {
+            out = [a, b];
+        },
+        Kind::Array(args) => {
+            out = args;
+        },
+        Kind::Vec(_, args) => {
+            out = args;
+        },
+        Kind::Panic(a) => {
+            out = [a];
+        },
+        Kind::Match(x, arms) => {
+            out.push(x);
+            for a in arms {
+                out.push(a.body);
+            }
+        },
+        default => {},
+    }
+    return out;
+}
+
 class Arm {
     pub pat: Pat,
     pub body: int,

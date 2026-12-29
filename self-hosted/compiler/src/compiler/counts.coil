@@ -27,6 +27,7 @@ use compiler::tidy::retargeted;
 use mir::func::Block;
 use mir::func::Func;
 use mir::host::host_id;
+use mir::inst::AllocKind;
 use mir::inst::BinOp;
 use mir::inst::CastKind;
 use mir::inst::CmpOp;
@@ -79,6 +80,8 @@ fn count(
         HashMap::new(),
         Vec::new(),
         HashMap::new(),
+        Vec::new(),
+        Vec::new(),
     );
     for v in mixed.keys() {
         // A phi that was one value on every way has that value's own tag.
@@ -146,6 +149,9 @@ class Counter {
     pub taken_as: Vec<(int, int, int)>,
     /// The number of the home of each root that has one.
     pub homes: HashMap<int, int>,
+    /// What reads each value, and whether a `return` does. Empty until needed.
+    pub readers: Vec<Vec<Inst>>,
+    pub handed: Vec<bool>,
 }
 
 impl Counter {
@@ -329,13 +335,23 @@ impl Counter {
                     NO_ROOT
                 },
                 Op::Phi { ty: _, args: _ } => own,
-                Op::Alloc { kind: _, elems: _, kinds: _ } => own,
+                // A case without a payload is one object for all, never let go.
+                Op::Alloc { kind: _, elems, kinds: _ } => if elems.len() == 0 && makes_enum(op) {
+                    NO_ROOT
+                } else {
+                    own
+                },
                 Op::Cow { src, unique: _, field } => if field.is_some() {
                     self.root(src)
                 } else {
                     own
                 },
                 Op::ProductLoad { object, slot: _ } => self.root_in(v, object, own),
+                Op::MatchPayload { scrutinee, index: _ } => if own >= 0 && self.lent(v, scrutinee) {
+                    self.root(scrutinee)
+                } else {
+                    own
+                },
                 Op::Index { array, index: _, unchecked: _ } => self.root_in(v, array, own),
                 Op::LaneIndex {
                     hi: _,
@@ -439,6 +455,7 @@ impl Counter {
                         }
                     },
                     Op::ProductLoad { object: _, slot: _ } => {},
+                    Op::MatchPayload { scrutinee: _, index: _ } => {},
                     Op::Index { array: _, index: _, unchecked: _ } => {},
                     Op::LaneIndex {
                         hi: _,
@@ -567,6 +584,77 @@ impl Counter {
         return left == 0;
     }
 
+    /// Whether the payload `v` of the enum `object` is only looked at. The enum
+    /// does not change, so it keeps the payload for as long as it lives itself.
+    fn lent(int v, int object) -> bool {
+        let at = object;
+        while let Option::Some(op) = self.ops[at] {
+            match op {
+                Op::MatchPayload { scrutinee, index: _ } => {
+                    at = scrutinee;
+                },
+                Op::Cast { kind: _, to: _, src } => {
+                    at = src;
+                },
+                default => {
+                    break;
+                },
+            }
+        }
+        if self.root(object) != at {
+            // It is in an object that may change.
+            return false;
+        }
+        if self.readers.len() == 0 {
+            self.find_readers();
+        }
+        let work: Vec<int> = [v];
+        while work.len() > 0 {
+            let at = work[work.len() - 1];
+            work.pop();
+            if self.handed[at] {
+                return false;
+            }
+            for x in self.readers[at] {
+                if !only_looks(x.op, at) {
+                    return false;
+                }
+                match x.op {
+                    Op::Cast { kind: _, to: _, src: _ } => work.push(x.dest),
+                    Op::Bin {
+                        op: _,
+                        ty: _,
+                        lhs: _,
+                        rhs: _,
+                    } => work.push(x.dest),
+                    default => {},
+                }
+            }
+        }
+        return true;
+    }
+
+    fn find_readers() {
+        for t in self.ssa.func.types {
+            self.readers.push(Vec::new());
+            self.handed.push(false);
+        }
+        for b in self.blocks {
+            for x in b.insts {
+                for v in reads(x.op) {
+                    self.readers[v].push(x);
+                }
+            }
+            if let Option::Some(t) = b.term {
+                if let Term::Return { lo: _, hi: _, more: _ } = t {
+                    for v in t.uses() {
+                        self.handed[v] = true;
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether `v` names `object` or an object that it is in.
     fn holds(int v, int object) -> bool {
         let outer = self.path(v);
@@ -593,6 +681,10 @@ impl Counter {
                 Op::ProductLoad { object, slot } => {
                     fields.push(slot);
                     at = object;
+                },
+                Op::MatchPayload { scrutinee, index } => {
+                    fields.push(index);
+                    at = scrutinee;
                 },
                 // Any element: which one is not known.
                 Op::Index { array, index: _, unchecked: _ } => {
@@ -735,8 +827,8 @@ impl Counter {
         return out;
     }
 
-    /// What is alive when `b` ends: what a block after it uses, and what its
-    /// phis take.
+    /// What is alive when `b` ends: what a block after it uses, what its phis
+    /// take, and the enum whose case is tested.
     fn at_end(int b) -> HashMap<int, bool> {
         let live: HashMap<int, bool> = HashMap::new();
         if let Option::Some(t) = self.blocks[b].term {
@@ -747,6 +839,9 @@ impl Counter {
                 for r in self.taken(b, to) {
                     self.use(live, r);
                 }
+            }
+            if t.successors().len() > 1 {
+                self.use(live, t.uses()[0]);
             }
         }
         return live;
@@ -1041,11 +1136,13 @@ impl Counter {
             }
             let first: Vec<Inst> = [];
             let list = kept(x.op);
+            let given = 0;
             if list.len() > 0 {
                 // Another object gets these. It takes over the count of a value
                 // that dies here, or the runtime sees whether the word is an
                 // object, and counts it.
-                let takes = takes_count(x.op);
+                let makes = makes_enum(x.op);
+                let takes = makes || takes_count(x.op);
                 let to: Vec<int> = [];
                 let met: HashMap<int, bool> = HashMap::new();
                 for v in list {
@@ -1060,7 +1157,7 @@ impl Counter {
                                 // may keep it from.
                                 late_of = r;
                             }
-                            let more = if takes && !late {
+                            let more = if takes && !late && !makes {
                                 self.again(v)
                             } else {
                                 self.marked(v)
@@ -1070,6 +1167,7 @@ impl Counter {
                         } else if takes {
                             live.insert(r, true);
                             out = joined(out, turned(self.leave(r)));
+                            given = given | 1 << to.len();
                         }
                         met.insert(r, true);
                         if late_of == r {
@@ -1084,6 +1182,9 @@ impl Counter {
                     to.push(word);
                 }
                 x = new Inst(x.dest, keeping(x.op, to));
+                if makes && given != 0 {
+                    x = new Inst(x.dest, with_given(x.op, given));
+                }
             }
             match x.op {
                 Op::Cow { src, unique, field } => {
@@ -1264,7 +1365,7 @@ impl Counter {
                 i += 1;
             }
             if let Option::Some(t) = self.blocks[b].term {
-                self.blocks[b].term = Option::Some(renamed_term(t, to));
+                self.blocks[b].term = Option::Some(with_payloads(renamed_term(t, to), t));
             }
             b += 1;
         }
@@ -1376,6 +1477,34 @@ impl Counter {
     }
 }
 
+/// The payloads a test hands on are the loaded words themselves.
+fn with_payloads(Term new_, Term old) -> Term {
+    if let Term::JumpIfMatch {
+        scrutinee,
+        tag,
+        payloads: _,
+        taken,
+        not_taken,
+    } = new_ {
+        if let Term::JumpIfMatch {
+            scrutinee: _,
+            tag: _,
+            payloads,
+            taken: _,
+            not_taken: _,
+        } = old {
+            return Term::JumpIfMatch {
+                scrutinee: scrutinee,
+                tag: tag,
+                payloads: payloads,
+                taken: taken,
+                not_taken: not_taken,
+            };
+        }
+    }
+    return new_;
+}
+
 /// The values that it puts into another object, which gets a second name of
 /// each.
 fn kept(Op op) -> Vec<int> {
@@ -1453,6 +1582,83 @@ fn takes_count(Op op) -> bool {
             owned,
         } => owned.is_some(),
         Op::ArrayPush { array: _, value: _, owned } => owned.is_some(),
+        default => false,
+    };
+}
+
+/// Whether it makes an enum that is an object. The runtime counts the payloads
+/// but those it is told to take over the count of.
+fn makes_enum(Op op) -> bool {
+    return match op {
+        Op::Alloc { kind, elems: _, kinds: _ } => match kind {
+            AllocKind::Enum(_) => true,
+            default => false,
+        },
+        default => false,
+    };
+}
+
+/// `op`, which makes an enum, with the payloads of the bits of `given` handed
+/// over.
+fn with_given(Op op, int given) -> Op {
+    return match op {
+        Op::Alloc { kind, elems, kinds } => Op::AllocAt {
+            slot: Option::None,
+            owned: given,
+            kind: kind,
+            elems: elems,
+            kinds: kinds,
+        },
+        default => op,
+    };
+}
+
+/// Whether what reads `v` takes no second name of it.
+fn only_looks(Op op, int v) -> bool {
+    return match op {
+        Op::Cast { kind: _, to: _, src: _ } => true,
+        Op::Bin {
+            op: _,
+            ty: _,
+            lhs: _,
+            rhs: _,
+        } => true,
+        Op::Cmp {
+            op: _,
+            ty: _,
+            lhs: _,
+            rhs: _,
+        } => true,
+        Op::StrEq {
+            lhs: _,
+            rhs: _,
+            ne: _,
+            strings: _,
+        } => true,
+        Op::ArrayLen { array: _ } => true,
+        Op::MatchPayload { scrutinee: _, index: _ } => true,
+        Op::ProductLoad { object: _, slot: _ } => true,
+        Op::Index { array: _, index: _, unchecked: _ } => true,
+        Op::LaneIndex {
+            hi: _,
+            more: _,
+            array: _,
+            index: _,
+            shape: _,
+        } => true,
+        Op::HostInvoke {
+            hi: _,
+            id,
+            layout: _,
+            args,
+        } => id != host_id("vec_insert") || args[2] != v,
+        Op::Call {
+            hi: _,
+            more: _,
+            target: _,
+            args: _,
+        } => true,
+        Op::Panic { msg: _, explicit: _ } => true,
         default => false,
     };
 }
@@ -1544,6 +1750,13 @@ fn is_fresh(Op op) -> bool {
             args: _,
         } => true,
         Op::Alloc { kind: _, elems: _, kinds: _ } => true,
+        Op::AllocAt {
+            slot: _,
+            owned: _,
+            kind: _,
+            elems: _,
+            kinds: _,
+        } => true,
         Op::Cow { src: _, unique: _, field: _ } => true,
         default => false,
     };
@@ -1553,6 +1766,7 @@ fn is_fresh(Op op) -> bool {
 fn is_load(Op op) -> bool {
     return match op {
         Op::ProductLoad { object: _, slot: _ } => true,
+        Op::MatchPayload { scrutinee: _, index: _ } => true,
         Op::Index { array: _, index: _, unchecked: _ } => true,
         Op::LaneIndex {
             hi: _,

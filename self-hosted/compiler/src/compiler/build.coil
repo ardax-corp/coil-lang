@@ -15,6 +15,7 @@ use compiler::hir::Node;
 use compiler::hir::Pat;
 use compiler::hir::Un;
 use compiler::hir::VecFn;
+use compiler::hir::below;
 use compiler::hir::is_total;
 use compiler::hir::vec_method;
 use compiler::types::Ty;
@@ -29,6 +30,7 @@ use syntax::ast::CasePayload;
 use syntax::ast::Condition;
 use syntax::ast::Expr;
 use syntax::ast::ExprKind;
+use syntax::ast::FieldInit;
 use syntax::ast::IfExpr;
 use syntax::ast::ItemKind;
 use syntax::ast::MatchArm;
@@ -244,6 +246,7 @@ impl Builder {
                 e.end,
                 Kind::Make(self.checked.case_of[e.id], Vec::new()),
             ),
+            ExprKind::Construct(_, given) => self.construct(e, given, ty),
             ExprKind::Name(_) => if self.checked.case_of[e.id] >= 0 {
                 self.add(ty, e.start, e.end, Kind::Make(self.checked.case_of[e.id], Vec::new()))
             } else if self.checked.local_of[e.id] < -1 {
@@ -482,6 +485,58 @@ impl Builder {
         return self.add(ty, e.start, e.end, Kind::Match(of, arms));
     }
 
+    /// A case with names. What is written in another order than the case has is
+    /// computed in the order it is written.
+    fn construct(Expr e, Vec<FieldInit> given, Ty ty) -> int {
+        let tag = self.checked.case_of[e.id];
+        let names = cases(ty, self.body.enums).unwrap_or(Vec::new())[tag].fields;
+        let words: Vec<int> = [];
+        let in_order = true;
+        let simple = true;
+        let i = 0;
+        for f in given {
+            let v = self.expr(f.value);
+            words.push(v);
+            in_order = in_order && f.name.text == names[i];
+            simple = simple &&
+                     match self.body.exprs[v].kind {
+                Kind::Local(_) => true,
+                default => is_literal(self.body.exprs[v].kind),
+            };
+            i += 1;
+        }
+        if in_order {
+            return self.add(ty, e.start, e.end, Kind::Make(tag, words));
+        }
+        let lets: Vec<int> = [];
+        if !simple {
+            i = 0;
+            for f in given {
+                let of = self.body.exprs[words[i]].ty;
+                let l = self.temp(f.name.text, of);
+                lets.push(self.add(Ty::Unit, e.start, e.end, Kind::Let(l, Option::Some(words[i]))));
+                words[i] = self.add(of, e.start, e.end, Kind::Local(l));
+                i += 1;
+            }
+        }
+        let sorted: Vec<int> = [];
+        for name in names {
+            i = 0;
+            for f in given {
+                if f.name.text == name {
+                    sorted.push(words[i]);
+                }
+                i += 1;
+            }
+        }
+        let made = self.add(ty, e.start, e.end, Kind::Make(tag, sorted));
+        return if simple {
+            made
+        } else {
+            self.add(ty, e.start, e.end, Kind::Block(lets, Option::Some(made)))
+        };
+    }
+
     fn match_(Expr e, Expr x, Vec<MatchArm> arms, Ty ty) -> int {
         let of = self.expr(x);
         let out: Vec<Arm> = [];
@@ -511,6 +566,24 @@ impl Builder {
                         parts.push(self.pattern(x, self.payload(of, tag)[parts.len()]));
                     }
                 }
+                if let CasePayload::Record(list) = payload {
+                    let of_case = cases(of, self.body.enums).unwrap_or(Vec::new())[tag];
+                    let bound = self.checked.bound.get(p.id).unwrap_or(Vec::new());
+                    for name in of_case.fields {
+                        for f in list {
+                            if f.name.text == name {
+                                let i = parts.len();
+                                parts
+                                    .push(
+                                        match f.pattern {
+                                            Option::Some(x) => self.pattern(x, of_case.payload[i]),
+                                            Option::None => Pat::Bind(bound[i]),
+                                        },
+                                    );
+                            }
+                        }
+                    }
+                }
                 Pat::Case(tag, parts)
             },
             default => Pat::Any,
@@ -530,13 +603,15 @@ impl Builder {
     /// place of patterns in patterns:
     /// `Ok(None) => a, Ok(Some(n)) => b, Err(e) => c` becomes
     /// `Ok(t) => match t { None => a, Some(n) => b }, Err(e) => c`.
-    /// Where the inner match has values left, they go to the last arm.
+    /// Where the inner match has values left, they go to the last arm. Arms
+    /// that look into cases of more than one payload stay as they are, and all
+    /// do where the last arm is not one to write twice.
     fn flat(Ty of, Vec<Arm> arms, Ty ty, int start, int end) -> Vec<Arm> {
         let deep = false;
         let head: Vec<Arm> = [];
         let rest: Option<Arm> = Option::None;
         for a in arms {
-            deep = deep || !plain(a.pat);
+            deep = deep || !is_total(only_part(a.pat).unwrap_or(Pat::Any));
             if rest.is_none() {
                 if is_total(a.pat) {
                     rest = Option::Some(a);
@@ -548,26 +623,47 @@ impl Builder {
         if !deep {
             return arms;
         }
-        let out: Vec<Arm> = [];
         let done: Vec<int> = [];
         for a in head {
             let tag = tag_of(a.pat);
-            let seen = false;
-            for d in done {
-                seen = seen || d == tag;
+            if tag < 0 {
+                return arms;
             }
-            if seen {
+            if has(done, tag) {
                 continue;
             }
             done.push(tag);
-            let own: Vec<Arm> = [];
-            for b in head {
-                if tag_of(b.pat) == tag {
-                    own.push(b);
+            let own = of_tag(head, tag);
+            if own.len() == 1 && is_total(only_part(a.pat).unwrap_or(Pat::Any)) {
+                continue;
+            }
+            let pats: Vec<Pat> = [];
+            for b in own {
+                match only_part(b.pat) {
+                    Option::Some(p) => pats.push(p),
+                    Option::None => {
+                        return arms;
+                    },
                 }
             }
-            if own.len() == 1 && plain(a.pat) {
-                out.push(a);
+            if !self.covers(pats, self.payload(of, tag)[0]) {
+                match rest {
+                    Option::Some(r) => {
+                        if !self.twice(r) {
+                            return arms;
+                        }
+                    },
+                    Option::None => {
+                        return arms;
+                    },
+                }
+            }
+        }
+        let out: Vec<Arm> = [];
+        for tag in done {
+            let own = of_tag(head, tag);
+            if own.len() == 1 && is_total(only_part(own[0].pat).unwrap_or(Pat::Any)) {
+                out.push(own[0]);
                 continue;
             }
             let part = self.payload(of, tag)[0];
@@ -575,27 +671,13 @@ impl Builder {
             let inner: Vec<Arm> = [];
             let pats: Vec<Pat> = [];
             for b in own {
-                if let Pat::Case(_, parts) = b.pat {
-                    inner.push(new Arm(parts[0], b.body));
-                    pats.push(parts[0]);
-                }
+                let p = only_part(b.pat).unwrap_or(Pat::Any);
+                inner.push(new Arm(p, b.body));
+                pats.push(p);
             }
             if !self.covers(pats, part) {
                 if let Option::Some(r) = rest {
-                    let last = r.body;
-                    if let Pat::Bind(l) = r.pat {
-                        // It names the whole value.
-                        let word = self.add(part, start, end, Kind::Local(nest));
-                        let whole = self.add(of, start, end, Kind::Make(tag, [word]));
-                        let named = self.add(
-                            Ty::Unit,
-                            start,
-                            end,
-                            Kind::Let(l, Option::Some(whole)),
-                        );
-                        last = self.add(ty, start, end, Kind::Block([named], Option::Some(last)));
-                    }
-                    inner.push(new Arm(Pat::Any, last));
+                    inner.push(new Arm(Pat::Any, r.body));
                 }
             }
             let x = self.add(part, start, end, Kind::Local(nest));
@@ -609,7 +691,37 @@ impl Builder {
         return out;
     }
 
-    /// Whether `pats` match every value of type `of`.
+    /// Whether the body of the last arm may stand in the tree twice: it does not
+    /// read the name the arm binds and declares none.
+    fn twice(Arm a) -> bool {
+        let bound = match a.pat {
+            Pat::Bind(l) => l,
+            default => -1,
+        };
+        let work: Vec<int> = [a.body];
+        while work.len() > 0 {
+            let at = work[work.len() - 1];
+            work.pop();
+            let ok = match self.body.exprs[at].kind {
+                Kind::Local(l) => l != bound,
+                Kind::Match(_, _) => false,
+                Kind::Let(_, _) => false,
+                Kind::Loop(_) => false,
+                Kind::ForIn(_, _, _) => false,
+                default => true,
+            };
+            if !ok {
+                return false;
+            }
+            for x in below(self.body.exprs[at].kind) {
+                work.push(x);
+            }
+        }
+        return true;
+    }
+
+    /// Whether `pats` match every value of type `of`, as far as looking into
+    /// cases of one payload tells.
     fn covers(Vec<Pat> pats, Ty of) -> bool {
         for p in pats {
             if is_total(p) {
@@ -619,18 +731,23 @@ impl Builder {
         let tag = 0;
         for c in cases(of, self.body.enums).unwrap_or(Vec::new()) {
             let own: Vec<Pat> = [];
-            let any = false;
+            let whole = false;
             for p in pats {
-                if let Pat::Case(t, parts) = p {
-                    if t == tag {
-                        any = true;
-                        if parts.len() > 0 {
-                            own.push(parts[0]);
-                        }
+                if whole || tag_of(p) != tag {
+                    continue;
+                }
+                if plain(p) {
+                    whole = true;
+                } else {
+                    match only_part(p) {
+                        Option::Some(x) => own.push(x),
+                        Option::None => {
+                            return false;
+                        },
                     }
                 }
             }
-            if !any || own.len() > 0 && !self.covers(own, c.payload[0]) {
+            if !whole && (own.len() == 0 || !self.covers(own, c.payload[0])) {
                 return false;
             }
             tag += 1;
@@ -869,6 +986,47 @@ fn plain(Pat p) -> bool {
         },
         default => true,
     };
+}
+
+fn is_literal(Kind k) -> bool {
+    return match k {
+        Kind::Int(_) => true,
+        Kind::Float(_) => true,
+        Kind::Bool(_) => true,
+        Kind::Str(_) => true,
+        default => false,
+    };
+}
+
+/// What a pattern for a case of one payload has for that.
+fn only_part(Pat p) -> Option<Pat> {
+    return match p {
+        Pat::Case(_, parts) => if parts.len() == 1 {
+            Option::Some(parts[0])
+        } else {
+            Option::None
+        },
+        default => Option::None,
+    };
+}
+
+fn of_tag(Vec<Arm> arms, int tag) -> Vec<Arm> {
+    let out: Vec<Arm> = [];
+    for a in arms {
+        if tag_of(a.pat) == tag {
+            out.push(a);
+        }
+    }
+    return out;
+}
+
+fn has(Vec<int> list, int x) -> bool {
+    for y in list {
+        if x == y {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn tag_of(Pat p) -> int {

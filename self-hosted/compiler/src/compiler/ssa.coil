@@ -106,6 +106,22 @@ impl Ssa {
         self.end(Term::Br { cond: cond, taken: taken, not_taken: not_taken });
     }
 
+    /// Goes on in `taken` where the enum `object` is of case `tag`, with its
+    /// payloads in `payloads`, which are loaded there.
+    pub fn test_case(int object, int tag, Vec<int> payloads, int taken, int not_taken) {
+        self.edge(taken);
+        self.edge(not_taken);
+        self.end(
+            Term::JumpIfMatch {
+                scrutinee: object,
+                tag: tag,
+                payloads: payloads,
+                taken: taken,
+                not_taken: not_taken,
+            },
+        );
+    }
+
     pub fn end(Term t) {
         self.func.blocks[self.current].term = Option::Some(t);
     }

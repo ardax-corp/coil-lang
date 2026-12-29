@@ -146,6 +146,23 @@ fn renamed(Op op, Vec<int> to) -> Op {
             elems: each(elems, to),
             kinds: kinds,
         },
+        Op::AllocAt {
+            slot,
+            owned,
+            kind,
+            elems,
+            kinds,
+        } => Op::AllocAt {
+            slot: slot,
+            owned: owned,
+            kind: kind,
+            elems: each(elems, to),
+            kinds: kinds,
+        },
+        Op::MatchPayload { scrutinee, index } => Op::MatchPayload {
+            scrutinee: to[scrutinee],
+            index: index,
+        },
         Op::Cow { src, unique, field } => Op::Cow { src: to[src], unique: unique, field: field },
         Op::CowIndex { array, index } => Op::CowIndex { array: to[array], index: to[index] },
         Op::Index { array, index, unchecked } => Op::Index {
@@ -235,6 +252,19 @@ fn renamed_term(Term t, Vec<int> to) -> Term {
     return match t {
         Term::Br { cond, taken, not_taken } => Term::Br {
             cond: to[cond],
+            taken: taken,
+            not_taken: not_taken,
+        },
+        Term::JumpIfMatch {
+            scrutinee,
+            tag,
+            payloads,
+            taken,
+            not_taken,
+        } => Term::JumpIfMatch {
+            scrutinee: to[scrutinee],
+            tag: tag,
+            payloads: each(payloads, to),
             taken: taken,
             not_taken: not_taken,
         },
@@ -355,6 +385,27 @@ fn retargeted(Term t, int from, int to) -> Term {
                 not_taken
             },
         },
+        Term::JumpIfMatch {
+            scrutinee,
+            tag,
+            payloads,
+            taken,
+            not_taken,
+        } => Term::JumpIfMatch {
+            scrutinee: scrutinee,
+            tag: tag,
+            payloads: payloads,
+            taken: if taken == from {
+                to
+            } else {
+                taken
+            },
+            not_taken: if not_taken == from {
+                to
+            } else {
+                not_taken
+            },
+        },
         default => t,
     };
 }
@@ -394,9 +445,38 @@ fn drop_edge(Vec<Block> blocks, int at, int b) {
     }
 }
 
+/// The payloads that a test of a case hands on are loaded right before it, as
+/// the backend wants them; it loads them only where the test holds.
+fn raise_loads(Vec<Block> blocks) {
+    let b = 0;
+    while b < blocks.len() {
+        if let Option::Some(t) = blocks[b].term {
+            if let Term::JumpIfMatch {
+                scrutinee: _,
+                tag: _,
+                payloads,
+                taken,
+                not_taken: _,
+            } = t {
+                let rest: Vec<Inst> = [];
+                for x in blocks[taken].insts {
+                    if holds(payloads, x.dest) {
+                        blocks[b].insts.push(x);
+                    } else {
+                        rest.push(x);
+                    }
+                }
+                blocks[taken].insts = rest;
+            }
+        }
+        b += 1;
+    }
+}
+
 /// `f` without the blocks nothing reaches, its blocks and values numbered from
 /// 0 in order.
 fn numbered(Func f) -> Func {
+    raise_loads(f.blocks);
     let order: Vec<int> = [];
     let block_of: Vec<int> = [];
     for b in f.blocks {
@@ -483,6 +563,19 @@ fn placed_term(Term t, Vec<int> block_of) -> Term {
         Term::Jump(b) => Term::Jump(block_of[b]),
         Term::Br { cond, taken, not_taken } => Term::Br {
             cond: cond,
+            taken: block_of[taken],
+            not_taken: block_of[not_taken],
+        },
+        Term::JumpIfMatch {
+            scrutinee,
+            tag,
+            payloads,
+            taken,
+            not_taken,
+        } => Term::JumpIfMatch {
+            scrutinee: scrutinee,
+            tag: tag,
+            payloads: payloads,
             taken: block_of[taken],
             not_taken: block_of[not_taken],
         },

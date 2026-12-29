@@ -1,4 +1,5 @@
 // The types of expressions, and the unifier inference fills them in with.
+use collections::map::HashMap;
 use text::Searchable;
 
 enum Ty {
@@ -78,6 +79,8 @@ class EnumDef {
 class Case {
     pub name: string,
     pub payload: Vec<Ty>,
+    /// The names of the payload, where the case has them.
+    pub fields: Vec<string>,
 }
 
 class ClassDef {
@@ -109,10 +112,12 @@ fn tags(ClassDef c, Vec<EnumDef> enums) -> Vec<int> {
     return out;
 }
 
-/// Whether a value is a pointer to an object.
-fn is_object(Ty t) -> bool {
+/// Whether a value is a pointer to an object. An enum is one unless it is a
+/// number or a pair: where a case has more than one payload, or none has any.
+fn is_object(Ty t, Vec<EnumDef> enums) -> bool {
     return match t {
         Ty::String => true,
+        Ty::Enum(_, _) => numbers(t, enums).is_none() && !is_pair(t, enums),
         default => can_change(t),
     };
 }
@@ -145,15 +150,51 @@ fn element(Ty t) -> Ty {
     };
 }
 
-/// Whether a value may be an object that can change, or an enum with one.
+/// Whether a word of a value may be an object that can change. An enum that is
+/// an object of its own cannot, whatever is in it.
 fn has_changing(Ty t, Vec<EnumDef> enums) -> bool {
     if can_change(t) {
         return true;
     }
+    if is_object(t, enums) {
+        return false;
+    }
     for c in cases(t, enums).unwrap_or(Vec::new()) {
         for p in c.payload {
-            if can_change(p) {
+            if !is_pair(p, enums) && has_changing(p, enums) {
                 return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Whether a value may lead to an instance of a class.
+fn holds_class(Ty t, Vec<EnumDef> enums) -> bool {
+    let left: Vec<Ty> = [t];
+    let seen: HashMap<int, bool> = HashMap::new();
+    let at = 0;
+    while at < left.len() {
+        let of = left[at];
+        at += 1;
+        match of {
+            Ty::Class(_, _) => {
+                return true;
+            },
+            Ty::Vec(e) => {
+                left.push(e);
+            },
+            Ty::Enum(i, _) => {
+                if seen.contains(i) {
+                    continue;
+                }
+                seen.insert(i, true);
+            },
+            default => {},
+        }
+        for c in cases(of, enums).unwrap_or(Vec::new()) {
+            for p in c.payload {
+                left.push(p);
             }
         }
     }
@@ -163,8 +204,8 @@ fn has_changing(Ty t, Vec<EnumDef> enums) -> bool {
 /// The cases of an enum type; none for another type.
 fn cases(Ty t, Vec<EnumDef> enums) -> Option<Vec<Case>> {
     return match t {
-        Ty::Option(e) => Option::Some([new Case("None", []), new Case("Some", [e])]),
-        Ty::Result(e, f) => Option::Some([new Case("Ok", [e]), new Case("Err", [f])]),
+        Ty::Option(e) => Option::Some([new Case("None", [], []), new Case("Some", [e], [])]),
+        Ty::Result(e, f) => Option::Some([new Case("Ok", [e], []), new Case("Err", [f], [])]),
         Ty::Enum(i, _) => Option::Some(enums[i].cases),
         default => Option::None,
     };
@@ -210,18 +251,18 @@ enum Niche {
     Both,
 }
 
-fn niche(Ty t) -> Niche {
+fn niche(Ty t, Vec<EnumDef> enums) -> Niche {
     return match t {
-        Ty::Option(e) => if is_object(e) {
+        Ty::Option(e) => if fills(e, enums) {
             Niche::One
         } else {
             Niche::No
         },
-        Ty::Result(e, f) => if !is_object(f) {
+        Ty::Result(e, f) => if !fills(f, enums) {
             Niche::No
         } else if e == Ty::Unit {
             Niche::One
-        } else if is_object(e) {
+        } else if fills(e, enums) {
             Niche::Both
         } else {
             Niche::No
@@ -230,18 +271,27 @@ fn niche(Ty t) -> Niche {
     };
 }
 
+/// Whether an `Option` of it is one word: an object that is never 0. An enum of
+/// the program is made one for this.
+fn fills(Ty t, Vec<EnumDef> enums) -> bool {
+    return match t {
+        Ty::Enum(_, _) => numbers(t, enums).is_none(),
+        default => is_object(t, enums),
+    };
+}
+
 /// Whether a value is a payload word and a tag: an enum whose cases hold no
-/// more than one number or object each, and one of them does.
+/// more than one payload each, and one of them does.
 fn is_pair(Ty t, Vec<EnumDef> enums) -> bool {
-    if numbers(t, enums).is_some() || niche(t) != Niche::No {
+    if numbers(t, enums).is_some() || niche(t, enums) != Niche::No {
         return false;
     }
     let found = false;
     for c in cases(t, enums).unwrap_or(Vec::new()) {
+        if c.payload.len() > 1 {
+            return false;
+        }
         for p in c.payload {
-            if c.payload.len() > 1 || !(p == Ty::Unit || is_object(p) || is_number(p, enums)) {
-                return false;
-            }
             found = found || p != Ty::Unit;
         }
     }
@@ -257,16 +307,45 @@ fn is_number(Ty t, Vec<EnumDef> enums) -> bool {
            numbers(t, enums).is_some();
 }
 
-/// Whether the compiler has a form for values of the type.
+/// Whether the compiler has a form for values of the type. An enum of the
+/// program has one where nothing refused it.
 fn has_form(Ty t, Vec<EnumDef> enums) -> bool {
-    if let Ty::Vec(e) = t {
-        return !is_open(e) &&
-               (is_object(e) || is_number(e, enums) || is_enum(e)) &&
-               has_form(e, enums);
+    if !is_enum(t) && !is_vec(t) {
+        return true;
     }
-    return !is_enum(t) ||
-           !is_open(t) &&
-           (numbers(t, enums).is_some() || niche(t) != Niche::No || is_pair(t, enums));
+    if is_open(t) {
+        return false;
+    }
+    return match t {
+        Ty::Vec(e) => (is_object(e, enums) || is_number(e, enums) || is_enum(e)) &&
+                      has_form(e, enums),
+        Ty::Enum(_, _) => true,
+        default => {
+            for c in cases(t, enums).unwrap_or(Vec::new()) {
+                for p in c.payload {
+                    if !is_payload(p, enums) {
+                        return false;
+                    }
+                }
+            }
+            niche(t, enums) != Niche::No || is_pair(t, enums)
+        },
+    };
+}
+
+/// Whether the compiler has a form for it as the only payload of a case. A pair
+/// with a case of `()` cannot be boxed.
+fn is_payload(Ty t, Vec<EnumDef> enums) -> bool {
+    if is_pair(t, enums) {
+        for c in cases(t, enums).unwrap_or(Vec::new()) {
+            for p in c.payload {
+                if p == Ty::Unit {
+                    return false;
+                }
+            }
+        }
+    }
+    return has_form(t, enums);
 }
 
 /// What each type variable stands for.
