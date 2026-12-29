@@ -7,10 +7,13 @@ use compiler::constant::Known;
 use compiler::hir::Body;
 use compiler::load::load;
 use compiler::lower::OUTSIDE;
+use compiler::lower::Tables;
 use compiler::lower::lower;
+use mir::host::HOSTS;
 use compiler::lower::word_kinds;
 use compiler::writes::Effect;
 use compiler::writes::effects;
+use compiler::writes::into_tuples;
 use compiler::writes::unwritable;
 use compiler::print::body_text;
 use mir::func::Func;
@@ -160,6 +163,18 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
         return new Program(Vec::new(), Vec::new(), Vec::new(), checked.skipped, found);
     }
     let known = effects(bodies);
+    i = 0;
+    for b in bodies {
+        if let Option::Some(body) = b {
+            for d in into_tuples(body, bodies, known) {
+                found[checked.functions[i].module].diagnostics.push(d);
+            }
+        }
+        i += 1;
+    }
+    if any_error(found) {
+        return new Program(Vec::new(), Vec::new(), Vec::new(), checked.skipped, found);
+    }
     let why = left_out(bodies, known, checked.refusals);
     let cycle = cycles(bodies);
     let strings: Vec<string> = [];
@@ -184,6 +199,11 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
             }
         }
     }
+    let hosts: HashMap<string, int> = HashMap::new();
+    for h in HOSTS {
+        hosts.insert(h, hosts.len());
+    }
+    let tables = new Tables(labels, cycle, known, string_at, hosts);
     let out: Vec<Compiled> = [];
     i = 0;
     for f in checked.functions {
@@ -192,9 +212,7 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
                 f.name,
                 f.module,
                 match bodies[i] {
-                    Option::Some(b) => Result::Ok(
-                        new Code(b, lower(b, i, labels, cycle, known, f.module, string_at)),
-                    ),
+                    Option::Some(b) => Result::Ok(new Code(b, lower(b, i, tables, f.module))),
                     Option::None => Result::Err(why[i].unwrap_or("")),
                 },
             ),

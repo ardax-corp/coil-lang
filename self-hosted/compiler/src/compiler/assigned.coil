@@ -105,6 +105,8 @@ impl Walk {
                 self.expr(i);
             },
             Kind::Field(x, _) => self.expr(x),
+            Kind::Item(x, _) => self.expr(x),
+            Kind::Apart(_, x) => self.expr(x),
             Kind::Panic(x) => {
                 self.expr(x);
                 self.gone();

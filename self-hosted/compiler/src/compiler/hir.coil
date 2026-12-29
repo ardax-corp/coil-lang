@@ -58,11 +58,13 @@ enum Kind {
     /// Statements, then the value.
     Block(Vec<int>, Option<int>),
     Let(int, Option<int>),
+    /// `let (a, b) = x;`
+    Apart(Pat, int),
     Assign(int, int, Gives),
     If(int, int, Option<int>),
     Loop(int),
-    /// A local, a range or `Vec`, the body.
-    ForIn(int, int, int),
+    /// What each turn binds, a range or `Vec`, the body.
+    ForIn(Pat, int, int),
     Break,
     Continue,
     Return(Option<int>),
@@ -75,6 +77,8 @@ enum Kind {
     New(Vec<int>, Vec<int>),
     /// An element of a `Vec`, or a byte of a string.
     Index(int, int),
+    /// An item of a tuple.
+    Item(int, int),
     /// A `Vec` of these elements.
     Array(Vec<int>),
     /// A function of `Vec`. The first argument of a method is the `Vec`.
@@ -125,6 +129,12 @@ fn below(Kind k) -> Vec<int> {
             if let Option::Some(x) = init {
                 out.push(x);
             }
+        },
+        Kind::Apart(_, x) => {
+            out = [x];
+        },
+        Kind::Item(x, _) => {
+            out = [x];
         },
         Kind::Assign(a, b, _) => {
             out = [a, b];
@@ -183,7 +193,7 @@ class Arm {
     pub body: int,
 }
 
-/// `Case` has the tag and the patterns of the payload.
+/// `Case` has the tag and the patterns of the payload; that of a tuple has tag 0.
 enum Pat {
     Any,
     Bind(int),

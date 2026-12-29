@@ -3,6 +3,7 @@ use compiler::check::Checked;
 use compiler::check::global;
 use compiler::constant::Known;
 use compiler::check::gives_value;
+use compiler::check::literal;
 use compiler::constant::peel;
 use compiler::check::Local;
 use compiler::check::LocalKind;
@@ -20,6 +21,7 @@ use compiler::hir::is_total;
 use compiler::hir::vec_method;
 use compiler::types::Ty;
 use compiler::types::cases;
+use compiler::types::is_tuple;
 use compiler::types::is_vec;
 use conv::parse_float;
 use syntax::ast::Adjust;
@@ -156,12 +158,12 @@ impl Builder {
                     Option::Some(e) => Option::Some(self.expr(e)),
                     Option::None => Option::None,
                 };
-                self.add(
-                    Ty::Unit,
-                    s.start,
-                    s.end,
-                    Kind::Let(self.checked.local_of[l.pattern.id], init),
-                )
+                let kind = if let PatternKind::Tuple(_) = l.pattern.kind {
+                    Kind::Apart(self.parts(l.pattern), init.unwrap_or(0))
+                } else {
+                    Kind::Let(self.checked.local_of[l.pattern.id], init)
+                };
+                self.add(Ty::Unit, s.start, s.end, kind)
             },
             StmtKind::Item(item) => match item.kind {
                 ItemKind::Binding(c) => {
@@ -217,7 +219,15 @@ impl Builder {
                     Ty::Unit,
                     s.start,
                     s.end,
-                    Kind::ForIn(self.checked.local_of[f.pattern.id], range, body),
+                    Kind::ForIn(
+                        if let PatternKind::Tuple(_) = f.pattern.kind {
+                            self.parts(f.pattern)
+                        } else {
+                            Pat::Bind(self.checked.local_of[f.pattern.id])
+                        },
+                        range,
+                        body,
+                    ),
                 )
             },
             StmtKind::Block(b) => self.block(b, false),
@@ -239,7 +249,16 @@ impl Builder {
                 Kind::Float(parse_float(text.replace_all("_", "")).unwrap_or(0.0)),
             ),
             ExprKind::Bool(v) => self.add(ty, e.start, e.end, Kind::Bool(v)),
-            ExprKind::Tuple(_) => self.add(ty, e.start, e.end, Kind::Unit),
+            ExprKind::Tuple(items) => {
+                if items.len() == 0 {
+                    return self.add(ty, e.start, e.end, Kind::Unit);
+                }
+                let words: Vec<int> = [];
+                for x in items {
+                    words.push(self.expr(x));
+                }
+                self.add(ty, e.start, e.end, Kind::Make(0, words))
+            },
             ExprKind::Path(_) => self.add(
                 ty,
                 e.start,
@@ -338,6 +357,9 @@ impl Builder {
             },
             ExprKind::Index(x, i) => {
                 let v = self.expr(x);
+                if is_tuple(self.body.exprs[v].ty) {
+                    return self.add(ty, e.start, e.end, Kind::Item(v, literal(i).unwrap_or(0)));
+                }
                 let at = self.expr(i);
                 self.add(ty, e.start, e.end, Kind::Index(v, at))
             },
@@ -544,6 +566,18 @@ impl Builder {
             let pat = self.pattern(a.pattern, self.body.exprs[of].ty);
             out.push(new Arm(pat, self.expr(a.body)));
         }
+        if out.len() == 1 && is_tuple(self.body.exprs[of].ty) {
+            if let Pat::Bind(l) = out[0].pat {
+                // The tuple gets a name, and there is nothing to test.
+                let named = self.add(Ty::Unit, x.start, x.end, Kind::Let(l, Option::Some(of)));
+                return self.add(
+                    ty,
+                    e.start,
+                    e.end,
+                    Kind::Block([named], Option::Some(out[0].body)),
+                );
+            }
+        }
         return self.matched(of, out, ty, e.start, e.end);
     }
 
@@ -586,6 +620,28 @@ impl Builder {
                 }
                 Pat::Case(tag, parts)
             },
+            PatternKind::Tuple(list) => {
+                let parts: Vec<Pat> = [];
+                for x in list {
+                    parts.push(self.pattern(x, self.payload(of, 0)[parts.len()]));
+                }
+                Pat::Case(0, parts)
+            },
+            default => Pat::Any,
+        };
+    }
+
+    /// The pattern of a `let` or `for`, which looks at nothing.
+    fn parts(Pattern p) -> Pat {
+        return match p.kind {
+            PatternKind::Tuple(list) => {
+                let out: Vec<Pat> = [];
+                for x in list {
+                    out.push(self.parts(x));
+                }
+                Pat::Case(0, out)
+            },
+            PatternKind::Bind(_) => Pat::Bind(self.checked.local_of[p.id]),
             default => Pat::Any,
         };
     }
@@ -706,6 +762,7 @@ impl Builder {
                 Kind::Local(l) => l != bound,
                 Kind::Match(_, _) => false,
                 Kind::Let(_, _) => false,
+                Kind::Apart(_, _) => false,
                 Kind::Loop(_) => false,
                 Kind::ForIn(_, _, _) => false,
                 default => true,
@@ -953,6 +1010,9 @@ impl Builder {
         }
         if let ExprKind::Index(of, i) = x.kind {
             let base = self.target(of, self.checked.types[peel(of).id]);
+            if is_tuple(self.body.exprs[base].ty) {
+                return self.add(ty, x.start, x.end, Kind::Item(base, literal(i).unwrap_or(0)));
+            }
             let at = self.expr(i);
             return self.add(ty, x.start, x.end, Kind::Index(base, at));
         }

@@ -1,6 +1,6 @@
 // The types of expressions, and the unifier inference fills them in with.
 use collections::map::HashMap;
-use text::Searchable;
+use text::{Joined, Searchable};
 
 enum Ty {
     Int,
@@ -17,6 +17,8 @@ enum Ty {
     Option(Ty),
     Result(Ty, Ty),
     Vec(Ty),
+    /// One item or more.
+    Tuple(Vec<Ty>),
     /// An enum of the program: its number and name.
     Enum(int, string),
     /// A class of the program: its number and name.
@@ -45,6 +47,13 @@ fn ty_text(Ty t) -> string {
         Ty::Option(t) => "Option<" + ty_text(t) + ">",
         Ty::Result(t, e) => "Result<" + ty_text(t) + ", " + ty_text(e) + ">",
         Ty::Vec(e) => "Vec<" + ty_text(e) + ">",
+        Ty::Tuple(items) => {
+            let out: Vec<string> = [];
+            for x in items {
+                out.push(ty_text(x));
+            }
+            "(" + out.join(", ") + ")"
+        },
         Ty::Enum(_, name) => name,
         Ty::Class(_, name) => name,
         Ty::Var(_) => "_",
@@ -62,6 +71,13 @@ fn is_open(Ty t) -> bool {
         Ty::Option(e) => is_open(e),
         Ty::Result(e, f) => is_open(e) || is_open(f),
         Ty::Vec(e) => is_open(e),
+        Ty::Tuple(items) => {
+            let any = false;
+            for x in items {
+                any = any || is_open(x);
+            }
+            any
+        },
         default => false,
     };
 }
@@ -96,20 +112,88 @@ class Field {
     pub public: bool,
 }
 
-/// Where the tag of each field stands that is a pair, which are behind all
-/// fields; -1 for the others.
-fn tags(ClassDef c, Vec<EnumDef> enums) -> Vec<int> {
-    let out: Vec<int> = [];
+/// Where the words of each field stand that are behind its first one: past all
+/// fields the tags of the pairs, then the leaves of longer tuples.
+fn tails(ClassDef c, Vec<EnumDef> enums) -> Vec<Vec<int>> {
+    let out: Vec<Vec<int>> = [];
     let next = c.fields.len();
     for f in c.fields {
-        if is_pair(f.ty, enums) {
-            out.push(next);
+        let slots: Vec<int> = [];
+        if is_two(f.ty, enums) {
+            slots.push(next);
             next += 1;
-        } else {
-            out.push(-1);
         }
+        out.push(slots);
+    }
+    let i = 0;
+    for f in c.fields {
+        if is_flat(f.ty, enums) && !is_two(f.ty, enums) {
+            for _ in 1..leaves(f.ty).len() {
+                out[i].push(next);
+                next += 1;
+            }
+        }
+        i += 1;
     }
     return out;
+}
+
+fn is_tuple(Ty t) -> bool {
+    return match t {
+        Ty::Tuple(_) => true,
+        default => false,
+    };
+}
+
+/// The values a tuple is made of at any depth; of another type the type.
+fn leaves(Ty t) -> Vec<Ty> {
+    return match t {
+        Ty::Tuple(items) => {
+            let out: Vec<Ty> = [];
+            for x in items {
+                for y in leaves(x) {
+                    out.push(y);
+                }
+            }
+            out
+        },
+        default => [t],
+    };
+}
+
+/// Whether a value is two words in a field or an element: a pair, or a tuple of
+/// two numbers.
+fn is_two(Ty t, Vec<EnumDef> enums) -> bool {
+    return is_pair(t, enums) || is_flat(t, enums) && leaves(t).len() == 2;
+}
+
+/// The most words a function gives back, and a tuple has in a field or an
+/// element.
+const MOST_WORDS: int = 16;
+
+/// Whether the leaves of a tuple stand side by side in a field or an element: two
+/// numbers, or more numbers and objects. Any other tuple is an object there.
+fn is_flat(Ty t, Vec<EnumDef> enums) -> bool {
+    return match t {
+        Ty::Tuple(items) => {
+            let of = leaves(t);
+            let objects = 0;
+            for x in of {
+                if is_object(x, enums) {
+                    objects += 1;
+                } else if !is_plain_number(x) {
+                    return false;
+                }
+            }
+            of.len() == 2 && items.len() == 2 && objects == 0 ||
+            of.len() > 2 && of.len() <= MOST_WORDS
+        },
+        default => false,
+    };
+}
+
+fn is_plain_number(Ty t) -> bool {
+    return t == Ty::Int || t == Ty::Float || t == Ty::Bool || t == Ty::Byte;
 }
 
 /// Whether a value is a pointer to an object. An enum is one unless it is a
@@ -156,12 +240,20 @@ fn has_changing(Ty t, Vec<EnumDef> enums) -> bool {
     if can_change(t) {
         return true;
     }
+    if let Ty::Tuple(items) = t {
+        for x in items {
+            if has_changing(x, enums) {
+                return true;
+            }
+        }
+        return false;
+    }
     if is_object(t, enums) {
         return false;
     }
     for c in cases(t, enums).unwrap_or(Vec::new()) {
         for p in c.payload {
-            if !is_pair(p, enums) && has_changing(p, enums) {
+            if !is_pair(p, enums) && !is_tuple(p) && has_changing(p, enums) {
                 return true;
             }
         }
@@ -201,12 +293,14 @@ fn holds_class(Ty t, Vec<EnumDef> enums) -> bool {
     return false;
 }
 
-/// The cases of an enum type; none for another type.
+/// The cases of an enum type; none for another type. A tuple is like an enum
+/// with one case.
 fn cases(Ty t, Vec<EnumDef> enums) -> Option<Vec<Case>> {
     return match t {
         Ty::Option(e) => Option::Some([new Case("None", [], []), new Case("Some", [e], [])]),
         Ty::Result(e, f) => Option::Some([new Case("Ok", [e], []), new Case("Err", [f], [])]),
         Ty::Enum(i, _) => Option::Some(enums[i].cases),
+        Ty::Tuple(items) => Option::Some([new Case("", items, [])]),
         default => Option::None,
     };
 }
@@ -272,10 +366,11 @@ fn niche(Ty t, Vec<EnumDef> enums) -> Niche {
 }
 
 /// Whether an `Option` of it is one word: an object that is never 0. An enum of
-/// the program is made one for this.
+/// the program or a tuple is made one for this.
 fn fills(Ty t, Vec<EnumDef> enums) -> bool {
     return match t {
         Ty::Enum(_, _) => numbers(t, enums).is_none(),
+        Ty::Tuple(_) => true,
         default => is_object(t, enums),
     };
 }
@@ -283,7 +378,7 @@ fn fills(Ty t, Vec<EnumDef> enums) -> bool {
 /// Whether a value is a payload word and a tag: an enum whose cases hold no
 /// more than one payload each, and one of them does.
 fn is_pair(Ty t, Vec<EnumDef> enums) -> bool {
-    if numbers(t, enums).is_some() || niche(t, enums) != Niche::No {
+    if is_tuple(t) || numbers(t, enums).is_some() || niche(t, enums) != Niche::No {
         return false;
     }
     let found = false;
@@ -300,25 +395,30 @@ fn is_pair(Ty t, Vec<EnumDef> enums) -> bool {
 
 /// Whether a value is one word that is no pointer.
 fn is_number(Ty t, Vec<EnumDef> enums) -> bool {
-    return t == Ty::Int ||
-           t == Ty::Float ||
-           t == Ty::Bool ||
-           t == Ty::Byte ||
-           numbers(t, enums).is_some();
+    return is_plain_number(t) || numbers(t, enums).is_some();
 }
 
 /// Whether the compiler has a form for values of the type. An enum of the
 /// program has one where nothing refused it.
 fn has_form(Ty t, Vec<EnumDef> enums) -> bool {
-    if !is_enum(t) && !is_vec(t) {
+    if !is_enum(t) && !is_vec(t) && !is_tuple(t) {
         return true;
     }
     if is_open(t) {
         return false;
     }
     return match t {
-        Ty::Vec(e) => (is_object(e, enums) || is_number(e, enums) || is_enum(e)) &&
+        Ty::Vec(e) => (is_object(e, enums) || is_number(e, enums) || is_enum(e) || is_tuple(e)) &&
                       has_form(e, enums),
+        Ty::Tuple(items) => {
+            for x in items {
+                if x == Ty::Unit || x == Ty::Never || is_range(x) || !is_payload(x, enums) {
+                    return false;
+                }
+            }
+            // One item alone looks like the item to who calls a function.
+            items.len() > 1 && words(t, enums) <= MOST_WORDS
+        },
         Ty::Enum(_, _) => true,
         default => {
             for c in cases(t, enums).unwrap_or(Vec::new()) {
@@ -330,6 +430,27 @@ fn has_form(Ty t, Vec<EnumDef> enums) -> bool {
             }
             niche(t, enums) != Niche::No || is_pair(t, enums)
         },
+    };
+}
+
+/// How many words a value is where it is not in an object.
+fn words(Ty t, Vec<EnumDef> enums) -> int {
+    let n = 0;
+    for x in leaves(t) {
+        n += if is_pair(x, enums) {
+            2
+        } else {
+            1
+        };
+    }
+    return n;
+}
+
+fn is_range(Ty t) -> bool {
+    return match t {
+        Ty::Range(_) => true,
+        Ty::RangeInclusive(_) => true,
+        default => false,
     };
 }
 
@@ -376,6 +497,13 @@ impl Types {
             Ty::Option(e) => Ty::Option(self.resolve(e)),
             Ty::Result(e, f) => Ty::Result(self.resolve(e), self.resolve(f)),
             Ty::Vec(e) => Ty::Vec(self.resolve(e)),
+            Ty::Tuple(items) => {
+                let out: Vec<Ty> = [];
+                for x in items {
+                    out.push(self.resolve(x));
+                }
+                Ty::Tuple(out)
+            },
             default => t,
         };
     }
@@ -411,6 +539,21 @@ impl Types {
         if let Ty::Vec(e) = x {
             if let Ty::Vec(f) = y {
                 return self.unify(e, f);
+            }
+        }
+        if let Ty::Tuple(e) = x {
+            if let Ty::Tuple(f) = y {
+                if e.len() != f.len() {
+                    return false;
+                }
+                let i = 0;
+                while i < e.len() {
+                    if !self.unify(e[i], f[i]) {
+                        return false;
+                    }
+                    i += 1;
+                }
+                return true;
             }
         }
         if let Ty::Range(e) = x {

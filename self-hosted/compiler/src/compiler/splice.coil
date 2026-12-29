@@ -17,6 +17,16 @@ use mir::inst::CastKind;
 use mir::inst::CmpOp;
 use mir::inst::Inst;
 use mir::inst::Op;
+use compiler::hir::Body as Tree;
+use compiler::types::EnumDef;
+use compiler::types::Niche;
+use compiler::types::Ty as Type;
+use compiler::types::cases;
+use compiler::types::is_number;
+use compiler::types::is_pair;
+use compiler::types::is_vec;
+use compiler::types::leaves;
+use compiler::types::niche;
 use mir::inst::Term;
 use mir::inst::Ty;
 use mir::inst::word_class;
@@ -60,7 +70,11 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
             // A function the archive does not have is one nothing calls.
             good = at >= 0;
             if at >= 0 && !same_form(section.bodies[at].func, code.mir) {
-                at = place.get(f.name + "$words").unwrap_or(-1);
+                at = if plain(code.hir) {
+                    place.get(f.name + "$words").unwrap_or(-1)
+                } else {
+                    -1
+                };
                 if at >= 0 && !same_form(section.bodies[at].func, code.mir) {
                     at = -1;
                 }
@@ -132,7 +146,7 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
                 names.push(f.name);
                 // Where callers take the case in a word of its own.
                 let other = place.get(f.name + "$words").unwrap_or(-1);
-                if other >= 0 && other != own[n] {
+                if other >= 0 && other != own[n] && plain(code.hir) {
                     if let Option::Some(twin) = in_words(
                         section.bodies[other].func,
                         func,
@@ -148,9 +162,45 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
     return new Spliced(section, names, refused);
 }
 
+/// Whether the `$words` form of a function has the words of its parameters and
+/// result as we do. It takes apart objects too that we leave as they are, and
+/// drops parameters that are not read.
+fn plain(Tree body) -> bool {
+    let i = 0;
+    while i < body.params {
+        if !in_the_same_words(body.locals[i].ty, body.enums) {
+            return false;
+        }
+        i += 1;
+    }
+    return in_the_same_words(body.returns, body.enums);
+}
+
+fn in_the_same_words(Type t, Vec<EnumDef> enums) -> bool {
+    for x in leaves(t) {
+        if x == Type::String || x == Type::Unit || is_number(x, enums) || is_vec(x) {
+            continue;
+        }
+        if niche(x, enums) == Niche::No && !is_pair(x, enums) {
+            return false;
+        }
+        for c in cases(x, enums).unwrap_or(Vec::new()) {
+            for p in c.payload {
+                if p != Type::String && p != Type::Unit && !is_number(p, enums) && !is_vec(p) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 /// Whether a call of one can call the other.
 fn same_form(Func a, Func b) -> bool {
-    if a.params.len() != b.params.len() || !same(a.ret, b.ret) || !same(a.ret_hi, b.ret_hi) {
+    if a.params.len() != b.params.len() ||
+       !same(a.ret, b.ret) ||
+       !same(a.ret_hi, b.ret_hi) ||
+       a.ret_more.len() != b.ret_more.len() {
         return false;
     }
     let i = 0;
@@ -180,6 +230,7 @@ fn in_words(Func like, Func f, int label) -> Option<Func> {
     let ret = f.ret.unwrap_or(Ty::Bottom);
     if ret != Ty::NicheOpt && ret != Ty::NicheRes ||
        like.ret_hi != Option::Some(Ty::I64) ||
+       like.ret_more.len() > 0 ||
        like.params.len() != f.params.len() ||
        word_class(like.ret.unwrap_or(Ty::Bottom)) != Ty::I64 {
         return Option::None;

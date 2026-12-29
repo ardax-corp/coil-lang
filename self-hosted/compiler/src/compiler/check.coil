@@ -31,6 +31,7 @@ use compiler::types::has_changing;
 use compiler::types::has_form;
 use compiler::types::is_enum;
 use compiler::types::is_payload;
+use compiler::types::is_tuple;
 use compiler::types::is_vec;
 use compiler::types::numbers;
 use compiler::types::same;
@@ -1307,6 +1308,13 @@ impl Checker {
             Ty::Vec(e) => self.refused(e),
             Ty::Result(e, f) => self.refused(e) || self.refused(f),
             Ty::Enum(i, _) => self.enums[i].refusal.is_some(),
+            Ty::Tuple(items) => {
+                let any = false;
+                for x in items {
+                    any = any || self.refused(x);
+                }
+                any
+            },
             default => false,
         };
     }
@@ -1650,10 +1658,15 @@ impl Checker {
     fn any_type(Type t) -> Option<Ty> {
         return match t.kind {
             TypeKind::Group(x) => self.any_type(x),
-            TypeKind::Tuple(items) => if items.len() == 0 {
-                Option::Some(Ty::Unit)
-            } else {
-                Option::None
+            TypeKind::Tuple(items) => {
+                if items.len() == 0 {
+                    return Option::Some(Ty::Unit);
+                }
+                let out: Vec<Ty> = [];
+                for x in items {
+                    out.push(self.any_type(x)?);
+                }
+                Option::Some(Ty::Tuple(out))
             },
             TypeKind::Named(path, args) => if path.segments.len() == 1 {
                 self.named_type(path.text(), args)
@@ -1900,6 +1913,8 @@ impl Checker {
         return Option::Some(
             if is_vec(ty) {
                 "a Vec of these"
+            } else if is_tuple(ty) {
+                "a tuple of these"
             } else {
                 "an enum that is an object"
             },
@@ -2077,11 +2092,99 @@ impl Checker {
         match l.pattern.kind {
             PatternKind::Bind(name) => self.bind(l.pattern.id, name, ty, LocalKind::Let),
             PatternKind::Wildcard => self.bind(l.pattern.id, "_", ty, LocalKind::Let),
+            default => self.apart(l.pattern, ty, LocalKind::Let),
+        }
+        return Ty::Unit;
+    }
+
+    /// The names of `(a, (b, _))` for a value of type `ty`.
+    fn apart(Pattern p, Ty ty, LocalKind kind) {
+        let names: Vec<string> = [];
+        self.binders(p, names);
+        let i = 0;
+        for n in names {
+            i += 1;
+            if i <= at_name(names, n) + 1 {
+                continue;
+            }
+            self.report(
+                "E0108",
+                "Duplicate binder `" + n + "` in let pattern",
+                p.start,
+                p.end,
+                Option::Some("each name may appear at most once in a let pattern"),
+            );
+            return;
+        }
+        self.part(p, ty, kind);
+    }
+
+    fn binders(Pattern p, Vec<string> names) {
+        match p.kind {
+            PatternKind::Bind(name) => {
+                names.push(name);
+            },
+            PatternKind::Tuple(parts) => {
+                for x in parts {
+                    self.binders(x, names);
+                }
+            },
+            default => {},
+        }
+    }
+
+    fn part(Pattern p, Ty of, LocalKind kind) {
+        let ty = self.types.resolve(of);
+        match p.kind {
+            PatternKind::Bind(name) => self.bind(p.id, name, ty, kind),
+            PatternKind::Wildcard => {},
+            PatternKind::Tuple(parts) => {
+                let items = match ty {
+                    Ty::Tuple(items) => items,
+                    Ty::Var(_) => {
+                        self.refuse("a value of no known type taken apart");
+                        return;
+                    },
+                    Ty::Unknown => {
+                        self.refuse("a value of no known type taken apart");
+                        return;
+                    },
+                    default => {
+                        self.report(
+                            "E0119",
+                            "cannot destructure type `" + ty_text(ty) + "` with a tuple pattern",
+                            p.start,
+                            p.end,
+                            Option::Some("RHS must be a tuple"),
+                        );
+                        return;
+                    },
+                };
+                if items.len() != parts.len() {
+                    self.wrong_length(p, parts.len(), ty);
+                    return;
+                }
+                let i = 0;
+                for x in parts {
+                    self.part(x, items[i], kind);
+                    i += 1;
+                }
+            },
             default => {
                 self.refuse("a pattern in a let");
             },
         }
-        return Ty::Unit;
+    }
+
+    fn wrong_length(Pattern p, int parts, Ty ty) {
+        self.report(
+            "E0119",
+            "tuple pattern has " + parts.show() + " elements, but value has type `" + ty_text(ty) +
+            "`",
+            p.start,
+            p.end,
+            Option::Some("adjust the pattern or the RHS tuple arity"),
+        );
     }
 
     fn const_(Binding b, Stmt s) -> Ty {
@@ -2196,9 +2299,7 @@ impl Checker {
         match f.pattern.kind {
             PatternKind::Bind(name) => self.bind(f.pattern.id, name, item, LocalKind::Loop),
             PatternKind::Wildcard => self.bind(f.pattern.id, "_", item, LocalKind::Loop),
-            default => {
-                self.refuse("a pattern in a for");
-            },
+            default => self.apart(f.pattern, item, LocalKind::Loop),
         }
         self.loops += 1;
         self.block(f.body, Ty::Unknown);
@@ -2282,7 +2383,7 @@ impl Checker {
             ExprKind::Tuple(items) => if items.len() == 0 {
                 Ty::Unit
             } else {
-                self.refuse("a tuple")
+                self.tuple(items, want)
             },
             ExprKind::Error => Ty::Unknown,
             ExprKind::Str(s) => if same(self.types.resolve(want), Ty::Byte) {
@@ -2316,10 +2417,34 @@ impl Checker {
             default => self.refuse("another expression"),
         };
         self.node_types[e.id] = ty;
-        if is_enum(ty) || is_vec(ty) {
+        if is_enum(ty) || is_vec(ty) || is_tuple(ty) {
             self.sums.push(e.id);
         }
         return ty;
+    }
+
+    fn tuple(Vec<Expr> items, Ty want) -> Ty {
+        let hints: Vec<Ty> = [];
+        if let Ty::Tuple(of) = self.types.resolve(want) {
+            if of.len() == items.len() {
+                hints = of;
+            }
+        }
+        let out: Vec<Ty> = [];
+        for x in items {
+            let i = out.len();
+            out.push(
+                self.expr(
+                    x,
+                    if i < hints.len() {
+                        hints[i]
+                    } else {
+                        Ty::Unknown
+                    },
+                ),
+            );
+        }
+        return Ty::Tuple(out);
     }
 
     /// `raise e` is `return Err(e)`.
@@ -2524,7 +2649,7 @@ impl Checker {
                     },
                     Ty::Unknown => ty,
                     Ty::Var(_) => self.refuse("an operand of no known type"),
-                    default => if is_enum(ty) || can_change(ty) {
+                    default => if is_enum(ty) || can_change(ty) || is_tuple(ty) {
                         self.refuse("an operator on an enum or class")
                     } else {
                         self.report(
@@ -2544,7 +2669,7 @@ impl Checker {
             },
             UnaryOp::Not => {
                 let ty = self.types.resolve(self.expr(x, Ty::Unknown));
-                if is_enum(ty) || can_change(ty) {
+                if is_enum(ty) || can_change(ty) || is_tuple(ty) {
                     self.refuse("an operator on an enum or class");
                 } else if same(ty, Ty::Float) || same(ty, Ty::String) {
                     self.report(
@@ -2621,6 +2746,9 @@ impl Checker {
         if is_enum(ty) && op != BinaryOp::Eq && op != BinaryOp::Ne {
             self.refuse("an order of enums");
         }
+        if is_tuple(ty) && op != BinaryOp::Eq && op != BinaryOp::Ne {
+            self.refuse("an order of tuples");
+        }
         if same(ty, Ty::Bool) && op != BinaryOp::Eq && op != BinaryOp::Ne {
             let sign = binary(op);
             self.report(
@@ -2691,7 +2819,7 @@ impl Checker {
             } else {
                 self.cannot_apply(op, sign, ty, start, end)
             },
-            default => if is_enum(ty) || can_change(ty) {
+            default => if is_enum(ty) || can_change(ty) || is_tuple(ty) {
                 self.refuse("an operator on an enum or class")
             } else {
                 self.cannot_apply(op, sign, ty, start, end)
@@ -2760,6 +2888,11 @@ impl Checker {
 
     /// The type of what is assigned to.
     fn place(Expr target) -> Ty {
+        return self.place_in(target, true);
+    }
+
+    /// Without `whole` it is assigned to in part.
+    fn place_in(Expr target, bool whole) -> Ty {
         let x = peel(target);
         if let ExprKind::Name(name) = x.kind {
             let l = self.lookup(name);
@@ -2793,9 +2926,9 @@ impl Checker {
             let base = peel(of);
             // What the assignment changes is a local, whole or in part.
             let ty = match base.kind {
-                ExprKind::Name(_) => self.place(base),
-                ExprKind::Field(_, _) => self.place(base),
-                ExprKind::Index(_, _) => self.place(base),
+                ExprKind::Name(_) => self.place_in(base, false),
+                ExprKind::Field(_, _) => self.place_in(base, false),
+                ExprKind::Index(_, _) => self.place_in(base, false),
                 default => self.refuse("an assignment to a part of a value"),
             };
             let out = self.field_type(x, ty, name.text);
@@ -2805,9 +2938,9 @@ impl Checker {
         if let ExprKind::Index(of, i) = x.kind {
             let base = peel(of);
             let ty = match base.kind {
-                ExprKind::Name(_) => self.place(base),
-                ExprKind::Field(_, _) => self.place(base),
-                ExprKind::Index(_, _) => self.place(base),
+                ExprKind::Name(_) => self.place_in(base, false),
+                ExprKind::Field(_, _) => self.place_in(base, false),
+                ExprKind::Index(_, _) => self.place_in(base, false),
                 default => self.refuse("an assignment to a part of a value"),
             };
             if self.types.resolve(ty) == Ty::String {
@@ -2821,6 +2954,17 @@ impl Checker {
             }
             let out = self.index(x, ty, i);
             self.node_types[x.id] = out;
+            if whole && is_tuple(self.types.resolve(ty)) {
+                return self.report(
+                    "E0107",
+                    "Invalid assignment target",
+                    x.start,
+                    x.end,
+                    Option::Some(
+                        "a tuple cannot be changed in place; build a new tuple: `t = (v, t[1]);`",
+                    ),
+                );
+            }
             return out;
         }
         return self.refuse("another assignment");
@@ -2833,6 +2977,9 @@ impl Checker {
         let out = match ty {
             Ty::Vec(x) => x,
             Ty::String => Ty::Byte,
+            Ty::Tuple(items) => {
+                return self.item(e, items, i);
+            },
             default => {
                 if !is_plain(ty) {
                     return self.refuse("an index into another type");
@@ -2859,6 +3006,27 @@ impl Checker {
             i.end,
             Option::Some("index with an `int` (or a `byte`)"),
         );
+    }
+
+    /// The type of item `i` of a tuple of `items`.
+    fn item(Expr e, Vec<Ty> items, Expr i) -> Ty {
+        let n = match literal(i) {
+            Option::Some(n) => n,
+            Option::None => {
+                return self.refuse("an item of a tuple by a computed index");
+            },
+        };
+        if n < 0 || n >= items.len() {
+            let len = items.len().show();
+            return self.report(
+                "E0400",
+                "tuple index " + n.show() + " out of bounds for tuple of length " + len,
+                e.start,
+                e.end,
+                Option::Some("indices are valid in [0.." + len + "); the tuple has length " + len),
+            );
+        }
+        return items[n];
     }
 
     /// `[a, b]` where a `Vec` is expected.
@@ -3713,7 +3881,7 @@ impl Checker {
     /// The type of what a pattern is matched with.
     fn scrutinee(Expr e) -> Ty {
         let ty = self.types.resolve(self.expr(e, Ty::Unknown));
-        if is_enum(ty) || same(ty, Ty::Int) || same(ty, Ty::Byte) {
+        if is_enum(ty) || same(ty, Ty::Int) || same(ty, Ty::Byte) || is_tuple(ty) {
             return ty;
         }
         return self.refuse("a match on another type");
@@ -3790,6 +3958,17 @@ impl Checker {
             self.report(
                 "E0209",
                 "Non-exhaustive match on `int`: literal arms cannot cover every value",
+                e.start,
+                e.end,
+                Option::Some("add a `default => ...` arm to cover the remaining values"),
+            );
+            return;
+        }
+        if is_tuple(of) {
+            // The Rust compiler has no such match to compare with.
+            self.report(
+                "E0209",
+                "Non-exhaustive match on `" + ty_text(of) + "`: the arms leave values out",
                 e.start,
                 e.end,
                 Option::Some("add a `default => ...` arm to cover the remaining values"),
@@ -3884,10 +4063,31 @@ impl Checker {
                     CasePayload::Record(fields) => self.take_named(p, path, c, fields, of),
                 }
             },
+            PatternKind::Tuple(parts) => self.items_of(p, parts, self.types.resolve(of)),
             default => {
                 self.refuse("another pattern");
             },
         }
+    }
+
+    fn items_of(Pattern p, Vec<Pattern> parts, Ty of) {
+        if let Ty::Tuple(items) = of {
+            if items.len() != parts.len() {
+                self.wrong_length(p, parts.len(), of);
+                self.after_mistake(parts);
+                return;
+            }
+            self.case_of[p.id] = 0;
+            self.node_types[p.id] = of;
+            let i = 0;
+            for x in parts {
+                self.pattern(x, items[i]);
+                i += 1;
+            }
+            return;
+        }
+        self.refuse("a tuple pattern for another type");
+        self.after_mistake(parts);
     }
 
     /// Whether the path names an enum whose cases are all known.
@@ -4094,6 +4294,13 @@ impl Checker {
             PatternKind::Default => true,
             PatternKind::Bind(_) => self.case_of[p.id] < 0,
             PatternKind::Group(x) => self.is_total(x),
+            PatternKind::Tuple(parts) => {
+                let all = true;
+                for x in parts {
+                    all = all && self.is_total(x);
+                }
+                all
+            },
             default => false,
         };
     }
@@ -4126,6 +4333,13 @@ impl Checker {
 
     fn part_shapes(Pattern p, Case c) -> Vec<Shape> {
         let out = any(c.payload.len());
+        if let PatternKind::Tuple(parts) = p.kind {
+            let i = 0;
+            for x in parts {
+                out[i] = self.shape(x);
+                i += 1;
+            }
+        }
         if let PatternKind::Case(_, payload) = p.kind {
             match payload {
                 CasePayload::Unit => (),
