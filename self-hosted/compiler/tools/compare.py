@@ -40,11 +40,36 @@ def quiet(cmd, **kw):
 def same_form(text):
     """The text without what only later passes read, or no pass does: whether a
     number is an `int` or a `byte` before it is one word, how a loop without
-    a name calls it, and types left open in functions that never return."""
+    a name calls it, types left open in functions that never return, which
+    case an enum's type was narrowed to, in what order the locals were numbered,
+    and whether the last statement of a `()` block is its value."""
+    text = re.sub(r"enum (\w+) \{(?:[^{}]|\{[^{}]*\})*\}", r"\1", text)
+    text = re.sub(r"::v\d+\b", "", text).replace(" result-mode", "")
+    text = text.replace("lit () : unit", "make tuple : unit")
+    order = {}
+    text = re.sub(r"%(\d+)", lambda m: f"%{order.setdefault(m[1], len(order))}", text)
     text = re.sub(r" \{nonneg\}", "", text)
     text = re.sub(r"\blit (\d+) : (int|byte)$", r"lit \1", text, flags=re.M)
     text = re.sub(r"\bfor (item|_)%", "for %", text)
-    return re.sub(r" : t\d+$", " : unit", text, flags=re.M).rstrip()
+    return untailed(re.sub(r" : t\d+$", " : unit", text, flags=re.M).rstrip())
+
+
+def untailed(text):
+    """The text with the tail of each `()` block as one more statement."""
+    out, blocks, moved = [], [], []
+    for line in text.split("\n"):
+        body = line.lstrip()
+        pad = len(line) - len(body)
+        while blocks and blocks[-1][0] >= pad:
+            blocks.pop()
+        while moved and moved[-1] >= pad:
+            moved.pop()
+        if body == "=>" and blocks and blocks[-1] == (pad - 2, True):
+            moved.append(pad)
+            continue
+        blocks.append((pad, body == "block : unit"))
+        out.append(" " * (pad - 2 * len(moved)) + body)
+    return "\n".join(out)
 
 
 def functions(text):
