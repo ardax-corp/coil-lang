@@ -168,3 +168,12 @@ test("errors as text") {
         "   │              ┬\n   │              ╰── to close this `(`\n───╯\n",
     );
 }
+
+// The Rust parser took both of these once: #3775 dropped the first value, and
+// #3778 read a cast to `sert`.
+test("two values in parentheses, and a word that begins with `as`") {
+    assert!(code("fn main() { let n = 41; let m = (1 n + 1); }") == "E0001");
+    assert!(code("fn main() { let m = (f() g()); }") == "E0001");
+    assert!(code("fn main() { let n = 41; let m = n assert; }") == "E0001");
+    assert!(code("fn main() { let m = (1, 2); let k = m[0] as byte; }") == "");
+}
