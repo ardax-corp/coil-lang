@@ -4,9 +4,15 @@
 use collections::map::HashMap;
 use compiler::check::Checked;
 use compiler::check::Local;
+use compiler::build::resolved;
+use compiler::check::Signature;
+use compiler::check::short;
+use compiler::hir::Bin;
 use compiler::hir::Body;
 use compiler::hir::Kind;
 use compiler::hir::Node;
+use compiler::hir::Un;
+use compiler::traits::Traits;
 use compiler::types::Case;
 use compiler::types::ClassDef;
 use compiler::types::EnumDef;
@@ -17,9 +23,11 @@ use compiler::types::is_loose;
 use compiler::types::is_refused;
 use compiler::types::parts;
 use compiler::types::rebuilt;
+use compiler::types::same_head;
 use compiler::types::spread_apart;
 use compiler::types::spread_refusals;
 use compiler::types::ty_text;
+use syntax::ast::BinaryOp;
 use text::Joined;
 
 /// How deep types in types go, and how long a type is as text, before the program
@@ -51,6 +59,10 @@ fn instances(Checked checked, Vec<Option<Body>> bodies) -> Instances {
         HashMap::new(),
         HashMap::new(),
         HashMap::new(),
+        HashMap::new(),
+        checked.functions,
+        checked.traits,
+        false,
     );
     let i = 0;
     while i < bodies.len() {
@@ -59,6 +71,13 @@ fn instances(Checked checked, Vec<Option<Body>> bodies) -> Instances {
         i += 1;
     }
     if !has_generics(checked) {
+        i = 0;
+        while i < bodies.len() {
+            if checked.functions[i].type_params.len() > 0 {
+                m.out.bodies[i] = Option::None;
+            }
+            i += 1;
+        }
         return m.out;
     }
     i = 0;
@@ -67,7 +86,7 @@ fn instances(Checked checked, Vec<Option<Body>> bodies) -> Instances {
             m.out.bodies[i] = if b.generic > 0 {
                 Option::None
             } else {
-                Option::Some(m.made(b, Vec::new()))
+                m.whole(i, b, Vec::new())
             };
         }
         i += 1;
@@ -75,7 +94,7 @@ fn instances(Checked checked, Vec<Option<Body>> bodies) -> Instances {
     // The ones made for calls, whose calls make more.
     while i < m.out.bodies.len() {
         if let Option::Some(b) = m.out.bodies[i] {
-            m.out.bodies[i] = Option::Some(m.made(b, m.args_of(i)));
+            m.out.bodies[i] = m.whole(i, b, m.args_of(i));
         }
         i += 1;
     }
@@ -109,8 +128,11 @@ fn has_generics(Checked checked) -> bool {
             return true;
         }
     }
+    if checked.traits.instances.len() > 0 {
+        return true;
+    }
     for f in checked.functions {
-        if f.type_params.len() > 0 {
+        if f.type_params.len() > 0 && !(f.of_trait >= 0 && checked.traits.all[f.of_trait].native) {
             return true;
         }
     }
@@ -127,11 +149,29 @@ class Mono {
     pub args: HashMap<int, Vec<Ty>>,
     /// How deep the types of a class or an enum that is made go, by `mark`.
     pub depths: HashMap<string, int>,
+    /// The class or enum with its types that one is made for, by `mark`.
+    pub made_of: HashMap<string, Ty>,
+    /// As the checker has them.
+    pub functions: Vec<Signature>,
+    pub traits: Traits,
+    /// Whether a call in the body has no function to call.
+    pub missing: bool,
 }
 
 impl Mono {
     pub fn args_of(int at) -> Vec<Ty> {
         return self.args.get(at).unwrap_or(Vec::new());
+    }
+
+    /// Function `at` made of `b`, or why there is none.
+    pub fn whole(int at, Body b, Vec<Ty> args) -> Option<Body> {
+        self.missing = false;
+        let out = self.made(b, args);
+        if self.missing {
+            self.out.refusals[at] = Option::Some("a function of a trait that a type does not have");
+            return Option::None;
+        }
+        return Option::Some(out);
     }
 
     /// `b` for these types, its calls of functions made for theirs.
@@ -146,21 +186,14 @@ impl Mono {
         let i = 0;
         for n in b.exprs {
             let ty = self.ty(n.ty, args);
-            if let Kind::Call(f, name, words) = n.kind {
-                if let Option::Some(given) = b.given.get(i) {
-                    let of: Vec<Ty> = [];
-                    for t in given {
-                        of.push(self.ty(t, args));
-                    }
-                    b.exprs[i] = new Node(
-                        ty,
-                        n.start,
-                        n.end,
-                        Kind::Call(self.function(f, of), name, words),
-                    );
-                    i += 1;
-                    continue;
+            if let Option::Some(given) = b.given.get(i) {
+                let of: Vec<Ty> = [];
+                for t in given {
+                    of.push(self.ty(t, args));
                 }
+                b.exprs[i] = new Node(ty, n.start, n.end, self.call(n.kind, of));
+                i += 1;
+                continue;
             }
             if ty != n.ty {
                 b.exprs[i] = new Node(ty, n.start, n.end, n.kind);
@@ -168,6 +201,103 @@ impl Mono {
             i += 1;
         }
         return b;
+    }
+
+    /// The call `k` of a function whose type parameters are `args`.
+    fn call(Kind k, Vec<Ty> args) -> Kind {
+        let (f, name, words) = match k {
+            Kind::Call(f, name, words) => (f, name, words),
+            Kind::Over(name, f, words) => (f, name, words),
+            default => {
+                return k;
+            },
+        };
+        let sig = self.functions[f];
+        if sig.of_trait < 0 {
+            return Kind::Call(self.function(f, args), name, words);
+        }
+        if let Option::Some(found) = self.instance(sig.of_trait, args) {
+            let (at, own) = found;
+            let method = short(sig.name);
+            if let Option::Some(g) = self.traits.instances[at].methods.get(method) {
+                // Its type parameters, then those of the function.
+                for i in self.traits.all[sig.of_trait].params.len()..args.len() {
+                    own.push(args[i]);
+                }
+                return Kind::Call(self.function(g, own), name, words);
+            }
+        } else if self.traits.is_given(sig.of_trait, args[0]) {
+            let method = short(sig.name);
+            if method == "show" {
+                return Kind::Show(words[0]);
+            }
+            if method == "len" {
+                return Kind::Len(words[0]);
+            }
+            if let Option::Some(op) = operator(method, args[0]) {
+                return if words.len() == 1 {
+                    Kind::Un(
+                        if method == "neg" {
+                            Un::Neg
+                        } else {
+                            Un::BitNot
+                        },
+                        words[0],
+                    )
+                } else {
+                    Kind::Bin(op, words[0], words[1])
+                };
+            }
+        } else {
+            self.missing = true;
+        }
+        if sig.native != "" {
+            self.missing = true;
+        }
+        return Kind::Call(self.function(f, args), name, words);
+    }
+
+    /// The instance of trait `of` for these types, and what its type parameters
+    /// are.
+    fn instance(int of, Vec<Ty> args) -> Option<(int, Vec<Ty>)> {
+        for at in self.traits.by_trait.get(of).unwrap_or(Vec::new()) {
+            let x = self.traits.instances[at];
+            let own: Vec<Ty> = [];
+            for _ in x.params {
+                own.push(Ty::Unknown);
+            }
+            let fits = true;
+            for i in 0..x.args.len() {
+                fits = fits && self.is_like(x.args[i], args[i], own);
+            }
+            if fits {
+                return Option::Some((at, own));
+            }
+        }
+        return Option::None;
+    }
+
+    /// Whether `pattern` is `t` for some types, which go into `own`.
+    fn is_like(Ty pattern, Ty t, Vec<Ty> own) -> bool {
+        if let Ty::Param(i, _) = pattern {
+            if own[i] == Ty::Unknown {
+                own[i] = t;
+            }
+            return mark(own[i]) == mark(t);
+        }
+        // What it was made of.
+        let whole = self.made_of.get(mark(t)).unwrap_or(t);
+        let a = parts(pattern);
+        let b = parts(whole);
+        if !same_head(pattern, whole) || a.len() != b.len() {
+            return false;
+        }
+        for i in 0..a.len() {
+            if !self.is_like(a[i], b[i], own) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /// Function `f` for `args`.
@@ -233,6 +363,7 @@ impl Mono {
         }
         let at = self.out.classes.len();
         self.known.insert(key, at);
+        self.made_of.insert("c" + at.show(), Ty::Class(i, def.name, args));
         self.out.classes.push(new ClassDef(name, [], [], def.refusal, def.native, false));
         self.depths.insert("c" + at.show(), self.depth(args));
         if self.is_endless(args) {
@@ -259,6 +390,7 @@ impl Mono {
         }
         let at = self.out.enums.len();
         self.known.insert(key, at);
+        self.made_of.insert("e" + at.show(), Ty::Enum(i, def.name, args));
         self.out.enums.push(new EnumDef(name, [], [], def.numbers, def.refusal, false));
         self.depths.insert("e" + at.show(), self.depth(args));
         if self.is_endless(args) {
@@ -321,6 +453,51 @@ impl Mono {
     fn fits(Ty t) -> bool {
         return has_form(t, self.out.enums) && !is_refused(t, self.out.classes, self.out.enums);
     }
+}
+
+/// What the function of a trait every program has does to numbers and strings.
+fn operator(string method, Ty ty) -> Option<Bin> {
+    let op = if method == "add" {
+        BinaryOp::Add
+    } else if method == "sub" {
+        BinaryOp::Sub
+    } else if method == "mul" {
+        BinaryOp::Mul
+    } else if method == "div" {
+        BinaryOp::Div
+    } else if method == "rem" {
+        BinaryOp::Mod
+    } else if method == "pow" {
+        BinaryOp::Pow
+    } else if method == "shl" {
+        BinaryOp::Shl
+    } else if method == "shr" {
+        BinaryOp::Shr
+    } else if method == "bitand" {
+        BinaryOp::BitAnd
+    } else if method == "bitor" {
+        BinaryOp::BitOr
+    } else if method == "bitxor" {
+        BinaryOp::BitXor
+    } else if method == "eq" {
+        BinaryOp::Eq
+    } else if method == "ne" {
+        BinaryOp::Ne
+    } else if method == "lt" {
+        BinaryOp::Lt
+    } else if method == "le" {
+        BinaryOp::Le
+    } else if method == "gt" {
+        BinaryOp::Gt
+    } else if method == "ge" {
+        BinaryOp::Ge
+    } else if method == "neg" || method == "bitnot" {
+        // It has one operand.
+        BinaryOp::Sub
+    } else {
+        return Option::None;
+    };
+    return Option::Some(resolved(op, ty));
 }
 
 /// Tells lists of types without parameters apart.

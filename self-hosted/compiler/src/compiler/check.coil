@@ -39,6 +39,11 @@ use compiler::types::is_tuple;
 use compiler::types::is_vec;
 use compiler::types::numbers;
 use compiler::types::parts;
+use compiler::traits::Bound;
+use compiler::traits::Instance;
+use compiler::traits::Trait as KnownTrait;
+use compiler::traits::Traits;
+use compiler::builtin::PRELUDE_TRAITS;
 use compiler::builtin::native;
 use compiler::format::Piece;
 use compiler::format::pieces;
@@ -82,6 +87,7 @@ use syntax::ast::Path;
 use syntax::ast::Pattern;
 use syntax::ast::PatternKind;
 use syntax::ast::Stmt;
+use syntax::ast::Trait;
 use syntax::ast::StmtKind;
 use syntax::ast::Type;
 use syntax::ast::TypeKind;
@@ -129,9 +135,17 @@ class Signature {
     /// Why no call of it can be checked.
     pub refusal: Option<string>,
     pub decl: Function,
-    /// The function of the runtime that it is, `""` for one of the program.
+    /// The function of the runtime that it is, `""` for one of the program and
+    /// `NO_BODY` for one that a trait only names.
     pub native: string,
+    /// The trait it is a function of, or -1.
+    pub of_trait: int,
+    /// What its type parameters are said to have.
+    pub bounds: Vec<Bound>,
 }
+
+/// A function of a trait without a default.
+const NO_BODY: string = "no body";
 
 /// A `const` or `static` of a module.
 class Constant {
@@ -150,6 +164,7 @@ class Names {
     pub classes: HashMap<string, int>,
     pub constants: HashMap<string, int>,
     pub modules: HashMap<string, int>,
+    pub traits: HashMap<string, int>,
     /// The macros of `tests` that the compiler knows.
     pub macros: HashMap<string, string>,
     /// Names of other declarations, and of what was not found.
@@ -161,6 +176,7 @@ class Names {
 impl Names {
     pub static fn empty() -> Names {
         return new Names(
+            HashMap::new(),
             HashMap::new(),
             HashMap::new(),
             HashMap::new(),
@@ -187,7 +203,7 @@ fn beyond(ItemKind k) -> Option<string> {
         // `declare_class` and `declare_methods` say why they leave one out.
         ItemKind::Class(_) => Option::None,
         ItemKind::Enum(_) => Option::None,
-        ItemKind::Trait(_) => Option::Some("a trait"),
+        ItemKind::Trait(_) => Option::None,
         ItemKind::Impl(_) => Option::None,
         ItemKind::TypeAlias(_) => Option::Some("a type alias"),
         ItemKind::Binding(_) => Option::None,
@@ -260,6 +276,7 @@ class Checked {
     pub skipped: Vec<string>,
     /// The mistakes in each module.
     pub diagnostics: Vec<Vec<Diagnostic>>,
+    pub traits: Traits,
 }
 
 impl Checked {
@@ -314,6 +331,9 @@ fn check(Program program) -> Checked {
         false,
         HashMap::new(),
         HashMap::new(),
+        Traits::empty(),
+        Names::empty(),
+        Option::None,
     );
     let i = 0;
     while i < next_id {
@@ -442,6 +462,7 @@ fn check(Program program) -> Checked {
         sources,
         c.skipped,
         found,
+        c.traits,
     );
 }
 
@@ -649,6 +670,18 @@ fn built_in(string name) -> Option<string> {
     return Option::None;
 }
 
+/// The type parameters `params` and those of `f`.
+fn with_own(Vec<string> params, Function f) -> Vec<string> {
+    let all: Vec<string> = [];
+    for n in params {
+        all.push(n);
+    }
+    for n in names_of(f.type_params) {
+        all.push(n);
+    }
+    return all;
+}
+
 /// Whether each stands for any type.
 fn are_plain(Vec<TypeParam> params) -> bool {
     for p in params {
@@ -797,6 +830,11 @@ class Checker {
     pub params: HashMap<string, Ty>,
     /// What the type parameters of the function each call calls stand for there.
     pub given: HashMap<int, Vec<Ty>>,
+    pub traits: Traits,
+    /// The names of the traits every program has.
+    pub prelude: Names,
+    /// The type whose function of a trait the next call is.
+    pub own_type: Option<Ty>,
 }
 
 impl Checker {
@@ -904,6 +942,36 @@ impl Checker {
         spread_refusals(self.classes, self.enums);
         i = 0;
         for m in modules {
+            if m.path == PRELUDE_TRAITS {
+                self.prelude = self.all_names[i];
+            }
+            i += 1;
+        }
+        i = 0;
+        for m in modules {
+            self.enter(i);
+            for item in m.tree.items {
+                if let ItemKind::Trait(t) = item.kind {
+                    if let Option::Some(at) = self.names.traits.get(t.name.text) {
+                        match self.bounds_of(t.type_params, 0) {
+                            Option::Some(all) => {
+                                for b in all {
+                                    if b.param == 0 {
+                                        self.traits.all[at].above.push(b.of);
+                                    }
+                                }
+                            },
+                            Option::None => {
+                                self.traits.all[at].refusal = Option::Some("the bounds of a trait");
+                            },
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        i = 0;
+        for m in modules {
             self.enter(i);
             self.diagnostics = found[i];
             for item in m.tree.items {
@@ -983,6 +1051,11 @@ impl Checker {
             }
             if let Option::Some(i) = there.classes.get(item) {
                 self.names.classes.insert(name, i);
+                self.other(name);
+                return;
+            }
+            if let Option::Some(i) = there.traits.get(item) {
+                self.names.traits.insert(name, i);
                 self.other(name);
                 return;
             }
@@ -1087,6 +1160,8 @@ impl Checker {
                             } else {
                                 ""
                             },
+                            -1,
+                            Vec::new(),
                         ),
                     );
             },
@@ -1122,6 +1197,8 @@ impl Checker {
                             refusal,
                             of_test(name, body),
                             "",
+                            -1,
+                            Vec::new(),
                         ),
                     );
             },
@@ -1165,11 +1242,7 @@ impl Checker {
             },
             ItemKind::Trait(t) => {
                 self.other(t.name.text);
-                for m in t.members {
-                    if let ItemKind::Function(f) = m.kind {
-                        self.names.methods.insert(f.name.text, t.name.text);
-                    }
-                }
+                self.declare_trait(item, t, path);
             },
             ItemKind::Stmt(s) => {
                 if is_macro(s) {
@@ -1229,6 +1302,112 @@ impl Checker {
             },
             default => {},
         }
+    }
+
+    /// The names of a trait. What they mean is found by `trait_signatures`.
+    fn declare_trait(Item item, Trait t, string path) {
+        let refusal: Option<string> = Option::None;
+        let params = names_of(t.type_params);
+        if item.attrs.len() > 0 {
+            refusal = Option::Some("a trait with attributes");
+        }
+        if params.len() == 0 {
+            refusal = Option::Some("a trait without a type parameter");
+        }
+        for m in t.members {
+            if let ItemKind::Function(f) = m.kind {
+                if f.contracts.len() > 0 {
+                    refusal = Option::Some("a trait with contracts");
+                }
+            } else {
+                refusal = Option::Some("a trait with other members");
+            }
+        }
+        if refusal.is_some() && self.module == 0 {
+            self.skipped.push(refusal.unwrap_or(""));
+        }
+        let name = if path == "" || self.native {
+            t.name.text
+        } else {
+            path + "::" + t.name.text
+        };
+        let at = self
+            .traits
+            .declare(
+                new KnownTrait(name, params, HashMap::new(), Vec::new(), self.native, refusal),
+            );
+        self.names.traits.insert(t.name.text, at);
+        for m in t.members {
+            if let ItemKind::Function(f) = m.kind {
+                self.names.methods.insert(f.name.text, t.name.text);
+                self.traits.method(at, f.name.text, self.functions.len());
+                let empty = match f.body {
+                    Option::Some(b) => b.stmts.len() == 0 && b.tail.is_none(),
+                    Option::None => true,
+                };
+                self
+                    .functions
+                    .push(
+                        new Signature(
+                            name + "::" + f.name.text,
+                            self.module,
+                            Option::None,
+                            "trait " + at.show(),
+                            Ty::Unknown,
+                            with_own(params, f),
+                            true,
+                            true,
+                            Vec::new(),
+                            Ty::Unknown,
+                            if m.attrs.len() > 0 {
+                                Option::Some("attributes")
+                            } else {
+                                refusal
+                            },
+                            f,
+                            if empty {
+                                NO_BODY
+                            } else {
+                                ""
+                            },
+                            at,
+                            Vec::new(),
+                        ),
+                    );
+            }
+        }
+    }
+
+    /// The trait `name` stands for here.
+    fn trait_named(string name) -> Option<int> {
+        if let Option::Some(at) = self.names.traits.get(name) {
+            return Option::Some(at);
+        }
+        if declares(self.names, name) {
+            return Option::None;
+        }
+        return self.prelude.traits.get(name);
+    }
+
+    /// The bounds of `params`, the first of which is number `from`. None when one
+    /// is not a trait the compiler knows.
+    fn bounds_of(Vec<TypeParam> params, int from) -> Option<Vec<Bound>> {
+        let out: Vec<Bound> = [];
+        let i = from;
+        for p in params {
+            if p.kind.is_some() {
+                return Option::None;
+            }
+            for b in p.bounds {
+                let of = self.trait_named(b.text)?;
+                if self.traits.all[of].refusal.is_some() || self.traits.all[of].params.len() > 1 {
+                    return Option::None;
+                }
+                out.push(new Bound(i, of));
+            }
+            i += 1;
+        }
+        return Option::Some(out);
     }
 
     /// Checks the constants, each after the ones it is made of, and finds
@@ -1420,6 +1599,10 @@ impl Checker {
         if let TypeKind::Named(path, args) = x.target.kind {
             let last = path.segments[path.segments.len() - 1].text;
             self.instances.insert(last, x.of.is_some() || self.instances.contains(last));
+            if x.of.is_some() {
+                self.declare_instance(item, x);
+                return;
+            }
             if args.len() == 0 {
                 params = names_of(x.type_params);
                 of = self.target_of(path, params);
@@ -1444,27 +1627,20 @@ impl Checker {
                 );
             }
         }
-        if x.of.is_some() || of == Ty::Unknown {
+        if of == Ty::Unknown {
             if self.module == 0 {
-                self
-                    .skipped
-                    .push(
-                        if x.of.is_some() {
-                            "an impl of a trait"
-                        } else {
-                            "an impl of another type"
-                        },
-                    );
+                self.skipped.push("an impl of another type");
             }
             return;
         }
+        let bounds = self.bounds_of(x.type_params, 0);
         for m in x.members {
             if let ItemKind::Function(f) = m.kind {
                 let refusal: Option<string> = Option::None;
                 if m.attrs.len() > 0 || item.attrs.len() > 0 {
                     refusal = Option::Some("attributes");
                 }
-                if !are_plain(x.type_params) {
+                if bounds.is_none() {
                     refusal = Option::Some("a bound on a type parameter");
                 }
                 let key = head(of) + "." + f.name.text;
@@ -1473,13 +1649,6 @@ impl Checker {
                     refusal = Option::Some("an overloaded function");
                 }
                 self.methods.insert(key, self.functions.len());
-                let all: Vec<string> = [];
-                for n in params {
-                    all.push(n);
-                }
-                for n in names_of(f.type_params) {
-                    all.push(n);
-                }
                 self
                     .functions
                     .push(
@@ -1489,7 +1658,7 @@ impl Checker {
                             Option::None,
                             head(of),
                             of,
-                            all,
+                            with_own(params, f),
                             f.is_static,
                             m.public,
                             Vec::new(),
@@ -1497,9 +1666,162 @@ impl Checker {
                             refusal,
                             f,
                             "",
+                            -1,
+                            bounds.unwrap_or(Vec::new()),
                         ),
                     );
             }
+        }
+    }
+
+    /// `impl Trait for Type { … }`
+    fn declare_instance(Item item, Impl x) {
+        let params = names_of(x.type_params);
+        let args = self.instance_args(x, params);
+        let of = -1;
+        if let Option::Some(path) = x.of {
+            if path.segments.len() == 1 {
+                of = self.trait_named(path.segments[0].text).unwrap_or(-1);
+            } else if let Option::Some(there) = self.module_at(path, path.segments.len() - 1) {
+                of = there.traits.get(path.segments[path.segments.len() - 1].text).unwrap_or(-1);
+            }
+        }
+        let bounds = self.bounds_of(x.type_params, 0);
+        let why: Option<string> = Option::None;
+        if of < 0 {
+            why = Option::Some("an impl of an unknown trait");
+        } else if self.traits.all[of].refusal.is_some() {
+            why = Option::Some("an impl of a trait that is refused");
+        } else if args.is_none() {
+            why = Option::Some("an impl of a trait for another type");
+        } else if bounds.is_none() {
+            why = Option::Some("an impl of a trait with another bound");
+        } else if item.attrs.len() > 0 {
+            why = Option::Some("an impl of a trait with attributes");
+        } else if args.unwrap_or(Vec::new()).len() != self.traits.all[of].params.len() {
+            why = Option::Some("an impl of a trait with other arguments");
+        }
+        if let Option::Some(reason) = why {
+            if self.module == 0 {
+                self.skipped.push(reason);
+            }
+            return;
+        }
+        let types = args.unwrap_or(Vec::new());
+        let made = new Instance(
+            of,
+            types,
+            params,
+            bounds.unwrap_or(Vec::new()),
+            HashMap::new(),
+            Option::None,
+        );
+        for m in x.members {
+            if let ItemKind::Function(f) = m.kind {
+                made.methods.insert(f.name.text, self.functions.len());
+                self
+                    .functions
+                    .push(
+                        new Signature(
+                            self.traits.all[of].name + " for " + ty_text(types[0]) + "::" +
+                            f.name.text,
+                            self.module,
+                            Option::None,
+                            head(types[0]),
+                            types[0],
+                            with_own(params, f),
+                            true,
+                            true,
+                            Vec::new(),
+                            Ty::Unknown,
+                            if m.attrs.len() > 0 {
+                                Option::Some("attributes")
+                            } else {
+                                Option::None
+                            },
+                            f,
+                            "",
+                            -1,
+                            made.bounds,
+                        ),
+                    );
+            }
+        }
+        self.traits.add(made);
+    }
+
+    /// The type an `impl` of a trait is for, then the other arguments of the
+    /// trait. The names among them that are no types are its type parameters
+    /// and go into `params`, where it does not list them.
+    fn instance_args(Impl x, Vec<string> params) -> Option<Vec<Ty>> {
+        let listed = params.len() > 0;
+        if !listed {
+            self.open_names(x.target, params);
+            for t in x.of_args {
+                self.open_names(t, params);
+            }
+        }
+        self.enter_params(params);
+        let out: Vec<Ty> = [];
+        let target = self.any_type(x.target);
+        if listed {
+            if let TypeKind::Named(path, args) = x.target.kind {
+                if args.len() == 0 {
+                    let own = as_params(params);
+                    let name = path.segments[path.segments.len() - 1].text;
+                    target = if path.segments.len() == 1 && self.named_type(name, own).is_some() {
+                        self.named_type(name, own)
+                    } else {
+                        let t = self.target_of(path, params);
+                        if t == Ty::Unknown {
+                            Option::None
+                        } else {
+                            Option::Some(t)
+                        }
+                    };
+                }
+            }
+        }
+        for t in x.of_args {
+            out.push(self.any_type(t).unwrap_or(Ty::Unknown));
+        }
+        self.enter_params(Vec::new());
+        for t in out {
+            if t == Ty::Unknown {
+                return Option::None;
+            }
+        }
+        let all: Vec<Ty> = [target?];
+        for t in out {
+            all.push(t);
+        }
+        return Option::Some(all);
+    }
+
+    /// Adds the names in `t` that stand for no type here.
+    fn open_names(Type t, Vec<string> out) {
+        match t.kind {
+            TypeKind::Group(x) => self.open_names(x, out),
+            TypeKind::Tuple(items) => {
+                for x in items {
+                    self.open_names(x, out);
+                }
+            },
+            TypeKind::Named(path, args) => {
+                for x in args {
+                    self.open_names(x, out);
+                }
+                let name = path.segments[0].text;
+                if path.segments.len() == 1 &&
+                   args.len() == 0 &&
+                   name != "string" &&
+                   scalar(name).is_none() &&
+                   !declares(self.names, name) &&
+                   at_name(out, name) < 0 {
+                    out.push(name);
+                }
+            },
+            default => (),
         }
     }
 
@@ -1538,9 +1860,6 @@ impl Checker {
                                 if name == "drop" {
                                     own.insert(path.segments[path.segments.len() - 1].text, name);
                                     break;
-                                }
-                                if name == "eq" || name == "ne" {
-                                    own.insert(path.segments[path.segments.len() - 1].text, name);
                                 }
                             }
                         }
@@ -1742,9 +2061,22 @@ impl Checker {
         if f.exported {
             refusal = Option::Some("an exported function");
         }
-        if !are_plain(f.type_params) || f.constraints.len() > 0 {
+        let sig = self.functions[at];
+        let own = self.bounds_of(f.type_params, sig.type_params.len() - f.type_params.len());
+        if own.is_none() || f.constraints.len() > 0 {
             refusal = Option::Some("a bound on a type parameter");
         }
+        let bounds: Vec<Bound> = [];
+        if sig.of_trait >= 0 {
+            bounds.push(new Bound(0, sig.of_trait));
+        }
+        for b in sig.bounds {
+            bounds.push(b);
+        }
+        for b in own.unwrap_or(Vec::new()) {
+            bounds.push(b);
+        }
+        self.functions[at].bounds = bounds;
         self.enter_params(self.functions[at].type_params);
         if self.params.keys().len() < self.functions[at].type_params.len() {
             refusal = Option::Some("two type parameters of one name");
@@ -2894,6 +3226,22 @@ impl Checker {
                         want
                     },
                 );
+                let ty = self.types.resolve(a);
+                if let Option::Some(at) = self.overloaded(op, ty) {
+                    self.expect(
+                        if is_shift(op) {
+                            Ty::Int
+                        } else {
+                            ty
+                        },
+                        b,
+                        e.start,
+                        e.end,
+                        "operands of `" + binary(op) + "`",
+                    );
+                    self.operator(e, at, ty);
+                    return ty;
+                }
                 self.arith(op, l, a, r, b, e.start, e.end, "`" + binary(op) + "`")
             },
         };
@@ -2921,8 +3269,15 @@ impl Checker {
         if same(ty, Ty::Unit) {
             self.refuse("a comparison of ()");
         }
+        if let Option::Some(at) = self.overloaded(op, ty) {
+            self.operator(e, at, ty);
+            return Ty::Bool;
+        }
         if is_generic(ty) {
             self.refuse("an operator on a type parameter");
+        }
+        if self.has_own(ty, Vec::new()) {
+            self.refuse("a comparison of what has its own `==` in it");
         }
         // Two instances of a class are equal where they are one object.
         if has_changing(ty, self.enums) || holds_class(ty, self.enums) {
@@ -2945,6 +3300,34 @@ impl Checker {
             );
         }
         return Ty::Bool;
+    }
+
+    /// Whether something in a value of type `t` has an instance of `Eq`.
+    fn has_own(Ty t, Vec<int> seen) -> bool {
+        if let Option::Some(_) = self.overloaded(BinaryOp::Eq, t) {
+            return true;
+        }
+        for x in parts(t) {
+            if self.has_own(x, seen) {
+                return true;
+            }
+        }
+        if let Ty::Enum(i, _, _) = t {
+            for s in seen {
+                if s == i {
+                    return false;
+                }
+            }
+            seen.push(i);
+            for c in cases(t, self.enums).unwrap_or(Vec::new()) {
+                for p in c.payload {
+                    if self.has_own(p, seen) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     /// The operands' types, a literal beside a `byte` made one.
@@ -3270,12 +3653,27 @@ impl Checker {
                 }
                 if n > 1 {
                     if let Option::Some(i) = self.class_at(p, n - 1) {
+                        if !self.methods.contains("class " + i.show() + "." + p.leaf().text) {
+                            if let Option::Some(out) = self.trait_path(e, p, args) {
+                                return out;
+                            }
+                        }
                         return self.static_method(e, p, "class " + i.show(), args);
                     }
                     if let Option::Some(i) = self.enum_at(p, n - 1) {
                         if self.case_at(p).is_none() && self.enums[i].refusal.is_none() {
+                            if !self.methods.contains("enum " + i.show() + "." + p.leaf().text) {
+                                if let Option::Some(out) = self.trait_path(e, p, args) {
+                                    return out;
+                                }
+                            }
                             return self.static_method(e, p, "enum " + i.show(), args);
                         }
+                    }
+                }
+                if n == 2 {
+                    if let Option::Some(out) = self.trait_path(e, p, args) {
+                        return out;
                     }
                 }
                 if n == 2 && p.segments[0].text == "Vec" && !self.names.others.contains("Vec") {
@@ -3353,6 +3751,142 @@ impl Checker {
         }
         self.may_use(e, "method", name, self.functions[at].of, self.functions[at].public);
         return self.called(e, path.text(), at, args);
+    }
+
+    /// `T::name(args)` of a type `T` that has a trait with a function `name`, and
+    /// `Trait::name(args)`.
+    fn trait_path(Expr e, Path path, Vec<Arg> args) -> Option<Ty> {
+        let owner = path.segments[path.segments.len() - 2].text;
+        let name = path.leaf().text;
+        if path.segments.len() == 2 {
+            if let Option::Some(of) = self.trait_named(owner) {
+                let at = self.traits.all[of].methods.get(name)?;
+                return Option::Some(self.trait_call(e, name, at, Option::None, Option::None, args));
+            }
+        }
+        let own: Vec<Ty> = [];
+        if let Option::Some(i) = self.class_at(path, path.segments.len() - 1) {
+            for _ in self.classes[i].params {
+                own.push(self.types.fresh());
+            }
+        } else if let Option::Some(i) = self.enum_at(path, path.segments.len() - 1) {
+            for _ in self.enums[i].params {
+                own.push(self.types.fresh());
+            }
+        }
+        let ty = if path.segments.len() == 2 {
+            self.named_type(owner, own)?
+        } else if let Option::Some(i) = self.class_at(path, path.segments.len() - 1) {
+            self.whole_class(i, own)?
+        } else {
+            self.whole_enum(self.enum_at(path, path.segments.len() - 1)?, own)?
+        };
+        let at = self.trait_function(ty, name)?;
+        if !self.functions[at].decl.is_static {
+            return Option::Some(self.refuse("an instance method called by its type"));
+        }
+        return Option::Some(
+            self.trait_call(e, path.text(), at, Option::Some(ty), Option::None, args),
+        );
+    }
+
+    /// The function `name` of the one trait with it that `ty` has.
+    fn trait_function(Ty ty, string name) -> Option<int> {
+        let found = -1;
+        for of in self.traits.by_method.get(name).unwrap_or(Vec::new()) {
+            if self.has(ty, of) {
+                if found >= 0 {
+                    return Option::None;
+                }
+                found = self.traits.all[of].methods.get(name).unwrap_or(-1);
+            }
+        }
+        return if found < 0 {
+            Option::None
+        } else {
+            Option::Some(found)
+        };
+    }
+
+    /// Whether `ty` has the trait `of`, as far as `ty` is known.
+    fn has(Ty ty, int of) -> bool {
+        if let Ty::Param(i, _) = ty {
+            for b in self.functions[self.at].bounds {
+                if b.param == i {
+                    for t in self.traits.with_above(b.of) {
+                        if t == of {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        return self.traits.is_given(of, ty) || self.traits.for_type(of, ty).len() > 0;
+    }
+
+    /// A call of function `at` of a trait for the type `own`, where that is told
+    /// before the arguments. `receiver` is the first of those in `x.name()`.
+    fn trait_call(
+        Expr e,
+        string name,
+        int at,
+        Option<Ty> own,
+        Option<Ty> receiver,
+        Vec<Arg> args,
+    ) -> Ty {
+        let of = self.functions[at].of_trait;
+        self.own_type = own;
+        let out = self.call_with(e, name, at, receiver, args);
+        self.own_type = Option::None;
+        self.narrow(e.id, of);
+        return out;
+    }
+
+    /// Where one instance alone fits what is known of a call's type, the other
+    /// arguments of the trait are the ones of it.
+    fn narrow(int id, int of) {
+        if self.traits.all[of].params.len() < 2 {
+            return;
+        }
+        let given = self.given.get(id).unwrap_or(Vec::new());
+        if given.len() == 0 {
+            return;
+        }
+        let fits = self.traits.for_type(of, self.types.resolve(given[0]));
+        if fits.len() != 1 {
+            return;
+        }
+        let x = self.traits.instances[fits[0]];
+        let fresh: Vec<Ty> = [];
+        for _ in x.params {
+            fresh.push(self.types.fresh());
+        }
+        for i in 0..x.args.len() {
+            self.types.unify(given[i], with(x.args[i], fresh));
+        }
+    }
+
+    /// The function `op` calls for operands of type `ty`, where that is not the
+    /// compiler's own.
+    fn overloaded(BinaryOp op, Ty ty) -> Option<int> {
+        let (name, method) = operator_function(op)?;
+        let of = self.prelude.traits.get(name)?;
+        let own = match ty {
+            Ty::Param(_, _) => self.has(ty, of),
+            default => self.traits.for_type(of, ty).len() > 0,
+        };
+        if !own {
+            return Option::None;
+        }
+        return self.traits.all[of].methods.get(method);
+    }
+
+    /// Makes `e` a call of function `at` of a trait on values of type `ty`.
+    fn operator(Expr e, int at, Ty ty) {
+        self.callee_of[e.id] = at;
+        self.given.insert(e.id, [ty]);
+        self.calls.push(e.id);
     }
 
     /// Reports the use of a private member outside of the class's methods.
@@ -3530,6 +4064,10 @@ impl Checker {
             for _ in sig.type_params {
                 given.push(self.types.fresh());
             }
+            if let Option::Some(own) = self.own_type {
+                self.types.unify(given[0], own);
+                self.own_type = Option::None;
+            }
             takes = Vec::new();
             for p in sig.params {
                 takes.push(with(p, given));
@@ -3679,27 +4217,44 @@ impl Checker {
         if let Ty::Vec(of) = ty {
             return self.vec_method(e, of, name, args);
         }
-        if args.len() > 0 || self.names.methods.contains(name) || !is_plain(ty) {
-            return self.refuse("a call of a method");
+        if is_plain(ty) && args.len() == 0 {
+            if name == "show" {
+                return Ty::String;
+            }
+            if name == "len" && same(ty, Ty::String) {
+                return Ty::Int;
+            }
         }
-        if name == "show" {
-            return Ty::String;
-        }
-        if name == "len" && same(ty, Ty::String) {
-            return Ty::Int;
+        if let Option::Some(out) = self.trait_method(e, ty, name, args) {
+            return out;
         }
         return self.refuse("a call of a method");
+    }
+
+    /// `x.name(args)` where `name` is a function of a trait `ty` has.
+    fn trait_method(Expr e, Ty ty, string name, Vec<Arg> args) -> Option<Ty> {
+        if let Ty::Var(_) = ty {
+            return Option::None;
+        }
+        let at = self.trait_function(ty, name)?;
+        if self.functions[at].decl.is_static {
+            return Option::Some(self.refuse("a static function called as a method"));
+        }
+        return Option::Some(self.trait_call(e, name, at, Option::None, Option::Some(ty), args));
     }
 
     /// `x.name(args)` of an `x` of type `ty`.
     fn method_of(Expr e, Ty ty, string name, Vec<Arg> args) -> Ty {
         let of = short(name_of(ty));
         if let Option::Some(at) = self.methods.get(head(ty) + "." + name) {
-            if self.functions[at].is_static || self.names.methods.contains(name) {
+            if self.functions[at].is_static {
                 return self.refuse("a call of a method");
             }
             self.may_use(e, "method", name, ty, self.functions[at].public);
             return self.call_with(e, of + "::" + name, at, Option::Some(ty), args);
+        }
+        if let Option::Some(out) = self.trait_method(e, ty, name, args) {
+            return out;
         }
         if self.names.methods.contains(name) ||
            self.instances.get(of) == Option::Some(true) ||
@@ -4869,6 +5424,24 @@ fn expr_breaks(Expr e) -> bool {
             any
         },
         default => false,
+    };
+}
+
+/// The trait `op` is of for types of the program, and the function of it.
+fn operator_function(BinaryOp op) -> Option<(string, string)> {
+    let of = operator_trait(op);
+    return match op {
+        BinaryOp::Eq => Option::Some(("Eq", "eq")),
+        BinaryOp::Ne => Option::Some(("Eq", "ne")),
+        BinaryOp::Lt => Option::Some(("Lt", "lt")),
+        BinaryOp::Le => Option::Some(("Le", "le")),
+        BinaryOp::Gt => Option::Some(("Gt", "gt")),
+        BinaryOp::Ge => Option::Some(("Ge", "ge")),
+        default => if of == "" {
+            Option::None
+        } else {
+            Option::Some((of, of.to_lower()))
+        },
     };
 }
 

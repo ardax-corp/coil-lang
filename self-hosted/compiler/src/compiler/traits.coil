@@ -1,0 +1,167 @@
+// The traits of a program and which types have them.
+use collections::map::HashMap;
+use compiler::types::{Ty, parts, same_head};
+
+class Trait {
+    /// With its module's path.
+    pub name: string,
+    /// The names of its type parameters. The first is the type that has the
+    /// trait.
+    pub params: Vec<string>,
+    /// Its functions, by name.
+    pub methods: HashMap<string, int>,
+    /// The traits a type with this one has too.
+    pub above: Vec<int>,
+    /// Whether it is one every program has.
+    pub native: bool,
+    pub refusal: Option<string>,
+}
+
+/// `impl Trait for Type { … }`
+class Instance {
+    pub of: int,
+    /// What the type parameters of the trait are: first the type.
+    pub args: Vec<Ty>,
+    /// The names of its own.
+    pub params: Vec<string>,
+    pub bounds: Vec<Bound>,
+    pub methods: HashMap<string, int>,
+    pub refusal: Option<string>,
+}
+
+/// Type parameter `param` has the trait `of`.
+class Bound {
+    pub param: int,
+    pub of: int,
+}
+
+class Traits {
+    pub all: Vec<Trait>,
+    pub instances: Vec<Instance>,
+    /// The traits with a function of a name.
+    pub by_method: HashMap<string, Vec<int>>,
+    /// The instances of each trait.
+    pub by_trait: HashMap<int, Vec<int>>,
+}
+
+impl Traits {
+    pub static fn empty() -> Traits {
+        return new Traits(Vec::new(), Vec::new(), HashMap::new(), HashMap::new());
+    }
+
+    pub fn declare(Trait t) -> int {
+        self.all.push(t);
+        return self.all.len() - 1;
+    }
+
+    pub fn add(Instance x) -> int {
+        let at = self.instances.len();
+        let list = self.by_trait.get(x.of).unwrap_or(Vec::new());
+        list.push(at);
+        self.by_trait.insert(x.of, list);
+        self.instances.push(x);
+        return at;
+    }
+
+    pub fn method(int of, string name, int function) {
+        self.all[of].methods.insert(name, function);
+        let list = self.by_method.get(name).unwrap_or(Vec::new());
+        list.push(of);
+        self.by_method.insert(name, list);
+    }
+
+    /// `of` and the traits above it.
+    pub fn with_above(int of) -> Vec<int> {
+        let out: Vec<int> = [of];
+        let i = 0;
+        while i < out.len() {
+            for t in self.all[out[i]].above {
+                let known = false;
+                for x in out {
+                    known = known || x == t;
+                }
+                if !known {
+                    out.push(t);
+                }
+            }
+            i += 1;
+        }
+        return out;
+    }
+
+    /// The instances of the trait whose type can be `t`, as far as `t` is known.
+    pub fn for_type(int of, Ty t) -> Vec<int> {
+        let out: Vec<int> = [];
+        for i in self.by_trait.get(of).unwrap_or(Vec::new()) {
+            if can_be(self.instances[i].args[0], t) {
+                out.push(i);
+            }
+        }
+        return out;
+    }
+
+    /// Whether the compiler itself gives `t` the trait.
+    pub fn is_given(int of, Ty t) -> bool {
+        if !self.all[of].native {
+            return false;
+        }
+        let name = self.all[of].name;
+        let number = t == Ty::Int || t == Ty::Float;
+        return if name == "Show" {
+            number || t == Ty::Byte || t == Ty::Bool || t == Ty::String
+        } else if name == "Eq" {
+            number || t == Ty::Byte || t == Ty::Bool || t == Ty::String
+        } else if name == "Lt" || name == "Le" || name == "Gt" || name == "Ge" || name == "Ord" {
+            number || t == Ty::Byte || t == Ty::String
+        } else if name == "Add" {
+            number || t == Ty::String
+        } else if name == "Length" {
+            t == Ty::String || parts(t).len() == 1 && t == Ty::Vec(parts(t)[0])
+        } else if name == "Shl" ||
+                  name == "Shr" ||
+                  name == "BitAnd" ||
+                  name == "BitOr" ||
+                  name == "BitXor" ||
+                  name == "BitNot" ||
+                  name == "Integral" {
+            t == Ty::Int
+        } else if name == "Num" ||
+                  name == "Sub" ||
+                  name == "Mul" ||
+                  name == "Div" ||
+                  name == "Rem" ||
+                  name == "Pow" ||
+                  name == "Neg" {
+            number
+        } else {
+            false
+        };
+    }
+}
+
+/// Whether a type like `pattern`, whose type parameters stand for any, can be
+/// `t`, whose variables can still become any.
+fn can_be(Ty pattern, Ty t) -> bool {
+    let any = match pattern {
+        Ty::Param(_, _) => true,
+        default => false,
+    };
+    let open = match t {
+        Ty::Var(_) => true,
+        default => false,
+    };
+    if any || open {
+        return true;
+    }
+    let a = parts(pattern);
+    let b = parts(t);
+    if !same_head(pattern, t) || a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if !can_be(a[i], b[i]) {
+            return false;
+        }
+    }
+    return true;
+}

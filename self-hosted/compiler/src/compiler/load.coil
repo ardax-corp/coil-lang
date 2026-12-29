@@ -1,13 +1,13 @@
 // The modules of a program: its file and every file those name with `use`.
 use collections::map::HashMap;
-use compiler::builtin::declarations;
+use compiler::builtin::{PRELUDE_TRAITS, declarations};
 use syntax::ast::Expr;
 use syntax::ast::ExprKind;
 use syntax::ast::File;
 use syntax::ast::ItemKind;
 use syntax::diagnostic::Diagnostic;
 use syntax::parser::parse_at;
-use text::Joined;
+use text::{Joined, Searchable};
 use syntax::walk::{Node, children, roots};
 
 class Module {
@@ -148,6 +148,7 @@ fn load(string source, string -> Option<string> find) -> Program {
         }
         i += 1;
     }
+    l.module(PRELUDE_TRAITS.split("::"), find);
     let state: Vec<int> = [];
     for m in l.modules {
         state.push(FRESH);

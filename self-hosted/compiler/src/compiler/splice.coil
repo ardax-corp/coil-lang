@@ -3,7 +3,7 @@
 use collections::map::HashMap;
 use compiler::compile::Program;
 use compiler::lower::RUNTIME;
-use text::Searchable;
+use text::{Joined, Searchable};
 use compiler::ssa::Ssa;
 use compiler::tidy::numbered;
 use compiler::tidy::settled;
@@ -68,7 +68,8 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
     let taken: Vec<bool> = [];
     let labels: Vec<int> = [];
     for f in program.functions {
-        let at = place.get(f.name).unwrap_or(-1);
+        let name = in_rust(f.name);
+        let at = place.get(name).unwrap_or(-1);
         let good = false;
         let label = -1;
         if f.types != "" {
@@ -83,7 +84,7 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
             }
             if at >= 0 && !same_form(section.bodies[at].func, code.mir) {
                 at = if plain(code.hir) {
-                    place.get(f.name + "$words").unwrap_or(-1)
+                    place.get(name + "$words").unwrap_or(-1)
                 } else {
                     -1
                 };
@@ -141,7 +142,7 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
         if taken[n] {
             if let Result::Ok(code) = f.code {
                 let model = if own[n] < 0 {
-                    like.get(f.name).unwrap_or(0)
+                    like.get(in_rust(f.name)).unwrap_or(0)
                 } else {
                     own[n]
                 };
@@ -166,7 +167,7 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
                 }
                 names.push(f.name);
                 // Where callers take the case in a word of its own.
-                let other = place.get(f.name + "$words").unwrap_or(-1);
+                let other = place.get(in_rust(f.name) + "$words").unwrap_or(-1);
                 if other >= 0 && other != own[n] && plain(code.hir) && !takes_apart(code.hir) {
                     if let Option::Some(twin) = in_words(
                         section.bodies[other].func,
@@ -181,6 +182,19 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
         n += 1;
     }
     return new Spliced(section, names, refused);
+}
+
+/// What the Rust compiler calls the function: `Show__C__show` is
+/// `Show for C::show`.
+fn in_rust(string name) -> string {
+    let parts = name.split(" for ");
+    if parts.len() < 2 {
+        return name;
+    }
+    let path = parts[1].split("::");
+    let method = path[path.len() - 1];
+    path.pop();
+    return parts[0] + "__" + path.join("::") + "__" + method;
 }
 
 /// Whether the function takes or gives an object the Rust compiler makes in

@@ -57,6 +57,9 @@ enum Kind {
     Global(string, Known),
     /// A function of the program, how the program names it, and its arguments.
     Call(int, string, Vec<int>),
+    /// An operator that is a function of a trait: how it is written, the
+    /// function and the operands. After `mono` it is a call or a `Bin`.
+    Over(string, int, Vec<int>),
     /// The length of a string or `Vec`.
     Len(int),
     /// The text of a number, a bool or a string.
@@ -115,6 +118,9 @@ fn below(Kind k) -> Vec<int> {
             out = [a];
         },
         Kind::Call(_, _, args) => {
+            out = args;
+        },
+        Kind::Over(_, _, args) => {
             out = args;
         },
         Kind::Len(a) => {

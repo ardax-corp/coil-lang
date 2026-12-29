@@ -53,7 +53,11 @@ fn body_text(Body body) -> string {
         .lines
         .push(
             head + "(" + params.join(", ") + ") -> " + ty_text(body.returns) +
-            p.layout(body.returns),
+            p.layout(body.returns) + (if body.generic > 0 && !body.method {
+                " generic"
+            } else {
+                ""
+            }),
         );
     p.node(body.root, "  ");
     return p.lines.join("\n") + "\n";
@@ -194,6 +198,10 @@ impl Printer {
             Kind::Call(_, name, args) => {
                 below = args;
                 "call " + name
+            },
+            Kind::Over(sign, _, args) => {
+                below = args;
+                "bin overloaded `" + sign + "`"
             },
             Kind::Len(x) => {
                 below = [x];

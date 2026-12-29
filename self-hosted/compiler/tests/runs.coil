@@ -1564,3 +1564,51 @@ fn f(int n) -> int {
 }";
     assert!(run(source, "f", [0]) == 1141141);
 }
+
+test("traits") {
+    let source = "
+trait Area<A> { fn area(A self) -> int {} fn twice(A x) -> int { return x.area() * 2; } static fn make(int n) -> A {} }
+class Sq { pub n: int, }
+impl Area for Sq { pub fn area(Sq self) -> int { return self.n * self.n; } pub static fn make(int n) -> Sq { return new Sq(n); } }
+impl Area for int { pub fn area(int self) -> int { return self; } pub fn twice(int self) -> int { return self + 100; } pub static fn make(int n) -> int { return -n; } }
+fn total<T: Area>(T a, T b) -> int { return a.area() + Area::area(b) + a.twice(); }
+fn made<T: Area>(int n) -> T { return T::make(n); }
+fn f(int n) -> int { return total(new Sq(n), new Sq(1)); }
+fn g(int n) -> int { return total(n, 1); }
+fn h(int n) -> int { let s: Sq = made(n); let i: int = made(n); return s.area() * 100 + i; }";
+    assert!(run(source, "f", [3]) == 28);
+    assert!(run(source, "g", [3]) == 107);
+    assert!(run(source, "h", [3]) == 897);
+}
+
+test("operators of a trait") {
+    let source = "
+class Money { pub n: int, pub note: string, }
+impl Eq for Money { pub fn eq(Money a, Money b) -> bool { return a.n == b.n; } }
+impl Add for Money { pub fn add(Money a, Money b) -> Money { return new Money(a.n + b.n, a.note + b.note); } }
+fn same<T: Eq>(T a, T b) -> bool { return a == b; }
+fn sum<T: Add>(T a, T b) -> T { return a + b; }
+fn f(int n) -> int {
+    let a = new Money(n, \"a\");
+    let b = sum(a, new Money(1, \"b\"));
+    let hits = 0;
+    if same(a, new Money(n, \"\")) { hits += 1; }
+    if a != b { hits += 10; }
+    if same(n, 3) { hits += 100; }
+    return hits * 1000 + (a + b).n * 10 + b.note.len();
+}";
+    assert!(run(source, "f", [3]) == 111072);
+    assert!(run(source, "f", [2]) == 11052);
+}
+
+test("an impl for the types that have another trait") {
+    let source = "
+enum Op<T> { No, Yes(T) }
+impl Show for Op<T: Show> { pub fn show(Op<T> self) -> string { return match self { Op::No => \"no\", Op::Yes(v) => v.show() + \"!\" }; } }
+fn size<T: Show>(T x) -> int { return x.show().len(); }
+fn f(int n) -> int {
+    let none: Op<int> = Op::No;
+    return size(Op::Yes(Op::Yes(n))) * 100 + size(Op::Yes(\"abc\")) * 10 + size(none);
+}";
+    assert!(run(source, "f", [1234]) == 642);
+}

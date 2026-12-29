@@ -873,6 +873,7 @@ impl Lower {
             Kind::Show(x) => self.show(at, x),
             Kind::Global(_, v) => self.known(node.ty, v),
             Kind::Call(f, _, args) => self.call(at, f, args, returned),
+            Kind::Over(_, _, _) => panic "an operator that `mono` left",
             Kind::Range(_, _, _) => panic "a range outside a for",
             Kind::Block(stmts, tail) => {
                 for s in stmts {

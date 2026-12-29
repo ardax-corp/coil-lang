@@ -127,6 +127,40 @@ fn mul_fits(int a, int b) -> bool {}
 const HASH: string = "fn combine(int acc, int h) -> int {}
 ";
 
+/// The module of the traits whose names every module has.
+const PRELUDE_TRAITS: string = "prelude::ops";
+
+const OPS: string = "trait Add<T> { fn add(T a, T b) -> T {} }
+trait Sub<T> { fn sub(T a, T b) -> T {} }
+trait Mul<T> { fn mul(T a, T b) -> T {} }
+trait Div<T> { fn div(T a, T b) -> T {} }
+trait Neg<T> { fn neg(T a) -> T {} }
+trait Rem<T> { fn rem(T a, T b) -> T {} }
+trait Pow<T> { fn pow(T a, T b) -> T {} }
+trait Num<T: Add + Sub + Mul + Div + Neg + Rem + Pow> {}
+trait Shl<T> { fn shl(T a, int n) -> T {} }
+trait Shr<T> { fn shr(T a, int n) -> T {} }
+trait BitAnd<T> { fn bitand(T a, T b) -> T {} }
+trait BitOr<T> { fn bitor(T a, T b) -> T {} }
+trait BitXor<T> { fn bitxor(T a, T b) -> T {} }
+trait BitNot<T> { fn bitnot(T a) -> T {} }
+trait Integral<T: Num + Shl + Shr + BitAnd + BitOr + BitXor + BitNot> {}
+trait Eq<T> {
+    fn eq(T a, T b) -> bool {}
+    fn ne(T a, T b) -> bool { return !(a == b); }
+}
+trait Lt<T> { fn lt(T a, T b) -> bool {} }
+trait Le<T> { fn le(T a, T b) -> bool {} }
+trait Gt<T> { fn gt(T a, T b) -> bool {} }
+trait Ge<T> { fn ge(T a, T b) -> bool {} }
+trait Ord<T: Lt + Le + Gt + Ge + Eq> {}
+trait Show<T> { fn show(T value) -> string {} }
+trait Length<T> { fn len(T value) -> int {} }
+trait Into<S, T> { fn into(S value) -> T {} }
+trait Hash<T> { fn hash(T value) -> int {} }
+trait Default<T> { static fn default() -> T {} }
+";
+
 /// A module.
 class Own {
     pub path: string,
@@ -149,6 +183,7 @@ static let MODULES: Vec<Own> = [
     new Own("symbol", "symbol_", SYMBOL),
     new Own("prelude::num", "num_", NUM),
     new Own("prelude::hash", "hash_", HASH),
+    new Own("prelude::ops", "", OPS),
 ];
 
 /// The functions of `string` and `io` that have another name there.

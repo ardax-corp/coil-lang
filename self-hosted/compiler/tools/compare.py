@@ -29,7 +29,7 @@ REPO = PACKAGE.parent.parent
 RELEASE = REPO / "target/release"
 GRANTS = ["-A", "--allow-libc", "--allow-memory", "--allow-ffi-exec"]
 # Programs whose output depends on a bug of the Rust compiler.
-KNOWN = {"phi_object_fields.coil": "#3796", "prelude_enum_alias.coil": "the name of a case, not its alias"}
+KNOWN = {"prelude_enum_alias.coil": "the name of a case, not its alias", "instance_heads_imported_enums.coil": "the name of a case, not its alias"}
 HEAD = re.compile(r"^\S.*$", re.M)
 
 
@@ -72,6 +72,11 @@ def same_form(text):
     named = dict.fromkeys(re.findall(r"\bt\d+\b", re.sub(r"\A(Function.*\)) -> t\d+$", r"\1", text.split("\n")[0])))
     for n, t in enumerate(named):
         text = re.sub(rf"\b{t}\b", f"T{n}", text)
+    if text.startswith("Method") and len(named) > 1:
+        # The one of a function of a trait has another number in its body.
+        left = dict.fromkeys(re.findall(r"\bt\d+\b", text))
+        if len(left) == 1:
+            text = re.sub(r"\bt\d+\b", f"T{len(named) - 1}", text)
     if len(named) == 1 or not named and len(set(re.findall(r"[<(\s](t\d+)(?:[>,]| : )", text))) == 1:
         # The one of the class, where the type of a field has parts.
         text = re.sub(r"(?<=[<(\s])t\d+(?=[>,]| : )", "T0", text)
@@ -266,8 +271,6 @@ def main():
             a, b, again = (quiet([RELEASE / "coil", "run", *GRANTS, x], cwd=f.parent, env=leaks) for x in (tmp / f"{i}.ccoil", new, tmp / f"{i}.ccoil"))
             if a is None or again is None or (a.stdout, a.returncode) != (again.stdout, again.returncode):
                 out.append(("run differs each time", None))
-            elif f.name in KNOWN:
-                out.append(("other run for a known reason", KNOWN[f.name]))
             elif b is None or (a.stdout, a.returncode) != (b.stdout, b.returncode):
                 out.append(("other run", f"{', '.join(names)}\n" + ("no end" if b is None else (b.stdout + b.stderr).decode(errors="replace")[:600])))
             elif b"rc-leaks" in b.stderr and b"rc-leaks" not in a.stderr:

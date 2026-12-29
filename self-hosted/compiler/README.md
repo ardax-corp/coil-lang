@@ -20,6 +20,7 @@ gets a path like `a/b`.
 | `compiler::load` | the program's file and the modules it names, parsed |
 | `compiler::builtin` | the modules the compiler answers itself (`string`, `io`), as Coil declarations |
 | `compiler::check` | names and types; errors with the codes and words of the Rust compiler |
+| `compiler::traits` | the traits of a program and which impl a type has |
 | `compiler::cover` | which patterns of a `match` are never reached and which values are left |
 | `compiler::mono` | a body of its own for each list of types a generic function is used with |
 | `compiler::format` | the pieces of the text `string::format` is given |
@@ -96,9 +97,17 @@ Functions, classes and enums may be generic. A body is checked once, with its ty
 they are, and a call finds their types from its arguments and from what is expected of it.
 `compiler::mono` then makes a body for each list of types that is used, and a class or an enum
 of its own for each list of types, so everything after it only sees types it knows.
-A class of an `int` and one of a `string` have nothing in common but their name. Bounds (`T: Show`),
-operators on a type parameter, a type parameter that only the result tells and nothing expects,
+A class of an `int` and one of a `string` have nothing in common but their name. A type parameter that only the result tells and nothing expects
 and types that grow without end are left out.
+
+A trait has functions, some with a body that an impl may leave out. `x.area()`, `Area::area(x)`,
+`T::make(n)` and an operator are calls of one where the type of `x` has an impl or is a type
+parameter bound by it. The checker leaves the function of the trait in the typed tree, and
+`compiler::mono` puts the one of the impl in its place once the type is known, so no call is looked
+up when the program runs. The traits of the language (`Eq`, `Ord`, `Add` to `Rem`, `Show`, `Length`, `Hash`,
+`Into`, `Default`) are a module of `compiler::builtin`; numbers, strings and bools have them without an impl.
+`derive`, impls for `Vec` and the like, traits with constants or types in them, and the
+text of a class or an enum in `%v` are left out.
 
 A `Vec` has elements of all those types and of other `Vec`s. An element whose enum takes
 two words is two words there too; those of bytes and bools are one byte each. Its methods are
