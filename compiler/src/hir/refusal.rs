@@ -1108,17 +1108,10 @@ impl Walk<'_> {
                 self.word(*init)?;
                 self.value(*init)
             }
-            // A type-only `let x: T;` of a scalar starts at zero.
-            HirKind::Let { local, init: None } => match body.local(*local).ty.as_ref().and_then(primitive) {
-                Some(coil_ty::INT | coil_ty::FLOAT | coil_ty::FLOAT32 | coil_ty::BOOL | coil_ty::BYTE) => Ok(()),
-                // Any other one-word type starts as a null placeholder that
-                // `unassigned_reads` proves is never read (#1273).
-                _ if body.local(*local).ty.as_ref().and_then(|ty| classify(self.checker, ty)).is_some_and(|c| is_word(c) && c != ValueClass::Enum) =>
-                {
-                    Ok(())
-                }
-                _ => Err("uninitialized-let"),
-            },
+            // A type-only `let x: T;` starts at zero: a scalar's value, and
+            // of any other type a placeholder, one word or two, that
+            // `unassigned_reads` proves is never read (#1273, #3792).
+            HirKind::Let { init: None, .. } => Ok(()),
             HirKind::Clear(_) => Ok(()),
             // `let (a, b) = t` / `let { x } = r`: the value to a temp, then
             // each name read from it (`Index` / `GetField`).
