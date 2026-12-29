@@ -1612,14 +1612,14 @@ pub fn image_fingerprint() -> Result<String, String> {
 /// [`NativeEntry::twin`] of body `i`: one past its two-word twin's entry
 /// id when the twin compiled and returns two words, else `0`.
 fn twin_of(bodies: &[NativeBody], body_ids: &StdHashMap<String, u32>, plan: &Plan, i: usize) -> u32 {
-    let Some(t) = bodies[i].mir.pair_twin.and_then(|l| plan.by_label.get(&l).copied()) else {
-        return 0;
-    };
+    twin_index(bodies, plan, i).and_then(|t| body_ids.get(&bodies[t].name)).map_or(0, |&pc| pc + 1)
+}
+
+/// The two-word twin of body `i`, when it compiled and returns two words.
+fn twin_index(bodies: &[NativeBody], plan: &Plan, i: usize) -> Option<usize> {
+    let t = bodies[i].mir.pair_twin.and_then(|l| plan.by_label.get(&l).copied())?;
     let twin = &bodies[t];
-    if !plan.compile.contains(&t) || twin.mir.ret_hi_ty.is_none() || !twin.mir.ret_more_tys.is_empty() || twin.mir.params.len() != bodies[i].mir.params.len() {
-        return 0;
-    }
-    body_ids.get(&twin.name).map_or(0, |&pc| pc + 1)
+    (plan.compile.contains(&t) && twin.mir.ret_hi_ty.is_some() && twin.mir.ret_more_tys.is_empty() && twin.mir.params.len() == bodies[i].mir.params.len()).then_some(t)
 }
 
 /// Address space to reserve for the code and data of `plan`'s bodies: far
@@ -1932,6 +1932,13 @@ fn define_all<M: Module>(
             module.clear_context(&mut ctx);
             defined.push(i);
         }
+        // The code of the function values those bodies make, once each.
+        for (value, id) in &ids.values.borrow().made {
+            ctx.func.signature = value.signature(&*module);
+            build_value_code(module, &mut ctx.func, &mut fbc, &ids, value, &bodies[value.body].mir);
+            submit(Job::take(*id, value.body, " value", &mut ctx));
+            module.clear_context(&mut ctx);
+        }
     });
     if !failed.is_empty() {
         return Ok(Err(failed));
@@ -1953,7 +1960,7 @@ fn define_all<M: Module>(
     // program needs from the runtime only what it uses.
     let rc_last = calls(ids.rc_last) || calls(ids.rc_tree);
     let quiet = calls(ids.quiet_index) || calls(ids.quiet_store_index);
-    let closures = calls(ids.closure_entry);
+    let slow_calls = [ids.value_call, ids.value_call_pair].map(calls);
     for mut func in funcs {
         if let Some(count) = func.spills.take() {
             ids.spills.borrow_mut().push(count);
@@ -1970,10 +1977,12 @@ fn define_all<M: Module>(
     } else {
         define_unreached(module, &[ids.rc_last, ids.rc_tree])?;
     }
-    if closures {
-        define_closure_entry(module, &ids)?;
-    } else {
-        define_unreached(module, &[ids.closure_entry])?;
+    for (called, (id, pair)) in slow_calls.into_iter().zip([(ids.value_call, false), (ids.value_call_pair, true)]) {
+        if called {
+            define_value_call(module, &ids, id, pair)?;
+        } else {
+            define_unreached(module, &[id])?;
+        }
     }
     // Last, so the program's functions keep the addresses (and alignment)
     // they have without the wrappers.
@@ -4770,8 +4779,13 @@ struct Ids {
     str_view: FuncId,
     map_str_eq: FuncId,
     fn_entry: FuncId,
-    /// [`define_closure_entry`], generated per module.
-    closure_entry: FuncId,
+    /// [`define_value_call`], generated per module.
+    value_call: FuncId,
+    value_call_pair: FuncId,
+    /// What a function value of each compiled body needs to know of it, and
+    /// the values' code the module defines ([`ValueCode`]).
+    value_bodies: HashMap<usize, ValueBody>,
+    values: std::cell::RefCell<ValueCodes>,
     fn_entry_pair: FuncId,
     /// Copy-on-write (these allocate, never collect).
     cow: FuncId,
@@ -5753,7 +5767,10 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
     let str_view = module.declare_function("coil_native_str_view", Linkage::Import, &s2).map_err(e)?;
     let map_str_eq = module.declare_function("coil_native_map_str_eq", Linkage::Import, &s2).map_err(e)?;
     let fn_entry = module.declare_function("coil_native_fn_entry", Linkage::Import, &s5).map_err(e)?;
-    let closure_entry = module.declare_function("coil_closure_entry", Linkage::Local, &s5).map_err(e)?;
+    let value_call = module.declare_function("coil_value_call", Linkage::Local, &s5).map_err(e)?;
+    let mut s5p = s5.clone();
+    s5p.returns.push(AbiParam::new(types::I64));
+    let value_call_pair = module.declare_function("coil_value_call_pair", Linkage::Local, &s5p).map_err(e)?;
     let fn_entry_pair = module.declare_function("coil_native_fn_entry_pair", Linkage::Import, &s5).map_err(e)?;
     let mut s1v = module.make_signature();
     s1v.params.push(AbiParam::new(types::I64));
@@ -5862,7 +5879,10 @@ fn declare(module: &mut impl Module, bodies: &[NativeBody], plan: &Plan) -> Resu
         str_view,
         map_str_eq,
         fn_entry,
-        closure_entry,
+        value_call,
+        value_call_pair,
+        value_bodies: value_bodies(bodies, plan),
+        values: Default::default(),
         fn_entry_pair,
         cow,
         cow_field,
@@ -6847,119 +6867,340 @@ fn define_rc_last<M: Module>(module: &mut M, ids: &Ids, plan: &Plan) -> Result<(
     Ok(())
 }
 
-/// Before entering a function value's body: the caller checks for a
-/// collection, and rooted words are read again.
-fn note_entry(b: &mut FunctionBuilder<'_>, cx: cranelift_codegen::ir::Value) {
-    let t = MemFlagsData::trusted();
-    for off in [NATIVE_CTX_HOST_CALLS, NATIVE_CTX_GC_EPOCH] {
-        let v = b.ins().load(types::I64, t, cx, off);
-        let v = b.ins().iadd_imm_s(v, 1);
-        b.ins().store(t, v, cx, off);
+/// What [`ValueCode`] reads of a compiled body.
+struct ValueBody {
+    /// Its parameters, and how many of them it reads.
+    params: usize,
+    reads: usize,
+    /// Every parameter and result is an integer word taken as it is.
+    words: bool,
+    generator: bool,
+    /// Its two-word twin ([`twin_index`]).
+    twin: Option<usize>,
+}
+
+fn value_bodies(bodies: &[NativeBody], plan: &Plan) -> HashMap<usize, ValueBody> {
+    plan.compile
+        .iter()
+        .map(|&i| {
+            let f = &bodies[i].mir;
+            let word = |t: MirTy| cl_ty(t) == types::I64 && t != MirTy::Bool;
+            let body = ValueBody {
+                params: f.params.len(),
+                reads: plan.used_params.get(&i).copied().unwrap_or(f.params.len()),
+                words: f.params.iter().all(|&p| word(ty_of(f, p))) && f.ret_more_tys.is_empty() && [f.ret_ty, f.ret_hi_ty].into_iter().flatten().all(|t| cl_ty(t) == types::I64),
+                generator: is_generator(f),
+                twin: twin_index(bodies, plan, i),
+            };
+            (i, body)
+        })
+        .collect()
+}
+
+/// The code a function value carries (`FN_CODE_OFFSET`, #3723): a call of
+/// `body` on the words the value holds and those the call gives.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ValueCode {
+    body: usize,
+    /// The body's words, in order.
+    words: Vec<ValueWord>,
+    /// How many words the value holds.
+    held: usize,
+    /// The arguments a call gives.
+    args: usize,
+    /// The body is a two-word twin and the code returns both words.
+    pair: bool,
+    /// The call also gives dictionaries ([`value_signature`]).
+    dicts: bool,
+}
+
+/// Where a word of a [`ValueCode`]'s body comes from.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ValueWord {
+    /// The value's word of this index.
+    Held(usize),
+    /// The call's argument of this index.
+    Arg(usize),
+    /// The call's dictionary of this index (`common::dict_from_call`).
+    Dict(usize),
+    /// No word: bits of the word before it, from the call's last dictionary
+    /// (`common::kinds_from_call`).
+    Kinds(i64),
+}
+
+impl ValueCode {
+    /// The parameters it reads: with dictionaries, up to the last it takes.
+    fn signature(&self, module: &impl Module) -> Signature {
+        let last = self.words.iter().map(|w| if let ValueWord::Dict(j) = w { j + 1 } else { 0 }).max().unwrap_or(0);
+        value_signature(module.isa().default_call_conv(), self.args, if self.dicts { last.max(1) } else { 0 }, self.pair)
+    }
+
+    /// What `FN_DIRECT_OFFSET` says of a value with this code.
+    fn direct(&self) -> Option<u16> {
+        direct_word(self.args, self.pair, self.dicts)
+    }
+
+    /// The code of a `MakeFn` of `target`'s body, `held` words in the value:
+    /// its captures, then the parameters `mask` names.
+    fn function(ids: &Ids, target: usize, operand: u32, mask: u32, held: usize) -> Option<Self> {
+        let shape = ids.value_bodies.get(&target)?;
+        // Bit 8: a rest parameter, whose arguments the runtime gathers.
+        let (arity, filled) = (((operand >> 16) & 511) as usize, mask.count_ones() as usize);
+        if arity > 255 || filled > arity {
+            return None;
+        }
+        let mut words: Vec<_> = (0..held.checked_sub(filled)?).map(ValueWord::Held).collect();
+        let (mut next, mut args) = (words.len(), 0);
+        for i in 0..arity {
+            if i < 32 && mask & (1 << i) != 0 {
+                words.push(ValueWord::Held(next));
+                next += 1;
+            } else {
+                words.push(ValueWord::Arg(args));
+                args += 1;
+            }
+        }
+        // Parameters past the words are ones the body does not read.
+        let enters = !shape.generator && words.len() >= shape.reads;
+        enters.then(|| Self { body: shape.twin.unwrap_or(target), words, held, args, pair: shape.twin.is_some(), dicts: false })
+    }
+
+    /// The code of a generic function's value, whose words `elems` are its
+    /// dictionaries (`apply_dicts` in `rt.coil`): after the arguments, each
+    /// is the value's own or one the call gives. `None` when what a word is
+    /// shows only at run time, or the count of arguments is not its own.
+    fn generic(ids: &Ids, target: usize, params: u32, elems: &[ValueId], body: &MirFunc) -> Option<Self> {
+        let shape = ids.value_bodies.get(&target)?;
+        let mut taken = Vec::with_capacity(elems.len());
+        for (k, &e) in elems.iter().enumerate() {
+            taken.push(match const_i64(body, e) {
+                Some(0) => ValueWord::Dict(k),
+                Some(w) => match (common::dict_from_call_parts(w as u64), common::kinds_from_call_parts(w as u64).is_some()) {
+                    (Some(j), _) => ValueWord::Dict(j as usize),
+                    (None, true) => ValueWord::Kinds(w),
+                    (None, false) => ValueWord::Held(k),
+                },
+                None if ty_of(body, e) == MirTy::HeapRef => ValueWord::Held(k),
+                None => return None,
+            });
+        }
+        let dicts = taken.iter().any(|w| matches!(w, ValueWord::Dict(_) | ValueWord::Kinds(_)));
+        let after = taken.iter().filter(|w| !matches!(w, ValueWord::Kinds(_))).count();
+        let args = shape.params.checked_sub(after)?;
+        if shape.generator || (params != 0 && params as usize != args) {
+            return None;
+        }
+        let words = (0..args).map(ValueWord::Arg).chain(taken).collect();
+        Some(Self { body: target, words, held: elems.len(), args, pair: false, dicts })
     }
 }
 
-/// Define the module's `coil_closure_entry(ctx, callee, args, n, out)`,
-/// what `coil_native_fn_entry` answers: the entry of the body function
-/// value `callee` runs on the `n` words at `args`, and that body's words at
-/// `out`; 0 when the runtime makes the call. An object with captures and
-/// nothing filled whose body takes exactly those words is read here (the
-/// table at `NATIVE_CTX_FAST`, #3723), any other goes to the runtime. So does
-/// one with nothing captured: the runtime puts it in the cache its calls
-/// probe before they come here (`NATIVE_CTX_FN_CACHE`).
-fn define_closure_entry<M: Module>(module: &mut M, ids: &Ids) -> Result<(), String> {
+/// The function values' code a module defines, in the order their
+/// allocations name it.
+#[derive(Default)]
+struct ValueCodes {
+    ids: HashMap<ValueCode, FuncId>,
+    made: Vec<(ValueCode, FuncId)>,
+}
+
+impl ValueCodes {
+    fn id(&mut self, module: &mut impl Module, code: ValueCode) -> FuncId {
+        if let Some(&id) = self.ids.get(&code) {
+            return id;
+        }
+        let sig = code.signature(module);
+        let id = module.declare_function(&format!("coil_value_{}", self.made.len()), Linkage::Local, &sig).expect("a new name");
+        self.ids.insert(code.clone(), id);
+        self.made.push((code, id));
+        id
+    }
+}
+
+/// The signature of the code in a function value called with `args` words:
+/// they and the value itself, last, so that a body which takes the arguments
+/// alone is such code as it is. A call that also gives dictionaries (as many
+/// as its type asks for, which the value does not know) passes the value,
+/// the last dictionary, the arguments, then every dictionary.
+fn value_signature(conv: CallConv, args: usize, dicts: usize, pair: bool) -> Signature {
+    let mut sig = Signature::new(conv);
+    let words = if dicts == 0 { args + 1 } else { args + dicts + 2 };
+    sig.params.extend((0..words).map(|_| AbiParam::new(types::I64)));
+    sig.returns.extend((0..1 + usize::from(pair)).map(|_| AbiParam::new(types::I64)));
+    sig
+}
+
+/// `FN_DIRECT_OFFSET` of a value whose code takes `args` words, or what a
+/// call of `args` words looks for there: `None` past what it can say.
+fn direct_word(args: usize, pair: bool, dicts: bool) -> Option<u16> {
+    let kind = if pair { FN_DIRECT_PAIR } else { 0 } | if dicts { FN_DIRECT_DICTS } else { 0 };
+    (args < 1 << 12).then_some((args as u16 + 1) | kind)
+}
+
+/// The code of each function value `body` makes that a call may enter
+/// itself, and what the value says of it: its body as it is when it takes
+/// the arguments alone, else a [`ValueCode`] the module defines.
+fn value_codes(module: &mut impl Module, func: &mut cranelift_codegen::ir::Function, ids: &Ids, plan: &Plan, body: &MirFunc) -> HashMap<ValueId, (FuncRef, u16)> {
+    let mut out = HashMap::default();
+    for inst in body.blocks.iter().flat_map(|b| &b.insts) {
+        let (MirInst::Alloc { dest, kind, elems, .. } | MirInst::AllocAt { dest, kind, elems, .. }) = inst else { continue };
+        let body_of = |t: &Label| plan.by_label.get(t).copied();
+        let code = match kind {
+            MirAllocKind::Fn { target, operand, mask } => body_of(target).and_then(|t| ValueCode::function(ids, t, *operand, *mask, elems.len())),
+            MirAllocKind::PolyFn { target } => body_of(target).and_then(|t| ValueCode::generic(ids, t, 0, elems, body)),
+            MirAllocKind::PolyFnCapture { target, params } => body_of(target).and_then(|t| ValueCode::generic(ids, t, *params, elems, body)),
+            _ => None,
+        };
+        let Some((code, direct)) = code.and_then(|c| c.direct().map(|d| (c, d))) else { continue };
+        let shape = &ids.value_bodies[&code.body];
+        let as_it_is = elems.is_empty() && !code.dicts && shape.words && shape.params <= code.args && !plan.tail_conv.contains(&code.body);
+        let id = if as_it_is { ids.imp[&code.body] } else { ids.values.borrow_mut().id(module, code) };
+        out.insert(*dest, (module.declare_func_in_func(id, func), direct));
+    }
+    out
+}
+
+/// Define `value`'s code: a call of its body on the words the value holds
+/// and the arguments, as [`build_entry`] converts them.
+fn build_value_code(
+    module: &mut impl Module,
+    func: &mut cranelift_codegen::ir::Function,
+    fbc: &mut FunctionBuilderContext,
+    ids: &Ids,
+    value: &ValueCode,
+    f: &MirFunc,
+) {
+    let callee = module.declare_func_in_func(ids.imp[&value.body], func);
+    let mut b = FunctionBuilder::new(func, fbc);
+    let blk = b.create_block();
+    b.append_block_params_for_function_params(blk);
+    b.switch_to_block(blk);
+    let p = b.block_params(blk).to_vec();
+    let (this, args) = if value.dicts { (p[0], &p[2..]) } else { (p[value.args], &p[..value.args]) };
+    let t = MemFlagsData::trusted();
+    // Past `FN_INLINE_WORDS` the words are in a block of their own.
+    let (at, off) = if value.held > FN_INLINE_WORDS { (b.ins().load(types::I64, t, this, FN_WORDS_OFFSET), 0) } else { (this, FN_WORDS_OFFSET) };
+    let mut words = Vec::with_capacity(value.words.len());
+    for word in &value.words {
+        let w = match *word {
+            ValueWord::Held(k) => b.ins().load(types::I64, t, at, off + 8 * k as i32),
+            ValueWord::Arg(i) => args[i],
+            ValueWord::Dict(j) => args[value.args + j],
+            ValueWord::Kinds(w) => {
+                let Some(before) = words.pop() else { continue };
+                kinds_word(&mut b, w, before, p[1])
+            }
+        };
+        words.push(w);
+    }
+    // Parameters past the words given are ones it does not read.
+    let args: Vec<_> = f
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            let w = words.get(i).copied().unwrap_or_else(|| b.ins().iconst(types::I64, 0));
+            param_word(&mut b, ty_of(f, p), w)
+        })
+        .collect();
+    let call = b.ins().call(callee, &args);
+    let results = b.inst_results(call).to_vec();
+    let out: Vec<_> = results
+        .into_iter()
+        .map(|x| if b.func.dfg.value_type(x) == types::F64 { b.ins().bitcast(types::I64, MemFlagsData::new(), x) } else { x })
+        .collect();
+    b.ins().return_(&out);
+    b.seal_all_blocks();
+    b.finalize(module.isa().frontend_config());
+}
+
+/// `before` with the bits marker `w` (`common::kinds_from_call`) takes from
+/// `last`, the call's word of its type's variables, as `apply_dicts` in
+/// `rt.coil` adds them: when that is a word of as many variables.
+fn kinds_word(b: &mut FunctionBuilder<'_>, w: i64, before: cranelift_codegen::ir::Value, last: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
+    let bits = b.ins().ushr_imm_u(last, 2 * (w & 63));
+    let bits = b.ins().band_imm_u(bits, 3);
+    let bits = b.ins().ishl_imm_u(bits, 2 * ((w >> 6) & 63));
+    let with = b.ins().bor(before, bits);
+    // Its sign bit clear and its count the marker's.
+    let count = b.ins().ushr_imm_u(last, 56);
+    let count = b.ins().band_imm_u(count, 0xbf);
+    let same = b.ins().icmp_imm_u(IntCC::Equal, count, (w >> 12) & 63);
+    b.ins().select(same, with, before)
+}
+
+/// The parameter of type `ty` a body is given as word `w`.
+fn param_word(b: &mut FunctionBuilder<'_>, ty: MirTy, w: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
+    match ty {
+        MirTy::F64 => b.ins().bitcast(types::F64, MemFlagsData::new(), w),
+        // The runtime reads a bool word's low byte: `== 1` is true.
+        MirTy::Bool => {
+            let low = b.ins().band_imm_u(w, 0xff);
+            let t = b.ins().icmp_imm_s(IntCC::Equal, low, 1);
+            b.ins().uextend(types::I64, t)
+        }
+        _ => w,
+    }
+}
+
+/// Define the module's `coil_value_call(ctx, callee, args, n, dicts)`: the
+/// call of function value `callee` on the `n` words at `args`, the last
+/// `dicts` of them dictionaries, whose own code does not take them as the
+/// call gives them (a partial application made by the runtime, a rest
+/// parameter, a generic function's value). An exact call enters the body here
+/// (`coil_native_fn_entry`); any other goes through the runtime.
+/// `coil_value_call_pair` is the call of a two-word result: it also returns
+/// whether the body gave the two words, the second at `NATIVE_CTX_RET_HI`.
+fn define_value_call<M: Module>(module: &mut M, ids: &Ids, id: FuncId, pair: bool) -> Result<(), String> {
     let fcfg = module.isa().frontend_config();
     let mut fbc = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
-    ctx.func.signature = module.declarations().get_function_decl(ids.closure_entry).signature.clone();
-    let runtime = module.declare_func_in_func(ids.fn_entry, &mut ctx.func);
+    ctx.func.signature = module.declarations().get_function_decl(id).signature.clone();
+    let entry_of = module.declare_func_in_func(if pair { ids.fn_entry_pair } else { ids.fn_entry }, &mut ctx.func);
+    let call_value = module.declare_func_in_func(ids.call_value, &mut ctx.func);
+    let entry_sig = ctx.func.import_signature(entry_signature(module));
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
     let start = b.create_block();
     b.append_block_params_for_function_params(start);
     b.switch_to_block(start);
     let p = b.block_params(start).to_vec();
-    let (cx, c, args, n, out) = (p[0], p[1], p[2], p[3], p[4]);
-    let t = MemFlagsData::trusted();
-    let other = b.create_block();
-    b.set_cold_block(other);
-    let next = |b: &mut FunctionBuilder<'_>, ok: cranelift_codegen::ir::Value| {
-        let then = b.create_block();
-        b.ins().brif(ok, then, &[], other, &[]);
-        b.switch_to_block(then);
-    };
-    // An object of this heap: 8-aligned, inside its span.
-    let odd = b.ins().band_imm_u(c, 7);
-    let aligned = b.ins().icmp_imm_s(IntCC::Equal, odd, 0);
-    next(&mut b, aligned);
-    let heap = b.ins().load(types::I64, t, cx, NATIVE_CTX_HEAP);
-    let lo = b.ins().load(types::I64, t, heap, HEAP_SLAB_LO_OFFSET);
-    let hi = b.ins().load(types::I64, t, heap, HEAP_SLAB_HI_OFFSET);
-    let at = b.ins().isub(c, lo);
-    let span = b.ins().isub(hi, lo);
-    let inside = b.ins().icmp(IntCC::UnsignedLessThan, at, span);
-    next(&mut b, inside);
-    let kind = b.ins().uload8(types::I64, t, c, HEADER_KIND_OFFSET);
-    let is_fn = b.ins().icmp_imm_s(IntCC::Equal, kind, i64::from(common::rt_layout::KIND_FN));
-    next(&mut b, is_fn);
-    // Its entry id, with the arity above it: a flag there (a rest
-    // parameter, a generic function's value) makes it another number.
-    let word = b.ins().load(types::I64, t, c, FN_ENTRY_OFFSET);
-    let arity = b.ins().ushr_imm_u(word, 32);
-    let differs = b.ins().bxor(arity, n);
-    let mask = b.ins().load(types::I64, t, c, FN_MASK_OFFSET);
-    let not = b.ins().bor(differs, mask);
-    let exact = b.ins().icmp_imm_s(IntCC::Equal, not, 0);
-    let pc = b.ins().band_imm_u(word, 0xffff_ffff);
-    let len = b.ins().load(types::I64, t, cx, NATIVE_CTX_FAST_LEN);
-    let listed = b.ins().icmp(IntCC::UnsignedLessThan, pc, len);
-    let ok = b.ins().band(exact, listed);
-    next(&mut b, ok);
-    let table = b.ins().load(types::I64, t, cx, NATIVE_CTX_FAST);
-    let at = b.ins().ishl_imm_u(pc, 3);
-    let at = b.ins().iadd(table, at);
-    let word = b.ins().load(types::I64, t, at, 0);
-    let caps = b.ins().uload32(t, c, FN_CAPTURES_OFFSET);
-    let len = b.ins().iadd(caps, n);
-    let takes = b.ins().ushr_imm_u(word, i64::from(FAST_ARITY_SHIFT));
-    let fits = b.ins().icmp(IntCC::Equal, takes, len);
-    let some = b.ins().icmp_imm_s(IntCC::NotEqual, word, 0);
-    let ok = b.ins().band(fits, some);
-    next(&mut b, ok);
-    next(&mut b, caps);
-    let words = b.ins().iadd_imm_s(c, i64::from(FN_WORDS_OFFSET));
-    copy_words(&mut b, words, out, caps);
-    let off = b.ins().ishl_imm_u(caps, 3);
-    let to = b.ins().iadd(out, off);
-    copy_words(&mut b, args, to, n);
-    note_entry(&mut b, cx);
-    let entry = b.ins().band_imm_u(word, ((1u64 << FAST_ARITY_SHIFT) - 1) as i64);
-    b.ins().return_(&[entry]);
-    b.switch_to_block(other);
-    let call = b.ins().call(runtime, &[cx, c, args, n, out]);
+    let (cx, c, args, n, dicts) = (p[0], p[1], p[2], p[3], p[4]);
+    let (plain, direct, slow) = (b.create_block(), b.create_block(), b.create_block());
+    b.ins().brif(dicts, slow, &[], plain, &[]);
+    b.switch_to_block(plain);
+    // The two-word call's helper also writes whether it gave the twin, past
+    // the words.
+    let slot = b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+        cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+        ((FN_ENTRY_WORDS + 1) * 8) as u32,
+        3,
+    ));
+    let out = b.ins().stack_addr(types::I64, slot, 0);
+    let call = b.ins().call(entry_of, &[cx, c, args, n, out]);
     let entry = b.inst_results(call)[0];
-    b.ins().return_(&[entry]);
+    b.ins().brif(entry, direct, &[], slow, &[]);
+    b.switch_to_block(direct);
+    let call = b.ins().call_indirect(entry_sig, entry, &[cx, out]);
+    let w = b.inst_results(call)[0];
+    if pair {
+        let gave = b.ins().stack_load(types::I64, types::I64, slot, (FN_ENTRY_WORDS * 8) as i32);
+        b.ins().return_(&[w, gave]);
+    } else {
+        b.ins().return_(&[w]);
+    }
+    b.switch_to_block(slow);
+    let call = b.ins().call(call_value, &[cx, c, args, n, dicts]);
+    let w = b.inst_results(call)[0];
+    if pair {
+        let zero = b.ins().iconst(types::I64, 0);
+        b.ins().return_(&[w, zero]);
+    } else {
+        b.ins().return_(&[w]);
+    }
     b.seal_all_blocks();
     b.finalize(fcfg);
-    module.define_function(ids.closure_entry, &mut ctx).map_err(|e| format!("cranelift closure entry: {e:?}"))?;
+    module.define_function(id, &mut ctx).map_err(|e| format!("cranelift value call: {e:?}"))?;
     module.clear_context(&mut ctx);
     Ok(())
-}
-
-/// Copy the `n` words at `from` to `to`, last first.
-fn copy_words(b: &mut FunctionBuilder<'_>, from: cranelift_codegen::ir::Value, to: cranelift_codegen::ir::Value, n: cranelift_codegen::ir::Value) {
-    let t = MemFlagsData::trusted();
-    let (copy, copied) = (b.create_block(), b.create_block());
-    b.append_block_param(copy, types::I64);
-    b.ins().brif(n, copy, &[n.into()], copied, &[]);
-    b.switch_to_block(copy);
-    let left = b.block_params(copy)[0];
-    let i = b.ins().iadd_imm_s(left, -1);
-    let off = b.ins().ishl_imm_u(i, 3);
-    let at = b.ins().iadd(from, off);
-    let w = b.ins().load(types::I64, t, at, 0);
-    let at = b.ins().iadd(to, off);
-    b.ins().store(t, w, at, 0);
-    b.ins().brif(i, copy, &[i.into()], copied, &[]);
-    b.switch_to_block(copied);
 }
 
 /// Define the module's `coil_quiet_index(ctx, array, index, out)` and
@@ -7209,16 +7450,7 @@ fn build_entry(
     let mut args = Vec::with_capacity(f.params.len());
     for (i, &p) in f.params.iter().enumerate() {
         let w = b.ins().load(types::I64, MemFlagsData::trusted(), argp, (i * 8) as i32);
-        let v = match ty_of(f, p) {
-            MirTy::F64 => b.ins().bitcast(types::F64, MemFlagsData::new(), w),
-            // The runtime reads a bool word's low byte: `== 1` is true.
-            MirTy::Bool => {
-                let low = b.ins().band_imm_u(w, 0xff);
-                let t = b.ins().icmp_imm_s(IntCC::Equal, low, 1);
-                b.ins().uextend(types::I64, t)
-            }
-            _ => w,
-        };
+        let v = param_word(&mut b, ty_of(f, p), w);
         args.push(v);
     }
     let call = b.ins().call(callee, &args);
@@ -7265,8 +7497,12 @@ struct Lower<'a> {
     str_view: FuncRef,
     /// `coil_native_map_str_eq`: the map probe's string key compare.
     map_str_eq: FuncRef,
-    closure_entry: FuncRef,
-    fn_entry_pair: FuncRef,
+    value_call: FuncRef,
+    value_call_pair: FuncRef,
+    /// The code of each function value this body makes, by its allocation,
+    /// and what `FN_DIRECT_OFFSET` says of it ([`value_codes`]).
+    value_codes: HashMap<ValueId, (FuncRef, u16)>,
+    value_sigs: HashMap<(usize, usize, bool), cranelift_codegen::ir::SigRef>,
     /// [`entry_signature`], for a call of a body's entry by address.
     entry_sig: cranelift_codegen::ir::SigRef,
     /// The platform's C calling convention, for a direct extern call.
@@ -7335,7 +7571,6 @@ struct Lower<'a> {
     host_direct: HashMap<u16, (FuncRef, bool)>,
     ffi: FuncRef,
     vector: FuncRef,
-    call_value: FuncRef,
     resume: FuncRef,
     coro_done: FuncRef,
     gen_yield: FuncRef,
@@ -7663,9 +7898,10 @@ impl<'a> Lower<'a> {
         let lane_view = module.declare_func_in_func(ids.lane_view, func);
         let str_view = module.declare_func_in_func(ids.str_view, func);
         let map_str_eq = module.declare_func_in_func(ids.map_str_eq, func);
-        let closure_entry = module.declare_func_in_func(ids.closure_entry, func);
-        let fn_entry_pair = module.declare_func_in_func(ids.fn_entry_pair, func);
+        let value_call = module.declare_func_in_func(ids.value_call, func);
+        let value_call_pair = module.declare_func_in_func(ids.value_call_pair, func);
         let entry_sig = func.import_signature(entry_signature(module));
+        let value_codes = value_codes(module, func, ids, plan, body);
         let cow_word = plan.cow_sites.is_some().then(|| {
             let id = module.declare_data(COW_COUNTS, Linkage::Export, true, false).expect("declared the same each time");
             module.declare_data_in_func(id, func)
@@ -7710,7 +7946,6 @@ impl<'a> Lower<'a> {
         let host_direct = direct_hosts(module, func, ids, body);
         let ffi = module.declare_func_in_func(ids.ffi, func);
         let vector = module.declare_func_in_func(ids.vector, func);
-        let call_value = module.declare_func_in_func(ids.call_value, func);
         let resume = module.declare_func_in_func(ids.resume, func);
         let coro_done = module.declare_func_in_func(ids.coro_done, func);
         let gen_yield = module.declare_func_in_func(ids.gen_yield, func);
@@ -7788,8 +8023,10 @@ impl<'a> Lower<'a> {
             lane_view,
             str_view,
             map_str_eq,
-            closure_entry,
-            fn_entry_pair,
+            value_call,
+            value_call_pair,
+            value_codes,
+            value_sigs: HashMap::default(),
             entry_sig,
             c_conv: module.isa().default_call_conv(),
             c_abi: CAbi::of(module.isa()),
@@ -7834,7 +8071,6 @@ impl<'a> Lower<'a> {
             host_direct,
             ffi,
             vector,
-            call_value,
         resume,
         coro_done,
         gen_yield,
@@ -11140,91 +11376,16 @@ impl<'a> Lower<'a> {
             MirInst::CallIndirect { dest, callee, args, dicts, pair } => {
                 let c = self.get(f, *callee);
                 let c = self.coerce(c, types::I64);
-                let p = self.words_slot(f, args);
-                let n = self.b.ins().iconst(types::I64, args.len() as i64);
-                let d = self.b.ins().iconst(types::I64, i64::from(*dicts));
-                let roots = self.epoch_mark();
+                let n = args.len();
+                let words: Vec<_> = args
+                    .iter()
+                    .map(|&a| {
+                        let x = self.get(f, a);
+                        self.coerce(x, types::I64)
+                    })
+                    .collect();
                 let prev = self.push_call();
-                // A plain function value enters its body here, as a direct
-                // call does (`coil_native_fn_entry`); anything else goes
-                // through the runtime.
-                let values = args.len().saturating_sub(*dicts as usize);
-                let nv = self.b.ins().iconst(types::I64, values as i64);
-                // A two-word call's helper also writes whether it gave the
-                // twin, past the words.
-                let out_slot = self.b.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
-                    cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
-                    ((FN_ENTRY_WORDS + usize::from(pair.is_some())) * 8) as u32,
-                    3,
-                ));
-                let out = self.b.ins().stack_addr(types::I64, out_slot, 0);
-                let helper = if pair.is_some() { self.fn_entry_pair } else { self.closure_entry };
-                let (direct, slow, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
-                // The body's entry, and the words it reads.
-                self.b.append_block_param(direct, types::I64);
-                self.b.append_block_param(direct, types::I64);
-                // A function value with nothing captured, a code offset or
-                // one that lives as long as the program: a body that takes
-                // exactly the words given is entered on the words as they
-                // are (`NativeCode::fast`), with no runtime call.
-                if pair.is_none() && *dicts == 0 {
-                    let t = MemFlagsData::trusted();
-                    let (table, cache, check, go, call_helper) =
-                        (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
-                    self.b.append_block_param(check, types::I64);
-                    self.b.append_block_param(go, types::I64);
-                    let cx = self.cx();
-                    let len = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_FAST_LEN);
-                    let within = self.b.ins().icmp(IntCC::UnsignedLessThan, c, len);
-                    self.b.ins().brif(within, table, &[], cache, &[]);
-                    self.b.switch_to_block(table);
-                    let cx = self.cx();
-                    let base = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_FAST);
-                    let at = self.b.ins().ishl_imm_u(c, 3);
-                    let at = self.b.ins().iadd(base, at);
-                    let word = self.b.ins().load(types::I64, t, at, 0);
-                    // A trait's method is also given its dictionary, which
-                    // most bodies do not take: words past a body's own are
-                    // not read.
-                    let arity = self.b.ins().ushr_imm_u(word, i64::from(FAST_ARITY_SHIFT));
-                    let fits = self.b.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, arity, values as i64);
-                    let some = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, 0);
-                    let ok = self.b.ins().band(fits, some);
-                    self.b.ins().brif(ok, go, &[word.into()], call_helper, &[]);
-                    // A function value that lives as long as the program
-                    // (a lambda with nothing captured) the runtime has
-                    // entered before (`NativeCtx::fn_cache`).
-                    self.b.switch_to_block(cache);
-                    let slot = self.b.ins().ushr_imm_u(c, 4);
-                    let slot = self.b.ins().band_imm_u(slot, (FN_CACHE_SLOTS - 1) as i64);
-                    let slot = self.b.ins().ishl_imm_u(slot, 4);
-                    let cx = self.cx();
-                    let slot = self.b.ins().iadd(cx, slot);
-                    let key = self.b.ins().load(types::I64, t, slot, NATIVE_CTX_FN_CACHE);
-                    let word = self.b.ins().load(types::I64, t, slot, NATIVE_CTX_FN_CACHE + 8);
-                    let hit = self.b.ins().icmp(IntCC::Equal, key, c);
-                    self.b.ins().brif(hit, check, &[word.into()], call_helper, &[]);
-                    self.b.switch_to_block(check);
-                    let word = self.b.block_params(check)[0];
-                    let arity = self.b.ins().ushr_imm_u(word, i64::from(FAST_ARITY_SHIFT));
-                    let fits = self.b.ins().icmp_imm_s(IntCC::Equal, arity, values as i64);
-                    let some = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, 0);
-                    let ok = self.b.ins().band(fits, some);
-                    self.b.ins().brif(ok, go, &[word.into()], call_helper, &[]);
-                    self.b.switch_to_block(go);
-                    let word = self.b.block_params(go)[0];
-                    let entry = self.b.ins().band_imm_u(word, ((1u64 << FAST_ARITY_SHIFT) - 1) as i64);
-                    // As the helper does: the caller checks for a collection,
-                    // and rooted words are read again.
-                    let cx = self.cx();
-                    note_entry(&mut self.b, cx);
-                    self.b.ins().jump(direct, &[entry.into(), p.into()]);
-                    self.b.set_cold_block(call_helper);
-                    self.b.switch_to_block(call_helper);
-                }
-                let cx = self.cx();
-                let ec = self.b.ins().call(helper, &[cx, c, p, nv, out]);
-                let entry = self.b.inst_results(ec)[0];
+                let join = self.b.create_block();
                 self.b.append_block_param(join, types::I64);
                 // A two-word result: the twin's words join `both`; a one-word
                 // result reaches `join` and goes through `unpair`.
@@ -11234,37 +11395,82 @@ impl<'a> Lower<'a> {
                     self.b.append_block_param(both, types::I64);
                     both
                 });
-                self.b.ins().brif(entry, direct, &[entry.into(), out.into()], slow, &[]);
-                self.b.switch_to_block(direct);
-                let (entry, out) = (self.b.block_params(direct)[0], self.b.block_params(direct)[1]);
-                if let Some(both) = both {
-                    let (twin, canon) = (self.b.create_block(), self.b.create_block());
-                    let bit = self.b.ins().stack_load(types::I64, types::I64, out_slot, (FN_ENTRY_WORDS * 8) as i32);
-                    self.b.ins().brif(bit, twin, &[], canon, &[]);
-                    self.b.switch_to_block(twin);
-                    let cx = self.cx();
-                    let call = self.b.ins().call_indirect(self.entry_sig, entry, &[cx, out]);
-                    let lo = self.b.inst_results(call)[0];
-                    let cx = self.cx();
-                    let hi = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, NATIVE_CTX_RET_HI);
-                    self.b.ins().jump(both, &[lo.into(), hi.into()]);
-                    self.b.switch_to_block(canon);
+                let slow = self.b.create_block();
+                let t = MemFlagsData::trusted();
+                if ty_of(f, *callee) != MirTy::I64 {
+                    // A function value: its own code takes these words, or
+                    // the call is one of the others (`define_value_call`).
+                    let given_dicts = *dicts as usize;
+                    let values = n - given_dicts;
+                    if let Some(want) = direct_word(values, pair.is_some(), given_dicts != 0) {
+                        let direct = self.b.create_block();
+                        let has = self.b.ins().uload16(types::I64, t, c, FN_DIRECT_OFFSET);
+                        let takes = self.b.ins().icmp_imm_u(IntCC::Equal, has, i64::from(want));
+                        self.b.ins().brif(takes, direct, &[], slow, &[]);
+                        self.b.switch_to_block(direct);
+                        let code = self.b.ins().load(types::I64, t, c, FN_CODE_OFFSET);
+                        let sig = self.value_sig(values, given_dicts, pair.is_some());
+                        let given: Vec<_> = if given_dicts == 0 {
+                            words.iter().copied().chain([c]).collect()
+                        } else {
+                            [c, words[n - 1]].into_iter().chain(words.iter().copied()).collect()
+                        };
+                        let call = self.b.ins().call_indirect(sig, code, &given);
+                        let results = self.b.inst_results(call).to_vec();
+                        match (both, &results[..]) {
+                            (Some(both), &[lo, hi]) => self.b.ins().jump(both, &[lo.into(), hi.into()]),
+                            _ => self.b.ins().jump(join, &[results[0].into()]),
+                        };
+                        self.b.set_cold_block(slow);
+                    } else {
+                        self.b.ins().jump(slow, &[]);
+                    }
+                    self.b.switch_to_block(slow);
+                    let p = self.words_slot(f, args);
+                    self.call_slow(c, p, n, *dicts, join, both);
+                } else {
+                    // A code offset, from a dictionary: a body that takes no
+                    // more than the words given is entered on them as they
+                    // are (`NATIVE_CTX_FAST`). A trait's method is also given
+                    // its dictionary, which most bodies do not take: words
+                    // past a body's own are not read.
+                    let p = self.words_slot(f, args);
+                    if pair.is_none() && *dicts == 0 {
+                        let (table, direct) = (self.b.create_block(), self.b.create_block());
+                        let cx = self.cx();
+                        let len = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_FAST_LEN);
+                        let within = self.b.ins().icmp(IntCC::UnsignedLessThan, c, len);
+                        self.b.ins().brif(within, table, &[], slow, &[]);
+                        self.b.switch_to_block(table);
+                        let cx = self.cx();
+                        let base = self.b.ins().load(types::I64, t, cx, NATIVE_CTX_FAST);
+                        let at = self.b.ins().ishl_imm_u(c, 3);
+                        let at = self.b.ins().iadd(base, at);
+                        let word = self.b.ins().load(types::I64, t, at, 0);
+                        let arity = self.b.ins().ushr_imm_u(word, i64::from(FAST_ARITY_SHIFT));
+                        let fits = self.b.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, arity, n as i64);
+                        let some = self.b.ins().icmp_imm_s(IntCC::NotEqual, word, 0);
+                        let ok = self.b.ins().band(fits, some);
+                        self.b.ins().brif(ok, direct, &[], slow, &[]);
+                        self.b.switch_to_block(direct);
+                        let entry = self.b.ins().band_imm_u(word, ((1u64 << FAST_ARITY_SHIFT) - 1) as i64);
+                        let cx = self.cx();
+                        let call = self.b.ins().call_indirect(self.entry_sig, entry, &[cx, p]);
+                        let w = self.b.inst_results(call)[0];
+                        self.b.ins().jump(join, &[w.into()]);
+                        self.b.set_cold_block(slow);
+                    } else {
+                        self.b.ins().jump(slow, &[]);
+                    }
+                    self.b.switch_to_block(slow);
+                    self.call_slow(c, p, n, *dicts, join, both);
                 }
-                let cx = self.cx();
-                let call = self.b.ins().call_indirect(self.entry_sig, entry, &[cx, out]);
-                let w = self.b.inst_results(call)[0];
-                self.b.ins().jump(join, &[w.into()]);
-                self.b.set_cold_block(slow);
-                self.b.switch_to_block(slow);
-                let cx = self.cx();
-                let call = self.b.ins().call(self.call_value, &[cx, c, p, n, d]);
-                let w = self.b.inst_results(call)[0];
-                self.b.ins().jump(join, &[w.into()]);
                 self.b.switch_to_block(join);
                 let w = self.b.block_params(join)[0];
-                let words = match (pair, both) {
+                let pair_words = match (pair, both) {
                     (Some((_, unpair)), Some(both)) => {
                         // `unpair` reads the two words from the one.
+                        self.b.set_cold_block(join);
                         self.bail_on_helper();
                         let callee = *self.by_label.get(unpair).ok_or("unknown unpair body")?;
                         let fref = *self.module_refs.get(&callee).ok_or("unpair body not compiled")?;
@@ -11287,10 +11493,9 @@ impl<'a> Lower<'a> {
                     _ => None,
                 };
                 self.pop_call(prev);
-                self.epoch_check(roots);
                 self.bail_on_helper();
                 self.drop_views();
-                match (words, pair) {
+                match (pair_words, pair) {
                     (Some((lo, hi)), Some((h, _))) => {
                         self.set(f, *dest, lo);
                         self.set(f, *h, hi);
@@ -11987,6 +12192,14 @@ impl<'a> Lower<'a> {
                 let cx = self.cx();
                 let call = self.call_checked(self.alloc, &[cx, code, p, n, extra]);
                 let mut w = self.b.inst_results(call)[0];
+                // A function value's own code: what its calls enter.
+                if let Some(&(code, direct)) = self.value_codes.get(dest) {
+                    let t = MemFlagsData::trusted();
+                    let code = self.b.ins().func_addr(types::I64, code);
+                    self.b.ins().store(t, code, w, FN_CODE_OFFSET);
+                    let direct = self.b.ins().iconst(types::I64, i64::from(direct));
+                    self.b.ins().istore16(t, direct, w, FN_DIRECT_OFFSET);
+                }
                 // The runtime made it uncounted: the frame's count goes in.
                 if born {
                     self.emit_hook(RETAIN, w);
@@ -13207,6 +13420,36 @@ impl<'a> Lower<'a> {
             armed = self.b.ins().select(ok, armed, zero);
         }
         Some(WaitRecord { base: self.b.ins().stack_addr(types::I64, slot, 0), mask: armed, tag, callee })
+    }
+
+    /// [`value_signature`] of a call.
+    fn value_sig(&mut self, args: usize, dicts: usize, pair: bool) -> cranelift_codegen::ir::SigRef {
+        let conv = self.c_conv;
+        *self.value_sigs.entry((args, dicts, pair)).or_insert_with(|| self.b.func.import_signature(value_signature(conv, args, dicts, pair)))
+    }
+
+    /// The call of `callee` on the `n` words at `args` its own code does not
+    /// take ([`define_value_call`]): the word it gives goes to `join`, a
+    /// twin's two to `both`.
+    fn call_slow(&mut self, callee: cranelift_codegen::ir::Value, args: cranelift_codegen::ir::Value, n: usize, dicts: u32, join: cranelift_codegen::ir::Block, both: Option<cranelift_codegen::ir::Block>) {
+        let n = self.b.ins().iconst(types::I64, n as i64);
+        let d = self.b.ins().iconst(types::I64, i64::from(dicts));
+        let cx = self.cx();
+        let given = [cx, callee, args, n, d];
+        let Some(both) = both else {
+            let call = self.b.ins().call(self.value_call, &given);
+            let w = self.b.inst_results(call)[0];
+            self.b.ins().jump(join, &[w.into()]);
+            return;
+        };
+        let call = self.b.ins().call(self.value_call_pair, &given);
+        let (w, gave) = (self.b.inst_results(call)[0], self.b.inst_results(call)[1]);
+        let twin = self.b.create_block();
+        self.b.ins().brif(gave, twin, &[], join, &[w.into()]);
+        self.b.switch_to_block(twin);
+        let cx = self.cx();
+        let hi = self.b.ins().load(types::I64, MemFlagsData::trusted(), cx, NATIVE_CTX_RET_HI);
+        self.b.ins().jump(both, &[w.into(), hi.into()]);
     }
 
     /// Before a call that may run interpreted code: link this frame's call site
