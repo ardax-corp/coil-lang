@@ -191,7 +191,7 @@ enum InfixOp {
 /// Whether `t` can be the first token of an expression.
 fn starts_expr(Tok t) -> bool {
     if is_word(t) {
-        return t != Tok::As && t != Tok::With && t != Tok::Else && t != Tok::In;
+        return t != Tok::As && t != Tok::Else;
     }
     let k: int = t;
     return (k >= 2 && k <= 4) ||

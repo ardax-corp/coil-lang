@@ -89,6 +89,8 @@ test("no word is reserved") {
         "(function f () { (let match = 1) (+= match 2) (= type match) })",
     );
     same(e("from + with - default"), "(- (+ from with) default)");
+    same(e("if with { 1 } else { in }"), "(if with { => 1 } else { => in })");
+    same(e("resume g with with"), "(resume g with)");
     same(e("x.match(new)"), "(call (. x match) new)");
 }
 
