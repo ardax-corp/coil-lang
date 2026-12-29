@@ -1,0 +1,49 @@
+// A loop whose `break` arm lies among its blocks, split on a test of a value
+// from outside it: the arm reads what the loop computes, from either copy, and
+// is laid out below both (#3761: "used undefined" from the MIR verifier).
+// @output 0 37 48 5\n
+use io::sync::println;
+use string::format;
+
+fn count(Vec<int> xs, int n, int k) -> int {
+    let t = 0;
+    for y in xs {
+        let m = t * n + n;
+        for i in xs {
+            if m - 8 > k {
+                let v: Vec<int> = [i * n];
+                t = t + v.len();
+                break;
+            }
+            if 6 == k {
+                t = t + 1;
+            }
+        }
+    }
+    return t;
+}
+
+// The arm keeps a value of the round it leaves, and code after the loop
+// reads it.
+fn found(Vec<int> xs, int limit, bool twice) -> int {
+    let sum = 0;
+    let at = 0;
+    for x in xs {
+        sum = sum + x;
+        if sum > limit {
+            let v: Vec<int> = [sum, x];
+            at = v[0] * 10 + v.len() + v[1];
+            break;
+        }
+        if twice {
+            sum = sum + x;
+        }
+    }
+    return at + sum;
+}
+
+fn main() {
+    let _ = println(
+        format("%i %i %i %i", count([1, 2, 3], 4, 5), found([1, 2, 3], 1, false), found([1, 2, 3], 3, true), count([1, 2, 3], 4, 6)),
+    );
+}
