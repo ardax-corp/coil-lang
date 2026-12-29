@@ -1,6 +1,7 @@
 // The modules that the compiler has itself: what they declare, and which
 // function of the runtime each of their functions is. What is not here yet is
 // a name that a function is left out for.
+use text::Searchable;
 
 const STRING: string = "enum StringError { InvalidUtf8, NotCharBoundary }
 fn format(string text) -> string {}
@@ -127,6 +128,29 @@ fn mul_fits(int a, int b) -> bool {}
 const HASH: string = "fn combine(int acc, int h) -> int {}
 ";
 
+const KEY_INDEX: string = "fn table(int n) -> Vec<int> {}
+fn probe(Vec<int> table, Vec<int> hashes, int h, int after) -> int {}
+fn insert(Vec<int> table, Vec<int> hashes, Vec<int> live, int h) -> int {}
+fn remove(Vec<int> table, Vec<int> hashes, Vec<int> live, int slot) -> bool {}
+fn retain<T>(Vec<T> v, Vec<int> live) -> int {}
+fn compact(Vec<int> table, Vec<int> hashes, Vec<int> live) -> int {}
+fn clear(Vec<int> table, Vec<int> hashes, Vec<int> live) -> () {}
+fn eq_mode<K>(K k) -> int {}
+fn find<K>(Vec<int> table, Vec<int> hashes, Vec<K> keys, int h, K k, int mode) -> int {}
+fn map_table(int n) -> Vec<int> {}
+fn map_find<K>(Vec<int> ix, Vec<K> keys, int h, K k, int mode) -> int {}
+fn map_upsert<K>(Vec<int> ix, Vec<K> keys, int h, K k, int mode) -> int {}
+fn map_put<M, K, V>(M m, int h, K k, V v, int mode, int vmode, int replace) -> int {}
+fn word_mode<V>(V v) -> int {}
+fn map_probe(Vec<int> ix, int h, int after) -> int {}
+fn map_add(Vec<int> ix, int h) -> int {}
+fn map_live(Vec<int> ix, int s) -> bool {}
+fn map_len(Vec<int> ix) -> int {}
+fn map_remove(Vec<int> ix, int s) -> bool {}
+fn map_compact(Vec<int> ix) -> int {}
+fn map_clear(Vec<int> ix) -> () {}
+";
+
 /// The module of the traits whose names every module has.
 const PRELUDE_TRAITS: string = "prelude::ops";
 
@@ -182,6 +206,31 @@ impl Default for byte { pub static fn default() -> byte { return 0; } }
 impl Default for float { pub static fn default() -> float { return 0.0; } }
 impl Default for bool { pub static fn default() -> bool { return false; } }
 impl Default for string { pub static fn default() -> string { return \"\"; } }
+impl Option<T> {
+    pub fn is_some() -> bool { return match self { Option::Some(_) => true, Option::None => false }; }
+    pub fn is_none() -> bool { return match self { Option::Some(_) => false, Option::None => true }; }
+    pub fn unwrap_or(T fallback) -> T { return match self { Option::Some(v) => v, Option::None => fallback }; }
+    pub fn unwrap_or_else(fn() -> T f) -> T { return match self { Option::Some(v) => v, Option::None => f() }; }
+    pub fn map<U>(T -> U f) -> Option<U> { return match self { Option::Some(v) => Option::Some(f(v)), Option::None => Option::None }; }
+    pub fn map_or<U>(U fallback, T -> U f) -> U { return match self { Option::Some(v) => f(v), Option::None => fallback }; }
+    pub fn and_then<U>(T -> Option<U> f) -> Option<U> { return match self { Option::Some(v) => f(v), Option::None => Option::None }; }
+    pub fn or(Option<T> other) -> Option<T> { return match self { Option::Some(v) => Option::Some(v), Option::None => other }; }
+    pub fn or_else(fn() -> Option<T> f) -> Option<T> { return match self { Option::Some(v) => Option::Some(v), Option::None => f() }; }
+    pub fn filter(T -> bool pred) -> Option<T> { let keep = match self { Option::Some(v) => pred(v), Option::None => false }; if keep { return self; } return Option::None; }
+    pub fn ok_or<E>(E err) -> Result<T, E> { return match self { Option::Some(v) => Result::Ok(v), Option::None => Result::Err(err) }; }
+}
+impl Result<T, E> {
+    pub fn is_ok() -> bool { return match self { Result::Ok(_) => true, Result::Err(_) => false }; }
+    pub fn is_err() -> bool { return match self { Result::Ok(_) => false, Result::Err(_) => true }; }
+    pub fn ok() -> Option<T> { return match self { Result::Ok(v) => Option::Some(v), Result::Err(_) => Option::None }; }
+    pub fn err() -> Option<E> { return match self { Result::Ok(_) => Option::None, Result::Err(e) => Option::Some(e) }; }
+    pub fn unwrap_or(T fallback) -> T { return match self { Result::Ok(v) => v, Result::Err(_) => fallback }; }
+    pub fn unwrap_or_else(E -> T f) -> T { return match self { Result::Ok(v) => v, Result::Err(e) => f(e) }; }
+    pub fn map<U>(T -> U f) -> Result<U, E> { return match self { Result::Ok(v) => Result::Ok(f(v)), Result::Err(e) => Result::Err(e) }; }
+    pub fn map_err<F>(E -> F f) -> Result<T, F> { return match self { Result::Ok(v) => Result::Ok(v), Result::Err(e) => Result::Err(f(e)) }; }
+    pub fn and_then<U>(T -> Result<U, E> f) -> Result<U, E> { return match self { Result::Ok(v) => f(v), Result::Err(e) => Result::Err(e) }; }
+    pub fn or_else<F>(E -> Result<T, F> f) -> Result<T, F> { return match self { Result::Ok(v) => Result::Ok(v), Result::Err(e) => f(e) }; }
+}
 trait __Same<T> { fn __same(T a, T b) -> bool {} }
 impl __Same for Option<T: Eq> {
     pub fn __same(Option<T> a, Option<T> b) -> bool {
@@ -264,6 +313,7 @@ static let MODULES: Vec<Own> = [
     new Own("symbol", "symbol_", SYMBOL),
     new Own("prelude::num", "num_", NUM),
     new Own("prelude::hash", "hash_", HASH),
+    new Own("key_index", "key_index_", KEY_INDEX),
     new Own("prelude::ops", "", OPS),
 ];
 
@@ -291,6 +341,12 @@ fn declarations(string path) -> Option<string> {
 /// The function of the runtime that is `name` of the module `path`. `format` is
 /// none: the compiler writes it out.
 fn native(string path, string name) -> string {
+    if name.starts_with("map_") {
+        return name;
+    }
+    if name == "word_mode" {
+        return "map_word_mode";
+    }
     for m in MODULES {
         if m.path == path && m.prefix != "" {
             return m.prefix + name;
@@ -304,10 +360,38 @@ fn native(string path, string name) -> string {
     return name;
 }
 
-/// Bit `i` for each parameter `i` that the function writes to.
+/// Bit `i` for each parameter `i` that the function writes to; none for others.
+static let WRITES: Vec<(string, int)> = [
+    ("read", 2),
+    ("tty_read_timeout", 2),
+    ("udp_recv_from", 2),
+    ("key_index_insert", 7),
+    ("key_index_remove", 6),
+    ("key_index_retain", 1),
+    ("key_index_compact", 7),
+    ("key_index_clear", 7),
+    ("map_upsert", 1),
+    ("map_put", 1),
+    ("map_add", 1),
+    ("map_remove", 1),
+    ("map_compact", 1),
+    ("map_clear", 1),
+];
+
+/// The same for one function.
 fn native_writes(string native) -> int {
-    return if native == "read" || native == "tty_read_timeout" || native == "udp_recv_from" {
-        2
+    for x in WRITES {
+        if x[0] == native {
+            return x[1];
+        }
+    }
+    return 0;
+}
+
+/// Bit `i` for each parameter `i` that it puts into another one.
+fn native_keeps(string native) -> int {
+    return if native == "map_put" {
+        12
     } else {
         0
     };

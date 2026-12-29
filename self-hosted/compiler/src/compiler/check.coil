@@ -19,6 +19,9 @@ use compiler::load::Program;
 use compiler::load::written;
 use compiler::load::written_below;
 use syntax::walk::Node;
+use syntax::walk::children;
+use syntax::ast::Contract;
+use syntax::ast::ContractKind;
 use compiler::constant::eval;
 use compiler::constant::peel;
 use compiler::derive::can_derive;
@@ -38,6 +41,7 @@ use compiler::types::can_change;
 use compiler::types::has_changing;
 use compiler::types::has_form;
 use compiler::types::is_enum;
+use compiler::types::is_fn;
 use compiler::types::is_payload;
 use compiler::types::is_tuple;
 use compiler::types::is_vec;
@@ -84,6 +88,7 @@ use syntax::ast::Impl;
 use syntax::ast::Item;
 use syntax::ast::ItemKind;
 use syntax::ast::Let;
+use syntax::ast::Lambda;
 use syntax::ast::MatchArm;
 use syntax::ast::Param;
 use syntax::ast::ParamList;
@@ -248,6 +253,22 @@ fn literal(Expr e) -> Option<int> {
     };
 }
 
+/// A `fn (…) => …` in a function.
+class Inner {
+    /// The function it stands in, and how the lambda is called.
+    pub at: int,
+    pub name: string,
+    pub lambda: Lambda,
+    /// Its parameters, then what it captures, then the others.
+    pub locals: Vec<Local>,
+    /// The local of the function around that each captured one is.
+    pub held: Vec<int>,
+    pub returns: Ty,
+}
+
+/// What `callee_of` has for a call of a value.
+const VALUE: int = -2;
+
 /// What the checker found. The tables are indexed by node id; -1 where a node
 /// names nothing.
 class Checked {
@@ -266,6 +287,8 @@ class Checked {
     pub case_of: Vec<int>,
     /// The place of the field an expression names in its class.
     pub field_of: Vec<int>,
+    /// The lambda that an expression is.
+    pub lambdas: HashMap<int, Inner>,
     /// What the type parameters of a called function stand for in a call.
     pub given: HashMap<int, Vec<Ty>>,
     /// The locals of `E::Case { a, b }`, for each payload, -1 where it has a
@@ -338,6 +361,7 @@ fn check(Program program) -> Checked {
         Vec::new(),
         Vec::new(),
         HashMap::new(),
+        HashMap::new(),
         Vec::new(),
         Option::None,
         Ty::Unit,
@@ -366,6 +390,9 @@ fn check(Program program) -> Checked {
         Vec::new(),
         Vec::new(),
         "",
+        "",
+        HashMap::new(),
+        Vec::new(),
     );
     let i = 0;
     while i < next_id {
@@ -473,6 +500,19 @@ fn check(Program program) -> Checked {
         }
         f += 1;
     }
+    let lambdas: HashMap<int, Inner> = HashMap::new();
+    for id in c.lambdas.keys() {
+        if let Option::Some(x) = c.lambdas.get(id) {
+            x.returns = c.types.resolve(x.returns);
+            for mut l in x.locals {
+                l.ty = c.types.resolve(l.ty);
+                if refusals[x.at].is_none() && (is_open(l.ty) || !has_form(l.ty, c.enums)) {
+                    refusals[x.at] = Option::Some("a local of no known type");
+                }
+            }
+            lambdas.insert(id, x);
+        }
+    }
     let types: Vec<Ty> = [];
     for t in c.node_types {
         types.push(c.types.resolve(t));
@@ -486,6 +526,7 @@ fn check(Program program) -> Checked {
         c.callee_of,
         c.case_of,
         c.field_of,
+        lambdas,
         given,
         c.bound,
         c.enums,
@@ -560,6 +601,41 @@ static let ATTRIBUTES: Vec<string> = [
     "Sensitive",
     "Show",
 ];
+
+/// Each `old(x)` in `e`, with its `x`.
+fn old_values(Expr e) -> Vec<(Expr, Expr)> {
+    let out: Vec<(Expr, Expr)> = [];
+    let work: Vec<Node> = [Node::Expr(e)];
+    while work.len() > 0 {
+        let n = work[work.len() - 1];
+        work.pop();
+        if let Option::Some(o) = old_value(n) {
+            out.push(o);
+            continue;
+        }
+        let below = children(n);
+        let i = below.len() - 1;
+        while i >= 0 {
+            work.push(below[i]);
+            i -= 1;
+        }
+    }
+    return out;
+}
+
+/// The call and its argument where the node is `old(x)`.
+fn old_value(Node n) -> Option<(Expr, Expr)> {
+    if let Node::Expr(e) = n {
+        if let ExprKind::Call(f, args) = e.kind {
+            if let ExprKind::Name(name) = f.kind {
+                if name == "old" && args.len() == 1 {
+                    return Option::Some((e, args[0].value));
+                }
+            }
+        }
+    }
+    return Option::None;
+}
 
 /// Whether the attribute changes nothing about its type. What a `derive` writes
 /// is in the module already, but for a trait it does not know.
@@ -847,6 +923,9 @@ class Checker {
     pub scope: Vec<int>,
     /// The constants among them that the checker can tell the value of.
     pub known: HashMap<int, Known>,
+    /// The locals that are another name of a generic function, `let f = id;`,
+    /// and which one. Each use has types of its own.
+    pub alias: HashMap<int, int>,
     /// The functions it calls that declare no result.
     pub open: Vec<int>,
     pub refusal: Option<string>,
@@ -897,6 +976,11 @@ class Checker {
     pub bounded: Vec<(Expr, int)>,
     /// The path of the module.
     pub path: string,
+    /// The name of the function or lambda being checked.
+    pub inside: string,
+    pub lambdas: HashMap<int, Inner>,
+    /// The locals in scope around the lambda being checked.
+    pub around: Vec<string>,
 }
 
 impl Checker {
@@ -1834,6 +1918,8 @@ impl Checker {
                             Ty::Unknown,
                             if m.attrs.len() > 0 {
                                 Option::Some("attributes")
+                            } else if self.has_contracts(of, f.name.text) {
+                                Option::Some("a contract of the trait")
                             } else {
                                 Option::None
                             },
@@ -1888,6 +1974,15 @@ impl Checker {
                 "define the trait in this module, or define the nominal head of every non-variable instance argument here",
             ),
         );
+    }
+
+    /// Whether the trait says something of its function `name` that each impl
+    /// of it must hold.
+    fn has_contracts(int of, string name) -> bool {
+        return match self.traits.all[of].methods.get(name) {
+            Option::Some(at) => self.functions[at].decl.contracts.len() > 0,
+            Option::None => false,
+        };
     }
 
     /// Whether the module declares what has this name.
@@ -2023,6 +2118,18 @@ impl Checker {
                     self.open_names(x, out);
                 }
             },
+            TypeKind::Arrow(a, gives) => {
+                self.open_names(a, out);
+                self.open_names(gives, out);
+            },
+            TypeKind::Fn(params, gives) => {
+                for p in params.params {
+                    if let Option::Some(x) = p.ty {
+                        self.open_names(x, out);
+                    }
+                }
+                self.open_names(gives, out);
+            },
             TypeKind::Named(path, args) => {
                 for x in args {
                     self.open_names(x, out);
@@ -2057,6 +2164,15 @@ impl Checker {
                 return Ty::Unknown;
             }
             return Ty::Enum(i, self.enums[i].name, as_params(params));
+        }
+        if self.native {
+            let all = as_params(params);
+            if path.text() == "Option" && all.len() == 1 {
+                return Ty::Option(all[0]);
+            }
+            if path.text() == "Result" && all.len() == 2 {
+                return Ty::Result(all[0], all[1]);
+            }
         }
         return Ty::Unknown;
     }
@@ -2297,9 +2413,6 @@ impl Checker {
         if self.params.keys().len() < self.functions[at].type_params.len() {
             refusal = Option::Some("two type parameters of one name");
         }
-        if f.contracts.len() > 0 {
-            refusal = Option::Some("contracts");
-        }
         if f.effects.is_some() {
             refusal = Option::Some("effects");
         }
@@ -2360,6 +2473,28 @@ impl Checker {
                     out.push(self.any_type(x)?);
                 }
                 Option::Some(Ty::Tuple(out))
+            },
+            TypeKind::Arrow(a, gives) => {
+                let takes: Vec<Ty> = [];
+                let ty = self.any_type(a)?;
+                // `unit -> int` takes nothing.
+                if ty != Ty::Unit {
+                    takes.push(ty);
+                }
+                Option::Some(Ty::Fn(takes, self.any_type(gives)?))
+            },
+            TypeKind::Fn(params, gives) => {
+                let takes: Vec<Ty> = [];
+                for p in params.params {
+                    if p.rest || p.borrow {
+                        return Option::None;
+                    }
+                    takes.push(self.any_type(p.ty?)?);
+                }
+                if takes.len() == 1 && takes[0] == Ty::Unit {
+                    takes.pop();
+                }
+                Option::Some(Ty::Fn(takes, self.any_type(gives)?))
             },
             TypeKind::Named(path, args) => {
                 let of: Vec<Ty> = [];
@@ -2480,6 +2615,7 @@ impl Checker {
         self.locals = Vec::new();
         self.scope = Vec::new();
         self.known = HashMap::new();
+        self.alias = HashMap::new();
         self.changed = Option::None;
         self.bounded = Vec::new();
         self.open = Vec::new();
@@ -2501,6 +2637,8 @@ impl Checker {
         }
         self.owner = sig.owner;
         self.at = at;
+        self.inside = sig.name;
+        self.around = Vec::new();
         self.enter_params(sig.type_params);
         let i = 0;
         if !sig.is_static {
@@ -2516,6 +2654,7 @@ impl Checker {
             i += 1;
         }
         if let Option::Some(body) = sig.decl.body {
+            self.before(sig.decl.contracts);
             self.block(body, Ty::Unknown);
             if !self.leaves(body) {
                 self.falls_off(sig.decl.name.text, body);
@@ -2526,6 +2665,7 @@ impl Checker {
         } else {
             self.refuse("a function without a body");
         }
+        self.after(sig.decl.contracts);
         self.have_bounds();
         // It called itself before its result was known.
         if is_generic(self.types.resolve(sig.returns)) {
@@ -2653,6 +2793,29 @@ impl Checker {
         return Ty::Unknown;
     }
 
+    /// Whether `e` is the name of a generic function.
+    fn is_generic_name(Expr e) -> bool {
+        if self.callee_of[e.id] < 0 || !self.given.contains(e.id) {
+            return false;
+        }
+        return match e.kind {
+            ExprKind::Name(_) => true,
+            ExprKind::Path(_) => true,
+            default => false,
+        };
+    }
+
+    /// Whether the function names a generic function without calling it.
+    fn has_generic_value() -> bool {
+        for x in self.bounded {
+            let named = self.is_generic_name(x[0]);
+            if named {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// Reports a value of type `found` where `want` is expected.
     fn expect(Ty want, Ty found, int start, int end, string context) -> bool {
         if self.types.unify(want, found) {
@@ -2669,6 +2832,24 @@ impl Checker {
         }
         want = self.types.resolve(want);
         found = self.types.resolve(found);
+        if is_fn(want) && is_fn(found) {
+            let of = parts(want);
+            let other = parts(found);
+            if of.len() != other.len() {
+                self.refuse("a function type of another form");
+                return false;
+            }
+            for i in 0..of.len() {
+                if !self.expect(of[i], other[i], start, end, context) {
+                    return false;
+                }
+            }
+        }
+        if self.has_generic_value() {
+            // `let f = id;` is of every type.
+            self.refuse("a generic function as a value of several types");
+            return false;
+        }
         let a = ty_text(want);
         let b = ty_text(found);
         if is_param(want) || is_param(found) {
@@ -2706,6 +2887,67 @@ impl Checker {
     fn bind(int node, string name, Ty ty, LocalKind kind) {
         self.declare_local(name, ty, kind);
         self.local_of[node] = self.locals.len() - 1;
+    }
+
+    /// Checks the `requires` clauses, and what `old` keeps for the `ensures`
+    /// clauses.
+    fn before(Vec<Contract> clauses) {
+        let olds = 0;
+        for c in clauses {
+            match c.kind {
+                ContractKind::Requires => self.clause(c.expr, c.start, c.end, "requires"),
+                ContractKind::Ensures => {
+                    for o in old_values(c.expr) {
+                        let x = o[1];
+                        let ty = self.expr(x, Ty::Unknown);
+                        self.local_of[o[0].id] = self.locals.len();
+                        self.locals.push(new Local("old$" + olds.show(), ty, LocalKind::Let));
+                        olds += 1;
+                    }
+                },
+                default => {
+                    self.refuse("contracts");
+                },
+            }
+        }
+    }
+
+    /// Checks the `ensures` clauses, where `result` is what the function returns.
+    fn after(Vec<Contract> clauses) {
+        let is_declared = false;
+        for c in clauses {
+            let is_after = match c.kind {
+                ContractKind::Ensures => true,
+                default => false,
+            };
+            if !is_after {
+                continue;
+            }
+            if !is_declared {
+                if self.lookup("result") >= 0 {
+                    self.report(
+                        "E0119",
+                        "a parameter named `result` hides the returned value in `ensures`; rename the parameter",
+                        c.start,
+                        c.end,
+                        Option::None,
+                    );
+                }
+                self.declare_local("result", self.types.resolve(self.returns), LocalKind::Let);
+                is_declared = true;
+            }
+            self.clause(c.expr, c.start, c.end, "ensures");
+        }
+    }
+
+    fn clause(Expr e, int start, int end, string keyword) {
+        let many = self.locals.len();
+        let ty = self.expr(e, Ty::Bool);
+        self.expect(Ty::Bool, ty, start, end, keyword);
+        if self.locals.len() > many {
+            // It is built once for each way out.
+            self.refuse("a contract that binds a name");
+        }
     }
 
     fn declare_local(string name, Ty ty, LocalKind kind) {
@@ -2826,6 +3068,19 @@ impl Checker {
                 self.types.fresh()
             },
         };
+        if let PatternKind::Bind(name) = l.pattern.kind {
+            if let Option::Some(e) = l.init {
+                if l.ty.is_none() && self.is_generic_name(e) {
+                    // Every use says of which types: nothing is made here.
+                    let _ = self.calls.pop();
+                    let _ = self.bounded.pop();
+                    self.node_types[e.id] = Ty::Unit;
+                    self.alias.insert(self.locals.len(), self.callee_of[e.id]);
+                    self.bind(l.pattern.id, name, Ty::Unit, LocalKind::Let);
+                    return Ty::Unit;
+                }
+            }
+        }
         match l.pattern.kind {
             PatternKind::Bind(name) => self.bind(l.pattern.id, name, ty, LocalKind::Let),
             PatternKind::Wildcard => self.bind(l.pattern.id, "_", ty, LocalKind::Let),
@@ -3129,7 +3384,7 @@ impl Checker {
                 Ty::String
             },
             ExprKind::Match(x, arms) => self.match_(e, x, arms, want),
-            ExprKind::Lambda(_) => self.refuse("a lambda"),
+            ExprKind::Lambda(x) => self.lambda(e, x, want),
             ExprKind::Path(p) => self.make(e, p, Vec::new(), want),
             ExprKind::Construct(p, given) => self.construct_named(e, p, given),
             ExprKind::Field(x, name) => self.field(e, x, name.text),
@@ -3318,11 +3573,23 @@ impl Checker {
     fn name(Expr e, string name) -> Ty {
         let l = self.lookup(name);
         if l >= 0 {
+            if let Option::Some(at) = self.alias.get(l) {
+                return self.function_value(e, at);
+            }
             self.local_of[e.id] = l;
             return self.locals[l].ty;
         }
-        if self.names.functions.contains(name) {
-            return self.refuse("a function as a value");
+        if self.is_around(name) {
+            return self.report(
+                "E0100",
+                "cannot capture `" + name + "` without `use (" + name + ")`",
+                e.start,
+                e.end,
+                Option::Some("list `" + name + "` in the enclosing `use (…)` capture list"),
+            );
+        }
+        if let Option::Some(at) = self.names.functions.get(name) {
+            return self.function_value(e, at);
         }
         if let Option::Some(i) = self.names.constants.get(name) {
             return self.constant(e, i);
@@ -3343,6 +3610,204 @@ impl Checker {
             e.end,
             Option::None,
         );
+    }
+
+    fn is_around(string name) -> bool {
+        return at_name(self.around, name) >= 0;
+    }
+
+    /// Function `at` as a value.
+    fn function_value(Expr e, int at) -> Ty {
+        let sig = self.functions[at];
+        if sig.refusal.is_some() {
+            return self.refuse("a call of a function that is refused");
+        }
+        if sig.native != "" {
+            return self.refuse("a function of the runtime as a value");
+        }
+        let takes = sig.params;
+        let returns = self.types.resolve(sig.returns);
+        if sig.decl.returns.is_none() {
+            if is_open(returns) {
+                return self.refuse("a function without a declared result as a value");
+            }
+            self.open.push(at);
+        }
+        if sig.type_params.len() > 0 {
+            let given: Vec<Ty> = [];
+            for _ in sig.type_params {
+                given.push(self.types.fresh());
+            }
+            takes = Vec::new();
+            for p in sig.params {
+                takes.push(with(p, given));
+            }
+            returns = with(returns, given);
+            self.given.insert(e.id, given);
+            self.bounded.push((e, at));
+            self.calls.push(e.id);
+        }
+        self.callee_of[e.id] = at;
+        return Ty::Fn(takes, returns);
+    }
+
+    /// `fn (int x) use (y) => x + y`, a function of its own.
+    fn lambda(Expr e, Lambda f, Ty want) -> Ty {
+        let returns = self.types.fresh();
+        if let Ty::Fn(_, gives) = self.types.resolve(want) {
+            returns = gives;
+        }
+        let held: Vec<int> = [];
+        for c in f.captures {
+            if c.borrow {
+                return self.refuse("a lambda that borrows");
+            }
+            let l = self.lookup(c.name.text);
+            if l < 0 {
+                if self.is_around(c.name.text) ||
+                   self.names.functions.contains(c.name.text) ||
+                   self.names.constants.contains(c.name.text) {
+                    return self.refuse("a capture of no local");
+                }
+                return self.report(
+                    "E0100",
+                    "Cannot find value `" + c.name.text + "` in this scope",
+                    e.start,
+                    e.end,
+                    Option::None,
+                );
+            }
+            held.push(l);
+        }
+        let locals = self.locals;
+        let scope = self.scope;
+        let known = self.known;
+        let alias = self.alias;
+        let narrow = self.narrow;
+        let loops = self.loops;
+        let before = self.returns;
+        let inside = self.inside;
+        let around = self.around;
+        for l in scope {
+            self.around.push(locals[l].name);
+        }
+        self.locals = Vec::new();
+        self.scope = Vec::new();
+        self.known = HashMap::new();
+        self.alias = HashMap::new();
+        self.narrow = HashMap::new();
+        self.loops = 0;
+        self.returns = returns;
+        self.inside = inside + "::<lambda@" + e.start.show() + ">";
+        let takes: Vec<Ty> = [];
+        for p in f.params.params {
+            let ty = match p.ty {
+                Option::Some(t) => self.type_of(t),
+                Option::None => Option::None,
+            };
+            if p.rest || p.borrow || ty.is_none() {
+                self.refuse("the type of a parameter");
+            }
+            let name = match p.name {
+                Option::Some(n) => n.text,
+                Option::None => "_",
+            };
+            takes.push(ty.unwrap_or(Ty::Unknown));
+            self.bind(p.id, name, ty.unwrap_or(Ty::Unknown), LocalKind::Param);
+        }
+        let i = 0;
+        for c in f.captures {
+            if let Option::Some(at) = alias.get(held[i]) {
+                self.alias.insert(self.locals.len(), at);
+            }
+            self.declare_local(c.name.text, locals[held[i]].ty, LocalKind::Let);
+            i += 1;
+        }
+        self.lambda_body(f.body);
+        self
+            .lambdas
+            .insert(e.id, new Inner(self.at, self.inside, f, self.locals, held, self.returns));
+        let gives = self.returns;
+        self.locals = locals;
+        self.scope = scope;
+        self.known = known;
+        self.alias = alias;
+        self.narrow = narrow;
+        self.loops = loops;
+        self.returns = before;
+        self.inside = inside;
+        self.around = around;
+        return Ty::Fn(takes, gives);
+    }
+
+    fn lambda_body(Expr body) {
+        let found = Ty::Never;
+        if let ExprKind::Block(b) = body.kind {
+            let ty = self.block(b, self.returns);
+            self.node_types[body.id] = ty;
+            if !self.leaves(b) {
+                found = if b.tail.is_some() ||
+                           b.stmts.len() > 0 && gives_value(b.stmts[b.stmts.len() - 1]) {
+                    ty
+                } else {
+                    Ty::Unit
+                };
+            }
+        } else {
+            found = self.expr(body, self.returns);
+        }
+        if same(found, Ty::Never) {
+            if let Ty::Var(_) = self.good() {
+                // It never returns.
+                self.types.unify(self.good(), Ty::Unit);
+            }
+            return;
+        }
+        if let Ty::Result(_, _) = self.types.resolve(self.returns) {
+            if let Ty::Result(_, _) = self.types.resolve(found) {
+                ();
+            } else {
+                self.refuse("a lambda that gives the value of an Ok");
+                return;
+            }
+        }
+        self.coerce(self.returns, found, body, body.start, body.end, "function argument");
+    }
+
+    /// A call of `callee`, a value of type `of`.
+    fn value_call(Expr e, Expr callee, Ty of, Vec<Arg> args) -> Ty {
+        let name = match peel(callee).kind {
+            ExprKind::Name(n) => n,
+            ExprKind::Field(_, n) => n.text,
+            default => "",
+        };
+        let ty = self.types.resolve(of);
+        let (takes, gives) = match ty {
+            Ty::Fn(takes, gives) => (takes, gives),
+            Ty::Unknown => {
+                return ty;
+            },
+            default => {
+                if name == "" || is_open(ty) {
+                    return self.refuse("a call of a value");
+                }
+                return self.report(
+                    "E0119",
+                    "`" + name + "` is not a function: it has type `" + ty_text(ty) + "`",
+                    e.start,
+                    e.end,
+                    Option::Some("only functions and function values can be called"),
+                );
+            },
+        };
+        if args.len() > takes.len() && (name == "" || is_fn(self.types.resolve(gives))) {
+            return self.refuse("a call of what a call gives");
+        }
+        if !self.given(e, name, takes, 0, args) {
+            return Ty::Unknown;
+        }
+        self.callee_of[e.id] = VALUE;
+        return gives;
     }
 
     fn constant(Expr e, int i) -> Ty {
@@ -3558,6 +4023,9 @@ impl Checker {
 
     /// Whether the type parameters in `t` have `Eq`.
     fn can_equal(Ty t) -> bool {
+        if is_fn(t) {
+            return false;
+        }
         if is_param(t) {
             return self.has(t, self.prelude.traits.get("Eq").unwrap_or(-1));
         }
@@ -3707,6 +4175,11 @@ impl Checker {
     }
 
     fn assign(Expr e, Expr target, Option<BinaryOp> op, Expr value) -> Ty {
+        if let ExprKind::Name(n) = peel(target).kind {
+            if self.alias.contains(self.lookup(n)) {
+                return self.refuse("another value for the name of a generic function");
+            }
+        }
         let place = self.place(target);
         if let Option::Some(o) = op {
             let found = self.expr(
@@ -3932,6 +4405,10 @@ impl Checker {
     }
 
     fn call(Expr e, Expr callee, Vec<Arg> args, Ty want) -> Ty {
+        if self.local_of[e.id] >= 0 {
+            // `old(x)` of a contract.
+            return self.locals[self.local_of[e.id]].ty;
+        }
         let name = match peel(callee).kind {
             ExprKind::Name(n) => n,
             ExprKind::Path(p) => {
@@ -3972,13 +4449,24 @@ impl Checker {
                 return self.make(e, p, args, want);
             },
             ExprKind::Field(x, method) => {
-                return self.method(e, x, method.text, args);
+                if let ExprKind::Group(_) = callee.kind {
+                    // `(o.f)(x)` calls what the field holds.
+                    return self.value_call(e, callee, self.expr(callee, Ty::Unknown), args);
+                }
+                return self.method(e, callee, x, method.text, args);
             },
             default => {
-                return self.refuse("a call of a value");
+                return self.value_call(e, callee, self.expr(callee, Ty::Unknown), args);
             },
         };
-        if self.lookup(name) >= 0 || self.names.constants.contains(name) {
+        if self.lookup(name) >= 0 {
+            if let Option::Some(at) = self.alias.get(self.lookup(name)) {
+                self.callee_of[peel(callee).id] = at;
+                return self.called(e, name, at, args);
+            }
+            return self.value_call(e, callee, self.expr(callee, Ty::Unknown), args);
+        }
+        if self.names.constants.contains(name) || self.is_around(name) {
             return self.refuse("a call of a value");
         }
         let at = match self.names.functions.get(name) {
@@ -4389,6 +4877,9 @@ impl Checker {
                 return self.refuse("a named argument");
             }
             if i >= takes.len() {
+                if is_fn(self.types.resolve(returns)) {
+                    return self.refuse("a call of what a call gives");
+                }
                 return self.report(
                     "E0119",
                     "Function `" + name + "` was called with too many arguments (it accepts " +
@@ -4504,17 +4995,21 @@ impl Checker {
     }
 
     /// `x.len()` of a string and `x.show()` of a plain value.
-    fn method(Expr e, Expr x, string name, Vec<Arg> args) -> Ty {
+    fn method(Expr e, Expr callee, Expr x, string name, Vec<Arg> args) -> Ty {
         let ty = self.types.resolve(self.expr(x, Ty::Unknown));
         if let Ty::Class(i, _, _) = ty {
+            let is_method = self.methods.contains(head(ty) + "." + name);
             for f in self.classes[i].fields {
-                if f.name == name {
-                    return self.refuse("a call of a value");
+                if f.name == name && !is_method {
+                    let of = self.field_type(peel(callee), ty, name);
+                    self.node_types[callee.id] = of;
+                    self.node_types[peel(callee).id] = of;
+                    return self.value_call(e, callee, of, args);
                 }
             }
             return self.method_of(e, ty, name, args);
         }
-        if let Ty::Enum(_, _, _) = ty {
+        if is_enum(ty) {
             return self.method_of(e, ty, name, args);
         }
         if let Ty::Vec(of) = ty {
@@ -5011,7 +5506,15 @@ impl Checker {
     fn make(Expr e, Path path, Vec<Arg> args, Ty want) -> Ty {
         return match self.case_at(path) {
             Option::Some(c) => self.construct(e, c[0], c[1], args, want),
-            Option::None => self.refuse("a path"),
+            Option::None => {
+                let n = path.segments.len();
+                if let Option::Some(there) = self.module_at(path, n - 1) {
+                    if let Option::Some(at) = there.functions.get(path.segments[n - 1].text) {
+                        return self.function_value(e, at);
+                    }
+                }
+                self.refuse("a path")
+            },
         };
     }
 

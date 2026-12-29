@@ -31,6 +31,13 @@ class Body {
     pub given: HashMap<int, Vec<Ty>>,
     pub exprs: Vec<Node>,
     pub root: int,
+    /// How many locals behind the parameters a function value holds for it.
+    pub captures: int,
+    /// Whether it is called as a value: each parameter and the result is one
+    /// word then.
+    pub by_value: bool,
+    /// The lambdas in it that are in no other.
+    pub lambdas: Vec<Body>,
 }
 
 class Node {
@@ -98,7 +105,16 @@ enum Kind {
     Vec(VecFn, Vec<int>),
     /// Ends the program with a message.
     Panic(int),
+    /// The panic of a `requires` clause, which names the caller.
+    Blame(int),
     Match(int, Vec<Arm>),
+    /// A lambda of the body by its place in `lambdas`, after `mono` a function of
+    /// the program, how it is called, and what it holds.
+    Lambda(int, string, Vec<int>),
+    /// A function of the program as a value, and how the program names it.
+    Fn(int, string),
+    /// A call of a value.
+    CallValue(int, Vec<int>),
 }
 
 /// The expressions right in `k`.
@@ -195,6 +211,18 @@ fn below(Kind k) -> Vec<int> {
         },
         Kind::Panic(a) => {
             out = [a];
+        },
+        Kind::Blame(a) => {
+            out = [a];
+        },
+        Kind::Lambda(_, _, held) => {
+            out = held;
+        },
+        Kind::CallValue(f, args) => {
+            out.push(f);
+            for a in args {
+                out.push(a);
+            }
         },
         Kind::Match(x, arms) => {
             out.push(x);

@@ -23,7 +23,7 @@ gets a path like `a/b`.
 | `compiler::check` | names and types; errors with the codes and words of the Rust compiler |
 | `compiler::traits` | the traits of a program and which impl a type has |
 | `compiler::cover` | which patterns of a `match` are never reached and which values are left |
-| `compiler::mono` | a body of its own for each list of types a generic function is used with |
+| `compiler::mono` | a body of its own for each list of types a generic function is used with, and for named functions as values |
 | `compiler::format` | the pieces of the text `string::format` is given |
 | `compiler::constant` | values known when compiling: constants, and whether a loop can end |
 | `compiler::build` | the typed tree (`compiler::hir`), with `while`, `+=` and `++` spelled out |
@@ -39,7 +39,7 @@ gets a path like `a/b`.
 ## What it takes
 
 Functions whose parameters, result and locals are `int`, `float`, `bool`,
-`byte`, `string`, `()`, a class, a `Vec`, a tuple or an enum of those, made of `let`, `const`, assignments,
+`byte`, `string`, `()`, a class, a `Vec`, a tuple, a function or an enum of those, made of `let`, `const`, assignments,
 arithmetic, joins, comparisons, `.len()` of a string, `.show()`, casts, calls of such functions, `if`, `while`, `for` over a range,
 `match`, `if let`, `while let`, `?`, `??`, `break`, `continue`, `return` and `panic`; and of `new`
 with its arguments in order or by name, fields read and written, and methods and static functions of a class or an enum.
@@ -135,6 +135,26 @@ The counts follow `docs/internals/memory.md`: a parameter is the caller's, a
 result is given away with a count, and the last use lets go. What a function owns
 while something in it may panic is also in a word of its frame (`homestore`), and its cleanup
 body lets go of those when a panic that is caught further out passes it.
+
+A function value is an object of a function and what it holds, each with a count of its own. The
+call of one goes by the type alone, so every argument and the result is one word: a
+pair or a tuple goes as an object, and what the lambda captured comes before the arguments, as the words it is.
+A named function whose parameters or result take more words gets a small body in between
+(`mono.as_value`). Of a function that is not known, a call takes
+that it writes to, keeps and gives back every argument that can change; a parameter that is written to
+for the caller is pinned meanwhile, so what the function keeps is a copy. `let f = id;` of a generic function
+is another name for it, with types of its own at each use, and makes no value. A lambda captures by copy and
+holds only what its body names; a captured object it writes to is a fresh copy in each call.
+`use (mut x)`, a type parameter's method as a value and partial application are left out.
+What the same call also writes to is no part of what a lambda holds (#3816, #3818) or a method gave (#3817),
+and the pin ends with the call (#3819).
+
+`requires` is a check in front of the body and `ensures` one behind it, where each `return` goes;
+`old(x)` is kept at the start. Those on traits, impls of traits and classes are left out.
+
+`HashMap` is the one of the standard library, compiled as any other class. What it asks the runtime, how the keys of a
+type compare (`key_index::eq_mode`) and whether a value is one word, is a number here once the type is known.
+The methods of `Option` and `Result` are Coil in `compiler::builtin`, as in the Rust compiler's prelude.
 
 A construct the checker does not know refuses its function (`Checker.refuse`),
 and errors found in a refused function are dropped: they may come from what it

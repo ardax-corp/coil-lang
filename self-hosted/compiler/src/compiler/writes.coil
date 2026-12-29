@@ -5,6 +5,7 @@
 // write through it is a write to what the caller passed. The caller makes that
 // its own first, and the function writes in place. A parameter that is assigned
 // as a whole is a local like any other.
+use compiler::builtin::native_keeps;
 use compiler::builtin::native_writes;
 use compiler::check::LocalKind;
 use compiler::hir::Body;
@@ -44,7 +45,15 @@ fn has(int bits, int i) -> bool {
 fn effects(Vec<Option<Body>> bodies, Vec<string> natives) -> Vec<Effect> {
     let e = new Effects(Vec::new(), Vec::new(), true);
     for b in bodies {
-        e.all.push(new Effect(native_writes(natives[e.all.len()]), 0, 0));
+        e
+            .all
+            .push(
+                new Effect(
+                    native_writes(natives[e.all.len()]),
+                    native_keeps(natives[e.all.len()]),
+                    0,
+                ),
+            );
         let names: Vec<int> = [];
         if let Option::Some(body) = b {
             let i = 0;
@@ -135,6 +144,19 @@ impl Effects {
                         i += 1;
                     }
                 },
+                Kind::CallValue(_, args) => {
+                    for a in args {
+                        if can_change(body.exprs[a].ty) {
+                            writes = writes | bit(body, root(body, a));
+                        }
+                        keeps = keeps | self.of(f, body, a);
+                    }
+                },
+                Kind::Lambda(_, _, held) => {
+                    for a in held {
+                        keeps = keeps | self.of(f, body, a);
+                    }
+                },
                 Kind::Match(x, arms) => {
                     let held = self.of(f, body, x);
                     for a in arms {
@@ -217,6 +239,11 @@ impl Effects {
             Kind::Assign(_, value, _) => {
                 out = self.of(f, body, value);
             },
+            Kind::CallValue(_, args) => {
+                for a in args {
+                    out = out | self.of(f, body, a);
+                }
+            },
             Kind::Call(g, _, args) => {
                 let i = 0;
                 for a in args {
@@ -230,6 +257,24 @@ impl Effects {
         }
         return out;
     }
+}
+
+/// What a call of a value may do with `args`: all that a function can.
+fn by_value(Body body, Vec<int> args) -> Effect {
+    let writes = 0;
+    let keeps = 0;
+    let i = 0;
+    for a in args {
+        let ty = body.exprs[a].ty;
+        if can_change(ty) {
+            writes = writes | 1 << i;
+        }
+        if has_changing(ty, body.enums) {
+            keeps = keeps | 1 << i;
+        }
+        i += 1;
+    }
+    return new Effect(writes, keeps, keeps);
 }
 
 /// The bit of local `l`, 0 where it is no parameter.
@@ -268,15 +313,7 @@ fn named(Option<Body> body, int param) -> string {
     };
 }
 
-/// Whether every object in a value of this type that can change can be copied.
-fn copies(Ty t, Vec<EnumDef> enums) -> bool {
-    for x in leaves(t) {
-        if has_changing(x, enums) && !can_change(x) {
-            return false;
-        }
-    }
-    return true;
-}
+static let NTH: Vec<string> = ["first", "second", "third"];
 
 /// The writes to a part of a tuple, which is a mistake.
 fn into_tuples(Body body, Vec<Option<Body>> bodies, Vec<Effect> all) -> Vec<Diagnostic> {
@@ -300,6 +337,25 @@ fn into_tuples(Body body, Vec<Option<Body>> bodies, Vec<Effect> all) -> Vec<Diag
                         args[0],
                         "Cannot call " + name + " on a tuple element: it changes the `Vec`",
                     );
+                }
+            },
+            Kind::CallValue(_, args) => {
+                let i = 0;
+                for a in args {
+                    if can_change(body.exprs[a].ty) {
+                        into_tuple(
+                            out,
+                            body,
+                            node,
+                            a,
+                            "Cannot pass a tuple element to `a function value`: it mutates its " + (if i < NTH.len() {
+                                NTH[i]
+                            } else {
+                                (i + 1).show() + "th"
+                            }) + " argument",
+                        );
+                    }
+                    i += 1;
                 }
             },
             Kind::Call(f, name, args) => {
@@ -396,20 +452,30 @@ fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
                     to.push(root(body, args[0]));
                 }
             },
-            Kind::Call(f, _, args) => {
+            default => {},
+        }
+        let called: Option<(Effect, Vec<int>)> = match node.kind {
+            Kind::Call(f, _, args) => Option::Some((all[f], args)),
+            Kind::CallValue(_, args) => if args.len() > MOST {
+                return Option::Some("too many parameters");
+            } else {
+                Option::Some((by_value(body, args), args))
+            },
+            default => Option::None,
+        };
+        match called {
+            Option::Some(c) => {
+                let (effect, args) = c;
                 let i = 0;
                 for a in args {
                     let l = root(body, a);
-                    if has(all[f].writes, i) && l >= 0 {
+                    if has(effect.writes, i) && l >= 0 {
                         for x in to {
                             if x == l {
                                 return Option::Some("two arguments that are written of one object");
                             }
                         }
                         to.push(l);
-                        if has(all[f].gives, i) && !copies(node.ty, body.enums) {
-                            return Option::Some("a result that holds what the call wrote");
-                        }
                     }
                     i += 1;
                 }
@@ -432,6 +498,13 @@ fn writes_to(Body body, Vec<Effect> all, int from, int to, int l) -> bool {
         let hit = match body.exprs[at].kind {
             Kind::Assign(place, _, _) => root(body, place) == l,
             Kind::Vec(g, args) => vec_writes(g) && root(body, args[0]) == l,
+            Kind::CallValue(_, args) => {
+                let any = false;
+                for a in args {
+                    any = any || can_change(body.exprs[a].ty) && root(body, a) == l;
+                }
+                any
+            },
             Kind::Call(f, _, args) => {
                 let i = 0;
                 let any = false;

@@ -19,12 +19,14 @@
 // of its frame, and its cleanup body lets go of what the homes hold.
 use collections::map::HashMap;
 use collections::sort;
+use compiler::builtin::native_keeps;
 use compiler::ssa::Ssa;
 use compiler::ssa::is_phi;
 use compiler::tidy::holds;
 use compiler::tidy::renamed;
 use compiler::tidy::renamed_term;
 use compiler::tidy::retargeted;
+use compiler::writes::has;
 use mir::func::Block;
 use mir::func::Func;
 use mir::host::host_id;
@@ -382,6 +384,12 @@ impl Counter {
                     target: _,
                     args: _,
                 } => own,
+                Op::CallIndirect {
+                    callee: _,
+                    args: _,
+                    dicts: _,
+                    pair: _,
+                } => own,
                 Op::HostInvoke {
                     hi: _,
                     id: _,
@@ -536,6 +544,21 @@ impl Counter {
                             return false;
                         }
                     },
+                    Op::CallIndirect {
+                        callee,
+                        args,
+                        dicts: _,
+                        pair: _,
+                    } => {
+                        if self.holds(callee, object) && !names.contains(callee) {
+                            return false;
+                        }
+                        for a in args {
+                            if !names.contains(a) && self.holds(a, object) {
+                                return false;
+                            }
+                        }
+                    },
                     Op::Call {
                         hi: _,
                         more: _,
@@ -561,6 +584,12 @@ impl Counter {
                     more: _,
                     target: _,
                     args: _,
+                } => false,
+                Op::CallIndirect {
+                    callee: _,
+                    args: _,
+                    dicts: _,
+                    pair: _,
                 } => false,
                 Op::HeapFieldStore {
                     object: _,
@@ -1187,7 +1216,7 @@ impl Counter {
             if list.len() > 0 {
                 // Another object gets these. It takes over the count of a value
                 // that dies here, or the runtime sees whether the word is an
-                // object, and counts it.
+                // object, and counts it. A function value counts all it holds.
                 let makes = makes_enum(x.op);
                 let takes = makes || takes_count(x.op);
                 let to: Vec<int> = [];
@@ -1229,7 +1258,7 @@ impl Counter {
                     to.push(word);
                 }
                 x = new Inst(x.dest, keeping(x.op, to));
-                if makes && given != 0 {
+                if makes_enum(x.op) && given != 0 {
                     x = new Inst(x.dest, with_given(x.op, given));
                 }
             }
@@ -1252,6 +1281,24 @@ impl Counter {
                                 Op::Cow { src: more.value, unique: unique, field: field },
                             );
                         }
+                    }
+                },
+                Op::HostInvoke { hi, id, layout, args } => {
+                    let keeps = native_keeps(host_name(id));
+                    // The runtime counts what it keeps; the mark is ours to make.
+                    if keeps != 0 {
+                        let to = args;
+                        for i in 0..args.len() {
+                            if has(keeps, i) {
+                                let more = self.marked(args[i]);
+                                first = joined(first, turned(more.insts));
+                                to[i] = more.value;
+                            }
+                        }
+                        x = new Inst(
+                            x.dest,
+                            Op::HostInvoke { hi: hi, id: id, layout: layout, args: to },
+                        );
                     }
                 },
                 default => {},
@@ -1726,6 +1773,12 @@ fn only_looks(Op op, int v) -> bool {
             target: _,
             args: _,
         } => true,
+        Op::CallIndirect {
+            callee: _,
+            args: _,
+            dicts: _,
+            pair: _,
+        } => true,
         Op::Panic { msg: _, explicit: _ } => true,
         default => false,
     };
@@ -1889,6 +1942,12 @@ fn may_panic(Op op) -> bool {
             more: _,
             target: _,
             args: _,
+        } => true,
+        Op::CallIndirect {
+            callee: _,
+            args: _,
+            dicts: _,
+            pair: _,
         } => true,
         Op::HostInvoke {
             hi: _,

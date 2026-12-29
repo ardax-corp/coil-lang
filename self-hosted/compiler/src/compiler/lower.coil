@@ -35,6 +35,7 @@ use compiler::types::is_vec;
 use compiler::types::is_object;
 use compiler::types::is_number;
 use compiler::writes::Effect;
+use compiler::writes::by_value;
 use compiler::writes::has;
 use compiler::writes::root;
 use compiler::writes::writes_to;
@@ -69,6 +70,20 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
         -1,
     );
     let i = 0;
+    if body.by_value {
+        // What the value holds comes first.
+        let given: Vec<(int, Val)> = [];
+        for c in body.params..body.params + body.captures {
+            given.push((c, l.unpacked(body.locals[c].ty)));
+        }
+        while i < body.params {
+            given.push((i, l.one_param(body.locals[i].ty)));
+            i += 1;
+        }
+        for g in given {
+            l.store(g[0], l.unboxed(g[1], body.locals[g[0]].ty));
+        }
+    }
     while i < body.params {
         let ty = body.locals[i].ty;
         let words: Vec<int> = [];
@@ -85,7 +100,11 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
         l.ssa.jump(l.top);
         l.switch(l.top);
     }
-    let out = words_of(body.returns, body.enums);
+    let out: Vec<Ty> = if body.by_value {
+        [stored_word(body.returns, body.enums)]
+    } else {
+        words_of(body.returns, body.enums)
+    };
     let ret = false;
     for t in out {
         ret = ret || is_heap_word(t);
@@ -488,6 +507,9 @@ impl Lower {
 
     /// Returns `v`.
     pub fn give(Val v) {
+        if self.body.by_value && v != Val::Unit {
+            v = Val::Word(self.stored(v, self.body.returns));
+        }
         let words = flat(v);
         let more: Vec<int> = [];
         let i = 0;
@@ -667,6 +689,16 @@ impl Lower {
 
     /// An enum that is an object, of case `tag` with these payloads.
     fn object(int tag, Vec<int> words) -> int {
+        return self
+            .ssa
+            .emit(
+                Ty::HeapRef,
+                Op::Alloc { kind: AllocKind::Enum(tag), elems: words, kinds: self.kinds_of(words) },
+            );
+    }
+
+    /// Two bits for each word: whether it is an object.
+    fn kinds_of(Vec<int> words) -> int {
         let kinds = 0;
         let i = 0;
         for w in words {
@@ -677,17 +709,12 @@ impl Lower {
             }) << i * 2;
             i += 1;
         }
-        return self
-            .ssa
-            .emit(
-                Ty::HeapRef,
-                Op::Alloc { kind: AllocKind::Enum(tag), elems: words, kinds: kinds },
-            );
+        return kinds;
     }
 
     /// The value `v` of type `ty` with nothing left in an object that has no need
     /// of one.
-    fn unboxed(Val v, Type ty) -> Val {
+    pub fn unboxed(Val v, Type ty) -> Val {
         let object = match v {
             Val::Boxed(x) => x,
             Val::Many(items) => {
@@ -785,7 +812,7 @@ impl Lower {
     }
 
     /// Writes the value to local `l`.
-    fn store(int l, Val v) {
+    pub fn store(int l, Val v) {
         let k = 0;
         for w in flat(v) {
             self.ssa.write(slot(l, k), w);
@@ -848,6 +875,14 @@ impl Lower {
             },
             Kind::Array(items) => self.array(node.ty, items),
             Kind::Vec(f, args) => self.vec(at, f, args, node.ty),
+            Kind::Blame(x) => {
+                let from = self.ssa.func.types.len();
+                let why = self.host("contract_fail", Ty::HeapRef, [self.operand(x).unwrap_or(-1)]);
+                self.ssa.emit(Ty::Bool, Op::Panic { msg: why, explicit: true });
+                self.located(at, from);
+                self.ssa.end(Term::Unreachable);
+                Val::Never
+            },
             Kind::Panic(x) => {
                 match self.operand(x) {
                     Option::Some(v) => {
@@ -880,6 +915,9 @@ impl Lower {
             Kind::Show(x) => self.show(at, x),
             Kind::Global(_, v) => self.known(node.ty, v),
             Kind::Call(f, _, args) => self.call(at, f, args, returned),
+            Kind::CallValue(f, args) => self.call_value(at, f, args, returned),
+            Kind::Lambda(f, _, held) => self.function_value(at, f, held),
+            Kind::Fn(f, _) => self.function_value(at, f, Vec::new()),
             Kind::Over(_, _, _) => panic "an operator that `mono` left",
             Kind::Range(_, _, _) => panic "a range outside a for",
             Kind::Block(stmts, tail) => {
@@ -964,8 +1002,12 @@ impl Lower {
         return own;
     }
 
-    /// `v` with each object that can change copied. No enum in it has one.
+    /// `v` with each object that can change copied. In an enum that is an object
+    /// none can.
     fn copied(Val v, Type ty) -> Val {
+        if v != Val::Never && is_enum(ty) && has_changing(ty, self.body.enums) {
+            return self.copied_case(v, ty);
+        }
         return match v {
             Val::Word(x) => if can_change(ty) {
                 Val::Word(self.copy(x, ty))
@@ -982,6 +1024,27 @@ impl Lower {
             },
             default => v,
         };
+    }
+
+    fn copied_case(Val v, Type ty) -> Val {
+        let ends: Vec<End> = [];
+        let i = 0;
+        for c in cases(ty, self.body.enums).unwrap_or(Vec::new()) {
+            if c.payload.len() == 1 && can_change(c.payload[0]) {
+                let miss = self.ssa.block();
+                let out: Vec<int> = [];
+                for x in self.inside(v, ty, i, miss) {
+                    out.push(self.stored(self.copied(x, c.payload[0]), c.payload[0]));
+                }
+                let made = self.cased(ty, i, out);
+                ends.push(new End(self.ssa.current, made));
+                self.ssa.seal(miss);
+                self.switch(miss);
+            }
+            i += 1;
+        }
+        ends.push(new End(self.ssa.current, v));
+        return self.join(ends, ty);
     }
 
     /// The indices on the way to the place `at`, the first one first; false when
@@ -2175,63 +2238,12 @@ impl Lower {
             // A deep recursion then runs in one frame.
             self.tails.push(self.known.labels[f]);
         }
-        let words: Vec<int> = [];
-        let effect = self.known.effects[f];
-        // The arguments the call writes to are made ready last: another one
-        // may change them.
-        let late: Vec<(int, int)> = [];
-        let paths: Vec<Vec<int>> = [];
-        let i = 0;
-        for a in args {
-            let to = root(self.body, a);
-            if has(effect.writes, i) && to >= 0 {
-                let path: Vec<int> = [];
-                if !self.indices(a, path) {
-                    return Val::Never;
-                }
-                late.push((words.len(), a));
-                paths.push(path);
-                words.push(0);
-            } else {
-                let given = self.argument(a, effect, i, args);
-                match given {
-                    Val::Word(v) => words
-                        .push(
-                            if has(effect.writes, i) {
-                                self.copy(v, self.body.exprs[a].ty)
-                            } else {
-                                v
-                            },
-                        ),
-                    Val::Never => {
-                        return Val::Never;
-                    },
-                    Val::Unit => words.push(self.ssa.int(0)),
-                    default => {
-                        for w in flat(given) {
-                            words.push(w);
-                        }
-                    },
-                }
-            }
-            i += 1;
-        }
-        // The result may be a parameter's object that is written to again.
-        let again = false;
-        i = 0;
-        for x in late {
-            words[x[0]] = self.place(x[1], paths[i]);
-            i += 1;
-        }
-        i = 0;
-        for a in args {
-            if has(effect.writes, i) && has(effect.gives, i) {
-                if let Kind::Local(l) = self.body.exprs[a].kind {
-                    again = again || self.in_place(l);
-                }
-            }
-            i += 1;
-        }
+        let (words, again) = match self.arguments(args, self.known.effects[f], false) {
+            Option::Some(all) => all,
+            Option::None => {
+                return Val::Never;
+            },
+        };
         if self.known.natives[f] != "" {
             return self.native(at, self.known.natives[f], words);
         }
@@ -2263,6 +2275,209 @@ impl Lower {
         } else {
             v
         };
+    }
+
+    /// The words of `args` for a function with this effect, and whether what it
+    /// gives may be the object of a parameter that is written to again. With
+    /// `by_value` each argument is one word. None where one has no value.
+    fn arguments(Vec<int> args, Effect effect, bool by_value) -> Option<(Vec<int>, bool)> {
+        let words: Vec<int> = [];
+        // The arguments the call writes to are made ready last: another one
+        // may change them.
+        let late: Vec<(int, int)> = [];
+        let paths: Vec<Vec<int>> = [];
+        let i = 0;
+        for a in args {
+            let to = root(self.body, a);
+            if has(effect.writes, i) && to >= 0 {
+                let path: Vec<int> = [];
+                if !self.indices(a, path) {
+                    return Option::None;
+                }
+                late.push((words.len(), a));
+                paths.push(path);
+                words.push(0);
+            } else {
+                let given = if by_value {
+                    self.one_word(a, effect, i, args)
+                } else {
+                    self.argument(a, effect, i, args)
+                };
+                match given {
+                    Val::Word(v) => words
+                        .push(
+                            if has(effect.writes, i) {
+                                self.copy(v, self.body.exprs[a].ty)
+                            } else {
+                                v
+                            },
+                        ),
+                    Val::Never => {
+                        return Option::None;
+                    },
+                    Val::Unit => words.push(self.ssa.int(0)),
+                    default => {
+                        for w in flat(given) {
+                            words.push(w);
+                        }
+                    },
+                }
+            }
+            i += 1;
+        }
+        // The result may be a parameter's object that is written to again.
+        let again = false;
+        i = 0;
+        for x in late {
+            words[x[0]] = self.place(x[1], paths[i]);
+            i += 1;
+        }
+        i = 0;
+        for a in args {
+            if has(effect.writes, i) && has(effect.gives, i) {
+                if let Kind::Local(l) = self.body.exprs[a].kind {
+                    again = again || self.in_place(l);
+                }
+            }
+            i += 1;
+        }
+        return Option::Some((words, again));
+    }
+
+    /// The argument `a` as the one word that a function value takes.
+    fn one_word(int a, Effect effect, int i, Vec<int> args) -> Val {
+        let ty = self.body.exprs[a].ty;
+        let v = if self.is_pair(ty) || is_tuple(ty) {
+            self.boxed(a)
+        } else {
+            self.argument(a, effect, i, args)
+        };
+        return if v == Val::Never {
+            v
+        } else {
+            Val::Word(self.stored(v, ty))
+        };
+    }
+
+    /// A call of the function that is the value of `f`.
+    fn call_value(int at, int f, Vec<int> args, bool returned) -> Val {
+        let callee = match self.operand(f) {
+            Option::Some(v) => v,
+            Option::None => {
+                return Val::Never;
+            },
+        };
+        let (words, again) = match self.arguments(args, by_value(self.body, args), true) {
+            Option::Some(all) => all,
+            Option::None => {
+                return Val::Never;
+            },
+        };
+        // What is written to for the caller stays the caller's object: one that
+        // the function keeps is a copy while the object is pinned.
+        let pins: Vec<(int, int)> = [];
+        let i = 0;
+        for a in args {
+            if let Kind::Local(l) = self.body.exprs[a].kind {
+                if self.in_place(l) {
+                    pins.push((words[i], self.ssa.emit(Ty::Bool, Op::CowPin { src: words[i] })));
+                }
+            }
+            i += 1;
+        }
+        let ty = self.body.exprs[at].ty;
+        let from = self.ssa.func.types.len();
+        let v = self
+            .ssa
+            .emit(
+                if ty == Type::Unit {
+                    Ty::I64
+                } else {
+                    stored_word(ty, self.body.enums)
+                },
+                Op::CallIndirect { callee: callee, args: words, dicts: 0, pair: Option::None },
+            );
+        self.located(at, from);
+        while let Option::Some(p) = pins.pop() {
+            let _ = self.ssa.emit(Ty::Bool, Op::CowUnpin { src: p[0], saved: p[1] });
+        }
+        let out = self.payload(v, ty);
+        return if again && !returned {
+            self.copied(self.unboxed(out, ty), ty)
+        } else {
+            out
+        };
+    }
+
+    /// Function `f` as a value that holds these.
+    fn function_value(int at, int f, Vec<int> held) -> Val {
+        let words: Vec<int> = [];
+        for x in held {
+            let v = self.value(x, false);
+            if v == Val::Never {
+                return v;
+            }
+            self.pack(v, self.body.exprs[x].ty, words);
+        }
+        let takes = match self.body.exprs[at].ty {
+            Type::Fn(takes, _) => takes.len(),
+            default => panic "a function of another type",
+        };
+        let from = self.ssa.func.types.len();
+        let out = self
+            .ssa
+            .emit(
+                Ty::HeapRef,
+                Op::Alloc {
+                    kind: AllocKind::Fn(self.known.labels[f], takes << 16 | words.len(), 0),
+                    elems: words,
+                    kinds: self.kinds_of(words),
+                },
+            );
+        self.located(at, from);
+        return Val::Word(out);
+    }
+
+    /// Adds the words that a function value holds `v` as. An enum whose payload is
+    /// an object in some cases only is an object there.
+    fn pack(Val v, Type ty, Vec<int> out) {
+        if let Val::Many(items) = v {
+            let i = 0;
+            for x in items {
+                self.pack(x, items_of(ty)[i], out);
+                i += 1;
+            }
+        } else if heap_cases(ty, self.body.enums) != 0 {
+            out.push(self.stored(v, ty));
+        } else {
+            for w in flat(v) {
+                out.push(w);
+            }
+        }
+    }
+
+    /// A parameter that is part of what the function value holds: see `pack`.
+    pub fn unpacked(Type ty) -> Val {
+        if let Type::Tuple(items) = ty {
+            let out: Vec<Val> = [];
+            for x in items {
+                out.push(self.unpacked(x));
+            }
+            return Val::Many(out);
+        }
+        if heap_cases(ty, self.body.enums) != 0 {
+            return self.one_param(ty);
+        }
+        let words: Vec<int> = [];
+        for t in words_of(ty, self.body.enums) {
+            words.push(self.ssa.param(t));
+        }
+        return self.form(ty, words, 0, false);
+    }
+
+    /// A parameter that comes as one word.
+    pub fn one_param(Type ty) -> Val {
+        return self.payload(self.ssa.param(stored_word(ty, self.body.enums)), ty);
     }
 
     /// Whether each parameter that the function writes to for its caller is given
@@ -2527,6 +2742,11 @@ impl Lower {
             }
             i += 1;
         }
+        return self.cased(ty, tag, words);
+    }
+
+    /// The enum of case `tag` with these payload words.
+    fn cased(Type ty, int tag, Vec<int> words) -> Val {
         if is_object(ty, self.body.enums) {
             return Val::Word(self.object(tag, words));
         }

@@ -13,8 +13,14 @@ fn unassigned(Body body) -> Vec<Diagnostic> {
             any = any || init.is_none() && !is_scalar(body.locals[l].ty);
         }
     }
+    let inner: Vec<Diagnostic> = [];
+    for b in body.lambdas {
+        for d in unassigned(b) {
+            inner.push(d);
+        }
+    }
     if !any {
-        return Vec::new();
+        return inner;
     }
     let bare: Vec<bool> = [];
     for _ in body.locals {
@@ -22,7 +28,10 @@ fn unassigned(Body body) -> Vec<Diagnostic> {
     }
     let w = new Walk(body, bare, Vec::new(), Vec::new());
     w.expr(body.root);
-    return w.found;
+    for d in w.found {
+        inner.push(d);
+    }
+    return inner;
 }
 
 fn is_scalar(Ty t) -> bool {
@@ -98,6 +107,11 @@ impl Walk {
             },
             Kind::Call(_, _, args) => self.all(args),
             Kind::New(args, _) => self.all(args),
+            Kind::Lambda(_, _, held) => self.all(held),
+            Kind::CallValue(f, args) => {
+                self.expr(f);
+                self.all(args);
+            },
             Kind::Array(args) => self.all(args),
             Kind::Vec(_, args) => self.all(args),
             Kind::Index(x, i) => {
@@ -112,6 +126,7 @@ impl Walk {
                 self.expr(x);
                 self.gone();
             },
+            Kind::Blame(_) => self.gone(),
             Kind::Make(_, args) => self.all(args),
             Kind::Block(stmts, tail) => {
                 self.all(stmts);

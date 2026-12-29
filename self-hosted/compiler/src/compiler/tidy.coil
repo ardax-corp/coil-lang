@@ -107,6 +107,12 @@ fn renamed(Op op, Vec<int> to) -> Op {
             target: target,
             args: each(args, to),
         },
+        Op::CallIndirect { callee, args, dicts, pair } => Op::CallIndirect {
+            callee: to[callee],
+            args: each(args, to),
+            dicts: dicts,
+            pair: pair,
+        },
         Op::String { index: _ } => op,
         Op::ArrayLen { array } => Op::ArrayLen { array: to[array] },
         Op::StrEq { lhs, rhs, ne, strings } => Op::StrEq {
@@ -164,6 +170,8 @@ fn renamed(Op op, Vec<int> to) -> Op {
             index: index,
         },
         Op::Cow { src, unique, field } => Op::Cow { src: to[src], unique: unique, field: field },
+        Op::CowPin { src } => Op::CowPin { src: to[src] },
+        Op::CowUnpin { src, saved } => Op::CowUnpin { src: to[src], saved: to[saved] },
         Op::CowIndex { array, index } => Op::CowIndex { array: to[array], index: to[index] },
         Op::Index { array, index, unchecked } => Op::Index {
             array: to[array],

@@ -33,6 +33,8 @@ class Heap {
     pub words: Vec<Vec<int>>,
     pub counts: Vec<int>,
     pub shared: Vec<bool>,
+    /// What a name writes to in place: another name of it gets a copy.
+    pub pinned: Vec<bool>,
     /// How many words an element has, 0 for what is no `Vec` and less for an
     /// enum: -1 for its first case, -2 for the next.
     pub widths: Vec<int>,
@@ -42,6 +44,9 @@ class Heap {
 const FOREVER: int = -1;
 
 const FIRST: int = 1000000;
+
+/// The width of a function value is this and which function it is.
+const FUNCTIONS: int = 1000;
 
 impl Heap {
     pub fn add(string s, int count) -> int {
@@ -78,6 +83,16 @@ impl Heap {
                 self.count(w, 1);
             }
             i += 1;
+        }
+        return v;
+    }
+
+    /// Function `target` as a value with what it holds, all of it counted.
+    pub fn function(int target, Vec<int> words) -> int {
+        let v = self.object(words);
+        self.widths[self.widths.len() - 1] = FUNCTIONS + target;
+        for w in words {
+            self.count(w, 1);
         }
         return v;
     }
@@ -154,6 +169,7 @@ impl Heap {
         self.texts.push(s);
         self.counts.push(count);
         self.shared.push(false);
+        self.pinned.push(false);
         self.widths.push(0);
         return FIRST + self.texts.len() * 2;
     }
@@ -200,11 +216,28 @@ impl Heap {
         self.words[self.there(word)][field] = value;
     }
 
-    pub fn share(int word) {
+    /// The object for another name to have.
+    pub fn share(int word) -> int {
         let i = self.at(word);
-        if i >= 0 {
-            self.shared[i] = true;
+        if i < 0 {
+            return word;
         }
+        if self.pinned[i] {
+            return self.copy(word);
+        }
+        self.shared[i] = true;
+        return word;
+    }
+
+    /// Pins the object, and says whether it was.
+    pub fn pin(int word, bool on) -> bool {
+        let i = self.at(word);
+        if i < 0 {
+            return false;
+        }
+        let was = self.pinned[i];
+        self.pinned[i] = on;
+        return was;
     }
 
     /// The object, or a copy where another owner would see a write to it.
@@ -213,18 +246,25 @@ impl Heap {
         if !self.shared[i] || self.counts[i] <= 1 {
             return word;
         }
+        return self.copy(word);
+    }
+
+    fn copy(int word) -> int {
+        let i = self.there(word);
+        let words: Vec<int> = [];
         for w in self.words[i] {
-            self.count(w, 1);
-            self.share(w);
+            let mine = self.share(w);
+            self.count(mine, 1);
+            words.push(mine);
         }
-        let new_ = self.object(self.words[i]);
+        let new_ = self.object(words);
         self.widths[self.widths.len() - 1] = self.widths[i];
         return new_ | word & 1;
     }
 }
 
 fn empty() -> Heap {
-    return new Heap(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    return new Heap(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
 }
 
 /// The result of the function `name` of `source` on `args`.
@@ -379,6 +419,21 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                     }
                     words[0]
                 },
+                Op::CallIndirect {
+                    callee,
+                    args: list,
+                    dicts: _,
+                    pair: _,
+                } => {
+                    let words: Vec<int> = [];
+                    for i in 0..heap.size(v[callee]) {
+                        words.push(heap.load(v[callee], i));
+                    }
+                    for w in read(v, list) {
+                        words.push(w);
+                    }
+                    call(program, heap.width(v[callee]) - FUNCTIONS, words, heap)[0]
+                },
                 Op::String { index } => heap.add(program.strings[index], FOREVER),
                 Op::ArrayLen { array } => heap.len(v[array]),
                 Op::StrEq {
@@ -414,6 +469,7 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                     AllocKind::Array => heap.array(read(v, elems), 1),
                     AllocKind::Lanes(_, n) => heap.array(read(v, elems), 2 + n),
                     AllocKind::Enum(tag) => heap.case_(tag, read(v, elems), 0),
+                    AllocKind::Fn(target, _, _) => heap.function(target, read(v, elems)),
                     default => panic "an object the test does not know",
                 },
                 Op::AllocAt {
@@ -523,12 +579,22 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                     v[value]
                 },
                 Op::Cow { src, unique, field } => if !unique {
-                    heap.share(v[src]);
-                    v[src]
+                    heap.share(v[src])
                 } else if let Option::Some(i) = field {
                     own_part(heap, v[src], i)
                 } else {
                     heap.alone(v[src])
+                },
+                Op::CowPin { src } => if heap.pin(v[src], true) {
+                    1
+                } else {
+                    0
+                },
+                Op::CowUnpin { src, saved } => {
+                    if v[saved] == 0 {
+                        let _ = heap.pin(v[src], false);
+                    }
+                    0
                 },
                 Op::RcInc { src, guard } => counted(heap, v[src], word_of(v, guard), 1),
                 Op::RcDec { src, guard } => counted(heap, v[src], word_of(v, guard), -1),
@@ -1704,4 +1770,231 @@ fn f(int n) -> int {
     return left(b, n) as int + left(1, n) * 1000 + or(b, 5 as byte) as int * 100000;
 }";
     assert!(run(source, "f", [3]) == 20508064);
+}
+
+test("contracts") {
+    let source = "
+class Account { pub n: int, }
+impl Account {
+    pub fn add(int m) -> int
+        requires m > 0, \"some\"
+        ensures self.n == old(self.n) + m && result == self.n
+    {
+        self.n += m;
+        if m == 5 { self.n += 1; }
+        if m > 8 { return self.n; }
+        return self.n;
+    }
+}
+fn cut(int n) -> int
+    ensures result <= 10
+    ensures result >= old(n) || result == 10
+{
+    if n > 10 { return 10; }
+    return n;
+}
+fn f(int n) -> int {
+    let a = new Account(n);
+    return a.add(n) * 1000 + a.add(9) * 100 + cut(n) + cut(n + 20);
+}";
+    assert!(run(source, "f", [3]) == 7513);
+}
+
+test("which keys the runtime compares in a map") {
+    let source = "
+use key_index::{eq_mode, word_mode, map_find};
+class P { pub n: int, }
+enum Way { In, Out }
+#[derive(Eq)] class Q { pub n: int, }
+fn modes<K, V>(K k, V v) -> int { return eq_mode(k) * 10 + word_mode(v); }
+fn at<K>(Vec<K> all, K k) -> int { return map_find([0], all, 0, k, eq_mode(k)); }
+fn f(int n) -> int {
+    let sum = modes(n, 1) + modes(\"a\", \"b\") * 100 + modes(Way::In, true) * 10000;
+    let none: Option<int> = None;
+    return sum + modes(new P(n), new P(n)) * 1000000 + modes(none, none) + at([none], none);
+}";
+    assert!(run(source, "f", [3]) == 2302210);
+}
+
+test("an Eq of its own is what a map calls") {
+    let source = "
+use key_index::eq_mode;
+enum Own { A, B }
+impl Eq for Own { pub fn eq(Own a, Own b) -> bool { return true; } }
+enum Plain { A, B }
+fn mode<K>(K k) -> int { return eq_mode(k); }
+fn f(int n) -> int { return mode(Own::A) * 10 + mode(Plain::B); }";
+    assert!(run(source, "f", [0]) == 3);
+}
+
+test("functions as values") {
+    let source = "
+class A { pub n: int, }
+class Held { pub f: int -> int, pub all: Vec<int -> int>, }
+enum E { X(int), Y(A), Z }
+fn twice(int n) -> int { return n * 2; }
+fn ap(int -> int f, int n) -> int { return f(n) + 1; }
+fn bump(A a) -> A { a.n += 10; return a; }
+fn on(A -> A f, A a) -> A { return f(a); }
+fn may(int n) -> Option<int> { if n > 3 { return None; } return Some(n); }
+fn through(int -> Option<int> f, int n) -> int { return f(n) ?? 7; }
+fn pair(int n) -> (A, int) { return (new A(n), n + 1); }
+fn of(int -> (A, int) f, int n) -> int { let (a, k) = f(n); return a.n * 10 + k; }
+fn made(fn(A, int) -> E f, A a, int n) -> E { return f(a, n); }
+fn to_e(A a, int n) -> E { a.n += 1; if n == 0 { return E::Z; } if n == 1 { return E::X(a.n); } return E::Y(a); }
+fn size(E e) -> int { return match e { E::X(n) => n, E::Y(a) => a.n * 100, E::Z => 0 }; }
+fn plain(int n) -> int {
+    let h = new Held(twice, [twice, fn (int x) => x - 1]);
+    let sum = ap(twice, n) + (h.f)(n) * 10;
+    for g in h.all { sum += g(n) * 100; }
+    return sum;
+}
+fn objects(int n) -> int {
+    let a = new A(n);
+    let b = on(bump, a);
+    b.n += 1;
+    return a.n * 1000 + b.n;
+}
+fn wide(int n) -> int { return through(may, n) * 1000 + of(pair, n); }
+fn cases(int n) -> int {
+    let a = new A(3);
+    let e = made(to_e, a, n);
+    a.n += 5;
+    return size(e) * 100 + a.n;
+}";
+    assert!(run(source, "plain", [4]) == 9 + 80 + 1100);
+    assert!(run(source, "objects", [4]) == 14015);
+    assert!(run(source, "wide", [3]) == 3034);
+    assert!(run(source, "wide", [4]) == 7045);
+    assert!(run(source, "cases", [0]) == 9);
+    assert!(run(source, "cases", [1]) == 409);
+    assert!(run(source, "cases", [2]) == 40009);
+}
+
+test("a function that keeps what is written after") {
+    let source = "
+class A { pub n: int, }
+class H { pub a: A, }
+fn keep(H h, A a) -> int { h.a = a; return 0; }
+fn keeps(H h, A a) -> int { a.n += 1; h.a = a; a.n += 1; return 0; }
+fn call(fn(H, A) -> int f, H h, A a) -> int { let _ = f(h, a); a.n += 10; return h.a.n; }
+fn f(int n) -> int { let h = new H(new A(0)); let a = new A(n); return call(keep, h, a) * 100 + a.n; }
+fn g(int n) -> int { let h = new H(new A(0)); let a = new A(n); return call(keeps, h, a) * 100 + a.n; }
+fn run(int -> A f) -> int { return f(50).n; }
+fn held(int n) -> int {
+    let h = new H(new A(0));
+    let a = new A(n);
+    let _ = call(keep, h, a);
+    return run(fn (int i) use (a) { a.n = i; return a; }) * 100 + a.n;
+}";
+    assert!(run(source, "f", [3]) == 313);
+    assert!(run(source, "g", [3]) == 415);
+    // What the Rust compiler can have here: #3819.
+    assert!(run(source, "held", [3]) == 5013);
+}
+
+test("another name of a generic function") {
+    let source = "
+class A { pub n: int, }
+class Both { pub f: int -> int, }
+impl Both { pub fn f(int x) -> int { return x + 100; } }
+fn id<T>(T x) -> T { return x; }
+fn text<T: Show>(T x) -> string { return x.show(); }
+fn on(int -> int f, int n) -> int { return f(n); }
+fn f(int n) -> int {
+    let f = id;
+    let g = f;
+    let a = g(new A(n));
+    a.n += f(1);
+    let h = fn (int x) use (f, a) => f(x) + f(a).n;
+    let t = text;
+    return on(f, a.n) * 100 + h(2) * 10 + t(n).len() + t(\"ab\").len();
+}
+fn field(int n) -> int { let b = new Both(id); return b.f(n) * 1000 + (b.f)(n); }";
+    assert!(run(source, "f", [4]) == 500 + 70 + 3);
+    assert!(run(source, "field", [4]) == 104004);
+}
+
+test("an element made before a write of the next") {
+    let source = "
+class A { pub n: int, }
+enum E { Z, Y(A) }
+fn hold(A a) -> (A, E) { return (a, E::Y(a)); }
+fn write(A a) -> (A, E) { a.n = 1; return (new A(0), E::Z); }
+fn f(int n) -> int { let a = new A(n); let j: Vec<(A, E)> = [hold(a), write(a)]; return j[0][0].n * 10 + a.n; }";
+    // The Rust compiler has 11: #3820.
+    assert!(run(source, "f", [7]) == 71);
+}
+
+test("what a lambda holds") {
+    let source = "
+class A { pub n: int, }
+class C { pub f: int -> int, }
+fn adder(int k) -> (int -> int) { return fn (int x) use (k) => x + k; }
+fn kept(int n) -> int {
+    let a = new A(n);
+    let g = fn (int x) use (a, n) { a.n += x; return a.n * 10 + n; };
+    let first = g(1);
+    a.n += 5;
+    return first * 1000 + g(2) + a.n;
+}
+fn wide(int n) -> int {
+    let o = if n > 2 { Some(n) } else { None };
+    let t = (new A(n), \"ab\");
+    let g = fn (int x) use (o, t) => (o ?? 9) * 100 + t[0].n * 10 + t[1].len() + x;
+    return g(1);
+}
+fn nested(int n) -> int {
+    let a = new A(n);
+    let g = fn (int x) use (a, n) => fn (int y) use (a, x) => a.n * 100 + x * 10 + y;
+    return g(2)(3) + adder(n)(1) * 1000;
+}
+fn both(A a, int -> int g) -> int { a.n += 1; return g(0); }
+fn apart(int n) -> int { let a = new A(n); return both(a, fn (int x) use (a) => a.n) * 10 + a.n; }
+fn itself(int n) -> int {
+    let c = new C(fn (int i) => i);
+    c.f = fn (int i) use (c) => (c.f)(i) + 1;
+    return (c.f)(n);
+}";
+    assert!(run(source, "kept", [3]) == 43000 + 53 + 8);
+    assert!(run(source, "wide", [3]) == 333);
+    assert!(run(source, "wide", [2]) == 923);
+    assert!(run(source, "nested", [4]) == 5423);
+    // The Rust compiler has 44 (#3816), and never ends (#3818).
+    assert!(run(source, "apart", [3]) == 34);
+    assert!(run(source, "itself", [1]) == 2);
+}
+
+test("what a method gives next to a write") {
+    let source = "
+class A { pub n: int, }
+class B { pub a: A, }
+impl B { pub fn first() -> A { return self.a; } }
+fn bump(A x, A a) -> A { a.n += 1; return x; }
+fn f(int n) -> int { let b = new B(new A(n)); return bump(b.first(), b.a).n * 10 + b.a.n; }";
+    // The Rust compiler has 44: #3817.
+    assert!(run(source, "f", [3]) == 34);
+}
+
+test("the methods of Option and Result") {
+    let source = "
+fn may(int n) -> Option<int> { if n > 3 { return None; } return Some(n); }
+fn half(int n) -> Result<int, string> { if n % 2 == 1 { return Err(\"odd\"); } return Ok(n / 2); }
+fn o(int n) -> int {
+    let a = may(n).map(fn (int x) => x * 2).unwrap_or(9);
+    let b = may(n).and_then(fn (int x) => may(x + 2)).unwrap_or_else(fn () use (n) => n * 3);
+    let c = may(n).filter(fn (int x) => x > 1).is_some() as int;
+    return a * 1000 + b * 10 + c;
+}
+fn r(int n) -> int {
+    let a = half(n).map(fn (int x) => x + 1).unwrap_or(5);
+    let b = half(n).and_then(half).map_err(fn (string s) => s.len());
+    return a * 100 + match b { Ok(x) => x, Err(k) => k * 10 };
+}";
+    assert!(run(source, "o", [1]) == 2030);
+    assert!(run(source, "o", [2]) == 4061);
+    assert!(run(source, "o", [4]) == 9120);
+    assert!(run(source, "r", [4]) == 301);
+    assert!(run(source, "r", [6]) == 430);
+    assert!(run(source, "r", [3]) == 530);
 }
