@@ -1,0 +1,692 @@
+// The syntax tree of a Coil source file.
+//
+// Every node class has a dense `id` (the parser counts them up from its
+// first id, so a table indexed by id holds facts about nodes) and the byte
+// range `start..end` of its text, without the space and comments around it.
+// A tree is plain data: no node points at its parent.
+//
+// What the parser could not read is an `Error` node, reported in
+// `Parsed.diagnostics`; the rest of the tree is still there.
+
+/// A name as written.
+class Ident {
+    pub start: int,
+    pub end: int,
+    pub text: string,
+}
+
+/// `a::b::C`, or one name.
+class Path {
+    pub start: int,
+    pub end: int,
+    pub segments: Vec<Ident>,
+}
+
+impl Path {
+    /// The path as one string, `a::b::C`.
+    pub fn text() -> string {
+        let out = self.segments[0].text;
+        let i = 1;
+        while i < self.segments.len() {
+            out = out + "::" + self.segments[i].text;
+            i += 1;
+        }
+        return out;
+    }
+
+    /// The last name.
+    pub fn leaf() -> Ident {
+        return self.segments[self.segments.len() - 1];
+    }
+}
+
+// ---------------------------------------------------------------- expressions
+
+/// An expression.
+class Expr {
+    pub id: int,
+    pub start: int,
+    pub end: int,
+    pub kind: ExprKind,
+}
+
+enum ExprKind {
+    /// Text that is no expression.
+    Error,
+    /// An integer literal's value (its digits are the node's text).
+    Int(int),
+    /// A float literal as written.
+    Float(string),
+    /// The text between the quotes, escapes as written (`text::unescape`).
+    Str(string),
+    Bool(bool),
+    Name(string),
+    /// `a::b`: a module's function, an enum's case or a static member; which
+    /// one is for name resolution to say.
+    Path(Path),
+    Unary(UnaryOp, Expr),
+    Binary(BinaryOp, Expr, Expr),
+    /// `target = value`, or `target += value` with its operator.
+    Assign(Expr, Option<BinaryOp>, Expr),
+    /// `++x`, `x++`, `--x`, `x--`.
+    Adjust(Adjust),
+    /// `a..b`, or `a..=b` when the flag is set.
+    Range(Expr, Expr, bool),
+    Call(Expr, Vec<Arg>),
+    /// `target[index]`.
+    Index(Expr, Expr),
+    /// `target.name`.
+    Field(Expr, Ident),
+    /// `target?.name`.
+    OptionalField(Expr, Ident),
+    /// `value?`.
+    Try(Expr),
+    /// `value as type`.
+    Cast(Expr, Type),
+    /// `new Class(args)`; no arguments for `new Class`.
+    New(Path, Option<Vec<Arg>>),
+    Array(Vec<Expr>),
+    /// `()`, `(a,)`, `(a, b)`.
+    Tuple(Vec<Expr>),
+    /// `(e)`.
+    Group(Expr),
+    /// `{ name: value }`.
+    Record(Vec<FieldInit>),
+    /// `Enum::Case { name: value }`.
+    Construct(Path, Vec<FieldInit>),
+    Match(Expr, Vec<MatchArm>),
+    If(IfExpr),
+    /// A braced `match` arm or lambda body, and an `else`.
+    Block(Block),
+    Lambda(Lambda),
+    Raise(Expr),
+    Panic(Expr),
+    Yield(Expr),
+    YieldFrom(Expr),
+    /// `resume target`, `resume target with value`.
+    Resume(Expr, Option<Expr>),
+    /// `name!(args)`.
+    MacroCall(Ident, Vec<Arg>),
+    Quote(QuoteKind, Vec<QuotePart>),
+    /// `comptime { … }`.
+    Comptime(Block),
+}
+
+enum UnaryOp {
+    /// `-`
+    Neg,
+    /// `+`
+    Plus,
+    /// `~`
+    BitNot,
+    /// `!`
+    Not,
+    /// `readonly e`: `e` seen read-only.
+    Readonly,
+    /// `mut e`: a borrow of the place `e`.
+    Mut,
+    /// `comptime e`: `e` computed while compiling.
+    Comptime,
+    /// `typeof e`
+    TypeOf,
+}
+
+enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    Shl,
+    Shr,
+    BitAnd,
+    BitXor,
+    BitOr,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+    And,
+    Or,
+    /// `??`
+    Coalesce,
+}
+
+class Adjust {
+    pub target: Expr,
+    /// `++`, else `--`.
+    pub increment: bool,
+    /// Written before the target.
+    pub prefix: bool,
+}
+
+/// One argument: `value`, `name: value` or `...value`.
+class Arg {
+    pub start: int,
+    pub end: int,
+    pub name: Option<Ident>,
+    pub spread: bool,
+    pub value: Expr,
+}
+
+/// `name: value` in a record.
+class FieldInit {
+    pub name: Ident,
+    pub value: Expr,
+}
+
+class MatchArm {
+    pub pattern: Pattern,
+    /// A `Block` for `{ … }`.
+    pub body: Expr,
+}
+
+class IfExpr {
+    pub cond: Condition,
+    pub then: Block,
+    /// A `Block`, or the `If` of an `else if`.
+    pub otherwise: Option<Expr>,
+}
+
+/// What an `if` or `while` tests.
+enum Condition {
+    Test(Expr),
+    /// `let pattern = value`.
+    Let(Pattern, Expr),
+}
+
+/// `fn (int x) use (y, mut z) => body`, or with a `Block` for a body.
+class Lambda {
+    pub params: ParamList,
+    pub captures: Vec<Capture>,
+    pub body: Expr,
+}
+
+/// A name in `use (…)`; `mut` borrows it.
+class Capture {
+    pub name: Ident,
+    pub borrow: bool,
+}
+
+/// What a `quote` template is read as.
+enum QuoteKind {
+    Items,
+    Expr,
+    Stmts,
+    Type,
+}
+
+enum QuotePart {
+    /// Template text, as written.
+    Text(string),
+    /// `${value}`
+    Splice(Expr),
+    /// `$(list) sep *`
+    Repeat(Expr, string),
+}
+
+// ----------------------------------------------------------------- statements
+
+/// `{ … }`. `tail` is the expression before the `}` with no `;`: the value of
+/// a block that has one. A function's body has none.
+class Block {
+    pub id: int,
+    pub start: int,
+    pub end: int,
+    pub stmts: Vec<Stmt>,
+    pub tail: Option<Expr>,
+}
+
+class Stmt {
+    pub id: int,
+    pub start: int,
+    pub end: int,
+    pub kind: StmtKind,
+}
+
+enum StmtKind {
+    Error,
+    Let(Let),
+    /// A `const` or `type` in a body.
+    Item(Item),
+    Return(Option<Expr>),
+    Break,
+    Continue,
+    For(For),
+    While(While),
+    Defer(Defer),
+    Region(Region),
+    Block(Block),
+    /// `e;`, or an `if` or `match` that needs no `;`.
+    Expr(Expr),
+    ComptimeIf(Vec<ComptimeBranch<Block>>),
+}
+
+/// `let pattern: ty = init;`
+class Let {
+    pub pattern: Pattern,
+    pub ty: Option<Type>,
+    pub init: Option<Expr>,
+}
+
+/// `for pattern in iter { … }`; `for mut x in xs` borrows each element.
+class For {
+    pub pattern: Pattern,
+    pub borrow: bool,
+    pub iter: Expr,
+    pub contracts: Vec<Contract>,
+    pub body: Block,
+}
+
+class While {
+    pub cond: Condition,
+    pub contracts: Vec<Contract>,
+    pub body: Block,
+}
+
+class Defer {
+    pub captures: Vec<Capture>,
+    pub body: Block,
+}
+
+/// `#[memory(Arena)] region { … }`, or a block with attributes (`bare`).
+class Region {
+    pub attrs: Vec<Attribute>,
+    pub bare: bool,
+    pub body: Block,
+}
+
+/// One branch of a `comptime if`; the last may have no condition. `T` is a
+/// `Block` in a body and `Vec<Item>` at the top level.
+class ComptimeBranch<T> {
+    pub cond: Option<Expr>,
+    pub body: T,
+}
+
+/// `requires e`, `ensures e, "message"`, …
+class Contract {
+    pub start: int,
+    pub end: int,
+    pub kind: ContractKind,
+    pub expr: Expr,
+    pub message: Option<string>,
+}
+
+enum ContractKind {
+    Requires,
+    Ensures,
+    Invariant,
+    Decreases,
+}
+
+// ------------------------------------------------------------------- patterns
+
+/// The pattern of a `match` arm, a `let` or a `for`.
+class Pattern {
+    pub id: int,
+    pub start: int,
+    pub end: int,
+    pub kind: PatternKind,
+}
+
+enum PatternKind {
+    Error,
+    /// `_`
+    Wildcard,
+    /// `default`
+    Default,
+    /// A name: a binding, unless resolution finds that it names a case.
+    Bind(string),
+    Int(int),
+    /// `Enum::Case`, `Case(p)`, `Enum::Case { x, y: p }`.
+    Case(Path, CasePayload),
+    Tuple(Vec<Pattern>),
+    Record(Vec<FieldPattern>),
+}
+
+enum CasePayload {
+    Unit,
+    Tuple(Vec<Pattern>),
+    Record(Vec<FieldPattern>),
+}
+
+/// `name: pattern`, or `name` alone, which binds the name.
+class FieldPattern {
+    pub name: Ident,
+    pub pattern: Option<Pattern>,
+}
+
+// ---------------------------------------------------------------------- types
+
+class Type {
+    pub id: int,
+    pub start: int,
+    pub end: int,
+    pub kind: TypeKind,
+}
+
+enum TypeKind {
+    Error,
+    /// `int`, `Vec<int>`, `T::Item`, `a::b::C<T>`.
+    Named(Path, Vec<Type>),
+    /// `[T; N]` (the length an `Int` or a `Name`), or `[T]`.
+    Array(Type, Option<Expr>),
+    Tuple(Vec<Type>),
+    /// `(T)`.
+    Group(Type),
+    /// `T -> R`.
+    Arrow(Type, Type),
+    /// `fn(int x, string) -> R`.
+    Fn(ParamList, Type),
+    /// `extern fn(int x) -> R`; no result for a C `void`.
+    ExternFn(ParamList, Option<Type>),
+    /// `forall T: Show. T -> string`.
+    Forall(Vec<TypeParam>, Type),
+    /// `readonly T`.
+    Readonly(Type),
+}
+
+/// `T`, `T: Num + Eq`, `F: * -> *`, `F: * -> *, Bound`.
+class TypeParam {
+    pub name: Ident,
+    pub kind: Option<Kind>,
+    pub bounds: Vec<Ident>,
+}
+
+/// The kind of a type parameter.
+enum Kind {
+    Type,
+    Constraint,
+    Arrow(Kind, Kind),
+}
+
+/// `(int x, string y)` with its parentheses.
+class ParamList {
+    pub start: int,
+    pub end: int,
+    pub params: Vec<Param>,
+}
+
+/// `Type name`, `Type... name`, `... name`; in a function type the name may
+/// be missing.
+class Param {
+    pub id: int,
+    pub start: int,
+    pub end: int,
+    pub docs: Vec<string>,
+    pub ty: Option<Type>,
+    pub name: Option<Ident>,
+    pub rest: bool,
+    /// `mut S s` in an `extern` block.
+    pub borrow: bool,
+}
+
+// ---------------------------------------------------------------------- items
+
+/// A declaration: at the top level, or a member of a trait or an `impl`.
+class Item {
+    pub id: int,
+    /// From the first `///` line or attribute.
+    pub start: int,
+    pub end: int,
+    /// The `///` lines above it, without the slashes and one space.
+    pub docs: Vec<string>,
+    pub attrs: Vec<Attribute>,
+    /// `pub` on a method or a `use`.
+    pub public: bool,
+    pub kind: ItemKind,
+}
+
+enum ItemKind {
+    Error,
+    Function(Function),
+    Class(Class),
+    Enum(Enum),
+    Trait(Trait),
+    Impl(Impl),
+    /// `type A = T;`, and `type A;` in a trait.
+    TypeAlias(TypeAlias),
+    Binding(Binding),
+    Use(Use),
+    Mod(Ident),
+    ExternBlock(ExternBlock),
+    ExternStruct(ExternStruct),
+    Macro(MacroDecl),
+    /// `test("name") { … }`
+    Test(Expr, Block),
+    /// `comptime { … }`
+    Comptime(Block),
+    ComptimeIf(Vec<ComptimeBranch<Vec<Item>>>),
+    /// A statement at the top level.
+    Stmt(Stmt),
+}
+
+class Function {
+    pub name: Ident,
+    /// `gen fn`
+    pub is_gen: bool,
+    pub is_static: bool,
+    /// `extern fn`: called by a host program through the C ABI.
+    pub exported: bool,
+    pub type_params: Vec<TypeParam>,
+    pub params: ParamList,
+    pub returns: Option<Type>,
+    pub constraints: Vec<Constraint>,
+    pub effects: Option<Effects>,
+    pub contracts: Vec<Contract>,
+    /// None for a trait's method with no default.
+    pub body: Option<Block>,
+}
+
+/// `Class<A, B>` in a `where` clause.
+class Constraint {
+    pub name: Ident,
+    pub args: Vec<Type>,
+}
+
+/// `pure`, or `uses {read, write}`.
+class Effects {
+    pub start: int,
+    pub end: int,
+    pub is_pure: bool,
+    pub uses: Vec<Ident>,
+}
+
+class Class {
+    pub name: Ident,
+    pub kind: ClassKind,
+    pub is_readonly: bool,
+    pub type_params: Vec<TypeParam>,
+    pub invariants: Vec<Contract>,
+    pub fields: Vec<ClassField>,
+}
+
+enum ClassKind {
+    Plain,
+    /// `view class`
+    View,
+    /// `shared class`
+    Shared,
+}
+
+class ClassField {
+    pub id: int,
+    pub start: int,
+    pub end: int,
+    pub docs: Vec<string>,
+    pub attrs: Vec<Attribute>,
+    pub public: bool,
+    /// `mut name: T` of a `view class`.
+    pub borrow: bool,
+    pub modifier: FieldModifier,
+    pub name: Ident,
+    pub ty: Type,
+    pub init: Option<Expr>,
+}
+
+enum FieldModifier {
+    Instance,
+    Static,
+    Const,
+}
+
+class Enum {
+    pub name: Ident,
+    pub type_params: Vec<TypeParam>,
+    pub variants: Vec<Variant>,
+}
+
+class Variant {
+    pub id: int,
+    pub start: int,
+    pub end: int,
+    pub docs: Vec<string>,
+    pub attrs: Vec<Attribute>,
+    pub name: Ident,
+    pub payload: VariantPayload,
+    /// `= 200`
+    pub value: Option<Expr>,
+}
+
+enum VariantPayload {
+    Unit,
+    Tuple(Vec<Type>),
+    Record(Vec<RecordField>),
+}
+
+/// `name: Type`.
+class RecordField {
+    pub name: Ident,
+    pub ty: Type,
+}
+
+class Trait {
+    pub name: Ident,
+    pub type_params: Vec<TypeParam>,
+    pub members: Vec<Item>,
+}
+
+/// `impl Cell<T> { … }` or `impl Show for Cell<int> { … }`.
+class Impl {
+    /// The trait, for an instance of one.
+    pub of: Option<Path>,
+    /// The trait's arguments, without the type it is for.
+    pub of_args: Vec<Type>,
+    /// The type, without the parameters in `type_params`' brackets.
+    pub target: Type,
+    /// `T: Eq` in `impl Cell<T: Eq>`. For a trait, only when one has a bound;
+    /// else the brackets are the target's arguments.
+    pub type_params: Vec<TypeParam>,
+    pub members: Vec<Item>,
+}
+
+class TypeAlias {
+    pub name: Ident,
+    pub type_params: Vec<TypeParam>,
+    pub ty: Option<Type>,
+}
+
+/// `const a: T = init;`, `static let a = init;`, `static const a = init;`.
+class Binding {
+    pub kind: BindingKind,
+    pub name: Ident,
+    pub ty: Option<Type>,
+    pub init: Expr,
+}
+
+enum BindingKind {
+    Const,
+    StaticLet,
+    StaticConst,
+}
+
+/// `use a::b;`, `use a::{b, c as d};`, `use a::*;`.
+class Use {
+    /// The names before the last `::`; none for `use a;`.
+    pub prefix: Vec<Ident>,
+    /// One name, or those in braces (`braced`).
+    pub names: Vec<UseName>,
+    pub braced: bool,
+    pub glob: bool,
+}
+
+class UseName {
+    pub path: Path,
+    pub rename: Option<Ident>,
+}
+
+/// `extern "lib" { fn f(int a, ...) -> int; }`
+class ExternBlock {
+    pub library: string,
+    pub functions: Vec<ExternFunction>,
+}
+
+class ExternFunction {
+    pub id: int,
+    pub start: int,
+    pub end: int,
+    pub attrs: Vec<Attribute>,
+    pub name: Ident,
+    pub params: ParamList,
+    /// A C `...` after the parameters.
+    pub variadic: bool,
+    pub returns: Option<Type>,
+}
+
+/// `extern struct S { x: int };`
+class ExternStruct {
+    pub name: Ident,
+    pub fields: Vec<RecordField>,
+}
+
+/// `attr name(…)`, `derive Name(…)` or `macro name(…)`.
+class MacroDecl {
+    pub kind: MacroKind,
+    pub name: Ident,
+    pub type_params: Vec<TypeParam>,
+    pub params: ParamList,
+    pub returns: Option<Type>,
+    pub constraints: Vec<Constraint>,
+    /// `attrs(a, b)` of a `derive`.
+    pub helpers: Vec<Ident>,
+    pub body: Block,
+}
+
+enum MacroKind {
+    Attribute,
+    Derive,
+    Function,
+}
+
+/// `#[name]` or `#[name(args)]`.
+class Attribute {
+    pub start: int,
+    pub end: int,
+    pub name: Ident,
+    pub args: Vec<AttrArg>,
+}
+
+/// `value` or `key = value`.
+class AttrArg {
+    pub key: Option<Ident>,
+    pub value: AttrValue,
+}
+
+enum AttrValue {
+    Name(string),
+    Str(string),
+    Int(int),
+    /// As written.
+    Float(string),
+    Bool(bool),
+}
+
+/// A source file, or a fragment read as declarations.
+class File {
+    pub start: int,
+    pub end: int,
+    pub items: Vec<Item>,
+}

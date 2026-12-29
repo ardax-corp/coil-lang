@@ -1,0 +1,101 @@
+// Errors and warnings about a source, and how they are printed.
+use string::{format, slice_bytes};
+
+enum Severity {
+    Error,
+    Warning,
+    Note,
+}
+
+/// A place in the source and what to say about it.
+class Label {
+    pub start: int,
+    pub end: int,
+    pub message: string,
+}
+
+/// One error or warning. `start..end` is the place it is about; `label` is
+/// what stands beside it there.
+class Diagnostic {
+    pub severity: Severity,
+    /// `E0001`.
+    pub code: string,
+    pub message: string,
+    pub start: int,
+    pub end: int,
+    pub label: string,
+    /// Other places that explain it.
+    pub related: Vec<Label>,
+    /// What to write instead.
+    pub help: Option<string>,
+}
+
+impl Diagnostic {
+    pub static fn error(string code, string message, int start, int end) -> Diagnostic {
+        return new Diagnostic(
+            Severity::Error,
+            code,
+            message,
+            start,
+            end,
+            "",
+            Vec::new(),
+            Option::None,
+        );
+    }
+}
+
+/// The line starts of a source, to turn byte offsets into lines.
+class LineMap {
+    pub starts: Vec<int>,
+}
+
+impl LineMap {
+    pub static fn of(string source) -> LineMap {
+        let starts: Vec<int> = [0];
+        let i = 0;
+        let n = source.len();
+        while i < n {
+            if source[i] as int == 10 {
+                starts.push(i + 1);
+            }
+            i += 1;
+        }
+        return new LineMap(starts);
+    }
+
+    /// The line of byte `at`, counted from 0.
+    pub fn line(int at) -> int {
+        let lo = 0;
+        let hi = self.starts.len();
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if self.starts[mid] <= at {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+}
+
+/// `source[start..end]`, moved out to whole characters.
+fn slice(string source, int start, int end) -> string {
+    let a = start;
+    let b = end;
+    while a > 0 && a < source.len() && is_continuation(source, a) {
+        a -= 1;
+    }
+    while b < source.len() && is_continuation(source, b) {
+        b += 1;
+    }
+    return match slice_bytes(source, a, b) {
+        Result::Ok(s) => s,
+        Result::Err(_) => "",
+    };
+}
+
+fn is_continuation(string source, int at) -> bool {
+    return (source[at] as int & 192) == 128;
+}

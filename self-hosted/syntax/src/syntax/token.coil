@@ -1,0 +1,279 @@
+// Tokens: what the lexer cuts a source into, and the parser reads.
+
+/// The kind of a token.
+///
+/// Coil reserves no word: `let match = 1;` is legal, and the parser decides
+/// from what follows whether a word is a keyword. The words it asks about
+/// have kinds of their own, from `If` on; `Name` is any other.
+enum Tok {
+    Eof = 0,
+    /// A character that starts no token.
+    Unknown = 1,
+    Int = 2,
+    Float = 3,
+    Str = 4,
+    /// A `///` line.
+    Doc = 5,
+
+    LParen = 10,
+    RParen = 11,
+    LBracket = 12,
+    RBracket = 13,
+    LBrace = 14,
+    RBrace = 15,
+    Comma = 16,
+    Semi = 17,
+    Colon = 18,
+    ColonColon = 19,
+    Dot = 20,
+    DotDot = 21,
+    DotDotEq = 22,
+    Ellipsis = 23,
+    Arrow = 24,
+    FatArrow = 25,
+    Hash = 26,
+    Dollar = 27,
+    Question = 28,
+    QuestionDot = 29,
+
+    Eq = 40,
+    EqEq = 41,
+    Bang = 42,
+    BangEq = 43,
+    Lt = 44,
+    LtEq = 45,
+    /// Every `>` is a token of its own, so that `Vec<Vec<int>>` closes two
+    /// lists; an expression joins the ones that touch (`>>`, `>=`, `>>=`).
+    Gt = 46,
+    Plus = 47,
+    PlusEq = 48,
+    PlusPlus = 49,
+    Minus = 50,
+    MinusEq = 51,
+    MinusMinus = 52,
+    Star = 53,
+    StarEq = 54,
+    StarStar = 55,
+    StarStarEq = 56,
+    Slash = 57,
+    SlashEq = 58,
+    Percent = 59,
+    PercentEq = 60,
+    Amp = 61,
+    AmpEq = 62,
+    AmpAmp = 63,
+    Pipe = 64,
+    PipeEq = 65,
+    PipePipe = 66,
+    Caret = 67,
+    CaretEq = 68,
+    Tilde = 69,
+    Shl = 70,
+    ShlEq = 71,
+    Coalesce = 72,
+
+    Name = 100,
+    If = 101,
+    Else = 102,
+    Match = 103,
+    While = 104,
+    For = 105,
+    In = 106,
+    Break = 107,
+    Continue = 108,
+    Return = 109,
+    Raise = 110,
+    Panic = 111,
+    Yield = 112,
+    From = 113,
+    Resume = 114,
+    With = 115,
+    Defer = 116,
+    Region = 117,
+    Let = 118,
+    Const = 119,
+    Static = 120,
+    Mut = 121,
+    Readonly = 122,
+    Comptime = 123,
+    TypeOf = 124,
+    New = 125,
+    As = 126,
+    True = 127,
+    False = 128,
+    Fn = 129,
+    Gen = 130,
+    Async = 131,
+    Pure = 132,
+    Class = 133,
+    View = 134,
+    Shared = 135,
+    Enum = 136,
+    Trait = 137,
+    Impl = 138,
+    Type = 139,
+    Use = 140,
+    Mod = 141,
+    Pub = 142,
+    Extern = 143,
+    Struct = 144,
+    Test = 145,
+    Attr = 146,
+    Derive = 147,
+    Macro = 148,
+    Quote = 149,
+    Where = 150,
+    Uses = 151,
+    Requires = 152,
+    Ensures = 153,
+    Invariant = 154,
+    Decreases = 155,
+    Forall = 156,
+    Constraint = 157,
+    Default = 158,
+    Underscore = 159,
+}
+
+/// Whether the token is a word, and so may be a name.
+fn is_word(Tok t) -> bool {
+    let code: int = t;
+    return code >= 100;
+}
+
+/// The kind of the word `s`.
+fn word_kind(string s) -> Tok {
+    let n = s.len();
+    if n < 2 {
+        if s == "_" {
+            return Tok::Underscore;
+        }
+        return Tok::Name;
+    }
+    if n > 10 {
+        return Tok::Name;
+    }
+    let c = s[0] as int;
+    // a .. d
+    if c < 101 {
+        if c == 97 {
+            if s == "as" { return Tok::As; }
+            if s == "async" { return Tok::Async; }
+            if s == "attr" { return Tok::Attr; }
+        } else if c == 98 {
+            if s == "break" { return Tok::Break; }
+        } else if c == 99 {
+            if s == "const" { return Tok::Const; }
+            if s == "class" { return Tok::Class; }
+            if s == "continue" { return Tok::Continue; }
+            if s == "comptime" { return Tok::Comptime; }
+        } else if c == 100 {
+            if s == "defer" { return Tok::Defer; }
+            if s == "derive" { return Tok::Derive; }
+            if s == "default" { return Tok::Default; }
+            if s == "decreases" { return Tok::Decreases; }
+        } else if s == "Constraint" {
+            return Tok::Constraint;
+        }
+        return Tok::Name;
+    }
+    // e .. m
+    if c < 110 {
+        if c == 105 {
+            if s == "if" { return Tok::If; }
+            if s == "in" { return Tok::In; }
+            if s == "impl" { return Tok::Impl; }
+            if s == "invariant" { return Tok::Invariant; }
+        } else if c == 102 {
+            if s == "fn" { return Tok::Fn; }
+            if s == "for" { return Tok::For; }
+            if s == "false" { return Tok::False; }
+            if s == "from" { return Tok::From; }
+            if s == "forall" { return Tok::Forall; }
+        } else if c == 101 {
+            if s == "else" { return Tok::Else; }
+            if s == "enum" { return Tok::Enum; }
+            if s == "extern" { return Tok::Extern; }
+            if s == "ensures" { return Tok::Ensures; }
+        } else if c == 108 {
+            if s == "let" { return Tok::Let; }
+        } else if c == 109 {
+            if s == "match" { return Tok::Match; }
+            if s == "mut" { return Tok::Mut; }
+            if s == "mod" { return Tok::Mod; }
+            if s == "macro" { return Tok::Macro; }
+        } else if c == 103 {
+            if s == "gen" { return Tok::Gen; }
+        }
+        return Tok::Name;
+    }
+    // n .. z
+    if c == 114 {
+        if s == "return" { return Tok::Return; }
+        if s == "raise" { return Tok::Raise; }
+        if s == "readonly" { return Tok::Readonly; }
+        if s == "resume" { return Tok::Resume; }
+        if s == "region" { return Tok::Region; }
+        if s == "requires" { return Tok::Requires; }
+    } else if c == 112 {
+        if s == "pub" { return Tok::Pub; }
+        if s == "panic" { return Tok::Panic; }
+        if s == "pure" { return Tok::Pure; }
+    } else if c == 116 {
+        if s == "true" { return Tok::True; }
+        if s == "type" { return Tok::Type; }
+        if s == "test" { return Tok::Test; }
+        if s == "trait" { return Tok::Trait; }
+        if s == "typeof" { return Tok::TypeOf; }
+    } else if c == 119 {
+        if s == "while" { return Tok::While; }
+        if s == "with" { return Tok::With; }
+        if s == "where" { return Tok::Where; }
+    } else if c == 110 {
+        if s == "new" { return Tok::New; }
+    } else if c == 115 {
+        if s == "static" { return Tok::Static; }
+        if s == "shared" { return Tok::Shared; }
+        if s == "struct" { return Tok::Struct; }
+    } else if c == 117 {
+        if s == "use" { return Tok::Use; }
+        if s == "uses" { return Tok::Uses; }
+    } else if c == 121 {
+        if s == "yield" { return Tok::Yield; }
+    } else if c == 118 {
+        if s == "view" { return Tok::View; }
+    } else if c == 113 {
+        if s == "quote" { return Tok::Quote; }
+    }
+    return Tok::Name;
+}
+
+/// The tokens of a source, without its space and comments. The last is `Eof`.
+class Tokens {
+    pub kinds: Vec<Tok>,
+    pub starts: Vec<int>,
+    pub ends: Vec<int>,
+}
+
+impl Tokens {
+    pub static fn new() -> Tokens {
+        return new Tokens(Vec::new(), Vec::new(), Vec::new());
+    }
+
+    pub fn push(Tok kind, int start, int end) {
+        self.kinds.push(kind);
+        self.starts.push(start);
+        self.ends.push(end);
+    }
+
+    pub fn len() -> int {
+        return self.kinds.len();
+    }
+}
+
+/// A `// …` or `/* … */` comment.
+class Comment {
+    pub start: int,
+    pub end: int,
+    /// Written `/* … */`.
+    pub block: bool,
+}
