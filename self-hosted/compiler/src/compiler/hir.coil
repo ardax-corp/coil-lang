@@ -98,6 +98,8 @@ enum Kind {
     Vec(VecFn, Vec<int>),
     /// Ends the program with a message.
     Panic(int),
+    /// The panic of a `requires` clause, which names the caller.
+    Blame(int),
     Match(int, Vec<Arm>),
 }
 
@@ -194,6 +196,9 @@ fn below(Kind k) -> Vec<int> {
             out = args;
         },
         Kind::Panic(a) => {
+            out = [a];
+        },
+        Kind::Blame(a) => {
             out = [a];
         },
         Kind::Match(x, arms) => {

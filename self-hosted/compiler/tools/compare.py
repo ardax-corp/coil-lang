@@ -80,6 +80,10 @@ def same_form(text):
     if len(named) == 1 or not named and len(set(re.findall(r"[<(\s](t\d+)(?:[>,]| : )", text))) == 1:
         # The one of the class, where the type of a field has parts.
         text = re.sub(r"(?<=[<(\s])t\d+(?=[>,]| : )", "T0", text)
+    if not named:
+        # Those of the class, in the order they come.
+        for n, t in enumerate(dict.fromkeys(re.findall(r"(?<=[<(\s])t\d+(?=[>,]| : )", text))):
+            text = re.sub(rf"(?<=[<(\s]){t}(?=[>,]| : )", f"T{n}", text)
     text = re.sub(r"\A(.*) generic$", r"\1", text, flags=re.M)
     text = untailed(re.sub(r"( :| ->) t\d+$", r"\1 unit", text, flags=re.M).rstrip())
     return re.sub(r"\n    return : unit\n      make Result::Ok#0 : Result<unit, \w+>\n        make tuple : unit\Z", "", text)

@@ -153,6 +153,7 @@ impl Printer {
     pub fn node(int at, string pad) {
         let n = self.body.exprs[at];
         let below: Vec<int> = [];
+        let is_blame = false;
         let value: Option<int> = Option::None;
         let layout = self.layout(n.ty);
         let arms: Vec<Arm> = [];
@@ -341,6 +342,11 @@ impl Printer {
                 below = [x];
                 "builtin Panic { explicit: true }"
             },
+            Kind::Blame(x) => {
+                below = [x];
+                is_blame = true;
+                "builtin Panic { explicit: true }"
+            },
             Kind::Match(x, a) => {
                 below = [x];
                 arms = a;
@@ -350,6 +356,9 @@ impl Printer {
         self.lines.push(pad + head + " : " + ty_text(n.ty) + layout);
         for x in below {
             self.node(x, pad + "  ");
+        }
+        if is_blame {
+            self.lines.push(pad + "  lit true : bool");
         }
         if let Option::Some(i) = item {
             self.lines.push(pad + "  lit " + i.show() + " : int");

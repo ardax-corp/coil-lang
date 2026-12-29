@@ -848,6 +848,14 @@ impl Lower {
             },
             Kind::Array(items) => self.array(node.ty, items),
             Kind::Vec(f, args) => self.vec(at, f, args, node.ty),
+            Kind::Blame(x) => {
+                let from = self.ssa.func.types.len();
+                let why = self.host("contract_fail", Ty::HeapRef, [self.operand(x).unwrap_or(-1)]);
+                self.ssa.emit(Ty::Bool, Op::Panic { msg: why, explicit: true });
+                self.located(at, from);
+                self.ssa.end(Term::Unreachable);
+                Val::Never
+            },
             Kind::Panic(x) => {
                 match self.operand(x) {
                     Option::Some(v) => {

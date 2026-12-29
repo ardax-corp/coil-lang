@@ -5,6 +5,7 @@ use compiler::check::global;
 use compiler::constant::Known;
 use compiler::check::gives_value;
 use compiler::check::literal;
+use compiler::check::old_values;
 use compiler::check::short;
 use compiler::constant::peel;
 use compiler::check::Local;
@@ -34,6 +35,8 @@ use syntax::ast::BinaryOp;
 use syntax::ast::Block;
 use syntax::ast::CasePayload;
 use syntax::ast::Condition;
+use syntax::ast::Contract;
+use syntax::ast::ContractKind;
 use syntax::ast::Expr;
 use syntax::ast::ExprKind;
 use syntax::ast::FieldInit;
@@ -67,11 +70,19 @@ fn build(Checked checked, int at) -> Body {
         Vec::new(),
         0,
     );
-    let b = new Builder(checked, body, sig.module);
+    let b = new Builder(checked, body, sig.module, -1, body.locals.len() - 1);
     if let Option::Some(block) = sig.decl.body {
+        let clauses = sig.decl.contracts;
+        let first = b.before(clauses);
         b.body.root = b.block(block, true);
         if checked.case_of[block.id] >= 0 {
             b.ends_well(b.body.root);
+        }
+        if first.len() > 0 {
+            b.starts(b.body.root, first);
+        }
+        if clauses.len() > 0 {
+            b.after(clauses);
         }
     }
     return b.body;
@@ -82,12 +93,26 @@ class Builder {
     pub body: Body,
     /// The module it stands in.
     pub module: int,
+    /// The local that is `result` of an `ensures` clause, once there is one.
+    pub result: int,
+    /// The one the checker made for it.
+    pub first_result: int,
 }
 
 impl Builder {
     fn add(Ty ty, int start, int end, Kind kind) -> int {
         self.body.exprs.push(new Node(ty, start, end, kind));
         return self.body.exprs.len() - 1;
+    }
+
+    /// The local that the name `id` is.
+    fn local(int id) -> int {
+        let l = self.checked.local_of[id];
+        return if self.result >= 0 && l == self.first_result {
+            self.result
+        } else {
+            l
+        };
     }
 
     /// The call `at` with what the type parameters of the function are there.
@@ -116,6 +141,150 @@ impl Builder {
             tail = Option::Some(self.expr(e));
         }
         return self.add(self.checked.types[b.id], b.start, b.end, Kind::Block(stmts, tail));
+    }
+
+    /// The checks of the `requires` clauses, then what `old` keeps.
+    pub fn before(Vec<Contract> clauses) -> Vec<int> {
+        let out: Vec<int> = [];
+        for c in clauses {
+            if let ContractKind::Requires = c.kind {
+                out.push(self.clause(c, "requires"));
+            }
+        }
+        for c in clauses {
+            if let ContractKind::Ensures = c.kind {
+                for o in old_values(c.expr) {
+                    let e = o[0];
+                    let v = self.expr(o[1]);
+                    out.push(
+                        self.add(
+                            Ty::Unit,
+                            e.start,
+                            e.end,
+                            Kind::Let(self.checked.local_of[e.id], Option::Some(v)),
+                        ),
+                    );
+                }
+            }
+        }
+        return out;
+    }
+
+    /// `if !clause { panic "contract violated: …"; }`
+    fn clause(Contract c, string keyword) -> int {
+        let test = self.expr(c.expr);
+        let not = self.add(Ty::Bool, c.start, c.end, Kind::Un(Un::Not, test));
+        let text = self.checked.sources[self.module].slice(c.expr.start, c.expr.end).unwrap_or("");
+        let note = match c.message {
+            Option::Some(m) => " (\"" + m + "\")",
+            Option::None => "",
+        };
+        let why = self.add(
+            Ty::String,
+            c.start,
+            c.end,
+            Kind::Str(
+                "contract violated: " + keyword + " " + text.replace_all("\\", "\\\\") + note +
+                " in " + self.body.name,
+            ),
+        );
+        let fails = self.add(
+            Ty::Never,
+            c.start,
+            c.end,
+            if keyword == "requires" {
+                Kind::Blame(why)
+            } else {
+                Kind::Panic(why)
+            },
+        );
+        let then = self.add(Ty::Unit, c.start, c.end, Kind::Block([fails], Option::None));
+        return self.add(Ty::Unit, c.start, c.end, Kind::If(not, then, Option::None));
+    }
+
+    /// Puts `first` before what the body does.
+    pub fn starts(int root, Vec<int> first) {
+        let n = self.body.exprs[root];
+        if let Kind::Block(stmts, tail) = n.kind {
+            let all = first;
+            for s in stmts {
+                all.push(s);
+            }
+            self.body.exprs[root] = new Node(n.ty, n.start, n.end, Kind::Block(all, tail));
+        }
+    }
+
+    /// Checks the `ensures` clauses on every way out of the body.
+    pub fn after(Vec<Contract> clauses) {
+        let ensures: Vec<Contract> = [];
+        for c in clauses {
+            if let ContractKind::Ensures = c.kind {
+                ensures.push(c);
+            }
+        }
+        if ensures.len() == 0 {
+            return;
+        }
+        let many = self.body.exprs.len();
+        for i in 0..many {
+            if let Kind::Return(Option::Some(v)) = self.body.exprs[i].kind {
+                let n = self.body.exprs[i];
+                let out = self.ensured(v, n.start, n.end, ensures);
+                self.body.exprs[i] = new Node(
+                    n.ty,
+                    n.start,
+                    n.end,
+                    Kind::Return(Option::Some(out)),
+                );
+            }
+        }
+        let n = self.body.exprs[self.body.root];
+        if let Kind::Block(stmts, tail) = n.kind {
+            let all = stmts;
+            if let Option::Some(t) = tail {
+                // The tail that is no value is a loop without an end.
+                let ty = self.body.exprs[t].ty;
+                if self.body.returns != Ty::Unit && ty != Ty::Never && ty != Ty::Unit {
+                    let out = self.ensured(t, n.end, n.end, ensures);
+                    self.body.exprs[self.body.root] = new Node(
+                        n.ty,
+                        n.start,
+                        n.end,
+                        Kind::Block(all, Option::Some(out)),
+                    );
+                    return;
+                }
+                all.push(t);
+            }
+            let ends = all.len() == 0 || self.body.exprs[all[all.len() - 1]].ty != Ty::Never;
+            if ends && self.body.returns == Ty::Unit {
+                let unit = self.add(Ty::Unit, n.end, n.end, Kind::Unit);
+                all.push(self.ensured(unit, n.end, n.end, ensures));
+            }
+            self.body.exprs[self.body.root] = new Node(
+                n.ty,
+                n.start,
+                n.end,
+                Kind::Block(all, Option::None),
+            );
+        }
+    }
+
+    /// `{ let result = value; checks; result }`
+    fn ensured(int value, int start, int end, Vec<Contract> clauses) -> int {
+        let ty = self.body.exprs[value].ty;
+        // The checker made one, the last.
+        if self.result >= 0 {
+            self.body.locals.push(new Local("result", self.body.returns, LocalKind::Let));
+        }
+        self.result = self.body.locals.len() - 1;
+        let stmts: Vec<int> = [];
+        stmts.push(self.add(Ty::Unit, start, end, Kind::Let(self.result, Option::Some(value))));
+        for c in clauses {
+            stmts.push(self.clause(c, "ensures"));
+        }
+        let tail = self.add(ty, start, end, Kind::Local(self.result));
+        return self.add(ty, start, end, Kind::Block(stmts, Option::Some(tail)));
     }
 
     /// The body ends in `return Ok(());`.
@@ -293,7 +462,7 @@ impl Builder {
                     Kind::Global(spelled(e), c.value.unwrap_or(Known::Int(0))),
                 )
             } else {
-                self.add(ty, e.start, e.end, Kind::Local(self.checked.local_of[e.id]))
+                self.add(ty, e.start, e.end, Kind::Local(self.local(e.id)))
             },
             ExprKind::Unary(op, x) => self.unary(e, op, x, ty),
             ExprKind::Binary(op, l, r) => self.binary(e, op, l, r, ty),
@@ -310,6 +479,10 @@ impl Builder {
                 },
             ),
             ExprKind::Call(f, args) => {
+                if self.checked.local_of[e.id] >= 0 {
+                    // `old(x)`
+                    return self.add(ty, e.start, e.end, Kind::Local(self.checked.local_of[e.id]));
+                }
                 if let ExprKind::Field(x, name) = peel(f).kind {
                     let v = self.expr(x);
                     let at = self.checked.callee_of[e.id];
@@ -1070,7 +1243,7 @@ impl Builder {
             let at = self.expr(i);
             return self.add(ty, x.start, x.end, Kind::Index(base, at));
         }
-        return self.add(ty, x.start, x.end, Kind::Local(self.checked.local_of[x.id]));
+        return self.add(ty, x.start, x.end, Kind::Local(self.local(x.id)));
     }
 }
 

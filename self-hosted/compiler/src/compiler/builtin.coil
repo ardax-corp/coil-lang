@@ -1,6 +1,7 @@
 // The modules that the compiler has itself: what they declare, and which
 // function of the runtime each of their functions is. What is not here yet is
 // a name that a function is left out for.
+use text::Searchable;
 
 const STRING: string = "enum StringError { InvalidUtf8, NotCharBoundary }
 fn format(string text) -> string {}
@@ -125,6 +126,29 @@ fn mul_fits(int a, int b) -> bool {}
 ";
 
 const HASH: string = "fn combine(int acc, int h) -> int {}
+";
+
+const KEY_INDEX: string = "fn table(int n) -> Vec<int> {}
+fn probe(Vec<int> table, Vec<int> hashes, int h, int after) -> int {}
+fn insert(Vec<int> table, Vec<int> hashes, Vec<int> live, int h) -> int {}
+fn remove(Vec<int> table, Vec<int> hashes, Vec<int> live, int slot) -> bool {}
+fn retain<T>(Vec<T> v, Vec<int> live) -> int {}
+fn compact(Vec<int> table, Vec<int> hashes, Vec<int> live) -> int {}
+fn clear(Vec<int> table, Vec<int> hashes, Vec<int> live) -> () {}
+fn eq_mode<K>(K k) -> int {}
+fn find<K>(Vec<int> table, Vec<int> hashes, Vec<K> keys, int h, K k, int mode) -> int {}
+fn map_table(int n) -> Vec<int> {}
+fn map_find<K>(Vec<int> ix, Vec<K> keys, int h, K k, int mode) -> int {}
+fn map_upsert<K>(Vec<int> ix, Vec<K> keys, int h, K k, int mode) -> int {}
+fn map_put<M, K, V>(M m, int h, K k, V v, int mode, int vmode, int replace) -> int {}
+fn word_mode<V>(V v) -> int {}
+fn map_probe(Vec<int> ix, int h, int after) -> int {}
+fn map_add(Vec<int> ix, int h) -> int {}
+fn map_live(Vec<int> ix, int s) -> bool {}
+fn map_len(Vec<int> ix) -> int {}
+fn map_remove(Vec<int> ix, int s) -> bool {}
+fn map_compact(Vec<int> ix) -> int {}
+fn map_clear(Vec<int> ix) -> () {}
 ";
 
 /// The module of the traits whose names every module has.
@@ -264,6 +288,7 @@ static let MODULES: Vec<Own> = [
     new Own("symbol", "symbol_", SYMBOL),
     new Own("prelude::num", "num_", NUM),
     new Own("prelude::hash", "hash_", HASH),
+    new Own("key_index", "key_index_", KEY_INDEX),
     new Own("prelude::ops", "", OPS),
 ];
 
@@ -291,6 +316,12 @@ fn declarations(string path) -> Option<string> {
 /// The function of the runtime that is `name` of the module `path`. `format` is
 /// none: the compiler writes it out.
 fn native(string path, string name) -> string {
+    if name.starts_with("map_") {
+        return name;
+    }
+    if name == "word_mode" {
+        return "map_word_mode";
+    }
     for m in MODULES {
         if m.path == path && m.prefix != "" {
             return m.prefix + name;
@@ -304,11 +335,30 @@ fn native(string path, string name) -> string {
     return name;
 }
 
-/// Bit `i` for each parameter `i` that the function writes to.
+/// Bit `i` for each parameter `i` that the function writes to; none for others.
+static let WRITES: Vec<(string, int)> = [
+    ("read", 2),
+    ("tty_read_timeout", 2),
+    ("udp_recv_from", 2),
+    ("key_index_insert", 7),
+    ("key_index_remove", 6),
+    ("key_index_retain", 1),
+    ("key_index_compact", 7),
+    ("key_index_clear", 7),
+    ("map_upsert", 1),
+    ("map_put", 1),
+    ("map_add", 1),
+    ("map_remove", 1),
+    ("map_compact", 1),
+    ("map_clear", 1),
+];
+
+/// The same for one function.
 fn native_writes(string native) -> int {
-    return if native == "read" || native == "tty_read_timeout" || native == "udp_recv_from" {
-        2
-    } else {
-        0
-    };
+    for x in WRITES {
+        if x[0] == native {
+            return x[1];
+        }
+    }
+    return 0;
 }

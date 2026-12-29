@@ -19,6 +19,9 @@ use compiler::load::Program;
 use compiler::load::written;
 use compiler::load::written_below;
 use syntax::walk::Node;
+use syntax::walk::children;
+use syntax::ast::Contract;
+use syntax::ast::ContractKind;
 use compiler::constant::eval;
 use compiler::constant::peel;
 use compiler::derive::can_derive;
@@ -560,6 +563,41 @@ static let ATTRIBUTES: Vec<string> = [
     "Sensitive",
     "Show",
 ];
+
+/// Each `old(x)` in `e`, with its `x`.
+fn old_values(Expr e) -> Vec<(Expr, Expr)> {
+    let out: Vec<(Expr, Expr)> = [];
+    let work: Vec<Node> = [Node::Expr(e)];
+    while work.len() > 0 {
+        let n = work[work.len() - 1];
+        work.pop();
+        if let Option::Some(o) = old_value(n) {
+            out.push(o);
+            continue;
+        }
+        let below = children(n);
+        let i = below.len() - 1;
+        while i >= 0 {
+            work.push(below[i]);
+            i -= 1;
+        }
+    }
+    return out;
+}
+
+/// The call and its argument where the node is `old(x)`.
+fn old_value(Node n) -> Option<(Expr, Expr)> {
+    if let Node::Expr(e) = n {
+        if let ExprKind::Call(f, args) = e.kind {
+            if let ExprKind::Name(name) = f.kind {
+                if name == "old" && args.len() == 1 {
+                    return Option::Some((e, args[0].value));
+                }
+            }
+        }
+    }
+    return Option::None;
+}
 
 /// Whether the attribute changes nothing about its type. What a `derive` writes
 /// is in the module already, but for a trait it does not know.
@@ -1834,6 +1872,8 @@ impl Checker {
                             Ty::Unknown,
                             if m.attrs.len() > 0 {
                                 Option::Some("attributes")
+                            } else if self.has_contracts(of, f.name.text) {
+                                Option::Some("a contract of the trait")
                             } else {
                                 Option::None
                             },
@@ -1888,6 +1928,15 @@ impl Checker {
                 "define the trait in this module, or define the nominal head of every non-variable instance argument here",
             ),
         );
+    }
+
+    /// Whether the trait says something of its function `name` that each impl
+    /// of it must hold.
+    fn has_contracts(int of, string name) -> bool {
+        return match self.traits.all[of].methods.get(name) {
+            Option::Some(at) => self.functions[at].decl.contracts.len() > 0,
+            Option::None => false,
+        };
     }
 
     /// Whether the module declares what has this name.
@@ -2297,9 +2346,6 @@ impl Checker {
         if self.params.keys().len() < self.functions[at].type_params.len() {
             refusal = Option::Some("two type parameters of one name");
         }
-        if f.contracts.len() > 0 {
-            refusal = Option::Some("contracts");
-        }
         if f.effects.is_some() {
             refusal = Option::Some("effects");
         }
@@ -2516,6 +2562,7 @@ impl Checker {
             i += 1;
         }
         if let Option::Some(body) = sig.decl.body {
+            self.before(sig.decl.contracts);
             self.block(body, Ty::Unknown);
             if !self.leaves(body) {
                 self.falls_off(sig.decl.name.text, body);
@@ -2526,6 +2573,7 @@ impl Checker {
         } else {
             self.refuse("a function without a body");
         }
+        self.after(sig.decl.contracts);
         self.have_bounds();
         // It called itself before its result was known.
         if is_generic(self.types.resolve(sig.returns)) {
@@ -2706,6 +2754,67 @@ impl Checker {
     fn bind(int node, string name, Ty ty, LocalKind kind) {
         self.declare_local(name, ty, kind);
         self.local_of[node] = self.locals.len() - 1;
+    }
+
+    /// Checks the `requires` clauses, and what `old` keeps for the `ensures`
+    /// clauses.
+    fn before(Vec<Contract> clauses) {
+        let olds = 0;
+        for c in clauses {
+            match c.kind {
+                ContractKind::Requires => self.clause(c.expr, c.start, c.end, "requires"),
+                ContractKind::Ensures => {
+                    for o in old_values(c.expr) {
+                        let x = o[1];
+                        let ty = self.expr(x, Ty::Unknown);
+                        self.local_of[o[0].id] = self.locals.len();
+                        self.locals.push(new Local("old$" + olds.show(), ty, LocalKind::Let));
+                        olds += 1;
+                    }
+                },
+                default => {
+                    self.refuse("contracts");
+                },
+            }
+        }
+    }
+
+    /// Checks the `ensures` clauses, where `result` is what the function returns.
+    fn after(Vec<Contract> clauses) {
+        let is_declared = false;
+        for c in clauses {
+            let is_after = match c.kind {
+                ContractKind::Ensures => true,
+                default => false,
+            };
+            if !is_after {
+                continue;
+            }
+            if !is_declared {
+                if self.lookup("result") >= 0 {
+                    self.report(
+                        "E0119",
+                        "a parameter named `result` hides the returned value in `ensures`; rename the parameter",
+                        c.start,
+                        c.end,
+                        Option::None,
+                    );
+                }
+                self.declare_local("result", self.types.resolve(self.returns), LocalKind::Let);
+                is_declared = true;
+            }
+            self.clause(c.expr, c.start, c.end, "ensures");
+        }
+    }
+
+    fn clause(Expr e, int start, int end, string keyword) {
+        let many = self.locals.len();
+        let ty = self.expr(e, Ty::Bool);
+        self.expect(Ty::Bool, ty, start, end, keyword);
+        if self.locals.len() > many {
+            // It is built once for each way out.
+            self.refuse("a contract that binds a name");
+        }
     }
 
     fn declare_local(string name, Ty ty, LocalKind kind) {
@@ -3932,6 +4041,10 @@ impl Checker {
     }
 
     fn call(Expr e, Expr callee, Vec<Arg> args, Ty want) -> Ty {
+        if self.local_of[e.id] >= 0 {
+            // `old(x)` of a contract.
+            return self.locals[self.local_of[e.id]].ty;
+        }
         let name = match peel(callee).kind {
             ExprKind::Name(n) => n,
             ExprKind::Path(p) => {
@@ -4507,8 +4620,9 @@ impl Checker {
     fn method(Expr e, Expr x, string name, Vec<Arg> args) -> Ty {
         let ty = self.types.resolve(self.expr(x, Ty::Unknown));
         if let Ty::Class(i, _, _) = ty {
+            let is_method = self.methods.contains(head(ty) + "." + name);
             for f in self.classes[i].fields {
-                if f.name == name {
+                if f.name == name && !is_method {
                     return self.refuse("a call of a value");
                 }
             }

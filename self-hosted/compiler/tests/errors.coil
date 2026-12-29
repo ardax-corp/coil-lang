@@ -396,3 +396,21 @@ test("casts to what is no number") {
         errors("class C { pub n: int, } fn f(int n) { let c = n as C; }") == "E0102 cannot cast `int` to `C`: `C` is not a cast target (`int`, `float`, `byte`, `bool` or a byte array `[byte; N]`)",
     );
 }
+
+test("contracts") {
+    assert!(
+        errors("fn f(int n) -> int requires n { return n; }") ==
+        "E0102 Type mismatch: expected `bool`, found `int`",
+    );
+    assert!(
+        errors("fn f(int result) -> int ensures result > 0 { return result; }") == "E0119 a parameter named `result` hides the returned value in `ensures`; rename the parameter",
+    );
+    assert!(
+        errors("fn f(int n) -> int requires result > 0 { return n; }") ==
+        "E0100 Cannot find value `result` in this scope",
+    );
+    assert!(
+        errors("fn f(int n) -> int requires old(n) > 0 { return n; }") ==
+        "E0101 Cannot find function `old`",
+    );
+}

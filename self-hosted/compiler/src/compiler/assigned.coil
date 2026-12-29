@@ -112,6 +112,7 @@ impl Walk {
                 self.expr(x);
                 self.gone();
             },
+            Kind::Blame(_) => self.gone(),
             Kind::Make(_, args) => self.all(args),
             Kind::Block(stmts, tail) => {
                 self.all(stmts);

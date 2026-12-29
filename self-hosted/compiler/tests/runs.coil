@@ -1705,3 +1705,47 @@ fn f(int n) -> int {
 }";
     assert!(run(source, "f", [3]) == 20508064);
 }
+
+test("contracts") {
+    let source = "
+class Account { pub n: int, }
+impl Account {
+    pub fn add(int m) -> int
+        requires m > 0, \"some\"
+        ensures self.n == old(self.n) + m && result == self.n
+    {
+        self.n += m;
+        if m == 5 { self.n += 1; }
+        if m > 8 { return self.n; }
+        return self.n;
+    }
+}
+fn cut(int n) -> int
+    ensures result <= 10
+    ensures result >= old(n) || result == 10
+{
+    if n > 10 { return 10; }
+    return n;
+}
+fn f(int n) -> int {
+    let a = new Account(n);
+    return a.add(n) * 1000 + a.add(9) * 100 + cut(n) + cut(n + 20);
+}";
+    assert!(run(source, "f", [3]) == 7513);
+}
+
+test("which keys the runtime compares in a map") {
+    let source = "
+use key_index::{eq_mode, word_mode, map_find};
+class P { pub n: int, }
+enum Way { In, Out }
+#[derive(Eq)] class Q { pub n: int, }
+fn modes<K, V>(K k, V v) -> int { return eq_mode(k) * 10 + word_mode(v); }
+fn at<K>(Vec<K> all, K k) -> int { return map_find([0], all, 0, k, eq_mode(k)); }
+fn f(int n) -> int {
+    let sum = modes(n, 1) + modes(\"a\", \"b\") * 100 + modes(Way::In, true) * 10000;
+    let none: Option<int> = None;
+    return sum + modes(new P(n), new P(n)) * 1000000 + modes(none, none) + at([none], none);
+}";
+    assert!(run(source, "f", [3]) == 2302210);
+}
