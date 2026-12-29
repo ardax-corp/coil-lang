@@ -33,7 +33,7 @@ gets a path like `a/b`.
 ## What it takes
 
 Functions whose parameters, result and locals are `int`, `float`, `bool`,
-`byte`, `string`, `()`, a class or an enum of those, made of `let`, `const`, assignments,
+`byte`, `string`, `()`, a class, a `Vec` or an enum of those, made of `let`, `const`, assignments,
 arithmetic, joins, comparisons, `.len()` of a string, `.show()`, casts, calls of such functions, `if`, `while`, `for` over a range,
 `match`, `if let`, `while let`, `?`, `??`, `break`, `continue`, `return` and `panic`; and of `new`
 with its arguments in order or by name, fields read and written, and methods and static functions of a class.
@@ -59,19 +59,25 @@ Generic, `shared`, `view` and `readonly` classes, and those with attributes othe
 `derive`, with a `drop`, an invariant, a constant, a static or a default value of a
 field are left out, with the functions that name them.
 
-Classes are values: a second name is a second value. An object is copied only when it
+A `Vec` has elements of all those types and of other `Vec`s. An element whose enum takes
+two words is two words there too; those of bytes and bools are one byte each. Its methods are
+the ones the language knows: `push`, `pop`, `insert`, `remove`, `clear`, `reserve`,
+`capacity` and `len`, with `Vec::new` and `Vec::with_capacity`. Fixed arrays, operators on
+elements (`v + 1`) and a string literal as a `Vec<byte>` are left out.
+
+Classes and `Vec`s are values: a second name is a second value. An object is copied only when it
 is written to while something else owns it, which its count says. A parameter that a
 function writes to is the caller's object: `compiler::writes` finds those, through
 all the calls a program makes, and the caller makes sure it is the only owner first.
 Writes this does not tell apart yet refuse their function: to a constant or a name
 bound in a pattern, and two written arguments that are the same object.
 This also holds for a value that comes out of an `if`, a `match` or `??`, where the
-Rust compiler has a bug (#3796).
+Rust compiler has a bug (#3796), and out of a call (#3800).
 
 The counts follow `docs/internals/memory.md`: a parameter is the caller's, a
-result is given away with a count, and the last use lets go. What an unwinding
-panic would release (`homestore`) is not written yet: it only matters to a
-program that goes on after a panic.
+result is given away with a count, and the last use lets go. What a function owns
+while something in it may panic is also in a word of its frame (`homestore`), and its cleanup
+body lets go of those when a panic that is caught further out passes it.
 
 A construct the checker does not know refuses its function (`Checker.refuse`),
 and errors found in a refused function are dropped: they may come from what it
@@ -99,8 +105,7 @@ MIR in place of the Rust compiler's. A function takes the place of the one
 with the same parameters and result: of `name$words` where `name` takes its
 enums as objects. Where there is no such body it is put beside it, as
 `name$coil`, for our other functions to call. A program that leaves objects
-behind where the Rust compiler's does not is a difference too: today that is
-`tests/errors/panic_in_child_task.coil`, which goes on after a panic.
+behind where the Rust compiler's does not is a difference too.
 MIR text is not compared: the Rust
 compiler folds constants even at `-O 0`. `programs.py` writes random programs of
 objects for it, to find missing copies and wrong counts. `errors.py` compares the errors on the

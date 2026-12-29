@@ -1,4 +1,5 @@
 // What compiled functions compute, by walking their MIR.
+use text::Searchable;
 use compiler::compile::Program;
 use compiler::compile::compile;
 use compiler::compile::compile_with;
@@ -30,6 +31,8 @@ class Heap {
     pub words: Vec<Vec<int>>,
     pub counts: Vec<int>,
     pub shared: Vec<bool>,
+    /// How many words an element has, 0 for what is no `Vec`.
+    pub widths: Vec<int>,
 }
 
 /// The count of a literal, which nothing lets go of.
@@ -48,10 +51,53 @@ impl Heap {
         return self.put("", 0);
     }
 
+    /// A `Vec` of what is in `words`, which it has a count of.
+    pub fn array(Vec<int> words, int width) -> int {
+        let v = self.object(words);
+        self.widths[self.widths.len() - 1] = width;
+        for w in words {
+            self.count(w, 1);
+        }
+        return v;
+    }
+
+    pub fn len(int word) -> int {
+        let i = self.there(word);
+        return if self.widths[i] == 0 {
+            self.texts[i].len()
+        } else {
+            self.words[i].len() / self.widths[i]
+        };
+    }
+
+    /// The place of the first word of element `i`.
+    pub fn element(int word, int i) -> int {
+        need(i >= 0 && i < self.len(word), "an index out of bounds");
+        return i * self.widths[self.there(word)];
+    }
+
+    pub fn width(int word) -> int {
+        return self.widths[self.there(word)];
+    }
+
+    pub fn push(int word, int value) {
+        self.words[self.there(word)].push(value);
+    }
+
+    pub fn insert(int word, int i, int value) {
+        self.words[self.there(word)].insert(i, value);
+    }
+
+    /// Takes out a word, which keeps its count.
+    pub fn remove(int word, int i) -> int {
+        return self.words[self.there(word)].remove(i) ?? 0;
+    }
+
     fn put(string s, int count) -> int {
         self.texts.push(s);
         self.counts.push(count);
         self.shared.push(false);
+        self.widths.push(0);
         return FIRST + self.texts.len() * 2;
     }
 
@@ -114,12 +160,14 @@ impl Heap {
             self.count(w, 1);
             self.share(w);
         }
-        return self.object(self.words[i]) | word & 1;
+        let new_ = self.object(self.words[i]);
+        self.widths[self.widths.len() - 1] = self.widths[i];
+        return new_ | word & 1;
     }
 }
 
 fn empty() -> Heap {
-    return new Heap(Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    return new Heap(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
 }
 
 /// The result of the function `name` of `source` on `args`.
@@ -256,7 +304,7 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                     words[0]
                 },
                 Op::String { index } => heap.add(program.strings[index], FOREVER),
-                Op::ArrayLen { array } => heap.get(v[array]).len(),
+                Op::ArrayLen { array } => heap.len(v[array]),
                 Op::StrEq {
                     lhs,
                     rhs,
@@ -279,7 +327,7 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                 } else {
                     v[no]
                 },
-                Op::Alloc { kind, elems: _, kinds: _ } => match kind {
+                Op::Alloc { kind, elems, kinds: _ } => match kind {
                     AllocKind::Object(_, n) => {
                         let words: Vec<int> = [];
                         for i in 0..n {
@@ -287,8 +335,76 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                         }
                         heap.object(words)
                     },
+                    AllocKind::Array => heap.array(read(v, elems), 1),
+                    AllocKind::Lanes(_, _) => heap.array(read(v, elems), 2),
                     default => panic "an object the test does not know",
                 },
+                Op::Index { array, index, unchecked: _ } => heap.load(
+                    v[array],
+                    heap.element(v[array], v[index]),
+                ),
+                Op::LaneIndex {
+                    hi,
+                    more: _,
+                    array,
+                    index,
+                    shape: _,
+                } => {
+                    let at = heap.element(v[array], v[index]);
+                    v[hi] = heap.load(v[array], at + 1);
+                    heap.load(v[array], at)
+                },
+                Op::StoreIndex {
+                    array,
+                    index,
+                    value,
+                    unchecked: _,
+                    scalar,
+                    owned,
+                } => {
+                    need(scalar || owned.is_some(), "a store that takes no count");
+                    let at = heap.element(v[array], v[index]);
+                    heap.count(heap.load(v[array], at), -1);
+                    heap.store(v[array], at, v[value]);
+                    v[value]
+                },
+                Op::LaneStore {
+                    array,
+                    index,
+                    lo,
+                    hi,
+                    more: _,
+                    shape: _,
+                } => {
+                    let at = heap.element(v[array], v[index]);
+                    heap.count(v[lo], 1);
+                    heap.count(heap.load(v[array], at), -1);
+                    heap.store(v[array], at, v[lo]);
+                    heap.store(v[array], at + 1, v[hi]);
+                    0
+                },
+                Op::ArrayPush { array, value, owned: _ } => {
+                    heap.push(v[array], v[value]);
+                    v[array]
+                },
+                Op::LanePush {
+                    array,
+                    lo,
+                    hi,
+                    more: _,
+                    shape: _,
+                } => {
+                    heap.count(v[lo], 1);
+                    heap.push(v[array], v[lo]);
+                    heap.push(v[array], v[hi]);
+                    v[array]
+                },
+                Op::CowIndex { array, index } => {
+                    let at = heap.element(v[array], v[index]);
+                    own_part(heap, v[array], at)
+                },
+                // What a panic lets go of; none is caught here.
+                Op::HomeStore { home: _, value: _ } => 0,
                 Op::ProductLoad { object, slot } => heap.load(v[object], slot),
                 Op::HeapFieldStore {
                     object,
@@ -310,14 +426,7 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                     heap.share(v[src]);
                     v[src]
                 } else if let Option::Some(i) = field {
-                    let old = heap.load(v[src], i);
-                    let new_ = heap.alone(old);
-                    if new_ != old {
-                        heap.count(new_, 1);
-                        heap.count(old, -1);
-                        heap.store(v[src], i, new_);
-                    }
-                    new_
+                    own_part(heap, v[src], i)
                 } else {
                     heap.alone(v[src])
                 },
@@ -355,6 +464,19 @@ fn word_of(Vec<int> v, Option<int> x) -> Option<int> {
     };
 }
 
+/// The object at word `i` of another one, which gets a copy where it has another
+/// owner.
+fn own_part(Heap heap, int object, int i) -> int {
+    let old = heap.load(object, i);
+    let new_ = heap.alone(old);
+    if new_ != old {
+        heap.count(new_, 1);
+        heap.count(old, -1);
+        heap.store(object, i, new_);
+    }
+    return new_;
+}
+
 fn counted(Heap heap, int word, Option<int> guard, int by) -> int {
     if guard != Option::Some(0) {
         heap.count(word, by);
@@ -363,7 +485,18 @@ fn counted(Heap heap, int word, Option<int> guard, int by) -> int {
 }
 
 fn host(string name, Vec<int> args, Heap heap) -> int {
+    if name.starts_with("vec_") {
+        return host_vec(name, args, heap);
+    }
     let a = heap.get(args[0]);
+    if name == "string_byte_at" {
+        let i = args[1];
+        return if i < 0 || i >= a.len() {
+            -1
+        } else {
+            a[i] as int
+        };
+    }
     let b = heap.get(args[1]);
     if name == "string_concat" {
         return heap.add(a + b, 0);
@@ -376,6 +509,44 @@ fn host(string name, Vec<int> args, Heap heap) -> int {
     } else {
         1
     };
+}
+
+fn host_vec(string name, Vec<int> args, Heap heap) -> int {
+    let v = args[0];
+    if name == "vec_insert" {
+        need(args[1] >= 0 && args[1] <= heap.len(v), "an insert out of bounds");
+        heap.count(args[2], 1);
+        heap.insert(v, args[1], args[2]);
+        return 0;
+    }
+    if name == "vec_rotate_in" {
+        // Pairs only.
+        let tag = heap.remove(v, heap.len(v) * 2 - 1);
+        let word = heap.remove(v, heap.len(v) * 2);
+        heap.insert(v, args[1] * 2, tag);
+        heap.insert(v, args[1] * 2, word);
+        return 0;
+    }
+    let from = 0;
+    let to = heap.len(v);
+    if name == "vec_drain" {
+        from = args[1];
+        to = args[2];
+    } else if name == "vec_capacity" {
+        return to;
+    } else if name == "vec_reserve" {
+        return 0;
+    } else {
+        need(name == "vec_clear", "something the test does not know");
+    }
+    while to > from {
+        to -= 1;
+        let at = heap.element(v, to);
+        for i in 0..heap.width(v) {
+            heap.count(heap.remove(v, at), -1);
+        }
+    }
+    return 0;
 }
 
 fn read(Vec<int> v, Vec<int> list) -> Vec<int> {
@@ -672,6 +843,81 @@ fn f(int n) -> string {
     return a.show() + b.show() + c.show() + p.sum().show() + q.sum().show();
 }";
     assert!(text(source, "f", [4]) == "b4(4,-1)b4x(9,5)xb4(1,6)m473");
+}
+
+test("a Vec of numbers") {
+    let source = "
+fn sum(Vec<int> v) -> int { let t = 0; for x in v { t += x; } return t; }
+fn grow(Vec<int> v, int n) { v.push(n); v[0] = v[0] + 1; }
+fn f(int n) -> int {
+    let v: Vec<int> = [n, 2, 3];
+    let w = v;
+    grow(v, 4);
+    v[n % 3] += 10;
+    v[1]++;
+    v.insert(1, 100);
+    let last = v.pop() ?? 0;
+    let gone = v.remove(9) ?? 1000;
+    return sum(v) * 10 + sum(w) + last * 10000 + gone + v.len();
+}
+fn wrap(int n) -> int { let v: Vec<int> = [5, 6, 7]; return v[n % 3]; }
+fn read(string s, int i) -> int { return s[i] as int; }
+fn g(int n) -> int { return read(\"abc\", n); }";
+    assert!(run(source, "f", [5]) == 42234);
+    assert!(run(source, "wrap", [-1]) == 7);
+    assert!(run(source, "g", [1]) == 98);
+}
+
+test("a Vec of objects, of enums and of Vecs") {
+    let source = "
+class P { pub n: int, pub s: string, }
+enum E { Num(int), Text(string), At(P), }
+fn show(E e) -> string { return match e { E::Num(n) => n.show(), E::Text(s) => s, E::At(p) => p.s + p.n.show() }; }
+fn all(Vec<E> v) -> string { let t = \"\"; for e in v { t = t + show(e) + \",\"; } return t; }
+fn ps(Vec<P> v) -> string { let t = \"\"; for p in v { t = t + p.s + p.n.show() + \",\"; } return t; }
+fn bump(P p) { p.n += 1; }
+fn f(int n) -> string {
+    let p = new P(n, \"p\" + n.show());
+    let v: Vec<P> = [p, p];
+    let w = v;
+    bump(v[0]);
+    v[1].s = v[1].s + \"!\";
+    v.push(p);
+    p.n = 50;
+    let q = v[2];
+    v[2] = v[0];
+    v[0].n = 70;
+    for x in v { x.n = 0; }
+    v.insert(0, q);
+    let last = v.pop();
+    v.remove(1);
+    let t = if let Option::Some(l) = last { l.n.show() } else { \"-\" };
+    return ps(v) + ps(w) + t;
+}
+fn g(int n) -> string {
+    let v: Vec<E> = [E::Num(n), E::Text(\"t\" + n.show())];
+    let w = v;
+    v.push(E::At(new P(n, \"a\")));
+    v[0] = v[2];
+    v.insert(1, v[1]);
+    v.insert(0, E::Num(9));
+    return all(v) + all(w);
+}
+fn h(int n) -> string {
+    let v: Vec<Vec<string>> = [[\"a\" + n.show()], []];
+    let w = v;
+    v[1].push(v[0][0]);
+    v[0][0] = v[0][0] + \"b\";
+    v[1].push(\"c\");
+    let t = \"\";
+    for r in v { for s in r { t = t + s; } t = t + \";\"; }
+    for r in w { t = t + r.len().show(); }
+    v.clear();
+    return t + v.len().show();
+}";
+    assert!(text(source, "f", [1]) == "p11,p1!1,p11,p11,2");
+    assert!(text(source, "g", [3]) == "9,a3,t3,t3,a3,3,t3,");
+    assert!(text(source, "h", [1]) == "a1b;a1c;100");
 }
 
 test("functions, enums and constants of other modules") {
