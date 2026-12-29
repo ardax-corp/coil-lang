@@ -1288,3 +1288,58 @@ fn h(int n) -> string { let c = new C(1, \"x\"); return step(n, c, Option::Some(
     assert!(run(source, "g", [4]) == 551);
     assert!(text(source, "h", [4]) == "xc51");
 }
+
+test("generic functions, classes and enums") {
+    let source = "
+class Box<T> { pub item: T, pub old: Option<T>, }
+impl Box<T> {
+    pub static fn of(T x) -> Box<T> { return new Box(x, Option::None); }
+    pub fn put(T x) -> T { let was = self.item; self.old = Option::Some(was); self.item = x; return was; }
+    pub fn both<U>(U y) -> Box<(T, U)> { return Box::of((self.item, y)); }
+}
+enum Tree<T> { Leaf, Node(Tree<T>, T, Tree<T>), }
+fn add<T>(Tree<T> t, T x) -> Tree<T> {
+    return match t { Tree::Leaf => Tree::Node(Tree::Leaf, x, Tree::Leaf), Tree::Node(a, y, b) => Tree::Node(add(b, x), y, a) };
+}
+fn items<T>(Tree<T> t, Vec<T> into) { match t { Tree::Leaf => (), Tree::Node(a, x, b) => { items(a, into); into.push(x); items(b, into); }, } }
+fn flip<T, U>(T a, U b) -> (U, T) { return (b, a); }
+class C { pub n: int, }
+fn numbers(int n) -> string {
+    let b = Box::of(n);
+    let was = b.put(n + 1);
+    return was.show() + b.item.show() + (b.old ?? 0).show() + flip(1, \"x\" + n.show())[0] + b.both(true).item[1].show();
+}
+fn objects(int n) -> string {
+    let c = new C(n);
+    let b = Box::of(c);
+    let d = b;
+    b.item.n += 1;
+    let was = b.put(new C(9));
+    was.n += 10;
+    return c.n.show() + d.item.n.show() + b.item.n.show() + was.n.show() + match b.old { Option::Some(o) => o.n.show(), Option::None => \"\" };
+}
+fn tree(int n) -> string {
+    let t: Tree<string> = Tree::Leaf;
+    for i in 0..n { t = add(t, i.show()); }
+    let all: Vec<string> = [];
+    items(t, all);
+    let out = \"\";
+    for x in all { out = out + x; }
+    return out;
+}";
+    assert!(text(source, "numbers", [3]) == "343x3true");
+    assert!(text(source, "objects", [3]) == "339144");
+    assert!(text(source, "tree", [4]) == "3102");
+}
+
+test("a generic function that calls itself with other types") {
+    let source = "
+fn even<T>(T x, int n) -> int { if n == 0 { return 1; } return odd(x, n - 1); }
+fn odd<T>(T x, int n) -> int { if n == 0 { return 0; } return even(x, n - 1); }
+fn count<T>(T x, int n) { if n == 0 { return 0; } return 1 + count(x, n - 1); }
+fn f(int n) -> int { return even(\"a\", n) * 10 + odd(n, n); }
+fn g(int n) -> int { return count(1, n) * 10 + count(\"a\", n + 1); }";
+    assert!(run(source, "f", [4]) == 10);
+    assert!(run(source, "f", [5]) == 1);
+    assert!(run(source, "g", [2]) == 23);
+}

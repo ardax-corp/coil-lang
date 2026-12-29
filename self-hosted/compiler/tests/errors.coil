@@ -335,3 +335,20 @@ test("the format of a text") {
         "E0102 Type mismatch: expected `Vec<byte>`, found `int`",
     );
 }
+
+test("generic functions and classes") {
+    let source = "class Box<T> { pub item: T, } fn same<T>(T a, T b) -> T { return a; } ";
+    assert!(errors(source + "fn f() -> int { return same(1, 2) + new Box(3).item; }") == "");
+    assert!(
+        errors(source + "fn f() -> int { return same(1, \"a\"); }") ==
+        "E0102 Type mismatch: expected `int`, found `string`",
+    );
+    assert!(
+        errors(source + "fn f() -> string { return new Box(3).item; }") ==
+        "E0102 Type mismatch: expected `string`, found `int`",
+    );
+    assert!(
+        errors("fn f<T>(T a) -> int { return a; }") ==
+        "E0119 Type parameter `T` is used as `int`; a type parameter stands for any type",
+    );
+}

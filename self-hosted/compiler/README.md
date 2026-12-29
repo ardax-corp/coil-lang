@@ -21,6 +21,7 @@ gets a path like `a/b`.
 | `compiler::builtin` | the modules the compiler answers itself (`string`, `io`), as Coil declarations |
 | `compiler::check` | names and types; errors with the codes and words of the Rust compiler |
 | `compiler::cover` | which patterns of a `match` are never reached and which values are left |
+| `compiler::mono` | a body of its own for each list of types a generic function is used with |
 | `compiler::format` | the pieces of the text `string::format` is given |
 | `compiler::constant` | values known when compiling: constants, and whether a loop can end |
 | `compiler::build` | the typed tree (`compiler::hir`), with `while`, `+=` and `++` spelled out |
@@ -39,7 +40,7 @@ Functions whose parameters, result and locals are `int`, `float`, `bool`,
 `byte`, `string`, `()`, a class, a `Vec`, a tuple or an enum of those, made of `let`, `const`, assignments,
 arithmetic, joins, comparisons, `.len()` of a string, `.show()`, casts, calls of such functions, `if`, `while`, `for` over a range,
 `match`, `if let`, `while let`, `?`, `??`, `break`, `continue`, `return` and `panic`; and of `new`
-with its arguments in order or by name, fields read and written, and methods and static functions of a class.
+with its arguments in order or by name, fields read and written, and methods and static functions of a class or an enum.
 
 Functions, enums and constants may stand in other modules. A `const`, or a
 `static let` that nothing writes, is its value where it is used. `test` blocks
@@ -74,7 +75,7 @@ An enum object never changes. What a pattern binds is borrowed from it where it 
 at, and has its own count otherwise. Payloads may have names, and an enum may hold itself.
 `==` and `!=` compare what two enums hold, `x == E::Plain` only looks at the case. Enums with a class
 in them are not compared yet: two instances are equal where they are one object. Guards,
-`A | B` patterns, generic enums, `()` among several payloads and enums with a `drop` or an `==`
+`A | B` patterns, `()` among several payloads and enums with a `drop` or an `==`
 of their own are still refused. `tools/compare.py --why` counts what the corpus needs next.
 
 A tuple is the words of its items, at most 16: each a register of its own as a local, a
@@ -87,9 +88,17 @@ one item, with `()` in them or in an order (`a < b`) are refused.
 A class has fields of those types, `pub` or not. An object is a heap object of a
 word a field, and after those the tag of each field whose enum takes two words and the further
 words of tuples.
-Generic, `shared`, `view` and `readonly` classes, and those with attributes other than
+`shared`, `view` and `readonly` classes, and those with attributes other than
 `derive`, with a `drop`, an invariant, a constant, a static or a default value of a
 field are left out, with the functions that name them.
+
+Functions, classes and enums may be generic. A body is checked once, with its type parameters as
+they are, and a call finds their types from its arguments and from what is expected of it.
+`compiler::mono` then makes a body for each list of types that is used, and a class or an enum
+of its own for each list of types, so everything after it only sees types it knows.
+A class of an `int` and one of a `string` have nothing in common but their name. Bounds (`T: Show`),
+operators on a type parameter, a type parameter that only the result tells and nothing expects,
+and types that grow without end are left out.
 
 A `Vec` has elements of all those types and of other `Vec`s. An element whose enum takes
 two words is two words there too; those of bytes and bools are one byte each. Its methods are
