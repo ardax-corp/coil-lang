@@ -1039,7 +1039,7 @@ impl Lower {
 
     fn class_of(Type ty) -> ClassDef {
         return match ty {
-            Type::Class(i, _) => self.body.classes[i],
+            Type::Class(i, _, _) => self.body.classes[i],
             default => panic "an object of no class",
         };
     }
@@ -1130,7 +1130,7 @@ impl Lower {
             words.push(v);
         }
         let which = match ty {
-            Type::Class(i, _) => i,
+            Type::Class(i, _, _) => i,
             default => 0,
         };
         let count = def.fields.len();

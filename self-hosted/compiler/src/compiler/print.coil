@@ -1,15 +1,18 @@
 // HIR as text, in the form of `coil dissect --hir`.
 use compiler::check::LocalKind;
+use compiler::check::name_of;
 use compiler::hir::Arm;
 use compiler::hir::Bin;
 use compiler::hir::Body;
 use compiler::hir::Kind;
+use compiler::hir::Node;
 use compiler::hir::Pat;
 use compiler::hir::Un;
 use compiler::hir::bin_text;
 use compiler::hir::vec_text;
 use compiler::types::Niche;
 use compiler::types::Ty;
+use compiler::types::as_params;
 use compiler::types::cases;
 use compiler::types::enum_name;
 use compiler::types::element;
@@ -19,16 +22,21 @@ use compiler::types::is_tuple;
 use compiler::types::is_two;
 use compiler::types::niche;
 use compiler::types::ty_text;
+use compiler::types::with;
 use text::{Joined, Searchable, Text};
 
+/// Its type parameters are `t0`, `t1`.
 fn body_text(Body body) -> string {
+    if body.generic > 0 {
+        body = renamed(body);
+    }
     let p = new Printer(body, Vec::new());
     let params: Vec<string> = [];
     let i = 0;
     while i < body.params {
         let ty = ty_text(body.locals[i].ty);
         if i == 0 && body.locals[0].name == "self" {
-            ty = last(ty);
+            ty = last(name_of(body.locals[0].ty));
         }
         params.push(p.local(i) + ": " + ty);
         i += 1;
@@ -49,6 +57,30 @@ fn body_text(Body body) -> string {
         );
     p.node(body.root, "  ");
     return p.lines.join("\n") + "\n";
+}
+
+fn renamed(Body body) -> Body {
+    let names: Vec<string> = [];
+    for i in 0..body.generic {
+        names.push("t" + i.show());
+    }
+    let args = as_params(names);
+    body.returns = with(body.returns, args);
+    for mut l in body.locals {
+        l.ty = with(l.ty, args);
+    }
+    let i = 0;
+    for n in body.exprs {
+        let ty = with(n.ty, args);
+        if n.kind == Kind::Local(0) && body.locals[0].name == "self" {
+            if let Ty::Class(c, name, _) = ty {
+                ty = Ty::Class(c, name, Vec::new());
+            }
+        }
+        body.exprs[i] = new Node(ty, n.start, n.end, n.kind);
+        i += 1;
+    }
+    return body;
 }
 
 /// `C` of `a::b::C`.
@@ -251,13 +283,13 @@ impl Printer {
             Kind::Field(x, i) => {
                 below = [x];
                 match self.body.exprs[x].ty {
-                    Ty::Class(c, _) => "field ." + self.body.classes[c].fields[i].name,
+                    Ty::Class(c, _, _) => "field ." + self.body.classes[c].fields[i].name,
                     default => panic "a field of no object",
                 }
             },
             Kind::New(args, _) => {
                 below = args;
-                "make class " + last(ty_text(n.ty))
+                "make class " + last(name_of(n.ty))
             },
             Kind::Index(x, i) => {
                 below = [x, i];

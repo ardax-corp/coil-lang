@@ -3,6 +3,7 @@
 use collections::map::HashMap;
 use compiler::compile::Program;
 use compiler::lower::RUNTIME;
+use text::Searchable;
 use compiler::ssa::Ssa;
 use compiler::tidy::numbered;
 use compiler::tidy::settled;
@@ -22,6 +23,7 @@ use compiler::types::EnumDef;
 use compiler::types::Niche;
 use compiler::types::Ty as Type;
 use compiler::types::cases;
+use compiler::types::is_apart;
 use compiler::types::is_number;
 use compiler::types::is_pair;
 use compiler::types::is_vec;
@@ -48,10 +50,13 @@ class Spliced {
 /// highest number of its types: ours come after.
 fn splice(Program program, Section section, int strings, int types) -> Spliced {
     let place: HashMap<string, int> = HashMap::new();
+    // One made of a function, whatever it is made for.
+    let like: HashMap<string, int> = HashMap::new();
     let next = 0;
     let i = 0;
     while i < section.bodies.len() {
         place.insert(section.bodies[i].name, i);
+        like.insert(section.bodies[i].name.split("$")[0], i);
         let entry = section.bodies[i].entry.unwrap_or(-1);
         if entry >= next {
             next = entry + 1;
@@ -66,9 +71,16 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
         let at = place.get(f.name).unwrap_or(-1);
         let good = false;
         let label = -1;
+        if f.types != "" {
+            // The Rust compiler makes other ones, or one for several types.
+            at = -1;
+        }
         if let Result::Ok(code) = f.code {
             // A function the archive does not have is one nothing calls.
-            good = at >= 0;
+            good = at >= 0 || f.types != "";
+            if at >= 0 && takes_apart(code.hir) {
+                at = -1;
+            }
             if at >= 0 && !same_form(section.bodies[at].func, code.mir) {
                 at = if plain(code.hir) {
                     place.get(f.name + "$words").unwrap_or(-1)
@@ -128,17 +140,26 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
         let f = program.functions[n];
         if taken[n] {
             if let Result::Ok(code) = f.code {
-                let like = if own[n] < 0 {
-                    place.get(f.name).unwrap_or(0)
+                let model = if own[n] < 0 {
+                    like.get(f.name).unwrap_or(0)
                 } else {
                     own[n]
                 };
-                let func = linked(code.mir, labels, file_of(section.bodies[like]), strings, types);
+                let func = linked(code.mir, labels, file_of(section.bodies[model]), strings, types);
                 if own[n] < 0 {
                     section
                         .bodies
                         .push(
-                            new Body(f.name + "$coil", Option::None, Option::Some(labels[n]), func),
+                            new Body(
+                                if f.types == "" {
+                                    f.name + "$coil"
+                                } else {
+                                    f.name + "$coil" + n.show()
+                                },
+                                Option::None,
+                                Option::Some(labels[n]),
+                                func,
+                            ),
                         );
                 } else {
                     section.bodies[own[n]].func = func;
@@ -146,7 +167,7 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
                 names.push(f.name);
                 // Where callers take the case in a word of its own.
                 let other = place.get(f.name + "$words").unwrap_or(-1);
-                if other >= 0 && other != own[n] && plain(code.hir) {
+                if other >= 0 && other != own[n] && plain(code.hir) && !takes_apart(code.hir) {
                     if let Option::Some(twin) = in_words(
                         section.bodies[other].func,
                         func,
@@ -160,6 +181,17 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
         n += 1;
     }
     return new Spliced(section, names, refused);
+}
+
+/// Whether the function takes or gives an object the Rust compiler makes in
+/// another form.
+fn takes_apart(Tree body) -> bool {
+    for i in 0..body.params {
+        if is_apart(body.locals[i].ty, body.classes, body.enums) {
+            return true;
+        }
+    }
+    return is_apart(body.returns, body.classes, body.enums);
 }
 
 /// Whether the `$words` form of a function has the words of its parameters and
