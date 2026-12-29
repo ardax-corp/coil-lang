@@ -2,8 +2,9 @@
 //! (`COIL_BUILD_ID`), so `coil` can tell a helper built from other sources.
 //!
 //! In the workspace that is every member's `src/`, `Cargo.toml` and
-//! `build.rs`, the root package's and `Cargo.lock`: not tests, benches or
-//! docs, which change no binary. Outside it (a lone crate) only this crate.
+//! `build.rs`, the root package's, `Cargo.lock` and `third_party/`: not
+//! tests, benches or docs, which change no binary. Outside it (a lone crate)
+//! only this crate.
 
 use std::path::{Path, PathBuf};
 
@@ -13,7 +14,7 @@ fn main() {
     let mut inputs = Vec::new();
     match workspace {
         Some(ws) => {
-            inputs.extend(["src", "Cargo.toml", "Cargo.lock", "build.rs"].map(|p| ws.join(p)));
+            inputs.extend(["src", "Cargo.toml", "Cargo.lock", "build.rs", "third_party"].map(|p| ws.join(p)));
             for member in members(ws).unwrap_or_default() {
                 inputs.extend(["src", "Cargo.toml", "build.rs"].map(|p| ws.join(&member).join(p)));
             }

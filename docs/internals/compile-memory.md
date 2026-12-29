@@ -85,6 +85,19 @@ final lowering 43 → 28.5 MiB. Archives byte-identical (spool at three opt
 levels, all 14 coil-http examples). Only `Vec`s are trimmed: shrinking a
 `HashMap` changes its iteration order.
 
+## Large functions: Cranelift's variables
+
+`cranelift-frontend` keeps the definitions of each variable in an array as
+long as the function's highest block. A function whose variables and blocks
+both grow with its length took their product: 600 vectors in one function
+1.0 GB, 1,200 took 3.7 GB
+([#3619](https://github.com/ardax-corp/coil-lang/issues/3619)). The copy in
+`third_party/cranelift-frontend` moves a variable to a sorted list while few
+of its blocks define it (`src/definitions.rs`): 179 MB and 292 MB, and the
+same machine code. `[patch.crates-io]` in the root `Cargo.toml` puts it in
+place; its README says how to update it. `tests/compile_memory_cli.rs` holds
+the bound.
+
 ## What is left at the peak
 
 At that time the peak was the end of the module loop, not final lowering:

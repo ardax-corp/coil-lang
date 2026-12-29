@@ -24,6 +24,7 @@ members = [
     "coil-load",
     "coil-doc",
 ]
+exclude = ["third_party"]
 # Plain `cargo build` / `cargo test` at the repo root builds all CLI binaries
 # (coil + helpers), not only the root package.
 default-members = [".", "coil-embed", "coil-load", "coil-debug", "coil-dissect", "coil-doc", "coil-fmt", "coil-lsp", "coil-test", "coil-verify"]
@@ -59,6 +60,11 @@ libc = "0.2"
 [target.'cfg(target_family = "wasm")'.dependencies]
 coil-test = { path = "coil-test" }
 coil-dissect = { path = "coil-dissect" }
+
+# Memory for each definition of a variable, not for each pair of a variable
+# and a block (third_party/cranelift-frontend/README.md).
+[patch.crates-io]
+cranelift-frontend = { path = "third_party/cranelift-frontend" }
 
 [features]
 default = []
