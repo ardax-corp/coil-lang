@@ -11,6 +11,10 @@ enum Ty {
     /// `a..b`, and `a..=b`.
     Range(Ty),
     RangeInclusive(Ty),
+    Option(Ty),
+    Result(Ty, Ty),
+    /// An enum of the program: its number and name.
+    Enum(int, string),
     /// Not known yet: `Types` may bind it.
     Var(int),
     /// Of an expression in error, which fits every other type.
@@ -31,9 +35,109 @@ fn ty_text(Ty t) -> string {
         Ty::Never => "never",
         Ty::Range(e) => "Range<" + ty_text(e) + ">",
         Ty::RangeInclusive(e) => "RangeInclusive<" + ty_text(e) + ">",
+        Ty::Option(t) => "Option<" + ty_text(t) + ">",
+        Ty::Result(t, e) => "Result<" + ty_text(t) + ", " + ty_text(e) + ">",
+        Ty::Enum(_, name) => name,
         Ty::Var(_) => "_",
         Ty::Unknown => "?",
     };
+}
+
+/// Whether it has a variable or a part in error.
+fn is_open(Ty t) -> bool {
+    return match t {
+        Ty::Var(_) => true,
+        Ty::Unknown => true,
+        Ty::Range(e) => is_open(e),
+        Ty::RangeInclusive(e) => is_open(e),
+        Ty::Option(e) => is_open(e),
+        Ty::Result(e, f) => is_open(e) || is_open(f),
+        default => false,
+    };
+}
+
+class EnumDef {
+    pub name: string,
+    pub cases: Vec<Case>,
+    /// `enum E { A = 3 }`: a value is the number.
+    pub numbers: Option<Vec<int>>,
+    /// Why no value of it can be compiled.
+    pub refusal: Option<string>,
+}
+
+/// A case of an enum and the types of its payload. Its tag is its place.
+class Case {
+    pub name: string,
+    pub payload: Vec<Ty>,
+}
+
+/// The cases of an enum type; none for another type.
+fn cases(Ty t, Vec<EnumDef> enums) -> Option<Vec<Case>> {
+    return match t {
+        Ty::Option(e) => Option::Some([new Case("None", []), new Case("Some", [e])]),
+        Ty::Result(e, f) => Option::Some([new Case("Ok", [e]), new Case("Err", [f])]),
+        Ty::Enum(i, _) => Option::Some(enums[i].cases),
+        default => Option::None,
+    };
+}
+
+/// The name before the `::` of a case.
+fn enum_name(Ty t) -> string {
+    return match t {
+        Ty::Option(_) => "Option",
+        Ty::Result(_, _) => "Result",
+        Ty::Enum(_, name) => name,
+        default => panic "a case of no enum",
+    };
+}
+
+fn is_enum(Ty t) -> bool {
+    return match t {
+        Ty::Option(_) => true,
+        Ty::Result(_, _) => true,
+        Ty::Enum(_, _) => true,
+        default => false,
+    };
+}
+
+/// The numbers that stand for the cases, for an enum that declares them.
+fn numbers(Ty t, Vec<EnumDef> enums) -> Option<Vec<int>> {
+    return match t {
+        Ty::Enum(i, _) => enums[i].numbers,
+        default => Option::None,
+    };
+}
+
+/// Whether a value is a payload word and a tag: an enum whose cases hold no
+/// more than one number each, and one of them does.
+fn is_pair(Ty t, Vec<EnumDef> enums) -> bool {
+    if numbers(t, enums).is_some() {
+        return false;
+    }
+    let found = false;
+    for c in cases(t, enums).unwrap_or(Vec::new()) {
+        for p in c.payload {
+            if c.payload.len() > 1 || !(p == Ty::Unit || is_number(p, enums)) {
+                return false;
+            }
+            found = found || p != Ty::Unit;
+        }
+    }
+    return found;
+}
+
+/// Whether a value is one word that is no pointer.
+fn is_number(Ty t, Vec<EnumDef> enums) -> bool {
+    return t == Ty::Int ||
+           t == Ty::Float ||
+           t == Ty::Bool ||
+           t == Ty::Byte ||
+           numbers(t, enums).is_some();
+}
+
+/// Whether the compiler has a form for values of the type.
+fn has_form(Ty t, Vec<EnumDef> enums) -> bool {
+    return !is_enum(t) || !is_open(t) && (numbers(t, enums).is_some() || is_pair(t, enums));
 }
 
 /// What each type variable stands for.
@@ -61,6 +165,8 @@ impl Types {
             },
             Ty::Range(e) => Ty::Range(self.resolve(e)),
             Ty::RangeInclusive(e) => Ty::RangeInclusive(self.resolve(e)),
+            Ty::Option(e) => Ty::Option(self.resolve(e)),
+            Ty::Result(e, f) => Ty::Result(self.resolve(e), self.resolve(f)),
             default => t,
         };
     }
@@ -82,6 +188,16 @@ impl Types {
         if let Ty::Var(v) = y {
             self.bound[v] = Option::Some(x);
             return true;
+        }
+        if let Ty::Option(e) = x {
+            if let Ty::Option(f) = y {
+                return self.unify(e, f);
+            }
+        }
+        if let Ty::Result(e, g) = x {
+            if let Ty::Result(f, h) = y {
+                return self.unify(e, f) && self.unify(g, h);
+            }
         }
         if let Ty::Range(e) = x {
             if let Ty::Range(f) = y {

@@ -36,11 +36,12 @@ fn run(string source, string name, Vec<int> args) -> int {
     while program.functions[i].name != name {
         i += 1;
     }
-    return call(program, i, args);
+    return call(program, i, args)[0];
 }
 
-/// Floats are not walked: a bool is 0 or 1, all else an int.
-fn call(Program program, int at, Vec<int> args) -> int {
+/// The words of the result. Floats are not walked: a bool is 0 or 1, all else
+/// an int.
+fn call(Program program, int at, Vec<int> args) -> Vec<int> {
     let f = match program.functions[at].code {
         Result::Ok(c) => c.mir,
         Result::Err(why) => panic why,
@@ -82,11 +83,17 @@ fn call(Program program, int at, Vec<int> args) -> int {
                 },
                 Op::Cast { kind: _, to: _, src } => v[src],
                 Op::Call {
-                    hi: _,
+                    hi,
                     more: _,
                     target,
                     args: list,
-                } => call(program, target, read(v, list)),
+                } => {
+                    let words = call(program, target, read(v, list));
+                    if let Option::Some(h) = hi {
+                        v[h] = words[1];
+                    }
+                    words[0]
+                },
                 default => panic "an operation the test does not know",
             };
         }
@@ -102,8 +109,8 @@ fn call(Program program, int at, Vec<int> args) -> int {
                     not_taken
                 };
             },
-            Term::Return { lo, hi: _, more: _ } => {
-                return v[lo.unwrap_or(0)];
+            Term::Return { lo, hi, more: _ } => {
+                return [v[lo.unwrap_or(0)], v[hi.unwrap_or(0)]];
             },
             default => {
                 panic "the end of a function that returns";
@@ -249,4 +256,39 @@ fn once(int n) -> int { return down(n); }",
     }
     assert!(count[0] == 1);
     assert!(count[1] == 0);
+}
+
+test("cases, their payloads and the numbers of an enum") {
+    let source = "
+enum Shape { Dot, Line(int), Wide(bool) }
+enum Code { Low = 3, High = 9 }
+fn make(int n) -> Shape { return if n < 0 { Shape::Dot } else if n > 9 { Shape::Wide(n > 20) } else { Shape::Line(n) }; }
+fn size(Shape s) -> int { return match s { Shape::Dot => 0, Shape::Line(n) => n, Shape::Wide(b) => if b { 100 } else { 50 } }; }
+fn code(Code c) -> int { return match c { Code::Low => 1, Code::High => 2 }; }
+fn f(int n) -> int { return size(make(n)); }
+fn g(int n) -> int { let c = if n > 0 { Code::High } else { Code::Low }; return if c == Code::High { code(c) * 10 } else { code(c) }; }";
+    assert!(run(source, "f", [-1]) == 0);
+    assert!(run(source, "f", [4]) == 4);
+    assert!(run(source, "f", [12]) == 50);
+    assert!(run(source, "f", [21]) == 100);
+    assert!(run(source, "g", [1]) == 20);
+    assert!(run(source, "g", [0]) == 1);
+}
+
+test("? leaves the function, and a result wraps what is returned") {
+    let source = "
+fn half(int n) -> Option<int> { if n % 2 != 0 { return None; } return Some(n / 2); }
+fn quarter(int n) -> Option<int> { return half(half(n)?); }
+fn div(int a, int b) -> Result<int, int> { if b == 0 { return Err(-a); } return a / b; }
+fn twice(int a, int b) -> Result<int, int> { let x = div(a, b)?; return x * 2; }
+fn sure(int a) -> Result<(), int> { twice(5, a)?; }
+fn q(int n) -> int { return quarter(n) ?? 99; }
+fn d(int a, int b) -> int { return match twice(a, b) { Ok(v) => v, Err(e) => e }; }
+fn s(int n) -> int { if let Err(e) = sure(n) { return e; } return 1; }";
+    assert!(run(source, "q", [12]) == 3);
+    assert!(run(source, "q", [6]) == 99);
+    assert!(run(source, "d", [9, 3]) == 6);
+    assert!(run(source, "d", [9, 0]) == -9);
+    assert!(run(source, "s", [0]) == -5);
+    assert!(run(source, "s", [1]) == 1);
 }

@@ -2,6 +2,7 @@
 // `while` is a loop with a test, `x += 1` is `x = x + 1`. Names are the ones
 // of `compiler/src/hir/mod.rs`.
 use compiler::check::Local;
+use compiler::types::EnumDef;
 use compiler::types::Ty;
 
 /// The expressions of a body stand in `exprs`; they name each other by their
@@ -12,6 +13,8 @@ class Body {
     /// The parameters first.
     pub locals: Vec<Local>,
     pub returns: Ty,
+    /// The enums of the program.
+    pub enums: Vec<EnumDef>,
     pub exprs: Vec<Node>,
     pub root: int,
 }
@@ -49,6 +52,31 @@ enum Kind {
     Break,
     Continue,
     Return(Option<int>),
+    /// The case with this tag of the enum that is the node's type.
+    Make(int, Vec<int>),
+    Match(int, Vec<Arm>),
+}
+
+class Arm {
+    pub pat: Pat,
+    pub body: int,
+}
+
+/// `Case` has the tag and the patterns of the payload.
+enum Pat {
+    Any,
+    Bind(int),
+    Int(int),
+    Case(int, Vec<Pat>),
+}
+
+/// Whether it matches every value.
+fn is_total(Pat p) -> bool {
+    return match p {
+        Pat::Any => true,
+        Pat::Bind(_) => true,
+        default => false,
+    };
 }
 
 /// The value of an assignment.

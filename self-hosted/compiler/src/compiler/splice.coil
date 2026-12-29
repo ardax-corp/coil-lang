@@ -18,8 +18,9 @@ class Spliced {
     pub refused: Vec<string>,
 }
 
-/// `section` with each of `functions` that it has by name replaced. A function
-/// that calls one it does not have stays.
+/// `section` with each of `functions` that it has by name replaced. Where that
+/// one takes its enums as objects, the `$words` form beside it is the one like
+/// ours. A function that calls one that is not there stays.
 fn splice(Vec<Compiled> functions, Section section) -> Spliced {
     let place: HashMap<string, int> = HashMap::new();
     let i = 0;
@@ -27,21 +28,36 @@ fn splice(Vec<Compiled> functions, Section section) -> Spliced {
         place.insert(section.bodies[i].name, i);
         i += 1;
     }
+    // Where each function's own form is.
+    let own: Vec<int> = [];
     let labels: Vec<int> = [];
     for f in functions {
+        let at = place.get(f.name).unwrap_or(-1);
+        if let Result::Ok(code) = f.code {
+            if at >= 0 && !same_form(section.bodies[at].func, code.mir) {
+                at = place.get(f.name + "$words").unwrap_or(-1);
+                if at >= 0 && !same_form(section.bodies[at].func, code.mir) {
+                    at = -1;
+                }
+            }
+        }
+        own.push(at);
         labels
             .push(
-                match place.get(f.name) {
-                    Option::Some(b) => section.bodies[b].entry.unwrap_or(-1),
-                    Option::None => -1,
+                if at < 0 {
+                    -1
+                } else {
+                    section.bodies[at].entry.unwrap_or(-1)
                 },
             );
     }
+    let n = 0;
     let names: Vec<string> = [];
     let refused: Vec<string> = [];
     for f in functions {
         if let Result::Ok(code) = f.code {
-            if let Option::Some(b) = place.get(f.name) {
+            let b = own[n];
+            if b >= 0 {
                 let mir = code.mir;
                 if let Result::Err(why) = verify(mir) {
                     refused.push(f.name + ": " + why);
@@ -51,8 +67,24 @@ fn splice(Vec<Compiled> functions, Section section) -> Spliced {
                 }
             }
         }
+        n += 1;
     }
     return new Spliced(section, names, refused);
+}
+
+/// Whether a call of one can call the other.
+fn same_form(Func a, Func b) -> bool {
+    if a.params.len() != b.params.len() || a.ret_hi != b.ret_hi || a.ret != b.ret {
+        return false;
+    }
+    let i = 0;
+    while i < a.params.len() {
+        if a.ty(a.params[i]) != b.ty(b.params[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
 }
 
 /// The number the program has for the file of a function.

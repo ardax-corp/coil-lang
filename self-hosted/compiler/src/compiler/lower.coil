@@ -1,16 +1,23 @@
 // From HIR to MIR. The result is what the Rust compiler gives before its
 // passes, without the shortcuts that one takes on the way (a shift for a
 // division by a power of two, one compare for a range test).
+use compiler::hir::Arm;
 use compiler::hir::Bin;
 use compiler::hir::Body;
 use compiler::hir::Gives;
 use compiler::hir::Kind;
+use compiler::hir::Pat;
 use compiler::hir::Un;
 use compiler::hir::may_trap;
 use compiler::ssa::Ssa;
 use compiler::tidy::holds;
 use compiler::tidy::tidy;
+use compiler::types::EnumDef;
 use compiler::types::Ty as Type;
+use compiler::types::cases;
+use compiler::types::is_pair;
+use compiler::types::numbers;
+use mir::func::Layout;
 use mir::func::Func;
 use mir::func::Loc;
 use mir::func::LocOf;
@@ -40,11 +47,18 @@ fn lower(Body body, int own, Vec<int> labels, Vec<int> cycle, int file) -> Func 
     );
     let i = 0;
     while i < body.params {
-        let v = l.ssa.param(word(body.locals[i].ty));
-        l.ssa.write(i, v);
+        let ty = body.locals[i].ty;
+        l.ssa.write(i, l.ssa.param(word(ty, body.enums)));
+        if is_pair(ty, body.enums) {
+            l.ssa.write(second(i), l.ssa.param(Ty::I64));
+        }
         i += 1;
     }
-    l.ssa.func.ret = Option::Some(word(body.returns));
+    l.ssa.func.ret = Option::Some(word(body.returns, body.enums));
+    if is_pair(body.returns, body.enums) {
+        l.ssa.func.ret_hi = Option::Some(Ty::I64);
+        l.ssa.func.layout = Layout::TwoSlot;
+    }
     match l.value(body.root, false) {
         Val::Never => (),
         // Nothing gets here: the checker saw that every path returns.
@@ -60,18 +74,46 @@ fn lower(Body body, int own, Vec<int> labels, Vec<int> cycle, int file) -> Func 
                 Val::Word(v)
             },
         ),
+        Val::Pair(a, b) => l.give(Val::Pair(a, b)),
     }
     l.ssa.func.tail_targets = l.tails;
     return tidy(l.ssa);
 }
 
-/// The type of the word that holds a value.
-fn word(Type t) -> Ty {
+/// The type of the word that holds a value, of a pair's payload word.
+fn word(Type t, Vec<EnumDef> enums) -> Ty {
     return match t {
         Type::Float => Ty::F64,
         Type::Bool => Ty::Bool,
-        default => Ty::I64,
+        default => if is_pair(t, enums) {
+            payload_word(t, enums)
+        } else {
+            Ty::I64
+        },
     };
+}
+
+/// The type all payloads have, or the one that holds the bits of each.
+fn payload_word(Type t, Vec<EnumDef> enums) -> Ty {
+    let found: Option<Ty> = Option::None;
+    for c in cases(t, enums).unwrap_or(Vec::new()) {
+        for p in c.payload {
+            if p == Type::Unit {
+                continue;
+            }
+            let w = word(p, enums);
+            if found.unwrap_or(w) != w {
+                return Ty::I64;
+            }
+            found = Option::Some(w);
+        }
+    }
+    return found.unwrap_or(Ty::I64);
+}
+
+/// The slot of the tag of pair `l`.
+fn second(int l) -> int {
+    return l + 524288;
 }
 
 /// What an expression leaves.
@@ -80,6 +122,14 @@ enum Val {
     Never,
     Unit,
     Word(int),
+    /// An enum's payload word and its tag.
+    Pair(int, int),
+}
+
+/// Where a path ends and with what.
+class End {
+    pub block: int,
+    pub val: Val,
 }
 
 class LoopAt {
@@ -119,11 +169,54 @@ impl Lower {
 
     /// Returns `v`.
     pub fn give(Val v) {
+        let hi: Option<int> = Option::None;
         let w = match v {
             Val::Word(x) => x,
+            Val::Pair(x, tag) => {
+                hi = Option::Some(tag);
+                x
+            },
             default => self.ssa.int(0),
         };
-        self.ssa.end(Term::Return { lo: Option::Some(w), hi: Option::None, more: [] });
+        self.ssa.end(Term::Return { lo: Option::Some(w), hi: hi, more: [] });
+    }
+
+    fn word(Type t) -> Ty {
+        return word(t, self.body.enums);
+    }
+
+    fn is_pair(Type t) -> bool {
+        return is_pair(t, self.body.enums);
+    }
+
+    /// `v` as a word of type `to`, the same bits.
+    fn retyped(int v, Ty to) -> int {
+        if self.ssa.ty(v) == to {
+            return v;
+        }
+        return self.ssa.emit(to, Op::Cast { kind: CastKind::Word, to: to, src: v });
+    }
+
+    fn zero(Ty ty) -> int {
+        return match ty {
+            Ty::F64 => self.ssa.emit(Ty::F64, Op::Const { value: Const::F64(0) }),
+            Ty::Bool => self.ssa.emit(Ty::Bool, Op::Const { value: Const::Bool(false) }),
+            default => self.ssa.int(0),
+        };
+    }
+
+    /// Writes the value to local `l`.
+    fn store(int l, Val v) {
+        match v {
+            Val::Word(x) => {
+                self.ssa.write(l, x);
+            },
+            Val::Pair(x, tag) => {
+                self.ssa.write(l, x);
+                self.ssa.write(second(l), tag);
+            },
+            default => (),
+        }
     }
 
     /// The word of `at`; none when it never has one.
@@ -131,7 +224,7 @@ impl Lower {
         return match self.value(at, false) {
             Val::Word(v) => Option::Some(v),
             Val::Never => Option::None,
-            Val::Unit => panic "a () as an operand",
+            default => panic "an operand of no one word",
         };
     }
 
@@ -152,7 +245,7 @@ impl Lower {
             Kind::Or(a, b) => self.logic(false, a, b),
             Kind::Un(op, x) => self.unary(at, op, x),
             Kind::Cast(x) => self.cast(x, node.ty),
-            Kind::Call(f, args) => self.call(at, f, args),
+            Kind::Call(f, args) => self.call(at, f, args, returned),
             Kind::Range(_, _, _) => panic "a range outside a for",
             Kind::Block(stmts, tail) => {
                 for s in stmts {
@@ -187,6 +280,8 @@ impl Lower {
                 Val::Never
             },
             Kind::Return(v) => self.return_(v),
+            Kind::Make(tag, args) => self.make(node.ty, tag, args),
+            Kind::Match(x, arms) => self.match_(x, arms, returned),
         };
     }
 
@@ -195,33 +290,30 @@ impl Lower {
         if ty == Type::Unit {
             return Val::Unit;
         }
-        return Val::Word(self.ssa.read(l, word(ty)));
+        let v = self.ssa.read(l, self.word(ty));
+        if self.is_pair(ty) {
+            return Val::Pair(v, self.ssa.read(second(l), Ty::I64));
+        }
+        return Val::Word(v);
     }
 
     fn let_(int l, Option<int> init) -> Val {
         let ty = self.body.locals[l].ty;
         if let Option::Some(x) = init {
-            match self.value(x, false) {
-                Val::Never => {
-                    return Val::Never;
-                },
-                Val::Word(v) => self.ssa.write(l, v),
-                Val::Unit => (),
-            }
-            return Val::Unit;
+            let v = self.value(x, false);
+            self.store(l, v);
+            return if v == Val::Never {
+                Val::Never
+            } else {
+                Val::Unit
+            };
         }
         if ty != Type::Unit {
             // Zero until it is assigned.
-            self
-                .ssa
-                .write(
-                    l,
-                    match word(ty) {
-                        Ty::F64 => self.ssa.emit(Ty::F64, Op::Const { value: Const::F64(0) }),
-                        Ty::Bool => self.ssa.emit(Ty::Bool, Op::Const { value: Const::Bool(false) }),
-                        default => self.ssa.int(0),
-                    },
-                );
+            self.ssa.write(l, self.zero(self.word(ty)));
+            if self.is_pair(ty) {
+                self.ssa.write(second(l), self.ssa.int(0));
+            }
         }
         return Val::Unit;
     }
@@ -239,7 +331,12 @@ impl Lower {
                 Val::Unit
             };
         }
-        let old = self.ssa.read(l, word(ty));
+        if self.is_pair(ty) {
+            let pair = self.value(v, false);
+            self.store(l, pair);
+            return pair;
+        }
+        let old = self.ssa.read(l, self.word(ty));
         let new_ = match self.operand(v) {
             Option::Some(x) => x,
             Option::None => {
@@ -257,16 +354,11 @@ impl Lower {
 
     fn return_(Option<int> v) -> Val {
         if let Option::Some(x) = v {
-            if let Kind::Call(f, _) = self.body.exprs[x].kind {
-                if self.cycle[f] == self.cycle[self.own] && !holds(self.tails, self.labels[f]) {
-                    // A deep recursion then runs in one frame.
-                    self.tails.push(self.labels[f]);
-                }
-            }
             match self.value(x, true) {
                 Val::Never => (),
                 Val::Unit => self.give(Val::Unit),
                 Val::Word(w) => self.give(Val::Word(w)),
+                Val::Pair(w, tag) => self.give(Val::Pair(w, tag)),
             }
         } else {
             self.give(Val::Unit);
@@ -366,11 +458,19 @@ impl Lower {
         );
     }
 
-    fn call(int at, int f, Vec<int> args) -> Val {
+    fn call(int at, int f, Vec<int> args, bool returned) -> Val {
+        if returned && self.cycle[f] == self.cycle[self.own] && !holds(self.tails, self.labels[f]) {
+            // A deep recursion then runs in one frame.
+            self.tails.push(self.labels[f]);
+        }
         let words: Vec<int> = [];
         for a in args {
             match self.value(a, false) {
                 Val::Word(v) => words.push(v),
+                Val::Pair(v, tag) => {
+                    words.push(v);
+                    words.push(tag);
+                },
                 Val::Never => {
                     return Val::Never;
                 },
@@ -379,13 +479,16 @@ impl Lower {
         }
         let from = self.ssa.func.types.len();
         let ty = self.body.exprs[at].ty;
-        let v = self
-            .ssa
-            .emit(
-                word(ty),
-                Op::Call { hi: Option::None, more: [], target: self.labels[f], args: words },
-            );
+        let v = self.ssa.value(self.word(ty));
+        let tag: Option<int> = Option::None;
+        if self.is_pair(ty) {
+            tag = Option::Some(self.ssa.value(Ty::I64));
+        }
+        self.ssa.put(v, Op::Call { hi: tag, more: [], target: self.labels[f], args: words });
         self.located(at, from);
+        if let Option::Some(t) = tag {
+            return Val::Pair(v, t);
+        }
         return if ty == Type::Unit {
             Val::Unit
         } else {
@@ -506,41 +609,150 @@ impl Lower {
                 return Val::Unit;
             },
         };
-        let after_then = self.ssa.current;
+        let ends: Vec<End> = [new End(self.ssa.current, a)];
         self.ssa.seal(no);
         self.switch(no);
         let b = self.arm(arm, returned);
-        let after_else = self.ssa.current;
-        if a == Val::Never && b == Val::Never {
+        ends.push(new End(self.ssa.current, b));
+        return self.join(ends);
+    }
+
+    /// Goes on where the paths meet.
+    fn join(Vec<End> all) -> Val {
+        let ends: Vec<End> = [];
+        for e in all {
+            if e.val != Val::Never {
+                ends.push(e);
+            }
+        }
+        if ends.len() == 0 {
             return Val::Never;
         }
-        let join = self.ssa.block();
-        if a != Val::Never {
-            self.switch(after_then);
-            self.ssa.jump(join);
+        if ends.len() == 1 {
+            self.switch(ends[0].block);
+            return ends[0].val;
         }
-        if b != Val::Never {
-            self.switch(after_else);
+        let join = self.ssa.block();
+        let lo: Vec<PhiArg> = [];
+        let hi: Vec<PhiArg> = [];
+        for e in ends {
+            self.switch(e.block);
             self.ssa.jump(join);
+            match e.val {
+                Val::Word(v) => lo.push(new PhiArg(e.block, v)),
+                Val::Pair(v, tag) => {
+                    lo.push(new PhiArg(e.block, v));
+                    hi.push(new PhiArg(e.block, tag));
+                },
+                default => (),
+            }
         }
         self.ssa.seal(join);
         self.switch(join);
-        if a == Val::Never {
-            return b;
+        if lo.len() < ends.len() {
+            return Val::Unit;
         }
-        if b == Val::Never {
-            return a;
+        let v = self.ssa.phi(self.ssa.ty(lo[0].value), lo);
+        if hi.len() < ends.len() {
+            return Val::Word(v);
         }
-        if let Val::Word(x) = a {
-            if let Val::Word(y) = b {
-                return Val::Word(
-                    self
-                        .ssa
-                        .phi(self.ssa.ty(x), [new PhiArg(after_then, x), new PhiArg(after_else, y)]),
-                );
+        return Val::Pair(v, self.ssa.phi(Ty::I64, hi));
+    }
+
+    /// The case `tag` of `ty`: its number, or its payload and tag.
+    fn make(Type ty, int tag, Vec<int> args) -> Val {
+        if let Option::Some(all) = numbers(ty, self.body.enums) {
+            return Val::Word(self.ssa.int(all[tag]));
+        }
+        let w = self.word(ty);
+        let lo = -1;
+        for a in args {
+            match self.value(a, false) {
+                Val::Never => {
+                    return Val::Never;
+                },
+                Val::Word(v) => {
+                    lo = self.retyped(v, w);
+                },
+                default => (),
             }
         }
-        return Val::Unit;
+        if lo < 0 {
+            lo = self.zero(w);
+        }
+        return Val::Pair(lo, self.ssa.int(tag));
+    }
+
+    /// Tests the arms' patterns in turn. Where the last arm is reached it
+    /// matches: the checker saw that no value is left.
+    fn match_(int x, Vec<Arm> arms, bool returned) -> Val {
+        let of = self.body.exprs[x].ty;
+        let v = self.value(x, false);
+        let word = -1;
+        let test = -1;
+        match v {
+            Val::Never => {
+                return Val::Never;
+            },
+            Val::Word(w) => {
+                word = w;
+                test = w;
+            },
+            Val::Pair(w, tag) => {
+                word = w;
+                test = tag;
+            },
+            Val::Unit => panic "a match on ()",
+        }
+        let ends: Vec<End> = [];
+        let i = 0;
+        for a in arms {
+            i += 1;
+            let key: Option<int> = match a.pat {
+                Pat::Int(n) => Option::Some(n),
+                Pat::Case(tag, _) => Option::Some(
+                    match numbers(of, self.body.enums) {
+                        Option::Some(all) => all[tag],
+                        Option::None => tag,
+                    },
+                ),
+                default => Option::None,
+            };
+            let next = -1;
+            if let Option::Some(n) = key {
+                if i < arms.len() {
+                    let c = self.ssa.cmp(CmpOp::Eq, Ty::I64, test, self.ssa.int(n));
+                    let into = self.ssa.block();
+                    next = self.ssa.block();
+                    self.ssa.branch(c, into, next);
+                    self.ssa.seal(into);
+                    self.ssa.seal(next);
+                    self.switch(into);
+                }
+            }
+            match a.pat {
+                Pat::Bind(l) => self.store(l, v),
+                Pat::Case(tag, parts) => {
+                    if parts.len() > 0 {
+                        if let Pat::Bind(l) = parts[0] {
+                            let ty = self.body.locals[l].ty;
+                            if ty != Type::Unit {
+                                self.ssa.write(l, self.retyped(word, self.word(ty)));
+                            }
+                        }
+                    }
+                },
+                default => (),
+            }
+            let val = self.arm(a.body, returned);
+            ends.push(new End(self.ssa.current, val));
+            if next < 0 {
+                // Nothing gets to the arms after it.
+                break;
+            }
+            self.switch(next);
+        }
+        return self.join(ends);
     }
 
     fn arm(int at, bool returned) -> Val {

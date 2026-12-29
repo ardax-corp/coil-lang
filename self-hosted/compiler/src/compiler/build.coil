@@ -2,24 +2,41 @@
 use compiler::check::Checked;
 use compiler::check::gives_value;
 use compiler::constant::peel;
+use compiler::check::Local;
+use compiler::check::LocalKind;
+use compiler::hir::Arm;
 use compiler::hir::Bin;
 use compiler::hir::Body;
 use compiler::hir::Gives;
 use compiler::hir::Kind;
 use compiler::hir::Node;
+use compiler::hir::Pat;
 use compiler::hir::Un;
+use compiler::hir::is_total;
 use compiler::types::Ty;
+use compiler::types::cases;
 use conv::parse_float;
-use syntax::ast::{Adjust, Arg, BinaryOp, Block, Condition, Expr, ExprKind, IfExpr, ItemKind, Stmt, StmtKind, UnaryOp};
+use syntax::ast::{Adjust, Arg, BinaryOp, Block, CasePayload, Condition, Expr, ExprKind, IfExpr, ItemKind, MatchArm, Pattern, PatternKind, Stmt, StmtKind, UnaryOp};
 use text::Searchable;
 
 /// The body of function `at`, which the checker took.
 fn build(Checked checked, int at) -> Body {
     let sig = checked.functions[at];
-    let body = new Body(sig.name, sig.params.len(), checked.locals[at], sig.returns, Vec::new(), 0);
+    let body = new Body(
+        sig.name,
+        sig.params.len(),
+        checked.locals[at],
+        sig.returns,
+        checked.enums,
+        Vec::new(),
+        0,
+    );
     let b = new Builder(checked, body);
     if let Option::Some(block) = sig.decl.body {
         b.body.root = b.block(block, true);
+        if checked.case_of[block.id] >= 0 {
+            b.ends_well(b.body.root);
+        }
     }
     return b.body;
 }
@@ -55,6 +72,55 @@ impl Builder {
         return self.add(self.checked.types[b.id], b.start, b.end, Kind::Block(stmts, tail));
     }
 
+    /// The body ends in `return Ok(());`.
+    pub fn ends_well(int root) {
+        let node = self.body.exprs[root];
+        if let Kind::Block(stmts, tail) = node.kind {
+            if let Option::Some(t) = tail {
+                stmts.push(t);
+            }
+            let unit = self.add(Ty::Unit, node.end, node.end, Kind::Unit);
+            let out = self.add(self.body.returns, node.end, node.end, Kind::Make(0, [unit]));
+            stmts.push(self.add(Ty::Never, node.end, node.end, Kind::Return(Option::Some(out))));
+            self.body.exprs[root] = new Node(
+                node.ty,
+                node.start,
+                node.end,
+                Kind::Block(stmts, Option::None),
+            );
+        }
+    }
+
+    /// The value of `return e;`. `return x?` and `return Ok(x?)` are `return x`
+    /// where `x` has the type the function returns.
+    fn returned(Expr e, bool wrap) -> int {
+        let value = peel(e);
+        let inner = value;
+        if !wrap && self.checked.case_of[value.id] >= 0 {
+            if let ExprKind::Call(f, args) = value.kind {
+                if let ExprKind::Path(_) = f.kind {
+                    if args.len() == 1 {
+                        inner = peel(args[0].value);
+                    }
+                }
+            }
+        }
+        if wrap || inner.id != value.id {
+            if let ExprKind::Try(x) = inner.kind {
+                let tag = self.checked.case_of[value.id];
+                let whole = match self.body.returns {
+                    Ty::Result(_, _) => tag <= 0,
+                    Ty::Option(_) => tag == 1,
+                    default => false,
+                };
+                if whole && self.checked.types[x.id] == self.body.returns {
+                    return self.expr(x);
+                }
+            }
+        }
+        return self.expr(e);
+    }
+
     fn stmt(Stmt s) -> int {
         return match s.kind {
             StmtKind::Let(l) => {
@@ -82,25 +148,37 @@ impl Builder {
                 default => panic "a declaration the checker took",
             },
             StmtKind::Return(value) => {
+                let wrap = self.checked.case_of[s.id] >= 0;
                 let v = match value {
-                    Option::Some(e) => Option::Some(self.expr(e)),
-                    Option::None => Option::Some(self.add(Ty::Unit, s.start, s.end, Kind::Unit)),
+                    Option::Some(e) => self.returned(e, wrap),
+                    Option::None => self.add(Ty::Unit, s.start, s.end, Kind::Unit),
                 };
-                self.add(Ty::Never, s.start, s.end, Kind::Return(v))
+                if wrap && self.body.exprs[v].ty != self.body.returns {
+                    v = self.add(self.body.returns, s.start, s.end, Kind::Make(0, [v]));
+                }
+                self.add(Ty::Never, s.start, s.end, Kind::Return(Option::Some(v)))
             },
             StmtKind::Break => self.add(Ty::Never, s.start, s.end, Kind::Break),
             StmtKind::Continue => self.add(Ty::Never, s.start, s.end, Kind::Continue),
             StmtKind::While(w) => {
                 // loop { if cond { body } else { break } }
-                let cond = self.cond(w.cond);
-                let then = self.block(w.body, false);
-                let out = self.add(Ty::Never, s.start, s.end, Kind::Break);
-                let test = self.add(
-                    Ty::Unit,
-                    s.start,
-                    s.end,
-                    Kind::If(cond, then, Option::Some(out)),
-                );
+                let test = match w.cond {
+                    Condition::Test(c) => {
+                        let cond = self.expr(c);
+                        let then = self.block(w.body, false);
+                        let out = self.add(Ty::Never, s.start, s.end, Kind::Break);
+                        self.add(Ty::Unit, s.start, s.end, Kind::If(cond, then, Option::Some(out)))
+                    },
+                    Condition::Let(p, x) => {
+                        let of = self.expr(x);
+                        let pat = self.pattern(p, self.body.exprs[of].ty);
+                        let then = self.block(w.body, false);
+                        let out = self.add(Ty::Never, s.start, s.end, Kind::Break);
+                        let arms: Vec<Arm> = [new Arm(pat, then), new Arm(Pat::Any, out)];
+                        let test = self.matched(of, arms, Ty::Unit, s.start, s.end);
+                        test
+                    },
+                };
                 let turn = self.add(Ty::Unit, s.start, s.end, Kind::Block([test], Option::None));
                 self.add(Ty::Unit, s.start, s.end, Kind::Loop(turn))
             },
@@ -120,13 +198,6 @@ impl Builder {
         };
     }
 
-    fn cond(Condition c) -> int {
-        return match c {
-            Condition::Test(e) => self.expr(e),
-            Condition::Let(_, _) => panic "a condition the checker took",
-        };
-    }
-
     fn expr(Expr e) -> int {
         let ty = self.checked.types[e.id];
         return match e.kind {
@@ -141,12 +212,17 @@ impl Builder {
             ),
             ExprKind::Bool(v) => self.add(ty, e.start, e.end, Kind::Bool(v)),
             ExprKind::Tuple(_) => self.add(ty, e.start, e.end, Kind::Unit),
-            ExprKind::Name(_) => self.add(
+            ExprKind::Path(_) => self.add(
                 ty,
                 e.start,
                 e.end,
-                Kind::Local(self.checked.local_of[e.id]),
+                Kind::Make(self.checked.case_of[e.id], Vec::new()),
             ),
+            ExprKind::Name(_) => if self.checked.case_of[e.id] >= 0 {
+                self.add(ty, e.start, e.end, Kind::Make(self.checked.case_of[e.id], Vec::new()))
+            } else {
+                self.add(ty, e.start, e.end, Kind::Local(self.checked.local_of[e.id]))
+            },
             ExprKind::Unary(op, x) => self.unary(e, op, x, ty),
             ExprKind::Binary(op, l, r) => self.binary(e, op, l, r, ty),
             ExprKind::Assign(target, op, value) => self.assign(e, target, op, value, ty),
@@ -156,7 +232,17 @@ impl Builder {
                 for a in args {
                     words.push(self.expr(a.value));
                 }
-                self.add(ty, e.start, e.end, Kind::Call(self.checked.callee_of[e.id], words))
+                let tag = self.checked.case_of[e.id];
+                self.add(
+                    ty,
+                    e.start,
+                    e.end,
+                    if tag >= 0 {
+                        Kind::Make(tag, words)
+                    } else {
+                        Kind::Call(self.checked.callee_of[e.id], words)
+                    },
+                )
             },
             ExprKind::Cast(x, _) => {
                 let v = self.expr(x);
@@ -169,12 +255,24 @@ impl Builder {
             },
             ExprKind::If(x) => self.if_(e, x, ty),
             ExprKind::Block(b) => self.block(b, false),
+            ExprKind::Match(x, arms) => self.match_(e, x, arms, ty),
+            ExprKind::Try(x) => self.try_(e, x, ty),
             default => panic "an expression the checker took",
         };
     }
 
     fn if_(Expr e, IfExpr x, Ty ty) -> int {
-        let cond = self.cond(x.cond);
+        let cond = -1;
+        let pat = Pat::Any;
+        match x.cond {
+            Condition::Test(c) => {
+                cond = self.expr(c);
+            },
+            Condition::Let(p, v) => {
+                cond = self.expr(v);
+                pat = self.pattern(p, self.body.exprs[cond].ty);
+            },
+        }
         let then = self.block(x.then, false);
         let other: Option<int> = Option::None;
         // Without an `else` the `if` can be passed by, even if its block
@@ -184,7 +282,209 @@ impl Builder {
             other = Option::Some(self.expr(o));
             whole = ty;
         }
+        if let Condition::Let(_, _) = x.cond {
+            let rest = match other {
+                Option::Some(o) => o,
+                Option::None => self.add(
+                    Ty::Unit,
+                    e.start,
+                    e.end,
+                    Kind::Block(Vec::new(), Option::None),
+                ),
+            };
+            let arms: Vec<Arm> = [new Arm(pat, then), new Arm(Pat::Any, rest)];
+            return self.matched(cond, arms, whole, e.start, e.end);
+        }
         return self.add(whole, e.start, e.end, Kind::If(cond, then, other));
+    }
+
+    // ------------------------------------------------------------------ enums
+
+    /// A local the program has no name for.
+    fn temp(string name, Ty ty) -> int {
+        self.body.locals.push(new Local(name, ty, LocalKind::Pattern));
+        return self.body.locals.len() - 1;
+    }
+
+    /// `match x { Ok(ok) => ok, Err(err) => return Err(err) }`, or the same of
+    /// an `Option`.
+    fn try_(Expr e, Expr x, Ty ty) -> int {
+        let of = self.expr(x);
+        let ok = self.temp("ok", ty);
+        let hit = self.add(ty, e.start, e.end, Kind::Local(ok));
+        let arms: Vec<Arm> = [];
+        let miss = Pat::Case(0, []);
+        let words: Vec<int> = [];
+        let tag = 0;
+        if let Ty::Result(_, f) = self.body.exprs[of].ty {
+            arms.push(new Arm(Pat::Case(0, [Pat::Bind(ok)]), hit));
+            let err = self.temp("err", f);
+            miss = Pat::Case(1, [Pat::Bind(err)]);
+            words.push(self.add(f, e.start, e.end, Kind::Local(err)));
+            tag = 1;
+        } else {
+            arms.push(new Arm(Pat::Case(1, [Pat::Bind(ok)]), hit));
+        }
+        let out = self.add(self.body.returns, e.start, e.end, Kind::Make(tag, words));
+        let ret = self.add(Ty::Never, e.start, e.end, Kind::Return(Option::Some(out)));
+        arms.push(new Arm(miss, ret));
+        return self.add(ty, e.start, e.end, Kind::Match(of, arms));
+    }
+
+    fn match_(Expr e, Expr x, Vec<MatchArm> arms, Ty ty) -> int {
+        let of = self.expr(x);
+        let out: Vec<Arm> = [];
+        for a in arms {
+            let pat = self.pattern(a.pattern, self.body.exprs[of].ty);
+            out.push(new Arm(pat, self.expr(a.body)));
+        }
+        return self.matched(of, out, ty, e.start, e.end);
+    }
+
+    /// The pattern `p` for values of type `of`.
+    fn pattern(Pattern p, Ty of) -> Pat {
+        let tag = self.checked.case_of[p.id];
+        return match p.kind {
+            PatternKind::Group(x) => self.pattern(x, of),
+            PatternKind::Bind(_) => if tag >= 0 {
+                Pat::Case(tag, [])
+            } else {
+                Pat::Bind(self.checked.local_of[p.id])
+            },
+            PatternKind::Int(n) => Pat::Int(n),
+            PatternKind::Byte(n) => Pat::Int(n),
+            PatternKind::Case(_, payload) => {
+                let parts: Vec<Pat> = [];
+                if let CasePayload::Tuple(list) = payload {
+                    for x in list {
+                        parts.push(self.pattern(x, self.payload(of, tag)[parts.len()]));
+                    }
+                }
+                Pat::Case(tag, parts)
+            },
+            default => Pat::Any,
+        };
+    }
+
+    fn payload(Ty of, int tag) -> Vec<Ty> {
+        return cases(of, self.body.enums).unwrap_or(Vec::new())[tag].payload;
+    }
+
+    fn matched(int of, Vec<Arm> arms, Ty ty, int start, int end) -> int {
+        let flat = self.flat(self.body.exprs[of].ty, arms, ty, start, end);
+        return self.add(ty, start, end, Kind::Match(of, flat));
+    }
+
+    /// The arms with one for each case, and a match on the payload in the
+    /// place of patterns in patterns:
+    /// `Ok(None) => a, Ok(Some(n)) => b, Err(e) => c` becomes
+    /// `Ok(t) => match t { None => a, Some(n) => b }, Err(e) => c`.
+    /// Where the inner match has values left, they go to the last arm.
+    fn flat(Ty of, Vec<Arm> arms, Ty ty, int start, int end) -> Vec<Arm> {
+        let deep = false;
+        let head: Vec<Arm> = [];
+        let rest: Option<Arm> = Option::None;
+        for a in arms {
+            deep = deep || !plain(a.pat);
+            if rest.is_none() {
+                if is_total(a.pat) {
+                    rest = Option::Some(a);
+                } else {
+                    head.push(a);
+                }
+            }
+        }
+        if !deep {
+            return arms;
+        }
+        let out: Vec<Arm> = [];
+        let done: Vec<int> = [];
+        for a in head {
+            let tag = tag_of(a.pat);
+            let seen = false;
+            for d in done {
+                seen = seen || d == tag;
+            }
+            if seen {
+                continue;
+            }
+            done.push(tag);
+            let own: Vec<Arm> = [];
+            for b in head {
+                if tag_of(b.pat) == tag {
+                    own.push(b);
+                }
+            }
+            if own.len() == 1 && plain(a.pat) {
+                out.push(a);
+                continue;
+            }
+            let part = self.payload(of, tag)[0];
+            let nest = self.temp("nest", part);
+            let inner: Vec<Arm> = [];
+            let pats: Vec<Pat> = [];
+            for b in own {
+                if let Pat::Case(_, parts) = b.pat {
+                    inner.push(new Arm(parts[0], b.body));
+                    pats.push(parts[0]);
+                }
+            }
+            if !self.covers(pats, part) {
+                if let Option::Some(r) = rest {
+                    let last = r.body;
+                    if let Pat::Bind(l) = r.pat {
+                        // It names the whole value.
+                        let word = self.add(part, start, end, Kind::Local(nest));
+                        let whole = self.add(of, start, end, Kind::Make(tag, [word]));
+                        let named = self.add(
+                            Ty::Unit,
+                            start,
+                            end,
+                            Kind::Let(l, Option::Some(whole)),
+                        );
+                        last = self.add(ty, start, end, Kind::Block([named], Option::Some(last)));
+                    }
+                    inner.push(new Arm(Pat::Any, last));
+                }
+            }
+            let x = self.add(part, start, end, Kind::Local(nest));
+            out.push(
+                new Arm(Pat::Case(tag, [Pat::Bind(nest)]), self.matched(x, inner, ty, start, end)),
+            );
+        }
+        if let Option::Some(r) = rest {
+            out.push(r);
+        }
+        return out;
+    }
+
+    /// Whether `pats` match every value of type `of`.
+    fn covers(Vec<Pat> pats, Ty of) -> bool {
+        for p in pats {
+            if is_total(p) {
+                return true;
+            }
+        }
+        let tag = 0;
+        for c in cases(of, self.body.enums).unwrap_or(Vec::new()) {
+            let own: Vec<Pat> = [];
+            let any = false;
+            for p in pats {
+                if let Pat::Case(t, parts) = p {
+                    if t == tag {
+                        any = true;
+                        if parts.len() > 0 {
+                            own.push(parts[0]);
+                        }
+                    }
+                }
+            }
+            if !any || own.len() > 0 && !self.covers(own, c.payload[0]) {
+                return false;
+            }
+            tag += 1;
+        }
+        return tag > 0;
     }
 
     fn unary(Expr e, UnaryOp op, Expr x, Ty ty) -> int {
@@ -200,6 +500,16 @@ impl Builder {
     fn binary(Expr e, BinaryOp op, Expr l, Expr r, Ty ty) -> int {
         let a = self.expr(l);
         let b = self.expr(r);
+        if op == BinaryOp::Coalesce {
+            // match l { Some(val) => val, None => r }
+            let val = self.temp("val", ty);
+            let hit = self.add(ty, e.start, e.end, Kind::Local(val));
+            let arms: Vec<Arm> = [
+                new Arm(Pat::Case(1, [Pat::Bind(val)]), hit),
+                new Arm(Pat::Case(0, []), b),
+            ];
+            return self.add(ty, e.start, e.end, Kind::Match(a, arms));
+        }
         let kind = match op {
             BinaryOp::And => Kind::And(a, b),
             BinaryOp::Or => Kind::Or(a, b),
@@ -293,6 +603,27 @@ impl Builder {
         let x = peel(target);
         return self.add(ty, x.start, x.end, Kind::Local(self.checked.local_of[x.id]));
     }
+}
+
+/// Whether it looks into no payload.
+fn plain(Pat p) -> bool {
+    return match p {
+        Pat::Case(_, parts) => {
+            let all = true;
+            for x in parts {
+                all = all && is_total(x);
+            }
+            all
+        },
+        default => true,
+    };
+}
+
+fn tag_of(Pat p) -> int {
+    return match p {
+        Pat::Case(tag, _) => tag,
+        default => -1,
+    };
 }
 
 /// The operator on operands of type `ty`.
