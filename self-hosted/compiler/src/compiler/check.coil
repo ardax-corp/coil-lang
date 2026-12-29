@@ -968,13 +968,6 @@ fn left_out(Item item, Class c) -> Option<string> {
     if !are_plain(c.type_params) {
         return Option::Some("a class with a bound on a type parameter");
     }
-    let view = match c.kind {
-        ClassKind::View => true,
-        default => false,
-    };
-    if view {
-        return Option::Some("a view class");
-    }
     if c.is_readonly {
         return Option::Some("a readonly class");
     }
@@ -983,11 +976,23 @@ fn left_out(Item item, Class c) -> Option<string> {
             FieldModifier::Instance => true,
             default => false,
         };
-        if !own || f.init.is_some() || f.borrow || f.attrs.len() > 0 {
+        if !own || f.init.is_some() || f.borrow && c.kind != ClassKind::View || f.attrs.len() > 0 {
             return Option::Some("a class with a static, const or default field");
         }
     }
     return Option::None;
+}
+
+/// The place in `mut place`.
+fn borrowed(Expr e) -> Option<Expr> {
+    return match e.kind {
+        ExprKind::Unary(op, x) => if op == UnaryOp::Mut {
+            Option::Some(x)
+        } else {
+            Option::None
+        },
+        default => Option::None,
+    };
 }
 
 /// `C` of `a::b::C`.
@@ -1977,7 +1982,8 @@ impl Checker {
                             refusal,
                             m.native,
                             false,
-                            c.kind == ClassKind::Shared,
+                            c.kind != ClassKind::Plain,
+                            c.kind == ClassKind::View,
                         ),
                     );
             }
@@ -2007,7 +2013,7 @@ impl Checker {
             if ty == Ty::Unit && self.classes[at].refusal.is_none() {
                 self.classes[at].refusal = Option::Some("a class with a field of another type");
             }
-            self.classes[at].fields.push(new Field(f.name.text, ty, f.public));
+            self.classes[at].fields.push(new Field(f.name.text, ty, f.public, f.borrow));
         }
         self.enter_params(Vec::new());
     }
@@ -5970,12 +5976,43 @@ impl Checker {
         for a in args {
             let want = self.put(def.fields[i].ty, own);
             self.settle();
-            let found = self.expr(a.value, want);
+            let found = self.filled(def, i, a.value, want);
             self.coerce(want, found, a.value, a.value.start, a.value.end, "constructor argument");
             i += 1;
         }
         self.new_rules(e, class, made);
         return made;
+    }
+
+    /// The value for field `i` of `def`: `mut place` for a borrow, and only there.
+    fn filled(ClassDef def, int i, Expr x, Ty want) -> Ty {
+        let f = def.fields[i];
+        let of = borrowed(x);
+        if f.borrow && of.is_none() {
+            self.report(
+                "E0150",
+                "field `" + f.name + "` of `" + short(def.name) +
+                "` is a borrow: it takes `mut place`",
+                x.start,
+                x.end,
+                Option::Some(
+                    "write `mut` before the place the view borrows, as in `new View(mut self, …)`",
+                ),
+            );
+        }
+        if !f.borrow && of.is_some() {
+            self.report(
+                "E0150",
+                "`mut` here borrows nothing: field `" + f.name + "` of `" + short(def.name) +
+                "` is not a `mut` field",
+                x.start,
+                x.end,
+                Option::Some(
+                    "drop the `mut` to store a copy, or make the class a `view class` with `mut` fields",
+                ),
+            );
+        }
+        return self.expr(of ?? x, want);
     }
 
     /// A local for the object that `e` makes, where the invariants of its class
@@ -6056,7 +6093,7 @@ impl Checker {
             given[at] = true;
             let want = self.put(def.fields[at].ty, own);
             self.settle();
-            let found = self.expr(a.value, want);
+            let found = self.filled(def, at, a.value, want);
             self.coerce(want, found, a.value, a.value.start, a.value.end, "constructor argument");
         }
         i = 0;

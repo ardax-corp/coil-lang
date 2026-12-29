@@ -304,12 +304,18 @@ class ClassDef {
     /// Whether its objects are places, not values: a `shared class`. A second
     /// name of one is the same object, and nothing copies it.
     pub shared: bool,
+    /// Whether it is a `view class`: `shared` too, as a second name of one is
+    /// the same borrow.
+    pub view: bool,
 }
 
 class Field {
     pub name: string,
     pub ty: Ty,
     pub public: bool,
+    /// Whether it is a borrow of what the view was made with: the object is
+    /// written in place, whoever else has it.
+    pub borrow: bool,
 }
 
 /// Where the words of each field stand that are behind its first one: past all
@@ -465,6 +471,22 @@ fn is_compound(Ty t) -> bool {
 fn is_shared(Ty t, Vec<ClassDef> classes) -> bool {
     return match t {
         Ty::Class(i, _, _) => classes[i].shared,
+        default => false,
+    };
+}
+
+/// Whether it is an object of a `view class`.
+fn is_view(Ty t, Vec<ClassDef> classes) -> bool {
+    return match t {
+        Ty::Class(i, _, _) => classes[i].view,
+        default => false,
+    };
+}
+
+/// Whether field `i` of the class `t` is a borrow.
+fn is_borrow(Ty t, int i, Vec<ClassDef> classes) -> bool {
+    return match t {
+        Ty::Class(c, _, _) => classes[c].fields[i].borrow,
         default => false,
     };
 }

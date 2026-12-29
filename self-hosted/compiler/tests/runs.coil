@@ -2328,3 +2328,59 @@ fn parts(int n) -> string {
     assert!(text(source, "values", [2]) == "11511" + "401" + "31102");
     assert!(text(source, "parts", [4]) == "38723");
 }
+
+test("views") {
+    let source = "
+class In { pub n: int, pub v: Vec<int>, }
+class Counter { pub n: int, pub i: In, pub all: Vec<In>, }
+view class V { pub mut c: In, pub by: int, }
+view class Slot<T> { mut xs: Vec<T>, i: int, }
+trait Slots<V> { type Item; fn slot(V xs, int i) -> Slot<Item> {} }
+impl Slots for Vec<T> { type Item = T; pub fn slot(Vec<T> xs, int i) -> Slot<T> { return new Slot(mut xs, i); } }
+impl Slot<T> { pub fn set(T v) -> Slot<T> { self.xs[self.i] = v; return self; } pub fn get() -> T { return self.xs[self.i]; }
+    pub fn and_modify(T -> T f) -> Slot<T> { self.xs[self.i] = f(self.xs[self.i]); return self; } }
+impl V { pub fn up() -> V { self.c.n += self.by; self.c.v.push(self.by); return self; } pub fn sum() -> int { let t = 0; for x in self.c.v { t += x; } return t; } }
+fn walk(Counter c) -> int { let x = c; let t = 0; for a in x.all { t += a.n; } return t + x.i.n; }
+fn over(int n) -> string {
+    let k = new Counter(n, new In(n, [1]), [new In(1, []), new In(2, [])]);
+    let w = new V(mut k.i, 3);
+    let t = walk(k);
+    k.n = 4;
+    let u = walk(k);
+    k.i.n += 100;
+    k.i.v.push(50);
+    let _ = w.up();
+    let keep = k.all[1];
+    let v = new V(mut k.all[0], 9);
+    k.all[1].n = 77;
+    let _ = v.up().up();
+    return t.show() + \" \" + u.show() + \" \" + k.i.n.show() + k.i.v.show() + w.sum().show() + \" \" + keep.n.show() + k.all[1].n.show() + k.all[0].n.show();
+}
+fn slots(int n) -> string {
+    let a: Vec<In> = [new In(n, [1, 2]), new In(3, [])];
+    let b = a;
+    let _ = a.slot(1).set(new In(4, [4])).and_modify(fn (In x) => new In(x.n + 1, x.v));
+    let o = b[0];
+    a[0].n = 9;
+    let s: Vec<string> = [\"a\", \"b\"];
+    for i in 0..4 { let e = s.slot(i % 2); let _ = e.and_modify(fn (string x) use (i) => x + i.show()).get(); }
+    return a[1].n.show() + b[1].n.show() + a[0].n.show() + o.n.show() + s[0] + s[1] + a.slot(0).get().v.show();
+}
+class Tally { pub c: Slots1, pub keep: Vec<int>, }
+class Slots1 { pub v: Vec<int>, }
+view class At { mut v: Vec<int>, pub at: int, }
+impl At { pub fn go() -> At { self.v.push(self.at); self.at += 1; return self; } }
+impl Tally { pub fn push(int x) -> At { return new At(mut self.c.v, x); } }
+fn chain(int n) -> string {
+    let t = new Tally(new Slots1([n]), []);
+    t.keep = t.c.v;
+    let b = t.push(4).go().go();
+    let _ = b.go();
+    let named = new At(at: b.at, v: mut t.keep);
+    let _ = named.go();
+    return t.c.v.show() + t.keep.show() + named.at.show();
+}";
+    assert!(text(source, "over", [1]) == "4 4 104[1, 50, 3]54 27719");
+    assert!(text(source, "slots", [2]) == "5392a02b13[1, 2]");
+    assert!(text(source, "chain", [2]) == "[2, 4, 5, 6][2, 7]8");
+}

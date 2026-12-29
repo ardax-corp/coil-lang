@@ -95,7 +95,10 @@ words of tuples.
 The invariants of a class are checked where its public methods return.
 An object of a `shared class` is one place under all its names: nothing copies it, and
 `compiler::cycles` tells the runtime which of them can own themselves.
-`view` and `readonly` classes, and those with attributes other than
+A view (`view class`) is an object that holds what it borrows. Making one makes the object
+there the only one of its value, and writes through the view are to that object;
+`compiler::views` finds the views that outlive it and the other names it gets meanwhile.
+`readonly` classes, and those with attributes other than
 `derive` and the hints, with a `drop`, a constant, a static or a default value of a
 field are left out, with the functions that name them.
 

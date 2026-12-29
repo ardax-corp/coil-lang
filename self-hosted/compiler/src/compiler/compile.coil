@@ -22,6 +22,8 @@ use compiler::lower::word_kinds;
 use compiler::writes::Effect;
 use compiler::writes::effects;
 use compiler::writes::into_tuples;
+use compiler::views::has_views;
+use compiler::views::view_mistakes;
 use compiler::writes::unwritable;
 use compiler::print::body_text;
 use mir::func::Func;
@@ -239,7 +241,18 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
     i = 0;
     for b in bodies {
         if let Option::Some(body) = b {
-            for d in into_tuples(body, bodies, known) {
+            let mistakes = into_tuples(body, bodies, known);
+            // A generic function that knows of no view has none of its own.
+            let knows = match trees[made.from[i]] {
+                Option::Some(tree) => has_views(tree),
+                Option::None => false,
+            };
+            if knows {
+                for d in view_mistakes(body, known) {
+                    mistakes.push(d);
+                }
+            }
+            for d in mistakes {
                 let m = checked.functions[made.from[i]].module;
                 // Each function made of a generic one has its mistakes.
                 if !is_told(found[m].diagnostics, d) {

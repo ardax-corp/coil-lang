@@ -1,0 +1,720 @@
+// What a `view class` holds is a borrow of a place: a write through the view is
+// one to the object there. So a view may not outlive that place (E0151), and
+// while it is used the object there gets no second name and no other object
+// takes its place (E0149).
+use collections::map::HashMap;
+use compiler::check::short;
+use compiler::hir::Body;
+use compiler::hir::Kind;
+use compiler::hir::Node;
+use compiler::hir::VecFn;
+use compiler::hir::below;
+use compiler::hir::vec_writes;
+use compiler::types::Ty;
+use compiler::types::cases;
+use compiler::types::has_changing;
+use compiler::types::is_borrow;
+use compiler::types::is_view;
+use compiler::types::ty_text;
+use compiler::writes::Effect;
+use compiler::writes::has;
+use syntax::diagnostic::Diagnostic;
+use text::{Joined, Searchable};
+
+const HELD: string = "a view is the borrow it holds: keep it in a local, pass it to a call, or return it from a method of the object it borrows";
+
+const RETURNED: string = "only a method of the borrowed object returns a view: build it over `mut self`, or return `self` from the view's own method";
+
+/// A place that is borrowed while the nodes from `start` to `end` run.
+class Borrow {
+    pub name: string,
+    pub root: int,
+    /// The fields to it, -1 for an element.
+    pub path: Vec<int>,
+    pub text: string,
+    pub start: int,
+    pub end: int,
+}
+
+class Finder {
+    pub body: Body,
+    pub known: Vec<Effect>,
+    pub out: Vec<Diagnostic>,
+    pub borrows: Vec<Borrow>,
+    /// The first node of what each node is made of. Its own comes last.
+    pub first: Vec<int>,
+}
+
+/// The mistakes with views in `body`.
+fn view_mistakes(Body body, Vec<Effect> known) -> Vec<Diagnostic> {
+    if !has_views(body) {
+        return Vec::new();
+    }
+    let f = finder(body, known);
+    f.escapes();
+    f.second_names();
+    return f.out;
+}
+
+/// The nodes that name what a view in use borrows, or what that is in, where it is
+/// written to by its own name. It has one name but for the view, so nothing is to
+/// be copied there.
+fn borrowed_places(Body body, Vec<Effect> known) -> HashMap<int, bool> {
+    let out: HashMap<int, bool> = HashMap::new();
+    if !has_views(body) {
+        return out;
+    }
+    let f = finder(body, known);
+    if f.borrows.len() == 0 {
+        return out;
+    }
+    let at = 0;
+    for node in body.exprs {
+        for place in f.written(node) {
+            for b in f.borrows {
+                if at > b.start && at <= b.end {
+                    f.mark(place, b, out);
+                }
+            }
+        }
+        at += 1;
+    }
+    return out;
+}
+
+fn has_views(Body body) -> bool {
+    for l in body.locals {
+        if is_view(l.ty, body.classes) {
+            return true;
+        }
+    }
+    for n in body.exprs {
+        if is_view(n.ty, body.classes) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn finder(Body body, Vec<Effect> known) -> Finder {
+    let first: Vec<int> = [];
+    for n in body.exprs {
+        let least = first.len();
+        for x in below(n.kind) {
+            if x < first.len() && first[x] < least {
+                least = first[x];
+            }
+        }
+        first.push(least);
+    }
+    let f = new Finder(body, known, [], [], first);
+    f.find();
+    return f;
+}
+
+impl Finder {
+    fn error(string code, int at, string message, string help) {
+        let n = self.body.exprs[at];
+        let d = Diagnostic::error(code, message, n.start, n.end);
+        d.help = Option::Some(help);
+        self.out.push(d);
+    }
+
+    /// The name of the view class of node `at`; none for another value.
+    fn view(int at) -> Option<string> {
+        let ty = self.body.exprs[at].ty;
+        return if is_view(ty, self.body.classes) {
+            Option::Some(short(ty_text(ty).split("<")[0]))
+        } else {
+            Option::None
+        };
+    }
+
+    // ---------------------------------------------------------------- escapes
+
+    pub fn escapes() {
+        for node in self.body.exprs {
+            match node.kind {
+                Kind::Lambda(_, _, held) => {
+                    for x in held {
+                        if let Option::Some(name) = self.view(x) {
+                            self
+                                .out
+                                .push(
+                                    helped(
+                                        Diagnostic::error(
+                                            "E0151",
+                                            "this closure captures the view `" +
+                                            (self.text(x) ?? "") + "` (a `" + name +
+                                            "`), which may outlive what it borrows",
+                                            node.start,
+                                            node.end,
+                                        ),
+                                        "pass the view to the closure as an argument, or call it before the closure",
+                                    ),
+                                );
+                        }
+                    }
+                },
+                default => {},
+            }
+        }
+        let at = 0;
+        while at < self.body.exprs.len() {
+            let node = self.body.exprs[at];
+            if !is_view(node.ty, self.body.classes) {
+                if let Option::Some(name) = self.inside(node.ty, 0) {
+                    self.error(
+                        "E0151",
+                        at,
+                        "a `" + name + "` view cannot be held inside a `" + ty_text(node.ty) + "`",
+                        HELD,
+                    );
+                }
+            }
+            match node.kind {
+                Kind::Assign(place, value, _) => {
+                    let whole = match self.body.exprs[place].kind {
+                        Kind::Local(_) => true,
+                        default => false,
+                    };
+                    if !whole {
+                        self.stored(at, value, "a `%s` view is stored here");
+                    }
+                },
+                Kind::New(args, _) => {
+                    for a in args {
+                        self.stored(a, a, "a `%s` view is stored in a new value");
+                    }
+                },
+                Kind::Make(_, args) => {
+                    for a in args {
+                        self.stored(a, a, "a `%s` view is stored in a new value");
+                    }
+                },
+                Kind::Vec(g, args) => {
+                    if g == VecFn::Push || g == VecFn::Insert {
+                        self.stored(at, args[args.len() - 1], "a `%s` view is stored here");
+                    }
+                },
+                Kind::Return(value) => {
+                    if let Option::Some(x) = value {
+                        self.returned(at, x);
+                    }
+                },
+                Kind::Call(g, _, args) => {
+                    let i = 0;
+                    let gives = self.view(at).is_some();
+                    for a in args {
+                        if has(self.known[g].keeps, i) && !(i == 0 && gives) {
+                            if let Option::Some(name) = self.view(a) {
+                                self.error(
+                                    "E0151",
+                                    a,
+                                    "this call keeps the `" + name +
+                                    "` view past the call, where it would outlive what it borrows",
+                                    "a view is the borrow it holds: pass it only to calls that use it and let it go",
+                                );
+                            }
+                        }
+                        i += 1;
+                    }
+                },
+                default => {},
+            }
+            at += 1;
+        }
+        if let Kind::Block(_, tail) = self.body.exprs[self.body.root].kind {
+            if let Option::Some(x) = tail {
+                if is_view(self.body.returns, self.body.classes) {
+                    self.returned(x, x);
+                }
+            }
+        }
+    }
+
+    fn stored(int at, int value, string what) {
+        if let Option::Some(name) = self.view(value) {
+            self.error(
+                "E0151",
+                at,
+                what.split("%s").join(name) + ", where it would outlive what it borrows",
+                HELD,
+            );
+        }
+    }
+
+    fn returned(int at, int value) {
+        if let Option::Some(name) = self.view(value) {
+            if !self.returnable(value) {
+                self.error(
+                    "E0151",
+                    at,
+                    "a `" + name + "` view is returned past the place it borrows",
+                    RETURNED,
+                );
+            }
+        }
+    }
+
+    /// The name of a view that a value of type `t` holds.
+    fn inside(Ty t, int depth) -> Option<string> {
+        if depth > 8 {
+            return Option::None;
+        }
+        let parts: Vec<Ty> = [];
+        match t {
+            Ty::Vec(e) => parts.push(e),
+            Ty::Array(e, _) => parts.push(e),
+            Ty::Tuple(items) => {
+                parts = items;
+            },
+            Ty::Enum(_, _, _) => {
+                for c in cases(t, self.body.enums).unwrap_or(Vec::new()) {
+                    for p in c.payload {
+                        parts.push(p);
+                    }
+                }
+            },
+            default => {},
+        }
+        for p in parts {
+            if is_view(p, self.body.classes) {
+                return Option::Some(short(ty_text(p).split("<")[0]));
+            }
+            let more = self.inside(p, depth + 1);
+            if more.is_some() {
+                return more;
+            }
+        }
+        return Option::None;
+    }
+
+    /// Whether `at` is the object the method was called on, or a part of it.
+    fn of_self(int at) -> bool {
+        return match self.body.exprs[at].kind {
+            Kind::Local(l) => l == 0 && self.body.params > 0,
+            Kind::Field(x, _) => self.of_self(x),
+            Kind::Index(x, _) => self.of_self(x),
+            default => false,
+        };
+    }
+
+    /// Whether a method may return the view `at`: it borrows from what the method
+    /// was called on.
+    fn returnable(int at) -> bool {
+        if !self.body.method {
+            return false;
+        }
+        return match self.body.exprs[at].kind {
+            Kind::New(_, _) => {
+                let good = true;
+                for x in self.lent(at) {
+                    good = good && self.of_self(x);
+                }
+                good
+            },
+            Kind::Local(l) => if l == 0 {
+                true
+            } else {
+                let from: Vec<int> = [];
+                for n in self.body.exprs {
+                    match n.kind {
+                        Kind::Let(to, init) => {
+                            if let Option::Some(x) = init {
+                                if to == l {
+                                    from.push(x);
+                                }
+                            }
+                        },
+                        Kind::Assign(place, x, _) => {
+                            if self.body.exprs[place].kind == Kind::Local(l) {
+                                from.push(x);
+                            }
+                        },
+                        default => {},
+                    }
+                }
+                l >= self.body.params && from.len() == 1 && self.returnable(from[0])
+            },
+            Kind::Call(_, _, args) => args.len() > 0 && self.of_self(args[0]),
+            Kind::Block(_, tail) => match tail {
+                Option::Some(x) => self.returnable(x),
+                Option::None => false,
+            },
+            Kind::If(_, then, other) => match other {
+                Option::Some(x) => self.returnable(then) && self.returnable(x),
+                Option::None => false,
+            },
+            default => false,
+        };
+    }
+
+    /// The places that the view made at `at` borrows.
+    fn lent(int at) -> Vec<int> {
+        let out: Vec<int> = [];
+        let node = self.body.exprs[at];
+        if let Kind::New(args, slots) = node.kind {
+            let i = 0;
+            for a in args {
+                if is_borrow(node.ty, slots[i], self.body.classes) {
+                    out.push(a);
+                }
+                i += 1;
+            }
+        }
+        return out;
+    }
+
+    // ---------------------------------------------------------------- borrows
+
+    /// Finds what the views in locals borrow, and what those of the method's own
+    /// view do.
+    pub fn find() {
+        let at = 0;
+        for node in self.body.exprs {
+            if let Kind::Let(l, init) = node.kind {
+                if is_view(self.body.locals[l].ty, self.body.classes) {
+                    if let Option::Some(x) = init {
+                        let end = self.last_use(l, at);
+                        for place in self.sources(x) {
+                            self.add(self.body.locals[l].name, place, at, end);
+                        }
+                    }
+                }
+            }
+            at += 1;
+        }
+        if self.body.method && self.body.params > 0 {
+            if let Ty::Class(c, _, _) = self.body.locals[0].ty {
+                let i = 0;
+                for f in self.body.classes[c].fields {
+                    if f.borrow {
+                        self
+                            .borrows
+                            .push(
+                                new Borrow(
+                                    "self",
+                                    0,
+                                    [i],
+                                    "self." + f.name,
+                                    -1,
+                                    self.body.exprs.len(),
+                                ),
+                            );
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    /// What the view `at` borrows: what it is made over, or what the first of a
+    /// chain of calls is called on.
+    fn sources(int at) -> Vec<int> {
+        return match self.body.exprs[at].kind {
+            Kind::New(_, _) => self.lent(at),
+            Kind::Call(_, _, args) => if args.len() == 0 {
+                Vec::new()
+            } else if self.view(args[0]).is_some() && self.made(args[0]) {
+                self.sources(args[0])
+            } else {
+                [args[0]]
+            },
+            default => Vec::new(),
+        };
+    }
+
+    fn made(int at) -> bool {
+        return match self.body.exprs[at].kind {
+            Kind::New(_, _) => true,
+            Kind::Call(_, _, _) => true,
+            default => false,
+        };
+    }
+
+    fn add(string name, int place, int start, int end) {
+        let path: Vec<int> = [];
+        let root = self.path(place, path);
+        if root >= 0 {
+            if let Option::Some(text) = self.text(place) {
+                self.borrows.push(new Borrow(name, root, path, text, start, end));
+            }
+        }
+    }
+
+    /// The last node that runs before local `l`, set at `from`, is used for the
+    /// last time. In a loop that is any of it.
+    fn last_use(int l, int from) -> int {
+        let end = from;
+        let loops: Vec<int> = [];
+        let at = 0;
+        for node in self.body.exprs {
+            match node.kind {
+                Kind::Local(x) => {
+                    if x == l && at > end {
+                        end = at;
+                    }
+                },
+                Kind::Loop(_) => loops.push(at),
+                Kind::ForIn(_, _, _) => loops.push(at),
+                default => {},
+            }
+            at += 1;
+        }
+        // An inner loop comes before the one it is in.
+        for x in loops {
+            if self.first[x] <= end && end < x && !(self.first[x] <= from && from < x) {
+                end = x;
+            }
+        }
+        return end;
+    }
+
+    /// The local that the place `at` is in, or -1; `out` gets the way to it.
+    fn path(int at, Vec<int> out) -> int {
+        return match self.body.exprs[at].kind {
+            Kind::Local(l) => l,
+            Kind::Field(x, i) => {
+                let root = self.path(x, out);
+                out.push(i);
+                root
+            },
+            Kind::Index(x, _) => {
+                let root = self.path(x, out);
+                out.push(-1);
+                root
+            },
+            default => -1,
+        };
+    }
+
+    fn text(int at) -> Option<string> {
+        return match self.body.exprs[at].kind {
+            Kind::Local(l) => {
+                let name = self.body.locals[l].name;
+                if name.len() == 0 || name.starts_with("$") {
+                    Option::None
+                } else {
+                    Option::Some(name)
+                }
+            },
+            Kind::Field(x, i) => {
+                let field = match self.body.exprs[x].ty {
+                    Ty::Class(c, _, _) => self.body.classes[c].fields[i].name,
+                    default => "",
+                };
+                match self.text(x) {
+                    Option::Some(t) => Option::Some(t + "." + field),
+                    Option::None => Option::None,
+                }
+            },
+            Kind::Index(x, _) => match self.text(x) {
+                Option::Some(t) => Option::Some(t + "[…]"),
+                Option::None => Option::None,
+            },
+            default => Option::None,
+        };
+    }
+
+    /// Whether the place `at` is what `b` borrows or what that is in.
+    fn covers(int at, Borrow b) -> bool {
+        let path: Vec<int> = [];
+        return self.path(at, path) == b.root && starts(b.path, path);
+    }
+
+    /// The places that `node` itself writes to.
+    pub fn written(Node node) -> Vec<int> {
+        let out: Vec<int> = [];
+        match node.kind {
+            Kind::Assign(place, _, _) => {
+                // The object that has the part.
+                match self.body.exprs[place].kind {
+                    Kind::Field(x, _) => out.push(x),
+                    Kind::Index(x, _) => out.push(x),
+                    default => {},
+                }
+            },
+            Kind::Vec(g, args) => {
+                if vec_writes(g) {
+                    out.push(args[0]);
+                }
+            },
+            Kind::Call(g, _, args) => {
+                let i = 0;
+                for a in args {
+                    if has(self.known[g].writes, i) {
+                        out.push(a);
+                    }
+                    i += 1;
+                }
+            },
+            Kind::New(args, slots) => {
+                let i = 0;
+                for a in args {
+                    if is_borrow(node.ty, slots[i], self.body.classes) {
+                        out.push(a);
+                    }
+                    i += 1;
+                }
+            },
+            default => {},
+        }
+        return out;
+    }
+
+    /// Marks the objects on the way to `at` that `b` borrows or that hold it.
+    pub fn mark(int at, Borrow b, HashMap<int, bool> out) {
+        // Which element is borrowed is not known, and another one may be shared.
+        let element = match self.body.exprs[at].kind {
+            Kind::Index(_, _) => true,
+            default => false,
+        };
+        if !element && self.covers(at, b) {
+            out.insert(at, true);
+        }
+        match self.body.exprs[at].kind {
+            Kind::Field(x, _) => self.mark(x, b, out),
+            Kind::Index(x, _) => self.mark(x, b, out),
+            default => {},
+        }
+    }
+
+    /// The places whose object gets a second name, and the node that gives it.
+    fn named() -> Vec<(int, int)> {
+        let out: Vec<(int, int)> = [];
+        let at = 0;
+        for node in self.body.exprs {
+            let all: Vec<int> = [];
+            match node.kind {
+                Kind::Let(_, init) => {
+                    if let Option::Some(x) = init {
+                        all.push(x);
+                    }
+                },
+                Kind::Assign(_, x, _) => all.push(x),
+                Kind::New(args, slots) => {
+                    let i = 0;
+                    for a in args {
+                        if !is_borrow(node.ty, slots[i], self.body.classes) {
+                            all.push(a);
+                        }
+                        i += 1;
+                    }
+                },
+                Kind::Array(args) => {
+                    all = args;
+                },
+                Kind::Make(_, args) => {
+                    all = args;
+                },
+                Kind::Vec(g, args) => {
+                    if g == VecFn::Push || g == VecFn::Insert {
+                        all.push(args[args.len() - 1]);
+                    }
+                },
+                Kind::Return(value) => {
+                    if let Option::Some(x) = value {
+                        all.push(x);
+                    }
+                },
+                Kind::Call(g, _, args) => {
+                    let i = 0;
+                    for a in args {
+                        if has(self.known[g].keeps, i) {
+                            all.push(a);
+                        }
+                        i += 1;
+                    }
+                },
+                default => {},
+            }
+            for x in all {
+                if has_changing(self.body.exprs[x].ty, self.body.classes, self.body.enums) {
+                    out.push((x, at));
+                }
+            }
+            at += 1;
+        }
+        return out;
+    }
+
+    pub fn second_names() {
+        if self.borrows.len() == 0 {
+            return;
+        }
+        let names = self.named();
+        for b in self.borrows {
+            let name = "`" + b.name + "`";
+            let last = "use " + name + " for the last time before this";
+            for pair in names {
+                let (x, at) = pair;
+                if at > b.start && at <= b.end && self.covers(x, b) {
+                    self.error(
+                        "E0149",
+                        x,
+                        "`" + (self.text(x) ?? b.text) + "` gets a second name while " + name +
+                        " borrows `" + b.text + "`: writes through " + name +
+                        " would show through both",
+                        last + ", or hold the shared state in a `Ref<T>`",
+                    );
+                }
+            }
+            let at = 0;
+            while at < self.body.exprs.len() {
+                if at > b.start && at <= b.end {
+                    match self.body.exprs[at].kind {
+                        Kind::Lambda(_, _, held) => {
+                            for x in held {
+                                if self.covers(x, b) {
+                                    let of = self.text(x) ?? "";
+                                    self.error(
+                                        "E0149",
+                                        at,
+                                        "this closure captures `" + of + "` while " + name +
+                                        " borrows `" + b.text + "`: writes through " + name +
+                                        " would show in the closure's copy",
+                                        "use " + name + " for the last time before this closure, or capture with `use (mut " +
+                                        of + ")`",
+                                    );
+                                }
+                            }
+                        },
+                        Kind::Assign(place, _, _) => {
+                            if self.covers(place, b) {
+                                self.error(
+                                    "E0149",
+                                    at,
+                                    "`" + (self.text(place) ?? b.text) + "` is replaced while " +
+                                    name + " borrows `" + b.text + "`: writes through " + name +
+                                    " would go to the old object",
+                                    last + ", or borrow again after it",
+                                );
+                            }
+                        },
+                        default => {},
+                    }
+                }
+                at += 1;
+            }
+        }
+    }
+}
+
+fn helped(Diagnostic d, string help) -> Diagnostic {
+    d.help = Option::Some(help);
+    return d;
+}
+
+/// Whether `path` begins with `with`.
+fn starts(Vec<int> path, Vec<int> with) -> bool {
+    if with.len() > path.len() {
+        return false;
+    }
+    for i in 0..with.len() {
+        if path[i] != with[i] {
+            return false;
+        }
+    }
+    return true;
+}

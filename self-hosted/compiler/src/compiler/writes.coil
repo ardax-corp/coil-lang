@@ -21,7 +21,9 @@ use compiler::types::EnumDef;
 use compiler::types::leaves;
 use compiler::types::can_change;
 use compiler::types::has_changing;
+use compiler::types::is_borrow;
 use compiler::types::is_shared;
+use compiler::types::is_view;
 use syntax::diagnostic::Diagnostic;
 use text::Joined;
 
@@ -68,7 +70,8 @@ fn effects(Vec<Option<Body>> bodies, Vec<string> natives) -> Vec<Effect> {
                     .push(
                         if i < body.params &&
                            i < MOST &&
-                           has_changing(l.ty, body.classes, body.enums) {
+                           (has_changing(l.ty, body.classes, body.enums) ||
+                            is_view(l.ty, body.classes)) {
                             1 << i
                         } else {
                             0
@@ -124,9 +127,16 @@ impl Effects {
                         keeps = keeps | self.of(f, body, value);
                     }
                 },
-                Kind::New(args, _) => {
+                Kind::New(args, at) => {
+                    let i = 0;
                     for a in args {
-                        keeps = keeps | self.of(f, body, a);
+                        if is_borrow(node.ty, at[i], body.classes) {
+                            replaces = replaces || root(body, a) < -1;
+                            writes = writes | bit(body, root(body, a));
+                        } else {
+                            keeps = keeps | self.of(f, body, a);
+                        }
+                        i += 1;
                     }
                 },
                 Kind::Array(args) => {
@@ -483,6 +493,18 @@ fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
                     to.push(root(body, args[0]));
                 }
             },
+            Kind::New(args, at) => {
+                let i = 0;
+                for a in args {
+                    if is_borrow(node.ty, at[i], body.classes) {
+                        if root(body, a) == -1 {
+                            return Option::Some("a borrow of what is no place");
+                        }
+                        to.push(root(body, a));
+                    }
+                    i += 1;
+                }
+            },
             default => {},
         }
         let called: Option<(Effect, Vec<int>)> = match node.kind {
@@ -529,6 +551,17 @@ fn writes_to(Body body, Vec<Effect> all, int from, int to, int l) -> bool {
         let hit = match body.exprs[at].kind {
             Kind::Assign(place, _, _) => root(body, place) == l,
             Kind::Vec(g, args) => vec_writes(g) && root(body, args[0]) == l,
+            Kind::New(args, slots) => {
+                let i = 0;
+                let any = false;
+                for a in args {
+                    any = any ||
+                          is_borrow(body.exprs[at].ty, slots[i], body.classes) &&
+                          root(body, a) == l;
+                    i += 1;
+                }
+                any
+            },
             Kind::CallValue(_, args) => {
                 let any = false;
                 for a in args {

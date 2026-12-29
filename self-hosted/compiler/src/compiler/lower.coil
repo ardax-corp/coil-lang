@@ -34,6 +34,7 @@ use compiler::types::has_changing;
 use compiler::types::is_vec;
 use compiler::types::is_object;
 use compiler::types::is_number;
+use compiler::views::borrowed_places;
 use compiler::writes::Effect;
 use compiler::writes::by_value;
 use compiler::writes::has;
@@ -42,6 +43,7 @@ use compiler::writes::writes_to;
 use compiler::types::Ty as Type;
 use compiler::types::can_change;
 use compiler::types::is_compound;
+use compiler::types::is_borrow;
 use compiler::types::is_shared;
 use compiler::types::cases;
 use compiler::types::Niche;
@@ -71,6 +73,7 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
         HashMap::new(),
         HashMap::new(),
         HashMap::new(),
+        borrowed_places(body, known.effects),
         -1,
     );
     let i = 0;
@@ -496,6 +499,9 @@ class Lower {
     pub held: HashMap<int, bool>,
     /// The words given to a call that may let go of what they were loaded from.
     pub risky: HashMap<int, bool>,
+    /// The nodes of places that a view in use borrows, or holders of those: they
+    /// have no other owner that a write could be seen by.
+    pub lent: HashMap<int, bool>,
     /// Where the function starts over instead of returning what a call of itself
     /// gives, or -1.
     pub top: int,
@@ -1187,7 +1193,7 @@ impl Lower {
                 let v = self.ssa.read(l, Ty::HeapRef);
                 let ty = self.body.locals[l].ty;
                 self.mixed(ty, v, v);
-                if !self.in_place(l) {
+                if !self.in_place(l) && !self.lent.contains(at) {
                     v = self.copy(v, ty);
                     self.ssa.write(l, v);
                 }
@@ -1224,7 +1230,9 @@ impl Lower {
                 path.pop();
                 let of = self.place(x, path);
                 let from = self.ssa.func.types.len();
-                self.ssa.emit(Ty::HeapRef, Op::CowIndex { array: of, index: i });
+                if !self.lent.contains(at) {
+                    self.ssa.emit(Ty::HeapRef, Op::CowIndex { array: of, index: i });
+                }
                 let v = self
                     .ssa
                     .emit(Ty::HeapRef, Op::Index { array: of, index: i, unchecked: false });
@@ -1234,9 +1242,15 @@ impl Lower {
             },
             Kind::Field(x, i) => {
                 let of = self.place(x, path);
-                self
-                    .ssa
-                    .emit(Ty::HeapRef, Op::Cow { src: of, unique: true, field: Option::Some(i) });
+                if !is_borrow(self.body.exprs[x].ty, i, self.body.classes) &&
+                   !self.lent.contains(at) {
+                    self
+                        .ssa
+                        .emit(
+                            Ty::HeapRef,
+                            Op::Cow { src: of, unique: true, field: Option::Some(i) },
+                        );
+                }
                 let v = self.ssa.emit(Ty::HeapRef, Op::ProductLoad { object: of, slot: i });
                 self.mixed(self.body.exprs[at].ty, v, v);
                 v
@@ -1330,12 +1344,23 @@ impl Lower {
         let def = self.class_of(ty);
         let rest = tails(def, self.body.enums);
         let words: Vec<Val> = [];
+        // What the object borrows is made ready last, as for a call that writes
+        // to it.
+        let paths: Vec<Vec<int>> = [];
         for a in args {
-            let v = self.part(a);
+            let path: Vec<int> = [];
+            let v = if !def.fields[at[words.len()]].borrow {
+                self.part(a)
+            } else if self.indices(a, path) {
+                Val::Unit
+            } else {
+                Val::Never
+            };
             if v == Val::Never {
                 return v;
             }
             words.push(v);
+            paths.push(path);
         }
         let which = match ty {
             Type::Class(i, _, _) => i,
@@ -1362,10 +1387,35 @@ impl Lower {
         self.mixed(ty, out, out);
         i = 0;
         for v in words {
-            self.put(out, at[i], rest[at[i]], v, def.fields[at[i]].ty);
+            if def.fields[at[i]].borrow {
+                self.lend(out, at[i], args[i], paths[i]);
+            } else {
+                self.put(out, at[i], rest[at[i]], v, def.fields[at[i]].ty);
+            }
             i += 1;
         }
         return Val::Word(out);
+    }
+
+    /// Puts the object at the place `of` into field `i` of a view. It gets an owner
+    /// more, but no mark: a write through either name is to the one object.
+    fn lend(int out, int i, int of, Vec<int> path) {
+        let v = self.place(of, path);
+        let local = match self.body.exprs[of].kind {
+            Kind::Local(_) => true,
+            default => false,
+        };
+        if !local {
+            self.held.insert(v, true);
+        }
+        self.ssa.emit(Ty::Bool, Op::RcInc { src: v, guard: Option::None });
+        // The view's own name for it, whose count this is.
+        let bits = self.ssa.emit(Ty::I64, Op::Cast { kind: CastKind::Word, to: Ty::I64, src: v });
+        let word = self
+            .ssa
+            .emit(Ty::HeapRef, Op::Cast { kind: CastKind::Word, to: Ty::HeapRef, src: bits });
+        self.held.insert(word, true);
+        self.put_word(out, i, word, false);
     }
 
     // ------------------------------------------------------------------- Vecs
