@@ -1,0 +1,125 @@
+// `pop()` takes the last element off in place for each way a `Vec` stores its
+// elements, and every view of the storage follows.
+use tests::assert;
+use string::format;
+
+shared class Log {
+    pub names: Vec<string>,
+}
+
+class Noisy {
+    pub name: string,
+    pub log: Log,
+}
+
+impl Noisy {
+    fn drop() {
+        self.log.names.push(self.name);
+    }
+}
+
+#[inline(never)]
+fn words(int n) -> Vec<string> {
+    let xs: Vec<string> = Vec::new();
+    for i in 0..n {
+        xs.push(format("w%i", i));
+    }
+    return xs;
+}
+
+test("ints: pop, push and len in one loop") {
+    let xs: Vec<int> = Vec::new();
+    let sum = 0;
+    for i in 0..100 {
+        xs.push(i);
+        xs.push(i * 2);
+        sum += xs.pop().unwrap_or(-1);
+        sum += xs.len();
+    }
+    assert!(sum == 9900 + 5050);
+    assert!(xs.len() == 100 && xs[99] == 99);
+    while xs.len() > 0 {
+        let last = xs.len() - 1;
+        assert!(xs.pop().unwrap_or(-1) == last);
+    }
+    assert!(xs.pop().is_none());
+    xs.push(7);
+    assert!(xs[0] == 7 && xs.len() == 1);
+}
+
+test("strings: each popped string is the caller's, and the rest stay") {
+    let xs = words(50);
+    let got = "";
+    while xs.len() > 45 {
+        got = got + xs.pop().unwrap_or("?") + ",";
+    }
+    assert!(got == "w49,w48,w47,w46,w45,");
+    assert!(xs.len() == 45 && xs[44] == "w44");
+    let _ = xs.pop();
+    let _ = xs.pop();
+    xs.push("new");
+    assert!(xs.len() == 44 && xs[43] == "new" && xs[42] == "w42");
+}
+
+test("bytes, floats, float32, bools and pairs") {
+    let b: Vec<byte> = Vec::from([1 as byte, 2 as byte, 255 as byte]);
+    assert!((b.pop().unwrap_or(0 as byte) as int) == 255);
+    assert!(b.len() == 2 && (b[1] as int) == 2);
+    let f = Vec::from([1.5, 2.5, 3.25]);
+    assert!(f.pop().unwrap_or(0.0) == 3.25 && f.len() == 2);
+    let s: Vec<float32> = Vec::from([1.5 as float32, 2.5 as float32]);
+    assert!((s.pop().unwrap_or(0.0 as float32) as float) == 2.5 && s.len() == 1);
+    let t = Vec::from([true, false, true]);
+    assert!(t.pop().unwrap_or(false) && t.len() == 2 && !t[1]);
+    let p = Vec::from([(1, 2), (3, 4), (5, 6)]);
+    let sum = 0;
+    while p.len() > 0 {
+        let (x, y) = p.pop().unwrap_or((0, 0));
+        sum = sum * 10 + x + y + p.len();
+    }
+    assert!(sum == (13 * 10 + 8) * 10 + 3);
+    let q = Vec::from([("a", 1), ("b", 2)]);
+    let (name, _) = q.pop().unwrap_or(("", 0));
+    assert!(name == "b" && q.len() == 1);
+    let (first, _) = q[0];
+    assert!(first == "a");
+}
+
+test("a copy keeps its elements") {
+    let xs = words(3);
+    let ys = xs;
+    let _ = xs.pop();
+    assert!(xs.len() == 2 && ys.len() == 3 && ys[2] == "w2");
+    let grid = Vec::from([Vec::from([1, 2]), Vec::from([3])]);
+    let row = grid.pop().unwrap_or(Vec::new());
+    row.push(4);
+    assert!(row.len() == 2 && grid.len() == 1 && grid[0].len() == 2);
+}
+
+test("a popped value nobody keeps runs its drop once, out of the Vec") {
+    let log = new Log(Vec::new());
+    let xs: Vec<Noisy> = Vec::new();
+    for i in 0..3 {
+        xs.push(new Noisy(format("n%i", i), log));
+    }
+    let _ = xs.pop();
+    assert!(log.names.len() == 1 && log.names[0] == "n2");
+    assert!(xs.len() == 2 && xs[1].name == "n1");
+    let kept = xs.pop();
+    assert!(log.names.len() == 1);
+    match kept {
+        Option::Some(k) => {
+            assert!(k.name == "n1");
+        },
+        Option::None => {
+            assert!(false);
+        },
+    }
+}
+
+test("remove from the middle still moves the rest down") {
+    let xs = words(5);
+    assert!(xs.remove(1).unwrap_or("") == "w1");
+    assert!(xs.remove(3).unwrap_or("") == "w4");
+    assert!(xs.len() == 3 && xs[1] == "w2" && xs[2] == "w3");
+}

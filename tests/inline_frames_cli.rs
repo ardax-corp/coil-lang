@@ -503,6 +503,26 @@ impl Cell<T> {
         return self.items[i];
     }
 }
+
+trait Each<V> {
+    type Item;
+
+    fn sum_of(V xs, int from, Item -> int f) -> int {}
+}
+
+impl Each for Vec<T> {
+    type Item = T;
+
+    pub fn sum_of(Vec<T> xs, int from, T -> int f) -> int {
+        let sum = 0;
+        let i = 0;
+        while i < 3 {
+            sum = sum + f(xs[from + i]);
+            i = i + 1;
+        }
+        return sum;
+    }
+}
 ",
     )
     .expect("write helper");
@@ -510,7 +530,7 @@ impl Cell<T> {
         format!(
             "use io::{{stdout, write}};
 use string::to_bytes;
-use helper::{{boom, pick, Cell}};
+use helper::{{boom, pick, Cell, Each}};
 
 fn run(Vec<int> v, Cell<int> c, int n) -> int {{
     let total = 0;
@@ -541,6 +561,10 @@ fn main() {{
         ("function", "boom(i)", "in helper::boom at helper.coil:2:11"),
         ("clone", "pick(v, i)", "in helper::pick at helper.coil:6:11"),
         ("method", "c.get(i)", "in helper::Cell::get at helper.coil:15:15"),
+        // A method that takes a lambda, spliced with it (#3727): a trap in
+        // the method's loop, and one in the lambda, in this file.
+        ("callback", "v.sum_of(i, fn (int x) => x + 1)", "in Each__Vec<T>__sum_of at helper.coil:32:26"),
+        ("lambda", "v.sum_of(0, fn (int x) => 6 / (x - 2))", "in run::<lambda@209> at lambda.coil:8:50"),
     ] {
         let file = dir.join(format!("{name}.coil"));
         std::fs::write(&file, main(body)).expect("write main");

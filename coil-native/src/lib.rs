@@ -5570,6 +5570,15 @@ enum KeyCmp {
     Tag,
 }
 
+/// Whether `vec_drain(a, from, to)` takes one element: `to` is `from + 1`.
+fn drains_one(f: &MirFunc, args: &[ValueId]) -> bool {
+    let &[_, from, to] = args else { return false };
+    f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        matches!(i, MirInst::Bin { dest, op: MirBinOp::Add, lhs, rhs, .. }
+            if *dest == to && (*lhs == from && const_i64(f, *rhs) == Some(1) || *rhs == from && const_i64(f, *lhs) == Some(1)))
+    })
+}
+
 /// The constant `v` holds, when a `Const` defines it.
 fn const_i64(f: &MirFunc, v: ValueId) -> Option<i64> {
     f.blocks.iter().flat_map(|b| &b.insts).find_map(|i| match i {
@@ -7331,8 +7340,8 @@ struct Lower<'a> {
     host_families: HashMap<u16, FuncRef>,
     /// Host natives this body calls that go straight to their routine in
     /// the runtime written in Coil ([`DIRECT_HOSTS`]): the routine, and
-    /// whether it takes the context first.
-    host_direct: HashMap<u16, (FuncRef, bool)>,
+    /// what it takes before the words.
+    host_direct: HashMap<u16, (FuncRef, Leading)>,
     ffi: FuncRef,
     vector: FuncRef,
     call_value: FuncRef,
@@ -7572,49 +7581,75 @@ struct Lower<'a> {
     wide_compare: bool,
 }
 
+/// What a [`DIRECT_HOSTS`] routine takes before the native's own words.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leading {
+    Nothing,
+    Ctx,
+    /// The context and the result's layout (`how`).
+    CtxHow,
+}
+
 /// Host natives native code calls straight at their routine in the
 /// runtime written in Coil, with the words in registers, in place of the
-/// dispatcher's chain of ids (#3722): `(native, routine, takes the
-/// context)`. Each routine is the one `coil_rt::host` runs for the native
-/// on the same words, and none needs what the dispatcher does first: none
-/// is a stream native (`unsent`) or one that may block (`note_host`), and
-/// none reads the result layout (`how`).
-const DIRECT_HOSTS: &[(&str, &str, bool)] = &[
-    ("vec_drain", "vec_drain", true),
-    ("vec_rotate_in", "vec_rotate_in", true),
-    ("vec_clear", "vec_clear", true),
-    ("vec_insert", "vec_insert", true),
-    ("vec_capacity", "vec_capacity", true),
-    ("vec_from_array", "vec_from_array", true),
-    ("vec_stamp", "vec_stamp", true),
-    ("vec_fill", "vec_fill", true),
-    ("vec_extend_range", "extend_range", true),
-    ("string_concat", "concat", true),
-    ("hash_string", "hash_string", true),
-    ("string_keep", "string_keep", true),
-    ("string_find_from", "string_find", false),
-    ("string_rfind", "string_rfind", false),
-    ("string_match_at", "string_match", false),
-    ("string_compare", "string_order", false),
+/// dispatcher's chain of ids (#3722): `(native, routine, what it takes
+/// before them)`. Each routine is the one `coil_rt::host` or
+/// `coil_rt::host_map` runs for the native on the same words, and none
+/// needs what the dispatcher does first: none is a stream native
+/// (`unsent`) or one that may block (`note_host`).
+const DIRECT_HOSTS: &[(&str, &str, Leading)] = &[
+    ("vec_drain", "vec_drain", Leading::Ctx),
+    ("vec_rotate_in", "vec_rotate_in", Leading::Ctx),
+    ("vec_clear", "vec_clear", Leading::Ctx),
+    ("vec_insert", "vec_insert", Leading::Ctx),
+    ("vec_capacity", "vec_capacity", Leading::Ctx),
+    ("vec_from_array", "vec_from_array", Leading::Ctx),
+    ("vec_stamp", "vec_stamp", Leading::Ctx),
+    ("vec_fill", "vec_fill", Leading::Ctx),
+    ("vec_extend_range", "extend_range", Leading::Ctx),
+    ("string_concat", "concat", Leading::Ctx),
+    ("hash_string", "hash_string", Leading::Ctx),
+    ("string_keep", "string_keep", Leading::Ctx),
+    ("string_find_from", "string_find", Leading::Nothing),
+    ("string_rfind", "string_rfind", Leading::Nothing),
+    ("string_match_at", "string_match", Leading::Nothing),
+    ("string_compare", "string_order", Leading::Nothing),
+    ("string_slice_bytes", "string_slice", Leading::CtxHow),
+    ("from_bytes", "from_bytes", Leading::CtxHow),
+    ("to_bytes", "to_bytes", Leading::Ctx),
+    ("ord", "host_ord", Leading::CtxHow),
+    ("char", "host_char", Leading::CtxHow),
+    ("vec_with_capacity", "vec_with_capacity", Leading::Ctx),
+    ("vec_reserve", "vec_reserve", Leading::Nothing),
+    ("map_table", "map_table", Leading::Ctx),
+    ("map_find", "map_find", Leading::Ctx),
+    ("map_upsert", "map_upsert", Leading::Ctx),
+    ("map_probe", "map_probe", Leading::Nothing),
+    ("map_add", "map_add", Leading::Nothing),
+    ("map_live", "map_live", Leading::Nothing),
+    ("map_len", "map_len", Leading::Nothing),
+    ("map_remove", "map_remove", Leading::Nothing),
+    ("map_compact", "map_compact", Leading::Nothing),
+    ("map_clear", "map_clear", Leading::Nothing),
 ];
 
 /// The [`DIRECT_HOSTS`] routines `body` calls, declared in `func`: those
 /// the runtime written in Coil defines with one word per argument (and
 /// the context) and a result.
-fn direct_hosts(module: &mut impl Module, func: &mut cranelift_codegen::ir::Function, ids: &Ids, body: &MirFunc) -> HashMap<u16, (FuncRef, bool)> {
+fn direct_hosts(module: &mut impl Module, func: &mut cranelift_codegen::ir::Function, ids: &Ids, body: &MirFunc) -> HashMap<u16, (FuncRef, Leading)> {
     let mut out = HashMap::default();
     let rt = ids.rt_ids.borrow();
     if rt.is_empty() {
         return out;
     }
     for inst in body.blocks.iter().flat_map(|b| &b.insts) {
-        let MirInst::HostInvoke { native_id, args, dest_hi: None, .. } = inst else {
+        let MirInst::HostInvoke { native_id, args, .. } = inst else {
             continue;
         };
         if out.contains_key(native_id) {
             continue;
         }
-        let Some(&(name, routine, takes_ctx)) = DIRECT_HOSTS.iter().find(|(n, ..)| common::host_native_id(n) == Some(usize::from(*native_id))) else {
+        let Some(&(name, routine, leading)) = DIRECT_HOSTS.iter().find(|(n, ..)| common::host_native_id(n) == Some(usize::from(*native_id))) else {
             continue;
         };
         debug_assert!(common::host_may_block(usize::from(*native_id)).is_none(), "{name} may block");
@@ -7622,10 +7657,10 @@ fn direct_hosts(module: &mut impl Module, func: &mut cranelift_codegen::ir::Func
             continue;
         };
         let sig = &module.declarations().get_function_decl(id).signature;
-        if sig.params.len() != args.len() + usize::from(takes_ctx) || sig.returns.len() != 1 {
+        if sig.params.len() != args.len() + leading as usize || sig.returns.len() != 1 {
             continue;
         }
-        out.insert(*native_id, (module.declare_func_in_func(id, func), takes_ctx));
+        out.insert(*native_id, (module.declare_func_in_func(id, func), leading));
     }
     out
 }
@@ -12174,20 +12209,12 @@ impl<'a> Lower<'a> {
                 // with the old length) is taken again at its next access.
                 // Its own view is in hand.
                 let others: Vec<_> = self.views.iter().filter(|(id, _)| **id != *array && **id != *dest && self.may_read_here(**id)).map(|(_, v)| *v).collect();
-                let lanes: Vec<_> = self.lane_views.values().map(|v| (v.0, v.1)).collect();
                 for v in others {
                     let p = self.b.use_var(v.ptr);
                     let same = self.b.ins().icmp(IntCC::Equal, p, ptr);
                     self.drop_view_if(v, v.words, same);
                 }
-                for (ok, vp) in lanes {
-                    let p = self.b.use_var(vp);
-                    let st = self.b.use_var(ok);
-                    let same = self.b.ins().icmp(IntCC::Equal, p, ptr);
-                    let zero = self.b.ins().iconst(types::I64, 0);
-                    let st = self.b.ins().select(same, zero, st);
-                    self.b.def_var(ok, st);
-                }
+                self.drop_lane_views_at(ptr);
                 self.set(f, *dest, a);
                 for id in [*array, *dest] {
                     if let Some(&v) = self.views.get(&id) {
@@ -12508,6 +12535,16 @@ impl<'a> Lower<'a> {
                 }
                 self.set(f, *dest, w);
                 self.view_of(f, *dest);
+            }
+            MirInst::HostInvoke { dest, dest_hi: None, native_id: common::VEC_DRAIN_ID, layout, args } if drains_one(f, args) => {
+                // `pop()`: the last element goes in place, else the host
+                // call (an element from the middle, another storage).
+                let join = self.pop_in_place(f, args);
+                let w = self.host_call(f, common::VEC_DRAIN_ID, *layout, args);
+                self.drop_views();
+                self.set(f, *dest, w);
+                self.b.ins().jump(join, &[]);
+                self.b.switch_to_block(join);
             }
             MirInst::HostInvoke { dest, dest_hi, native_id, layout, args } => {
                 // `s[i]` on a string: the byte in place when `i` is in range,
@@ -15288,8 +15325,14 @@ impl<'a> Lower<'a> {
         let cx = self.cx();
         let call = match self.host_direct.get(&native_id).copied() {
             // Its routine, the words in registers (#3722).
-            Some((direct, takes_ctx)) => {
-                let mut words: Vec<_> = takes_ctx.then_some(cx).into_iter().collect();
+            Some((direct, leading)) => {
+                let mut words = Vec::with_capacity(args.len() + 2);
+                if leading != Leading::Nothing {
+                    words.push(cx);
+                }
+                if leading == Leading::CtxHow {
+                    words.push(self.b.ins().iconst(types::I64, i64::from(layout)));
+                }
                 for &v in args {
                     let x = self.get(f, v);
                     words.push(self.coerce(x, types::I64));
@@ -15312,6 +15355,160 @@ impl<'a> Lower<'a> {
         self.epoch_check(roots);
         self.bail_on_helper();
         w
+    }
+
+    /// The lane views of storage `ptr` are taken again at their next access.
+    fn drop_lane_views_at(&mut self, ptr: cranelift_codegen::ir::Value) {
+        let lanes: Vec<_> = self.lane_views.values().map(|v| (v.0, v.1)).collect();
+        for (ok, vp) in lanes {
+            let p = self.b.use_var(vp);
+            let st = self.b.use_var(ok);
+            let same = self.b.ins().icmp(IntCC::Equal, p, ptr);
+            let zero = self.b.ins().iconst(types::I64, 0);
+            let st = self.b.ins().select(same, zero, st);
+            self.b.def_var(ok, st);
+        }
+    }
+
+    /// The views after storage `ptr` (of view state `state`) of `array`
+    /// lost its last element: this array's has the new length `n` in hand,
+    /// and another name of the storage takes its view again.
+    fn popped_view(&mut self, array: ValueId, ptr: cranelift_codegen::ir::Value, state: i64, n: cranelift_codegen::ir::Value) {
+        let bytes = state == VIEW_BYTES as i64;
+        let others: Vec<_> = self.views.iter().filter(|(id, _)| **id != array && self.may_read_here(**id)).map(|(_, v)| *v).collect();
+        for v in others {
+            let p = self.b.use_var(v.ptr);
+            let same = self.b.ins().icmp(IntCC::Equal, p, ptr);
+            self.drop_view_if(v, if bytes { v.bytes } else { v.words }, same);
+        }
+        if !bytes {
+            self.drop_lane_views_at(ptr);
+        }
+        if let Some(&v) = self.views.get(&array) {
+            let st = self.b.ins().iconst(types::I64, state);
+            let zero = self.b.ins().iconst(types::I64, 0);
+            self.b.def_var(v.ok, st);
+            self.b.def_var(v.ptr, ptr);
+            self.b.def_var(v.words, if bytes { zero } else { n });
+            self.b.def_var(v.bytes, if bytes { n } else { zero });
+            self.b.def_var(v.singles, zero);
+        }
+    }
+
+    /// `vec_drain(a, i, i + 1)` when `i` is the last element: the length
+    /// goes down by one in place, and an element the array owns loses it.
+    /// Handles word storage, packed bytes and lanes that hold no
+    /// references. The current block is then the one for the host call; the
+    /// returned block follows both, the call's result set in each.
+    fn pop_in_place(&mut self, f: &MirFunc, args: &[ValueId]) -> Block {
+        use common::memory_layout as r;
+        let at = |v: i64| layout_value(v) as i32;
+        let l = ARRAY_SLOTS;
+        let t = MemFlagsData::trusted();
+        let array = args[0];
+        let a = self.get(f, array);
+        let i = self.get(f, args[1]);
+        let i = self.coerce(i, types::I64);
+        let n = self.get(f, args[2]);
+        let n = self.coerce(n, types::I64);
+        let (kind_b, tag_b, words_b, last_b, other_b, bytes_b, bytes_last) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        let (lanes_b, lanes_last, scalar_b, words_done, slow, join) =
+            (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
+        // A negative `i` is no element: the length is never below 1 here.
+        self.b.ins().brif(a, kind_b, &[], slow, &[]);
+        self.b.switch_to_block(kind_b);
+        let k = self.b.ins().uload8(types::I64, t, a, l.kind_at as i32);
+        let is = self.b.ins().icmp_imm_s(IntCC::Equal, k, i64::from(l.kind));
+        let some = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, n, 0);
+        let is = self.b.ins().band(is, some);
+        self.b.ins().brif(is, tag_b, &[], slow, &[]);
+        self.b.switch_to_block(tag_b);
+        let tag = self.b.ins().uload8(types::I64, t, a, l.data_at as i32);
+        let is = self.b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(l.words_tag));
+        self.b.ins().brif(is, words_b, &[], other_b, &[]);
+
+        self.b.switch_to_block(words_b);
+        let len = self.b.ins().load(types::I64, t, a, l.len_at as i32);
+        let is = self.b.ins().icmp(IntCC::Equal, len, n);
+        self.b.ins().brif(is, last_b, &[], slow, &[]);
+        self.b.switch_to_block(last_b);
+        let ptr = self.b.ins().load(types::I64, t, a, l.ptr_at as i32);
+        // What the element was, when the array owned it (`owns_elements`).
+        let refs = self.b.ins().uload8(types::I64, t, a, l.refs_at as i32);
+        let ek = self.b.ins().uload8(types::I64, t, a, at(r::ARRAY_ELEM_KIND_AT));
+        let named = self.b.ins().icmp_imm_s(IntCC::NotEqual, ek, i64::from(common::WORD_SCALAR));
+        let some = self.b.ins().icmp_imm_s(IntCC::NotEqual, refs, 0);
+        let owns = self.b.ins().band(named, some);
+        let counted = f.blocks.iter().flat_map(|b| &b.insts).any(
+            |x| matches!(x, MirInst::Index { dest, array: from, index, .. } if *from == array && *index == args[1] && counted_inline(ty_of(f, *dest))),
+        );
+        let owned_b = if counted { self.b.create_block() } else { slow };
+        self.b.ins().brif(owns, owned_b, &[], scalar_b, &[]);
+        self.b.switch_to_block(scalar_b);
+        self.b.ins().store(t, i, a, l.len_at as i32);
+        self.b.ins().jump(words_done, &[]);
+        if counted {
+            self.b.switch_to_block(owned_b);
+            let off = self.b.ins().ishl_imm_u(i, 3);
+            let at = self.b.ins().iadd(ptr, off);
+            let was = self.b.ins().load(types::I64, t, at, 0);
+            // Out of the array first: a `drop` its release runs may look.
+            self.b.ins().store(t, i, a, l.len_at as i32);
+            self.emit_hook(RELEASE, was);
+            self.b.ins().jump(words_done, &[]);
+        }
+        self.b.switch_to_block(words_done);
+        self.popped_view(array, ptr, VIEW_PLAIN as i64, i);
+        self.b.ins().jump(join, &[]);
+
+        self.b.switch_to_block(other_b);
+        let is = self.b.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(l.bytes_tag));
+        self.b.ins().brif(is, bytes_b, &[], lanes_b, &[]);
+        self.b.switch_to_block(bytes_b);
+        let len = self.b.ins().load(types::I64, t, a, l.bytes_len_at as i32);
+        let is = self.b.ins().icmp(IntCC::Equal, len, n);
+        self.b.ins().brif(is, bytes_last, &[], slow, &[]);
+        self.b.switch_to_block(bytes_last);
+        let ptr = self.b.ins().load(types::I64, t, a, l.bytes_ptr_at as i32);
+        self.b.ins().store(t, i, a, l.bytes_len_at as i32);
+        self.popped_view(array, ptr, VIEW_BYTES as i64, i);
+        self.b.ins().jump(join, &[]);
+
+        self.b.switch_to_block(lanes_b);
+        let is = self.b.ins().icmp_imm_s(IntCC::Equal, tag, layout_value(r::ARRAY_LANES_TAG));
+        let mask = self.b.ins().load(types::I64, t, a, at(r::ARRAY_TAG_MASK_AT));
+        let plain = self.b.ins().icmp_imm_s(IntCC::Equal, mask, 0);
+        let is = self.b.ins().band(is, plain);
+        let stride = self.b.ins().uload8(types::I64, t, a, at(r::ARRAY_STRIDE_AT));
+        let len = self.b.ins().load(types::I64, t, a, at(r::ARRAY_LANES_LEN_AT));
+        let all = self.b.ins().imul(n, stride);
+        let last = self.b.ins().icmp(IntCC::Equal, all, len);
+        let is = self.b.ins().band(is, last);
+        self.b.ins().brif(is, lanes_last, &[], slow, &[]);
+        self.b.switch_to_block(lanes_last);
+        let left = self.b.ins().isub(len, stride);
+        self.b.ins().store(t, left, a, at(r::ARRAY_LANES_LEN_AT));
+        let ptr = self.b.ins().load(types::I64, t, a, at(r::ARRAY_LANES_PTR_AT));
+        self.drop_lane_views_at(ptr);
+        if let Some(&(ok, vp, vn)) = self.lane_views.get(&array) {
+            let one = self.b.ins().iconst(types::I64, 1);
+            self.b.def_var(ok, one);
+            self.b.def_var(vp, ptr);
+            self.b.def_var(vn, i);
+        }
+        self.b.ins().jump(join, &[]);
+
+        self.b.set_cold_block(slow);
+        self.b.switch_to_block(slow);
+        join
     }
 
     /// The word storage of array `a`: `(pointer, length, capacity)` in the

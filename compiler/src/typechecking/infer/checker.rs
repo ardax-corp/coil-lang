@@ -21827,22 +21827,31 @@ impl Checker {
         self.generics.instances().len() != before
     }
 
+    /// Whether the type key `key` reads as another type in this module: the
+    /// entry module's class `Pair` in a module that declares or imports a
+    /// `Pair` of its own (#3754).
+    pub(crate) fn names_other_type(&self, key: &str) -> bool {
+        let own = self.qualify_module_name(key);
+        self.resolve_class_key(key).is_some_and(|k| k != key) || (own != key && self.enums.contains_key(&own))
+    }
+
     /// Take from `other` (the checker of a later module) the classes and
     /// enums this checker does not know, with their methods and trait
     /// instances: a clone of one of this module's generic methods at such
     /// a type (`HashMap<Tag, V>::get`, `Tag` declared after `HashMap`'s
     /// module) then compiles from its body here, as at a type this module
     /// knows, rather than calling its shared body (#3207). Only names this
-    /// checker lacks are added, so its own types keep their meaning.
+    /// checker lacks are added, and none it reads as a type of its own
+    /// ([`Self::names_other_type`]), so its own types keep their meaning.
     pub fn adopt_later_types(&mut self, other: &Checker) {
         let mut names: HashSet<String> = HashSet::default();
         for name in other.classes.keys() {
-            if !self.classes.contains_key(name) {
+            if !self.classes.contains_key(name) && !self.names_other_type(name) {
                 names.insert(name.clone());
             }
         }
         for name in other.enums.keys() {
-            if !self.enums.contains_key(name) {
+            if !self.enums.contains_key(name) && !self.names_other_type(name) {
                 names.insert(name.clone());
             }
         }
