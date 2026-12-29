@@ -34,6 +34,10 @@ use compiler::types::is_payload;
 use compiler::types::is_tuple;
 use compiler::types::is_vec;
 use compiler::types::numbers;
+use compiler::builtin::native;
+use compiler::format::Piece;
+use compiler::format::pieces;
+use compiler::format::takes;
 use compiler::types::same;
 use compiler::types::ty_text;
 use collections::map::HashMap;
@@ -114,6 +118,8 @@ class Signature {
     /// Why no call of it can be checked.
     pub refusal: Option<string>,
     pub decl: Function,
+    /// The function of the runtime that it is, `""` for one of the program.
+    pub native: string,
 }
 
 /// A `const` or `static` of a module.
@@ -290,6 +296,7 @@ fn check(Program program) -> Checked {
         Vec::new(),
         -1,
         HashMap::new(),
+        false,
     );
     let i = 0;
     while i < next_id {
@@ -511,6 +518,9 @@ fn scalar(string name) -> Option<Ty> {
     if name == "byte" {
         return Option::Some(Ty::Byte);
     }
+    if name == "unit" {
+        return Option::Some(Ty::Unit);
+    }
     return Option::None;
 }
 
@@ -680,6 +690,8 @@ class Checker {
     /// The locals that a pattern with names binds without a pattern of their own,
     /// for each payload; -1 for the others.
     pub bound: HashMap<int, Vec<int>>,
+    /// Whether the names being declared are those of the compiler's own modules.
+    pub native: bool,
 }
 
 impl Checker {
@@ -693,6 +705,7 @@ impl Checker {
         let i = 0;
         for m in modules {
             self.module = i;
+            self.native = m.native;
             self.names = Names::empty();
             self.module_by_path.insert(m.path, i);
             bases.push(self.enums.len());
@@ -897,7 +910,7 @@ impl Checker {
             steps += 1;
         }
         self.other(name);
-        if x.module >= 0 && from < 0 {
+        if x.module >= 0 && from < 0 && !modules[x.module].native {
             let there = modules[x.module].path;
             self.report(
                 "E0100",
@@ -959,6 +972,11 @@ impl Checker {
                             Ty::Unknown,
                             refusal,
                             f,
+                            if self.native {
+                                native(path, f.name.text)
+                            } else {
+                                ""
+                            },
                         ),
                     );
             },
@@ -991,6 +1009,7 @@ impl Checker {
                             Ty::Result(Ty::Unit, Ty::String),
                             refusal,
                             of_test(name, body),
+                            "",
                         ),
                     );
             },
@@ -1178,7 +1197,7 @@ impl Checker {
                 if e.type_params.len() > 0 {
                     refusal = Option::Some("a generic enum");
                 }
-                if self.enum_mistake(e, item.start, item.end) {
+                if !m.native && self.enum_mistake(e, item.start, item.end) {
                     refusal = Option::Some("an enum in error");
                 }
                 for a in item.attrs {
@@ -1191,7 +1210,7 @@ impl Checker {
                     .enums
                     .push(
                         new EnumDef(
-                            if m.path == "" {
+                            if m.path == "" || m.native {
                                 e.name.text
                             } else {
                                 m.path + "::" + e.name.text
@@ -1209,7 +1228,9 @@ impl Checker {
         for item in m.tree.items {
             if let ItemKind::Class(c) = item.kind {
                 let refusal = left_out(item, c);
-                self.built_in(c.name.text, item.start, item.end);
+                if !m.native {
+                    self.built_in(c.name.text, item.start, item.end);
+                }
                 if self.names.classes.contains(c.name.text) {
                     self.report(
                         "E0119",
@@ -1226,13 +1247,14 @@ impl Checker {
                     .classes
                     .push(
                         new ClassDef(
-                            if m.path == "" {
+                            if m.path == "" || m.native {
                                 c.name.text
                             } else {
                                 m.path + "::" + c.name.text
                             },
                             Vec::new(),
                             refusal,
+                            m.native,
                         ),
                     );
             }
@@ -1377,6 +1399,7 @@ impl Checker {
                             Ty::Unknown,
                             refusal,
                             f,
+                            "",
                         ),
                     );
             }
@@ -1693,6 +1716,9 @@ impl Checker {
         if self.classes[i].refusal.is_some() {
             return Option::None;
         }
+        if self.classes[i].native {
+            return Option::Some(Ty::Handle(self.classes[i].name));
+        }
         return Option::Some(Ty::Class(i, self.classes[i].name));
     }
 
@@ -1792,7 +1818,7 @@ impl Checker {
         let sig = self.functions[at];
         self.enter(sig.module);
         self.begin(sig.refusal, sig.returns);
-        if sig.refusal.is_some() {
+        if sig.refusal.is_some() || sig.native != "" {
             return;
         }
         self.owner = sig.owner;
@@ -3183,7 +3209,148 @@ impl Checker {
 
     /// A call of function `at`.
     fn called(Expr e, string name, int at, Vec<Arg> args) -> Ty {
+        if self.functions[at].native == "format" {
+            self.callee_of[e.id] = at;
+            self.format(e, args);
+            return Ty::String;
+        }
         return self.call_with(e, name, at, 0, args);
+    }
+
+    /// The arguments of `string::format`, each by its specifier in the first.
+    fn format(Expr e, Vec<Arg> args) {
+        const NAME: string = "string::format";
+        for a in args {
+            if a.name.is_some() || a.spread {
+                self.refuse("a named argument");
+                return;
+            }
+        }
+        if args.len() == 0 {
+            self.report(
+                "E0119",
+                "`" + NAME + "` expects at least 1 argument",
+                e.start,
+                e.end,
+                Option::None,
+            );
+            return;
+        }
+        let first = args[0].value;
+        self.expr(first, Ty::String);
+        let text = match first.kind {
+            ExprKind::Str(s) => unescape(s),
+            default => {
+                let i = 1;
+                while i < args.len() {
+                    self.expr(args[i].value, Ty::Unknown);
+                    i += 1;
+                }
+                self.report(
+                    "E0119",
+                    "`" + NAME + "` requires a string literal as its first argument",
+                    first.start,
+                    first.end,
+                    Option::Some(
+                        "literal format strings allow the compiler to check `%` specifiers",
+                    ),
+                );
+                return;
+            },
+        };
+        let i = 1;
+        for p in pieces(text) {
+            if let Piece::Spec(spec) = p {
+                if i == args.len() {
+                    self.report(
+                        "E0119",
+                        "Format string has more specifiers than arguments (`%" + spec +
+                        "` is argument #" + i.show() + ")",
+                        e.start,
+                        e.end,
+                        Option::Some("add an argument for `%" + spec + "` in the call site"),
+                    );
+                    return;
+                }
+                self.formatted(
+                    args[i].value,
+                    spec,
+                    "while checking `" + NAME + "` format argument #" + i.show(),
+                );
+                i += 1;
+            }
+        }
+        if i == args.len() {
+            return;
+        }
+        let extra = i;
+        while i < args.len() {
+            self.expr(args[i].value, Ty::Unknown);
+            i += 1;
+        }
+        self.report(
+            "E0119",
+            "Format string has fewer specifiers than arguments (argument #" + extra.show() +
+            " has no `%` specifier)",
+            args[extra].value.start,
+            args[extra].value.end,
+            Option::Some(
+                if text.contains("{}") {
+                    "`{}` is not a format specifier: use `%s`, `%i`, `%f`, `%z` or `%v`"
+                } else {
+                    "add a `%` specifier for it, or remove the argument"
+                },
+            ),
+        );
+    }
+
+    /// The argument `x` for the specifier `spec`.
+    fn formatted(Expr x, string spec, string context) {
+        let found = self.types.resolve(self.expr(x, Ty::Unknown));
+        let want = match takes(spec) {
+            Option::Some(w) => w,
+            Option::None => {
+                self.report(
+                    "E0300",
+                    "Unknown format specifier `%" + spec + "`",
+                    x.start,
+                    x.end,
+                    Option::Some(
+                        if spec == "d" {
+                            "integers use `%i`; " + context
+                        } else {
+                            context
+                        },
+                    ),
+                );
+                return;
+            },
+        };
+        if want == "" {
+            if !is_plain(found) || same(found, Ty::Unit) {
+                self.refuse("the text of a value");
+            }
+            return;
+        }
+        let ty = scalar(want).unwrap_or(Ty::String);
+        if let Ty::Var(_) = found {
+            self.types.unify(found, ty);
+            return;
+        }
+        if same(found, ty) || same(found, Ty::Unknown) || same(ty, Ty::Int) && same(found, Ty::Byte) {
+            return;
+        }
+        if is_enum(found) && numbers(found, self.enums).is_some() {
+            self.refuse("an enum as a number");
+            return;
+        }
+        self.report(
+            "E0300",
+            "Format specifier `%" + spec + "` requires " + want + ", found " + ty_text(found),
+            x.start,
+            x.end,
+            Option::Some(context),
+        );
     }
 
     /// A call whose first `i` arguments are checked.

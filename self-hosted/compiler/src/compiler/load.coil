@@ -1,5 +1,6 @@
 // The modules of a program: its file and every file those name with `use`.
 use collections::map::HashMap;
+use compiler::builtin::declarations;
 use syntax::ast::Expr;
 use syntax::ast::ExprKind;
 use syntax::ast::File;
@@ -16,6 +17,8 @@ class Module {
     pub tree: File,
     pub imports: Vec<Import>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Whether it is one of the compiler, whose functions the runtime has.
+    pub native: bool,
 }
 
 /// A name a `use` brings in.
@@ -97,7 +100,7 @@ const DONE: int = 2;
 /// path like `a/b`, if there is one.
 fn load(string source, string -> Option<string> find) -> Program {
     let l = new Loader(Vec::new(), 0, HashMap::new());
-    l.add("", source);
+    l.add("", source, false);
     let i = 0;
     while i < l.modules.len() {
         for item in l.modules[i].tree.items {
@@ -119,10 +122,12 @@ fn load(string source, string -> Option<string> find) -> Program {
                     let whole = path.join("::");
                     let own = is_builtin(path[0]);
                     let at = l.module(path, find);
-                    // The compiler's own module `simd` comes before `simd.coil`.
-                    if at < 0 && !(own && path.len() == 2) {
+                    if at < 0 {
                         path.pop();
-                        at = l.module(path, find);
+                        // The compiler's own module `simd` comes before `simd.coil`.
+                        if !own || path.len() != 1 || declarations(path[0]).is_some() {
+                            at = l.module(path, find);
+                        }
                     }
                     l.modules[i]
                         .imports
@@ -220,10 +225,12 @@ class Loader {
 }
 
 impl Loader {
-    pub fn add(string path, string source) -> int {
+    pub fn add(string path, string source, bool native) -> int {
         let parsed = parse_at(source, 0, self.next_id);
         self.next_id = parsed.next_id;
-        self.modules.push(new Module(path, source, parsed.tree, Vec::new(), parsed.diagnostics));
+        self
+            .modules
+            .push(new Module(path, source, parsed.tree, Vec::new(), parsed.diagnostics, native));
         self.known.insert(path, self.modules.len() - 1);
         return self.modules.len() - 1;
     }
@@ -236,8 +243,11 @@ impl Loader {
         if let Option::Some(at) = self.known.get(name) {
             return at;
         }
+        if let Option::Some(text) = declarations(name) {
+            return self.add(name, text, true);
+        }
         if let Option::Some(text) = find(path.join("/")) {
-            return self.add(name, text);
+            return self.add(name, text, false);
         }
         self.known.insert(name, -1);
         return -1;

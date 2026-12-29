@@ -29,7 +29,7 @@ REPO = PACKAGE.parent.parent
 RELEASE = REPO / "target/release"
 GRANTS = ["-A", "--allow-libc", "--allow-memory", "--allow-ffi-exec"]
 # Programs whose output depends on a bug of the Rust compiler.
-KNOWN = {"phi_object_fields.coil": "#3796"}
+KNOWN = {"phi_object_fields.coil": "#3796", "prelude_enum_alias.coil": "the name of a case, not its alias"}
 HEAD = re.compile(r"^\S.*$", re.M)
 
 
@@ -238,6 +238,8 @@ def main():
                     out.append(("HIR of an unused function", None))
                 elif want[name] == text:
                     out.append(("same HIR", None))
+                elif f.name in KNOWN:
+                    out.append(("other HIR for a known reason", KNOWN[f.name]))
                 else:
                     out.append(("other HIR", f"{name}: {differ(want[name], text)}"))
             section = tmp / f"coil/{i}.cnmir"

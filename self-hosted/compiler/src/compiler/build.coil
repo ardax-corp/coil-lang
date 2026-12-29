@@ -577,6 +577,9 @@ impl Builder {
                     Kind::Block([named], Option::Some(out[0].body)),
                 );
             }
+            if out[0].pat == Pat::Any {
+                return self.add(ty, e.start, e.end, Kind::Block([of], Option::Some(out[0].body)));
+            }
         }
         return self.matched(of, out, ty, e.start, e.end);
     }

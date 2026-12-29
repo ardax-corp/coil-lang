@@ -5,6 +5,7 @@
 // write through it is a write to what the caller passed. The caller makes that
 // its own first, and the function writes in place. A parameter that is assigned
 // as a whole is a local like any other.
+use compiler::builtin::native_writes;
 use compiler::check::LocalKind;
 use compiler::hir::Body;
 use compiler::hir::Kind;
@@ -38,11 +39,12 @@ fn has(int bits, int i) -> bool {
     return i < MOST && (bits >> i) & 1 == 1;
 }
 
-/// The effects of each function; none for the ones without a body.
-fn effects(Vec<Option<Body>> bodies) -> Vec<Effect> {
+/// The effects of each function; none for the ones without a body. `natives`
+/// has the names of those of the runtime.
+fn effects(Vec<Option<Body>> bodies, Vec<string> natives) -> Vec<Effect> {
     let e = new Effects(Vec::new(), Vec::new(), true);
     for b in bodies {
-        e.all.push(new Effect(0, 0, 0));
+        e.all.push(new Effect(native_writes(natives[e.all.len()]), 0, 0));
         let names: Vec<int> = [];
         if let Option::Some(body) = b {
             let i = 0;
