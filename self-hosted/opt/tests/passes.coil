@@ -5,12 +5,15 @@ use mir::func::Block;
 use mir::func::Body;
 use mir::func::Func;
 use mir::func::Section;
+use mir::host::host_id;
 use mir::inst::AllocKind;
 use mir::inst::BinOp;
 use mir::inst::CastKind;
 use mir::inst::CmpOp;
 use mir::inst::Const;
 use mir::inst::Inst;
+use mir::inst::LaneExpr;
+use mir::inst::LaneVal;
 use mir::inst::Op;
 use mir::inst::PRODUCT_TAG;
 use mir::inst::PhiArg;
@@ -150,6 +153,29 @@ fn op(string name, Ty ty, Vec<string> w, Func f) -> Op {
     if name == "elem" {
         return Op::Index { array: args[0], index: args[1], unchecked: false };
     }
+    if name == "byte" {
+        f.sets.byte_loads.push(number(w[0]));
+        return Op::Index { array: args[0], index: args[1], unchecked: false };
+    }
+    if name == "array" {
+        return Op::Alloc { kind: AllocKind::Array, elems: args, kinds: 0 };
+    }
+    if name == "push" {
+        return Op::ArrayPush { array: args[0], value: args[1], owned: Option::None };
+    }
+    if name == "alone" {
+        return Op::CowIndex { array: args[0], index: args[1] };
+    }
+    if name == "set" {
+        return Op::StoreIndex {
+            array: args[0],
+            index: args[1],
+            value: args[2],
+            scalar: true,
+            unchecked: false,
+            owned: Option::None,
+        };
+    }
     if name == "len" {
         return Op::ArrayLen { array: args[0] };
     }
@@ -176,11 +202,13 @@ class Run {
     objects: Vec<Vec<int>>,
     owners: Vec<int>,
     pub steps: int,
+    /// The checks that an object has one owner.
+    pub checks: int,
 }
 
 impl Run {
     pub static fn of(Section s) -> Run {
-        return new Run(s, [], [], 0);
+        return new Run(s, [], [], 0, 0);
     }
 
     /// The objects that were made, and those still owned.
@@ -296,17 +324,7 @@ impl Run {
                 ty: _,
                 lhs,
                 rhs,
-            } => bit(
-                match o {
-                    CmpOp::Lt => v[lhs] < v[rhs],
-                    CmpOp::Ge => v[lhs] >= v[rhs],
-                    CmpOp::Le => v[lhs] <= v[rhs],
-                    CmpOp::Gt => v[lhs] > v[rhs],
-                    CmpOp::Eq => v[lhs] == v[rhs],
-                    CmpOp::Ne => v[lhs] != v[rhs],
-                    default => panic "comparison",
-                },
-            ),
+            } => bit(compared(o, v[lhs], v[rhs])),
             Op::Select {
                 ty: _,
                 cond,
@@ -359,9 +377,111 @@ impl Run {
                 0
             },
             Op::HomeStore { home: _, value: _ } => 0,
+            Op::ArrayLen { array } => self.objects[v[array]].len(),
+            Op::Index { array, index, unchecked: _ } => self.objects[v[array]][v[index]],
+            Op::StoreIndex {
+                array,
+                index,
+                value,
+                scalar: _,
+                unchecked: _,
+                owned: _,
+            } => {
+                self.objects[v[array]][v[index]] = v[value];
+                v[value]
+            },
+            Op::ArrayPush { array, value, owned: _ } => {
+                self.objects[v[array]].push(v[value]);
+                v[array]
+            },
+            // Each object has one owner here.
+            Op::CowIndex { array, index } => {
+                self.checks += 1;
+                self.objects[v[array]][v[index]]
+            },
+            Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args,
+            } => {
+                let out = self.objects[v[args[0]]];
+                let n = v[args[2]];
+                if id == host_id("vec_fill") {
+                    for _ in 0..n {
+                        out.push(v[args[1]]);
+                    }
+                    n = 0;
+                } else if id == host_id("vec_extend_range") {
+                    let to = v[args[3]];
+                    for k in n..to {
+                        out.push(self.objects[v[args[1]]][k]);
+                    }
+                    n = to;
+                } else {
+                    panic "function of the runtime";
+                }
+                self.objects[v[args[0]]] = out;
+                n
+            },
+            Op::ByteScan {
+                from,
+                bound,
+                inclusive: _,
+                backward: _,
+                streams,
+                scalars,
+                expr,
+            } => {
+                let at = v[from];
+                while at < v[bound] {
+                    let lanes: Vec<int> = [];
+                    for s in streams {
+                        lanes.push(self.objects[v[s.array]][v[s.index] + at]);
+                    }
+                    let same: Vec<int> = [];
+                    for x in scalars {
+                        same.push(v[x]);
+                    }
+                    if holds_for(expr, lanes, same) {
+                        break;
+                    }
+                    at += 1;
+                }
+                at
+            },
             default => panic "instruction",
         };
     }
+}
+
+fn compared(CmpOp op, int a, int b) -> bool {
+    return match op {
+        CmpOp::Lt => a < b,
+        CmpOp::Ge => a >= b,
+        CmpOp::Le => a <= b,
+        CmpOp::Gt => a > b,
+        CmpOp::Eq => a == b,
+        CmpOp::Ne => a != b,
+        default => panic "comparison",
+    };
+}
+
+fn holds_for(LaneExpr e, Vec<int> bytes, Vec<int> same) -> bool {
+    return match e {
+        LaneExpr::Const(x) => x,
+        LaneExpr::Cmp(op, a, b) => compared(op, lane(a, bytes, same), lane(b, bytes, same)),
+        LaneExpr::And(a, b) => holds_for(a, bytes, same) && holds_for(b, bytes, same),
+        LaneExpr::Or(a, b) => holds_for(a, bytes, same) || holds_for(b, bytes, same),
+        LaneExpr::Not(a) => !holds_for(a, bytes, same),
+    };
+}
+
+fn lane(LaneVal v, Vec<int> bytes, Vec<int> same) -> int {
+    return match v {
+        LaneVal::Stream(k) => bytes[k],
+        LaneVal::Scalar(k) => same[k],
+    };
 }
 
 fn bit(bool b) -> int {
@@ -668,4 +788,167 @@ test("a sum over an array takes eight elements at a time") {
     assert!(has_lanes(sum_where("lt v7 v1", "v4")), "some elements");
     assert!(!has_lanes(sum_where("lt v7 v4", "v4")), "a test of the sum so far");
     assert!(!has_lanes(sum_where("lt v7 v1", "v3")), "sometimes the index");
+}
+
+/// An array of 60 elements 0 to 59 in `v7`, from block 3 on.
+const SIXTY: string = "
+        bb0
+        v0 i64 = const 0
+        v1 i64 = const 60
+        v2 heapref = array
+        v3 bool = inc v2
+        jump bb1
+        bb1
+        v4 i64 = phi 0:v0 2:v9
+        v5 heapref = phi 0:v2 2:v7
+        v6 bool = lt v4 v1
+        br v6 bb2 bb3
+        bb2
+        v7 heapref = push v5 v4
+        v8 i64 = const 1
+        v9 i64 = add v4 v8
+        jump bb1
+        bb3
+        ";
+
+test("a loop that only pushes is one call") {
+    // A copy of what is before the first 40, then its length.
+    let f = func(
+        "f",
+        [],
+        SIXTY + "
+        v10 heapref = array
+        v11 bool = inc v10
+        v12 i64 = const 40
+        jump bb4
+        bb4
+        v13 i64 = phi 3:v0 6:v21
+        v14 heapref = phi 3:v10 6:v19
+        v15 i64 = len v5
+        v16 bool = lt v13 v15
+        br v16 bb5 bb7
+        bb5
+        v17 i64 = elem v5 v13
+        v18 bool = eq v17 v12
+        br v18 bb7 bb6
+        bb6
+        v19 heapref = push v14 v17
+        v20 i64 = const 1
+        v21 i64 = add v13 v20
+        jump bb4
+        bb7
+        v22 i64 = len v14
+        v23 bool = dec v5
+        v24 bool = dec v14
+        return v22",
+    );
+    let runs = both([f], []);
+    // The search for 40 stays a loop, of numbers that are not bytes.
+    assert!(runs[1].steps < runs[0].steps - 40, "no pushes");
+
+    let fill = func(
+        "f",
+        [Ty::I64, Ty::I64],
+        "
+        bb0
+        v2 i64 = const 0
+        v3 heapref = array
+        v4 bool = inc v3
+        jump bb1
+        bb1
+        v5 i64 = phi 0:v2 2:v10
+        v6 heapref = phi 0:v3 2:v8
+        v7 bool = lt v5 v0
+        br v7 bb2 bb3
+        bb2
+        v8 heapref = push v6 v1
+        v9 i64 = const 1
+        v10 i64 = add v5 v9
+        jump bb1
+        bb3
+        v11 i64 = len v6
+        v12 bool = dec v6
+        return v11",
+    );
+    assert!(both([fill], [90, 7])[1].steps < 25, "one call");
+    let _ = both([fill], [0, 7]);
+    let _ = both([fill], [-3, 7]);
+}
+
+test("a search for a byte looks at many at once") {
+    let f = func(
+        "f",
+        [],
+        SIXTY + "
+        v10 i64 = const 40
+        jump bb4
+        bb4
+        v11 i64 = phi 3:v0 6:v17
+        v12 bool = lt v11 v1
+        br v12 bb5 bb7
+        bb5
+        v13 i64 = byte v5 v11
+        v14 bool = lt v13 v10
+        br v14 bb6 bb7
+        bb6
+        v15 i64 = const 1
+        v16 i64 = add v11 v15
+        v17 i64 = add v16 v0
+        jump bb4
+        bb7
+        v18 bool = dec v5
+        return v11",
+    );
+    let runs = both([f], []);
+    assert!(runs[1].steps < runs[0].steps - 200, func_text(f));
+}
+
+test("an element is checked for a second owner once") {
+    // `g[1]` in each turn, written to twice.
+    let g = func(
+        "g",
+        [Ty::HeapRef, Ty::I64],
+        "
+        bb0
+        v2 i64 = const 0
+        jump bb1
+        bb1
+        v3 i64 = phi 0:v2 2:v11
+        v4 bool = lt v3 v1
+        br v4 bb2 bb3
+        bb2
+        v5 i64 = const 1
+        v6 heapref = alone v0 v5
+        v7 i64 = set v6 v2 v3
+        v8 heapref = alone v0 v5
+        v9 i64 = elem v8 v2
+        v10 i64 = set v8 v5 v9
+        v11 i64 = add v3 v5
+        jump bb1
+        bb3
+        v12 i64 = const 1
+        v13 heapref = elem v0 v12
+        v14 i64 = elem v13 v12
+        return v14",
+    );
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 heapref = array v0 v0
+        v2 bool = inc v1
+        v3 heapref = array v0 v0
+        v4 bool = inc v3
+        v5 heapref = array v3 v1
+        v6 bool = inc v5
+        v7 i64 = call 0 v5 v0
+        v8 bool = dec v5
+        v9 bool = dec v3
+        v10 bool = dec v1
+        return v7",
+    );
+    let runs = both([g, f], [20]);
+    assert!(runs[0].checks == 40, "two for each turn");
+    assert!(runs[1].checks == 1, "one");
 }

@@ -38,7 +38,7 @@ enum Pushed {
     /// The elements of an array or a string from the index on, up to where a
     /// turn leaves the loop if `stops`.
     Elements { of: int, stops: bool },
-    /// A number, the same each time.
+    /// A value, the same each time. The call counts an object as often.
     Same(int),
 }
 
@@ -113,16 +113,18 @@ fn plan_of(Func f, Origins from, Turns t) -> Option<Plan> {
     }
     // The last block: the push and the step.
     let value = -1;
+    let taken = false;
     let read = -1;
     let byte: HashMap<int, int> = HashMap::new();
     for i in f.blocks[t.last].insts {
         match i.op {
             Op::Const { value: _ } => {},
-            Op::ArrayPush { array, value: v, owned: _ } => {
+            Op::ArrayPush { array, value: v, owned } => {
                 if value >= 0 || array != out {
                     return Option::None;
                 }
                 value = v;
+                taken = owned.is_some();
                 // The head has to go on with it.
                 for p in f.blocks[t.head].insts {
                     if p.dest == out && t.after(p) != i.dest {
@@ -249,7 +251,10 @@ fn plan_of(Func f, Origins from, Turns t) -> Option<Plan> {
     }
     if t.before(from, value) || from.constant(value).is_some() {
         let ty = f.ty(value);
-        if read >= 0 || tests.len() > 0 || t.inclusive || ty != Ty::I64 && ty != Ty::Bool {
+        if read >= 0 || tests.len() > 0 || t.inclusive || taken {
+            return Option::None;
+        }
+        if ty != Ty::I64 && ty != Ty::Bool && ty != Ty::HeapRef {
             return Option::None;
         }
         // Not up to the length of what it makes longer.

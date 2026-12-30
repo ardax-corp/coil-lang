@@ -23,10 +23,14 @@ let bytes = write_section(section);
 | `opt::thread` | goes past a test whose outcome the way to it decides |
 | `opt::inline` | copies small functions to their calls |
 | `opt::apart` | keeps the words of an object that stays in its function as values |
-| `opt::loops` | computes before a loop what is the same each time around |
+| `opt::alone` | drops the check that an object has one owner where it cannot have two |
+| `opt::counts` | drops counts of an object that another count keeps |
+| `opt::loops` | computes before a loop what is the same each time around, behind a copy of its test if it may stop the program |
+| `opt::bulk` | makes one call of a loop that only pushes, or copies up to some element |
+| `opt::scan` | finds the next byte a loop does something for, 64 at a time |
 | `opt::lanes` | runs loops over arrays of numbers eight elements at a time |
 | `opt::homes` | drops stores to unwind homes that nothing can tell |
-| `opt::shape` | dominators and loops |
+| `opt::shape`, `opt::turns` | dominators and loops, and loops whose index goes by one |
 | `opt::effects`, `opt::host` | what an instruction or a function of the runtime may do |
 
 A pass may count on a function being as `opt::settle` leaves it, and says so if
