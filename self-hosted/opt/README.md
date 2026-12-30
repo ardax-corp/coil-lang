@@ -27,7 +27,8 @@ entered at, and drops the functions whose every call was copied.
 | `opt::thread` | goes past a test whose outcome the way to it decides |
 | `opt::inline` | copies small functions to their calls |
 | `opt::known` | calls a function value that can only be one function by its name |
-| `opt::apart` | keeps the words of an object or a small array that stays in its function as values |
+| `opt::streams` | runs a generator in the function that makes and reads it |
+| `opt::apart` | keeps the words of an object or a small array that stays in its function as values, and drops objects that nothing reads |
 | `opt::alone` | drops the check that an object has one owner where it cannot have two, also where it is given away |
 | `opt::counts` | drops counts of an object that another count keeps |
 | `opt::early` | computes once in front of a test what both its ways compute |

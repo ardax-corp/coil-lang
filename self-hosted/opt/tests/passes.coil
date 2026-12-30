@@ -209,6 +209,25 @@ fn op(string name, Ty ty, Vec<string> w, Func f) -> Op {
     if name == "home" {
         return Op::HomeStore { home: args[0], value: args[1] };
     }
+    if name == "held" {
+        return Op::HomeLoad { home: args[0] };
+    }
+    if name == "coro" {
+        let rest: Vec<int> = [];
+        for a in 1..args.len() {
+            rest.push(args[a]);
+        }
+        return Op::Alloc { kind: AllocKind::Coro(args[0]), elems: rest, kinds: 0 };
+    }
+    if name == "resume" {
+        return Op::ResumeCoro { handle: args[0], send: Option::None };
+    }
+    if name == "done" {
+        return Op::DoneCoro { handle: args[0] };
+    }
+    if name == "yield" {
+        return Op::Yield { value: args[0], from: false, receive: false, missing: Option::None };
+    }
     if name == "phi" {
         let from: Vec<PhiArg> = [];
         for a in 4..w.len() {
@@ -572,6 +591,23 @@ fn both(Vec<Func> functions, Vec<int> args) -> Vec<Run> {
         panic "owners";
     }
     return [was, now];
+}
+
+/// What the last of the functions, one that reads a generator, gives with `arg`
+/// once optimized, and that run.
+fn streamed(Vec<Func> functions, int arg) -> (int, Run) {
+    let s = new Section([], []);
+    for f in functions {
+        s.bodies.push(new Body(f.name, Option::None, Option::Some(s.bodies.len()), f));
+    }
+    optimize(s);
+    for b in s.bodies {
+        if let Result::Err(why) = verify(b.func) {
+            panic why + "\n" + func_text(b.func);
+        }
+    }
+    let run = Run::of(s);
+    return (run.call(s.bodies.len() - 1, [arg]), run);
 }
 
 test("a sum of constants is one") {
@@ -1133,4 +1169,125 @@ test("what both ways compute is computed once, and a pick is no branch") {
     let _ = both([f], [11, 6]);
     optimize(s);
     assert!(s.bodies[0].func.blocks.len() == 1, func_text(s.bodies[0].func));
+}
+
+test("a loop over a generator is the generator's loop") {
+    let g = func(
+        "upto",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 0
+        jump bb1
+        bb1
+        v2 i64 = phi 0:v1 2:v6
+        v3 bool = lt v2 v0
+        br v3 bb2 bb3
+        bb2
+        v4 bool = yield v2
+        v5 i64 = const 1
+        v6 i64 = add v2 v5
+        jump bb1
+        bb3
+        return v1",
+    );
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 0
+        v2 heapref = coro 0 v0
+        v3 bool = inc v2
+        jump bb1
+        bb1
+        v4 i64 = phi 0:v1 2:v7
+        v5 i64 = resume v2
+        v6 bool = done v2
+        br v6 bb3 bb2
+        bb2
+        v7 i64 = add v4 v5
+        jump bb1
+        bb3
+        v8 bool = dec v2
+        return v4",
+    );
+    let (sum, _) = streamed([g, f], 100);
+    assert!(sum == 4950);
+}
+
+test("a generator that is left lets go of what it holds") {
+    let g = func(
+        "first",
+        [Ty::HeapRef],
+        "
+        bb0
+        v1 i64 = word v0
+        v2 bool = home 0 v1
+        v3 i64 = load v0 0
+        v4 bool = yield v3
+        v5 i64 = const 0
+        v6 bool = home 0 v5
+        v7 bool = dec v0
+        return v5",
+    );
+    g.homes = [Ty::I64];
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 heapref = tuple v0
+        v2 bool = inc v1
+        v3 heapref = coro 0 v1
+        v4 bool = inc v3
+        v5 bool = dec v1
+        v6 i64 = resume v3
+        v7 bool = dec v3
+        return v6",
+    );
+    let (first, run) = streamed([g, f], 7);
+    assert!(first == 7 && run.left() == 0);
+}
+
+test("an object only a clean-up reads is made") {
+    let pad = func(
+        "f",
+        [],
+        "
+        bb0
+        v0 heapref = held 0
+        v1 i64 = load v0 0
+        v2 bool = dec v0
+        return v1",
+    );
+    pad.homes = [Ty::I64];
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 heapref = tuple v0
+        v2 bool = inc v1
+        v3 i64 = word v1
+        v4 bool = home 0 v3
+        v5 i64 = call 0 v0
+        v6 i64 = const 0
+        v7 bool = home 0 v6
+        v8 bool = dec v1
+        return v5",
+    );
+    f.homes = [Ty::I64];
+    f.cleanup = Option::Some(pad);
+    let s = new Section([], [new Body("f", Option::Some(0), Option::Some(0), f)]);
+    optimize(s);
+    let made = 0;
+    for b in s.bodies[0].func.blocks {
+        for i in b.insts {
+            if let Op::Alloc { kind: _, elems: _, kinds: _ } = i.op {
+                made += 1;
+            }
+        }
+    }
+    assert!(made == 1, "it is still made");
 }
