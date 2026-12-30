@@ -1,0 +1,559 @@
+// Loops that only push, as one call.
+//
+// A loop whose turns do nothing but push the next element of an array or a
+// string, or the same number again, gets a call in front of it that does all
+// of them, behind a test that every element is there. The loop as it was goes
+// on after it, which is at its limit, and does it all if the test fails.
+//
+// If something in the turn may leave the loop, as `while s[i] != "\n"` does,
+// a loop that only looks for that place comes first. `opt::scan` then looks at
+// many bytes at once.
+use collections::map::HashMap;
+use mir::func::Block;
+use mir::func::Func;
+use mir::host::host_id;
+use mir::inst::BinOp;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::rename::renamed;
+use opt::effects::computes;
+use opt::effects::traps;
+use opt::settle::is_phi;
+use opt::shape::Shape;
+use opt::shape::holds;
+use opt::turns::Origins;
+use opt::turns::Turns;
+use opt::turns::Writer;
+
+/// A loop with more blocks is left alone.
+const MOST: int = 24;
+
+/// What the turns of a loop push.
+enum Pushed {
+    /// The elements of an array or a string from the index on, up to where a
+    /// turn leaves the loop if `stops`.
+    Elements { of: int, stops: bool },
+    /// A value, the same each time. The call counts an object as often.
+    Same(int),
+}
+
+class Plan {
+    pub turns: Turns,
+    /// The phi of the array that is pushed to.
+    pub out: int,
+    pub pushed: Pushed,
+    /// Whether the limit is the length of what is copied.
+    pub whole: bool,
+    /// What decides whether a turn pushes: these blocks, the first one first.
+    pub tests: Vec<int>,
+}
+
+/// Puts a call in front of each loop of `f` it can, for `f` as `opt::settle`
+/// leaves it. Whether it did; the blocks are then in no order. Not twice for a
+/// function: the loop as it was is still there.
+fn in_bulk(Func f) -> bool {
+    let shape = Shape::of(f);
+    if !shape.regular {
+        return false;
+    }
+    let from = Origins::of(f);
+    let any = false;
+    for h in 1..shape.head.len() {
+        if shape.head[h] != h || holds(shape.outer, h) {
+            continue;
+        }
+        if let Option::Some(turns) = Turns::of(f, shape, from, h) {
+            if let Option::Some(plan) = plan_of(f, from, turns) {
+                put(f, plan);
+                any = true;
+            }
+        }
+    }
+    return any;
+}
+
+fn plan_of(Func f, Origins from, Turns t) -> Option<Plan> {
+    if t.down || t.blocks.len() > MOST {
+        return Option::None;
+    }
+    // The head: the index, the array, and the test.
+    let out = -1;
+    let lengths: HashMap<int, int> = HashMap::new();
+    for i in f.blocks[t.head].insts {
+        match i.op {
+            Op::Phi { ty, args: _ } => {
+                if i.dest != t.index {
+                    if out >= 0 || ty != Ty::HeapRef {
+                        return Option::None;
+                    }
+                    out = i.dest;
+                }
+            },
+            Op::Const { value: _ } => {},
+            Op::ArrayLen { array } => {
+                if !t.before(from, array) {
+                    return Option::None;
+                }
+                lengths.insert(i.dest, array);
+            },
+            default => {
+                if !computes(i.op) || traps(f, i.op) {
+                    return Option::None;
+                }
+            },
+        }
+    }
+    if out < 0 {
+        return Option::None;
+    }
+    // The last block: the push and the step.
+    let value = -1;
+    let taken = false;
+    let read = -1;
+    let byte: HashMap<int, int> = HashMap::new();
+    for i in f.blocks[t.last].insts {
+        match i.op {
+            Op::Const { value: _ } => {},
+            Op::ArrayPush { array, value: v, owned } => {
+                if value >= 0 || array != out {
+                    return Option::None;
+                }
+                value = v;
+                taken = owned.is_some();
+                // The head has to go on with it.
+                for p in f.blocks[t.head].insts {
+                    if p.dest == out && t.after(p) != i.dest {
+                        return Option::None;
+                    }
+                }
+            },
+            Op::Bin {
+                op,
+                ty: _,
+                lhs,
+                rhs,
+            } => {
+                if op == BinOp::BitAnd && from.is_number(rhs, 255) {
+                    byte.insert(i.dest, lhs);
+                } else if op == BinOp::BitAnd && from.is_number(lhs, 255) {
+                    byte.insert(i.dest, rhs);
+                } else if i.dest != t.next {
+                    return Option::None;
+                }
+            },
+            Op::Index { array, index, unchecked: _ } => {
+                if read >= 0 || index != t.index || !t.before(from, array) {
+                    return Option::None;
+                }
+                read = array;
+            },
+            default => {
+                return Option::None;
+            },
+        }
+    }
+    if value < 0 {
+        return Option::None;
+    }
+    let tests: Vec<int> = [];
+    let stops = false;
+    for b in t.blocks {
+        if b == t.head || b == t.last {
+            continue;
+        }
+        if b == t.first {
+            let list: Vec<int> = [b];
+            for x in tests {
+                list.push(x);
+            }
+            tests = list;
+        } else {
+            tests.push(b);
+        }
+        for i in f.blocks[b].insts {
+            let array = match i.op {
+                Op::Const { value: _ } => read,
+                Op::Cmp {
+                    op: _,
+                    ty: _,
+                    lhs: _,
+                    rhs: _,
+                } => read,
+                Op::Unary { op: _, src: _ } => if f.ty(i.dest) == Ty::Bool {
+                    read
+                } else {
+                    -2
+                },
+                Op::Bin {
+                    op,
+                    ty: _,
+                    lhs,
+                    rhs,
+                } => match op {
+                    BinOp::BitAnd => {
+                        if from.is_number(rhs, 255) {
+                            byte.insert(i.dest, lhs);
+                        }
+                        read
+                    },
+                    BinOp::BitOr => read,
+                    BinOp::Xor => read,
+                    default => -2,
+                },
+                Op::Phi { ty, args: _ } => if ty == Ty::Bool {
+                    read
+                } else {
+                    -2
+                },
+                Op::Index { array, index, unchecked: _ } => if index == t.index {
+                    array
+                } else {
+                    -2
+                },
+                Op::HostInvoke {
+                    hi: _,
+                    id,
+                    layout: _,
+                    args,
+                } => if id == host_id("string_byte_at") && args[1] == t.index {
+                    args[0]
+                } else {
+                    -2
+                },
+                default => -2,
+            };
+            if array == -2 || array >= 0 && (read >= 0 && read != array || !t.before(from, array)) {
+                return Option::None;
+            }
+            read = array;
+        }
+        for x in f.blocks[b].targets() {
+            if !t.inside(x) && !gives_up(f, x) {
+                stops = true;
+            }
+        }
+        let fine = match f.blocks[b].end() {
+            Term::Jump(_) => true,
+            Term::Br { cond: _, taken: _, not_taken: _ } => true,
+            default => false,
+        };
+        if !fine {
+            return Option::None;
+        }
+    }
+    if let Option::Some(x) = byte.get(value) {
+        value = x;
+    }
+    if t.before(from, value) || from.constant(value).is_some() {
+        let ty = f.ty(value);
+        if read >= 0 || tests.len() > 0 || t.inclusive || taken {
+            return Option::None;
+        }
+        if ty != Ty::I64 && ty != Ty::Bool && ty != Ty::HeapRef {
+            return Option::None;
+        }
+        // Not up to the length of what it makes longer.
+        if !t.before(from, t.limit) && from.constant(t.limit).is_none() {
+            return Option::None;
+        }
+        return Option::Some(new Plan(t, out, Pushed::Same(value), false, tests));
+    }
+    let element = match from.made[value] {
+        Op::Index { array: _, index: _, unchecked: _ } => true,
+        Op::HostInvoke {
+            hi: _,
+            id: _,
+            layout: _,
+            args: _,
+        } => true,
+        default => false,
+    };
+    if !element || taken || read < 0 || f.ty(read) != Ty::HeapRef {
+        return Option::None;
+    }
+    let whole = false;
+    if !t.before(from, t.limit) && from.constant(t.limit).is_none() {
+        if lengths.get(t.limit).unwrap_or(-1) != read {
+            return Option::None;
+        }
+        whole = true;
+    }
+    if t.inclusive && stops {
+        return Option::None;
+    }
+    return Option::Some(
+        new Plan(t, out, Pushed::Elements { of: read, stops: stops }, whole, tests),
+    );
+}
+
+/// Whether `b` stops the program.
+fn gives_up(Func f, int b) -> bool {
+    return match f.blocks[b].end() {
+        Term::Unreachable => f.blocks[b].insts.len() == 0 || !is_phi(f.blocks[b].insts[0]),
+        default => false,
+    };
+}
+
+/// Puts the call of `plan` in front of its loop:
+///
+/// ```text
+/// check: every element there?  yes: fast, no: skip
+/// fast:  the call, after a loop that looks for the end if a turn may stop
+/// skip:
+/// join:  the index, for the loop as it was
+/// ```
+fn put(Func f, Plan plan) {
+    let t = plan.turns;
+    let from = Origins::of(f);
+    let check = f.blocks.len();
+    let skip = check + 1;
+    let join = check + 2;
+    let fast = check + 3;
+    let w = new Writer(f, []);
+    let starts = w.enter(t.head, t.blocks, check);
+    let first = -1;
+    let out = -1;
+    let k = 0;
+    for i in f.blocks[t.head].insts {
+        if is_phi(i) {
+            if i.dest == t.index {
+                first = starts[k];
+            } else {
+                out = starts[k];
+            }
+            k += 1;
+        }
+    }
+    let zero = w.number(0);
+    let ok = w.test(CmpOp::Ge, first, zero);
+    let end = t.limit;
+    if let Pushed::Elements { of, stops: _ } = plan.pushed {
+        let length = w.add(Ty::I64, Op::ArrayLen { array: of });
+        if plan.whole {
+            end = length;
+        } else {
+            end = outside(w, from, t, end);
+        }
+        let fits = if t.inclusive {
+            CmpOp::Lt
+        } else {
+            CmpOp::Le
+        };
+        ok = w.both(ok, w.test(fits, end, length));
+    } else {
+        end = outside(w, from, t, end);
+    }
+    let runs = if t.inclusive {
+        CmpOp::Le
+    } else {
+        CmpOp::Lt
+    };
+    ok = w.both(ok, w.test(runs, first, end));
+    let tests = w.insts;
+    w.insts = [];
+    let blocks: Vec<Block> = [
+        new Block(check, tests, Option::Some(Term::Br { cond: ok, taken: fast, not_taken: skip })),
+        new Block(skip, [], Option::Some(Term::Jump(join))),
+    ];
+    let after = -1;
+    let last = fast;
+    let more: Vec<Block> = [];
+    match plan.pushed {
+        Pushed::Same(value) => {
+            let v = outside(w, from, t, value);
+            let n = w.minus(end, first);
+            w.add(
+                Ty::I64,
+                Op::HostInvoke {
+                    hi: Option::None,
+                    id: host_id("vec_fill"),
+                    layout: 0,
+                    args: [out, v, n],
+                },
+            );
+            after = end;
+            more.push(new Block(fast, w.insts, Option::Some(Term::Jump(join))));
+        },
+        Pushed::Elements { of, stops } => {
+            if t.inclusive {
+                let one = w.number(1);
+                end = w.add(Ty::I64, Op::Bin { op: BinOp::Add, ty: Ty::I64, lhs: end, rhs: one });
+            }
+            if stops {
+                last = fast + 1;
+                let at = w.f.value(Ty::I64);
+                more = looking(w, plan, new Search(check, fast, last, first, end, at));
+                end = at;
+            }
+            after = w.add(
+                Ty::I64,
+                Op::HostInvoke {
+                    hi: Option::None,
+                    id: host_id("vec_extend_range"),
+                    layout: 0,
+                    args: [out, of, first, end],
+                },
+            );
+            let call = new Block(last, w.insts, Option::Some(Term::Jump(join)));
+            // The blocks go by their numbers.
+            let all: Vec<Block> = [];
+            for b in more {
+                if b.id < last {
+                    all.push(b);
+                }
+            }
+            all.push(call);
+            for b in more {
+                if b.id > last {
+                    all.push(b);
+                }
+            }
+            more = all;
+        },
+    }
+    w.insts = [];
+    let index = w.add(
+        Ty::I64,
+        Op::Phi { ty: Ty::I64, args: [new PhiArg(skip, first), new PhiArg(last, after)] },
+    );
+    blocks.push(new Block(join, w.insts, Option::Some(Term::Jump(t.head))));
+    for b in more {
+        blocks.push(b);
+    }
+    for b in blocks {
+        w.f.blocks.push(b);
+    }
+    let values: Vec<int> = [];
+    for i in f.blocks[t.head].insts {
+        if is_phi(i) {
+            values
+                .push(
+                    if i.dest == t.index {
+                        index
+                    } else {
+                        out
+                    },
+                );
+        }
+    }
+    w.start(t.head, t.blocks, join, values);
+    f.blocks = w.f.blocks;
+    f.types = w.f.types;
+    f.sets = w.f.sets;
+}
+
+/// `v` in front of the loop, where it is or a constant.
+fn outside(Writer w, Origins from, Turns t, int v) -> int {
+    if t.before(from, v) {
+        return v;
+    }
+    return w.add(w.f.ty(v), from.made[v]);
+}
+
+/// A loop that looks for the turn that leaves another.
+class Search {
+    /// The block it comes from, its head, and where it goes on.
+    pub check: int,
+    pub head: int,
+    pub done: int,
+    /// The index it starts with, and what that stays below.
+    pub first: int,
+    pub limit: int,
+    /// The index it is at.
+    pub at: int,
+}
+
+/// The blocks of the loop `s` for the loop of `plan`: copies of the ones that
+/// decide whether a turn pushes.
+fn looking(Writer w, Plan plan, Search s) -> Vec<Block> {
+    let t = plan.turns;
+    let step = s.done + 1;
+    let copy: HashMap<int, int> = HashMap::new();
+    for k in 0..plan.tests.len() {
+        copy.insert(plan.tests[k], step + 1 + k);
+    }
+    let next = w.f.value(Ty::I64);
+    let below = w.f.value(Ty::Bool);
+    let head: Vec<Inst> = [
+        new Inst(
+            s.at,
+            Op::Phi { ty: Ty::I64, args: [new PhiArg(s.check, s.first), new PhiArg(step, next)] },
+        ),
+        new Inst(below, Op::Cmp { op: CmpOp::Lt, ty: Ty::I64, lhs: s.at, rhs: s.limit }),
+    ];
+    let one = w.f.value(Ty::I64);
+    let up: Vec<Inst> = [
+        new Inst(one, Op::Const { value: Const::I64(1) }),
+        new Inst(next, Op::Bin { op: BinOp::Add, ty: Ty::I64, lhs: s.at, rhs: one }),
+    ];
+    let out: Vec<Block> = [
+        new Block(
+            s.head,
+            head,
+            Option::Some(
+                Term::Br {
+                    cond: below,
+                    taken: copy.get(plan.tests[0]).unwrap_or(0),
+                    not_taken: s.done,
+                },
+            ),
+        ),
+        new Block(step, up, Option::Some(Term::Jump(s.head))),
+    ];
+    let names: Vec<int> = [];
+    for v in 0..w.f.types.len() {
+        names.push(v);
+    }
+    names[t.index] = s.at;
+    for b in plan.tests {
+        for i in w.f.blocks[b].insts {
+            let v = w.f.value(w.f.ty(i.dest));
+            names[i.dest] = v;
+            if holds(w.f.sets.byte_loads, i.dest) {
+                w.f.sets.byte_loads.push(v);
+            }
+        }
+    }
+    for b in plan.tests {
+        let insts: Vec<Inst> = [];
+        for i in w.f.blocks[b].insts {
+            let op = renamed(i.op, names);
+            if let Op::Phi { ty, args } = op {
+                for k in 0..args.len() {
+                    args[k].block = copy.get(args[k].block).unwrap_or(s.head);
+                }
+                op = Op::Phi { ty: ty, args: args };
+            }
+            insts.push(new Inst(names[i.dest], op));
+        }
+        let end = match w.f.blocks[b].end() {
+            Term::Br { cond, taken, not_taken } => Term::Br {
+                cond: names[cond],
+                taken: goes_to(w.f, plan, copy, s, taken),
+                not_taken: goes_to(w.f, plan, copy, s, not_taken),
+            },
+            Term::Jump(x) => Term::Jump(goes_to(w.f, plan, copy, s, x)),
+            default => Term::Unreachable,
+        };
+        out.push(new Block(copy.get(b).unwrap_or(0), insts, Option::Some(end)));
+    }
+    return out;
+}
+
+fn goes_to(Func f, Plan plan, HashMap<int, int> copy, Search s, int b) -> int {
+    if let Option::Some(x) = copy.get(b) {
+        return x;
+    }
+    if b == plan.turns.last {
+        return s.done + 1;
+    }
+    if gives_up(f, b) {
+        return b;
+    }
+    return s.done;
+}

@@ -1,0 +1,923 @@
+// Turns of a loop over bytes that do nothing, 64 at a time.
+//
+// A loop whose index goes by one, up or down, and that for some bytes only goes
+// on to the next turn gets a `ByteScan` in front of each turn, which gives the
+// first index whose turn does something. The loop as it was does that turn. The
+// scan ends by itself at the limit and before an index out of range.
+//
+// Which bytes those are is read from the tests on the ways to the end of a
+// turn: each block has a mask, the bytes that lead to it. A block that does
+// more than to test leads nowhere here.
+use collections::map::HashMap;
+use mir::func::Block;
+use mir::func::Func;
+use mir::host::host_id;
+use mir::inst::BinOp;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::LaneExpr;
+use mir::inst::LaneVal;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::ScanStream;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::UnaryOp;
+use opt::effects::computes;
+use opt::effects::traps;
+use opt::settle::is_phi;
+use opt::shape::Shape;
+use opt::shape::holds;
+use opt::shape::retargeted;
+use opt::turns::Origins;
+use opt::turns::Turns;
+use opt::turns::Writer;
+use opt::turns::opposite;
+use opt::turns::turned;
+
+/// The arrays a scan can read, the numbers it compares with, the size of its
+/// mask, and the registers the backend has for all of it.
+const MOST_STREAMS: int = 4;
+
+const MOST_NUMBERS: int = 8;
+
+const MOST_NODES: int = 24;
+
+const REGISTERS: int = 8;
+
+/// A loop with more blocks is left alone.
+const MOST_BLOCKS: int = 400;
+
+/// A way from block `a` to `b` is `a * WAY + b`.
+const WAY: int = 0x100000000;
+
+/// What a value is in 64 turns.
+enum Lane {
+    Index,
+    /// The index and a value that stays the same.
+    Beside(int),
+    /// The bytes of a stream.
+    Bytes(int),
+    /// The same number in each turn: a value, or a constant.
+    Same(int),
+    Constant(int),
+    Mask(LaneExpr),
+}
+
+/// The bytes of `array` from the index on, or from `off` after it, -1 for none.
+class Bytes {
+    pub array: int,
+    pub off: int,
+}
+
+enum Number {
+    Value(int),
+    Constant(int),
+}
+
+class Plan {
+    pub turns: Turns,
+    pub streams: Vec<Bytes>,
+    pub numbers: Vec<Number>,
+    pub expr: LaneExpr,
+    /// The array whose length the limit is, or -1.
+    pub whole: int,
+}
+
+/// Puts a scan in each loop of `f` it can, for `f` as `opt::settle` leaves it.
+/// Whether it did; the blocks are then in no order. Not twice for a function.
+fn by_bytes(Func f) -> bool {
+    if f.sets.byte_loads.len() == 0 && !reads_strings(f) {
+        return false;
+    }
+    let shape = Shape::of(f);
+    if !shape.regular {
+        return false;
+    }
+    let from = Origins::of(f);
+    let plans: Vec<Plan> = [];
+    for h in 1..shape.head.len() {
+        if shape.head[h] != h {
+            continue;
+        }
+        if let Option::Some(turns) = Turns::of(f, shape, from, h) {
+            if turns.blocks.len() > MOST_BLOCKS {
+                continue;
+            }
+            let w = new Walk(f, from, turns, HashMap::new(), [], [], false);
+            if let Option::Some(plan) = w.plan(shape) {
+                plans.push(plan);
+            }
+        }
+    }
+    for plan in plans {
+        put(f, plan);
+    }
+    return plans.len() > 0;
+}
+
+fn reads_strings(Func f) -> bool {
+    let id = host_id("string_byte_at");
+    for b in f.blocks {
+        for i in b.insts {
+            if let Op::HostInvoke {
+                hi: _,
+                id: x,
+                layout: _,
+                args: _,
+            } = i.op {
+                if x == id {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+class Walk {
+    f: Func,
+    from: Origins,
+    turns: Turns,
+    lanes: HashMap<int, Lane>,
+    streams: Vec<Bytes>,
+    numbers: Vec<Number>,
+    /// The instruction at hand does more than to compute.
+    stop: bool,
+}
+
+impl Walk {
+    fn lane(int v) -> Option<Lane> {
+        if v == self.turns.index {
+            return Option::Some(Lane::Index);
+        }
+        if let Option::Some(l) = self.lanes.get(v) {
+            return Option::Some(l);
+        }
+        if let Op::Const { value } = self.from.made[v] {
+            return match value {
+                Const::I64(k) => Option::Some(Lane::Constant(k)),
+                Const::Bool(b) => Option::Some(Lane::Mask(LaneExpr::Const(b))),
+                default => Option::None,
+            };
+        }
+        if self.turns.before(self.from, v) && self.f.ty(v) == Ty::I64 {
+            return Option::Some(Lane::Same(v));
+        }
+        return Option::None;
+    }
+
+    fn read(int array, int index) -> Option<Lane> {
+        self.stop = true;
+        if !self.turns.before(self.from, array) || self.f.ty(array) != Ty::HeapRef {
+            return Option::None;
+        }
+        let off = match self.lane(index) {
+            Option::Some(l) => match l {
+                Lane::Index => -1,
+                Lane::Beside(v) => v,
+                default => {
+                    return Option::None;
+                },
+            },
+            Option::None => {
+                return Option::None;
+            },
+        };
+        self.stop = false;
+        for k in 0..self.streams.len() {
+            if self.streams[k].array == array && self.streams[k].off == off {
+                return Option::Some(Lane::Bytes(k));
+            }
+        }
+        if self.streams.len() == MOST_STREAMS {
+            self.stop = true;
+            return Option::None;
+        }
+        self.streams.push(new Bytes(array, off));
+        return Option::Some(Lane::Bytes(self.streams.len() - 1));
+    }
+
+    fn mask(int v) -> Option<LaneExpr> {
+        if let Option::Some(l) = self.lane(v) {
+            if let Lane::Mask(m) = l {
+                return Option::Some(m);
+            }
+        }
+        return Option::None;
+    }
+
+    /// What `i` gives in 64 turns, if that can be said. Sets `stop` if it does
+    /// more than that.
+    fn step(Inst i) -> Option<Lane> {
+        self.stop = false;
+        match i.op {
+            Op::Const { value: _ } => {
+                return self.lane(i.dest);
+            },
+            Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args,
+            } => {
+                if id == host_id("string_byte_at") {
+                    return self.read(args[0], args[1]);
+                }
+            },
+            Op::Index { array, index, unchecked: _ } => {
+                if holds(self.f.sets.byte_loads, i.dest) {
+                    return self.read(array, index);
+                }
+                self.stop = true;
+                return Option::None;
+            },
+            Op::Bin { op, ty, lhs, rhs } => {
+                if op == BinOp::Add && ty == Ty::I64 {
+                    if lhs == self.turns.index && self.stays(rhs) {
+                        return Option::Some(Lane::Beside(rhs));
+                    }
+                    if rhs == self.turns.index && self.stays(lhs) {
+                        return Option::Some(Lane::Beside(lhs));
+                    }
+                }
+                if op == BinOp::BitAnd {
+                    if self.from.is_number(rhs, 255) && self.is_byte(lhs) {
+                        return self.lane(lhs);
+                    }
+                    if self.from.is_number(lhs, 255) && self.is_byte(rhs) {
+                        return self.lane(rhs);
+                    }
+                }
+                if ty == Ty::Bool && (op == BinOp::BitAnd || op == BinOp::BitOr) {
+                    if let Option::Some(a) = self.mask(lhs) {
+                        if let Option::Some(b) = self.mask(rhs) {
+                            return Option::Some(
+                                Lane::Mask(
+                                    if op == BinOp::BitAnd {
+                                        both(a, b)
+                                    } else {
+                                        either(a, b)
+                                    },
+                                ),
+                            );
+                        }
+                    }
+                }
+            },
+            Op::Cmp { op, ty, lhs, rhs } => {
+                if ty == Ty::I64 {
+                    return self.compared(op, lhs, rhs);
+                }
+            },
+            Op::Unary { op, src } => {
+                if op == UnaryOp::Not && self.f.ty(src) == Ty::Bool {
+                    if let Option::Some(m) = self.mask(src) {
+                        return Option::Some(Lane::Mask(negated(m)));
+                    }
+                }
+            },
+            default => {},
+        }
+        self.stop = !computes(i.op) || traps(self.f, i.op) || reads_memory(i.op);
+        return Option::None;
+    }
+
+    fn stays(int v) -> bool {
+        return self.turns.before(self.from, v) || self.from.constant(v).is_some();
+    }
+
+    fn is_byte(int v) -> bool {
+        if let Option::Some(l) = self.lane(v) {
+            if let Lane::Bytes(_) = l {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn compared(CmpOp op, int lhs, int rhs) -> Option<Lane> {
+        let signed = match op {
+            CmpOp::ULt => false,
+            CmpOp::ULe => false,
+            CmpOp::UGt => false,
+            CmpOp::UGe => false,
+            default => true,
+        };
+        if !signed {
+            self.stop = true;
+            return Option::None;
+        }
+        if !self.is_byte(lhs) {
+            if !self.is_byte(rhs) {
+                return Option::None;
+            }
+            let v = lhs;
+            lhs = rhs;
+            rhs = v;
+            op = turned(op);
+        }
+        let k = 0;
+        if let Option::Some(l) = self.lane(lhs) {
+            if let Lane::Bytes(x) = l {
+                k = x;
+            }
+        }
+        let other = match self.lane(rhs) {
+            Option::Some(r) => match r {
+                Lane::Bytes(x) => LaneVal::Stream(x),
+                Lane::Constant(c) => {
+                    if let Option::Some(yes) = always(op, c) {
+                        return Option::Some(Lane::Mask(LaneExpr::Const(yes)));
+                    }
+                    match self.number(Number::Constant(c)) {
+                        Option::Some(n) => LaneVal::Scalar(n),
+                        Option::None => {
+                            return Option::None;
+                        },
+                    }
+                },
+                Lane::Same(v) => match self.number(Number::Value(v)) {
+                    Option::Some(n) => LaneVal::Scalar(n),
+                    Option::None => {
+                        return Option::None;
+                    },
+                },
+                default => {
+                    return Option::None;
+                },
+            },
+            Option::None => {
+                return Option::None;
+            },
+        };
+        return Option::Some(Lane::Mask(LaneExpr::Cmp(op, LaneVal::Stream(k), other)));
+    }
+
+    fn number(Number n) -> Option<int> {
+        for k in 0..self.numbers.len() {
+            if self.numbers[k] == n {
+                return Option::Some(k);
+            }
+        }
+        if self.numbers.len() == MOST_NUMBERS {
+            return Option::None;
+        }
+        self.numbers.push(n);
+        return Option::Some(self.numbers.len() - 1);
+    }
+
+    /// What to scan for in the loop.
+    pub fn plan(Shape shape) -> Option<Plan> {
+        let f = self.f;
+        let t = self.turns;
+        // The head may be left out for many turns.
+        for i in f.blocks[t.head].insts {
+            if !is_phi(i) && (!computes(i.op) || traps(f, i.op)) {
+                return Option::None;
+            }
+        }
+        for i in f.blocks[t.last].insts {
+            if let Op::Const { value: _ } = i.op {
+                continue;
+            }
+            if !is_phi(i) && i.dest != t.next {
+                return Option::None;
+            }
+        }
+        let whole = -1;
+        if !self.stays(t.limit) {
+            if let Op::ArrayLen { array } = self.from.made[t.limit] {
+                if self.from.place[t.limit] == t.head && t.before(self.from, array) {
+                    whole = array;
+                }
+            }
+            if whole < 0 {
+                return Option::None;
+            }
+        }
+        // The mask of each block, and of each way out of one, by both.
+        let masks: HashMap<int, LaneExpr> = HashMap::new();
+        let ways: HashMap<int, LaneExpr> = HashMap::new();
+        masks.insert(t.first, LaneExpr::Const(true));
+        ways.insert(t.head * WAY + t.first, LaneExpr::Const(true));
+        for b in t.blocks {
+            if b == t.head || b == t.last || shape.head[b] != t.head {
+                continue;
+            }
+            if let Option::Some(here) = masks.get(b) {
+                if size(here) > MOST_NODES {
+                    return Option::None;
+                }
+                if !self.through(b, ways) {
+                    continue;
+                }
+                let outs: Vec<(int, LaneExpr)> = [];
+                match f.blocks[b].end() {
+                    Term::Jump(x) => outs.push((x, here)),
+                    Term::Br { cond, taken, not_taken } => {
+                        if let Option::Some(m) = self.mask(cond) {
+                            outs.push((taken, both(here, m)));
+                            outs.push((not_taken, both(here, negated(m))));
+                        }
+                    },
+                    default => {},
+                }
+                for (x, m) in outs {
+                    ways.insert(b * WAY + x, m);
+                    if x > b && x < shape.head.len() && t.inside(x) {
+                        let old = masks.get(x).unwrap_or(LaneExpr::Const(false));
+                        masks.insert(x, either(old, m));
+                    }
+                }
+            }
+        }
+        // The turns that change nothing but the index.
+        let idle = LaneExpr::Const(false);
+        for p in shape.preds[t.last] {
+            if let Option::Some(m) = ways.get(p * WAY + t.last) {
+                if self.leaves_all(p) {
+                    idle = either(idle, m);
+                }
+            }
+        }
+        let expr = negated(idle);
+        if expr == LaneExpr::Const(true) || size(expr) > MOST_NODES {
+            return Option::None;
+        }
+        // Only the streams it reads, each in a register.
+        let used: Vec<int> = [];
+        expr = renumbered(expr, used);
+        if used.len() == 0 || registers(expr) + used.len() > REGISTERS {
+            return Option::None;
+        }
+        let streams: Vec<Bytes> = [];
+        for k in used {
+            streams.push(self.streams[k]);
+        }
+        return Option::Some(new Plan(t, streams, self.numbers, expr, whole));
+    }
+
+    /// Whether block `b` only computes, with its values in `lanes`.
+    fn through(int b, HashMap<int, LaneExpr> ways) -> bool {
+        for i in self.f.blocks[b].insts {
+            if let Op::Phi { ty, args } = i.op {
+                if ty != Ty::Bool {
+                    return false;
+                }
+                let m = LaneExpr::Const(false);
+                for a in args {
+                    if let Option::Some(way) = ways.get(a.block * WAY + b) {
+                        match self.mask(a.value) {
+                            Option::Some(v) => {
+                                m = either(m, both(way, v));
+                            },
+                            Option::None => {
+                                return false;
+                            },
+                        }
+                    }
+                }
+                self.lanes.insert(i.dest, Lane::Mask(m));
+                continue;
+            }
+            let l = self.step(i);
+            if self.stop {
+                return false;
+            }
+            if let Option::Some(x) = l {
+                self.lanes.insert(i.dest, x);
+            }
+        }
+        return true;
+    }
+
+    /// Whether a turn that comes to its end from `p` leaves all the loop carries
+    /// but the index as it was.
+    fn leaves_all(int p) -> bool {
+        for i in self.f.blocks[self.turns.head].insts {
+            if !is_phi(i) {
+                break;
+            }
+            let next = self.turns.after(i);
+            if i.dest == self.turns.index || next == i.dest {
+                continue;
+            }
+            let same = false;
+            for j in self.f.blocks[self.turns.last].insts {
+                if j.dest == next {
+                    if let Op::Phi { ty: _, args } = j.op {
+                        for a in args {
+                            same = same || a.block == p && a.value == i.dest;
+                        }
+                    }
+                }
+            }
+            if !same {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+fn reads_memory(Op op) -> bool {
+    return match op {
+        Op::Const { value: _ } => false,
+        Op::Bin {
+            op: _,
+            ty: _,
+            lhs: _,
+            rhs: _,
+        } => false,
+        Op::Cmp {
+            op: _,
+            ty: _,
+            lhs: _,
+            rhs: _,
+        } => false,
+        Op::Unary { op: _, src: _ } => false,
+        Op::Cast { kind: _, to: _, src: _ } => false,
+        Op::Select {
+            ty: _,
+            cond: _,
+            yes: _,
+            no: _,
+        } => false,
+        default => true,
+    };
+}
+
+/// Whether each byte, or none, compares so with `c`.
+fn always(CmpOp op, int c) -> Option<bool> {
+    let least = c <= 0;
+    let below = c < 0;
+    let most = c >= 255;
+    return match op {
+        CmpOp::Lt => if least {
+            Option::Some(false)
+        } else {
+            Option::None
+        },
+        CmpOp::Ge => if least {
+            Option::Some(true)
+        } else {
+            Option::None
+        },
+        CmpOp::Le => if below {
+            Option::Some(false)
+        } else if most {
+            Option::Some(true)
+        } else {
+            Option::None
+        },
+        CmpOp::Gt => if below {
+            Option::Some(true)
+        } else if most {
+            Option::Some(false)
+        } else {
+            Option::None
+        },
+        CmpOp::Eq => if below || c > 255 {
+            Option::Some(false)
+        } else {
+            Option::None
+        },
+        CmpOp::Ne => if below || c > 255 {
+            Option::Some(true)
+        } else {
+            Option::None
+        },
+        default => Option::None,
+    };
+}
+
+/// The tests that all have to hold for `e`.
+fn parts(LaneExpr e, Vec<LaneExpr> out) {
+    if let LaneExpr::And(a, b) = e {
+        parts(a, out);
+        parts(b, out);
+    } else {
+        out.push(e);
+    }
+}
+
+fn has(Vec<LaneExpr> list, LaneExpr e) -> bool {
+    for x in list {
+        if x == e {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether one is the opposite of the other.
+fn are_opposite(LaneExpr a, LaneExpr b) -> bool {
+    if let LaneExpr::Not(x) = a {
+        if x == b {
+            return true;
+        }
+    }
+    if let LaneExpr::Not(x) = b {
+        if x == a {
+            return true;
+        }
+    }
+    if let LaneExpr::Cmp(op, l, r) = a {
+        return b == LaneExpr::Cmp(opposite(op), l, r);
+    }
+    return false;
+}
+
+fn both(LaneExpr a, LaneExpr b) -> LaneExpr {
+    if let LaneExpr::Const(x) = a {
+        return if x {
+            b
+        } else {
+            a
+        };
+    }
+    if let LaneExpr::Const(x) = b {
+        return if x {
+            a
+        } else {
+            b
+        };
+    }
+    if a == b {
+        return a;
+    }
+    if are_opposite(a, b) {
+        return LaneExpr::Const(false);
+    }
+    if let LaneExpr::Or(x, y) = b {
+        if are_opposite(x, a) {
+            return both(a, y);
+        }
+    }
+    if let LaneExpr::Or(x, y) = a {
+        if are_opposite(x, b) {
+            return both(y, b);
+        }
+    }
+    let left: Vec<LaneExpr> = [];
+    let right: Vec<LaneExpr> = [];
+    parts(a, left);
+    parts(b, right);
+    let more = false;
+    for y in right {
+        for x in left {
+            if are_opposite(x, y) {
+                return LaneExpr::Const(false);
+            }
+        }
+        more = more || !has(left, y);
+    }
+    if !more {
+        return a;
+    }
+    more = false;
+    for x in left {
+        more = more || !has(right, x);
+    }
+    if !more {
+        return b;
+    }
+    return LaneExpr::And(a, b);
+}
+
+fn all(Vec<LaneExpr> list) -> LaneExpr {
+    let out = LaneExpr::Const(true);
+    for x in list {
+        out = both(out, x);
+    }
+    return out;
+}
+
+fn either(LaneExpr a, LaneExpr b) -> LaneExpr {
+    if let LaneExpr::Const(x) = a {
+        return if x {
+            a
+        } else {
+            b
+        };
+    }
+    if let LaneExpr::Const(x) = b {
+        return if x {
+            b
+        } else {
+            a
+        };
+    }
+    if a == b {
+        return a;
+    }
+    if are_opposite(a, b) {
+        return LaneExpr::Const(true);
+    }
+    if let LaneExpr::And(x, y) = b {
+        if are_opposite(x, a) {
+            return either(a, y);
+        }
+    }
+    if let LaneExpr::And(x, y) = a {
+        if are_opposite(x, b) {
+            return either(y, b);
+        }
+    }
+    // What both need is needed once.
+    let left: Vec<LaneExpr> = [];
+    let right: Vec<LaneExpr> = [];
+    parts(a, left);
+    parts(b, right);
+    let shared: Vec<LaneExpr> = [];
+    let l: Vec<LaneExpr> = [];
+    let r: Vec<LaneExpr> = [];
+    for x in left {
+        if has(right, x) {
+            shared.push(x);
+        } else {
+            l.push(x);
+        }
+    }
+    if shared.len() == 0 {
+        return LaneExpr::Or(a, b);
+    }
+    for y in right {
+        if !has(shared, y) {
+            r.push(y);
+        }
+    }
+    return both(all(shared), either(all(l), all(r)));
+}
+
+fn negated(LaneExpr e) -> LaneExpr {
+    return match e {
+        LaneExpr::Const(x) => LaneExpr::Const(!x),
+        LaneExpr::Not(x) => x,
+        LaneExpr::Cmp(op, l, r) => LaneExpr::Cmp(opposite(op), l, r),
+        LaneExpr::And(a, b) => {
+            let out = either(negated(a), negated(b));
+            if size(out) <= 1 + size(e) {
+                out
+            } else {
+                LaneExpr::Not(e)
+            }
+        },
+        LaneExpr::Or(a, b) => {
+            let out = both(negated(a), negated(b));
+            if size(out) <= 1 + size(e) {
+                out
+            } else {
+                LaneExpr::Not(e)
+            }
+        },
+    };
+}
+
+fn size(LaneExpr e) -> int {
+    return match e {
+        LaneExpr::Const(_) => 1,
+        LaneExpr::Cmp(_, _, _) => 1,
+        LaneExpr::And(a, b) => 1 + size(a) + size(b),
+        LaneExpr::Or(a, b) => 1 + size(a) + size(b),
+        LaneExpr::Not(a) => 1 + size(a),
+    };
+}
+
+/// The registers `e` takes besides the streams.
+fn registers(LaneExpr e) -> int {
+    return match e {
+        LaneExpr::And(a, b) => larger(registers(a), 1 + registers(b)),
+        LaneExpr::Or(a, b) => larger(registers(a), 1 + registers(b)),
+        LaneExpr::Not(a) => registers(a),
+        default => 1,
+    };
+}
+
+fn larger(int a, int b) -> int {
+    return if a > b {
+        a
+    } else {
+        b
+    };
+}
+
+/// `e` with its streams by their position in `used`.
+fn renumbered(LaneExpr e, Vec<int> used) -> LaneExpr {
+    return match e {
+        LaneExpr::Const(_) => e,
+        LaneExpr::Cmp(op, l, r) => {
+            let a = stream_of(l, used);
+            LaneExpr::Cmp(op, a, stream_of(r, used))
+        },
+        LaneExpr::And(a, b) => {
+            let x = renumbered(a, used);
+            LaneExpr::And(x, renumbered(b, used))
+        },
+        LaneExpr::Or(a, b) => {
+            let x = renumbered(a, used);
+            LaneExpr::Or(x, renumbered(b, used))
+        },
+        LaneExpr::Not(a) => LaneExpr::Not(renumbered(a, used)),
+    };
+}
+
+fn stream_of(LaneVal v, Vec<int> used) -> LaneVal {
+    if let LaneVal::Stream(k) = v {
+        for at in 0..used.len() {
+            if used[at] == k {
+                return LaneVal::Stream(at);
+            }
+        }
+        used.push(k);
+        return LaneVal::Stream(used.len() - 1);
+    }
+    return v;
+}
+
+/// Puts the scan of `plan` in its loop:
+///
+/// ```text
+/// before: the numbers it compares with
+/// scan:   the first index from here on whose turn does something
+/// head:   the loop as it was, whose turns go back to `scan`
+/// ```
+fn put(Func f, Plan plan) {
+    let t = plan.turns;
+    let from = Origins::of(f);
+    let before = f.blocks.len();
+    let scan = before + 1;
+    let w = new Writer(f, []);
+    let starts = w.enter(t.head, t.blocks, before);
+    let zero = w.number(0);
+    let numbers: Vec<int> = [];
+    for n in plan.numbers {
+        numbers
+            .push(
+                match n {
+                    Number::Value(v) => v,
+                    Number::Constant(k) => w.number(k),
+                },
+            );
+    }
+    let streams: Vec<ScanStream> = [];
+    for s in plan.streams {
+        let at = s.off;
+        if at < 0 {
+            at = zero;
+        } else if !t.before(from, at) {
+            at = w.add(Ty::I64, from.made[at]);
+        }
+        streams.push(new ScanStream(s.array, at));
+    }
+    let limit = t.limit;
+    if plan.whole < 0 && !t.before(from, limit) {
+        limit = w.add(Ty::I64, from.made[limit]);
+    }
+    let first = w.insts;
+    w.insts = [];
+    let values: Vec<int> = [];
+    let index = -1;
+    let k = 0;
+    for i in f.blocks[t.head].insts {
+        if let Op::Phi { ty, args: _ } = i.op {
+            let v = w.add(
+                ty,
+                Op::Phi {
+                    ty: ty,
+                    args: [new PhiArg(before, starts[k]), new PhiArg(t.last, t.after(i))],
+                },
+            );
+            if i.dest == t.index {
+                index = k;
+            }
+            values.push(v);
+            k += 1;
+        }
+    }
+    if plan.whole >= 0 {
+        limit = w.add(Ty::I64, Op::ArrayLen { array: plan.whole });
+    }
+    values[index] = w.add(
+        Ty::I64,
+        Op::ByteScan {
+            from: values[index],
+            bound: limit,
+            inclusive: t.inclusive,
+            backward: t.down,
+            streams: streams,
+            scalars: numbers,
+            expr: plan.expr,
+        },
+    );
+    w.f.blocks.push(new Block(before, first, Option::Some(Term::Jump(scan))));
+    w.f.blocks.push(new Block(scan, w.insts, Option::Some(Term::Jump(t.head))));
+    w.f.blocks[t.last].term = Option::Some(retargeted(w.f.blocks[t.last].end(), t.head, scan));
+    // The head is only reached from the scan now.
+    let none: Vec<int> = [];
+    w.start(t.head, none, scan, values);
+    f.blocks = w.f.blocks;
+    f.types = w.f.types;
+}

@@ -1,0 +1,144 @@
+// Calls of function values that can only be one function.
+//
+// `opt::inline` may then copy it, and the function value, which nobody calls
+// any more, goes with `opt::apart`.
+use collections::map::HashMap;
+use mir::func::Func;
+use mir::func::Section;
+use mir::inst::AllocKind;
+use mir::inst::CastKind;
+use mir::inst::IndirectPair;
+use mir::inst::Inst;
+use mir::inst::Op;
+
+/// A function and the first arguments it always gets.
+class Target {
+    pub label: int,
+    pub captures: Vec<int>,
+}
+
+/// The positions of the bodies by their labels.
+fn by_label(Section s) -> HashMap<int, int> {
+    let out: HashMap<int, int> = HashMap::new();
+    for k in 0..s.bodies.len() {
+        if let Option::Some(label) = s.bodies[k].entry {
+            out.insert(label, k);
+        }
+    }
+    return out;
+}
+
+/// The function that `op` makes a value of, called with no more than it takes.
+fn made_of(Op op) -> Option<int> {
+    return match op {
+        Op::Alloc { kind, elems: _, kinds: _ } => match kind {
+            AllocKind::Fn(label, _, mask) => if mask == 0 {
+                Option::Some(label)
+            } else {
+                Option::None
+            },
+            default => Option::None,
+        },
+        Op::CodePtr { target } => Option::Some(target),
+        default => Option::None,
+    };
+}
+
+/// Calls the functions that values of `f` are by their names. Whether there
+/// was one.
+fn called_by_name(Func f, Section s, HashMap<int, int> at) -> bool {
+    let known: HashMap<int, Target> = HashMap::new();
+    let some = false;
+    for b in f.blocks {
+        for i in b.insts {
+            if let Option::Some(label) = made_of(i.op) {
+                let captures = match i.op {
+                    Op::Alloc { kind: _, elems, kinds: _ } => elems,
+                    default => Vec::new(),
+                };
+                known.insert(i.dest, new Target(label, captures));
+                some = true;
+            }
+            let from = match i.op {
+                Op::Cast { kind, to: _, src } => if kind == CastKind::Word {
+                    src
+                } else {
+                    -1
+                },
+                Op::GcBarrier { object } => object,
+                default => -1,
+            };
+            if from >= 0 {
+                if let Option::Some(t) = known.get(from) {
+                    known.insert(i.dest, t);
+                }
+            }
+        }
+    }
+    if !some {
+        return false;
+    }
+    let any = false;
+    for b in 0..f.blocks.len() {
+        for k in 0..f.blocks[b].insts.len() {
+            let i = f.blocks[b].insts[k];
+            if let Op::CallIndirect { callee, args, dicts, pair } = i.op {
+                if let Option::Some(t) = known.get(callee) {
+                    let hi = pair.map(fn (IndirectPair p) => p.hi);
+                    if let Option::Some(op) = direct(t, args, dicts, hi, s, at) {
+                        f.blocks[b].insts[k] = new Inst(i.dest, op);
+                        any = true;
+                    }
+                }
+            }
+        }
+    }
+    return any;
+}
+
+/// The call of `t` with `args`, of which the last `dicts` are dictionaries,
+/// for a result of two words if there is a `hi`.
+fn direct(
+    Target t,
+    Vec<int> args,
+    int dicts,
+    Option<int> hi,
+    Section s,
+    HashMap<int, int> at,
+) -> Option<Op> {
+    let label = t.label;
+    let body = at.get(label)?;
+    if hi.is_some() {
+        label = s.bodies[body].func.pair_twin?;
+        body = at.get(label)?;
+    }
+    let g = s.bodies[body].func;
+    if g.ret_hi.is_some() != hi.is_some() || g.ret_more.len() > 0 || g.ret.is_none() || is_stream(g) {
+        return Option::None;
+    }
+    let all = t.captures;
+    for a in args {
+        all.push(a);
+    }
+    if all.len() != g.params.len() || dicts != 0 {
+        return Option::None;
+    }
+    return Option::Some(Op::Call { hi: hi, more: [], target: label, args: all });
+}
+
+/// Whether a call of `g` makes a generator.
+fn is_stream(Func g) -> bool {
+    for b in g.blocks {
+        for i in b.insts {
+            if let Op::Yield {
+                value: _,
+                from: _,
+                receive: _,
+                missing: _,
+            } = i.op {
+                return true;
+            }
+        }
+    }
+    return false;
+}

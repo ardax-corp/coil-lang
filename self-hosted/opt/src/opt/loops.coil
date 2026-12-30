@@ -6,6 +6,7 @@
 use mir::func::Block;
 use mir::func::Func;
 use mir::inst::CastKind;
+use mir::inst::Const;
 use mir::inst::Inst;
 use mir::inst::Op;
 use mir::inst::PhiArg;
@@ -14,14 +15,19 @@ use mir::inst::Ty;
 use mir::inst::defines;
 use mir::inst::reads;
 use mir::rename::renamed;
-use opt::effects::ELEMENTS;
-use opt::effects::FIELDS;
 use opt::effects::LENGTHS;
+use opt::effects::SHARES;
 use opt::effects::SHRINKS;
 use opt::effects::STATICS;
 use opt::effects::World;
 use opt::effects::computes;
+use opt::effects::elements_of;
+use opt::effects::field_bits;
 use opt::effects::traps;
+use opt::host::LEAF;
+use opt::host::MOVES;
+use opt::host::PURE;
+use opt::host::host_effects;
 use opt::settle::is_phi;
 use opt::shape::Shape;
 use opt::shape::holds;
@@ -102,6 +108,8 @@ impl Mover {
             }
         }
         let out: Vec<Inst> = [];
+        // A `defer` reads what the loop put in the homes so far.
+        let homes = self.f.cleanup.is_none() || lets_go_only(self.f.cleanup);
         let again = true;
         while again {
             again = false;
@@ -109,7 +117,7 @@ impl Mover {
                 let early = b == h;
                 let kept: Vec<Inst> = [];
                 for i in self.f.blocks[b].insts {
-                    if self.same_each_time(i, h, changes, early) {
+                    if self.same_each_time(i, h, changes, early, false) {
                         for v in reads(i.op) {
                             if self.inside(self.place[v], h) {
                                 // A constant goes along as a new one.
@@ -126,9 +134,7 @@ impl Mover {
                         again = true;
                         continue;
                     }
-                    if !computes(i.op) || traps(self.f, i.op) {
-                        early = early && quiet(i.op);
-                    }
+                    early = early && self.unseen(i.op, homes);
                     kept.push(i);
                 }
                 if kept.len() < self.f.blocks[b].insts.len() {
@@ -136,18 +142,351 @@ impl Mover {
                 }
             }
         }
-        if out.len() == 0 {
+        if out.len() > 0 {
+            self.moves += out.len();
+            let before = self.entry(h);
+            for i in out {
+                self.f.blocks[before].insts.push(i);
+                self.place[i.dest] = before;
+            }
+        }
+        self.behind_test(h, blocks, homes);
+    }
+
+    /// Whether something that stops the program can as well come before `op`.
+    fn unseen(Op op, bool homes) -> bool {
+        return match op {
+            Op::HomeStore { home: _, value: _ } => homes,
+            Op::RcInc { src: _, guard: _ } => true,
+            Op::ClearWord { value: _ } => true,
+            Op::KeepAlive { value: _ } => true,
+            default => computes(op) && !traps(self.f, op),
+        };
+    }
+
+    /// Moves what each turn of the loop with the head `h` does behind a copy of
+    /// the test in it.
+    fn behind_test(int h, Vec<int> blocks, bool homes) {
+        let first = self.first_of_turn(h);
+        if first < 0 {
             return;
         }
-        self.moves += out.len();
-        let before = self.entry(h);
-        for i in out {
-            self.f.blocks[before].insts.push(i);
-            self.place[i.dest] = before;
+        let out: Vec<Inst> = [];
+        let again = true;
+        while again {
+            again = false;
+            let changes = 0;
+            for b in blocks {
+                for i in self.f.blocks[b].insts {
+                    changes |= self.world.changed_by(i.op);
+                }
+            }
+            let checks = changes & SHARES == 0 && self.checks_may_move(h, blocks, first);
+            let early = true;
+            // What was read before all else that can be seen: a check of the
+            // same place finds its index in range.
+            let read: Vec<(int, int)> = [];
+            let b = first;
+            while b >= 0 {
+                let kept: Vec<Inst> = [];
+                let list = self.f.blocks[b].insts;
+                let k = 0;
+                while k < list.len() {
+                    let i = list[k];
+                    k += 1;
+                    let check = is_check(i.op);
+                    if check && !early && self.known_before(i, h) {
+                        // An index may be out of range.
+                        if let Op::CowIndex { array, index } = i.op {
+                            checks = checks && holds_pair(read, array, index);
+                        }
+                    }
+                    if let Op::Index { array, index, unchecked: _ } = i.op {
+                        if early {
+                            read.push((array, index));
+                        }
+                    }
+                    if if check {
+                        checks && self.known_before(i, h)
+                    } else {
+                        self.same_each_time(i, h, changes, early, true)
+                    } {
+                        self.take(i, h, out);
+                        again = true;
+                        if check && k < list.len() {
+                            if let Op::GcBarrier { object } = list[k].op {
+                                if object == i.dest {
+                                    self.take(list[k], h, out);
+                                    k += 1;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    early = early && self.unseen(i.op, homes);
+                    kept.push(i);
+                }
+                if kept.len() < list.len() {
+                    self.f.blocks[b].insts = kept;
+                }
+                b = self.next_of_turn(b, h);
+            }
+        }
+        if out.len() > 0 {
+            self.moves += out.len();
+            self.guard(h, first, out);
         }
     }
 
-    fn same_each_time(Inst i, int h, int changes, bool early) -> bool {
+    /// Puts `i` in `out`, with the constants of the loop it reads.
+    fn take(Inst i, int h, Vec<Inst> out) {
+        for v in reads(i.op) {
+            if self.inside(self.place[v], h) {
+                let c = self.new_value(self.f.ty(v), self.made[v], self.shape.parent[h]);
+                out.push(new Inst(c, self.made[v]));
+                i = new Inst(i.dest, with(i.op, v, c, self.f));
+            }
+        }
+        out.push(i);
+        self.made[i.dest] = i.op;
+        self.place[i.dest] = self.shape.parent[h];
+    }
+
+    fn new_value(Ty t, Op op, int place) -> int {
+        let v = self.f.value(t);
+        self.made.push(op);
+        self.place.push(place);
+        return v;
+    }
+
+    /// Whether all `i` reads is there before the loop, or a constant.
+    fn known_before(Inst i, int h) -> bool {
+        for v in reads(i.op) {
+            if self.inside(self.place[v], h) {
+                if let Op::Const { value: _ } = self.made[v] {
+                    continue;
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// The block a turn starts with after the test in the head, or -1 where the
+    /// head does more than to test.
+    fn first_of_turn(int h) -> int {
+        let head = self.f.blocks[h];
+        if head.insts.len() > 32 {
+            return -1;
+        }
+        for i in head.insts {
+            if !is_phi(i) && (!computes(i.op) || defines(i).len() != 1) {
+                return -1;
+            }
+        }
+        return match head.end() {
+            Term::Br { cond: _, taken, not_taken } => {
+                let yes = self.inside(taken, h);
+                if yes == self.inside(not_taken, h) {
+                    -1
+                } else {
+                    let first = if yes {
+                        taken
+                    } else {
+                        not_taken
+                    };
+                    if first == h || self.ways_into(first) != 1 {
+                        -1
+                    } else {
+                        first
+                    }
+                }
+            },
+            default => -1,
+        };
+    }
+
+    /// The block every turn goes to after `b`, or -1.
+    fn next_of_turn(int b, int h) -> int {
+        return match self.f.blocks[b].end() {
+            Term::Jump(t) => if t != h && self.ways_into(t) == 1 && self.inside(t, h) {
+                t
+            } else {
+                -1
+            },
+            default => -1,
+        };
+    }
+
+    fn ways_into(int b) -> int {
+        let n = 0;
+        for x in self.f.blocks {
+            for t in x.targets() {
+                if t == b {
+                    n += 1;
+                }
+            }
+        }
+        return n;
+    }
+
+    /// Whether the checks at the start of a turn that make a place's object its
+    /// own can move if nothing else in the loop shares one. One that stays may
+    /// copy an object, which shares the objects in it: it has to be about a
+    /// place inside of what the others are about.
+    fn checks_may_move(int h, Vec<int> blocks, int first) -> bool {
+        let objects: Vec<int> = [];
+        let slots: Vec<int> = [];
+        let b = first;
+        while b >= 0 {
+            for i in self.f.blocks[b].insts {
+                if is_check(i.op) && self.known_before(i, h) {
+                    let (object, slot) = checked_place(i.op);
+                    objects.push(object);
+                    slots.push(slot);
+                }
+            }
+            b = self.next_of_turn(b, h);
+        }
+        if objects.len() == 0 {
+            return false;
+        }
+        for b in blocks {
+            for i in self.f.blocks[b].insts {
+                if is_check(i.op) {
+                    let (object, slot) = checked_place(i.op);
+                    if !self.is_within(object, objects, slots, 0) {
+                        let mine = false;
+                        for k in 0..objects.len() {
+                            mine = mine || objects[k] == object && slots[k] == slot;
+                        }
+                        if !mine {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Whether `v` was read from one of these places, or from an object that was.
+    fn is_within(int v, Vec<int> objects, Vec<int> slots, int deep) -> bool {
+        let (object, slot) = match self.made[v] {
+            Op::ProductLoad { object, slot } => (object, -1 - slot),
+            Op::Index { array, index, unchecked: _ } => (array, index),
+            Op::CowIndex { array, index } => (array, index),
+            default => (-1, 0),
+        };
+        if object < 0 || deep > 8 {
+            return false;
+        }
+        for k in 0..objects.len() {
+            if objects[k] == object && slots[k] == slot {
+                return true;
+            }
+        }
+        return self.is_within(object, objects, slots, deep + 1);
+    }
+
+    /// Makes `list` run before the loop with the head `h` if its test lets the
+    /// turn that starts with `first` begin.
+    fn guard(int h, int first, Vec<Inst> list) {
+        let before = self.entry(h);
+        let then = self.f.blocks.len();
+        let join = then + 1;
+        // The test on what the loop starts with.
+        let map: Vec<int> = [];
+        for v in 0..self.f.types.len() {
+            map.push(v);
+        }
+        let head = self.f.blocks[h].insts;
+        for k in 0..head.len() {
+            let i = head[k];
+            if let Op::Phi { ty, args } = i.op {
+                for j in 0..args.len() {
+                    if args[j].block == before {
+                        map[i.dest] = args[j].value;
+                        args[j].block = join;
+                    }
+                }
+                self.f.blocks[h].insts[k] = new Inst(i.dest, Op::Phi { ty: ty, args: args });
+            } else {
+                let op = renamed(i.op, map);
+                let v = self.new_value(self.f.ty(i.dest), op, before);
+                copy_facts(self.f, i.dest, v);
+                map[i.dest] = v;
+                self.f.blocks[before].insts.push(new Inst(v, op));
+            }
+        }
+        // What moved gets new names, and the old ones are what the loop reads.
+        let made: Vec<Inst> = [];
+        let phis: Vec<Inst> = [];
+        let names: Vec<int> = [];
+        for v in 0..self.f.types.len() {
+            names.push(v);
+        }
+        for i in list {
+            let op = renamed(i.op, names);
+            let t = self.f.ty(i.dest);
+            let v = self.new_value(t, op, then);
+            copy_facts(self.f, i.dest, v);
+            names[i.dest] = v;
+            made.push(new Inst(v, op));
+            let zero = Op::Const {
+                value: match t {
+                    Ty::F64 => Const::F64(0),
+                    Ty::Bool => Const::Bool(false),
+                    default => Const::I64(0),
+                },
+            };
+            let none = self.new_value(
+                match t {
+                    Ty::F64 => t,
+                    Ty::Bool => t,
+                    default => Ty::I64,
+                },
+                zero,
+                before,
+            );
+            self.f.blocks[before].insts.push(new Inst(none, zero));
+            if self.f.ty(none) != t {
+                let cast = Op::Cast { kind: CastKind::Word, to: t, src: none };
+                none = self.new_value(t, cast, before);
+                self.f.blocks[before].insts.push(new Inst(none, cast));
+            }
+            let phi = Op::Phi { ty: t, args: [new PhiArg(then, v), new PhiArg(before, none)] };
+            phis.push(new Inst(i.dest, phi));
+            self.made[i.dest] = phi;
+            self.place[i.dest] = join;
+        }
+        if let Term::Br { cond, taken, not_taken: _ } = self.f.blocks[h].end() {
+            self.f.blocks[before].term = Option::Some(
+                Term::Br {
+                    cond: map[cond],
+                    taken: if taken == first {
+                        then
+                    } else {
+                        join
+                    },
+                    not_taken: if taken == first {
+                        join
+                    } else {
+                        then
+                    },
+                },
+            );
+        }
+        self.f.blocks.push(new Block(then, made, Option::Some(Term::Jump(join))));
+        self.f.blocks.push(new Block(join, phis, Option::Some(Term::Jump(h))));
+        self.around.push(self.shape.outer[h]);
+        self.around.push(self.shape.outer[h]);
+    }
+
+    /// Whether `i` may run before the loop. `early`: nothing that can be seen
+    /// comes before it. `sure`: every turn comes to it, and it is to run only if
+    /// there is a turn.
+    fn same_each_time(Inst i, int h, int changes, bool early, bool sure) -> bool {
         if is_phi(i) {
             return false;
         }
@@ -179,22 +518,50 @@ impl Mover {
             Op::String { index: _ } => true,
             Op::LoadStatic { slot: _ } => changes & STATICS == 0,
             Op::ArrayLen { array } => changes & (LENGTHS | SHRINKS) == 0 &&
-                                      (early || self.solid(array, 0)),
-            Op::ProductLoad { object, slot: _ } => (changes & FIELDS == 0 ||
-                                                    holds(self.f.sets.invariant_loads, i.dest)) &&
-                                                   (early || self.solid(object, 0)),
+                                      (early || sure || self.solid(array, 0)),
+            Op::ProductLoad { object, slot } => (changes & field_bits(slot, self.f.ty(i.dest)) == 0 ||
+                                                 holds(self.f.sets.invariant_loads, i.dest)) &&
+                                                (early || sure || self.solid(object, 0)),
             Op::Index { array: _, index: _, unchecked: _ } => early &&
-                                                              changes & (ELEMENTS | SHRINKS) == 0,
+                                                              changes & (elements_of(
+                self.f.ty(i.dest),
+            ) | SHRINKS) == 0,
+            Op::Call {
+                hi,
+                more: _,
+                target: _,
+                args,
+            } => early &&
+                 hi.is_none() &&
+                 holds(self.f.sets.pure_calls, i.dest) &&
+                 self.is_number(i.dest) &&
+                 (changes == 0 || self.are_numbers(args)),
+            Op::HostInvoke {
+                hi,
+                id,
+                layout: _,
+                args,
+            } => hi.is_none() &&
+                 host_effects(id) == PURE | MOVES | LEAF &&
+                 self.is_number(i.dest) &&
+                 (changes == 0 && (early || sure) || self.are_numbers(args)),
             default => false,
         };
-        if !may {
-            return false;
-        }
-        for v in reads(i.op) {
-            if self.inside(self.place[v], h) {
-                if let Op::Const { value: _ } = self.made[v] {
-                    continue;
-                }
+        return may && self.known_before(i, h);
+    }
+
+    fn is_number(int v) -> bool {
+        return match self.f.ty(v) {
+            Ty::I64 => true,
+            Ty::F64 => true,
+            Ty::Bool => true,
+            default => false,
+        };
+    }
+
+    fn are_numbers(Vec<int> list) -> bool {
+        for v in list {
+            if !self.is_number(v) {
                 return false;
             }
         }
@@ -302,12 +669,63 @@ impl Mover {
     }
 }
 
-/// Whether something that stops the program can as well come before `op`.
-fn quiet(Op op) -> bool {
+/// Whether `op` makes the object of a field or an element its place's own.
+fn is_check(Op op) -> bool {
     return match op {
-        Op::HomeStore { home: _, value: _ } => true,
+        Op::Cow { src: _, unique: _, field } => field.is_some(),
+        Op::CowIndex { array: _, index: _ } => true,
         default => false,
     };
+}
+
+fn holds_pair(Vec<(int, int)> list, int a, int b) -> bool {
+    for (x, y) in list {
+        if x == a && y == b {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The object a check is about, and the value that is the index or, below 0,
+/// the field.
+fn checked_place(Op op) -> (int, int) {
+    return match op {
+        Op::Cow { src, unique: _, field } => (src, -1 - field.unwrap_or(0)),
+        Op::CowIndex { array, index } => (array, index),
+        default => (-1, 0),
+    };
+}
+
+/// Whether the clean-up `pad` only lets go of what the homes hold.
+fn lets_go_only(Option<Func> pad) -> bool {
+    if let Option::Some(p) = pad {
+        for b in p.blocks {
+            for i in b.insts {
+                let fine = match i.op {
+                    Op::RcDec { src: _, guard: _ } => true,
+                    default => computes(i.op),
+                };
+                if !fine {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+/// What is known of the value `from` holds for `to`.
+fn copy_facts(Func f, int from, int to) {
+    if holds(f.sets.pure_calls, from) {
+        f.sets.pure_calls.push(to);
+    }
+    if holds(f.sets.invariant_loads, from) {
+        f.sets.invariant_loads.push(to);
+    }
+    if holds(f.sets.byte_loads, from) {
+        f.sets.byte_loads.push(to);
+    }
 }
 
 /// `op` with the value `to` in place of `from`.

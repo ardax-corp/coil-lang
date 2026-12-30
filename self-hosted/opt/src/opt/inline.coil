@@ -274,7 +274,7 @@ fn inline(Func f, int own, Section s, Callees callees) -> bool {
             if let Op::Call { hi, more, target, args } = f.blocks[b].insts[k].op {
                 if target != own {
                     if let Option::Some(c) = callees.of.get(target) {
-                        let limit = if c.calls == 1 {
+                        let limit = if c.calls <= 1 {
                             ONLY_CALL
                         } else if loops {
                             SMALL_IN_LOOP

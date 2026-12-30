@@ -26,13 +26,20 @@ use mir::inst::is_int;
 use mir::inst::reads;
 use mir::rename::renamed;
 use mir::rename::renamed_term;
-use opt::effects::ELEMENTS;
+use opt::effects::EVERYTHING;
 use opt::effects::FIELDS;
+use opt::effects::FIRST_FIELD;
 use opt::effects::LENGTHS;
+use opt::effects::NUMBERS;
+use opt::effects::OBJECTS;
+use opt::effects::OTHER_FIELDS;
+use opt::effects::SHARES;
 use opt::effects::SHRINKS;
 use opt::effects::STATICS;
 use opt::effects::World;
 use opt::effects::computes;
+use opt::effects::elements_of;
+use opt::effects::field_bits;
 use opt::host::PURE;
 use opt::host::host_effects;
 use opt::settle::actual;
@@ -82,6 +89,11 @@ const CASE: int = 15;
 const NOT_CASE: int = 16;
 
 const CHOICE: int = 17;
+
+/// A place whose object is this one's own.
+const OWN_ELEMENT: int = 18;
+
+const OWN_FIELD: int = 19;
 
 const CONSTANT: int = 20;
 
@@ -172,14 +184,22 @@ impl Table {
 }
 
 /// The version of each kind of memory at one place.
+/// Whether the float with these bits is 0 or a normal one of 32 bits.
+fn fits_single(int bits) -> bool {
+    let power = (bits >> 52) & 2047;
+    return bits == 0 || bits & 0x1fffffff == 0 && power >= 897 && power <= 1150;
+}
+
 class Memory {
     pub fields: int,
     /// Of the fields with these numbers, where a store named one.
     pub slots: Vec<int>,
-    pub elements: int,
+    pub numbers: int,
+    pub objects: int,
     pub lengths: int,
     pub shrinks: int,
     pub globals: int,
+    pub shares: int,
 }
 
 impl Memory {
@@ -190,10 +210,19 @@ impl Memory {
         return self.fields;
     }
 
+    /// The version of the elements that a word of type `ty` may be one of.
+    pub fn elements(Ty ty) -> int {
+        let kinds = elements_of(ty);
+        if kinds == OBJECTS || kinds != NUMBERS && self.objects > self.numbers {
+            return self.objects;
+        }
+        return self.numbers;
+    }
+
     /// The version of the last change of any kind.
     pub fn latest() -> int {
         let x = self.fields;
-        for y in [self.elements, self.lengths, self.shrinks, self.globals] {
+        for y in [self.numbers, self.objects, self.lengths, self.shrinks, self.globals] {
             if y > x {
                 x = y;
             }
@@ -208,11 +237,20 @@ impl Memory {
 
     /// All that `changed` names is new, from version `now`.
     pub fn change(int changed, int now) {
-        if changed & FIELDS != 0 {
+        if changed & (3 << FIRST_FIELD + 2 * OTHER_FIELDS) != 0 {
             self.fields = now;
+        } else if changed & FIELDS != 0 {
+            for k in 0..OTHER_FIELDS {
+                if changed & field_bits(k, Ty::I64) != 0 {
+                    self.set_slot(k, now);
+                }
+            }
         }
-        if changed & ELEMENTS != 0 {
-            self.elements = now;
+        if changed & NUMBERS != 0 {
+            self.numbers = now;
+        }
+        if changed & OBJECTS != 0 {
+            self.objects = now;
         }
         if changed & LENGTHS != 0 {
             self.lengths = now;
@@ -223,6 +261,16 @@ impl Memory {
         if changed & STATICS != 0 {
             self.globals = now;
         }
+        if changed & SHARES != 0 {
+            self.shares = now;
+        }
+    }
+
+    pub fn set_slot(int k, int now) {
+        while self.slots.len() <= k {
+            self.slots.push(0);
+        }
+        self.slots[k] = now;
     }
 }
 
@@ -301,7 +349,7 @@ fn simplify(Func f, World world) -> bool {
             bits |= world.changed_by(i.op);
         }
         changes.push(bits);
-        memory.push(new Memory(0, [], 0, 0, 0, 0));
+        memory.push(new Memory(0, [], 0, 0, 0, 0, 0, 0));
     }
     let w = new Walk(
         f,
@@ -460,7 +508,7 @@ impl Walk {
     /// The memory `b` starts with.
     fn before(int b) -> Memory {
         if b == 0 {
-            return new Memory(0, [], 0, 0, 0, 0);
+            return new Memory(0, [], 0, 0, 0, 0, 0, 0);
         }
         let up = self.shape.parent[b];
         let m = self.memory[up];
@@ -491,7 +539,7 @@ impl Walk {
             seen.push(p);
             changed |= self.changes[p];
             if seen.len() > 64 {
-                return FIELDS | ELEMENTS | LENGTHS | SHRINKS | STATICS;
+                return EVERYTHING;
             }
             for q in self.shape.preds[p] {
                 work.push(q);
@@ -535,6 +583,8 @@ impl Walk {
                 below = taken;
             }
         }
+        // The check that was left out just now.
+        let checked = -1;
         for i in self.f.blocks[b].insts {
             let op = renamed_now(i.op, self.to);
             if bound.len() > 0 && holds(bound, i.dest) {
@@ -549,6 +599,20 @@ impl Walk {
             }
             if self.counts_nothing(op) {
                 self.changed = true;
+                continue;
+            }
+            if let Op::GcBarrier { object } = i.op {
+                // One of a check that is gone.
+                if checked >= 0 && object == checked {
+                    self.to[i.dest] = actual(self.to, checked);
+                    checked = -1;
+                    continue;
+                }
+            }
+            checked = -1;
+            if self.is_checked(i.dest, op, m) {
+                self.changed = true;
+                checked = i.dest;
                 continue;
             }
             op = self.step(i.dest, op, m);
@@ -575,6 +639,31 @@ impl Walk {
         self.f.blocks[b].insts = self.out;
         self.memory[b] = m;
         self.f.blocks[b].term = Option::Some(self.end(b));
+    }
+
+    /// Whether `op` makes the object of a place this one's own that is so
+    /// already. The value of the check is then the one there.
+    fn is_checked(int dest, Op op, Memory m) -> bool {
+        match op {
+            Op::CowIndex { array, index } => {
+                let v = self.find(OWN_ELEMENT, array, index, m.shares);
+                if v >= 0 && self.f.ty(v) == self.f.ty(dest) {
+                    self.to[dest] = v;
+                    return true;
+                }
+            },
+            Op::Cow { src, unique: _, field } => {
+                if let Option::Some(k) = field {
+                    if self.f.ty(src) == self.f.ty(dest) &&
+                       self.find(OWN_FIELD, src, k, m.shares) >= 0 {
+                        self.to[dest] = src;
+                        return true;
+                    }
+                }
+            },
+            default => {},
+        }
+        return false;
     }
 
     /// Whether `op` counts an owner of a word that is no object.
@@ -609,6 +698,18 @@ impl Walk {
             },
             Op::Cast { kind, to: _, src } => kind == CastKind::Word &&
                                              (self.f.ty(src) == Ty::Bool || self.bare(src, deep + 1)),
+            default => false,
+        };
+    }
+
+    /// Whether the float `v` is one of 32 bits already.
+    fn is_single(int v) -> bool {
+        return match self.made[v] {
+            Op::Cast { kind, to: _, src: _ } => kind == CastKind::RoundF32,
+            Op::Const { value } => match value {
+                Const::F64(bits) => fits_single(bits),
+                default => false,
+            },
             default => false,
         };
     }
@@ -763,7 +864,7 @@ impl Walk {
 
     /// `op`, or the value that was the same before.
     fn shared(int dest, Op op) -> Op {
-        return self.again(dest, op, new Memory(0, [], 0, 0, 0, 0));
+        return self.again(dest, op, new Memory(0, [], 0, 0, 0, 0, 0, 0));
     }
 
     /// `op` as it is to stay, or with `to` of `dest` set to what it is.
@@ -787,6 +888,22 @@ impl Walk {
                     if o == BinOp::Add {
                         if let Option::Some(x) = self.one_sum(dest, lhs, rhs, ty) {
                             return self.step(dest, x, m);
+                        }
+                    }
+                    if o == BinOp::Mul {
+                        if self.value_of(lhs) == Known::Int(2) {
+                            return self.step(
+                                dest,
+                                Op::Bin { op: BinOp::Add, ty: ty, lhs: rhs, rhs: rhs },
+                                m,
+                            );
+                        }
+                        if self.value_of(rhs) == Known::Int(2) {
+                            return self.step(
+                                dest,
+                                Op::Bin { op: BinOp::Add, ty: ty, lhs: lhs, rhs: lhs },
+                                m,
+                            );
                         }
                     }
                     // The operands of these in one order.
@@ -863,6 +980,9 @@ impl Walk {
                 return self.again(dest, op, m);
             },
             Op::Cast { kind, to, src } => {
+                if kind == CastKind::RoundF32 && self.is_single(src) {
+                    return self.is(dest, src, op);
+                }
                 if kind == CastKind::Word {
                     if f.ty(src) == to {
                         return self.is(dest, src, op);
@@ -1043,7 +1163,12 @@ impl Walk {
             } => [CHOICE, cond, yes, no],
             Op::ProductLoad { object, slot } => [FIELD, object, slot, m.slot(slot)],
             Op::MatchPayload { scrutinee, index } => [PAYLOAD, scrutinee, index, 0],
-            Op::Index { array, index, unchecked: _ } => [ELEMENT, array, index, m.elements],
+            Op::Index { array, index, unchecked: _ } => [
+                ELEMENT,
+                array,
+                index,
+                m.elements(self.f.ty(dest)),
+            ],
             Op::ArrayLen { array } => [LENGTH, array, m.lengths, 0],
             Op::String { index } => [LITERAL, index, 0, 0],
             Op::StrEq { lhs, rhs, ne, strings } => if strings {
@@ -1112,11 +1237,8 @@ impl Walk {
                 scalar: _,
                 owned: _,
             } => {
-                if changed == FIELDS && index < 64 {
-                    while m.slots.len() <= index {
-                        m.slots.push(0);
-                    }
-                    m.slots[index] = now;
+                if changed & ~FIELDS == 0 && index < 64 {
+                    m.set_slot(index, now);
                 } else {
                     m.change(changed, now);
                 }
@@ -1153,6 +1275,18 @@ impl Walk {
                 scalar: _,
                 owned: _,
             } => self.learn(CHECKED, array, index, m.shrinks, TRUE),
+            Op::CowIndex { array, index } => {
+                self.learn(OWN_ELEMENT, array, index, m.shares, dest);
+                // It gives the element.
+                if self.f.ty(dest) == Ty::HeapRef {
+                    self.learn(ELEMENT, array, index, m.elements(Ty::HeapRef), dest);
+                }
+            },
+            Op::Cow { src, unique: _, field } => {
+                if let Option::Some(k) = field {
+                    self.learn(OWN_FIELD, src, k, m.shares, TRUE);
+                }
+            },
             Op::ArrayLen { array } => self.learn(
                 AT_LEAST,
                 array,

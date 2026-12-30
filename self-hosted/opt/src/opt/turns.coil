@@ -1,0 +1,334 @@
+// What a loop that counts by one says of itself, for the passes that put
+// something faster in front of it.
+use mir::func::Func;
+use mir::inst::BinOp;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::defines;
+use opt::settle::is_phi;
+use opt::shape::Shape;
+use opt::shape::filled;
+use opt::shape::holds;
+use opt::shape::retargeted;
+
+/// Where each value of a function comes from.
+class Origins {
+    /// The instruction that defines it. A parameter has none that says so.
+    pub made: Vec<Op>,
+    pub place: Vec<int>,
+}
+
+impl Origins {
+    pub static fn of(Func f) -> Origins {
+        let made: Vec<Op> = [];
+        for _ in f.types {
+            made.push(Op::ResumeWord { index: 0 });
+        }
+        let place = filled(f.types.len(), 0);
+        for b in f.blocks {
+            for i in b.insts {
+                for d in defines(i) {
+                    place[d] = b.id;
+                    made[d] = i.op;
+                }
+            }
+        }
+        return new Origins(made, place);
+    }
+
+    pub fn constant(int v) -> Option<int> {
+        if let Op::Const { value } = self.made[v] {
+            if let Const::I64(k) = value {
+                return Option::Some(k);
+            }
+        }
+        return Option::None;
+    }
+
+    pub fn is_number(int v, int k) -> bool {
+        return match self.constant(v) {
+            Option::Some(x) => x == k,
+            Option::None => false,
+        };
+    }
+
+    /// Whether `v` is `from` and `step`, a constant.
+    pub fn steps(int v, int from, int step) -> bool {
+        return match self.made[v] {
+            Op::Bin { op, ty, lhs, rhs } => match op {
+                BinOp::Add => ty == Ty::I64 &&
+                              (lhs == from && self.is_number(rhs, step) ||
+                               rhs == from && self.is_number(lhs, step)),
+                BinOp::Sub => ty == Ty::I64 && lhs == from && self.is_number(rhs, 0 - step),
+                default => false,
+            },
+            default => false,
+        };
+    }
+}
+
+/// A loop whose only way back is one block, and that goes on while its index,
+/// up or down by one each turn, has not passed a limit.
+class Turns {
+    pub head: int,
+    pub blocks: Vec<int>,
+    /// The block that goes back to the head.
+    pub last: int,
+    /// The first block after the test in the head.
+    pub first: int,
+    pub index: int,
+    /// The index of the next turn.
+    pub next: int,
+    pub limit: int,
+    /// Whether the index may be the limit.
+    pub inclusive: bool,
+    pub down: bool,
+    pub test: int,
+}
+
+impl Turns {
+    /// The loop with the head `h`, if it is one of these.
+    pub static fn of(Func f, Shape shape, Origins from, int h) -> Option<Turns> {
+        if h == 0 {
+            return Option::None;
+        }
+        let blocks: Vec<int> = [];
+        for b in h..shape.head.len() {
+            if shape.inside(b, h) {
+                blocks.push(b);
+            }
+        }
+        let last = -1;
+        for p in shape.preds[h] {
+            if holds(blocks, p) {
+                if last >= 0 {
+                    return Option::None;
+                }
+                last = p;
+            }
+        }
+        if last < 0 || last == h || f.blocks[last].targets().len() != 1 {
+            return Option::None;
+        }
+        return match f.blocks[h].end() {
+            Term::Br { cond, taken, not_taken } => {
+                let yes = holds(blocks, taken);
+                if yes == holds(blocks, not_taken) {
+                    return Option::None;
+                }
+                let t = new Turns(
+                    h,
+                    blocks,
+                    last,
+                    if yes {
+                        taken
+                    } else {
+                        not_taken
+                    },
+                    -1,
+                    -1,
+                    -1,
+                    false,
+                    false,
+                    cond,
+                );
+                if t.first == h || !t.counts(f, from, yes) {
+                    return Option::None;
+                }
+                Option::Some(t)
+            },
+            default => Option::None,
+        };
+    }
+
+    fn counts(Func f, Origins from, bool yes) -> bool {
+        for i in f.blocks[self.head].insts {
+            if !is_phi(i) {
+                break;
+            }
+            let next = self.after(i);
+            if f.ty(i.dest) != Ty::I64 || next < 0 {
+                continue;
+            }
+            for down in [false, true] {
+                let step = if down {
+                    -1
+                } else {
+                    1
+                };
+                if from.steps(next, i.dest, step) && self.tests(from, i.dest, yes, down) {
+                    self.index = i.dest;
+                    self.next = next;
+                    self.down = down;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// What the phi `i` of the head gets from the last turn, or -1.
+    pub fn after(Inst i) -> int {
+        if let Op::Phi { ty: _, args } = i.op {
+            for a in args {
+                if a.block == self.last {
+                    return a.value;
+                }
+            }
+        }
+        return -1;
+    }
+
+    /// Whether the loop goes on while `v` is on the near side of a limit.
+    fn tests(Origins from, int v, bool yes, bool down) -> bool {
+        if let Op::Cmp { op, ty, lhs, rhs } = from.made[self.test] {
+            if ty != Ty::I64 || (lhs == v) == (rhs == v) {
+                return false;
+            }
+            let o = op;
+            if rhs == v {
+                o = turned(o);
+            }
+            if !yes {
+                o = opposite(o);
+            }
+            self.limit = if lhs == v {
+                rhs
+            } else {
+                lhs
+            };
+            self.inclusive = o == CmpOp::Le || o == CmpOp::Ge;
+            return if down {
+                o == CmpOp::Gt || o == CmpOp::Ge
+            } else {
+                o == CmpOp::Lt || o == CmpOp::Le
+            };
+        }
+        return false;
+    }
+
+    pub fn inside(int b) -> bool {
+        return holds(self.blocks, b);
+    }
+
+    /// Whether `v` is there before the loop.
+    pub fn before(Origins from, int v) -> bool {
+        return !self.inside(from.place[v]);
+    }
+}
+
+/// The comparison with its sides the other way around.
+fn turned(CmpOp op) -> CmpOp {
+    return match op {
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+        default => op,
+    };
+}
+
+/// The comparison of two `int`s that is false where `op` is true.
+fn opposite(CmpOp op) -> CmpOp {
+    return match op {
+        CmpOp::Lt => CmpOp::Ge,
+        CmpOp::Le => CmpOp::Gt,
+        CmpOp::Gt => CmpOp::Le,
+        CmpOp::Ge => CmpOp::Lt,
+        CmpOp::Eq => CmpOp::Ne,
+        CmpOp::Ne => CmpOp::Eq,
+        CmpOp::ULt => CmpOp::UGe,
+        CmpOp::ULe => CmpOp::UGt,
+        CmpOp::UGt => CmpOp::ULe,
+        CmpOp::UGe => CmpOp::ULt,
+    };
+}
+
+/// Instructions in the making.
+class Writer {
+    pub f: Func,
+    pub insts: Vec<Inst>,
+}
+
+impl Writer {
+    pub fn add(Ty ty, Op op) -> int {
+        let v = self.f.value(ty);
+        self.insts.push(new Inst(v, op));
+        return v;
+    }
+
+    pub fn number(int k) -> int {
+        return self.add(Ty::I64, Op::Const { value: Const::I64(k) });
+    }
+
+    pub fn test(CmpOp op, int lhs, int rhs) -> int {
+        return self.add(Ty::Bool, Op::Cmp { op: op, ty: Ty::I64, lhs: lhs, rhs: rhs });
+    }
+
+    pub fn both(int a, int b) -> int {
+        if a < 0 {
+            return b;
+        }
+        return self.add(Ty::Bool, Op::Bin { op: BinOp::BitAnd, ty: Ty::Bool, lhs: a, rhs: b });
+    }
+
+    pub fn minus(int a, int b) -> int {
+        return self.add(Ty::I64, Op::Bin { op: BinOp::Sub, ty: Ty::I64, lhs: a, rhs: b });
+    }
+
+    /// Makes every way into the loop with the head `h` go to the block `to`
+    /// first. What each phi of the head starts from, in their order; `insts`
+    /// joins those that come from several blocks.
+    pub fn enter(int h, Vec<int> blocks, int to) -> Vec<int> {
+        for b in 0..self.f.blocks.len() {
+            if !holds(blocks, b) && holds(self.f.blocks[b].targets(), h) {
+                self.f.blocks[b].term = Option::Some(retargeted(self.f.blocks[b].end(), h, to));
+            }
+        }
+        let starts: Vec<int> = [];
+        for i in self.f.blocks[h].insts {
+            if let Op::Phi { ty, args } = i.op {
+                let mine: Vec<PhiArg> = [];
+                for a in args {
+                    if !holds(blocks, a.block) {
+                        mine.push(a);
+                    }
+                }
+                starts
+                    .push(
+                        if mine.len() == 1 {
+                            mine[0].value
+                        } else {
+                            self.add(ty, Op::Phi { ty: ty, args: mine })
+                        },
+                    );
+            }
+        }
+        return starts;
+    }
+
+    /// The phis of the head `h` get `values`, in their order, from the block
+    /// `from` in place of all that came from outside.
+    pub fn start(int h, Vec<int> blocks, int from, Vec<int> values) {
+        let k = 0;
+        for at in 0..self.f.blocks[h].insts.len() {
+            let i = self.f.blocks[h].insts[at];
+            if let Op::Phi { ty, args } = i.op {
+                let kept: Vec<PhiArg> = [];
+                for a in args {
+                    if holds(blocks, a.block) {
+                        kept.push(a);
+                    }
+                }
+                kept.push(new PhiArg(from, values[k]));
+                self.f.blocks[h].insts[at] = new Inst(i.dest, Op::Phi { ty: ty, args: kept });
+                k += 1;
+            }
+        }
+    }
+}
