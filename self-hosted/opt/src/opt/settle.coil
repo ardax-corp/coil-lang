@@ -73,9 +73,9 @@ fn settle(Func f, Vec<int> to) {
 /// Leaves out the instructions of values that are another one, and names that
 /// one in phis and at the ends of blocks. `number` does so for the others.
 fn rename(Func f, Vec<int> to) {
-    for b in f.blocks {
+    for k in 0..f.blocks.len() {
         let insts: Vec<Inst> = [];
-        for i in b.insts {
+        for i in f.blocks[k].insts {
             if to[i.dest] != i.dest {
                 continue;
             }
@@ -88,9 +88,8 @@ fn rename(Func f, Vec<int> to) {
                     },
                 );
         }
-        b.insts = insts;
-        b.term = Option::Some(renamed_term(b.end(), to));
-        f.blocks[b.id] = b;
+        f.blocks[k].insts = insts;
+        f.blocks[k].term = Option::Some(renamed_term(f.blocks[k].end(), to));
     }
 }
 
@@ -144,17 +143,19 @@ fn reached_only(Func f) {
     let blocks: Vec<Block> = [];
     k = order.len() - 1;
     while k >= 0 {
-        let b = f.blocks[order[k]];
-        // Its list is this one's own now.
-        f.blocks[order[k]].insts = [];
-        let insts = b.insts;
-        b.insts = [];
+        let b = order[k];
+        let insts = f.blocks[b].insts;
+        // The list is this one's own now.
+        f.blocks[b].insts = [];
         let n = 0;
         while n < insts.len() && is_phi(insts[n]) {
             insts[n] = placed(insts[n], place);
             n += 1;
         }
-        blocks.push(new Block(blocks.len(), insts, Option::Some(placed_term(b.end(), place))));
+        blocks
+            .push(
+                new Block(blocks.len(), insts, Option::Some(placed_term(f.blocks[b].end(), place))),
+            );
         k -= 1;
     }
     f.blocks = blocks;
@@ -584,7 +585,16 @@ fn number(Func f, Vec<int> was) {
     for v in was {
         whole.push(to[v]);
     }
+    // Every value before this one is still itself.
+    let first = 0;
+    while first < whole.len() && whole[first] == first {
+        first += 1;
+    }
+    let read: Vec<int> = [];
     for k in 0..f.blocks.len() {
+        if is_before(f.blocks[k], first, read) {
+            continue;
+        }
         let insts: Vec<Inst> = [];
         for i in f.blocks[k].insts {
             insts.push(new Inst(to[i.dest], renamed(i.op, whole)));
@@ -607,6 +617,48 @@ fn number(Func f, Vec<int> was) {
     f.sets.region_allocs = left(f.sets.region_allocs, to);
     f.sets.steady_calls = left(f.sets.steady_calls, to);
     f.sets.bound_words = left(f.sets.bound_words, to);
+}
+
+/// Whether `b` names only values before `first`. `read` is room for a list.
+fn is_before(Block b, int first, Vec<int> read) -> bool {
+    for i in b.insts {
+        if i.dest >= first {
+            return false;
+        }
+        read.clear();
+        if has_more(i.op) {
+            for d in defines(i) {
+                read.push(d);
+            }
+        }
+        add_reads(i.op, read);
+        for v in read {
+            if v >= first {
+                return false;
+            }
+        }
+    }
+    read.clear();
+    for v in b.end().uses() {
+        read.push(v);
+    }
+    if let Term::JumpIfMatch {
+        scrutinee: _,
+        tag: _,
+        payloads,
+        taken: _,
+        not_taken: _,
+    } = b.end() {
+        for v in payloads {
+            read.push(v);
+        }
+    }
+    for v in read {
+        if v >= first {
+            return false;
+        }
+    }
+    return true;
 }
 
 fn binds(Vec<Bind> list, Vec<int> was, Vec<int> to) -> Vec<Bind> {

@@ -17,6 +17,7 @@ use mir::inst::Op;
 use mir::inst::Term;
 use mir::inst::Ty;
 use mir::inst::defines;
+use mir::inst::has_more;
 use mir::inst::reads;
 use opt::alone::same_objects;
 use opt::effects::Danger;
@@ -295,8 +296,11 @@ impl Counts {
         for b in self.f.blocks {
             for i in b.insts {
                 let birth = born(i.op);
-                for d in defines(i) {
-                    self.births[d] = birth;
+                self.births[i.dest] = birth;
+                if has_more(i.op) {
+                    for d in defines(i) {
+                        self.births[d] = birth;
+                    }
                 }
             }
             if let Term::JumpIfMatch {
@@ -330,11 +334,17 @@ impl Counts {
                         counted.insert(x, true);
                     }
                 }
-                for d in defines(i) {
-                    if self.object[d] == d {
-                        if let Birth::Bare = self.births[d] {
-                            bare.push(d);
+                if has_more(i.op) {
+                    for d in defines(i) {
+                        if self.object[d] == d {
+                            if let Birth::Bare = self.births[d] {
+                                bare.push(d);
+                            }
                         }
+                    }
+                } else if self.object[i.dest] == i.dest {
+                    if let Birth::Bare = self.births[i.dest] {
+                        bare.push(i.dest);
                     }
                 }
             }
@@ -525,10 +535,14 @@ impl Counts {
                 }
             },
         }
-        for d in defines(i) {
-            if self.object[d] == d {
-                self.set_out(now, d);
+        if has_more(i.op) {
+            for d in defines(i) {
+                if self.object[d] == d {
+                    self.set_out(now, d);
+                }
             }
+        } else if self.object[i.dest] == i.dest {
+            self.set_out(now, i.dest);
         }
     }
 
@@ -661,7 +675,11 @@ impl Counts {
                 }
             }
             self.pass(i);
-            self.counting(i, self.now);
+            // Held by nothing else, it is written in place.
+            let now = self.now;
+            self.now = [];
+            self.counting(i, now);
+            self.now = now;
         }
         match b.end() {
             Term::Return { lo: _, hi: _, more: _ } => self.make_all(),
