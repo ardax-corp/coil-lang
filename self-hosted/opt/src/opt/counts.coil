@@ -48,6 +48,9 @@ enum Birth {
     Unknown,
 }
 
+/// The number of `string_keep` in `mir::host::HOSTS`.
+const STRING_KEEP: int = 245;
+
 /// How many counts of an object are told apart.
 const MOST: int = 3;
 
@@ -815,6 +818,17 @@ impl Counts {
             },
             Op::RcReuse { src, moved: _ } => [src],
             Op::FreeEarly { value, deep: _ } => [value],
+            // It gives the string back, or a copy, with the owner it took.
+            Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args,
+            } => if id == STRING_KEEP {
+                args
+            } else {
+                Vec::new()
+            },
             default => Vec::new(),
         };
     }
