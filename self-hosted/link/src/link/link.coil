@@ -418,7 +418,8 @@ impl Linker {
                 i += 1;
             }
             if at < 0 {
-                return Result::Err("the program has no `" + by + "`");
+                // So is its class.
+                return Result::Err("`" + by + "`: a memory strategy whose class is refused");
             }
             self.settle(last, at)?;
             self.hooks.insert(self.firsts[last] + at, hook);
