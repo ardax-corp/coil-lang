@@ -375,6 +375,8 @@ fn simplify(Func f, World world) -> bool {
         HashMap::new(),
         [],
     );
+    // They are the walk's own until it is done.
+    f.blocks = [];
     let stack: Vec<int> = [0];
     while stack.len() > 0 {
         let b = stack[stack.len() - 1];

@@ -48,8 +48,9 @@ fn thread(Func f) -> bool {
         return false;
     }
     let made: Vec<Op> = [];
+    let nothing = Op::ResumeWord { index: 0 };
     for _ in f.types {
-        made.push(Op::ResumeWord { index: 0 });
+        made.push(nothing);
     }
     for b in f.blocks {
         for i in b.insts {
@@ -337,14 +338,13 @@ impl Threader {
     /// Block `b` once more, for the way in from `p` alone and out to `goes`.
     /// `map` gets the value of each of its values there.
     fn copy(int b, int p, int goes, HashMap<int, int> map) -> int {
-        let f = self.f;
-        let at = f.blocks.len();
+        let at = self.f.blocks.len();
         let insts: Vec<Inst> = [];
         let to: Vec<int> = [];
-        for v in 0..f.types.len() {
+        for v in 0..self.f.types.len() {
             to.push(v);
         }
-        for i in f.blocks[b].insts {
+        for i in self.f.blocks[b].insts {
             if let Op::Phi { ty: _, args } = i.op {
                 for a in args {
                     if a.block == p {
@@ -357,22 +357,22 @@ impl Threader {
         for v in map.keys() {
             to[v] = map.get(v).unwrap_or(v);
         }
-        for i in f.blocks[b].insts {
+        for i in self.f.blocks[b].insts {
             if is_phi(i) {
                 continue;
             }
-            let new = new_values(f, i, to, map);
+            let new = new_values(self.f, i, to, map);
             let op = renamed(i.op, to);
             insts.push(new Inst(new, op));
-            while self.made.len() < f.types.len() {
+            while self.made.len() < self.f.types.len() {
                 self.made.push(Op::ResumeWord { index: 0 });
             }
             self.made[new] = op;
-            copy_locs(f, i.dest, new);
+            copy_locs(self.f, i.dest, new);
         }
         // The payloads the test bound are read by those that need them.
-        f.blocks.push(new Block(at, insts, Option::Some(Term::Jump(goes))));
-        f.blocks[p].term = Option::Some(retargeted(f.blocks[p].end(), b, at));
+        self.f.blocks.push(new Block(at, insts, Option::Some(Term::Jump(goes))));
+        self.f.blocks[p].term = Option::Some(retargeted(self.f.blocks[p].end(), b, at));
         let others: Vec<int> = [];
         for x in self.preds[b] {
             if x != p {
@@ -383,8 +383,8 @@ impl Threader {
         self.preds.push([p]);
         self.preds[goes].push(at);
         // Each phi there takes what it took from `b`, as it is here.
-        for k in 0..f.blocks[goes].insts.len() {
-            let i = f.blocks[goes].insts[k];
+        for k in 0..self.f.blocks[goes].insts.len() {
+            let i = self.f.blocks[goes].insts[k];
             match i.op {
                 Op::Phi { ty, args } => {
                     let more: Vec<PhiArg> = [];
@@ -396,15 +396,15 @@ impl Threader {
                     for m in more {
                         args.push(m);
                     }
-                    f.blocks[goes].insts[k] = new Inst(i.dest, Op::Phi { ty: ty, args: args });
+                    self.f.blocks[goes].insts[k] = new Inst(i.dest, Op::Phi { ty: ty, args: args });
                 },
                 default => {
                     break;
                 },
             }
         }
-        for k in 0..f.blocks[b].insts.len() {
-            let i = f.blocks[b].insts[k];
+        for k in 0..self.f.blocks[b].insts.len() {
+            let i = self.f.blocks[b].insts[k];
             match i.op {
                 Op::Phi { ty, args } => {
                     let kept: Vec<PhiArg> = [];
@@ -413,14 +413,13 @@ impl Threader {
                             kept.push(a);
                         }
                     }
-                    f.blocks[b].insts[k] = new Inst(i.dest, Op::Phi { ty: ty, args: kept });
+                    self.f.blocks[b].insts[k] = new Inst(i.dest, Op::Phi { ty: ty, args: kept });
                 },
                 default => {
                     break;
                 },
             }
         }
-        self.f = f;
         return at;
     }
 }
