@@ -1,0 +1,266 @@
+//! The operators of matrices and the functions on vectors, written out cell by cell
+//! for `mono`.
+
+use compiler::check::Local;
+use compiler::check::LocalKind;
+use compiler::hir::Bin;
+use compiler::hir::Body;
+use compiler::hir::Kind;
+use compiler::hir::Node;
+use compiler::hir::Un;
+use compiler::linear::is_mask;
+use compiler::linear::item_type;
+use compiler::linear::size;
+use compiler::types::Ty;
+use compiler::types::is_float;
+use compiler::types::is_tuple;
+
+/// Writes the cells of a value out.
+class Cells {
+    pub at: Node,
+    pub lets: Vec<int>,
+    /// The operands, each a local, and their types.
+    pub kept: Vec<int>,
+    pub types: Vec<Ty>,
+}
+
+/// `how` of `args`, which are of `types`. Neither those nor the type of `at` has a
+/// type parameter.
+fn cells(Body b, Node at, string how, Vec<int> args, Vec<Ty> types) -> Kind {
+    if how == "matrix" {
+        return Kind::Block([], Option::Some(args[0]));
+    }
+    let c = new Cells(at, [], [], types);
+    for i in 0..args.len() {
+        let l = b.locals.len();
+        b.locals.push(new Local("", types[i], LocalKind::Let, Option::None));
+        c.lets.push(c.add(b, Ty::Unit, Kind::Let(l, Option::Some(args[i]))));
+        c.kept.push(l);
+    }
+    return Kind::Block(c.lets, Option::Some(c.value(b, how)));
+}
+
+impl Cells {
+    pub fn add(Body b, Ty ty, Kind kind) -> int {
+        b.exprs.push(new Node(ty, self.at.start, self.at.end, kind));
+        return b.exprs.len() - 1;
+    }
+
+    pub fn value(Body b, string how) -> int {
+        let to = self.at.ty;
+        if how == "dot" {
+            let n = size(self.types[0]);
+            let pairs: Vec<(int, int)> = [];
+            for k in 0..n {
+                pairs.push((self.item(b, self.read(b, 0), k), self.item(b, self.read(b, 1), k)));
+            }
+            return self.sum(b, to, pairs);
+        }
+        if how == "cross" {
+            let all: Vec<int> = [];
+            for k in 0..3 {
+                let i = (k + 1) % 3;
+                let j = (k + 2) % 3;
+                let one = self.of(b, "*", self.at_(b, 0, i), self.at_(b, 1, j));
+                let two = self.of(b, "*", self.at_(b, 0, j), self.at_(b, 1, i));
+                all.push(self.low(b, self.of(b, "-", one, two)));
+            }
+            return self.made(b, to, all);
+        }
+        let line = item_type(to, 0);
+        let rows: Vec<int> = [];
+        for i in 0..size(to) {
+            let all: Vec<int> = [];
+            for j in 0..size(line) {
+                all.push(self.cell(b, how, item_type(line, 0), i, j));
+            }
+            rows.push(self.made(b, line, all));
+        }
+        return self.made(b, to, rows);
+    }
+
+    /// The cell of row `i` at `j` of the matrix that `how` gives.
+    fn cell(Body b, string how, Ty to, int i, int j) -> int {
+        let left = self.types[0];
+        if how == "matmul" || how == "*" {
+            let pairs: Vec<(int, int)> = [];
+            for k in 0..size(item_type(left, 0)) {
+                pairs.push((self.both(b, 0, i, k), self.both(b, 1, k, j)));
+            }
+            return self.sum(b, to, pairs);
+        }
+        let x = self.both(b, 0, i, j);
+        if self.kept.len() == 1 {
+            let op = if how == "-" {
+                Un::Neg
+            } else {
+                Un::BitNot
+            };
+            return self.low(b, self.add(b, to, Kind::Un(op, x)));
+        }
+        let y = self.both(b, 1, i, j);
+        if how == "intersect" || how == "diff" {
+            let one = self.is_some(b, x);
+            let two = self.is_some(b, y);
+            if how == "diff" {
+                two = self.add(b, Ty::Bool, Kind::Un(Un::Not, two));
+            }
+            return self.flag(b, to, self.add(b, Ty::Bool, Kind::And(one, two)));
+        }
+        if is_mask(how) {
+            return self.flag(b, to, self.of(b, how, x, y));
+        }
+        if how == "<<" || how == ">>" {
+            let most = self.add(b, Ty::Int, Kind::Int(63));
+            y = self.add(b, Ty::Int, Kind::Bin(Bin::BitAnd, y, most));
+        }
+        let v = self.of(b, how, x, y);
+        b.exprs[v].ty = to;
+        return self.low(b, v);
+    }
+
+    fn read(Body b, int side) -> int {
+        return self.add(b, self.types[side], Kind::Local(self.kept[side]));
+    }
+
+    /// Item `k` of the vector `x`.
+    fn item(Body b, int x, int k) -> int {
+        let of = b.exprs[x].ty;
+        if is_tuple(of) {
+            return self.add(b, item_type(of, k), Kind::Item(x, k));
+        }
+        let place = self.add(b, Ty::Int, Kind::Int(k));
+        return self.add(b, item_type(of, k), Kind::Index(x, place));
+    }
+
+    fn at_(Body b, int side, int k) -> int {
+        return self.item(b, self.read(b, side), k);
+    }
+
+    /// The cell of row `i` at `j` of an operand, or the operand where it is one
+    /// value.
+    fn both(Body b, int side, int i, int j) -> int {
+        let whole = self.read(b, side);
+        if size(self.types[side]) < 0 {
+            return whole;
+        }
+        return self.item(b, self.item(b, whole, i), j);
+    }
+
+    fn of(Body b, string how, int x, int y) -> int {
+        let ty = b.exprs[x].ty;
+        let float = is_float(ty);
+        let op = if how == "+" {
+            if float {
+                Bin::FloatAdd
+            } else {
+                Bin::IntAdd
+            }
+        } else if how == "-" {
+            if float {
+                Bin::FloatSub
+            } else {
+                Bin::IntSub
+            }
+        } else if how == "*" {
+            if float {
+                Bin::FloatMul
+            } else {
+                Bin::IntMul
+            }
+        } else {
+            plain(how)
+        };
+        return self.add(
+            b,
+            if is_mask(how) {
+                Ty::Bool
+            } else {
+                ty
+            },
+            Kind::Bin(op, x, y),
+        );
+    }
+
+    /// The products of `pairs`, added up in order.
+    fn sum(Body b, Ty to, Vec<(int, int)> pairs) -> int {
+        let all = -1;
+        for (x, y) in pairs {
+            let one = self.of(b, "*", x, y);
+            all = if all < 0 {
+                one
+            } else {
+                self.of(b, "+", all, one)
+            };
+        }
+        return self.low(b, all);
+    }
+
+    /// The low 8 bits of a `byte`.
+    fn low(Body b, int x) -> int {
+        if b.exprs[x].ty != Ty::Byte {
+            return x;
+        }
+        let mask = self.add(b, Ty::Byte, Kind::Int(255));
+        return self.add(b, Ty::Byte, Kind::Bin(Bin::BitAnd, x, mask));
+    }
+
+    fn is_some(Body b, int x) -> int {
+        let ty = b.exprs[x].ty;
+        let zero = self.add(
+            b,
+            ty,
+            if is_float(ty) {
+                Kind::Float(0.0)
+            } else {
+                Kind::Int(0)
+            },
+        );
+        return self.of(b, "!=", x, zero);
+    }
+
+    fn flag(Body b, Ty to, int x) -> int {
+        let one = self.add(b, to, Kind::Int(1));
+        let zero = self.add(b, to, Kind::Int(0));
+        return self.add(b, to, Kind::If(x, one, Option::Some(zero)));
+    }
+
+    fn made(Body b, Ty to, Vec<int> all) -> int {
+        return self.add(
+            b,
+            to,
+            if is_tuple(to) {
+                Kind::Make(0, all)
+            } else {
+                Kind::Array(all)
+            },
+        );
+    }
+}
+
+/// The operator that is one for every number.
+fn plain(string how) -> Bin {
+    return if how == "<<" {
+        Bin::Shl
+    } else if how == ">>" {
+        Bin::Shr
+    } else if how == "&" {
+        Bin::BitAnd
+    } else if how == "|" {
+        Bin::BitOr
+    } else if how == "^" {
+        Bin::BitXor
+    } else if how == "==" {
+        Bin::Eq
+    } else if how == "!=" {
+        Bin::Ne
+    } else if how == "<" {
+        Bin::Lt
+    } else if how == "<=" {
+        Bin::Le
+    } else if how == ">" {
+        Bin::Gt
+    } else {
+        Bin::Ge
+    };
+}

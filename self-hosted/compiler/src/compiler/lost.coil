@@ -1,0 +1,642 @@
+// Warnings about writes that nobody sees: to a copy that is not used afterwards
+// (E0141), to what a call gives (E0142), to a closure's own variable (E0143); and
+// about a stream that is never closed (E0148).
+use collections::map::HashMap;
+use compiler::check::LocalKind;
+use compiler::hir::Body;
+use compiler::hir::Kind;
+use compiler::hir::Pat;
+use compiler::hir::below;
+use compiler::hir::vec_text;
+use compiler::hir::vec_writes;
+use compiler::types::Ty;
+use compiler::types::can_change;
+use compiler::warn::warning;
+use compiler::writes::Effect;
+use compiler::writes::has;
+use compiler::writes::root;
+use syntax::diagnostic::Diagnostic;
+use text::{Text, Searchable};
+
+/// A write to the object at `path` by the node `at`.
+class Write {
+    pub at: int,
+    pub path: int,
+}
+
+/// Where a local got its value: the place, the node that binds it and whether a `for`
+/// or a pattern does.
+class Origin {
+    pub place: int,
+    pub binder: int,
+    pub form: Form,
+}
+
+enum Form {
+    Let,
+    Turn,
+    Pattern,
+}
+
+/// What a body does with its locals. `order` counts the nodes as they run.
+class Facts {
+    pub body: Body,
+    pub order: Vec<int>,
+    pub end: Vec<int>,
+    pub parent: Vec<int>,
+    pub reads: Vec<Vec<int>>,
+    pub writes: Vec<Write>,
+    pub from: Vec<Vec<Origin>>,
+    /// Whether a function value or a `defer` has it too.
+    pub held: Vec<bool>,
+}
+
+/// The warnings about `body`. `known` has what each function does, `natives` the
+/// names of those of the runtime; `open` says of which locals the type is not
+/// known where the function is written.
+fn lost_writes(
+    Body body,
+    Vec<Effect> known,
+    Vec<string> natives,
+    Vec<bool> open,
+) -> Vec<Diagnostic> {
+    let f = facts(body, known);
+    let out: Vec<Diagnostic> = [];
+    f.captures(open, out);
+    f.dropped(known, out);
+    f.copies(open, out);
+    f.streams(natives, out);
+    return out;
+}
+
+fn facts(Body body, Vec<Effect> known) -> Facts {
+    let order: Vec<int> = [];
+    let parent: Vec<int> = [];
+    for _ in body.exprs {
+        order.push(-1);
+        parent.push(-1);
+    }
+    let end = order;
+    let reads: Vec<Vec<int>> = [];
+    let from: Vec<Vec<Origin>> = [];
+    let held: Vec<bool> = [];
+    for _ in body.locals {
+        reads.push(Vec::new());
+        from.push(Vec::new());
+        held.push(false);
+    }
+    let f = new Facts(body, order, end, parent, reads, Vec::new(), from, held);
+    f.number(body.root, 0);
+    for i in 0..body.exprs.len() {
+        if f.order[i] >= 0 {
+            f.note(i, known);
+        }
+    }
+    return f;
+}
+
+impl Facts {
+    /// Numbers `at` and what is in it from `n` on; gives the next number.
+    pub fn number(int at, int n) -> int {
+        self.order[at] = n;
+        let next = n + 1;
+        for x in below(self.body.exprs[at].kind) {
+            self.parent[x] = at;
+            next = self.number(x, next);
+        }
+        self.end[at] = next;
+        return next;
+    }
+
+    pub fn note(int at, Vec<Effect> known) {
+        match self.body.exprs[at].kind {
+            Kind::Local(l) => {
+                let up = self.parent[at];
+                let target = up >= 0 &&
+                             match self.body.exprs[up].kind {
+                    Kind::Assign(place, _, _) => place == at,
+                    default => false,
+                };
+                if !target {
+                    self.reads[l].push(at);
+                }
+            },
+            Kind::Let(l, init) => {
+                if let Option::Some(x) = init {
+                    self.from[l].push(new Origin(x, at, Form::Let));
+                }
+            },
+            Kind::Assign(place, value, _) => match self.body.exprs[place].kind {
+                Kind::Local(l) => self.from[l].push(new Origin(value, at, Form::Let)),
+                Kind::Field(x, _) => self.writes.push(new Write(at, x)),
+                Kind::Index(x, _) => self.writes.push(new Write(at, x)),
+                default => (),
+            },
+            Kind::Vec(f, args) => {
+                if vec_writes(f) {
+                    self.writes.push(new Write(at, args[0]));
+                }
+            },
+            Kind::Call(f, _, args) => {
+                for i in 0..args.len() {
+                    if has(known[f].writes, i) &&
+                       can_change(self.body.exprs[args[i]].ty, self.body.classes) {
+                        self.writes.push(new Write(at, args[i]));
+                    }
+                }
+            },
+            Kind::Match(x, arms) => {
+                for a in arms {
+                    self.binds(a.pat, new Origin(x, a.body, Form::Pattern));
+                }
+            },
+            Kind::ForIn(pat, x, _) => self.binds(pat, new Origin(x, at, Form::Turn)),
+            Kind::Apart(pat, x) => self.binds(pat, new Origin(x, at, Form::Pattern)),
+            Kind::Lambda(_, _, args) => {
+                for x in args {
+                    let l = root(self.body, x);
+                    if l >= 0 {
+                        self.held[l] = true;
+                    }
+                }
+            },
+            Kind::Defer(captures, _) => {
+                for (l, _) in captures {
+                    if l >= 0 && l < self.held.len() {
+                        self.held[l] = true;
+                    }
+                }
+            },
+            default => (),
+        }
+    }
+
+    fn binds(Pat pat, Origin o) {
+        match pat {
+            Pat::Bind(l) => self.from[l].push(o),
+            Pat::Case(_, items) => {
+                for x in items {
+                    self.binds(x, o);
+                }
+            },
+            Pat::Fields(items) => {
+                for (_, x) in items {
+                    self.binds(x, o);
+                }
+            },
+            default => (),
+        }
+    }
+
+    fn contains(int outer, int inner) -> bool {
+        return self.order[outer] <= self.order[inner] && self.order[inner] < self.end[outer];
+    }
+
+    /// The loops that run `at` again and again.
+    fn loops(int at) -> Vec<int> {
+        let out: Vec<int> = [];
+        let x = at;
+        while self.parent[x] >= 0 {
+            let up = self.parent[x];
+            let is = match self.body.exprs[up].kind {
+                Kind::Loop(_) => true,
+                Kind::ForIn(_, _, b) => b == x,
+                default => false,
+            };
+            if is {
+                out.push(up);
+            }
+            x = up;
+        }
+        return out;
+    }
+
+    /// The first write through each local, -1 where there is none.
+    fn firsts() -> Vec<int> {
+        let out: Vec<int> = [];
+        for _ in self.body.locals {
+            out.push(-1);
+        }
+        for i in 0..self.writes.len() {
+            let w = self.writes[i];
+            let l = root(self.body, w.path);
+            if l >= 0 && (out[l] < 0 || self.order[w.at] < self.order[self.writes[out[l]].at]) {
+                out[l] = i;
+            }
+        }
+        return out;
+    }
+
+    /// Whether the object of `l` is used once `first`, a write to it, ran: by a read
+    /// that does more than give a value for another write to it, or by a write that
+    /// gives a value itself.
+    fn used_after(int l, Write first) -> bool {
+        if self.held[l] {
+            return true;
+        }
+        let repeats: Vec<int> = [];
+        for x in self.loops(first.at) {
+            if self.from[l].len() == 0 || !self.contains(x, self.from[l][0].binder) {
+                repeats.push(x);
+            }
+        }
+        for r in self.reads[l] {
+            let again = false;
+            for x in repeats {
+                again = again || self.contains(x, r);
+            }
+            let writes = false;
+            let useful = false;
+            for w in self.writes {
+                if self.place(w.path) == r {
+                    writes = true;
+                    useful = useful || self.is_used(w.at);
+                }
+            }
+            if writes {
+                if (again || self.order[r] >= self.order[first.at]) && useful {
+                    return true;
+                }
+            } else if (again || self.order[r] >= self.end[first.at]) && !self.feeds(l, r) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// The node of the local that the place `at` is a part of.
+    fn place(int at) -> int {
+        return match self.body.exprs[at].kind {
+            Kind::Field(x, _) => self.place(x),
+            Kind::Index(x, _) => self.place(x),
+            default => at,
+        };
+    }
+
+    /// Whether the read `r` only makes a value that is stored in the object of `l`.
+    fn feeds(int l, int r) -> bool {
+        let at = r;
+        while self.parent[at] >= 0 {
+            let up = self.parent[at];
+            if let Kind::Assign(place, _, _) = self.body.exprs[up].kind {
+                return place != at && self.place(place) != place && root(self.body, place) == l;
+            }
+            let on = match self.body.exprs[up].kind {
+                Kind::Field(_, _) => true,
+                Kind::Index(_, _) => true,
+                Kind::Bin(_, _, _) => true,
+                Kind::Un(_, _) => true,
+                Kind::Cast(_) => true,
+                default => false,
+            };
+            if !on {
+                return false;
+            }
+            at = up;
+        }
+        return false;
+    }
+
+    /// Whether the value of the write `at` goes anywhere.
+    fn is_used(int at) -> bool {
+        let node = self.body.exprs[at];
+        let gives = match node.kind {
+            Kind::Call(_, _, _) => true,
+            Kind::Vec(_, _) => true,
+            default => false,
+        };
+        if !gives || node.ty == Ty::Unit || self.parent[at] < 0 {
+            return false;
+        }
+        return match self.body.exprs[self.parent[at]].kind {
+            Kind::Block(stmts, _) => {
+                let dropped = false;
+                for x in stmts {
+                    dropped = dropped || x == at;
+                }
+                !dropped
+            },
+            Kind::Let(l, _) => !self.body.locals[l].name.starts_with("_") || self.reads[l].len() > 0,
+            default => true,
+        };
+    }
+
+    fn is_capture(int l) -> bool {
+        return l >= self.body.params && l < self.body.params + self.body.captures;
+    }
+
+    /// Warns of writes to what a closure has for itself.
+    pub fn captures(Vec<bool> open, Vec<Diagnostic> out) {
+        if self.body.captures == 0 {
+            return;
+        }
+        for i in 0..self.body.exprs.len() {
+            if self.order[i] < 0 {
+                continue;
+            }
+            let node = self.body.exprs[i];
+            if let Kind::Assign(place, _, _) = node.kind {
+                if let Kind::Local(l) = self.body.exprs[place].kind {
+                    let x = self.body.locals[l];
+                    if self.is_capture(l) && x.kind == LocalKind::Borrow {
+                        out.push(
+                            warning(
+                                "E0143",
+                                "this assignment changes the closure's `" + x.name +
+                                "` only: the outer `" + x.name + "` keeps its value",
+                                node.start,
+                                node.end,
+                                "`use (mut " + x.name + ")` shares `" + x.name + "`'s object, not the variable; hold the value in a `Ref<T>` to change it from the closure",
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        let firsts = self.firsts();
+        for l in self.body.params..self.body.params + self.body.captures {
+            let x = self.body.locals[l];
+            if firsts[l] < 0 ||
+               x.kind == LocalKind::Borrow ||
+               open[l] ||
+               !can_change(x.ty, self.body.classes) {
+                continue;
+            }
+            let w = self.writes[firsts[l]];
+            if !self.used_after(l, w) {
+                let node = self.body.exprs[w.at];
+                out.push(
+                    warning(
+                        "E0141",
+                        "this write is lost: it changes the closure's copy of `" + x.name +
+                        "`, which is not used afterwards",
+                        node.start,
+                        node.end,
+                        "write `use (mut " + x.name + ")` to change the outer `" + x.name +
+                        "`, or hold state the closure keeps between calls in a `Ref<T>`",
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Warns of writes to an object that a call gives and that nothing holds then.
+    pub fn dropped(Vec<Effect> known, Vec<Diagnostic> out) {
+        for w in self.writes {
+            let given = match self.body.exprs[w.path].kind {
+                Kind::Call(_, _, _) => can_change(self.body.exprs[w.path].ty, self.body.classes),
+                default => false,
+            };
+            if !given {
+                continue;
+            }
+            let node = self.body.exprs[w.at];
+            match node.kind {
+                Kind::Assign(place, _, _) => {
+                    if let Kind::Field(x, i) = self.body.exprs[place].kind {
+                        if let Ty::Class(c, _, _) = self.body.exprs[x].ty {
+                            out.push(
+                                warning(
+                                    "E0142",
+                                    "`." + self.body.classes[c].fields[i].name +
+                                    " = …` changes a temporary copy; the change is dropped",
+                                    node.start,
+                                    node.end,
+                                    "the object is copied before the write because something else shares it; bind the call's result (`let x = mut …`) and write through it, or return a `shared class` to write the original",
+                                ),
+                            );
+                        }
+                    }
+                },
+                Kind::Call(_, name, args) => {
+                    if args[0] == w.path && name.starts_with(".") {
+                        self.dropped_by(w.at, name, out);
+                    }
+                },
+                Kind::Vec(f, _) => self.dropped_by(w.at, vec_text(f), out),
+                default => (),
+            }
+        }
+    }
+
+    fn dropped_by(int at, string name, Vec<Diagnostic> out) {
+        let up = self.parent[at];
+        if up < 0 {
+            return;
+        }
+        if let Kind::Block(stmts, _) = self.body.exprs[up].kind {
+            for x in stmts {
+                if x == at {
+                    let node = self.body.exprs[at];
+                    out.push(
+                        warning(
+                            "E0142",
+                            "`" + name + "()` changes a temporary copy; the change is dropped",
+                            node.start,
+                            node.end,
+                            "the object is copied before the write because something else shares it; write to a variable (`let x = mut …`) to keep the change, or `let _ = …` if only the call's other effects matter",
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Warns of writes to a copy that nothing reads afterwards.
+    pub fn copies(Vec<bool> open, Vec<Diagnostic> out) {
+        let firsts = self.firsts();
+        for l in 0..self.body.locals.len() {
+            let x = self.body.locals[l];
+            if firsts[l] < 0 ||
+               l < self.body.params + self.body.captures ||
+               x.kind == LocalKind::Borrow ||
+               x.name.starts_with("$") ||
+               x.name == "" ||
+               open[l] ||
+               !can_change(x.ty, self.body.classes) {
+                continue;
+            }
+            let of: Vec<Origin> = [];
+            for o in self.from[l] {
+                if self.is_copied(o) {
+                    of = [o];
+                }
+            }
+            if of.len() == 0 {
+                continue;
+            }
+            let text = self.text(of[0].place);
+            let w = self.writes[firsts[l]];
+            if text == "" || self.used_after(l, w) {
+                continue;
+            }
+            let node = self.body.exprs[w.at];
+            let borrow = match of[0].form {
+                Form::Let => "`let " + x.name + " = mut " + text + "`",
+                Form::Turn => "`for mut " + x.name + " in " + text + "`",
+                Form::Pattern => "a `mut` binding",
+            };
+            out.push(
+                warning(
+                    "E0141",
+                    "this write is lost: it changes `" + x.name + "`, a copy of `" + text +
+                    "` that is not used afterwards",
+                    node.start,
+                    node.end,
+                    "write " + borrow + " to change `" + text +
+                    "` itself, or hold shared state in a `Ref<T>`",
+                ),
+            );
+        }
+    }
+
+    /// Whether the value from `o` is one that something else holds too.
+    fn is_copied(Origin o) -> bool {
+        return match self.body.exprs[o.place].kind {
+            Kind::Local(l) => !(o.form == Form::Let && self.is_last(l, o.place) && self.is_own(l)),
+            Kind::Field(_, _) => root(self.body, o.place) != -1,
+            Kind::Index(_, _) => root(self.body, o.place) != -1,
+            Kind::Static(_, _) => true,
+            default => false,
+        };
+    }
+
+    /// Whether nothing reads `l` after the read `r`.
+    fn is_last(int l, int r) -> bool {
+        for x in self.reads[l] {
+            if self.order[x] > self.order[r] {
+                return false;
+            }
+        }
+        for x in self.loops(r) {
+            if self.from[l].len() == 0 || !self.contains(x, self.from[l][0].place) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Whether only `l` has the object it holds.
+    fn is_own(int l) -> bool {
+        if l < self.body.params + self.body.captures || self.held[l] {
+            return false;
+        }
+        for o in self.from[l] {
+            let made = match self.body.exprs[o.place].kind {
+                Kind::Local(_) => false,
+                Kind::Field(_, _) => false,
+                Kind::Index(_, _) => false,
+                Kind::Static(_, _) => false,
+                default => o.form == Form::Let,
+            };
+            if !made {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// The place `at` as it is told; empty if it has no name.
+    fn text(int at) -> string {
+        return match self.body.exprs[at].kind {
+            Kind::Local(l) => if self.body.locals[l].name.starts_with("$") {
+                ""
+            } else {
+                self.body.locals[l].name
+            },
+            Kind::Static(name, _) => {
+                let words = name.split("::");
+                words[words.len() - 1]
+            },
+            Kind::Field(x, i) => {
+                let of = self.text(x);
+                let name = match self.body.exprs[x].ty {
+                    Ty::Class(c, _, _) => self.body.classes[c].fields[i].name,
+                    default => "",
+                };
+                if of == "" || name == "" {
+                    ""
+                } else {
+                    of + "." + name
+                }
+            },
+            Kind::Index(x, _) => {
+                let of = self.text(x);
+                if of == "" {
+                    ""
+                } else {
+                    of + "[…]"
+                }
+            },
+            default => "",
+        };
+    }
+
+    /// Warns of a stream that is opened here and never closed or given away.
+    pub fn streams(Vec<string> natives, Vec<Diagnostic> out) {
+        for l in 0..self.body.locals.len() {
+            let x = self.body.locals[l];
+            if x.ty != Ty::Handle("Stream") ||
+               x.name.starts_with("_") ||
+               x.name.starts_with("$") ||
+               self.held[l] ||
+               self.from[l].len() != 1 ||
+               !self.opens(self.from[l][0].place, natives) {
+                continue;
+            }
+            let names: Vec<int> = [l];
+            let i = 0;
+            let settled = false;
+            while i < names.len() && !settled {
+                for r in self.reads[names[i]] {
+                    let up = self.parent[r];
+                    let other = -1;
+                    settled = settled ||
+                              match self.body.exprs[up].kind {
+                        Kind::Call(f, _, _) => natives[f] == "" || natives[f] == "close",
+                        Kind::Let(t, _) => {
+                            other = t;
+                            self.held[t]
+                        },
+                        default => true,
+                    };
+                    if other >= 0 {
+                        names.push(other);
+                    }
+                }
+                i += 1;
+            }
+            if settled {
+                continue;
+            }
+            let node = self.body.exprs[self.from[l][0].binder];
+            out.push(
+                warning(
+                    "E0148",
+                    "`" + x.name + "` is opened here and never closed: its descriptor stays open until the collector finds it",
+                    node.start,
+                    node.end,
+                    "close it with `close(" + x.name +
+                    ")`, or right after the open write `defer use (" + x.name + ") { let _ = close(" +
+                    x.name + "); }`",
+                ),
+            );
+        }
+    }
+
+    /// Whether `at` is a call that opens a stream, behind a `?` or an `unwrap`.
+    fn opens(int at, Vec<string> natives) -> bool {
+        return match self.body.exprs[at].kind {
+            Kind::Match(x, _) => self.opens(x, natives),
+            Kind::Call(f, name, args) => {
+                if (name == ".unwrap" || name == ".expect") && args.len() > 0 {
+                    return self.opens(args[0], natives);
+                }
+                " open tcp_connect tcp_connect_timeout tcp_listen tcp_accept udp_bind udp_connect "
+                    .contains(" " + natives[f] + " ") &&
+                natives[f] != ""
+            },
+            default => false,
+        };
+    }
+}

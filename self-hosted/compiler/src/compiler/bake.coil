@@ -87,6 +87,9 @@ impl Baker {
             }
             return self.add(t, Kind::Make(0, out), n);
         }
+        if t == Ty::Unit {
+            return self.add(t, Kind::Unit, n);
+        }
         let w = words[at[0]];
         at[0] += 1;
         if !is_pair(t, self.enums) {

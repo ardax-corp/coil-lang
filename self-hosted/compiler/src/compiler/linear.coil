@@ -1,0 +1,452 @@
+//! Vectors and matrices: `dot`, `cross`, `matmul`, `matrix`, `intersect`, `diff`
+//! and the operators of a `Matrix`, which is its rows when the program runs. The
+//! checker asks for the types here; `cells` writes the values out.
+
+use compiler::types::{Ty, is_matrix, ty_text};
+
+/// The most products or cells that are written out.
+const CELLS: int = 20000;
+
+/// Rows of cells of one type. A vector is one row.
+class Shape {
+    pub elem: Ty,
+    pub rows: int,
+    pub cols: int,
+    /// Whether the rows are in a tuple, and the cells of a row.
+    pub outer: bool,
+    pub inner: bool,
+}
+
+/// What is wrong with the operands: with the one at `side`, or with all.
+class Fault {
+    pub text: string,
+    pub help: Option<string>,
+    pub side: int,
+}
+
+/// What is known of the operands before their cells are of one type.
+class Judged {
+    pub shape: Shape,
+    /// The types that are one, and what the message calls them.
+    pub left: Ty,
+    pub right: Ty,
+    pub context: string,
+}
+
+fn row(Ty elem, int n, bool tuple) -> Ty {
+    if !tuple {
+        return Ty::Array(elem, n);
+    }
+    let all: Vec<Ty> = [];
+    for _ in 0..n {
+        all.push(elem);
+    }
+    return Ty::Tuple(all);
+}
+
+/// The rows of a matrix with this shape and these cells.
+fn rows_of(Shape s, Ty elem) -> Ty {
+    return row(row(elem, s.cols, s.inner), s.rows, s.outer);
+}
+
+fn vector_shape(Ty t) -> Option<Shape> {
+    return match t {
+        Ty::Array(e, n) => if n > 0 {
+            Option::Some(new Shape(e, 1, n, false, false))
+        } else {
+            Option::None
+        },
+        Ty::Tuple(items) => {
+            for x in items {
+                if x != items[0] {
+                    return Option::None;
+                }
+            }
+            Option::Some(new Shape(items[0], 1, items.len(), false, true))
+        },
+        default => Option::None,
+    };
+}
+
+fn matrix_shape(Ty t) -> Option<Shape> {
+    let whole = vector_shape(t)?;
+    let one = vector_shape(whole.elem)?;
+    return Option::Some(new Shape(one.elem, whole.cols, one.cols, whole.inner, one.inner));
+}
+
+fn matrix_data(Ty t) -> Ty {
+    return match t {
+        Ty::Matrix(of) => of,
+        default => t,
+    };
+}
+
+fn fault<T>(string text, string help, int side) -> Result<T, Fault> {
+    return Result::Err(
+        new Fault(
+            text,
+            if help == "" {
+                Option::None
+            } else {
+                Option::Some(help)
+            },
+            side,
+        ),
+    );
+}
+
+fn is_mask(string how) -> bool {
+    return how == "==" ||
+           how == "!=" ||
+           how == "<" ||
+           how == "<=" ||
+           how == ">" ||
+           how == ">=" ||
+           how == "intersect" ||
+           how == "diff";
+}
+
+fn is_bits(string how) -> bool {
+    return how == "&" || how == "|" || how == "^" || how == "<<" || how == ">>";
+}
+
+fn is_count(Ty t) -> bool {
+    return match t {
+        Ty::Int => true,
+        Ty::Float => true,
+        Ty::Byte => true,
+        Ty::Param(_, _) => true,
+        Ty::Var(_) => true,
+        default => false,
+    };
+}
+
+/// How the messages name `how` after "support".
+fn worded(string how) -> string {
+    return if how == "dot" || how == "cross" || how == "matmul" || how == "matrix" {
+        "`" + how + "`"
+    } else {
+        "matrix `" + how + "`"
+    };
+}
+
+/// Whether `how` works on operands of these types.
+fn judge(string how, Vec<Ty> t) -> Result<Judged, Fault> {
+    if how == "dot" || how == "cross" {
+        return of_vectors(how, t);
+    }
+    if how == "matrix" {
+        let s = match matrix_shape(t[0]) {
+            Option::Some(s) => s,
+            Option::None => {
+                return fault(
+                    "`matrix` expects a nested fixed-length matrix, found `" + ty_text(t[0]) + "`",
+                    "use `[[T; N]; M]` (or a tuple of equal-length row tuples/arrays)",
+                    0,
+                );
+            },
+        };
+        return Result::Ok(new Judged(s, s.elem, s.elem, ""));
+    }
+    if how == "matmul" {
+        return product(how, t, t);
+    }
+    if how == "*" || how == "+" || how == "-" {
+        if !is_matrix(t[0]) || !is_matrix(t[1]) {
+            return fault(
+                "cannot apply `" + how + "` between `" + ty_text(t[0]) + "` and `" + ty_text(t[1]) +
+                "`",
+                "both operands of matrix arithmetic must be `Matrix` values",
+                -1,
+            );
+        }
+        return if how == "*" {
+            product(how, t, [matrix_data(t[0]), matrix_data(t[1])])
+        } else {
+            both(how, t, "element-wise")
+        };
+    }
+    if !is_mask(how) && !is_bits(how) {
+        return fault(
+            "operator `" + how + "` is not supported on `Matrix` (use `*` for matmul, `+`/`-` for element-wise, compares and `&` `|` `^` `<<` `>>` for cell masks)",
+            "`Matrix` is not `Num` (no `/`, `%`, or `**`). Compares return a `byte` mask of 0 and 1.",
+            -1,
+        );
+    }
+    if is_matrix(t[0]) && is_matrix(t[1]) {
+        return both(how, t, "cell-wise");
+    }
+    if how == "intersect" || how == "diff" {
+        return fault(
+            "`" + how + "` expects two `Matrix` values of the same shape",
+            "`intersect` and `diff` do not broadcast a scalar",
+            -1,
+        );
+    }
+    // Each cell with one value.
+    let (many, one) = if is_matrix(t[0]) {
+        (t[0], t[1])
+    } else {
+        (t[1], t[0])
+    };
+    let s = laid(many)?;
+    // An `int` beside `byte` cells is one.
+    let of = if s.elem == Ty::Byte && one == Ty::Int {
+        s.elem
+    } else {
+        one
+    };
+    return Result::Ok(new Judged(s, s.elem, of, "scalar operand of matrix `" + how + "`"));
+}
+
+fn laid(Ty t) -> Result<Shape, Fault> {
+    return match matrix_shape(matrix_data(t)) {
+        Option::Some(s) => Result::Ok(s),
+        Option::None => fault("invalid matrix layout `" + ty_text(matrix_data(t)) + "`", "", -1),
+    };
+}
+
+fn of_vectors(string how, Vec<Ty> t) -> Result<Judged, Fault> {
+    let sides: Vec<Shape> = [];
+    for i in 0..2 {
+        match vector_shape(t[i]) {
+            Option::Some(s) => {
+                sides.push(s);
+            },
+            Option::None => {
+                return if how == "dot" {
+                    fault(
+                        "dot expects a homogeneous numeric vector, found `" + ty_text(t[i]) + "`",
+                        "use a tuple `(T,…,T)` or fixed-length `[T; N]`",
+                        i,
+                    )
+                } else {
+                    fault(
+                        "cross expects a length-3 numeric vector, found `" + ty_text(t[i]) + "`",
+                        "",
+                        i,
+                    )
+                };
+            },
+        }
+    }
+    let a = sides[0];
+    let b = sides[1];
+    if how == "cross" && (a.cols != 3 || b.cols != 3) {
+        return fault(
+            "`cross` requires length-3 vectors, found lengths " + a.cols.show() + " and " +
+            b.cols.show(),
+            "",
+            -1,
+        );
+    }
+    if a.inner != b.inner {
+        return fault(
+            "cannot mix tuple and array operands in `" + how + "`",
+            if how == "dot" {
+                "both arguments must be tuples or both must be fixed-length arrays"
+            } else {
+                ""
+            },
+            -1,
+        );
+    }
+    if a.cols != b.cols {
+        return fault(
+            "cannot take `dot` of vectors of length " + a.cols.show() + " and " + b.cols.show(),
+            "vector lengths must be equal and known at compile time",
+            -1,
+        );
+    }
+    return Result::Ok(new Judged(a, a.elem, b.elem, "element types of `" + how + "`"));
+}
+
+/// The product of two matrices of types `t`, whose rows are of types `data`.
+fn product(string how, Vec<Ty> t, Vec<Ty> data) -> Result<Judged, Fault> {
+    let sides: Vec<Shape> = [];
+    for i in 0..2 {
+        match matrix_shape(data[i]) {
+            Option::Some(s) => {
+                sides.push(s);
+            },
+            Option::None => {
+                if how == "*" {
+                    return fault("invalid matrix layout `" + ty_text(data[i]) + "`", "", -1);
+                }
+                return fault(
+                    "matmul expects a nested fixed-length matrix, found `" + ty_text(t[i]) + "`",
+                    "use `" + if i == 0 {
+                        "[[T; K]; M]"
+                    } else {
+                        "[[T; N]; K]"
+                    } + "` (or a tuple of equal-length row tuples/arrays)",
+                    i,
+                );
+            },
+        }
+    }
+    let a = sides[0];
+    let b = sides[1];
+    let name = if how == "*" {
+        "matrix"
+    } else {
+        "matmul"
+    };
+    if a.outer != b.outer || a.inner != b.inner {
+        return fault(
+            name + " operands must use the same " + if how == "*" {
+                ""
+            } else {
+                "matrix "
+            } + "container shape",
+            "both matrices must be array-of-arrays or both tuple-of-rows",
+            -1,
+        );
+    }
+    if a.cols != b.rows {
+        return fault(
+            name + if how == "*" {
+                " multiply"
+            } else {
+                ""
+            } + " inner dimensions mismatch: " + a.rows.show() + "×" + a.cols.show() + " and " + b
+                .rows
+                .show() + "×" + b.cols.show(),
+            "left columns must equal right rows",
+            -1,
+        );
+    }
+    return Result::Ok(
+        new Judged(
+            new Shape(a.elem, a.rows, b.cols, a.outer, a.inner),
+            a.elem,
+            b.elem,
+            "element types of " + worded(how),
+        ),
+    );
+}
+
+/// Each cell of one matrix with that of another.
+fn both(string how, Vec<Ty> t, string kind) -> Result<Judged, Fault> {
+    let a = laid(t[0])?;
+    let b = laid(t[1])?;
+    if a.rows != b.rows || a.cols != b.cols || a.outer != b.outer || a.inner != b.inner {
+        return fault(
+            "cannot apply `" + how + "` to matrices of different shapes",
+            kind + " matrix ops require equal dimensions",
+            -1,
+        );
+    }
+    return Result::Ok(new Judged(a, a.elem, b.elem, "element types of " + worded(how)));
+}
+
+/// What is wrong with cells of type `elem`.
+fn cell_fault(string how, Ty elem) -> Option<Fault> {
+    if !is_count(elem) {
+        return Option::Some(
+            new Fault(
+                "element type `" + ty_text(elem) + "` does not support " + worded(how),
+                if how == "dot" {
+                    Option::Some("dot requires numeric elements (`int`, `float`, or `byte`)")
+                } else if how == "matrix" {
+                    Option::Some("matrix elements must be numeric (`int`, `float`, or `byte`)")
+                } else {
+                    Option::None
+                },
+                -1,
+            ),
+        );
+    }
+    if is_bits(how) && elem == Ty::Float {
+        return Option::Some(
+            new Fault(
+                "bitwise `" + how + "` is not supported on `float` matrix cells",
+                Option::Some("bitwise matrix ops require `int` or `byte` cells"),
+                -1,
+            ),
+        );
+    }
+    return Option::None;
+}
+
+/// What `how` gives for operands of shape `s` with cells of type `elem`.
+fn gives(string how, Shape s, Ty elem) -> Ty {
+    if how == "dot" {
+        return elem;
+    }
+    if how == "cross" {
+        return row(elem, 3, s.inner);
+    }
+    if how == "matmul" {
+        return rows_of(s, elem);
+    }
+    return Ty::Matrix(
+        rows_of(
+            s,
+            if is_mask(how) {
+                Ty::Byte
+            } else {
+                elem
+            },
+        ),
+    );
+}
+
+/// The type of `-m` or `~m`.
+fn turned(string how, Ty m) -> Result<Ty, Fault> {
+    let s = laid(m)?;
+    if how == "-" {
+        if !is_count(s.elem) {
+            return fault(
+                "element type `" + ty_text(s.elem) + "` does not support unary `-`",
+                "",
+                -1,
+            );
+        }
+    } else if !is_count(s.elem) || s.elem == Ty::Float {
+        return fault(
+            "bitwise `~` is not supported on `" + ty_text(s.elem) + "` matrix cells",
+            "bitwise `~` requires `int` or `byte` cells",
+            -1,
+        );
+    }
+    return Result::Ok(m);
+}
+
+/// Whether it is a function of this name, not an operator.
+fn is_linear(string name) -> bool {
+    return name == "dot" ||
+           name == "cross" ||
+           name == "matmul" ||
+           name == "matrix" ||
+           name == "intersect" ||
+           name == "diff";
+}
+
+/// How many items a tuple or an array has, or -1.
+fn size(Ty t) -> int {
+    return match t {
+        Ty::Tuple(items) => items.len(),
+        Ty::Array(_, n) => n,
+        default => -1,
+    };
+}
+
+fn item_type(Ty t, int k) -> Ty {
+    return match t {
+        Ty::Tuple(items) => items[k],
+        Ty::Array(e, _) => e,
+        default => Ty::Unknown,
+    };
+}
+
+/// How many cells are written out for `how` with operands of shape `s`, the left one
+/// of type `left`.
+fn cost(string how, Shape s, Ty left) -> int {
+    let n = s.rows * s.cols;
+    return if how == "matmul" || how == "*" {
+        n * size(item_type(matrix_data(left), 0))
+    } else {
+        n
+    };
+}

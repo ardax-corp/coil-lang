@@ -1,0 +1,108 @@
+# Files whose errors differ from those of the Rust compiler on purpose, and why.
+examples/src/compile_fail/cycle_a.coil: the path of the folder the roots give is in the module's name
+examples/src/compile_fail/cycle_b.coil: the path of the folder the roots give is in the module's name
+examples/src/compile_fail/self_import.coil: the path of the folder the roots give is in the module's name
+tests/collections/compile_fail/dict_unknown_field.coil: a record type is written `record { … }`, as in a program
+tests/data/compile_fail/missing_record_field.coil: a record type is written `record { … }`, as in a program
+tests/errors/compile_fail/optional_missing_field.coil: a record type is written `record { … }`, as in a program
+tests/data/compile_fail/typeof_unsolved.coil: a type nobody knows is `_`, not a letter that stands for nothing here, and nothing follows from it
+tests/errors/compile_fail/optional_on_result.coil: a type nobody knows is `_`, not a letter that stands for nothing here, and nothing follows from it
+tests/collections/compile_fail/vec_zip_compound_assign.coil: says which types the operator has no form for, not that the sum has none
+tests/comptime/compile_fail/block_panics.coil: the place of a panic is said in the same words as in other mistakes
+tests/comptime/compile_fail/comptime_panics.coil: the place of a panic is said in the same words as in other mistakes
+tests/comptime/compile_fail/comptime_unit_panics.coil: the place of a panic is said in the same words as in other mistakes
+tests/comptime/compile_fail/const_panics.coil: the place of a panic is said in the same words as in other mistakes
+tests/comptime/compile_fail/const_runaway.coil: the place of a panic is said in the same words as in other mistakes
+tests/macros/compile_fail/macro_panic.coil: the place of a panic is said in the same words as in other mistakes
+tests/macros/compile_fail/macro_runaway.coil: the place of a panic is said in the same words as in other mistakes
+tests/comptime/compile_fail/io_grant_other_module.coil: lists what the called code does and no more
+tests/comptime/compile_fail/io_read_ungranted.coil: lists what the called code does and no more
+tests/effects/compile_fail/pure_writes_static.coil: lists what the called code does and no more
+tests/data/compile_fail/scalar_enum_value_field.coil: names the case and says of the whole enum what holds of each
+tests/effects/compile_fail/fresh_argument_beside_shared_tuple.coil: the object is the function's own, so the write is seen by nobody else: `pure` holds
+tests/effects/compile_fail/fresh_argument_beside_shared_variant.coil: the object is the function's own, so the write is seen by nobody else: `pure` holds
+tests/effects/compile_fail/fresh_field_element_from_parameter.coil: the object is the function's own, so the write is seen by nobody else: `pure` holds
+tests/effects/compile_fail/fresh_field_from_parameter.coil: the object is the function's own, so the write is seen by nobody else: `pure` holds
+tests/effects/compile_fail/fresh_field_from_static.coil: the object is the function's own, so the write is seen by nobody else: `pure` holds
+tests/effects/compile_fail/fresh_field_reassigned_from_parameter.coil: the object is the function's own, so the write is seen by nobody else: `pure` holds
+tests/effects/compile_fail/pure_private_method_alias.coil: the object is the function's own, so the write is seen by nobody else: `pure` holds
+tests/effects/compile_fail/pure_private_method_captured.coil: the object is the function's own, so the write is seen by nobody else: `pure` holds
+tests/effects/compile_fail/pure_private_method_holds_argument.coil: the object is the function's own, so the write is seen by nobody else: `pure` holds
+tests/effects/compile_fail/pure_private_method_pushed.coil: the object is the function's own, so the write is seen by nobody else: `pure` holds
+tests/effects/compile_fail/pure_private_method_returned.coil: the object is the function's own, so the write is seen by nobody else: `pure` holds
+tests/effects/compile_fail/pure_private_method_stores_argument.coil: the object is the function's own, so the write is seen by nobody else: `pure` holds
+tests/effects/compile_fail/bounded_instance_inner_impl_writes_static.coil: names the functions on the way to what it does
+tests/effects/compile_fail/bounded_instance_overrides_default_writes_static.coil: names the functions on the way to what it does
+tests/effects/compile_fail/pure_private_method_writes_static.coil: names the functions on the way to what it does
+tests/effects/compile_fail/trait_method_on_enum_writes_static.coil: names the functions on the way to what it does
+tests/effects/compile_fail/trait_method_writes_static_not_pure.coil: names the functions on the way to what it does
+tests/effects/compile_fail/uses_generic_impl_writes_static.coil: names the functions on the way to what it does
+tests/effects/compile_fail/uses_suspend_without_write.coil: names the functions on the way to what it does
+tests/effects/compile_fail/uses_write_without_suspend.coil: names the functions on the way to what it does
+tests/traits/compile_fail/bounded_instance_unbounded_caller.coil: names the functions on the way to what it does
+tests/errors/compile_fail/option_try_in_result_fn.coil: says what the function gives rather than that two do not mix
+tests/errors/compile_fail/result_try_in_option_fn.coil: says what the function gives rather than that two do not mix
+tests/testing/compile_fail/helper_mixes_option_result.coil: says what the function gives rather than that two do not mix
+tests/errors/compile_fail/panic_non_string.coil: `expected` and `found` are the right way round
+tests/errors/compile_fail/try_outside_function.coil: nothing but a declaration can stand there, whatever is in it
+tests/functions/compile_fail/fn_type_nullary_mismatch.coil: shows the whole types that differ, at the argument
+tests/functions/compile_fail/rest_arg_type_mismatch.coil: shows the whole types that differ, at the argument
+tests/generics/compile_fail/generic_class_field_mismatch.coil: shows the whole types that differ, at the argument
+tests/memory/compile_fail/gc_get_weak.coil: shows the whole types that differ, at the argument
+tests/memory/compile_fail/gc_upgrade_root.coil: shows the whole types that differ, at the argument
+tests/memory/compile_fail/gc_weak_type_mismatch.coil: shows the whole types that differ, at the argument
+tests/functions/compile_fail/overload_two_rests.coil: no overload takes these arguments: lists those there are
+tests/functions/compile_fail/lambda_assert_in_test_not_plain.coil: a test's lambda returns what its `assert!` gives: one mistake, not two
+tests/generics/compile_fail/generic_fn_value_copied.coil: this compiler has a form for it
+tests/generics/compile_fail/generic_fn_value_copied_pair.coil: this compiler has a form for it
+tests/generics/compile_fail/unit_fn_in_vec_shared_method.coil: this compiler has a form for it
+tests/patterns/compile_fail/tuple_scrutinee_pattern.coil: this compiler has a form for it
+tests/syntax/compile_fail/cast_chain_past_the_wasm_limit.coil: this compiler has a form for it
+tests/syntax/compile_fail/nesting_assignment_chain_past_the_limit.coil: this compiler has a form for it
+tests/syntax/compile_fail/nesting_past_the_checker_limit.coil: this compiler has a form for it
+tests/syntax/compile_fail/nesting_power_chain_past_the_limit.coil: this compiler has a form for it
+tests/generics/compile_fail/generic_return_mismatch.coil: at the place that uses the type parameter, with what it is used for
+tests/generics/compile_fail/type_param_rigid_distinct.coil: at the place that uses the type parameter, with what it is used for
+tests/generics/compile_fail/type_param_rigid_fn.coil: at the place that uses the type parameter, with what it is used for
+tests/traits/compile_fail/assoc_projection_rigid_other_projection.coil: at the place that uses the type parameter, with what it is used for
+tests/macros/compile_fail/macro_fn_generated_syntax_error.coil: the words of this parser in the generated code
+tests/macros/compile_fail/macro_fn_items_in_block.coil: the words of this parser in the generated code
+tests/macros/compile_fail/macro_fn_stmts_in_expression.coil: the words of this parser in the generated code
+tests/macros/compile_fail/macro_generated_syntax_error.coil: the words of this parser in the generated code
+tests/memory/compile_fail/gc_root_no_fields.coil: the class has a name, and no fields
+tests/memory/compile_fail/weak_two_word_enum.coil: a type is shown by its name
+tests/traits/compile_fail/scalar_enum_float_shift.coil: a type is shown by its name
+tests/modules/compile_fail/call_name_of_mod_without_use.coil: also says which trait has a method of the name
+tests/modules/compile_fail/call_name_only_aliased.coil: also says which trait has a method of the name
+tests/modules/compile_fail/imported_class_ctor_arity.coil: the class by its own name
+tests/modules/compile_fail/imported_private_field.coil: the class by its own name
+tests/modules/compile_fail/imported_private_method.coil: the class by its own name
+tests/modules/compile_fail/trait_impl_private_field_other_module.coil: the class by its own name
+tests/modules/compile_fail/readonly_trait_call_dial_qualified.coil: names the parameter
+tests/modules/compile_fail/readonly_trait_call_generic_qualified.coil: names the parameter
+tests/modules/compile_fail/readonly_trait_call_probe_qualified.coil: names the parameter
+tests/modules/compile_fail/readonly_trait_call_same_name_qualified.coil: names the parameter
+tests/modules/compile_fail/readonly_trait_call_store_qualified.coil: names the parameter
+tests/types/compile_fail/compound_shift_string.coil: the operator as it is written
+tests/types/compile_fail/readonly_trait_operator_rhs.coil: the operator as it is written
+tests/patterns/compile_fail/empty_match.coil: says what a `match` needs, at the `match`
+tests/syntax/compile_fail/bare_doc_comment.coil: says that nothing follows the comment, at the comment
+tests/syntax/compile_fail/let_unassigned_capture.coil: names the variable
+tests/syntax/compile_fail/missing_semicolon.coil: at the end of the statement that has no `;`
+tests/syntax/compile_fail/nesting_else_if_chain_past_the_limit.coil: the level is the same, the place that of the innermost node
+tests/syntax/compile_fail/nesting_prefix_operators_past_the_limit.coil: the level is the same, the place that of the innermost node
+tests/syntax/compile_fail/nesting_short_lambdas_past_the_limit.coil: the level is the same, the place that of the innermost node
+tests/syntax/compile_fail/nesting_type_arrows_past_the_limit.coil: the level is the same, the place that of the innermost node
+tests/traits/compile_fail/inherent_explicit_self.coil: the element is at the argument, in the order of the source
+tests/types/compile_fail/float32_literal_out_of_range.coil: the number as it is written
+tests/traits/compile_fail/derive_ord_field_without_ord.coil: reports each generated comparison once
+tests/types/compile_fail/readonly_generic_trait_call.coil: names the impl that writes and the field it writes
+tests/types/compile_fail/readonly_method_arg.coil: names the impl that writes and the field it writes
+tests/types/compile_fail/readonly_named_arg.coil: names the impl that writes and the field it writes
+tests/types/compile_fail/readonly_named_method_arg.coil: names the impl that writes and the field it writes
+tests/types/compile_fail/readonly_spread_arg.coil: names the impl that writes and the field it writes
+tests/types/compile_fail/readonly_result_typed_let.coil: a type nobody knows is `_`, not a letter that stands for nothing here, and nothing follows from it
+tests/types/compile_fail/readonly_trait_operator.coil: the operator as it is written
+tests/traits/compile_fail/qualified_trait_uninferable.coil: says that nothing tells the type, and which instances there are
+tests/traits/compile_fail/trait_static_uninferable.coil: says that nothing tells the type, and which instances there are
+tests/tasks/compile_fail/resume_send_type_mismatch.coil: the value sent is what is wrong; the arm is not told to be

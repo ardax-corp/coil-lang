@@ -2,6 +2,7 @@
 // What the checker says of a wrong program, and what it leaves alone.
 use text::Searchable;
 use compiler::compile::{compile, compile_with};
+use syntax::diagnostic::Severity;
 use tests::assert;
 use text::Joined;
 
@@ -9,7 +10,9 @@ use text::Joined;
 fn errors(string source) -> string {
     let out: Vec<string> = [];
     for d in compile(source).found[0].diagnostics {
-        out.push(d.code + " " + d.message);
+        if d.severity == Severity::Error {
+            out.push(d.code + " " + d.message);
+        }
     }
     return out.join("\n");
 }
@@ -143,10 +146,10 @@ test("enums that cannot be") {
 test("no mistake is found in what the compiler does not know") {
     let program = compile(
         "
-use symbol::fn_key;
-fn a() -> int { return fn_key(1); }
-fn b(fn_key s) -> int { return s; }
-fn c() { panic a(); }
+use ffi::types::Bytes;
+fn a() -> int { return Bytes(1); }
+fn b(Bytes s) -> int { return s; }
+fn c() { panic Bytes(1); }
 fn d() -> int { return c(); }",
     );
     assert!(program.found[0].diagnostics.len() == 0);
@@ -830,7 +833,7 @@ test("writes to readonly values") {
         errors(
             c + "trait T<A> { fn t(readonly A self) {} } impl T for C { fn t(C self) { self.x = 2; } } fn f() { " +
             a + "a.t(); }",
-        ) == "E0107 Cannot call `.t()` on a `readonly` value: it mutates `self` (writes field `x`)\n" + "E0107 `T for C::t` implements `T::t`, which declares `self` `readonly`, but it mutates it: writes field `x`",
+        ) == "E0107 Cannot call `.t()` on a `readonly` value: it mutates `self` (writes field `x`)\nE0107 `T for C::t` implements `T::t`, which declares `self` `readonly`, but it mutates it: writes field `x`",
     );
     // Whether a function that calls back writes is up to what it is given.
     let calls = "trait Each<V> { fn each(V xs, int -> C -> int f) -> int {} } impl Each for Vec<C> { fn each(Vec<C> xs, int -> C -> int f) -> int { return f(0, xs[0]); } } fn look(int i, C c) -> int { return c.x; } fn put(int i, C c) -> int { c.x = 5; return 1; } ";

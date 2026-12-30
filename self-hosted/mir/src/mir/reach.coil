@@ -7,7 +7,6 @@ use mir::inst::CastKind;
 use mir::inst::Inst;
 use mir::inst::Op;
 use mir::inst::Ty;
-use opt::settle::{settle, themselves};
 
 /// More fields than are counted.
 const MANY: int = 1048576;
@@ -58,7 +57,8 @@ fn of_other(Op op, int to) -> Op {
 }
 
 /// Names an object anew in each block that reaches a field which it need not have.
-fn by_class(Func f) {
+/// Whether it did: the new values stand between the others, their numbers at the end.
+fn by_class(Func f) -> bool {
     // Whether a value was written to, and how many fields it has for sure: more than
     // that of a value that is one of several classes.
     let written: Vec<bool> = [];
@@ -84,7 +84,7 @@ fn by_class(Func f) {
         }
     }
     if !any {
-        return;
+        return false;
     }
     any = false;
     for b in f.blocks {
@@ -106,7 +106,7 @@ fn by_class(Func f) {
         }
     }
     if !any {
-        return;
+        return false;
     }
     // Of one that is read, all have what the block that reaches least does.
     let least: Vec<int> = has;
@@ -164,9 +164,7 @@ fn by_class(Func f) {
         }
         f.blocks[at].insts = out;
     }
-    if changed {
-        settle(f, themselves(f));
-    }
+    return changed;
 }
 
 /// The objects that `has` counts whose fields block `at` reaches, and how many each

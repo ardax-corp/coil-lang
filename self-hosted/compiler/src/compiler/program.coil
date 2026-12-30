@@ -1,4 +1,6 @@
 // A compiled program.
+use compiler::externs::Export;
+use compiler::externs::Externs;
 use compiler::hir::Body;
 use compiler::outside::Grant;
 use compiler::print::body_text;
@@ -53,6 +55,10 @@ class Program {
     pub made: Vec<Static>,
     /// What its code may do while compiling.
     pub grants: Vec<Grant>,
+    /// Those of its memory, as `compiler::strategy::choose` gives them.
+    pub options: Vec<int>,
+    pub externs: Externs,
+    pub exports: Vec<Export>,
 }
 
 /// A `const` or `static let` whose value a function of the program makes.

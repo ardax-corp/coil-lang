@@ -1,0 +1,93 @@
+// `symbol::fn_key()`: a number of its own for each function, test and lambda, and for
+// each choice of types of a generic one.
+use collections::map::HashMap;
+use compiler::builtin::FN_KEY;
+use compiler::hir::Body;
+use compiler::hir::Kind;
+use prelude::num::wrapping_mul;
+use string::to_bytes;
+use syntax::diagnostic::Diagnostic;
+
+/// The number of the function named `name`.
+fn key_of(string name) -> int {
+    let h = -3750763034362895579;
+    for b in to_bytes(name) {
+        h = wrapping_mul(h ^ b as int, 0x100000001b3);
+    }
+    return h >> 1 & 0x7fffffffffffffff;
+}
+
+/// The mistakes where a generic function that asks for its number is a value, with
+/// the function each stands in.
+fn keyed_values(Vec<Option<Body>> trees) -> Vec<(int, Diagnostic)> {
+    let keyed: HashMap<int, bool> = HashMap::new();
+    let out: Vec<(int, Diagnostic)> = [];
+    let changed = true;
+    while changed {
+        changed = false;
+        for i in 0..trees.len() {
+            if let Option::Some(b) = trees[i] {
+                if b.generic > 0 && !keyed.contains(i) && asks(b, keyed) {
+                    keyed.insert(i, true);
+                    changed = true;
+                }
+            }
+        }
+    }
+    if keyed.len() == 0 {
+        return out;
+    }
+    for i in 0..trees.len() {
+        if let Option::Some(b) = trees[i] {
+            for d in values(b, keyed) {
+                out.push((i, d));
+            }
+        }
+    }
+    return out;
+}
+
+/// Whether `b` asks for its number, or calls one that does.
+fn asks(Body b, HashMap<int, bool> keyed) -> bool {
+    for n in b.exprs {
+        if let Kind::Call(f, name, _) = n.kind {
+            if name == FN_KEY || keyed.contains(f) {
+                return true;
+            }
+        }
+    }
+    for x in b.lambdas {
+        if asks(x, keyed) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn values(Body b, HashMap<int, bool> keyed) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = [];
+    for n in b.exprs {
+        if let Kind::Fn(f, name) = n.kind {
+            if keyed.contains(f) {
+                let d = Diagnostic::error(
+                    "E0145",
+                    "generic `" + name +
+                    "` calls `fn_key()`, so it cannot be used as a function value",
+                    n.start,
+                    n.end,
+                );
+                d.help = Option::Some(
+                    "a function value has no type arguments for its key: wrap the call at concrete types, as `fn (int x) => " +
+                    name + "(x)`",
+                );
+                out.push(d);
+            }
+        }
+    }
+    for x in b.lambdas {
+        for d in values(x, keyed) {
+            out.push(d);
+        }
+    }
+    return out;
+}

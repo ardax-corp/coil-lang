@@ -19,6 +19,7 @@ use mir::inst::PhiArg;
 use mir::inst::Term;
 use mir::inst::UnaryOp;
 use mir::verify::verify;
+use syntax::diagnostic::Severity;
 use tests::assert;
 
 fn need(bool ok, string why) {
@@ -385,7 +386,9 @@ fn result(string source, string name, Vec<int> args, Heap heap) -> int {
     let program = compile_with(source, module);
     for found in program.found {
         for d in found.diagnostics {
-            panic d.message;
+            if d.severity == Severity::Error {
+                panic d.message;
+            }
         }
     }
     let i = 0;
@@ -398,7 +401,7 @@ fn result(string source, string name, Vec<int> args, Heap heap) -> int {
             },
             Result::Err(why) => {
                 // A built-in one has no body.
-                if why != "a function of the runtime" {
+                if why != "a function of the runtime" && why != "a function that only impls have" {
                     panic program.functions[i].name + ": " + why;
                 }
             },
@@ -755,6 +758,8 @@ fn go(Program program, Frame frame, Option<int> sent, Heap heap) -> Vec<int> {
                     }
                     0
                 },
+                // A use that keeps the value until here.
+                Op::KeepAlive { value: _ } => 1,
                 Op::RcInc { src, guard } => counted(heap, v[src], word_of(v, guard), 1),
                 Op::RcDec { src, guard } => counted(heap, v[src], word_of(v, guard), -1),
                 default => panic "an operation the test does not know",

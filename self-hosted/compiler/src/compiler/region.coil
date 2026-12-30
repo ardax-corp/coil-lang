@@ -1,0 +1,152 @@
+// `region { … }`: a block, and with `#[memory(Arena)]` one whose objects may go
+// together at its end. The code made here leaves them to their counts, as a program
+// may; the runtime opens and closes the region all the same.
+use compiler::strategy::{is_own, named, unknown};
+use syntax::ast::ExprKind;
+use syntax::ast::ItemKind;
+use syntax::ast::Region;
+use syntax::ast::Stmt;
+use syntax::ast::StmtKind;
+use syntax::diagnostic::Diagnostic;
+use syntax::walk::Node;
+use syntax::walk::children;
+
+/// Whether it is a region of its own in a counting program.
+fn is_arena(Region r) -> bool {
+    for a in r.attrs {
+        if a.name.text == "memory" && named(a) == "Arena" {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// What is wrong with region `r`, the statement `s`.
+fn region_mistakes(Region r, Stmt s) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = [];
+    for a in r.attrs {
+        let name = a.name.text;
+        if name == "allow" {
+            continue;
+        }
+        if r.bare {
+            out.push(
+                wrong(
+                    if name == "memory" {
+                        "`#[memory(Strategy)]` goes on a `region { … }`, not on a plain block"
+                    } else {
+                        "`#[" + name + "]` does not apply to a block; only `#[allow(…)]` does"
+                    },
+                    s,
+                ),
+            );
+            continue;
+        }
+        if name != "memory" {
+            out.push(
+                wrong(
+                    "`#[" + name + "]` does not apply to a `region`; only `#[memory(Strategy)]` and `#[allow(…)]` do",
+                    s,
+                ),
+            );
+            continue;
+        }
+        let of = named(a);
+        if a.args.len() != 1 || of == "" {
+            out.push(wrong("`#[memory(Strategy)]` names one memory strategy", s));
+        } else if !is_own(of) {
+            out.push(Diagnostic::error("E0416", unknown(of), s.start, s.end));
+        } else if of == "Arena" {
+            if let Option::Some(way) = way_out(Node::Block(r.body), false) {
+                out.push(
+                    Diagnostic::error(
+                        "E0416",
+                        way.what + " cannot leave a `#[memory(Arena)]` region: a region ends at its `}`, where what it made is given back",
+                        way.start,
+                        way.end,
+                    ),
+                );
+            }
+        } else if of != "Counting" {
+            out.push(
+                Diagnostic::error(
+                    "E0416",
+                    "`#[memory(" + of + ")]` on a region cannot run in a program of strategy `Counting`: only an `Arena` region runs beside the program's",
+                    s.start,
+                    s.end,
+                ),
+            );
+        }
+    }
+    return out;
+}
+
+fn wrong(string message, Stmt s) -> Diagnostic {
+    return Diagnostic::error("E0119", message, s.start, s.end);
+}
+
+class Way {
+    pub what: string,
+    pub start: int,
+    pub end: int,
+}
+
+/// The first way out of `n` that is not its end; a loop in it has its own `break`
+/// and `continue`, and a function is code of its own.
+fn way_out(Node n, bool in_loop) -> Option<Way> {
+    match n {
+        Node::Stmt(s) => {
+            let what = match s.kind {
+                StmtKind::Return(_) => "`return`",
+                StmtKind::Defer(_) => "`defer`",
+                StmtKind::Break => if in_loop {
+                    ""
+                } else {
+                    "`break`"
+                },
+                StmtKind::Continue => if in_loop {
+                    ""
+                } else {
+                    "`continue`"
+                },
+                default => "",
+            };
+            if what != "" {
+                return Option::Some(new Way(what, s.start, s.end));
+            }
+            in_loop = in_loop ||
+                      match s.kind {
+                StmtKind::For(_) => true,
+                StmtKind::While(_) => true,
+                default => false,
+            };
+        },
+        Node::Expr(e) => {
+            let what = match e.kind {
+                ExprKind::Lambda(_) => {
+                    return Option::None;
+                },
+                ExprKind::Raise(_) => "`raise`",
+                ExprKind::Try(_) => "`?`",
+                ExprKind::Yield(_) => "`yield`",
+                ExprKind::YieldFrom(_) => "`yield`",
+                default => "",
+            };
+            if what != "" {
+                return Option::Some(new Way(what, e.start, e.end));
+            }
+        },
+        Node::Item(i) => {
+            if let ItemKind::Function(_) = i.kind {
+                return Option::None;
+            }
+        },
+        default => {},
+    }
+    for x in children(n) {
+        if let Option::Some(way) = way_out(x, in_loop) {
+            return Option::Some(way);
+        }
+    }
+    return Option::None;
+}

@@ -1,4 +1,5 @@
 // Writes a `.ccoil` archive, `ArchivedProgram` of `common/src/archive.rs`.
+use compiler::externs::{Externs, Shaped};
 use link::bytes::Bytes;
 use link::bytes::Far;
 use link::exports::Export;
@@ -48,6 +49,7 @@ class Archive {
     pub exports: Vec<Export>,
     pub locals: Vec<Locals>,
     pub memory: Memory,
+    pub externs: Externs,
 }
 
 impl Archive {
@@ -78,7 +80,7 @@ impl Archive {
             w.u32(s.body);
             i += 1;
         }
-        let structs = w.list(0, 4);
+        let structs = shapes(w, self.externs.shapes);
         let rows: Vec<Far> = [];
         for c in self.classes {
             rows.push(w.raw(all_bytes(c.kinds)));
@@ -150,7 +152,18 @@ impl Archive {
         }
         let strategy = w.text(self.memory.name);
         let code = w.list(0, 1);
-        let externs = w.list(0, 4);
+        let of_c: Vec<(Far, Far)> = [];
+        for x in self.externs.all {
+            let library = w.text(x.library);
+            of_c.push((library, w.text(x.symbol)));
+        }
+        let externs = w.list(of_c.len(), 4);
+        i = 0;
+        for x in self.externs.all {
+            w.name(of_c[i][0], x.library);
+            w.name(of_c[i][1], x.symbol);
+            i += 1;
+        }
         let hooks: Vec<string> = [];
         for h in self.memory.hooks {
             hooks.push(h[0]);
@@ -189,6 +202,37 @@ impl Archive {
         w.align(8);
         return w.out;
     }
+}
+
+/// The layouts of the structs C knows.
+fn shapes(Bytes w, Vec<Shaped> all) -> Far {
+    let rows: Vec<(Far, Far, Far)> = [];
+    for x in all {
+        let key = w.text(x.key);
+        let names: Vec<Far> = [];
+        for n in x.names {
+            names.push(w.text(n));
+        }
+        let fields = w.list(names.len(), 4);
+        for i in 0..names.len() {
+            w.name(names[i], x.names[i]);
+            w.u32(x.tags[i]);
+        }
+        let offsets = w.list(names.len(), 4);
+        for at in x.offsets {
+            w.u32(at);
+        }
+        rows.push((key, fields, offsets));
+    }
+    let list = w.list(all.len(), 4);
+    for i in 0..all.len() {
+        w.name(rows[i][0], all[i].key);
+        w.far(rows[i][1]);
+        w.far(rows[i][2]);
+        w.u32(all[i].size);
+        w.u32(all[i].align);
+    }
+    return list;
 }
 
 fn all_bytes(Vec<int> x) -> Vec<byte> {

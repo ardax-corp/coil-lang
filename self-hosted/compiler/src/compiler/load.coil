@@ -382,6 +382,10 @@ impl Loader {
     pub fn link(int i, string -> Option<string> find) {
         self.modules[i].imports = Vec::new();
         for item in self.modules[i].tree.items {
+            if let ItemKind::Mod(name) = item.kind {
+                // Its items have their names with its path only.
+                self.module([name.text], find);
+            }
             if let ItemKind::Use(u) = item.kind {
                 for n in u.names {
                     let path: Vec<string> = [];
@@ -404,6 +408,8 @@ impl Loader {
                         path.pop();
                         if path.len() == 1 {
                             path = [home(path[0], item_name)];
+                        } else if whole == "ffi::types::Float32Buf" {
+                            path = ["ffi_buffers"];
                         }
                         // The compiler's own module `simd` comes before `simd.coil`.
                         if !own || path.len() != 1 || declarations(path[0]).is_some() {

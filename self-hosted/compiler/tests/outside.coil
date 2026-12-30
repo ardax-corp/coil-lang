@@ -1,0 +1,167 @@
+// @flags --allow-read --allow-write --allow-env
+// What a program says to the world outside plain functions: contracts, attributes,
+// regions, builtin modules and C.
+use text::{Joined, Searchable};
+use compiler::compile::compile;
+use compiler::program::Program;
+use mir::func::Func;
+use mir::func::INLINE;
+use mir::func::NEVER;
+use mir::text::func_text;
+use syntax::diagnostic::Severity;
+use tests::assert;
+
+/// `CODE message` of each error of `source`.
+fn errors(string source) -> string {
+    let out: Vec<string> = [];
+    for d in compile(source).found[0].diagnostics {
+        if d.severity == Severity::Error {
+            out.push(d.code + " " + d.message);
+        }
+    }
+    return out.join("\n");
+}
+
+/// What only has a name is no function of its own.
+static let NAMES: Vec<string> = ["a function of the runtime", "a function that only impls have"];
+
+/// The first reason why a function of the program has no code, "" when all have.
+fn refused(Program program) -> string {
+    for f in program.functions {
+        if f.module == 0 && f.tree.is_none() {
+            if let Result::Err(why) = f.code {
+                if why != NAMES[0] && why != NAMES[1] {
+                    return f.name + ": " + why;
+                }
+            }
+        }
+    }
+    return if program.skipped.len() > 0 {
+        program.skipped[0]
+    } else {
+        ""
+    };
+}
+
+/// `source`, where every function has code.
+fn whole(string source) -> Program {
+    let wrong = errors(source);
+    if wrong != "" {
+        panic wrong;
+    }
+    let program = compile(source);
+    let why = refused(program);
+    if why != "" {
+        panic why;
+    }
+    return program;
+}
+
+/// The MIR of the function `name`.
+fn mir_of(string source, string name) -> Func {
+    for f in whole(source).functions {
+        if f.name == name {
+            if let Result::Ok(c) = f.code {
+                return c.mir;
+            }
+        }
+    }
+    panic "no function `" + name + "`";
+}
+
+/// How often `what` is in the MIR of the function `name`.
+fn count(string source, string name, string what) -> int {
+    return func_text(mir_of(source, name)).split(what).len() - 1;
+}
+
+test("clauses of loops are checked where the loop goes round") {
+    let source = "fn f(int n) -> int { let i = 0; while i < n invariant i <= n decreases n - i { i += 1; } return i; }";
+    assert!(count(source, "f", "= panic") > 1);
+}
+
+test("the clauses of a trait hold for its impls") {
+    let source = "trait Half<T> { fn half(T x) -> int requires x > 0 {} } impl Half for int { fn half(int x) -> int { return x / 2; } } fn f(int n) -> int { return n.half(); }";
+    whole(source);
+}
+
+test("attributes that are wrong") {
+    assert!(errors("#[wrong] fn f() -> int { return 1; }").contains("wrong"));
+    assert!(errors("#[inline] #[cold] fn f() -> int { return 1; }") != "");
+    assert!(errors("#[realtime] class C { pub n: int, }") != "");
+}
+
+test("a function that may not allocate") {
+    let wrong = errors("#[no_alloc] fn f(int n) -> string { return n.show(); }");
+    assert!(
+        wrong == "E0415 `#[no_alloc]` function `f` calls `Show__int__show`, which builds a string",
+    );
+    assert!(errors("#[no_alloc] fn f(int n) -> int { return n * 2; }") == "");
+}
+
+test("hints for the optimizer are in the MIR") {
+    assert!(mir_of("#[inline(never)] fn f(int n) -> int { return n; }", "f").hints == NEVER);
+    assert!(mir_of("#[inline] fn f(int n) -> int { return n; }", "f").hints == INLINE);
+    assert!(mir_of("fn f(int n) -> int { return n; }", "f").hints == 0);
+}
+
+test("a call of a C function") {
+    let source = "extern \"c\" { fn labs(int n) -> int; fn abs(int32 n) -> int32; } fn f(int n) -> int { return labs(n); }";
+    let program = whole(source);
+    assert!(program.externs.all.len() == 2);
+    assert!(program.externs.all[0].library == "c");
+    assert!(program.externs.all[0].symbol == "labs");
+}
+
+test("pointers of C are numbers") {
+    let source = "extern \"c\" { fn malloc(int n) -> ptr; fn free(ptr p); } fn f(int n) { let all: Vec<ptr> = [malloc(n)]; for p in all { free(p); } }";
+    whole(source);
+    // Only the `Vec` is counted.
+    assert!(count(source, "f", "alloc.") == 1);
+}
+
+test("what is wrong with C functions and structs") {
+    assert!(
+        errors("extern struct P { x: Banana, y: int32 }; fn f() -> int { return 1; }") ==
+        "E0403 Expected an FFI type tag",
+    );
+    assert!(
+        errors("extern \"c\" { #[inline] fn abs(int32 n) -> int32; }") ==
+        "E0403 Unknown attribute `inline` on an extern function",
+    );
+    assert!(
+        errors("extern \"c\" { fn getenv(string name) -> ptr<string>; }") ==
+        "E0403 `ptr<T>` points at a C type",
+    );
+    assert!(
+        errors("extern fn same<T>(T x) -> T { return x; }") ==
+        "E0119 `extern fn same` cannot be called from C: it is generic",
+    );
+}
+
+test("a stream is open until its block ends") {
+    let source = "use io::{open, IoError}; fn f() -> Result<int, IoError> { let s = open(\"a\", \"r\")?; return s.fd()?; }";
+    assert!(count(source, "f", "host.stream_fd") == 1);
+    assert!(count(source, "f", "keepalive") > 0);
+}
+
+test("an exact single is written with %f") {
+    let source = "fn f(float32 x) -> string { return string::format(\"%f\", x); } fn g(float32 x) -> string { return string::format(\"%v\", x); }";
+    assert!(
+        func_text(mir_of(source, "f")) != func_text(mir_of(source, "g")).replace_all("@g", "@f"),
+    );
+}
+
+test("functions that C may call") {
+    let source = "extern fn twice(int n) -> int { return n * 2; } fn f(int n) -> int { return n; }";
+    let program = whole(source);
+    assert!(program.exports.len() == 1);
+    assert!(program.exports[0].symbol == "twice");
+    assert!(program.functions[program.exports[0].function].name == "twice");
+}
+
+test("a trait function that takes nothing has no object to be called on") {
+    assert!(
+        errors("trait A<T> { fn n() -> int; } fn f(A a) -> int { return a.n(); }") ==
+        "E0119 `A::n` is not a function: it has type `int`",
+    );
+}

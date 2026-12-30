@@ -1,0 +1,438 @@
+// `#[no_alloc]`: a function that is refused where its code makes an object, counts a
+// reference, copies before a write or frees, or calls code that may.
+//
+// It reads the MIR as `lower` gives it, counts and all.
+use collections::map::HashMap;
+use compiler::lower::RUNTIME;
+use compiler::program::Compiled;
+use mir::func::Func;
+use mir::func::Loc;
+use mir::func::LocOf;
+use mir::host::host_name;
+use mir::inst::AllocKind;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::Ty;
+use mir::inst::VecKind;
+use mir::inst::is_heap_word;
+use syntax::diagnostic::Diagnostic;
+use text::Searchable;
+
+/// The functions of the runtime that never run other code and make no object.
+static let QUIET: Vec<string> = [
+    "math_sin",
+    "math_cos",
+    "math_tan",
+    "math_sqrt",
+    "math_floor",
+    "math_ceil",
+    "math_exp",
+    "math_ln",
+    "math_pow",
+    "math_atan",
+    "math_atan2",
+    "math_asin",
+    "math_acos",
+    "math_log10",
+    "math_log2",
+    "math_cbrt",
+    "math_rem",
+    "math_sinh",
+    "math_cosh",
+    "math_tanh",
+    "clock_wall_nanos",
+    "clock_mono_nanos",
+    "black_box",
+    "symbol_next_id",
+    "ffi_f32_bits",
+    "ffi_f32_from_bits",
+    "hash_combine",
+    "signal_number",
+    "num_sqrt",
+    "num_wrapping_add",
+    "num_wrapping_sub",
+    "num_wrapping_mul",
+    "num_wrapping_neg",
+    "num_mul_fits",
+    "mem_cyclic",
+];
+
+/// Those that never run other code and may make an object.
+static let MAKERS: Vec<string> = [
+    "from_bytes",
+    "to_bytes",
+    "string_byte_at",
+    "string_slice_bytes",
+    "string_find_from",
+    "string_rfind",
+    "string_match_at",
+    "string_compare",
+    "from_bytes_take",
+    "string_keep",
+    "string_concat",
+];
+
+/// Those that never run other code and may grow an array.
+static let GROWERS: Vec<string> = [
+    "ord",
+    "char",
+    "vec_with_capacity",
+    "vec_capacity",
+    "vec_reserve",
+    "vec_extend_range",
+    "vec_fill",
+    "thread_atomic_new",
+    "thread_atomic_load",
+    "thread_atomic_store",
+    "thread_atomic_add",
+    "thread_atomic_swap",
+    "thread_atomic_cas",
+    "thread_buffer_new",
+    "thread_buffer_get",
+    "thread_buffer_set",
+    "thread_buffer_fill",
+    "thread_buffer_to_vec",
+    "thread_buffer_copy_from",
+];
+
+/// Those that a strategy's own functions are made of.
+static let OF_MEMORY: Vec<string> = [
+    "mem_load8",
+    "mem_load16",
+    "mem_load32",
+    "mem_load64",
+    "mem_store8",
+    "mem_store16",
+    "mem_store32",
+    "mem_store64",
+    "mem_cas64",
+    "mem_fetch_add64",
+    "mem_copy",
+    "mem_heap",
+    "mem_shares",
+    "mem_count_shared",
+    "mem_release_last",
+    "mem_counters",
+    "mem_bumps",
+    "mem_layout",
+    "mem_region_refill",
+    "mem_os_map",
+    "mem_os_unmap",
+    "mem_os_release",
+    "mem_os_protect",
+    "mem_os_page_size",
+    "mem_release_word",
+    "mem_release_tree",
+    "mem_host_available",
+    "mem_host_alloc",
+    "mem_host_resize",
+    "mem_host_free",
+    "realtime_enter",
+    "realtime_exit",
+];
+
+/// How many calls down an error says why.
+const DEEP: int = 4;
+
+/// Why a function is not free of what `#[no_alloc]` forbids.
+enum Why {
+    Free,
+    Does(string),
+    Calls(int),
+}
+
+/// The mistakes in the functions `stated`, each with its attribute, and the module of
+/// each. A function that has no code is taken to be free of them: what calls it has
+/// none either.
+fn no_alloc_mistakes(Vec<Compiled> functions, Vec<int> stated) -> Vec<(int, Diagnostic)> {
+    let out: Vec<(int, Diagnostic)> = [];
+    let seen: HashMap<int, bool> = HashMap::new();
+    let order: Vec<int> = [];
+    let todo = stated;
+    let why: HashMap<int, Why> = HashMap::new();
+    while let Option::Some(f) = todo.pop() {
+        if seen.contains(f) {
+            continue;
+        }
+        seen.insert(f, true);
+        // One of the runtime.
+        if f >= functions.len() {
+            why.insert(
+                f,
+                Why::Does(
+                    if RUNTIME[f - functions.len()].starts_with("Show__") {
+                        "builds a string"
+                    } else {
+                        "may grow an array"
+                    },
+                ),
+            );
+            continue;
+        }
+        if let Result::Ok(made) = functions[f].code {
+            order.push(f);
+            for i in all(made.mir) {
+                if let Op::Call {
+                    hi: _,
+                    more: _,
+                    target,
+                    args: _,
+                } = i.op {
+                    todo.push(target);
+                }
+            }
+        }
+    }
+    for f in order {
+        if let Result::Ok(made) = functions[f].code {
+            let kept = constants(made.mir);
+            for i in all(made.mir) {
+                let what = event(i, made.mir, kept);
+                if what != "" {
+                    why.insert(f, Why::Does(what));
+                    break;
+                }
+            }
+        }
+    }
+    let changed = true;
+    while changed {
+        changed = false;
+        for f in order {
+            if why.contains(f) {
+                continue;
+            }
+            if let Result::Ok(made) = functions[f].code {
+                for i in all(made.mir) {
+                    if let Op::Call {
+                        hi: _,
+                        more: _,
+                        target,
+                        args: _,
+                    } = i.op {
+                        if why.contains(target) {
+                            why.insert(f, Why::Calls(target));
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for f in stated {
+        if let Result::Ok(made) = functions[f].code {
+            let kept = constants(made.mir);
+            let told: Vec<(string, int)> = [];
+            for i in all(made.mir) {
+                let text = event(i, made.mir, kept);
+                if let Op::Call {
+                    hi: _,
+                    more: _,
+                    target,
+                    args: _,
+                } = i.op {
+                    if why.contains(target) {
+                        text = "calls " + shown(functions, target) + ", which " +
+                               reason(functions, why, target, 0);
+                    }
+                }
+                if text == "" {
+                    continue;
+                }
+                let (start, end) = match at(made.mir, i.dest) {
+                    Option::Some(l) => (l.start, l.end),
+                    Option::None => (0, 1),
+                };
+                let again = false;
+                for t in told {
+                    again = again || t[0] == text && t[1] == start;
+                }
+                if again {
+                    continue;
+                }
+                told.push((text, start));
+                let d = Diagnostic::error(
+                    "E0415",
+                    "`#[no_alloc]` function " + shown(functions, f) + " " + text,
+                    start,
+                    end,
+                );
+                d.help = Option::Some(
+                    "a `#[no_alloc]` function works on numbers and addresses (`mem::raw`); move the allocation to its caller",
+                );
+                out.push((functions[f].module, d));
+            }
+        }
+    }
+    return out;
+}
+
+fn shown(Vec<Compiled> functions, int f) -> string {
+    let name = if f < functions.len() {
+        functions[f].name
+    } else {
+        RUNTIME[f - functions.len()]
+    };
+    return "`" + name + "`";
+}
+
+/// Why function `f` is not free, following its calls a few down.
+fn reason(Vec<Compiled> functions, HashMap<int, Why> why, int f, int depth) -> string {
+    return match why.get(f).unwrap_or(Why::Free) {
+        Why::Does(what) => what,
+        Why::Calls(g) => "calls " + shown(functions, g) + ", which " + if depth < DEEP {
+            reason(functions, why, g, depth + 1)
+        } else {
+            "may allocate"
+        },
+        Why::Free => "may allocate",
+    };
+}
+
+fn all(Func f) -> Vec<Inst> {
+    let out: Vec<Inst> = [];
+    for b in f.blocks {
+        for i in b.insts {
+            out.push(i);
+        }
+    }
+    return out;
+}
+
+/// Where the operation that gives `v` stands.
+fn at(Func f, int v) -> Option<Loc> {
+    for list in [f.op_locs, f.value_locs] {
+        for l in list {
+            if l.key == v {
+                return Option::Some(l.loc);
+            }
+        }
+    }
+    return Option::None;
+}
+
+/// The values that are never freed, so that counting them is nothing.
+fn constants(Func f) -> HashMap<int, bool> {
+    let out: HashMap<int, bool> = HashMap::new();
+    for i in all(f) {
+        match i.op {
+            Op::String { index: _ } => {
+                out.insert(i.dest, true);
+            },
+            Op::ExternCall { sig: _, args } => {
+                for j in 0..args.len() {
+                    if j < 3 {
+                        out.insert(args[j], true);
+                    }
+                }
+            },
+            default => {},
+        }
+    }
+    return out;
+}
+
+/// What `i` does that is forbidden, or "". Of a call its function says that.
+fn event(Inst i, Func f, HashMap<int, bool> kept) -> string {
+    return match i.op {
+        Op::RcInc { src, guard: _ } => if kept.contains(src) {
+            ""
+        } else {
+            "counts a reference"
+        },
+        Op::RcDec { src, guard: _ } => if kept.contains(src) {
+            ""
+        } else {
+            "releases a reference, which may free"
+        },
+        Op::Alloc { kind, elems: _, kinds: _ } => makes(kind),
+        Op::AllocAt {
+            slot: _,
+            owned: _,
+            kind: _,
+            elems: _,
+            kinds: _,
+        } => "allocates an object",
+        Op::Stringify { src: _, tag: _ } => "builds a string",
+        Op::ArrayPush { array: _, value: _, owned: _ } => "may grow an array",
+        Op::LanePush {
+            array: _,
+            lo: _,
+            hi: _,
+            more: _,
+            shape: _,
+        } => "may grow an array",
+        Op::LanesToWords { array: _, shape: _ } => "boxes an array's elements",
+        Op::Cow { src: _, unique: _, field: _ } => "may copy a shared value before writing it",
+        Op::CowIndex { array: _, index: _ } => "may copy a shared value before writing it",
+        Op::CowPin { src: _ } => "may copy a shared value before writing it",
+        Op::RcReuse { src: _, moved: _ } => "reuses a dying object's memory",
+        Op::FreeEarly { value: _, deep: _ } => "frees an object",
+        Op::Print { src: _ } => "prints",
+        Op::CallIndirect {
+            callee: _,
+            args: _,
+            dicts: _,
+            pair: _,
+        } => "calls a function value, whose code the check cannot see",
+        Op::Ffi { op: _, operand: _, args: _ } => "makes a dynamic FFI call",
+        Op::ResumeCoro { handle: _, send: _ } => "switches coroutines",
+        Op::Yield {
+            value: _,
+            from: _,
+            receive: _,
+            missing: _,
+        } => "switches coroutines",
+        Op::HostInvoke {
+            hi: _,
+            id,
+            layout: _,
+            args: _,
+        } => of_runtime(host_name(id), f.ty(i.dest)),
+        default => "",
+    };
+}
+
+fn makes(AllocKind k) -> string {
+    return match k {
+        AllocKind::Array => "allocates an array",
+        AllocKind::Lanes(_, _) => "allocates an array",
+        AllocKind::Object(_, _) => "allocates an object",
+        AllocKind::Enum(_) => "allocates an enum value",
+        AllocKind::DropEnum(_, _) => "allocates an enum value",
+        AllocKind::Coro(_) => "allocates a coroutine",
+        default => "allocates a function value",
+    };
+}
+
+/// What function `name` of the runtime may do, which gives a `t`.
+fn of_runtime(string name, Ty t) -> string {
+    if has(OF_MEMORY, name) {
+        return "";
+    }
+    if has(MAKERS, name) {
+        return "calls a host native that returns a new object";
+    }
+    let grows = has(GROWERS, name);
+    if !grows && !has(QUIET, name) {
+        return "calls a host native that may allocate or collect";
+    }
+    if is_heap_word(t) || t == Ty::Value || t == Ty::MaybeObj {
+        return "calls a host native that returns a new object";
+    }
+    return if grows {
+        "calls a host native that may grow an array"
+    } else {
+        ""
+    };
+}
+
+fn has(Vec<string> list, string x) -> bool {
+    for y in list {
+        if x == y {
+            return true;
+        }
+    }
+    return false;
+}

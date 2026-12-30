@@ -24,6 +24,7 @@ for body in section.bodies {
 | `mir::text` | a function as text |
 | `mir::verify` | structure, types and dominance |
 | `mir::rename` | an instruction with other values in place of the ones it reads |
+| `mir::reach` | names an object anew where it is taken for one of a class with more fields, for the native backend |
 | `mir::host` | the names of the runtime's functions |
 
 `docs/internals/pipeline.md` says what MIR means. The binary form is

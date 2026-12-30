@@ -1,9 +1,18 @@
 // From the syntax tree and what the checker found to HIR.
+use compiler::externs::PTR;
+use compiler::externs::Shaped;
+use compiler::externs::c_tag;
+use compiler::externs::points_at;
+use compiler::externs::width;
+use compiler::check::in_order_of;
+use compiler::types::is_pointer;
 use collections::map::HashMap;
 use compiler::check::Checked;
 use compiler::check::borrowed;
 use compiler::check::Inner;
+use compiler::check::DATA;
 use compiler::check::OPAQUE;
+use compiler::check::sealed_type;
 use compiler::check::DONE;
 use compiler::check::STEP;
 use compiler::check::VALUE;
@@ -15,6 +24,7 @@ use compiler::check::old_values;
 use compiler::check::short;
 use compiler::check::at_name;
 use compiler::check::names_in;
+use compiler::packs::copy_suffix;
 use compiler::check::some;
 use compiler::constant::peel;
 use compiler::constant::rounded;
@@ -23,6 +33,9 @@ use compiler::check::LocalKind;
 use compiler::hir::Arm;
 use compiler::hir::Bin;
 use compiler::hir::Body;
+use compiler::builtin::FN_KEY;
+use compiler::keys::key_of;
+use compiler::region::is_arena;
 use compiler::hir::Gives;
 use compiler::hir::Kind;
 use compiler::hir::Node;
@@ -41,6 +54,7 @@ use compiler::power::byte_power;
 use compiler::types::Ty;
 use compiler::types::full_text;
 use compiler::types::cases;
+use compiler::types::is_checked_only;
 use compiler::types::is_enum;
 use compiler::types::is_coroutine;
 use compiler::types::record_fields;
@@ -65,6 +79,7 @@ use syntax::ast::ContractKind;
 use syntax::ast::Expr;
 use syntax::ast::ExprKind;
 use syntax::ast::FieldInit;
+use syntax::ast::For;
 use syntax::ast::IfExpr;
 use syntax::ast::ItemKind;
 use syntax::ast::MatchArm;
@@ -114,11 +129,21 @@ fn build(Checked checked, int at) -> Body {
         body,
         sig.module,
         -1,
-        body.locals.len() - 1,
+        match checked.binds.get(-1 - at) {
+            Option::Some(x) => x[0],
+            Option::None => -1,
+        },
         0,
         Vec::new(),
         Vec::new(),
         Option::None,
+        (0, 0, 0),
+        HashMap::new(),
+        match sig.test {
+            Option::Some(title) => "test \"" + title + "\"",
+            Option::None => sig.name + "/" + sig.decl.params.params.len().show(),
+        },
+        [],
     );
     if sig.makes >= 0 {
         let init = checked.constants[sig.makes].decl.init;
@@ -149,6 +174,10 @@ fn build(Checked checked, int at) -> Body {
         if sig.decl.is_gen {
             b.steps(sig.returns);
         }
+        b.frees_cells();
+        if checked.is_stated(at, "realtime") {
+            b.starts(b.body.root, b.timed(sig.name));
+        }
     }
     return b.body;
 }
@@ -170,6 +199,15 @@ class Builder {
     /// While an invariant is built: the local that is its `self`, and what the
     /// type parameters of the class are there.
     pub stands: Option<(int, Vec<Ty>)>,
+    /// While a clause is built that binds names: the locals the checker made for them
+    /// (from, up to) and how much further they are here.
+    pub apart: (int, int, int),
+    /// The clauses built so far whose names are the checker's.
+    pub placed: HashMap<int, bool>,
+    /// The name whose number `symbol::fn_key()` gives here.
+    pub key: string,
+    /// The locals with the cells that `ffi::out()` gives, and the size of each.
+    pub cells: Vec<(int, int)>,
 }
 
 impl Builder {
@@ -181,12 +219,53 @@ impl Builder {
         return self.body.exprs.len() - 1;
     }
 
+    /// The local that the checker has for node `id`.
+    fn own_local(int id) -> int {
+        return self.moved(self.checked.local_of[id]);
+    }
+
+    /// Where local `l` of the checker is: the names of a clause are apart in each
+    /// place it is built.
+    fn moved(int l) -> int {
+        return if l >= self.apart[0] && l < self.apart[1] {
+            l + self.apart[2]
+        } else {
+            l
+        };
+    }
+
+    /// The locals of the fields of `p` that are names alone.
+    fn bound_by(Pattern p) -> Vec<int> {
+        let out: Vec<int> = [];
+        for l in self.checked.bound.get(p.id).unwrap_or(Vec::new()) {
+            out.push(self.moved(l));
+        }
+        return out;
+    }
+
+    /// Makes locals of their own for the names that a clause binds, the second time
+    /// it is built and later.
+    fn set_apart(Expr e) {
+        if let Option::Some(names) = self.checked.binds.get(e.id) {
+            let (from, to) = names;
+            if self.placed.contains(e.id) {
+                self.apart = (from, to, self.body.locals.len() - from);
+                for l in from..to {
+                    self.body.locals.push(self.body.locals[l]);
+                }
+            }
+            self.placed.insert(e.id, true);
+        }
+    }
+
     /// The local that the name `id` is.
     fn local(int id) -> int {
         if let Option::Some(x) = self.stands {
-            return x[0];
+            if self.checked.local_of[id] == 0 {
+                return x[0];
+            }
         }
-        let l = self.checked.local_of[id];
+        let l = self.own_local(id);
         return if self.result >= 0 && l == self.first_result {
             self.result
         } else {
@@ -219,8 +298,8 @@ impl Builder {
             self.function_value(e, ty)
         } else if self.checked.case_of[e.id] >= 0 {
             self.add(ty, e.start, e.end, Kind::Make(self.checked.case_of[e.id], Vec::new()))
-        } else if self.checked.local_of[e.id] < -1 {
-            let c = self.checked.constants[global(self.checked.local_of[e.id])];
+        } else if self.own_local(e.id) < -1 {
+            let c = self.checked.constants[global(self.own_local(e.id))];
             if c.made_by >= 0 {
                 self.static_(e, ty)
             } else {
@@ -288,12 +367,17 @@ impl Builder {
             Vec::new(),
             outer,
             Option::None,
+            (0, 0, 0),
+            HashMap::new(),
+            self.key + "::<lambda@" + e.start.show() + ">",
+            [],
         );
         inner.body.root = if let ExprKind::Block(block) = x.lambda.body.kind {
             inner.block(block, false)
         } else {
             inner.expr(x.lambda.body)
         };
+        inner.frees_cells();
         let held: Vec<int> = [];
         for n in inner.named {
             let l = self.held(x.held[n - inner.body.params]);
@@ -353,22 +437,38 @@ impl Builder {
 
     /// A call whose arguments are all of one function.
     fn call(Expr e, Expr f, Vec<Arg> args, Ty ty) -> int {
-        if self.checked.local_of[e.id] >= 0 {
+        if self.own_local(e.id) >= 0 {
             // `old(x)`
-            return self.add(
-                ty,
-                e.start,
-                e.end,
-                Kind::Local(self.held(self.checked.local_of[e.id])),
-            );
+            return self.add(ty, e.start, e.end, Kind::Local(self.held(self.own_local(e.id))));
         }
         if self.checked.callee_of[e.id] == OPAQUE {
             let x = self.expr(args[0].value);
             return self.add(ty, e.start, e.end, Kind::Opaque(x));
         }
+        if self.checked.callee_of[e.id] == DATA {
+            return self.expr(args[0].value);
+        }
+        if let Option::Some(how) = self.checked.pointed.get(e.id) {
+            return self.pointed(e, f, how, args, ty);
+        }
+        if let Option::Some(name) = self.checked.linear.get(e.id) {
+            let words: Vec<int> = [];
+            for a in args {
+                words.push(self.expr(a.value));
+            }
+            return self.add(ty, e.start, e.end, Kind::Linear(name, words));
+        }
         if self.checked.callee_of[e.id] == DONE {
             let x = self.expr(args[0].value);
             return self.add(ty, e.start, e.end, Kind::Done(x));
+        }
+        let given = self.checked.callee_of[e.id];
+        if given >= 0 && self.checked.functions[given].native == FN_KEY {
+            if self.body.generic == 0 {
+                return self.add(ty, e.start, e.end, Kind::Int(key_of(self.key)));
+            }
+            let name = self.add(Ty::String, e.start, e.end, Kind::Str(self.key));
+            return self.add(ty, e.start, e.end, Kind::Call(given, FN_KEY, [name]));
         }
         if self.checked.callee_of[e.id] == VALUE {
             let of = self.expr(f);
@@ -461,6 +561,225 @@ impl Builder {
         return self.given(e, id);
     }
 
+    // ------------------------------------------------------------- pointers of C
+
+    fn made(Expr e, Ty ty, Kind kind) -> int {
+        return self.add(ty, e.start, e.end, kind);
+    }
+
+    /// What a use of a pointer does: `how` is the name of the method.
+    fn pointed(Expr e, Expr f, string how, Vec<Arg> args, Ty ty) -> int {
+        if how == "null" {
+            return self.made(e, ty, Kind::Cast(self.made(e, Ty::Int, Kind::Int(0))));
+        }
+        if how == "out" {
+            return self.cell(e, ty);
+        }
+        let p = match peel(f).kind {
+            ExprKind::Field(x, _) => self.expr(x),
+            default => self.expr(f),
+        };
+        if how == "fd" {
+            // `s.fd()` of a `Stream`.
+            if let Kind::Call(which, _, words) = self.told("stream_fd", [p]) {
+                return self.made(e, ty, Kind::Call(which, ".fd", words));
+            }
+        }
+        let of = points_at(self.body.exprs[p].ty).unwrap_or("");
+        let from = self.made(e, Ty::Int, Kind::Cast(p));
+        // The argument is written ahead of the local, and runs behind it.
+        let given: Vec<int> = [];
+        for a in args {
+            given.push(self.expr(a.value));
+        }
+        let at = self.temp("addr", Ty::Int);
+        let body = if how == "is_null" {
+            let zero = self.made(e, Ty::Int, Kind::Int(0));
+            self.made(e, Ty::Bool, Kind::Bin(Bin::Eq, self.behind(e, at, 0), zero))
+        } else if how == "at" {
+            let size = self.made(e, Ty::Int, Kind::Int(self.room_of(of)));
+            let off = self.made(e, Ty::Int, Kind::Bin(Bin::IntMul, given[0], size));
+            let sum = self.made(e, Ty::Int, Kind::Bin(Bin::IntAdd, self.behind(e, at, 0), off));
+            self.made(e, ty, Kind::Cast(sum))
+        } else if how == "read" {
+            self.loaded(e, at, 0, of, ty)
+        } else {
+            let own = self.body.exprs[given[0]].ty;
+            let value = self.temp("value", own);
+            let stmts: Vec<int> = [
+                self.made(e, Ty::Unit, Kind::Let(value, Option::Some(given[0]))),
+            ];
+            self.stored(e, at, 0, of, self.made(e, own, Kind::Local(value)), stmts);
+            let end = self.made(e, Ty::Unit, Kind::Unit);
+            self.made(e, Ty::Unit, Kind::Block(stmts, Option::Some(end)))
+        };
+        return self.made(e, ty, Kind::Match(from, [new Arm(Pat::Bind(at), body)]));
+    }
+
+    /// `ffi::out()`: room for what the pointer is to, zero each time.
+    fn cell(Expr e, Ty ty) -> int {
+        let size = (self.room_of(points_at(ty).unwrap_or("")) + 7) / 8 * 8;
+        let l = self.temp("ffi$out" + self.cells.len().show(), Ty::Int);
+        self.body.locals[l].kind = LocalKind::Let;
+        self.cells.push((l, size));
+        let zero = self.made(e, Ty::Int, Kind::Int(0));
+        let none = self.made(e, Ty::Bool, Kind::Bin(Bin::Eq, self.behind(e, l, 0), zero));
+        let room = self.made(e, Ty::Int, Kind::Int(size));
+        let got = self.raw(e, "mem_host_alloc", [room], Ty::Int);
+        let place = self.made(e, Ty::Int, Kind::Local(l));
+        let set = self.made(e, Ty::Unit, Kind::Assign(place, got, Gives::Nothing));
+        let then = self.made(e, Ty::Unit, Kind::Block([set], Option::None));
+        let stmts: Vec<int> = [self.made(e, Ty::Unit, Kind::If(none, then, Option::None))];
+        for k in 0..size / 8 {
+            let bits = self.made(e, Ty::Int, Kind::Int(0));
+            stmts.push(self.raw(e, "mem_store64", [self.behind(e, l, 8 * k), bits], Ty::Unit));
+        }
+        let out = self.made(e, ty, Kind::Cast(self.behind(e, l, 0)));
+        return self.made(e, ty, Kind::Block(stmts, Option::Some(out)));
+    }
+
+    /// The cells of the function go when it returns.
+    pub fn frees_cells() {
+        if self.cells.len() == 0 {
+            return;
+        }
+        let first: Vec<int> = [];
+        let frees: Vec<int> = [];
+        let held: Vec<(int, bool)> = [];
+        for (l, size) in self.cells {
+            let zero = self.add(Ty::Int, 0, 0, Kind::Int(0));
+            first.push(self.add(Ty::Unit, 0, 0, Kind::Let(l, Option::Some(zero))));
+            let none = self.add(Ty::Int, 0, 0, Kind::Int(0));
+            let own = self.add(Ty::Int, 0, 0, Kind::Local(l));
+            let test = self.add(Ty::Bool, 0, 0, Kind::Bin(Bin::Ne, own, none));
+            let again = self.add(Ty::Int, 0, 0, Kind::Local(l));
+            let room = self.add(Ty::Int, 0, 0, Kind::Int(size));
+            let call = self.add(Ty::Unit, 0, 0, self.told("mem_host_free", [again, room]));
+            let then = self.add(Ty::Unit, 0, 0, Kind::Block([call], Option::None));
+            frees.push(self.add(Ty::Unit, 0, 0, Kind::If(test, then, Option::None)));
+            held.push((l, true));
+        }
+        let x = self.add(Ty::Unit, 0, 0, Kind::Block(frees, Option::None));
+        first.push(self.add(Ty::Unit, 0, 0, Kind::Defer(held, x)));
+        let root = self.body.exprs[self.body.root];
+        if let Kind::Block(_, _) = root.kind {
+            self.starts(self.body.root, first);
+        } else {
+            self.body.root = self.add(
+                root.ty,
+                root.start,
+                root.end,
+                Kind::Block(first, Option::Some(self.body.root)),
+            );
+        }
+    }
+
+    /// The address in local `at` and `off` more.
+    fn behind(Expr e, int at, int off) -> int {
+        let a = self.made(e, Ty::Int, Kind::Local(at));
+        if off == 0 {
+            return a;
+        }
+        let n = self.made(e, Ty::Int, Kind::Int(off));
+        return self.made(e, Ty::Int, Kind::Bin(Bin::IntAdd, a, n));
+    }
+
+    fn shape(string of) -> Option<Shaped> {
+        for x in self.checked.shapes {
+            if x.key == of {
+                return Option::Some(x);
+            }
+        }
+        return Option::None;
+    }
+
+    /// How many bytes C has for a value of what the pointer is to.
+    fn room_of(string of) -> int {
+        if let Option::Some(x) = self.shape(of) {
+            return x.size;
+        }
+        if of == "byte" {
+            return 1;
+        }
+        return width(c_tag(of).unwrap_or(PTR)).unwrap_or(8);
+    }
+
+    /// The function of the runtime that reads or writes so many bits.
+    fn raw(Expr e, string name, Vec<int> args, Ty ty) -> int {
+        return self.made(e, ty, self.told(name, args));
+    }
+
+    /// Reads what a pointer to `of` is to, which is `ty` here.
+    fn loaded(Expr e, int at, int off, string of, Ty ty) -> int {
+        if let Option::Some(x) = self.shape(of) {
+            let own = parts(ty);
+            let out: Vec<int> = [];
+            let slots: Vec<int> = [];
+            let k = 0;
+            for i in in_order_of(x.names) {
+                out.push(self.loaded(e, at, off + x.offsets[i], x.points[i], own[k]));
+                slots.push(k);
+                k += 1;
+            }
+            return self.made(e, ty, Kind::New(out, slots));
+        }
+        let size = self.room_of(of);
+        let bits = self.raw(e, "mem_load" + (size * 8).show(), [self.behind(e, at, off)], Ty::Int);
+        if of == "float" {
+            return self.made(e, ty, Kind::Retype(bits));
+        }
+        if of == "float32" {
+            let wide = self.raw(e, "ffi_f32_from_bits", [bits], Ty::Float);
+            return self.made(e, ty, Kind::Cast(wide));
+        }
+        if of == "bool" {
+            let zero = self.made(e, Ty::Int, Kind::Int(0));
+            return self.made(e, ty, Kind::Bin(Bin::Ne, bits, zero));
+        }
+        if of == "int8" || of == "int16" || of == "int32" {
+            let n = self.made(e, Ty::Int, Kind::Int(64 - 8 * size));
+            let up = self.made(e, Ty::Int, Kind::Bin(Bin::Shl, bits, n));
+            let m = self.made(e, Ty::Int, Kind::Int(64 - 8 * size));
+            return self.made(e, ty, Kind::Bin(Bin::Shr, up, m));
+        }
+        if of == "byte" || is_pointer(of) {
+            return self.made(e, ty, Kind::Cast(bits));
+        }
+        return bits;
+    }
+
+    /// Adds to `stmts` what writes `v` there.
+    fn stored(Expr e, int at, int off, string of, int v, Vec<int> stmts) {
+        let ty = self.body.exprs[v].ty;
+        if let Option::Some(x) = self.shape(of) {
+            let own = parts(ty);
+            let l = self.temp("record", ty);
+            stmts.push(self.made(e, Ty::Unit, Kind::Let(l, Option::Some(v))));
+            let place: Vec<int> = in_order_of(x.names);
+            for i in 0..x.names.len() {
+                let k = 0;
+                while place[k] != i {
+                    k += 1;
+                }
+                let base = self.made(e, ty, Kind::Local(l));
+                let field = self.made(e, own[k], Kind::Field(base, k));
+                self.stored(e, at, off + x.offsets[i], x.points[i], field, stmts);
+            }
+            return;
+        }
+        let word = if of == "float" {
+            self.made(e, Ty::Int, Kind::Retype(v))
+        } else if of == "float32" {
+            self.raw(e, "ffi_f32_bits", [self.made(e, Ty::Float, Kind::Cast(v))], Ty::Int)
+        } else if of == "bool" || of == "byte" || is_pointer(of) {
+            self.made(e, Ty::Int, Kind::Cast(v))
+        } else {
+            v
+        };
+        let name = "mem_store" + (self.room_of(of) * 8).show();
+        stmts.push(self.raw(e, name, [self.behind(e, at, off), word], Ty::Unit));
+    }
+
     /// The field that `e` names of what local `of` holds.
     fn field_read(Expr e, int of, Ty ty) -> int {
         let own = self.body.locals[of].ty;
@@ -538,6 +857,10 @@ impl Builder {
     /// The call `e` of function `at`.
     fn in_order(Expr e, int at, Vec<int> words, string name, Ty ty) -> int {
         let names = names_in(self.checked.functions[at]);
+        let suffix = copy_suffix(self.checked.functions[at].decl);
+        if !name.ends_with(suffix) {
+            name += suffix;
+        }
         let own = if !self.checked.functions[at].is_static {
             1
         } else {
@@ -727,7 +1050,7 @@ impl Builder {
                             Ty::Unit,
                             e.start,
                             e.end,
-                            Kind::Let(self.checked.local_of[e.id], Option::Some(v)),
+                            Kind::Let(self.own_local(e.id), Option::Some(v)),
                         ),
                     );
                 }
@@ -739,19 +1062,114 @@ impl Builder {
     /// The check of an invariant of the class of local `l`.
     fn rule(Contract c, int l, string who) -> int {
         let was = self.stands;
-        self.stands = Option::Some((l, parts(self.body.locals[l].ty)));
+        let types = parts(self.body.locals[l].ty);
+        self.stands = Option::Some((l, types));
+        if self.checked.binds.contains(c.expr.id) {
+            // They are locals of no function.
+            let all = self.rule_locals(l);
+            self.apart = (1, all.len(), self.body.locals.len() - 1);
+            for i in 1..all.len() {
+                let x = all[i];
+                x.ty = with(x.ty, types);
+                self.body.locals.push(x);
+            }
+        }
         let test = self.expr(c.expr);
+        self.apart = (0, 0, 0);
         self.stands = was;
         return self.failing(c, test, "invariant", who);
     }
 
+    /// The names in the invariants of the class of local `l`, `self` first.
+    fn rule_locals(int l) -> Vec<Local> {
+        if let Ty::Class(i, _, _) = self.body.locals[l].ty {
+            if let Option::Some(r) = self.checked.rules.get(i) {
+                return r.locals;
+            }
+        }
+        return Vec::new();
+    }
+
     fn clause(Contract c, string keyword) -> int {
-        return self.failing(c, self.expr(c.expr), keyword, self.body.name);
+        self.set_apart(c.expr);
+        let test = self.expr(c.expr);
+        self.apart = (0, 0, 0);
+        return self.failing(c, test, keyword, self.body.name);
+    }
+
+    /// What a loop checks before each turn. The locals its `decreases` clauses
+    /// need are made in `first`.
+    fn turn_checks(Vec<Contract> clauses, Vec<int> first) -> Vec<int> {
+        let out: Vec<int> = [];
+        for c in clauses {
+            if let ContractKind::Invariant = c.kind {
+                out.push(self.clause(c, "invariant"));
+            }
+        }
+        for c in clauses {
+            if let ContractKind::Decreases = c.kind {
+                self.falls(c, first, out);
+            }
+        }
+        return out;
+    }
+
+    /// `let first = true; let last = 0;`, then in each turn
+    /// `let now = e; now >= 0; first || now < last; first = false; last = now;`
+    fn falls(Contract c, Vec<int> before, Vec<int> out) {
+        let (a, z) = (c.start, c.end);
+        let first = self.temp("decreases$first", Ty::Bool);
+        let last = self.temp("decreases$prev", Ty::Int);
+        let yes = self.add(Ty::Bool, a, z, Kind::Bool(true));
+        before.push(self.add(Ty::Unit, a, z, Kind::Let(first, Option::Some(yes))));
+        let none = self.add(Ty::Int, a, z, Kind::Int(0));
+        before.push(self.add(Ty::Unit, a, z, Kind::Let(last, Option::Some(none))));
+        let now = self.temp("decreases$cur", Ty::Int);
+        let value = self.expr(c.expr);
+        out.push(self.add(Ty::Unit, a, z, Kind::Let(now, Option::Some(value))));
+        let x = self.add(Ty::Int, a, z, Kind::Local(now));
+        let zero = self.add(Ty::Int, a, z, Kind::Int(0));
+        let test = self.add(Ty::Bool, a, z, Kind::Bin(Bin::Lt, x, zero));
+        let fails = self.panics(c, "decreases", " (went negative)", self.body.name);
+        out.push(self.add(Ty::Unit, a, z, Kind::If(test, fails, Option::None)));
+        x = self.add(Ty::Int, a, z, Kind::Local(now));
+        let y = self.add(Ty::Int, a, z, Kind::Local(last));
+        test = self.add(Ty::Bool, a, z, Kind::Bin(Bin::Ge, x, y));
+        fails = self.panics(c, "decreases", " (did not decrease)", self.body.name);
+        let is_first = self.add(Ty::Bool, a, z, Kind::Local(first));
+        let later = self.add(Ty::Bool, a, z, Kind::Un(Un::Not, is_first));
+        let inner = self.add(Ty::Unit, a, z, Kind::If(test, fails, Option::None));
+        inner = self.add(Ty::Unit, a, z, Kind::Block([inner], Option::None));
+        out.push(self.add(Ty::Unit, a, z, Kind::If(later, inner, Option::None)));
+        x = self.add(Ty::Bool, a, z, Kind::Local(first));
+        y = self.add(Ty::Bool, a, z, Kind::Bool(false));
+        out.push(self.add(Ty::Unit, a, z, Kind::Assign(x, y, Gives::Nothing)));
+        x = self.add(Ty::Int, a, z, Kind::Local(last));
+        y = self.add(Ty::Int, a, z, Kind::Local(now));
+        out.push(self.add(Ty::Unit, a, z, Kind::Assign(x, y, Gives::Nothing)));
+    }
+
+    /// The statements `first`, then `stmt`, as one, or `stmt` where there are none.
+    fn led(Stmt s, Vec<int> first, int stmt, Vec<Contract> after) -> int {
+        let all = first;
+        all.push(stmt);
+        for c in after {
+            if let ContractKind::Invariant = c.kind {
+                all.push(self.clause(c, "invariant"));
+            }
+        }
+        return self.add(Ty::Unit, s.start, s.end, Kind::Block(all, Option::None));
     }
 
     /// `if !test { panic "contract violated: …"; }`
     fn failing(Contract c, int test, string keyword, string who) -> int {
         let not = self.add(Ty::Bool, c.start, c.end, Kind::Un(Un::Not, test));
+        let then = self.panics(c, keyword, "", who);
+        return self.add(Ty::Unit, c.start, c.end, Kind::If(not, then, Option::None));
+    }
+
+    /// `{ panic "contract violated: …"; }`, with `how` it was.
+    fn panics(Contract c, string keyword, string how, string who) -> int {
         let text = self.checked.text(self.module, c.expr.start, c.expr.end);
         let note = match c.message {
             Option::Some(m) => " (\"" + m + "\")",
@@ -762,7 +1180,7 @@ impl Builder {
             c.start,
             c.end,
             Kind::Str(
-                "contract violated: " + keyword + " " + text.replace_all("\\", "\\\\") + note +
+                "contract violated: " + keyword + " " + text.replace_all("\\", "\\\\") + note + how +
                 " in " + who,
             ),
         );
@@ -776,8 +1194,49 @@ impl Builder {
                 Kind::Panic(why)
             },
         );
-        let then = self.add(Ty::Unit, c.start, c.end, Kind::Block([fails], Option::None));
-        return self.add(Ty::Unit, c.start, c.end, Kind::If(not, then, Option::None));
+        return self.add(Ty::Unit, c.start, c.end, Kind::Block([fails], Option::None));
+    }
+
+    /// A region of the runtime: what the block gives is kept until it is closed.
+    fn region(Stmt s, Block b) -> int {
+        let enter = self.add(Ty::Unit, s.start, s.end, self.told("mem_region_enter", Vec::new()));
+        let x = self.block(b, false);
+        let ty = self.body.exprs[x].ty;
+        if ty == Ty::Unit || ty == Ty::Never {
+            let exit = self.add(Ty::Unit, s.start, s.end, self.told("mem_region_exit", Vec::new()));
+            return self.add(ty, s.start, s.end, Kind::Block([enter, x, exit], Option::None));
+        }
+        let l = self.temp("region", ty);
+        let kept = self.add(Ty::Unit, s.start, s.end, Kind::Let(l, Option::Some(x)));
+        let exit = self.add(Ty::Unit, s.start, s.end, self.told("mem_region_exit", Vec::new()));
+        let v = self.add(ty, s.start, s.end, Kind::Local(l));
+        return self.add(ty, s.start, s.end, Kind::Block([enter, kept, exit], Option::Some(v)));
+    }
+
+    /// What a `#[realtime]` function starts with: it tells the runtime that it runs,
+    /// and on every way out that it does no more.
+    pub fn timed(string name) -> Vec<int> {
+        let token = self.temp("realtime$token", Ty::Int);
+        self.body.locals[token].kind = LocalKind::Let;
+        let said = self.add(Ty::String, 0, 0, Kind::Str(name));
+        let v = self.add(Ty::Int, 0, 0, self.told("realtime_enter", [said]));
+        let kept = self.add(Ty::Unit, 0, 0, Kind::Let(token, Option::Some(v)));
+        let again = self.add(Ty::Int, 0, 0, Kind::Local(token));
+        let call = self.add(Ty::Unit, 0, 0, self.told("realtime_exit", [again]));
+        let x = self.add(Ty::Unit, 0, 0, Kind::Block([call], Option::None));
+        return [kept, self.add(Ty::Unit, 0, 0, Kind::Defer([(token, false)], x))];
+    }
+
+    /// The call of `name`, a function of the runtime.
+    fn told(string name, Vec<int> args) -> Kind {
+        let i = 0;
+        for f in self.checked.functions {
+            if f.native == name {
+                break;
+            }
+            i += 1;
+        }
+        return Kind::Call(i, name, args);
     }
 
     /// Puts `first` before what the body does.
@@ -853,14 +1312,16 @@ impl Builder {
     /// `{ let result = value; checks; result }`
     fn ensured(int value, int start, int end, Vec<Contract> clauses) -> int {
         let ty = self.body.exprs[value].ty;
-        // The checker made one, the last.
+        // The checker made one.
         if self.result >= 0 {
             self
                 .body
                 .locals
                 .push(new Local("result", self.body.returns, LocalKind::Let, Option::None));
+            self.result = self.body.locals.len() - 1;
+        } else {
+            self.result = self.first_result;
         }
-        self.result = self.body.locals.len() - 1;
         let stmts: Vec<int> = [];
         stmts.push(self.add(Ty::Unit, start, end, Kind::Let(self.result, Option::Some(value))));
         for c in clauses {
@@ -1009,12 +1470,12 @@ impl Builder {
                     Option::None => Option::None,
                 };
                 if let Option::Some(x) = init {
-                    self.no_place(self.checked.local_of[l.pattern.id], x);
+                    self.no_place(self.own_local(l.pattern.id), x);
                 }
                 let kind = if takes_apart(l.pattern) {
                     Kind::Apart(self.parts(l.pattern), init.unwrap_or(0))
                 } else {
-                    Kind::Let(self.checked.local_of[l.pattern.id], init)
+                    Kind::Let(self.own_local(l.pattern.id), init)
                 };
                 self.add(Ty::Unit, s.start, s.end, kind)
             },
@@ -1025,9 +1486,10 @@ impl Builder {
                         Ty::Unit,
                         s.start,
                         s.end,
-                        Kind::Let(self.checked.local_of[s.id], Option::Some(init)),
+                        Kind::Let(self.own_local(s.id), Option::Some(init)),
                     )
                 },
+                ItemKind::TypeAlias(_) => self.add(Ty::Unit, s.start, s.end, Kind::Unit),
                 default => panic "a declaration the checker took",
             },
             StmtKind::Return(value) => {
@@ -1049,6 +1511,8 @@ impl Builder {
             StmtKind::Break => self.add(Ty::Never, s.start, s.end, Kind::Break),
             StmtKind::Continue => self.add(Ty::Never, s.start, s.end, Kind::Continue),
             StmtKind::While(w) => {
+                let first: Vec<int> = [];
+                let checks = self.turn_checks(w.contracts, first);
                 // loop { if cond { body } else { break } }
                 let test = match w.cond {
                     Condition::Test(c) => {
@@ -1067,51 +1531,70 @@ impl Builder {
                         test
                     },
                 };
-                let turn = self.add(Ty::Unit, s.start, s.end, Kind::Block([test], Option::None));
-                self.add(Ty::Unit, s.start, s.end, Kind::Loop(turn))
-            },
-            StmtKind::For(f) => {
-                let range = self.expr(f.iter);
-                let pat = if takes_apart(f.pattern) {
-                    self.parts(f.pattern)
-                } else {
-                    self.no_place(self.checked.local_of[f.pattern.id], range);
-                    Pat::Bind(self.checked.local_of[f.pattern.id])
-                };
-                let body = self.block(f.body, false);
-                if let Option::Some(types) = self.checked.given.get(f.pattern.id) {
-                    if types.len() == 3 && (is_range(types[1]) || is_vec(types[1])) {
-                        let from = types[0];
-                        let name = self.instance_name("IntoIterator", "into_iter", from);
-                        let over = range;
-                        range = self.trait_call(
-                            s,
-                            "IntoIterator",
-                            "into_iter",
-                            over,
-                            from,
-                            types[1],
-                        );
-                        let all = self.add(Ty::Unit, s.start, s.end, Kind::ForIn(pat, range, body));
-                        let turn = new Turn(
-                            pat,
-                            types[2],
-                            over,
-                            body,
-                            Option::Some(name),
-                            Option::None,
-                        );
-                        self.body.turns.insert(all, turn);
-                        return all;
-                    }
-                    return self.turns(s, range, pat, body, types);
+                let turns: Vec<int> = [];
+                for x in checks {
+                    turns.push(x);
                 }
-                self.add(Ty::Unit, s.start, s.end, Kind::ForIn(pat, range, body))
+                turns.push(test);
+                let turn = self.add(Ty::Unit, s.start, s.end, Kind::Block(turns, Option::None));
+                let whole = self.add(Ty::Unit, s.start, s.end, Kind::Loop(turn));
+                if w.contracts.len() > 0 {
+                    self.led(s, first, whole, Vec::new())
+                } else {
+                    whole
+                }
+            },
+            StmtKind::For(f) => if f.contracts.len() > 0 {
+                let first: Vec<int> = [];
+                let checks = self.turn_checks(f.contracts, first);
+                let whole = self.for_(s, f, checks);
+                self.led(s, first, whole, f.contracts)
+            } else {
+                self.for_(s, f, Vec::new())
             },
             StmtKind::Block(b) => self.block(b, false),
+            StmtKind::Region(r) => if is_arena(r) {
+                self.region(s, r.body)
+            } else {
+                self.block(r.body, false)
+            },
             StmtKind::Expr(e) => self.expr(e),
             default => panic "a statement the checker took",
         };
+    }
+
+    /// The loop of `f`, with `checks` before what each turn does.
+    fn for_(Stmt s, For f, Vec<int> checks) -> int {
+        let range = self.expr(f.iter);
+        let pat = if takes_apart(f.pattern) {
+            self.parts(f.pattern)
+        } else {
+            self.no_place(self.own_local(f.pattern.id), range);
+            Pat::Bind(self.own_local(f.pattern.id))
+        };
+        let body = self.block(f.body, false);
+        if checks.len() > 0 {
+            let all: Vec<int> = [];
+            for x in checks {
+                all.push(x);
+            }
+            all.push(body);
+            body = self.add(Ty::Unit, s.start, s.end, Kind::Block(all, Option::None));
+        }
+        if let Option::Some(types) = self.checked.given.get(f.pattern.id) {
+            if types.len() == 3 && (is_range(types[1]) || is_vec(types[1])) {
+                let from = types[0];
+                let name = self.instance_name("IntoIterator", "into_iter", from);
+                let over = range;
+                range = self.trait_call(s, "IntoIterator", "into_iter", over, from, types[1]);
+                let all = self.add(Ty::Unit, s.start, s.end, Kind::ForIn(pat, range, body));
+                let turn = new Turn(pat, types[2], over, body, Option::Some(name), Option::None);
+                self.body.turns.insert(all, turn);
+                return all;
+            }
+            return self.turns(s, range, pat, body, types);
+        }
+        return self.add(Ty::Unit, s.start, s.end, Kind::ForIn(pat, range, body));
     }
 
     /// A `for` over a value that says itself what comes next:
@@ -1234,9 +1717,11 @@ impl Builder {
 
     /// Keeps what the type of `at`, the node of `id`, says with its `readonly`s.
     fn as_seen(int id, int at) -> int {
-        if let Option::Some(t) = self.checked.seen.get(id) {
-            if !self.body.seen.contains(at) {
-                self.body.seen.insert(at, t);
+        if let Option::Some(whole) = self.checked.seen.get(id) {
+            if let Option::Some(t) = sealed_type(whole) {
+                if !self.body.seen.contains(at) {
+                    self.body.seen.insert(at, t);
+                }
             }
         }
         return at;
@@ -1344,7 +1829,10 @@ impl Builder {
             ExprKind::Index(x, i) => {
                 let v = self.expr(x);
                 if is_tuple(self.body.exprs[v].ty) {
-                    return self.add(ty, e.start, e.end, Kind::Item(v, literal(i).unwrap_or(0)));
+                    if let Option::Some(n) = literal(i) {
+                        return self.add(ty, e.start, e.end, Kind::Item(v, n));
+                    }
+                    return self.add(ty, e.start, e.end, Kind::Index(v, self.expr(i)));
                 }
                 let of = self.body.exprs[v];
                 let lets: Vec<int> = [];
@@ -1391,7 +1879,7 @@ impl Builder {
                 if stmts.len() > 0 {
                     made = self.add(ty, e.start, e.end, Kind::Block(stmts, Option::Some(made)));
                 }
-                if self.checked.local_of[e.id] >= 0 {
+                if self.own_local(e.id) >= 0 {
                     self.with_rules(e, made, ty, path.text())
                 } else {
                     made
@@ -1443,7 +1931,7 @@ impl Builder {
 
     /// `{ let self = made; checks; self }`
     fn with_rules(Expr e, int made, Ty ty, string name) -> int {
-        let l = self.held(self.checked.local_of[e.id]);
+        let l = self.held(self.own_local(e.id));
         let stmts: Vec<int> = [];
         stmts.push(self.add(Ty::Unit, e.start, e.end, Kind::Let(l, Option::Some(made))));
         if let Ty::Class(i, _, _) = ty {
@@ -1719,9 +2207,11 @@ impl Builder {
             let pat = self.pattern(a.pattern, self.body.exprs[of].ty);
             out.push(new Arm(pat, self.expr(a.body)));
         }
-        if out.len() == 1 && is_tuple(self.body.exprs[of].ty) {
+        let ty_of = self.body.exprs[of].ty;
+        let tested = is_enum(ty_of) || ty_of == Ty::Int || ty_of == Ty::Byte;
+        if out.len() > 0 && !tested && (out.len() == 1 || !is_tuple(ty_of)) {
             if let Pat::Bind(l) = out[0].pat {
-                // The tuple gets a name, and there is nothing to test.
+                // The value gets a name, and there is nothing to test.
                 let named = self.add(Ty::Unit, x.start, x.end, Kind::Let(l, Option::Some(of)));
                 return self.add(
                     ty,
@@ -1742,10 +2232,12 @@ impl Builder {
         let tag = self.checked.case_of[p.id];
         return match p.kind {
             PatternKind::Group(x) => self.pattern(x, of),
-            PatternKind::Bind(_) => if tag >= 0 {
+            PatternKind::Bind(_) => if let Option::Some(n) = self.checked.fixed_patterns.get(p.id) {
+                Pat::Int(n)
+            } else if tag >= 0 {
                 Pat::Case(tag, [])
             } else {
-                Pat::Bind(self.checked.local_of[p.id])
+                Pat::Bind(self.own_local(p.id))
             },
             PatternKind::Int(n) => Pat::Int(n),
             PatternKind::Byte(n) => Pat::Int(n),
@@ -1758,7 +2250,7 @@ impl Builder {
                 }
                 if let CasePayload::Record(list) = payload {
                     let of_case = cases(of, self.body.enums).unwrap_or(Vec::new())[tag];
-                    let bound = self.checked.bound.get(p.id).unwrap_or(Vec::new());
+                    let bound = self.bound_by(p);
                     for name in of_case.fields {
                         for f in list {
                             if f.name.text == name {
@@ -1799,7 +2291,7 @@ impl Builder {
             },
             PatternKind::Record(list) => {
                 let out: Vec<(int, Pat)> = [];
-                let bound = self.checked.bound.get(p.id).unwrap_or(Vec::new());
+                let bound = self.bound_by(p);
                 for f in list {
                     let i = out.len() * 2;
                     let own = match f.pattern {
@@ -1810,7 +2302,7 @@ impl Builder {
                 }
                 Pat::Fields(out)
             },
-            PatternKind::Bind(_) => Pat::Bind(self.checked.local_of[p.id]),
+            PatternKind::Bind(_) => Pat::Bind(self.own_local(p.id)),
             default => Pat::Any,
         };
     }
@@ -1985,9 +2477,12 @@ impl Builder {
         let v = self.expr(x);
         if op == UnaryOp::TypeOf {
             let of = self.checked.seen.get(x.id) ?? self.checked.types[x.id];
+            if is_checked_only(of) {
+                self.body.seen.insert(v, of);
+            }
             return self.add(ty, e.start, e.end, Kind::TypeOf(v, full_text(of)));
         }
-        if op == UnaryOp::Readonly {
+        if op == UnaryOp::Readonly || op == UnaryOp::Plus {
             return v;
         }
         let to = match op {
@@ -1995,6 +2490,9 @@ impl Builder {
             UnaryOp::BitNot => Un::BitNot,
             default => Un::Not,
         };
+        if let Option::Some(how) = self.checked.linear.get(e.id) {
+            return self.add(ty, e.start, e.end, Kind::Linear(how, [v]));
+        }
         let at = self.checked.callee_of[e.id];
         if at >= 0 {
             return self.given(e, self.add(ty, e.start, e.end, Kind::Over(un_text(to), at, [v])));
@@ -2013,6 +2511,9 @@ impl Builder {
         let b = self.expr(r);
         if op == BinaryOp::Coalesce {
             return self.value_or(e, a, b, ty);
+        }
+        if let Option::Some(how) = self.checked.linear.get(e.id) {
+            return self.add(ty, e.start, e.end, Kind::Linear(how, [a, b]));
         }
         let at = self.checked.callee_of[e.id];
         if at >= 0 {
@@ -2093,7 +2594,9 @@ impl Builder {
             let old = self.target(target, ty);
             let v = self.expr(value);
             let at = self.checked.callee_of[e.id];
-            let sum = if at >= 0 {
+            let sum = if self.checked.linear.contains(e.id) {
+                self.add(ty, e.start, e.end, Kind::Linear(binary(o), [old, v]))
+            } else if at >= 0 {
                 self.given(e, self.add(ty, e.start, e.end, Kind::Over(binary(o), at, [old, v])))
             } else {
                 self.wrapped(self.add(ty, e.start, e.end, Kind::Bin(resolved(o, ty), old, v)))
@@ -2104,7 +2607,14 @@ impl Builder {
         }
         let place = self.target(target, ty);
         let v = self.expr(value);
-        return self.add(ty, e.start, e.end, Kind::Assign(place, v, Gives::Nothing));
+        // An enum with values in the place of one is still what is assigned.
+        let given = self.body.exprs[v].ty;
+        let of = if is_enum(given) && !is_enum(ty) {
+            given
+        } else {
+            ty
+        };
+        return self.add(of, e.start, e.end, Kind::Assign(place, v, Gives::Nothing));
     }
 
     fn adjust(Expr e, Adjust a, Ty ty) -> int {
@@ -2242,12 +2752,7 @@ impl Builder {
     }
 
     fn place_of(Expr e, Ty ty) -> int {
-        return self.add(
-            ty,
-            e.start,
-            e.end,
-            Kind::Static(spelled(e), global(self.checked.local_of[e.id])),
-        );
+        return self.add(ty, e.start, e.end, Kind::Static(spelled(e), global(self.own_local(e.id))));
     }
 
     fn target(Expr target, Ty ty) -> int {
@@ -2264,10 +2769,10 @@ impl Builder {
             let at = self.expr(i);
             return self.add(ty, x.start, x.end, Kind::Index(base, at));
         }
-        if self.checked.local_of[x.id] < -1 {
+        if self.own_local(x.id) < -1 {
             return self.place_of(x, ty);
         }
-        if self.checked.local_of[x.id] < 0 {
+        if self.own_local(x.id) < 0 {
             return self.expr(x);
         }
         return self.add(ty, x.start, x.end, Kind::Local(self.local(x.id)));

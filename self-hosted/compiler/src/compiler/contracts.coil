@@ -1,0 +1,199 @@
+// The clauses that a trait gives a function hold for each impl of it.
+//
+// An impl's function gets a copy of the trait's `requires` and `ensures` before
+// its own. The copy is text behind that of the module, so each has nodes of its
+// own, and a mistake in one is told at the function of the impl. The checker reads
+// them with the names the trait gives the parameters.
+use compiler::load::Module;
+use compiler::stage::Part;
+use compiler::stage::text_between;
+use syntax::ast::Contract;
+use syntax::ast::ContractKind;
+use syntax::ast::Function;
+use syntax::ast::ItemKind;
+use syntax::ast::Path;
+use syntax::diagnostic::Diagnostic;
+use syntax::parser::parse_at;
+use text::{Joined, Searchable, Text};
+
+/// Copies the clauses of all traits of `modules` to their impls. Nodes are
+/// numbered from `next_id`; gives the next free one.
+fn inherit(Vec<Module> modules, int next_id) -> int {
+    let any = false;
+    for m in modules {
+        for item in m.tree.items {
+            if let ItemKind::Trait(t) = item.kind {
+                for x in t.members {
+                    any = any || !m.native && clauses(x.kind).len() > 0;
+                }
+            }
+        }
+    }
+    if !any {
+        return next_id;
+    }
+    for i in 0..modules.len() {
+        for j in 0..modules[i].tree.items.len() {
+            if let ItemKind::Impl(x) = modules[i].tree.items[j].kind {
+                if x.of.is_none() {
+                    continue;
+                }
+                let (home, name) = trait_of(modules, i, x.of);
+                if home < 0 {
+                    continue;
+                }
+                let changed = false;
+                for mut m in x.members {
+                    if let ItemKind::Function(f) = m.kind {
+                        let texts = clause_texts(modules[home], name, f.name.text);
+                        if texts.len() == 0 {
+                            continue;
+                        }
+                        let at = modules[i].whole.len();
+                        let text = "fn __coil_trait_contracts() " + texts.join(" ") + " {}\n";
+                        let parsed = parse_at(text, at, next_id);
+                        next_id = parsed.next_id;
+                        modules[i].whole = modules[i].whole + text;
+                        let end = match f.body {
+                            Option::Some(b) => b.start,
+                            Option::None => m.end,
+                        };
+                        let head = modules[i].whole.slice(m.start, end).unwrap_or("").trim_end();
+                        let of = "`" + name + "::" + f.name.text + "`";
+                        modules[i]
+                            .stage
+                            .parts
+                            .push(
+                                new Part(
+                                    at,
+                                    at + text.len(),
+                                    m.start,
+                                    m.start + head.len(),
+                                    "the contracts of " + of,
+                                    -1,
+                                    Vec::new(),
+                                ),
+                            );
+                        for c in f.contracts {
+                            if let ContractKind::Requires = c.kind {
+                                let d = Diagnostic::error(
+                                    "E0119",
+                                    "`" + f.name.text +
+                                    "` implements a trait method, so it cannot add `requires`",
+                                    c.start,
+                                    c.end,
+                                );
+                                d.help = Option::Some(
+                                    "put the precondition on " + of + ", or drop it from the impl",
+                                );
+                                modules[i].diagnostics.push(d);
+                            }
+                        }
+                        let all: Vec<Contract> = [];
+                        if parsed.tree.items.len() > 0 {
+                            all = clauses(parsed.tree.items[0].kind);
+                        }
+                        for c in f.contracts {
+                            all.push(c);
+                        }
+                        f.contracts = all;
+                        m.kind = ItemKind::Function(f);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    modules[i].tree.items[j].kind = ItemKind::Impl(x);
+                }
+            }
+        }
+    }
+    return next_id;
+}
+
+fn clauses(ItemKind k) -> Vec<Contract> {
+    return match k {
+        ItemKind::Function(f) => f.contracts,
+        default => Vec::new(),
+    };
+}
+
+/// The clauses of a function of a trait in `m`, as they are written.
+fn clause_texts(Module m, string name, string function) -> Vec<string> {
+    let out: Vec<string> = [];
+    for item in m.tree.items {
+        if let ItemKind::Trait(t) = item.kind {
+            if t.name.text != name {
+                continue;
+            }
+            for x in t.members {
+                if let ItemKind::Function(f) = x.kind {
+                    if f.name.text == function {
+                        for c in f.contracts {
+                            out.push(text_between(m.whole, m.stage.parts, c.start, c.end));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// The trait that `path` names in module `at`: the number of its module, or -1,
+/// and its name there.
+fn trait_of(Vec<Module> modules, int at, Option<Path> of) -> (int, string) {
+    let path = of.unwrap_or(new Path(0, 0, Vec::new()));
+    let name = path.leaf().text;
+    if path.segments.len() > 1 {
+        let words: Vec<string> = [];
+        for s in path.segments {
+            words.push(s.text);
+        }
+        words.pop();
+        let home = words.join("::");
+        for i in 0..modules.len() {
+            if modules[i].path == home && declares_trait(modules[i], name) {
+                return (i, name);
+            }
+        }
+        return (-1, name);
+    }
+    let steps = 0;
+    while at >= 0 && steps < 20 {
+        if declares_trait(modules[at], name) {
+            return (at, name);
+        }
+        // It may pass on what it imports.
+        let next = -1;
+        for x in modules[at].imports {
+            if x.name == name && (steps == 0 || x.public) {
+                next = x.module;
+                name = x.item;
+                break;
+            }
+        }
+        at = next;
+        steps += 1;
+    }
+    return (-1, name);
+}
+
+fn declares_trait(Module m, string name) -> bool {
+    for item in m.tree.items {
+        if let ItemKind::Trait(t) = item.kind {
+            if t.name.text == name {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// How many clauses of `own`, a function of an impl, are of the trait's `of`.
+fn inherited(Function own, Function of) -> int {
+    return if of.contracts.len() <= own.contracts.len() {
+        of.contracts.len()
+    } else {
+        0
+    };
+}

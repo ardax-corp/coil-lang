@@ -218,6 +218,7 @@ fn effect_mistakes(
         } else if says ||
                   sig.decl.contracts.len() > 0 ||
                   checked.kept(sig).len() > 0 ||
+                  checked.loop_clauses.contains(at) ||
                   is_const(checked, sig) {
             one.push(i);
         }
@@ -906,7 +907,7 @@ impl Finder {
     ) {
         let sig = checked.functions[at];
         let source = checked.sources[sig.module];
-        self.in_contracts(checked, i, sig, out);
+        self.in_contracts(checked, i, at, sig, out);
         if let Option::Some(e) = sig.decl.effects {
             let d = self.breaks(
                 i,
@@ -969,9 +970,12 @@ impl Finder {
     }
 
     /// What the clauses of a contract do.
-    fn in_contracts(Checked checked, int i, Signature sig, Vec<(int, Diagnostic)> out) {
+    fn in_contracts(Checked checked, int i, int at, Signature sig, Vec<(int, Diagnostic)> out) {
         let clauses: Vec<Contract> = sig.decl.contracts;
         for c in checked.kept(sig) {
+            clauses.push(c);
+        }
+        for c in checked.loop_clauses.get(at).unwrap_or(Vec::new()) {
             clauses.push(c);
         }
         if clauses.len() == 0 {

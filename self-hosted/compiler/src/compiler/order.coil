@@ -1,0 +1,85 @@
+// The order in which functions are checked: what one without a declared result gives
+// is known from its body, so it comes before those that may call it.
+use collections::map::HashMap;
+use syntax::ast::Block;
+use syntax::ast::ExprKind;
+use syntax::walk::Node;
+use syntax::walk::children;
+
+/// A function as the order sees it: its body only if its result is left out.
+class Written {
+    pub name: string,
+    pub open: Option<Block>,
+}
+
+/// First the functions without a declared result, each behind the others that it
+/// names, then the rest as they stand.
+fn in_order(Vec<Written> functions) -> Vec<int> {
+    let by_name: HashMap<string, Vec<int>> = HashMap::new();
+    let open: Vec<int> = [];
+    let rest: Vec<int> = [];
+    for f in 0..functions.len() {
+        if functions[f].open.is_none() {
+            rest.push(f);
+            continue;
+        }
+        open.push(f);
+        let name = functions[f].name;
+        let all = by_name.get(name).unwrap_or(Vec::new());
+        all.push(f);
+        by_name.insert(name, all);
+    }
+    let out: Vec<int> = [];
+    let met: HashMap<int, bool> = HashMap::new();
+    for f in open {
+        visit(f, functions, by_name, met, out);
+    }
+    for f in rest {
+        out.push(f);
+    }
+    return out;
+}
+
+fn visit(
+    int f,
+    Vec<Written> functions,
+    HashMap<string, Vec<int>> by_name,
+    HashMap<int, bool> met,
+    Vec<int> out,
+) -> () {
+    if met.contains(f) {
+        return;
+    }
+    met.insert(f, true);
+    if let Option::Some(body) = functions[f].open {
+        let names: Vec<string> = [];
+        named(Node::Block(body), names);
+        for name in names {
+            for g in by_name.get(name).unwrap_or(Vec::new()) {
+                visit(g, functions, by_name, met, out);
+            }
+        }
+    }
+    out.push(f);
+}
+
+/// Adds the names in `n` that may be those of functions.
+fn named(Node n, Vec<string> out) -> () {
+    if let Node::Expr(e) = n {
+        match e.kind {
+            ExprKind::Name(name) => {
+                out.push(name);
+            },
+            ExprKind::Path(p) => {
+                out.push(p.leaf().text);
+            },
+            ExprKind::Field(_, name) => {
+                out.push(name.text);
+            },
+            default => {},
+        }
+    }
+    for c in children(n) {
+        named(c, out);
+    }
+}

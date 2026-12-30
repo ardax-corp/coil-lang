@@ -1,0 +1,435 @@
+//! What C knows of the functions of an `extern` block: the tags of their types and
+//! the layouts of the `extern struct`s.
+
+use compiler::types::Ty;
+use mir::inst::{CField, CStruct};
+use text::{Searchable, Text};
+
+const INT: int = 0;
+
+const FLOAT: int = 1;
+
+const STRING: int = 2;
+
+const VOID: int = 3;
+
+const BOOL: int = 4;
+
+const UINT8: int = 8;
+
+const PTR: int = 12;
+
+const CALLBACK: int = 13;
+
+const STRUCT: int = 14;
+
+const BYTES: int = 15;
+
+const CONST_BYTES: int = 16;
+
+const FLOAT32: int = 17;
+
+const ARRAY: int = 18;
+
+const FLOATS32: int = 20;
+
+const STRUCTS: int = 21;
+
+const INTS: int = 25;
+
+const STRINGS: int = 26;
+
+/// In what the runtime is told of a function: it has a `...`.
+const VARIADIC: int = 65536;
+
+/// In the aux of `INTS`: C only reads them.
+const ONLY_READ: int = 32;
+
+/// The numbers a pointer can point at, with their tags.
+static let NUMBERS: Vec<(string, int)> = [
+    ("int", 0),
+    ("float", 1),
+    ("bool", 4),
+    ("int8", 5),
+    ("int16", 6),
+    ("int32", 7),
+    ("uint8", 8),
+    ("uint16", 9),
+    ("uint32", 10),
+    ("uint64", 11),
+    ("float32", 17),
+];
+
+/// The names C types have, with their tags.
+static let C_TYPES: Vec<(string, int)> = [
+    ("int", 0),
+    ("float", 1),
+    ("float32", 17),
+    ("string", 2),
+    ("bool", 4),
+    ("int8", 5),
+    ("int16", 6),
+    ("int32", 7),
+    ("uint8", 8),
+    ("uint16", 9),
+    ("uint32", 10),
+    ("uint64", 11),
+    ("ptr", 12),
+];
+
+/// The functions of the runtime that read and write through a pointer.
+static let RAW: Vec<string> = [
+    "mem_load8",
+    "mem_load16",
+    "mem_load32",
+    "mem_load64",
+    "mem_store8",
+    "mem_store16",
+    "mem_store32",
+    "mem_store64",
+    "ffi_f32_bits",
+    "ffi_f32_from_bits",
+    "mem_host_alloc",
+    "mem_host_free",
+];
+
+/// What the name of the runtime's function for a C function starts with. Its number
+/// among all and what it writes to follow.
+const EXTERN: string = "extern ";
+
+/// A function of an `extern` block. A type is a tag with what more it needs, as
+/// `tagged` puts them in a word.
+class External {
+    pub library: string,
+    pub symbol: string,
+    pub params: Vec<int>,
+    pub gives: int,
+    pub variadic: bool,
+    /// Whether what it gives is the caller's to free.
+    pub owned: bool,
+}
+
+/// How C lays an `extern struct` out.
+class Shaped {
+    /// How types name it.
+    pub key: string,
+    pub names: Vec<string>,
+    pub tags: Vec<int>,
+    /// What each field is to a pointer: `int32`, `ptr<Node>`.
+    pub points: Vec<string>,
+    pub types: Vec<Ty>,
+    pub offsets: Vec<int>,
+    pub size: int,
+    pub align: int,
+    /// Whether a pointer can read and write it.
+    pub plain: bool,
+}
+
+/// An `extern fn`: a function that a program in C calls by `symbol`.
+class Export {
+    /// Its number in the program.
+    pub function: int,
+    pub symbol: string,
+    /// The form of its result, how many parameters it has and the form of each.
+    pub sig: int,
+    /// The structs among those.
+    pub structs: Vec<int>,
+}
+
+/// The C functions of a program and where what the runtime says of them is.
+class Externs {
+    pub all: Vec<External>,
+    pub shapes: Vec<Shaped>,
+    /// The static that holds the library of each.
+    pub libraries: Vec<int>,
+    /// The static with the number of the first; its address follows, and those of
+    /// the others.
+    pub first: int,
+}
+
+fn no_externs() -> Externs {
+    return new Externs([], [], [], 0);
+}
+
+fn tagged(int tag, int aux) -> int {
+    return if aux == 0 {
+        tag
+    } else {
+        (aux << 16 | aux >> 16 << 5 | tag & 31) & 4294967295
+    };
+}
+
+fn tag_of(int word) -> int {
+    return word & 31;
+}
+
+fn aux_of(int word) -> int {
+    return word >> 16 | (word >> 5 & 2047) << 16;
+}
+
+/// The tag of a type that C has a name for in lower case.
+fn c_tag(string name) -> Option<int> {
+    for t in C_TYPES {
+        if t[0] == name {
+            return Option::Some(t[1]);
+        }
+    }
+    return Option::None;
+}
+
+/// The name a pointer has for what this tag stands for.
+fn number_name(int tag) -> Option<string> {
+    for n in NUMBERS {
+        if n[1] == tag {
+            return Option::Some(n[0]);
+        }
+    }
+    return Option::None;
+}
+
+fn is_sized(int tag) -> bool {
+    return tag >= 5 && tag <= 11;
+}
+
+/// The type of a pointer to `of`; to anything where that is `""`.
+fn pointer(string of) -> Ty {
+    return Ty::Handle(if of == "" {
+        "ptr"
+    } else {
+        "ptr<" + of + ">"
+    });
+}
+
+/// What a pointer of this type points at, `""` where that is not known.
+fn points_at(Ty t) -> Option<string> {
+    return match t {
+        Ty::Handle(name) => if name == "ptr" {
+            Option::Some("")
+        } else if name.starts_with("ptr<") {
+            Option::Some(name.slice(4, name.len() - 1).unwrap_or(""))
+        } else {
+            Option::None
+        },
+        default => Option::None,
+    };
+}
+
+/// The type of a value that this tag stands for, where the tag alone tells it.
+fn plain_of(int tag) -> Option<Ty> {
+    return match tag {
+        0 => Option::Some(Ty::Int),
+        1 => Option::Some(Ty::Float),
+        2 => Option::Some(Ty::String),
+        3 => Option::Some(Ty::Unit),
+        4 => Option::Some(Ty::Bool),
+        12 => Option::Some(pointer("")),
+        17 => Option::Some(Ty::Float32),
+        default => if is_sized(tag) {
+            Option::Some(Ty::Int)
+        } else {
+            Option::None
+        },
+    };
+}
+
+/// The size of a value of this tag, which is what it is aligned to; none where C
+/// has no such field.
+fn width(int tag) -> Option<int> {
+    return match tag {
+        0 => Option::Some(8),
+        1 => Option::Some(8),
+        2 => Option::Some(8),
+        4 => Option::Some(1),
+        5 => Option::Some(1),
+        6 => Option::Some(2),
+        7 => Option::Some(4),
+        8 => Option::Some(1),
+        9 => Option::Some(2),
+        10 => Option::Some(4),
+        11 => Option::Some(8),
+        12 => Option::Some(8),
+        17 => Option::Some(4),
+        default => Option::None,
+    };
+}
+
+/// The size and the alignment of a field.
+fn room(int word, Vec<Shaped> all) -> Option<(int, int)> {
+    let tag = tag_of(word);
+    let aux = aux_of(word);
+    if tag == STRUCT {
+        return Option::Some((all[aux].size, all[aux].align));
+    }
+    if tag == ARRAY {
+        let one = width(aux & 31)?;
+        return Option::Some((one * (aux >> 5), one));
+    }
+    let one = width(tag)?;
+    return Option::Some((one, one));
+}
+
+/// Whether C has arrays of these in a struct.
+fn in_arrays(int tag) -> bool {
+    return tag != STRING && tag != PTR && width(tag).is_some();
+}
+
+/// Puts the fields of `x` in their places, as C does. False where one cannot be there.
+fn lay_out(Shaped x, Vec<Shaped> all) -> Option<Shaped> {
+    let at = 0;
+    for word in x.tags {
+        let (size, align) = room(word, all)?;
+        if align > x.align {
+            x.align = align;
+        }
+        at = (at + align - 1) / align * align;
+        x.offsets.push(at);
+        at += size;
+    }
+    x.size = (at + x.align - 1) / x.align * x.align;
+    return Option::Some(x);
+}
+
+/// The tags of a callback's parameters and result as one number.
+fn callback(Vec<int> params, int gives) -> Option<int> {
+    let takes: Vec<int> = [INT, FLOAT, BOOL, PTR, STRING, FLOAT32];
+    let results: Vec<int> = [VOID, INT, FLOAT, BOOL, PTR, FLOAT32];
+    let r = place(results, gives)?;
+    let narrow = params.len() <= 5 && r < 5;
+    let places: Vec<int> = [];
+    for p in params {
+        let at = place(takes, p)?;
+        narrow = narrow && at < 5;
+        places.push(at);
+    }
+    let base = if narrow {
+        6
+    } else {
+        8
+    };
+    if params.len() > 5 {
+        return Option::None;
+    }
+    let digits = 0;
+    let i = places.len() - 1;
+    while i >= 0 {
+        digits = digits * base + 1 + places[i];
+        i -= 1;
+    }
+    if narrow {
+        return Option::Some(1 + r + 5 * digits);
+    }
+    let c = r + 6 * digits;
+    return Option::Some(65536 + 1 + c + c / 65535);
+}
+
+fn place(Vec<int> all, int x) -> Option<int> {
+    for i in 0..all.len() {
+        if all[i] == x {
+            return Option::Some(i);
+        }
+    }
+    return Option::None;
+}
+
+/// The tag of an argument behind those a function names.
+fn passed(Ty t) -> Option<int> {
+    return match t {
+        Ty::Int => Option::Some(INT),
+        // C makes a `double` of a `float` there.
+        Ty::Float => Option::Some(FLOAT),
+        Ty::Float32 => Option::Some(FLOAT),
+        Ty::String => Option::Some(STRING),
+        Ty::Bool => Option::Some(BOOL),
+        Ty::Byte => Option::Some(UINT8),
+        default => if points_at(t).is_some() {
+            Option::Some(PTR)
+        } else {
+            Option::None
+        },
+    };
+}
+
+/// Whether C may change what an argument of this tag holds.
+fn changes(int word) -> bool {
+    let tag = tag_of(word);
+    return tag == BYTES ||
+           tag == FLOATS32 ||
+           tag == STRUCTS ||
+           tag == INTS && aux_of(word) & ONLY_READ == 0;
+}
+
+/// The layouts that `words` name, for a call.
+fn structs_of(Vec<int> words, Vec<Shaped> all) -> Vec<CStruct> {
+    let out: Vec<CStruct> = [];
+    for word in words {
+        let tag = tag_of(word);
+        if tag != STRUCT && tag != STRUCTS {
+            continue;
+        }
+        let id = aux_of(word);
+        let there = false;
+        for x in out {
+            there = there || x.id == id;
+        }
+        if !there {
+            let fields: Vec<CField> = [];
+            for f in flat(id, 0, all) {
+                fields.push(new CField(f[0], f[1]));
+            }
+            out.push(new CStruct(id, all[id].size, all[id].align, fields));
+        }
+    }
+    return out;
+}
+
+/// The numbers in a struct and where they are, those of the structs in it too.
+fn flat(int id, int from, Vec<Shaped> all) -> Vec<(int, int)> {
+    let out: Vec<(int, int)> = [];
+    let x = all[id];
+    for i in 0..x.tags.len() {
+        let tag = tag_of(x.tags[i]);
+        let aux = aux_of(x.tags[i]);
+        let at = from + x.offsets[i];
+        if tag == STRUCT {
+            for f in flat(aux, at, all) {
+                out.push(f);
+            }
+        } else if tag == ARRAY {
+            let one = width(aux & 31).unwrap_or(1);
+            for k in 0..aux >> 5 {
+                out.push((at + k * one, aux & 31));
+            }
+        } else {
+            out.push((at, tag));
+        }
+    }
+    return out;
+}
+
+/// The number of the function that `native` stands for.
+fn extern_number(string native) -> int {
+    let out = 0;
+    for i in EXTERN.len()..native.len() {
+        let c = native[i] as int;
+        if c == 32 {
+            break;
+        }
+        out = out * 10 + c - 48;
+    }
+    return out;
+}
+
+/// Bit `i` for each parameter `i` of it that C may write to.
+fn extern_writes(string native) -> int {
+    let out = 0;
+    let first = -1;
+    for i in EXTERN.len()..native.len() {
+        if first >= 0 && native[i] as int == 49 && i - first < 62 {
+            out |= 1 << i - first;
+        }
+        if native[i] as int == 32 {
+            first = i + 1;
+        }
+    }
+    return out;
+}

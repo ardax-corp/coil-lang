@@ -14,16 +14,25 @@ class Misuse {
 /// Whether nothing else has to know of `attrs`.
 fn only_hints(Vec<Attribute> attrs) -> bool {
     for a in attrs {
-        if !is_hint(a) && !is_stated(a) && a.name.text != "doc" && a.name.text != "allow" {
+        let name = a.name.text;
+        if !is_hint(a) && !is_stated(a) && name != "doc" && name != "allow" {
             return false;
         }
     }
     return true;
 }
 
-/// Whether it states what a function does with the objects it is given.
+/// Whether it states what a function does with the objects it is given, or how the
+/// runtime is to treat it.
 fn is_stated(Attribute a) -> bool {
-    return a.name.text == "no_alloc" || a.name.text == "fresh" || a.name.text == "noescape";
+    let name = a.name.text;
+    return is_hint(a) ||
+           name == "no_alloc" ||
+           name == "fresh" ||
+           name == "noescape" ||
+           name == "realtime" ||
+           name == "memory" ||
+           name == "allocator";
 }
 
 fn is_hint(Attribute a) -> bool {
@@ -37,9 +46,18 @@ fn misuses(Vec<Attribute> attrs, string what, bool is_main) -> Vec<Misuse> {
     let never: Option<string> = Option::None;
     let cold: Option<string> = Option::None;
     let wants: Option<string> = Option::None;
+    let chosen = 0;
     for a in attrs {
         let name = a.name.text;
         let arg = argument(a);
+        if what == "" && (name == "memory" || name == "allocator") {
+            chosen += 1;
+            if chosen == 2 {
+                out.push(
+                    new Misuse("E0416", "choose the program allocator only once", Option::None),
+                );
+            }
+        }
         if name == "doc" && arg != "hidden" {
             out.push(plain("`#[doc]` takes one argument, `hidden`: `#[doc(hidden)]`"));
         }
@@ -122,6 +140,9 @@ fn misplaced(Attribute a, string what, bool is_main) -> Vec<Misuse> {
     }
     if name == "memory" && !one {
         return [plain("`#[memory(Strategy)]` names one memory strategy")];
+    }
+    if name == "ffi" && what == "" {
+        return [plain("`#[ffi]` is not supported; use `extern \"lib\" { fn …; }`")];
     }
     if name == "realtime" || name == "no_alloc" {
         if what != "" {

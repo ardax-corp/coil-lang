@@ -174,6 +174,9 @@ enum Kind {
     /// many as it has elements. After `mono` each argument is at its place.
     Named(string, int),
     Spread(int),
+    /// An operator of matrices or a function of vectors: how it is written, and
+    /// the operands. `mono` writes its cells out.
+    Linear(string, Vec<int>),
 }
 
 /// The expressions right in `k`.
@@ -205,6 +208,9 @@ fn below(Kind k) -> Vec<int> {
             out = args;
         },
         Kind::Over(_, _, args) => {
+            out = args;
+        },
+        Kind::Linear(_, args) => {
             out = args;
         },
         Kind::Len(a) => {
@@ -584,6 +590,24 @@ fn is_place(Vec<Node> exprs, int at) -> bool {
 /// Whether local `l` is another name for an object that has one.
 fn is_lent(Body body, int l) -> bool {
     return body.locals[l].kind == LocalKind::Borrow && can_change(body.locals[l].ty, body.classes);
+}
+
+/// Whether a function value of the body has local `l`.
+fn is_captured(Body body, int l) -> bool {
+    for x in body.exprs {
+        if let Kind::Lambda(_, _, held) = x.kind {
+            for h in held {
+                let of = match body.exprs[h].kind {
+                    Kind::Lend(place) => place,
+                    default => h,
+                };
+                if is_local(body.exprs[of].kind, l) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 /// The places that the function value made at `at` borrows.

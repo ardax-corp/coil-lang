@@ -49,8 +49,8 @@ result compile that source again, and checks that both are the same file.
 What is missing:
 
 - Locals of more than one word for a debugger.
-- `extern "lib" { }` blocks, `ptr` and `extern struct`s: the compiler refuses them, so an
-  archive names no C libraries, and an `extern fn` cannot take or give one.
+- An `extern fn` cannot take or give an `extern struct` (`link::exports`); in the program
+  itself they are taken, and the archive names the C functions and the structs.
 - A strategy class whose functions use its static fields: the compiler refuses such a class.
 - Under `NoFree`, the Rust compiler finds more objects that it can let go early. Those
   have their `drop` at the end here.

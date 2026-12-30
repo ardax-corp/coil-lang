@@ -3,6 +3,8 @@
 // A function borrows its arguments and hands over its result with a count of
 // its own, so the counts of a body stay right where it is copied to.
 use collections::map::HashMap;
+use mir::func::COLD;
+use mir::func::NEVER;
 use mir::func::Block;
 use mir::func::Func;
 use mir::func::InlineScope;
@@ -138,6 +140,9 @@ impl Callees {
 
 /// Whether a copy of `f` does what a call of it does.
 fn copies(Func f, int label) -> bool {
+    if f.hints & (NEVER | COLD) != 0 {
+        return false;
+    }
     // A call of a class's `drop` also notes that it ran.
     if f.name.ends_with("::drop") && f.params.len() == 1 {
         return false;
