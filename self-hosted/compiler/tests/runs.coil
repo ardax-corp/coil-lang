@@ -2446,3 +2446,25 @@ fn f(int n) -> string {
 }";
     assert!(text(source, "f", [7]) == "[3, 7, 99, 154, 10, 3, 66, 3]");
 }
+
+test("errors that are converted, and functions that say nothing of theirs") {
+    let source = "
+enum E { A, B(int) }
+enum T { Told(string) }
+impl Into<T> for E { fn into(E e) -> T { return T::Told(match e { E::A => \"a\", E::B(n) => \"b\" + n.show() }); } }
+fn a(int n) -> Result<int, E> { if n > 3 { raise E::B(n); } return n; }
+fn b(int n) -> Result<int, T> { return a(n)? + 1; }
+fn c(int n) { return a(n)? * 10; }
+fn d(int n) { if n > 0 { raise \"up\"; } raise \"down\"; }
+fn e(Option<int> n) { let x = n?; return Option::Some(x + 1); }
+fn f(int n) -> string {
+    let one = match b(n) { Result::Ok(v) => v.show(), Result::Err(T::Told(t)) => t };
+    let two = match c(n) { Result::Ok(v) => v.show(), Result::Err(e) => \"E\" };
+    let three = match d(n) { Result::Ok(_) => \"\", Result::Err(e) => e };
+    let four = match e(Option::Some(n)) { Option::Some(x) => x.show(), Option::None => \"none\" };
+    return one + \" \" + two + \" \" + three + \" \" + four;
+}";
+    assert!(text(source, "f", [2]) == "3 20 up 3");
+    assert!(text(source, "f", [5]) == "b5 E up 6");
+    assert!(text(source, "f", [0]) == "1 0 down 1");
+}

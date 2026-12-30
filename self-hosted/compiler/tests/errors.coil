@@ -764,3 +764,22 @@ test("what is stated of objects") {
         "E0139 `#[noescape(b)]` names no parameter of `f`",
     );
 }
+
+test("passing on errors") {
+    let g = "fn g() -> Result<int, int> { return Result::Ok(1); } ";
+    assert!(
+        errors("fn f(int n) { if n > 0 { raise \"s\"; } raise 1; }") ==
+        "E0102 Type mismatch: expected `string`, found `int`",
+    );
+    assert!(
+        errors(g + "fn f() { let v = g()?; raise \"s\"; }") ==
+        "E0102 Type mismatch: expected `int`, found `string`",
+    );
+    assert!(
+        errors(g + "fn f() -> Option<int> { return Option::Some(g()?); }") ==
+        "E0117 function returns Option; cannot use Result `raise`/`?`",
+    );
+    assert!(
+        errors("fn f() -> int { return 3?; }") == "E0114 `?` requires Option or Result, found `int`",
+    );
+}

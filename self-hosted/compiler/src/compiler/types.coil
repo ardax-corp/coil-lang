@@ -951,6 +951,15 @@ impl Types {
         return Ty::Var(self.bound.len() - 1);
     }
 
+    /// No value has a type that nothing tells, so any will do.
+    pub fn settle() {
+        for v in 0..self.bound.len() {
+            if self.bound[v].is_none() {
+                self.bound[v] = Option::Some(Ty::Int);
+            }
+        }
+    }
+
     /// `t` with the variables that are bound replaced.
     pub fn resolve(Ty t) -> Ty {
         return match t {
