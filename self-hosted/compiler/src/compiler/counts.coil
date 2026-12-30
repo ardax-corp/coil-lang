@@ -18,7 +18,6 @@
 // such a function owns while something in it may panic is also in a home, a word
 // of its frame, and its cleanup body lets go of what the homes hold.
 use collections::map::HashMap;
-use collections::sort;
 use compiler::builtin::native_keeps;
 use compiler::ssa::Ssa;
 use compiler::ssa::is_phi;
@@ -41,7 +40,9 @@ use mir::inst::Op;
 use mir::inst::PhiArg;
 use mir::inst::Term;
 use mir::inst::Ty;
+use mir::inst::add_reads;
 use mir::inst::defines;
+use mir::inst::has_more;
 use mir::inst::is_heap_word;
 use mir::inst::reads;
 
@@ -90,6 +91,8 @@ fn count(
         HashMap::new(),
         HashMap::new(),
         HashMap::new(),
+        Vec::new(),
+        Vec::new(),
         Vec::new(),
         Vec::new(),
         Vec::new(),
@@ -185,8 +188,11 @@ class Counter {
     pub roots: Vec<int>,
     /// The number of each root this function owns, or -1.
     pub owned: Vec<int>,
+    /// The numbers of those from 0 on by value, -1 for others, and the other way round.
+    pub number: Vec<int>,
+    pub numbered: Vec<int>,
     /// The owned roots alive at the start of each block.
-    pub alive: Vec<HashMap<int, bool>>,
+    pub alive: Vec<Live>,
     pub guards: HashMap<int, int>,
     /// What tests a tag, by the block and value it stands behind.
     pub tests: HashMap<int, Vec<Inst>>,
@@ -212,6 +218,42 @@ class Counter {
     /// that is not to keep it longer.
     pub keeps: bool,
     pub owns: bool,
+}
+
+/// Owned roots by their numbers, a bit for each.
+class Live {
+    pub bits: Vec<int>,
+}
+
+impl Live {
+    pub fn insert(int n) {
+        self.bits[n >> 5] |= 1 << (n & 31);
+    }
+
+    pub fn remove(int n) {
+        if n >= 0 {
+            self.bits[n >> 5] &= ~(1 << (n & 31));
+        }
+    }
+
+    pub fn contains(int n) -> bool {
+        return n >= 0 && (self.bits[n >> 5] >> (n & 31)) & 1 == 1;
+    }
+
+    pub fn add(Live other) {
+        for i in 0..self.bits.len() {
+            self.bits[i] |= other.bits[i];
+        }
+    }
+
+    pub fn is(Live other) -> bool {
+        for i in 0..self.bits.len() {
+            if self.bits[i] != other.bits[i] {
+                return false;
+            }
+        }
+        return true;
+    }
 }
 
 impl Counter {
@@ -1014,6 +1056,43 @@ impl Counter {
         }
     }
 
+    /// Numbers those it owns.
+    fn count_owned() {
+        for v in 0..self.owned.len() {
+            if self.owned[v] == v {
+                self.number.push(self.numbered.len());
+                self.numbered.push(v);
+            } else {
+                self.number.push(-1);
+            }
+        }
+    }
+
+    fn nothing() -> Live {
+        let bits: Vec<int> = [];
+        for i in 0..(self.numbered.len() + 31) / 32 {
+            bits.push(0);
+        }
+        return new Live(bits);
+    }
+
+    /// The roots in `live`, in the order of their values.
+    fn roots_in(Live live) -> Vec<int> {
+        let out: Vec<int> = [];
+        for i in 0..live.bits.len() {
+            let left = live.bits[i];
+            let n = i * 32;
+            while left != 0 {
+                if left & 1 == 1 {
+                    out.push(self.numbered[n]);
+                }
+                left >>= 1;
+                n += 1;
+            }
+        }
+        return out;
+    }
+
     /// The root of `v` when this function owns it, else -1.
     fn owner(int v) -> int {
         let r = self.root(v);
@@ -1027,17 +1106,22 @@ impl Counter {
     // --------------------------------------------------------------- liveness
 
     pub fn liveness() {
-        for b in self.blocks {
-            self.alive.push(HashMap::new());
-        }
-        let preds = self.preds();
+        self.count_owned();
+        let none = self.nothing();
+        // Whether each block waits for a look.
+        let waits: Vec<bool> = [];
         let work: Vec<int> = [];
         for b in self.blocks {
+            self.alive.push(none);
             work.push(b.id);
+            waits.push(true);
         }
+        let preds = self.preds();
+        let read: Vec<int> = [];
         while work.len() > 0 {
             let b = work[work.len() - 1];
             work.pop();
+            waits[b] = false;
             let live = self.at_end(b);
             if let Option::Some(t) = self.blocks[b].term {
                 for v in t.uses() {
@@ -1046,30 +1130,43 @@ impl Counter {
             }
             let i = self.blocks[b].insts.len() - 1;
             while i >= 0 {
-                let x = self.blocks[b].insts[i];
-                for v in defines(x) {
-                    live.remove(v);
-                }
-                if !is_phi(x.op) {
-                    for v in reads(x.op) {
-                        self.use(live, v);
-                    }
-                }
+                self.pass(live, self.blocks[b].insts[i], read);
                 i -= 1;
             }
-            if live.len() > self.alive[b].len() {
+            if !live.is(self.alive[b]) {
                 self.alive[b] = live;
                 for p in preds[b] {
-                    work.push(p);
+                    if !waits[p] {
+                        waits[p] = true;
+                        work.push(p);
+                    }
                 }
             }
         }
     }
 
-    fn use(HashMap<int, bool> live, int v) {
+    /// What is alive before `x`, from what is after it. `read` is room for a list.
+    fn pass(Live live, Inst x, Vec<int> read) {
+        if has_more(x.op) {
+            for v in defines(x) {
+                live.remove(self.number[v]);
+            }
+        } else {
+            live.remove(self.number[x.dest]);
+        }
+        if !is_phi(x.op) {
+            read.clear();
+            add_reads(x.op, read);
+            for v in read {
+                self.use(live, v);
+            }
+        }
+    }
+
+    fn use(Live live, int v) {
         let r = self.owner(v);
         if r >= 0 {
-            live.insert(r, true);
+            live.insert(self.number[r]);
         }
     }
 
@@ -1090,18 +1187,16 @@ impl Counter {
 
     /// What is alive when `b` ends: what a block after it uses, what its phis
     /// take, and the enum whose case is tested.
-    fn at_end(int b) -> HashMap<int, bool> {
-        let live: HashMap<int, bool> = HashMap::new();
+    fn at_end(int b) -> Live {
+        let live = self.nothing();
         if let Option::Some(t) = self.blocks[b].term {
             for to in t.successors() {
-                for r in self.alive[to].keys() {
-                    live.insert(r, true);
-                }
+                live.add(self.alive[to]);
                 for r in self.taken(b, to) {
                     self.use(live, r);
                 }
             }
-            if t.successors().len() > 1 {
+            if t.other() >= 0 {
                 self.use(live, t.uses()[0]);
             }
         }
@@ -1132,7 +1227,8 @@ impl Counter {
 
     /// Gives a home to each owned root that is alive where something may panic.
     pub fn find_homes() {
-        let found: HashMap<int, bool> = HashMap::new();
+        let found = self.nothing();
+        let read: Vec<int> = [];
         for b in self.blocks {
             let live = self.at_end(b.id);
             if let Option::Some(t) = b.term {
@@ -1147,21 +1243,13 @@ impl Counter {
                 if is_phi(x.op) {
                     break;
                 }
-                for v in defines(x) {
-                    live.remove(v);
-                }
-                for v in reads(x.op) {
-                    self.use(live, v);
-                }
+                self.pass(live, x, read);
                 if may_panic(x.op) {
-                    for r in live.keys() {
-                        found.insert(r, true);
-                    }
+                    found.add(live);
                 }
             }
         }
-        let homes = sort(found.keys());
-        for r in homes {
+        for r in self.roots_in(found) {
             // Those of the `defer`s come first.
             self.homes.insert(r, self.ssa.func.homes.len() + self.homes.len());
         }
@@ -1234,7 +1322,7 @@ impl Counter {
                 }
             }
         }
-        let ends: Vec<HashMap<int, bool>> = [];
+        let ends: Vec<Live> = [];
         for b in self.blocks {
             ends.push(self.at_end(b.id));
         }
@@ -1282,21 +1370,19 @@ impl Counter {
 
     /// The counts on the way from `from` to `to`: a phi takes a value that
     /// dies there, and one more count of any other.
-    fn edge(HashMap<int, bool> live, int from, int to) -> Vec<Inst> {
+    fn edge(Live live, int from, int to) -> Vec<Inst> {
         let out: Vec<Inst> = [];
-        let gone: HashMap<int, bool> = HashMap::new();
-        for r in live.keys() {
-            if !self.alive[to].contains(r) {
-                gone.insert(r, true);
-            }
+        let gone = self.nothing();
+        for i in 0..gone.bits.len() {
+            gone.bits[i] = live.bits[i] & ~self.alive[to].bits[i];
         }
         for v in self.taken(from, to) {
             let r = self.root(v);
             if r < 0 {
                 continue;
             }
-            if gone.contains(r) {
-                gone.remove(r);
+            if gone.contains(self.number[r]) {
+                gone.remove(self.number[r]);
                 add(out, self.leave(r));
             } else {
                 let more = self.again(v);
@@ -1306,8 +1392,7 @@ impl Counter {
                 }
             }
         }
-        let rest = sort(gone.keys());
-        for r in rest {
+        for r in self.roots_in(gone) {
             out.push(self.dec(r));
         }
         return out;
@@ -1368,7 +1453,7 @@ impl Counter {
         let list: Vec<Inst> = [];
         for v in self.ssa.func.params {
             if self.owned[v] >= 0 {
-                if self.alive[0].contains(v) {
+                if self.alive[0].contains(self.number[v]) {
                     add(list, self.settle(v));
                 } else {
                     list.push(self.dec(v));
@@ -1378,7 +1463,7 @@ impl Counter {
         self.blocks[0].insts = joined(list, self.blocks[0].insts);
     }
 
-    fn block(int b, HashMap<int, bool> live) {
+    fn block(int b, Live live) {
         // From the end; `out` is the other way round.
         let out: Vec<Inst> = [];
         if let Option::Some(t) = self.blocks[b].term {
@@ -1390,9 +1475,9 @@ impl Counter {
                     if r < 0 {
                         continue;
                     }
-                    let mine = self.owned[r] >= 0 && !live.contains(r);
+                    let mine = self.owned[r] >= 0 && !live.contains(self.number[r]);
                     if mine {
-                        live.insert(r, true);
+                        live.insert(self.number[r]);
                     }
                     if mine && !self.gives {
                         out.push(self.dec(r));
@@ -1448,7 +1533,7 @@ impl Counter {
                     let late_of = NOT_KNOWN;
                     let word = v;
                     if r >= 0 {
-                        if self.owned[r] < 0 || live.contains(r) || met.contains(r) {
+                        if self.owned[r] < 0 || live.contains(self.number[r]) || met.contains(r) {
                             let late = takes && !yields && may_panic(x.op);
                             if late {
                                 // Counted once it is in its place, which a panic
@@ -1463,7 +1548,7 @@ impl Counter {
                             first = joined(turned(more.insts), first);
                             word = more.value;
                         } else if takes {
-                            live.insert(r, true);
+                            live.insert(self.number[r]);
                             if yields {
                                 // The one who resumed has it from here on.
                                 first = joined(turned(self.leave(r)), first);
@@ -1494,7 +1579,7 @@ impl Counter {
                     if field.is_none() {
                         // The runtime copies an object that has another owner.
                         let r = self.root(src);
-                        if r >= 0 && (self.owned[r] < 0 || live.contains(r)) {
+                        if r >= 0 && (self.owned[r] < 0 || live.contains(self.number[r])) {
                             let more = self.again(src);
                             first = turned(more.insts);
                             out.push(
@@ -1532,17 +1617,17 @@ impl Counter {
             }
             for v in used {
                 let r = self.owner(v);
-                if r >= 0 && !live.contains(r) {
+                if r >= 0 && !live.contains(self.number[r]) {
                     out.push(self.dec(r));
-                    live.insert(r, true);
+                    live.insert(self.number[r]);
                 }
             }
             for v in defines(x) {
                 if self.owned[v] >= 0 {
-                    if !live.contains(v) {
+                    if !live.contains(self.number[v]) {
                         out.push(self.dec(v));
                     }
-                    live.remove(v);
+                    live.remove(self.number[v]);
                     add(out, turned(self.settle(v)));
                     if self.borrowed.contains(v) {
                         out.push(self.inc(v));
@@ -1749,6 +1834,9 @@ impl Counter {
 
     /// Puts the tests of tags right behind the words they are for.
     fn put_tests() {
+        if self.tests.len() == 0 {
+            return;
+        }
         let b = 0;
         while b < self.blocks.len() {
             let out: Vec<Inst> = [];

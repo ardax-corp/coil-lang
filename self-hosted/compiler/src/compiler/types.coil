@@ -366,6 +366,23 @@ fn same_head(Ty a, Ty b) -> bool {
     };
 }
 
+/// Whether `parts` may give some.
+fn has_parts(Ty t) -> bool {
+    return match t {
+        Ty::Int => false,
+        Ty::Bool => false,
+        Ty::Byte => false,
+        Ty::Float => false,
+        Ty::String => false,
+        Ty::Unit => false,
+        Ty::Never => false,
+        Ty::Unknown => false,
+        Ty::Var(_) => false,
+        Ty::Param(_, _) => false,
+        default => true,
+    };
+}
+
 /// The types `t` is made of; none for one that has no parts.
 fn parts(Ty t) -> Vec<Ty> {
     return match t {
@@ -518,6 +535,9 @@ fn has_readonly(Ty t) -> bool {
     if is_readonly(t) {
         return true;
     }
+    if !has_parts(t) {
+        return false;
+    }
     for x in parts(t) {
         if has_readonly(x) {
             return true;
@@ -543,6 +563,9 @@ fn unsealed(Ty t) -> Ty {
 fn is_checked_only(Ty t) -> bool {
     if is_readonly(t) || is_matrix(t) {
         return true;
+    }
+    if !has_parts(t) {
+        return false;
     }
     for x in parts(t) {
         if is_checked_only(x) {
@@ -592,6 +615,9 @@ fn is_open(Ty t) -> bool {
     }
     if let Ty::Var(_) = t {
         return true;
+    }
+    if !has_parts(t) {
+        return false;
     }
     for x in parts(t) {
         if is_open(x) {
@@ -1729,6 +1755,9 @@ impl Types {
             Ty::Option(e) => Ty::Option(self.whole(e)),
             Ty::Vec(e) => Ty::Vec(self.whole(e)),
             default => {
+                if !has_parts(t) {
+                    return t;
+                }
                 let of = parts(t);
                 if of.len() == 0 {
                     return t;

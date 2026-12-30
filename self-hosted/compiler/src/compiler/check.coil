@@ -118,6 +118,7 @@ use syntax::ast::Contract;
 use syntax::ast::Kind;
 use syntax::ast::Defer;
 use syntax::ast::ContractKind;
+use compiler::constant::Constants;
 use compiler::constant::eval;
 use compiler::constant::peel;
 use compiler::derive::can_derive;
@@ -17057,7 +17058,7 @@ impl Checker {
     /// Warns of what never runs in the function that was checked.
     pub fn flows(int f) {
         if let Option::Some(body) = self.functions[f].decl.body {
-            for d in never_run(body, self.known, self.local_of) {
+            for d in never_run(body, new Constants(self.known, self.local_of)) {
                 self.warned.push((f, d));
             }
         }

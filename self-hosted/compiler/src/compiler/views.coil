@@ -23,6 +23,7 @@ use compiler::types::is_borrow;
 use compiler::types::is_view;
 use compiler::types::ty_text;
 use compiler::writes::Effect;
+use compiler::writes::Known;
 use compiler::writes::has;
 use compiler::writes::root;
 use syntax::diagnostic::Diagnostic;
@@ -58,7 +59,7 @@ class Lending {
 
 class Finder {
     pub body: Body,
-    pub known: Vec<Effect>,
+    pub known: Known,
     pub out: Vec<Diagnostic>,
     pub borrows: Vec<Borrow>,
     /// The first node of what each node is made of. Its own comes last.
@@ -72,7 +73,7 @@ fn view_mistakes(Body body, Vec<Effect> known) -> Vec<Diagnostic> {
     if !has_borrows(body) {
         return Vec::new();
     }
-    let f = finder(body, known);
+    let f = finder(body, new Known(known));
     f.escapes();
     f.second_names();
     return f.out;
@@ -86,7 +87,7 @@ fn lending(Body body, Vec<Effect> known) -> Lending {
     if !has_borrows(body) {
         return all;
     }
-    let f = finder(body, known);
+    let f = finder(body, new Known(known));
     if f.borrows.len() == 0 {
         return all;
     }
@@ -124,7 +125,7 @@ fn has_borrows(Body body) -> bool {
     return false;
 }
 
-fn finder(Body body, Vec<Effect> known) -> Finder {
+fn finder(Body body, Known known) -> Finder {
     let first: Vec<int> = [];
     for n in body.exprs {
         let least = first.len();
@@ -244,7 +245,7 @@ impl Finder {
                     let i = 0;
                     let gives = self.view(at).is_some();
                     for a in args {
-                        if has(self.known[g].keeps, i) && !(i == 0 && gives) {
+                        if has(self.known.all[g].keeps, i) && !(i == 0 && gives) {
                             if let Option::Some(name) = self.view(a) {
                                 self.error(
                                     "E0151",
@@ -617,9 +618,9 @@ impl Finder {
                         }
                         for j in 0..args.len() {
                             if args[j] == v {
-                                if has(self.known[g].keeps, j) {
+                                if has(self.known.all[g].keeps, j) {
                                     why = "is passed to a call that may keep it";
-                                } else if has(self.known[g].gives, j) {
+                                } else if has(self.known.all[g].gives, j) {
                                     work.push(i);
                                 }
                             }
@@ -825,7 +826,7 @@ impl Finder {
             Kind::Call(g, _, args) => {
                 let i = 0;
                 for a in args {
-                    if has(self.known[g].writes, i) {
+                    if has(self.known.all[g].writes, i) {
                         out.push(a);
                     }
                     i += 1;
@@ -913,7 +914,7 @@ impl Finder {
                 Kind::Call(g, _, args) => {
                     let i = 0;
                     for a in args {
-                        if has(self.known[g].keeps, i) {
+                        if has(self.known.all[g].keeps, i) {
                             all.push(a);
                         }
                         i += 1;

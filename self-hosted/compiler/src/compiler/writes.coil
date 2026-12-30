@@ -41,6 +41,12 @@ use syntax::diagnostic::Diagnostic;
 use text::{Joined, Text};
 use collections::map::HashMap;
 
+/// What each function of a program does, in one object: a copy of an object copies its
+/// fields only, and this is as long as the program.
+class Known {
+    pub all: Vec<Effect>,
+}
+
 /// Bit `i` of each is for parameter `i`.
 class Effect {
     /// It writes to the object in place.

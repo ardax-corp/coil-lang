@@ -1,6 +1,7 @@
 // Warnings that the tree of a function tells: what never runs, and what a
 // contract decides already.
 use collections::map::HashMap;
+use compiler::constant::Constants;
 use compiler::constant::eval;
 use compiler::constant::peel;
 use compiler::types::Known;
@@ -39,10 +40,9 @@ fn warning(string code, string message, int start, int end, string help) -> Diag
     return d;
 }
 
-/// What never runs in the body `b`. `known` has the values of constants by local,
-/// `local_of` the locals names stand for.
-fn never_run(Block b, HashMap<int, Known> known, Vec<int> local_of) -> Vec<Diagnostic> {
-    let f = new Flow(known, local_of, Vec::new(), Vec::new());
+/// What never runs in the body `b`.
+fn never_run(Block b, Constants known) -> Vec<Diagnostic> {
+    let f = new Flow(known, Vec::new(), Vec::new());
     f.block(b);
     return f.found;
 }
@@ -108,8 +108,7 @@ fn shallow(string name, string ty, int start, int end) -> Diagnostic {
 }
 
 class Flow {
-    pub known: HashMap<int, Known>,
-    pub local_of: Vec<int>,
+    pub known: Constants,
     /// The places of the `defer`s that nothing runs yet.
     pub waits: Vec<(int, int)>,
     pub found: Vec<Diagnostic>,
@@ -174,7 +173,7 @@ impl Flow {
     fn endless(Stmt s) -> bool {
         return match s.kind {
             StmtKind::While(w) => match w.cond {
-                Condition::Test(e) => eval(e, self.known, self.local_of) ==
+                Condition::Test(e) => eval(e, self.known.known, self.known.local_of) ==
                                       Option::Some(Known::Bool(true)) &&
                                       !stops(w.body),
                 Condition::Let(_, _) => false,

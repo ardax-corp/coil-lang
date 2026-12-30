@@ -117,7 +117,6 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
         body.by_value = true;
     }
     let l = started(body, own, known, file);
-    let lent = lending(body, known.effects);
     l.ssa.named = body.locals.len();
     let i = 0;
     if body.by_value {
@@ -153,7 +152,7 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
         i += 1;
     }
     for c in body.params..body.params + body.captures {
-        if lent.pins.contains(-1 - c) {
+        if l.pins.contains(-1 - c) {
             l.ssa.emit(Ty::Bool, Op::CowPin { src: l.ssa.read(c, Ty::HeapRef) });
         }
     }

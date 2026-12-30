@@ -18,6 +18,15 @@ fn peel(Expr e) -> Expr {
     };
 }
 
+/// The constants of a program in one object: a copy of an object copies its fields
+/// only, and these are long.
+class Constants {
+    /// Their values by local.
+    pub known: HashMap<int, Known>,
+    /// The locals that names stand for.
+    pub local_of: Vec<int>,
+}
+
 /// `v` where it is a number or a bool.
 fn scalar_of(Option<Known> v) -> Option<Known> {
     return match v {
