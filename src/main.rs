@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::exit;
 
 use coil_cli::{
-    LoadErr, dispatch_helper, dispatch_helper_as, load_archive_bytes, try_load_archive,
+    LoadErr, dispatch_helper, dispatch_helper_as, dispatch_spool_tool, load_archive_bytes, try_load_archive,
 };
 use coil_args::RunEngine;
 use coil_host::{bind_cli_roots, engine};
@@ -684,6 +684,10 @@ fn main() {
         }
         exit(target::cmd_targets(*json, *build_id));
     }
+    if matches!(cli.command, Command::BuiltinDocs) {
+        println!("{}", compiler::builtin_docs::to_json());
+        exit(0);
+    }
     if let Command::Completions { shell, spec } = &cli.command {
         exit(completions::cmd_completions(*shell, spec.as_deref()));
     }
@@ -712,15 +716,15 @@ fn main() {
         #[cfg(target_family = "wasm")]
         Command::Test => run_test_in_process(),
         Command::Mutate => dispatch_helper_as("mutate", "test", &["mutate"]),
-        Command::Verify => dispatch_helper("verify"),
+        Command::Verify => dispatch_spool_tool("verify"),
         #[cfg(not(target_family = "wasm"))]
         Command::Dissect { .. } => dispatch_helper("dissect"),
         #[cfg(target_family = "wasm")]
         Command::Dissect { .. } => run_dissect_in_process(),
         Command::Debug { .. } => dispatch_helper("debug"),
-        Command::Fmt => dispatch_helper("fmt"),
-        Command::Lsp => dispatch_helper("lsp"),
-        Command::Doc => dispatch_helper("doc"),
+        Command::Fmt => dispatch_spool_tool("fmt"),
+        Command::Lsp => dispatch_spool_tool("lsp"),
+        Command::Doc => dispatch_spool_tool("doc"),
         Command::Wire => coil_cli::dispatch_wire(),
         command => {
             let format = config.format;
@@ -851,6 +855,7 @@ fn main() {
                 | Command::Wire
                 | Command::Version
                 | Command::Targets { .. }
+                | Command::BuiltinDocs
                 | Command::Completions { .. } => {
                     unreachable!()
                 }

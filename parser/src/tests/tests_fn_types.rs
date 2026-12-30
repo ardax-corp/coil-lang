@@ -63,9 +63,9 @@
     #[test]
     fn fn_types_format_round_trip() {
         let src = "type F = fn(int, string) -> int;\n\nfn apply(fn(int x) -> int f, (int -> int) -> int g) -> int {\n    return f(1);\n}\n";
-        let out = crate::fmt::format_source(src).expect("format");
+        let out = reprint(src);
         assert_eq!(out, src);
-        assert_eq!(crate::fmt::format_source(&out).expect("reformat"), out);
+        assert_eq!(reprint(&out), out);
     }
 
     fn fn_sig_texts(expr: &Expression<'_>, out: &mut Vec<String>) {
@@ -93,9 +93,9 @@
     #[test]
     fn nullary_fn_types_format_round_trip() {
         let src = "type T = fn() -> int;\n\nfn at(fn() -> int f, fn(fn() -> int g) -> int run) -> fn() -> int {\n    return f;\n}\n";
-        let out = crate::fmt::format_source(src).expect("format");
+        let out = reprint(src);
         assert_eq!(out, src);
-        assert_eq!(crate::fmt::format_source(&out).expect("reformat"), out);
+        assert_eq!(reprint(&out), out);
     }
 
     #[test]

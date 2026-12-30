@@ -233,6 +233,31 @@ an operator operand.
 - A generic trait call whose result the caller then writes copies once
   per call (the result is shared because the dictionary call is opaque).
 
+## Bindings
+
+A binding (`let r = …`, an assignment, a pattern) is a second name for each
+place its value may come from, through block tails, `if`, `match` and `??`
+(`view::value_places`). `Plan::new` shares such a place unless
+
+- it is moved: the last read of a local that owns its object, or of a `match`
+  binding that takes the payload out of a value nothing reads again
+  (`payload_moved`), or
+- the binding only reads: nothing writes through it, and while it holds the
+  value nothing writes the place, whichever name the write goes by
+  (`names_of`: `b.a` for `let a = b.a; let r = a;`).
+
+A variable that a loop assigns but does not declare may hold its value into
+the next round, so there the whole loop counts (`Facts::name_span`).
+
+A call's result handed on as an argument that is written (`grow(v,
+first(b))`) is shared before the unique, so the write goes to a copy. Only a
+call with no summary (an `extern`) gets the object itself: `c_fill(buf.bytes(),
+n)` fills `buf`.
+
+Tests: `tests/memory/cow_branch_names.coil`,
+`tests/memory/cow_loop_round_names.coil`,
+`tests/memory/cow_inner_result_argument.coil`.
+
 ## `use (mut x)` captures
 
 A `use (mut x)` capture of a copy-on-write value is a borrow of `x`'s

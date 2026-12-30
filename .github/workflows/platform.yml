@@ -28,8 +28,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CI: "true"
-  # Default-members: coil, coil-embed, coil-debug, coil-dissect, coil-doc, coil-fmt, coil-lsp, coil-test
-  COIL_RELEASE_BINS: "coil coil-debug coil-dissect coil-doc coil-fmt coil-lsp coil-test coil-embed"
+  # Default-members: coil, coil-embed, coil-debug, coil-dissect, coil-test
+  COIL_RELEASE_BINS: "coil coil-debug coil-dissect coil-test coil-embed"
 
 jobs:
   build:
@@ -164,7 +164,7 @@ jobs:
           cargo build --release -p coil
           cargo build --release -p coil-embed
           cargo build --release -p coil-load
-          cargo build --release -p coil-debug -p coil-dissect -p coil-doc -p coil-fmt -p coil-lsp -p coil-test
+          cargo build --release -p coil-debug -p coil-dissect -p coil-test
 
       - name: Build release binaries (musl / Alpine)
         if: env.LIBC == 'musl'
@@ -194,7 +194,7 @@ jobs:
               cargo build --release -p coil
               cargo build --release -p coil-embed
               cargo build --release -p coil-load
-              cargo build --release -p coil-debug -p coil-dissect -p coil-doc -p coil-fmt -p coil-lsp -p coil-test
+              cargo build --release -p coil-debug -p coil-dissect -p coil-test
               # The link kit, and its check: hello world linked with the
               # kit and lld alone (Rust`s self-contained musl set is here).
               r=target-musl/release
@@ -234,7 +234,7 @@ jobs:
           cargo build --release -p coil
           cargo build --release -p coil-embed
           cargo build --release -p coil-load
-          cargo build --release -p coil-debug -p coil-dissect -p coil-doc -p coil-fmt -p coil-lsp -p coil-test
+          cargo build --release -p coil-debug -p coil-dissect -p coil-test
 
       # The link kit `coil package --target` takes from any host, and its
       # check: hello world linked with the kit and the shipped lld alone, and

@@ -166,6 +166,9 @@ struct Facts<'b> {
     /// `for` loops that may keep what they walk past the loop
     /// ([`walk_keeps`]): the iterable is stored, as a kept argument is.
     kept_walks: HashSet<HirId>,
+    /// Calls to a free function with no summary here: an `extern`, whose
+    /// buffer argument is the object itself.
+    foreign_calls: HashSet<HirId>,
     /// Calls that may write a `static`: not known here, or a summary
     /// with `statics`.
     static_calls: HashSet<HirId>,
@@ -346,6 +349,7 @@ impl<'b> Facts<'b> {
             capture_assigns: Vec::new(),
             borrow_args: HashSet::default(),
             kept_walks: HashSet::default(),
+            foreign_calls: HashSet::default(),
             static_calls: HashSet::default(),
         };
         // Evaluation order: children in the order `children` lists them.
@@ -457,6 +461,9 @@ impl<'b> Facts<'b> {
                 }
                 let structural = matches!(callee, Callee::Method { .. }) && args.first().is_some_and(|r| is_vec(body.expr(*r).ty.as_ref()));
                 let host = matches!(callee, Callee::Named { name, .. } if host_short(name).is_some());
+                if summary.is_none() && matches!(callee, Callee::Named { .. } | Callee::Resolved(_)) {
+                    self.foreign_calls.insert(id);
+                }
                 if summary.as_ref().map_or(!structural && !host, |s| s.statics) {
                     self.static_calls.insert(id);
                 }
@@ -550,6 +557,18 @@ impl<'b> Facts<'b> {
         }
     }
 
+    /// The values local `l` is given: the places its `let`, assignments and
+    /// pattern may take it from, through `if`, `match` and `??`.
+    fn sources(&self, l: LocalId) -> Vec<HirId> {
+        self.inits
+            .get(&l)
+            .into_iter()
+            .flatten()
+            .chain(self.bound.get(&l).map(|(s, _)| s))
+            .flat_map(|&v| view::value_places(self.body, v))
+            .collect()
+    }
+
     /// The innermost loop around `id` (a `Loop` or `ForIn` body).
     fn loops_around(&self, id: HirId) -> Vec<HirId> {
         let mut out = Vec::new();
@@ -585,6 +604,51 @@ impl<'b> Facts<'b> {
             }
         }
         (start, end)
+    }
+
+    /// [`Self::live_span`], widened to the whole of each loop that assigns
+    /// `l` at `from` but does not declare it, when the value may reach the
+    /// loop's next round (`best = cur` under a test, `prev = cur` read at
+    /// the top): what runs before `from` in the loop runs after it too.
+    fn name_span(&self, l: LocalId, from: HirId) -> (u32, u32) {
+        let (mut start, mut end) = self.live_span(l, from);
+        let decl = self
+            .bound
+            .get(&l)
+            .map(|&(_, binder)| binder)
+            .or_else(|| self.inits.get(&l)?.iter().copied().find(|v| self.parent.get(v).is_some_and(|p| matches!(self.body.expr(*p).kind, HirKind::Let { .. }))));
+        for lp in self.loops_around(from) {
+            if decl.is_some_and(|d| self.contains(lp, d)) || self.every_round(lp, from) && self.reads.get(&l).into_iter().flatten().all(|&r| self.contains(lp, r) && self.order(r) > start) {
+                continue;
+            }
+            start = start.min(self.order(lp));
+            end = end.max(self.end[lp.0 as usize]);
+        }
+        (start, end)
+    }
+
+    /// Whether `at` is a statement of `lp`'s body itself (or of the `then`
+    /// of a `while` loop's test): nothing that reads past it in a round can
+    /// run without it.
+    fn every_round(&self, lp: HirId, at: HirId) -> bool {
+        let breaks = |e: HirId| match &self.body.expr(e).kind {
+            HirKind::Break => true,
+            HirKind::Block { stmts, tail } => matches!((&stmts[..], tail), (&[s], None) | (&[], &Some(s)) if matches!(self.body.expr(s).kind, HirKind::Break)),
+            _ => false,
+        };
+        let mut at = at;
+        while let Some(&p) = self.parent.get(&at) {
+            if p == lp {
+                return true;
+            }
+            match &self.body.expr(p).kind {
+                HirKind::Block { .. } => {}
+                HirKind::If { then, els: Some(e), .. } if *then == at && breaks(*e) => {}
+                _ => return false,
+            }
+            at = p;
+        }
+        false
     }
 
     /// Whether the object local `l` names is used once `first`, a write
@@ -1055,6 +1119,8 @@ struct Plan {
     walked: HashSet<(HirId, HirId)>,
     /// Parameters written in place for the caller.
     inout: HashSet<LocalId>,
+    /// [`Facts::foreign_calls`].
+    foreign_calls: HashSet<HirId>,
     /// Parameters written in place for the caller that the body pins from
     /// its entry ([`Self::pins`], #2842): a share of the object then gives
     /// a copy, so code not known here that keeps it keeps a copy.
@@ -1140,15 +1206,20 @@ impl Plan {
                 // A static: any call may write it.
                 _ => return true,
             };
-            let (start, end) = f.live_span(l, from);
+            let (start, end) = f.name_span(l, from);
             let src_fields = field_chain(body, src);
+            let mut src_names = None;
             f.writes.iter().any(|w| {
                 let o = f.order(w.at);
                 o >= start
                     && o <= end
                     && !disjoint_fields(src_fields.as_ref(), field_chain(body, written_place(body, w)).as_ref())
                     && f.root_of(w.path).is_none_or(|r| match &body.expr(r).kind {
-                        HirKind::Local(x) => *x == root_local || aliases(f, body, *x, root_local),
+                        HirKind::Local(x) => {
+                            *x == root_local
+                                || aliases(f, body, *x, root_local)
+                                || same_object(src_names.get_or_insert_with(|| names_of(f, body, src)), &names_of(f, body, w.path))
+                        }
                         _ => true,
                     })
             })
@@ -1168,20 +1239,25 @@ impl Plan {
                 }
                 continue;
             }
-            for &v in inits {
-                let Some(r) = place_root(v) else { continue };
-                if let HirKind::Local(m) = body.expr(v).kind
-                    && f.last_read(m, v)
-                    && owned(f, body, m, &inout)
-                {
-                    continue;
-                }
-                let from = f.parent.get(&v).copied().unwrap_or(v);
-                if needs_share(l, v, r, from) {
-                    copied_from.insert(l, v);
-                    plan.share_value(body, f, v, &inout);
-                } else {
-                    borrowed.insert(l);
+            for &init in inits {
+                let from = f.parent.get(&init).copied().unwrap_or(init);
+                // Each place the value may come from, through `if`,
+                // `match` and `??` (#3796).
+                for v in view::value_places(body, init) {
+                    let Some(r) = place_root(v) else { continue };
+                    if let HirKind::Local(m) = body.expr(v).kind
+                        && ((f.last_read(m, v) && owned(f, body, m, &inout)) || (v != init && (m == l || payload_moved(f, body, m, v, &inout))))
+                    {
+                        continue;
+                    }
+                    if needs_share(l, v, r, from) {
+                        if v == init {
+                            copied_from.insert(l, v);
+                        }
+                        plan.share_value(body, f, v, &inout);
+                    } else {
+                        borrowed.insert(l);
+                    }
                 }
             }
         }
@@ -1196,13 +1272,16 @@ impl Plan {
                 }
                 continue;
             }
-            let Some(r) = place_root(src) else {
-                // From a fresh value (a call's result): the payload was
-                // shared where it was stored.
+            // From a fresh value (a call's result), the payload was shared
+            // where it was stored.
+            let places: Vec<(HirId, HirId)> = view::value_places(body, src).into_iter().filter_map(|v| Some((v, place_root(v)?))).collect();
+            if places.is_empty() {
                 continue;
-            };
-            if needs_share(l, src, r, binder) {
-                copied_from.insert(l, src);
+            }
+            if places.iter().any(|&(v, r)| needs_share(l, v, r, binder)) {
+                if places[0].0 == src {
+                    copied_from.insert(l, src);
+                }
                 plan.share_after.push((binder, l));
             } else {
                 borrowed.insert(l);
@@ -1356,8 +1435,8 @@ impl Plan {
             .collect();
         let borrowed_from: HashSet<LocalId> = borrowed
             .iter()
-            .flat_map(|b| f.inits.get(b).into_iter().flatten().chain(f.bound.get(b).map(|(s, _)| s)))
-            .filter_map(|&v| f.root_of(v))
+            .flat_map(|&b| f.sources(b))
+            .filter_map(|v| f.root_of(v))
             .filter_map(|r| match body.expr(r).kind {
                 HirKind::Local(l) => Some(l),
                 _ => None,
@@ -1438,6 +1517,7 @@ impl Plan {
             plan.unique.push((w, f.statement_of(w.at)));
         }
         plan.inout = inout;
+        plan.foreign_calls.clone_from(&f.foreign_calls);
         plan.check_borrows(checker, body, f);
         plan.hold_borrowed(body, f);
         plan.check_kept_views(checker, body, f);
@@ -1749,7 +1829,7 @@ impl Plan {
         let mut shares: Vec<(HirId, HirId, usize)> = self.stored.iter().map(|&v| (v, v, 0)).collect();
         for (&l, inits) in &f.inits {
             if !body.local(l).borrow {
-                shares.extend(inits.iter().map(|&v| (v, v, 0)));
+                shares.extend(inits.iter().flat_map(|&v| view::value_places(body, v)).map(|v| (v, v, 0)));
             }
         }
         for (&l, &(src, binder)) in &f.bound {
@@ -2659,10 +2739,9 @@ fn reaches_root(f: &Facts<'_>, body: &HirBody, v: HirId, root: LocalId, at: &dyn
         if !seen.insert((l, steps.clone())) {
             continue;
         }
-        let inits = f.inits.get(&l).into_iter().flatten().map(|&s| (s, false));
         // An array loop binds an element; a pattern may bind the whole value.
-        let bound = f.bound.get(&l).map(|&(s, binder)| (s, matches!(body.expr(binder).kind, HirKind::ForIn { .. })));
-        for (s, element) in inits.chain(bound) {
+        let element = f.bound.get(&l).is_some_and(|&(_, binder)| matches!(body.expr(binder).kind, HirKind::ForIn { .. }));
+        for s in f.sources(l) {
             if let Some((m, mut path)) = place_path(body, f, s) {
                 path.extend(element.then_some(None));
                 path.extend(steps.iter().cloned());
@@ -2685,8 +2764,7 @@ fn aliases(f: &Facts<'_>, body: &HirBody, x: LocalId, root: LocalId) -> bool {
         if l == root {
             return true;
         }
-        let srcs = f.inits.get(&l).into_iter().flatten().chain(f.bound.get(&l).map(|(s, _)| s));
-        for &s in srcs {
+        for s in f.sources(l) {
             if let Some(r) = f.root_of(s)
                 && let HirKind::Local(m) = body.expr(r).kind
             {
@@ -2707,7 +2785,66 @@ fn owned(f: &Facts<'_>, body: &HirBody, l: LocalId, inout: &HashSet<LocalId>) ->
     if f.bound.contains_key(&l) {
         return false;
     }
-    f.inits.get(&l).into_iter().flatten().all(|&v| !matches!(body.expr(v).kind, HirKind::Local(_) | HirKind::Field { .. } | HirKind::Index { .. } | HirKind::Global { .. }))
+    f.inits.get(&l).into_iter().flatten().all(|&init| {
+        view::value_places(body, init).into_iter().all(|v| match body.expr(v).kind {
+            HirKind::Local(m) => v != init && m != l && payload_moved(f, body, m, v, inout),
+            HirKind::Field { .. } | HirKind::Index { .. } | HirKind::Global { .. } => false,
+            _ => true,
+        })
+    })
+}
+
+/// Whether `read`, the last read of the `match` binding `l`, takes the
+/// payload out of a value nothing reads again: a call's result, or a local
+/// that owns its object and is matched last here (`let r = o ?? d`).
+fn payload_moved(f: &Facts<'_>, body: &HirBody, l: LocalId, read: HirId, inout: &HashSet<LocalId>) -> bool {
+    let Some(&(src, arm)) = f.bound.get(&l) else { return false };
+    if f.captured.contains(&l) || body.local(l).borrow || !matches!(f.parent.get(&arm).map(|p| &body.expr(*p).kind), Some(HirKind::Match { .. })) {
+        return false;
+    }
+    let at = f.order(read);
+    let last = f.reads.get(&l).into_iter().flatten().all(|&r| f.order(r) <= at) && f.loops_around(read).iter().all(|&lp| f.contains(lp, arm));
+    last && view::value_places(body, src).into_iter().all(|v| match body.expr(v).kind {
+        HirKind::Local(s) => f.last_read(s, v) && owned(f, body, s, inout),
+        HirKind::Call { .. } | HirKind::Make { .. } => true,
+        _ => false,
+    })
+}
+
+/// The places `v` may name, as a root local and the steps below it: `v`'s
+/// own, and those of what its root was bound from. `None` when there may be
+/// more than were followed.
+type Names = Option<Vec<(LocalId, Vec<Option<String>>)>>;
+
+fn names_of(f: &Facts<'_>, body: &HirBody, v: HirId) -> Names {
+    let mut out: Vec<(LocalId, Vec<Option<String>>)> = Vec::new();
+    let mut work: Vec<(LocalId, Vec<Option<String>>)> = place_path(body, f, v).into_iter().collect();
+    while let Some((l, steps)) = work.pop() {
+        if steps.len() > 8 || out.len() > 64 {
+            return None;
+        }
+        if out.iter().any(|(x, s)| *x == l && *s == steps) {
+            continue;
+        }
+        let element = f.bound.get(&l).is_some_and(|&(_, binder)| matches!(body.expr(binder).kind, HirKind::ForIn { .. }));
+        for s in f.sources(l) {
+            if let Some((m, mut path)) = place_path(body, f, s) {
+                path.extend(element.then_some(None));
+                path.extend(steps.iter().cloned());
+                work.push((m, path));
+            }
+        }
+        out.push((l, steps));
+    }
+    Some(out)
+}
+
+/// Whether two places may be one object, or one inside the other: bound
+/// from the same local along paths that do not part (`let a = b.x` and
+/// `b.x`, not `b.y`).
+fn same_object(a: &Names, b: &Names) -> bool {
+    let (Some(a), Some(b)) = (a, b) else { return true };
+    a.iter().any(|(x, p)| b.iter().any(|(y, q)| x == y && p.iter().zip(q).all(|(s, t)| s.is_none() || t.is_none() || s == t)))
 }
 
 /// The nodes under `at` other than `id` with `id`'s span and kind.
@@ -3134,11 +3271,10 @@ impl Plan {
                 // shared before the unique tests it (#3259): the share below
                 // would wrap the temp's read, after the unique, and the
                 // write would land in the argument's object.
-                // A free function's argument is left as it was: a call such
-                // as `c_fill(buf.bytes(), n)` hands C the buffer itself,
-                // which `Float32Buf::bytes` documents.
-                let named_arg = matches!(&out.expr(stmt).kind, HirKind::Call { callee: Callee::Named { .. } | Callee::Resolved(_), .. });
-                if !named_arg && self.share.iter().any(|&(v, _)| v == root) {
+                // An `extern`'s argument is left as it was:
+                // `c_fill(buf.bytes(), n)` hands C the buffer itself, which
+                // `Float32Buf::bytes` documents.
+                if !self.foreign_calls.contains(&stmt) && self.share.iter().any(|&(v, _)| v == root) {
                     moved = out.push_new(HirKind::Builtin { op: Builtin::Cow { unique: false }, args: vec![moved] }, ty.clone(), span);
                 }
                 let init = if cow_ty(checker, ty.as_ref()) {

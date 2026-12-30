@@ -1,0 +1,82 @@
+// A variable a loop assigns keeps the value it was given into the next
+// round: what the round then writes to the source does not show in it
+// (#3802).
+use tests::assert;
+
+class A {
+    pub n: int,
+}
+
+fn best(int n) -> string {
+    let best = new A(0);
+    let cur = new A(0);
+    for i in 0..n {
+        cur.n += i;
+        if i % 2 == 0 {
+            best = cur;
+        }
+    }
+    return best.n.show() + " " + cur.n.show();
+}
+
+fn best_in_while(int n) -> string {
+    let best = new A(0);
+    let cur = new A(0);
+    let i = 0;
+    while i < n {
+        cur.n += i;
+        if i % 2 == 0 {
+            best = cur;
+        }
+        i += 1;
+    }
+    return best.n.show() + " " + cur.n.show();
+}
+
+fn lengths(int n) -> int {
+    let prev: Vec<int> = [];
+    let cur: Vec<int> = [];
+    let sum = 0;
+    for i in 0..n {
+        cur.push(1);
+        sum += prev.len();
+        prev = cur;
+    }
+    return sum;
+}
+
+fn last_round(int n) -> string {
+    let last: Vec<int> = [];
+    let cur: Vec<int> = [];
+    for i in 0..n {
+        cur.push(i);
+        if i == 3 {
+            break;
+        }
+        last = cur;
+    }
+    return last.len().show() + " " + cur.len().show();
+}
+
+fn own_round(int n) -> int {
+    let cur: Vec<int> = [];
+    let t: Vec<int> = [];
+    let sum = 0;
+    for i in 0..n {
+        cur.push(i);
+        t = cur;
+        sum += t.len();
+    }
+    return sum;
+}
+
+test("a class kept from an earlier round") {
+    assert!(best(6) == "10 15");
+    assert!(best_in_while(6) == "10 15");
+}
+
+test("a Vec kept from an earlier round") {
+    assert!(lengths(4) == 6);
+    assert!(last_round(9) == "3 4");
+    assert!(own_round(4) == 10);
+}

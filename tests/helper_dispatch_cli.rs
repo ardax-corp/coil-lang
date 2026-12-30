@@ -1,4 +1,5 @@
-//! Integration tests for `coil` helper re-exec (`coil-{fmt,lsp,debug,dissect,test}`).
+//! Integration tests for `coil` helper re-exec (`coil-{debug,dissect,test}`) and
+//! of the tools spool installs (`coil-{fmt,lsp,doc,verify}`).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -34,9 +35,16 @@ fn isolated_coil(cwd: &Path) -> PathBuf {
 
 /// Run `bin args…`, retrying while the binary is still busy (see [`isolated_coil`]).
 fn run(bin: &Path, args: &[&str]) -> Output {
+    run_with(bin, args, |_| {})
+}
+
+fn run_with(bin: &Path, args: &[&str], set: impl Fn(&mut Command)) -> Output {
     let mut attempt = 0;
     loop {
-        match Command::new(bin).args(args).output() {
+        let mut command = Command::new(bin);
+        command.args(args);
+        set(&mut command);
+        match command.output() {
             Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 50 => {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(20));
@@ -48,33 +56,43 @@ fn run(bin: &Path, args: &[&str]) -> Output {
     }
 }
 
+/// `coil args…` with no `coil-*` tool in reach: `COIL_HOME` is `home`.
+fn run_with_home(bin: &Path, home: &Path, args: &[&str]) -> Output {
+    run_with(bin, args, |command| {
+        command.env("COIL_HOME", home).env("PATH", "");
+    })
+}
+
 #[test]
-fn missing_helper_reports_required_binary() {
+fn missing_tool_says_how_to_install_it() {
     let cwd = scratch_dir("missing");
     let isolated = isolated_coil(&cwd);
+    for sub in ["fmt", "lsp", "doc", "verify"] {
+        let out = run_with_home(&isolated, &cwd.join("home"), &[sub, "x.coil"]);
+        assert!(!out.status.success(), "expected failure when coil-{sub} is absent");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(&format!("coil-{sub}")) && err.contains("spool setup --tools-only"), "stderr={err}");
+    }
+    let _ = std::fs::remove_dir_all(&cwd);
+}
 
-    let out = run(&isolated, &["fmt", "missing.coil"]);
-    assert!(
-        !out.status.success(),
-        "expected failure when coil-fmt is absent"
-    );
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains("requires `coil-fmt`") || err.contains("coil-fmt"),
-        "stderr={err}"
-    );
-
-    let lsp = run(&isolated, &["lsp"]);
-    assert!(
-        !lsp.status.success(),
-        "expected failure when coil-lsp is absent"
-    );
-    let err = String::from_utf8_lossy(&lsp.stderr);
-    assert!(
-        err.contains("requires `coil-lsp`") || err.contains("coil-lsp"),
-        "stderr={err}"
-    );
-
+/// The tool in `$COIL_HOME/bin` gets the arguments, this coil's path and no
+/// build id, and its exit code is coil's.
+#[cfg(unix)]
+#[test]
+fn installed_tool_gets_the_arguments() {
+    use std::os::unix::fs::PermissionsExt;
+    let cwd = scratch_dir("tool");
+    let isolated = isolated_coil(&cwd);
+    let bin = cwd.join("home/bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let tool = bin.join("coil-fmt");
+    std::fs::write(&tool, "#!/bin/sh\necho \"$* [$COIL_PARENT_BUILD_ID] $COIL_PARENT_EXE\"\nexit 3\n").expect("tool");
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let out = run_with_home(&isolated, &cwd.join("home"), &["fmt", "--check", "a b.coil"]);
+    assert_eq!(out.status.code(), Some(3), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.starts_with("--check a b.coil [] ") && text.contains("coil"), "stdout={text}");
     let _ = std::fs::remove_dir_all(&cwd);
 }
 

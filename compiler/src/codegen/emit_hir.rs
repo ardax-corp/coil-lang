@@ -4982,7 +4982,7 @@ impl Compiler {
                 // Lambdas inside it are planned in its frame.
                 let plan = self
                     .plan_hir_body_ret(lam, rep)
-                    .and_then(|mut plan| self.plan_hir_lambdas(module, lam, &mut plan).map(|()| plan));
+                    .and_then(|mut plan| common::deep_stack(|| self.plan_hir_lambdas(module, lam, &mut plan)).map(|()| plan));
                 self.hir_lambda_dicts = prev_dicts;
                 self.hir_dict_owner = prev_owner;
                 self.hir_body_frame = prev_frame;
@@ -7039,7 +7039,8 @@ impl Compiler {
             Some(ValueClass::Enum) => {
                 (self.hir_boxed_enum_word(&recv_ty) || self.hir_niche_word(&recv_ty)) && self.checker.has_impl(owner)
             }
-            _ => false,
+            // A scalar enum's word is its backing value.
+            _ => crate::layout::is_scalar_enum_ty(&self.checker, &recv_ty),
         };
         if !shared && !receiver {
             return Err("method-receiver");
@@ -11928,8 +11929,10 @@ impl Compiler {
         if query::has_nested_test(arms) {
             self.hir_check_value(hir, emit, scrutinee, &BOXED)?;
             let ty = Self::hir_ty(hir, scrutinee).ok_or("match-type")?;
+            // One kept in a word of its own is tested and bound as that word.
+            let layout = self.value_layout(ty);
             for arm in arms {
-                self.hir_check_seq_pattern(hir, &arm.pat, Some(ty), ValueLayout::Boxed)?;
+                self.hir_check_seq_pattern(hir, &arm.pat, Some(ty), layout)?;
                 match want {
                     Some(want) => self.hir_check_value(hir, emit, arm.body, want)?,
                     None => self.hir_check_effect(hir, emit, arm.body)?,
@@ -12053,7 +12056,7 @@ impl Compiler {
                 let want = self.hir_local_rep(hir, emit, *local);
                 self.hir_check_value(hir, emit, *init, &want)
             }
-            // A type-only scalar `let x: T;`: zero until assigned.
+            // A type-only `let x: T;`: zero until assigned.
             HirKind::Let { init: None, .. } => Ok(()),
             HirKind::LetPat { pat, init } => {
                 if self.hir_product_let(hir, emit, pat, *init).is_some() {

@@ -193,6 +193,11 @@ fn classify_in(checker: &Checker, ty: &Ty, seen: &mut Seen) -> Option<ValueClass
     if crate::layout::is_unit(ty) {
         return Some(ValueClass::Unit);
     }
+    // A nested `fn` type goes through several functions a level.
+    common::deep_stack(|| classify_compound(checker, ty, seen))
+}
+
+fn classify_compound(checker: &Checker, ty: &Ty, seen: &mut Seen) -> Option<ValueClass> {
     match ty {
         Ty::Con(n) if n == coil_ty::STRING => Some(ValueClass::Opaque),
         // A foreign pointer: one word, only moved and passed to `extern`s.

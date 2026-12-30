@@ -91,7 +91,7 @@ done
 
 # C called from Coil (#3515): Emscripten's C library and a static library
 # emcc builds, linked by emcc.
-want_c=$'abs = 5\nstrlen = 5\nprintf 7 seven 7.25\ntwice = 42\nadd = 11 22\nwrap = 3.0\napply = 27 41\neach = 60\nwith_text = 8\nhalve = 2.0\nitem = 15\npointers = 8 30 5'
+want_c=$'abs = 5\nstrlen = 5\nprintf 7 seven 7.25\ntwice = 42\nadd = 11 22\nwrap = 3.0\napply = 27 41\neach = 60\nwith_text = 8\nhalve = 2.0\nitem = 15\npointers = 8 30 5\ndeclared twice = -42 -8 true'
 for mode in plain threads; do
   flags=()
   [[ $mode == threads ]] && flags=(-pthread)

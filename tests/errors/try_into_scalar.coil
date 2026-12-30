@@ -1,0 +1,62 @@
+// `?` between scalar error types converts as `into()` does (#3788).
+use tests::assert;
+
+fn flag(int n) -> Result<int, bool> {
+    return if n > 1 {
+        Result::Ok(n)
+    } else {
+        Result::Err(n == 1)
+    };
+}
+
+fn flag_as_int(int n) -> Result<float, int> {
+    let x = flag(n)?;
+    return Result::Ok(x as float);
+}
+
+fn code(int n) -> Result<int, int> {
+    return if n > 1 {
+        Result::Ok(n)
+    } else {
+        Result::Err(n)
+    };
+}
+
+fn code_as_float(int n) -> Result<int, float> {
+    return Result::Ok(code(n)? + 1);
+}
+
+fn code_as_bool(int n) -> Result<string, bool> {
+    code(n)?;
+    return Result::Ok("ok");
+}
+
+fn ratio(int n) -> Result<int, float> {
+    return if n > 1 {
+        Result::Ok(n)
+    } else {
+        Result::Err(2.75)
+    };
+}
+
+fn ratio_as_int(int n) -> Result<int, int> {
+    return Result::Ok(ratio(n)?);
+}
+
+test("bool to int") {
+    assert!(flag_as_int(3) == Result::Ok(3.0));
+    assert!(flag_as_int(1) == Result::Err(1));
+    assert!(flag_as_int(0) == Result::Err(0));
+}
+
+test("int to float and to bool") {
+    assert!(code_as_float(5) == Result::Ok(6));
+    assert!(code_as_float(-2) == Result::Err(-2.0));
+    assert!(code_as_bool(2) == Result::Ok("ok"));
+    assert!(code_as_bool(0) == Result::Err(false));
+}
+
+test("float to int") {
+    assert!(ratio_as_int(2) == Result::Ok(2));
+    assert!(ratio_as_int(0) == Result::Err(2));
+}

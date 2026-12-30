@@ -4,7 +4,7 @@ One `.coil` file per compiler virtual module (`io/fs.coil` is `io::fs`), plus
 `types.coil` (primitive types) and `keywords.md` (one `## word` section per
 keyword). Each item is a declaration with an empty body and `///` docs; the
 files are parsed for hover docs and never compiled. `compiler/src/builtin_docs.rs`
-lists them, and a coil-lsp test checks that every builtin has docs here.
+lists them, and a test (`builtin_docs::tests`) checks that every builtin has docs here.
 
 Docs follow Rust std style: a one-line summary, details, then `# Examples`.
 

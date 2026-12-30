@@ -1,5 +1,5 @@
 //! `#[allow(…)]`: code the warnings named there, and the rewrites of
-//! `coil fmt --fix` ([`parser::idiom`]), leave alone; and the choice to
+//! `coil fmt --fix` (`coil-fmt`, in ardax-corp/spool), leave alone; and the choice to
 //! treat what is left as errors (`--deny-warnings`).
 //!
 //! A warning is matched by where it points in the file as written, when it
@@ -8,11 +8,13 @@
 use std::ops::Range;
 
 use parser::ast::{AttrArgs, Attribute, Expression, Output};
-use parser::idiom::{ALL_RULES, Rule};
 use reporting::{ErrorCode, Message, MessageKind};
 
 /// The name that stands for every warning.
 pub(crate) const ALL_WARNINGS: &str = "warnings";
+
+/// The name that stands for every rewrite of the formatter.
+const ALL_RULES: &str = "rewrites";
 
 /// The codes that are reported as warnings or hints.
 const WARNINGS: &[ErrorCode] = &[
@@ -92,17 +94,15 @@ pub(crate) fn check(attr: &Attribute<'_>) -> Option<(String, String)> {
         ));
     };
     names.iter().find_map(|name| {
-        let known = *name == ALL_WARNINGS
-            || *name == ALL_RULES
-            || Rule::ALL.iter().any(|r| r.name() == *name)
-            || WARNINGS.iter().any(|c| c.as_str() == *name);
+        // Codes are checked here. A lower-case name is a rewrite of the
+        // formatter, which knows its own.
+        let rewrite = name.starts_with(|c: char| c.is_ascii_lowercase());
+        let known = rewrite || WARNINGS.iter().any(|c| c.as_str() == *name);
         (!known).then(|| {
-            let rules: Vec<&str> = Rule::ALL.iter().map(|r| r.name()).collect();
             (
                 format!("`#[allow({name})]` names no warning and no rewrite"),
                 format!(
-                    "it takes the code of a warning (`E0141`), a rewrite of `coil fmt --fix` ({}), `{ALL_WARNINGS}` or `{ALL_RULES}`; an error cannot be allowed",
-                    rules.join(", ")
+                    "it takes the code of a warning (`E0141`), a rewrite of `coil fmt --fix` (`range_loop`), `{ALL_WARNINGS}` or `{ALL_RULES}`; an error cannot be allowed"
                 ),
             )
         })

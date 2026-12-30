@@ -11,23 +11,19 @@ members = [
     "coil-embed",
     "coil-host",
     "coil-test",
-    "coil-verify",
     "coil-debug",
     "coil-dissect",
-    "coil-fmt",
-    "coil-lsp",
     "comptime",
     "coil-native",
     "coil-runtime",
     "coil-wasm",
     "coil-wasm-interp",
     "coil-load",
-    "coil-doc",
 ]
 exclude = ["third_party"]
 # Plain `cargo build` / `cargo test` at the repo root builds all CLI binaries
 # (coil + helpers), not only the root package.
-default-members = [".", "coil-embed", "coil-load", "coil-debug", "coil-dissect", "coil-doc", "coil-fmt", "coil-lsp", "coil-test", "coil-verify"]
+default-members = [".", "coil-embed", "coil-load", "coil-debug", "coil-dissect", "coil-test"]
 
 [package]
 name = "coil"
@@ -61,9 +57,12 @@ libc = "0.2"
 coil-test = { path = "coil-test" }
 coil-dissect = { path = "coil-dissect" }
 
-# Memory for each definition of a variable, not for each pair of a variable
-# and a block (third_party/cranelift-frontend/README.md).
+# Copies of Cranelift crates with changes; each one's README lists them.
 [patch.crates-io]
+# Lowering rules for the context register and stack addresses.
+cranelift-codegen = { path = "third_party/cranelift-codegen" }
+# Memory for each definition of a variable, not for each pair of a variable
+# and a block.
 cranelift-frontend = { path = "third_party/cranelift-frontend" }
 
 [features]

@@ -65,7 +65,8 @@ Pipeline detail: [docs/internals/pipeline.md](../../../docs/internals/pipeline.m
 | Archive format | `common/src/archive.rs`, `compiler/src/mir/archive.rs` |
 | Host natives / virtual modules | `compiler/` (resolve), `rt.coil` (the host native's id) |
 | CLI | `src/cli.rs`, `src/main.rs`, shared options in `coil-args/`, helper dispatch in `coil-cli/` and execution in `coil-host/` |
-| Test harness and tools | `coil-test/`, `coil-doc/`, `coil-debug/`, `coil-dissect/`, `coil-fmt/`, `coil-lsp/` |
+| Test harness and tools | `coil-test/`, `coil-debug/`, `coil-dissect/` |
+| Formatter, `coil doc`, language server | [spool](https://github.com/ardax-corp/spool) `tools/`, on this repository's `parser` and `compiler` crates |
 
 Single compilation path: HIR → MIR (`compiler/src/mir/from_hir.rs`, planned by `compiler/src/codegen/emit_hir.rs`). A body MIR cannot take is an internal error.
 
@@ -87,7 +88,7 @@ cargo build --release
 cargo test -p "$crate" "$filter"                  # unit tests nearest the change
 ./target/release/coil test --root "$stdlib" "$file"   # .coil tests you added or changed
 cargo clippy --workspace --lib --tests --bins -- -D warnings   # lint gate
-cargo build -p coil-fmt && ./target/debug/coil-fmt --check examples tests compiler/src/prelude comptime/tests
+coil-fmt --check examples tests compiler/src/prelude comptime/tests   # from `spool setup` or scripts/install_coil_tools.sh
 ./scripts/poop_baseline.sh       # perf work only: before/after (CPU counters on `coil run` of an archive, JIT included)
 ```
 

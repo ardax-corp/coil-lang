@@ -38,7 +38,7 @@ fn pure_and_uses_parse() {
 fn pure_and_uses_stay_identifiers() {
     assert_eq!(effects_of("fn pure() -> int { return 1; }"), None);
     let src = "fn uses(int pure) -> int {\n    let uses = pure;\n    return uses;\n}\n";
-    assert_eq!(crate::format_source(src).expect("format"), src);
+    assert_eq!(reprint(src), src);
 }
 
 #[test]
@@ -59,5 +59,5 @@ fn format_round_trips_declarations() {
     let src = "pure fn add(int a, int b) -> int {\n    return a + b;\n}\n\n\
                fn load(string p) -> int uses {read, write} {\n    return 1;\n}\n\n\
                trait Shape {\n    pure fn area() -> int {}\n    fn draw() uses {write} {}\n}\n";
-    assert_eq!(crate::format_source(src).expect("format"), src);
+    assert_eq!(reprint(src), src);
 }

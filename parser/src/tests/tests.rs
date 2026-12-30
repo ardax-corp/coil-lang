@@ -204,7 +204,7 @@
         ];
         for case in cases {
             let src = format!("fn main() {{\n    let x = {case};\n}}\n");
-            let formatted = crate::fmt::format_source(&src).expect("formats");
+            let formatted = crate::reprint(&src);
             let line = formatted
                 .lines()
                 .find(|l| l.contains("let x ="))

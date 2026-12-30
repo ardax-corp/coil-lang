@@ -110,6 +110,27 @@ fn deep_nesting_runs_on_the_wasm_engine() {
     check(true);
 }
 
+/// Every pass moves nested lambdas to a new stack segment before the
+/// thread's stack runs out: 200 levels used half of the 8 MiB in a debug
+/// build on x86-64, and all of them on an Arm Mac (#3773).
+#[cfg(unix)]
+#[test]
+fn nested_lambdas_fit_a_small_stack() {
+    let dir = std::env::temp_dir().join(format!("coil-nesting-{}-small", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("small.coil");
+    let lambdas = nest(500, "x0", |s, i| format!("fn (int x{i}) => {s}"));
+    std::fs::write(&file, format!("fn main() {{\n    let _f = {lambdas};\n}}\n")).expect("write source");
+    let out = Command::new("sh")
+        .args(["-c", "ulimit -s 2048 && exec \"$0\" \"$1\" --no-build-cache"])
+        .arg(coil_bin())
+        .arg(&file)
+        .output()
+        .expect("spawn sh");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "exit {:?}\nstderr:\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+}
+
 /// Parentheses past the checker's nesting limit parse; the checker reports
 /// the depth.
 #[test]

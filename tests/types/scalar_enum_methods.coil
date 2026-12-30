@@ -1,0 +1,114 @@
+// Methods of a scalar-backed enum on any receiver (#3782).
+use tests::assert;
+
+enum Level {
+    Low = 1,
+    High = 2,
+}
+
+impl Level {
+    pub fn is_high() -> bool {
+        return self == Level::High;
+    }
+
+    pub fn above(Level other) -> bool {
+        let a: int = self;
+        let b: int = other;
+        return a > b;
+    }
+
+    pub fn next() -> Level {
+        return if self.is_high() {
+            self
+        } else {
+            Level::High
+        };
+    }
+
+    pub fn name() -> string {
+        return match self {
+            Level::Low => "low",
+            Level::High => "high",
+        };
+    }
+}
+
+enum Unit {
+    Metre = "m",
+    Second = "s",
+}
+
+impl Unit {
+    pub fn is_length() -> bool {
+        return self == Unit::Metre;
+    }
+
+    pub fn or(Unit other, bool take) -> Unit {
+        return if take {
+            self
+        } else {
+            other
+        };
+    }
+}
+
+enum Ratio {
+    Half = 0.5,
+    Whole = 1.0,
+}
+
+impl Ratio {
+    pub fn of(float x) -> float {
+        return match self {
+            Ratio::Half => x / 2.0,
+            Ratio::Whole => x,
+        };
+    }
+}
+
+class Alarm {
+    pub level: Level,
+    pub unit: Unit,
+}
+
+fn high(Level l) -> bool {
+    return l.is_high();
+}
+
+test("on a variable, a parameter, a constructor and a call") {
+    let low = Level::Low;
+    assert!(!low.is_high());
+    assert!(high(Level::High) && !high(low));
+    assert!(Level::High.is_high());
+    assert!(low.next().is_high());
+    assert!(low.next().above(low) && !low.above(low));
+    assert!(low.name() == "low" && low.next().name() == "high");
+}
+
+test("on a field, an element and a payload") {
+    let a = new Alarm(Level::High, Unit::Second);
+    assert!(a.level.is_high() && !a.unit.is_length());
+    let all: Vec<Level> = [Level::Low, Level::High, Level::High];
+    let n = 0;
+    for l in all {
+        if l.is_high() {
+            n += 1;
+        }
+    }
+    assert!(n == 2 && !all[0].is_high());
+    let some = Option::Some(Level::High);
+    assert!(
+        match some {
+            Option::Some(l) => l.name() == "high",
+            Option::None => false,
+        },
+    );
+}
+
+test("backed by a string or a float") {
+    let m = Unit::Metre;
+    let s = m.or(Unit::Second, false);
+    assert!(m.is_length() && !s.is_length() && m.or(s, true).is_length());
+    let r = Ratio::Half;
+    assert!(r.of(3.0) == 1.5 && Ratio::Whole.of(3.0) == 3.0);
+}

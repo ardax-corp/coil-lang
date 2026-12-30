@@ -1,0 +1,60 @@
+// A match arm that is an `if` whose branches end in `call();` (#3785).
+use tests::assert;
+
+enum E {
+    A,
+    B(string),
+}
+
+class Log {
+    pub n: int,
+}
+
+fn note(Log log) {
+    log.n += 1;
+}
+
+fn told(Log log) -> E {
+    log.n += 10;
+    return E::B("told");
+}
+
+fn count(Log log) -> int {
+    log.n += 100;
+    return log.n;
+}
+
+fn go(Log log, Vec<Option<int>> os) {
+    for o in os {
+        match o {
+            Option::Some(x) => if x > 2 {
+                note(log);
+            } else if x > 1 {
+                told(log);
+            } else {
+                count(log);
+            },
+            Option::None => (),
+        }
+    }
+}
+
+test("in a loop") {
+    let log = new Log(0);
+    go(log, [Option::Some(3), Option::Some(2), Option::None, Option::Some(1)]);
+    assert!(log.n == 111);
+}
+
+test("as a statement and at a function's end") {
+    let log = new Log(0);
+    let o = Option::Some(2);
+    match o {
+        Option::Some(x) => if x > 2 {
+            note(log);
+        } else {
+            told(log);
+        },
+        Option::None => (),
+    }
+    assert!(log.n == 10);
+}

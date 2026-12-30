@@ -4789,9 +4789,13 @@ impl Lower<'_> {
                 Ok(Val::V(v))
             }
             HirKind::Let { local, init } if let Some((lo, hi, lo_ty, hi_ty)) = self.pair_local(*local) => {
-                let init = init.ok_or("uninitialized let")?;
-                let Some((a, b)) = self.pair(init)? else {
-                    return Ok(Val::Never);
+                let (a, b) = match init {
+                    Some(init) => match self.pair(*init)? {
+                        Some(ab) => ab,
+                        None => return Ok(Val::Never),
+                    },
+                    // A type-only `let x: T;`: zeros until assigned.
+                    None => (self.zero(lo_ty)?, self.zero(hi_ty)?),
                 };
                 if self.b.value_ty(a) != lo_ty || self.b.value_ty(b) != hi_ty {
                     return Err("let pair type".into());
@@ -4950,8 +4954,11 @@ impl Lower<'_> {
             HirKind::Let { local, init: Some(init) } if self.hir.local(*local).name == "_" || self.unit_local(*local) => {
                 Ok(if self.effect(*init)? { Val::Unit } else { Val::Never })
             }
-            // A type-only `let x: T;` of a scalar: zero until assigned.
+            // A type-only `let x: T;`: zero until assigned.
             HirKind::Let { local, init: None } => {
+                if self.unit_local(*local) {
+                    return Ok(Val::Unit);
+                }
                 let ty = self.local_ty(*local)?;
                 let slot = self.slot(*local)?;
                 let v = self.zero(ty)?;

@@ -1,0 +1,141 @@
+// #3792: a type-only `let x: T;` of a type that takes two words, or of any
+// other enum.
+use tests::assert;
+use gc::collect;
+
+enum E {
+    A,
+    B(int),
+}
+
+enum Named {
+    Zero,
+    One(string),
+    Two(string, int),
+}
+
+enum Plain {
+    X,
+    Y,
+}
+
+enum Level {
+    Low = 1,
+    High = 2,
+}
+
+fn number(E e) -> int {
+    return match e {
+        E::A => -1,
+        E::B(n) => n,
+    };
+}
+
+fn pick(int n) -> E {
+    let e: E;
+    if n > 0 {
+        e = E::B(n);
+    } else {
+        e = E::A;
+    }
+    return e;
+}
+
+fn text(int n) -> Option<string> {
+    let s: Option<string>;
+    match n {
+        0 => {
+            s = None;
+        },
+        default => {
+            s = Some("n" + "o");
+        },
+    }
+    return s;
+}
+
+fn early(int n) -> Result<int, string> {
+    let r: Result<int, string>;
+    if n < 0 {
+        return Result::Err("negative");
+    }
+    collect();
+    r = Result::Ok(n);
+    return r;
+}
+
+fn first<T>(Vec<T> xs) -> Option<T> {
+    let found: Option<T>;
+    if xs.len() == 0 {
+        found = None;
+    } else {
+        found = Some(xs[0]);
+    }
+    return found;
+}
+
+test("an enum with a payload") {
+    let s: E;
+    s = E::B(4);
+    assert!(number(s) == 4);
+    assert!(number(pick(3)) == 3 && number(pick(0)) == -1);
+}
+
+test("options and results") {
+    let o: Option<int>;
+    o = Some(5);
+    assert!(o == Some(5));
+    assert!(text(0) == None && text(1) == Some("no"));
+    assert!(early(2) == Result::Ok(2) && early(-2) == Result::Err("negative"));
+    let done: Result<(), string>;
+    done = Result::Err("late");
+    assert!(done == Result::Err("late"));
+}
+
+test("at a type parameter") {
+    assert!(first([7, 8]) == Some(7));
+    assert!(first(["a"]) == Some("a"));
+    let none: Vec<float> = [];
+    assert!(first(none) == None);
+}
+
+test("a tuple, a unit and enums of one word") {
+    let t: (int, string);
+    let u: ();
+    let p: Plain;
+    let l: Level;
+    t = (1, "one");
+    u = ();
+    p = Plain::Y;
+    l = Level::High;
+    assert!(t[0] == 1 && t[1] == "one");
+    assert!(p == Plain::Y && l == Level::High);
+}
+
+test("assigned again in a loop, with a collection between") {
+    let last: Named;
+    last = Named::Zero;
+    for i in 0..4 {
+        let now: Named;
+        collect();
+        if i % 2 == 0 {
+            now = Named::One("one" + "!");
+        } else {
+            now = Named::Two("two" + "!", i);
+        }
+        last = now;
+    }
+    assert!(
+        match last {
+            Named::Two(s, n) => s == "two!" && n == 3,
+            default => false,
+        },
+    );
+}
+
+test("never read, or never assigned") {
+    let a: E;
+    let b: Option<string>;
+    b = Some("dropped" + "!");
+    assert!(true);
+}

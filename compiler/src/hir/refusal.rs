@@ -272,14 +272,11 @@ pub fn refusal_at(body: &HirBody, checker: &Checker) -> Option<(&'static str, Op
         checker,
         loops: 0,
         stack: HashMap::default(),
-        box_at: HashMap::default(),
         class_boxed: rustc_hash::FxHashSet::default(),
         stage_at: None,
     };
     walk.class_boxed = class_boxes(body, checker).into_values().flatten().collect();
-    let stacks = stack_arrays(body, checker);
-    walk.stack = stacks.len;
-    walk.box_at = stacks.box_at;
+    walk.stack = stack_arrays(body, checker).len;
     walk.effect(root)
         .err()
         .map(|reason| (reason, walk.stage_at.filter(|_| STAGED.contains(&reason))))
@@ -295,8 +292,6 @@ struct Walk<'b> {
     stack: HashMap<u32, usize>,
     /// The operand a [`STAGED`] refusal names: staged into a temp, it lowers.
     stage_at: Option<HirId>,
-    /// Block statements an escaping stack array is boxed before.
-    box_at: HashMap<u32, Vec<u32>>,
     /// Frame-slot class locals boxed at their escape ([`class_boxes`]).
     class_boxed: rustc_hash::FxHashSet<u32>,
 }
@@ -906,10 +901,6 @@ impl Walk<'_> {
                 for &s in stmts {
                     self.effect(s)?;
                 }
-                // An escape boxes before a statement, not a value.
-                if self.box_at.contains_key(&tail.0) {
-                    return Err("stack-escape-tail");
-                }
                 self.value(*tail)
             }
             // `yield v` / `yield from h`: the operand, then `YieldCoro` /
@@ -1117,17 +1108,10 @@ impl Walk<'_> {
                 self.word(*init)?;
                 self.value(*init)
             }
-            // A type-only `let x: T;` of a scalar starts at zero.
-            HirKind::Let { local, init: None } => match body.local(*local).ty.as_ref().and_then(primitive) {
-                Some(coil_ty::INT | coil_ty::FLOAT | coil_ty::FLOAT32 | coil_ty::BOOL | coil_ty::BYTE) => Ok(()),
-                // Any other one-word type starts as a null placeholder that
-                // `unassigned_reads` proves is never read (#1273).
-                _ if body.local(*local).ty.as_ref().and_then(|ty| classify(self.checker, ty)).is_some_and(|c| is_word(c) && c != ValueClass::Enum) =>
-                {
-                    Ok(())
-                }
-                _ => Err("uninitialized-let"),
-            },
+            // A type-only `let x: T;` starts at zero: a scalar's value, and
+            // of any other type a placeholder, one word or two, that
+            // `unassigned_reads` proves is never read (#1273, #3792).
+            HirKind::Let { init: None, .. } => Ok(()),
             HirKind::Clear(_) => Ok(()),
             // `let (a, b) = t` / `let { x } = r`: the value to a temp, then
             // each name read from it (`Index` / `GetField`).

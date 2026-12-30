@@ -207,13 +207,12 @@ jobs:
           shared-key: ci-windows-ucrt-default
           save-if: false
 
-      - name: HIR and coil fmt round trip over the corpus
+      - name: HIR over the corpus
         shell: msys2 {0}
         run: |
           cargo_bin="$(cygpath -u "${CARGO_HOME:-$USERPROFILE/.cargo}")/bin"
           export PATH="$MINGW_PREFIX/bin:$cargo_bin:/usr/bin:$PATH"
           cargo test -p compiler --test hir_corpus
-          cargo test -p parser --test fmt_round_trip
 
   # ─────────────────────────────────── macOS ───────────────────────────────────
   #
@@ -241,18 +240,22 @@ jobs:
           shared-key: test
 
       - name: Build all CLI binaries
-        run: cargo build
+        run: cargo build --profile ci-debug
 
       # The whole suite in one job, the corpus-wide tests included: a second
-      # macOS job would only queue for another of the capped runners.
+      # macOS job would only queue for another of the capped runners. At
+      # opt-level 1, as in ci.yml: unoptimized it did not fit the job's time
+      # limit, and a job over it ends as `cancelled`, not failed (#3773).
       - name: Workspace tests
+        env:
+          CI_TEST_PROFILE: ci-debug
         run: |
           # The default nofile limit (256) is low for parallel test runs.
           ulimit -n 65536 || true
           scripts/ci_test.sh all
 
       - name: Showcase project tests
-        run: BIN=./target/debug/coil ./examples/projects/run-tests.sh
+        run: BIN=./target/ci-debug/coil ./examples/projects/run-tests.sh
 
   harness-build-macos:
     name: harness build (${{ matrix.mode }}, macos-latest)
