@@ -10,6 +10,9 @@ use compiler::check::gives_value;
 use compiler::check::literal;
 use compiler::check::old_values;
 use compiler::check::short;
+use compiler::check::at_name;
+use compiler::check::names_in;
+use compiler::check::some;
 use compiler::constant::peel;
 use compiler::check::Local;
 use compiler::check::LocalKind;
@@ -242,6 +245,253 @@ impl Builder {
             e.end,
             Kind::Lambda(self.body.lambdas.len() - 1, x.name, held),
         );
+    }
+
+    /// A call, and those of what it gives with the arguments that are left.
+    fn calls(Expr e, Expr f, Vec<Arg> args, Ty ty) -> int {
+        let cuts = match self.checked.cuts.get(e.id) {
+            Option::Some(cuts) => cuts,
+            Option::None => {
+                return self.call(e, f, args, ty);
+            },
+        };
+        let at = self.checked.callee_of[e.id];
+        let of = if at == VALUE {
+            result(self.checked.types[f.id])
+        } else {
+            with(
+                self.checked.functions[at].returns,
+                self.checked.given.get(e.id).unwrap_or(Vec::new()),
+            )
+        };
+        let x = self.call(e, f, some(args, 0, cuts[0]), of);
+        if at != VALUE && self.checked.callee_of[peel(f).id] < 0 {
+            // What tells the two calls from one: see `print`.
+            self.body.exprs[x].end = f.end;
+        }
+        for i in 1..cuts.len() {
+            of = if i + 1 == cuts.len() {
+                ty
+            } else {
+                result(of)
+            };
+            let words = self.arguments(some(args, cuts[i - 1], cuts[i]));
+            x = self.add(of, e.start, e.end, Kind::CallValue(x, words));
+        }
+        return x;
+    }
+
+    /// A call whose arguments are all of one function.
+    fn call(Expr e, Expr f, Vec<Arg> args, Ty ty) -> int {
+        if self.checked.local_of[e.id] >= 0 {
+            // `old(x)`
+            return self.add(
+                ty,
+                e.start,
+                e.end,
+                Kind::Local(self.held(self.checked.local_of[e.id])),
+            );
+        }
+        if self.checked.callee_of[e.id] == VALUE {
+            let of = self.expr(f);
+            return self.add(ty, e.start, e.end, Kind::CallValue(of, self.arguments(args)));
+        }
+        if let ExprKind::Field(x, name) = peel(f).kind {
+            let v = self.expr(x);
+            let at = self.checked.callee_of[e.id];
+            if at >= 0 {
+                let words: Vec<int> = [v];
+                for x in self.arguments(args) {
+                    words.push(x);
+                }
+                if name.text == "unwrap_or" &&
+                   is_builtin(self.body.exprs[v].ty) &&
+                   words.len() == 2 &&
+                   self.is_literal_value(words[1]) {
+                    // It can wait for the case that needs it.
+                    return self.value_or(e, v, words[1], ty);
+                }
+                return self.in_order(e, at, words, "." + name.text, ty);
+            }
+            let kind = if name.text == "len" {
+                Kind::Len(v)
+            } else if is_vec(self.body.exprs[v].ty) {
+                let words: Vec<int> = [v];
+                for a in args {
+                    words.push(self.expr(a.value));
+                }
+                Kind::Vec(vec_method(name.text), words)
+            } else {
+                Kind::Show(v)
+            };
+            return self.add(ty, e.start, e.end, kind);
+        }
+        let words = self.arguments(args);
+        let tag = self.checked.case_of[e.id];
+        let at = self.checked.callee_of[e.id];
+        if tag < 0 && at >= 0 {
+            let name = match peel(f).kind {
+                ExprKind::Path(p) => self.called(p, at),
+                default => if self.checked.callee_of[peel(f).id] >= 0 {
+                    // By another name.
+                    self.checked.functions[at].name
+                } else {
+                    spelled(f)
+                },
+            };
+            return self.in_order(e, at, words, name + self.place_text(at), ty);
+        }
+        let id = self.add(
+            ty,
+            e.start,
+            e.end,
+            if tag >= 0 {
+                Kind::Make(tag, words)
+            } else {
+                // The other functions without a number are methods.
+                Kind::Vec(
+                    if args.len() == 0 {
+                        VecFn::New
+                    } else {
+                        VecFn::WithCapacity
+                    },
+                    words,
+                )
+            },
+        );
+        return self.given(e, id);
+    }
+
+    /// The arguments as they are written.
+    fn arguments(Vec<Arg> args) -> Vec<int> {
+        let out: Vec<int> = [];
+        for a in args {
+            let x = self.expr(a.value);
+            let node = self.body.exprs[x];
+            if let Option::Some(n) = a.name {
+                x = self.add(node.ty, a.start, a.end, Kind::Named(n.text, x));
+            } else if a.spread {
+                x = self.add(node.ty, a.start, a.end, Kind::Spread(x));
+            }
+            out.push(x);
+        }
+        return out;
+    }
+
+    /// The call `e` of function `at`.
+    fn in_order(Expr e, int at, Vec<int> words, string name, Ty ty) -> int {
+        let names = names_in(self.checked.functions[at]);
+        let own = if !self.checked.functions[at].is_static {
+            1
+        } else {
+            0
+        };
+        let slots: Vec<int> = [];
+        for i in 0..words.len() {
+            slots
+                .push(
+                    match self.body.exprs[words[i]].kind {
+                        Kind::Named(n, _) => at_name(names, n),
+                        default => i,
+                    },
+                );
+        }
+        let (stmts, all) = self.ahead(e, words, slots, own);
+        let call = self.given(e, self.add(ty, e.start, e.end, Kind::Call(at, name, all)));
+        return if stmts.len() > 0 {
+            self.add(ty, e.start, e.end, Kind::Block(stmts, Option::Some(call)))
+        } else {
+            call
+        };
+    }
+
+    /// Named arguments run in the order they are written: where that is not the
+    /// order of the parameters, `slots`, those that do something run ahead of the
+    /// call. Gives what does, and the arguments then. The first `own` are the
+    /// receiver.
+    fn ahead(Expr e, Vec<int> words, Vec<int> slots, int own) -> (Vec<int>, Vec<int>) {
+        let sorted = true;
+        let pure = true;
+        let count = 0;
+        for i in own..words.len() {
+            sorted = sorted && (i == own || slots[i] >= slots[i - 1]);
+            if let Kind::Spread(_) = self.body.exprs[words[i]].kind {
+                sorted = true;
+                break;
+            }
+            pure = pure && self.is_read(words[i]);
+            if !is_literal(self.body.exprs[self.argument(words[i])].kind) {
+                count += 1;
+            }
+        }
+        let stmts: Vec<int> = [];
+        if sorted || pure || count < 2 {
+            return (stmts, words);
+        }
+        let out: Vec<int> = [];
+        for i in 0..words.len() {
+            let x = self.argument(words[i]);
+            let node = self.body.exprs[x];
+            if is_literal(node.kind) || i < own && self.only_fields(x) {
+                out.push(words[i]);
+                continue;
+            }
+            let t = self.temp(
+                if i < own {
+                    "recv"
+                } else {
+                    "arg" + (i - own).show()
+                },
+                node.ty,
+            );
+            stmts.push(self.add(Ty::Unit, e.start, e.end, Kind::Let(t, Option::Some(x))));
+            let read = self.add(node.ty, e.start, e.end, Kind::Local(t));
+            out.push(
+                match self.body.exprs[words[i]].kind {
+                    Kind::Named(n, _) => self.add(node.ty, e.start, e.end, Kind::Named(n, read)),
+                    default => read,
+                },
+            );
+        }
+        return (stmts, out);
+    }
+
+    /// What tells function `at` from others of its name.
+    fn place_text(int at) -> string {
+        if self.checked.functions[at].owner != "" {
+            return "";
+        }
+        return match self.checked.place_of.get(at) {
+            Option::Some(i) => " overload#" + i.show(),
+            Option::None => "",
+        };
+    }
+
+    /// The value of the argument `x`.
+    fn argument(int x) -> int {
+        return match self.body.exprs[x].kind {
+            Kind::Named(_, y) => y,
+            default => x,
+        };
+    }
+
+    /// Whether nothing another argument does can change the value of `x`, which
+    /// only reads.
+    fn is_read(int x) -> bool {
+        let kind = self.body.exprs[x].kind;
+        return is_literal(kind) ||
+               match kind {
+            Kind::Local(_) => true,
+            Kind::Global(_, _) => true,
+            Kind::Static(_, _) => true,
+            Kind::Named(_, y) => self.is_read(y),
+            Kind::Un(_, y) => self.is_read(y),
+            Kind::Field(y, _) => self.is_read(y),
+            Kind::Bin(_, a, b) => self.is_read(a) && self.is_read(b),
+            Kind::And(a, b) => self.is_read(a) && self.is_read(b),
+            Kind::Or(a, b) => self.is_read(a) && self.is_read(b),
+            default => false,
+        };
     }
 
     /// The call `at` with what the type parameters of the function are there.
@@ -739,96 +989,7 @@ impl Builder {
                     Kind::Str(s)
                 },
             ),
-            ExprKind::Call(f, args) => {
-                if self.checked.local_of[e.id] >= 0 {
-                    // `old(x)`
-                    return self.add(
-                        ty,
-                        e.start,
-                        e.end,
-                        Kind::Local(self.held(self.checked.local_of[e.id])),
-                    );
-                }
-                if self.checked.callee_of[e.id] == VALUE {
-                    let of = self.expr(f);
-                    let words: Vec<int> = [];
-                    for a in args {
-                        words.push(self.expr(a.value));
-                    }
-                    return self.add(ty, e.start, e.end, Kind::CallValue(of, words));
-                }
-                if let ExprKind::Field(x, name) = peel(f).kind {
-                    let v = self.expr(x);
-                    let at = self.checked.callee_of[e.id];
-                    if at >= 0 {
-                        let words: Vec<int> = [v];
-                        for a in args {
-                            words.push(self.expr(a.value));
-                        }
-                        if name.text == "unwrap_or" &&
-                           is_builtin(self.body.exprs[v].ty) &&
-                           words.len() == 2 &&
-                           self.is_literal_value(words[1]) {
-                            // It can wait for the case that needs it.
-                            return self.value_or(e, v, words[1], ty);
-                        }
-                        return self.given(
-                            e,
-                            self.add(ty, e.start, e.end, Kind::Call(at, "." + name.text, words)),
-                        );
-                    }
-                    let kind = if name.text == "len" {
-                        Kind::Len(v)
-                    } else if is_vec(self.body.exprs[v].ty) {
-                        let words: Vec<int> = [v];
-                        for a in args {
-                            words.push(self.expr(a.value));
-                        }
-                        Kind::Vec(vec_method(name.text), words)
-                    } else {
-                        Kind::Show(v)
-                    };
-                    return self.add(ty, e.start, e.end, kind);
-                }
-                let words: Vec<int> = [];
-                for a in args {
-                    words.push(self.expr(a.value));
-                }
-                let tag = self.checked.case_of[e.id];
-                let id = self.add(
-                    ty,
-                    e.start,
-                    e.end,
-                    if tag >= 0 {
-                        Kind::Make(tag, words)
-                    } else if self.checked.callee_of[e.id] < 0 {
-                        // The other functions without a number are methods.
-                        Kind::Vec(
-                            if args.len() == 0 {
-                                VecFn::New
-                            } else {
-                                VecFn::WithCapacity
-                            },
-                            words,
-                        )
-                    } else {
-                        Kind::Call(
-                            self.checked.callee_of[e.id],
-                            match peel(f).kind {
-                                ExprKind::Path(p) => self.called(p, self.checked.callee_of[e.id]),
-                                default => if self.checked.callee_of[peel(f).id] >= 0 {
-                                    // By another name.
-                                    self.checked.functions[self.checked.callee_of[e.id]].name
-                                } else {
-                                    spelled(f)
-                                },
-                            },
-                            words,
-                        )
-                    },
-                );
-                self.given(e, id)
-            },
+            ExprKind::Call(f, args) => self.calls(e, f, args, ty),
             ExprKind::Field(x, _) => {
                 let v = self.expr(x);
                 let i = self.checked.field_of[e.id];
@@ -888,7 +1049,11 @@ impl Builder {
                     words.push(self.expr(borrowed(a.value) ?? a.value));
                     at.push(i);
                 }
-                let made = self.add(ty, e.start, e.end, Kind::New(words, at));
+                let (stmts, all) = self.ahead(e, words, at, 0);
+                let made = self.add(ty, e.start, e.end, Kind::New(all, at));
+                if stmts.len() > 0 {
+                    made = self.add(ty, e.start, e.end, Kind::Block(stmts, Option::Some(made)));
+                }
                 if self.checked.local_of[e.id] >= 0 {
                     self.with_rules(e, made, ty, path.text())
                 } else {
@@ -1663,6 +1828,14 @@ fn spelled(Expr f) -> string {
         ExprKind::Name(n) => n,
         ExprKind::Path(p) => p.text(),
         default => "",
+    };
+}
+
+/// What a function of type `t` gives.
+fn result(Ty t) -> Ty {
+    return match t {
+        Ty::Fn(_, gives) => gives,
+        default => panic "a function of another type",
     };
 }
 

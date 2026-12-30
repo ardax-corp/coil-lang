@@ -586,3 +586,31 @@ test("views") {
         "E0151 a `V` view cannot be held inside a `[V; 1]`",
     );
 }
+
+test("calls") {
+    let f = "fn f(int a, int b) -> int { return a; } fn r(int a, int... xs) -> int { return a; } fn g(Vec<int> v) { let _ = ";
+    assert!(errors(f + "f(1, c: 2); }") == "E0207 Unknown named argument `c` in call to `f`");
+    assert!(errors(f + "f(1, a: 2); }") == "E0208 Duplicate named argument `a` in call to `f`");
+    assert!(
+        errors(f + "f(a: 1, 2); }") ==
+        "E0119 Positional argument after named argument in call to `f`",
+    );
+    assert!(
+        errors(f + "f(1, 2, 3); }") == "E0119 Function `f` was called with too many arguments (it accepts 2, but argument #3 was given)",
+    );
+    assert!(errors(f + "f(...v); }") == "E0119 cannot spread dynamic-length array");
+    assert!(errors(f + "f(...1); }") == "E0119 cannot spread value of type `int`");
+    assert!(
+        errors(f + "r(1, xs: 2); }") ==
+        "E0119 Cannot pass rest parameter `xs` by name in call to `r`",
+    );
+    assert!(
+        errors("fn t(int... xs, int a) {}") ==
+        "E0119 Rest parameter `xs` must be the last parameter",
+    );
+}
+
+test("functions of one name") {
+    let k = "fn k(int a) {} fn k(float a) {} ";
+    assert!(errors(k + "fn g() { k(true); }") == "E0120 No overload of `k` accepts 1 argument");
+}

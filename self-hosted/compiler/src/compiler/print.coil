@@ -162,6 +162,14 @@ fn last(string name) -> string {
     return parts[parts.len() - 1];
 }
 
+fn is_call(Kind k) -> bool {
+    return match k {
+        Kind::Call(_, _, _) => true,
+        Kind::CallValue(_, _) => true,
+        default => false,
+    };
+}
+
 class Printer {
     pub body: Body,
     pub lines: Vec<string>,
@@ -232,6 +240,30 @@ impl Printer {
             );
         self.node(f.over, pad + "  ");
         self.node(f.body, pad + "  ");
+    }
+
+    /// What the call `at` calls, and what is below it: a value called with more
+    /// than it takes is one call as it was written.
+    fn flat(int at) -> (string, Vec<int>) {
+        let n = self.body.exprs[at];
+        return match n.kind {
+            Kind::Call(_, name, args) => (name, args),
+            Kind::CallValue(f, args) => {
+                let of = self.body.exprs[f];
+                let name = "value";
+                let all: Vec<int> = [f];
+                if of.start == n.start && of.end == n.end && is_call(of.kind) {
+                    let (inner, first) = self.flat(f);
+                    name = inner;
+                    all = first;
+                }
+                for a in args {
+                    all.push(a);
+                }
+                (name, all)
+            },
+            default => panic "no call",
+        };
     }
 
     pub fn node(int at, string pad) {
@@ -441,12 +473,19 @@ impl Printer {
                 "lambda " + name
             },
             Kind::Fn(_, name) => "global " + name,
-            Kind::CallValue(f, args) => {
-                below = [f];
-                for a in args {
-                    below.push(a);
-                }
-                "call value"
+            Kind::Named(name, x) => {
+                below = [x];
+                "named " + name
+            },
+            Kind::Spread(x) => {
+                self.lines.push(pad + "spread");
+                self.node(x, pad + "  ");
+                return;
+            },
+            Kind::CallValue(_, _) => {
+                let (name, all) = self.flat(at);
+                below = all;
+                "call " + name
             },
             Kind::Match(x, a) => {
                 below = [x];

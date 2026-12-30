@@ -160,7 +160,14 @@ that it writes to, keeps and gives back every argument that can change; a parame
 for the caller is pinned meanwhile, so what the function keeps is a copy. `let f = id;` of a generic function
 is another name for it, with types of its own at each use, and makes no value. A lambda captures by copy and
 holds only what its body names; a captured object it writes to is a fresh copy in each call.
-`use (mut x)`, a type parameter's method as a value and partial application are left out.
+`use (mut x)` and a type parameter's method as a value are left out.
+
+Functions may share a name: the arguments, or the function type that is expected, choose one
+(`Checker.overload`). Arguments may have names, `...x` hands over the items of a tuple, a fixed array
+or a `Vec`, and `T... xs` takes the rest as a `Vec<T>`; they are read in the order written. A call
+that leaves arguments out is a function of those (`mono.partial`), and one with more than the function
+takes calls the result. `int -> int -> int` is one type for a function of two and for one that
+gives a function: the runtime sees which it has. `... xs` of any types is left out.
 What the same call also writes to is no part of what a lambda holds (#3816, #3818) or a method gave (#3817),
 and the pin ends with the call (#3819).
 

@@ -467,6 +467,8 @@ class Tables {
     pub cycle: Vec<int>,
     /// What each does with its parameters.
     pub effects: Vec<Effect>,
+    /// How many parameters each takes.
+    pub takes: Vec<int>,
     /// The numbers of the string literals.
     pub strings: HashMap<string, int>,
     /// The numbers of the runtime's functions.
@@ -936,6 +938,8 @@ impl Lower {
             Kind::Call(f, _, args) => self.call(at, f, args, returned),
             Kind::CallValue(f, args) => self.call_value(at, f, args, returned),
             Kind::Lambda(f, _, held) => self.function_value(at, f, held),
+            Kind::Named(_, _) => panic "a named argument after `mono`",
+            Kind::Spread(_) => panic "a `...` argument after `mono`",
             Kind::Fn(f, _) => self.function_value(at, f, Vec::new()),
             Kind::Over(_, _, _) => panic "an operator that `mono` left",
             Kind::Range(_, _, _) => panic "a range outside a for",
@@ -2671,17 +2675,17 @@ impl Lower {
             }
             self.pack(v, self.body.exprs[x].ty, words);
         }
-        let takes = match self.body.exprs[at].ty {
-            Type::Fn(takes, _) => takes.len(),
-            default => panic "a function of another type",
-        };
         let from = self.ssa.func.types.len();
         let out = self
             .ssa
             .emit(
                 Ty::HeapRef,
                 Op::Alloc {
-                    kind: AllocKind::Fn(self.known.labels[f], takes << 16 | words.len(), 0),
+                    kind: AllocKind::Fn(
+                        self.known.labels[f],
+                        self.known.takes[f] << 16 | words.len(),
+                        0,
+                    ),
                     elems: words,
                     kinds: self.kinds_of(words),
                 },

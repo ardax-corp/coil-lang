@@ -172,6 +172,24 @@ fn parts(Ty t) -> Vec<Ty> {
     };
 }
 
+/// The type of a function. One that takes an `a` and gives what takes a `b` is
+/// called as one that takes both.
+fn fn_type(Vec<Ty> takes, Ty gives) -> Ty {
+    if let Ty::Fn(more, last) = gives {
+        if takes.len() > 0 && more.len() > 0 {
+            let all: Vec<Ty> = [];
+            for t in takes {
+                all.push(t);
+            }
+            for t in more {
+                all.push(t);
+            }
+            return Ty::Fn(all, last);
+        }
+    }
+    return Ty::Fn(takes, gives);
+}
+
 /// `t` with these parts, as many as it has.
 fn rebuilt(Ty t, Vec<Ty> of) -> Ty {
     return match t {
@@ -188,7 +206,7 @@ fn rebuilt(Ty t, Vec<Ty> of) -> Ty {
             for i in 0..last {
                 takes.push(of[i]);
             }
-            Ty::Fn(takes, of[last])
+            fn_type(takes, of[last])
         },
         Ty::Enum(i, name, _) => Ty::Enum(i, name, of),
         Ty::Class(i, name, _) => Ty::Class(i, name, of),
@@ -944,6 +962,41 @@ impl Types {
         };
     }
 
+    /// Whether each type of `a` could be made one with that of `b`.
+    pub fn fits(Vec<Ty> a, Vec<Ty> b) -> bool {
+        let before = self.bound;
+        let all = a.len() == b.len();
+        for i in 0..a.len() {
+            all = all && self.unify(a[i], b[i]);
+        }
+        self.bound = before;
+        return all;
+    }
+
+    /// The same of two functions that take different numbers, whose parts these
+    /// are: what one gives may be what takes the others.
+    fn unify_ends(Vec<Ty> a, Vec<Ty> b) -> bool {
+        let (short, long) = if a.len() < b.len() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let n = short.len() - 1;
+        if n == 0 {
+            return false;
+        }
+        for i in 0..n {
+            if !self.unify(short[i], long[i]) {
+                return false;
+            }
+        }
+        let takes: Vec<Ty> = [];
+        for i in n..long.len() - 1 {
+            takes.push(long[i]);
+        }
+        return self.unify(short[n], Ty::Fn(takes, long[long.len() - 1]));
+    }
+
     /// Makes the two types one, if they can be.
     pub fn unify(Ty a, Ty b) -> bool {
         let x = self.resolve(a);
@@ -967,6 +1020,9 @@ impl Types {
         }
         let of = parts(x);
         let other = parts(y);
+        if is_fn(x) && of.len() != other.len() {
+            return self.unify_ends(of, other);
+        }
         if of.len() == 0 || of.len() != other.len() {
             return false;
         }

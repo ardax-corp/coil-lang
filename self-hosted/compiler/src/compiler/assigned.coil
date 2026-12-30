@@ -99,6 +99,8 @@ impl Walk {
             Kind::Or(a, b) => self.maybe(a, b),
             Kind::Un(_, x) => self.expr(x),
             Kind::Cast(x) => self.expr(x),
+            Kind::Named(_, x) => self.expr(x),
+            Kind::Spread(x) => self.expr(x),
             Kind::Len(x) => self.expr(x),
             Kind::Show(x) => self.expr(x),
             Kind::Range(a, b, _) => {

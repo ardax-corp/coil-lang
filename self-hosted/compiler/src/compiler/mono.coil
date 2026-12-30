@@ -7,7 +7,11 @@ use compiler::check::Local;
 use compiler::check::LocalKind;
 use compiler::check::is_plain;
 use compiler::build::resolved;
+use compiler::build::is_literal;
 use compiler::check::Signature;
+use compiler::check::at_name;
+use compiler::check::has_rest;
+use compiler::check::names_in;
 use compiler::check::short;
 use compiler::hir::Bin;
 use compiler::hir::Body;
@@ -147,6 +151,29 @@ fn traits_function(Traits traits, string name) -> int {
     return -1;
 }
 
+/// Whether `x` is a local or a part of one.
+fn is_place(Body b, int x) -> bool {
+    return match b.exprs[x].kind {
+        Kind::Local(_) => true,
+        Kind::Static(_, _) => true,
+        Kind::Field(y, _) => is_place(b, y),
+        Kind::Item(y, _) => is_place(b, y),
+        default => false,
+    };
+}
+
+/// Another expression for the place `x`.
+fn again(Body b, int x, Ty t) -> int {
+    return add(b, b.exprs[x], t, b.exprs[x].kind);
+}
+
+fn is_vec_type(Ty t) -> bool {
+    return match t {
+        Ty::Vec(_) => true,
+        default => false,
+    };
+}
+
 class Mono {
     /// As they were checked.
     pub bodies: Vec<Option<Body>>,
@@ -238,6 +265,16 @@ impl Mono {
                     b.exprs[i] = new Node(ty, n.start, n.end, Kind::Call(f, name, words));
                 }
             }
+            if self.is_shaped(b, n.kind) {
+                let of: Vec<Ty> = [];
+                for t in b.given.get(i).unwrap_or(Vec::new()) {
+                    of.push(self.ty(t, args));
+                }
+                let kind = self.arranged(b, n, ty, of, args, from);
+                b.exprs[i] = new Node(ty, n.start, n.end, kind);
+                i += 1;
+                continue;
+            }
             if let Option::Some(given) = b.given.get(i) {
                 let of: Vec<Ty> = [];
                 for t in given {
@@ -254,6 +291,273 @@ impl Mono {
         }
         b.lambdas = Vec::new();
         return b;
+    }
+
+    /// Whether the call `k` has not one argument for each parameter, in order.
+    fn is_shaped(Body b, Kind k) -> bool {
+        let words = match k {
+            Kind::Call(f, _, words) => {
+                let sig = self.functions[f];
+                if sig.native == "format" {
+                    return false;
+                }
+                if has_rest(sig) || words.len() < sig.params.len() {
+                    return true;
+                }
+                words
+            },
+            Kind::CallValue(_, words) => words,
+            default => {
+                return false;
+            },
+        };
+        for w in words {
+            match b.exprs[w].kind {
+                Kind::Named(_, _) => {
+                    return true;
+                },
+                Kind::Spread(_) => {
+                    return true;
+                },
+                default => {},
+            }
+        }
+        return false;
+    }
+
+    /// The call `n`, whose result is `ty`, with an argument for each parameter in
+    /// their order. One that leaves some out is a function that takes them. `of`
+    /// are the type parameters of the function, `args` those of `b`.
+    fn arranged(Body b, Node n, Ty ty, Vec<Ty> of, Vec<Ty> args, int from) -> Kind {
+        let names: Vec<string> = [];
+        let takes: Vec<Ty> = [];
+        let rest = false;
+        let words: Vec<int> = [];
+        let gives = ty;
+        match n.kind {
+            Kind::Call(f, _, all) => {
+                let sig = self.functions[f];
+                names = names_in(sig);
+                rest = has_rest(sig);
+                for t in sig.params {
+                    takes.push(self.ty(t, of));
+                }
+                gives = self.ty(sig.returns, of);
+                words = all;
+            },
+            Kind::CallValue(_, all) => {
+                // The runtime takes the words as they are.
+                rest = true;
+                takes.push(Ty::Unknown);
+                words = all;
+            },
+            default => panic "no call",
+        }
+        let fixed = if rest {
+            takes.len() - 1
+        } else {
+            takes.len()
+        };
+        // What runs ahead of the call: all arguments up to one that is taken
+        // apart.
+        let stmts: Vec<int> = [];
+        let last = -1;
+        for k in 0..words.len() {
+            if let Kind::Spread(x) = b.exprs[words[k]].kind {
+                if !is_vec_type(self.ty(b.exprs[x].ty, args)) && !is_place(b, x) {
+                    last = k;
+                }
+            }
+        }
+        for k in 0..last + 1 {
+            let (x, kind) = match b.exprs[words[k]].kind {
+                Kind::Named(_, x) => (x, b.exprs[words[k]].kind),
+                Kind::Spread(x) => (x, b.exprs[words[k]].kind),
+                default => (words[k], Kind::Unit),
+            };
+            if is_place(b, x) || is_literal(b.exprs[x].kind) {
+                continue;
+            }
+            let t = self.ty(b.exprs[x].ty, args);
+            let l = b.locals.len();
+            b.locals.push(new Local("", t, LocalKind::Let));
+            stmts.push(add(b, n, Ty::Unit, Kind::Let(l, Option::Some(x))));
+            let read = add(b, n, t, Kind::Local(l));
+            words[k] = match kind {
+                Kind::Named(name, _) => add(b, n, t, Kind::Named(name, read)),
+                Kind::Spread(_) => add(b, n, t, Kind::Spread(read)),
+                default => read,
+            };
+        }
+        let slots: Vec<int> = [];
+        for _ in takes {
+            slots.push(-1);
+        }
+        let more: Vec<int> = [];
+        let next = 0;
+        for w in words {
+            let all: Vec<int> = [];
+            match b.exprs[w].kind {
+                Kind::Named(name, x) => {
+                    slots[at_name(names, name)] = x;
+                },
+                Kind::Spread(x) => {
+                    let t = self.ty(b.exprs[x].ty, args);
+                    match t {
+                        Ty::Tuple(items) => {
+                            for i in 0..items.len() {
+                                all.push(add(b, n, items[i], Kind::Item(again(b, x, t), i)));
+                            }
+                        },
+                        Ty::Array(e, len) => {
+                            for i in 0..len {
+                                let at = add(b, n, Ty::Int, Kind::Int(i));
+                                all.push(add(b, n, e, Kind::Index(again(b, x, t), at)));
+                            }
+                        },
+                        default => {
+                            slots[fixed] = x;
+                        },
+                    }
+                },
+                default => {
+                    all.push(w);
+                },
+            }
+            for x in all {
+                while next < fixed && slots[next] >= 0 {
+                    next += 1;
+                }
+                if next < fixed {
+                    slots[next] = x;
+                } else {
+                    more.push(x);
+                }
+            }
+        }
+        if let Kind::CallValue(_, _) = n.kind {
+            slots = more;
+            takes = Vec::new();
+        } else if rest && slots[fixed] < 0 {
+            slots[fixed] = add(b, n, takes[fixed], Kind::Array(more));
+        }
+        let left: Vec<int> = [];
+        for i in 0..takes.len() {
+            if slots[i] < 0 {
+                left.push(i);
+            }
+        }
+        let kind = if left.len() > 0 {
+            self.partial(b, n, ty, gives, takes, slots, left, of, from)
+        } else {
+            match n.kind {
+                Kind::Call(f, name, _) => if of.len() > 0 {
+                    self.call(b, n, Kind::Call(f, name, slots), of)
+                } else {
+                    Kind::Call(self.function(f, of), name, slots)
+                },
+                Kind::CallValue(f, _) => Kind::CallValue(f, slots),
+                default => n.kind,
+            }
+        };
+        return if stmts.len() > 0 {
+            Kind::Block(stmts, Option::Some(add(b, n, ty, kind)))
+        } else {
+            kind
+        };
+    }
+
+    /// The function that takes the parameters `left` of the call `n` and holds the
+    /// other arguments.
+    fn partial(
+        Body b,
+        Node n,
+        Ty ty,
+        Ty gives,
+        Vec<Ty> takes,
+        Vec<int> slots,
+        Vec<int> left,
+        Vec<Ty> of,
+        int from,
+    ) -> Kind {
+        let locals: Vec<Local> = [];
+        let all: Vec<int> = [];
+        for _ in takes {
+            all.push(-1);
+        }
+        for i in left {
+            all[i] = locals.len();
+            locals.push(new Local("a" + i.show(), takes[i], LocalKind::Param));
+        }
+        let held: Vec<int> = [];
+        // A value of no words is made now and not held.
+        let stmts: Vec<int> = [];
+        for i in 0..takes.len() {
+            if slots[i] >= 0 && takes[i] == Ty::Unit {
+                stmts.push(slots[i]);
+            } else if slots[i] >= 0 {
+                all[i] = locals.len();
+                held.push(slots[i]);
+                locals.push(new Local("a" + i.show(), takes[i], LocalKind::Let));
+            }
+        }
+        let name = b.name + "::<partial@" + n.start.show() + ">";
+        let p = new Body(
+            name,
+            Option::None,
+            false,
+            left.len(),
+            locals,
+            gives,
+            [],
+            [],
+            0,
+            HashMap::new(),
+            [],
+            0,
+            held.len(),
+            true,
+            [],
+            HashMap::new(),
+        );
+        let words: Vec<int> = [];
+        for i in 0..takes.len() {
+            words
+                .push(
+                    add(
+                        p,
+                        n,
+                        takes[i],
+                        if all[i] < 0 {
+                            Kind::Unit
+                        } else {
+                            Kind::Local(all[i])
+                        },
+                    ),
+                );
+        }
+        let call = match n.kind {
+            Kind::Call(f, name, _) => add(
+                p,
+                n,
+                gives,
+                Kind::Call(self.function(f, of), name, words),
+            ),
+            default => panic "no call of a function",
+        };
+        p.root = add(p, n, gives, Kind::Block([], Option::Some(call)));
+        let at = self.out.bodies.len();
+        self.out.bodies.push(Option::Some(p));
+        self.out.refusals.push(Option::None);
+        self.out.from.push(from);
+        self.out.names.insert(at, name);
+        self.out.types.push("a call with arguments left out");
+        let made = Kind::Lambda(at, name, held);
+        return if stmts.len() > 0 {
+            Kind::Block(stmts, Option::Some(add(b, n, ty, made)))
+        } else {
+            made
+        };
     }
 
     /// The function for lambda `b` of function `from` for these types.
@@ -280,6 +584,16 @@ impl Mono {
             Ty::Fn(takes, gives) => (takes, gives),
             default => panic "a function of another type",
         };
+        if let Option::Some(b) = self.out.bodies[f] {
+            // It may take fewer and give a function.
+            if b.generic == 0 && b.params < takes.len() {
+                takes = Vec::new();
+                for i in 0..b.params {
+                    takes.push(b.locals[i].ty);
+                }
+                gives = b.returns;
+            }
+        }
         let single = words(gives, self.out.enums) == 1;
         for t in takes {
             single = single && words(t, self.out.enums) == 1;
@@ -340,6 +654,9 @@ impl Mono {
         }
         for n in b.exprs {
             if !is_settled(n.ty) {
+                return false;
+            }
+            if self.is_shaped(b, n.kind) {
                 return false;
             }
             match n.kind {
