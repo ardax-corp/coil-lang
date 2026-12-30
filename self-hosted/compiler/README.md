@@ -88,8 +88,7 @@ An enum is one of the program's or an `Option` or `Result`. Its form follows fro
 An enum object never changes. What a pattern binds is borrowed from it where it is only looked
 at, and has its own count otherwise. Payloads may have names, and an enum may hold itself.
 `==` and `!=` compare what two enums hold, `x == E::Plain` only looks at the case. Guards,
-`A | B` patterns, `()` among several payloads and enums with a `drop`
-are still refused. `tools/compare.py --why` counts what the corpus needs next.
+`A | B` patterns and `()` among several payloads are still refused. `tools/compare.py --why` counts what the corpus needs next.
 
 A tuple is the words of its items, at most 16: each a register of its own as a local, a
 parameter and a result, so making one and taking it apart costs nothing. A tuple of two
@@ -114,9 +113,18 @@ what it reads of it (`Effect.touches`), with the reason.
 
 A name can borrow too: `let c = mut place;`, `for mut x in v` and `use (mut x)` of a function
 value. The object keeps its names, but it is pinned: the next second name it gets is a copy.
-`readonly` classes, and those with attributes other than
-`derive` and the hints, with a `drop`, a constant, a static or a default value of a
-field are left out, with the functions that name them.
+Classes with attributes other than `derive` and the hints, with a constant, a static or a
+default value of a field are left out, with the functions that name them.
+
+A class or an enum with a `drop` runs it when its last name ends, at the end of the block that
+has it; the runtime finds it through the table of classes (`Compiled.classes`), where the enums
+come after the classes. An object like that is kept to the end of its block, not to its last use
+(`Op::KeepAlive`).
+
+A `defer` runs at the end of its block. What it captures without `mut` is copied where it
+stands. Each way out of the block that is known when compiling (its end, `break`, `return`, `?`)
+has the body in line. For a panic the function keeps in homes what the bodies need and which of them
+wait, and `Func.cleanup` runs those, the last first, before it lets go of what the function owns.
 
 Functions, classes and enums may be generic. A body is checked once, with its type parameters as
 they are, and a call finds their types from its arguments and from what is expected of it.

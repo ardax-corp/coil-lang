@@ -6,7 +6,8 @@ to them directly and through functions, in branches and loops, and prints all it
 has. `compare.py FOLDER` then runs them with both compilers: a missing copy or a
 wrong count shows as another output, a crash or an object left behind. Some
 functions panic at an index; each runs as a task, so the program goes on and
-what the function had must be let go.
+what the function had must be let go. With `--plain` there are no tasks: the first
+panic ends the program.
 
 No object with a name of its own is the value of a branch: the Rust compiler
 does not copy it there (#3796), and no function that writes a parameter gets the
@@ -208,6 +209,9 @@ fn run(unit -> int body) {
         default => { let _ = print("other\\n"); },
     }
 }
+"""
+PLAIN = """fn shown(string s) -> int { let _ = print(s + "\\n"); return 0; }
+fn run(unit -> int body) { let _ = body(); }
 """
 SPELLED = {"O": ": Option<A>", "V": ": Vec<A>", "W": ": Vec<E>", "T": ": Vec<string>", "I": ": Vec<(A, int, string)>", "K": ": Tree<A>", "J": ": Vec<((A, string), E, int)>"}
 # What the elements of each kind of Vec are.
@@ -785,12 +789,87 @@ def values(r, i):
 """
 
 
+def defers(r, i):
+    """A function with defers: in blocks and loops, left by every way, panics too."""
+    names = ["a", "b", "v", "e", "t", "w", "n"]
+    def num():
+        return r.choice(["x", "a.n", "b.n", "n", "v.len()", str(r.randint(0, 5))])
+    def word():
+        return r.choice(['"u"', "w", "a.s", f"{num()}.show()", "t[0].s"])
+    def a():
+        return r.choice(["a", "b", "t[0]", f"new A({num()}, {word()})", "a.me()"])
+    def e():
+        return r.choice(["E::Z", f"E::X({num()})", f"E::Y({a()})", f"E::S({word()})", "e"])
+    def change():
+        return r.choice([
+            lambda: f"a = {a()};",
+            lambda: "b.n += 1;",
+            lambda: f"b = {a()};",
+            lambda: f"a.bump({num()});",
+            lambda: f"v.push({a()});",
+            lambda: "if v.len() > 1 { v[0] = v[1]; v[1].n += 2; }",
+            lambda: f"e = {e()};",
+            lambda: "match e { E::Y(q) => { b = q; b.n += 1; }, E::S(q) => { w = q; }, default => { e = E::Y(b); }, }",
+            lambda: f"t = ({a()}, {num()}, {word()});",
+            lambda: f"w = {word()} + \"-\";",
+            lambda: "if w.len() > 12 { w = \"w\"; }",
+            lambda: f"n = ({num()} + 1) % 50;",
+        ])()
+    def tell(tag):
+        return f'let _ = print("{tag}" + a.show() + b.show() + all_a(v) + of(e) + of_g(t) + w + n.show() + "\\n");'
+    def defer(tag):
+        steps = " ".join(change() for _ in range(r.randint(0, 3)))
+        # Assigning a copy is an error: nothing reads it after the defer.
+        use = ", ".join(f"mut {k}" if r.random() < 0.5 or f" {k} = " in " " + steps else k for k in names)
+        return f"defer use ({use}, x) {{ {steps} {tell(tag)} }}"
+    def leave(loop):
+        some = [f"let _ = v[{num()}];", f"n += lone({word()})?;", 'if n % 7 == 3 { raise "seven"; }', f"if {num()} % 5 == 1 {{ return w; }}"]
+        if loop:
+            some += [f"if {num()} % 3 == 1 {{ continue; }}", f"if {num()} % 4 == 2 {{ break; }}"] * 2
+        return r.choice(some)
+    count = [0]
+    def block(deep, loop):
+        lines = []
+        for _ in range(r.randint(2, 6)):
+            what = r.random()
+            if what < 0.3:
+                count[0] += 1
+                lines.append(defer(f"{count[0]}:"))
+            elif what < 0.75:
+                lines.append(change())
+            elif what < 0.85:
+                lines.append(leave(loop))
+            elif deep:
+                head = r.choice(["{", f"if {num()} % 2 == 0 {{", f"for k in 0..{r.randint(1, 4)} {{", "for q in v {"])
+                body = block(deep - 1, loop or head.startswith("for"))
+                if head == "for q in v {":
+                    body = ["b = q;"] + body
+                lines += [head, *("    " + line for line in body), "}"]
+        return lines
+    # The names outlive every block with a defer, so that one may assign them.
+    body = "\n    ".join(["{", *("    " + line for line in block(2, False)), "}", tell("end ")])
+    return f"""fn d{i}_(int x) -> Result<string, string> {{
+    let a = new A(x, "a");
+    let b = new A(1, "b");
+    let v: Vec<A> = [a];
+    let e = E::Y(a);
+    let t = (b, x, "t");
+    let w = "w";
+    let n = x;
+    {body}
+    return w;
+}}
+fn d{i}(int x) -> string {{ return match d{i}_(x) {{ Ok(s) => "ok " + s, Err(s) => "err " + s }}; }}
+"""
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("folder", type=Path)
     ap.add_argument("--from", dest="first", type=int, default=0, metavar="SEED", help="the first program's seed")
     ap.add_argument("--programs", type=int, default=20)
     ap.add_argument("--functions", type=int, default=25, help="how many a program has")
+    ap.add_argument("--plain", action="store_true", help="without tasks, for programs `link` builds")
     args = ap.parse_args()
     args.folder.mkdir(parents=True, exist_ok=True)
     for seed in range(args.first, args.first + args.programs):
@@ -803,7 +882,9 @@ def main():
         calls += [f"    run(fn () => shown(m{i}({x})));" for i in range(args.functions // 3) for x in (0, 4)]
         functions += [values(r, i) for i in range(args.functions // 3)]
         calls += [f"    run(fn () => shown(v{i}({x})));" for i in range(args.functions // 3) for x in (0, 3)]
-        text = TYPES + PANICS + "".join(functions) + "\nfn main() {\n" + "\n".join(calls) + "\n}\n"
+        functions += [defers(r, i) for i in range(args.functions // 3)]
+        calls += [f"    run(fn () => shown(d{i}({x})));" for i in range(args.functions // 3) for x in (0, 3)]
+        text = (TYPES.replace("use task::{scope, Scope, TaskError};\n", "") + PLAIN if args.plain else TYPES + PANICS) + "".join(functions) + "\nfn main() {\n" + "\n".join(calls) + "\n}\n"
         (args.folder / f"program_{seed}.coil").write_text(text)
 
 

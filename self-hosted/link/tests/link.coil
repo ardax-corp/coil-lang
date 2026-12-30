@@ -9,6 +9,8 @@ use link::link::link;
 use mir::text::func_text;
 use mir::verify::verify;
 use mir::write::write_section;
+use opt::optimize::optimize;
+
 use opt::optimize::optimize_program;
 use tests::assert;
 use text::Searchable;
@@ -106,4 +108,20 @@ test("an archive ends with its root") {
         version |= part << 8 * k;
     }
     assert!(version == VERSION);
+}
+
+test("the drop of a class is in the program, and what a defer calls") {
+    let l = linked(
+        "class R { pub n: int } impl R { fn drop() { said(self.n); } } fn said(int n) { } fn late(int n) { } " + "fn f(int n) { { defer use (n) { late(n); } let r = new R(n); if n > 2 { panic \"no\"; } said(r.n); } } fn main() { f(1); }",
+    )?;
+    assert!(names(l).contains("R::drop"));
+    assert!(names(l).contains("late "));
+}
+
+test("an object a defer reads stays one") {
+    let l = linked(
+        "class P { pub x: int } fn late(int n) { } fn risk(int n) { if n > 2 { panic \"no\"; } } " + "fn f(int n) { let p = new P(n); { defer use (p) { late(p.x); } risk(n); } } fn main() { f(1); }",
+    )?;
+    optimize(l.section);
+    let _ = names(l);
 }

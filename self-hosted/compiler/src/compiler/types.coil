@@ -364,6 +364,14 @@ class EnumDef {
     pub refusal: Option<string>,
     /// As for a class.
     pub apart: bool,
+    /// The function that runs before an object of it goes, or -1. Then each value is
+    /// an object, the cases without payloads too.
+    pub drop: int,
+    /// As for a class.
+    pub kept: bool,
+    /// Its place behind the classes, by which the runtime knows it. Only one with a
+    /// `drop` has any.
+    pub place: int,
 }
 
 /// A case of an enum and the types of its payload. Its tag is its place.
@@ -395,6 +403,12 @@ class ClassDef {
     pub view: bool,
     /// Whether it is a `readonly class`: its objects are values that never change.
     pub sealed: bool,
+    /// The function that runs before an object of it goes, or -1. Then it is
+    /// `shared` too.
+    pub drop: int,
+    /// Whether a local of it keeps its object until its block ends: it has a `drop`,
+    /// or one of its types does.
+    pub kept: bool,
 }
 
 class Field {
@@ -564,6 +578,24 @@ fn is_shared(Ty t, Vec<ClassDef> classes) -> bool {
     return match t {
         Ty::Class(i, _, _) => classes[i].shared,
         default => false,
+    };
+}
+
+/// Whether a local of it keeps its object until its block ends, as something in it
+/// has a `drop` that is to run then.
+fn is_kept(Ty t, Vec<ClassDef> classes, Vec<EnumDef> enums) -> bool {
+    return match t {
+        Ty::Class(i, _, _) => classes[i].kept,
+        Ty::Enum(i, _, _) => enums[i].kept,
+        Ty::Fn(_, _) => false,
+        default => {
+            for x in parts(t) {
+                if is_kept(x, classes, enums) {
+                    return true;
+                }
+            }
+            false
+        },
     };
 }
 
@@ -785,6 +817,11 @@ fn fills(Ty t, Vec<EnumDef> enums) -> bool {
 /// Whether a value is a payload word and a tag: an enum whose cases hold no
 /// more than one payload each, and one of them does.
 fn is_pair(Ty t, Vec<EnumDef> enums) -> bool {
+    if let Ty::Enum(i, _, _) = t {
+        if enums[i].drop >= 0 {
+            return false;
+        }
+    }
     if is_tuple(t) || numbers(t, enums).is_some() || niche(t, enums) != Niche::No {
         return false;
     }

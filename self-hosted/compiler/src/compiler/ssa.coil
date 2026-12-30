@@ -30,6 +30,8 @@ class Ssa {
     pub open: Vec<Open>,
     /// What each value was replaced by; itself for most.
     pub same_as: Vec<int>,
+    /// The locals that a `defer` waits with, and the home of each.
+    pub kept: HashMap<int, int>,
 }
 
 /// More locals than a function has.
@@ -46,6 +48,7 @@ impl Ssa {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            HashMap::new(),
         );
         s.block();
         s.sealed[0] = true;
@@ -126,6 +129,11 @@ impl Ssa {
         self.func.blocks[self.current].term = Option::Some(t);
     }
 
+    /// Whether nothing comes after the current block.
+    pub fn ended() -> bool {
+        return self.func.blocks[self.current].term.is_some();
+    }
+
     fn edge(int to) {
         self.preds[to].push(self.current);
     }
@@ -134,6 +142,11 @@ impl Ssa {
 
     pub fn write(int local, int v) {
         self.defs.insert(self.current * LOCALS + local, v);
+        if self.kept.len() > 0 {
+            if let Option::Some(home) = self.kept.get(local) {
+                self.emit(Ty::Bool, Op::HomeStore { home: home, value: v });
+            }
+        }
     }
 
     pub fn read(int local, Ty ty) -> int {

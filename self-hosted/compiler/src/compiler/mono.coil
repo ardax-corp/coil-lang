@@ -30,6 +30,7 @@ use compiler::types::is_beyond;
 use compiler::types::cases;
 use compiler::types::Niche;
 use compiler::types::is_float;
+use compiler::types::is_kept;
 use compiler::types::is_loose;
 use compiler::types::is_pair;
 use compiler::types::is_tuple;
@@ -115,6 +116,24 @@ fn instances(Checked checked, Vec<Option<Body>> bodies) -> Instances {
         }
         i += 1;
     }
+    i = 0;
+    while i < checked.classes.len() {
+        let c = checked.classes[i];
+        if c.drop >= 0 && c.params.len() == 0 {
+            m.out.classes[i].kept = true;
+            let _ = m.function(c.drop, Vec::new());
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < checked.enums.len() {
+        let e = checked.enums[i];
+        if e.drop >= 0 && e.params.len() == 0 {
+            m.out.enums[i].kept = true;
+            let _ = m.function(e.drop, Vec::new());
+        }
+        i += 1;
+    }
     // Calls in these make more.
     i = 0;
     while i < m.todo.len() {
@@ -126,6 +145,13 @@ fn instances(Checked checked, Vec<Option<Body>> bodies) -> Instances {
     }
     spread_refusals(m.out.classes, m.out.enums);
     spread_apart(m.out.classes, m.out.enums);
+    let place = m.out.classes.len();
+    for mut e in m.out.enums {
+        if e.drop >= 0 && e.params.len() == 0 {
+            e.place = place;
+            place += 1;
+        }
+    }
     i = 0;
     while i < m.out.bodies.len() {
         if let Option::Some(b) = m.out.bodies[i] {
@@ -948,7 +974,7 @@ impl Mono {
     }
 
     /// Function `f` for `args`.
-    fn function(int f, Vec<Ty> args) -> int {
+    pub fn function(int f, Vec<Ty> args) -> int {
         if args.len() == 0 {
             if self.spare[f] {
                 self.spare[f] = false;
@@ -1049,6 +1075,8 @@ impl Mono {
                     def.shared,
                     def.view,
                     def.sealed,
+                    def.drop,
+                    def.drop >= 0 || self.keeps(args),
                 ),
             );
         self.depths.insert("c" + at.show(), self.depth(args));
@@ -1064,7 +1092,20 @@ impl Mono {
             fields.push(new Field(f.name, self.ty(f.ty, args), f.public, f.borrow));
         }
         self.out.classes[at].fields = fields;
+        if def.drop >= 0 {
+            self.out.classes[at].drop = self.function(def.drop, args);
+        }
         return Ty::Class(at, name, []);
+    }
+
+    /// Whether a local of a type with these keeps its object until its block ends.
+    fn keeps(Vec<Ty> args) -> bool {
+        for t in args {
+            if is_kept(t, self.out.classes, self.out.enums) {
+                return true;
+            }
+        }
+        return false;
     }
 
     fn enum_for(int i, Vec<Ty> args) -> Ty {
@@ -1077,7 +1118,22 @@ impl Mono {
         let at = self.out.enums.len();
         self.known.insert(key, at);
         self.made_of.insert("e" + at.show(), Ty::Enum(i, def.name, args));
-        self.out.enums.push(new EnumDef(name, [], [], def.numbers, def.refusal, false));
+        self
+            .out
+            .enums
+            .push(
+                new EnumDef(
+                    name,
+                    [],
+                    [],
+                    def.numbers,
+                    def.refusal,
+                    false,
+                    def.drop,
+                    def.drop >= 0 || self.keeps(args),
+                    -1,
+                ),
+            );
         self.depths.insert("e" + at.show(), self.depth(args));
         if self.is_endless(args) {
             self.out.enums[at].refusal = Option::Some("types in types without end");
@@ -1095,6 +1151,9 @@ impl Mono {
             cases.push(new Case(c.name, payload, c.fields));
         }
         self.out.enums[at].cases = cases;
+        if def.drop >= 0 {
+            self.out.enums[at].drop = self.function(def.drop, args);
+        }
         return Ty::Enum(at, name, []);
     }
 

@@ -43,6 +43,8 @@ class Program {
     pub classes: Vec<Vec<int>>,
     /// What the runtime has to know of each class (`compiler::cycles`).
     pub flags: Vec<int>,
+    /// The function that runs before an object of each goes, or -1.
+    pub drops: Vec<int>,
     /// The kinds of the declarations of the program's file that were left out.
     pub skipped: Vec<string>,
     /// By module, the program's file first.

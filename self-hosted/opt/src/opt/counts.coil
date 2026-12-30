@@ -22,6 +22,7 @@ use opt::alone::same_objects;
 use opt::effects::Danger;
 use opt::effects::World;
 use opt::effects::first_stores;
+use opt::homes::read_homes;
 use opt::settle::is_phi;
 use opt::shape::filled;
 use opt::shape::holds;
@@ -365,18 +366,11 @@ impl Counts {
                 );
         }
         // A home that is read, for a `defer`, has a count of its own.
-        let read: HashMap<int, bool> = HashMap::new();
-        for b in self.f.blocks {
-            for i in b.insts {
-                if let Op::HomeLoad { home } = i.op {
-                    read.insert(home, true);
-                }
-            }
-        }
+        let read = read_homes(self.f);
         for b in self.f.blocks {
             for i in b.insts {
                 if let Op::HomeStore { home, value } = i.op {
-                    if read.contains(home) {
+                    if read[home] {
                         self.keepers[self.object[value]] = Vec::new();
                     }
                 }

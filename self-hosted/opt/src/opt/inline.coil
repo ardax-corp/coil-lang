@@ -29,6 +29,7 @@ use opt::effects::only_releases;
 use opt::effects::stays;
 use opt::settle::is_phi;
 use opt::settle::other_pred;
+use opt::homes::also;
 use opt::shape::Shape;
 use opt::shape::holds;
 use opt::shape::filled;
@@ -625,10 +626,7 @@ fn add_cleanup(Func f, Func g, int homes) {
                     default => {},
                 }
             }
-            for i in mine.blocks[mine.entry].insts {
-                insts.push(i);
-            }
-            mine.blocks[mine.entry].insts = insts;
+            also(mine, insts);
             mine.homes = f.homes;
             f.cleanup = Option::Some(mine);
         } else {

@@ -138,6 +138,8 @@ shared class Code {
     /// Where instructions begin, and for each the module it is from and its place there.
     pub marks: Vec<int>,
     pub places: Vec<(int, int)>,
+    /// The function that runs before an object of each class goes, or -1.
+    pub drops: Vec<int>,
 }
 
 fn new_code() -> Code {
@@ -155,12 +157,14 @@ fn new_code() -> Code {
         services,
         Vec::new(),
         Vec::new(),
+        Vec::new(),
     );
 }
 
 impl Code {
     /// Decodes `f` and what it can call. Gives why one of them has no code.
     pub fn reach(int f, Program program, Heap heap) -> Option<string> {
+        self.drops = program.drops;
         while self.start.len() < program.functions.len() {
             self.start.push(-1);
             self.size.push(0);
@@ -491,6 +495,8 @@ impl Code {
                 }
                 if target >= self.start.len() {
                     self.put([SERVICE, target - self.start.len(), 0, d, -1]);
+                } else if in_list(self.drops, target) {
+                    self.refuse("calls a `drop`", heap);
                 } else {
                     work.push(target);
                     self.put([CALL, target]);
@@ -668,6 +674,8 @@ impl Code {
             },
             // What a panic lets go of; none is caught here.
             Op::HomeStore { home: _, value: _ } => {},
+            // What it reads has a count until here.
+            Op::KeepAlive { value: _ } => {},
             Op::Panic { msg, explicit: _ } => {
                 self.put([PANIC, msg]);
             },
@@ -698,8 +706,12 @@ impl Code {
                     return;
                 }
             },
-            AllocKind::Object(_, n) => {
+            AllocKind::Object(class, n) => {
                 what = INSTANCE;
+                if self.drops[class] >= 0 {
+                    tag = self.drops[class] + 1;
+                    work.push(self.drops[class]);
+                }
                 // Its fields are stored after this.
                 width = n;
             },
@@ -762,4 +774,13 @@ fn incoming(Vec<PhiArg> args, int from) -> int {
         }
     }
     panic "a phi without the edge taken";
+}
+
+fn in_list(Vec<int> list, int x) -> bool {
+    for y in list {
+        if x == y {
+            return true;
+        }
+    }
+    return false;
 }

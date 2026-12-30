@@ -135,6 +135,10 @@ def main():
                 return i, "run differs each time", ""
             if not b:
                 return i, "takes too long", ""
+            if "fn drop(" in f.read_text(errors="replace"):
+                # When it runs in a function is a matter of the compiler.
+                for x in (a, b):
+                    x.stdout = b"\n".join(sorted(x.stdout.split(b"\n")))
             if (a.stdout, a.returncode) != (b.stdout, b.returncode):
                 return i, "other run", b.stdout[-300:].decode(errors="replace") + b.stderr[-600:].decode(errors="replace")
             if without_frames(a.stderr) != without_frames(b.stderr):

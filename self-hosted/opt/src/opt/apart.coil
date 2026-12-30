@@ -21,6 +21,7 @@ use mir::inst::reads;
 use mir::rename::renamed;
 use mir::rename::renamed_term;
 use opt::effects::World;
+use opt::homes::also;
 use opt::inline::MOST_HOMES;
 use opt::settle::actual;
 use opt::settle::themselves;
@@ -1174,10 +1175,7 @@ fn clean_up(Func f, Vec<int> homes) {
                     .push(new Inst(pad.value(Ty::Bool), Op::RcDec { src: v, guard: Option::None }));
             }
         }
-        for i in pad.blocks[pad.entry].insts {
-            insts.push(i);
-        }
-        pad.blocks[pad.entry].insts = insts;
+        also(pad, insts);
         pad.homes = f.homes;
         f.cleanup = Option::Some(pad);
     }

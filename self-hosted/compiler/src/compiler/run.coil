@@ -228,6 +228,22 @@ impl Machine {
         );
     }
 
+    /// Runs the `drop` of each object that is to go, and lets go of it.
+    fn settle() -> Result<(), string> {
+        while self.heap.due.len() > 0 {
+            let all = self.heap.due;
+            self.heap.due = Vec::new();
+            for w in all {
+                let o = self.heap.at(w);
+                let f = o.tag - 1;
+                o.tag = 0;
+                let _ = self.run(f, [w])?;
+                self.heap.dec(w);
+            }
+        }
+        return Result::Ok(());
+    }
+
     /// Lets go of the statics.
     pub fn close() {
         for w in self.globals {
@@ -394,6 +410,7 @@ impl Machine {
                             out.push(r[b + code[pc + 2 + k]]);
                         }
                         self.steps = steps;
+                        self.settle()?;
                         if heap.broken {
                             return self.wrong(pc, "an object let go twice");
                         }
@@ -469,6 +486,11 @@ impl Machine {
                             heap.inc(r[b + code[pc + 1]]);
                         } else {
                             heap.dec(r[b + code[pc + 1]]);
+                            if heap.due.len() > 0 {
+                                self.steps = steps;
+                                self.settle()?;
+                                steps = self.steps;
+                            }
                         }
                     }
                     pc += 3;

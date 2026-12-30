@@ -30,7 +30,8 @@ const GONE: int = -1;
 
 shared class Object {
     pub kind: int,
-    /// The number of a case or of a function.
+    /// The number of a case or of a function. For an instance the function that runs
+    /// before it goes, and one more; 0 for none.
     pub tag: int,
     /// The words of an array's element.
     pub width: int,
@@ -51,12 +52,14 @@ shared class Heap {
     pub units: Vec<int>,
     /// How many objects there are, without those that are there forever.
     pub live: int,
+    /// The instances that go once their function has run.
+    pub due: Vec<int>,
     /// Set when a count is wrong.
     pub broken: bool,
 }
 
 fn new_heap() -> Heap {
-    return new Heap(Vec::new(), Vec::new(), Vec::new(), 0, false);
+    return new Heap(Vec::new(), Vec::new(), Vec::new(), 0, Vec::new(), false);
 }
 
 fn is_object(int word) -> bool {
@@ -163,6 +166,11 @@ impl Heap {
             if o.count < 0 {
                 self.broken = true;
                 return;
+            }
+            if o.kind == INSTANCE && o.tag > 0 {
+                o.count = 1;
+                self.due.push(w);
+                continue;
             }
             for x in o.words {
                 if x >> 48 == MARK {

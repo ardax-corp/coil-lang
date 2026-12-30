@@ -48,6 +48,7 @@ use compiler::types::Ty as Type;
 use compiler::types::can_change;
 use compiler::types::is_compound;
 use compiler::types::is_borrow;
+use compiler::types::is_kept;
 use compiler::types::is_shared;
 use compiler::types::cases;
 use compiler::types::Niche;
@@ -87,6 +88,12 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
         lent.pins,
         HashMap::new(),
         -1,
+        Vec::new(),
+        HashMap::new(),
+        Vec::new(),
+        Vec::new(),
+        false,
+        HashMap::new(),
     );
     let i = 0;
     if body.by_value {
@@ -118,6 +125,9 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
         if lent.pins.contains(-1 - c) {
             l.ssa.emit(Ty::Bool, Op::CowPin { src: l.ssa.read(c, Ty::HeapRef) });
         }
+    }
+    for p in 0..body.params {
+        l.opened(p);
     }
     if repeats(body, own) {
         l.top = l.ssa.block();
@@ -165,14 +175,29 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
         l.ssa.seal(l.top);
     }
     l.ssa.func.tail_targets = l.tails;
-    let blocks = settled(l.ssa);
-    return numbered(
-        count(l.ssa, blocks, l.tags, l.read, l.classes, l.lasting, l.held, l.risky, l.borrowed, ret),
-    );
+    if l.defers.len() > 0 {
+        l.ssa.func.cleanup = Option::Some(l.unwinding());
+    }
+    return l.done(ret);
+}
+
+fn among(int x, Vec<int> list) -> bool {
+    for y in list {
+        if x == y {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// Whether function `own` returns what a call of itself gives.
 fn repeats(Body body, int own) -> bool {
+    for n in body.exprs {
+        if let Kind::Defer(_, _) = n.kind {
+            // It runs behind the call.
+            return false;
+        }
+    }
     for n in body.exprs {
         if let Kind::Return(v) = n.kind {
             if let Option::Some(x) = v {
@@ -477,6 +502,19 @@ class LoopAt {
     pub again: int,
     /// Made by the first `break`, or -1.
     pub exit: int,
+    /// How many names of `Lower.open` are outside of the loop, and of
+    /// `Lower.waiting`.
+    pub mark: int,
+    pub before: int,
+}
+
+/// A `defer` that runs when its block ends.
+class Waiting {
+    /// The home that says whether a panic still has to run it.
+    pub flag: int,
+    /// The locals its body has of others.
+    pub held: Vec<int>,
+    pub body: int,
 }
 
 /// What is the same for all functions of a program. A copy of an object copies
@@ -499,6 +537,9 @@ class Tables {
     pub natives: Vec<string>,
     /// The first word of each constant that is made when the program starts.
     pub placed: Vec<int>,
+    /// Whether any object has a `drop`: it may run wherever one can go, and change
+    /// what a shared object or a static holds.
+    pub drops: bool,
 }
 
 class Lower {
@@ -534,9 +575,340 @@ class Lower {
     /// Where the function starts over instead of returning what a call of itself
     /// gives, or -1.
     pub top: int,
+    /// The locals in use that keep their objects until their block ends, the
+    /// innermost last.
+    pub open: Vec<int>,
+    /// The words loaded from an object that a `drop` may change.
+    pub exposed: HashMap<int, bool>,
+    /// The `defer`s of the blocks around, the innermost last.
+    pub waiting: Vec<Waiting>,
+    /// All there are, for a panic; none are told when this is what runs them.
+    pub defers: Vec<Waiting>,
+    pub unwinds: bool,
+    /// The home of each word of a local, once it has one.
+    pub homes: HashMap<int, int>,
 }
 
 impl Lower {
+    /// The function with its counts. `gives`: its result holds an object.
+    pub fn done(bool gives) -> Func {
+        let blocks = settled(self.ssa);
+        return numbered(
+            count(
+                self.ssa,
+                blocks,
+                self.tags,
+                self.read,
+                self.classes,
+                self.lasting,
+                self.held,
+                self.risky,
+                self.borrowed,
+                self.exposed,
+                self.known.drops,
+                gives,
+                self.unwinds,
+            ),
+        );
+    }
+
+    // ----------------------------------------------------------------- defers
+
+    /// `v`, the value of a block, once its `defer`s behind the first `mark` have run.
+    fn after_defers(Val v, int mark) -> Val {
+        if v == Val::Never {
+            while self.waiting.len() > mark {
+                let w = self.waiting[self.waiting.len() - 1];
+                self.waiting.pop();
+                for l in w.held {
+                    self.forget(l);
+                }
+            }
+            return v;
+        }
+        self.run_defers(mark);
+        return if self.ssa.ended() {
+            Val::Never
+        } else {
+            v
+        };
+    }
+
+    /// As `unkept`, where nothing runs.
+    fn forget(int l) {
+        for w in self.waiting {
+            for x in w.held {
+                if x == l {
+                    return;
+                }
+            }
+        }
+        let n = words_of(self.body.locals[l].ty, self.body.enums).len();
+        for k in 0..n {
+            self.ssa.kept.remove(slot(l, k));
+        }
+    }
+
+    /// `defer`: from here on a panic runs the body too. Its homes have what it needs
+    /// then: whether it waits, and the words of its locals as they are.
+    fn defer_(Vec<(int, bool)> held, int body) {
+        let w = new Waiting(-1, Vec::new(), body);
+        for h in held {
+            w.held.push(h[0]);
+        }
+        if !self.unwinds {
+            w.flag = self.home(Ty::Bool);
+            for l in w.held {
+                let words = flat(self.local(l));
+                for k in 0..words.len() {
+                    let at = slot(l, k);
+                    let home = match self.homes.get(at) {
+                        Option::Some(h) => h,
+                        Option::None => self.home(self.ssa.ty(words[k])),
+                    };
+                    self.homes.insert(at, home);
+                    self.ssa.kept.insert(at, home);
+                    self.ssa.write(at, words[k]);
+                }
+            }
+            self.waits(w, true);
+            self.defers.push(w);
+        }
+        self.waiting.push(w);
+    }
+
+    fn home(Ty ty) -> int {
+        self.ssa.func.homes.push(ty);
+        return self.ssa.func.homes.len() - 1;
+    }
+
+    fn waits(Waiting w, bool on) {
+        if w.flag >= 0 {
+            let v = self.ssa.emit(Ty::Bool, Op::Const { value: Const::Bool(on) });
+            self.ssa.emit(Ty::Bool, Op::HomeStore { home: w.flag, value: v });
+        }
+    }
+
+    /// Runs the `defer`s behind the first `mark`, the last first. A panic in one
+    /// stops the others.
+    fn run_defers(int mark) {
+        if self.waiting.len() == mark {
+            return;
+        }
+        let run: Vec<Waiting> = [];
+        while self.waiting.len() > mark {
+            let w = self.waiting[self.waiting.len() - 1];
+            self.waiting.pop();
+            self.waits(w, false);
+            run.push(w);
+        }
+        for w in run {
+            if self.unwinds {
+                break;
+            }
+            for l in w.held {
+                self.unkept(l);
+            }
+        }
+        for w in run {
+            if self.value(w.body, false) == Val::Never {
+                return;
+            }
+        }
+    }
+
+    /// No home follows local `l` any more, unless another `defer` needs it. What an
+    /// object is gone from has none in it.
+    fn unkept(int l) {
+        for w in self.waiting {
+            for x in w.held {
+                if x == l {
+                    return;
+                }
+            }
+        }
+        let k = 0;
+        for t in words_of(self.body.locals[l].ty, self.body.enums) {
+            let at = slot(l, k);
+            if self.ssa.kept.contains(at) {
+                self.ssa.kept.remove(at);
+                self
+                    .ssa
+                    .emit(
+                        Ty::Bool,
+                        Op::HomeStore {
+                            home: self.homes.get(at).unwrap_or(-1),
+                            value: self.zero(t),
+                        },
+                    );
+            }
+            k += 1;
+        }
+    }
+
+    /// The function goes no further here, or never leaves the loop it is in: what the
+    /// `defer`s need is in use up to this place.
+    fn needed() {
+        for w in self.waiting {
+            if w.flag >= 0 {
+                for l in w.held {
+                    self.keep_one(l);
+                }
+            }
+        }
+    }
+
+    /// Ends a path with a panic.
+    fn stop() {
+        self.needed();
+        self.ssa.end(Term::Unreachable);
+    }
+
+    /// The function that runs the `defer`s that wait when a panic passes this one.
+    pub fn unwinding() -> Func {
+        let all = self.defers;
+        let own = new Lower(
+            self.body,
+            self.own,
+            self.known,
+            Vec::new(),
+            self.file,
+            Ssa::begin(self.body.name + "$pad"),
+            Vec::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            self.lent,
+            self.named,
+            self.pins,
+            HashMap::new(),
+            -1,
+            Vec::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            true,
+            self.homes,
+        );
+        own.ssa.func.homes = self.ssa.func.homes;
+        own.ssa.func.ret = Option::Some(Ty::I64);
+        // Those that several of them have: there a home counts for what it holds, as
+        // one may leave another object for the next.
+        let both: Vec<int> = [];
+        for i in 0..all.len() {
+            for l in all[i].held {
+                for k in 0..i {
+                    if among(l, all[k].held) && !among(l, both) {
+                        both.push(l);
+                    }
+                }
+            }
+        }
+        for l in both {
+            own.count_held(l, own.from_homes(l), true);
+        }
+        let i = all.len() - 1;
+        while i >= 0 {
+            own.unwind(all[i], both);
+            i -= 1;
+        }
+        for l in both {
+            own.count_held(l, own.from_homes(l), false);
+        }
+        own.host("unwind_resume", Ty::I64, Vec::new());
+        own.give(Val::Unit);
+        return own.done(false);
+    }
+
+    /// The words of local `l` as its homes have them.
+    fn from_homes(int l) -> Vec<int> {
+        let ty = self.body.locals[l].ty;
+        let out: Vec<int> = [];
+        for t in words_of(ty, self.body.enums) {
+            out.push(
+                self
+                    .ssa
+                    .emit(
+                        t,
+                        Op::HomeLoad { home: self.homes.get(slot(l, out.len())).unwrap_or(-1) },
+                    ),
+            );
+        }
+        if out.len() > 0 {
+            self.form(ty, out, 0, false);
+        }
+        return out;
+    }
+
+    /// One more owner of what the `words` of local `l` hold, or one less.
+    fn count_held(int l, Vec<int> words, bool more) {
+        let k = 0;
+        for t in leaves(self.body.locals[l].ty) {
+            let of = words_of(t, self.body.enums);
+            if of.len() == 0 {
+                continue;
+            }
+            let v = words[k];
+            let heap = heap_cases(t, self.body.enums);
+            let guard = Option::None;
+            if heap != 0 {
+                let bit = self.ssa.bin(BinOp::Shr, Ty::I64, self.ssa.int(heap), words[k + 1]);
+                let one = self.ssa.bin(BinOp::BitAnd, Ty::I64, bit, self.ssa.int(1));
+                guard = Option::Some(self.ssa.cmp(CmpOp::Ne, Ty::I64, one, self.ssa.int(0)));
+            }
+            if heap != 0 || is_heap_word(of[0]) {
+                self
+                    .ssa
+                    .emit(
+                        Ty::Bool,
+                        if more {
+                            Op::RcInc { src: v, guard: guard }
+                        } else {
+                            Op::RcDec { src: v, guard: guard }
+                        },
+                    );
+            }
+            k += of.len();
+        }
+    }
+
+    /// Runs `w` if it waits. `both`: the locals that others have too.
+    fn unwind(Waiting w, Vec<int> both) {
+        let run = self.ssa.block();
+        let skip = self.ssa.block();
+        self.ssa.branch(self.ssa.emit(Ty::Bool, Op::HomeLoad { home: w.flag }), run, skip);
+        self.ssa.seal(run);
+        self.switch(run);
+        for l in w.held {
+            let k = 0;
+            for v in self.from_homes(l) {
+                self.ssa.write(slot(l, k), v);
+                k += 1;
+            }
+        }
+        if self.value(w.body, false) != Val::Never {
+            for l in w.held {
+                if !among(l, both) {
+                    continue;
+                }
+                let old = self.from_homes(l);
+                let words = flat(self.local(l));
+                self.count_held(l, words, true);
+                for k in 0..words.len() {
+                    let home = self.homes.get(slot(l, k)).unwrap_or(-1);
+                    self.ssa.emit(Ty::Bool, Op::HomeStore { home: home, value: words[k] });
+                }
+                self.count_held(l, old, false);
+            }
+            self.ssa.jump(skip);
+        }
+        self.ssa.seal(skip);
+        self.switch(skip);
+    }
+
     /// Goes on in `block`.
     pub fn switch(int block) {
         self.ssa.current = block;
@@ -557,6 +929,15 @@ impl Lower {
         if self.body.by_value && v != Val::Unit {
             v = Val::Word(self.stored(v, self.body.returns));
         }
+        let waiting = self.waiting;
+        let kept = self.ssa.kept;
+        self.run_defers(0);
+        self.waiting = waiting;
+        self.ssa.kept = kept;
+        if self.ssa.ended() {
+            return;
+        }
+        self.keep(0);
         let words = flat(v);
         let more: Vec<int> = [];
         let i = 0;
@@ -699,7 +1080,7 @@ impl Lower {
                 for x in items {
                     words.push(self.stored(x, of[words.len()]));
                 }
-                self.object(PRODUCT_TAG, words)
+                self.object(PRODUCT_TAG, words, Type::Unit)
             },
             default => self.ssa.int(0),
         };
@@ -724,7 +1105,7 @@ impl Lower {
             for p in c.payload {
                 words.push(self.retyped(w, stored_word(p, self.body.enums)));
             }
-            let made = self.object(i, words);
+            let made = self.object(i, words, ty);
             ends.push(new End(self.ssa.current, Val::Word(made)));
             if next >= 0 {
                 self.switch(next);
@@ -735,13 +1116,17 @@ impl Lower {
     }
 
     /// An enum that is an object, of case `tag` with these payloads.
-    fn object(int tag, Vec<int> words) -> int {
+    /// The case `tag` of `ty` as an object.
+    fn object(int tag, Vec<int> words, Type ty) -> int {
+        let kind = AllocKind::Enum(tag);
+        if let Type::Enum(e, _, _) = ty {
+            if self.body.enums[e].drop >= 0 {
+                kind = AllocKind::DropEnum(tag, self.body.enums[e].place);
+            }
+        }
         return self
             .ssa
-            .emit(
-                Ty::HeapRef,
-                Op::Alloc { kind: AllocKind::Enum(tag), elems: words, kinds: self.kinds_of(words) },
-            );
+            .emit(Ty::HeapRef, Op::Alloc { kind: kind, elems: words, kinds: self.kinds_of(words) });
     }
 
     /// Two bits for each word: whether it is an object.
@@ -867,6 +1252,63 @@ impl Lower {
         }
     }
 
+    /// Local `l` keeps its object from here on, where it has to.
+    pub fn opened(int l) {
+        // `let _ =` keeps nothing.
+        if self.body.locals[l].name != "_" &&
+           is_kept(self.body.locals[l].ty, self.body.classes, self.body.enums) &&
+           !is_lent(self.body, l) {
+            self.open.push(l);
+        }
+    }
+
+    /// The objects of the open locals behind the first `mark` are in use up to here.
+    fn keep(int mark) {
+        for i in mark..self.open.len() {
+            self.keep_one(self.open[i]);
+        }
+    }
+
+    fn keep_one(int l) {
+        for w in flat(self.local(l)) {
+            self.ssa.emit(Ty::Bool, Op::KeepAlive { value: w });
+        }
+    }
+
+    /// Leaves a turn of the loop `of` for the block `to`.
+    fn leave_loop(LoopAt of, int to) {
+        let waiting = self.waiting;
+        let kept = self.ssa.kept;
+        self.run_defers(of.before);
+        self.waiting = waiting;
+        self.ssa.kept = kept;
+        if !self.ssa.ended() {
+            self.keep(of.mark);
+            self.ssa.jump(to);
+        }
+    }
+
+    /// Ends the locals behind the first `mark`, after `v`.
+    fn close(int mark, Val v) -> Val {
+        if v != Val::Never {
+            self.keep(mark);
+        }
+        while self.open.len() > mark {
+            self.open.pop();
+        }
+        return v;
+    }
+
+    /// Before local `l` gets another value: the object it has goes now.
+    fn rebound(int l) {
+        for o in self.open {
+            if o == l {
+                self.keep_one(l);
+                return;
+            }
+        }
+    }
+
     /// The word of `at`; none when it never has one.
     fn operand(int at) -> Option<int> {
         return match self.value(at, false) {
@@ -943,7 +1385,7 @@ impl Lower {
                 let why = self.host("contract_fail", Ty::HeapRef, [self.operand(x).unwrap_or(-1)]);
                 self.ssa.emit(Ty::Bool, Op::Panic { msg: why, explicit: true });
                 self.located(at, from);
-                self.ssa.end(Term::Unreachable);
+                self.stop();
                 Val::Never
             },
             Kind::Panic(x) => {
@@ -952,7 +1394,7 @@ impl Lower {
                         let from = self.ssa.func.types.len();
                         self.ssa.emit(Ty::Bool, Op::Panic { msg: v, explicit: true });
                         self.located(at, from);
-                        self.ssa.end(Term::Unreachable);
+                        self.stop();
                     },
                     Option::None => {},
                 }
@@ -997,15 +1439,29 @@ impl Lower {
             Kind::Over(_, _, _) => panic "an operator that `mono` left",
             Kind::Range(_, _, _) => panic "a range outside a for",
             Kind::Block(stmts, tail) => {
+                let mark = self.open.len();
+                let before = self.waiting.len();
+                let v = Val::Unit;
                 for s in stmts {
-                    if self.loose(s, false) == Val::Never {
-                        return Val::Never;
+                    v = self.loose(s, false);
+                    if v == Val::Never {
+                        break;
                     }
                 }
-                match tail {
-                    Option::Some(t) => self.loose(t, returned),
-                    Option::None => Val::Unit,
+                if v != Val::Never {
+                    v = match tail {
+                        Option::Some(t) => self.loose(t, returned),
+                        Option::None => Val::Unit,
+                    };
                 }
+                if self.waiting.len() > before {
+                    v = self.after_defers(v, before);
+                }
+                self.close(mark, v)
+            },
+            Kind::Defer(held, x) => {
+                self.defer_(held, x);
+                Val::Unit
             },
             Kind::Let(l, init) => self.let_(at, l, init),
             Kind::Apart(p, x) => {
@@ -1025,7 +1481,7 @@ impl Lower {
                 if self.loops[top].exit < 0 {
                     self.loops[top].exit = self.ssa.block();
                 }
-                self.ssa.jump(self.loops[top].exit);
+                self.leave_loop(self.loops[top], self.loops[top].exit);
                 Val::Never
             },
             Kind::Continue => {
@@ -1033,7 +1489,7 @@ impl Lower {
                 if self.loops[top].again < 0 {
                     self.loops[top].again = self.ssa.block();
                 }
-                self.ssa.jump(self.loops[top].again);
+                self.leave_loop(self.loops[top], self.loops[top].again);
                 Val::Never
             },
             Kind::Return(v) => self.return_(v),
@@ -1060,6 +1516,7 @@ impl Lower {
         self.test(p, v, ty, -1, names);
         for n in names {
             self.store(n[0], self.unboxed(n[1], self.body.locals[n[0]].ty));
+            self.opened(n[0]);
         }
     }
 
@@ -1355,6 +1812,9 @@ impl Lower {
         let k = words.len() - 1;
         while k >= 0 {
             self.ssa.put(words[k], Op::ProductLoad { object: of, slot: at[k] });
+            if self.known.drops && is_shared(self.body.exprs[x].ty, self.body.classes) {
+                self.exposed.insert(words[k], true);
+            }
             k -= 1;
         }
         return self.held(words, ty);
@@ -1532,7 +1992,7 @@ impl Lower {
             .ssa
             .emit(Ty::HeapRef, Op::String { index: self.known.strings.get(OUTSIDE).unwrap_or(0) });
         self.ssa.emit(Ty::Bool, Op::Panic { msg: why, explicit: false });
-        self.ssa.end(Term::Unreachable);
+        self.stop();
         self.switch(inside);
         return Val::Word(v);
     }
@@ -1804,7 +2264,7 @@ impl Lower {
         self.switch(outside);
         // It panics.
         self.host("vec_insert", Ty::I64, [v, i, self.ssa.int(0)]);
-        self.ssa.end(Term::Unreachable);
+        self.stop();
         self.switch(inside);
         self.push(v, x, of);
         self.host("vec_rotate_in", Ty::I64, [v, i]);
@@ -1922,11 +2382,11 @@ impl Lower {
                 self.value(x, false)
             };
             self.store(l, v);
-            return if v == Val::Never {
-                Val::Never
-            } else {
-                Val::Unit
-            };
+            if v == Val::Never {
+                return v;
+            }
+            self.opened(l);
+            return Val::Unit;
         }
         if ty != Type::Unit {
             // Zero until it is assigned.
@@ -1935,6 +2395,7 @@ impl Lower {
                 self.ssa.write(slot(l, k), self.zero(t));
                 k += 1;
             }
+            self.opened(l);
         }
         return Val::Unit;
     }
@@ -1959,6 +2420,9 @@ impl Lower {
         }
         if self.is_pair(ty) || is_tuple(ty) {
             let whole = self.value(v, false);
+            if whole != Val::Never {
+                self.rebound(l);
+            }
             self.store(l, whole);
             return whole;
         }
@@ -1969,6 +2433,7 @@ impl Lower {
                 return Val::Never;
             },
         };
+        self.rebound(l);
         self.ssa.write(l, new_);
         return Val::Word(
             match gives {
@@ -2038,7 +2503,7 @@ impl Lower {
 
     fn return_(Option<int> v) -> Val {
         if let Option::Some(x) = v {
-            let out = self.value(x, true);
+            let out = self.value(x, self.waiting.len() == 0);
             if out != Val::Never {
                 self.give(out);
             }
@@ -2620,6 +3085,8 @@ impl Lower {
     }
 
     fn call(int at, int f, Vec<int> args, bool returned) -> Val {
+        // What the open locals keep goes after the call.
+        returned = returned && self.open.len() == 0 && self.waiting.len() == 0;
         if self.known.natives[f] == "format" {
             return self.format(at, args);
         }
@@ -2799,6 +3266,8 @@ impl Lower {
 
     /// A call of the function that is the value of `f`.
     fn call_value(int at, int f, Vec<int> args, bool returned) -> Val {
+        // What the open locals keep goes after the call.
+        returned = returned && self.open.len() == 0 && self.waiting.len() == 0;
         let callee = match self.operand(f) {
             Option::Some(v) => v,
             Option::None => {
@@ -3200,7 +3669,7 @@ impl Lower {
     /// The enum of case `tag` with these payload words.
     fn cased(Type ty, int tag, Vec<int> words) -> Val {
         if is_object(ty, self.body.enums) {
-            return Val::Word(self.object(tag, words));
+            return Val::Word(self.object(tag, words, ty));
         }
         let which = niche(ty, self.body.enums);
         let w = self.word(ty);
@@ -3246,6 +3715,7 @@ impl Lower {
                             tag
                         },
                         words,
+                        ty,
                     ),
                 );
             }
@@ -3262,6 +3732,7 @@ impl Lower {
             return v;
         }
         let ends: Vec<End> = [];
+        let mark = self.open.len();
         let i = 0;
         for a in arms {
             i += 1;
@@ -3273,8 +3744,9 @@ impl Lower {
             self.test(a.pat, v, of, miss, names);
             for n in names {
                 self.store(n[0], self.unboxed(n[1], self.body.locals[n[0]].ty));
+                self.opened(n[0]);
             }
-            let val = self.arm(a.body, returned);
+            let val = self.close(mark, self.arm(a.body, returned));
             ends.push(new End(self.ssa.current, val));
             if miss < 0 {
                 // Nothing gets to the arms after it.
@@ -3416,7 +3888,8 @@ impl Lower {
         let head = self.ssa.block();
         self.ssa.jump(head);
         self.switch(head);
-        self.loops.push(new LoopAt(head, -1));
+        self.loops.push(new LoopAt(head, -1, self.open.len(), self.waiting.len()));
+        self.needed();
         if self.value(turn, false) != Val::Never {
             self.ssa.jump(head);
         }
@@ -3491,6 +3964,7 @@ impl Lower {
         self.ssa.branch(more, into, exit);
         self.ssa.seal(into);
         self.switch(into);
+        let mark = self.open.len();
         if lent {
             self.ssa.emit(Ty::HeapRef, Op::CowIndex { array: array, index: i });
             let v = self
@@ -3507,8 +3981,8 @@ impl Lower {
         } else {
             self.take_apart(p, Val::Word(i), of);
         }
-        self.loops.push(new LoopAt(-1, exit));
-        let v = self.value(turn, false);
+        self.loops.push(new LoopAt(-1, exit, mark, self.waiting.len()));
+        let v = self.close(mark, self.value(turn, false));
         let step = self.loops[self.loops.len() - 1].again;
         self.loops.pop();
         if step >= 0 {

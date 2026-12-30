@@ -111,6 +111,11 @@ fn names(Func f) -> Vec<int> {
             }
         }
     }
+    if let Option::Some(pad) = f.cleanup {
+        for label in names(pad) {
+            out.push(label);
+        }
+    }
     return out;
 }
 

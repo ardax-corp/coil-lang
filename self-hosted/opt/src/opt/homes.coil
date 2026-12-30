@@ -20,6 +20,7 @@ use mir::inst::Ty;
 use mir::inst::defines;
 use mir::inst::has_more;
 use mir::inst::is_int;
+use mir::inst::reads;
 use opt::effects::World;
 use opt::host::LEAF;
 use opt::host::PURE;
@@ -35,6 +36,90 @@ const EMPTY: int = -2;
 
 /// What a home holds is not known.
 const UNKNOWN: int = -1;
+
+/// Which homes hold what a `defer` reads, in the function or in its clean-up:
+/// all it does with the others is to let go of them.
+fn read_homes(Func f) -> Vec<bool> {
+    let out: Vec<bool> = [];
+    for _ in f.homes {
+        out.push(false);
+    }
+    for b in f.blocks {
+        for i in b.insts {
+            if let Op::HomeLoad { home } = i.op {
+                out[home] = true;
+            }
+        }
+    }
+    if let Option::Some(pad) = f.cleanup {
+        let held: HashMap<int, int> = HashMap::new();
+        for b in pad.blocks {
+            for i in b.insts {
+                match i.op {
+                    Op::HomeLoad { home } => {
+                        held.insert(i.dest, home);
+                    },
+                    Op::RcDec { src: _, guard } => {
+                        if let Option::Some(g) = guard {
+                            if let Option::Some(h) = held.get(g) {
+                                out[h] = true;
+                            }
+                        }
+                    },
+                    default => {
+                        for v in reads(i.op) {
+                            if let Option::Some(h) = held.get(v) {
+                                out[h] = true;
+                            }
+                        }
+                    },
+                }
+            }
+            for v in b.end().uses() {
+                if let Option::Some(h) = held.get(v) {
+                    out[h] = true;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// Adds `more`, which lets go of objects, to the clean-up `pad`: first, or last
+/// where a `defer` runs in it, which may read them.
+fn also(Func pad, Vec<Inst> more) {
+    let resume = host_id("unwind_resume");
+    let at = (pad.entry, 0);
+    for b in pad.blocks {
+        if pad.blocks.len() == 1 {
+            break;
+        }
+        for k in 0..b.insts.len() {
+            if let Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args: _,
+            } = b.insts[k].op {
+                if id == resume {
+                    at = (b.id, k);
+                }
+            }
+        }
+    }
+    let (block, first) = at;
+    let insts: Vec<Inst> = [];
+    for k in 0..first {
+        insts.push(pad.blocks[block].insts[k]);
+    }
+    for i in more {
+        insts.push(i);
+    }
+    for k in first..pad.blocks[block].insts.len() {
+        insts.push(pad.blocks[block].insts[k]);
+    }
+    pad.blocks[block].insts = insts;
+}
 
 /// Drops stores to homes nobody can tell from their absence. Whether there
 /// was one. `f` is as `opt::settle` leaves it.

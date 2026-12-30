@@ -408,6 +408,10 @@ impl Printer {
                 }
                 "if"
             },
+            Kind::Defer(_, x) => {
+                below = [x];
+                "defer"
+            },
             Kind::Loop(x) => {
                 below = [x];
                 "loop"
