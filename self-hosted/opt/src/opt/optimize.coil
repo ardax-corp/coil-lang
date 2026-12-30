@@ -8,6 +8,7 @@ use opt::effects::World;
 use opt::inline::Callees;
 use opt::homes::quiet_homes;
 use opt::inline::inline;
+use opt::lanes::in_lanes;
 use opt::loops::out_of_loops;
 use opt::settle::settle;
 use opt::settle::themselves;
@@ -37,12 +38,18 @@ fn optimize(Section s) {
             }
             callees.offer(label, k, f);
         }
-        loops(f, world);
         s.bodies[k].func = f;
+    }
+    for k in 0..s.bodies.len() {
+        let f = s.bodies[k].func;
+        if may_change(f) {
+            loops(f, world);
+            s.bodies[k].func = f;
+        }
     }
 }
 
-/// What only makes a copy of the function larger comes last.
+/// What is best done once to a loop, so after every copy was made.
 fn loops(Func f, World world) {
     if quiet_homes(f, world) {
         settle(f, themselves(f));
@@ -55,6 +62,14 @@ fn loops(Func f, World world) {
     }
     if quiet_homes(f, world) {
         settle(f, themselves(f));
+    }
+    if in_lanes(f) {
+        settle(f, themselves(f));
+        settled(f, world);
+        if out_of_loops(f, world) {
+            settle(f, themselves(f));
+            settled(f, world);
+        }
     }
 }
 

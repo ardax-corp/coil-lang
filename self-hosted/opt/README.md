@@ -24,6 +24,7 @@ let bytes = write_section(section);
 | `opt::inline` | copies small functions to their calls |
 | `opt::apart` | keeps the words of an object that stays in its function as values |
 | `opt::loops` | computes before a loop what is the same each time around |
+| `opt::lanes` | runs loops over arrays of numbers eight elements at a time |
 | `opt::homes` | drops stores to unwind homes that nothing can tell |
 | `opt::shape` | dominators and loops |
 | `opt::effects`, `opt::host` | what an instruction or a function of the runtime may do |
@@ -42,7 +43,9 @@ it leaves it otherwise.
   not dropped, and not moved to where it did not run, unless another
   instruction stops for the same values.
 - **Places.** A panic names the calls it came through. Inlined code keeps them
-  in an `InlineScope`.
+  in an `InlineScope`. The functions of a loop that may run on several threads
+  (`__coil_par_*`) are found by their frames, so they and what calls them are
+  not inlined.
 
 The hooks of the memory strategy (`mem_*`), generators and bodies a debugger or
 a coverage run looks at are left alone.
@@ -56,6 +59,8 @@ coil test tests --root src --root ../mir/src --root ../../../coil-stdlib/src
 cargo build --release -p coil
 cargo build --release -p compiler --example mir_section
 python3 tools/compare.py --every 40        # seconds; without it, minutes
+python3 tools/loops.py /tmp/loops --count 100 --seed 1   # random loops
+python3 tools/compare.py /tmp/loops
 python3 tools/compare.py --cost ../../examples/perf/nbody.coil
 ```
 

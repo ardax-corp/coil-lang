@@ -16,6 +16,7 @@ use mir::inst::PRODUCT_TAG;
 use mir::inst::PhiArg;
 use mir::inst::Term;
 use mir::inst::Ty;
+use mir::inst::VecKind;
 use mir::inst::is_heap_word;
 use mir::text::func_text;
 use mir::verify::verify;
@@ -146,6 +147,12 @@ fn op(string name, Ty ty, Vec<string> w, Func f) -> Op {
     if name == "dec" {
         return Op::RcDec { src: args[0], guard: Option::None };
     }
+    if name == "elem" {
+        return Op::Index { array: args[0], index: args[1], unchecked: false };
+    }
+    if name == "len" {
+        return Op::ArrayLen { array: args[0] };
+    }
     if name == "word" {
         return Op::Cast { kind: CastKind::Word, to: ty, src: args[0] };
     }
@@ -222,6 +229,26 @@ impl Run {
                         }
                         x
                     },
+                    // Lanes may stop at any index.
+                    Op::VecLoop {
+                        pos: _,
+                        stop,
+                        from: first,
+                        to: _,
+                        kind,
+                    } => {
+                        v[stop.unwrap_or(0)] = v[first];
+                        match kind {
+                            VecKind::Reduce {
+                                init,
+                                ty: _,
+                                fold: _,
+                                term: _,
+                                stores: _,
+                            } => v[init],
+                            default => 0,
+                        }
+                    },
                     default => self.does(i.op, v),
                 };
             }
@@ -260,6 +287,7 @@ impl Run {
             } => match o {
                 BinOp::Add => v[lhs] + v[rhs],
                 BinOp::Mul => v[lhs] * v[rhs],
+                BinOp::Sub => v[lhs] - v[rhs],
                 BinOp::BitAnd => v[lhs] & v[rhs],
                 default => panic "operator",
             },
@@ -272,6 +300,8 @@ impl Run {
                 match o {
                     CmpOp::Lt => v[lhs] < v[rhs],
                     CmpOp::Ge => v[lhs] >= v[rhs],
+                    CmpOp::Le => v[lhs] <= v[rhs],
+                    CmpOp::Gt => v[lhs] > v[rhs],
                     CmpOp::Eq => v[lhs] == v[rhs],
                     CmpOp::Ne => v[lhs] != v[rhs],
                     default => panic "comparison",
@@ -576,4 +606,66 @@ test("an object another function gets stays") {
         return v4",
     );
     assert!(both([g, f], [5])[1].made() == 1, "it is still made");
+}
+
+/// Whether `f` runs a loop in vector lanes once optimized.
+fn has_lanes(Func f) -> bool {
+    let s = new Section([], [new Body("f", Option::Some(0), Option::Some(0), f)]);
+    optimize(s);
+    f = s.bodies[0].func;
+    if let Result::Err(why) = verify(f) {
+        panic why;
+    }
+    for b in f.blocks {
+        for i in b.insts {
+            if let Op::VecLoop {
+                pos: _,
+                stop: _,
+                from: _,
+                to: _,
+                kind: _,
+            } = i.op {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// The sum of the elements of an array for which `test` says so.
+fn sum_where(string test, string other) -> Func {
+    return func(
+        "f",
+        [Ty::HeapRef, Ty::I64],
+        "
+        bb0
+        v2 i64 = const 0
+        jump bb1
+        bb1
+        v3 i64 = phi 0:v2 4:v12
+        v4 i64 = phi 0:v2 4:v10
+        v5 i64 = len v0
+        v6 bool = lt v3 v5
+        br v6 bb2 bb5
+        bb2
+        v7 i64 = elem v0 v3
+        v8 bool = " + test + "
+        br v8 bb3 bb4
+        bb3
+        v9 i64 = add v4 v7
+        jump bb4
+        bb4
+        v10 i64 = phi 2:" + other + " 3:v9
+        v11 i64 = const 1
+        v12 i64 = add v3 v11
+        jump bb1
+        bb5
+        return v4",
+    );
+}
+
+test("a sum over an array takes eight elements at a time") {
+    assert!(has_lanes(sum_where("lt v7 v1", "v4")), "some elements");
+    assert!(!has_lanes(sum_where("lt v7 v4", "v4")), "a test of the sum so far");
+    assert!(!has_lanes(sum_where("lt v7 v1", "v3")), "sometimes the index");
 }

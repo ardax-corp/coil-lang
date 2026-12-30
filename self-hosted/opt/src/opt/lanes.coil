@@ -1,0 +1,1657 @@
+// Counted loops over arrays of numbers, eight elements at a time.
+//
+// A loop that goes up by one and only reads and writes elements near its
+// index gets a vector loop in front of it, behind a test that every element
+// is there. A lane that would stop the program ends the vector loop, and the
+// loop as it was goes on from that index; if the test fails it does it all.
+//
+// The ways through the body are followed at once: a value that depends on
+// the way is a choice between two lanes.
+use collections::map::HashMap;
+use mir::func::Block;
+use mir::func::Func;
+use mir::func::Loc;
+use mir::func::LocOf;
+use mir::host::host_id;
+use mir::inst::BinOp;
+use mir::inst::CastKind;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::UnaryOp;
+use mir::inst::VecExpr;
+use mir::inst::VecKind;
+use mir::inst::VecStore;
+use mir::inst::defines;
+use mir::inst::uses_index;
+use opt::effects::traps;
+use opt::settle::is_phi;
+use opt::shape::Shape;
+use opt::shape::filled;
+use opt::shape::holds;
+use opt::shape::retargeted;
+
+/// The types of a lane.
+const INT: int = 1;
+
+const FLOAT: int = 3;
+
+/// What one lane does, as the backend numbers it (`common::simd`).
+const LANE_XOR: int = 7;
+
+const LANE_AND: int = 5;
+
+const NEGATE_INT: int = 36;
+
+const NEGATE_FLOAT: int = 37;
+
+const INT_TO_FLOAT: int = 38;
+
+const FLOAT_TO_INT: int = 39;
+
+const COMPARE_INT: int = 64;
+
+const COMPARE_FLOAT: int = 72;
+
+const ROUND: int = 81;
+
+/// How lanes fold.
+const FOLD_ADD: int = 0;
+
+const FOLD_MUL: int = 1;
+
+const FOLD_AND: int = 2;
+
+const FOLD_OR: int = 3;
+
+const FOLD_XOR: int = 4;
+
+const FOLD_ADD_32: int = 5;
+
+const FOLD_MUL_32: int = 6;
+
+const FOLD_TAKE: int = 8;
+
+/// The backend has eight registers of lanes, and runs at most 127 steps.
+const REGISTERS: int = 8;
+
+const STEPS: int = 100;
+
+/// The file of a location that is not known.
+const NOWHERE: int = 0xffffffff;
+
+/// A loop with more blocks is left alone.
+const MOST: int = 16;
+
+/// Puts a vector loop in front of each loop of `f` it can, for `f` as
+/// `opt::settle` leaves it. Whether it did; the blocks are then in no order.
+/// Not twice for a function: the loop as it was is still there.
+fn in_lanes(Func f) -> bool {
+    let shape = Shape::of(f);
+    if !shape.regular {
+        return false;
+    }
+    let made: Vec<Op> = [];
+    for _ in f.types {
+        made.push(Op::ResumeWord { index: 0 });
+    }
+    let place = filled(f.types.len(), 0);
+    for b in f.blocks {
+        for i in b.insts {
+            for d in defines(i) {
+                place[d] = b.id;
+                made[d] = i.op;
+            }
+        }
+    }
+    let any = false;
+    for h in 1..shape.head.len() {
+        if shape.head[h] != h || holds(shape.outer, h) {
+            continue;
+        }
+        let blocks: Vec<int> = [];
+        for b in h..shape.head.len() {
+            if shape.head[b] == h {
+                blocks.push(b);
+            }
+        }
+        if blocks.len() < 2 || blocks.len() > MOST {
+            continue;
+        }
+        let r = new Reader(
+            f,
+            shape,
+            made,
+            place,
+            h,
+            blocks,
+            -1,
+            -1,
+            [],
+            [],
+            [],
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            0,
+            false,
+        );
+        if let Option::Some(plan) = r.read() {
+            f.types = r.f.types;
+            put(f, h, blocks, plan);
+            any = true;
+        }
+    }
+    return any;
+}
+
+/// Which way a test goes.
+class Turn {
+    pub cond: int,
+    pub yes: bool,
+}
+
+/// The way from a block to the next, and the value it brings.
+class Way {
+    pub turns: Vec<Turn>,
+    pub value: int,
+}
+
+/// The element of `array` that is `off` after the index.
+class Near {
+    pub array: int,
+    pub off: int,
+    /// Nothing ever writes it.
+    pub still: bool,
+}
+
+/// A value the lanes write where `turns` are taken.
+class Written {
+    pub to: Near,
+    pub value: VecExpr,
+    pub ty: int,
+    pub turns: Vec<Turn>,
+}
+
+/// How a lane changes what the loop carries; -1 for not at all.
+class Fold {
+    pub kind: int,
+    pub term: VecExpr,
+}
+
+/// What a vector loop does in place of a loop.
+class Plan {
+    /// The index, and what it stays below.
+    pub index: int,
+    pub limit: int,
+    /// The value the loop carries besides the index, or -1.
+    pub carried: int,
+    /// `init` and `out` are missing.
+    pub kind: VecKind,
+    pub near: Vec<Near>,
+    /// The arrays whose lengths the limit is.
+    pub lengths: Vec<int>,
+    /// What to compute first.
+    pub early: Vec<Inst>,
+    /// The constants among `near`'s offsets.
+    pub offsets: HashMap<int, int>,
+}
+
+/// Reads one loop.
+class Reader {
+    pub f: Func,
+    shape: Shape,
+    /// What defines a value, and in which block.
+    made: Vec<Op>,
+    place: Vec<int>,
+    h: int,
+    blocks: Vec<int>,
+    index: int,
+    carried: int,
+    near: Vec<Near>,
+    lengths: Vec<int>,
+    early: Vec<Inst>,
+    /// The new values of constants and lengths, by the old ones.
+    copies: HashMap<int, int>,
+    /// The values a lane computes.
+    seen: HashMap<int, bool>,
+    /// Constant offsets by value, and values by constant.
+    offsets: HashMap<int, int>,
+    constants: HashMap<int, int>,
+    /// The turns that lead to each block.
+    ways: HashMap<int, Vec<Turn>>,
+    steps: int,
+    /// Something here has no lanes.
+    bad: bool,
+}
+
+impl Reader {
+    fn inside(int b) -> bool {
+        return self.shape.head[b] == self.h;
+    }
+
+    /// Whether `v` is the same in every lane.
+    fn same(int v) -> bool {
+        return !self.inside(self.place[v]) || self.constant(v).is_some();
+    }
+
+    fn constant(int v) -> Option<int> {
+        if let Op::Const { value } = self.made[v] {
+            if let Const::I64(k) = value {
+                return Option::Some(k);
+            }
+        }
+        return Option::None;
+    }
+
+    /// What the phi `v` of the head gets from the loop, or -1.
+    fn next(int v) -> int {
+        let found = -1;
+        if let Op::Phi { ty: _, args } = self.made[v] {
+            for a in args {
+                if self.inside(a.block) {
+                    if found >= 0 {
+                        return -1;
+                    }
+                    found = a.value;
+                }
+            }
+        }
+        return found;
+    }
+
+    pub fn read() -> Option<Plan> {
+        for i in self.f.blocks[self.h].insts {
+            if !is_phi(i) {
+                break;
+            }
+            let v = i.dest;
+            if self.index < 0 &&
+               self.f.ty(v) == Ty::I64 &&
+               self.next(v) >= 0 &&
+               self.up_by_one(self.next(v), v) {
+                self.index = v;
+            } else if self.carried < 0 {
+                self.carried = v;
+            } else {
+                return Option::None;
+            }
+        }
+        if self.index < 0 {
+            return Option::None;
+        }
+        let limit = self.limit();
+        let writes: Vec<Written> = [];
+        let pushes: Vec<Written> = [];
+        for b in self.blocks {
+            self.follow(b);
+            for i in self.f.blocks[b].insts {
+                if self.bad {
+                    return Option::None;
+                }
+                match i.op {
+                    Op::StoreIndex {
+                        array,
+                        index,
+                        value,
+                        unchecked: _,
+                        scalar: _,
+                        owned: _,
+                    } => {
+                        let to = self.beside(array, index, false);
+                        let w = new Written(
+                            to,
+                            self.lane(value),
+                            self.lane_type(value),
+                            self.turns(b),
+                        );
+                        writes = self.written(writes, w);
+                    },
+                    Op::ArrayPush { array, value, owned: _ } => {
+                        if array != self.carried {
+                            return Option::None;
+                        }
+                        let w = new Written(
+                            new Near(array, -1, false),
+                            self.lane(value),
+                            self.lane_type(value),
+                            self.turns(b),
+                        );
+                        pushes = self.written(pushes, w);
+                    },
+                    Op::Index { array, index, unchecked: _ } => {
+                        // Every lane reads before one writes.
+                        if writes.len() > 0 {
+                            return Option::None;
+                        }
+                        self.beside(array, index, false);
+                    },
+                    default => {
+                        if !self.plain(i.op) {
+                            return Option::None;
+                        }
+                    },
+                }
+            }
+        }
+        let kind = self.kind(writes, pushes);
+        if self.bad || !self.all_told(kind) || !fits(kind) {
+            return Option::None;
+        }
+        return Option::Some(
+            new Plan(
+                self.index,
+                limit,
+                self.carried,
+                kind,
+                self.near,
+                self.lengths,
+                self.early,
+                self.offsets,
+            ),
+        );
+    }
+
+    fn kind(Vec<Written> writes, Vec<Written> pushes) -> VecKind {
+        let stores: Vec<VecStore> = [];
+        for w in writes {
+            let value = w.value;
+            if w.turns.len() > 0 {
+                // The other lanes keep what is there.
+                value = self.pick(
+                    w.turns,
+                    value,
+                    VecExpr::Load { array: w.to.array, off: w.to.off, ty: w.ty },
+                );
+            }
+            stores.push(new VecStore(w.to.array, w.to.off, w.ty, value));
+        }
+        // A lane reads what no lane before it wrote.
+        if writes.len() > 0 {
+            let at = writes[0].to.off;
+            for n in self.near {
+                if n.still || n.off == at {
+                    continue;
+                }
+                let after = match self.offsets.get(n.off) {
+                    Option::Some(k) => match self.offsets.get(at) {
+                        Option::Some(s) => k >= s,
+                        Option::None => false,
+                    },
+                    Option::None => false,
+                };
+                if !after {
+                    self.bad = true;
+                }
+            }
+            for w in writes {
+                if w.to.off != at {
+                    self.bad = true;
+                }
+            }
+        }
+        if self.carried < 0 {
+            if stores.len() == 0 {
+                self.bad = true;
+            }
+            return VecKind::Store(stores);
+        }
+        let next = self.next(self.carried);
+        if next < 0 {
+            self.bad = true;
+            return VecKind::Store(stores);
+        }
+        if self.f.ty(self.carried) == Ty::HeapRef {
+            if stores.len() > 0 ||
+               pushes.len() != 1 ||
+               pushes[0].turns.len() > 0 ||
+               !self.pushed(next) {
+                self.bad = true;
+                return VecKind::Store(stores);
+            }
+            return VecKind::Push { out: -1, ty: pushes[0].ty, value: pushes[0].value };
+        }
+        let fold = self.fold(next);
+        if fold.kind < 0 {
+            self.bad = true;
+        }
+        return VecKind::Reduce {
+            init: -1,
+            ty: self.lane_type(self.carried),
+            fold: fold.kind,
+            term: fold.term,
+            stores: stores,
+        };
+    }
+
+    /// Whether `v` is the array the loop carries after a push.
+    fn pushed(int v) -> bool {
+        return match self.made[v] {
+            Op::ArrayPush { array, value: _, owned: _ } => array == self.carried,
+            Op::Phi { ty: _, args } => {
+                let all = self.place[v] != self.h;
+                for a in args {
+                    all = all && self.inside(self.place[a.value]) && self.pushed(a.value);
+                }
+                all
+            },
+            default => false,
+        };
+    }
+
+    /// Whether everything that may stop the program is something a lane does,
+    /// which stops there too.
+    fn all_told(VecKind kind) -> bool {
+        for b in self.blocks {
+            for i in self.f.blocks[b].insts {
+                let element = match i.op {
+                    Op::Index { array: _, index: _, unchecked: _ } => true,
+                    default => false,
+                };
+                if element || !traps(self.f, i.op) || self.seen.contains(i.dest) {
+                    continue;
+                }
+                if self.up_by_one(i.dest, self.index) {
+                    continue;
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn up_by_one(int v, int from) -> bool {
+        if let Op::Bin {
+            op,
+            ty: _,
+            lhs,
+            rhs,
+        } = self.made[v] {
+            return op == BinOp::Add &&
+                   (lhs == from && self.constant(rhs).unwrap_or(0) == 1 ||
+                    rhs == from && self.constant(lhs).unwrap_or(0) == 1);
+        }
+        return false;
+    }
+
+    /// What the index stays below in the loop, or -1.
+    fn limit() -> int {
+        if let Term::Br { cond, taken, not_taken } = self.f.blocks[self.h].end() {
+            if self.inside(taken) != self.inside(not_taken) {
+                if let Op::Cmp {
+                    op,
+                    ty: _,
+                    lhs,
+                    rhs,
+                } = self.made[cond] {
+                    let o = if self.inside(taken) {
+                        op
+                    } else {
+                        opposite(op)
+                    };
+                    let n = -1;
+                    if lhs == self.index && o == CmpOp::Lt {
+                        n = rhs;
+                    }
+                    if rhs == self.index && o == CmpOp::Gt {
+                        n = lhs;
+                    }
+                    if n >= 0 && self.constant(n).unwrap_or(8) >= 8 {
+                        return self.first(n);
+                    }
+                }
+            }
+        }
+        self.bad = true;
+        return -1;
+    }
+
+    /// `v` in front of the loop.
+    fn first(int v) -> int {
+        if !self.inside(self.place[v]) {
+            return v;
+        }
+        if let Option::Some(c) = self.copies.get(v) {
+            return c;
+        }
+        match self.made[v] {
+            Op::Const { value: _ } => {},
+            Op::ArrayLen { array } => {
+                if self.place[v] != self.h || self.inside(self.place[array]) {
+                    self.bad = true;
+                    return v;
+                }
+                self.lengths.push(array);
+            },
+            default => {
+                self.bad = true;
+                return v;
+            },
+        }
+        let c = self.f.value(self.f.ty(v));
+        self.early.push(new Inst(c, self.made[v]));
+        self.copies.insert(v, c);
+        return c;
+    }
+
+    /// The int `k` in front of the loop.
+    fn number(int k) -> int {
+        if let Option::Some(v) = self.constants.get(k) {
+            return v;
+        }
+        let v = self.f.value(Ty::I64);
+        self.early.push(new Inst(v, Op::Const { value: Const::I64(k) }));
+        self.constants.insert(k, v);
+        self.offsets.insert(v, k);
+        return v;
+    }
+
+    /// The element `index` of `array`, which has to be near the index.
+    fn beside(int array, int index, bool still) -> Near {
+        let off = -1;
+        if index == self.index {
+            off = self.number(0);
+        } else if let Op::Bin {
+            op,
+            ty: _,
+            lhs,
+            rhs,
+        } = self.made[index] {
+            let other = -1;
+            if lhs == self.index {
+                other = rhs;
+            } else if rhs == self.index && op == BinOp::Add {
+                other = lhs;
+            }
+            if other >= 0 && self.same(other) && self.f.ty(other) == Ty::I64 {
+                if let Option::Some(k) = self.constant(other) {
+                    if k > -128 && k < 128 {
+                        if op == BinOp::Add {
+                            off = self.number(k);
+                        }
+                        if op == BinOp::Sub {
+                            off = self.number(0 - k);
+                        }
+                    }
+                } else if op == BinOp::Add {
+                    off = other;
+                }
+            }
+            self.seen.insert(index, true);
+        }
+        if off < 0 || self.inside(self.place[array]) || self.f.ty(array) != Ty::HeapRef {
+            self.bad = true;
+            return new Near(array, 0, still);
+        }
+        for n in self.near {
+            if n.array == array && n.off == off {
+                return n;
+            }
+        }
+        let n = new Near(array, off, still);
+        self.near.push(n);
+        return n;
+    }
+
+    fn turns(int b) -> Vec<Turn> {
+        let none: Vec<Turn> = [];
+        return self.ways.get(b).unwrap_or(none);
+    }
+
+    /// Finds how `b` is reached.
+    fn follow(int b) {
+        if b == self.h {
+            return;
+        }
+        let all: Vec<Vec<Turn>> = [];
+        for p in self.shape.preds[b] {
+            if p >= b {
+                self.bad = true;
+                return;
+            }
+            all.push(self.along(p, b));
+        }
+        while all.len() > 1 {
+            // Two ways that part last and meet here are one.
+            let found = false;
+            let i = 0;
+            while i < all.len() && !found {
+                let j = i + 1;
+                while j < all.len() && !found {
+                    if part_last(all[i], all[j]) {
+                        found = true;
+                        let short = all[i];
+                        short.pop();
+                        all[i] = short;
+                        all[j] = all[all.len() - 1];
+                        all.pop();
+                    }
+                    j += 1;
+                }
+                i += 1;
+            }
+            if !found {
+                self.bad = true;
+                return;
+            }
+        }
+        self.ways.insert(b, all[0]);
+        if let Term::Br { cond, taken, not_taken } = self.f.blocks[b].end() {
+            if !self.inside(taken) || !self.inside(not_taken) {
+                self.bad = self.bad || !self.never_leaves(cond, !self.inside(taken));
+            }
+        } else if let Term::JumpIfMatch {
+            scrutinee: _,
+            tag: _,
+            payloads: _,
+            taken: _,
+            not_taken: _,
+        } = self.f.blocks[b].end() {
+            self.bad = true;
+        }
+    }
+
+    /// Whether the loop is left where `cond` is `yes` only for a byte past
+    /// the end of a string.
+    fn never_leaves(int cond, bool yes) -> bool {
+        if let Op::Cmp {
+            op,
+            ty: _,
+            lhs,
+            rhs,
+        } = self.made[cond] {
+            let o = if yes {
+                op
+            } else {
+                opposite(op)
+            };
+            if let Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args,
+            } = self.made[lhs] {
+                return o == CmpOp::Lt &&
+                       self.constant(rhs).unwrap_or(1) == 0 &&
+                       id == host_id("string_byte_at");
+            }
+        }
+        return false;
+    }
+
+    /// The turns that lead over the edge from `p` to `b`.
+    fn along(int p, int b) -> Vec<Turn> {
+        let out = self.turns(p);
+        if p == self.h {
+            return out;
+        }
+        if let Term::Br { cond, taken, not_taken } = self.f.blocks[p].end() {
+            if self.inside(taken) && self.inside(not_taken) && taken != not_taken {
+                out.push(new Turn(cond, taken == b));
+            }
+        }
+        return out;
+    }
+
+    /// The ways a value comes to be, for a phi past the head and a select.
+    fn origins(int v) -> Vec<Way> {
+        let out: Vec<Way> = [];
+        match self.made[v] {
+            Op::Phi { ty: _, args } => {
+                let b = self.place[v];
+                if b == self.h {
+                    self.bad = true;
+                    return out;
+                }
+                let known = self.turns(b).len();
+                for a in args {
+                    let turns: Vec<Turn> = [];
+                    let k = 0;
+                    for t in self.along(a.block, b) {
+                        if k >= known {
+                            turns.push(t);
+                        }
+                        k += 1;
+                    }
+                    out.push(new Way(turns, a.value));
+                }
+            },
+            Op::Select {
+                ty: _,
+                cond,
+                yes,
+                no,
+            } => {
+                out.push(new Way([new Turn(cond, true)], yes));
+                out.push(new Way([new Turn(cond, false)], no));
+            },
+            default => {},
+        }
+        return out;
+    }
+
+    fn lane_type(int v) -> int {
+        let t = self.f.ty(v);
+        if t == Ty::F64 {
+            return FLOAT;
+        }
+        if t != Ty::I64 {
+            self.bad = true;
+        }
+        return INT;
+    }
+
+    /// `v` in each lane.
+    fn lane(int v) -> VecExpr {
+        self.steps += 1;
+        if self.steps > STEPS || v == self.carried {
+            self.bad = true;
+        }
+        if self.bad || v == self.index {
+            return VecExpr::Index;
+        }
+        let op = self.made[v];
+        if let Op::Const { value } = op {
+            if let Const::Bool(b) = value {
+                return self.splat(
+                    if b {
+                        1
+                    } else {
+                        0
+                    },
+                );
+            }
+            return VecExpr::Splat { v: self.first(v), ty: self.lane_type(v) };
+        }
+        if !self.inside(self.place[v]) {
+            return VecExpr::Splat { v: v, ty: self.lane_type(v) };
+        }
+        self.seen.insert(v, true);
+        match op {
+            Op::Index { array, index, unchecked: _ } => {
+                let n = self.beside(array, index, false);
+                return VecExpr::Load { array: n.array, off: n.off, ty: self.lane_type(v) };
+            },
+            Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args,
+            } => {
+                if id == host_id("string_byte_at") && args.len() == 2 {
+                    let n = self.beside(args[0], args[1], true);
+                    return VecExpr::Load { array: n.array, off: n.off, ty: INT };
+                }
+            },
+            Op::Bin {
+                op: o,
+                ty,
+                lhs,
+                rhs,
+            } => {
+                if o == BinOp::Add && (ty == Ty::I64 || ty == Ty::F64) {
+                    let product = lhs;
+                    let rest = rhs;
+                    if !self.multiplies(lhs) {
+                        product = rhs;
+                        rest = lhs;
+                    }
+                    if self.multiplies(product) {
+                        self.seen.insert(product, true);
+                        if let Op::Bin {
+                            op: _,
+                            ty: _,
+                            lhs: a,
+                            rhs: b,
+                        } = self.made[product] {
+                            return VecExpr::Fma {
+                                ty: self.lane_type(v),
+                                a: self.lane(a),
+                                b: self.lane(b),
+                                c: self.lane(rest),
+                            };
+                        }
+                    }
+                }
+                let kind = step_of(o, ty);
+                if kind >= 0 {
+                    return VecExpr::Bin { kind: kind, lhs: self.lane(lhs), rhs: self.lane(rhs) };
+                }
+            },
+            Op::Unary { op: o, src } => {
+                let t = self.f.ty(src);
+                if o == UnaryOp::Neg && t == Ty::I64 {
+                    return VecExpr::Unary { kind: NEGATE_INT, src: self.lane(src) };
+                }
+                if o == UnaryOp::Neg && t == Ty::F64 {
+                    return VecExpr::Unary { kind: NEGATE_FLOAT, src: self.lane(src) };
+                }
+                if o == UnaryOp::Not && t == Ty::Bool {
+                    return self.unless(src);
+                }
+            },
+            Op::Cast { kind, to, src } => {
+                let t = self.f.ty(src);
+                if kind == CastKind::IntToFloat && t == Ty::I64 {
+                    return VecExpr::Unary { kind: INT_TO_FLOAT, src: self.lane(src) };
+                }
+                if kind == CastKind::FloatToInt && t == Ty::F64 {
+                    return VecExpr::Unary { kind: FLOAT_TO_INT, src: self.lane(src) };
+                }
+                if kind == CastKind::RoundF32 && t == Ty::F64 {
+                    return VecExpr::Unary { kind: ROUND, src: self.lane(src) };
+                }
+                if kind == CastKind::Word && t == Ty::Bool && to == Ty::I64 {
+                    return self.lane(src);
+                }
+            },
+            Op::Cmp {
+                op: o,
+                ty,
+                lhs,
+                rhs,
+            } => {
+                if number_of(o) < 6 &&
+                   (ty == Ty::I64 || ty == Ty::F64) &&
+                   self.f.ty(lhs) == ty &&
+                   self.f.ty(rhs) == ty {
+                    let base = if ty == Ty::I64 {
+                        COMPARE_INT
+                    } else {
+                        COMPARE_FLOAT
+                    };
+                    return VecExpr::Bin {
+                        kind: base + number_of(o),
+                        lhs: self.lane(lhs),
+                        rhs: self.lane(rhs),
+                    };
+                }
+            },
+            Op::Phi { ty: _, args: _ } => {
+                return self.choice(self.origins(v));
+            },
+            Op::Select {
+                ty: _,
+                cond: _,
+                yes: _,
+                no: _,
+            } => {
+                return self.choice(self.origins(v));
+            },
+            default => {},
+        }
+        self.bad = true;
+        return VecExpr::Index;
+    }
+
+    fn splat(int k) -> VecExpr {
+        return VecExpr::Splat { v: self.number(k), ty: INT };
+    }
+
+    fn unless(int v) -> VecExpr {
+        return VecExpr::Bin { kind: LANE_XOR, lhs: self.lane(v), rhs: self.splat(1) };
+    }
+
+    fn multiplies(int v) -> bool {
+        if let Op::Bin {
+            op,
+            ty: _,
+            lhs: _,
+            rhs: _,
+        } = self.made[v] {
+            return op == BinOp::Mul && self.inside(self.place[v]);
+        }
+        return false;
+    }
+
+    /// The value of the way each lane goes.
+    fn choice(Vec<Way> ways) -> VecExpr {
+        if ways.len() == 0 || self.bad {
+            self.bad = true;
+            return VecExpr::Index;
+        }
+        let last = longest(ways);
+        let out = self.lane(ways[last].value);
+        let k = 0;
+        for w in ways {
+            if k != last && w.value != ways[last].value {
+                out = self.pick(w.turns, self.lane(w.value), out);
+            }
+            k += 1;
+        }
+        return out;
+    }
+
+    /// `yes` in the lanes that take all of `turns`, `no` in others.
+    fn pick(Vec<Turn> turns, VecExpr yes, VecExpr no) -> VecExpr {
+        if turns.len() == 1 && !turns[0].yes {
+            return VecExpr::Select { mask: self.lane(turns[0].cond), yes: no, no: yes };
+        }
+        return VecExpr::Select { mask: self.all(turns), yes: yes, no: no };
+    }
+
+    /// 1 in the lanes that take all of `turns`, 0 in others.
+    fn all(Vec<Turn> turns) -> VecExpr {
+        if turns.len() == 0 {
+            return self.splat(1);
+        }
+        let out = self.taken(turns[0]);
+        for k in 1..turns.len() {
+            out = VecExpr::Bin { kind: LANE_AND, lhs: out, rhs: self.taken(turns[k]) };
+        }
+        return out;
+    }
+
+    fn taken(Turn t) -> VecExpr {
+        if t.yes {
+            return self.lane(t.cond);
+        }
+        return self.unless(t.cond);
+    }
+
+    /// `list` with `w` after it.
+    fn written(Vec<Written> list, Written w) -> Vec<Written> {
+        if w.turns.len() == 0 || list.len() == 0 {
+            list.push(w);
+            return list;
+        }
+        let old = list[list.len() - 1];
+        if old.to.array != w.to.array || old.to.off != w.to.off || old.ty != w.ty {
+            self.bad = true;
+            return list;
+        }
+        if part_last(old.turns, w.turns) {
+            let turns = old.turns;
+            let turn = turns[turns.len() - 1];
+            turns.pop();
+            list[list.len() - 1] = new Written(
+                w.to,
+                self.pick([turn], old.value, w.value),
+                w.ty,
+                turns,
+            );
+            return list;
+        }
+        self.bad = true;
+        return list;
+    }
+
+    /// How the loop comes to carry `v`.
+    fn fold(int v) -> Fold {
+        let none = new Fold(-1, VecExpr::Index);
+        if v == self.carried {
+            return none;
+        }
+        if !self.inside(self.place[v]) {
+            self.bad = true;
+            return none;
+        }
+        self.seen.insert(v, true);
+        match self.made[v] {
+            Op::Cast { kind, to: _, src } => {
+                let inner = self.fold(src);
+                if kind == CastKind::RoundF32 && self.f.ty(src) == Ty::F64 && !self.meets(src) {
+                    if inner.kind == FOLD_ADD {
+                        return new Fold(FOLD_ADD_32, inner.term);
+                    }
+                    if inner.kind == FOLD_MUL {
+                        return new Fold(FOLD_MUL_32, inner.term);
+                    }
+                }
+            },
+            Op::Bin { op, ty, lhs, rhs } => {
+                let kind = fold_of(op, ty);
+                if op == BinOp::Sub && lhs == self.carried {
+                    let sign = if ty == Ty::F64 {
+                        NEGATE_FLOAT
+                    } else {
+                        NEGATE_INT
+                    };
+                    return new Fold(FOLD_ADD, VecExpr::Unary { kind: sign, src: self.lane(rhs) });
+                }
+                if kind >= 0 && lhs == self.carried {
+                    return new Fold(kind, self.lane(rhs));
+                }
+                if kind >= 0 && rhs == self.carried {
+                    return new Fold(kind, self.lane(lhs));
+                }
+            },
+            Op::Phi { ty: _, args: _ } => {
+                return self.meeting(self.origins(v));
+            },
+            Op::Select {
+                ty: _,
+                cond: _,
+                yes: _,
+                no: _,
+            } => {
+                return self.meeting(self.origins(v));
+            },
+            default => {},
+        }
+        self.bad = true;
+        return none;
+    }
+
+    fn meets(int v) -> bool {
+        if let Op::Bin {
+            op: _,
+            ty: _,
+            lhs: _,
+            rhs: _,
+        } = self.made[v] {
+            return false;
+        }
+        return true;
+    }
+
+    /// The fold of a loop that folds on some ways only.
+    fn meeting(Vec<Way> ways) -> Fold {
+        let none = new Fold(-1, VecExpr::Index);
+        let some: Vec<Way> = [];
+        for w in ways {
+            if w.value != self.carried {
+                some.push(w);
+            }
+        }
+        if some.len() == 1 && some[0].turns.len() == 1 {
+            let kind = self.takes(some[0]);
+            if kind >= 0 {
+                return new Fold(FOLD_TAKE + kind, self.lane(some[0].value));
+            }
+        }
+        let kind = -1;
+        let terms: Vec<VecExpr> = [];
+        let turns: Vec<Way> = [];
+        for w in some {
+            let x = self.fold(w.value);
+            if x.kind < 0 {
+                continue;
+            }
+            if kind >= 0 && kind != x.kind {
+                self.bad = true;
+            }
+            kind = x.kind;
+            terms.push(x.term);
+            turns.push(w);
+        }
+        if self.bad || kind < 0 {
+            self.bad = true;
+            return none;
+        }
+        let last = -1;
+        if turns.len() == ways.len() {
+            last = longest(turns);
+        } else if turns.len() == 1 &&
+                  kind == FOLD_ADD &&
+                  self.f.ty(self.carried) == Ty::I64 &&
+                  self.is_one(terms[0]) {
+            return new Fold(kind, self.all(turns[0].turns));
+        }
+        let out = if last >= 0 {
+            terms[last]
+        } else {
+            self.neutral(kind)
+        };
+        for k in 0..turns.len() {
+            if k != last {
+                out = self.pick(turns[k].turns, terms[k], out);
+            }
+        }
+        return new Fold(kind, out);
+    }
+
+    fn is_one(VecExpr e) -> bool {
+        if let VecExpr::Splat { v, ty: _ } = e {
+            for i in self.early {
+                if i.dest == v {
+                    if let Op::Const { value } = i.op {
+                        if let Const::I64(k) = value {
+                            return k == 1;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /// The compare of `w` where it takes a value for being less or greater
+    /// than the one carried, or -1.
+    fn takes(Way w) -> int {
+        if let Op::Cmp { op, ty, lhs, rhs } = self.made[w.turns[0].cond] {
+            if ty != self.f.ty(self.carried) || ty != Ty::I64 && ty != Ty::F64 {
+                return -1;
+            }
+            let o = op;
+            if !w.turns[0].yes {
+                if ty == Ty::F64 {
+                    return -1;
+                }
+                o = opposite(op);
+            }
+            if lhs == self.carried && rhs == w.value {
+                o = mirrored(o);
+            } else if rhs != self.carried || lhs != w.value {
+                return -1;
+            }
+            if number_of(o) < 4 {
+                return number_of(o);
+            }
+        }
+        return -1;
+    }
+
+    /// What a fold of `kind` changes nothing with.
+    fn neutral(int kind) -> VecExpr {
+        if self.f.ty(self.carried) == Ty::F64 {
+            // Adding 0.0 to -0.0 would.
+            let x = if kind == FOLD_ADD || kind == FOLD_ADD_32 {
+                1 << 63
+            } else {
+                1023 << 52
+            };
+            let v = self.f.value(Ty::F64);
+            self.early.push(new Inst(v, Op::Const { value: Const::F64(x) }));
+            return VecExpr::Splat { v: v, ty: FLOAT };
+        }
+        return self.splat(
+            if kind == FOLD_MUL {
+                1
+            } else if kind == FOLD_AND {
+                -1
+            } else {
+                0
+            },
+        );
+    }
+
+    /// Whether an instruction only computes what lanes may need.
+    fn plain(Op op) -> bool {
+        return match op {
+            Op::Const { value: _ } => true,
+            Op::Bin {
+                op: _,
+                ty: _,
+                lhs: _,
+                rhs: _,
+            } => true,
+            Op::Unary { op: _, src: _ } => true,
+            Op::Cast { kind: _, to: _, src: _ } => true,
+            Op::Cmp {
+                op: _,
+                ty: _,
+                lhs: _,
+                rhs: _,
+            } => true,
+            Op::Select {
+                ty: _,
+                cond: _,
+                yes: _,
+                no: _,
+            } => true,
+            Op::Phi { ty: _, args: _ } => true,
+            Op::ArrayLen { array: _ } => true,
+            Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args: _,
+            } => {
+                let text = id == host_id("string_byte_at");
+                if text {
+                    self.beside(op_args(op)[0], op_args(op)[1], true);
+                }
+                text
+            },
+            default => false,
+        };
+    }
+}
+
+fn op_args(Op op) -> Vec<int> {
+    return match op {
+        Op::HostInvoke {
+            hi: _,
+            id: _,
+            layout: _,
+            args,
+        } => args,
+        default => [],
+    };
+}
+
+/// Whether two ways are the same up to the last test, which they take apart.
+fn part_last(Vec<Turn> a, Vec<Turn> b) -> bool {
+    let n = a.len();
+    if n == 0 || b.len() != n {
+        return false;
+    }
+    for k in 0..n {
+        if a[k].cond != b[k].cond || (a[k].yes == b[k].yes) == (k == n - 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The way with the most turns.
+fn longest(Vec<Way> ways) -> int {
+    let last = 0;
+    for k in 1..ways.len() {
+        if ways[k].turns.len() > ways[last].turns.len() {
+            last = k;
+        }
+    }
+    return last;
+}
+
+fn number_of(CmpOp op) -> int {
+    return op;
+}
+
+fn opposite(CmpOp op) -> CmpOp {
+    return match op {
+        CmpOp::Lt => CmpOp::Ge,
+        CmpOp::Le => CmpOp::Gt,
+        CmpOp::Gt => CmpOp::Le,
+        CmpOp::Ge => CmpOp::Lt,
+        CmpOp::Eq => CmpOp::Ne,
+        CmpOp::Ne => CmpOp::Eq,
+        CmpOp::ULt => CmpOp::UGe,
+        CmpOp::ULe => CmpOp::UGt,
+        CmpOp::UGt => CmpOp::ULe,
+        CmpOp::UGe => CmpOp::ULt,
+    };
+}
+
+/// The compare of the two sides swapped.
+fn mirrored(CmpOp op) -> CmpOp {
+    return match op {
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+        default => op,
+    };
+}
+
+/// What a lane does for `op`, or -1.
+fn step_of(BinOp op, Ty ty) -> int {
+    let base = if ty == Ty::F64 {
+        10
+    } else {
+        0
+    };
+    let whole = ty == Ty::I64;
+    return match op {
+        BinOp::Add => if whole || base > 0 {
+            base
+        } else {
+            -1
+        },
+        BinOp::Sub => if whole || base > 0 {
+            base + 1
+        } else {
+            -1
+        },
+        BinOp::Mul => if whole || base > 0 {
+            base + 2
+        } else {
+            -1
+        },
+        BinOp::Div => if whole || base > 0 {
+            base + 3
+        } else {
+            -1
+        },
+        BinOp::BitAnd => if whole || ty == Ty::Bool {
+            5
+        } else {
+            -1
+        },
+        BinOp::BitOr => if whole || ty == Ty::Bool {
+            6
+        } else {
+            -1
+        },
+        BinOp::Xor => if whole || ty == Ty::Bool {
+            7
+        } else {
+            -1
+        },
+        default => -1,
+    };
+}
+
+fn fold_of(BinOp op, Ty ty) -> int {
+    let whole = ty == Ty::I64;
+    if !whole && ty != Ty::F64 {
+        return -1;
+    }
+    return match op {
+        BinOp::Add => FOLD_ADD,
+        BinOp::Mul => FOLD_MUL,
+        BinOp::BitAnd => if whole {
+            FOLD_AND
+        } else {
+            -1
+        },
+        BinOp::BitOr => if whole {
+            FOLD_OR
+        } else {
+            -1
+        },
+        BinOp::Xor => if whole {
+            FOLD_XOR
+        } else {
+            -1
+        },
+        default => -1,
+    };
+}
+
+/// Whether the registers do for what each lane computes.
+fn fits(VecKind kind) -> bool {
+    return match kind {
+        VecKind::Reduce {
+            init: _,
+            ty: _,
+            fold: _,
+            term,
+            stores,
+        } => {
+            registers(term) <= REGISTERS && stores_fit(stores)
+        },
+        VecKind::Store(stores) => stores_fit(stores),
+        VecKind::Push { out: _, ty: _, value } => registers(value) <= REGISTERS,
+    };
+}
+
+fn stores_fit(Vec<VecStore> stores) -> bool {
+    for s in stores {
+        if registers(s.value) > REGISTERS {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn registers(VecExpr e) -> int {
+    return match e {
+        VecExpr::Splat { v: _, ty: _ } => 1,
+        VecExpr::Index => 2,
+        VecExpr::Load { array: _, off: _, ty: _ } => 1,
+        VecExpr::Bin { kind: _, lhs, rhs } => most(registers(lhs), 1 + registers(rhs), 0),
+        VecExpr::Unary { kind: _, src } => registers(src),
+        VecExpr::Select { mask, yes, no } => most(
+            registers(mask),
+            1 + registers(yes),
+            2 + registers(no),
+        ),
+        VecExpr::Fma {
+            ty: _,
+            a,
+            b,
+            c,
+        } => most(registers(c), 1 + registers(a), 2 + registers(b)),
+    };
+}
+
+fn most(int a, int b, int c) -> int {
+    let m = if a > b {
+        a
+    } else {
+        b
+    };
+    if c > m {
+        return c;
+    }
+    return m;
+}
+
+/// The instructions of a block that is being made.
+class Writer {
+    pub f: Func,
+    pub insts: Vec<Inst>,
+}
+
+impl Writer {
+    pub fn add(Ty ty, Op op) -> int {
+        let v = self.f.value(ty);
+        self.insts.push(new Inst(v, op));
+        return v;
+    }
+
+    pub fn number(int k) -> int {
+        return self.add(Ty::I64, Op::Const { value: Const::I64(k) });
+    }
+
+    pub fn test(CmpOp op, int lhs, int rhs) -> int {
+        return self.add(Ty::Bool, Op::Cmp { op: op, ty: Ty::I64, lhs: lhs, rhs: rhs });
+    }
+
+    pub fn both(int a, int b) -> int {
+        if a < 0 {
+            return b;
+        }
+        return self.add(Ty::Bool, Op::Bin { op: BinOp::BitAnd, ty: Ty::Bool, lhs: a, rhs: b });
+    }
+
+    pub fn minus(int a, int b) -> int {
+        return self.add(Ty::I64, Op::Bin { op: BinOp::Sub, ty: Ty::I64, lhs: a, rhs: b });
+    }
+}
+
+/// The location of what may stop the loop of `blocks`, the one that spans the
+/// most: a panic in the lanes names it for the function.
+fn widest(Func f, Vec<int> blocks) -> Option<Loc> {
+    let may: HashMap<int, bool> = HashMap::new();
+    for b in blocks {
+        for i in f.blocks[b].insts {
+            if traps(f, i.op) {
+                may.insert(i.dest, true);
+            }
+        }
+    }
+    let found: Option<Loc> = Option::None;
+    let size = -1;
+    for l in f.value_locs {
+        if l.loc.file != NOWHERE && l.loc.end - l.loc.start > size && may.contains(l.key) {
+            size = l.loc.end - l.loc.start;
+            found = Option::Some(l.loc);
+        }
+    }
+    return found;
+}
+
+/// Puts the vector loop of `plan` in front of the loop of `blocks` with the
+/// head `h`:
+///
+/// ```text
+/// check: every element there?  yes: more, no: skip
+/// more:  offsets that are not constants?  yes: fast, no: skip
+/// fast:  the vector loop
+/// skip:
+/// join:  the index and what is carried, for the loop as it was
+/// ```
+fn put(Func f, int h, Vec<int> blocks, Plan plan) {
+    let check = f.blocks.len();
+    let more = check + 1;
+    let fast = check + 2;
+    let skip = check + 3;
+    let join = check + 4;
+    for b in 0..check {
+        if !holds(blocks, b) && holds(f.blocks[b].targets(), h) {
+            f.blocks[b].term = Option::Some(retargeted(f.blocks[b].end(), h, check));
+        }
+    }
+    let w = new Writer(f, []);
+    // What each phi of the head starts from.
+    let starts: Vec<int> = [];
+    for i in f.blocks[h].insts {
+        if let Op::Phi { ty, args } = i.op {
+            let mine: Vec<PhiArg> = [];
+            for a in args {
+                if !holds(blocks, a.block) {
+                    mine.push(a);
+                }
+            }
+            starts
+                .push(
+                    if mine.len() == 1 {
+                        mine[0].value
+                    } else {
+                        w.add(ty, Op::Phi { ty: ty, args: mine })
+                    },
+                );
+        }
+    }
+    let from = -1;
+    let init = -1;
+    let k = 0;
+    for i in f.blocks[h].insts {
+        if is_phi(i) {
+            if i.dest == plan.index {
+                from = starts[k];
+            }
+            if i.dest == plan.carried {
+                init = starts[k];
+            }
+            k += 1;
+        }
+    }
+    for i in plan.early {
+        w.insts.push(i);
+    }
+    let n = plan.limit;
+    let ok = w.test(CmpOp::Lt, from, n);
+    let lengths: HashMap<int, int> = HashMap::new();
+    let arrays: Vec<int> = plan.lengths;
+    for x in plan.near {
+        if !lengths.contains(x.array) {
+            lengths.insert(x.array, w.add(Ty::I64, Op::ArrayLen { array: x.array }));
+            arrays.push(x.array);
+        }
+    }
+    let kind = match plan.kind {
+        VecKind::Reduce {
+            init: _,
+            ty,
+            fold,
+            term,
+            stores,
+        } => VecKind::Reduce { init: init, ty: ty, fold: fold, term: term, stores: stores },
+        VecKind::Push { out: _, ty, value } => {
+            // What the lanes push to is not what they read.
+            let word = Op::Cast { kind: CastKind::Word, to: Ty::I64, src: init };
+            let out = w.add(Ty::I64, word);
+            for a in arrays {
+                let other = w.add(Ty::I64, Op::Cast { kind: CastKind::Word, to: Ty::I64, src: a });
+                ok = w.both(ok, w.test(CmpOp::Ne, out, other));
+            }
+            VecKind::Push { out: init, ty: ty, value: value }
+        },
+        default => plan.kind,
+    };
+    let later: Vec<Near> = [];
+    for x in plan.near {
+        let len = lengths.get(x.array).unwrap_or(0);
+        if let Option::Some(off) = plan.offsets.get(x.off) {
+            ok = w.both(ok, w.test(CmpOp::Ge, from, w.number(0 - off)));
+            ok = w.both(ok, w.test(CmpOp::Le, n, w.minus(len, w.number(off))));
+        } else {
+            let zero = w.number(0);
+            ok = w.both(ok, w.test(CmpOp::Ge, from, zero));
+            ok = w.both(ok, w.test(CmpOp::Ge, x.off, zero));
+            ok = w.both(ok, w.test(CmpOp::Le, x.off, len));
+            later.push(x);
+        }
+    }
+    let first = w.insts;
+    w.insts = [];
+    let fits = -1;
+    for x in later {
+        let len = lengths.get(x.array).unwrap_or(0);
+        fits = w.both(fits, w.test(CmpOp::Le, n, w.minus(len, x.off)));
+    }
+    let second = w.insts;
+    w.insts = [];
+    let end = if fits < 0 {
+        Term::Jump(fast)
+    } else {
+        Term::Br { cond: fits, taken: fast, not_taken: skip }
+    };
+    let ty = if plan.carried >= 0 {
+        f.ty(plan.carried)
+    } else {
+        Ty::I64
+    };
+    let pos: Option<int> = Option::None;
+    if uses_index(kind) {
+        pos = Option::Some(w.f.value(Ty::I64));
+    }
+    let stop = w.f.value(Ty::I64);
+    let done = w.add(
+        ty,
+        Op::VecLoop { pos: pos, stop: Option::Some(stop), from: from, to: n, kind: kind },
+    );
+    if let Option::Some(loc) = widest(f, blocks) {
+        f.value_locs.push(new LocOf(done, loc));
+    }
+    let lanes = w.insts;
+    w.insts = [];
+    let index = w.add(
+        Ty::I64,
+        Op::Phi { ty: Ty::I64, args: [new PhiArg(skip, from), new PhiArg(fast, stop)] },
+    );
+    let carried = -1;
+    if plan.carried >= 0 {
+        carried = w.add(
+            ty,
+            Op::Phi { ty: ty, args: [new PhiArg(skip, init), new PhiArg(fast, done)] },
+        );
+    }
+    f.types = w.f.types;
+    f
+        .blocks
+        .push(
+            new Block(
+                check,
+                first,
+                Option::Some(Term::Br { cond: ok, taken: more, not_taken: skip }),
+            ),
+        );
+    f.blocks.push(new Block(more, second, Option::Some(end)));
+    f.blocks.push(new Block(fast, lanes, Option::Some(Term::Jump(join))));
+    f.blocks.push(new Block(skip, [], Option::Some(Term::Jump(join))));
+    f.blocks.push(new Block(join, w.insts, Option::Some(Term::Jump(h))));
+    for k in 0..f.blocks[h].insts.len() {
+        let i = f.blocks[h].insts[k];
+        if let Op::Phi { ty: t, args } = i.op {
+            let kept: Vec<PhiArg> = [];
+            for a in args {
+                if holds(blocks, a.block) {
+                    kept.push(a);
+                }
+            }
+            kept.push(
+                new PhiArg(
+                    join,
+                    if i.dest == plan.index {
+                        index
+                    } else {
+                        carried
+                    },
+                ),
+            );
+            f.blocks[h].insts[k] = new Inst(i.dest, Op::Phi { ty: t, args: kept });
+        }
+    }
+}
