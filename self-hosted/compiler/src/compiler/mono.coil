@@ -40,6 +40,7 @@ use compiler::types::Rank;
 use compiler::types::is_rank;
 use compiler::types::Ty;
 use compiler::types::has_form;
+use compiler::types::has_param;
 use compiler::types::args_of;
 use compiler::types::bare_of;
 use compiler::types::is_bare;
@@ -80,6 +81,16 @@ use text::{Joined, Searchable};
 const DEEPEST: int = 16;
 
 const LONGEST: int = 1000;
+
+/// How often a function calls itself with a deeper type before that is taken for a
+/// type that grows with each call.
+const GROWS: int = 6;
+
+/// `ClassDef.of` of a class for the values of a type parameter of any type.
+const ANY: int = -2;
+
+/// The name of the local that has a value while another one is made of it.
+const REMADE: string = "%as";
 
 /// The functions of a program that has generic ones: those without type
 /// parameters where they were, then one for each use of the others.
@@ -146,6 +157,8 @@ fn instances(Checked checked, Vec<Option<Body>> bodies) -> Instances {
         HashMap::new(),
         [],
         [],
+        -1,
+        HashMap::new(),
     );
     for f in 0..checked.functions.len() {
         let name = short(checked.functions[f].name);
@@ -250,6 +263,29 @@ fn instances(Checked checked, Vec<Option<Body>> bodies) -> Instances {
         i += 1;
     }
     return m.out;
+}
+
+/// Whether what the function gives is no obstacle to objects with any value for its type
+/// parameter `i`.
+fn may_be_any(Signature sig, int i) -> bool {
+    for b in sig.bounds {
+        if b.more.len() > 0 {
+            return false;
+        }
+    }
+    return is_param(sig.returns) || !has_param(sig.returns, i);
+}
+
+fn any_key(int f, int i) -> string {
+    return "any " + f.show() + " " + i.show();
+}
+
+fn least(int a, int b) -> int {
+    return if a < b {
+        a
+    } else {
+        b
+    };
 }
 
 fn class_of(Ty t) -> int {
@@ -381,6 +417,9 @@ class Mono {
     /// What the type parameters of the `forall` type stand for in the function that is
     /// made.
     pub rigid: Vec<Ty>,
+    /// The function that is made, and for each the one that called it first.
+    pub now: int,
+    pub born: HashMap<int, int>,
 }
 
 /// A value of a `forall` type: the function `f` with `given` for its type parameters,
@@ -415,6 +454,7 @@ impl Mono {
     /// Function `at` made of `b`, or why there is none.
     pub fn whole(int at, Body b, Vec<Ty> args) -> Option<Body> {
         self.missing = false;
+        self.now = at;
         let out = self.made(b, self.out.from[at], args);
         if self.missing {
             self.out.refusals[at] = Option::Some("a function of a trait that a type does not have");
@@ -598,6 +638,10 @@ impl Mono {
             }
             if let Kind::Call(f, name, words) = n.kind {
                 if name == FN_KEY {
+                    for t in args {
+                        // Two types would have one key.
+                        self.missing = self.missing || self.has_any(t, -1);
+                    }
                     let of: Vec<string> = [];
                     for t in args {
                         of.push(ty_text(t));
@@ -1564,17 +1608,17 @@ impl Mono {
             return self.native(b, at, k, sig.native, words, args);
         }
         if sig.of_trait < 0 {
-            return Kind::Call(self.function(f, args), name, words);
+            return self.call_of(b, at, f, name, words, args);
         }
         if let Option::Some(found) = self.instance(sig.of_trait, args) {
-            let (at, own) = found;
+            let (i, own) = found;
             let method = short(sig.name);
-            if let Option::Some(g) = self.traits.instances[at].methods.get(method) {
+            if let Option::Some(g) = self.traits.instances[i].methods.get(method) {
                 // Its type parameters, then those of the function.
-                for i in self.traits.all[sig.of_trait].params.len()..args.len() {
-                    own.push(args[i]);
+                for k in self.traits.all[sig.of_trait].params.len()..args.len() {
+                    own.push(args[k]);
                 }
-                return Kind::Call(self.function(g, own), name, words);
+                return self.call_of(b, at, g, name, words, own);
             }
         } else if self.is_in(args[0], sig.of_trait) {
             return self.forked(k, args[0]);
@@ -1905,6 +1949,7 @@ impl Mono {
         }
         let at = self.out.bodies.len();
         self.known.insert(key, at);
+        self.born.insert(at, self.now);
         self.args.insert(at, args);
         self.todo.push(at);
         let refusal = self.out.refusals[f];
@@ -2068,6 +2113,9 @@ impl Mono {
             return false;
         }
         if let Ty::Class(i, _, _) = t {
+            if self.out.classes[i].of == ANY {
+                return true;
+            }
             if self.out.classes[i].of >= 0 {
                 for x in self.traits.with_above(self.out.classes[i].of) {
                     if x == of {
@@ -2111,16 +2159,7 @@ impl Mono {
             Ty::Class(i, _, _) => i,
             default => panic "an object of no class",
         };
-        let all = self.inner.get(object).unwrap_or(Vec::new());
-        let tag = 0;
-        while tag < all.len() && mark(all[tag]) != mark(ty) {
-            tag += 1;
-        }
-        if tag == all.len() {
-            all.push(ty);
-            self.inner.insert(object, all);
-            self.new_cell(object, ty_text(ty), ty, tag);
-        }
+        let tag = self.tag_of(object, ty);
         let cell = self.cell(object, tag);
         if is_there(b, x) && can_change(ty, self.out.classes) {
             // A call may write to it there.
@@ -2167,6 +2206,217 @@ impl Mono {
                 ),
             );
         self.depths.insert("c" + at.show(), self.depth([ty]));
+    }
+
+    // ------------------------------------------------------- types without end
+
+    // `fn f<T>(T x, int n) { f(new Box(x), n - 1); }` calls itself with ever larger types,
+    // and which one it ends with is only known when it runs. Where such a call goes too
+    // deep, or its type has a value of an earlier one in it, the function is the one for
+    // a `T` that is an object with any value, as those of a trait are: what the body
+    // calls for `T` reads the tag. All values of one `T` come from one call, so two of
+    // them always have the same tag, and what the function gives has it too.
+
+    /// The call of `f` with `words` for these types.
+    fn call_of(Body b, Node at, int f, string name, Vec<int> words, Vec<Ty> args) -> Kind {
+        let sig = self.functions[f];
+        let own = args;
+        let grows = false;
+        if words.len() == sig.params.len() && !sig.decl.is_gen {
+            for i in 0..least(args.len(), sig.type_params.len()) {
+                if self.is_grown(f, i, args[i]) && may_be_any(sig, i) {
+                    own[i] = self.any(f, i);
+                    grows = true;
+                }
+            }
+        }
+        for w in words {
+            grows = grows &&
+                    match b.exprs[w].kind {
+                Kind::Spread(_) => false,
+                Kind::Named(_, _) => false,
+                default => true,
+            };
+        }
+        for p in sig.params {
+            grows = grows && self.is_remade(self.ty(p, args), self.ty(p, own), 0);
+        }
+        if !grows {
+            return Kind::Call(self.function(f, args), name, words);
+        }
+        let all: Vec<int> = [];
+        for k in 0..words.len() {
+            let from = self.ty(sig.params[k], args);
+            all.push(self.as_any(b, at, words[k], from, self.ty(sig.params[k], own)));
+        }
+        let made = Kind::Call(self.function(f, own), name, all);
+        if let Ty::Param(i, _) = sig.returns {
+            if own[i] != args[i] {
+                // Its tag is the one of what went in.
+                if args[i] == Ty::Unit {
+                    let call = add(b, at, own[i], made);
+                    return Kind::Block([call], Option::Some(add(b, at, Ty::Unit, Kind::Unit)));
+                }
+                let cell = self.cell(class_of(own[i]), self.tag_of(class_of(own[i]), args[i]));
+                return Kind::Field(add(b, at, cell, made), 1);
+            }
+        }
+        return made;
+    }
+
+    /// Whether `t`, the type parameter `i` of a call of `f`, is one of ever larger ones.
+    fn is_grown(int f, int i, Ty t) -> bool {
+        if self.out.from.len() == 0 || parts(self.made_of.get(mark(t)).unwrap_or(t)).len() == 0 {
+            return false;
+        }
+        if let Option::Some(at) = self.known.get(any_key(f, i)) {
+            if self.has_any(t, at) {
+                return true;
+            }
+        }
+        let deep = self.depth([t]);
+        let n = 0;
+        let a = self.now;
+        while a >= 0 && n < GROWS {
+            if self.out.from[a] == f {
+                let of = self.args_of(a);
+                if of.len() > i && self.depth([of[i]]) < deep {
+                    n += 1;
+                }
+            }
+            a = self.born.get(a).unwrap_or(-1);
+        }
+        return n >= GROWS;
+    }
+
+    /// Whether the class `at` of values of any type, or any such where it is -1, is a
+    /// part of `t`.
+    fn has_any(Ty t, int at) -> bool {
+        if let Ty::Class(i, _, _) = t {
+            if self.out.classes[i].of == ANY {
+                return at < 0 || i == at;
+            }
+        }
+        for x in parts(self.made_of.get(mark(t)).unwrap_or(t)) {
+            if self.has_any(x, at) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Whether a value of type `from` can be made one of type `to`, which has objects
+    /// with any value in some places: field by field.
+    fn is_remade(Ty from, Ty to, int depth) -> bool {
+        if mark(from) == mark(to) {
+            return true;
+        }
+        let at = match to {
+            Ty::Class(i, _, _) => i,
+            default => {
+                return false;
+            },
+        };
+        let def = self.out.classes[at];
+        if def.of == ANY {
+            return true;
+        }
+        if def.shared || def.view || def.native || def.drop >= 0 || depth > DEEPEST {
+            return false;
+        }
+        let have = match from {
+            Ty::Class(i, _, _) => self.out.classes[i].fields,
+            default => {
+                return false;
+            },
+        };
+        for i in 0..def.fields.len() {
+            let f = def.fields[i];
+            if f.borrow || f.once || !self.is_remade(have[i].ty, f.ty, depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// The class for the values of the type parameter `i` of `f`.
+    fn any(int f, int i) -> Ty {
+        let key = any_key(f, i);
+        let sig = self.functions[f];
+        let name = short(sig.name) + "::" + sig.type_params[i];
+        if let Option::Some(at) = self.known.get(key) {
+            return Ty::Class(at, name, []);
+        }
+        let at = self.out.classes.len();
+        self.known.insert(key, at);
+        self
+            .out
+            .classes
+            .push(
+                new ClassDef(
+                    name,
+                    [],
+                    [new Field("%tag", Ty::Int, false, false, false, false)],
+                    Option::None,
+                    false,
+                    true,
+                    false,
+                    false,
+                    false,
+                    -1,
+                    false,
+                    ANY,
+                    [],
+                    -1,
+                    Option::None,
+                ),
+            );
+        return Ty::Class(at, name, []);
+    }
+
+    /// The tag of the values of type `ty` in objects of the class.
+    fn tag_of(int object, Ty ty) -> int {
+        let all = self.inner.get(object).unwrap_or(Vec::new());
+        let tag = 0;
+        while tag < all.len() && mark(all[tag]) != mark(ty) {
+            tag += 1;
+        }
+        if tag == all.len() {
+            all.push(ty);
+            self.inner.insert(object, all);
+            self.new_cell(object, ty_text(ty), ty, tag);
+        }
+        return tag;
+    }
+
+    /// The value `x` of type `from` as one of type `to`, which has objects with any value
+    /// in some places.
+    fn as_any(Body b, Node at, int x, Ty from, Ty to) -> int {
+        if mark(from) == mark(to) {
+            return x;
+        }
+        let of = class_of(to);
+        if self.out.classes[of].of == ANY {
+            let node = new Node(to, at.start, at.end, Kind::Unit);
+            b.exprs.push(self.packed(b, node, x, from));
+            return b.exprs.len() - 1;
+        }
+        let l = b.locals.len();
+        b.locals.push(new Local(REMADE, from, LocalKind::Let, Option::None));
+        let first = add(b, at, Ty::Unit, Kind::Let(l, Option::Some(x)));
+        let have = self.out.classes[class_of(from)].fields;
+        let want = self.out.classes[of].fields;
+        let words: Vec<int> = [];
+        let places: Vec<int> = [];
+        for i in 0..want.len() {
+            let ty = have[i].ty;
+            let whole = add(b, at, from, Kind::Local(l));
+            let field = add(b, at, ty, Kind::Field(whole, i));
+            words.push(self.as_any(b, at, field, ty, want[i].ty));
+            places.push(i);
+        }
+        let made = add(b, at, to, Kind::New(words, places));
+        return add(b, at, to, Kind::Block([first], Option::Some(made)));
     }
 
     // ---------------------------------------------------------- `forall` types
@@ -2229,6 +2479,7 @@ impl Mono {
         }
         let at = self.out.bodies.len();
         self.known.insert(key, at);
+        self.born.insert(at, self.now);
         let (r, of) = self.rank_of(object);
         let own = joined(args, of);
         let name = self.out.classes[object].name;
@@ -2300,6 +2551,7 @@ impl Mono {
         b.exprs = [];
         self.own = [];
         self.missing = false;
+        self.now = x.at;
         let object = b.locals[0].ty;
         let tag = add(b, of, Ty::Int, Kind::Field(add(b, of, object, Kind::Local(0)), 0));
         let arms: Vec<Arm> = [];
@@ -2429,6 +2681,7 @@ impl Mono {
         let sig = self.functions[f];
         let at = self.out.bodies.len();
         self.known.insert(key, at);
+        self.born.insert(at, self.now);
         let locals: Vec<Local> = [];
         let open = 0;
         for t in sig.params {
@@ -2439,7 +2692,8 @@ impl Mono {
                     name = n.text;
                 }
             }
-            if k < 60 && (sig.seals >> k) & 1 == 0 {
+            // What values of any type do is known: these are all there are.
+            if k < 60 && (sig.seals >> k) & 1 == 0 && self.out.classes[object].of != ANY {
                 open = open | 1 << k;
             }
             locals.push(new Local(name, self.ty(t, [ty]), LocalKind::Param, Option::None));
@@ -2491,6 +2745,7 @@ impl Mono {
         b.exprs = [];
         self.own = [];
         self.missing = false;
+        self.now = x.at;
         let object = b.locals[0].ty;
         // The other parameters that are of the type of the value.
         let same: Vec<int> = [];

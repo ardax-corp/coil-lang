@@ -319,3 +319,4 @@ tests/types/compile_fail/readonly_class_weak_instance_param.coil: the first mist
 tests/types/compile_fail/readonly_named_arg_reordered.coil: names the variable
 tests/types/compile_fail/readonly_rest_arg.coil: the function changes its own copies; the `readonly` value stays as it is
 tests/types/compile_fail/readonly_vec_spread_rest.coil: the function changes its own copies; the `readonly` value stays as it is
+tests/functions/compile_fail/polyfn_unrecorded_over_application.coil: a value of a generic function takes more arguments when its result is a function, so the program runs

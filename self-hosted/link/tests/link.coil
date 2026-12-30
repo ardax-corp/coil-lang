@@ -93,7 +93,7 @@ test("each test gets a function that runs it alone") {
 }
 
 test("a function that is reached and has no code is named") {
-    let source = "fn down<T>(T x, int n) -> int { return if n == 0 { 0 } else { down([x], n - 1) }; } fn f() { let _ = down(1, 2); } fn main() { f(); }";
+    let source = "fn down<T>(Vec<T> x, int n) -> int { return if n == 0 { 0 } else { down([x], n - 1) }; } fn f() { let _ = down([1], 2); } fn main() { f(); }";
     assert!(linked(source).is_err());
     assert!(linked(source.replace_all("{ f(); }", "{ }")).is_ok(), "nothing needs it");
 }

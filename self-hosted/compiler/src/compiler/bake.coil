@@ -15,6 +15,7 @@ use compiler::types::ClassDef;
 use compiler::types::EnumDef;
 use compiler::types::Niche;
 use compiler::types::Ty;
+use compiler::types::can_change;
 use compiler::types::cases;
 use compiler::types::element;
 use compiler::types::is_flat;
@@ -44,10 +45,19 @@ class Baker {
     /// The objects of shared classes that it has. A second one of the same would be
     /// another object.
     seen: HashMap<int, bool>,
+    /// The objects that are constants from before, by number.
+    known: HashMap<int, int>,
 }
 
-/// The body of `maker` with the code of the value that `words` are.
-fn baked(Body maker, Vec<int> words, Heap heap, int most) -> Result<Body, Left> {
+/// The body of `maker` with the code of the value that `words` are. An object in it that
+/// is a constant of `known` stays that one.
+fn baked(
+    Body maker,
+    Vec<int> words,
+    Heap heap,
+    int most,
+    HashMap<int, int> known,
+) -> Result<Body, Left> {
     let body = maker;
     body.locals = Vec::new();
     body.lambdas = Vec::new();
@@ -55,7 +65,7 @@ fn baked(Body maker, Vec<int> words, Heap heap, int most) -> Result<Body, Left> 
     body.given = HashMap::new();
     body.exprs = Vec::new();
     let first = maker.exprs[maker.root];
-    let b = new Baker(heap, body.classes, body.enums, body, most, HashMap::new());
+    let b = new Baker(heap, body.classes, body.enums, body, most, HashMap::new(), known);
     let root = b.slot(body.returns, words, 0, "value", first)?;
     let out = b.body;
     out.root = root;
@@ -155,6 +165,11 @@ impl Baker {
         if names_object(w) {
             if self.heap.at(w).kind == FUNCTION {
                 raise Left::Function(path);
+            }
+        }
+        if can_change(t, self.classes) {
+            if let Option::Some(i) = self.known.get(w) {
+                return self.add(t, Kind::Lend(self.add(t, Kind::Static("", i), n)), n);
             }
         }
         if let Ty::Class(i, name, _) = t {

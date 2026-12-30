@@ -44,6 +44,7 @@ use compiler::types::EnumDef;
 use compiler::types::ClassDef;
 use compiler::types::tails;
 use compiler::types::is_flat;
+use compiler::types::is_wide;
 use compiler::types::is_tuple;
 use compiler::types::leaves;
 use compiler::types::element;
@@ -56,7 +57,11 @@ use compiler::writes::Effect;
 use compiler::check::INIT;
 use compiler::writes::by_value;
 use text::Searchable;
+use compiler::writes::fields_to;
 use compiler::writes::has;
+use compiler::writes::is_same_way;
+use compiler::writes::is_spread;
+use compiler::writes::is_within;
 use compiler::writes::root;
 use compiler::writes::writes_to;
 use compiler::types::Ty as Type;
@@ -159,7 +164,7 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
     }
     let out: Vec<Ty> = if body.returns == Type::Unit {
         [Ty::I64]
-    } else if body.by_value {
+    } else if body.by_value || is_wide(body.returns, body.enums) {
         [stored_word(body.returns, body.enums)]
     } else if body.gives.is_some() {
         // Of a step only what it holds: a test of the generator tells which it is.
@@ -242,6 +247,9 @@ fn started(Body body, int own, Tables known, int file) -> Lower {
         Vec::new(),
         false,
         HashMap::new(),
+        Vec::new(),
+        HashMap::new(),
+        false,
         Vec::new(),
     );
 }
@@ -732,6 +740,12 @@ class Lower {
     pub homes: HashMap<int, int>,
     /// The objects of traits that the next call gets with a value that is lent.
     pub lent_in: Vec<Lent>,
+    /// The locals whose object an argument before this one made the only one.
+    pub sole: HashMap<int, bool>,
+    /// Whether what `place` loads is no second name, whatever it is loaded for.
+    pub stays: bool,
+    /// The arguments of the next call that are pinned, and whether they were before.
+    pub pinned: Vec<(int, int)>,
 }
 
 /// An object of a trait for one call, and the value in it, which the call may write to.
@@ -742,6 +756,8 @@ class Lent {
     pub pin: int,
     /// Whether the object has a count of its own of the value.
     pub counted: bool,
+    /// What the value is loaded of, which has it until the call ends, or -1.
+    pub base: int,
 }
 
 impl Lower {
@@ -949,6 +965,9 @@ impl Lower {
             true,
             self.homes,
             Vec::new(),
+            HashMap::new(),
+            false,
+            Vec::new(),
         );
         own.ssa.func.homes = self.ssa.func.homes;
         own.ssa.func.ret = Option::Some(Ty::I64);
@@ -1083,7 +1102,8 @@ impl Lower {
 
     /// Returns `v`.
     pub fn give(Val v) {
-        if self.body.by_value && v != Val::Unit {
+        let whole = self.body.by_value || is_wide(self.body.returns, self.body.enums);
+        if whole && v != Val::Unit {
             v = Val::Word(self.stored(v, self.body.returns));
         }
         let waiting = self.waiting;
@@ -1638,7 +1658,19 @@ impl Lower {
             Kind::Call(f, _, args) => self.call(at, f, args, returned),
             Kind::CallValue(f, args) => self.call_value(at, f, args, returned),
             Kind::Lambda(f, _, held) => self.function_value(at, f, held),
-            Kind::Lend(x) => self.value(x, false),
+            Kind::Lend(x) => match self.body.exprs[x].kind {
+                // A constant that is made of another one has the object of it, and no mark
+                // says so.
+                Kind::Static(_, _) => if can_change(self.body.exprs[x].ty, self.body.classes) {
+                    match self.borrow(at, x) {
+                        Val::Word(v) => Val::Word(self.unmarked(v)),
+                        default => Val::Never,
+                    }
+                } else {
+                    self.value(x, false)
+                },
+                default => self.value(x, false),
+            },
             Kind::Retype(x) => self.same_bits(x, node.ty),
             Kind::Opaque(x) => self.opaque(at, x),
             Kind::Yield(x) => self.yield_(at, x, true),
@@ -1936,7 +1968,10 @@ impl Lower {
                 let v = self.ssa.read(l, Ty::HeapRef);
                 let ty = self.body.locals[l].ty;
                 self.mixed(ty, v, v);
-                if !self.in_place(l) && !self.lent.contains(at) && !is_lent(self.body, l) {
+                if !self.in_place(l) &&
+                   !self.lent.contains(at) &&
+                   !self.sole.contains(l) &&
+                   !is_lent(self.body, l) {
                     v = self.copy(v, ty);
                     self.ssa.write(l, v);
                 }
@@ -1971,7 +2006,7 @@ impl Lower {
             Kind::Index(x, _) => {
                 let i = path[path.len() - 1];
                 path.pop();
-                let of = self.place(x, path);
+                let of = self.around(x, path);
                 let from = self.ssa.func.types.len();
                 if !self.lent.contains(at) {
                     self.ssa.emit(Ty::HeapRef, Op::CowIndex { array: of, index: i });
@@ -1981,10 +2016,13 @@ impl Lower {
                     .emit(Ty::HeapRef, Op::Index { array: of, index: i, unchecked: false });
                 self.located(at, from);
                 self.mixed(self.body.exprs[at].ty, v, v);
+                if self.stays {
+                    self.borrowed.insert(v, true);
+                }
                 v
             },
             Kind::Field(x, i) => {
-                let of = self.place(x, path);
+                let of = self.around(x, path);
                 if !is_borrow(self.body.exprs[x].ty, i, self.body.classes) &&
                    !self.lent.contains(at) {
                     self
@@ -1996,10 +2034,23 @@ impl Lower {
                 }
                 let v = self.ssa.emit(Ty::HeapRef, Op::ProductLoad { object: of, slot: i });
                 self.mixed(self.body.exprs[at].ty, v, v);
+                if self.stays {
+                    self.borrowed.insert(v, true);
+                }
                 v
             },
             default => panic "a place the compiler does not know",
         };
+    }
+
+    /// The place around one that is written to. What is loaded only to go on from
+    /// is no second name: marked as one, a later write would copy it.
+    fn around(int at, Vec<int> path) -> int {
+        let v = self.place(at, path);
+        if self.is_loaded(at) {
+            self.borrowed.insert(v, true);
+        }
+        return v;
     }
 
     /// The object of a trait that `at` is, with `v` in it.
@@ -2023,12 +2074,15 @@ impl Lower {
             default => panic "an object of no value",
         };
         let again = path;
+        let way = path;
         let v = self.place(x, path);
+        let base = self.base(x, way);
         if let Kind::Local(_) = self.body.exprs[x].kind {} else {
             self.held.insert(v, true);
         }
         if replace {
             self.ssa.emit(Ty::Bool, Op::RcInc { src: v, guard: Option::None });
+            self.ask_again(v);
             let mine = self.place(x, again);
             self.held.insert(mine, true);
             self.ssa.emit(Ty::Bool, Op::RcInc { src: mine, guard: Option::None });
@@ -2048,8 +2102,24 @@ impl Lower {
         self.put_word(out, 1, word, false);
         let pin = self.ssa.emit(Ty::Bool, Op::CowPin { src: v });
         self.ssa.emit(Ty::Bool, Op::CowPin { src: out });
-        self.lent_in.push(new Lent(out, v, pin, replace));
+        self.lent_in.push(new Lent(out, v, pin, replace, base));
         return out;
+    }
+
+    /// The object that the way to the place `at` starts at, or -1: a static stays.
+    fn base(int at, Vec<int> path) -> int {
+        if is_shared(self.body.exprs[at].ty, self.body.classes) {
+            return path[path.len() - 1];
+        }
+        return match self.body.exprs[at].kind {
+            Kind::Local(l) => self.ssa.read(l, Ty::HeapRef),
+            Kind::Field(x, _) => self.base(x, path),
+            Kind::Index(x, _) => {
+                path.pop();
+                self.base(x, path)
+            },
+            default => -1,
+        };
     }
 
     fn class_of(Type ty) -> ClassDef {
@@ -2776,12 +2846,12 @@ impl Lower {
         match self.body.exprs[place].kind {
             Kind::Field(x, i) => {
                 let rest = tails(self.class_of(self.body.exprs[x].ty), self.body.enums)[i];
-                self.put(self.place(x, path), i, rest, new_, ty);
+                self.put(self.around(x, path), i, rest, new_, ty);
             },
             Kind::Index(x, _) => {
                 let i = path[path.len() - 1];
                 path.pop();
-                let of = self.place(x, path);
+                let of = self.around(x, path);
                 let from = self.ssa.func.types.len();
                 self.put_at(of, i, new_, ty);
                 self.located(place, from);
@@ -3571,8 +3641,13 @@ impl Lower {
         }
         let ty = self.body.exprs[at].ty;
         let out: Vec<int> = [];
-        for t in words_of(ty, self.body.enums) {
-            out.push(self.ssa.value(t));
+        let wide = is_wide(ty, self.body.enums);
+        if wide {
+            out.push(self.ssa.value(stored_word(ty, self.body.enums)));
+        } else {
+            for t in words_of(ty, self.body.enums) {
+                out.push(self.ssa.value(t));
+            }
         }
         if out.len() == 0 {
             out.push(self.ssa.value(Ty::I64));
@@ -3593,8 +3668,15 @@ impl Lower {
                 },
             );
         self.located(at, from);
-        let v = self.form(ty, out, 0, false);
+        let v = if wide {
+            self.payload(out[0], ty)
+        } else {
+            self.form(ty, out, 0, false)
+        };
         self.let_go(held);
+        if wide && again && !returned {
+            return self.copied(self.unboxed(v, ty), ty);
+        }
         return if again && !returned {
             self.copied(v, ty)
         } else {
@@ -3817,7 +3899,8 @@ impl Lower {
     ) -> Option<(Vec<int>, bool, Vec<int>)> {
         let words: Vec<int> = [];
         // The arguments the call writes to are made ready last: another one
-        // may change them.
+        // may change them. An item of `f(...t)` is the object that the tuple has, whoever
+        // else names it, as in the Rust compiler.
         let late: Vec<(int, int, int)> = [];
         let paths: Vec<Vec<int>> = [];
         // And before those the ones that show what the others write.
@@ -3833,8 +3916,14 @@ impl Lower {
                 if !self.indices(a, path) {
                     return Option::None;
                 }
-                late.push((words.len(), a, i));
-                paths.push(path);
+                // What is around another one first: it may be another object then.
+                let deep = fields_to(self.body, a).len();
+                let at = late.len();
+                while at > 0 && fields_to(self.body, late[at - 1][1]).len() > deep {
+                    at -= 1;
+                }
+                late.insert(at, (words.len(), a, i));
+                paths.insert(at, path);
                 words.push(0);
             } else {
                 let given = if by_value {
@@ -3851,7 +3940,7 @@ impl Lower {
                 match given {
                     Val::Word(v) => words
                         .push(
-                            if has(effect.writes, i) {
+                            if has(effect.writes, i) && !is_spread(self.body, a) {
                                 self.copy(v, self.body.exprs[a].ty)
                             } else {
                                 v
@@ -3888,6 +3977,16 @@ impl Lower {
         i = 0;
         for x in late {
             let path = paths[i];
+            // Loaded of the object that another of them is loaded of, too.
+            self.stays = false;
+            for y in late {
+                self.stays = self.stays ||
+                             y[2] != x[2] && root(self.body, y[1]) == root(self.body, x[1]);
+            }
+            // What is around an argument before is not copied again.
+            if i > 0 && root(self.body, late[i - 1][1]) >= 0 {
+                self.sole.insert(root(self.body, late[i - 1][1]), true);
+            }
             if let Kind::Pack(_) = self.body.exprs[x[1]].kind {
                 let replaces = effect.replaces && root(self.body, x[1]) < -1;
                 words[x[0]] = self.lent_cell(x[1], path, replaces);
@@ -3895,26 +3994,46 @@ impl Lower {
                 continue;
             }
             let v = self.place(x[1], path);
-            if root(self.body, x[1]) < -1 {
-                again = again || has(effect.gives, x[2]);
-                if effect.replaces {
+            let within = is_within(self.body, args, effect.writes, x[2]);
+            // One of the others is this object or is in it.
+            let around = false;
+            if let Kind::Local(_) = self.body.exprs[x[1]].kind {} else {
+                for y in late {
+                    around = around || y[2] != x[2] && is_same_way(self.body, y[1], x[1]);
+                }
+            }
+            if root(self.body, x[1]) < -1 || within || around {
+                again = again || root(self.body, x[1]) < -1 && has(effect.gives, x[2]);
+                if effect.replaces || within || around {
                     // The function may put another object there, and has this one
                     // until it ends. With a second owner a write to the static
-                    // would copy one that was shared, so this is a new one then.
-                    self.held.insert(v, true);
+                    // would copy one that was shared, so this is a new one then. So
+                    // would the way to an argument in it, and what the function does.
+                    let part = self.is_loaded(x[1]);
+                    self.no_second(v, part);
                     self.ssa.emit(Ty::Bool, Op::RcInc { src: v, guard: Option::None });
+                    self.ask_again(v);
                     path = paths[i];
                     let mine = self.place(x[1], path);
-                    self.held.insert(mine, true);
-                    self.ssa.emit(Ty::Bool, Op::RcInc { src: mine, guard: Option::None });
+                    self.no_second(mine, part);
+                    if !part {
+                        self.ssa.emit(Ty::Bool, Op::RcInc { src: mine, guard: Option::None });
+                        held.push(mine);
+                    }
                     self.ssa.emit(Ty::Bool, Op::RcDec { src: v, guard: Option::None });
-                    held.push(mine);
                     v = mine;
+                }
+                if within {
+                    // A copy that the function makes of what is around has one of its own.
+                    let pin = self.ssa.emit(Ty::Bool, Op::CowPin { src: v });
+                    self.pinned.push((v, pin));
                 }
             }
             words[x[0]] = v;
             i += 1;
         }
+        self.sole = HashMap::new();
+        self.stays = false;
         i = 0;
         for a in args {
             if has(effect.writes, i) && has(effect.gives, i) {
@@ -3946,13 +4065,50 @@ impl Lower {
         return sees(self.known.later, self.body, a, a + 1, last);
     }
 
+    /// Whether the place `at` is a part that is loaded of an object. That one may be let
+    /// go of right after, so what is loaded has to have its count from there on.
+    fn is_loaded(int at) -> bool {
+        return !is_shared(self.body.exprs[at].ty, self.body.classes) &&
+               match self.body.exprs[at].kind {
+            Kind::Field(_, _) => true,
+            Kind::Index(_, _) => true,
+            default => false,
+        };
+    }
+
+    /// The next check of whether `v` is the only one counts: without this the optimizer
+    /// takes it for the one before, which was right with an owner less.
+    fn ask_again(int v) {
+        let pin = self.ssa.emit(Ty::Bool, Op::CowPin { src: v });
+        self.ssa.emit(Ty::Bool, Op::CowUnpin { src: v, saved: pin });
+    }
+
+    /// `v` is no second name of its object: it gets a count and no mark if it is a part
+    /// that was loaded, and else has what it is given here.
+    fn no_second(int v, bool part) {
+        if part {
+            self.borrowed.insert(v, true);
+        } else {
+            self.held.insert(v, true);
+        }
+    }
+
     fn let_go(Vec<int> held) {
         while let Option::Some(x) = self.lent_in.pop() {
-            let _ = self.ssa.emit(Ty::Bool, Op::CowUnpin { src: x.value, saved: x.pin });
+            // The count comes before the pin ends: the optimizer moves none over that,
+            // and would let the object go of the value first.
             if !x.counted {
                 self.ssa.emit(Ty::Bool, Op::RcInc { src: x.value, guard: Option::None });
             }
+            let _ = self.ssa.emit(Ty::Bool, Op::CowUnpin { src: x.value, saved: x.pin });
             self.ssa.emit(Ty::Bool, Op::RcDec { src: x.cell, guard: Option::None });
+            if x.base >= 0 && x.base != x.value {
+                self.ssa.emit(Ty::Bool, Op::RcInc { src: x.base, guard: Option::None });
+                self.ssa.emit(Ty::Bool, Op::RcDec { src: x.base, guard: Option::None });
+            }
+        }
+        while let Option::Some(p) = self.pinned.pop() {
+            let _ = self.ssa.emit(Ty::Bool, Op::CowUnpin { src: p[0], saved: p[1] });
         }
         for v in held {
             self.ssa.emit(Ty::Bool, Op::RcDec { src: v, guard: Option::None });

@@ -21,6 +21,7 @@ use compiler::comptime::explain;
 use compiler::comptime::is_comptime;
 use compiler::reached::reached;
 use compiler::run::machine_for;
+use compiler::types::can_change;
 use compiler::types::Known;
 use compiler::grants::of_macros;
 use compiler::hir::Body;
@@ -735,7 +736,12 @@ fn compute(
     let told: Vec<string> = [];
     let m = machine_for(program, target);
     let i = 0;
+    // The objects that are constants, and whether the program writes into one.
+    let known: HashMap<int, int> = HashMap::new();
+    let changes = false;
+    let number = -1;
     for c in constants {
+        number += 1;
         // Those before are of C functions.
         while i < program.made.len() &&
               program.functions[program.made[i].made_by].name.starts_with("__extern_") {
@@ -757,6 +763,7 @@ fn compute(
             let text = why + m.told_place();
             m.shut();
             m = machine_for(program, target);
+            known = HashMap::new();
             if why.starts_with("not yet: ") || why.starts_with("needs ") || is_in(told, text) {
                 continue;
             }
@@ -790,7 +797,19 @@ fn compute(
             PARTS
         };
         let why = "";
-        match baked(maker[0], m.value(at), m.heap, most) {
+        let words = m.value(at);
+        let made = baked(maker[0], words, m.heap, most, known);
+        if made.is_err() && changes {
+            // Computed again it has the other's object as any second name has it.
+            program.functions[c.made_by].code = Result::Err(
+                "a write to a constant that another one is made of",
+            );
+        }
+        if can_change(maker[0].returns, maker[0].classes) && !known.contains(words[0]) {
+            known.insert(words[0], number);
+        }
+        changes = changes || c.changes;
+        match made {
             Result::Ok(body) => {
                 values.push((c.made_by, body));
             },

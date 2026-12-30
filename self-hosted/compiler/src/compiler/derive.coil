@@ -221,7 +221,7 @@ fn type_hashes(Vec<Item> items, Type t, Vec<string> params, Vec<string> seen) ->
 }
 
 fn is_plain_name(string name, Vec<string> params) -> bool {
-    for x in ["int", "bool", "byte", "string"] {
+    for x in ["int", "float", "float32", "bool", "byte", "string"] {
         if x == name {
             return true;
         }

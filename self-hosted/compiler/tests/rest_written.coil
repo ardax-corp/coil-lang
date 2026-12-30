@@ -1,0 +1,88 @@
+// Calls whose written arguments are parts of one object. The compiler is not used here:
+// `../link/tools/compare.py` runs this file as the compiler makes it.
+use tests::assert;
+
+class In {
+    pub v: Vec<int>,
+    pub n: int,
+}
+
+class Out {
+    pub a: In,
+    pub list: Vec<In>,
+    pub k: int,
+}
+
+trait Adds<T> {
+    fn add(T self, int k) -> () {}
+}
+
+impl Adds for In {
+    fn add(In self, int k) -> () {
+        self.v.push(k);
+        self.n += k;
+    }
+}
+
+fn made() -> Out {
+    return new Out(new In([1], 1), [new In([2], 2), new In([3], 3)], 0);
+}
+
+#[inline(never)]
+fn both(In p, Vec<int> q) -> () {
+    p.v.push(7);
+    q.push(8);
+}
+
+#[inline(never)]
+fn around(In p, Out o) -> () {
+    o.a.v.push(7);
+    p.v.push(8);
+}
+
+#[inline(never)]
+fn last(In p, In q) -> In {
+    p.v.push(7);
+    q.v.push(8);
+    return q;
+}
+
+#[inline(never)]
+fn added(Adds x) -> () {
+    x.add(4);
+    x.add(5);
+}
+
+test("a part and what it is in, that another name had") {
+    let o = made();
+    let old = o;
+    o.k = 1;
+    both(o.a, o.a.v);
+    assert!(o.a.v.show() == "[1, 7, 8]" && old.a.v.show() == "[1]");
+}
+
+test("the way to a part is no second name of what is on it") {
+    let o = made();
+    let q = o;
+    around(q.a, q);
+    assert!(q.a.v.show() == "[1, 7, 8]" && o.a.v.show() == "[1]");
+}
+
+test("parts of an object that ends with the call") {
+    for o in [made(), made()] {
+        let p = o;
+        let _ = last(p.list[0], p.list[0]);
+        let _ = last(p.list[0], p.list[1]);
+        both(p.list[1], p.list[0].v);
+    }
+}
+
+test("an object of a trait lent for a part of an object that ends with the call") {
+    for _ in 0..3 {
+        let o = made();
+        added(o.list[1]);
+    }
+    let o = made();
+    added(o.list[1]);
+    assert!(o.list[1].v.show() == "[3, 4, 5]" && o.list[1].n == 12);
+}

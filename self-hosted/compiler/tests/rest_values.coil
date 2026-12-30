@@ -1,0 +1,119 @@
+// @flags --allow-read --allow-write --allow-env
+// Results that are not declared, types without end and what else the last programs
+// needed: what is taken and made of it, and what is refused. That such programs run is
+// checked by `tools/compare.py`.
+use compiler::compile::compile;
+use mir::verify::verify;
+use syntax::diagnostic::Severity;
+use tests::assert;
+use text::{Joined, Searchable};
+
+/// `CODE message` of each error of `source`, or why its functions have no code.
+fn wrong(string source) -> string {
+    let program = compile(source);
+    let out: Vec<string> = [];
+    for d in program.found[0].diagnostics {
+        if d.severity == Severity::Error {
+            out.push(d.code + " " + d.message);
+        }
+    }
+    for f in program.functions {
+        if f.module == 0 {
+            match f.code {
+                Result::Ok(c) => {
+                    if let Result::Err(why) = verify(c.mir) {
+                        panic f.name + ": " + why;
+                    }
+                },
+                Result::Err(why) => {
+                    // The function of the source itself is never run.
+                    if f.name == "main" {
+                        out.push(why);
+                    }
+                },
+            }
+        }
+    }
+    return out.join("\n");
+}
+
+/// The functions called `name` that are made of `source`.
+fn count(string source, string name) -> int {
+    let n = 0;
+    for f in compile(source).functions {
+        if f.name == name && f.code.is_ok() {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+test("generic functions without a declared result") {
+    let circle = "fn even<T>(T x, int n) { if n == 0 { return x; } return odd(x, n - 1); } " +
+                 "fn odd<U>(U x, int n) { if n == 0 { return x; } return even(x, n - 1); } ";
+    assert!(wrong(circle + "fn main() { let a = even(\"a\", 3) + odd(2, 2).show(); }") == "");
+    let value = "fn id<T>(T x) -> T { return x; } fn pick<T>(T _w) { return id; } ";
+    assert!(wrong(value + "fn main() { let f = pick(\"w\"); let n: int = f(4) + 1; }") == "");
+    // It is one type for all.
+    assert!(
+        wrong(value + "fn main() { let a = pick(1)(4); let b = pick(1)(\"s\"); }")
+            .starts_with("E0102"),
+    );
+    assert!(wrong("fn stop() { panic \"no\"; } fn main() { let f = stop; }") == "");
+}
+
+test("two written arguments of one object") {
+    let of = "class P { pub v: Vec<int>, pub n: int } fn two(P p, Vec<int> v) { v.push(1); p.n += v.len(); } ";
+    assert!(wrong(of + "fn main() { let p = new P([], 0); two(p, p.v); }") == "");
+    assert!(
+        wrong(
+            "fn two(Vec<int> a, Vec<int> b) { a.push(1); b.push(2); } fn main() { let v: Vec<int> = [0]; two(v, v); }",
+        ) == "",
+    );
+}
+
+test("a function that calls itself with ever larger types") {
+    let of = "class Box<T> { pub item: T } impl Show for Box<T: Show> { fn show(Box<T> b) -> string { return b.item.show(); } } " + "fn nest<T: Show>(T x, int n) -> string { if n == 0 { return x.show(); } return nest(new Box(x), n - 1); } ";
+    let main = "fn main() { let s = nest(1, 40); }";
+    assert!(wrong(of + main) == "");
+    // Some with their types, and one for all others.
+    let n = count(of + main, "nest");
+    assert!(n > 2 && n < 12);
+    assert!(
+        wrong(
+            "fn last<T>(T x, int n) -> T { if n == 0 { return x; } let (y, _) = last((x, n), n - 1); return y; } fn main() { let n = last(1, 40) + 1; }",
+        ) == "",
+    );
+    // No list of any values is made of one of these.
+    assert!(
+        wrong(
+            "fn all<T>(Vec<T> v, int n) -> int { if n == 0 { return v.len(); } return all([(v[0], n)], n - 1); } fn main() { let n = all([1], 40); }",
+        )
+            .contains("types in types without end"),
+    );
+}
+
+test("numbers of one type into another") {
+    assert!(
+        wrong(
+            "fn main() { let f: float = 3.into(); let n: int = 2.5.into(); let b: bool = 1.into(); }",
+        ) == "",
+    );
+}
+
+test("more parameters than bits") {
+    let takes: Vec<string> = ["Vec<int> v"];
+    let gives: Vec<string> = ["[1]"];
+    for i in 0..70 {
+        takes.push("int a" + i.show());
+        gives.push(i.show());
+    }
+    let call = ") -> int { v.push(a69); return v.len(); } fn main() { let n = f(" +
+               gives.join(", ");
+    assert!(wrong("fn f(" + takes.join(", ") + call + "); }") == "");
+    takes.push("Vec<int> w");
+    gives.push("[2]");
+    let more = ") -> int { w.push(a69); return v.len(); } fn main() { let n = f(" +
+               gives.join(", ");
+    assert!(wrong("fn f(" + takes.join(", ") + more + "); }").contains("too many parameters"));
+}
