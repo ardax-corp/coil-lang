@@ -227,7 +227,13 @@ def functions(text):
     # A lambda comes after what makes it here.
     for x in sorted(parts, key=lambda x: x.split("\n", 1)[0].count("::<lambda@")):
         if name := re.match(r"(?:Function|Method|Lambda) (.*?)\(|Test (test .*)\(\)", x):
-            out.setdefault(name[1] or name[2], same_form(by_name(x, others)))
+            name, n = name[1] or name[2], 2
+            if name in out and "::<lambda@" not in name:
+                # Functions of one name.
+                while f"{name} #{n}" in out:
+                    n += 1
+                name = f"{name} #{n}"
+            out.setdefault(name, same_form(by_name(x, others)))
     return out
 
 
@@ -319,7 +325,7 @@ def main():
             for name, text in got.items():
                 if name not in want:
                     out.append(("HIR of an unused function", None))
-                elif want[name] == text or "contract violated" in text and no_numbers(want[name]) == no_numbers(text):
+                elif want[name] == re.sub(r" overload#\d+", lambda m: m[0] if m[0] in want[name] else "", text) or "contract violated" in text and no_numbers(want[name]) == no_numbers(text):
                     out.append(("same HIR", None))
                 elif f.name in KNOWN:
                     out.append(("other HIR for a known reason", KNOWN[f.name]))

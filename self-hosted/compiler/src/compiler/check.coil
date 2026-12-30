@@ -5,6 +5,7 @@
 // this checker does not know yet is no mistake: the function that has it is
 // refused with the reason (`Checked.refusals`) and the others go on.
 use collections::sort;
+use compiler::types::fn_type;
 use compiler::types::is_beyond;
 use compiler::types::as_params;
 use compiler::types::is_generic;
@@ -323,6 +324,10 @@ class Checked {
     pub traits: Traits,
     /// The invariants of each class that has some.
     pub rules: HashMap<int, Rules>,
+    /// The place of each overloaded function among those of its name.
+    pub place_of: HashMap<int, int>,
+    /// For a call that calls what it gives too: where the arguments of each end.
+    pub cuts: HashMap<int, Vec<int>>,
 }
 
 class Rules {
@@ -336,6 +341,20 @@ impl Checked {
     /// method.
     pub fn kept(Signature sig) -> Vec<Contract> {
         return kept(sig, self.rules);
+    }
+
+    /// The name of function `at` in a program: those of one name have what they
+    /// take and their place among them too.
+    pub fn key(int at) -> string {
+        let f = self.functions[at];
+        return match self.place_of.get(at) {
+            Option::Some(i) => f.name + "#" + if has_rest(f) {
+                "rest"
+            } else {
+                ""
+            } + fixed_of(f).show() + "." + i.show(),
+            Option::None => f.name,
+        };
     }
 
     /// The function `name` of the trait `of` every program has.
@@ -437,6 +456,10 @@ fn check(Program program) -> Checked {
         Vec::new(),
         Vec::new(),
         Vec::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
         HashMap::new(),
     );
     let i = 0;
@@ -586,6 +609,8 @@ fn check(Program program) -> Checked {
         found,
         c.traits,
         c.rules,
+        c.place_of,
+        c.cuts,
     );
 }
 
@@ -1105,6 +1130,13 @@ class Checker {
     /// name, that type and the variable for it.
     pub owed: Vec<(int, string, Ty, Ty)>,
     pub rules: HashMap<int, Rules>,
+    /// The functions of one name by the first of them, for a name with more than
+    /// one, and the place of each there.
+    pub rivals: HashMap<int, Vec<int>>,
+    pub place_of: HashMap<int, int>,
+    /// Where the second and later functions of a name are.
+    pub spans: HashMap<int, (int, int)>,
+    pub cuts: HashMap<int, Vec<int>>,
 }
 
 impl Checker {
@@ -1268,6 +1300,7 @@ impl Checker {
             self.diagnostics = Vec::new();
             i += 1;
         }
+        self.apart_from_each_other(found);
         self.have_types(found);
         i = 0;
         while i < self.constants.len() {
@@ -1346,7 +1379,7 @@ impl Checker {
                 continue;
             }
             let texts: Vec<string> = [];
-            for t in [Ty::Fn(have.params, have.returns), Ty::Fn(takes, gives)] {
+            for t in [fn_type(have.params, have.returns), fn_type(takes, gives)] {
                 let text = ty_text(t);
                 texts
                     .push(
@@ -1511,10 +1544,10 @@ impl Checker {
                     refusal = Option::Some("attributes");
                 }
                 if let Option::Some(at) = self.names.functions.get(f.name.text) {
-                    self.functions[at].refusal = Option::Some("an overloaded function");
-                    refusal = Option::Some("an overloaded function");
+                    self.add_rival(at, item);
+                } else {
+                    self.names.functions.insert(f.name.text, self.functions.len());
                 }
-                self.names.functions.insert(f.name.text, self.functions.len());
                 self
                     .functions
                     .push(
@@ -2086,10 +2119,10 @@ impl Checker {
                 }
                 let key = head(of) + "." + f.name.text;
                 if let Option::Some(at) = self.methods.get(key) {
-                    self.functions[at].refusal = Option::Some("an overloaded function");
-                    refusal = Option::Some("an overloaded function");
+                    self.add_rival(at, m);
+                } else {
+                    self.methods.insert(key, self.functions.len());
                 }
-                self.methods.insert(key, self.functions.len());
                 self
                     .functions
                     .push(
@@ -2906,6 +2939,527 @@ impl Checker {
         self.names.others.insert(name, true);
     }
 
+    /// The next function has the name of function `first`.
+    fn add_rival(int first, Item item) {
+        self.spans.insert(self.functions.len(), (item.start, item.end));
+        let all = self.rivals.get(first).unwrap_or([first]);
+        self.place_of.insert(first, 0);
+        self.place_of.insert(self.functions.len(), all.len());
+        all.push(self.functions.len());
+        self.rivals.insert(first, all);
+    }
+
+    /// Reports functions of one name that a call cannot tell apart.
+    fn apart_from_each_other(Vec<Vec<Diagnostic>> found) {
+        if self.rivals.len() == 0 {
+            return;
+        }
+        for first in 0..self.functions.len() {
+            let all = self.rivals.get(first).unwrap_or(Vec::new());
+            for i in 1..all.len() {
+                let b = self.functions[all[i]];
+                for j in 0..i {
+                    let a = self.functions[all[j]];
+                    if a.refusal.is_some() || b.refusal.is_some() {
+                        continue;
+                    }
+                    if let Option::Some(why) = self.clash(a, b) {
+                        let (start, end) = self.spans.get(all[i]).unwrap_or((0, 0));
+                        self.enter(b.module);
+                        self.diagnostics = Vec::new();
+                        self.report(
+                            "E0121",
+                            why,
+                            start,
+                            end,
+                            Option::Some(
+                                "choose distinct arities or parameter types, or make the fixed overload have fewer params than the rest's fixed prefix",
+                            ),
+                        );
+                        for d in self.diagnostics {
+                            found[b.module].push(d);
+                        }
+                        self.diagnostics = Vec::new();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Why a call could be of either.
+    fn clash(Signature a, Signature b) -> Option<string> {
+        let name = b.name;
+        if has_rest(a) && has_rest(b) {
+            return Option::Some(
+                "Duplicate rest function `" + name +
+                "`: two rest-parameter overloads always conflict",
+            );
+        }
+        if has_rest(a) || has_rest(b) {
+            let (rest, fixed) = if has_rest(a) {
+                (fixed_of(a), fixed_of(b))
+            } else {
+                (fixed_of(b), fixed_of(a))
+            };
+            return if fixed >= rest {
+                Option::Some(
+                    "Overload conflict for `" + name + "`: fixed arity " + fixed.show() +
+                    " overlaps rest (min-arity " + rest.show() + ")",
+                )
+            } else {
+                Option::None
+            };
+        }
+        let n = fixed_of(a);
+        if n != fixed_of(b) ||
+           !self.types.fits(self.loose(a, own_params(a)), self.loose(b, own_params(b))) {
+            return Option::None;
+        }
+        return Option::Some(
+            "Duplicate function `" + name + "` with arity " + n.show() +
+            " and overlapping parameter types",
+        );
+    }
+
+    /// Types of `sig` with variables for its type parameters.
+    fn loose(Signature sig, Vec<Ty> all) -> Vec<Ty> {
+        let of: Vec<Ty> = [];
+        for _ in sig.type_params {
+            of.push(self.types.fresh());
+        }
+        let out: Vec<Ty> = [];
+        for t in all {
+            out.push(self.put(t, of));
+        }
+        return out;
+    }
+
+    /// Which of the functions of one name, the first of them `first`, a call with
+    /// `args` is of, and the types of the arguments where they had to be known for
+    /// it. None after a mistake.
+    fn overload(Expr e, string name, int first, Vec<Arg> args) -> Option<(int, Vec<Ty>)> {
+        let none: Vec<Ty> = [];
+        let all = match self.rivals.get(first) {
+            Option::Some(all) => all,
+            Option::None => {
+                return Option::Some((first, none));
+            },
+        };
+        for a in args {
+            if a.spread {
+                self.refuse("a `...` argument for an overloaded function");
+                return Option::None;
+            }
+        }
+        for at in all {
+            if self.functions[at].refusal.is_some() {
+                self.refuse("a call of a function that is refused");
+                return Option::None;
+            }
+        }
+        let fixed: Vec<int> = [];
+        let more: Vec<int> = [];
+        for at in all {
+            let n = fixed_of(self.functions[at]);
+            if has_rest(self.functions[at]) {
+                if n <= args.len() {
+                    more.push(at);
+                }
+            } else if n == args.len() {
+                fixed.push(at);
+            }
+        }
+        if fixed.len() == 0 {
+            fixed = more;
+        }
+        if fixed.len() == 1 {
+            return Option::Some((fixed[0], none));
+        }
+        let found: Vec<Ty> = [];
+        for a in args {
+            found.push(self.types.resolve(self.expr(a.value, Ty::Unknown)));
+            if same(found[found.len() - 1], Ty::Unknown) {
+                return Option::None;
+            }
+        }
+        let open: Vec<Ty> = [];
+        for t in found {
+            // A type parameter may be any type.
+            open.push(self.loosened(t));
+        }
+        let fit: Vec<int> = [];
+        let plain: Vec<int> = [];
+        for at in fixed {
+            let sig = self.functions[at];
+            let takes = own_params(sig);
+            if takes.len() > open.len() {
+                takes.pop();
+            }
+            if self.types.fits(self.loose(sig, takes), open) {
+                fit.push(at);
+                let concrete = true;
+                for t in takes {
+                    concrete = concrete && parts(t).len() == 0 && !is_param(t);
+                }
+                if concrete {
+                    plain.push(at);
+                }
+            }
+        }
+        if fit.len() > 1 && plain.len() == 1 {
+            fit = plain;
+        }
+        if fit.len() == 1 {
+            return Option::Some((fit[0], found));
+        }
+        if fit.len() > 1 {
+            self.report(
+                "E0122",
+                "Ambiguous overload: call to `" + name + "` matches multiple candidates",
+                e.start,
+                e.end,
+                Option::Some(
+                    "available overloads: " + self.forms(all) +
+                    "; arguments do not uniquely select one",
+                ),
+            );
+            return Option::None;
+        }
+        let s = if args.len() == 1 {
+            ""
+        } else {
+            "s"
+        };
+        self.report(
+            "E0120",
+            "No overload of `" + name + "` accepts " + args.len().show() + " argument" + s,
+            e.start,
+            e.end,
+            Option::Some("available overloads: " + self.forms(all)),
+        );
+        return Option::None;
+    }
+
+    /// `t` with a variable for each type parameter in it.
+    fn loosened(Ty t) -> Ty {
+        if is_param(t) {
+            return self.types.fresh();
+        }
+        let of = parts(t);
+        if of.len() == 0 {
+            return t;
+        }
+        let out: Vec<Ty> = [];
+        for x in of {
+            out.push(self.loosened(x));
+        }
+        return rebuilt(t, out);
+    }
+
+    /// What each of the functions takes: `(int), (int, string)`.
+    fn forms(Vec<int> all) -> string {
+        let out: Vec<string> = [];
+        for at in all {
+            let takes: Vec<string> = [];
+            for t in own_params(self.functions[at]) {
+                takes.push(ty_text(t));
+            }
+            out.push(
+                "(" + takes.join(", ") + if has_rest(self.functions[at]) {
+                    ")+ (rest)"
+                } else {
+                    ")"
+                },
+            );
+        }
+        return out.join(", ");
+    }
+
+    /// Which of the functions of one name is meant where a value of type `want`
+    /// is wanted.
+    fn overload_value(Expr e, string name, int first, Ty want) -> Option<int> {
+        let all = match self.rivals.get(first) {
+            Option::Some(all) => all,
+            Option::None => {
+                return Option::Some(first);
+            },
+        };
+        let ty = self.types.resolve(want);
+        let fit: Vec<int> = [];
+        if let Ty::Fn(_, _) = ty {
+            for at in all {
+                let sig = self.functions[at];
+                if sig.refusal.is_some() {
+                    self.refuse("a call of a function that is refused");
+                    return Option::None;
+                }
+                let own = fn_type(own_params(sig), self.types.resolve(sig.returns));
+                if self.types.fits(self.loose(sig, [own]), [self.loosened(ty)]) {
+                    fit.push(at);
+                }
+            }
+            if fit.len() == 1 {
+                return Option::Some(fit[0]);
+            }
+            if fit.len() == 0 {
+                self.report(
+                    "E0102",
+                    "No overload of `" + name + "` matches expected type `" + ty_text(ty) + "`",
+                    e.start,
+                    e.end,
+                    Option::Some("available overloads: " + self.forms(all)),
+                );
+                return Option::None;
+            }
+        }
+        self.report(
+            "E0122",
+            "Ambiguous overload: `" + name + "` has multiple candidates in value position",
+            e.start,
+            e.end,
+            Option::Some(
+                "available overloads: " + self.forms(all) +
+                "; annotate the expected type to disambiguate",
+            ),
+        );
+        return Option::None;
+    }
+
+    /// Checks the arguments of a call against the parameters, `names` and `takes`,
+    /// the first `before` of which are given and the last of which takes all that
+    /// are left where `rest`. `found` has the types of the arguments where they
+    /// are known. Gives the types of the parameters left out, none after a
+    /// mistake.
+    fn arguments(
+        Expr e,
+        string name,
+        Vec<string> names,
+        Vec<Ty> takes,
+        int before,
+        bool rest,
+        Ty gives,
+        Vec<Arg> args,
+        Vec<Ty> known,
+    ) -> Option<Vec<Ty>> {
+        let fixed = if rest {
+            takes.len() - 1
+        } else {
+            takes.len()
+        };
+        let filled: Vec<bool> = [];
+        for i in 0..takes.len() {
+            filled.push(i < before);
+        }
+        let next = before;
+        let seen = false;
+        let whole = false;
+        let good = true;
+        let extra = 0;
+        for k in 0..args.len() {
+            let a = args[k];
+            if let Option::Some(n) = a.name {
+                seen = true;
+                let i = at_name(names, n.text);
+                if i >= fixed {
+                    self.report(
+                        "E0119",
+                        "Cannot pass rest parameter `" + n.text + "` by name in call to `" + name +
+                        "`",
+                        a.start,
+                        a.end,
+                        Option::Some(
+                            "rest parameters are positional-only; pass trailing values after fixed args",
+                        ),
+                    );
+                    return Option::None;
+                }
+                if i < before {
+                    let own: Vec<string> = [];
+                    for j in before..fixed {
+                        own.push(names[j]);
+                    }
+                    self.report(
+                        "E0207",
+                        "Unknown named argument `" + n.text + "` in call to `" + name + "`",
+                        a.start,
+                        a.end,
+                        Option::Some(
+                            if own.len() == 0 {
+                                "`" + name + "` has no named parameters"
+                            } else {
+                                "expected one of: " + own.join(", ")
+                            },
+                        ),
+                    );
+                    return Option::None;
+                }
+                if filled[i] {
+                    self.report(
+                        "E0208",
+                        "Duplicate named argument `" + n.text + "` in call to `" + name + "`",
+                        a.start,
+                        a.end,
+                        Option::None,
+                    );
+                    return Option::None;
+                }
+                filled[i] = true;
+                self.argument(takes[i], a.value, known, k);
+                continue;
+            }
+            // The types of what goes to the next parameters.
+            let all: Vec<Ty> = [];
+            if a.spread {
+                let ty = self.types.resolve(self.expr(a.value, Ty::Unknown));
+                match ty {
+                    Ty::Unknown => {
+                        return Option::None;
+                    },
+                    Ty::Tuple(items) => {
+                        all = items;
+                    },
+                    Ty::Array(of, n) => {
+                        for _ in 0..n {
+                            all.push(of);
+                        }
+                    },
+                    Ty::Vec(of) => {
+                        if !rest || k + 1 < args.len() {
+                            self.report(
+                                "E0119",
+                                "cannot spread dynamic-length array",
+                                a.start,
+                                a.end,
+                                Option::Some(
+                                    "a `Vec` spread can only be the last argument, filling a `T... xs` rest parameter; use a tuple or a fixed-length array `[T; N]` for fixed parameters",
+                                ),
+                            );
+                            return Option::None;
+                        }
+                        while next < fixed && filled[next] {
+                            next += 1;
+                        }
+                        if next < fixed || extra > 0 {
+                            self.report(
+                                "E0119",
+                                if next < fixed {
+                                    "cannot spread dynamic-length array"
+                                } else {
+                                    "cannot spread a `Vec` after other rest arguments"
+                                },
+                                a.value.start,
+                                a.value.end,
+                                Option::Some(
+                                    if next < fixed {
+                                        "a `Vec` spread fills only the `T... xs` rest parameter; pass the fixed arguments before it"
+                                    } else {
+                                        "a `Vec` spread fills the whole rest parameter on its own"
+                                    },
+                                ),
+                            );
+                            return Option::None;
+                        }
+                        whole = true;
+                        self.expect(takes[fixed], ty, a.start, a.end, "function argument");
+                        continue;
+                    },
+                    default => {
+                        if is_open(ty) {
+                            self.refuse("a `...` of a value of no known type");
+                        } else {
+                            self.report(
+                                "E0119",
+                                "cannot spread value of type `" + ty_text(ty) + "`",
+                                a.start,
+                                a.end,
+                                Option::Some("spread requires a tuple or array value"),
+                            );
+                        }
+                        return Option::None;
+                    },
+                }
+            } else {
+                all.push(Ty::Unknown);
+            }
+            for t in all {
+                while next < fixed && filled[next] {
+                    next += 1;
+                }
+                if next < fixed && seen || next >= fixed && !rest && seen {
+                    self.report(
+                        "E0119",
+                        "Positional argument after named argument in call to `" + name + "`",
+                        a.start,
+                        a.end,
+                        Option::Some("all positional arguments must come before named arguments"),
+                    );
+                    return Option::None;
+                }
+                if next >= fixed && !rest {
+                    if is_fn(self.types.resolve(gives)) {
+                        self.refuse("a call of what a call gives");
+                        return Option::None;
+                    }
+                    if args[args.len() - 1].name.is_some() {
+                        self.report(
+                            "E0105",
+                            "Function `" + name + "` was called with too many arguments",
+                            a.start,
+                            a.end,
+                            Option::None,
+                        );
+                        return Option::None;
+                    }
+                    self.report(
+                        "E0119",
+                        "Function `" + name + "` was called with too many arguments (it accepts " +
+                        takes.len().show() + ", but argument #" + (next + 1).show() + " was given)",
+                        e.start,
+                        e.end,
+                        Option::Some("check the function signature or the number of arguments"),
+                    );
+                    return Option::None;
+                }
+                let to = if next < fixed {
+                    filled[next] = true;
+                    takes[next]
+                } else {
+                    extra += 1;
+                    element(self.types.resolve(takes[fixed]))
+                };
+                next += 1;
+                if a.spread {
+                    self.expect(to, t, a.start, a.end, "function argument");
+                } else {
+                    self.argument(to, a.value, known, k);
+                }
+            }
+        }
+        self.settle();
+        let left: Vec<Ty> = [];
+        for i in 0..fixed {
+            if !filled[i] {
+                left.push(takes[i]);
+            }
+        }
+        if left.len() > 0 && rest && !seen {
+            self.refuse("a partial application of a function with a `...` parameter");
+            return Option::None;
+        }
+        return Option::Some(left);
+    }
+
+    fn argument(Ty want, Expr x, Vec<Ty> known, int k) {
+        self.settle();
+        let found = if known.len() > 0 {
+            known[k]
+        } else {
+            self.expr(x, want)
+        };
+        self.coerce(want, found, x, x.start, x.end, "function argument");
+    }
+
     fn signature(int at) {
         let f = self.functions[at].decl;
         if self.functions[at].test.is_some() {
@@ -2942,6 +3496,19 @@ impl Checker {
         if f.effects.is_some() {
             refusal = Option::Some("effects");
         }
+        for i in 1..f.params.params.len() {
+            let was = f.params.params[i - 1];
+            if was.rest && was.name.is_some() {
+                self.report(
+                    "E0119",
+                    "Rest parameter `" + was.name.map(fn (Ident n) => n.text).unwrap_or("") +
+                    "` must be the last parameter",
+                    was.start,
+                    was.end,
+                    Option::Some("write fixed parameters first, then `T... name` or `... name`"),
+                );
+            }
+        }
         let params: Vec<Ty> = [];
         if !self.functions[at].is_static {
             params.push(self.functions[at].of);
@@ -2951,10 +3518,23 @@ impl Checker {
                 Option::Some(t) => self.type_of(t),
                 Option::None => Option::None,
             };
-            if p.rest || p.borrow || ty.is_none() {
-                refusal = Option::Some("the type of a parameter");
+            if p.borrow || ty.is_none() {
+                refusal = Option::Some(
+                    if p.rest {
+                        "a `...` parameter of any types"
+                    } else {
+                        "the type of a parameter"
+                    },
+                );
             }
-            params.push(ty.unwrap_or(Ty::Unknown));
+            let of = ty.unwrap_or(Ty::Unknown);
+            if p.rest && ty.is_some() {
+                of = Ty::Vec(of);
+                if !has_form(of, self.enums) {
+                    refusal = Option::Some("the type of a parameter");
+                }
+            }
+            params.push(of);
         }
         let returns = match f.returns {
             Option::Some(t) => match self.type_of(t) {
@@ -3019,7 +3599,7 @@ impl Checker {
                 if ty != Ty::Unit {
                     takes.push(ty);
                 }
-                Option::Some(Ty::Fn(takes, self.any_type(gives)?))
+                Option::Some(fn_type(takes, self.any_type(gives)?))
             },
             TypeKind::Fn(params, gives) => {
                 let takes: Vec<Ty> = [];
@@ -3032,7 +3612,7 @@ impl Checker {
                 if takes.len() == 1 && takes[0] == Ty::Unit {
                     takes.pop();
                 }
-                Option::Some(Ty::Fn(takes, self.any_type(gives)?))
+                Option::Some(fn_type(takes, self.any_type(gives)?))
             },
             TypeKind::Named(path, args) => {
                 let of: Vec<Ty> = [];
@@ -3404,11 +3984,11 @@ impl Checker {
         if is_fn(want) && is_fn(found) {
             let of = parts(want);
             let other = parts(found);
-            if of.len() != other.len() {
-                self.refuse("a function type of another form");
-                return false;
-            }
-            for i in 0..of.len() {
+            for i in 0..if of.len() == other.len() {
+                of.len()
+            } else {
+                0
+            } {
                 if !self.expect(of[i], other[i], start, end, context) {
                     return false;
                 }
@@ -4014,7 +4594,7 @@ impl Checker {
             ExprKind::Float(_) => Ty::Float,
             ExprKind::Byte(_) => Ty::Byte,
             ExprKind::Bool(_) => Ty::Bool,
-            ExprKind::Name(name) => self.name(e, name),
+            ExprKind::Name(name) => self.name(e, name, want),
             ExprKind::Group(x) => self.expr(x, want),
             ExprKind::Unary(op, x) => self.unary(e, op, x, want),
             ExprKind::Binary(op, l, r) => self.binary(e, op, l, r, want),
@@ -4235,7 +4815,7 @@ impl Checker {
         };
     }
 
-    fn name(Expr e, string name) -> Ty {
+    fn name(Expr e, string name, Ty want) -> Ty {
         let l = self.lookup(name);
         if l >= 0 {
             if let Option::Some(at) = self.alias.get(l) {
@@ -4253,8 +4833,11 @@ impl Checker {
                 Option::Some("list `" + name + "` in the enclosing `use (…)` capture list"),
             );
         }
-        if let Option::Some(at) = self.names.functions.get(name) {
-            return self.function_value(e, at);
+        if let Option::Some(first) = self.names.functions.get(name) {
+            return match self.overload_value(e, name, first, want) {
+                Option::Some(at) => self.function_value(e, at),
+                Option::None => Ty::Unknown,
+            };
         }
         if let Option::Some(i) = self.names.constants.get(name) {
             return self.constant(e, i);
@@ -4313,14 +4896,24 @@ impl Checker {
             self.calls.push(e.id);
         }
         self.callee_of[e.id] = at;
-        return Ty::Fn(takes, returns);
+        return fn_type(takes, self.types.resolve(returns));
     }
 
     /// `fn (int x) use (y) => x + y`, a function of its own.
     fn lambda(Expr e, Lambda f, Ty want) -> Ty {
         let returns = self.types.fresh();
-        if let Ty::Fn(_, gives) = self.types.resolve(want) {
-            returns = gives;
+        let n = f.params.params.len();
+        if let Ty::Fn(all, gives) = self.types.resolve(want) {
+            if all.len() > n && n > 0 {
+                // It gives what takes the others.
+                let more: Vec<Ty> = [];
+                for i in n..all.len() {
+                    more.push(all[i]);
+                }
+                returns = Ty::Fn(more, gives);
+            } else {
+                returns = gives;
+            }
         }
         let held: Vec<int> = [];
         for c in f.captures {
@@ -4402,7 +4995,7 @@ impl Checker {
         self.returns = before;
         self.inside = inside;
         self.around = around;
-        return Ty::Fn(takes, gives);
+        return fn_type(takes, self.types.resolve(gives));
     }
 
     fn lambda_body(Expr body) {
@@ -4456,6 +5049,15 @@ impl Checker {
                 if name == "" || is_open(ty) {
                     return self.refuse("a call of a value");
                 }
+                if let ExprKind::Field(_, _) = peel(callee).kind {
+                    return self.report(
+                        "E0104",
+                        "field `" + name + "` has type `" + ty_text(ty) + "`, not a function type",
+                        e.start,
+                        e.end,
+                        Option::Some("read it as `." + name + "` without arguments"),
+                    );
+                }
                 return self.report(
                     "E0119",
                     "`" + name + "` is not a function: it has type `" + ty_text(ty) + "`",
@@ -4465,14 +5067,98 @@ impl Checker {
                 );
             },
         };
-        if args.len() > takes.len() && (name == "" || is_fn(self.types.resolve(gives))) {
-            return self.refuse("a call of what a call gives");
-        }
-        if !self.given(e, name, takes, 0, args) {
-            return Ty::Unknown;
-        }
         self.callee_of[e.id] = VALUE;
-        return gives;
+        let own = args;
+        let more = self.beyond(takes.len(), gives, args);
+        if more {
+            own = some(args, 0, takes.len());
+        }
+        let names: Vec<string> = [];
+        for _ in takes {
+            names.push("");
+        }
+        let out = match self.arguments(e, name, names, takes, 0, false, gives, own, Vec::new()) {
+            Option::Some(left) => if left.len() > 0 {
+                Ty::Fn(left, gives)
+            } else {
+                gives
+            },
+            Option::None => {
+                return Ty::Unknown;
+            },
+        };
+        return if more {
+            self.over(e, gives, args, takes.len())
+        } else {
+            out
+        };
+    }
+
+    /// Whether a call with `args` of what takes `n` and gives a function calls that
+    /// too.
+    fn beyond(int n, Ty gives, Vec<Arg> args) -> bool {
+        if args.len() <= n || !is_fn(self.types.resolve(gives)) {
+            return false;
+        }
+        for a in args {
+            if a.name.is_some() || a.spread {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// The arguments from `at` on are for the function that the call gives, and
+    /// for the one that gives.
+    fn over(Expr e, Ty of, Vec<Arg> args, int at) -> Ty {
+        let cuts: Vec<int> = [at];
+        while at < args.len() {
+            let (takes, gives) = match self.types.resolve(of) {
+                Ty::Fn(takes, gives) => (takes, gives),
+                default => {
+                    return self.refuse("a call of what a call gives");
+                },
+            };
+            if takes.len() == 0 {
+                return self.refuse("a call of what a call gives");
+            }
+            let names: Vec<string> = [];
+            for _ in takes {
+                names.push("");
+            }
+            let to = if at + takes.len() < args.len() {
+                at + takes.len()
+            } else {
+                args.len()
+            };
+            let left = self.arguments(
+                e,
+                "",
+                names,
+                takes,
+                0,
+                false,
+                gives,
+                some(args, at, to),
+                Vec::new(),
+            );
+            match left {
+                Option::Some(left) => {
+                    of = if left.len() > 0 {
+                        Ty::Fn(left, gives)
+                    } else {
+                        gives
+                    };
+                },
+                Option::None => {
+                    return Ty::Unknown;
+                },
+            }
+            at = to;
+            cuts.push(at);
+        }
+        self.cuts.insert(e.id, cuts);
+        return of;
     }
 
     fn constant(Expr e, int i) -> Ty {
@@ -5132,7 +5818,7 @@ impl Checker {
                 let n = p.segments.len();
                 if let Option::Some(there) = self.module_at(p, n - 1) {
                     if let Option::Some(at) = there.functions.get(p.segments[n - 1].text) {
-                        return self.called(e, p.text(), at, args);
+                        return self.called_one(e, p.text(), at, args);
                     }
                 }
                 if n > 1 {
@@ -5213,6 +5899,15 @@ impl Checker {
                         ),
                     );
                 }
+                if name == "len" {
+                    return self.report(
+                        "E0101",
+                        "there is no free function `len`; a length is the method `x.len()`",
+                        e.start,
+                        e.end,
+                        Option::Some("write `x.len()` instead of `len(x)`"),
+                    );
+                }
                 return self.report(
                     "E0101",
                     "Cannot find function `" + name + "`",
@@ -5222,7 +5917,7 @@ impl Checker {
                 );
             },
         };
-        return self.called(e, name, at, args);
+        return self.called_one(e, name, at, args);
     }
 
     /// `Class::name(args)`
@@ -5248,7 +5943,7 @@ impl Checker {
             );
         }
         self.may_use(e, "method", name, self.functions[at].of, self.functions[at].public);
-        return self.called(e, path.text(), at, args);
+        return self.called_one(e, path.text(), at, args);
     }
 
     /// `T::name(args)` of a type `T` that has a trait with a function `name`, and
@@ -5375,7 +6070,7 @@ impl Checker {
     ) -> Ty {
         let of = self.functions[at].of_trait;
         self.own_type = own;
-        let out = self.call_with(e, name, at, receiver, args);
+        let out = self.call_with(e, name, at, receiver, args, Vec::new());
         self.own_type = Option::None;
         self.narrow(e.id, of);
         return out;
@@ -5456,7 +6151,19 @@ impl Checker {
             self.format(e, args);
             return Ty::String;
         }
-        return self.call_with(e, name, at, Option::None, args);
+        return self.call_with(e, name, at, Option::None, args, Vec::new());
+    }
+
+    /// The same of one of the functions of a name, the first of which is `first`.
+    fn called_one(Expr e, string name, int first, Vec<Arg> args) -> Ty {
+        return match self.overload(e, name, first, args) {
+            Option::Some(one) => if one[1].len() > 0 {
+                self.call_with(e, name, one[0], Option::None, args, one[1])
+            } else {
+                self.called(e, name, one[0], args)
+            },
+            Option::None => Ty::Unknown,
+        };
     }
 
     /// The arguments of `string::format`, each by its specifier in the first.
@@ -5598,7 +6305,7 @@ impl Checker {
     }
 
     /// A call, of a method with `self` of type `of`.
-    fn call_with(Expr e, string name, int at, Option<Ty> of, Vec<Arg> args) -> Ty {
+    fn call_with(Expr e, string name, int at, Option<Ty> of, Vec<Arg> args, Vec<Ty> known) -> Ty {
         let sig = self.functions[at];
         if sig.refusal.is_some() {
             return self.refuse("a call of a function that is refused");
@@ -5632,37 +6339,45 @@ impl Checker {
             self.types.unify(takes[0], own);
             i = 1;
         }
-        for a in args {
-            if a.name.is_some() || a.spread {
-                return self.refuse("a named argument");
-            }
-            if i >= takes.len() {
-                if is_fn(self.types.resolve(returns)) {
-                    return self.refuse("a call of what a call gives");
-                }
-                return self.report(
-                    "E0119",
-                    "Function `" + name + "` was called with too many arguments (it accepts " +
-                    takes.len().show() + ", but argument #" + (i + 1).show() + " was given)",
-                    e.start,
-                    e.end,
-                    Option::Some("check the function signature or the number of arguments"),
-                );
-            }
-            self.settle();
-            let found = self.expr(a.value, takes[i]);
-            self.coerce(takes[i], found, a.value, a.value.start, a.value.end, "function argument");
-            i += 1;
+        let own = args;
+        let more = !has_rest(sig) && self.beyond(takes.len() - i, returns, args);
+        if more {
+            own = some(args, 0, takes.len() - i);
         }
-        self.settle();
-        if i < takes.len() {
-            return self.refuse("a partial application");
-        }
+        let left = match self.arguments(
+            e,
+            name,
+            names_in(sig),
+            takes,
+            i,
+            has_rest(sig),
+            returns,
+            own,
+            known,
+        ) {
+            Option::Some(left) => left,
+            Option::None => {
+                return Ty::Unknown;
+            },
+        };
         if sig.decl.returns.is_none() {
             self.open.push(at);
         }
         self.callee_of[e.id] = at;
-        return returns;
+        if left.len() > 0 {
+            if sig.native != "" || sig.of_trait >= 0 {
+                return self.refuse("a partial application of such a function");
+            }
+            if sig.decl.returns.is_none() && is_open(self.types.resolve(returns)) {
+                return self.refuse("a partial application of a function without a declared result");
+            }
+            return fn_type(left, self.types.resolve(returns));
+        }
+        return if more {
+            self.over(e, returns, args, takes.len() - i)
+        } else {
+            returns
+        };
     }
 
     /// `Vec::new()` and `Vec::with_capacity(n)`.
@@ -5832,7 +6547,17 @@ impl Checker {
                 return self.refuse("a call of a method");
             }
             self.may_use(e, "method", name, ty, self.functions[at].public);
-            return self.call_with(e, of + "::" + name, at, Option::Some(ty), args);
+            return match self.overload(e, of + "::" + name, at, args) {
+                Option::Some(one) => self.call_with(
+                    e,
+                    of + "::" + name,
+                    one[0],
+                    Option::Some(ty),
+                    args,
+                    one[1],
+                ),
+                Option::None => Ty::Unknown,
+            };
         }
         if let Option::Some(out) = self.trait_method(e, ty, name, args) {
             return out;
@@ -6340,8 +7065,11 @@ impl Checker {
             Option::None => {
                 let n = path.segments.len();
                 if let Option::Some(there) = self.module_at(path, n - 1) {
-                    if let Option::Some(at) = there.functions.get(path.segments[n - 1].text) {
-                        return self.function_value(e, at);
+                    if let Option::Some(first) = there.functions.get(path.segments[n - 1].text) {
+                        return match self.overload_value(e, path.text(), first, want) {
+                            Option::Some(at) => self.function_value(e, at),
+                            Option::None => Ty::Unknown,
+                        };
                     }
                 }
                 self.refuse("a path")
@@ -7081,6 +7809,57 @@ fn is_plain(Ty t) -> bool {
         Ty::String => true,
         default => false,
     };
+}
+
+/// The arguments from `from` to `to`.
+fn some(Vec<Arg> args, int from, int to) -> Vec<Arg> {
+    let out: Vec<Arg> = [];
+    for i in from..to {
+        out.push(args[i]);
+    }
+    return out;
+}
+
+/// Whether the last parameter takes all arguments that are left.
+fn has_rest(Signature sig) -> bool {
+    let all = sig.decl.params.params;
+    return all.len() > 0 && all[all.len() - 1].rest;
+}
+
+/// The types of its parameters, without `self`.
+fn own_params(Signature sig) -> Vec<Ty> {
+    let out = sig.params;
+    if !sig.is_static && out.len() > 0 {
+        out.remove(0);
+    }
+    return out;
+}
+
+/// How many arguments it takes at least: all, or those before the last.
+fn fixed_of(Signature sig) -> int {
+    let n = sig.decl.params.params.len();
+    return if has_rest(sig) {
+        n - 1
+    } else {
+        n
+    };
+}
+
+/// The names of its parameters.
+fn names_in(Signature sig) -> Vec<string> {
+    let out: Vec<string> = [];
+    if !sig.is_static {
+        out.push("");
+    }
+    for p in sig.decl.params.params {
+        out.push(
+            match p.name {
+                Option::Some(n) => n.text,
+                Option::None => "",
+            },
+        );
+    }
+    return out;
 }
 
 /// Where `name` is in `names`, or -1.

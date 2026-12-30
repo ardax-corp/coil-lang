@@ -133,6 +133,10 @@ enum Kind {
     Fn(int, string),
     /// A call of a value.
     CallValue(int, Vec<int>),
+    /// The argument for the parameter of this name, and one that stands for as
+    /// many as it has elements. After `mono` each argument is at its place.
+    Named(string, int),
+    Spread(int),
 }
 
 /// The expressions right in `k`.
@@ -235,6 +239,12 @@ fn below(Kind k) -> Vec<int> {
         },
         Kind::Lambda(_, _, held) => {
             out = held;
+        },
+        Kind::Named(_, a) => {
+            out = [a];
+        },
+        Kind::Spread(a) => {
+            out = [a];
         },
         Kind::CallValue(f, args) => {
             out.push(f);

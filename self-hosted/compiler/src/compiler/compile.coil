@@ -319,14 +319,24 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
     for h in HOSTS {
         hosts.insert(h, hosts.len());
     }
-    let tables = new Tables(labels, cycle, known, string_at, hosts, natives, slots);
+    let takes: Vec<int> = [];
+    for b in bodies {
+        takes
+            .push(
+                match b {
+                    Option::Some(body) => body.params,
+                    Option::None => 0,
+                },
+            );
+    }
+    let tables = new Tables(labels, cycle, known, takes, string_at, hosts, natives, slots);
     let out: Vec<Compiled> = [];
     i = 0;
     for from in made.from {
         let f = checked.functions[from];
         out.push(
             new Compiled(
-                made.names.get(i).unwrap_or(f.name),
+                made.names.get(i).unwrap_or(checked.key(from)),
                 f.module,
                 made.types[i],
                 if i < trees.len() && (why[i].is_none() || made.refusals[i].is_none()) {

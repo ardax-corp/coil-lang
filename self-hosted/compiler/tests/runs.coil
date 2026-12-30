@@ -2384,3 +2384,45 @@ fn chain(int n) -> string {
     assert!(text(source, "slots", [2]) == "5392a02b13[1, 2]");
     assert!(text(source, "chain", [2]) == "[2, 4, 5, 6][2, 7]8");
 }
+
+test("calls of every form") {
+    let source = "
+fn kind(int x) -> string { return \"i\"; }
+fn kind(float x) -> string { return \"f\"; }
+fn kind<T>(Vec<T> x) -> string { return \"v\"; }
+fn kind(int x, string a, string... more) -> string { return \"r\" + more.len().show(); }
+class C { pub k: int, pub f: int -> int -> int, }
+impl C {
+    pub fn m(int a, int b) -> int { return self.k * 100 + a * 10 + b; }
+    pub fn r(int a, int... xs) -> int { return a * 10 + xs.len(); }
+    pub static fn s(int a, int b) -> int { return a * 10 + b; }
+}
+fn at(Vec<int> log, int v) -> int { return v + log.len(); }
+fn add(int a, int b) -> int { return a * 10 + b; }
+fn curried(int a) -> int -> int { return fn (int b) use (a) => a * 10 + b; }
+fn total(int... xs) -> int { let n = 0; for x in xs { n = n * 10 + x; } return n; }
+fn chosen(int n) -> string {
+    let g: int -> string = kind;
+    let flags: Vec<bool> = [true];
+    return g(n) + kind(n) + kind(2.5) + kind(flags) + kind(n, \"a\", \"b\");
+}
+fn named(int n) -> string {
+    let c = new C(f: fn (int x, int y) => x - y, k: n);
+    return c.k.show();
+}
+fn calls(int n) -> string {
+    let c = new C(n, fn (int x, int y) => x - y);
+    let v: Vec<int> = [1, 2];
+    let pair = [3, 4];
+    let p = add(b: 1);
+    let q = c.m(4);
+    c.k = 9;
+    let r = c.f;
+    let all: Vec<int> = [c.m(b: 2, a: 1), C::s(b: 2, a: 1), c.r(1, 2, 3), add(b: at(v, 0), a: 5), total(...v),
+        add(...pair), total(...(1, 2), 3), total(), p(6), q(5), curried(1, 2), curried(3)(4), r(7, 3)];
+    return all.show();
+}";
+    assert!(text(source, "chosen", [1]) == "iifvr1");
+    assert!(text(source, "named", [3]) == "3");
+    assert!(text(source, "calls", [3]) == "[912, 12, 12, 52, 12, 34, 123, 0, 61, 345, 12, 34, 4]");
+}
