@@ -91,14 +91,8 @@ impl Bytes {
             for b in to_bytes(s) {
                 out.push(b);
             }
-            for i in s.len()..8 {
-                out.push(
-                    if i == s.len() {
-                        255 as byte
-                    } else {
-                        0 as byte
-                    },
-                );
+            for _ in s.len()..8 {
+                out.push(255 as byte);
             }
             return;
         }

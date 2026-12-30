@@ -1,22 +1,27 @@
 // Compiles programs with nothing but what is here:
 //
-//     build [--root DIR]... [--opt] [--cases] --prelude DIR FILE.coil OUT.ccoil
-//     build [--root DIR]... [--opt] [--cases] --prelude DIR LIST OUT_DIR
+//     build [--root DIR]... [--opt] [--cases] [--memory NAME] --prelude DIR FILE.coil OUT.ccoil
+//     build [--root DIR]... [--opt] [--cases] [--memory NAME] --prelude DIR LIST OUT_DIR
 //
 // The second takes many: for the n-th file of LIST, it writes OUT_DIR/<n>.ccoil, or
 // OUT_DIR/<n>.no with why there is none. LIST.last names the file at hand.
 // `--prelude` has the text of the modules of the runtime (`compiler/src/prelude`),
 // and `--opt` makes the program faster. With `--cases`, `coil run --test-case N` runs
 // test N of a file alone, as `coil test` does.
+// `--memory` names a strategy, as `coil --memory` takes it, where neither the `main` of the
+// file nor its `// @memory` line does.
 // What code that runs while compiling may do is in the file's `// @flags` line.
 use compiler::compile::compile_for;
 use compiler::program::Program;
 use compiler::target::machine_of;
 use env::args;
 use io::file::{read_text, write_bytes};
+use link::exports::exported;
 use link::link::Linked;
 use link::link::Piece;
 use link::link::link;
+use link::memory::Memory;
+use link::memory::choose;
 use link::runtime::runtime;
 use mir::verify::verify;
 use mir::write::write_section;
@@ -40,6 +45,7 @@ fn run(Vec<string> argv) -> Result<unit, string> {
     let prelude = "";
     let faster = false;
     let cases = false;
+    let memory = "";
     let i = 0;
     while i + 2 < argv.len() {
         if argv[i] == "--root" {
@@ -47,6 +53,9 @@ fn run(Vec<string> argv) -> Result<unit, string> {
         }
         if argv[i] == "--prelude" {
             prelude = argv[i + 1];
+        }
+        if argv[i] == "--memory" {
+            memory = argv[i + 1];
         }
         if argv[i] == "--opt" {
             faster = true;
@@ -56,9 +65,16 @@ fn run(Vec<string> argv) -> Result<unit, string> {
         }
         i += 1;
     }
-    let pieces = runtime(fn (string path) use (prelude) => read_text(prelude + "/" + path).ok())?;
+    let made = new Builder(
+        prelude,
+        roots,
+        faster,
+        cases,
+        memory,
+        [Option::None, Option::None, Option::None, Option::None],
+    );
     if list.ends_with(".coil") {
-        return save(out, built(pieces, list, roots, faster, cases)?);
+        return save(out, made.built(list)?);
     }
     let n = -1;
     let all = load(list)?;
@@ -68,7 +84,7 @@ fn run(Vec<string> argv) -> Result<unit, string> {
             continue;
         }
         save(list + ".last", to_bytes(file))?;
-        match built(pieces, file, roots, faster, cases) {
+        match made.built(file) {
             Result::Ok(bytes) => save(format("%s/%i.ccoil", out, n), bytes)?,
             Result::Err(why) => save(format("%s/%i.no", out, n), to_bytes(why))?,
         }
@@ -90,43 +106,92 @@ fn save(string path, Vec<byte> bytes) -> Result<unit, string> {
     };
 }
 
-fn built(
-    Vec<Piece> pieces,
-    string file,
-    Vec<string> roots,
-    bool faster,
-    bool cases,
-) -> Result<Vec<byte>, string> {
-    let source = load(file)?;
-    let parts = file.split("/");
-    parts.pop();
-    let folder = if parts.len() == 0 {
-        "."
-    } else {
-        parts.join("/")
-    };
-    let program = compile_for(
-        source,
-        fn (string path) use (roots, folder) => match place(roots, folder, path) {
-            Option::Some(at) => read_text(at).ok(),
-            Option::None => Option::None,
-        },
-        machine_of(source),
-    );
-    if program.functions.len() == 0 {
-        return Result::Err(program.errors(file));
-    }
-    pieces.push(new Piece(program, "", files(program, file, roots, folder), false));
-    let l = link(pieces, cases)?;
-    if faster {
-        optimize_program(l.section, l.roots());
-    }
-    for b in l.section.bodies {
-        if let Result::Err(why) = verify(b.func) {
-            return Result::Err("bad MIR: " + b.name + ": " + why);
+/// The strategy the `// @memory` line of a file of tests names, or "".
+fn named(string source) -> string {
+    for line in source.split("\n") {
+        if line.starts_with("// @memory ") {
+            return line.split(" ")[2];
         }
     }
-    return Result::Ok(l.archive(write_section(l.section)).bytes());
+    return "";
+}
+
+/// How programs are made, and the parts of the runtime for each strategy that one had.
+class Builder {
+    prelude: string,
+    roots: Vec<string>,
+    faster: bool,
+    cases: bool,
+    memory: string,
+    runtimes: Vec<Option<Vec<Piece>>>,
+}
+
+impl Builder {
+    fn runtime(Memory memory) -> Result<Vec<Piece>, string> {
+        let at: int = memory.strategy;
+        if let Option::Some(made) = self.runtimes[at] {
+            return Result::Ok(made);
+        }
+        let prelude = self.prelude;
+        let made = runtime(
+            fn (string path) use (prelude) => read_text(prelude + "/" + path).ok(),
+            memory,
+        )?;
+        self.runtimes[at] = Option::Some(made);
+        return Result::Ok(made);
+    }
+
+    pub fn built(string file) -> Result<Vec<byte>, string> {
+        let source = load(file)?;
+        let parts = file.split("/");
+        parts.pop();
+        let folder = if parts.len() == 0 {
+            "."
+        } else {
+            parts.join("/")
+        };
+        let roots = self.roots;
+        let find = fn (string path) use (roots, folder) => match place(roots, folder, path) {
+            Option::Some(at) => read_text(at).ok(),
+            Option::None => Option::None,
+        };
+        let flag = named(source);
+        let chosen = choose(
+            source,
+            if flag != "" {
+                flag
+            } else {
+                self.memory
+            },
+            find,
+        )?;
+        let changed = chosen.modules;
+        let (plain, exports) = exported(chosen.source);
+        let program = compile_for(
+            plain,
+            fn (string path) use (find, changed) => match changed.get(path) {
+                Option::Some(text) => Option::Some(text),
+                Option::None => find(path),
+            },
+            machine_of(source),
+        );
+        if program.functions.len() == 0 {
+            return Result::Err(program.errors(file));
+        }
+        let pieces = self.runtime(chosen.memory)?;
+        pieces.push(new Piece(program, "", files(program, file, roots, folder), false, exports));
+        let l = link(pieces, self.cases, chosen.memory)?;
+        if self.faster {
+            optimize_program(l.section, l.roots());
+        }
+        l.settle();
+        for b in l.section.bodies {
+            if let Result::Err(why) = verify(b.func) {
+                return Result::Err("bad MIR: " + b.name + ": " + why);
+            }
+        }
+        return Result::Ok(l.archive(write_section(l.section)).bytes());
+    }
 }
 
 /// Where the text of each module of `program` is.
