@@ -44,6 +44,7 @@ use opt::effects::field_bits;
 use opt::host::PURE;
 use opt::host::host_effects;
 use opt::settle::actual;
+use opt::settle::are_themselves;
 use opt::settle::settle;
 use opt::settle::themselves;
 use opt::shape::Shape;
@@ -385,6 +386,9 @@ fn simplify(Func f, World world) -> bool {
     }
     f.blocks = w.f.blocks;
     f.types = w.f.types;
+    if !w.changed && w.covered.len() == 0 && are_themselves(w.to) {
+        return false;
+    }
     drop_covered(f, w.covered, w.to);
     settle(f, w.to);
     return w.changed;
