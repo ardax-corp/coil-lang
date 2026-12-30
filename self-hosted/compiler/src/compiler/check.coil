@@ -177,6 +177,12 @@ class Signature {
 const NO_BODY: string = "no body";
 
 /// A `const` or `static` of a module.
+enum Passes {
+    Nothing,
+    Errors,
+    None,
+}
+
 class Constant {
     pub name: string,
     pub module: int,
@@ -420,6 +426,10 @@ fn check(Modules program) -> Checked {
         ends.push(m.end);
         parts.push(m.stage.parts);
     }
+    let sources: Vec<string> = [];
+    for m in program.modules {
+        sources.push(m.whole);
+    }
     let c = new Checker(
         Vec::new(),
         Names::empty(),
@@ -427,6 +437,7 @@ fn check(Modules program) -> Checked {
         HashMap::new(),
         Vec::new(),
         0,
+        sources,
         Vec::new(),
         Vec::new(),
         Types::empty(),
@@ -440,6 +451,7 @@ fn check(Modules program) -> Checked {
         Vec::new(),
         Option::None,
         Ty::Unit,
+        Passes::Nothing,
         0,
         Vec::new(),
         Vec::new(),
@@ -489,10 +501,6 @@ fn check(Modules program) -> Checked {
         c.case_of.push(-1);
         i += 1;
     }
-    let sources: Vec<string> = [];
-    for m in program.modules {
-        sources.push(m.whole);
-    }
     let found = c.declare(program.modules);
     c.declare_values(program.modules, found);
     for class in c.rules.keys() {
@@ -522,6 +530,7 @@ fn check(Modules program) -> Checked {
         calls[f] = c.calls;
         c.diagnostics = Vec::new();
     }
+    c.types.settle();
     let f = 0;
     while f < c.functions.len() {
         let odd = c.formless(c.functions[f].returns);
@@ -1067,6 +1076,8 @@ class Checker {
     pub module_by_path: HashMap<string, int>,
     pub constants: Vec<Constant>,
     pub module: int,
+    /// The text of each module, with what macros wrote.
+    pub sources: Vec<string>,
     /// What declarations there are that the compiler takes no notice of.
     pub skipped: Vec<string>,
     pub diagnostics: Vec<Diagnostic>,
@@ -1087,6 +1098,8 @@ class Checker {
     pub open: Vec<int>,
     pub refusal: Option<string>,
     pub returns: Ty,
+    /// Whether it passes on errors, or that there is nothing: with `raise` or `?`.
+    pub passes: Passes,
     pub loops: int,
     pub enums: Vec<EnumDef>,
     pub case_of: Vec<int>,
@@ -2268,7 +2281,11 @@ impl Checker {
         }
         if of == Ty::Unknown {
             if self.module == 0 {
-                self.skipped.push("an impl of another type");
+                self
+                    .skipped
+                    .push(
+                        "an impl of another type: `" + self.said(x.target.start, x.target.end) + "`",
+                    );
             }
             return;
         }
@@ -2335,7 +2352,10 @@ impl Checker {
         } else if self.traits.all[of].refusal.is_some() {
             why = Option::Some("an impl of a trait that is refused");
         } else if args.is_none() {
-            why = Option::Some("an impl of a trait for another type");
+            why = Option::Some(
+                "an impl of a trait for another type: `" + self.said(item.start, item.start + 60) +
+                "`",
+            );
         } else if bounds.is_none() {
             why = Option::Some("an impl of a trait with another bound");
         } else if item.attrs.len() > 0 {
@@ -3712,8 +3732,10 @@ impl Checker {
                 refusal = Option::Some(
                     if p.rest {
                         "a `...` parameter of any types"
+                    } else if let Option::Some(t) = p.ty {
+                        "the type of a parameter: `" + self.said(t.start, t.end) + "`"
                     } else {
-                        "the type of a parameter"
+                        "a parameter without a type"
                     },
                 );
             }
@@ -3730,7 +3752,9 @@ impl Checker {
             Option::Some(t) => match self.type_of(t) {
                 Option::Some(ty) => ty,
                 Option::None => {
-                    refusal = Option::Some("the type of the result");
+                    refusal = Option::Some(
+                        "the type of the result: `" + self.said(t.start, t.end) + "`",
+                    );
                     Ty::Unknown
                 },
             },
@@ -3746,11 +3770,6 @@ impl Checker {
                     "write `fn main()`; read program arguments with `env::args()` (`use env::args;`)",
                 ),
             );
-        }
-        if let Ty::Result(_, _) = returns {
-            if f.name.text == "main" {
-                refusal = Option::Some("a main that can fail");
-            }
         }
         self.functions[at].params = params;
         self.functions[at].returns = returns;
@@ -3939,6 +3958,7 @@ impl Checker {
         self.open = Vec::new();
         self.refusal = refusal;
         self.returns = returns;
+        self.passes = Passes::Nothing;
         self.loops = 0;
         self.sums = Vec::new();
         self.calls = Vec::new();
@@ -4031,7 +4051,7 @@ impl Checker {
         let ret = self.good();
         if let Ty::Var(_) = ret {
             self.types.unify(ret, Ty::Unit);
-            return;
+            ret = Ty::Unit;
         }
         if !same(ret, self.types.resolve(self.returns)) {
             self.case_of[body.id] = 0;
@@ -4128,6 +4148,12 @@ impl Checker {
     // --------------------------------------------------------------- mistakes
 
     /// The function has something the compiler does not know yet.
+    /// What the module says between two places, on one line.
+    fn said(int start, int end) -> string {
+        let text = self.sources[self.module].slice(start, end).unwrap_or("");
+        return text.split("\n").join(" ").split("`").join("'");
+    }
+
     fn refuse(string what) -> Ty {
         if self.refusal.is_none() {
             self.refusal = Option::Some(what);
@@ -4449,7 +4475,9 @@ impl Checker {
         let want = match l.ty {
             Option::Some(t) => match self.type_of(t) {
                 Option::Some(ty) => ty,
-                Option::None => self.refuse("the type of a local"),
+                Option::None => self.refuse(
+                    "the type of a local: `" + self.said(t.start, t.end) + "`",
+                ),
             },
             Option::None => Ty::Unknown,
         };
@@ -4584,7 +4612,9 @@ impl Checker {
         let want = match b.ty {
             Option::Some(t) => match self.type_of(t) {
                 Option::Some(ty) => ty,
-                Option::None => self.refuse("the type of a local"),
+                Option::None => self.refuse(
+                    "the type of a local: `" + self.said(t.start, t.end) + "`",
+                ),
             },
             Option::None => Ty::Unknown,
         };
@@ -4612,10 +4642,24 @@ impl Checker {
                 self.good()
             };
             let found = self.expr(e, want);
+            // A `?` in it can have told more.
+            want = if names_result(e) {
+                self.returns
+            } else {
+                self.good()
+            };
             if let Ty::Result(_, _) = self.types.resolve(self.returns) {
+                let whole = false;
                 if let Ty::Result(_, _) = self.types.resolve(found) {
+                    // One in one: which of them it is.
+                    whole = !is_result(self.good()) ||
+                            self.types.fits([found], [self.returns]) ||
+                            !self.types.fits([found], [self.good()]);
+                }
+                if whole {
                     want = self.returns;
                 } else {
+                    want = self.good();
                     self.case_of[s.id] = 0;
                 }
             }
@@ -4839,7 +4883,7 @@ impl Checker {
             },
             ExprKind::New(path, args) => self.new_(e, path, args.unwrap_or(Vec::new())),
             ExprKind::Array(items) => self.array(e, items, want),
-            ExprKind::Try(x) => self.try_(x),
+            ExprKind::Try(x) => self.try_(e, x),
             ExprKind::Range(_, _, _) => self.refuse("a range as a value"),
             ExprKind::Panic(x) => {
                 let ty = self.types.resolve(self.expr(x, Ty::Unknown));
@@ -4849,9 +4893,9 @@ impl Checker {
                     self.refuse("a panic with another type")
                 }
             },
-            ExprKind::Raise(x) => self.raise_(x),
+            ExprKind::Raise(x) => self.raise_(e, x),
             ExprKind::MacroCall(name, args) => self.macro_(e, name.text, args),
-            default => self.refuse("another expression"),
+            default => self.refuse("another expression: `" + self.said(e.start, e.end) + "`"),
         };
         self.node_types[e.id] = ty;
         if is_enum(ty) || parts(ty).len() > 0 {
@@ -4885,16 +4929,80 @@ impl Checker {
     }
 
     /// `raise e` is `return Err(e)`.
-    fn raise_(Expr x) -> Ty {
-        let failure = match self.types.resolve(self.returns) {
+    fn raise_(Expr e, Expr x) -> Ty {
+        if let ExprKind::Try(_) = peel(x).kind {
+            return self.report(
+                "E0114",
+                "`?` after `raise` applies to the error expression, not to `raise`",
+                e.start,
+                e.end,
+                Option::Some(
+                    "write `raise err;` — `raise` already early-returns `Err`; do not write `raise err?`",
+                ),
+            );
+        }
+        let want = match self.types.resolve(self.returns) {
             Ty::Result(_, f) => f,
-            default => {
-                return self.refuse("a raise");
-            },
+            default => Ty::Unknown,
         };
-        let found = self.expr(x, failure);
-        self.coerce(failure, found, x, x.start, x.end, "raise");
+        let found = self.expr(x, want);
+        if !same(want, Ty::Unknown) && self.passes != Passes::None {
+            self.passes = Passes::Errors;
+            self.coerce(want, found, x, x.start, x.end, "error type");
+            self.told(found);
+        } else {
+            self.fails(found, x);
+        }
         return Ty::Never;
+    }
+
+    /// The function passes on an error of type `err`, as `at` says: it returns a
+    /// `Result`.
+    fn fails(Ty err, Expr at) {
+        let returns = self.types.resolve(self.returns);
+        let mixed = if self.passes == Passes::None {
+            "cannot mix Option `?` and Result `raise`/`?` in the same function"
+        } else if let Ty::Option(_) = returns {
+            "function returns Option; cannot use Result `raise`/`?`"
+        } else {
+            ""
+        };
+        if mixed != "" {
+            self.report("E0117", mixed, at.start, at.end, Option::None);
+            return;
+        }
+        let known = self.passes == Passes::Errors;
+        self.passes = Passes::Errors;
+        if let Ty::Result(_, f) = returns {
+            self.expect(f, err, at.start, at.end, "error type");
+        } else if known {
+            // That it is wrong is told.
+            return;
+        } else {
+            self.expect(
+                returns,
+                Ty::Result(self.types.fresh(), err),
+                at.start,
+                at.end,
+                "result return type",
+            );
+        }
+        self.told(err);
+    }
+
+    /// `main` shows the error it ends with.
+    fn told(Ty err) {
+        if self.inside == "main" && !self.has_text(self.types.resolve(err)) {
+            self.refuse("the text of a value");
+        }
+    }
+
+    /// Whether `%v` takes a `t`.
+    fn has_text(Ty t) -> bool {
+        return !same(t, Ty::Unit) &&
+               (is_plain(t) ||
+                is_tuple(t) ||
+                self.has(t, self.prelude.traits.get("Show").unwrap_or(-1)));
     }
 
     /// `assert!(cond)` and `assert!(cond, message)` of `tests`:
@@ -4912,13 +5020,9 @@ impl Checker {
         let found = self.expr(cond, Ty::Unknown);
         self.expect(Ty::Bool, found, e.start, e.end, "comparison operands");
         if args.len() == 2 {
-            self.raise_(args[1].value);
-        } else if !same(self.types.resolve(self.good()), self.types.resolve(self.returns)) {
-            if !self.types.unify(self.returns, Ty::Result(self.good(), Ty::String)) {
-                self.refuse("an assert where errors are no strings");
-            }
+            self.raise_(e, args[1].value);
         } else {
-            self.refuse("a raise");
+            self.fails(Ty::String, e);
         }
         return Ty::Unit;
     }
@@ -5120,7 +5224,7 @@ impl Checker {
             return self.construct(e, c[0], c[1], Vec::new(), Ty::Unknown);
         }
         if self.foreign(name) {
-            return self.refuse("a name from elsewhere");
+            return self.refuse("a name from elsewhere: `" + name + "`");
         }
         return self.report(
             "E0100",
@@ -5215,6 +5319,7 @@ impl Checker {
         let narrow = self.narrow;
         let loops = self.loops;
         let before = self.returns;
+        let passes = self.passes;
         let inside = self.inside;
         let around = self.around;
         for l in scope {
@@ -5227,6 +5332,7 @@ impl Checker {
         self.narrow = HashMap::new();
         self.loops = 0;
         self.returns = returns;
+        self.passes = Passes::Nothing;
         self.inside = inside + "::<lambda@" + e.start.show() + ">";
         let takes: Vec<Ty> = [];
         for p in f.params.params {
@@ -5264,6 +5370,7 @@ impl Checker {
         self.narrow = narrow;
         self.loops = loops;
         self.returns = before;
+        self.passes = passes;
         self.inside = inside;
         self.around = around;
         return fn_type(takes, self.types.resolve(gives));
@@ -5339,6 +5446,10 @@ impl Checker {
             },
         };
         self.callee_of[e.id] = VALUE;
+        if takes.len() == 0 && args.len() == 1 && self.expr(args[0].value, Ty::Unknown) == Ty::Unit {
+            // `fn(())` is `fn()`.
+            return self.refuse("a call of a value with `()`");
+        }
         let own = args;
         let more = self.beyond(takes.len(), gives, args);
         if more {
@@ -5521,7 +5632,7 @@ impl Checker {
                 }
                 Ty::Bool
             },
-            default => self.refuse("another operator"),
+            default => self.refuse("another operator: `" + self.said(e.start, e.end) + "`"),
         };
     }
 
@@ -5592,7 +5703,10 @@ impl Checker {
             self.refuse("an operand of no known type");
         }
         if same(ty, Ty::Unit) {
-            self.refuse("a comparison of ()");
+            if op != BinaryOp::Eq && op != BinaryOp::Ne {
+                self.refuse("an order of ()");
+            }
+            return Ty::Bool;
         }
         if let Option::Some(at) = self.overloaded(op, ty) {
             if op == BinaryOp::Eq || op == BinaryOp::Ne {
@@ -5877,7 +5991,7 @@ impl Checker {
                     return self.fixed(name, x);
                 }
                 if self.foreign(name) {
-                    return self.refuse("a name from elsewhere");
+                    return self.refuse("a name from elsewhere: `" + name + "`");
                 }
                 return self.report(
                     "E0106",
@@ -6177,7 +6291,7 @@ impl Checker {
                     return self.construct(e, c[0], c[1], args, want);
                 }
                 if self.foreign(name) {
-                    return self.refuse("a name from elsewhere");
+                    return self.refuse("a name from elsewhere: `" + name + "`");
                 }
                 let of = self.names.methods.get(name);
                 if of.is_none() {
@@ -6237,7 +6351,7 @@ impl Checker {
         let at = match self.methods.get(owner + "." + name) {
             Option::Some(at) => at,
             Option::None => {
-                return self.refuse("a path");
+                return self.refuse("a path: `" + self.said(e.start, e.end) + "`");
             },
         };
         let of = path.segments[path.segments.len() - 2].text;
@@ -6609,8 +6723,7 @@ impl Checker {
                     return;
                 }
             }
-            if same(found, Ty::Unit) ||
-               !is_plain(found) && !self.has(found, show) && !is_tuple(found) {
+            if !self.has_text(found) {
                 self.refuse("the text of a value");
             }
             return;
@@ -6732,7 +6845,7 @@ impl Checker {
         if name == "with_capacity" {
             takes.push(Ty::Int);
         } else if name != "new" {
-            return self.refuse("a path");
+            return self.refuse("a path: `" + self.said(e.start, e.end) + "`");
         }
         if self.given(e, "Vec::" + name, takes, 0, args) {
             return Ty::Vec(self.types.fresh());
@@ -7490,7 +7603,7 @@ impl Checker {
                         };
                     }
                 }
-                self.refuse("a path")
+                self.refuse("a path: `" + self.said(e.start, e.end) + "`")
             },
         };
     }
@@ -7581,7 +7694,7 @@ impl Checker {
         let c = match self.case_at(path) {
             Option::Some(c) => c,
             Option::None => {
-                return self.refuse("a path");
+                return self.refuse("a path: `" + self.said(e.start, e.end) + "`");
             },
         };
         let payload = self.payload(c[0], c[1]);
@@ -8149,22 +8262,122 @@ impl Checker {
     }
 
     /// `x?`: the function returns where `x` has no value.
-    fn try_(Expr x) -> Ty {
+    fn try_(Expr e, Expr x) -> Ty {
+        if let ExprKind::Raise(_) = peel(x).kind {
+            return self.report(
+                "E0114",
+                "`?` cannot follow `raise`",
+                e.start,
+                e.end,
+                Option::Some("use `raise err;` — `raise` already early-returns `Err`"),
+            );
+        }
         let ty = self.types.resolve(self.expr(x, Ty::Unknown));
-        let out = self.types.resolve(self.returns);
+        let test = self.functions[self.at].test.is_some();
         if let Ty::Option(t) = ty {
-            if let Ty::Option(_) = out {
+            if test {
+                // The case fails.
                 return t;
             }
+            self.gives_none(e);
+            return t;
         }
-        if let Ty::Result(t, e) = ty {
-            if let Ty::Result(_, f) = out {
-                if self.types.unify(e, f) {
-                    return t;
+        if let Ty::Var(_) = ty {
+            if let Ty::Option(_) = self.types.resolve(self.returns) {
+                let t = self.types.fresh();
+                self.types.unify(ty, Ty::Option(t));
+                self.gives_none(e);
+                return t;
+            }
+            let err = self.types.fresh();
+            let t = self.types.fresh();
+            self.types.unify(ty, Ty::Result(t, err));
+            self.fails(err, e);
+            return t;
+        }
+        if let Ty::Result(t, f) = ty {
+            let err = self.types.resolve(f);
+            if test && !same(err, Ty::String) && !is_open(err) {
+                if is_vec(err) || !self.has_text(err) {
+                    self.report(
+                        "E0114",
+                        "`?` in a test needs an error type with `Show`, found `" + ty_text(err) +
+                        "`",
+                        e.start,
+                        e.end,
+                        Option::Some(
+                            "implement or derive `Show` for the error type, or `match` the result",
+                        ),
+                    );
+                }
+                return t;
+            }
+            if let Ty::Result(_, g) = self.types.resolve(self.returns) {
+                let into = self.converts(err, self.types.resolve(g));
+                if into >= 0 {
+                    self.callee_of[e.id] = into;
+                    err = g;
                 }
             }
+            self.fails(err, e);
+            return t;
         }
-        return self.refuse("`?` that converts");
+        if same(ty, Ty::Unknown) {
+            return ty;
+        }
+        return self.report(
+            "E0114",
+            "`?` requires Option or Result, found `" + ty_text(ty) + "`",
+            e.start,
+            e.end,
+            Option::None,
+        );
+    }
+
+    /// The function passes on that there is nothing: it returns an `Option`.
+    fn gives_none(Expr at) {
+        let returns = self.types.resolve(self.returns);
+        let mixed = if self.passes == Passes::Errors {
+            "cannot mix Result `raise`/`?` and Option `?` in the same function"
+        } else if let Ty::Result(_, _) = returns {
+            "function returns Result; cannot use Option `?`"
+        } else {
+            ""
+        };
+        if mixed != "" {
+            self.report("E0117", mixed, at.start, at.end, Option::None);
+            return;
+        }
+        let known = self.passes == Passes::None;
+        self.passes = Passes::None;
+        if known {
+            return;
+        }
+        if let Ty::Option(_) = returns {
+            return;
+        }
+        self.expect(
+            returns,
+            Ty::Option(self.types.fresh()),
+            at.start,
+            at.end,
+            "option return type",
+        );
+    }
+
+    /// The function of `impl Into<to> for from`, or -1.
+    fn converts(Ty from, Ty to) -> int {
+        if is_open(from) || is_open(to) || same(from, to) {
+            return -1;
+        }
+        let of = self.prelude.traits.get("Into").unwrap_or(-1);
+        for i in self.traits.for_type(of, from) {
+            let x = self.traits.instances[i];
+            if same(x.args[0], from) && same(x.args[1], to) {
+                return x.methods.get("into").unwrap_or(-1);
+            }
+        }
+        return -1;
     }
 
     fn coalesce(Expr l, Expr r) -> Ty {
@@ -8379,5 +8592,12 @@ fn operator_trait(BinaryOp op) -> string {
         BinaryOp::BitOr => "BitOr",
         BinaryOp::BitXor => "BitXor",
         default => "",
+    };
+}
+
+fn is_result(Ty t) -> bool {
+    return match t {
+        Ty::Result(_, _) => true,
+        default => false,
     };
 }

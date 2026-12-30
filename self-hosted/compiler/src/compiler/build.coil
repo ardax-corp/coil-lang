@@ -46,6 +46,7 @@ use conv::parse_float;
 use syntax::ast::Adjust;
 use syntax::ast::Arg;
 use syntax::ast::BinaryOp;
+use syntax::ast::BindingKind;
 use syntax::ast::Block;
 use syntax::ast::CasePayload;
 use syntax::ast::Condition;
@@ -66,7 +67,7 @@ use syntax::ast::UnaryOp;
 use syntax::dump::binary;
 use string::to_bytes;
 use syntax::text::unescape;
-use text::{Searchable, Text};
+use text::{Joined, Searchable, Text};
 
 /// The body of function `at`, which the checker took.
 fn build(Checked checked, int at) -> Body {
@@ -727,7 +728,8 @@ impl Builder {
                 }
             }
         }
-        if wrap || inner.id != value.id {
+        // A test and `main` show the error they end with.
+        if self.body.test.is_none() && self.body.name != "main" && (wrap || inner.id != value.id) {
             if let ExprKind::Try(x) = inner.kind {
                 let tag = self.checked.case_of[value.id];
                 let whole = match self.body.returns {
@@ -789,6 +791,11 @@ impl Builder {
                 };
                 if wrap && self.body.exprs[v].ty != self.body.returns {
                     v = self.add(self.body.returns, s.start, s.end, Kind::Make(0, [v]));
+                }
+                if self.body.name == "main" && !wrap {
+                    if let Ty::Result(good, err) = self.body.exprs[v].ty {
+                        return self.last_result(s, v, good, err);
+                    }
                 }
                 self.add(Ty::Never, s.start, s.end, Kind::Return(Option::Some(v)))
             },
@@ -1128,10 +1135,48 @@ impl Builder {
         };
     }
 
-    /// `return Err(why)`
+    /// `return Err(why)`, and in `main`, which nobody calls,
+    /// `panic format("main returned Err(%v)", why)`.
     fn raise_(int why, int start, int end) -> int {
+        if self.body.name == "main" {
+            let text = self.text("main returned Err(%v)", why, start, end);
+            return self.add(Ty::Never, start, end, Kind::Panic(text));
+        }
         let out = self.add(self.body.returns, start, end, Kind::Make(1, [why]));
         return self.add(Ty::Never, start, end, Kind::Return(Option::Some(out)));
+    }
+
+    /// The `Result` that `main` returns: an error ends the program.
+    fn last_result(Stmt s, int v, Ty good, Ty err) -> int {
+        let why = self.temp("err", err);
+        let ok = self.temp("ok", good);
+        let first = self.add(err, s.start, s.end, Kind::Local(why));
+        let wrong = self.raise_(first, s.start, s.end);
+        let value = self.add(good, s.start, s.end, Kind::Local(ok));
+        let whole = self.add(self.body.returns, s.start, s.end, Kind::Make(0, [value]));
+        let ret = self.add(Ty::Never, s.start, s.end, Kind::Return(Option::Some(whole)));
+        return self.add(
+            Ty::Never,
+            s.start,
+            s.end,
+            Kind::Match(
+                v,
+                [
+                    new Arm(Pat::Case(1, [Pat::Bind(why)]), wrong),
+                    new Arm(Pat::Case(0, [Pat::Bind(ok)]), ret),
+                ],
+            ),
+        );
+    }
+
+    /// `format(form, v)`
+    fn text(string form, int v, int start, int end) -> int {
+        let f = 0;
+        while self.checked.functions[f].native != "format" {
+            f += 1;
+        }
+        let first = self.add(Ty::String, start, end, Kind::Str(form));
+        return self.add(Ty::String, start, end, Kind::Call(f, "string::format", [first, v]));
     }
 
     /// `if true != cond { raise message; }`
@@ -1248,19 +1293,33 @@ impl Builder {
         let hit = self.add(ty, e.start, e.end, Kind::Local(ok));
         let arms: Vec<Arm> = [];
         let miss = Pat::Case(0, []);
-        let words: Vec<int> = [];
-        let tag = 0;
+        let test = self.body.test.is_some();
+        let ret = -1;
         if let Ty::Result(_, f) = self.body.exprs[of].ty {
             arms.push(new Arm(Pat::Case(0, [Pat::Bind(ok)]), hit));
             let err = self.temp("err", f);
             miss = Pat::Case(1, [Pat::Bind(err)]);
-            words.push(self.add(f, e.start, e.end, Kind::Local(err)));
-            tag = 1;
+            let why = self.add(f, e.start, e.end, Kind::Local(err));
+            let into = self.checked.callee_of[e.id];
+            if into >= 0 {
+                let sig = self.checked.functions[into];
+                let name = "Into__" + word_of(ty_text(f)) + "_" + word_of(ty_text(sig.returns)) +
+                           "__into";
+                why = self.add(sig.returns, e.start, e.end, Kind::Call(into, name, [why]));
+            } else if test && f != Ty::String {
+                why = self.text("`?` got Err(%v)", why, e.start, e.end);
+            }
+            ret = self.raise_(why, e.start, e.end);
         } else {
             arms.push(new Arm(Pat::Case(1, [Pat::Bind(ok)]), hit));
+            if test {
+                let why = self.add(Ty::String, e.start, e.end, Kind::Str("`?` got None"));
+                ret = self.raise_(why, e.start, e.end);
+            } else {
+                let out = self.add(self.body.returns, e.start, e.end, Kind::Make(0, []));
+                ret = self.add(Ty::Never, e.start, e.end, Kind::Return(Option::Some(out)));
+            }
         }
-        let out = self.add(self.body.returns, e.start, e.end, Kind::Make(tag, words));
-        let ret = self.add(Ty::Never, e.start, e.end, Kind::Return(Option::Some(out)));
         arms.push(new Arm(miss, ret));
         return self.add(ty, e.start, e.end, Kind::Match(of, arms));
     }
@@ -1588,6 +1647,12 @@ impl Builder {
     }
 
     fn binary(Expr e, BinaryOp op, Expr l, Expr r, Ty ty) -> int {
+        if self.checked.types[l.id] == Ty::Unit && (op == BinaryOp::Eq || op == BinaryOp::Ne) {
+            // There is one value of this type.
+            let both: Vec<int> = [self.expr(l), self.expr(r)];
+            let same = self.add(Ty::Bool, e.start, e.end, Kind::Bool(op == BinaryOp::Eq));
+            return self.add(ty, e.start, e.end, Kind::Block(both, Option::Some(same)));
+        }
         let a = self.expr(l);
         let b = self.expr(r);
         if op == BinaryOp::Coalesce {
@@ -1806,6 +1871,14 @@ impl Builder {
     }
 
     fn static_(Expr e, Ty ty) -> int {
+        // The one value of its type.
+        if ty == Ty::Unit {
+            return self.add(ty, e.start, e.end, Kind::Unit);
+        }
+        return self.place_of(e, ty);
+    }
+
+    fn place_of(Expr e, Ty ty) -> int {
         return self.add(
             ty,
             e.start,
@@ -1829,7 +1902,7 @@ impl Builder {
             return self.add(ty, x.start, x.end, Kind::Index(base, at));
         }
         if self.checked.local_of[x.id] < -1 {
-            return self.static_(x, ty);
+            return self.place_of(x, ty);
         }
         if self.checked.local_of[x.id] < 0 {
             return self.expr(x);
@@ -1994,4 +2067,21 @@ fn is_name(Expr e) -> bool {
         ExprKind::Path(_) => true,
         default => false,
     };
+}
+
+/// A type's text with `_` for what no name has.
+fn word_of(string text) -> string {
+    let out: Vec<string> = [];
+    for i in 0..text.len() {
+        let c = text[i] as int;
+        let low = c | 32;
+        out.push(
+            if low >= 97 && low <= 122 || c >= 48 && c <= 57 {
+                text.slice(i, i + 1).unwrap_or("")
+            } else {
+                "_"
+            },
+        );
+    }
+    return out.join("");
 }

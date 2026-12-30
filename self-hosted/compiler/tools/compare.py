@@ -196,6 +196,12 @@ def ranked(text):
     return re.sub(r"(?m)^(?: +lambda |Lambda )(.*?)((?:::<lambda@\d+>)+)(?= : |\()", name, text)
 
 
+def untold(want, got):
+    """Whether they differ only in types that nothing tells: `int` or `()` in Coil."""
+    form = re.sub(r"\bT\d+\b", r"(?:T\\d+|int|unit)", re.escape(want))
+    return "(?:T" in form and re.fullmatch(form, got) is not None
+
+
 def by_name(text, others):
     """The text with each other name of a generic function, `let f = id;`, as
     what it names: the type of the name is open there. `others` are those of
@@ -347,7 +353,7 @@ def main():
                 name = next((x for x, y in want.items() if x.split(" #")[0] == base and y.split("\n", 1)[0] == head), name)
                 if name not in want:
                     out.append(("HIR of an unused function", None))
-                elif want[name] == re.sub(r" overload#\d+", lambda m: m[0] if m[0] in want[name] else "", text) or "contract violated" in text and no_numbers(want[name]) == no_numbers(text):
+                elif want[name] == re.sub(r" overload#\d+", lambda m: m[0] if m[0] in want[name] else "", text) or untold(want[name], text) or "contract violated" in text and no_numbers(want[name]) == no_numbers(text):
                     out.append(("same HIR", None))
                 elif f.name in KNOWN:
                     out.append(("other HIR for a known reason", KNOWN[f.name]))
