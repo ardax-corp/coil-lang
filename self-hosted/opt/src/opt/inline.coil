@@ -31,6 +31,7 @@ use opt::settle::other_pred;
 use opt::shape::Shape;
 use opt::shape::holds;
 use opt::shape::filled;
+use text::Searchable;
 
 /// The cost of a body that is copied to every call.
 const SMALL: int = 24;
@@ -58,15 +59,22 @@ class Callee {
 /// What is known of each function by its label.
 class Callees {
     pub of: HashMap<int, Callee>,
+    /// The functions made of a loop that may run on several threads. A
+    /// backtrace shows them as the function that has the loop, which it finds
+    /// by the frames, so they stay functions, and that one too.
+    loops: HashMap<int, bool>,
 }
 
 impl Callees {
     /// How often each function of `s` is called.
     pub static fn of_section(Section s) -> Callees {
-        let c = new Callees(HashMap::new());
+        let c = new Callees(HashMap::new(), HashMap::new());
         for b in s.bodies {
             if let Option::Some(label) = b.entry {
                 c.of.insert(label, new Callee(-1, 0, 0));
+                if b.name.starts_with("__coil_par_") {
+                    c.loops.insert(label, true);
+                }
             }
         }
         for b in s.bodies {
@@ -96,10 +104,28 @@ impl Callees {
         }
     }
 
+    fn calls_loop(Func f) -> bool {
+        for b in f.blocks {
+            for i in b.insts {
+                if let Op::Call {
+                    hi: _,
+                    more: _,
+                    target,
+                    args: _,
+                } = i.op {
+                    if self.loops.contains(target) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     /// `f`, done and at `body` of the section, may be copied from here on.
     pub fn offer(int label, int body, Func f) {
         if let Option::Some(x) = self.of.get(label) {
-            if copies(f, label) {
+            if !self.loops.contains(label) && !self.calls_loop(f) && copies(f, label) {
                 x.body = body;
                 x.cost = cost(f);
                 self.of.insert(label, x);
@@ -110,6 +136,10 @@ impl Callees {
 
 /// Whether a copy of `f` does what a call of it does.
 fn copies(Func f, int label) -> bool {
+    // A call of a class's `drop` also notes that it ran.
+    if f.name.ends_with("::drop") && f.params.len() == 1 {
+        return false;
+    }
     if f.tail_targets.len() > 0 || f.home_base.is_some() || f.homes.len() > 16 {
         return false;
     }
