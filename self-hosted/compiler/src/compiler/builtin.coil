@@ -361,6 +361,111 @@ impl GeneratorStep<Y, R> {
     }
 }
 shared class coroutine<Y, S, R> {}
+// Operators on each element of an array or `Vec`: with those of another, and
+// with one value at the right or the left.
+fn __each_add<T: Num>(Vec<T> a, Vec<T> b) -> Vec<T> {
+    let out: Vec<T> = Vec::with_capacity(a.len());
+    for i in 0..a.len() { out.push(a[i] + b[i]); }
+    return out;
+}
+fn __right_add<T: Num>(Vec<T> a, T b) -> Vec<T> {
+    let out: Vec<T> = Vec::with_capacity(a.len());
+    for x in a { out.push(x + b); }
+    return out;
+}
+fn __left_add<T: Num>(T a, Vec<T> b) -> Vec<T> {
+    let out: Vec<T> = Vec::with_capacity(b.len());
+    for x in b { out.push(a + x); }
+    return out;
+}
+fn __each_sub<T: Num>(Vec<T> a, Vec<T> b) -> Vec<T> {
+    let out: Vec<T> = Vec::with_capacity(a.len());
+    for i in 0..a.len() { out.push(a[i] - b[i]); }
+    return out;
+}
+fn __right_sub<T: Num>(Vec<T> a, T b) -> Vec<T> {
+    let out: Vec<T> = Vec::with_capacity(a.len());
+    for x in a { out.push(x - b); }
+    return out;
+}
+fn __left_sub<T: Num>(T a, Vec<T> b) -> Vec<T> {
+    let out: Vec<T> = Vec::with_capacity(b.len());
+    for x in b { out.push(a - x); }
+    return out;
+}
+fn __each_mul<T: Num>(Vec<T> a, Vec<T> b) -> Vec<T> {
+    let out: Vec<T> = Vec::with_capacity(a.len());
+    for i in 0..a.len() { out.push(a[i] * b[i]); }
+    return out;
+}
+fn __right_mul<T: Num>(Vec<T> a, T b) -> Vec<T> {
+    let out: Vec<T> = Vec::with_capacity(a.len());
+    for x in a { out.push(x * b); }
+    return out;
+}
+fn __left_mul<T: Num>(T a, Vec<T> b) -> Vec<T> {
+    let out: Vec<T> = Vec::with_capacity(b.len());
+    for x in b { out.push(a * x); }
+    return out;
+}
+fn __each_div<T: Num>(Vec<T> a, Vec<T> b) -> Vec<T> {
+    let out: Vec<T> = Vec::with_capacity(a.len());
+    for i in 0..a.len() { out.push(a[i] / b[i]); }
+    return out;
+}
+fn __right_div<T: Num>(Vec<T> a, T b) -> Vec<T> {
+    let out: Vec<T> = Vec::with_capacity(a.len());
+    for x in a { out.push(x / b); }
+    return out;
+}
+fn __left_div<T: Num>(T a, Vec<T> b) -> Vec<T> {
+    let out: Vec<T> = Vec::with_capacity(b.len());
+    for x in b { out.push(a / x); }
+    return out;
+}
+fn __each_rem<T: Num>(Vec<T> a, Vec<T> b) -> Vec<T> {
+    let out: Vec<T> = Vec::with_capacity(a.len());
+    for i in 0..a.len() { out.push(a[i] % b[i]); }
+    return out;
+}
+fn __right_rem<T: Num>(Vec<T> a, T b) -> Vec<T> {
+    let out: Vec<T> = Vec::with_capacity(a.len());
+    for x in a { out.push(x % b); }
+    return out;
+}
+fn __left_rem<T: Num>(T a, Vec<T> b) -> Vec<T> {
+    let out: Vec<T> = Vec::with_capacity(b.len());
+    for x in b { out.push(a % x); }
+    return out;
+}
+fn __each_pow<T: Num>(Vec<T> a, Vec<T> b) -> Vec<T> {
+    let out: Vec<T> = Vec::with_capacity(a.len());
+    for i in 0..a.len() { out.push(a[i] ** b[i]); }
+    return out;
+}
+fn __right_pow<T: Num>(Vec<T> a, T b) -> Vec<T> {
+    let out: Vec<T> = Vec::with_capacity(a.len());
+    for x in a { out.push(x ** b); }
+    return out;
+}
+fn __left_pow<T: Num>(T a, Vec<T> b) -> Vec<T> {
+    let out: Vec<T> = Vec::with_capacity(b.len());
+    for x in b { out.push(a ** x); }
+    return out;
+}
+fn __each_neg<T: Num>(Vec<T> a) -> Vec<T> {
+    let out: Vec<T> = Vec::with_capacity(a.len());
+    for x in a { out.push(-x); }
+    return out;
+}
+trait __Hashes<T> { fn __hashes(T a) -> int {} }
+impl __Hashes for Vec<T: Hash> {
+    pub fn __hashes(Vec<T> a) -> int {
+        let h = 0;
+        for x in a { h = hash_combine(h, x.hash()); }
+        return h;
+    }
+}
 trait __Same<T> { fn __same(T a, T b) -> bool {} }
 impl __Same for Option<T: Eq> {
     pub fn __same(Option<T> a, Option<T> b) -> bool {

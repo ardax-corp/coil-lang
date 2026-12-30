@@ -14,7 +14,7 @@ use compiler::comptime::const_name;
 use compiler::comptime::explain;
 use compiler::comptime::is_comptime;
 use compiler::run::machine;
-use compiler::constant::Known;
+use compiler::types::Known;
 use compiler::hir::Body;
 use compiler::hir::literal;
 use compiler::mono::instances;
@@ -61,7 +61,7 @@ use syntax::diagnostic::Diagnostic;
 use syntax::diagnostic::Severity;
 use syntax::text::unescape;
 use text::{Searchable, Text};
-use compiler::hir::Kind;
+use compiler::hir::{Kind, Pat};
 
 /// Compiles `source` as a program of one file.
 fn compile(string source) -> Program {
@@ -609,6 +609,21 @@ fn is_told(Vec<Diagnostic> list, Diagnostic d) -> bool {
     return false;
 }
 
+/// Adds the strings that `p` compares with to `out`.
+fn strings_in(Pat p, Vec<string> out) {
+    match p {
+        Pat::Is(Known::Str(s)) => {
+            out.push(s);
+        },
+        Pat::Case(_, items) => {
+            for x in items {
+                strings_in(x, out);
+            }
+        },
+        default => {},
+    }
+}
+
 /// The strings that the code of `kind` names.
 fn texts(Body body, Kind kind, Vec<string> natives) -> Vec<string> {
     let out: Vec<string> = [];
@@ -622,6 +637,11 @@ fn texts(Body body, Kind kind, Vec<string> natives) -> Vec<string> {
         Kind::Global(_, v) => {
             if let Known::Str(s) = v {
                 out.push(s);
+            }
+        },
+        Kind::Match(_, arms) => {
+            for a in arms {
+                strings_in(a.pat, out);
             }
         },
         Kind::Call(f, _, args) => {

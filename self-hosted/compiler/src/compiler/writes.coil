@@ -15,9 +15,11 @@ use compiler::hir::Node;
 use compiler::hir::Pat;
 use compiler::hir::VecFn;
 use compiler::hir::is_lent;
+use compiler::hir::is_local;
 use compiler::hir::lent_by;
 use compiler::hir::lent_to;
 use compiler::hir::vec_text;
+use compiler::types::other_tuple;
 use compiler::hir::vec_writes;
 use compiler::types::Ty;
 use compiler::types::is_coroutine;
@@ -757,7 +759,7 @@ impl Why {
             match node.kind {
                 Kind::Assign(place, _, _) => {
                     let at = body.exprs[place].kind;
-                    if self.is_of(f, body, place, param) && at != Kind::Local(param) {
+                    if self.is_of(f, body, place, param) && !is_local(at, param) {
                         return (
                             match at {
                                 Kind::Field(x, i) => "writes field `" + field_name(body, x, i) + "`",
@@ -1064,25 +1066,7 @@ fn into_tuple(Vec<Diagnostic> out, Body body, Node node, int place, string messa
     if let Kind::Item(x, i) = body.exprs[at].kind {
         if let Kind::Local(l) = body.exprs[x].kind {
             let t = body.locals[l].name;
-            let e = if t == "e" {
-                "x"
-            } else {
-                "e"
-            };
-            let parts: Vec<string> = [];
-            for _ in items_of(body.exprs[x].ty) {
-                let k = parts.len();
-                parts
-                    .push(
-                        if k == i {
-                            e
-                        } else {
-                            t + "[" + k.show() + "]"
-                        },
-                    );
-            }
-            help = "`let " + e + " = " + t + "[" + i.show() + "]; …change " + e + "…; " + t +
-                   " = (" + parts.join(", ") + ");`";
+            help = other_tuple(t, i, items_of(body.exprs[x].ty).len());
         }
     }
     let d = Diagnostic::error(

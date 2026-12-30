@@ -124,9 +124,38 @@ fn is_coroutine(Ty t) -> bool {
     };
 }
 
+/// The name of the class that a record with these fields is an object of. No class
+/// of a program has one like it.
+fn record_name(Vec<string> fields) -> string {
+    return "{" + fields.join(", ") + "}";
+}
+
+fn is_record(Ty t) -> bool {
+    return match t {
+        Ty::Class(_, name, _) => name.starts_with("{"),
+        default => false,
+    };
+}
+
+/// The names of the fields of a record, in their order.
+fn record_fields(Ty t) -> Vec<string> {
+    let name = match t {
+        Ty::Class(_, name, _) => name,
+        default => "{}",
+    };
+    return name.slice(1, name.len() - 1).unwrap_or("").split(", ");
+}
+
 fn with_args(string name, Vec<Ty> args, string home) -> string {
     if args.len() == 0 {
         return name;
+    }
+    if name.starts_with("{") {
+        let of: Vec<string> = [];
+        for f in record_fields(Ty::Class(0, name, args)) {
+            of.push(f + ": " + text_of(args[of.len()], home));
+        }
+        return "{ " + of.join(", ") + " }";
     }
     // The last are `unit` where nothing else is written.
     let shown: Vec<Ty> = [];
@@ -392,13 +421,33 @@ fn as_params(Vec<string> names) -> Vec<Ty> {
     return out;
 }
 
+/// A value known when the program is compiled.
+enum Known {
+    Bool(bool),
+    Int(int),
+    Float(float),
+    /// Its text, without escapes.
+    Str(string),
+}
+
+/// The type of `v`.
+fn known_type(Known v) -> Ty {
+    return match v {
+        Known::Bool(_) => Ty::Bool,
+        Known::Int(_) => Ty::Int,
+        Known::Float(_) => Ty::Float,
+        Known::Str(_) => Ty::String,
+    };
+}
+
 class EnumDef {
     pub name: string,
     /// The names of its type parameters.
     pub params: Vec<string>,
     pub cases: Vec<Case>,
-    /// `enum E { A = 3 }`: a value is the number.
-    pub numbers: Option<Vec<int>>,
+    /// `enum E { A = 3 }`: a value is the number. After `mono` its type is that
+    /// of the number, too.
+    pub values: Option<Vec<Known>>,
     /// Why no value of it can be compiled.
     pub refusal: Option<string>,
     /// As for a class.
@@ -459,6 +508,8 @@ class Field {
     pub borrow: bool,
     /// Whether it is declared `readonly`, which the type of a number does not say.
     pub fixed: bool,
+    /// `const x: T`: only `new` gives it a value.
+    pub once: bool,
 }
 
 /// Where the words of each field stand that are behind its first one: past all
@@ -502,6 +553,28 @@ fn has_fn(Ty t) -> bool {
         }
     }
     return is_fn(t);
+}
+
+/// How to change item `i` of the tuple `t` with `n` items.
+fn other_tuple(string t, int i, int n) -> string {
+    let e = if t == "e" {
+        "x"
+    } else {
+        "e"
+    };
+    let parts: Vec<string> = [];
+    for k in 0..n {
+        parts
+            .push(
+                if k == i {
+                    e
+                } else {
+                    t + "[" + k.show() + "]"
+                },
+            );
+    }
+    return "`let " + e + " = " + t + "[" + i.show() + "]; …change " + e + "…; " + t + " = (" +
+           parts.join(", ") + ");`";
 }
 
 fn is_tuple(Ty t) -> bool {
@@ -596,7 +669,10 @@ fn is_object(Ty t, Vec<EnumDef> enums) -> bool {
         Ty::String => true,
         Ty::Handle(_) => true,
         Ty::Fn(_, _) => true,
-        Ty::Enum(_, _, _) => numbers(t, enums).is_none() && !is_pair(t, enums),
+        Ty::Enum(_, _, _) => match backing(t, enums) {
+            Option::Some(of) => of == Ty::String,
+            Option::None => !is_pair(t, enums),
+        },
         // There is nothing in it: what is left is which case it is.
         Ty::Option(e) => e == Ty::Unit,
         Ty::Result(e, f) => e == Ty::Unit && f == Ty::Unit,
@@ -839,10 +915,14 @@ fn is_enum(Ty t) -> bool {
     };
 }
 
-/// The numbers that stand for the cases, for an enum that declares them.
-fn numbers(Ty t, Vec<EnumDef> enums) -> Option<Vec<int>> {
+/// The type of the values that stand for the cases, for an enum that declares
+/// them.
+fn backing(Ty t, Vec<EnumDef> enums) -> Option<Ty> {
     return match t {
-        Ty::Enum(i, _, _) => enums[i].numbers,
+        Ty::Enum(i, _, _) => match enums[i].values {
+            Option::Some(all) => Option::Some(known_type(all[0])),
+            Option::None => Option::None,
+        },
         default => Option::None,
     };
 }
@@ -880,7 +960,7 @@ fn niche(Ty t, Vec<EnumDef> enums) -> Niche {
 /// the program or a tuple is made one for this.
 fn fills(Ty t, Vec<EnumDef> enums) -> bool {
     return match t {
-        Ty::Enum(_, _, _) => numbers(t, enums).is_none(),
+        Ty::Enum(_, _, _) => (backing(t, enums) ?? Ty::String) == Ty::String,
         Ty::Tuple(_) => true,
         Ty::Range(_) => true,
         Ty::RangeInclusive(_) => true,
@@ -896,7 +976,7 @@ fn is_pair(Ty t, Vec<EnumDef> enums) -> bool {
             return false;
         }
     }
-    if is_tuple(t) || numbers(t, enums).is_some() || niche(t, enums) != Niche::No {
+    if is_tuple(t) || backing(t, enums).is_some() || niche(t, enums) != Niche::No {
         return false;
     }
     let found = false;
@@ -913,7 +993,7 @@ fn is_pair(Ty t, Vec<EnumDef> enums) -> bool {
 
 /// Whether a value is one word that is no pointer.
 fn is_number(Ty t, Vec<EnumDef> enums) -> bool {
-    return is_plain_number(t) || numbers(t, enums).is_some();
+    return is_plain_number(backing(t, enums) ?? t);
 }
 
 /// Refuses the classes and enums with a part that is refused or has no form.

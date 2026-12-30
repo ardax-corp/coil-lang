@@ -14,6 +14,7 @@ use compiler::hir::Kind;
 use compiler::hir::literal;
 use compiler::hir::Pat;
 use compiler::hir::is_lent;
+use compiler::hir::is_local;
 use compiler::hir::is_total;
 use compiler::hir::lent_by;
 use compiler::hir::Un;
@@ -59,10 +60,10 @@ use compiler::types::is_enum;
 use compiler::types::is_coroutine;
 use compiler::types::is_pair;
 use compiler::types::niche;
-use compiler::types::numbers;
+
 use mir::func::{Layout, Func, Loc, LocOf};
 use syntax::text::unescape;
-use compiler::constant::Known;
+use compiler::types::Known;
 use mir::inst::{AllocKind, BinOp, CastKind, CmpOp, Const, LaneShape, Op, PRODUCT_TAG, PhiArg, Term, Ty, UnaryOp, is_heap_word};
 
 /// What takes a value of any type last, in one word: an object where it has more.
@@ -1494,9 +1495,14 @@ impl Lower {
                         Op::String { index: self.known.strings.get(unescape(s)).unwrap_or(0) },
                     ),
             ),
-            Kind::Len(x) => match self.look(x) {
-                Option::Some(v) => Val::Word(self.ssa.emit(Ty::I64, Op::ArrayLen { array: v })),
-                Option::None => Val::Never,
+            Kind::Len(x) => if let Kind::Array(xs) = self.body.exprs[x].kind {
+                // What is written out is counted and does not run.
+                Val::Word(self.ssa.int(xs.len()))
+            } else {
+                match self.look(x) {
+                    Option::Some(v) => Val::Word(self.ssa.emit(Ty::I64, Op::ArrayLen { array: v })),
+                    Option::None => Val::Never,
+                }
             },
             Kind::Show(x) => self.show(at, x),
             Kind::Global(_, v) => self.known(node.ty, v),
@@ -1505,6 +1511,7 @@ impl Lower {
             Kind::CallValue(f, args) => self.call_value(at, f, args, returned),
             Kind::Lambda(f, _, held) => self.function_value(at, f, held),
             Kind::Lend(x) => self.value(x, false),
+            Kind::Retype(x) => self.value(x, false),
             Kind::Opaque(x) => self.opaque(at, x),
             Kind::Yield(x) => self.yield_(at, x, true),
             Kind::YieldFrom(x) => self.yield_from(at, x),
@@ -2798,7 +2805,7 @@ impl Lower {
 
     fn bin(int at, Bin op, int a, int b) -> Val {
         let of = self.body.exprs[a].ty;
-        if is_tuple(of) || is_compound(of) || is_enum(of) && numbers(of, self.body.enums).is_none() {
+        if is_tuple(of) || is_compound(of) || is_enum(of) {
             return self.enums(at, a, b, op == Bin::Ne);
         }
         let x = match self.operand(a) {
@@ -3798,7 +3805,7 @@ impl Lower {
     fn passes_on(Vec<int> args) -> bool {
         let i = 0;
         for a in args {
-            if self.in_place(i) && self.body.exprs[a].kind != Kind::Local(i) {
+            if self.in_place(i) && !is_local(self.body.exprs[a].kind, i) {
                 return false;
             }
             i += 1;
@@ -3917,6 +3924,7 @@ impl Lower {
             Kind::Item(x, _) => self.eager(x),
             Kind::Part(x, _, _) => self.eager(x),
             Kind::Global(_, _) => true,
+            Kind::Retype(x) => self.eager(x),
             Kind::Bin(op, a, b) => match op {
                 Bin::IntDiv => self.safe_divisor(b) && self.eager(a),
                 Bin::IntRem => self.safe_divisor(b) && self.eager(a),
@@ -4039,9 +4047,7 @@ impl Lower {
             }
             return Val::Many(items);
         }
-        if let Option::Some(all) = numbers(ty, self.body.enums) {
-            return Val::Word(self.ssa.int(all[tag]));
-        }
+
         let of = cases(ty, self.body.enums).unwrap_or(Vec::new())[tag].payload;
         let words: Vec<int> = [];
         let i = 0;
@@ -4161,11 +4167,13 @@ impl Lower {
                 }
             },
             Pat::Int(n) => self.unless(only(v), n, miss),
-            Pat::Case(tag, parts) => {
-                if let Option::Some(all) = numbers(ty, self.body.enums) {
-                    self.unless(only(v), all[tag], miss);
-                    return;
+            Pat::Is(k) => {
+                if miss >= 0 {
+                    self.hit(self.compare(CmpOp::Eq, only(v), only(self.known(ty, k))), miss);
                 }
+            },
+            Pat::Fields(_) => panic "the fields of a record after `mono`",
+            Pat::Case(tag, parts) => {
                 let all = cases(ty, self.body.enums).unwrap_or(Vec::new());
                 let sure = if all.len() == 1 {
                     -1

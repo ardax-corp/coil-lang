@@ -113,13 +113,27 @@ what it reads of it (`Effect.touches`), with the reason.
 
 A name can borrow too: `let c = mut place;`, `for mut x in v` and `use (mut x)` of a function
 value. The object keeps its names, but it is pinned: the next second name it gets is a copy.
-Classes with attributes other than `derive` and the hints, with a constant, a static or a
-default value of a field are left out, with the functions that name them.
+Classes with attributes other than `derive` and the hints
+or with a default value of a field are left out, with the functions that name them.
 
 A class or an enum with a `drop` runs it when its last name ends, at the end of the block that
 has it; the runtime finds it through the table of classes (`Compiled.classes`), where the enums
 come after the classes. An object like that is kept to the end of its block, not to its last use
 (`Op::KeepAlive`).
+
+A record `{ a: int, b: string }` is a class with that name, made where its type is first seen: its
+fields stand in the order of their names, it has no methods, and nothing copies it. Reading a
+field that only one case of an enum has stops the program where the value is another case;
+the Rust compiler reads it all the same (#3856).
+
+An enum with values that are no numbers (`Low = 0.5`, `On = true`, `Name = "x"`) is its value:
+`compiler::erase` puts the value in place of each case before the types are lowered. A type
+alias is gone once the checker has read it. A `static` of a class is a module's static named
+`C::x`.
+
+`+ - * / % **` between arrays, tuples and `Vec`s of numbers, or one of them and a number, work on
+each element. `mono` writes them out for up to 8 elements and calls a loop of the prelude
+(`__each_add`, …) for more.
 
 A `Range<T>` or `RangeInclusive<T>` is the words of its two ends, as a tuple is. `mono` makes
 tuples of them; only a `for` over one still knows whether its end belongs to it.
@@ -153,7 +167,8 @@ parameter bound by it. The checker leaves the function of the trait in the typed
 `compiler::mono` puts the one of the impl in its place once the type is known, so no call is looked
 up when the program runs. The traits of the language (`Eq`, `Ord`, `Add` to `Rem`, `Show`, `Length`, `Hash`,
 `Into`, `Default`) are a module of `compiler::builtin`; numbers, strings and bools have them without an impl.
-Traits with constants or types in them are left out.
+A trait may ask for fields (`x: int`), which any class or record with those has.
+Traits with constants are left out.
 
 A macro is an ordinary function once `compiler::macros` has written its `quote` as joins of
 text (`__macro_x`, `__derive_X`, `__attr_x`). `compiler::expand` compiles the module that declares it as a program of its own and

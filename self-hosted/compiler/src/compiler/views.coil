@@ -11,6 +11,7 @@ use compiler::hir::Node;
 use compiler::hir::VecFn;
 use compiler::hir::below;
 use compiler::hir::is_lent;
+use compiler::hir::is_local;
 use compiler::hir::lent_by;
 use compiler::hir::lent_to;
 use compiler::hir::vec_writes;
@@ -370,7 +371,7 @@ impl Finder {
                             }
                         },
                         Kind::Assign(place, x, _) => {
-                            if self.body.exprs[place].kind == Kind::Local(l) {
+                            if is_local(self.body.exprs[place].kind, l) {
                                 from.push(x);
                             }
                         },
@@ -633,7 +634,7 @@ impl Finder {
                         end = last;
                     }
                     for j in 0..self.body.exprs.len() {
-                        if self.body.exprs[j].kind == Kind::Local(to) {
+                        if is_local(self.body.exprs[j].kind, to) {
                             work.push(j);
                         }
                     }

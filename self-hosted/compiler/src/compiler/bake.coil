@@ -2,7 +2,7 @@
 // object with its fields, a `Vec` with its elements and so on. That code takes the
 // place of what computed the value.
 use collections::map::HashMap;
-use compiler::constant::Known;
+use compiler::types::Known;
 use compiler::heap::FUNCTION;
 use compiler::heap::Heap;
 use compiler::heap::is_object as names_object;
@@ -21,7 +21,6 @@ use compiler::types::is_flat;
 use compiler::types::is_pair;
 use compiler::types::is_tuple;
 use compiler::types::niche;
-use compiler::types::numbers;
 use compiler::types::tails;
 use text::Searchable;
 
@@ -137,14 +136,6 @@ impl Baker {
     fn one(Ty t, int w, string path, Node n) -> Result<int, Left> {
         if self.body.exprs.len() > self.most {
             raise Left::Large;
-        }
-        if let Option::Some(all) = numbers(t, self.enums) {
-            for i in 0..all.len() {
-                if all[i] == w {
-                    return self.add(t, Kind::Make(i, Vec::new()), n);
-                }
-            }
-            raise Left::Other("a value of no case");
         }
         let how = niche(t, self.enums);
         if how == Niche::One {
