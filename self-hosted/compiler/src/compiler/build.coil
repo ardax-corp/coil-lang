@@ -572,7 +572,7 @@ impl Builder {
     /// `if !test { panic "contract violated: …"; }`
     fn failing(Contract c, int test, string keyword, string who) -> int {
         let not = self.add(Ty::Bool, c.start, c.end, Kind::Un(Un::Not, test));
-        let text = self.checked.sources[self.module].slice(c.expr.start, c.expr.end).unwrap_or("");
+        let text = self.checked.text(self.module, c.expr.start, c.expr.end);
         let note = match c.message {
             Option::Some(m) => " (\"" + m + "\")",
             Option::None => "",
@@ -1143,7 +1143,7 @@ impl Builder {
             self.expr(args[1].value)
         } else {
             let a = args[0].value;
-            let text = self.checked.sources[self.module].slice(a.start, a.end).unwrap_or("");
+            let text = self.checked.text(self.module, a.start, a.end);
             self.add(
                 Ty::String,
                 e.start,

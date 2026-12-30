@@ -1,0 +1,113 @@
+// A compiled program.
+use compiler::hir::Body;
+use compiler::print::body_text;
+use mir::func::Func;
+use mir::text::func_text;
+use syntax::diagnostic::{Diagnostic, render};
+use text::{Joined, Searchable};
+
+class Compiled {
+    /// With its module's path: `a::b::f`.
+    pub name: string,
+    /// Its module's place in the program; 0 for the program's file.
+    pub module: int,
+    /// The types a generic function is made for: `int, Vec<string>`.
+    pub types: string,
+    /// Its typed tree as it is written, but for one made for types.
+    pub tree: Option<Body>,
+    /// The function, or why the compiler does not take it yet.
+    pub code: Result<Made, string>,
+}
+
+class Made {
+    /// Without type parameters.
+    pub hir: Body,
+    pub mir: Func,
+}
+
+/// The mistakes in a module.
+class Found {
+    /// `a::b`, and `""` for the program's file.
+    pub module: string,
+    pub source: string,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+class Program {
+    pub functions: Vec<Compiled>,
+    /// The string literals. `Op::String` names one by its place here.
+    pub strings: Vec<string>,
+    /// What the words of each class's object are (`compiler::lower::word_kinds`).
+    /// `AllocKind::Object` names one by its place here.
+    pub classes: Vec<Vec<int>>,
+    /// What the runtime has to know of each class (`compiler::cycles`).
+    pub flags: Vec<int>,
+    /// The kinds of the declarations of the program's file that were left out.
+    pub skipped: Vec<string>,
+    /// By module, the program's file first.
+    pub found: Vec<Found>,
+    /// What is made before `main` runs, in this order.
+    pub made: Vec<Static>,
+}
+
+/// A `const` or `static let` whose value a function of the program makes.
+class Static {
+    /// The function.
+    pub made_by: int,
+    /// Its first word. `Op::LoadStatic` names one by its number.
+    pub slot: int,
+    pub words: int,
+    pub constant: bool,
+}
+
+impl Program {
+    /// Each function's typed tree and MIR, or why it has none, but for those of
+    /// other modules.
+    pub fn report() -> string {
+        let out: Vec<string> = [];
+        for f in self.functions {
+            if f.module > 0 {
+                continue;
+            }
+            if let Option::Some(tree) = f.tree {
+                out.push(body_text(tree));
+            }
+            if f.types != "" {
+                out.push("// for " + f.types + "\n");
+            }
+            match f.code {
+                Result::Ok(c) => out.push(func_text(c.mir) + "\n"),
+                Result::Err(why) => {
+                    if f.tree.is_none() {
+                        out.push("// " + f.name + ": not yet: " + why + "\n");
+                    }
+                    ();
+                },
+            }
+        }
+        for what in self.skipped {
+            out.push("// not yet: " + what + "\n");
+        }
+        return out.join("");
+    }
+
+    /// The mistakes in the program's file `file`, then those in its modules.
+    pub fn errors(string file) -> string {
+        let out: Vec<string> = [];
+        for f in self.found {
+            out.push(
+                render(
+                    f.diagnostics,
+                    f.source,
+                    if f.module == "" {
+                        file
+                    } else {
+                        f.module.replace_all("::", "/") + ".coil"
+                    },
+                    0,
+                ),
+            );
+        }
+        return out.join("");
+    }
+}

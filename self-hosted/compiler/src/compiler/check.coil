@@ -16,7 +16,7 @@ use compiler::constant::Known;
 use compiler::constant::value;
 use compiler::load::Import;
 use compiler::load::Module;
-use compiler::load::Program;
+use compiler::load::Modules;
 use compiler::load::written;
 use compiler::load::written_below;
 use syntax::walk::Node;
@@ -65,7 +65,11 @@ use compiler::attribute::misuses;
 use compiler::attribute::is_stated;
 use compiler::attribute::only_hints;
 use compiler::builtin::PRELUDE_TRAITS;
+use compiler::builtin::is_attribute;
 use compiler::builtin::is_missing;
+use compiler::stage::Part;
+use compiler::stage::part_of;
+use compiler::stage::text_between;
 use compiler::builtin::native;
 use compiler::format::Piece;
 use compiler::format::pieces;
@@ -320,6 +324,8 @@ class Checked {
     pub constants: Vec<Constant>,
     /// The text of each module, and where that ends which it has in its file.
     pub sources: Vec<string>,
+    /// By module, what macros wrote in it.
+    pub parts: Vec<Vec<Part>>,
     pub ends: Vec<int>,
     /// The kinds of the declarations it did not look into.
     pub skipped: Vec<string>,
@@ -373,6 +379,11 @@ impl Checked {
         return -1;
     }
 
+    /// The text of `module` between two places, as the program says it.
+    pub fn text(int module, int start, int end) -> string {
+        return text_between(self.sources[module], self.parts[module], start, end);
+    }
+
     /// Whether only calls need function `at`: `derive` or the compiler wrote it.
     pub fn is_spare(int at) -> bool {
         let f = self.functions[at];
@@ -398,17 +409,13 @@ impl Checked {
     }
 }
 
-fn check(Program program) -> Checked {
+fn check(Modules program) -> Checked {
     let next_id = program.next_id;
     let ends: Vec<int> = [];
+    let parts: Vec<Vec<Part>> = [];
     for m in program.modules {
-        ends.push(
-            if m.native {
-                0
-            } else {
-                m.source.len()
-            },
-        );
+        ends.push(m.end);
+        parts.push(m.stage.parts);
     }
     let c = new Checker(
         Vec::new(),
@@ -451,6 +458,7 @@ fn check(Program program) -> Checked {
         HashMap::new(),
         Option::None,
         ends,
+        parts,
         false,
         Vec::new(),
         Vec::new(),
@@ -611,6 +619,7 @@ fn check(Program program) -> Checked {
         c.classes,
         c.constants,
         sources,
+        parts,
         ends,
         c.skipped,
         found,
@@ -694,38 +703,6 @@ static let MOVED: Vec<string> = [
 
 /// Names every module has that are no functions of the file.
 /// The attributes and the traits `derive` knows that add no names.
-static let ATTRIBUTES: Vec<string> = [
-    "allocator",
-    "allow",
-    "cold",
-    "derive",
-    "doc",
-    "extern",
-    "ffi",
-    "fresh",
-    "hot",
-    "inline",
-    "lang",
-    "memory",
-    "memory_strategy",
-    "no_alloc",
-    "noescape",
-    "realtime",
-    "repr",
-    "shared",
-    "test",
-    "view",
-    "Arbitrary",
-    "Clone",
-    "Default",
-    "Eq",
-    "Hash",
-    "Ord",
-    "Send",
-    "Sensitive",
-    "Show",
-];
-
 /// Each `old(x)` in `e`, with its `x`.
 fn old_values(Expr e) -> Vec<(Expr, Expr)> {
     let out: Vec<(Expr, Expr)> = [];
@@ -812,25 +789,16 @@ fn declares(Names there, string name) -> bool {
 /// Whether the attribute may be a macro of the program, which can declare
 /// anything.
 fn generates(Attribute a) -> bool {
-    if !is_builtin(a.name.text) {
+    if !is_attribute(a.name.text) {
         return true;
     }
     if a.name.text == "derive" {
         for x in a.args {
             if let AttrValue::Name(n) = x.value {
-                if !is_builtin(n) {
+                if !is_attribute(n) {
                     return true;
                 }
             }
-        }
-    }
-    return false;
-}
-
-fn is_builtin(string name) -> bool {
-    for x in ATTRIBUTES {
-        if x == name {
-            return true;
         }
     }
     return false;
@@ -1153,6 +1121,8 @@ class Checker {
     pub changed: Option<HashMap<string, bool>>,
     /// Where the text of each module's file ends and what derive wrote begins.
     pub ends: Vec<int>,
+    /// What macros wrote in each module.
+    pub written: Vec<Vec<Part>>,
     /// Whether an instance was left out, so a type may have a trait after all.
     pub lost: bool,
     /// Each instance, with the start and end of its `impl` and the module.
@@ -1510,12 +1480,19 @@ impl Checker {
                 self.names.constants.insert(name, i);
                 return;
             }
+            if modules[from].path == "tests" && item == "assert" {
+                self.names.macros.insert(name, item);
+                return;
+            }
             if there.others.contains(item) {
-                if modules[from].path == "tests" && item == "assert" {
-                    self.names.macros.insert(name, item);
-                }
                 self.other(name);
                 return;
+            }
+            for m in modules[from].macros {
+                if m.name == item {
+                    // Only `name!(…)`, `#[name]` and `derive` know it.
+                    return;
+                }
             }
             // It may pass on what it imports.
             let next = -1;
@@ -1998,6 +1975,12 @@ impl Checker {
         }
     }
 
+    /// Whether a macro wrote what is at `at`.
+    fn is_written(int at) -> bool {
+        let p = part_of(self.written[self.module], at);
+        return p >= 0 && self.written[self.module][p].by != "";
+    }
+
     /// Whether something other than an attribute may declare any name.
     fn may_have_any() -> bool {
         return self.names.others.get("*").unwrap_or(false);
@@ -2008,7 +1991,7 @@ impl Checker {
     fn may_derive(Item item) {
         for a in item.attrs {
             let name = a.name.text;
-            if !is_builtin(name) && !self.names.others.contains(name) && !self.may_have_any() {
+            if !is_attribute(name) && !self.names.others.contains(name) && !self.may_have_any() {
                 self.report(
                     "E0119",
                     "Unknown attribute `" + name + "`",
@@ -2324,7 +2307,7 @@ impl Checker {
             return;
         }
         if let Option::Some(path) = x.of {
-            if path.segments.len() > 1 {
+            if path.segments.len() > 1 && !self.is_written(item.start) {
                 self.report(
                     "E0119",
                     "module-qualified trait `" + path.text() +

@@ -1,7 +1,7 @@
 // What compiled functions compute, by walking their MIR.
 use text::Searchable;
 use string::from_bytes;
-use compiler::compile::Program;
+use compiler::program::Program;
 use compiler::compile::compile;
 use compiler::compile::compile_with;
 use compiler::lower::RUNTIME;
@@ -318,7 +318,9 @@ fn module(string path) -> Option<string> {
         return Option::Some("use shapes::SIDES; const UNIT: int = SIDES * 2;");
     }
     if path == "tests" {
-        return Option::Some("macro assert(Expr c) -> Code { return quote stmts {}; }");
+        return Option::Some(
+            "use macro::{Code, Expr}; macro assert(Expr c) -> Code { return quote stmts {}; }",
+        );
     }
     return Option::None;
 }

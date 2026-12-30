@@ -1,0 +1,664 @@
+// The functions of the runtime as `compiler::run` has them: those that need nothing
+// from outside the program.
+use compiler::heap::{ARRAY, CASE, FIRST_WORD, Heap};
+use prelude::num::{sqrt, wrapping_add, wrapping_mul, wrapping_neg, wrapping_sub};
+use string::{StringError, from_bytes, slice_bytes, to_bytes};
+
+/// Those of `compiler::lower::RUNTIME` come first, in its order.
+static let SERVICES: Vec<string> = [
+    "show int",
+    "show float",
+    "show bool",
+    "show byte",
+    "show float32",
+    "push_text",
+    "push_int",
+    "push_uint",
+    "push_radix",
+    "finish",
+    "string_byte_at",
+    "string_concat",
+    "string_compare",
+    "string_slice_bytes",
+    "from_bytes",
+    "to_bytes",
+    "hash_string",
+    "hash_combine",
+    "num_wrapping_add",
+    "num_wrapping_sub",
+    "num_wrapping_mul",
+    "num_wrapping_neg",
+    "num_mul_fits",
+    "num_sqrt",
+    "contract_fail",
+    "vec_reserve",
+    "vec_capacity",
+    "vec_clear",
+    "vec_insert",
+    "vec_rotate_in",
+    "vec_drain",
+    "map_table",
+    "map_find",
+    "map_upsert",
+    "map_put",
+    "map_probe",
+    "map_add",
+    "map_live",
+    "map_len",
+    "map_remove",
+    "map_compact",
+    "map_clear",
+];
+
+const S_SHOW_INT: int = 0;
+
+const S_SHOW_FLOAT: int = 1;
+
+const S_SHOW_BOOL: int = 2;
+
+const S_SHOW_BYTE: int = 3;
+
+const S_SHOW_FLOAT32: int = 4;
+
+const S_PUSH_TEXT: int = 5;
+
+const S_PUSH_INT: int = 6;
+
+const S_PUSH_UINT: int = 7;
+
+const S_PUSH_RADIX: int = 8;
+
+const S_FINISH: int = 9;
+
+const S_BYTE_AT: int = 10;
+
+const S_CONCAT: int = 11;
+
+const S_COMPARE: int = 12;
+
+const S_SLICE: int = 13;
+
+const S_FROM_BYTES: int = 14;
+
+const S_TO_BYTES: int = 15;
+
+const S_HASH_STRING: int = 16;
+
+const S_HASH_COMBINE: int = 17;
+
+const S_ADD: int = 18;
+
+const S_SUB: int = 19;
+
+const S_MUL: int = 20;
+
+const S_NEG: int = 21;
+
+const S_MUL_FITS: int = 22;
+
+const S_SQRT: int = 23;
+
+const S_CONTRACT_FAIL: int = 24;
+
+const S_RESERVE: int = 25;
+
+const S_CAPACITY: int = 26;
+
+const S_CLEAR: int = 27;
+
+const S_INSERT: int = 28;
+
+const S_ROTATE_IN: int = 29;
+
+const S_DRAIN: int = 30;
+
+const S_MAP_TABLE: int = 31;
+
+const S_MAP_FIND: int = 32;
+
+const S_MAP_UPSERT: int = 33;
+
+const S_MAP_PUT: int = 34;
+
+const S_MAP_PROBE: int = 35;
+
+const S_MAP_ADD: int = 36;
+
+const S_MAP_LIVE: int = 37;
+
+const S_MAP_LEN: int = 38;
+
+const S_MAP_REMOVE: int = 39;
+
+const S_MAP_COMPACT: int = 40;
+
+/// What a function of the runtime gives.
+shared class Answer {
+    pub word: int,
+    /// The case of an `Option` or a `Result`, whose payload is `word`; -1 for
+    /// anything else.
+    pub tag: int,
+    /// The panic it ends in, `""` for none.
+    pub panic_: string,
+}
+
+/// Does service `which` on `args`.
+fn serve(int which, Vec<int> args, Heap heap, Answer out) {
+    out.tag = -1;
+    out.word = if which < S_BYTE_AT {
+        write(which, args, heap)
+    } else if which < S_RESERVE {
+        plain(which, args, heap, out)
+    } else if which < S_MAP_TABLE {
+        in_vec(which, args, heap, out)
+    } else {
+        in_map(which, args, heap)
+    };
+}
+
+/// A string that is the caller's already.
+fn owned(Heap heap, string s) -> int {
+    let v = heap.text(s);
+    heap.inc(v);
+    return v;
+}
+
+fn write(int which, Vec<int> args, Heap heap) -> int {
+    let a = args[0];
+    if which == S_SHOW_INT || which == S_SHOW_BYTE {
+        return owned(heap, a.show());
+    }
+    if which == S_SHOW_BOOL {
+        return owned(heap, (a == 1).show());
+    }
+    if which == S_SHOW_FLOAT {
+        return owned(heap, float_of(a).show());
+    }
+    if which == S_SHOW_FLOAT32 {
+        return owned(heap, (float_of(a) as float32).show());
+    }
+    if which == S_PUSH_TEXT {
+        append(heap, a, heap.at(args[1]).text);
+        return 0;
+    }
+    if which == S_PUSH_INT {
+        append(heap, a, args[1].show());
+        return 0;
+    }
+    if which == S_PUSH_UINT {
+        let v = args[1];
+        if v < 0 {
+            // Half of it, shifted as a number without a sign, over 5.
+            let q = (v >> 1 & 0x7fffffffffffffff) / 5;
+            append(heap, a, q.show());
+            v = wrapping_sub(v, wrapping_mul(q, 10));
+        }
+        append(heap, a, v.show());
+        return 0;
+    }
+    if which == S_PUSH_RADIX {
+        append(heap, a, radix(args[1], args[2], args[3]));
+        return 0;
+    }
+    return owned(heap, bytes_text(heap, args[2]).unwrap_or(""));
+}
+
+fn append(Heap heap, int into, string s) {
+    let o = heap.at(into);
+    for i in 0..s.len() {
+        o.words.push(s[i] as int);
+    }
+}
+
+/// `v` in digits of `bits` bits, at least `width` of them.
+fn radix(int v, int bits, int width) -> string {
+    let out: Vec<byte> = [];
+    let shift = 64 - bits;
+    while shift >= 0 {
+        let d = v >> shift & (1 << bits) - 1;
+        if d != 0 || out.len() > 0 || shift < width * bits {
+            out.push("0123456789abcdef"[d]);
+        }
+        shift -= bits;
+    }
+    return from_bytes(out).unwrap_or("");
+}
+
+fn bytes_text(Heap heap, int bytes) -> Option<string> {
+    let out: Vec<byte> = [];
+    for w in heap.at(bytes).words {
+        out.push(w as byte);
+    }
+    return from_bytes(out).ok();
+}
+
+fn plain(int which, Vec<int> args, Heap heap, Answer out) -> int {
+    let a = args[0];
+    if which == S_BYTE_AT {
+        let s = heap.at(a);
+        let i = args[1];
+        return if i < 0 || i >= s.text.len() {
+            -1
+        } else {
+            s.text[i] as int
+        };
+    }
+    if which == S_CONCAT {
+        return heap.text(heap.at(a).text + heap.at(args[1]).text);
+    }
+    if which == S_COMPARE {
+        let x = heap.at(a).text;
+        let y = heap.at(args[1]).text;
+        return if x == y {
+            0
+        } else if x < y {
+            -1
+        } else {
+            1
+        };
+    }
+    if which == S_SLICE {
+        return answer(slice_bytes(heap.at(a).text, args[1], args[2]), heap, out);
+    }
+    if which == S_FROM_BYTES {
+        return match bytes_text(heap, a) {
+            Option::Some(s) => answer(Result::Ok(s), heap, out),
+            Option::None => answer(Result::Err(StringError::InvalidUtf8), heap, out),
+        };
+    }
+    if which == S_TO_BYTES {
+        let words: Vec<int> = [];
+        for b in to_bytes(heap.at(a).text) {
+            words.push(b as int);
+        }
+        return heap.taking(ARRAY, 0, 1, words);
+    }
+    if which == S_HASH_STRING {
+        let h = 7;
+        let s = heap.at(a).text;
+        for i in 0..s.len() {
+            h = wrapping_add(wrapping_mul(h, 1000003), s[i] as int);
+        }
+        return tame(h);
+    }
+    if which == S_HASH_COMBINE {
+        return tame(wrapping_add(wrapping_mul(a, 1000003), args[1]));
+    }
+    if which == S_ADD {
+        return wrapping_add(a, args[1]);
+    }
+    if which == S_SUB {
+        return wrapping_sub(a, args[1]);
+    }
+    if which == S_MUL {
+        return wrapping_mul(a, args[1]);
+    }
+    if which == S_NEG {
+        return wrapping_neg(a);
+    }
+    if which == S_MUL_FITS {
+        return product(a, args[1]).is_some() as int;
+    }
+    if which == S_SQRT {
+        return bits_of(sqrt(float_of(a)));
+    }
+    out.panic_ = heap.at(a).text;
+    return 0;
+}
+
+/// A hash that is no object's word.
+fn tame(int h) -> int {
+    return h & 0x3fffffffffffffff;
+}
+
+/// `a * b`, unless it is no `int`.
+fn product(int a, int b) -> Option<int> {
+    let p = wrapping_mul(a, b);
+    if a == 0 || b == 0 {
+        return Option::Some(0);
+    }
+    if a == -1 || b == -1 {
+        return if p == -9223372036854775807 - 1 {
+            Option::None
+        } else {
+            Option::Some(p)
+        };
+    }
+    return if p / b == a && p % b == 0 {
+        Option::Some(p)
+    } else {
+        Option::None
+    };
+}
+
+fn answer(Result<string, StringError> r, Heap heap, Answer out) -> int {
+    return match r {
+        Result::Ok(s) => {
+            out.tag = 0;
+            heap.text(s)
+        },
+        Result::Err(e) => {
+            out.tag = 1;
+            heap.unit(
+                match e {
+                    StringError::InvalidUtf8 => 0,
+                    StringError::NotCharBoundary => 1,
+                },
+            )
+        },
+    };
+}
+
+fn in_vec(int which, Vec<int> args, Heap heap, Answer out) -> int {
+    let o = heap.at(args[0]);
+    if which == S_CAPACITY {
+        return o.words.len() / o.width;
+    }
+    if which == S_CLEAR {
+        let old = o.words;
+        o.words = Vec::new();
+        for w in old {
+            heap.dec(w);
+        }
+        return 0;
+    }
+    if which == S_INSERT {
+        let i = args[1];
+        if i < 0 || i > o.words.len() {
+            out.panic_ = "index out of bounds";
+            return 0;
+        }
+        heap.inc(args[2]);
+        o.words.insert(i, args[2]);
+        return 0;
+    }
+    if which == S_ROTATE_IN {
+        // The last element goes to the place `i`.
+        let from = o.words.len() - o.width;
+        let last: Vec<int> = [];
+        for k in 0..o.width {
+            last.push(o.words[from + k]);
+        }
+        let to = args[1] * o.width;
+        while from > to {
+            from -= 1;
+            o.words[from + o.width] = o.words[from];
+        }
+        for k in 0..o.width {
+            o.words[to + k] = last[k];
+        }
+        return 0;
+    }
+    if which == S_DRAIN {
+        let from = args[1] * o.width;
+        let to = args[2] * o.width;
+        let gone: Vec<int> = [];
+        let i = from;
+        while i < to {
+            gone.push(o.words[i]);
+            i += 1;
+        }
+        while i < o.words.len() {
+            o.words[i - to + from] = o.words[i];
+            i += 1;
+        }
+        for _ in from..to {
+            o.words.pop();
+        }
+        for w in gone {
+            heap.dec(w);
+        }
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------- the table of a map
+
+// Its words are what the runtime's `map_*` make: the cells less one, the cells in
+// use, the live entries, a seed, then a word for each cell (`tag << 32 | slot + 1`,
+// 0 for a free one, `TOMB` for a removed one) and one for each slot (its cell, -1
+// for a removed one).
+
+const HEAD: int = 4;
+
+const TOMB: int = 0xffffffff;
+
+fn tag_of(int h) -> int {
+    let m = wrapping_mul(h ^ h >> 32, -7046029254386353131);
+    return m >> 33 & 0x3fffffff;
+}
+
+fn in_map(int which, Vec<int> args, Heap heap) -> int {
+    if which == S_MAP_TABLE {
+        return heap.taking(ARRAY, 0, 1, fresh(cells_for(args[0], 8)));
+    }
+    if which == S_MAP_PUT {
+        return put(args, heap);
+    }
+    let t = args[0];
+    if which == S_MAP_FIND {
+        return find(heap, t, args[1], args[2], args[3], args[4]);
+    }
+    if which == S_MAP_UPSERT {
+        let s = find(heap, t, args[1], args[2], args[3], args[4]);
+        return if s >= 0 {
+            s
+        } else {
+            -1 - add(heap, t, args[2])
+        };
+    }
+    if which == S_MAP_PROBE {
+        return probe(heap, t, args[1], args[2]);
+    }
+    if which == S_MAP_ADD {
+        return add(heap, t, args[1]);
+    }
+    let o = heap.at(t);
+    let cells = o.words[0] + 1;
+    if which == S_MAP_LEN {
+        return o.words[2];
+    }
+    if which == S_MAP_COMPACT {
+        o.words = rebuilt(o.words, cells, true);
+        return o.words[2];
+    }
+    if which == S_MAP_LIVE || which == S_MAP_REMOVE {
+        let at = HEAD + cells + args[1];
+        if args[1] < 0 || at >= o.words.len() {
+            return 0;
+        }
+        if o.words[at] < 0 {
+            return 0;
+        }
+        if which == S_MAP_REMOVE {
+            o.words[HEAD + o.words[at]] = TOMB;
+            o.words[at] = -1;
+            o.words[2] -= 1;
+        }
+        return 1;
+    }
+    o.words = fresh(cells);
+    return 0;
+}
+
+/// How many cells `n` entries take, `at_least` this many.
+fn cells_for(int n, int at_least) -> int {
+    let cells = at_least;
+    while cells < (n + 1) * 2 {
+        cells *= 2;
+    }
+    return cells;
+}
+
+fn fresh(int cells) -> Vec<int> {
+    let out: Vec<int> = [cells - 1, 0, 0, 0];
+    for _ in 0..cells {
+        out.push(0);
+    }
+    return out;
+}
+
+/// The next live slot of a key with the hash `h` after the slot `after`, or -1.
+fn probe(Heap heap, int t, int h, int after) -> int {
+    let o = heap.at(t);
+    let mask = o.words[0];
+    let tag = tag_of(h);
+    let i = tag & mask;
+    let past = after < 0;
+    while o.words[HEAD + i] != 0 {
+        let c = o.words[HEAD + i];
+        if c != TOMB {
+            let s = (c & TOMB) - 1;
+            if past {
+                if c >> 32 == tag {
+                    return s;
+                }
+            } else if s == after {
+                past = true;
+            }
+        }
+        i = i + 1 & mask;
+    }
+    return -1;
+}
+
+fn find(Heap heap, int t, int keys, int h, int k, int mode) -> int {
+    if mode == 0 {
+        return -1;
+    }
+    let all = heap.at(keys);
+    let s = probe(heap, t, h, -1);
+    while s >= 0 {
+        if s < all.words.len() {
+            if heap.equal(all.words[s], k) {
+                return s;
+            }
+        }
+        s = probe(heap, t, h, s);
+    }
+    return -1;
+}
+
+/// A new slot for a key that is not there.
+fn add(Heap heap, int t, int h) -> int {
+    let o = heap.at(t);
+    if (o.words[1] + 1) * 2 > o.words[0] + 1 {
+        o.words = rebuilt(o.words, cells_for(o.words[2] + 1, o.words[0] + 1), false);
+    }
+    let mask = o.words[0];
+    let tag = tag_of(h);
+    let i = tag & mask;
+    while o.words[HEAD + i] != 0 && o.words[HEAD + i] != TOMB {
+        i = i + 1 & mask;
+    }
+    let s = o.words.len() - HEAD - mask - 1;
+    if o.words[HEAD + i] == 0 {
+        o.words[1] += 1;
+    }
+    o.words[HEAD + i] = tag << 32 | s + 1;
+    o.words[2] += 1;
+    o.words.push(i);
+    return s;
+}
+
+/// The table with `cells` cells. With `renumber` the removed slots go.
+fn rebuilt(Vec<int> old, int cells, bool renumber) -> Vec<int> {
+    let out = fresh(cells);
+    let mask = cells - 1;
+    let tail = HEAD + old[0] + 1;
+    while tail < old.len() {
+        let c = old[tail];
+        if c >= 0 {
+            let tag = old[HEAD + c] >> 32;
+            let i = tag & mask;
+            while out[HEAD + i] != 0 {
+                i = i + 1 & mask;
+            }
+            out[HEAD + i] = tag << 32 | out.len() - HEAD - cells + 1;
+            out.push(i);
+            out[1] += 1;
+            out[2] += 1;
+        } else if !renumber {
+            out.push(-1);
+        }
+        tail += 1;
+    }
+    return out;
+}
+
+/// Puts a key and its value into the map object `m`, whose first fields are the
+/// table, the keys and the values.
+fn put(Vec<int> args, Heap heap) -> int {
+    let m = args[0];
+    let k = args[2];
+    let v = args[3];
+    let fields = heap.at(m);
+    let s = find(heap, fields.words[0], fields.words[1], args[1], k, args[4]);
+    if s >= 0 {
+        if args[6] != 0 {
+            let values = heap.at(heap.own_part(m, 2));
+            let old = values.words[s];
+            heap.inc(v);
+            values.words[s] = v;
+            heap.dec(old);
+        }
+        return s;
+    }
+    let new_ = add(heap, heap.own_part(m, 0), args[1]);
+    heap.inc(k);
+    heap.inc(v);
+    heap.at(heap.own_part(m, 1)).words.push(k);
+    heap.at(heap.own_part(m, 2)).words.push(v);
+    return -1 - new_;
+}
+
+// ----------------------------------------------------------------------- floats
+
+/// The bits of `x`.
+fn bits_of(float x) -> int {
+    return x.hash();
+}
+
+/// The float that has these bits.
+fn float_of(int bits) -> float {
+    let e = bits >> 52 & 0x7ff;
+    let m = bits & 0xfffffffffffff;
+    let v = if e == 0x7ff {
+        if m == 0 {
+            1.0 / 0.0
+        } else {
+            0.0 / 0.0
+        }
+    } else if e == 0 {
+        m as float * two_to(-1074)
+    } else {
+        (m | 0x10000000000000) as float * two_to(e - 1075)
+    };
+    return if bits < 0 {
+        -v
+    } else {
+        v
+    };
+}
+
+fn two_to(int e) -> float {
+    let base = if e < 0 {
+        0.5
+    } else {
+        2.0
+    };
+    let n = if e < 0 {
+        -e
+    } else {
+        e
+    };
+    let out = 1.0;
+    while n > 0 {
+        if n & 1 == 1 {
+            out *= base;
+        }
+        base *= base;
+        n >>= 1;
+    }
+    return out;
+}

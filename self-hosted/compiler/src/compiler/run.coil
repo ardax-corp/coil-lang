@@ -1,0 +1,758 @@
+// Runs functions of a compiled program inside the compiler: macros, and what a
+// program computes when it is compiled. A function that needs something from
+// outside (a file, the clock, a thread) ends with an error that names it.
+use compiler::code::CONST;
+use compiler::code::MOVE;
+use compiler::code::JUMP;
+use compiler::code::BRANCH;
+use compiler::code::COMPARE;
+use compiler::code::CALL;
+use compiler::code::RETURN;
+use compiler::code::LOAD;
+use compiler::code::INDEX;
+use compiler::code::STORE_INDEX;
+use compiler::code::LEN;
+use compiler::code::PUSH;
+use compiler::code::INC;
+use compiler::code::STORE;
+use compiler::code::TEST;
+use compiler::code::ALLOC;
+use compiler::code::SELECT;
+use compiler::code::NOT;
+use compiler::code::NEG;
+use compiler::code::SHARE;
+use compiler::code::ALONE;
+use compiler::code::OWN_FIELD;
+use compiler::code::OWN_INDEX;
+use compiler::code::PIN;
+use compiler::code::LANE_LOAD;
+use compiler::code::LANE_STORE;
+use compiler::code::LANE_PUSH;
+use compiler::code::CALL_VALUE;
+use compiler::code::SERVICE;
+use compiler::code::LOAD_STATIC;
+use compiler::code::STORE_STATIC;
+use compiler::code::PANIC;
+use compiler::code::FLOAT_ARITH;
+use compiler::code::FLOAT_COMPARE;
+use compiler::code::FLOAT_NEG;
+use compiler::code::TO_FLOAT;
+use compiler::code::TO_INT;
+use compiler::code::TO_FLOAT32;
+use compiler::code::PEEK;
+use compiler::code::NUMBER;
+use compiler::code::COUNTED;
+use compiler::code::Code;
+use compiler::code::new_code;
+use compiler::program::Program;
+use compiler::heap::ARRAY;
+use compiler::heap::CASE;
+use compiler::heap::FUNCTION;
+use compiler::heap::Heap;
+use compiler::heap::Object;
+use compiler::heap::INSTANCE;
+use compiler::heap::new_heap;
+use compiler::natives::Answer;
+use compiler::natives::bits_of;
+use compiler::natives::float_of;
+use compiler::natives::product;
+use compiler::natives::serve;
+use prelude::num::{wrapping_add, wrapping_sub};
+
+shared class Machine {
+    pub program: Program,
+    pub heap: Heap,
+    code: Code,
+    /// The words of the statics, and which of `program.made` have theirs.
+    pub globals: Vec<int>,
+    made: Vec<bool>,
+    /// How many more jumps back and calls it may do.
+    pub steps: int,
+    /// How many it may do for one call of `call`.
+    pub limit: int,
+}
+
+/// More calls in each other than a program needs.
+const DEEP: int = 100000;
+
+fn machine(Program program, int steps) -> Machine {
+    let statics: Vec<int> = [];
+    let made: Vec<bool> = [];
+    for s in program.made {
+        made.push(false);
+        while statics.len() < s.slot + s.words {
+            statics.push(0);
+        }
+    }
+    return new Machine(program, new_heap(), new_code(), statics, made, steps, steps);
+}
+
+impl Machine {
+    /// The words that function `f` gives for `args`, or why it gives none.
+    pub fn call(int f, Vec<int> args) -> Result<Vec<int>, string> {
+        self.prepare(f)?;
+        return self.run(f, args);
+    }
+
+    /// Decodes `f` and makes the statics it reads.
+    fn prepare(int f) -> Result<(), string> {
+        let from = self.code.slots.len();
+        if let Option::Some(why) = self.code.reach(f, self.program, self.heap) {
+            return Result::Err(why);
+        }
+        while from < self.code.slots.len() {
+            let slot = self.code.slots[from];
+            from += 1;
+            let i = 0;
+            for s in self.program.made {
+                if slot >= s.slot && slot < s.slot + s.words && !self.made[i] {
+                    self.made[i] = true;
+                    let words = self.call(s.made_by, Vec::new())?;
+                    for k in 0..s.words {
+                        self.globals[s.slot + k] = words[k];
+                    }
+                }
+                i += 1;
+            }
+        }
+        return Result::Ok(());
+    }
+
+    fn too_long() -> string {
+        return "it ran too long: " + self.limit.show() +
+               " steps (loop iterations + calls) is the limit; is there an infinite loop?";
+    }
+
+    /// Lets go of the statics.
+    pub fn close() {
+        for w in self.globals {
+            self.heap.dec(w);
+        }
+        self.globals = Vec::new();
+    }
+
+    /// The function value `o` on fewer words than it takes, which makes another one,
+    /// or on more, which its result takes.
+    fn apply(Object o, Vec<int> args, int takes) -> Result<int, string> {
+        let all: Vec<int> = [];
+        for w in o.words {
+            all.push(w);
+        }
+        let rest: Vec<int> = [];
+        for w in args {
+            if all.len() < takes {
+                all.push(w);
+            } else {
+                rest.push(w);
+            }
+        }
+        if all.len() < takes {
+            let more = self.heap.object(FUNCTION, o.tag, 0, all);
+            // The caller's, as a call's result is.
+            self.heap.inc(more);
+            return Result::Ok(more);
+        }
+        let out = self.run(o.tag, all)?[0];
+        if rest.len() == 0 {
+            return Result::Ok(out);
+        }
+        let next = self.heap.at(out);
+        let last = self.apply(next, rest, self.code.params[next.tag].len())?;
+        self.heap.dec(out);
+        return Result::Ok(last);
+    }
+
+    fn run(int f, Vec<int> args) -> Result<Vec<int>, string> {
+        let heap = self.heap;
+        let code = self.code.words;
+        let size = self.code.size;
+        let start = self.code.start;
+        let params = self.code.params;
+        let answer = new Answer(0, -1, "");
+        // The registers of all calls, those of the running one from `b` on.
+        let r: Vec<int> = [];
+        let b = 0;
+        let top = size[f];
+        while r.len() < top {
+            r.push(0);
+        }
+        let i = 0;
+        for p in params[f] {
+            r[p] = args[i];
+            i += 1;
+        }
+        // For each call where it goes on, its registers and where its results go.
+        let back: Vec<int> = [];
+        let pc = start[f];
+        let steps = self.steps;
+        while true {
+            let op = code[pc];
+            if op < CALL {
+                if op == CONST {
+                    r[b + code[pc + 1]] = code[pc + 2];
+                    pc += 3;
+                } else if op == MOVE {
+                    r[b + code[pc + 1]] = r[b + code[pc + 2]];
+                    pc += 3;
+                } else if op == JUMP {
+                    let to = code[pc + 1];
+                    if to <= pc {
+                        steps -= 1;
+                        if steps < 0 {
+                            return Result::Err(self.too_long());
+                        }
+                    }
+                    pc = to;
+                } else if op == BRANCH {
+                    pc = if r[b + code[pc + 1]] == 1 {
+                        code[pc + 2]
+                    } else {
+                        code[pc + 3]
+                    };
+                } else if op == COMPARE {
+                    r[b + code[pc + 2]] = compare(
+                        code[pc + 1],
+                        r[b + code[pc + 3]],
+                        r[b + code[pc + 4]],
+                    ) as int;
+                    pc += 5;
+                } else {
+                    let x = r[b + code[pc + 3]];
+                    let y = r[b + code[pc + 4]];
+                    let how = code[pc + 1];
+                    let v = 0;
+                    if how == 0 {
+                        v = wrapping_add(x, y);
+                        if ((x ^ v) & (y ^ v)) < 0 {
+                            return Result::Err("integer overflow");
+                        }
+                    } else if how == 1 {
+                        v = wrapping_sub(x, y);
+                        if ((x ^ y) & (x ^ v)) < 0 {
+                            return Result::Err("integer overflow");
+                        }
+                    } else if how == 5 {
+                        v = x & y;
+                    } else {
+                        v = arith(how, x, y)?;
+                    }
+                    r[b + code[pc + 2]] = v;
+                    pc += 5;
+                }
+            } else if op < STORE {
+                if op == CALL {
+                    let g = code[pc + 1];
+                    let results = pc + 2;
+                    let at = results + code[results] + 1;
+                    let n = code[at];
+                    let need = top + size[g];
+                    while r.len() < need {
+                        r.push(0);
+                    }
+                    let k = 0;
+                    let to = params[g];
+                    while k < n {
+                        r[top + to[k]] = r[b + code[at + 1 + k]];
+                        k += 1;
+                    }
+                    steps -= 1;
+                    if steps < 0 {
+                        return Result::Err(self.too_long());
+                    }
+                    let next = at + 1 + n;
+                    if code[next] == RETURN {
+                        if gives(code, results, next + 1) {
+                            // It can have the registers of this call.
+                            for p in to {
+                                r[b + p] = r[top + p];
+                            }
+                            top = b + size[g];
+                            pc = start[g];
+                            continue;
+                        }
+                    }
+                    if back.len() > DEEP * 3 {
+                        return Result::Err("stack overflow");
+                    }
+                    back.push(next);
+                    back.push(b);
+                    back.push(results);
+                    b = top;
+                    top = need;
+                    pc = start[g];
+                } else if op == RETURN {
+                    let n = code[pc + 1];
+                    let depth = back.len();
+                    if depth == 0 {
+                        let out: Vec<int> = [];
+                        for k in 0..n {
+                            out.push(r[b + code[pc + 2 + k]]);
+                        }
+                        self.steps = steps;
+                        if heap.broken {
+                            return Result::Err("an object let go twice");
+                        }
+                        return Result::Ok(out);
+                    }
+                    let to = back[depth - 1];
+                    let was = back[depth - 2];
+                    let next = back[depth - 3];
+                    back.pop();
+                    back.pop();
+                    back.pop();
+                    let m = code[to];
+                    let k = 0;
+                    while k < m && k < n {
+                        r[was + code[to + 1 + k]] = r[b + code[pc + 2 + k]];
+                        k += 1;
+                    }
+                    top = b;
+                    b = was;
+                    pc = next;
+                } else if op == LOAD {
+                    r[b + code[pc + 1]] = heap.at(r[b + code[pc + 2]]).words[code[pc + 3]];
+                    pc += 4;
+                } else if op == INDEX {
+                    let o = heap.at(r[b + code[pc + 2]]);
+                    let at = r[b + code[pc + 3]];
+                    if at < 0 || at >= o.words.len() {
+                        return Result::Err(outside(at, o.words.len()));
+                    }
+                    r[b + code[pc + 1]] = o.words[at];
+                    pc += 4;
+                } else if op == STORE_INDEX {
+                    let o = heap.at(r[b + code[pc + 2]]);
+                    let at = r[b + code[pc + 3]];
+                    if at < 0 || at >= o.words.len() {
+                        return Result::Err(outside(at, o.words.len()));
+                    }
+                    let v = r[b + code[pc + 4]];
+                    let how = code[pc + 5];
+                    if how == NUMBER {
+                        o.words[at] = v;
+                    } else {
+                        if how == COUNTED {
+                            heap.inc(v);
+                        }
+                        let old = o.words[at];
+                        o.words[at] = v;
+                        heap.dec(old);
+                    }
+                    r[b + code[pc + 1]] = v;
+                    pc += 6;
+                } else if op == LEN {
+                    r[b + code[pc + 1]] = heap.len(r[b + code[pc + 2]]);
+                    pc += 3;
+                } else if op == PUSH {
+                    let v = r[b + code[pc + 3]];
+                    if code[pc + 4] == COUNTED {
+                        heap.inc(v);
+                    }
+                    let to = r[b + code[pc + 2]];
+                    heap.at(to).words.push(v);
+                    r[b + code[pc + 1]] = to;
+                    pc += 5;
+                } else {
+                    let guard = code[pc + 2];
+                    if guard < 0 ||
+                       r[b + if guard < 0 {
+                        0
+                    } else {
+                        guard
+                    }] != 0 {
+                        if op == INC {
+                            heap.inc(r[b + code[pc + 1]]);
+                        } else {
+                            heap.dec(r[b + code[pc + 1]]);
+                        }
+                    }
+                    pc += 3;
+                }
+            } else if op < SHARE {
+                if op == STORE {
+                    let o = heap.at(r[b + code[pc + 2]]);
+                    let slot = code[pc + 3];
+                    let v = r[b + code[pc + 4]];
+                    let how = code[pc + 5];
+                    if how == NUMBER {
+                        o.words[slot] = v;
+                    } else {
+                        if how == COUNTED {
+                            heap.inc(v);
+                        }
+                        let old = o.words[slot];
+                        o.words[slot] = v;
+                        heap.dec(old);
+                    }
+                    r[b + code[pc + 1]] = v;
+                    pc += 6;
+                } else if op == TEST {
+                    pc = if heap.at(r[b + code[pc + 1]]).tag == code[pc + 2] {
+                        code[pc + 3]
+                    } else {
+                        code[pc + 4]
+                    };
+                } else if op == ALLOC {
+                    let kind = code[pc + 2];
+                    let width = code[pc + 4];
+                    let owned = code[pc + 5];
+                    let n = code[pc + 6];
+                    let words: Vec<int> = Vec::with_capacity(
+                        if kind == INSTANCE {
+                            width
+                        } else {
+                            n
+                        },
+                    );
+                    let k = 0;
+                    while k < n {
+                        let w = r[b + code[pc + 7 + k]];
+                        if k > 62 || owned >> k & 1 == 0 {
+                            heap.inc(w);
+                        }
+                        words.push(w);
+                        k += 1;
+                    }
+                    if kind == INSTANCE {
+                        while k < width {
+                            words.push(0);
+                            k += 1;
+                        }
+                    }
+                    r[b + code[pc + 1]] = heap.taking(kind, code[pc + 3], width, words);
+                    pc += 7 + n;
+                } else if op == SELECT {
+                    r[b + code[pc + 1]] = if r[b + code[pc + 2]] == 1 {
+                        r[b + code[pc + 3]]
+                    } else {
+                        r[b + code[pc + 4]]
+                    };
+                    pc += 5;
+                } else if op == NOT {
+                    r[b + code[pc + 1]] = 1 - r[b + code[pc + 2]];
+                    pc += 3;
+                } else if op == NEG {
+                    let v = r[b + code[pc + 2]];
+                    if v != 0 && v == wrapping_sub(0, v) {
+                        return Result::Err("integer overflow");
+                    }
+                    r[b + code[pc + 1]] = -v;
+                    pc += 3;
+                } else {
+                    let same = heap.equal(r[b + code[pc + 2]], r[b + code[pc + 3]]);
+                    r[b + code[pc + 1]] = (same as int) ^ code[pc + 4];
+                    pc += 5;
+                }
+            } else if op < LANE_LOAD {
+                if op == SHARE {
+                    r[b + code[pc + 1]] = heap.share(r[b + code[pc + 2]]);
+                    pc += 3;
+                } else if op == ALONE {
+                    r[b + code[pc + 1]] = heap.alone(r[b + code[pc + 2]]);
+                    pc += 3;
+                } else if op == OWN_FIELD {
+                    r[b + code[pc + 1]] = heap.own_part(r[b + code[pc + 2]], code[pc + 3]);
+                    pc += 4;
+                } else if op == OWN_INDEX {
+                    let array = r[b + code[pc + 2]];
+                    let at = r[b + code[pc + 3]];
+                    let o = heap.at(array);
+                    let n = o.words.len() / o.width;
+                    if at < 0 || at >= n {
+                        return Result::Err(outside(at, n));
+                    }
+                    r[b + code[pc + 1]] = heap.own_part(array, at * o.width);
+                    pc += 4;
+                } else if op == PIN {
+                    r[b + code[pc + 1]] = heap.pin(r[b + code[pc + 2]], true) as int;
+                    pc += 3;
+                } else {
+                    if r[b + code[pc + 2]] == 0 {
+                        let _ = heap.pin(r[b + code[pc + 1]], false);
+                    }
+                    pc += 3;
+                }
+            } else if op == LANE_LOAD {
+                let o = heap.at(r[b + code[pc + 1]]);
+                let at = r[b + code[pc + 2]] * o.width;
+                let n = code[pc + 3];
+                if at < 0 || at >= o.words.len() {
+                    return Result::Err(outside(at / o.width, o.words.len() / o.width));
+                }
+                for k in 0..n {
+                    r[b + code[pc + 4 + k]] = o.words[at + k];
+                }
+                pc += 4 + n;
+            } else if op == LANE_STORE {
+                let o = heap.at(r[b + code[pc + 1]]);
+                let at = r[b + code[pc + 2]] * o.width;
+                let n = code[pc + 3];
+                if at < 0 || at >= o.words.len() {
+                    return Result::Err(outside(at / o.width, o.words.len() / o.width));
+                }
+                for k in 0..n {
+                    let v = r[b + code[pc + 4 + k]];
+                    heap.inc(v);
+                    let old = o.words[at + k];
+                    o.words[at + k] = v;
+                    heap.dec(old);
+                }
+                pc += 4 + n;
+            } else if op == LANE_PUSH {
+                let to = r[b + code[pc + 2]];
+                let o = heap.at(to);
+                let n = code[pc + 3];
+                for k in 0..n {
+                    let v = r[b + code[pc + 4 + k]];
+                    heap.inc(v);
+                    o.words.push(v);
+                }
+                r[b + code[pc + 1]] = to;
+                pc += 4 + n;
+            } else if op == CALL_VALUE {
+                // Its results' list is the one register before the callee.
+                let o = heap.at(r[b + code[pc + 3]]);
+                let g = o.tag;
+                let at = pc + 4;
+                let n = code[at];
+                let takes = params[g].len();
+                if o.words.len() + n != takes {
+                    let given: Vec<int> = [];
+                    for k in 0..n {
+                        given.push(r[b + code[at + 1 + k]]);
+                    }
+                    self.steps = steps;
+                    r[b + code[pc + 2]] = self.apply(o, given, takes)?;
+                    steps = self.steps;
+                    pc = at + 1 + n;
+                    continue;
+                }
+                let need = top + size[g];
+                while r.len() < need {
+                    r.push(0);
+                }
+                let to = params[g];
+                let held = o.words.len();
+                for k in 0..held {
+                    r[top + to[k]] = o.words[k];
+                }
+                for k in 0..n {
+                    r[top + to[held + k]] = r[b + code[at + 1 + k]];
+                }
+                steps -= 1;
+                if steps < 0 {
+                    return Result::Err(self.too_long());
+                }
+                if back.len() > DEEP * 3 {
+                    return Result::Err("stack overflow");
+                }
+                back.push(at + 1 + n);
+                back.push(b);
+                back.push(pc + 1);
+                b = top;
+                top = need;
+                pc = start[g];
+            } else if op == SERVICE {
+                let d = b + code[pc + 3];
+                let n = code[pc + 5];
+                let given: Vec<int> = Vec::with_capacity(n);
+                for k in 0..n {
+                    given.push(r[b + code[pc + 6 + k]]);
+                }
+                serve(code[pc + 1], given, heap, answer);
+                if answer.panic_ != "" {
+                    return Result::Err(answer.panic_);
+                }
+                let layout = code[pc + 2];
+                if answer.tag < 0 {
+                    r[d] = answer.word;
+                } else if layout == 1 {
+                    r[d] = if answer.tag == 1 {
+                        answer.word
+                    } else {
+                        0
+                    };
+                } else if layout == 2 {
+                    r[d] = answer.word | answer.tag;
+                } else if layout == 3 {
+                    r[d] = answer.word;
+                    r[b + code[pc + 4]] = answer.tag;
+                } else {
+                    r[d] = heap.object(CASE, answer.tag, 0, [answer.word]);
+                }
+                pc += 6 + n;
+            } else if op == LOAD_STATIC {
+                r[b + code[pc + 1]] = self.globals[code[pc + 2]];
+                pc += 3;
+            } else if op == STORE_STATIC {
+                self.globals[code[pc + 1]] = r[b + code[pc + 2]];
+                pc += 3;
+            } else if op == PANIC {
+                return Result::Err(heap.at(r[b + code[pc + 1]]).text);
+            } else if op == FLOAT_ARITH {
+                let x = float_of(r[b + code[pc + 3]]);
+                let y = float_of(r[b + code[pc + 4]]);
+                r[b + code[pc + 2]] = bits_of(float_arith(code[pc + 1], x, y));
+                pc += 5;
+            } else if op == FLOAT_COMPARE {
+                let x = float_of(r[b + code[pc + 3]]);
+                let y = float_of(r[b + code[pc + 4]]);
+                r[b + code[pc + 2]] = float_compare(code[pc + 1], x, y) as int;
+                pc += 5;
+            } else if op == FLOAT_NEG {
+                r[b + code[pc + 1]] = r[b + code[pc + 2]] ^ (1 << 63);
+                pc += 3;
+            } else if op == TO_FLOAT {
+                r[b + code[pc + 1]] = bits_of(r[b + code[pc + 2]] as float);
+                pc += 3;
+            } else if op == TO_INT {
+                r[b + code[pc + 1]] = float_of(r[b + code[pc + 2]]) as int;
+                pc += 3;
+            } else if op == TO_FLOAT32 {
+                r[b + code[pc + 1]] = bits_of(float_of(r[b + code[pc + 2]]) as float32 as float);
+                pc += 3;
+            } else if op == PEEK {
+                let o = heap.at(r[b + code[pc + 2]]);
+                let slot = code[pc + 3];
+                r[b + code[pc + 1]] = if slot < o.words.len() {
+                    o.words[slot]
+                } else {
+                    0
+                };
+                pc += 4;
+            } else {
+                return Result::Err(heap.at(code[pc + 1]).text);
+            }
+        }
+    }
+}
+
+/// Whether the list at `a` of `code` is that at `b`.
+fn gives(Vec<int> code, int a, int b) -> bool {
+    let n = code[a];
+    if n != code[b] {
+        return false;
+    }
+    for k in 1..=n {
+        if code[a + k] != code[b + k] {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn outside(int i, int n) -> string {
+    return "index " + i.show() + " out of bounds for length " + n.show();
+}
+
+/// The numbers are those of `mir::inst::CmpOp`.
+fn compare(int how, int a, int b) -> bool {
+    if how == 4 {
+        return a == b;
+    }
+    if how == 5 {
+        return a != b;
+    }
+    if how > 5 {
+        // Without a sign: the highest bit is the largest then, not the least.
+        a = a ^ (1 << 63);
+        b = b ^ (1 << 63);
+        how -= 6;
+    }
+    return if how == 0 {
+        a < b
+    } else if how == 1 {
+        a <= b
+    } else if how == 2 {
+        a > b
+    } else {
+        a >= b
+    };
+}
+
+fn float_compare(int how, float a, float b) -> bool {
+    return if how == 4 {
+        a == b
+    } else if how == 5 {
+        a != b
+    } else if how == 0 {
+        a < b
+    } else if how == 1 {
+        a <= b
+    } else if how == 2 {
+        a > b
+    } else {
+        a >= b
+    };
+}
+
+/// The numbers are those of `mir::inst::BinOp`.
+fn float_arith(int how, float a, float b) -> float {
+    return if how == 0 {
+        a + b
+    } else if how == 1 {
+        a - b
+    } else if how == 2 {
+        a * b
+    } else if how == 3 {
+        a / b
+    } else if how == 4 {
+        a % b
+    } else {
+        a ** b
+    };
+}
+
+const LEAST: int = -9223372036854775807 - 1;
+
+fn arith(int how, int a, int b) -> Result<int, string> {
+    if how == 2 {
+        return product(a, b).ok_or("integer overflow");
+    }
+    if how == 3 || how == 4 {
+        if b == 0 {
+            return Result::Err("division by zero");
+        }
+        if how == 4 {
+            return if b == -1 {
+                0
+            } else {
+                a % b
+            };
+        }
+        if a == LEAST && b == -1 {
+            return Result::Err("integer overflow");
+        }
+        return a / b;
+    }
+    if how == 6 {
+        return a | b;
+    }
+    if how == 7 {
+        return a ^ b;
+    }
+    if how == 8 || how == 9 {
+        if b < 0 || b > 63 {
+            return Result::Err("shift count out of range");
+        }
+        return if how == 8 {
+            a << b
+        } else {
+            a >> b
+        };
+    }
+    if b < 0 {
+        return Result::Err("negative exponent");
+    }
+    let out = 1;
+    while b > 0 {
+        if b & 1 == 1 {
+            out = product(out, a).ok_or("integer overflow")?;
+        }
+        b >>= 1;
+        if b > 0 {
+            a = product(a, a).ok_or("integer overflow")?;
+        }
+    }
+    return out;
+}

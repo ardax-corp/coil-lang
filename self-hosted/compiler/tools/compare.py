@@ -93,6 +93,12 @@ def same_form(text):
             text = re.sub(rf"(?<=[<(\s]){t}(?=[>,]| : | ->)", f"T{n}", text)
     text = re.sub(r"\A(.*) generic$", r"\1", text, flags=re.M)
     text = untailed(re.sub(r"( :| ->) t\d+$", r"\1 unit", text, flags=re.M).rstrip())
+    if ": macro::Code\n" in text:
+        # Rust splits the text of a template at its braces and strings.
+        text = re.sub(r"^ *bin StrConcat : string\n", "", text, flags=re.M).replace("__coil_join", "join")
+        text = re.sub(r"^ +", "", text, flags=re.M)
+        text = re.sub(r'" : string\nlit "', "", text)
+        text = re.sub(r'^lit "" : string\n', "", text, flags=re.M)
     return re.sub(r"\n    return : unit\n      make Result::Ok#0 : Result<unit, \w+>\n        make tuple : unit\Z", "", text)
 
 

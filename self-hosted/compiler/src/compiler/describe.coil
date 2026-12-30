@@ -1,0 +1,526 @@
+// What a macro is given, as one string: fields of `<length>:<bytes>`, a list as its
+// length and then its items. The `Reader` of the module `macro` reads them back.
+use compiler::constant::Known;
+use compiler::constant::fold;
+use compiler::derive::enum_value;
+use syntax::ast::AttrArg;
+use syntax::ast::AttrValue;
+use syntax::ast::Attribute;
+use syntax::ast::ContractKind;
+use syntax::ast::Expr;
+use syntax::ast::ExprKind;
+use syntax::ast::FieldModifier;
+use syntax::ast::Function;
+use syntax::ast::Item;
+use syntax::ast::ItemKind;
+use syntax::ast::Param;
+use syntax::ast::Type;
+use syntax::ast::TypeKind;
+use syntax::ast::TypeParam;
+use syntax::ast::UnaryOp;
+use syntax::ast::VariantPayload;
+use syntax::text::unescape;
+use text::{Joined, Text};
+
+/// A description that is being written of something in `source`.
+class Wire {
+    pub source: string,
+    pub out: Vec<string>,
+}
+
+/// An attribute's argument: `key` is "" for one without a name, `kind` is `string`,
+/// `int`, `float`, `bool` or `ident`.
+class Given {
+    pub key: string,
+    pub value: string,
+    pub kind: string,
+}
+
+fn given(AttrArg a) -> Given {
+    let key = match a.key {
+        Option::Some(k) => k.text,
+        Option::None => "",
+    };
+    return match a.value {
+        AttrValue::Name(n) => new Given(key, n, "ident"),
+        AttrValue::Str(s) => new Given(key, unescape(s), "string"),
+        AttrValue::Int(n) => new Given(key, n.show(), "int"),
+        AttrValue::Float(f) => new Given(key, f, "float"),
+        AttrValue::Bool(b) => new Given(key, b.show(), "bool"),
+    };
+}
+
+/// A type as it is written, with one space after each comma.
+fn type_text(Type t, string source) -> string {
+    return match t.kind {
+        TypeKind::Named(path, args) => if args.len() == 0 {
+            path.text()
+        } else {
+            path.text() + "<" + texts(args, source).join(", ") + ">"
+        },
+        TypeKind::Tuple(items) => if items.len() == 1 {
+            "(" + type_text(items[0], source) + ",)"
+        } else {
+            "(" + texts(items, source).join(", ") + ")"
+        },
+        TypeKind::Readonly(x) => "readonly " + type_text(x, source),
+        default => source.slice(t.start, t.end).unwrap_or(""),
+    };
+}
+
+fn texts(Vec<Type> list, string source) -> Vec<string> {
+    let out: Vec<string> = [];
+    for t in list {
+        out.push(type_text(t, source));
+    }
+    return out;
+}
+
+/// The attributes that stay when the macro `own` is done: all but `derive`, when it
+/// is "", or the first with its name.
+fn kept(Vec<Attribute> attrs, string own) -> Vec<Attribute> {
+    let out: Vec<Attribute> = [];
+    let gone = false;
+    for a in attrs {
+        if own == "" && a.name.text == "derive" {
+            continue;
+        }
+        if own != "" && a.name.text == own && !gone {
+            gone = true;
+            continue;
+        }
+        out.push(a);
+    }
+    return out;
+}
+
+/// Where the declaration `item` starts behind its comments, its attributes and `pub`.
+fn bare_start(Item item, string source) -> int {
+    let at = item.start;
+    for a in item.attrs {
+        if a.end > at {
+            at = a.end;
+        }
+    }
+    while at < item.end {
+        let c = source[at] as int;
+        if c == 32 || c >= 9 && c <= 13 {
+            at += 1;
+        } else if c == 47 && at + 1 < item.end && source[at + 1] as int == 47 {
+            while at < item.end && source[at] as int != 10 {
+                at += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    if item.public && source.slice(at, at + 3).unwrap_or("") == "pub" {
+        at += 3;
+        while source[at] as int == 32 || source[at] as int >= 9 && source[at] as int <= 13 {
+            at += 1;
+        }
+    }
+    return at;
+}
+
+impl Wire {
+    pub static fn over(string source) -> Wire {
+        return new Wire(source, Vec::new());
+    }
+
+    pub fn done() -> string {
+        return self.out.join("");
+    }
+
+    pub fn str(string s) {
+        self.out.push(s.len().show() + ":" + s);
+    }
+
+    pub fn bool(bool b) {
+        self.str(if b {
+            "1"
+        } else {
+            "0"
+        });
+    }
+
+    pub fn count(int n) {
+        self.str(n.show());
+    }
+
+    fn strings(Vec<string> list) {
+        self.count(list.len());
+        for s in list {
+            self.str(s);
+        }
+    }
+
+    fn params(Vec<TypeParam> list) {
+        self.count(list.len());
+        for p in list {
+            self.str(p.name.text);
+        }
+    }
+
+    fn text(int start, int end) -> string {
+        return self.source.slice(start, end).unwrap_or("");
+    }
+
+    fn ty(Type t) {
+        self.str(type_text(t, self.source));
+        match t.kind {
+            TypeKind::Named(path, args) => {
+                self.str(path.text());
+                self.count(args.len());
+                for a in args {
+                    self.ty(a);
+                }
+            },
+            default => {
+                self.str(type_text(t, self.source));
+                self.count(0);
+            },
+        }
+    }
+
+    fn attrs(Vec<Attribute> list) {
+        self.count(list.len());
+        for a in list {
+            self.str(a.name.text);
+            self.count(a.args.len());
+            for x in a.args {
+                let g = given(x);
+                self.str(g.key);
+                self.str(g.value);
+                self.str(g.kind);
+            }
+        }
+    }
+
+    fn field(string name, Type ty, bool public, Vec<Attribute> attrs, Vec<string> docs) {
+        self.str(name);
+        self.ty(ty);
+        self.bool(public);
+        self.attrs(attrs);
+        self.strings(docs);
+    }
+
+    /// The declaration without its comments, behind the attributes that stay.
+    fn rest(Item item, string own) {
+        let out: Vec<string> = [];
+        for a in kept(item.attrs, own) {
+            out.push(self.text(a.start, a.end) + "\n");
+        }
+        out.push(self.text(bare_start(item, self.source), item.end));
+        self.str(out.join(""));
+    }
+
+    /// The class or the enum `item` of `module` for the attribute macro `own`, or
+    /// for a derive, when that is "". False when it is neither.
+    pub fn type_decl(Item item, string module, string own) -> bool {
+        let repr = "";
+        match item.kind {
+            ItemKind::Class(c) => {
+                self.str(c.name.text);
+                self.str("class");
+                self.params(c.type_params);
+                let n = 0;
+                for f in c.fields {
+                    if f.modifier == FieldModifier::Instance {
+                        n += 1;
+                    }
+                }
+                self.count(n);
+                for f in c.fields {
+                    if f.modifier == FieldModifier::Instance {
+                        self.field(f.name.text, f.ty, f.public, f.attrs, f.docs);
+                    }
+                }
+                self.count(0);
+            },
+            ItemKind::Enum(e) => {
+                repr = enum_value(e, item.attrs);
+                self.str(e.name.text);
+                self.str("enum");
+                self.params(e.type_params);
+                self.count(0);
+                self.count(e.variants.len());
+                for v in e.variants {
+                    self.str(v.name.text);
+                    match v.payload {
+                        VariantPayload::Unit => {
+                            self.str("unit");
+                            self.count(0);
+                            self.count(0);
+                        },
+                        VariantPayload::Tuple(types) => {
+                            self.str("tuple");
+                            self.count(types.len());
+                            for t in types {
+                                self.ty(t);
+                            }
+                            self.count(0);
+                        },
+                        VariantPayload::Record(fields) => {
+                            self.str("record");
+                            self.count(0);
+                            self.count(fields.len());
+                            for f in fields {
+                                self.field(f.name.text, f.ty, true, Vec::new(), Vec::new());
+                            }
+                        },
+                    }
+                    self.str(
+                        match v.value {
+                            Option::Some(x) => self.text(x.start, x.end),
+                            Option::None => "",
+                        },
+                    );
+                    self.attrs(v.attrs);
+                    self.strings(v.docs);
+                }
+            },
+            default => {
+                return false;
+            },
+        }
+        self.attrs(kept(item.attrs, own));
+        self.str(repr);
+        self.str(module);
+        self.strings(item.docs);
+        self.rest(item, own);
+        return true;
+    }
+
+    /// The function `item`, a method of `owner` if that is not "", for the attribute
+    /// macro `own`. False when it is no function.
+    pub fn fn_decl(Item item, string owner, string own) -> bool {
+        return match item.kind {
+            ItemKind::Function(f) => {
+                self.function(item, f, owner, own);
+                true
+            },
+            default => false,
+        };
+    }
+
+    fn function(Item item, Function f, string owner, string own) {
+        self.str(f.name.text);
+        let params: Vec<Param> = [];
+        for p in f.params.params {
+            if p.ty.is_some() && p.name.is_some() {
+                params.push(p);
+            }
+        }
+        self.count(params.len());
+        for p in params {
+            if let Option::Some(name) = p.name {
+                self.str(name.text);
+            }
+            if let Option::Some(t) = p.ty {
+                self.ty(t);
+            }
+        }
+        match f.returns {
+            Option::Some(t) => self.ty(t),
+            Option::None => {
+                self.str("unit");
+                self.str("unit");
+                self.count(0);
+            },
+        }
+        self.params(f.type_params);
+        self.attrs(kept(item.attrs, own));
+        self.str(owner);
+        self.bool(owner != "" && item.public);
+        self.bool(f.is_static);
+        self.bool(f.is_gen);
+        match f.effects {
+            Option::Some(e) => {
+                self.bool(true);
+                self.bool(e.is_pure);
+                self.count(e.uses.len());
+                for u in e.uses {
+                    self.str(u.text);
+                }
+            },
+            Option::None => {
+                self.bool(false);
+                self.bool(false);
+                self.count(0);
+            },
+        }
+        self.clauses(f, ContractKind::Requires);
+        self.clauses(f, ContractKind::Ensures);
+        self.strings(item.docs);
+        self.str(
+            match f.body {
+                // The text of a body has no space behind its `{`.
+                Option::Some(b) => "{" + after_space(self.text(b.start + 1, b.end)),
+                Option::None => "",
+            },
+        );
+        self.rest(item, own);
+    }
+
+    fn clauses(Function f, ContractKind kind) {
+        let out: Vec<string> = [];
+        for c in f.contracts {
+            if c.kind == kind {
+                out.push(
+                    self.text(c.expr.start, c.expr.end) + match c.message {
+                        Option::Some(m) => ", \"" + m + "\"",
+                        Option::None => "",
+                    },
+                );
+            }
+        }
+        self.strings(out);
+    }
+
+    /// An argument of `name!(…)`: what kind of expression it is, its text, and its
+    /// value when it is made of literals.
+    pub fn expr(Expr e) {
+        self.str(kind_of(e));
+        self.str(self.text(e.start, e.end));
+        match constant(e) {
+            Option::Some(v) => match v {
+                Known::Int(n) => self.value("int", n.show(), 0),
+                Known::Bool(b) => self.value(
+                    "bool",
+                    if b {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                    0,
+                ),
+                Known::Str(s) => self.value("string", s, 0),
+                Known::Float(x) => match decimal(x) {
+                    Option::Some(d) => self.value("float", d[0].show(), d[1]),
+                    Option::None => self.value("", "", 0),
+                },
+            },
+            Option::None => self.value("", "", 0),
+        }
+    }
+
+    fn value(string kind, string text, int exponent) {
+        self.str(kind);
+        self.str(text);
+        self.count(exponent);
+    }
+}
+
+fn kind_of(Expr e) -> string {
+    return match e.kind {
+        ExprKind::Int(_) => "literal",
+        ExprKind::Byte(_) => "literal",
+        ExprKind::Float(_) => "literal",
+        ExprKind::Str(_) => "literal",
+        ExprKind::Bool(_) => "literal",
+        ExprKind::Unary(op, x) => match x.kind {
+            ExprKind::Int(_) => if op == UnaryOp::Neg {
+                "literal"
+            } else {
+                "other"
+            },
+            ExprKind::Float(_) => if op == UnaryOp::Neg {
+                "literal"
+            } else {
+                "other"
+            },
+            default => "other",
+        },
+        ExprKind::Name(_) => "ident",
+        ExprKind::Path(_) => "path",
+        ExprKind::Field(_, _) => "path",
+        ExprKind::Call(_, _) => "call",
+        ExprKind::Construct(_, _) => "call",
+        ExprKind::New(_, _) => "call",
+        ExprKind::Group(x) => kind_of(x),
+        default => "other",
+    };
+}
+
+/// The value of `e`. A string is only known when it is one literal.
+fn constant(Expr e) -> Option<Known> {
+    if let ExprKind::Binary(_, _, _) = e.kind {
+        return match fold(e)? {
+            Known::Str(_) => Option::None,
+            default => fold(e),
+        };
+    }
+    return match e.kind {
+        ExprKind::Group(x) => constant(x),
+        default => fold(e),
+    };
+}
+
+/// `d` and `e` such that `x` is `d * 10 ** e`, both of them exact as floats.
+fn decimal(float x) -> Option<(int, int)> {
+    let text = x.show();
+    let digits = 0;
+    let exponent = 0;
+    let after = false;
+    // Zeros that count only if another digit follows.
+    let zeros = 0;
+    for i in 0..text.len() {
+        let c = text[i] as int;
+        if c == 46 {
+            after = true;
+        } else if c >= 48 && c <= 57 {
+            if after {
+                exponent -= 1;
+            }
+            if c == 48 {
+                zeros += 1;
+                continue;
+            }
+            if digits > 0 {
+                while zeros > 0 {
+                    digits *= 10;
+                    zeros -= 1;
+                    if digits > 1 << 53 {
+                        return Option::None;
+                    }
+                }
+            }
+            zeros = 0;
+            digits = digits * 10 + c - 48;
+            if digits > 1 << 53 {
+                return Option::None;
+            }
+        } else if c != 45 {
+            // An exponent, infinity or no number.
+            return Option::None;
+        }
+    }
+    exponent += zeros;
+    if digits == 0 {
+        return Option::Some((0, 0));
+    }
+    if exponent > 22 || exponent < -22 {
+        return Option::None;
+    }
+    return Option::Some(
+        (if x < 0.0 {
+            -digits
+        } else {
+            digits
+        }, exponent),
+    );
+}
+
+/// `text` from its first character that is not a space on.
+fn after_space(string text) -> string {
+    let at = 0;
+    while at < text.len() {
+        let b = text[at] as int;
+        if b != 32 && (b < 9 || b > 13) {
+            break;
+        }
+        at += 1;
+    }
+    return text.slice(at, text.len()).unwrap_or("");
+}

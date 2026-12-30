@@ -1,6 +1,7 @@
 // The modules that the compiler has itself: what they declare, and which
 // function of the runtime each of their functions is. What is not here yet is
 // a name that a function is left out for.
+use compiler::model::MACRO;
 use text::Searchable;
 
 const STRING: string = "enum StringError { InvalidUtf8, NotCharBoundary }
@@ -368,6 +369,7 @@ static let MODULES: Vec<Own> = [
     new Own("env", "env_", ENV),
     new Own("gc", "gc_", GC),
     new Own("symbol", "symbol_", SYMBOL),
+    new Own("macro", "", MACRO),
     new Own("prelude::num", "num_", NUM),
     new Own("prelude::hash", "hash_", HASH),
     new Own("key_index", "key_index_", KEY_INDEX),
@@ -487,4 +489,46 @@ fn native_keeps(string native) -> int {
     } else {
         0
     };
+}
+
+/// The attributes the language has, and what they may derive.
+static let ATTRIBUTES: Vec<string> = [
+    "allocator",
+    "allow",
+    "cold",
+    "derive",
+    "doc",
+    "extern",
+    "ffi",
+    "fresh",
+    "hot",
+    "inline",
+    "lang",
+    "memory",
+    "memory_strategy",
+    "no_alloc",
+    "noescape",
+    "realtime",
+    "repr",
+    "shared",
+    "test",
+    "view",
+    "Arbitrary",
+    "Clone",
+    "Default",
+    "Eq",
+    "Hash",
+    "Ord",
+    "Send",
+    "Sensitive",
+    "Show",
+];
+
+fn is_attribute(string name) -> bool {
+    for x in ATTRIBUTES {
+        if x == name {
+            return true;
+        }
+    }
+    return false;
 }
