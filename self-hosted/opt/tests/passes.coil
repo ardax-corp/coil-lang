@@ -1516,3 +1516,49 @@ test("an object only a clean-up reads is made") {
     }
     assert!(made == 1, "it is still made");
 }
+
+test("an object of one of two classes has another name where it is taken for the larger") {
+    let f = func(
+        "f",
+        [Ty::HeapRef],
+        "
+        bb0
+        v1 heapref = load v0 1
+        v2 i64 = load v1 0
+        v3 i64 = const 1
+        v4 i64 = add v2 v3
+        v5 bool = store v1 v4 0
+        v6 i64 = load v0 0
+        v7 bool = eq v6 v3
+        br v7 1 2
+        bb1
+        v8 i64 = load v1 5
+        return v8
+        bb2
+        v9 i64 = load v1 0
+        return v9",
+    );
+    let s = new Section([], [new Body("f", Option::Some(0), Option::Some(0), f)]);
+    optimize(s);
+    let most: HashMap<int, int> = HashMap::new();
+    let stored = -1;
+    for b in s.bodies[0].func.blocks {
+        for i in b.insts {
+            if let Op::ProductLoad { object, slot } = i.op {
+                if slot > most.get(object).unwrap_or(0) {
+                    most.insert(object, slot);
+                }
+            }
+            if let Op::HeapFieldStore {
+                object,
+                value: _,
+                index: _,
+                scalar: _,
+                owned: _,
+            } = i.op {
+                stored = object;
+            }
+        }
+    }
+    assert!(stored >= 0 && most.get(stored).unwrap_or(0) == 0, "it must have six fields");
+}

@@ -91,6 +91,7 @@ def same_form(text):
     text = re.sub(r"\$lit\d+%", "$lit%", text)
     text = re.sub(r"\b__comptime_\d+", "__comptime_", text)
     text = unnamed(text)
+    text = foralls(text)
     # The type parameters, which its first line names.
     named = dict.fromkeys(re.findall(r"\bt\d+\b", re.sub(r"\A(Function.*\)) -> t\d+$", r"\1", text.split("\n")[0])))
     for n, t in enumerate(named):
@@ -109,6 +110,10 @@ def same_form(text):
             text = re.sub(rf"(?<=[<(\s]){t}(?=[>,]| : | ->)", f"T{n}", text)
     text = re.sub(r"\A(.*) generic$", r"\1", text, flags=re.M)
     text = untailed(re.sub(r"( :| ->) t\d+$", r"\1 unit", text, flags=re.M).rstrip())
+    text = foralls(text)
+    # Those of the functions that go into a `forall` type.
+    left = dict.fromkeys(re.findall(r"\bt\d+\b", text))
+    text = re.sub(r"\bt\d+\b", lambda m: f"Q{list(left).index(m[0])}", text)
     if ": macro::Code\n" in text:
         # Rust splits the text of a template at its braces and strings.
         text = re.sub(r"^ *bin StrConcat : string\n", "", text, flags=re.M).replace("__coil_join", "join")
@@ -116,6 +121,28 @@ def same_form(text):
         text = re.sub(r'" : string\nlit "', "", text)
         text = re.sub(r'^lit "" : string\n', "", text, flags=re.M)
     return re.sub(r"\n    return : unit\n      make Result::Ok#0 : Result<unit, \w+>\n        make tuple : unit\Z", "", text)
+
+
+def foralls(text):
+    """The type parameters of a `forall` in the order they come in the type, and all by
+    their place in the text."""
+
+    def ordered(m):
+        rest = text[m.end() :].split("\n")[0]
+        said = {x.split(":")[0]: x for x in m[1].split(", ")}
+        order = [t for t in dict.fromkeys(re.findall(r"\bt\d+\b", rest)) if t in said]
+        return "forall " + ", ".join(said[t] for t in order) + ". "
+
+    if "forall " not in text:
+        return text
+    text = re.sub(r"\bforall (t\d+[^.\n]*)\. ", ordered, text)
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        own = dict.fromkeys(t for m in re.finditer(r"\bforall (t\d+[^.\n]*)\. ", line) for t in re.findall(r"\bt\d+\b", m[1]))
+        for n, t in enumerate(own):
+            line = re.sub(rf"\b{t}\b", f"R{n}", line)
+        lines[i] = line
+    return "\n".join(lines)
 
 
 def without_end(text):

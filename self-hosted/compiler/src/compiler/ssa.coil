@@ -2,6 +2,7 @@
 // the phis where its writes meet are made here (Braun et al., "Simple and
 // Efficient Construction of Static Single Assignment Form").
 use collections::map::HashMap;
+use mir::func::Bind;
 use mir::func::Block;
 use mir::func::Func;
 use mir::inst::BinOp;
@@ -32,6 +33,8 @@ class Ssa {
     pub same_as: Vec<int>,
     /// The locals that a `defer` waits with, and the home of each.
     pub kept: HashMap<int, int>,
+    /// How many locals have a name for a debugger, which is told their values.
+    pub named: int,
 }
 
 /// More locals than a function has.
@@ -49,6 +52,7 @@ impl Ssa {
             Vec::new(),
             Vec::new(),
             HashMap::new(),
+            0,
         );
         s.block();
         s.sealed[0] = true;
@@ -142,10 +146,17 @@ impl Ssa {
 
     pub fn write(int local, int v) {
         self.defs.insert(self.current * LOCALS + local, v);
+        self.bind(local, v);
         if self.kept.len() > 0 {
             if let Option::Some(home) = self.kept.get(local) {
                 self.emit(Ty::Bool, Op::HomeStore { home: home, value: v });
             }
+        }
+    }
+
+    fn bind(int local, int v) {
+        if local < self.named {
+            self.func.local_binds.push(new Bind(local, v));
         }
     }
 
@@ -165,6 +176,7 @@ impl Ssa {
         }
         let phi = self.value(ty);
         self.defs.insert(key, phi);
+        self.bind(local, phi);
         if !self.sealed[block] {
             self.open.push(new Open(block, local, phi));
             self.put_phi(block, phi, ty, Vec::new());

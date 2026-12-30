@@ -20,7 +20,7 @@ takes the archive as one of its own. (`coil package` takes only source.)
   with a `drop` go where its function is plainly done with it.
 - `link::exports` has the `extern fn`s of the program's file, which a host calls through
   the C ABI, and their signatures (`docs/internals/embedding.md`).
-- `link::locals` has the names of parameters for a debugger.
+- `link::locals` has the names of locals for a debugger, and where in the source each is one.
 - `link::archive` writes the archive, `ArchivedProgram` of `common/src/archive.rs`,
   and `link::bytes` the binary form it is in, that of rkyv 0.8.
 
@@ -48,9 +48,7 @@ result compile that source again, and checks that both are the same file.
 
 What is missing:
 
-- Locals for a debugger other than parameters, and parameters of more than one word: the
-  compiler does not say which values a `let` or a pattern was bound to
-  (`Func.local_binds`), nor where a name ends.
+- Locals of more than one word for a debugger.
 - `extern "lib" { }` blocks, `ptr` and `extern struct`s: the compiler refuses them, so an
   archive names no C libraries, and an `extern fn` cannot take or give one.
 - A strategy class whose functions use its static fields: the compiler refuses such a class.

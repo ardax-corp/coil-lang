@@ -365,6 +365,9 @@ impl Follower {
             Kind::Array(args) => {
                 out = self.any(f, b, args);
             },
+            Kind::Pack(x) => {
+                out = self.of(f, b, x);
+            },
             Kind::Lambda(_, _, held) => {
                 out = self.any(f, b, held);
             },

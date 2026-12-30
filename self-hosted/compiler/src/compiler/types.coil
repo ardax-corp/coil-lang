@@ -47,6 +47,13 @@ enum Ty {
     Unknown,
 }
 
+/// The first number of the type parameters of `forall` types, which are of no
+/// function.
+const RIGID: int = 1000000;
+
+/// What the name of the class of a `forall` type begins with.
+const FORALL: string = "forall ";
+
 /// Whether they are one type, whatever is `readonly` in them.
 fn same(Ty a, Ty b) -> bool {
     if a == b {
@@ -147,6 +154,9 @@ fn record_fields(Ty t) -> Vec<string> {
 }
 
 fn with_args(string name, Vec<Ty> args, string home) -> string {
+    if name.starts_with(FORALL) {
+        return rank_text(name, args, home);
+    }
     if args.len() == 0 {
         return name;
     }
@@ -367,6 +377,19 @@ fn is_open(Ty t) -> bool {
     return false;
 }
 
+/// Whether type parameter `i` is in it.
+fn has_param(Ty t, int i) -> bool {
+    if let Ty::Param(at, _) = t {
+        return at == i;
+    }
+    for x in parts(t) {
+        if has_param(x, i) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Whether a type parameter is in it.
 fn is_generic(Ty t) -> bool {
     if let Ty::Param(_, _) = t {
@@ -399,7 +422,11 @@ fn with(Ty t, Vec<Ty> args) -> Ty {
         return t;
     }
     if let Ty::Param(i, _) = t {
-        return args[i];
+        return if i >= RIGID {
+            t
+        } else {
+            args[i]
+        };
     }
     let of = parts(t);
     if of.len() == 0 {
@@ -497,6 +524,100 @@ class ClassDef {
     /// Whether a local of it keeps its object until its block ends: it has a `drop`,
     /// or one of its types does.
     pub kept: bool,
+    /// The trait whose objects it stands for, or -1.
+    pub of: int,
+    /// The classes that those are of, which `mono` makes: one for each type of a
+    /// value that is put into one.
+    pub cells: Vec<int>,
+    /// The tag of the objects of such a class, else -1.
+    pub tag: int,
+    /// What the values of a `forall` type take and give, where it stands for one.
+    pub rank: Option<Rank>,
+}
+
+/// The type `forall T. A -> B`. Its type parameters are the first ones here. The
+/// others stand for the parts that have none of those in them, which are the types
+/// that its class goes with: that way two such types are one if they say the same.
+class Rank {
+    pub count: int,
+    /// A type parameter and a trait that it has.
+    pub bounds: Vec<(int, int)>,
+    pub takes: Vec<Ty>,
+    pub gives: Ty,
+}
+
+fn is_rank(Ty t) -> bool {
+    return match t {
+        Ty::Class(_, name, _) => name.starts_with(FORALL),
+        default => false,
+    };
+}
+
+/// `forall a. a -> int` for the class name `forall @0;. @0; -> $0;` and these types.
+fn rank_text(string name, Vec<Ty> args, string home) -> string {
+    let out = name.replace_all("$", "~");
+    let i = 0;
+    while out.contains("@" + i.show() + ";") {
+        let own = if home == "" {
+            "abcdefghijklmnopqrstuvwxyz".slice(i % 26, i % 26 + 1).unwrap_or("_")
+        } else {
+            "t" + (900 + i).show()
+        };
+        out = out.replace_all("@" + i.show() + ";", own);
+        i += 1;
+    }
+    for k in 0..args.len() {
+        let text = text_of(args[k], home);
+        let mark = "~" + k.show() + ";";
+        if is_fn(args[k]) && !out.ends_with(mark) {
+            text = "(" + text + ")";
+        }
+        out = out.replace_all(mark, text);
+    }
+    if out.contains(COROUTINE + "<") {
+        // The last are `unit` where nothing else is written.
+        out = out.replace_all(", unit>", ">").replace_all(", unit>", ">");
+    }
+    return out;
+}
+
+/// The type parameters of `forall` types in `t`, in the order they come, which are
+/// `from` or later.
+fn rigid_in(Ty t, int from, Vec<int> out) {
+    if let Ty::Param(i, _) = t {
+        if i >= from {
+            for x in out {
+                if x == i {
+                    return;
+                }
+            }
+            out.push(i);
+        }
+        return;
+    }
+    for x in parts(t) {
+        rigid_in(x, from, out);
+    }
+}
+
+/// `t` with the type parameter `from + i` replaced by `to[i]`.
+fn instead(Ty t, int from, Vec<Ty> to) -> Ty {
+    if let Ty::Param(i, _) = t {
+        return if i >= from && i < from + to.len() {
+            to[i - from]
+        } else {
+            t
+        };
+    }
+    let of = parts(t);
+    if of.len() == 0 {
+        return t;
+    }
+    let out: Vec<Ty> = [];
+    for x in of {
+        out.push(instead(x, from, to));
+    }
+    return rebuilt(t, out);
 }
 
 class Field {
@@ -677,6 +798,15 @@ fn is_object(Ty t, Vec<EnumDef> enums) -> bool {
         Ty::Option(e) => e == Ty::Unit,
         Ty::Result(e, f) => e == Ty::Unit && f == Ty::Unit,
         default => is_compound(t),
+    };
+}
+
+/// The trait whose object a `t` is, or -1.
+fn trait_of(Ty t, Vec<ClassDef> classes) -> int {
+    return match t {
+        Ty::Class(i, _, _) => classes[i].of,
+        Ty::Readonly(x) => trait_of(x, classes),
+        default => -1,
     };
 }
 

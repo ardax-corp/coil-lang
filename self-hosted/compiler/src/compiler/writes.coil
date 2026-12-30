@@ -37,7 +37,8 @@ use compiler::types::is_readonly;
 use compiler::types::is_tuple;
 use compiler::types::parts;
 use syntax::diagnostic::Diagnostic;
-use text::Joined;
+use text::{Joined, Text};
+use collections::map::HashMap;
 
 /// Bit `i` of each is for parameter `i`.
 class Effect {
@@ -70,9 +71,10 @@ fn has(int bits, int i) -> bool {
 }
 
 /// The effects of each function; none for the ones without a body. `natives`
-/// has the names of those of the runtime.
-fn effects(Vec<Option<Body>> bodies, Vec<string> natives) -> Vec<Effect> {
-    let e = new Effects(Vec::new(), Vec::new(), Vec::new(), true, bodies);
+/// has the names of those of the runtime, `open` which parameters a function that
+/// calls one of a trait for an object may write to, whatever the types do by now.
+fn effects(Vec<Option<Body>> bodies, Vec<string> natives, HashMap<int, int> open) -> Vec<Effect> {
+    let e = new Effects(Vec::new(), Vec::new(), Vec::new(), true, bodies, open);
     for b in bodies {
         e
             .all
@@ -146,6 +148,7 @@ class Effects {
     pub wide: Vec<Vec<int>>,
     pub changed: bool,
     pub bodies: Vec<Option<Body>>,
+    open: HashMap<int, int>,
 }
 
 impl Effects {
@@ -200,6 +203,9 @@ impl Effects {
                         }
                         i += 1;
                     }
+                },
+                Kind::Pack(x) => {
+                    keeps = keeps | self.of(f, body, x);
                 },
                 Kind::Array(args) => {
                     for a in args {
@@ -301,6 +307,11 @@ impl Effects {
         }
         writes = writes & ~whole;
         touches = touches & ~whole;
+        if let Option::Some(bits) = self.open.get(f) {
+            for i in 0..least(body.params, MOST) {
+                touches = touches | bits & self.names[f][i] & 1 << i;
+            }
+        }
         if body.captures > 0 {
             let own = (1 << least(body.params, MOST)) - 1;
             shows = shows & own;
@@ -631,6 +642,12 @@ fn root(Body body, int at) -> int {
         Kind::Static(_, i) => global(i),
         Kind::Field(x, _) => root(body, x),
         Kind::Index(x, _) => root(body, x),
+        // A call that writes to the value in the object writes to where it is of.
+        Kind::Pack(x) => if can_change(body.exprs[x].ty, body.classes) {
+            root(body, x)
+        } else {
+            -1
+        },
         default => -1,
     };
 }
@@ -669,6 +686,7 @@ fn fields_to(Body body, int at) -> Vec<int> {
             out.push(-1);
             out
         },
+        Kind::Pack(x) => fields_to(body, x),
         default => Vec::new(),
     };
 }
@@ -683,6 +701,7 @@ fn item_in(Body body, int at) -> int {
             item_in(body, x)
         },
         Kind::Index(x, _) => item_in(body, x),
+        Kind::Pack(x) => item_in(body, x),
         default => -1,
     };
 }
@@ -698,7 +717,10 @@ fn named(Option<Body> body, int param) -> string {
 class Homes {
     pub homes: Vec<int>,
     pub names: Vec<string>,
+    pub open: HashMap<int, int>,
 }
+
+const OPEN: string = "whose trait does not declare `self` `readonly`";
 
 class Why {
     pub bodies: Vec<Option<Body>>,
@@ -718,6 +740,9 @@ impl Why {
 
     pub fn reason(int f, int param) -> string {
         let words: Vec<string> = [];
+        if self.known.open.contains(f) {
+            return OPEN;
+        }
         let seen: Vec<(int, int)> = [(f, param)];
         while true {
             let (text, g, i) = self.first(f, param);
@@ -786,6 +811,9 @@ impl Why {
                 Kind::Call(g, name, args) => {
                     for i in 0..args.len() {
                         if has(self.all[g].touches, i) && self.is_of(f, body, args[i], param) {
+                            if i == 0 && self.known.open.contains(g) {
+                                return ("calls `" + shown(name) + "`, " + OPEN, -1, 0);
+                            }
                             return ("passes it to `" + shown(name) + "`", g, i);
                         }
                     }
@@ -831,6 +859,7 @@ fn place_of(Body body, int at) -> int {
         Kind::Local(l) => l,
         Kind::Field(x, _) => place_of(body, x),
         Kind::Index(x, _) => place_of(body, x),
+        Kind::Pack(x) => place_of(body, x),
         default => -1,
     };
 }
@@ -902,14 +931,32 @@ fn into_readonly(
                 } else {
                     "Cannot pass a `readonly` value to `" + shown(name) + "`"
                 };
+                let opens = known.open.contains(f);
                 let d = Diagnostic::error(
                     "E0107",
-                    what + ": it mutates " + param + why.told(f, i),
+                    what + ": it mutates " + param + (if opens {
+                        ""
+                    } else {
+                        why.told(f, i)
+                    }),
                     node.start,
                     node.end,
                 );
+                let own = if method {
+                    name.slice(1, name.len()).unwrap_or(name)
+                } else {
+                    name
+                };
                 d.help = Option::Some(
-                    "only a function or method that does not mutate it accepts a `readonly` value; mutate through a name that is not `readonly`",
+                    if opens && i == 0 {
+                        "a trait method may be called on a `readonly` value only when the trait declares that parameter `readonly` (`fn " +
+                        own + "(readonly A self)`)"
+                    } else if opens {
+                        "a trait method may be passed a `readonly` value only where its trait declares that parameter `readonly` (`fn " +
+                        own + "(A self, readonly B b)`)"
+                    } else {
+                        "only a function or method that does not mutate it accepts a `readonly` value; mutate through a name that is not `readonly`"
+                    },
                 );
                 out.push(d);
                 break;
@@ -1032,13 +1079,19 @@ fn into_tuples(
             Kind::Call(f, name, args) => {
                 let i = 0;
                 for a in args {
-                    if has(all[f].writes, i) {
+                    let opens = known.open.contains(f) && has(all[f].touches, i);
+                    if opens || has(all[f].writes, i) {
                         into_tuple(
                             out,
                             body,
                             node,
                             a,
-                            if i == 0 && name[0] == "." {
+                            if opens && i == 0 {
+                                "Cannot call `" + shown(name) + "` on a tuple element: its trait does not declare `self` `readonly`, so it may change it"
+                            } else if opens {
+                                "Cannot pass a tuple element to `" + shown(name) +
+                                "`: it mutates parameter `" + named(bodies[f], i) + "`"
+                            } else if i == 0 && name[0] == "." {
                                 "Cannot call `" + name + "()` on a tuple element: it mutates `self`" +
                                 why.told(f, i)
                             } else {

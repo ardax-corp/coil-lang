@@ -112,7 +112,9 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
         Vec::new(),
         false,
         HashMap::new(),
+        Vec::new(),
     );
+    l.ssa.named = body.locals.len();
     let i = 0;
     if body.by_value {
         // What the value holds comes first.
@@ -630,6 +632,18 @@ class Lower {
     pub unwinds: bool,
     /// The home of each word of a local, once it has one.
     pub homes: HashMap<int, int>,
+    /// The objects of traits that the next call gets with a value that is lent.
+    pub lent_in: Vec<Lent>,
+}
+
+/// An object of a trait for one call, and the value in it, which the call may write to.
+class Lent {
+    pub cell: int,
+    pub value: int,
+    /// Whether that was pinned before.
+    pub pin: int,
+    /// Whether the object has a count of its own of the value.
+    pub counted: bool,
 }
 
 impl Lower {
@@ -836,6 +850,7 @@ impl Lower {
             Vec::new(),
             true,
             self.homes,
+            Vec::new(),
         );
         own.ssa.func.homes = self.ssa.func.homes;
         own.ssa.func.ret = Option::Some(Ty::I64);
@@ -1522,6 +1537,14 @@ impl Lower {
             },
             Kind::Named(_, _) => panic "a named argument after `mono`",
             Kind::Spread(_) => panic "a `...` argument after `mono`",
+            Kind::Pack(x) => {
+                let v = self.part(x);
+                if v == Val::Never {
+                    v
+                } else {
+                    Val::Word(self.cell(at, v))
+                }
+            },
             Kind::Fn(f, _) => self.function_value(at, f, Vec::new()),
             Kind::Over(_, _, _) => panic "an operator that `mono` left",
             Kind::Range(_, _, _) => panic "a range outside a for",
@@ -1687,6 +1710,7 @@ impl Lower {
                     Option::None => false,
                 }
             },
+            Kind::Pack(x) => self.indices(x, out),
             Kind::Index(x, i) => {
                 if !self.indices(x, out) {
                     return false;
@@ -1864,6 +1888,56 @@ impl Lower {
         };
     }
 
+    /// The object of a trait that `at` is, with `v` in it.
+    fn cell(int at, Val v) -> int {
+        let ty = self.body.exprs[at].ty;
+        let def = self.class_of(ty);
+        let out = self.blank(ty, def);
+        self.put_word(out, 0, self.ssa.int(def.tag), true);
+        self.put(out, 1, tails(def, self.body.enums)[1], v, def.fields[1].ty);
+        return out;
+    }
+
+    /// The same for a call that writes to the value where it is, the place `path` leads
+    /// to. The object has no count of its own of the value, as a write with a second
+    /// owner may be to a copy, and both are pinned: a name that the function makes for
+    /// one of them is of a copy. `let_go` ends it. Where the function may `replace` what
+    /// is at the place, the value has an owner more, and no mark from before.
+    fn lent_cell(int at, Vec<int> path, bool replace) -> int {
+        let x = match self.body.exprs[at].kind {
+            Kind::Pack(x) => x,
+            default => panic "an object of no value",
+        };
+        let again = path;
+        let v = self.place(x, path);
+        if let Kind::Local(_) = self.body.exprs[x].kind {} else {
+            self.held.insert(v, true);
+        }
+        if replace {
+            self.ssa.emit(Ty::Bool, Op::RcInc { src: v, guard: Option::None });
+            let mine = self.place(x, again);
+            self.held.insert(mine, true);
+            self.ssa.emit(Ty::Bool, Op::RcInc { src: mine, guard: Option::None });
+            self.ssa.emit(Ty::Bool, Op::RcDec { src: v, guard: Option::None });
+            v = mine;
+        }
+        let ty = self.body.exprs[at].ty;
+        let def = self.class_of(ty);
+        let out = self.blank(ty, def);
+        self.held.insert(out, true);
+        self.put_word(out, 0, self.ssa.int(def.tag), true);
+        let bits = self.ssa.emit(Ty::I64, Op::Cast { kind: CastKind::Word, to: Ty::I64, src: v });
+        let word = self
+            .ssa
+            .emit(Ty::HeapRef, Op::Cast { kind: CastKind::Word, to: Ty::HeapRef, src: bits });
+        self.held.insert(word, true);
+        self.put_word(out, 1, word, false);
+        let pin = self.ssa.emit(Ty::Bool, Op::CowPin { src: v });
+        self.ssa.emit(Ty::Bool, Op::CowPin { src: out });
+        self.lent_in.push(new Lent(out, v, pin, replace));
+        return out;
+    }
+
     fn class_of(Type ty) -> ClassDef {
         return match ty {
             Type::Class(i, _, _) => self.body.classes[i],
@@ -1948,6 +2022,34 @@ impl Lower {
             );
     }
 
+    /// A new object of the class `def`, with nothing in it yet.
+    fn blank(Type ty, ClassDef def) -> int {
+        let which = match ty {
+            Type::Class(i, _, _) => i,
+            default => 0,
+        };
+        let count = def.fields.len();
+        for s in tails(def, self.body.enums) {
+            count += s.len();
+        }
+        // Two bits a word, for as many as an `int` has room for.
+        let kinds = 0;
+        let row = word_kinds(def, self.body.enums);
+        let i = 0;
+        while i < count && i < 32 {
+            kinds = kinds | (row[i] & 3) << i * 2;
+            i += 1;
+        }
+        let out = self
+            .ssa
+            .emit(
+                Ty::HeapRef,
+                Op::Alloc { kind: AllocKind::Object(which, count), elems: [], kinds: kinds },
+            );
+        self.mixed(ty, out, out);
+        return out;
+    }
+
     fn new_(Type ty, Vec<int> args, Vec<int> at) -> Val {
         let def = self.class_of(ty);
         let rest = tails(def, self.body.enums);
@@ -1970,30 +2072,8 @@ impl Lower {
             words.push(v);
             paths.push(path);
         }
-        let which = match ty {
-            Type::Class(i, _, _) => i,
-            default => 0,
-        };
-        let count = def.fields.len();
-        for s in rest {
-            count += s.len();
-        }
-        // Two bits a word, for as many as an `int` has room for.
-        let kinds = 0;
-        let row = word_kinds(def, self.body.enums);
+        let out = self.blank(ty, def);
         let i = 0;
-        while i < count && i < 32 {
-            kinds = kinds | (row[i] & 3) << i * 2;
-            i += 1;
-        }
-        let out = self
-            .ssa
-            .emit(
-                Ty::HeapRef,
-                Op::Alloc { kind: AllocKind::Object(which, count), elems: [], kinds: kinds },
-            );
-        self.mixed(ty, out, out);
-        i = 0;
         for v in words {
             if def.fields[at[i]].borrow {
                 self.lend(out, at[i], args[i], paths[i]);
@@ -3590,6 +3670,12 @@ impl Lower {
         i = 0;
         for x in late {
             let path = paths[i];
+            if let Kind::Pack(_) = self.body.exprs[x[1]].kind {
+                let replaces = effect.replaces && root(self.body, x[1]) < -1;
+                words[x[0]] = self.lent_cell(x[1], path, replaces);
+                i += 1;
+                continue;
+            }
             let v = self.place(x[1], path);
             if root(self.body, x[1]) < -1 {
                 again = again || has(effect.gives, x[2]);
@@ -3643,6 +3729,13 @@ impl Lower {
     }
 
     fn let_go(Vec<int> held) {
+        while let Option::Some(x) = self.lent_in.pop() {
+            let _ = self.ssa.emit(Ty::Bool, Op::CowUnpin { src: x.value, saved: x.pin });
+            if !x.counted {
+                self.ssa.emit(Ty::Bool, Op::RcInc { src: x.value, guard: Option::None });
+            }
+            self.ssa.emit(Ty::Bool, Op::RcDec { src: x.cell, guard: Option::None });
+        }
         for v in held {
             self.ssa.emit(Ty::Bool, Op::RcDec { src: v, guard: Option::None });
         }

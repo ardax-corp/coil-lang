@@ -42,6 +42,11 @@ use compiler::types::other_tuple;
 use compiler::types::ClassDef;
 use compiler::types::EnumDef;
 use compiler::types::Field;
+use compiler::types::FORALL;
+use compiler::types::RIGID;
+use compiler::types::Rank;
+use compiler::types::instead;
+use compiler::types::rigid_in;
 use compiler::types::Ty;
 use compiler::types::Types;
 use compiler::types::cases;
@@ -93,6 +98,8 @@ use compiler::types::lettered;
 use compiler::types::same;
 use compiler::types::spread_refusals;
 use compiler::types::bare;
+use compiler::types::trait_of;
+use compiler::types::has_param;
 use compiler::types::has_readonly;
 use compiler::types::is_readonly;
 use compiler::types::is_sealed;
@@ -420,6 +427,12 @@ class Checked {
     pub based: HashMap<int, Ty>,
     /// The reads of a field that not every case of the enum has.
     pub unsure: HashMap<int, bool>,
+    /// The values that are put into an object of a trait or into a `forall` type, and
+    /// the type of that.
+    pub packed: HashMap<int, Ty>,
+    /// For those into a `forall` type, what the type parameters of the function or of
+    /// the other `forall` type stand for: `RIGID` is the first one of the `forall`.
+    pub ranked: HashMap<int, Vec<Ty>>,
 }
 
 class Rules {
@@ -435,6 +448,24 @@ impl Checked {
     /// method.
     pub fn kept(Signature sig) -> Vec<Contract> {
         return kept(sig, self.rules);
+    }
+
+    /// What the call `e` of the function value `f` gives.
+    pub fn result_of(int f, int e) -> Ty {
+        return match self.types[f] {
+            Ty::Fn(_, gives) => gives,
+            Ty::Class(i, _, args) => match self.classes[i].rank {
+                Option::Some(r) => {
+                    let all = self.given.get(e).unwrap_or(Vec::new());
+                    for t in args {
+                        all.push(t);
+                    }
+                    with(r.gives, all)
+                },
+                Option::None => Ty::Unknown,
+            },
+            default => Ty::Unknown,
+        };
     }
 
     /// The name of function `at` in a program: those of one name have what they
@@ -587,6 +618,13 @@ fn check(Modules program) -> Checked {
         Vec::new(),
         HashMap::new(),
         HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        RIGID,
+        HashMap::new(),
+        HashMap::new(),
+        Vec::new(),
+        HashMap::new(),
     );
     let i = 0;
     while i < next_id {
@@ -658,6 +696,29 @@ fn check(Modules program) -> Checked {
             given.insert(id, out);
         }
         f += 1;
+    }
+    let ranked: HashMap<int, Vec<Ty>> = HashMap::new();
+    for id in c.ranked.keys() {
+        if let Option::Some(r) = c.ranked.get(id) {
+            let out: Vec<Ty> = [];
+            let first: Vec<Ty> = [];
+            for k in 0..r.count {
+                first.push(Ty::Param(RIGID + k, ""));
+            }
+            for t in r.given {
+                let ty = plain_type(c.types.whole(t));
+                if is_open(ty) && refusals[r.at].is_none() {
+                    refusals[r.at] = Option::Some("a type parameter that nothing tells");
+                }
+                out.push(instead(ty, r.base, first));
+            }
+            ranked.insert(id, out);
+            let to = plain_type(c.types.whole(c.packed.get(id).unwrap_or(Ty::Unknown)));
+            if is_open(to) && refusals[r.at].is_none() {
+                refusals[r.at] = Option::Some("a type that nothing tells");
+            }
+            c.packed.insert(id, to);
+        }
     }
     // What a function without a declared result returns is known from its
     // body only.
@@ -787,7 +848,26 @@ fn check(Modules program) -> Checked {
         c.states,
         c.based,
         c.unsure,
+        c.packed,
+        ranked,
     );
+}
+
+/// A value that goes into a `forall` type in the function `at`: the type parameters of
+/// that are `count` from `base` on.
+class Ranked {
+    pub at: int,
+    pub base: int,
+    pub count: int,
+    pub given: Vec<Ty>,
+}
+
+/// `ty` has to have the trait `of`, for the value `e` or, where `calls`, for the call.
+class Owing {
+    pub ty: Ty,
+    pub of: int,
+    pub e: Expr,
+    pub calls: bool,
 }
 
 /// The invariants that `sig` checks when it returns. An object of a `readonly
@@ -1502,6 +1582,19 @@ class Checker {
     pub based: HashMap<int, Ty>,
     /// The reads of a field that not every case of the enum has.
     pub unsure: HashMap<int, bool>,
+    /// The values that are put into an object of a trait, and the type of that.
+    pub packed: HashMap<int, Ty>,
+    /// The classes of the `forall` types, by what they say.
+    pub ranks: HashMap<string, int>,
+    /// The first number that no type parameter of a `forall` type has yet.
+    pub rigid: int,
+    /// The traits of those that have some.
+    pub rigid_bounds: HashMap<int, Vec<int>>,
+    pub ranked: HashMap<int, Ranked>,
+    /// The traits that types have to have where a `forall` type is made or called.
+    pub owing: Vec<Owing>,
+    /// The class of the objects of each trait that a type names.
+    pub objects: HashMap<int, int>,
 }
 
 impl Checker {
@@ -2595,6 +2688,10 @@ impl Checker {
                             c.is_readonly || goes_by_name(m) && m.native,
                             -1,
                             false,
+                            -1,
+                            [],
+                            -1,
+                            Option::None,
                         ),
                     );
             }
@@ -3382,10 +3479,19 @@ impl Checker {
         if self.lost {
             return;
         }
+        self.have_owed();
         for (e, at) in self.bounded {
             let given = self.given.get(e.id).unwrap_or(Vec::new());
+            let of = self.functions[at].of_trait;
+            if of >= 0 && self.object_has(self.types.resolve(given[0]), of) {
+                self.object_call(e, at, self.types.resolve(given[0]));
+            }
             for b in self.functions[at].bounds {
                 let ty = self.types.resolve(given[b.param]);
+                if b.param == 0 && of >= 0 && self.object_has(ty, of) {
+                    // The value in it has what the trait asks for.
+                    continue;
+                }
                 // `==` and what else reaches into a value is looked at where it is made.
                 let t = self.traits.all[b.of];
                 let known = is_plain(ty) || !t.native || operator_names(t.name);
@@ -3507,6 +3613,270 @@ impl Checker {
                 }
             },
             default => (),
+        }
+    }
+
+    // ---------------------------------------------------------- `forall` types
+
+    /// The type `forall names. body`: that of a class made for what it says. The type
+    /// parameters are in the order they come, so their names and order make no other
+    /// type. None for one that is of no function.
+    fn forall_type(Vec<TypeParam> names, Type body) -> Option<Ty> {
+        let outer = self.params;
+        let marked = self.marked;
+        let base = self.rigid;
+        self.rigid += names.len();
+        for i in 0..names.len() {
+            let name = names[i].name.text;
+            self.params.insert(name, Ty::Param(base + i, name));
+        }
+        let bounds = self.bounds_of(names, base);
+        let is_marked = self.marked.len() > 0;
+        self.marked = marked;
+        let of = self.any_type(body);
+        self.params = outer;
+        let ty = of?;
+        let all = bounds?;
+        let order: Vec<int> = [];
+        rigid_in(ty, base, order);
+        if order.len() == 0 {
+            // No call says what they are.
+            return of;
+        }
+        let first: Vec<Ty> = [];
+        for _ in names {
+            first.push(Ty::Unit);
+        }
+        for k in 0..order.len() {
+            first[order[k] - base] = Ty::Param(k, "@" + k.show() + ";");
+        }
+        let own: Vec<(int, int)> = [];
+        let said = "";
+        let texts: Vec<string> = [];
+        for k in 0..order.len() {
+            let has: Vec<string> = [];
+            for b in all {
+                if b.param == order[k] {
+                    own.push((k, b.of));
+                    said += " " + k.show() + ":" + b.of.show();
+                    has.push(short(self.traits.all[b.of].name));
+                }
+            }
+            texts
+                .push(
+                    "@" + k.show() + ";" + if has.len() > 0 {
+                        ": " + has.join(" + ")
+                    } else {
+                        ""
+                    },
+                );
+        }
+        let (takes, gives) = match bare(ty) {
+            Ty::Fn(takes, gives) => (takes, gives),
+            default => {
+                return Option::None;
+            },
+        };
+        if is_marked {
+            return Option::None;
+        }
+        let holes: Vec<Ty> = [];
+        let of_takes: Vec<Ty> = [];
+        for t in takes {
+            of_takes.push(holed(t, base, first, holes));
+        }
+        let of_gives = holed(gives, base, first, holes);
+        let name = FORALL + texts.join(", ") + ". " + ty_text(Ty::Fn(of_takes, of_gives));
+        let key = name + said;
+        let at = self.ranks.get(key).unwrap_or(-1);
+        if at < 0 {
+            at = self.classes.len();
+            self.ranks.insert(key, at);
+            let params: Vec<string> = [];
+            for k in 0..holes.len() {
+                params.push("$" + k.show() + ";");
+            }
+            self
+                .classes
+                .push(
+                    new ClassDef(
+                        name,
+                        params,
+                        [new Field("%tag", Ty::Int, false, false, false, false)],
+                        Option::None,
+                        false,
+                        true,
+                        false,
+                        false,
+                        true,
+                        -1,
+                        false,
+                        -1,
+                        [],
+                        -1,
+                        Option::Some(new Rank(order.len(), own, of_takes, of_gives)),
+                    ),
+                );
+        }
+        return Option::Some(Ty::Class(at, name, holes));
+    }
+
+    /// What a value of the `forall` type `t` is where `given` stand for its type
+    /// parameters.
+    fn opened(Ty t, Vec<Ty> given) -> (Vec<Ty>, Ty) {
+        if let Ty::Class(i, _, args) = t {
+            if let Option::Some(r) = self.classes[i].rank {
+                let all: Vec<Ty> = [];
+                for t in given {
+                    all.push(t);
+                }
+                for a in args {
+                    all.push(a);
+                }
+                let takes: Vec<Ty> = [];
+                for x in r.takes {
+                    takes.push(self.put(x, all));
+                }
+                return (takes, self.put(r.gives, all));
+            }
+        }
+        return (Vec::new(), Ty::Unknown);
+    }
+
+    fn rank(Ty t) -> Option<Rank> {
+        if self.ranks.keys().len() == 0 {
+            return Option::None;
+        }
+        return match self.types.resolve(t) {
+            Ty::Class(i, _, _) => self.classes[i].rank,
+            default => Option::None,
+        };
+    }
+
+    /// The type of `e` where a `forall` type goes, which it is put into if it can be.
+    /// None where `e` has to be looked at in another way.
+    fn ranked_expr(Expr e, Ty want) -> Option<Ty> {
+        if self.rank(want).is_none() {
+            return Option::None;
+        }
+        match e.kind {
+            ExprKind::Name(_) => {},
+            ExprKind::Path(_) => {},
+            ExprKind::Field(_, _) => {},
+            ExprKind::Call(_, _) => {},
+            ExprKind::Index(_, _) => {},
+            default => {
+                return Option::None;
+            },
+        }
+        let found = self.expr(e, Ty::Unknown);
+        return Option::Some(
+            if self.as_forall(e, want, found) {
+                bare(self.types.resolve(want))
+            } else {
+                found
+            },
+        );
+    }
+
+    /// Puts `e`, a value of type `from`, into the `forall` type `to`, if it is of all
+    /// types that this says: a generic function, or a value of another `forall` type.
+    fn as_forall(Expr e, Ty to, Ty from) -> bool {
+        let r = match self.rank(to) {
+            Option::Some(r) => r,
+            Option::None => {
+                return false;
+            },
+        };
+        let want = bare(self.types.resolve(to));
+        let found = bare(self.types.resolve(from));
+        let given: Vec<Ty> = [];
+        let bounds: Vec<(int, int)> = [];
+        if let Option::Some(own) = self.rank(found) {
+            if same_head(want, found) {
+                return false;
+            }
+            let fresh: Vec<Ty> = [];
+            for _ in 0..own.count {
+                fresh.push(self.types.fresh());
+            }
+            let (takes, gives) = self.opened(found, fresh);
+            found = Ty::Fn(takes, gives);
+            given = fresh;
+            for (k, of) in own.bounds {
+                bounds.push((k, of));
+            }
+        } else {
+            let is_value = match e.kind {
+                ExprKind::Call(_, _) => false,
+                default => is_fn(found) && self.callee_of[e.id] >= 0,
+            };
+            if !is_value {
+                return false;
+            }
+            given = self.given.get(e.id).unwrap_or(Vec::new());
+            for b in self.functions[self.callee_of[e.id]].bounds {
+                bounds.push((b.param, b.of));
+            }
+        }
+        let base = self.rigid;
+        let own: Vec<Ty> = [];
+        for k in 0..r.count {
+            own.push(Ty::Param(base + k, "t" + (base + k - RIGID + 500).show()));
+        }
+        self.rigid += r.count;
+        let (takes, gives) = self.opened(want, own);
+        let before = self.types.bound;
+        let fits = self.types.unify(Ty::Fn(takes, gives), found);
+        // What is around knows nothing of the type parameters.
+        for t in parts(want) {
+            let out: Vec<int> = [];
+            rigid_in(self.types.whole(t), base, out);
+            fits = fits && out.len() == 0;
+        }
+        if !fits {
+            self.types.bound = before;
+            return false;
+        }
+        for (k, of) in r.bounds {
+            let all = self.rigid_bounds.get(base + k).unwrap_or(Vec::new());
+            all.push(of);
+            self.rigid_bounds.insert(base + k, all);
+        }
+        for (k, of) in bounds {
+            self.owing.push(new Owing(given[k], of, e, false));
+        }
+        self.packed.insert(e.id, want);
+        self.ranked.insert(e.id, new Ranked(self.at, base, r.count, given));
+        return true;
+    }
+
+    /// Reports the types that lack a trait which a `forall` type asks for.
+    fn have_owed() {
+        for x in self.owing {
+            let ty = self.types.resolve(x.ty);
+            if is_open(ty) || self.has(ty, x.of) {
+                continue;
+            }
+            let name = short(self.traits.all[x.of].name);
+            let own: Vec<int> = [];
+            rigid_in(ty, RIGID, own);
+            let text = if own.len() > 0 {
+                "Cannot pass constrained polymorphic value where unconstrained `forall` is expected"
+            } else if is_param(ty) {
+                "Cannot satisfy constraint `" + name + "<" + ty_text(ty) + ">`"
+            } else if is_generic(ty) {
+                let _ = self.refuse("a bound of a `forall` type");
+                ""
+            } else if x.calls || self.rank(self.node_types[x.e.id]).is_some() {
+                "No instance for `" + name + "<" + ty_text(ty) + ">`"
+            } else {
+                // `have_bounds` reports it.
+                ""
+            };
+            if text != "" {
+                self.report("E0119", text, x.e.start, x.e.end, Option::None);
+            }
         }
     }
 
@@ -4192,7 +4562,7 @@ impl Checker {
                     return Option::None;
                 }
                 filled[i] = true;
-                self.argument(takes[i], a.value, known, k);
+                self.argument(e, takes[i], a.value, known, k);
                 continue;
             }
             // The types of what goes to the next parameters.
@@ -4336,7 +4706,7 @@ impl Checker {
                         "function argument",
                     );
                 } else {
-                    self.argument(to, a.value, known, k);
+                    self.argument(e, to, a.value, known, k);
                 }
             }
         }
@@ -4354,14 +4724,23 @@ impl Checker {
         return Option::Some(left);
     }
 
-    fn argument(Ty want, Expr x, Vec<Ty> known, int k) {
+    /// `x`, an argument of the call `e`.
+    fn argument(Expr e, Ty want, Expr x, Vec<Ty> known, int k) {
         self.settle();
         let found = if known.len() > 0 {
             known[k]
         } else {
             self.expr(x, want)
         };
-        self.coerce(want, found, x, x.start, x.end, "function argument");
+        if self.sealing && !self.convert(want, found, e.start, e.end, "function argument") {
+            return;
+        }
+        let at = if self.trait_of(want) >= 0 {
+            e
+        } else {
+            x
+        };
+        self.coerce(want, found, x, at.start, at.end, "function argument");
     }
 
     fn signature(int at) {
@@ -4450,6 +4829,8 @@ impl Checker {
             },
             Option::None => if f.is_gen {
                 self.coroutine(self.types.fresh(), self.types.fresh(), self.types.fresh())
+            } else if sig.of_trait >= 0 && is_empty(f.body) {
+                Ty::Unit
             } else {
                 self.types.fresh()
             },
@@ -4545,6 +4926,7 @@ impl Checker {
                 }
                 Option::Some(fn_type(takes, self.any_type(gives)?))
             },
+            TypeKind::Forall(names, body) => self.forall_type(names, body),
             TypeKind::Fn(params, gives) => {
                 let takes: Vec<Ty> = [];
                 for p in params.params {
@@ -4567,7 +4949,12 @@ impl Checker {
                     if let Option::Some(i) = self.names.aliases.get(path.text()) {
                         return self.whole_alias(i, of, t);
                     }
-                    return self.named_type(path.text(), of);
+                    let known = self.named_type(path.text(), of);
+                    return if known.is_none() && args.len() == 0 {
+                        self.object_type(path, t)
+                    } else {
+                        known
+                    };
                 }
                 if path.segments.len() == 2 && args.len() == 0 {
                     if let Option::Some(t) = self.projection(
@@ -4586,6 +4973,9 @@ impl Checker {
                 }
                 if let Option::Some(i) = self.class_at(path, path.segments.len()) {
                     return self.whole_class(i, of);
+                }
+                if args.len() == 0 && self.enum_at(path, path.segments.len()).is_none() {
+                    return self.object_type(path, t);
                 }
                 self.whole_enum(self.enum_at(path, path.segments.len())?, of)
             },
@@ -4781,6 +5171,7 @@ impl Checker {
         self.alias = HashMap::new();
         self.changed = Option::None;
         self.bounded = Vec::new();
+        self.owing = Vec::new();
         self.open = Vec::new();
         self.refusal = refusal;
         self.returns = returns;
@@ -5914,6 +6305,10 @@ impl Checker {
             } else {
                 self.good()
             };
+            if !same(want, self.returns) && self.trait_of(want) >= 0 {
+                // It may be the whole result, which is no object.
+                want = Ty::Unknown;
+            }
             let found = self.expr(e, want);
             // A `?` in it can have told more.
             want = if names_result(e) {
@@ -6363,6 +6758,16 @@ impl Checker {
     /// The type of `e`. `want` is the type its place has, `Unknown` for any:
     /// it makes a literal a `byte`, and is not checked here.
     fn expr(Expr e, Ty want) -> Ty {
+        if self.objects.keys().len() > 0 {
+            if let Option::Some(out) = self.packed_expr(e, want) {
+                return out;
+            }
+        }
+        if self.ranks.keys().len() > 0 {
+            if let Option::Some(out) = self.ranked_expr(e, want) {
+                return out;
+            }
+        }
         let ty = match e.kind {
             ExprKind::Int(n) => self.int(e, n, want),
             ExprKind::Float(text) => self.float(e, text, want),
@@ -6450,7 +6855,7 @@ impl Checker {
         for x in items {
             let i = out.len();
             out.push(
-                self.expr(
+                self.item_expr(
                     x,
                     if i < hints.len() {
                         hints[i]
@@ -6497,7 +6902,7 @@ impl Checker {
         }
         for f in fields {
             let i = at_name(names, f.name.text);
-            own[i] = self.expr(
+            own[i] = self.item_expr(
                 f.value,
                 if i < hints.len() {
                     hints[i]
@@ -6507,6 +6912,280 @@ impl Checker {
             );
         }
         return Ty::Class(class, self.classes[class].name, own);
+    }
+
+    // --------------------------------------------------------- trait objects
+
+    /// The trait whose object a `t` is, or -1.
+    fn trait_of(Ty t) -> int {
+        return if self.objects.keys().len() == 0 {
+            -1
+        } else {
+            trait_of(self.types.resolve(t), self.classes)
+        };
+    }
+
+    /// The type of the objects of the trait that `path` names, which `t` says.
+    fn object_type(Path path, Type t) -> Option<Ty> {
+        let n = path.segments.len();
+        let of = if n == 1 {
+            self.trait_named(path.text())?
+        } else {
+            let there = self.module_at(path, n - 1)?;
+            there.traits.get(path.leaf().text)?
+        };
+        let def = self.traits.all[of];
+        if def.refusal.is_some() || def.native && (def.name == "Send" || def.name == "Sync") {
+            return Option::None;
+        }
+        if def.params.len() != 1 {
+            self.report(
+                "E0119",
+                "Typeclass `" + short(def.name) + "` cannot be used as a bare value type",
+                t.start,
+                t.end,
+                Option::Some("existential parameters require a unary typeclass"),
+            );
+            return Option::None;
+        }
+        return Option::Some(Ty::Class(self.object_class(of), def.name, Vec::new()));
+    }
+
+    /// The class of the objects of trait `of`: `mono` gives it one below for each
+    /// type that is put into it.
+    fn object_class(int of) -> int {
+        if let Option::Some(at) = self.objects.get(of) {
+            return at;
+        }
+        let at = self.classes.len();
+        self.objects.insert(of, at);
+        self
+            .classes
+            .push(
+                new ClassDef(
+                    self.traits.all[of].name,
+                    Vec::new(),
+                    [new Field("%tag", Ty::Int, false, false, false, false)],
+                    Option::None,
+                    false,
+                    true,
+                    false,
+                    false,
+                    false,
+                    -1,
+                    false,
+                    of,
+                    [],
+                    -1,
+                    Option::None,
+                ),
+            );
+        return at;
+    }
+
+    /// The type of `e` where an object goes: that, if its value can be put into one.
+    /// None where `e` has to be looked at in another way.
+    fn packed_expr(Expr e, Ty want) -> Option<Ty> {
+        if self.trait_of(want) < 0 {
+            return Option::None;
+        }
+        if let ExprKind::Group(_) = e.kind {
+            return Option::None;
+        }
+        let found = self.expr(e, Ty::Unknown);
+        let from = self.types.whole(found);
+        if is_open(from) ||
+           is_readonly(from) ||
+           same(from, Ty::Never) ||
+           same(from, Ty::Unknown) ||
+           is_param(from) ||
+           self.trait_of(from) == self.trait_of(want) {
+            return Option::Some(found);
+        }
+        if !self.has(from, self.trait_of(want)) {
+            // Who asked for it reports that.
+            return Option::Some(found);
+        }
+        let to = bare(self.types.resolve(want));
+        self.packed.insert(e.id, to);
+        return Option::Some(to);
+    }
+
+    /// `expr` of a part of a value, which is an object there if `want` says so.
+    fn item_expr(Expr e, Ty want) -> Ty {
+        let found = self.expr(e, want);
+        if self.trait_of(want) < 0 || is_readonly(self.types.whole(found)) {
+            return found;
+        }
+        let to = bare(self.types.resolve(want));
+        self.coerce(to, found, e, e.start, e.end, "constructor argument");
+        return to;
+    }
+
+    /// Puts `e`, a value of type `from`, into an object of type `to`.
+    fn pack(Expr e, Ty from, Ty to, int start, int end) {
+        let of = self.trait_of(to);
+        let name = short(self.traits.all[of].name);
+        if is_open(from) || is_generic(from) {
+            self.report(
+                "E0119",
+                "Cannot pack open generic value as `" + name + "`",
+                start,
+                end,
+                Option::Some(
+                    "bare-class existentials require a concrete value type at the pack site",
+                ),
+            );
+            return;
+        }
+        if !self.has(from, of) {
+            if self.lost {
+                self.refuse("an object of a type that may have an instance left out");
+                return;
+            }
+            self.report(
+                "E0119",
+                "No instance for `" + name + "<" + ty_text(from) + ">`",
+                start,
+                end,
+                Option::None,
+            );
+            return;
+        }
+        self.packed.insert(e.id, to);
+    }
+
+    /// Whether `ty` is an object whose value has the trait `of`, and has no instance
+    /// of it itself.
+    fn object_has(Ty ty, int of) -> bool {
+        let own = self.trait_of(ty);
+        if own < 0 {
+            return false;
+        }
+        for t in self.traits.with_above(own) {
+            if t == of {
+                return !self.has(bare(ty), of);
+            }
+        }
+        return false;
+    }
+
+    /// Looks at a call `e` of the trait function `at` on an object.
+    fn object_call(Expr e, int at, Ty ty) {
+        let f = self.functions[at];
+        let name = short(f.name);
+        if f.type_params.len() > self.traits.all[f.of_trait].params.len() {
+            let object = ty_text(bare(ty));
+            self.report(
+                "E0119",
+                "`" + f.decl.name.text +
+                "` has type parameters of its own, so it cannot be called on a `" + object +
+                "` trait object",
+                e.start,
+                e.end,
+                Option::Some(
+                    "take the value as a generic `T: " + object +
+                    "` parameter, whose calls are made at each type",
+                ),
+            );
+        } else if f.decl.is_static {
+            self.refuse("a static function of the type in a trait object");
+        } else if is_beside(f.params, 0) {
+            self.refuse("a call on a trait object with others of its type in an argument");
+        } else if has_assoc(f.returns) || has_param(f.returns, 0) && !is_param(f.returns) {
+            self.refuse("a call on a trait object that gives something with its type in it");
+        }
+    }
+
+    /// `x.name(args)` of an object of type `ty`.
+    fn object_method(Expr e, Ty ty, string name, Vec<Arg> args) -> Ty {
+        for of in self.traits.with_above(self.trait_of(ty)) {
+            if let Option::Some(at) = self.traits.all[of].methods.get(name) {
+                return self.trait_call(e, name, at, Option::None, Option::Some(ty), args);
+            }
+        }
+        return match self.trait_method(e, ty, name, args) {
+            Option::Some(out) => out,
+            Option::None => self.no_method(e, name),
+        };
+    }
+
+    /// Checks `e`, a comparison of two of type `ty`, where that is an object or has
+    /// some that cannot be compared. False where it is another's to do.
+    fn compares_objects(Expr e, BinaryOp op, Ty ty) -> bool {
+        let (name, method) = operator_function(op).unwrap_or(("", ""));
+        let of = self.prelude.traits.get(name).unwrap_or(-1);
+        let equality = op == BinaryOp::Eq || op == BinaryOp::Ne;
+        let own = self.trait_of(ty) >= 0;
+        let bad = if own {
+            if self.object_has(ty, of) {
+                self.operator(e, self.traits.all[of].methods.get(method).unwrap_or(-1), ty);
+                return true;
+            }
+            ty
+        } else {
+            match self.incomparable(ty, of, Vec::new()) {
+                Option::Some(t) => t,
+                Option::None => {
+                    return false;
+                },
+            }
+        };
+        let text = ty_text(bad);
+        let needs = if equality {
+            "Eq"
+        } else {
+            "Ord"
+        };
+        self.report(
+            "E0119",
+            "Cannot compare `" + text + "` trait objects with `" + binary(op) + "`: `" + text +
+            "` has no `" + needs + "` superclass",
+            e.start,
+            e.end,
+            Option::Some(
+                "declare `Eq` (or `Ord`) on the trait's parameter (`trait " + text +
+                "<S: Eq>`) to compare the values it packs",
+            ),
+        );
+        return true;
+    }
+
+    /// The type of the objects in a `t` that do not have trait `of`.
+    fn incomparable(Ty t, int of, Vec<string> seen) -> Option<Ty> {
+        let ty = bare(self.types.resolve(t));
+        if self.trait_of(ty) >= 0 {
+            return if self.object_has(ty, of) || self.has(ty, of) {
+                Option::None
+            } else {
+                Option::Some(ty)
+            };
+        }
+        if let Ty::Class(_, _, _) = ty {
+            // Its own `Eq` says it, or it is one object.
+            if !is_record(ty) {
+                return Option::None;
+            }
+        }
+        let below = parts(ty);
+        if is_enum(ty) {
+            if at_name(seen, ty_text(ty)) >= 0 {
+                return Option::None;
+            }
+            seen.push(ty_text(ty));
+            for c in cases(ty, self.enums).unwrap_or(Vec::new()) {
+                for p in c.payload {
+                    below.push(p);
+                }
+            }
+        }
+        for x in below {
+            let bad = self.incomparable(x, of, seen);
+            if bad.is_some() {
+                return bad;
+            }
+        }
+        return Option::None;
     }
 
     /// The class of the records with these fields, which stand in order.
@@ -6536,6 +7215,10 @@ impl Checker {
                     false,
                     -1,
                     false,
+                    -1,
+                    [],
+                    -1,
+                    Option::None,
                 ),
             );
         return at;
@@ -6801,6 +7484,25 @@ impl Checker {
     /// `e` of type `found` where a value of type `want` goes: an integer
     /// literal there is a `byte`.
     fn coerce(Ty want, Ty found, Expr e, int start, int end, string context) {
+        if self.trait_of(want) >= 0 {
+            let from = self.types.whole(found);
+            let is_value = match bare(from) {
+                Ty::Var(_) => false,
+                Ty::Unknown => false,
+                Ty::Never => false,
+                default => self.trait_of(from) != self.trait_of(want),
+            };
+            if is_value {
+                if self.convert(want, found, start, end, context) {
+                    let to = bare(self.types.resolve(want));
+                    self.pack(peel(e), bare(from), to, start, end);
+                }
+                return;
+            }
+        }
+        if self.ranks.keys().len() > 0 && self.as_forall(peel(e), want, found) {
+            return;
+        }
         if same(self.types.resolve(want), Ty::Byte) {
             if same(self.types.resolve(found), Ty::Int) {
                 if same(self.retype(e, found), Ty::Byte) {
@@ -7228,6 +7930,10 @@ impl Checker {
 
     /// A value of type `ty` that is `x` goes to another thread.
     fn goes(Expr e, Expr x, Ty ty, Need need) {
+        if self.packed.contains(peel(x).id) {
+            // What is put into the object there is known.
+            ty = self.node_types[peel(x).id];
+        }
         let u = new Crossing(self.at, need, ty, Prop::Send, e.start, e.end);
         if self.is_bare(x) {
             return;
@@ -7418,12 +8124,29 @@ impl Checker {
             default => "",
         };
         let ty = self.types.resolve(of);
+        let of_rank = self.rank(ty);
         let (takes, gives) = match ty {
             Ty::Fn(takes, gives) => (takes, gives),
             Ty::Unknown => {
                 return ty;
             },
-            default => {
+            default => if let Option::Some(r) = of_rank {
+                let given: Vec<Ty> = [];
+                for _ in 0..r.count {
+                    given.push(self.types.fresh());
+                }
+                for (k, of) in r.bounds {
+                    self.owing.push(new Owing(given[k], of, e, true));
+                }
+                self.given.insert(e.id, given);
+                self.calls.push(e.id);
+                for a in args {
+                    if a.spread {
+                        return self.refuse("a call of a `forall` value with a spread argument");
+                    }
+                }
+                self.opened(ty, given)
+            } else {
                 if name == "" || is_open(ty) {
                     return self.refuse("a call of a value");
                 }
@@ -7772,6 +8495,9 @@ impl Checker {
             self.operator(e, at, ty);
             return Ty::Bool;
         }
+        if self.objects.keys().len() > 0 && self.compares_objects(e, op, ty) {
+            return Ty::Bool;
+        }
         let equality = op == BinaryOp::Eq || op == BinaryOp::Ne;
         if is_generic(ty) && !(equality && self.can_equal(ty)) {
             self.refuse("an operator on a type parameter");
@@ -7874,7 +8600,7 @@ impl Checker {
 
     /// Whether something in a value of type `t` has an instance of `Eq`.
     fn has_own(Ty t, Vec<int> seen) -> bool {
-        if is_record(t) || self.overloaded(BinaryOp::Eq, t).is_some() {
+        if is_record(t) || self.trait_of(t) >= 0 || self.overloaded(BinaryOp::Eq, t).is_some() {
             return true;
         }
         for x in parts(t) {
@@ -8483,7 +9209,7 @@ impl Checker {
                 Option::Some("annotate as `Vec<T>` (growable) or `[T; 0]` (fixed empty array)"),
             );
         }
-        let of = if is_vec(is) {
+        let of = if is_vec(is) || is_array(is) && self.trait_of(element(is)) >= 0 {
             element(is)
         } else {
             self.types.fresh()
@@ -8491,7 +9217,7 @@ impl Checker {
         let fixed = is_array(is) || !is_vec(is);
         let i = 0;
         for x in items {
-            let found = self.expr(x, of);
+            let found = self.item_expr(x, of);
             if self.types.resolve(of) == Ty::Byte && self.types.resolve(found) == Ty::Int {
                 found = self.retype(x, found);
             }
@@ -8608,7 +9334,7 @@ impl Checker {
                     }
                 }
                 if n == 2 && p.segments[0].text == "Vec" && !self.names.others.contains("Vec") {
-                    return self.new_vec(e, p.segments[1].text, args);
+                    return self.new_vec(e, p.segments[1].text, args, want);
                 }
                 return self.make(e, p, args, want);
             },
@@ -8830,6 +9556,13 @@ impl Checker {
     /// Whether `ty` has the trait `of`, as far as `ty` is known.
     fn has(Ty ty, int of) -> bool {
         if let Ty::Param(i, _) = ty {
+            for own in self.rigid_bounds.get(i).unwrap_or(Vec::new()) {
+                for t in self.traits.with_above(own) {
+                    if t == of {
+                        return true;
+                    }
+                }
+            }
             for b in self.functions[self.at].bounds {
                 if b.param == i {
                     for t in self.traits.with_above(b.of) {
@@ -9252,12 +9985,12 @@ impl Checker {
     }
 
     /// `Vec::new()` and `Vec::with_capacity(n)`.
-    fn new_vec(Expr e, string name, Vec<Arg> args) -> Ty {
+    fn new_vec(Expr e, string name, Vec<Arg> args, Ty want) -> Ty {
         let takes: Vec<Ty> = [];
         if name == "with_capacity" {
             takes.push(Ty::Int);
         } else if name == "from" {
-            return self.vec_from(e, args);
+            return self.vec_from(e, args, want);
         } else if name != "new" {
             return self.refuse("a path: `" + self.said(e.start, e.end) + "`");
         }
@@ -9268,7 +10001,7 @@ impl Checker {
     }
 
     /// `Vec::from(array)`: a `Vec` of its elements.
-    fn vec_from(Expr e, Vec<Arg> args) -> Ty {
+    fn vec_from(Expr e, Vec<Arg> args, Ty want) -> Ty {
         if args.len() > 0 {
             if args[0].name.is_some() || args[0].spread {
                 return self.refuse("a named argument");
@@ -9283,10 +10016,16 @@ impl Checker {
                 Option::Some("check the function signature or the number of arguments"),
             );
         }
+        let to = self.types.resolve(want);
+        let hint = if is_vec(to) && self.trait_of(element(to)) >= 0 {
+            Ty::Array(element(to), 0)
+        } else {
+            Ty::Unknown
+        };
         let ty = if args.len() == 0 {
             Ty::Unit
         } else {
-            self.types.resolve(self.expr(args[0].value, Ty::Unknown))
+            self.types.resolve(self.expr(args[0].value, hint))
         };
         return match ty {
             Ty::Array(of, _) => Ty::Vec(of),
@@ -9394,6 +10133,9 @@ impl Checker {
     fn method(Expr e, Expr callee, Expr x, string name, Vec<Arg> args) -> Ty {
         let own = self.types.whole(self.expr(x, Ty::Unknown));
         let ty = bare(own);
+        if self.trait_of(ty) >= 0 {
+            return self.given_by(e, own, self.object_method(e, ty, name, args));
+        }
         if let Ty::Class(i, _, _) = ty {
             let is_method = self.methods.contains(head(ty) + "." + name);
             for f in self.classes[i].fields {
@@ -9617,7 +10359,10 @@ impl Checker {
             Ty::Enum(i, _, _) => {
                 return self.enum_field(e, ty, i, name);
             },
-            default => {
+            default => -1,
+        };
+        if class < 0 || self.trait_of(ty) >= 0 {
+            {
                 if is_open(ty) {
                     return self.refuse("a field of another type");
                 }
@@ -9628,8 +10373,8 @@ impl Checker {
                     e.end,
                     Option::Some("type `" + ty_text(ty) + "` has no fields with names"),
                 );
-            },
-        };
+            }
+        }
         let i = 0;
         let all: Vec<string> = [];
         for f in self.classes[class].fields {
@@ -10269,7 +11014,7 @@ impl Checker {
             } else {
                 payload[i]
             };
-            let found = self.expr(a.value, hint);
+            let found = self.item_expr(a.value, hint);
             if self.sealing {
                 self.convert(
                     payload[i],
@@ -11070,7 +11815,52 @@ impl Checker {
     }
 }
 
-/// A number, a `bool`, a `byte` or a string.
+/// `t` with the type parameters from `base` on as `first` has them, and each part with
+/// none of those as one more, which goes into `holes`.
+fn holed(Ty t, int base, Vec<Ty> first, Vec<Ty> holes) -> Ty {
+    let own: Vec<int> = [];
+    rigid_in(t, base, own);
+    if own.len() == 0 {
+        let known = 0;
+        for x in first {
+            if x != Ty::Unit {
+                known += 1;
+            }
+        }
+        holes.push(t);
+        let k = holes.len() - 1;
+        return Ty::Param(known + k, "$" + k.show() + ";");
+    }
+    if let Ty::Param(i, _) = t {
+        return first[i - base];
+    }
+    let out: Vec<Ty> = [];
+    for x in parts(t) {
+        out.push(holed(x, base, first, holes));
+    }
+    return rebuilt(t, out);
+}
+
+/// Whether a body is left out or says nothing.
+fn is_empty(Option<Block> body) -> bool {
+    return match body {
+        Option::Some(b) => b.stmts.len() == 0,
+        Option::None => true,
+    };
+}
+
+/// Whether a parameter after the first has type parameter `i` as a part of its type.
+fn is_beside(Vec<Ty> params, int i) -> bool {
+    let at = 0;
+    for t in params {
+        if at > 0 && !is_param(t) && has_param(t, i) || has_assoc(t) {
+            return true;
+        }
+        at += 1;
+    }
+    return false;
+}
+
 fn has_handle(Ty t) -> bool {
     if let Ty::Handle(_) = t {
         return true;

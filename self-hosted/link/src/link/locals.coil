@@ -1,13 +1,17 @@
-// The names a debugger has for the values of a function: those of its parameters, which
-// is what the compiler says of them.
+// The names a debugger has for the values of a function, and where in the source each
+// is one.
 use compiler::hir::Body;
+use compiler::hir::Kind;
+use compiler::hir::Pat;
+use compiler::hir::below;
 use compiler::lower::words_of;
 use compiler::types::Ty;
 use compiler::types::plain_type;
 use compiler::types::ty_text;
 use mir::func::Bind;
+use text::Searchable;
 
-/// A parameter (`DebugLocal` in `common/src/debug.rs`).
+/// A local (`DebugLocal` in `common/src/debug.rs`).
 class Named {
     pub name: string,
     /// The number `Func.local_binds` has for it.
@@ -15,35 +19,123 @@ class Named {
     pub type_text: string,
     /// How its word is read.
     pub kind: int,
-}
-
-/// Those of one function, which are there in all of it.
-class Locals {
-    pub function: string,
-    pub names: Vec<Named>,
-    pub file: int,
+    pub param: bool,
+    /// From where it is made to the end of the block around.
     pub start: int,
     pub end: int,
 }
 
-/// The parameters of `f` that are one word, and which of `values`, its words, each is.
-fn named(Body f, Vec<int> values) -> (Vec<Named>, Vec<Bind>) {
+/// Those of one function.
+class Locals {
+    pub function: string,
+    pub names: Vec<Named>,
+    pub file: int,
+}
+
+/// The locals of `f` that are one word and have a value in `binds`, and those of
+/// `binds` that are of them.
+fn named(Body f, Vec<Bind> binds) -> (Vec<Named>, Vec<Bind>) {
     let names: Vec<Named> = [];
-    let binds: Vec<Bind> = [];
-    if f.by_value {
-        return (names, binds);
+    let left: Vec<Bind> = [];
+    let places = new Places(f, Vec::new());
+    let all = f.exprs[f.root];
+    for i in 0..f.locals.len() {
+        places
+            .of
+            .push(
+                if i < f.params + f.captures {
+                    (all.start, all.end)
+                } else {
+                    (0, 0)
+                },
+            );
     }
-    let at = 0;
-    for i in 0..f.params {
-        let x = f.locals[i];
-        let words = words_of(x.ty, f.enums).len();
-        if words == 1 && at < values.len() && x.name != "_" && x.name != "" {
-            names.push(new Named(x.name, i, ty_text(x.ty), kind_of(plain_type(x.ty))));
-            binds.push(new Bind(i, values[at]));
+    places.expr(f.root, all.end);
+    let last = -1;
+    // They are sorted by local.
+    for b in binds {
+        let x = f.locals[b.local];
+        let (start, end) = places.of[b.local];
+        if b.local != last {
+            last = b.local;
+            if x.name == "" ||
+               x.name == "_" ||
+               x.name.starts_with("$") ||
+               start == end ||
+               x.ty == Ty::Unit ||
+               words_of(x.ty, f.enums).len() != 1 {
+                continue;
+            }
+            names
+                .push(
+                    new Named(
+                        x.name,
+                        b.local,
+                        ty_text(x.ty),
+                        kind_of(plain_type(x.ty)),
+                        b.local < f.params,
+                        start,
+                        end,
+                    ),
+                );
         }
-        at += words;
+        if names.len() > 0 && names[names.len() - 1].local == b.local {
+            left.push(b);
+        }
     }
-    return (names, binds);
+    return (names, left);
+}
+
+/// Where the locals of a body are.
+class Places {
+    pub body: Body,
+    pub of: Vec<(int, int)>,
+}
+
+impl Places {
+    /// Those made in `at`, which is in a block that ends at `end`.
+    pub fn expr(int at, int end) {
+        let n = self.body.exprs[at];
+        match n.kind {
+            Kind::Block(_, _) => {
+                if n.end > n.start {
+                    end = n.end;
+                }
+            },
+            Kind::Let(l, _) => {
+                self.of[l] = (n.start, end);
+            },
+            Kind::Apart(p, _) => self.pattern(p, n.start, end),
+            Kind::ForIn(p, _, x) => {
+                let inner = self.body.exprs[x];
+                self.pattern(p, inner.start, inner.end);
+            },
+            Kind::Match(_, arms) => {
+                for a in arms {
+                    let inner = self.body.exprs[a.body];
+                    self.pattern(a.pat, inner.start, inner.end);
+                }
+            },
+            default => {},
+        }
+        for x in below(n.kind) {
+            self.expr(x, end);
+        }
+    }
+
+    fn pattern(Pat p, int start, int end) {
+        match p {
+            Pat::Bind(l) => {
+                self.of[l] = (start, end);
+            },
+            Pat::Case(_, parts) => {
+                for x in parts {
+                    self.pattern(x, start, end);
+                }
+            },
+            default => {},
+        }
+    }
 }
 
 /// `var_kind` there.

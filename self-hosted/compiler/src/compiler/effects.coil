@@ -32,6 +32,7 @@ use compiler::mono::Instances;
 use compiler::types::ClassDef;
 use compiler::types::Ty;
 use compiler::types::is_borrow;
+use compiler::types::is_rank;
 use compiler::writes::IN_SHARED;
 use compiler::writes::has;
 use compiler::writes::root;
@@ -169,6 +170,9 @@ class Finder {
     /// The names of those that nothing changes: a value stands for them.
     pub named: HashMap<string, bool>,
     pub functions: Vec<Signature>,
+    /// Which functions call one of a trait for an object, or a value of a `forall`
+    /// type.
+    pub made: Instances,
     pub sums: Vec<Sum>,
     /// The values that each local of a function is given, -1 for one that is not
     /// known, and the locals that are given one as a whole after the first.
@@ -242,6 +246,7 @@ fn effect_mistakes(
             changing,
             named,
             checked.functions,
+            made,
             [],
             [],
             [],
@@ -257,11 +262,13 @@ fn effect_mistakes(
     }
     if any.len() > 0 {
         let f = new Finder(
+            // In these a call says itself what it is of.
             trees,
             natives,
             changing,
             named,
             checked.functions,
+            made,
             [],
             [],
             [],
@@ -519,18 +526,7 @@ impl Finder {
                 }
             },
             Kind::CallValue(x, args) => {
-                let c = self.value(f, b, x, 0);
-                let name = match b.exprs[x].kind {
-                    Kind::Local(l) => b.locals[l].name,
-                    default => "",
-                };
-                self.now.latent = self.now.latent | c.latent;
-                self.now.bits = self.now.bits | c.bits;
-                if c.bits & UNKNOWN != 0 {
-                    self.tell(n, c.bits, "calls a function value it cannot resolve", -1, "");
-                } else {
-                    self.tell(n, c.bits, "calls `" + name + "`", c.body, "a function value");
-                }
+                self.of_value(f, b, n, x);
             },
             default => {},
         }
@@ -559,8 +555,40 @@ impl Finder {
         }
     }
 
+    /// The value of `x` is called at `n`.
+    fn of_value(int f, Body b, Node n, int x) {
+        let c = self.value(f, b, x, 0);
+        let name = match b.exprs[x].kind {
+            Kind::Local(l) => b.locals[l].name,
+            default => "",
+        };
+        self.now.latent = self.now.latent | c.latent;
+        self.now.bits = self.now.bits | c.bits;
+        if c.bits & UNKNOWN != 0 {
+            self.tell(n, c.bits, "calls a function value it cannot resolve", -1, "");
+        } else {
+            self.tell(n, c.bits, "calls `" + name + "`", c.body, "a function value");
+        }
+    }
+
     fn call(int f, Body b, int at, int g, string name, Vec<int> args) {
         let n = b.exprs[at];
+        if g >= self.functions.len() && self.made.ranks.contains(g) {
+            self.of_value(f, b, n, args[0]);
+            return;
+        }
+        if g >= self.functions.len() && self.made.open.contains(g) {
+            // Any type may be in the object, so it does what the trait says.
+            let of = self.made.from[g];
+            if name[0] == "."[0] {
+                self.of_object(n, of, "calls `" + name + "()`", name + "()");
+            } else if is_letter(name[0]) {
+                self.of_object(n, of, "calls `" + name + "`", name);
+            } else {
+                self.of_object(n, of, "uses a trait operator `" + name + "`", name);
+            }
+            return;
+        }
         let shown = if name[0] == "."[0] {
             name + "()"
         } else {
@@ -636,7 +664,9 @@ impl Finder {
         match b.exprs[x].ty {
             Ty::Fn(_, _) => {},
             default => {
-                return;
+                if !is_rank(b.exprs[x].ty) {
+                    return;
+                }
             },
         }
         let c = self.value(f, b, x, 0);
@@ -645,7 +675,11 @@ impl Finder {
         let name = match b.exprs[x].kind {
             Kind::Local(l) => b.locals[l].name,
             Kind::Fn(_, name) => name,
-            default => "",
+            default => if is_rank(b.exprs[x].ty) {
+                c.name
+            } else {
+                ""
+            },
         };
         self.tell(
             b.exprs[x],
@@ -665,6 +699,12 @@ impl Finder {
     fn of_trait(Body b, int at, int g, string what, string name) {
         let given = b.given.get(at).unwrap_or(Vec::new());
         if given.len() == 0 {
+            return;
+        }
+        if let Ty::Class(i, _, _) = given[0] {
+            if b.classes[i].of == self.functions[g].of_trait {
+                self.of_object(b.exprs[at], g, what, name);
+            }
             return;
         }
         if let Ty::Param(i, _) = given[0] {
@@ -689,6 +729,44 @@ impl Finder {
                 },
             );
         }
+    }
+
+    /// The call at `n` of the function `g` of a trait for an object.
+    fn of_object(Node n, int g, string what, string name) {
+        let bits = match self.functions[g].decl.effects {
+            Option::Some(e) => allowed(e),
+            Option::None => UNKNOWN,
+        };
+        self.now.bits = self.now.bits | bits;
+        if bits != UNKNOWN {
+            self.tell(n, bits, what, -1, name);
+        } else if name[0] == "."[0] {
+            self.tell(n, bits, what + ", which this analysis does not resolve", -1, "");
+        } else {
+            self.tell(n, bits, what, -1, "");
+        }
+    }
+
+    /// What a call of a value of the class `at` of a `forall` type does: that of the
+    /// function in it, for any types.
+    fn of_held(int f, Body b, int at, Vec<int> args, int depth) -> Cost {
+        let of = self.made.held.get(at).unwrap_or(-1);
+        if of < 0 {
+            return if args.len() > 1 {
+                self.value(f, b, args[1], depth + 1)
+            } else {
+                new Cost(UNKNOWN, 0, -1, "")
+            };
+        }
+        let name = self.functions[of].name;
+        let none: Vec<int> = [];
+        let out = new Cost(0, 0, -1, name);
+        for i in 0..self.made.from.len() {
+            if self.made.from[i] == of && !self.made.ranks.contains(i) {
+                out = either(out, self.called(f, b, i, none, depth, name));
+            }
+        }
+        return out;
     }
 
     /// What a call of the value of `x` does.
@@ -725,6 +803,11 @@ impl Finder {
                 new Cost(0, 0, -1, "a lambda")
             } else {
                 self.called(f, b, g, held, depth, "a lambda")
+            },
+            Kind::Pack(y) => self.value(f, b, y, depth + 1),
+            Kind::New(args, _) => match b.exprs[x].ty {
+                Ty::Class(i, _, _) => self.of_held(f, b, i, args, depth),
+                default => unknown,
             },
             Kind::Block(_, tail) => self.value(f, b, tail.unwrap_or(-1), depth + 1),
             Kind::If(_, then, other) => either(
@@ -995,6 +1078,11 @@ fn grants_for(Vec<string> causes, int bits) -> Option<string> {
             flags.join(" and "),
         )
     };
+}
+
+/// Whether a name starts with this, not an operator.
+fn is_letter(byte c) -> bool {
+    return c >= "A"[0] && c != "^"[0] && c != "|"[0] && c != "~"[0];
 }
 
 fn either(Cost a, Cost b) -> Cost {

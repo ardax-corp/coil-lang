@@ -89,6 +89,9 @@ enum Kind {
     Cast(int),
     /// An enum whose cases are values, as one.
     Retype(int),
+    /// A value as an object of a trait, which is the type of the node. After `mono`
+    /// it is a `New`.
+    Pack(int),
     /// A constant of a module: its name and value.
     Global(string, Known),
     /// A constant that a function makes when the program starts, by its place in
@@ -193,6 +196,9 @@ fn below(Kind k) -> Vec<int> {
             out = [a];
         },
         Kind::Retype(a) => {
+            out = [a];
+        },
+        Kind::Pack(a) => {
             out = [a];
         },
         Kind::Call(_, _, args) => {

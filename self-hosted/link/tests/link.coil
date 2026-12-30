@@ -192,3 +192,37 @@ test("a parameter has its name for a debugger, and one of two words none") {
     assert!(f.local_binds[0].value == f.params[0]);
     assert!(f.local_binds[1].local == 2 && f.local_binds[1].value == f.params[f.params.len() - 1]);
 }
+
+test("a local has its name from where it is made to the end of its block") {
+    let source = "fn f(int n) -> int { let s = 0; let i = 0; while i < n { let k = i * 2; s += k; i += 1; } match Option::Some(s) { Option::Some(x) => { return x; }, Option::None => { return 0; }, } } fn main() { let _ = f(1); }";
+    let l = linked(source)?;
+    let of = l.locals[0];
+    let told = "";
+    for x in of.names {
+        told = told + x.name + ":" + x.type_text + (if x.param {
+            " param; "
+        } else {
+            "; "
+        });
+        if x.name == "k" {
+            assert!(x.start == place(source, "let k"));
+            assert!(x.end == place(source, "match") - 1);
+        }
+    }
+    assert!(told == "n:int param; s:int; i:int; k:int; x:int; ", told);
+    // The phi of the loop, what it starts with and what each turn makes.
+    let n = 0;
+    for b in l.section.bodies[0].func.local_binds {
+        if b.local == of.names[1].local {
+            n += 1;
+        }
+    }
+    assert!(n == 3, n.show());
+}
+
+fn place(string source, string part) -> int {
+    return match source.find(part) {
+        Option::Some(x) => x.start,
+        Option::None => -1,
+    };
+}

@@ -78,9 +78,7 @@ impl Walk {
             self.met.push(false);
         }
         self.function = false;
-        for f in self.classes[i].fields {
-            self.left.push(f.ty);
-        }
+        self.look(i);
         while let Option::Some(t) = self.left.pop() {
             match t {
                 Ty::Fn(_, _) => {
@@ -93,9 +91,7 @@ impl Walk {
                     }
                     if !self.seen[c] {
                         self.seen[c] = true;
-                        for f in self.classes[c].fields {
-                            self.left.push(f.ty);
-                        }
+                        self.look(c);
                     }
                 },
                 Ty::Enum(e, _, _) => {
@@ -116,5 +112,15 @@ impl Walk {
             }
         }
         return self.seen[i];
+    }
+
+    /// What an object of class `i` holds is still to be looked at.
+    fn look(int i) {
+        for f in self.classes[i].fields {
+            self.left.push(f.ty);
+        }
+        for c in self.classes[i].cells {
+            self.left.push(Ty::Class(c, self.classes[c].name, []));
+        }
     }
 }

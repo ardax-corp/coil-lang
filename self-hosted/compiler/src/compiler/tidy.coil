@@ -3,6 +3,7 @@
 // text has them.
 use collections::sort_by;
 use compiler::ssa::Ssa;
+use mir::func::Bind;
 use mir::func::Block;
 use mir::func::Func;
 use mir::func::LocOf;
@@ -71,6 +72,11 @@ fn merge_phis(Ssa s) {
     let v = 0;
     while v < s.same_as.len() {
         s.same_as[v] = s.actual(v);
+        v += 1;
+    }
+    v = 0;
+    while v < s.func.local_binds.len() {
+        s.func.local_binds[v].value = s.same_as[s.func.local_binds[v].value];
         v += 1;
     }
 }
@@ -566,10 +572,29 @@ fn numbered(Func f) -> Func {
     }
     locs = sort_by(locs, fn (LocOf l) => l.key);
     f.value_locs = locs;
+    f.local_binds = bound(f.local_binds, to);
     f.params = each(f.params, to);
     f.types = types;
     f.blocks = blocks;
     return f;
+}
+
+/// The values that are left of those the locals had, by local, each once.
+fn bound(Vec<Bind> all, Vec<int> to) -> Vec<Bind> {
+    let left: Vec<Bind> = [];
+    for b in all {
+        if to[b.value] >= 0 {
+            left.push(new Bind(b.local, to[b.value]));
+        }
+    }
+    left = sort_by(left, fn (Bind b) => b.local * 4294967296 + b.value);
+    let out: Vec<Bind> = [];
+    for b in left {
+        if out.len() == 0 || out[out.len() - 1] != b {
+            out.push(b);
+        }
+    }
+    return out;
 }
 
 /// The phi arguments of edges that are left, by their blocks' new numbers.

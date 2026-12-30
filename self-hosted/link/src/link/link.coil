@@ -286,20 +286,14 @@ impl Linker {
                         }
                         let func = self.linked(code.mir, p, labels, firsts[p], types, files.len());
                         func.name = name;
-                        let (params, binds) = named(code.hir, func.params);
-                        if params.len() > 0 && hook.is_none() {
-                            func.local_binds = binds;
-                            let all = code.hir.exprs[code.hir.root];
-                            locals
-                                .push(
-                                    new Locals(
-                                        name,
-                                        params,
-                                        files.len() + f.module,
-                                        all.start,
-                                        all.end,
-                                    ),
-                                );
+                        let (known, binds) = if hook.is_none() {
+                            named(code.hir, func.local_binds)
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
+                        func.local_binds = binds;
+                        if known.len() > 0 {
+                            locals.push(new Locals(name, known, files.len() + f.module));
                         }
                         bodies[place] = if hook.is_some() {
                             // Nothing names it by a number.
