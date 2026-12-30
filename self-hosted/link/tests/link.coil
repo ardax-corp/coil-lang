@@ -9,6 +9,7 @@ use link::link::link;
 use mir::text::func_text;
 use mir::verify::verify;
 use mir::write::write_section;
+use opt::optimize::optimize_program;
 use tests::assert;
 use text::Searchable;
 
@@ -35,6 +36,14 @@ test("only what main reaches is in the program") {
     assert!(names(l) == "f g main ");
     assert!(l.main == Option::Some(2));
     assert!(func_text(l.section.bodies[0].func).contains("call.i64 1 "));
+}
+
+test("a function whose every call was copied is gone") {
+    let l = linked(
+        "fn f(int x) -> int { return x + 1; } fn main() { let i = 0; while i < 9 { i = f(i); } }",
+    )?;
+    optimize_program(l.section, l.roots());
+    assert!(names(l) == "main ");
 }
 
 test("a static is made before main, and one nobody reads is not") {

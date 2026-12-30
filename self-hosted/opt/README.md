@@ -15,6 +15,10 @@ optimize(section);
 let bytes = write_section(section);
 ```
 
+`optimize` keeps every function, for a section whose callers are elsewhere.
+`optimize_program(section, roots)` takes a whole program and the labels it is
+entered at, and drops the functions whose every call was copied.
+
 | Module | Does |
 |--------|------|
 | `opt::optimize` | runs the passes, the functions a body calls before it |

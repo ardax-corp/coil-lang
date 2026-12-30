@@ -19,7 +19,7 @@ use link::link::link;
 use link::runtime::runtime;
 use mir::verify::verify;
 use mir::write::write_section;
-use opt::optimize::optimize;
+use opt::optimize::optimize_program;
 use string::{format, to_bytes};
 use text::{Joined, Searchable, Text};
 
@@ -113,7 +113,7 @@ fn built(
     pieces.push(new Piece(program, "", files(program, file, roots, folder), false));
     let l = link(pieces)?;
     if faster {
-        optimize(l.section);
+        optimize_program(l.section, l.roots());
     }
     for b in l.section.bodies {
         if let Result::Err(why) = verify(b.func) {

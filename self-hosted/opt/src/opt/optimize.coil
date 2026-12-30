@@ -1,7 +1,9 @@
 // The passes in order.
 use collections::map::HashMap;
+use mir::func::Body;
 use mir::func::Func;
 use mir::func::Section;
+use mir::inst::AllocKind;
 use mir::inst::Op;
 use opt::alone::alone;
 use opt::apart::apart;
@@ -31,6 +33,83 @@ const MOST_ROUNDS: int = 4;
 
 /// Rewrites the functions of `s` as faster ones that do the same.
 fn optimize(Section s) {
+    looped(s, alone_and_inlined(s));
+}
+
+/// The same for a whole program, which is entered at the functions with the labels
+/// `roots`. A function whose every call was copied is gone then.
+fn optimize_program(Section s, Vec<int> roots) {
+    let world = alone_and_inlined(s);
+    reached(s, roots);
+    looped(s, world);
+}
+
+/// Drops the functions that nothing names from `roots` and what the runtime calls
+/// on.
+fn reached(Section s, Vec<int> roots) {
+    let at = by_label(s);
+    let keep: Vec<bool> = [];
+    let work = roots;
+    for b in s.bodies {
+        // The runtime calls these.
+        let called = b.entry.is_none() || b.name.ends_with("::drop");
+        keep.push(called);
+        if called {
+            for label in names(b.func) {
+                work.push(label);
+            }
+        }
+    }
+    while work.len() > 0 {
+        let k = at.get(work[work.len() - 1]).unwrap_or(-1);
+        work.pop();
+        if k < 0 || keep[k] {
+            continue;
+        }
+        keep[k] = true;
+        for label in names(s.bodies[k].func) {
+            work.push(label);
+        }
+    }
+    let bodies: Vec<Body> = [];
+    for k in 0..keep.len() {
+        if keep[k] {
+            bodies.push(s.bodies[k]);
+        }
+    }
+    s.bodies = bodies;
+}
+
+/// The labels of the functions `f` names.
+fn names(Func f) -> Vec<int> {
+    let out = f.tail_targets;
+    if let Option::Some(twin) = f.pair_twin {
+        out.push(twin);
+    }
+    for b in f.blocks {
+        for i in b.insts {
+            match i.op {
+                Op::Call {
+                    hi: _,
+                    more: _,
+                    target,
+                    args: _,
+                } => out.push(target),
+                Op::CodePtr { target } => out.push(target),
+                Op::Alloc { kind, elems: _, kinds: _ } => {
+                    if let AllocKind::Fn(target, _, _) = kind {
+                        out.push(target);
+                    }
+                },
+                default => {},
+            }
+        }
+    }
+    return out;
+}
+
+/// What is done to each function after those it calls, whose bodies it may take.
+fn alone_and_inlined(Section s) -> World {
     let world = World::of(s);
     let callees = Callees::of_section(s);
     let at = by_label(s);
@@ -47,25 +126,33 @@ fn optimize(Section s) {
                 settle(f, themselves(f));
                 settled(f, world);
             }
-            let rounds = 0;
-            while inline(f, label, s, callees) || rounds == 0 {
-                rounds += 1;
-                settle(f, themselves(f));
-                settled(f, world);
-                if rounds > MOST_ROUNDS || !called_by_name(f, s, at) {
+            for _ in 0..MOST_ROUNDS + 1 {
+                if inline(f, label, s, callees) {
+                    settle(f, themselves(f));
+                    settled(f, world);
+                }
+                if !called_by_name(f, s, at) {
                     break;
                 }
             }
-            owners(f, world);
+            let less = owners(f, world);
             if apart(f, world) {
                 settle(f, themselves(f));
                 settled(f, world);
+                less = true;
             }
-            owners(f, world);
+            if less {
+                let _ = owners(f, world);
+            }
             callees.offer(label, k, f);
         }
         s.bodies[k].func = f;
     }
+    return world;
+}
+
+/// What is done once every copy was made.
+fn looped(Section s, World world) {
     for k in 0..s.bodies.len() {
         let f = s.bodies[k].func;
         if may_change(f) {
@@ -75,17 +162,20 @@ fn optimize(Section s) {
     }
 }
 
-/// Leaves out copies and counts that change nothing.
-fn owners(Func f, World world) {
+/// Leaves out copies and counts that change nothing. Whether there was one.
+fn owners(Func f, World world) -> bool {
     let to = themselves(f);
-    if alone(f, world, to) {
+    let copies = alone(f, world, to);
+    if copies {
         settle(f, to);
         settled(f, world);
     }
-    if fewer_counts(f, world) {
+    let counts = fewer_counts(f, world);
+    if counts {
         settle(f, themselves(f));
         settled(f, world);
     }
+    return copies || counts;
 }
 
 /// What is best done once to a loop, so after every copy was made.
