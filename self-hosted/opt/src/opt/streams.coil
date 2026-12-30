@@ -17,6 +17,15 @@
 // what its body holds. Where the handle's last count goes, or the generator is
 // closed, code lets go of what it holds in each state it may be in.
 //
+// A generator that only delegates to another one (`yield from`) has the body of
+// that one where the `yield from` was, and each `yield` in it is one of its own:
+//
+//     yield from upto(n);        →    i = 0;
+//                                     while i < n { yield i; i += 1; }
+//
+// So it is done for the innermost first, and one that reads the outer generator
+// finds only `yield`s. A generator that may make itself stays an object.
+//
 // The new function defines some values more than once, each a definition of one
 // name, and gets phis for them at the end.
 use collections::map::HashMap;
@@ -82,12 +91,85 @@ const MIXED: int = -1;
 
 const UNSEEN: int = -3;
 
-/// How often each generator is made in the program, by its label.
+/// How often each generator is made in the program, by its label. 0 for one
+/// whose body may make itself, which would go in place without an end.
 fn made_streams(Section s) -> HashMap<int, int> {
     let out: HashMap<int, int> = HashMap::new();
+    let labels: Vec<int> = [];
     for b in s.bodies {
         for h in handles_in(b.func) {
-            out.insert(h.label, out.get(h.label).unwrap_or(0) + 1);
+            let n = out.get(h.label).unwrap_or(0);
+            if n == 0 {
+                labels.push(h.label);
+            }
+            out.insert(h.label, n + 1);
+        }
+    }
+    if labels.len() == 0 {
+        return out;
+    }
+    let at = by_label(s);
+    let known: HashMap<int, Vec<int>> = HashMap::new();
+    for label in labels {
+        if comes_back(label, s, at, known) {
+            out.insert(label, 0);
+        }
+    }
+    return out;
+}
+
+/// Whether the function `label` names itself, or one that does. `known` holds
+/// what the bodies that were looked at name.
+fn comes_back(int label, Section s, HashMap<int, int> at, HashMap<int, Vec<int>> known) -> bool {
+    let seen: HashMap<int, bool> = HashMap::new();
+    let work: Vec<int> = [label];
+    while work.len() > 0 {
+        let x = work[work.len() - 1];
+        work.pop();
+        let next: Vec<int> = [];
+        if let Option::Some(list) = known.get(x) {
+            next = list;
+        } else {
+            if let Option::Some(k) = at.get(x) {
+                next = named_in(s.bodies[k].func);
+            }
+            known.insert(x, next);
+        }
+        for t in next {
+            if t == label {
+                return true;
+            }
+            if !seen.contains(t) {
+                seen.insert(t, true);
+                work.push(t);
+            }
+        }
+    }
+    return false;
+}
+
+/// The functions `f` calls or makes generators or function values of.
+fn named_in(Func f) -> Vec<int> {
+    let out: Vec<int> = [];
+    for b in f.blocks {
+        for i in b.insts {
+            match i.op {
+                Op::Call {
+                    hi: _,
+                    more: _,
+                    target,
+                    args: _,
+                } => out.push(target),
+                Op::CodePtr { target } => out.push(target),
+                Op::Alloc { kind, elems: _, kinds: _ } => {
+                    match kind {
+                        AllocKind::Fn(target, _, _) => out.push(target),
+                        AllocKind::Coro(target) => out.push(target),
+                        default => {},
+                    }
+                },
+                default => {},
+            }
         }
     }
     return out;
@@ -138,10 +220,11 @@ fn in_place(
         again = false;
         for h in handles_in(f) {
             let body = at.get(h.label).unwrap_or(-1);
-            if body < 0 || body == own || holds(refused, h.label) {
+            let times = made.get(h.label).unwrap_or(2);
+            if body < 0 || body == own || times == 0 || holds(refused, h.label) {
                 continue;
             }
-            let shared = made.get(h.label).unwrap_or(2) > 1;
+            let shared = times > 1;
             if let Option::Some(g) = placed(f, h.value, s.bodies[body].func, shared, s) {
                 f = g;
                 any = true;
@@ -393,6 +476,15 @@ impl Sites {
                         } else {
                             true
                         }
+                    },
+                    Op::Yield {
+                        value: _,
+                        from,
+                        receive,
+                        missing,
+                    } => {
+                        self.resumes += 1;
+                        from && receive && missing.is_none()
                     },
                     Op::HostInvoke {
                         hi,
@@ -652,7 +744,8 @@ fn held_by(Func g) -> Option<Holds> {
     }
     // An argument whose count its body gives away without a home.
     for p in g.params {
-        if !has(out.start, p) && (is_heap_word(g.ty(p)) || g.ty(p) == Ty::MaybeObj || holds(owned, p)) {
+        if !has(out.start, p) &&
+           (is_heap_word(g.ty(p)) || g.ty(p) == Ty::MaybeObj || holds(owned, p)) {
             out.start.push(new Held(p, -1));
         }
     }
@@ -682,6 +775,9 @@ class Resume {
     pub words: Vec<int>,
     pub places: Vec<int>,
     pub send: Option<int>,
+    /// A `yield from`: what the generator yields goes to who resumes the
+    /// function, and what is sent back to the generator, until it returns.
+    pub through: bool,
 }
 
 /// Where the generator goes, or is closed: `block` ends there.
@@ -795,6 +891,18 @@ impl Splice {
         return zero_word(self.f, d);
     }
 
+    /// `d` is the word for `yes`.
+    fn said(int d, bool yes) -> Inst {
+        let value = if self.f.ty(d) == Ty::Bool {
+            Const::Bool(yes)
+        } else if yes {
+            Const::I64(1)
+        } else {
+            Const::I64(0)
+        };
+        return new Inst(d, Op::Const { value: value });
+    }
+
     /// A new block after what `f` has.
     fn block() -> int {
         self.f.blocks.push(new Block(self.f.blocks.len(), [], Option::Some(Term::Unreachable)));
@@ -894,6 +1002,37 @@ impl Splice {
                                         words,
                                         places,
                                         send,
+                                        false,
+                                    ),
+                                );
+                            here = after;
+                            out = [];
+                            continue;
+                        }
+                    },
+                    Op::Yield {
+                        value,
+                        from: _,
+                        receive: _,
+                        missing: _,
+                    } => {
+                        if sites.is(value) {
+                            let after = self.block();
+                            self.end(here, out, Term::Jump(after));
+                            self
+                                .resumes
+                                .push(
+                                    new Resume(
+                                        here,
+                                        -1,
+                                        [],
+                                        after,
+                                        after,
+                                        i.dest,
+                                        [],
+                                        [],
+                                        Option::None,
+                                        true,
                                     ),
                                 );
                             here = after;
@@ -999,12 +1138,14 @@ impl Splice {
             for i in x.insts {
                 match i.op {
                     Op::YieldWord { index, value } => {
-                        for w in 0..words.len() {
-                            if it.places[w] == index {
-                                words[w] = self.named[value];
+                        if !it.through {
+                            for w in 0..words.len() {
+                                if it.places[w] == index {
+                                    words[w] = self.named[value];
+                                }
                             }
+                            continue;
                         }
-                        continue;
                     },
                     Op::Yield {
                         value,
@@ -1014,6 +1155,32 @@ impl Splice {
                     } => {
                         it.behind.push(0);
                         let k = it.behind.len();
+                        if it.through {
+                            // A `yield` of the function.
+                            to[i.dest] = defs[i.dest];
+                            if let Option::Some(m) = missing {
+                                to[m] = defs[m];
+                            }
+                            out.push(new Inst(defs[i.dest], renamed(i.op, to)));
+                            to[i.dest] = self.named[i.dest];
+                            if let Option::Some(m) = missing {
+                                to[m] = self.named[m];
+                            }
+                            let next = self.block();
+                            self.end(here, out, Term::Jump(next));
+                            here = next;
+                            // Where the generator was resumed before, it goes on
+                            // here, and nothing was sent.
+                            let on = self.block();
+                            let none = self.zero(self.again(self.named[i.dest]));
+                            if let Option::Some(m) = missing {
+                                none.push(self.said(self.again(self.named[m]), true));
+                            }
+                            self.end(on, none, Term::Jump(next));
+                            it.behind[k - 1] = on;
+                            out = [];
+                            continue;
+                        }
                         if !self.give(here, out, self.named[value], words, k, it) {
                             return Option::None;
                         }
@@ -1037,21 +1204,7 @@ impl Splice {
                             out = self.zero(d);
                         }
                         if let Option::Some(m) = missing {
-                            let none = sent < 0;
-                            out.push(
-                                new Inst(
-                                    defs[m],
-                                    Op::Const {
-                                        value: if g.ty(m) == Ty::Bool {
-                                            Const::Bool(none)
-                                        } else if none {
-                                            Const::I64(1)
-                                        } else {
-                                            Const::I64(0)
-                                        },
-                                    },
-                                ),
-                            );
+                            out.push(self.said(defs[m], sent < 0));
                         }
                         continue;
                     },
