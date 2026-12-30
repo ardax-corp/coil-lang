@@ -42,7 +42,7 @@ def main():
             print(f"{what}: {time.time() - before:.1f} s", flush=True)
 
         def build(what, by, out, *flags):
-            run(what, COIL, "run", "-A", by, "--", *roots, *prelude, *flags, SOURCE, out)
+            run(what, COIL, "run", "-A", by, "--", "-A", *roots, *prelude, *flags, SOURCE, out)
 
         first = temp / "first.ccoil"
         run("the Rust compiler", COIL, "compile", "-A", *roots, SOURCE, "-o", first)

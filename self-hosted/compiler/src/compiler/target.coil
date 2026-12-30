@@ -3,7 +3,11 @@
 //
 // Both are done before anything else looks at a module, so a branch that is not taken
 // may name what does not exist.
-use compiler::outside::{Grant, grant};
+use compiler::grants::Permits;
+use compiler::heap::MOST_BYTES;
+use compiler::grants::nothing;
+use compiler::outside::Grant;
+use compiler::outside::grant;
 use conv::parse_int;
 use compiler::stage::{Edit, Part, replace};
 use syntax::ast::Arg;
@@ -40,6 +44,10 @@ class Target {
     pub grants: Vec<Grant>,
     /// How many jumps back and calls each such run may take.
     pub steps: int,
+    /// How many bytes its objects may take.
+    pub memory: int,
+    /// What the program may do when it runs.
+    pub may: Permits,
 }
 
 /// So many end in a few seconds.
@@ -57,6 +65,8 @@ fn this_target() -> Target {
         Vec::new(),
         Vec::new(),
         STEPS,
+        MOST_BYTES,
+        nothing(),
     );
 }
 
@@ -68,26 +78,39 @@ fn define(string text) -> (string, string) {
     return (name, parts.join("="));
 }
 
-/// This machine with what a test's line `// @flags --define NAME=VALUE` says, and its
-/// grants.
-fn machine_of(string source) -> Target {
+/// This machine with what the flags among `words` say: `--define NAME=VALUE`,
+/// `--comptime-…` and `--allow-…`, as the Rust compiler takes them. With `--file-flags`
+/// those of the line `// @flags` of `source` count too, as in a test.
+fn machine_of(Vec<string> words, string source) -> Target {
     let t = this_target();
-    for line in source.split("\n") {
-        if !line.starts_with("// @flags ") {
-            continue;
-        }
-        let words = line.split(" ");
-        for i in 0..words.len() - 1 {
-            if words[i] == "--define" {
-                t.defines.push(define(words[i + 1]));
-            } else if words[i] == "--comptime-steps" {
-                t.steps = parse_int(words[i + 1]).unwrap_or(STEPS);
-            } else if let Option::Some(g) = grant(words[i], words[i + 1]) {
-                t.grants.push(g);
+    t.take(words);
+    for w in words {
+        if w == "--file-flags" {
+            for line in source.split("\n") {
+                if line.starts_with("// @flags ") {
+                    t.take(line.split(" "));
+                }
             }
         }
     }
     return t;
+}
+
+impl Target {
+    pub fn take(Vec<string> words) {
+        self.may.take(words);
+        for i in 0..words.len() - 1 {
+            if words[i] == "--define" {
+                self.defines.push(define(words[i + 1]));
+            } else if words[i] == "--comptime-steps" {
+                self.steps = parse_int(words[i + 1]).unwrap_or(STEPS);
+            } else if words[i] == "--comptime-mem" {
+                self.memory = parse_int(words[i + 1]).unwrap_or(1024) * 1048576;
+            } else if let Option::Some(g) = grant(words[i], words[i + 1]) {
+                self.grants.push(g);
+            }
+        }
+    }
 }
 
 const FUNCTIONS: string = "os, arch, family, env, pointer_width, endian, defined, value";

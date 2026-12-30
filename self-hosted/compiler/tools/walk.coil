@@ -4,8 +4,6 @@
 // how many did; `--why` of each that is not compiled as well. A test that needs something from outside the program is counted alone.
 use compiler::compile::compile_for;
 use compiler::target::machine_of;
-use compiler::target::machine_of;
-use compiler::target::machine_of;
 use compiler::run::machine;
 use env::args;
 use io::file::read_text;
@@ -39,7 +37,7 @@ fn main() {
         let program = compile_for(
             source,
             fn (string path) use (roots) => find(roots, path),
-            machine_of(source),
+            machine_of(["-A", "--allow-libc", "--allow-memory", "--file-flags"], source),
         );
         if program.functions.len() == 0 {
             println(program.errors(file));

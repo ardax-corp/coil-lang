@@ -124,7 +124,7 @@ def main():
                 listing = tmp / f"list{part}"
                 wanted = set(left)
                 listing.write_text("".join(f"{f}\n" if i in wanted else "\n" for i, f in enumerate(files)))
-                done = subprocess.run([RELEASE / "coil", "run", "-A", tmp / "build.ccoil", "--", "--root", stdlib, "--root", REPO / "examples/src",
+                done = subprocess.run([RELEASE / "coil", "run", "-A", tmp / "build.ccoil", "--", *GRANTS, "--file-flags", "--root", stdlib, "--root", REPO / "examples/src",
                                        *(["--opt"] if args.opt else []), *(["--cases"] if args.cases else []), *(["--memory", args.memory] if args.memory else []), "--prelude", REPO / "compiler/src/prelude", listing, tmp / "here"], cwd=REPO, capture_output=True)
                 if done.returncode == 0:
                     break

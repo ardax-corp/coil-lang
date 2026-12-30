@@ -29,6 +29,7 @@ use compiler::packs::Copy;
 use compiler::packs::MOST_COPIES;
 use compiler::packs::MOST_ROUNDS;
 use compiler::packs::add_copy;
+use compiler::packs::in_copy;
 use compiler::packs::takes_any;
 use compiler::constant::value;
 use compiler::contracts::inherited;
@@ -92,6 +93,7 @@ use compiler::warn::covered;
 use compiler::warn::never_run;
 use compiler::warn::result_bounds;
 use compiler::warn::old_const;
+use compiler::warn::old_function;
 use compiler::warn::shallow;
 use compiler::warn::unused;
 use compiler::warn::without;
@@ -157,8 +159,12 @@ use compiler::traits::Instance;
 use compiler::traits::Trait as KnownTrait;
 use compiler::traits::Traits;
 use compiler::traits::is_alike;
+use compiler::traits::can_overlap;
+use compiler::traits::instance_text;
 use compiler::attribute::misuses;
 use compiler::attribute::is_stated;
+use compiler::grants::Permits;
+use compiler::grants::starts_programs;
 use compiler::region::region_mistakes;
 use compiler::builtin::FN_KEY;
 use compiler::strategy::choice;
@@ -243,6 +249,7 @@ use syntax::ast::UnaryOp;
 use syntax::ast::VariantPayload;
 use syntax::ast::While;
 use syntax::diagnostic::Diagnostic;
+use syntax::diagnostic::Label;
 use syntax::dump::binary;
 use syntax::text::unescape;
 use text::{Joined, Searchable, Text};
@@ -854,6 +861,9 @@ fn check_once(Modules program, Vec<Copy> copies, bool last) -> Checked {
         Vec::new(),
         Vec::new(),
         0,
+        program.may,
+        HashMap::new(),
+        Vec::new(),
     );
     let i = 0;
     while i < next_id {
@@ -885,6 +895,7 @@ fn check_once(Modules program, Vec<Copy> copies, bool last) -> Checked {
     }
     for f in in_order(c.as_written()) {
         c.function(f);
+        c.tell_untyped();
         c.flows(f);
         locals[f] = c.locals;
         refusals[f] = c.refusal;
@@ -1016,13 +1027,15 @@ fn check_once(Modules program, Vec<Copy> copies, bool last) -> Checked {
     }
     f = 0;
     while f < c.functions.len() {
+        let own = c.functions[f];
         for d in mistakes[f] {
-            found[c.functions[f].module].push(d);
+            found[own.module].push(in_copy(d, own.decl, own.name, c.copies, own.module));
         }
         f += 1;
     }
     c.contracts(program.modules);
     for (at, d) in c.warned {
+        d.message = records_named(d.message);
         found[c.functions[at].module].push(d);
     }
     for x in c.constants {
@@ -1033,7 +1046,9 @@ fn check_once(Modules program, Vec<Copy> copies, bool last) -> Checked {
             found[x.module].push(old_const(short(x.name), x.start, x.end));
         }
         if c.is_shallow(c.types.whole(x.ty)) {
-            found[x.module].push(c.shared(x));
+            let d = c.shared(x);
+            d.message = records_named(d.message);
+            found[x.module].push(d);
         }
     }
     for i in 0..found.len() {
@@ -1503,6 +1518,10 @@ fn declares(Names there, string name) -> bool {
            there.others.contains(name);
 }
 
+/// The calls that are looked at for what goes to threads: a program whose generic
+/// functions call each other with ever longer types has no end of them.
+const MOST_SITES: int = 100000;
+
 /// Whether the attribute may be a macro of the program, which can declare
 /// anything.
 fn generates(Attribute a) -> bool {
@@ -1719,8 +1738,12 @@ fn built_in(string name) -> Option<string> {
         }
         if known != "EnvError" && known.to_lower() == name.to_lower() {
             return Option::Some(
-                "built-in type names match in any letter case, so `" + name +
-                "` names the built-in `" + known + "`; pick a different name",
+                "built-in type names match in any letter case, so `" + name + "` names the " + (if known == "Option" ||
+                                                                                                   known == "Result" {
+                    "prelude"
+                } else {
+                    "built-in"
+                }) + " `" + known + "`; pick a different name",
             );
         }
     }
@@ -1809,7 +1832,7 @@ fn all_plain(Vec<Ty> all) -> Vec<Ty> {
 /// Why the compiler leaves out class `c`; none if it does not.
 fn left_out(Item item, Class c) -> Option<string> {
     for a in item.attrs {
-        if !is_told(a) {
+        if !is_told(a) && misuses([a], "a class", false).len() == 0 {
             return Option::Some("a class with attributes");
         }
     }
@@ -1906,6 +1929,36 @@ fn others(Vec<Ty> all, int n) -> Vec<Ty> {
         out.push(all[i]);
     }
     return out;
+}
+
+/// Whether it is a function, or a list of some.
+fn holds_function(Ty t) -> bool {
+    let of = bare(t);
+    if let Ty::Fn(_, _) = of {
+        return true;
+    }
+    return (is_array(of) || is_vec(of)) && holds_function(parts(of)[0]);
+}
+
+/// Whether the type is that of a function as Coil has it.
+fn is_fn_type(Type t) -> bool {
+    return match t.kind {
+        TypeKind::Fn(_, _) => true,
+        TypeKind::Arrow(_, _) => true,
+        TypeKind::Group(x) => is_fn_type(x),
+        default => false,
+    };
+}
+
+/// A kind as it is written.
+fn kind_said(Kind k) -> string {
+    return match k {
+        Kind::Type => "*",
+        Kind::Constraint => "Constraint",
+        Kind::Arrow(Kind::Arrow(a, b), to) => "(" + kind_said(Kind::Arrow(a, b)) + ") -> " +
+                                              kind_said(to),
+        Kind::Arrow(a, b) => kind_said(a) + " -> " + kind_said(b),
+    };
 }
 
 /// Whether it is a `c: * -> Constraint`.
@@ -2167,6 +2220,13 @@ class Checker {
     /// this block start.
     pub own_aliases: Vec<BodyAlias>,
     pub alias_block: int,
+    /// What the program may do when it runs.
+    pub may: Permits,
+    /// The names of generic functions that stand where one type is wanted.
+    pub pinned: HashMap<int, bool>,
+    /// Operands of the function whose type was not known when they were met, how many
+    /// mistakes there were then, and what is wrong if nothing tells it.
+    pub untyped: Vec<(Ty, int, Diagnostic)>,
 }
 
 impl Checker {
@@ -2279,6 +2339,7 @@ impl Checker {
             for item in m.tree.items {
                 self.may_derive(item);
                 if let ItemKind::Class(c) = item.kind {
+                    self.field_attributes(item, c);
                     self.declare_fields(c);
                 }
             }
@@ -2485,7 +2546,8 @@ impl Checker {
                 x.end,
                 Option::Some(
                     "rename the local `" + name +
-                    "`, or import the other one under another name, e.g. `" + renamed(x.path) + "`",
+                    "`, or import the other one under another name, e.g. `use " + x.path +
+                    " as other`",
                 ),
             );
         }
@@ -2503,6 +2565,7 @@ impl Checker {
             let there = own[from];
             if let Option::Some(i) = there.functions.get(item) {
                 self.names.functions.insert(name, i);
+                self.may_import(modules, x, i);
                 return;
             }
             if let Option::Some(i) = there.enums.get(item) {
@@ -2587,6 +2650,64 @@ impl Checker {
                 x.start,
                 x.end,
                 Option::None,
+            );
+        }
+    }
+
+    /// Reports that `x` brings in function `i` where that is one of raw memory, which the
+    /// module may not use.
+    fn may_import(Vec<Module> modules, Import x, int i) {
+        let here = modules[self.module];
+        if here.native ||
+           !self.functions[i].native.starts_with("mem_") ||
+           self.may.raw_memory(here.path) {
+            return;
+        }
+        self.no_raw_memory(here.path, x.start, x.end);
+    }
+
+    fn no_raw_memory(string path, int start, int end) -> Ty {
+        return self.report(
+            "E0414",
+            "raw memory (`mem::raw`) in " + if path == "" {
+                "the entry module"
+            } else {
+                "module `" + path + "`"
+            } + " requires `--allow-memory`",
+            start,
+            end,
+            Option::Some(
+                "raw loads and stores reach past every other grant: pass `--allow-memory` (or `--allow-memory=MODULE` for one module) only for code you trust",
+            ),
+        );
+    }
+
+    /// `a::b`, the module that is looked at.
+    fn own_path() -> string {
+        return self.path_of(self.module);
+    }
+
+    fn path_of(int module) -> string {
+        for path in self.module_by_path.keys() {
+            if self.module_by_path.get(path) == Option::Some(module) {
+                return path;
+            }
+        }
+        return "";
+    }
+
+    /// Reports `e`, which reads or writes where a pointer of C points, where the program
+    /// may not do that.
+    fn may_point(Expr e) {
+        if !self.may.pointers(self.own_path()) {
+            self.report(
+                "E0414",
+                "reading or writing through a C pointer requires a C grant",
+                e.start,
+                e.end,
+                Option::Some(
+                    "pass `--allow-libc` or the `--allow-dload` of the library that gave you the pointer (or `--allow-memory`)",
+                ),
             );
         }
     }
@@ -2842,6 +2963,11 @@ impl Checker {
             },
             ItemKind::TypeAlias(t) => {
                 self.other(t.name.text);
+                if let Option::Some(of) = t.ty {
+                    if let TypeKind::ExternFn(params, gives) = of.kind {
+                        self.extern_fn(params, gives);
+                    }
+                }
                 if self.names.aliases.contains(t.name.text) {
                     self.report(
                         "E0119",
@@ -2890,6 +3016,9 @@ impl Checker {
                     );
             },
             ItemKind::ExternBlock(b) => {
+                if let Option::Some(why) = self.may.library(b.library) {
+                    self.report("E0410", why[0], item.start, item.end, Option::Some(why[1]));
+                }
                 for f in b.functions {
                     self.declare_extern(b, f, path);
                 }
@@ -3091,6 +3220,9 @@ impl Checker {
         let i = from;
         self.marked = Vec::new();
         for p in params {
+            self.no_constraint(p, params);
+        }
+        for p in params {
             if arity(p.kind) < 0 {
                 return Option::None;
             }
@@ -3114,6 +3246,7 @@ impl Checker {
                         );
                     continue;
                 }
+
                 let of = self.trait_named(b.text)?;
                 if self.traits.all[of].refusal.is_some() || self.traits.all[of].params.len() > 1 {
                     return Option::None;
@@ -3123,6 +3256,25 @@ impl Checker {
             i += 1;
         }
         return Option::Some(out);
+    }
+
+    /// Reports a bound of `p` that is one of `params` of another kind than
+    /// `* -> Constraint`.
+    fn no_constraint(TypeParam p, Vec<TypeParam> params) {
+        for b in p.bounds {
+            for q in params {
+                if q.name.text == b.text && q.kind.is_some() && !is_constraint(q) {
+                    self.report(
+                        "E0119",
+                        "Constraint parameter `" + b.text + "` has kind `" +
+                        kind_said(q.kind.unwrap_or(Kind::Type)) + "`, expected `* -> Constraint`",
+                        b.start,
+                        b.end,
+                        Option::None,
+                    );
+                }
+            }
+        }
     }
 
     /// `params` of function `at` without `c: * -> Constraint` and the bounds that
@@ -3359,6 +3511,26 @@ impl Checker {
     /// Whether something other than an attribute may declare any name.
     fn may_have_any() -> bool {
         return self.names.others.get("*").unwrap_or(false);
+    }
+
+    /// Reports the attributes of fields that no macro of the class took away.
+    fn field_attributes(Item item, Class c) {
+        for f in c.fields {
+            for a in f.attrs {
+                if a.name.text == "doc" || a.name.text == "mut" {
+                    continue;
+                }
+                self.report(
+                    "E0119",
+                    "Unknown attribute `" + a.name.text + "`",
+                    item.start,
+                    item.end,
+                    Option::Some(
+                        "field and variant attributes belong to a derive macro (`derive D(TypeDecl t) -> Code attrs(name)`)",
+                    ),
+                );
+            }
+        }
     }
 
     /// Reports what `derive` names that is no trait it knows and no macro, and
@@ -3632,7 +3804,7 @@ impl Checker {
             }
             if let Option::Some(first) = there.functions.get(name) {
                 return match self.overload_value(e, p.text(), first, want) {
-                    Option::Some(at) => Option::Some(self.function_value(e, at)),
+                    Option::Some(at) => Option::Some(self.function_for(e, at, want)),
                     Option::None => Option::Some(Ty::Unknown),
                 };
             }
@@ -3669,7 +3841,7 @@ impl Checker {
         let of = self.functions[first];
         self.may_use(e, "method", name, of.of, of.public);
         return match self.overload_value(e, p.text(), first, want) {
-            Option::Some(at) => Option::Some(self.function_value(e, at)),
+            Option::Some(at) => Option::Some(self.function_for(e, at, want)),
             Option::None => Option::Some(Ty::Unknown),
         };
     }
@@ -3955,6 +4127,7 @@ impl Checker {
             HashMap::new(),
             self.instance_types(x, params, bounds.unwrap_or(Vec::new())),
             Option::None,
+            self.module,
             item.start,
             item.end,
         );
@@ -3986,6 +4159,7 @@ impl Checker {
                 }
                 if let Option::Some(at) = self.traits.all[of].methods.get(f.name.text) {
                     let fixed = self.functions[at].decl.is_static;
+                    self.no_more_bounds(f, m, of, at);
                     if fixed != f.is_static && !self.functions[at].native.starts_with("__") {
                         self.report(
                             "E0119",
@@ -4013,19 +4187,15 @@ impl Checker {
             }
         }
         for i in self.traits.by_trait.get(of).unwrap_or(Vec::new()) {
-            let same = true;
-            for k in 0..types.len() {
-                same = same && is_alike(self.traits.instances[i].args[k], types[k]);
-            }
-            if same {
-                let all: Vec<string> = [];
-                for t in types {
-                    all.push(ty_text(t));
-                }
-                let text = short(self.traits.all[of].name) + "<" + all.join(", ") + ">";
+            if can_overlap(self.traits.instances[i].args, types) {
+                let text = instance_text(short(self.traits.all[of].name), types);
+                let other = instance_text(
+                    short(self.traits.all[of].name),
+                    self.traits.instances[i].args,
+                );
                 self.report(
                     "E0119",
-                    "Overlapping instance `" + text + "` conflicts with existing `" + text + "`",
+                    "Overlapping instance `" + text + "` conflicts with existing `" + other + "`",
                     if item.start >= self.ends[self.module] {
                         self.traits.instances[i].start
                     } else {
@@ -4036,8 +4206,9 @@ impl Checker {
                     } else {
                         item.end
                     },
-                    Option::None,
+                    self.elsewhere(self.traits.instances[i].module),
                 );
+                self.beside_instance(self.traits.instances[i], item);
                 break;
             }
         }
@@ -4490,6 +4661,16 @@ impl Checker {
         }
     }
 
+    /// Whether a mistake has been told at `e`.
+    fn is_wrong(Expr e) -> bool {
+        for d in self.diagnostics {
+            if d.code == "E0119" && d.start == e.start && d.end == e.end {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// Reports the calls in the function whose types lack a trait they need.
     fn have_bounds() {
         if self.lost {
@@ -4497,6 +4678,9 @@ impl Checker {
         }
         self.have_owed();
         for (e, at) in self.bounded {
+            if self.is_wrong(e) {
+                continue;
+            }
             let given = self.given.get(e.id).unwrap_or(Vec::new());
             let of = self.functions[at].of_trait;
             if of >= 0 && self.object_has(self.types.resolve(given[0]), of) {
@@ -4634,6 +4818,12 @@ impl Checker {
                 Option::None,
             );
         } else if found.len() == 1 {
+            for d in self.diagnostics {
+                if d.message.contains("constraint `" + name + "<" + ty_text(ty) + ">`") {
+                    // The bound it lacks is told.
+                    return;
+                }
+            }
             self.report(
                 "E0119",
                 "Type parameter `" + ty_text(ty) + "` is used as `" + ty_text(found[0]) +
@@ -5714,6 +5904,21 @@ impl Checker {
         // The type of the rest where these arguments say what it is: `readonly` as
         // soon as one of them is.
         let loose = -1;
+        if args.len() == 0 && before == 0 && fixed > 0 {
+            // `f()` is `f(())`.
+            match self.types.resolve(takes[0]) {
+                Ty::Unit => {
+                    self.refuse("a call without its `()`");
+                },
+                Ty::Var(_) => {
+                    self.refuse("a call without its `()`");
+                },
+                default => {
+                    self.expect(takes[0], Ty::Unit, e.start, e.end, "function argument");
+                },
+            }
+            return Option::None;
+        }
         if rest && self.sealing {
             if let Ty::Var(v) = self.types.whole(element(self.types.resolve(takes[fixed]))) {
                 loose = v;
@@ -6208,6 +6413,10 @@ impl Checker {
                 Option::Some(fn_type(takes, self.any_type(gives)?))
             },
             TypeKind::Forall(names, body) => self.forall_type(names, body),
+            TypeKind::ExternFn(params, gives) => {
+                self.extern_fn(params, gives);
+                Option::None
+            },
             TypeKind::Fn(params, gives) => {
                 let takes: Vec<Ty> = [];
                 for p in params.params {
@@ -6841,7 +7050,7 @@ impl Checker {
     /// Whether the function names a generic function without calling it.
     fn has_generic_value() -> bool {
         for x in self.bounded {
-            let named = self.is_generic_name(x[0]);
+            let named = self.is_generic_name(x[0]) && !self.pinned.contains(x[0].id);
             if named {
                 return true;
             }
@@ -6859,6 +7068,22 @@ impl Checker {
             if same(self.types.resolve(want), of) {
                 return true;
             }
+        }
+        if let Option::Some(x) = self.types.endless {
+            self.types.endless = Option::None;
+            let vars: Vec<int> = [];
+            let whole = ty_text(lettered(x[1], vars));
+            self.report(
+                "E0103",
+                "Cannot construct infinite type `" + whole + "`",
+                start,
+                end,
+                Option::Some(
+                    "the type variable `" + ty_text(lettered(x[0], vars)) +
+                    "` would occur in its own definition",
+                ),
+            );
+            return false;
         }
         want = self.types.resolve(want);
         found = self.types.resolve(found);
@@ -8746,7 +8971,7 @@ impl Checker {
         }
         return match self.trait_method(e, ty, name, args) {
             Option::Some(out) => out,
-            Option::None => self.no_method(e, name),
+            Option::None => self.no_method(e, ty, name),
         };
     }
 
@@ -8890,6 +9115,15 @@ impl Checker {
             }
         }
         self.extern_attributes(b, f);
+        if starts_programs(symbol) && !self.may.ffi_exec {
+            self.report(
+                "E0409",
+                "FFI process-exec `" + symbol + "` requires `--allow-ffi-exec`",
+                f.name.start,
+                f.name.end,
+                Option::Some("pass `--allow-ffi-exec`"),
+            );
+        }
         if self.names.functions.contains(f.name.text) {
             refusal = Option::Some("two extern functions of one name");
         }
@@ -9258,10 +9492,8 @@ impl Checker {
     }
 
     fn not_pointed(Type t) {
-        self.not_c(
-            "`ptr<T>` points at a C type",
-            t.start,
-            t.end,
+        self.not_c("`ptr<T>` points at a C type", t.start, t.end, "");
+        self.diagnostics[self.diagnostics.len() - 1].help = Option::Some(
             "`T` is a sized integer (`int32`, `uint8`, ...), `int`, `float`, `float32`, `bool`, `byte`, an `extern struct`, `ptr` or another `ptr<T>`; plain `ptr` is `void *`",
         );
     }
@@ -9348,14 +9580,59 @@ impl Checker {
         return Option::Some(self.shapes.len() - 1);
     }
 
-    /// One mistake in what is said of C, told once.
-    fn not_c(string message, int start, int end, string help) {
+    /// What a pointer to a C function cannot take or give.
+    fn extern_fn(ParamList params, Option<Type> gives) {
+        for p in params.params {
+            if p.rest {
+                self.not_in_pointer(
+                    "A C function pointer type has no `...` parameter",
+                    p.start,
+                    p.end,
+                    "declare a variadic C function in an `extern` block",
+                );
+            } else if p.borrow || p.ty.map(is_fn_type).unwrap_or(false) {
+                self.not_in_pointer(
+                    "A C function pointer type cannot take a callback or a `mut S` parameter",
+                    p.start,
+                    p.ty.map(fn (Type t) => t.end).unwrap_or(p.end),
+                    "declare that C function in an `extern` block",
+                );
+            }
+        }
+        if let Option::Some(t) = gives {
+            let odd = match t.kind {
+                TypeKind::Readonly(_) => true,
+                default => is_fn_type(t),
+            };
+            if odd {
+                self.not_in_pointer(
+                    "A C function pointer's result cannot be `readonly`, `mut` or a callback",
+                    t.start,
+                    t.end,
+                    "return a struct by value as `S`, or a pointer as `ptr`",
+                );
+            }
+        }
+    }
+
+    fn not_in_pointer(string message, int start, int end, string help) {
         for d in self.diagnostics {
             if d.message == message && d.start == start {
                 return;
             }
         }
         self.report("E0403", message, start, end, Option::Some(help));
+    }
+
+    /// One mistake in what is said of C, told once.
+    fn not_c(string message, int start, int end, string label) {
+        for d in self.diagnostics {
+            if d.message == message && d.start == start {
+                return;
+            }
+        }
+        self.report("E0403", message, start, end, Option::None);
+        self.beside(label);
     }
 
     /// What is wrong with the attributes of a C function.
@@ -9635,6 +9912,12 @@ impl Checker {
                 Option::None,
             );
         }
+        if name != "is_null" {
+            self.may_point(e);
+            if self.pointed_value(of).is_none() {
+                return self.not_pointed_at(e, of);
+            }
+        }
         if self.raw == 0 {
             return self.refuse("a pointer in a program without a C function");
         }
@@ -9650,17 +9933,7 @@ impl Checker {
         let value = match self.pointed_value(of) {
             Option::Some(t) => t,
             Option::None => {
-                for a in self.aliases {
-                    if a.fields.is_some() && a.key == of && a.shape >= 0 {
-                        self.not_c(
-                            "`" + of + "` cannot be read or written through a pointer",
-                            e.start,
-                            e.end,
-                            "its fields must be numbers, bools, pointers or such structs; read a `string` field's `char *` as a `ptr<byte>`",
-                        );
-                    }
-                }
-                return self.refuse("a value of C that a pointer cannot read");
+                return self.not_pointed_at(e, of);
             },
         };
         if name == "read" {
@@ -9676,6 +9949,24 @@ impl Checker {
             "value written through a pointer",
         );
         return Ty::Unit;
+    }
+
+    /// `e` reads or writes a value of C that no pointer can.
+    fn not_pointed_at(Expr e, string of) -> Ty {
+        for a in self.aliases {
+            if a.fields.is_some() && a.key == of && a.shape >= 0 {
+                return self.report(
+                    "E0403",
+                    "`" + of + "` cannot be read or written through a pointer",
+                    e.start,
+                    e.end,
+                    Option::Some(
+                        "its fields must be numbers, bools, pointers or such structs; read a `string` field's `char *` as a `ptr<byte>`",
+                    ),
+                );
+            }
+        }
+        return self.refuse("a value of C that a pointer cannot read");
     }
 
     /// The type of what a pointer to `of` reads.
@@ -10160,7 +10451,7 @@ impl Checker {
         }
         if let Option::Some(first) = self.names.functions.get(name) {
             return match self.overload_value(e, name, first, want) {
-                Option::Some(at) => self.function_value(e, at),
+                Option::Some(at) => self.function_for(e, at, want),
                 Option::None => Ty::Unknown,
             };
         }
@@ -10189,6 +10480,15 @@ impl Checker {
         return at_name(self.around, name) >= 0;
     }
 
+    /// Function `at` as a value where a `want` goes, which says of which types it is.
+    fn function_for(Expr e, int at, Ty want) -> Ty {
+        let of = self.types.whole(want);
+        if is_fn(of) && !is_open(of) {
+            self.pinned.insert(e.id, true);
+        }
+        return self.function_value(e, at);
+    }
+
     /// Function `at` as a value.
     fn function_value(Expr e, int at) -> Ty {
         let sig = self.functions[at];
@@ -10201,7 +10501,7 @@ impl Checker {
         let takes = sig.params;
         let returns = self.types.whole(sig.returns);
         if sig.decl.returns.is_none() {
-            if is_open(returns) {
+            if is_open(returns) && (at != self.at || sig.type_params.len() > 0) {
                 return self.refuse("a function without a declared result as a value");
             }
             self.open.push(at);
@@ -10479,7 +10779,7 @@ impl Checker {
         } else if native == "gc_weak" {
             self.uses.push(new Crossing(self.at, Need::Weak, takes[0], Prop::Weak, e.start, e.end));
         } else if native == "thread_spawn" {
-            self.work(e, args[0].value);
+            self.work(e, args[0].value, false);
             if args.len() > 1 {
                 self.goes(e, args[1].value, takes[1], Need::Argument);
             }
@@ -10491,8 +10791,8 @@ impl Checker {
         }
     }
 
-    /// `x` is what a thread runs.
-    fn work(Expr e, Expr x) {
+    /// `x` is what a thread runs, that of the signals where it is a `handler`.
+    fn work(Expr e, Expr x, bool handler) {
         match peel(x).kind {
             ExprKind::Name(name) => {
                 if let Option::Some(job) = self.job_of.get(self.lookup(name)) {
@@ -10504,7 +10804,11 @@ impl Checker {
                                 job,
                                 new Crossing(
                                     self.at,
-                                    Need::Capture(name),
+                                    if handler {
+                                        Need::Handler(name)
+                                    } else {
+                                        Need::Capture(name)
+                                    },
                                     Ty::Unknown,
                                     Prop::Send,
                                     e.start,
@@ -10522,7 +10826,11 @@ impl Checker {
                     }
                     let u = new Crossing(
                         self.at,
-                        Need::Capture(c.name.text),
+                        if handler {
+                            Need::Handler(c.name.text)
+                        } else {
+                            Need::Capture(c.name.text)
+                        },
                         self.locals[l].ty,
                         Prop::Send,
                         e.start,
@@ -10599,7 +10907,107 @@ impl Checker {
         for f in self.functions {
             modules.push(f.module);
         }
-        return crossings(uses, sites, self.marks, modules, self.classes, self.enums);
+        return crossings(
+            uses,
+            self.through_traits(sites),
+            self.marks,
+            modules,
+            self.classes,
+            self.enums,
+        );
+    }
+
+    /// `sites` and the calls that a call of a trait's method makes of the method of an
+    /// instance. Where a type parameter decides which one it is, each call of the
+    /// function around it says it, and is there for it.
+    fn through_traits(Vec<Site> sites) -> Vec<Site> {
+        let all = sites;
+        // By function: the calls of it, and those in it that wait for a type.
+        let callers: Vec<Vec<Site>> = [];
+        let waiting: Vec<Vec<Site>> = [];
+        for _ in self.functions {
+            callers.push(Vec::new());
+            waiting.push(Vec::new());
+        }
+        let seen: HashMap<string, bool> = HashMap::new();
+        let i = 0;
+        while i < all.len() && all.len() < MOST_SITES {
+            let s = all[i];
+            i += 1;
+            let found: Vec<Site> = [];
+            if self.functions[s.callee].of_trait < 0 {
+                callers[s.callee].push(s);
+                for w in waiting[s.callee] {
+                    found.push(self.from_caller(s, w));
+                }
+            } else if let Option::Some(x) = self.made_by_instance(s) {
+                found.push(x);
+            } else if s.given.len() > 0 && is_generic(s.given[0]) {
+                waiting[s.at].push(s);
+                for c in callers[s.at] {
+                    found.push(self.from_caller(c, s));
+                }
+            }
+            for x in found {
+                let key = x.at.show() + " " + x.callee.show() + " " + x.start.show() + " " +
+                          x.end.show();
+                for t in x.given {
+                    key += " " + ty_text(t);
+                }
+                if !seen.contains(key) {
+                    seen.insert(key, true);
+                    all.push(x);
+                }
+            }
+        }
+        return all;
+    }
+
+    /// The call `s`, in the function that `c` calls, as `c` makes it.
+    fn from_caller(Site c, Site s) -> Site {
+        let given: Vec<Ty> = [];
+        for t in s.given {
+            given.push(self.put(t, c.given));
+        }
+        return new Site(c.at, s.callee, given, c.start, c.end, false);
+    }
+
+    /// The call of the method that `s`, a call of a trait's, comes to.
+    fn made_by_instance(Site s) -> Option<Site> {
+        let sig = self.functions[s.callee];
+        let count = self.traits.all[sig.of_trait].params.len();
+        if s.given.len() < count || count == 0 || is_param(s.given[0]) {
+            return Option::None;
+        }
+        let known: Vec<Ty> = [];
+        for i in 0..count {
+            known.push(s.given[i]);
+        }
+        let found: Vec<int> = [];
+        for x in self.traits.for_type(sig.of_trait, known[0]) {
+            if self.traits.instances[x].takes(known) {
+                found.push(x);
+            }
+        }
+        if found.len() != 1 {
+            return Option::None;
+        }
+        let one = self.traits.instances[found[0]];
+        let to = one.methods.get(short(sig.name))?;
+        let given: Vec<Ty> = [];
+        for p in 0..one.params.len() {
+            let ty = Ty::Unknown;
+            for a in 0..count {
+                if same(ty, Ty::Unknown) {
+                    ty = self.stands_for(one.args[a], known[a], p);
+                }
+            }
+            given.push(ty);
+        }
+        for t in count..s.given.len() {
+            given.push(s.given[t]);
+        }
+        return Option::Some(new Site(s.at, to, given, s.start, s.end, s.is_value));
     }
 
     fn lambda_body(Expr body) {
@@ -11043,7 +11451,8 @@ impl Checker {
         }
         let ty = self.types.resolve(pair[0]);
         if let Ty::Var(_) = ty {
-            self.refuse("an operand of no known type");
+            self.no_type_yet(ty, "`" + binary(op) + "`", e.start, e.end);
+            return Ty::Bool;
         }
         if same(ty, Ty::Unit) {
             if op != BinaryOp::Eq && op != BinaryOp::Ne {
@@ -11119,7 +11528,11 @@ impl Checker {
             "cannot compare operands of type `bool` with `" + sign + "`",
             e.start,
             e.end,
-            Option::Some("`" + sign + "` takes `int` / `float` / `byte` / `string` operands"),
+            Option::Some(
+                "`" + sign +
+                "` takes `int` / `float` / `byte` / `string` operands, or a type with a `" +
+                operator_function(op).unwrap_or(("", ""))[0] + "` instance (`#[derive(Eq, Ord)]`)",
+            ),
         );
     }
 
@@ -11433,7 +11846,7 @@ impl Checker {
                 whole
             },
             Ty::Unknown => ty,
-            Ty::Var(_) => self.refuse("an operand of no known type"),
+            Ty::Var(_) => self.no_type_yet(ty, sign, start, end),
             Ty::Float => if is_bitwise(op) {
                 self.cannot_apply(op, sign, ty, start, end)
             } else {
@@ -11462,6 +11875,35 @@ impl Checker {
                 self.cannot_apply(op, sign, ty, start, end)
             },
         };
+    }
+
+    /// The operands of `sign` have no type so far: what follows may tell it, which is
+    /// too late here, and it is a mistake if nothing does.
+    fn no_type_yet(Ty ty, string sign, int start, int end) -> Ty {
+        let d = Diagnostic::error(
+            "E0119",
+            "the operands of " + sign + " have no known type",
+            start,
+            end,
+        );
+        d.help = Option::Some(
+            "annotate the value (`let n: int = …;`), or give the channel or thread handle it comes from its type (`Receiver<int>`)",
+        );
+        self.untyped.push((ty, self.diagnostics.len(), d));
+        return Ty::Unknown;
+    }
+
+    /// Tells the operands of the function that never got a type.
+    pub fn tell_untyped() {
+        for (ty, told, d) in self.untyped {
+            if let Ty::Var(_) = self.types.resolve(ty) {
+                self.diagnostics.push(d);
+            } else if self.refusal.is_none() || told < self.sure {
+                self.refusal = Option::Some("an operand of no known type");
+                self.sure = told;
+            }
+        }
+        self.untyped = Vec::new();
     }
 
     /// Warns where the result may not fit a byte.
@@ -11598,12 +12040,25 @@ impl Checker {
     }
 
     fn fixed(string name, Expr x) -> Ty {
+        let started = match self.names.constants.get(name) {
+            Option::Some(i) => match self.constants[i].decl.kind {
+                BindingKind::StaticConst => true,
+                default => false,
+            },
+            Option::None => false,
+        };
         return self.report(
             "E0107",
             "Cannot assign to constant `" + name + "`",
             x.start,
             x.end,
-            Option::Some("constants are immutable after their initializer"),
+            Option::Some(
+                if started && self.lookup(name) < 0 {
+                    "`static const` bindings are immutable after initialization"
+                } else {
+                    "constants are immutable after their initializer"
+                },
+            ),
         );
     }
 
@@ -11832,6 +12287,11 @@ impl Checker {
                 return self.item(e, items, i);
             },
             default => {
+                let empty = same(ty, Ty::Unit) && takes_any(self.functions[self.at].decl);
+                if empty && self.length_in(i).is_some() {
+                    // `xs[0]` where the call gave nothing.
+                    return self.item(e, Vec::new(), i);
+                }
                 if !is_plain(ty) {
                     return self.refuse("an index into another type");
                 }
@@ -12037,7 +12497,10 @@ impl Checker {
                     self.pointed.insert(e.id, "null");
                     return pointer("");
                 }
-                if p.text() == "ffi::out" && args.len() == 0 && self.raw > 0 {
+                if p.text() == "ffi::out" && args.len() == 0 {
+                    self.may_point(e);
+                }
+                if p.text() == "ffi::out" && args.len() == 0 {
                     let ty = self.types.resolve(want);
                     if points_at(ty).unwrap_or("") == "" {
                         return self.report(
@@ -12049,6 +12512,9 @@ impl Checker {
                                 "write the pointer's type where it goes: `let n: ptr<int32> = ffi::out();`",
                             ),
                         );
+                    }
+                    if self.raw == 0 {
+                        return self.refuse("a pointer in a program without a C function");
                     }
                     self.pointed.insert(e.id, "out");
                     return ty;
@@ -12183,7 +12649,13 @@ impl Checker {
                     "Cannot find function `" + name + "`",
                     e.start,
                     e.end,
-                    Option::None,
+                    if name == "block_on" {
+                        Option::Some(
+                            "`block_on` is in the `task` module now: add `use task::block_on;`",
+                        )
+                    } else {
+                        Option::None
+                    },
                 );
             },
         };
@@ -12229,7 +12701,17 @@ impl Checker {
                         return Option::Some(self.no_function_of(e, of, name));
                     },
                 };
-                return Option::Some(self.trait_call(e, name, at, Option::None, Option::None, args));
+                let out = self.trait_call(e, name, at, Option::None, Option::None, args);
+                // What a `readonly` value gives is `readonly`, as in `x.name()`.
+                return Option::Some(
+                    if self.functions[at].decl.is_static ||
+                       args.len() == 0 ||
+                       args[0].name.is_some() {
+                        out
+                    } else {
+                        self.given_by(e, self.node_types[args[0].value.id], out)
+                    },
+                );
             }
         }
         let own: Vec<Ty> = [];
@@ -12562,6 +13044,12 @@ impl Checker {
         self.callee_of[e.id] = at;
         self.given.insert(e.id, [ty]);
         self.calls.push(e.id);
+        let eq = self.prelude.traits.get("Eq").unwrap_or(-1);
+        if has_name(ty) && parts(ty).len() > 0 && self.functions[at].of_trait != eq {
+            // Its instance may ask for something of its arguments. Those of `==`
+            // `need_equal` looks at.
+            self.bounded.push((e, at));
+        }
     }
 
     /// Reports the use of a private member outside of the class's methods.
@@ -12572,7 +13060,7 @@ impl Checker {
            name == "drop" && what == "method" {
             return;
         }
-        let of = short(name_of(owner));
+        let of = name_of(owner);
         self.report(
             "E0128",
             "cannot access private " + what + " `" + name + "` of `" + of + "`",
@@ -12585,6 +13073,12 @@ impl Checker {
 
     /// A call of function `at`.
     fn called(Expr e, string name, int at, Vec<Arg> args) -> Ty {
+        // One that is imported is looked at there.
+        if self.functions[at].native.starts_with("mem_") &&
+           name.contains("::") &&
+           !self.may.raw_memory(self.own_path()) {
+            return self.no_raw_memory(self.own_path(), e.start, e.end);
+        }
         if self.functions[at].native == "format" {
             self.callee_of[e.id] = at;
             self.format(e, args);
@@ -12593,7 +13087,32 @@ impl Checker {
         if self.functions[at].native == FN_KEY {
             return self.fn_key(e, at, args);
         }
+        if self.functions[at].native == "drive" || self.functions[at].native == "wait_ready" {
+            self
+                .warned
+                .push(
+                    (
+                        self.at,
+                        old_function(
+                            name,
+                            e.start,
+                            e.end,
+                            "run concurrent IO as tasks: `task::scope` with `spawn`; an IO wait suspends only its task",
+                        ),
+                    ),
+                );
+        }
         if self.functions[at].native.starts_with(EXTERN) {
+            let symbol = self.externs[extern_number(self.functions[at].native)].symbol;
+            if starts_programs(symbol) && !self.may.ffi_exec {
+                self.report(
+                    "E0409",
+                    "call to FFI process-exec `" + name + "` requires `--allow-ffi-exec`",
+                    e.start,
+                    e.end,
+                    Option::Some("pass `--allow-ffi-exec`"),
+                );
+            }
             if let Option::Some(x) = self.own_way(at) {
                 return self.extern_call(e, name, at, x, args);
             }
@@ -12738,7 +13257,7 @@ impl Checker {
                 }
             }
             if !self.has_text(found) {
-                if let Ty::Fn(_, _) = bare(found) {
+                if holds_function(found) {
                     self.report(
                         "E0300",
                         "Format specifier `%v` requires a `Show` instance, found `" + ty_text(found) +
@@ -12895,6 +13414,9 @@ impl Checker {
         }
         self.callee_of[e.id] = at;
         self.to_thread(e, name, sig.native, takes, args);
+        if (sig.name == "signal::on" || sig.name == "signal::on_each") && args.len() == 2 {
+            self.work(e, args[1].value, true);
+        }
         if left.len() > 0 {
             if sig.native != "" || sig.of_trait >= 0 {
                 return self.refuse("a partial application of such a function");
@@ -13143,6 +13665,9 @@ impl Checker {
             return self.refuse("a matrix of so many cells");
         }
         self.linear.insert(e.id, how);
+        if same(elem, Ty::Byte) && (how == "+" || how == "-" || how == "*") {
+            self.warned.push((self.at, wraps("`byte` `" + how + "`", e.start, e.end)));
+        }
         return gives(how, found.shape, elem);
     }
 
@@ -13160,6 +13685,13 @@ impl Checker {
         return match turned(how, bare(self.types.whole(m))) {
             Result::Ok(ty) => {
                 self.linear.insert(e.id, how);
+                let cell = matrix_data(ty);
+                while let Ty::Array(x, _) = cell {
+                    cell = x;
+                }
+                if how == "-" && same(cell, Ty::Byte) {
+                    self.warned.push((self.at, wraps("`-` on a `byte`", e.start, e.end)));
+                }
                 ty
             },
             Result::Err(f) => self.told_fault(e, f, Vec::new()),
@@ -13363,7 +13895,7 @@ impl Checker {
                                 return self.no_show(t, ty, e, "");
                             }
                         }
-                        self.no_method(e, name)
+                        self.no_method(e, ty, name)
                     },
                 };
             }
@@ -13426,7 +13958,30 @@ impl Checker {
         return self.no_such_method(e, ty, name);
     }
 
-    fn no_method(Expr e, string name) -> Ty {
+    fn no_method(Expr e, Ty ty, string name) -> Ty {
+        let of = match ty {
+            Ty::Option(_) => "Option",
+            Ty::Result(_, _) => "Result",
+            Ty::Handle(x) => if x == "Stream" {
+                x
+            } else {
+                ""
+            },
+            default => if is_range(ty) {
+                "Range"
+            } else {
+                ""
+            },
+        };
+        if of != "" {
+            return self.report(
+                "E0101",
+                "Cannot find method `" + name + "` on class `" + of + "`",
+                e.start,
+                e.end,
+                Option::None,
+            );
+        }
         return self.report(
             "E0104",
             "Cannot call method `" + name + "` on non-class type",
@@ -13931,7 +14486,7 @@ impl Checker {
             Option::None => {
                 if let TypeKind::Named(path, _) = t.kind {
                     let name = path.text();
-                    if has_size(name) && !self.foreign(name) {
+                    if (has_size(name) || c_tag(name).is_some()) && !self.foreign(name) {
                         let from = self.types.resolve(self.expr(x, Ty::Unknown));
                         return self.report(
                             "E0102",
@@ -14004,7 +14559,14 @@ impl Checker {
                 e.start,
                 e.end,
                 if same(from, Ty::String) {
-                    Option::Some("use `to_bytes(s)` to encode a string as UTF-8 bytes")
+                    Option::Some(
+                        if let Ty::Array(_, n) = self.types.resolve(to) {
+                            "use a string literal of length " + n.show() +
+                            ", or `to_bytes(s)` for a `Vec<byte>`"
+                        } else {
+                            "use `to_bytes(s)` to encode a string as UTF-8 bytes"
+                        },
+                    )
                 } else {
                     Option::None
                 },
@@ -14383,6 +14945,23 @@ impl Checker {
     /// Reports a case that is made in another way than it is declared.
     fn other_shape(Expr e, string name, Ty ty, int tag, string called) -> Ty {
         let is = self.declared(ty, tag);
+        let payload = self.payload(ty, tag);
+        if is == "tuple" && called == "record" && payload.len() == 1 {
+            let case = self.case_name(ty, tag);
+            return self.report(
+                "E0205",
+                "Constructor " + name +
+                " payload shape mismatch (declared as tuple, called as record)",
+                e.start,
+                e.end,
+                Option::Some(
+                    name + " is a tuple variant wrapping `" + ty_text(payload[0]) +
+                    "`; construct with `" + name.slice(1, name.len() - 1).unwrap_or("") +
+                    "(value)`, or declare a record variant `" + case +
+                    " { …fields… }` if you want named fields at the call site",
+                ),
+            );
+        }
         return self.report(
             "E0205",
             "Constructor " + name + " payload shape mismatch (declared as " + is + ", called as " +
@@ -15267,6 +15846,69 @@ fn is_beside(Vec<Ty> params, int i) -> bool {
 /// What is told of a program that is wrong, with the words of the Rust compiler
 /// where they are good.
 impl Checker {
+    /// Which module has the other instance of a mistake; none for this one.
+    fn elsewhere(int module) -> Option<string> {
+        return if module == self.module {
+            Option::None
+        } else if self.path_of(module) == "" {
+            Option::Some("the existing instance is in the program's file")
+        } else {
+            Option::Some("the existing instance is in module `" + self.path_of(module) + "`")
+        };
+    }
+
+    /// Reports a bound of the function `f` of an instance of the trait `of` that
+    /// function `at` of the trait does not have: a call through the trait knows
+    /// nothing of it.
+    fn no_more_bounds(Function f, Item m, int of, int at) {
+        let there = self.functions[at].decl.constraints.len();
+        for p in self.functions[at].decl.type_params {
+            for b in p.bounds {
+                if !is_mark(b.text) {
+                    there += 1;
+                }
+            }
+        }
+        let trait_name = short(self.traits.all[of].name);
+        for p in f.type_params {
+            for b in p.bounds {
+                if is_mark(b.text) && !declares(self.names, b.text) {
+                    continue;
+                }
+                if there > 0 {
+                    there -= 1;
+                    continue;
+                }
+                self.report(
+                    "E0119",
+                    "method `" + f.name.text + "` in instance of `" + trait_name +
+                    "` adds the bound `" + p.name.text + ": " + b.text +
+                    "`, which the trait method does not declare",
+                    m.start,
+                    m.end,
+                    Option::Some(
+                        "a call through `" + trait_name + "` has no `" + b.text +
+                        "` to pass: bound the instance's type parameter instead (as in `impl " +
+                        trait_name + " for Vec<T: " + b.text +
+                        ">`), or declare the bound on the trait method",
+                    ),
+                );
+                return;
+            }
+        }
+    }
+
+    /// Shows the instance that the last mistake, at `item`, is against.
+    fn beside_instance(Instance other, Item item) {
+        if other.module != self.module || item.start >= self.ends[self.module] {
+            return;
+        }
+        self.beside("new instance declared here");
+        self.diagnostics[self.diagnostics.len() - 1]
+            .related
+            .push(new Label(other.start, other.end, "existing overlapping instance declared here"));
+    }
+
     /// What stands beside the place of the last mistake.
     fn beside(string label) {
         self.diagnostics[self.diagnostics.len() - 1].label = label;
@@ -15454,8 +16096,7 @@ impl Checker {
         if is_open(ty) || self.lost || self.names.others.contains("*") {
             return self.refuse("a call of a method");
         }
-        if short(ty_text(ty)) == "Stream" || name == "into" {
-            // Some of its methods are the runtime's.
+        if name == "into" {
             return self.refuse("a method of the runtime");
         }
         if name == "hash" && self.is_kept_hash(e, ty) {
@@ -15548,7 +16189,7 @@ impl Checker {
                 Option::None,
             );
         }
-        self.no_method(e, name);
+        self.no_method(e, ty, name);
         if help != "" {
             self.diagnostics[self.diagnostics.len() - 1].help = Option::Some(help);
         }
@@ -15764,7 +16405,7 @@ impl Checker {
     /// `region { … }`: what it makes is given back at its end. The compiler has no
     /// form for one, but knows what is wrong with it.
     fn region(Region r, Stmt s, bool last, Ty want) -> Ty {
-        for d in region_mistakes(r, s) {
+        for d in region_mistakes(r, s, self.own_path(), self.may) {
             self.report(d.code, d.message, d.start, d.end, d.help);
         }
         let arena = false;
@@ -16125,7 +16766,7 @@ impl Checker {
         }
         if self.object_has(ty, of) ||
            self.traits.is_given(of, ty) ||
-           self.has_within(ty, of) && !has_name(ty) {
+           self.has_within(ty, of) && !has_name(ty) && !self.is_shaped(ty, of) {
             return Option::None;
         }
         let all = self.traits.for_type(of, ty);
@@ -16145,7 +16786,7 @@ impl Checker {
                 return Option::Some((of, ty));
             }
             let name = self.traits.all[of].name;
-            if !has_name(ty) && !operator_names(name) {
+            if !has_name(ty) && !operator_names(name) && name != "Length" {
                 for x in parts(ty) {
                     if self.lacking(x, of, depth + 1).is_some() {
                         return Option::Some((of, ty));

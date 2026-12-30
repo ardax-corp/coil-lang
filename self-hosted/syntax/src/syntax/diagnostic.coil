@@ -160,7 +160,16 @@ fn render_one(Diagnostic d, string source, LineMap lines, string name, int offse
         }
     }
     if let Option::Some(h) = d.help {
-        out = out + margin + "\n" + margin + " Help: " + h + "\n";
+        out = out + margin + "\n" + margin + " Help: ";
+        let at = 0;
+        for i in 0..h.len() {
+            if h[i] as int == 10 {
+                // The next line stands below this one.
+                out = out + slice_bytes(h, at, i + 1).unwrap_or("") + margin + "       ";
+                at = i + 1;
+            }
+        }
+        out = out + slice_bytes(h, at, h.len()).unwrap_or("") + "\n";
     }
     return out + repeat("─", width) + "╯\n";
 }

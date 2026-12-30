@@ -1,6 +1,7 @@
 // The traits of a program and which types have them.
 use collections::map::HashMap;
-use compiler::types::{args_of, bare, bare_of, Ty, has_assoc, parts, rebuilt, same_head, with};
+use compiler::types::{args_of, bare, bare_of, Ty, has_assoc, parts, rebuilt, same_head, ty_text, with};
+use text::Joined;
 
 class Trait {
     /// With its module's path.
@@ -49,6 +50,7 @@ class Instance {
     pub types: HashMap<string, Ty>,
     pub refusal: Option<string>,
     /// Where it is written.
+    pub module: int,
     pub start: int,
     pub end: int,
 }
@@ -111,6 +113,99 @@ fn is_alike(Ty one, Ty two) -> bool {
         }
     }
     return true;
+}
+
+/// `Trait<int, string>`
+fn instance_text(string name, Vec<Ty> args) -> string {
+    let all: Vec<string> = [];
+    for t in args {
+        all.push(ty_text(t));
+    }
+    return name + "<" + all.join(", ") + ">";
+}
+
+const SECOND: int = 1000000;
+
+/// Whether some types are those of both instances, whose type parameters stand for
+/// any type.
+fn can_overlap(Vec<Ty> one, Vec<Ty> two) -> bool {
+    let known: HashMap<int, Ty> = HashMap::new();
+    for i in 0..one.len() {
+        if !meet(known, one[i], apart(two[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// `t` with numbers for its type parameters that those of another instance do not have.
+fn apart(Ty t) -> Ty {
+    if let Ty::Param(i, name) = t {
+        return Ty::Param(i + SECOND, name);
+    }
+    let out: Vec<Ty> = [];
+    for x in parts(t) {
+        out.push(apart(x));
+    }
+    return rebuilt(t, out);
+}
+
+/// Whether the two can be one type, with what is `known` of their parameters.
+fn meet(HashMap<int, Ty> known, Ty one, Ty two) -> bool {
+    let a = bare(one);
+    let b = bare(two);
+    if let Ty::Param(i, _) = a {
+        if let Option::Some(t) = known.get(i) {
+            return meet(known, t, b);
+        }
+        if let Ty::Param(j, _) = b {
+            if i == j {
+                return true;
+            }
+            if let Option::Some(t) = known.get(j) {
+                return meet(known, a, t);
+            }
+        }
+        if has_param(known, b, i) {
+            return false;
+        }
+        known.insert(i, b);
+        return true;
+    }
+    if let Ty::Param(_, _) = b {
+        return meet(known, b, a);
+    }
+    let of = parts(a);
+    let other = parts(b);
+    if a == b {
+        return true;
+    }
+    if of.len() == 0 || of.len() != other.len() || !same_head(a, b) {
+        return false;
+    }
+    for i in 0..of.len() {
+        if !meet(known, of[i], other[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn has_param(HashMap<int, Ty> known, Ty t, int i) -> bool {
+    if let Ty::Param(j, _) = t {
+        if i == j {
+            return true;
+        }
+        if let Option::Some(x) = known.get(j) {
+            return has_param(known, x, i);
+        }
+    }
+    for x in parts(t) {
+        if has_param(known, x, i) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// Type parameter `param` has the trait `of`, whose other arguments are `more`.

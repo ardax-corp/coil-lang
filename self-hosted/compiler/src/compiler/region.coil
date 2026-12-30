@@ -1,7 +1,10 @@
 // `region { … }`: a block, and with `#[memory(Arena)]` one whose objects may go
 // together at its end. The code made here leaves them to their counts, as a program
 // may; the runtime opens and closes the region all the same.
-use compiler::strategy::{is_own, named, unknown};
+use compiler::grants::Permits;
+use compiler::strategy::is_own;
+use compiler::strategy::named;
+use compiler::strategy::unknown;
 use syntax::ast::ExprKind;
 use syntax::ast::ItemKind;
 use syntax::ast::Region;
@@ -21,8 +24,8 @@ fn is_arena(Region r) -> bool {
     return false;
 }
 
-/// What is wrong with region `r`, the statement `s`.
-fn region_mistakes(Region r, Stmt s) -> Vec<Diagnostic> {
+/// What is wrong with region `r`, the statement `s` of the module `path`.
+fn region_mistakes(Region r, Stmt s, string path, Permits may) -> Vec<Diagnostic> {
     let out: Vec<Diagnostic> = [];
     for a in r.attrs {
         let name = a.name.text;
@@ -52,6 +55,7 @@ fn region_mistakes(Region r, Stmt s) -> Vec<Diagnostic> {
             continue;
         }
         let of = named(a);
+        let so_far = out.len();
         if a.args.len() != 1 || of == "" {
             out.push(wrong("`#[memory(Strategy)]` names one memory strategy", s));
         } else if !is_own(of) {
@@ -76,6 +80,17 @@ fn region_mistakes(Region r, Stmt s) -> Vec<Diagnostic> {
                     s.end,
                 ),
             );
+        }
+        if out.len() == so_far && path != "" && !may.raw_memory(path) {
+            let d = Diagnostic::error(
+                "E0414",
+                "`#[memory(" + of + ")]` on a region in module `" + path +
+                "` requires `--allow-memory`",
+                s.start,
+                s.end,
+            );
+            d.help = Option::Some("pass `--allow-memory=" + path + "` for a library you trust");
+            out.push(d);
         }
     }
     return out;

@@ -8,6 +8,7 @@ use compiler::comptime::has_comptime;
 use compiler::comptime::hoisted;
 use compiler::derive::Derived;
 use compiler::derive::derived;
+use compiler::grants::Permits;
 use compiler::macros::Macro;
 use compiler::macros::lowered;
 use compiler::stage::Edit;
@@ -118,6 +119,8 @@ class Modules {
     pub modules: Vec<Module>,
     /// One past the last node id: no two files share one.
     pub next_id: int,
+    /// What the program may do when it runs.
+    pub may: Permits,
 }
 
 /// How far `find_cycles` is with a module.

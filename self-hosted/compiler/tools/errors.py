@@ -51,7 +51,8 @@ def told(text, word, own=None):
 
 def kind_of(want, got, left):
     line = lambda x: x[2].split(":")[0]
-    if want == got:
+    if sorted(want) == sorted(got):
+        # Those of other modules may come in another place.
         return "same"
     if [x[:3] for x in want] == [x[:3] for x in got]:
         return "label" if [x[3] for x in want] == [x[3] for x in got] else "help"
@@ -98,19 +99,21 @@ def main():
     def name_of(f):
         return str(f.relative_to(REPO.resolve())) if f.is_relative_to(REPO.resolve()) else str(f).partition("/coil-lang/")[2] or str(f)
 
+    # A program that may not do what it does has no warnings.
+    grants = ["-A", "--allow-libc", "--allow-memory", "--allow-ffi-exec"] if args.warnings else []
+
     def flags(f):
-        """What a test's `// @flags` line gives compile-time code."""
-        line = re.search(r"^// @flags (.*)$", f.read_text(errors="replace"), re.M)
-        words = line[1].split() if line else []
-        return [x for a, b in zip(words, words[1:]) if a == "--define" or a.startswith("--comptime-") for x in (a, b)]
+        """What a test's `// @flags` line lets it do, and nothing else, as `coil test` has it."""
+        lines = re.findall(r"^// @flags (.*)$", f.read_text(errors="replace"), re.M)
+        return grants + [x for line in lines for x in line.split()]
 
     def rust(f):
-        kept = args.cache and args.cache / hashlib.sha256(str((f, roots)).encode() + f.read_bytes()).hexdigest()
+        kept = args.cache and args.cache / hashlib.sha256(str((f, roots, flags(f))).encode() + f.read_bytes()).hexdigest()
         if kept and kept.exists():
             text = kept.read_text()
         else:
             # No function has the name: only the errors are printed.
-            done = subprocess.run([COIL, "dissect", "--tests", "-A", *flags(f), *roots, "--root", f.parent, "--fn", "no such function", f],
+            done = subprocess.run([COIL, "dissect", "--tests", *flags(f), *roots, "--root", f.parent, "--fn", "no such function", f],
                                   capture_output=True, text=True, cwd=REPO)
             text = done.stdout + done.stderr
             if kept:
@@ -135,7 +138,7 @@ def main():
                 with tempfile.TemporaryDirectory(dir=tmp) as dir:
                     dir = Path(dir)
                     (dir / "list").write_text("".join(f"{f}\n" for f in rest))
-                    done = subprocess.run([COIL, "run", "-A", compiler, "--", *roots, dir, dir / "none", dir / "list"], cwd=REPO, capture_output=True, text=True)
+                    done = subprocess.run([COIL, "run", "-A", compiler, "--", *grants, "--file-flags", *roots, dir, dir / "none", dir / "list"], cwd=REPO, capture_output=True, text=True)
                     for i in range(len(rest)):
                         if not (dir / f"{i}.err").exists():
                             out.append(((done.stdout + done.stderr)[-900:], "a crash"))

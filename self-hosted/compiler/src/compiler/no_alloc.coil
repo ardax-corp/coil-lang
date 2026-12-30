@@ -224,7 +224,11 @@ fn no_alloc_mistakes(Vec<Compiled> functions, Vec<int> stated) -> Vec<(int, Diag
         if let Result::Ok(made) = functions[f].code {
             let kept = constants(made.mir);
             let told: Vec<(string, int)> = [];
+            let last = (0, 1);
             for i in all(made.mir) {
+                if let Option::Some(l) = at(made.mir, i.dest) {
+                    last = (l.start, l.end);
+                }
                 let text = event(i, made.mir, kept);
                 if let Op::Call {
                     hi: _,
@@ -240,10 +244,8 @@ fn no_alloc_mistakes(Vec<Compiled> functions, Vec<int> stated) -> Vec<(int, Diag
                 if text == "" {
                     continue;
                 }
-                let (start, end) = match at(made.mir, i.dest) {
-                    Option::Some(l) => (l.start, l.end),
-                    Option::None => (0, 1),
-                };
+                // One without a place comes from what is before it.
+                let (start, end) = last;
                 let again = false;
                 for t in told {
                     again = again || t[0] == text && t[1] == start;

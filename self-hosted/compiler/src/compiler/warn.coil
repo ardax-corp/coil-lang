@@ -69,6 +69,11 @@ fn old_const(string name, int start, int end) -> Diagnostic {
     );
 }
 
+/// A call of a function that is to go; `help` says what to use instead.
+fn old_function(string name, int start, int end, string help) -> Diagnostic {
+    return warning("E0129", "`" + name + "` is deprecated", start, end, help);
+}
+
 /// A statement that drops an error.
 fn unused(int start, int end) -> Diagnostic {
     return warning(

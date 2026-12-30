@@ -1,0 +1,347 @@
+// The calls that need what the build does not allow (`compiler::grants`), over what the
+// program can come to from `main` or its tests and from its statics. A function that
+// nothing calls costs nothing.
+use collections::map::HashMap;
+use compiler::check::Checked;
+use compiler::grants::Permits;
+use compiler::grants::code_of;
+use compiler::grants::flags_of;
+use compiler::grants::for_mode;
+use compiler::grants::named_as;
+use compiler::grants::needed;
+use compiler::hir::Body;
+use compiler::hir::Kind;
+use compiler::hir::below;
+use compiler::hir::literal;
+use compiler::mono::Instances;
+use compiler::types::Known;
+use compiler::types::Ty;
+use syntax::ast::BindingKind;
+use syntax::diagnostic::Diagnostic;
+use text::{Joined, Searchable};
+
+/// Another function in the code of one, and where it is named.
+class Edge {
+    pub to: int,
+    pub start: int,
+    pub end: int,
+}
+
+/// A function of the runtime that is called without leave, and what it lacks.
+class Lack {
+    pub native: string,
+    pub caps: int,
+    pub start: int,
+    pub end: int,
+}
+
+class Reach {
+    pub checked: Checked,
+    pub made: Instances,
+    pub natives: Vec<string>,
+    /// Which modules are the compiler's own.
+    pub ours: Vec<bool>,
+    /// What may be done.
+    pub caps: int,
+    /// What functions of the compiler's modules lack, with those they call there.
+    pub inside: HashMap<int, Vec<Lack>>,
+}
+
+/// The mistakes, with the module of each.
+fn reached(
+    Checked checked,
+    Instances made,
+    Vec<string> natives,
+    Vec<bool> ours,
+    Permits may,
+) -> Vec<(int, Diagnostic)> {
+    let out: Vec<(int, Diagnostic)> = [];
+    let r = new Reach(checked, made, natives, ours, may.caps, HashMap::new());
+    // Who names each function first; -1 for the first ones, -2 where nothing does.
+    let by: Vec<int> = [];
+    let next: Vec<int> = [];
+    for i in 0..made.from.len() {
+        by.push(-2);
+        if !made.names.contains(i) && r.is_first(made.from[i]) {
+            next.push(i);
+        }
+    }
+    let rest: Vec<int> = [];
+    let any = false;
+    for f in next {
+        // `main` and tests come first.
+        if checked.functions[made.from[f]].makes < 0 {
+            by[f] = -1;
+            any = true;
+            rest.push(f);
+        }
+    }
+    if !any {
+        // Nothing runs.
+        return out;
+    }
+    for f in next {
+        if by[f] == -2 {
+            by[f] = -1;
+            rest.push(f);
+        }
+    }
+    let told: HashMap<string, bool> = HashMap::new();
+    let at = 0;
+    while at < rest.len() {
+        if let Option::Some(body) = made.bodies[rest[at]] {
+            r.visit(rest[at], body, by, rest, told, out);
+        }
+        at += 1;
+    }
+    return out;
+}
+
+impl Reach {
+    /// Adds the functions that `f` names to `rest` and what is wrong in it to `out`.
+    pub fn visit(
+        int f,
+        Body body,
+        Vec<int> by,
+        Vec<int> rest,
+        HashMap<string, bool> told,
+        Vec<(int, Diagnostic)> out,
+    ) {
+        let (edges, lacks) = self.look(body);
+        for e in edges {
+            if by[e.to] == -2 {
+                by[e.to] = f;
+                rest.push(e.to);
+            }
+        }
+        if self.is_ours(f) {
+            return;
+        }
+        let ways: Vec<string> = [];
+        for _ in lacks {
+            ways.push("");
+        }
+        for e in edges {
+            if self.is_ours(e.to) {
+                // What it lacks is told where the program calls it.
+                for x in self.within(e.to) {
+                    lacks.push(new Lack(x.native, x.caps, e.start, e.end));
+                    ways.push(" → `" + self.name_of(e.to) + "`");
+                }
+            }
+        }
+        let m = self.checked.functions[self.made.from[f]].module;
+        for i in 0..lacks.len() {
+            let x = lacks[i];
+            let key = m.show() + " " + x.start.show() + " " + x.end.show();
+            if told.contains(key) {
+                continue;
+            }
+            told.insert(key, true);
+            let flags = flags_of(x.caps);
+            let d = Diagnostic::error(
+                code_of(x.caps),
+                named_as(x.native) + " requires `" + flags + "`: reached from " + self.way(f, by) +
+                ways[i],
+                x.start,
+                x.end,
+            );
+            d.help = Option::Some("pass `" + flags + "` (or `-A` for everything)");
+            out.insert(place_of(out, m, x.start), (m, d));
+        }
+    }
+
+    /// Whether function `f` of the program runs with nothing that calls it.
+    pub fn is_first(int f) -> bool {
+        let sig = self.checked.functions[f];
+        if sig.makes >= 0 {
+            return match self.checked.constants[sig.makes].decl.kind {
+                BindingKind::StaticLet => true,
+                default => false,
+            };
+        }
+        return sig.module == 0 && (sig.name == "main" || sig.test.is_some());
+    }
+
+    fn is_ours(int f) -> bool {
+        return self.ours[self.checked.functions[self.made.from[f]].module];
+    }
+
+    /// How a program names function `f`.
+    fn name_of(int f) -> string {
+        return match self.made.bodies[f] {
+            Option::Some(b) => b.name,
+            Option::None => self.checked.functions[self.made.from[f]].name,
+        };
+    }
+
+    /// How the program comes to `f`: `` `main` → `load` ``.
+    fn way(int f, Vec<int> by) -> string {
+        let out: Vec<string> = [];
+        let at = f;
+        while at >= 0 && out.len() < 32 {
+            let sig = self.checked.functions[self.made.from[at]];
+            let text = "`" + self.name_of(at) + "`";
+            if by[at] == -1 && sig.makes >= 0 {
+                text = "the initializer of static `" + self.checked.constants[sig.makes].name + "`";
+            } else if let Option::Some(name) = sig.test {
+                if !self.made.names.contains(at) {
+                    text = "test \"" + name + "\"";
+                }
+            }
+            // A lambda is in the function that is named before it.
+            if by[at] < 0 || !text.contains("<lambda@") {
+                out.insert(0, text);
+            }
+            at = by[at];
+        }
+        return out.join(" → ");
+    }
+
+    /// What `f` of the compiler's modules lacks.
+    fn within(int f) -> Vec<Lack> {
+        if let Option::Some(known) = self.inside.get(f) {
+            return known;
+        }
+        let out: Vec<Lack> = [];
+        let seen: HashMap<int, bool> = HashMap::new();
+        let next: Vec<int> = [f];
+        let at = 0;
+        while at < next.len() {
+            let g = next[at];
+            at += 1;
+            if seen.contains(g) || !self.is_ours(g) {
+                continue;
+            }
+            seen.insert(g, true);
+            if let Option::Some(b) = self.made.bodies[g] {
+                let (edges, lacks) = self.look(b);
+                for e in edges {
+                    next.push(e.to);
+                }
+                for x in lacks {
+                    out.push(x);
+                }
+            }
+        }
+        self.inside.insert(f, out);
+        return out;
+    }
+
+    /// The functions that `b` names and the calls in it that may not be.
+    fn look(Body b) -> (Vec<Edge>, Vec<Lack>) {
+        let edges: Vec<Edge> = [];
+        let lacks: Vec<Lack> = [];
+        let rest: Vec<int> = [b.root];
+        while rest.len() > 0 {
+            let at = rest[rest.len() - 1];
+            rest.pop();
+            let n = b.exprs[at];
+            let to = -1;
+            let inner = below(n.kind);
+            match n.kind {
+                Kind::Call(f, _, args) => {
+                    let native = self.natives[f];
+                    if native == "" {
+                        to = f;
+                    } else {
+                        let caps = needed(native);
+                        if native == "open" && args.len() > 1 {
+                            caps = for_mode(self.text_of(b, args[1]));
+                        }
+                        caps = caps & ~self.caps;
+                        if caps != 0 {
+                            lacks.push(new Lack(native, caps, n.start, n.end));
+                        }
+                    }
+                },
+                Kind::Over(_, f, _) => {
+                    to = f;
+                },
+                Kind::Lambda(f, _, _) => {
+                    to = f;
+                },
+                Kind::Fn(f, _) => {
+                    to = f;
+                },
+                Kind::New(_, _) => {
+                    // It runs when the object goes.
+                    if let Ty::Class(c, _, _) = n.ty {
+                        to = self.made.classes[c].drop;
+                    }
+                },
+                Kind::Make(_, _) => {
+                    if let Ty::Enum(e, _, _) = n.ty {
+                        to = self.made.enums[e].drop;
+                    }
+                },
+                Kind::If(c, then, other) => {
+                    if let Kind::Bool(yes) = b.exprs[c].kind {
+                        inner = Vec::new();
+                        if yes {
+                            inner.push(then);
+                        } else if let Option::Some(x) = other {
+                            inner.push(x);
+                        }
+                    }
+                },
+                Kind::Block(stmts, _) => {
+                    for i in 0..stmts.len() {
+                        if ends(b.exprs[stmts[i]].kind) {
+                            // What follows never runs.
+                            inner = Vec::new();
+                            for k in 0..=i {
+                                inner.push(stmts[k]);
+                            }
+                            break;
+                        }
+                    }
+                },
+                default => {},
+            }
+            if to >= 0 && self.natives[to] == "" {
+                edges.push(new Edge(to, n.start, n.end));
+            }
+            for i in 0..inner.len() {
+                rest.push(inner[inner.len() - 1 - i]);
+            }
+        }
+        return (edges, lacks);
+    }
+
+    /// The string that `x` is, or "".
+    fn text_of(Body b, int x) -> string {
+        return match b.exprs[x].kind {
+            Kind::Str(_) => literal(b, x),
+            Kind::Global(_, v) => match v {
+                Known::Str(s) => s,
+                default => "",
+            },
+            default => "",
+        };
+    }
+}
+
+/// Where in `all` one of module `m` that starts at `start` goes, in the order of the
+/// source.
+fn place_of(Vec<(int, Diagnostic)> all, int m, int start) -> int {
+    let to = all.len();
+    while to > 0 {
+        let (other, d) = all[to - 1];
+        if other < m || other == m && d.start <= start {
+            break;
+        }
+        to -= 1;
+    }
+    return to;
+}
+
+fn ends(Kind k) -> bool {
+    return match k {
+        Kind::Return(_) => true,
+        Kind::Break => true,
+        Kind::Continue => true,
+        Kind::Panic(_) => true,
+        default => false,
+    };
+}

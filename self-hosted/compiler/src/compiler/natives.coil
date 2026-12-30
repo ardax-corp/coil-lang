@@ -229,6 +229,7 @@ fn append(Heap heap, int into, string s) {
     for i in 0..s.len() {
         o.words.push(s[i] as int);
     }
+    heap.grown(o);
 }
 
 /// `v` in digits of `bits` bits, at least `width` of them.
@@ -391,6 +392,7 @@ fn in_vec(int which, Vec<int> args, Heap heap, Answer out) -> int {
         }
         heap.inc(args[2]);
         o.words.insert(i, args[2]);
+        heap.grown(o);
         return 0;
     }
     if which == S_ROTATE_IN {
@@ -481,6 +483,7 @@ fn in_map(int which, Vec<int> args, Heap heap) -> int {
     }
     if which == S_MAP_COMPACT {
         o.words = rebuilt(o.words, cells, true);
+        heap.grown(o);
         return o.words[2];
     }
     if which == S_MAP_LIVE || which == S_MAP_REMOVE {
@@ -565,6 +568,7 @@ fn add(Heap heap, int t, int h) -> int {
     let o = heap.at(t);
     if (o.words[1] + 1) * 2 > o.words[0] + 1 {
         o.words = rebuilt(o.words, cells_for(o.words[2] + 1, o.words[0] + 1), false);
+        heap.grown(o);
     }
     let mask = o.words[0];
     let tag = tag_of(h);

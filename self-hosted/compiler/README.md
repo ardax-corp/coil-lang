@@ -20,6 +20,8 @@ gets a path like `a/b`.
 | `compiler::load` | the program's file and the modules it names, parsed |
 | `compiler::builtin` | the modules the compiler answers itself (`string`, `io`), as Coil declarations |
 | `compiler::target` | the machine the program is for and what compile-time code may do; the branch of each `comptime if` |
+| `compiler::grants` | what a program is allowed to do (files, the network, libraries, raw memory), from the flags of `coil` |
+| `compiler::reached` | what a program can come to do from its `main`, against its grants |
 | `compiler::comptime` | each `comptime` expression as a constant of its own |
 | `compiler::macros` | the macros a file declares, as functions of `macro` |
 | `compiler::expand` | what macros write, put where they are called; it runs them |
@@ -227,6 +229,8 @@ that has something only a running program can have: the program makes those as i
 function is an error, as is one that read a file and cannot stay.
 Reading or writing a file and reading the environment there needs `--comptime-read`, `--comptime-write` or `--comptime-env` for the
 module (`Target.grants`); each path is looked at without its links as the code asks for it.
+Such code stops with an error after `--comptime-steps N` jumps and calls, or once its live objects
+take more than `--comptime-mem MIB` (1024).
 
 `compiler::derive` writes the impls of `derive` as Coil, and the loader parses them after the
 file they belong to. An error in one is told at the type, and only where the file has no error
@@ -347,6 +351,11 @@ compiler stops at that mistake, without the ones that follow from it. With `--wa
 compares the warnings instead, of any files. They are found in `compiler::warn` (what never runs,
 bytes that wrap, constants that may change) and `compiler::lost` (writes to a copy that nothing
 reads), and `#[allow(CODE)]` takes them away.
+
+A program may do only what is allowed: `compile` takes a `Permits` (`compiler::grants`) that
+allows nothing by default, and the tools take the flags of `coil` for it (`--allow-net`,
+`--allow-dload m`, `--allow-memory=a/b`, `-A`). With `--file-flags` the `// @flags` line of the
+program counts too, which is for tests only: a program must not grant itself anything.
 
 `tools/bench.py` times both compilers from source to MIR on generated programs.
 With `--objects` those have classes, enums, strings and `Vec`s, and `--cost` adds the peak memory

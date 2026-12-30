@@ -1,7 +1,9 @@
 // The modules of the runtime that are in every program: the functions that write
 // text, and those that count and free objects, which native code puts in place.
-use compiler::compile::compile_with;
+use compiler::compile::compile_for;
+use compiler::grants::anything;
 use compiler::program::Program;
+use compiler::target::this_target;
 use link::link::Piece;
 use link::memory::Memory;
 use string::slice_bytes;
@@ -203,7 +205,9 @@ fn runtime(string -> Option<string> find, Memory memory) -> Result<Vec<Piece>, s
                 return Result::Err("no `" + file + "` in the sources of the runtime");
             },
         };
-        let program = compile_with(numbered(source), nothing);
+        let machine = this_target();
+        machine.may = anything();
+        let program = compile_for(numbered(source), nothing, machine);
         if program.functions.len() == 0 {
             return Result::Err(program.errors("<coil>/" + file));
         }
