@@ -33,7 +33,8 @@ use opt::settle::is_phi;
 use opt::shape::Shape;
 use opt::shape::filled;
 use opt::shape::holds;
-use opt::shape::retargeted;
+use opt::turns::Writer;
+use opt::turns::opposite;
 
 /// The types of a lane.
 const INT: int = 1;
@@ -119,7 +120,7 @@ fn in_lanes(Func f) -> bool {
                 blocks.push(b);
             }
         }
-        if blocks.len() < 2 || blocks.len() > MOST {
+        if blocks.len() < 2 || blocks.len() > MOST || is_done(f, shape, h) {
             continue;
         }
         let r = new Reader(
@@ -149,6 +150,30 @@ fn in_lanes(Func f) -> bool {
         }
     }
     return any;
+}
+
+/// Whether a call in front of the loop with the head `h` did it (`opt::bulk`).
+fn is_done(Func f, Shape shape, int h) -> bool {
+    for join in shape.preds[h] {
+        if join >= h {
+            continue;
+        }
+        for p in shape.preds[join] {
+            for i in f.blocks[p].insts {
+                if let Op::HostInvoke {
+                    hi: _,
+                    id,
+                    layout: _,
+                    args: _,
+                } = i.op {
+                    if id == host_id("vec_fill") || id == host_id("vec_extend_range") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
 }
 
 /// Which way a test goes.
@@ -1256,21 +1281,6 @@ fn number_of(CmpOp op) -> int {
     return op;
 }
 
-fn opposite(CmpOp op) -> CmpOp {
-    return match op {
-        CmpOp::Lt => CmpOp::Ge,
-        CmpOp::Le => CmpOp::Gt,
-        CmpOp::Gt => CmpOp::Le,
-        CmpOp::Ge => CmpOp::Lt,
-        CmpOp::Eq => CmpOp::Ne,
-        CmpOp::Ne => CmpOp::Eq,
-        CmpOp::ULt => CmpOp::UGe,
-        CmpOp::ULe => CmpOp::UGt,
-        CmpOp::UGt => CmpOp::ULe,
-        CmpOp::UGe => CmpOp::ULt,
-    };
-}
-
 /// The compare of the two sides swapped.
 fn mirrored(CmpOp op) -> CmpOp {
     return match op {
@@ -1416,39 +1426,6 @@ fn most(int a, int b, int c) -> int {
     return m;
 }
 
-/// The instructions of a block that is being made.
-class Writer {
-    pub f: Func,
-    pub insts: Vec<Inst>,
-}
-
-impl Writer {
-    pub fn add(Ty ty, Op op) -> int {
-        let v = self.f.value(ty);
-        self.insts.push(new Inst(v, op));
-        return v;
-    }
-
-    pub fn number(int k) -> int {
-        return self.add(Ty::I64, Op::Const { value: Const::I64(k) });
-    }
-
-    pub fn test(CmpOp op, int lhs, int rhs) -> int {
-        return self.add(Ty::Bool, Op::Cmp { op: op, ty: Ty::I64, lhs: lhs, rhs: rhs });
-    }
-
-    pub fn both(int a, int b) -> int {
-        if a < 0 {
-            return b;
-        }
-        return self.add(Ty::Bool, Op::Bin { op: BinOp::BitAnd, ty: Ty::Bool, lhs: a, rhs: b });
-    }
-
-    pub fn minus(int a, int b) -> int {
-        return self.add(Ty::I64, Op::Bin { op: BinOp::Sub, ty: Ty::I64, lhs: a, rhs: b });
-    }
-}
-
 /// The location of what may stop the loop of `blocks`, the one that spans the
 /// most: a panic in the lanes names it for the function.
 fn widest(Func f, Vec<int> blocks) -> Option<Loc> {
@@ -1487,32 +1464,9 @@ fn put(Func f, int h, Vec<int> blocks, Plan plan) {
     let fast = check + 2;
     let skip = check + 3;
     let join = check + 4;
-    for b in 0..check {
-        if !holds(blocks, b) && holds(f.blocks[b].targets(), h) {
-            f.blocks[b].term = Option::Some(retargeted(f.blocks[b].end(), h, check));
-        }
-    }
     let w = new Writer(f, []);
-    // What each phi of the head starts from.
-    let starts: Vec<int> = [];
-    for i in f.blocks[h].insts {
-        if let Op::Phi { ty, args } = i.op {
-            let mine: Vec<PhiArg> = [];
-            for a in args {
-                if !holds(blocks, a.block) {
-                    mine.push(a);
-                }
-            }
-            starts
-                .push(
-                    if mine.len() == 1 {
-                        mine[0].value
-                    } else {
-                        w.add(ty, Op::Phi { ty: ty, args: mine })
-                    },
-                );
-        }
-    }
+    let starts = w.enter(h, blocks, check);
+    f.blocks = w.f.blocks;
     let from = -1;
     let init = -1;
     let k = 0;
@@ -1632,26 +1586,20 @@ fn put(Func f, int h, Vec<int> blocks, Plan plan) {
     f.blocks.push(new Block(fast, lanes, Option::Some(Term::Jump(join))));
     f.blocks.push(new Block(skip, [], Option::Some(Term::Jump(join))));
     f.blocks.push(new Block(join, w.insts, Option::Some(Term::Jump(h))));
-    for k in 0..f.blocks[h].insts.len() {
-        let i = f.blocks[h].insts[k];
-        if let Op::Phi { ty: t, args } = i.op {
-            let kept: Vec<PhiArg> = [];
-            for a in args {
-                if holds(blocks, a.block) {
-                    kept.push(a);
-                }
-            }
-            kept.push(
-                new PhiArg(
-                    join,
+    let values: Vec<int> = [];
+    for i in f.blocks[h].insts {
+        if is_phi(i) {
+            values
+                .push(
                     if i.dest == plan.index {
                         index
                     } else {
                         carried
                     },
-                ),
-            );
-            f.blocks[h].insts[k] = new Inst(i.dest, Op::Phi { ty: t, args: kept });
+                );
         }
     }
+    w.f = f;
+    w.start(h, blocks, join, values);
+    f.blocks = w.f.blocks;
 }

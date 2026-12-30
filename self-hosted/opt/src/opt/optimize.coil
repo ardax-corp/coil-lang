@@ -5,6 +5,7 @@ use mir::func::Section;
 use mir::inst::Op;
 use opt::alone::alone;
 use opt::apart::apart;
+use opt::bulk::in_bulk;
 use opt::counts::fewer_counts;
 use opt::effects::World;
 use opt::inline::Callees;
@@ -12,6 +13,7 @@ use opt::homes::quiet_homes;
 use opt::inline::inline;
 use opt::lanes::in_lanes;
 use opt::loops::out_of_loops;
+use opt::scan::by_bytes;
 use opt::settle::settle;
 use opt::settle::themselves;
 use opt::thread::thread;
@@ -85,7 +87,17 @@ fn loops(Func f, World world) {
     if quiet_homes(f, world) {
         settle(f, themselves(f));
     }
-    if in_lanes(f) {
+    let bulk = in_bulk(f);
+    if bulk {
+        settle(f, themselves(f));
+        settled(f, world);
+    }
+    let scans = by_bytes(f);
+    if scans {
+        settle(f, themselves(f));
+        settled(f, world);
+    }
+    if in_lanes(f) || bulk || scans {
         settle(f, themselves(f));
         settled(f, world);
         if out_of_loops(f, world) {
