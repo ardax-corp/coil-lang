@@ -55,6 +55,21 @@ class Block {
     pub term: Option<Term>,
 }
 
+impl Block {
+    /// The blocks it goes to.
+    pub fn targets() -> Vec<int> {
+        return match self.term {
+            Option::Some(t) => t.successors(),
+            Option::None => Vec::new(),
+        };
+    }
+
+    /// How it ends.
+    pub fn end() -> Term {
+        return self.term.unwrap_or(Term::Unreachable);
+    }
+}
+
 /// The location of the value or block `key`.
 class LocOf {
     pub key: int,

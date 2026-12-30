@@ -1,0 +1,135 @@
+// The passes in order.
+use collections::map::HashMap;
+use mir::func::Func;
+use mir::func::Section;
+use mir::inst::Op;
+use opt::effects::World;
+use opt::inline::Callees;
+use opt::inline::inline;
+use opt::settle::settle;
+use opt::settle::themselves;
+use opt::values::simplify;
+use text::Searchable;
+
+/// Rewrites the functions of `s` as faster ones that do the same.
+fn optimize(Section s) {
+    let world = World::of(s);
+    let callees = Callees::of_section(s);
+    for k in callees_first(s) {
+        let f = s.bodies[k].func;
+        if !may_change(f) {
+            continue;
+        }
+        settle(f, themselves(f));
+        settled(f, world);
+        if let Option::Some(label) = s.bodies[k].entry {
+            if inline(f, label, s, callees) {
+                settle(f, themselves(f));
+                settled(f, world);
+            }
+            callees.offer(label, k, f);
+        }
+        s.bodies[k].func = f;
+    }
+}
+
+fn settled(Func f, World world) {
+    let n = 0;
+    while n < 4 && simplify(f, world) {
+        n += 1;
+    }
+}
+
+/// The positions of the bodies, those a body calls before it where they do
+/// not call it back.
+fn callees_first(Section s) -> Vec<int> {
+    let at: HashMap<int, int> = HashMap::new();
+    let calls: Vec<Vec<int>> = [];
+    let k = 0;
+    for b in s.bodies {
+        if let Option::Some(label) = b.entry {
+            at.insert(label, k);
+        }
+        k += 1;
+    }
+    for b in s.bodies {
+        let list: Vec<int> = [];
+        for block in b.func.blocks {
+            for i in block.insts {
+                if let Op::Call {
+                    hi: _,
+                    more: _,
+                    target,
+                    args: _,
+                } = i.op {
+                    if let Option::Some(x) = at.get(target) {
+                        list.push(x);
+                    }
+                }
+            }
+        }
+        calls.push(list);
+    }
+    let out: Vec<int> = [];
+    let state: Vec<int> = [];
+    for _ in s.bodies {
+        state.push(0);
+    }
+    for root in 0..s.bodies.len() {
+        let stack: Vec<int> = [root];
+        while stack.len() > 0 {
+            let b = stack[stack.len() - 1];
+            if state[b] == 0 {
+                state[b] = 1;
+                for c in calls[b] {
+                    if state[c] == 0 {
+                        stack.push(c);
+                    }
+                }
+            } else {
+                stack.pop();
+                if state[b] == 1 {
+                    state[b] = 2;
+                    out.push(b);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// Whether passes may change `f`: not the hooks of the memory strategy, what
+/// a debugger or a coverage run looks at, and a generator.
+fn may_change(Func f) -> bool {
+    if f.name.starts_with("mem_") || f.name.starts_with("mem::") {
+        return false;
+    }
+    if f.flags.debug_keep || f.flags.keep_lines || f.refusal.is_some() {
+        return false;
+    }
+    for b in f.blocks {
+        for i in b.insts {
+            let fixed = match i.op {
+                Op::Yield {
+                    value: _,
+                    from: _,
+                    receive: _,
+                    missing: _,
+                } => true,
+                Op::ResumeWord { index: _ } => true,
+                Op::Probe { id: _ } => true,
+                Op::HostInvoke {
+                    hi: _,
+                    id,
+                    layout: _,
+                    args: _,
+                } => id >= 270 && id < 300,
+                default => false,
+            };
+            if fixed {
+                return false;
+            }
+        }
+    }
+    return true;
+}

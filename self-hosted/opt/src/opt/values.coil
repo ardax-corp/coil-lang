@@ -1,0 +1,1385 @@
+// One walk over a function that finds what is known already: values computed
+// before, constants, the outcome of tests, words of objects nothing wrote to
+// since, and indices that were checked.
+//
+// The walk follows the dominator tree, so what a block is told holds in all
+// blocks below it. Memory has a version for each kind of word, which an
+// instruction that may write one makes new; a read is the same read again
+// when its version is.
+use mir::func::Func;
+use mir::inst::AllocKind;
+use mir::inst::BinOp;
+use mir::inst::CastKind;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::LaneShape;
+use mir::inst::Op;
+use mir::inst::PRODUCT_TAG;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::UnaryOp;
+use mir::inst::defines;
+use mir::inst::is_int;
+use mir::rename::renamed;
+use mir::rename::renamed_term;
+use opt::effects::ELEMENTS;
+use opt::effects::FIELDS;
+use opt::effects::LENGTHS;
+use opt::effects::SHRINKS;
+use opt::effects::STATICS;
+use opt::effects::World;
+use opt::host::PURE;
+use opt::host::host_effects;
+use opt::settle::actual;
+use opt::settle::settle;
+use opt::settle::themselves;
+use opt::shape::Shape;
+use opt::shape::filled;
+
+/// What a row of the table is about, its first word. Operators come on top of
+/// `BIN`, `CMP`, `UNARY` and `CAST`, and functions of `HOST` and `CALL`.
+const FIELD: int = 1;
+
+const PAYLOAD: int = 2;
+
+const ELEMENT: int = 3;
+
+const LENGTH: int = 4;
+
+/// A length the array has at least.
+const AT_LEAST: int = 5;
+
+/// An index that is in range.
+const CHECKED: int = 6;
+
+const STATIC: int = 7;
+
+const LITERAL: int = 8;
+
+const CODE: int = 9;
+
+const SAME_TEXT: int = 10;
+
+/// The outcome of a comparison, as `TRUE` or `FALSE`.
+const LESS: int = 11;
+
+const LESS_OR_SAME: int = 12;
+
+const SAME: int = 13;
+
+/// The constant a value is, by a test.
+const IS: int = 14;
+
+/// The case an object is, and one it is not.
+const CASE: int = 15;
+
+const NOT_CASE: int = 16;
+
+const CHOICE: int = 17;
+
+const CONSTANT: int = 20;
+
+const BIN: int = 30;
+
+const CMP: int = 60;
+
+const UNARY: int = 120;
+
+const CAST: int = 130;
+
+const HOST: int = 1000;
+
+const CALL: int = 10000;
+
+const FALSE: int = 0;
+
+const TRUE: int = 1;
+
+/// Rows of up to four words and a value, each good in a block and below.
+class Table {
+    heads: Vec<int>,
+    next: Vec<int>,
+    /// Four words a row.
+    keys: Vec<int>,
+    values: Vec<int>,
+    owners: Vec<int>,
+}
+
+impl Table {
+    pub static fn sized(int n) -> Table {
+        let size = 64;
+        while size < n {
+            size *= 2;
+        }
+        return new Table(filled(size, -1), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    }
+
+    fn slot(int kind, int a, int b, int c) -> int {
+        let h = kind;
+        h = h * 31 ^ a & 0xffffffff;
+        h = h * 31 ^ b & 0xffffffff;
+        h = h * 31 ^ c & 0xffffffff;
+        h = h ^ h >> 15 ^ h >> 29;
+        return h & self.heads.len() - 1;
+    }
+
+    pub fn add(int kind, int a, int b, int c, int value, int owner) {
+        let at = self.slot(kind, a, b, c);
+        self.next.push(self.heads[at]);
+        self.heads[at] = self.values.len();
+        self.keys.push(kind);
+        self.keys.push(a);
+        self.keys.push(b);
+        self.keys.push(c);
+        self.values.push(value);
+        self.owners.push(owner);
+    }
+
+    /// The first row with these words from row `from` on, or -1.
+    pub fn row(int from, int kind, int a, int b, int c, int block, Shape shape) -> int {
+        let r = from;
+        while r >= 0 {
+            let k = 4 * r;
+            if self.keys[k] == kind &&
+               self.keys[k + 1] == a &&
+               self.keys[k + 2] == b &&
+               self.keys[k + 3] == c &&
+               shape.dominates(self.owners[r], block) {
+                return r;
+            }
+            r = self.next[r];
+        }
+        return -1;
+    }
+
+    pub fn first(int kind, int a, int b, int c) -> int {
+        return self.heads[self.slot(kind, a, b, c)];
+    }
+
+    pub fn after(int row) -> int {
+        return self.next[row];
+    }
+
+    pub fn value(int row) -> int {
+        return self.values[row];
+    }
+}
+
+/// The version of each kind of memory at one place.
+class Memory {
+    pub fields: int,
+    /// Of the fields with these numbers, where a store named one.
+    pub slots: Vec<int>,
+    pub elements: int,
+    pub lengths: int,
+    pub shrinks: int,
+    pub globals: int,
+}
+
+impl Memory {
+    pub fn slot(int i) -> int {
+        if i < self.slots.len() && self.slots[i] > self.fields {
+            return self.slots[i];
+        }
+        return self.fields;
+    }
+
+    /// All that `changed` names is new, from version `now`.
+    pub fn change(int changed, int now) {
+        if changed & FIELDS != 0 {
+            self.fields = now;
+        }
+        if changed & ELEMENTS != 0 {
+            self.elements = now;
+        }
+        if changed & LENGTHS != 0 {
+            self.lengths = now;
+        }
+        if changed & SHRINKS != 0 {
+            self.shrinks = now;
+        }
+        if changed & STATICS != 0 {
+            self.globals = now;
+        }
+    }
+}
+
+/// A `bool`, or its opposite.
+class Asked {
+    pub value: int,
+    pub same: bool,
+}
+
+/// What a value is known to be without a test.
+enum Known {
+    Nothing,
+    Int(int),
+    Float(int),
+    Bool(bool),
+}
+
+class Walk {
+    pub f: Func,
+    world: World,
+    shape: Shape,
+    /// What each value was found to be.
+    pub to: Vec<int>,
+    /// The instruction that defines a value.
+    made: Vec<Op>,
+    known: Vec<Known>,
+    /// Whether a value is an `int` that is never negative.
+    natural: Vec<bool>,
+    table: Table,
+    /// The memory after each block that was walked.
+    memory: Vec<Memory>,
+    /// What a block may change.
+    changes: Vec<int>,
+    version: int,
+    /// The instructions of the block at hand.
+    out: Vec<Inst>,
+    block: int,
+    pub changed: bool,
+    pure: Vec<bool>,
+}
+
+/// Rewrites `f` with what one walk finds. Whether it found anything.
+fn simplify(Func f, World world) -> bool {
+    let shape = Shape::of(f);
+    let made: Vec<Op> = [];
+    let known: Vec<Known> = [];
+    let pure: Vec<bool> = [];
+    let nothing = Op::Const { value: Const::I64(0) };
+    for _ in f.types {
+        made.push(nothing);
+        known.push(Known::Nothing);
+        pure.push(false);
+    }
+    for v in f.sets.pure_calls {
+        pure[v] = true;
+    }
+    let memory: Vec<Memory> = [];
+    let changes: Vec<int> = [];
+    for b in f.blocks {
+        let bits = 0;
+        for i in b.insts {
+            made[i.dest] = i.op;
+            if let Op::Const { value } = i.op {
+                known[i.dest] = match value {
+                    Const::I64(x) => Known::Int(x),
+                    Const::F64(x) => Known::Float(x),
+                    Const::Bool(x) => Known::Bool(x),
+                };
+            }
+            bits |= world.changed_by(i.op);
+        }
+        changes.push(bits);
+        memory.push(new Memory(0, [], 0, 0, 0, 0));
+    }
+    let w = new Walk(
+        f,
+        world,
+        shape,
+        themselves(f),
+        made,
+        known,
+        naturals(f),
+        Table::sized(4 * f.types.len()),
+        memory,
+        changes,
+        1,
+        [],
+        0,
+        false,
+        pure,
+    );
+    let stack: Vec<int> = [0];
+    while stack.len() > 0 {
+        let b = stack[stack.len() - 1];
+        stack.pop();
+        w.walk(b);
+        for c in shape.children[b] {
+            stack.push(c);
+        }
+    }
+    f.blocks = w.f.blocks;
+    settle(f, w.to);
+    return w.changed;
+}
+
+/// Which values are an `int` no less than 0. Adding two of them stops the
+/// program rather than give a negative one.
+fn naturals(Func f) -> Vec<bool> {
+    let out: Vec<bool> = [];
+    for t in f.types {
+        out.push(is_int(t));
+    }
+    for p in f.params {
+        out[p] = false;
+    }
+    let bytes: Vec<bool> = [];
+    for _ in f.types {
+        bytes.push(false);
+    }
+    for v in f.sets.byte_loads {
+        bytes[v] = true;
+    }
+    let again = true;
+    while again {
+        again = false;
+        for b in f.blocks {
+            for i in b.insts {
+                if !out[i.dest] {
+                    // The other results of a call are no such thing either.
+                    for d in defines(i) {
+                        out[d] = false;
+                    }
+                    continue;
+                }
+                let yes = match i.op {
+                    Op::Const { value } => match value {
+                        Const::I64(x) => x >= 0,
+                        default => false,
+                    },
+                    Op::Bin {
+                        op,
+                        ty: _,
+                        lhs,
+                        rhs,
+                    } => {
+                        let l = out[lhs];
+                        let r = out[rhs];
+                        match op {
+                            BinOp::Add => l && r,
+                            BinOp::Mul => l && r,
+                            BinOp::Div => l && r,
+                            BinOp::Rem => l,
+                            BinOp::Shr => l,
+                            BinOp::BitAnd => l || r,
+                            BinOp::BitOr => l && r,
+                            BinOp::Xor => l && r,
+                            default => false,
+                        }
+                    },
+                    Op::ArrayLen { array: _ } => true,
+                    Op::Phi { ty: _, args } => {
+                        let all = true;
+                        for a in args {
+                            all = all && out[a.value];
+                        }
+                        all
+                    },
+                    Op::Select {
+                        ty: _,
+                        cond: _,
+                        yes,
+                        no,
+                    } => out[yes] && out[no],
+                    Op::Index { array: _, index: _, unchecked: _ } => bytes[i.dest],
+                    default => false,
+                };
+                if !yes {
+                    for d in defines(i) {
+                        out[d] = false;
+                    }
+                    again = true;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+impl Walk {
+    fn fresh() -> int {
+        self.version += 1;
+        return self.version;
+    }
+
+    /// The memory `b` starts with.
+    fn before(int b) -> Memory {
+        if b == 0 {
+            return new Memory(0, [], 0, 0, 0, 0);
+        }
+        let up = self.shape.parent[b];
+        let m = self.memory[up];
+        if self.shape.preds[b].len() == 1 {
+            return m;
+        }
+        let changed = self.between(up, b);
+        if changed != 0 {
+            m.change(changed, self.fresh());
+        }
+        return m;
+    }
+
+    /// What the blocks on the ways from `up` to `b`, past `up`, may change.
+    fn between(int up, int b) -> int {
+        let seen: Vec<int> = [];
+        let work: Vec<int> = [];
+        for p in self.shape.preds[b] {
+            work.push(p);
+        }
+        let changed = 0;
+        while work.len() > 0 {
+            let p = work[work.len() - 1];
+            work.pop();
+            if p == up || holds(seen, p) {
+                continue;
+            }
+            seen.push(p);
+            changed |= self.changes[p];
+            if seen.len() > 64 {
+                return FIELDS | ELEMENTS | LENGTHS | SHRINKS | STATICS;
+            }
+            for q in self.shape.preds[p] {
+                work.push(q);
+            }
+        }
+        return changed;
+    }
+
+    /// The value of the row with these words, or -1.
+    fn find(int kind, int a, int b, int c) -> int {
+        let r = self
+            .table
+            .row(self.table.first(kind, a, b, c), kind, a, b, c, self.block, self.shape);
+        if r < 0 {
+            return -1;
+        }
+        return self.table.value(r);
+    }
+
+    fn learn(int kind, int a, int b, int c, int value) {
+        self.table.add(kind, a, b, c, value, self.block);
+    }
+
+    pub fn walk(int b) {
+        self.block = b;
+        let m = self.before(b);
+        self.arrive(b);
+        self.out = [];
+        let bound: Vec<int> = [];
+        let below = -1;
+        if let Term::JumpIfMatch {
+            scrutinee: _,
+            tag: _,
+            payloads,
+            taken,
+            not_taken: _,
+        } = self.f.blocks[b].end() {
+            bound = payloads;
+            if self.shape.preds[taken].len() == 1 {
+                below = taken;
+            }
+        }
+        for i in self.f.blocks[b].insts {
+            let op = renamed_now(i.op, self.to);
+            if bound.len() > 0 && holds(bound, i.dest) {
+                // It is read on the way to the case it belongs to.
+                if let Op::MatchPayload { scrutinee, index } = op {
+                    if below >= 0 {
+                        self.table.add(PAYLOAD, scrutinee, index, 0, i.dest, below);
+                    }
+                }
+                self.out.push(new Inst(i.dest, op));
+                continue;
+            }
+            op = self.step(i.dest, op, m);
+            if self.to[i.dest] == i.dest {
+                self.made[i.dest] = op;
+                self.out.push(new Inst(i.dest, op));
+            }
+            let changed = self.world.changed_by(op);
+            if changed != 0 {
+                self.write(op, changed, m);
+            }
+            self.define(i.dest, op, m);
+        }
+        self.f.blocks[b].insts = self.out;
+        self.memory[b] = m;
+        self.f.blocks[b].term = Option::Some(self.end(b));
+    }
+
+    /// What is known in `b` because of the test before it.
+    fn arrive(int b) {
+        if self.shape.preds[b].len() != 1 {
+            return;
+        }
+        match self.f.blocks[self.shape.preds[b][0]].end() {
+            Term::Br { cond, taken, not_taken } => {
+                if taken != not_taken {
+                    self.told(actual(self.to, cond), b == taken);
+                }
+            },
+            Term::JumpIfMatch {
+                scrutinee,
+                tag,
+                payloads: _,
+                taken,
+                not_taken,
+            } => {
+                let s = actual(self.to, scrutinee);
+                if taken == not_taken {
+                    return;
+                }
+                if b == taken {
+                    self.learn(CASE, s, 0, 0, tag);
+                } else {
+                    self.learn(NOT_CASE, s, tag, 0, TRUE);
+                }
+            },
+            default => {},
+        }
+    }
+
+    /// `v` is `yes` from here on.
+    fn told(int v, bool yes) {
+        let bit = if yes {
+            TRUE
+        } else {
+            FALSE
+        };
+        self.learn(IS, v, 0, 0, bit);
+        match self.made[v] {
+            Op::Unary { op, src } => {
+                if op == UnaryOp::Not && self.f.ty(src) == Ty::Bool {
+                    self.told(src, !yes);
+                }
+            },
+            Op::Cmp { op, ty, lhs, rhs } => {
+                if is_int(ty) {
+                    self.compared(op, lhs, rhs, yes);
+                }
+            },
+            default => {},
+        }
+    }
+
+    /// The comparison of two `int`s came out as `yes`.
+    fn compared(CmpOp op, int a, int b, bool yes) {
+        match op {
+            CmpOp::Lt => if yes {
+                self.below(a, b);
+            } else {
+                self.at_most(b, a);
+            },
+            CmpOp::Le => if yes {
+                self.at_most(a, b);
+            } else {
+                self.below(b, a);
+            },
+            CmpOp::Gt => self.compared(CmpOp::Lt, b, a, yes),
+            CmpOp::Ge => self.compared(CmpOp::Le, b, a, yes),
+            CmpOp::Eq => if yes {
+                self.at_most(a, b);
+                self.at_most(b, a);
+                self.learn(SAME, a, b, 0, TRUE);
+                self.learn(SAME, b, a, 0, TRUE);
+                if let Known::Int(x) = self.value_of(b) {
+                    self.learn(IS, a, 0, 0, x);
+                }
+                if let Known::Int(x) = self.value_of(a) {
+                    self.learn(IS, b, 0, 0, x);
+                }
+            } else {
+                self.learn(SAME, a, b, 0, FALSE);
+                self.learn(SAME, b, a, 0, FALSE);
+            },
+            CmpOp::Ne => self.compared(CmpOp::Eq, a, b, !yes),
+            default => {},
+        }
+    }
+
+    /// `a` is less than `b`.
+    fn below(int a, int b) {
+        self.learn(LESS, a, b, 0, TRUE);
+        self.learn(LESS_OR_SAME, a, b, 0, TRUE);
+        self.learn(LESS, b, a, 0, FALSE);
+        self.learn(LESS_OR_SAME, b, a, 0, FALSE);
+        self.learn(SAME, a, b, 0, FALSE);
+        self.learn(SAME, b, a, 0, FALSE);
+    }
+
+    /// `a` is not more than `b`.
+    fn at_most(int a, int b) {
+        self.learn(LESS_OR_SAME, a, b, 0, TRUE);
+        self.learn(LESS, b, a, 0, FALSE);
+    }
+
+    /// The number, float or `bool` that `v` is, or is here.
+    fn value_of(int v) -> Known {
+        match self.known[v] {
+            Known::Nothing => {},
+            default => {
+                return self.known[v];
+            },
+        }
+        let t = self.f.ty(v);
+        if t == Ty::Bool || t == Ty::I64 {
+            let x = self
+                .table
+                .row(self.table.first(IS, v, 0, 0), IS, v, 0, 0, self.block, self.shape);
+            if x >= 0 {
+                if t == Ty::Bool {
+                    return Known::Bool(self.table.value(x) != 0);
+                }
+                return Known::Int(self.table.value(x));
+            }
+        }
+        return Known::Nothing;
+    }
+
+    /// `dest` is `v`.
+    fn is(int dest, int v, Op op) -> Op {
+        self.to[dest] = v;
+        self.changed = true;
+        return op;
+    }
+
+    fn is_number(int dest, int x) -> Op {
+        self.changed = true;
+        self.known[dest] = Known::Int(x);
+        return self.shared(dest, Op::Const { value: Const::I64(x) });
+    }
+
+    fn is_bool(int dest, bool x) -> Op {
+        self.changed = true;
+        self.known[dest] = Known::Bool(x);
+        return self.shared(dest, Op::Const { value: Const::Bool(x) });
+    }
+
+    /// `op`, or the value that was the same before.
+    fn shared(int dest, Op op) -> Op {
+        return self.again(dest, op, new Memory(0, [], 0, 0, 0, 0));
+    }
+
+    /// `op` as it is to stay, or with `to` of `dest` set to what it is.
+    fn step(int dest, Op op, Memory m) -> Op {
+        let f = self.f;
+        match op {
+            Op::Const { value: _ } => {
+                return self.again(dest, op, m);
+            },
+            Op::Bin {
+                op: o,
+                ty,
+                lhs,
+                rhs,
+            } => {
+                if is_int(ty) {
+                    let found = self.whole(dest, o, lhs, rhs, op);
+                    if let Option::Some(x) = found {
+                        return x;
+                    }
+                    // The operands of these in one order.
+                    if lhs > rhs &&
+                       (o == BinOp::Add ||
+                        o == BinOp::Mul ||
+                        o == BinOp::BitAnd ||
+                        o == BinOp::BitOr ||
+                        o == BinOp::Xor) {
+                        op = Op::Bin { op: o, ty: ty, lhs: rhs, rhs: lhs };
+                    }
+                }
+                return self.again(dest, op, m);
+            },
+            Op::Cmp {
+                op: o,
+                ty,
+                lhs,
+                rhs,
+            } => {
+                if let Option::Some(yes) = self.outcome(o, ty, lhs, rhs) {
+                    return self.is_bool(dest, yes);
+                }
+                if let Option::Some(x) = self.as_bool(o, lhs, rhs) {
+                    let b = x.value;
+                    if x.same {
+                        return self.is(dest, b, op);
+                    }
+                    self.changed = true;
+                    return self.step(dest, Op::Unary { op: UnaryOp::Not, src: b }, m);
+                }
+                return self.again(dest, op, m);
+            },
+            Op::Unary { op: o, src } => {
+                if o == UnaryOp::Not && f.ty(src) == Ty::Bool {
+                    if let Known::Bool(x) = self.value_of(src) {
+                        return self.is_bool(dest, !x);
+                    }
+                    match self.made[src] {
+                        Op::Unary { op: inner, src: x } => {
+                            if inner == UnaryOp::Not && f.ty(x) == Ty::Bool {
+                                return self.is(dest, x, op);
+                            }
+                        },
+                        Op::Cmp {
+                            op: c,
+                            ty,
+                            lhs,
+                            rhs,
+                        } => {
+                            if let Option::Some(flipped) = opposite(c, ty) {
+                                self.changed = true;
+                                return self.again(
+                                    dest,
+                                    Op::Cmp { op: flipped, ty: ty, lhs: lhs, rhs: rhs },
+                                    m,
+                                );
+                            }
+                        },
+                        default => {},
+                    }
+                }
+                if o == UnaryOp::Neg && f.ty(src) == Ty::I64 {
+                    if let Known::Int(x) = self.value_of(src) {
+                        if x > -0x4000000000000000 {
+                            return self.is_number(dest, -x);
+                        }
+                    }
+                }
+                return self.again(dest, op, m);
+            },
+            Op::Cast { kind, to, src } => {
+                if kind == CastKind::Word {
+                    if f.ty(src) == to {
+                        return self.is(dest, src, op);
+                    }
+                    if let Op::Cast { kind: before, to: _, src: x } = self.made[src] {
+                        if before == CastKind::Word && f.ty(x) == to {
+                            return self.is(dest, x, op);
+                        }
+                    }
+                    match self.value_of(src) {
+                        Known::Bool(x) => {
+                            if to == Ty::I64 {
+                                return self.is_number(
+                                    dest,
+                                    if x {
+                                        1
+                                    } else {
+                                        0
+                                    },
+                                );
+                            }
+                        },
+                        Known::Int(x) => {
+                            if to == Ty::Bool && (x == 0 || x == 1) {
+                                return self.is_bool(dest, x == 1);
+                            }
+                        },
+                        default => {},
+                    }
+                }
+                return self.again(dest, op, m);
+            },
+            Op::Select {
+                ty: _,
+                cond,
+                yes,
+                no,
+            } => {
+                if yes == no {
+                    return self.is(dest, yes, op);
+                }
+                if let Known::Bool(x) = self.value_of(cond) {
+                    if x {
+                        return self.is(dest, yes, op);
+                    }
+                    return self.is(dest, no, op);
+                }
+                return self.again(dest, op, m);
+            },
+            Op::Index { array, index, unchecked } => {
+                if !unchecked && self.in_range(array, index, m) {
+                    op = Op::Index { array: array, index: index, unchecked: true };
+                    self.changed = true;
+                }
+                return self.again(dest, op, m);
+            },
+            Op::StoreIndex {
+                array,
+                index,
+                value,
+                unchecked,
+                scalar,
+                owned,
+            } => {
+                if !unchecked && self.in_range(array, index, m) {
+                    self.changed = true;
+                    return Op::StoreIndex {
+                        array: array,
+                        index: index,
+                        value: value,
+                        unchecked: true,
+                        scalar: scalar,
+                        owned: owned,
+                    };
+                }
+                return op;
+            },
+            Op::Phi { ty: _, args: _ } => {
+                return op;
+            },
+            default => {
+                return self.again(dest, op, m);
+            },
+        }
+    }
+
+    /// The value `op` had before, if it was computed already: its words in the
+    /// table.
+    fn again(int dest, Op op, Memory m) -> Op {
+        let key = self.key(dest, op, m);
+        if key.len() == 0 {
+            return op;
+        }
+        let kind = key[0];
+        let r = self.table.first(kind, key[1], key[2], key[3]);
+        while true {
+            r = self.table.row(r, kind, key[1], key[2], key[3], self.block, self.shape);
+            if r < 0 {
+                self.learn(kind, key[1], key[2], key[3], dest);
+                return op;
+            }
+            let v = self.table.value(r);
+            if v != dest && self.f.ty(v) == self.f.ty(dest) {
+                return self.is(dest, v, op);
+            }
+            r = self.table.after(r);
+        }
+    }
+
+    /// The words that say what `op` computes, empty where that is not to be
+    /// found again.
+    fn key(int dest, Op op, Memory m) -> Vec<int> {
+        return match op {
+            Op::Const { value } => match value {
+                Const::I64(x) => [CONSTANT, x, 0, 0],
+                Const::F64(x) => [CONSTANT + 1, x, 0, 0],
+                Const::Bool(x) => [
+                    CONSTANT + 2,
+                    if x {
+                        1
+                    } else {
+                        0
+                    },
+                    0,
+                    0,
+                ],
+            },
+            Op::Bin {
+                op: o,
+                ty,
+                lhs,
+                rhs,
+            } => {
+                let code: int = o;
+                [
+                    BIN + 2 * code + if ty == Ty::F64 {
+                        1
+                    } else {
+                        0
+                    },
+                    lhs,
+                    rhs,
+                    0,
+                ]
+            },
+            Op::Cmp {
+                op: o,
+                ty,
+                lhs,
+                rhs,
+            } => {
+                let code: int = o;
+                [
+                    CMP + 2 * code + if ty == Ty::F64 {
+                        1
+                    } else {
+                        0
+                    },
+                    lhs,
+                    rhs,
+                    0,
+                ]
+            },
+            Op::Unary { op: o, src } => {
+                let code: int = o;
+                [UNARY + code, src, 0, 0]
+            },
+            Op::Cast { kind, to, src } => {
+                let code: int = kind;
+                let ty: int = to;
+                [CAST + code, src, ty, 0]
+            },
+            Op::Select {
+                ty: _,
+                cond,
+                yes,
+                no,
+            } => [CHOICE, cond, yes, no],
+            Op::ProductLoad { object, slot } => [FIELD, object, slot, m.slot(slot)],
+            Op::MatchPayload { scrutinee, index } => [PAYLOAD, scrutinee, index, 0],
+            Op::Index { array, index, unchecked: _ } => [ELEMENT, array, index, m.elements],
+            Op::ArrayLen { array } => [LENGTH, array, m.lengths, 0],
+            Op::String { index } => [LITERAL, index, 0, 0],
+            Op::StrEq { lhs, rhs, ne, strings } => if strings {
+                [
+                    SAME_TEXT,
+                    lhs,
+                    rhs,
+                    if ne {
+                        1
+                    } else {
+                        0
+                    },
+                ]
+            } else {
+                []
+            },
+            Op::LoadStatic { slot } => [STATIC, slot, m.globals, 0],
+            Op::CodePtr { target } => [CODE, target, 0, 0],
+            Op::HostInvoke {
+                hi,
+                id,
+                layout: _,
+                args,
+            } => if host_effects(id) == 7 && hi.is_none() && args.len() <= 2 {
+                [HOST + id, word(args, 0), word(args, 1), 0]
+            } else {
+                []
+            },
+            Op::Call {
+                hi,
+                more: _,
+                target,
+                args,
+            } => if self.pure[dest] && hi.is_none() && args.len() <= 3 {
+                [CALL + target, word(args, 0), word(args, 1), word(args, 2)]
+            } else {
+                []
+            },
+            default => [],
+        };
+    }
+
+    /// What `op`, which may write memory, leaves of what is known.
+    fn write(Op op, int changed, Memory m) {
+        let now = self.fresh();
+        match op {
+            Op::HeapFieldStore {
+                object,
+                value,
+                index,
+                scalar: _,
+                owned: _,
+            } => {
+                if changed == FIELDS && index < 64 {
+                    while m.slots.len() <= index {
+                        m.slots.push(0);
+                    }
+                    m.slots[index] = now;
+                } else {
+                    m.change(changed, now);
+                }
+                // The word that was just stored.
+                self.learn(FIELD, object, index, m.slot(index), value);
+            },
+            default => m.change(changed, now),
+        }
+    }
+
+    /// What there is to know of the value `dest` once `op` defined it.
+    fn define(int dest, Op op, Memory m) {
+        match op {
+            Op::Alloc { kind, elems, kinds: _ } => self.made_object(dest, kind, elems, m),
+            Op::AllocAt {
+                slot: _,
+                owned: _,
+                kind,
+                elems,
+                kinds: _,
+            } => self.made_object(dest, kind, elems, m),
+            Op::Index { array, index, unchecked: _ } => self.learn(
+                CHECKED,
+                array,
+                index,
+                m.shrinks,
+                TRUE,
+            ),
+            Op::StoreIndex {
+                array,
+                index,
+                value: _,
+                unchecked: _,
+                scalar: _,
+                owned: _,
+            } => self.learn(CHECKED, array, index, m.shrinks, TRUE),
+            Op::ArrayLen { array } => self.learn(
+                AT_LEAST,
+                array,
+                m.shrinks,
+                0,
+                actual(self.to, dest),
+            ),
+            default => {},
+        }
+    }
+
+    fn made_object(int dest, AllocKind kind, Vec<int> elems, Memory m) {
+        match kind {
+            AllocKind::Enum(tag) => {
+                if tag != PRODUCT_TAG {
+                    self.learn(CASE, dest, 0, 0, tag);
+                    let k = 0;
+                    for e in elems {
+                        self.learn(PAYLOAD, dest, k, 0, e);
+                        k += 1;
+                    }
+                }
+            },
+            default => {},
+        }
+    }
+
+    /// Whether `index` is known to be one of `array`.
+    fn in_range(int array, int index, Memory m) -> bool {
+        if self.find(CHECKED, array, index, m.shrinks) == TRUE {
+            return true;
+        }
+        if !self.natural[index] {
+            return false;
+        }
+        let r = self.table.first(AT_LEAST, array, m.shrinks, 0);
+        while true {
+            r = self.table.row(r, AT_LEAST, array, m.shrinks, 0, self.block, self.shape);
+            if r < 0 {
+                return false;
+            }
+            if self.find(LESS, index, self.table.value(r), 0) == TRUE {
+                return true;
+            }
+            r = self.table.after(r);
+        }
+    }
+
+    /// An `int` operation with a constant that makes it another value.
+    fn whole(int dest, BinOp o, int lhs, int rhs, Op op) -> Option<Op> {
+        let a = self.value_of(lhs);
+        let b = self.value_of(rhs);
+        if let Known::Int(x) = a {
+            if let Known::Int(y) = b {
+                if let Option::Some(z) = computed(o, x, y) {
+                    return Option::Some(self.is_number(dest, z));
+                }
+                return Option::None;
+            }
+            if x == 0 &&
+               (o == BinOp::Add || o == BinOp::BitOr || o == BinOp::Xor) &&
+               self.f.ty(rhs) == self.f.ty(dest) {
+                return Option::Some(self.is(dest, rhs, op));
+            }
+            if x == 1 && o == BinOp::Mul && self.f.ty(rhs) == self.f.ty(dest) {
+                return Option::Some(self.is(dest, rhs, op));
+            }
+            if x == 0 && (o == BinOp::Mul || o == BinOp::BitAnd) {
+                return Option::Some(self.is_number(dest, 0));
+            }
+        }
+        if let Known::Int(y) = b {
+            let same = match o {
+                BinOp::Add => y == 0,
+                BinOp::Sub => y == 0,
+                BinOp::BitOr => y == 0,
+                BinOp::Xor => y == 0,
+                BinOp::Shl => y == 0,
+                BinOp::Shr => y == 0,
+                BinOp::Mul => y == 1,
+                BinOp::Div => y == 1,
+                BinOp::BitAnd => y == -1,
+                default => false,
+            };
+            if same && self.f.ty(lhs) == self.f.ty(dest) {
+                return Option::Some(self.is(dest, lhs, op));
+            }
+            if y == 0 && (o == BinOp::Mul || o == BinOp::BitAnd) {
+                return Option::Some(self.is_number(dest, 0));
+            }
+        }
+        if lhs == rhs {
+            if o == BinOp::Sub || o == BinOp::Xor {
+                return Option::Some(self.is_number(dest, 0));
+            }
+            if (o == BinOp::BitAnd || o == BinOp::BitOr) && self.f.ty(lhs) == self.f.ty(dest) {
+                return Option::Some(self.is(dest, lhs, op));
+            }
+        }
+        return Option::None;
+    }
+
+    /// How a comparison comes out, where that is known.
+    fn outcome(CmpOp o, Ty ty, int lhs, int rhs) -> Option<bool> {
+        if ty == Ty::F64 {
+            return Option::None;
+        }
+        if lhs == rhs {
+            return Option::Some(
+                o == CmpOp::Le ||
+                o == CmpOp::Ge ||
+                o == CmpOp::Eq ||
+                o == CmpOp::ULe ||
+                o == CmpOp::UGe,
+            );
+        }
+        if !is_int(ty) {
+            return Option::None;
+        }
+        if let Known::Int(x) = self.value_of(lhs) {
+            if let Known::Int(y) = self.value_of(rhs) {
+                return match o {
+                    CmpOp::Lt => Option::Some(x < y),
+                    CmpOp::Le => Option::Some(x <= y),
+                    CmpOp::Gt => Option::Some(x > y),
+                    CmpOp::Ge => Option::Some(x >= y),
+                    CmpOp::Eq => Option::Some(x == y),
+                    CmpOp::Ne => Option::Some(x != y),
+                    default => Option::None,
+                };
+            }
+            if x == 0 && self.natural[rhs] {
+                if o == CmpOp::Le {
+                    return Option::Some(true);
+                }
+                if o == CmpOp::Gt {
+                    return Option::Some(false);
+                }
+            }
+        }
+        if let Known::Int(y) = self.value_of(rhs) {
+            if y == 0 && self.natural[lhs] {
+                if o == CmpOp::Ge {
+                    return Option::Some(true);
+                }
+                if o == CmpOp::Lt {
+                    return Option::Some(false);
+                }
+            }
+        }
+        return match o {
+            CmpOp::Lt => self.bit(self.find(LESS, lhs, rhs, 0)),
+            CmpOp::Le => self.bit(self.find(LESS_OR_SAME, lhs, rhs, 0)),
+            CmpOp::Gt => self.bit(self.find(LESS, rhs, lhs, 0)),
+            CmpOp::Ge => self.bit(self.find(LESS_OR_SAME, rhs, lhs, 0)),
+            CmpOp::Eq => self.bit(self.find(SAME, lhs, rhs, 0)),
+            CmpOp::Ne => self.bit(self.find(SAME, lhs, rhs, 0)).map(fn (bool x) => !x),
+            default => Option::None,
+        };
+    }
+
+    /// The `bool` a comparison of its number with 0 or 1 asks for.
+    fn as_bool(CmpOp o, int lhs, int rhs) -> Option<Asked> {
+        if o != CmpOp::Eq && o != CmpOp::Ne {
+            return Option::None;
+        }
+        if let Known::Int(_) = self.value_of(lhs) {
+            let other = lhs;
+            lhs = rhs;
+            rhs = other;
+        }
+        if let Known::Int(x) = self.value_of(rhs) {
+            if x == 0 || x == 1 {
+                if let Op::Cast { kind, to: _, src } = self.made[lhs] {
+                    if kind == CastKind::Word && self.f.ty(src) == Ty::Bool {
+                        return Option::Some(new Asked(src, (x == 1) == (o == CmpOp::Eq)));
+                    }
+                }
+            }
+        }
+        return Option::None;
+    }
+
+    fn bit(int found) -> Option<bool> {
+        if found < 0 {
+            return Option::None;
+        }
+        return Option::Some(found == TRUE);
+    }
+
+    /// The end of block `b`, without a test whose outcome is known.
+    fn end(int b) -> Term {
+        let t = self.f.blocks[b].end();
+        match t {
+            Term::Br { cond, taken, not_taken } => {
+                let c = actual(self.to, cond);
+                if let Known::Bool(x) = self.value_of(c) {
+                    if taken != not_taken {
+                        return self.only(
+                            b,
+                            if x {
+                                taken
+                            } else {
+                                not_taken
+                            },
+                            if x {
+                                not_taken
+                            } else {
+                                taken
+                            },
+                        );
+                    }
+                }
+                if let Op::Unary { op, src } = self.made[c] {
+                    if op == UnaryOp::Not && self.f.ty(src) == Ty::Bool {
+                        self.changed = true;
+                        return Term::Br { cond: src, taken: not_taken, not_taken: taken };
+                    }
+                }
+            },
+            Term::JumpIfMatch {
+                scrutinee,
+                tag,
+                payloads: _,
+                taken,
+                not_taken,
+            } => {
+                let s = actual(self.to, scrutinee);
+                if taken != not_taken {
+                    let is = self.find(CASE, s, 0, 0);
+                    if is == tag {
+                        return self.only(b, taken, not_taken);
+                    }
+                    if is >= 0 || self.find(NOT_CASE, s, tag, 0) == TRUE {
+                        return self.only(b, not_taken, taken);
+                    }
+                }
+            },
+            default => {},
+        }
+        return t;
+    }
+
+    /// `b` always goes to `to` and never to `other`.
+    fn only(int b, int to, int other) -> Term {
+        self.changed = true;
+        leave(self.f, b, other);
+        return Term::Jump(to);
+    }
+}
+
+/// The phis of `at` take nothing from `from` any more.
+fn leave(Func f, int from, int at) {
+    for k in 0..f.blocks[at].insts.len() {
+        let i = f.blocks[at].insts[k];
+        match i.op {
+            Op::Phi { ty, args } => {
+                let kept: Vec<PhiArg> = [];
+                for a in args {
+                    if a.block != from {
+                        kept.push(a);
+                    }
+                }
+                f.blocks[at].insts[k] = new Inst(i.dest, Op::Phi { ty: ty, args: kept });
+            },
+            default => {
+                break;
+            },
+        }
+    }
+}
+
+/// `op` with each value it reads as it was found to be.
+fn renamed_now(Op op, Vec<int> to) -> Op {
+    return match op {
+        // Its arguments may still change.
+        Op::Phi { ty: _, args: _ } => op,
+        Op::Const { value: _ } => op,
+        default => renamed(op, to),
+    };
+}
+
+fn word(Vec<int> args, int i) -> int {
+    if i < args.len() {
+        return args[i];
+    }
+    return -1;
+}
+
+fn holds(Vec<int> list, int x) -> bool {
+    for y in list {
+        if x == y {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn opposite(CmpOp op, Ty ty) -> Option<CmpOp> {
+    if ty == Ty::F64 && op != CmpOp::Eq && op != CmpOp::Ne {
+        return Option::None;
+    }
+    return Option::Some(
+        match op {
+            CmpOp::Lt => CmpOp::Ge,
+            CmpOp::Le => CmpOp::Gt,
+            CmpOp::Gt => CmpOp::Le,
+            CmpOp::Ge => CmpOp::Lt,
+            CmpOp::Eq => CmpOp::Ne,
+            CmpOp::Ne => CmpOp::Eq,
+            CmpOp::ULt => CmpOp::UGe,
+            CmpOp::ULe => CmpOp::UGt,
+            CmpOp::UGt => CmpOp::ULe,
+            CmpOp::UGe => CmpOp::ULt,
+        },
+    );
+}
+
+/// `x op y`, unless that stops the program or may not fit.
+fn computed(BinOp op, int x, int y) -> Option<int> {
+    const HALF: int = 0x3fffffffffffffff;
+    const ROOT: int = 0x7fffffff;
+    let small = x <= HALF && x >= -HALF && y <= HALF && y >= -HALF;
+    return match op {
+        BinOp::Add => if small {
+            Option::Some(x + y)
+        } else {
+            Option::None
+        },
+        BinOp::Sub => if small {
+            Option::Some(x - y)
+        } else {
+            Option::None
+        },
+        BinOp::Mul => if x <= ROOT && x >= -ROOT && y <= ROOT && y >= -ROOT {
+            Option::Some(x * y)
+        } else {
+            Option::None
+        },
+        BinOp::Div => if small && y != 0 {
+            Option::Some(x / y)
+        } else {
+            Option::None
+        },
+        BinOp::Rem => if small && y != 0 {
+            Option::Some(x % y)
+        } else {
+            Option::None
+        },
+        BinOp::BitAnd => Option::Some(x & y),
+        BinOp::BitOr => Option::Some(x | y),
+        BinOp::Xor => Option::Some(x ^ y),
+        BinOp::Shl => if x >= 0 && x <= ROOT && y >= 0 && y < 31 {
+            Option::Some(x << y)
+        } else {
+            Option::None
+        },
+        BinOp::Shr => if y >= 0 && y < 64 {
+            Option::Some(x >> y)
+        } else {
+            Option::None
+        },
+        BinOp::Pow => Option::None,
+    };
+}
