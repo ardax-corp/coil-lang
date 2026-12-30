@@ -2,7 +2,7 @@
 // the same source: how a compiler that takes only some functions runs them.
 use collections::map::HashMap;
 use compiler::check::INIT;
-use compiler::compile::Program;
+use compiler::program::Program;
 use compiler::lower::RUNTIME;
 use text::{Joined, Searchable};
 use compiler::ssa::Ssa;

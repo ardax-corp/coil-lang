@@ -208,15 +208,24 @@ fn of_enum(Enum e, Vec<Attribute> attrs, string source) -> Shape {
                 }
             },
         }
-        if out.value == "" {
-            out.value = value_type(v);
-        }
         out.parts.push(part);
+    }
+    out.value = enum_value(e, attrs);
+    return out;
+}
+
+/// The type of the values in `enum E { A = 1 }`, or "".
+fn enum_value(Enum e, Vec<Attribute> attrs) -> string {
+    let out = "";
+    for v in e.variants {
+        if out == "" {
+            out = value_type(v);
+        }
     }
     for a in attrs {
         if a.name.text == "repr" && a.args.len() > 0 {
             if let AttrValue::Name(n) = a.args[0].value {
-                out.value = n;
+                out = n;
             }
         }
     }

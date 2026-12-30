@@ -1,0 +1,960 @@
+// Runs the macros of a program and puts what they write in place.
+//
+// The macros of a module run in a program of their own, which imports the module
+// and has one function for each: it takes what the macro is given as a string and
+// gives the text that the macro writes.
+use collections::map::HashMap;
+use compiler::describe::Given;
+use compiler::describe::Wire;
+use compiler::describe::bare_start;
+use compiler::describe::given;
+use compiler::builtin::is_attribute;
+use compiler::derive::can_derive;
+use compiler::load::Loader;
+use compiler::load::Module;
+use compiler::macros::Macro;
+use compiler::program::Program;
+use compiler::run::Machine;
+use compiler::run::machine;
+use compiler::stage::Edit;
+use compiler::stage::Part;
+use compiler::stage::copies;
+use compiler::stage::insert;
+use compiler::stage::part_of;
+use compiler::stage::replace;
+use syntax::ast::Arg;
+use syntax::ast::AttrArg;
+use syntax::ast::AttrValue;
+use syntax::ast::Attribute;
+use syntax::ast::Expr;
+use syntax::ast::ExprKind;
+use syntax::ast::Item;
+use syntax::ast::ItemKind;
+use syntax::ast::MacroKind;
+use syntax::ast::Stmt;
+use syntax::ast::StmtKind;
+use syntax::ast::TypeKind;
+use syntax::diagnostic::Diagnostic;
+use syntax::diagnostic::Severity;
+use syntax::parser::parse_at;
+use syntax::parser::parse_expr;
+use syntax::parser::parse_stmts;
+use syntax::walk::Node;
+use syntax::walk::children;
+use text::{Joined, Searchable, Text};
+
+/// How often what a macro writes may use macros again.
+const ROUNDS: int = 16;
+
+/// How many jumps back and calls a macro may do.
+const STEPS: int = 10000000;
+
+/// What is known of the macros of a program and of the programs that run them.
+shared class Macros {
+    /// The modules whose macros are being compiled.
+    pub open: Vec<string>,
+    pub providers: HashMap<string, Provider>,
+    /// What a macro wrote, by its module, its function and what it was given.
+    pub known: HashMap<string, string>,
+}
+
+/// The program that runs the macros of a module.
+shared class Provider {
+    pub machine: Option<Machine>,
+    /// Why there is none.
+    pub why: string,
+}
+
+fn no_macros() -> Macros {
+    return new Macros(Vec::new(), HashMap::new(), HashMap::new());
+}
+
+/// The macro a use names, or why there is none.
+enum Found {
+    /// The number of its module comes first.
+    Macro(int, Macro),
+    Nothing,
+    Mistake(string),
+}
+
+/// What came of running a macro.
+enum Outcome {
+    Text(string),
+    Mistake(string),
+    /// The compiler does not take the macro yet.
+    Refused(string),
+}
+
+/// Expands what the modules of `loader` use, and what that brings in.
+/// `compile` makes a program that runs macros.
+fn expand(Loader loader, string -> Option<string> find, string -> Program compile, Macros macros) {
+    let i = 0;
+    while i < loader.modules.len() {
+        if loader.modules[i].open {
+            let stuck: HashMap<int, string> = HashMap::new();
+            let last = "";
+            let round = 0;
+            while true {
+                let e = new Expansion(
+                    loader.modules,
+                    i,
+                    macros,
+                    compile,
+                    Vec::new(),
+                    Vec::new(),
+                    stuck,
+                    last,
+                );
+                for item in loader.modules[i].tree.items {
+                    e.item(item, "");
+                }
+                stuck = e.stuck;
+                last = e.last;
+                for d in e.diagnostics {
+                    loader.modules[i].diagnostics.push(d);
+                }
+                if e.edits.len() == 0 {
+                    break;
+                }
+                if round == ROUNDS {
+                    let part = e.edits[0].part;
+                    loader.modules[i]
+                        .diagnostics
+                        .push(
+                            Diagnostic::error(
+                                "E0119",
+                                "macro expansion did not finish after " + ROUNDS.show() +
+                                " rounds (`" + last + "` keeps generating macro uses)",
+                                part.from,
+                                part.to,
+                            ),
+                        );
+                    break;
+                }
+                round += 1;
+                loader.change(i, e.edits);
+                loader.link(i, find);
+                if any_error(loader.modules[i].diagnostics) {
+                    break;
+                }
+            }
+            loader.close(i);
+            loader.link(i, find);
+        }
+        i += 1;
+        loader.link_new(find);
+    }
+}
+
+fn any_error(Vec<Diagnostic> list) -> bool {
+    for d in list {
+        if d.severity == Severity::Error {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// One round over module `at`.
+class Expansion {
+    pub modules: Vec<Module>,
+    pub at: int,
+    pub macros: Macros,
+    pub compile: string -> Program,
+    pub edits: Vec<Edit>,
+    pub diagnostics: Vec<Diagnostic>,
+    /// The uses that nothing can be done about, by where they start, and why.
+    pub stuck: HashMap<int, string>,
+    /// The macro used last.
+    pub last: string,
+}
+
+fn describe(MacroKind kind) -> string {
+    return match kind {
+        MacroKind::Derive => "derive",
+        MacroKind::Attribute => "attribute macro",
+        MacroKind::Function => "macro",
+    };
+}
+
+/// As in "code generated by macro `x!`".
+fn origin(Macro m) -> string {
+    return describe(m.kind) + " `" + m.name + (if m.kind == MacroKind::Function {
+        "!`"
+    } else {
+        "`"
+    });
+}
+
+impl Expansion {
+    fn source() -> string {
+        return self.modules[self.at].stage.whole;
+    }
+
+    fn wrong(string message, int start, int end, string help) {
+        let d = Diagnostic::error("E0119", message, start, end);
+        if help != "" {
+            d.help = Option::Some(help);
+        }
+        self.diagnostics.push(d);
+    }
+
+    /// The module whose macro wrote what stands at `at`, or -1.
+    fn writer(int at) -> int {
+        let parts = self.modules[self.at].stage.parts;
+        let p = part_of(parts, at);
+        return if p < 0 {
+            -1
+        } else {
+            parts[p].provider
+        };
+    }
+
+    // ---------------------------------------------------------------- finding
+
+    /// `owner` is the type whose method it is, or "".
+    pub fn item(Item item, string owner) {
+        for a in item.attrs {
+            if !is_attribute(a.name.text) && !self.stuck.contains(a.start) {
+                if self.attribute(item, owner, a) {
+                    return;
+                }
+            }
+        }
+        let behind = self.derives(item);
+        match item.kind {
+            ItemKind::Impl(x) => {
+                let name = "";
+                if x.of.is_none() {
+                    if let TypeKind::Named(path, _) = x.target.kind {
+                        name = path.text();
+                    }
+                }
+                for m in x.members {
+                    self.item(m, name);
+                }
+            },
+            ItemKind::Stmt(s) => {
+                if let Option::Some(e) = call_of(s) {
+                    if let ExprKind::MacroCall(name, args) = e.kind {
+                        self.call(e, name.text, args, "declarations", item.start, item.end);
+                    }
+                }
+            },
+            ItemKind::ComptimeIf(_) => {},
+            default => {
+                for n in children(Node::Item(item)) {
+                    self.node(n);
+                }
+            },
+        }
+        for e in behind {
+            self.edits.push(e);
+        }
+    }
+
+    fn node(Node n) {
+        match n {
+            Node::Expr(e) => {
+                if let ExprKind::MacroCall(name, args) = e.kind {
+                    // The checker knows `assert!`.
+                    if name.text != "assert" &&
+                       self.call(e, name.text, args, "an expression", e.start, e.end) {
+                        return;
+                    }
+                }
+            },
+            Node::Stmt(s) => {
+                if let Option::Some(e) = call_of(s) {
+                    if let ExprKind::MacroCall(name, args) = e.kind {
+                        if name.text != "assert" &&
+                           self.call(e, name.text, args, "statements", s.start, s.end) {
+                            return;
+                        }
+                    }
+                }
+            },
+            Node::Item(x) => {
+                self.item(x, "");
+                return;
+            },
+            default => {},
+        }
+        for c in children(n) {
+            self.node(c);
+        }
+    }
+
+    /// The macro that `name` is here. A call has `count` arguments, else it is -1.
+    fn find(MacroKind kind, string name, int count, int provider) -> Found {
+        if let Found::Macro(_, _) = self.pick(self.at, kind, name, count) {
+            return Found::Mistake(
+                "`" + name + "` is a " + describe(kind) +
+                " declared in this module; a module cannot use its own macros",
+            );
+        }
+        let found = self.imported(self.at, kind, name, count);
+        if let Found::Nothing = found {
+            // What a macro writes may use the macros its module declares and imports.
+            if provider >= 0 {
+                found = self.pick(provider, kind, name, count);
+                if let Found::Nothing = found {
+                    found = self.imported(provider, kind, name, count);
+                }
+            }
+        }
+        return found;
+    }
+
+    fn pick(int module, MacroKind kind, string name, int count) -> Found {
+        let all: Vec<Macro> = [];
+        for m in self.modules[module].macros {
+            if m.kind == kind && m.name == name {
+                all.push(m);
+            }
+        }
+        if all.len() == 0 {
+            return Found::Nothing;
+        }
+        if all.len() == 1 || count < 0 {
+            return Found::Macro(module, all[0]);
+        }
+        let texts: Vec<string> = [];
+        let least = 0;
+        while texts.len() < all.len() {
+            for m in all {
+                if m.accepts(count) {
+                    return Found::Macro(module, m);
+                }
+                if m.arity()[0] == least {
+                    texts.push(m.arity_text());
+                }
+            }
+            least += 1;
+        }
+        let last = texts[texts.len() - 1];
+        texts.pop();
+        return Found::Mistake(
+            "macro `" + name + "!` takes " + texts.join(", ") + " or " + last +
+            " argument(s), found " + count.show(),
+        );
+    }
+
+    fn imported(int module, MacroKind kind, string name, int count) -> Found {
+        let found = Found::Nothing;
+        let from = -1;
+        for x in self.modules[module].imports {
+            if x.name != name {
+                continue;
+            }
+            let there = x.module;
+            let item = x.item;
+            let steps = 0;
+            while there >= 0 && steps < 20 {
+                let one = self.pick(there, kind, item, count);
+                if let Found::Nothing = one {
+                    // It may pass on what it imports.
+                    let next = -1;
+                    for y in self.modules[there].imports {
+                        if y.public && y.name == item {
+                            next = y.module;
+                            item = y.item;
+                        }
+                    }
+                    there = next;
+                    steps += 1;
+                    continue;
+                }
+                if from >= 0 && from != there {
+                    return Found::Mistake(
+                        describe(kind) + " `" + name +
+                        "` is imported from more than one module; import only one",
+                    );
+                }
+                from = there;
+                found = one;
+                break;
+            }
+        }
+        return found;
+    }
+
+    // ---------------------------------------------------------------- running
+
+    /// What the `m` of `module` writes for `input`.
+    fn run(int module, Macro m, string input) -> Outcome {
+        self.last = m.name;
+        let path = self.modules[module].path;
+        for p in self.macros.open {
+            if p == path {
+                return Outcome::Mistake(
+                    "macro expansion cycle: `" + m.name +
+                    "` is needed to compile the module that provides it",
+                );
+            }
+        }
+        let key = path + "::" + m.function + "\n" + input;
+        if let Option::Some(text) = self.macros.known.get(key) {
+            return Outcome::Text(text);
+        }
+        if !self.macros.providers.contains(path) {
+            self.macros.open.push(path);
+            let compile = self.compile;
+            let program = compile(program_of(path, self.modules[module].macros));
+            self.macros.open.pop();
+            self.macros.providers.insert(path, provider_of(program));
+        }
+        let failed = describe(m.kind) + " `" + m.name + "` failed: ";
+        if let Option::Some(provider) = self.macros.providers.get(path) {
+            if let Option::Some(machine) = provider.machine {
+                let out = run_text(machine, "__coil_run_" + m.function, input);
+                if let Outcome::Text(text) = out {
+                    self.macros.known.insert(key, text);
+                }
+                return match out {
+                    Outcome::Mistake(why) => Outcome::Mistake(failed + why),
+                    default => out,
+                };
+            }
+            return Outcome::Mistake(
+                failed + "could not compile the macro module `" + path + "`: " + provider.why,
+            );
+        }
+        panic "a macro without a program";
+    }
+
+    /// `name!(args)`, which becomes `what` and stands at `start..end`. False when it
+    /// stays, so what is in it has to be looked at.
+    fn call(Expr e, string name, Vec<Arg> args, string what, int start, int end) -> bool {
+        if self.stuck.contains(e.start) {
+            return false;
+        }
+        let writer = self.writer(e.start);
+        return match self.find(MacroKind::Function, name, args.len(), writer) {
+            Found::Macro(module, m) => self.call_of(e, module, m, args, what, start, end),
+            Found::Mistake(why) => {
+                self.wrong(why, e.start, e.end, "");
+                true
+            },
+            Found::Nothing => {
+                self.wrong(
+                    "unknown macro `" + name + "!`",
+                    e.start,
+                    e.end,
+                    if writer < 0 {
+                        "import a `macro " + name + "` with `use module::{" + name + "};`"
+                    } else {
+                        "`" + name + "!` is called by macro output from `" +
+                        self.modules[writer].path + "`; declare a `macro " + name +
+                        "` there or import one with `use`"
+                    },
+                );
+                true
+            },
+        };
+    }
+
+    fn call_of(
+        Expr e,
+        int module,
+        Macro m,
+        Vec<Arg> args,
+        string what,
+        int start,
+        int end,
+    ) -> bool {
+        for a in args {
+            if a.name.is_some() || a.spread {
+                self.wrong(
+                    "macro `" + m.name + "!` takes expressions; named arguments and `...` spreads are not macro arguments",
+                    a.start,
+                    a.end,
+                    "",
+                );
+                return true;
+            }
+        }
+        if !m.accepts(args.len()) {
+            self.wrong(
+                "macro `" + m.name + "!` takes " + m.arity_text() + " argument(s), found " +
+                args.len().show(),
+                e.start,
+                e.end,
+                "",
+            );
+            return true;
+        }
+        let source = self.source();
+        let wire = Wire::over(source);
+        let (fixed, more) = m.arity();
+        let pieces: Vec<(string, int)> = [];
+        for i in 0..args.len() {
+            if i == fixed {
+                wire.count(args.len() - fixed);
+            }
+            let a = args[i].value;
+            wire.expr(a);
+            pieces.push((source.slice(a.start, a.end).unwrap_or(""), a.start));
+        }
+        if more && args.len() == fixed {
+            wire.count(0);
+        }
+        match self.run(module, m, wire.done()) {
+            Outcome::Text(text) => {
+                let whole = if what == "an expression" {
+                    "(" + text + "\n)"
+                } else {
+                    text
+                };
+                if let Option::Some(d) = mistake_in(text, what) {
+                    self.wrong(
+                        "macro `" + m.name + "!` produced code that does not parse as " + what +
+                        ": " + d.message,
+                        e.start,
+                        e.end,
+                        "generated code:\n" + text,
+                    );
+                    return true;
+                }
+                if what == "statements" && lacks_end(text) {
+                    whole += "\n;";
+                }
+                let part = new Part(0, 0, start, end, origin(m), module, copies(whole, pieces));
+                self.edits.push(replace(start, end, whole, part));
+                return true;
+            },
+            Outcome::Mistake(why) => {
+                self.wrong(why, e.start, e.end, "");
+                return true;
+            },
+            Outcome::Refused(why) => {
+                self.stuck.insert(e.start, why);
+                return false;
+            },
+        }
+    }
+
+    /// `#[name(…)]` on `item`. False when it is no macro, or one that cannot run yet.
+    fn attribute(Item item, string owner, Attribute a) -> bool {
+        let name = a.name.text;
+        let (module, m) = match self.find(MacroKind::Attribute, name, -1, self.writer(a.start)) {
+            Found::Macro(module, m) => (module, m),
+            Found::Mistake(why) => {
+                self.wrong(why, item.start, item.end, "");
+                return true;
+            },
+            Found::Nothing => {
+                // The checker says that there is none.
+                self.stuck.insert(a.start, "an unknown attribute");
+                return false;
+            },
+        };
+        let source = self.source();
+        let wire = Wire::over(source);
+        let takes_type = m.takes[0].ends_with("TypeDecl");
+        let fits = if takes_type {
+            wire.type_decl(item, self.modules[self.at].path, name)
+        } else {
+            wire.fn_decl(item, owner, name)
+        };
+        let why = if !fits {
+            "attribute macro `" + name + "` applies to " + (if takes_type {
+                "a class or enum"
+            } else {
+                "a function or method"
+            })
+        } else {
+            arguments(m, a.args, wire)
+        };
+        if why != "" {
+            self.wrong(why, item.start, item.end, "");
+            return true;
+        }
+        match self.run(module, m, wire.done()) {
+            Outcome::Text(text) => {
+                let mistake = mistake_in(
+                    text,
+                    if owner == "" {
+                        "declarations"
+                    } else {
+                        "methods"
+                    },
+                );
+                if let Option::Some(d) = mistake {
+                    self.unread(m, d, text, item);
+                    return true;
+                }
+                let part = new Part(
+                    0,
+                    0,
+                    item.start,
+                    item.end,
+                    origin(m),
+                    module,
+                    copies(text, pieces_of(item, source)),
+                );
+                self.edits.push(replace(item.start, item.end, text, part));
+                return true;
+            },
+            Outcome::Mistake(why) => {
+                self.wrong(why, item.start, item.end, "");
+                return true;
+            },
+            Outcome::Refused(why) => {
+                self.stuck.insert(a.start, why);
+                return false;
+            },
+        }
+    }
+
+    /// What the macro `m` wrote for `item` is no Coil.
+    fn unread(Macro m, Diagnostic d, string text, Item item) {
+        self.wrong(
+            describe(m.kind) + " `" + m.name + "` produced code that does not parse: " + d.message,
+            item.start,
+            item.end,
+            "generated code:\n" + text,
+        );
+    }
+
+    /// Runs the derives of `item` that are macros. Gives what comes behind it.
+    fn derives(Item item) -> Vec<Edit> {
+        let out: Vec<Edit> = [];
+        let helpers: Vec<string> = [];
+        let is_type = match item.kind {
+            ItemKind::Class(_) => true,
+            ItemKind::Enum(_) => true,
+            default => false,
+        };
+        for a in item.attrs {
+            // The checker says that nothing else can derive.
+            if !is_type || a.name.text != "derive" {
+                continue;
+            }
+            let rest: Vec<string> = [];
+            let before = out.len();
+            for x in a.args {
+                if let AttrValue::Name(name) = x.value {
+                    if can_derive(name) || is_attribute(name) || self.stuck.contains(a.start) {
+                        rest.push(name);
+                        continue;
+                    }
+                    match self.find(MacroKind::Derive, name, -1, self.writer(a.start)) {
+                        Found::Macro(module, m) => {
+                            for h in m.helpers {
+                                helpers.push(h);
+                            }
+                            if let Option::Some(e) = self.derive(item, a, module, m) {
+                                out.push(e);
+                            } else {
+                                rest.push(name);
+                            }
+                        },
+                        Found::Mistake(why) => {
+                            self.wrong(why, item.start, item.end, "");
+                        },
+                        // The checker says that there is none.
+                        Found::Nothing => {
+                            rest.push(name);
+                        },
+                    }
+                }
+            }
+            if out.len() > before {
+                self
+                    .edits
+                    .push(
+                        replace(
+                            a.start,
+                            a.end,
+                            if rest.len() == 0 {
+                                ""
+                            } else {
+                                "#[derive(" + rest.join(", ") + ")]"
+                            },
+                            new Part(0, 0, a.start, a.end, "", -1, Vec::new()),
+                        ),
+                    );
+            }
+        }
+        if out.len() > 0 {
+            for a in member_attrs(item) {
+                let known = false;
+                for h in helpers {
+                    known = known || h == a.name.text;
+                }
+                if known {
+                    self
+                        .edits
+                        .push(
+                            replace(
+                                a.start,
+                                a.end,
+                                "",
+                                new Part(0, 0, a.start, a.end, "", -1, Vec::new()),
+                            ),
+                        );
+                } else if a.name.text != "doc" && a.name.text != "mut" {
+                    self.wrong(
+                        "Unknown attribute `" + a.name.text + "`",
+                        item.start,
+                        item.end,
+                        "no derive on this type declares `attrs(" + a.name.text + ")`",
+                    );
+                }
+            }
+        }
+        return out;
+    }
+
+    fn derive(Item item, Attribute a, int module, Macro m) -> Option<Edit> {
+        let wire = Wire::over(self.source());
+        wire.type_decl(item, self.modules[self.at].path, "");
+        match self.run(module, m, wire.done()) {
+            Outcome::Text(text) => {
+                if let Option::Some(d) = mistake_in(text, "declarations") {
+                    self.unread(m, d, text, item);
+                    return Option::None;
+                }
+                let part = new Part(
+                    0,
+                    0,
+                    item.start,
+                    item.end,
+                    origin(m),
+                    module,
+                    copies(text, pieces_of(item, self.source())),
+                );
+                return Option::Some(insert(item.end, text, part));
+            },
+            Outcome::Mistake(why) => {
+                self.wrong(why, item.start, item.end, "");
+                return Option::None;
+            },
+            Outcome::Refused(why) => {
+                self.stuck.insert(a.start, why);
+                return Option::None;
+            },
+        }
+    }
+}
+
+/// The call `name!(…)` that is all of `s`.
+fn call_of(Stmt s) -> Option<Expr> {
+    return match s.kind {
+        StmtKind::Expr(e) => match e.kind {
+            ExprKind::MacroCall(_, _) => Option::Some(e),
+            default => Option::None,
+        },
+        default => Option::None,
+    };
+}
+
+/// The attributes of the fields or cases of `item`.
+fn member_attrs(Item item) -> Vec<Attribute> {
+    let out: Vec<Attribute> = [];
+    match item.kind {
+        ItemKind::Class(c) => {
+            for f in c.fields {
+                for a in f.attrs {
+                    out.push(a);
+                }
+            }
+        },
+        ItemKind::Enum(e) => {
+            for v in e.variants {
+                for a in v.attrs {
+                    out.push(a);
+                }
+            }
+        },
+        default => {},
+    }
+    return out;
+}
+
+/// What a macro may repeat of the declaration it is given.
+fn pieces_of(Item item, string source) -> Vec<(string, int)> {
+    let start = bare_start(item, source);
+    let out: Vec<(string, int)> = [(source.slice(start, item.end).unwrap_or(""), start)];
+    if let ItemKind::Function(f) = item.kind {
+        if let Option::Some(b) = f.body {
+            out.push((source.slice(b.start, b.end).unwrap_or(""), b.start));
+        }
+    }
+    return out;
+}
+
+/// Writes the arguments of an attribute for the parameters of `m` behind the
+/// first. Gives what is wrong with them, or "".
+fn arguments(Macro m, Vec<AttrArg> args, Wire wire) -> string {
+    let own = "attribute macro `" + m.name + "`";
+    for i in 1..m.takes.len() {
+        let ty = m.takes[i];
+        if ty != "string" && ty != "int" && ty != "bool" {
+            return own + " parameter `" + m.names[i] + "` has type `" + ty +
+                   "`; macro parameters are `string`, `int` or `bool`";
+        }
+    }
+    let values: Vec<Option<Given>> = [];
+    for i in 1..m.takes.len() {
+        values.push(Option::None);
+    }
+    let named = false;
+    let next = 0;
+    for a in args {
+        let g = given(a);
+        if g.key == "" && named {
+            return own + ": a positional argument cannot follow a named one";
+        }
+        named = named || g.key != "";
+        let slot = next;
+        if g.key == "" {
+            next += 1;
+        } else {
+            slot = -1;
+            for i in 1..m.names.len() {
+                if m.names[i] == g.key {
+                    slot = i - 1;
+                }
+            }
+            if slot < 0 {
+                return own + " has no parameter `" + g.key + "`";
+            }
+        }
+        if slot >= values.len() {
+            return own + " takes " + values.len().show() + " argument(s)";
+        }
+        let want = m.takes[slot + 1];
+        if g.kind != want && !(want == "string" && g.kind == "ident") {
+            return own + " argument `" + m.names[slot + 1] + "` takes `" + want + "`, found " + (if g.kind == "ident" {
+                "an identifier"
+            } else {
+                "`" + g.kind + "`"
+            });
+        }
+        values[slot] = Option::Some(g);
+    }
+    for i in 0..values.len() {
+        match values[i] {
+            Option::Some(g) => {
+                if g.kind == "bool" {
+                    wire.bool(g.value == "true");
+                } else {
+                    wire.str(g.value);
+                }
+            },
+            Option::None => {
+                return own + " is missing argument `" + m.names[i + 1] + "`";
+            },
+        }
+    }
+    return "";
+}
+
+/// Whether the last of the statements in `text` is an expression without the `;` it
+/// needs.
+fn lacks_end(string text) -> bool {
+    return match parse_stmts(text, 0, 0).tree.tail {
+        Option::Some(e) => match e.kind {
+            ExprKind::If(_) => false,
+            ExprKind::Match(_, _) => false,
+            ExprKind::Block(_) => false,
+            default => true,
+        },
+        Option::None => false,
+    };
+}
+
+/// The first thing wrong with `text` read as `what`.
+fn mistake_in(string text, string what) -> Option<Diagnostic> {
+    let list = if what == "an expression" {
+        parse_expr(text, 0, 0).diagnostics
+    } else if what == "statements" {
+        parse_stmts(text, 0, 0).diagnostics
+    } else if what == "methods" {
+        parse_at("impl __coil_owner {\n" + text + "\n}", 0, 0).diagnostics
+    } else {
+        parse_at(text, 0, 0).diagnostics
+    };
+    for d in list {
+        if d.severity == Severity::Error {
+            return Option::Some(d);
+        }
+    }
+    return Option::None;
+}
+
+/// The program that runs the macros of module `path`.
+fn program_of(string path, Vec<Macro> macros) -> string {
+    let names: Vec<string> = [];
+    let out: Vec<string> = [];
+    for m in macros {
+        names.push(m.function);
+        let args: Vec<string> = [];
+        for ty in m.takes {
+            args.push(
+                if ty.ends_with("TypeDecl") {
+                    "r.type_decl()"
+                } else if ty.ends_with("FnDecl") {
+                    "r.fn_decl()"
+                } else if ty.starts_with("Vec<") {
+                    "r.exprs()"
+                } else if ty.ends_with("Expr") {
+                    "r.expr()"
+                } else if ty == "int" {
+                    "r.int()"
+                } else if ty == "bool" {
+                    "r.bool()"
+                } else {
+                    "r.str()"
+                },
+            );
+        }
+        out.push(
+            "fn __coil_run_" + m.function +
+            "(string input) -> string { let r = Reader::over(input); return " + m.function + "(" +
+            args.join(", ") + ").src(); }\n",
+        );
+    }
+    return "use macro::Reader;\nuse " + path + "::{" + names.join(", ") + "};\n" + out.join("");
+}
+
+fn provider_of(Program program) -> Provider {
+    for f in program.found {
+        for d in f.diagnostics {
+            if d.severity == Severity::Error {
+                return new Provider(Option::None, d.message);
+            }
+        }
+    }
+    return new Provider(Option::Some(machine(program, STEPS)), "");
+}
+
+/// What the function `name` of the program gives for `input`.
+fn run_text(Machine m, string name, string input) -> Outcome {
+    let f = 0;
+    while m.program.functions[f].name != name {
+        f += 1;
+    }
+    if let Result::Err(why) = m.program.functions[f].code {
+        return Outcome::Refused(why);
+    }
+    m.steps = STEPS;
+    let word = m.heap.text(input);
+    m.heap.inc(word);
+    let out = m.call(f, [word]);
+    m.heap.dec(word);
+    return match out {
+        Result::Ok(words) => {
+            let text = m.heap.at(words[0]).text;
+            m.heap.dec(words[0]);
+            Outcome::Text(text)
+        },
+        Result::Err(why) => if why.starts_with("not yet: ") {
+            Outcome::Refused(why)
+        } else {
+            Outcome::Mistake(why)
+        },
+    };
+}

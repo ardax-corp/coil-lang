@@ -650,7 +650,9 @@ test("casts") {
 test("attributes in the wrong place") {
     assert!(errors("#[nothing] fn f() {}") == "E0119 Unknown attribute `nothing`");
     assert!(
-        errors("#[some] fn f() {} macro some(Item i) -> Code { return quote items {}; }") == "",
+        errors(
+            "use macro::{Code, FnDecl}; #[some] fn f() {} attr some(FnDecl f) -> Code { return quote items {}; }",
+        ) == "E0119 `some` is a attribute macro declared in this module; a module cannot use its own macros",
     );
     assert!(errors("#[repr(C)] fn f() {}") == "E0119 Attribute `repr` is not valid on function");
     assert!(

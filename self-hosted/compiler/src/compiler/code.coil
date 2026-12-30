@@ -1,0 +1,729 @@
+// MIR as a list of numbers that `compiler::run` walks: each instruction its
+// number and its operands, which are registers of the function's frame.
+use collections::map::HashMap;
+use compiler::program::Program;
+use compiler::heap::ARRAY;
+use compiler::heap::CASE;
+use compiler::heap::FUNCTION;
+use compiler::heap::Heap;
+use compiler::heap::INSTANCE;
+use compiler::natives::SERVICES;
+use mir::func::Func;
+use mir::host::host_name;
+use mir::inst::AllocKind;
+use mir::inst::BinOp;
+use mir::inst::CastKind;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::UnaryOp;
+use mir::inst::is_heap_word;
+
+// `d` is where the result goes, `n` a count of the operands after it.
+
+const CONST: int = 0; // d word
+
+const MOVE: int = 1; // d from
+
+const JUMP: int = 2; // to
+
+const BRANCH: int = 3; // cond yes no
+
+const COMPARE: int = 4; // operator d a b
+
+const ARITH: int = 5; // operator d a b
+
+const CALL: int = 6; // function n d.. n args..
+
+const RETURN: int = 7; // n words..
+
+const LOAD: int = 8; // d object slot
+
+const INDEX: int = 9; // d array index
+
+const STORE_INDEX: int = 10; // d array index value how
+
+const LEN: int = 11; // d array
+
+const PUSH: int = 12; // d array value how
+
+const INC: int = 13; // from guard
+
+const DEC: int = 14; // from guard
+
+const STORE: int = 15; // d object slot value how
+
+const TEST: int = 16; // object tag yes no
+
+const ALLOC: int = 17; // d kind tag width owned n words..
+
+const SELECT: int = 18; // d cond yes no
+
+const NOT: int = 19; // d from
+
+const NEG: int = 20; // d from
+
+const SAME: int = 21; // d a b ne
+
+const SHARE: int = 22; // d from
+
+const ALONE: int = 23; // d from
+
+const OWN_FIELD: int = 24; // d object slot
+
+const OWN_INDEX: int = 25; // d array index
+
+const PIN: int = 26; // d from
+
+const UNPIN: int = 27; // from saved
+
+const LANE_LOAD: int = 28; // array index n d..
+
+const LANE_STORE: int = 29; // array index n words..
+
+const LANE_PUSH: int = 30; // d array n words..
+
+const CALL_VALUE: int = 31; // 1 d callee n args..
+
+const SERVICE: int = 32; // service layout d tag n args..
+
+const LOAD_STATIC: int = 33; // d slot
+
+const STORE_STATIC: int = 34; // slot from
+
+const PANIC: int = 35; // message
+
+const FLOAT_ARITH: int = 36; // operator d a b
+
+const FLOAT_COMPARE: int = 37; // operator d a b
+
+const FLOAT_NEG: int = 38; // d from
+
+const TO_FLOAT: int = 39; // d from
+
+const TO_INT: int = 40; // d from
+
+const TO_FLOAT32: int = 41; // d from
+
+const PEEK: int = 42; // d object slot
+
+const REFUSE: int = 43; // literal: what it cannot do
+
+/// What a store does with the counts: nothing, as the word is a number; or it
+/// lets go of what was there, and takes over a count or makes one.
+const NUMBER: int = 0;
+
+const OWNED: int = 1;
+
+const COUNTED: int = 2;
+
+/// The functions of a program that can be reached from those that are run.
+shared class Code {
+    pub words: Vec<int>,
+    /// Where each function starts, -1 for one that is not decoded.
+    pub start: Vec<int>,
+    /// How many registers it has.
+    pub size: Vec<int>,
+    /// Where its parameters go.
+    pub params: Vec<Vec<int>>,
+    /// The words that the literals are named by.
+    pub strings: Vec<int>,
+    /// The statics' words that are read or written.
+    pub slots: Vec<int>,
+    /// The numbers of `SERVICES`.
+    pub services: HashMap<string, int>,
+}
+
+fn new_code() -> Code {
+    let services: HashMap<string, int> = HashMap::new();
+    for s in SERVICES {
+        services.insert(s, services.len());
+    }
+    return new Code(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        services,
+    );
+}
+
+impl Code {
+    /// Decodes `f` and what it can call. Gives why one of them has no code.
+    pub fn reach(int f, Program program, Heap heap) -> Option<string> {
+        while self.start.len() < program.functions.len() {
+            self.start.push(-1);
+            self.size.push(0);
+            self.params.push(Vec::new());
+        }
+        while self.strings.len() < program.strings.len() {
+            self.strings.push(heap.literal(program.strings[self.strings.len()]));
+        }
+        let work: Vec<int> = [f];
+        while work.len() > 0 {
+            let g = work[work.len() - 1];
+            work.pop();
+            if g >= self.start.len() || self.start[g] >= 0 {
+                continue;
+            }
+            match program.functions[g].code {
+                Result::Ok(c) => {
+                    self.decode(g, c.mir, heap, work);
+                },
+                Result::Err(why) => {
+                    return Option::Some(program.functions[g].name + ": " + why);
+                },
+            }
+        }
+        return Option::None;
+    }
+
+    fn put(Vec<int> words) {
+        for w in words {
+            self.words.push(w);
+        }
+    }
+
+    /// `words` with their count before them.
+    fn list(Vec<int> words) {
+        self.words.push(words.len());
+        for w in words {
+            self.words.push(w);
+        }
+    }
+
+    fn decode(int g, Func f, Heap heap, Vec<int> work) {
+        self.start[g] = self.words.len();
+        self.params[g] = f.params;
+        let size = f.types.len();
+        let blocks: Vec<int> = [];
+        // The places of blocks' numbers, which their places replace.
+        let jumps: Vec<int> = [];
+        let extra = 0;
+        for b in f.blocks {
+            blocks.push(self.words.len());
+            let tested = b.term.unwrap_or(Term::Unreachable);
+            for x in b.insts {
+                self.instruction(f, x.dest, x.op, tested, heap, work);
+            }
+            match tested {
+                Term::Jump(to) => {
+                    let n = self.moves(f, b.id, to);
+                    if n > extra {
+                        extra = n;
+                    }
+                    self.words.push(JUMP);
+                    jumps.push(self.words.len());
+                    self.words.push(to);
+                },
+                Term::Br { cond, taken, not_taken } => {
+                    self.put([BRANCH, cond]);
+                    let n = self.edges(f, b.id, taken, not_taken, jumps);
+                    if n > extra {
+                        extra = n;
+                    }
+                },
+                Term::JumpIfMatch {
+                    scrutinee,
+                    tag,
+                    payloads: _,
+                    taken,
+                    not_taken,
+                } => {
+                    self.put([TEST, scrutinee, tag]);
+                    let n = self.edges(f, b.id, taken, not_taken, jumps);
+                    if n > extra {
+                        extra = n;
+                    }
+                },
+                Term::Return { lo, hi, more } => {
+                    let words: Vec<int> = [];
+                    if let Option::Some(v) = lo {
+                        words.push(v);
+                    }
+                    if let Option::Some(v) = hi {
+                        words.push(v);
+                    }
+                    for v in more {
+                        words.push(v);
+                    }
+                    self.words.push(RETURN);
+                    self.list(words);
+                },
+                Term::Unreachable => {
+                    self.refuse("reaches a place that cannot be reached", heap);
+                },
+            }
+        }
+        for j in jumps {
+            self.words[j] = blocks[self.words[j]];
+        }
+        self.size[g] = size + extra;
+    }
+
+    /// Two places to go on, each a block's or that of the moves on the way to one.
+    fn edges(Func f, int from, int taken, int not_taken, Vec<int> jumps) -> int {
+        let at = self.words.len();
+        self.put([0, 0]);
+        let extra = 0;
+        for i in 0..2 {
+            let to = if i == 0 {
+                taken
+            } else {
+                not_taken
+            };
+            let start = self.words.len();
+            let n = self.moves(f, from, to);
+            if n > extra {
+                extra = n;
+            }
+            if self.words.len() == start {
+                self.words[at + i] = to;
+                jumps.push(at + i);
+            } else {
+                self.words[at + i] = start;
+                self.words.push(JUMP);
+                jumps.push(self.words.len());
+                self.words.push(to);
+            }
+        }
+        return extra;
+    }
+
+    /// What the phis of `to` take on the way from the block `from`: all at once, so
+    /// through registers of their own where one takes what another replaces. Gives
+    /// how many that are.
+    fn moves(Func f, int from, int to) -> int {
+        let dests: Vec<int> = [];
+        let sources: Vec<int> = [];
+        for x in f.blocks[to].insts {
+            if let Op::Phi { ty: _, args } = x.op {
+                let v = incoming(args, from);
+                if v != x.dest {
+                    dests.push(x.dest);
+                    sources.push(v);
+                }
+            } else {
+                break;
+            }
+        }
+        let crossed = false;
+        let i = 0;
+        for d in dests {
+            let j = i + 1;
+            while j < sources.len() {
+                if sources[j] == d {
+                    crossed = true;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        let own = f.types.len();
+        i = 0;
+        for d in dests {
+            self.put(
+                [
+                    MOVE,
+                    if crossed {
+                        own + i
+                    } else {
+                        d
+                    },
+                    sources[i],
+                ],
+            );
+            i += 1;
+        }
+        if !crossed {
+            return 0;
+        }
+        i = 0;
+        for d in dests {
+            self.put([MOVE, d, own + i]);
+            i += 1;
+        }
+        return dests.len();
+    }
+
+    fn refuse(string what, Heap heap) {
+        self.put([REFUSE, heap.literal(what)]);
+    }
+
+    fn instruction(Func f, int d, Op op, Term tested, Heap heap, Vec<int> work) {
+        match op {
+            Op::Phi { ty: _, args: _ } => {},
+            Op::Const { value } => {
+                let w = match value {
+                    Const::I64(n) => n,
+                    Const::F64(bits) => bits,
+                    Const::Bool(b) => b as int,
+                };
+                self.put([CONST, d, w]);
+            },
+            Op::Bin {
+                op: o,
+                ty,
+                lhs,
+                rhs,
+            } => {
+                let number: int = o;
+                self.put(
+                    [
+                        if ty == Ty::F64 {
+                            FLOAT_ARITH
+                        } else {
+                            ARITH
+                        },
+                        number,
+                        d,
+                        lhs,
+                        rhs,
+                    ],
+                );
+            },
+            Op::Cmp {
+                op: o,
+                ty,
+                lhs,
+                rhs,
+            } => {
+                let number: int = o;
+                self.put(
+                    [
+                        if ty == Ty::F64 {
+                            FLOAT_COMPARE
+                        } else {
+                            COMPARE
+                        },
+                        number,
+                        d,
+                        lhs,
+                        rhs,
+                    ],
+                );
+            },
+            Op::Unary { op: o, src } => {
+                self.put(
+                    [
+                        if o == UnaryOp::Not {
+                            NOT
+                        } else if f.types[src] == Ty::F64 {
+                            FLOAT_NEG
+                        } else {
+                            NEG
+                        },
+                        d,
+                        src,
+                    ],
+                );
+            },
+            Op::Cast { kind, to: _, src } => {
+                self.put(
+                    [
+                        match kind {
+                            CastKind::IntToFloat => TO_FLOAT,
+                            CastKind::FloatToInt => TO_INT,
+                            CastKind::Word => MOVE,
+                            CastKind::RoundF32 => TO_FLOAT32,
+                        },
+                        d,
+                        src,
+                    ],
+                );
+            },
+            Op::Select {
+                ty: _,
+                cond,
+                yes,
+                no,
+            } => {
+                self.put([SELECT, d, cond, yes, no]);
+            },
+            Op::Call { hi, more, target, args } => {
+                let to: Vec<int> = [d];
+                if let Option::Some(h) = hi {
+                    to.push(h);
+                }
+                for m in more {
+                    to.push(m);
+                }
+                if target >= self.start.len() {
+                    self.put([SERVICE, target - self.start.len(), 0, d, -1]);
+                } else {
+                    work.push(target);
+                    self.put([CALL, target]);
+                    self.list(to);
+                }
+                self.list(args);
+            },
+            Op::CallIndirect {
+                callee,
+                args,
+                dicts: _,
+                pair: _,
+            } => {
+                self.put([CALL_VALUE, 1, d, callee]);
+                self.list(args);
+            },
+            Op::HostInvoke { hi, id, layout, args } => {
+                let name = host_name(id);
+                match self.services.get(name) {
+                    Option::Some(s) => {
+                        self.put([SERVICE, s, layout, d, hi.unwrap_or(-1)]);
+                        self.list(args);
+                    },
+                    Option::None => {
+                        self.refuse("needs `" + name + "` of a running program", heap);
+                    },
+                }
+            },
+            Op::Index { array, index, unchecked: _ } => {
+                self.put([INDEX, d, array, index]);
+            },
+            Op::StoreIndex {
+                array,
+                index,
+                value,
+                unchecked: _,
+                scalar,
+                owned,
+            } => {
+                self.put([STORE_INDEX, d, array, index, value, how(scalar, owned)]);
+            },
+            Op::ArrayLen { array } => {
+                self.put([LEN, d, array]);
+            },
+            Op::ArrayPush { array, value, owned } => {
+                self.put(
+                    [
+                        PUSH,
+                        d,
+                        array,
+                        value,
+                        how(!is_heap_word(f.types[value]) && f.types[value] != Ty::MaybeObj, owned),
+                    ],
+                );
+            },
+            Op::LaneIndex {
+                hi,
+                more,
+                array,
+                index,
+                shape: _,
+            } => {
+                self.put([LANE_LOAD, array, index]);
+                self.list(lane(d, hi, more));
+            },
+            Op::LaneStore {
+                array,
+                index,
+                lo,
+                hi,
+                more,
+                shape: _,
+            } => {
+                self.put([LANE_STORE, array, index]);
+                self.list(lane(lo, hi, more));
+            },
+            Op::LanePush {
+                array,
+                lo,
+                hi,
+                more,
+                shape: _,
+            } => {
+                self.put([LANE_PUSH, d, array]);
+                self.list(lane(lo, hi, more));
+            },
+            Op::ProductLoad { object, slot } => {
+                self.put([LOAD, d, object, slot]);
+            },
+            Op::HeapFieldStore {
+                object,
+                value,
+                index,
+                scalar,
+                owned,
+            } => {
+                self.put([STORE, d, object, index, value, how(scalar, owned)]);
+            },
+            Op::MatchPayload { scrutinee, index } => {
+                self.put(
+                    [
+                        if for_test(tested, d) {
+                            PEEK
+                        } else {
+                            LOAD
+                        },
+                        d,
+                        scrutinee,
+                        index,
+                    ],
+                );
+            },
+            Op::Alloc { kind, elems, kinds: _ } => {
+                self.alloc(d, kind, elems, 0, heap, work);
+            },
+            Op::AllocAt {
+                slot: _,
+                owned,
+                kind,
+                elems,
+                kinds: _,
+            } => {
+                self.alloc(d, kind, elems, owned, heap, work);
+            },
+            Op::String { index } => {
+                self.put([CONST, d, self.strings[index]]);
+            },
+            Op::StrEq {
+                lhs,
+                rhs,
+                ne,
+                strings: _,
+            } => {
+                self.put([SAME, d, lhs, rhs, ne as int]);
+            },
+            Op::Cow { src, unique, field } => {
+                if let Option::Some(i) = field {
+                    self.put([OWN_FIELD, d, src, i]);
+                } else {
+                    self.put(
+                        [
+                            if unique {
+                                ALONE
+                            } else {
+                                SHARE
+                            },
+                            d,
+                            src,
+                        ],
+                    );
+                }
+            },
+            Op::CowIndex { array, index } => {
+                self.put([OWN_INDEX, d, array, index]);
+            },
+            Op::CowPin { src } => {
+                self.put([PIN, d, src]);
+            },
+            Op::CowUnpin { src, saved } => {
+                self.put([UNPIN, src, saved]);
+            },
+            Op::RcInc { src, guard } => {
+                self.put([INC, src, guard.unwrap_or(-1)]);
+            },
+            Op::RcDec { src, guard } => {
+                self.put([DEC, src, guard.unwrap_or(-1)]);
+            },
+            Op::LoadStatic { slot } => {
+                self.slots.push(slot);
+                self.put([LOAD_STATIC, d, slot]);
+            },
+            Op::StoreStatic { slot, value } => {
+                self.slots.push(slot);
+                self.put([STORE_STATIC, slot, value]);
+            },
+            // What a panic lets go of; none is caught here.
+            Op::HomeStore { home: _, value: _ } => {},
+            Op::Panic { msg, explicit: _ } => {
+                self.put([PANIC, msg]);
+            },
+            default => {
+                self.refuse("does something only a running program can do", heap);
+            },
+        }
+    }
+
+    fn alloc(int d, AllocKind kind, Vec<int> elems, int owned, Heap heap, Vec<int> work) {
+        let what = 0;
+        let tag = 0;
+        let width = 0;
+        match kind {
+            AllocKind::Array => {
+                what = ARRAY;
+                width = 1;
+            },
+            AllocKind::Lanes(_, more) => {
+                what = ARRAY;
+                width = 2 + more;
+            },
+            AllocKind::Enum(t) => {
+                what = CASE;
+                tag = t;
+                if elems.len() == 0 {
+                    self.put([CONST, d, heap.unit(t)]);
+                    return;
+                }
+            },
+            AllocKind::Object(_, n) => {
+                what = INSTANCE;
+                // Its fields are stored after this.
+                width = n;
+            },
+            AllocKind::Fn(target, _, _) => {
+                what = FUNCTION;
+                tag = target;
+                work.push(target);
+            },
+            default => {
+                self.refuse("makes something only a running program can have", heap);
+                return;
+            },
+        }
+        self.put([ALLOC, d, what, tag, width, owned]);
+        self.list(elems);
+    }
+}
+
+fn lane(int lo, int hi, Vec<int> more) -> Vec<int> {
+    let out: Vec<int> = [lo, hi];
+    for m in more {
+        out.push(m);
+    }
+    return out;
+}
+
+fn how(bool scalar, Option<int> owned) -> int {
+    return if scalar {
+        NUMBER
+    } else if owned.is_some() {
+        OWNED
+    } else {
+        COUNTED
+    };
+}
+
+/// Whether the payload `v` is loaded for the test that ends the block, which finds
+/// out if the enum is of the case that has it.
+fn for_test(Term t, int v) -> bool {
+    if let Term::JumpIfMatch {
+        scrutinee: _,
+        tag: _,
+        payloads,
+        taken: _,
+        not_taken: _,
+    } = t {
+        for p in payloads {
+            if p == v {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn incoming(Vec<PhiArg> args, int from) -> int {
+    for a in args {
+        if a.block == from {
+            return a.value;
+        }
+    }
+    panic "a phi without the edge taken";
+}
