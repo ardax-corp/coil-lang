@@ -35,5 +35,5 @@ side.
 The compiler makes itself: `tools/itself.py` has it compile its own source, has the
 result compile that source again, and checks that both are the same file.
 
-What is missing: generators, tasks and threads, functions for C, locals for a debugger, and
+What is missing: tasks and threads, functions for C, locals for a debugger, and
 memory strategies other than counting.
