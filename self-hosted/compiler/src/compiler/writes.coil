@@ -14,9 +14,13 @@ use compiler::hir::Kind;
 use compiler::hir::Node;
 use compiler::hir::Pat;
 use compiler::hir::VecFn;
+use compiler::hir::is_lent;
+use compiler::hir::lent_by;
+use compiler::hir::lent_to;
 use compiler::hir::vec_text;
 use compiler::hir::vec_writes;
 use compiler::types::Ty;
+use compiler::types::is_fn;
 use compiler::types::EnumDef;
 use compiler::types::leaves;
 use compiler::types::can_change;
@@ -71,6 +75,7 @@ fn effects(Vec<Option<Body>> bodies, Vec<string> natives) -> Vec<Effect> {
                         if i < body.params &&
                            i < MOST &&
                            (has_changing(l.ty, body.classes, body.enums) ||
+                            is_fn(l.ty) ||
                             is_view(l.ty, body.classes)) {
                             1 << i
                         } else {
@@ -110,7 +115,16 @@ impl Effects {
         let keeps = 0;
         let gives = self.of(f, body, body.root);
         let replaces = self.all[f].replaces;
+        let at = -1;
         for node in body.exprs {
+            at += 1;
+            if let Option::Some(x) = lent_by(body, at) {
+                replaces = replaces || root(body, x[0]) < -1;
+                writes = writes | bit(body, root(body, x[0]));
+            }
+            for x in lent_to(body, at) {
+                writes = writes | bit(body, root(body, x));
+            }
             match node.kind {
                 Kind::Let(l, init) => {
                     if let Option::Some(x) = init {
@@ -248,6 +262,14 @@ impl Effects {
             Kind::Make(_, args) => {
                 for a in args {
                     out = out | self.of(f, body, a);
+                }
+            },
+            Kind::Opaque(x) => {
+                out = self.of(f, body, x);
+            },
+            Kind::Lend(x) => {
+                if !can_change(body.exprs[at].ty, body.classes) {
+                    out = self.of(f, body, x);
                 }
             },
             Kind::Item(x, _) => {
@@ -477,12 +499,24 @@ fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
     if body.params > MOST {
         return Option::Some("too many parameters");
     }
+    let n = -1;
     for node in body.exprs {
+        n += 1;
         let to: Vec<int> = [];
+        if let Option::Some(x) = lent_by(body, n) {
+            to.push(root(body, x[0]));
+        }
+        for x in lent_to(body, n) {
+            to.push(root(body, x));
+        }
         match node.kind {
             Kind::Assign(place, _, _) => {
                 match body.exprs[place].kind {
-                    Kind::Local(_) => {},
+                    Kind::Local(l) => {
+                        if is_lent(body, l) {
+                            return Option::Some("a borrowing name that is assigned");
+                        }
+                    },
                     default => {
                         to.push(root(body, place));
                     },
@@ -548,6 +582,16 @@ fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
 fn writes_to(Body body, Vec<Effect> all, int from, int to, int l) -> bool {
     let at = from;
     while at <= to {
+        if let Option::Some(x) = lent_by(body, at) {
+            if root(body, x[0]) == l {
+                return true;
+            }
+        }
+        for x in lent_to(body, at) {
+            if root(body, x) == l {
+                return true;
+            }
+        }
         let hit = match body.exprs[at].kind {
             Kind::Assign(place, _, _) => root(body, place) == l,
             Kind::Vec(g, args) => vec_writes(g) && root(body, args[0]) == l,

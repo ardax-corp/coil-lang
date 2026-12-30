@@ -107,6 +107,8 @@ An object of a `shared class` is one place under all its names: nothing copies i
 A view (`view class`) is an object that holds what it borrows. Making one makes the object
 there the only one of its value, and writes through the view are to that object;
 `compiler::views` finds the views that outlive it and the other names it gets meanwhile.
+A name can borrow too: `let c = mut place;`, `for mut x in v` and `use (mut x)` of a function
+value. The object keeps its names, but it is pinned: the next second name it gets is a copy.
 `readonly` classes, and those with attributes other than
 `derive` and the hints, with a `drop`, a constant, a static or a default value of a
 field are left out, with the functions that name them.

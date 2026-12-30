@@ -3,6 +3,7 @@ use collections::map::HashMap;
 use compiler::check::Checked;
 use compiler::check::borrowed;
 use compiler::check::Inner;
+use compiler::check::OPAQUE;
 use compiler::check::VALUE;
 use compiler::check::global;
 use compiler::constant::Known;
@@ -29,6 +30,7 @@ use compiler::hir::Un;
 use compiler::hir::VecFn;
 use compiler::hir::below;
 use compiler::hir::is_float_op;
+use compiler::hir::is_place;
 use compiler::hir::is_total;
 use compiler::hir::un_text;
 use compiler::hir::vec_method;
@@ -240,7 +242,12 @@ impl Builder {
         let held: Vec<int> = [];
         for n in inner.named {
             let l = self.held(x.held[n - inner.body.params]);
-            held.push(self.add(self.body.locals[l].ty, e.start, e.end, Kind::Local(l)));
+            let own = self.body.locals[l].ty;
+            let v = self.add(own, e.start, e.end, Kind::Local(l));
+            if inner.body.locals[held.len() + inner.body.params].kind == LocalKind::Borrow {
+                v = self.add(own, e.start, e.end, Kind::Lend(v));
+            }
+            held.push(v);
         }
         inner.body.captures = held.len();
         self.body.lambdas.push(inner.body);
@@ -296,6 +303,10 @@ impl Builder {
                 e.end,
                 Kind::Local(self.held(self.checked.local_of[e.id])),
             );
+        }
+        if self.checked.callee_of[e.id] == OPAQUE {
+            let x = self.expr(args[0].value);
+            return self.add(ty, e.start, e.end, Kind::Opaque(x));
         }
         if self.checked.callee_of[e.id] == VALUE {
             let of = self.expr(f);
@@ -357,6 +368,8 @@ impl Builder {
                 Kind::Vec(
                     if args.len() == 0 {
                         VecFn::New
+                    } else if spelled(f).ends_with("::from") {
+                        VecFn::From
                     } else {
                         VecFn::WithCapacity
                     },
@@ -757,13 +770,23 @@ impl Builder {
         return false;
     }
 
+    /// A name that borrows what is no place has a value of its own.
+    fn no_place(int l, int x) {
+        if l >= 0 && self.body.locals[l].kind == LocalKind::Borrow && !is_place(self.body.exprs, x) {
+            self.body.locals[l].kind = LocalKind::Let;
+        }
+    }
+
     fn stmt(Stmt s) -> int {
         return match s.kind {
             StmtKind::Let(l) => {
                 let init = match l.init {
-                    Option::Some(e) => Option::Some(self.expr(e)),
+                    Option::Some(e) => Option::Some(self.expr(borrowed(e) ?? e)),
                     Option::None => Option::None,
                 };
+                if let Option::Some(x) = init {
+                    self.no_place(self.checked.local_of[l.pattern.id], x);
+                }
                 let kind = if let PatternKind::Tuple(_) = l.pattern.kind {
                     Kind::Apart(self.parts(l.pattern), init.unwrap_or(0))
                 } else {
@@ -828,6 +851,7 @@ impl Builder {
                 let pat = if let PatternKind::Tuple(_) = f.pattern.kind {
                     self.parts(f.pattern)
                 } else {
+                    self.no_place(self.checked.local_of[f.pattern.id], range);
                     Pat::Bind(self.checked.local_of[f.pattern.id])
                 };
                 let body = self.block(f.body, false);

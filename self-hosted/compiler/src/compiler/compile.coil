@@ -41,7 +41,7 @@ use compiler::lower::word_kinds;
 use compiler::writes::Effect;
 use compiler::writes::effects;
 use compiler::writes::into_tuples;
-use compiler::views::has_views;
+use compiler::views::has_borrows;
 use compiler::views::view_mistakes;
 use compiler::writes::unwritable;
 use compiler::program::Compiled;
@@ -182,7 +182,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
             let mistakes = into_tuples(body, bodies, known);
             // A generic function that knows of no view has none of its own.
             let knows = match trees[made.from[i]] {
-                Option::Some(tree) => has_views(tree),
+                Option::Some(tree) => has_borrows(tree),
                 Option::None => false,
             };
             if knows {

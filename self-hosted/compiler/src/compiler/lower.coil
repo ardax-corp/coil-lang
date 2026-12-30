@@ -13,7 +13,9 @@ use compiler::format::pieces;
 use compiler::hir::Kind;
 use compiler::hir::literal;
 use compiler::hir::Pat;
+use compiler::hir::is_lent;
 use compiler::hir::is_total;
+use compiler::hir::lent_by;
 use compiler::hir::Un;
 use compiler::hir::VecFn;
 use compiler::hir::vec_writes;
@@ -34,7 +36,7 @@ use compiler::types::has_changing;
 use compiler::types::is_vec;
 use compiler::types::is_object;
 use compiler::types::is_number;
-use compiler::views::borrowed_places;
+use compiler::views::lending;
 use compiler::writes::Effect;
 use compiler::check::INIT;
 use compiler::writes::by_value;
@@ -65,6 +67,7 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
         // The static has one word for it.
         body.by_value = true;
     }
+    let lent = lending(body, known.effects);
     let l = new Lower(
         body,
         own,
@@ -79,7 +82,10 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
         HashMap::new(),
         HashMap::new(),
         HashMap::new(),
-        borrowed_places(body, known.effects),
+        lent.quiet,
+        lent.named,
+        lent.pins,
+        HashMap::new(),
         -1,
     );
     let i = 0;
@@ -107,6 +113,11 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
         }
         l.form(ty, words, 0, false);
         i += 1;
+    }
+    for c in body.params..body.params + body.captures {
+        if lent.pins.contains(-1 - c) {
+            l.ssa.emit(Ty::Bool, Op::CowPin { src: l.ssa.read(c, Ty::HeapRef) });
+        }
     }
     if repeats(body, own) {
         l.top = l.ssa.block();
@@ -156,7 +167,7 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
     l.ssa.func.tail_targets = l.tails;
     let blocks = settled(l.ssa);
     return numbered(
-        count(l.ssa, blocks, l.tags, l.read, l.classes, l.lasting, l.held, l.risky, ret),
+        count(l.ssa, blocks, l.tags, l.read, l.classes, l.lasting, l.held, l.risky, l.borrowed, ret),
     );
 }
 
@@ -514,6 +525,12 @@ class Lower {
     /// The nodes of places that a view in use borrows, or holders of those: they
     /// have no other owner that a write could be seen by.
     pub lent: HashMap<int, bool>,
+    /// The values that get a second name while a name borrows them, and the nodes
+    /// that borrow such.
+    pub named: HashMap<int, bool>,
+    pub pins: HashMap<int, bool>,
+    /// The words a borrowing name has: one owner more, but no mark.
+    pub borrowed: HashMap<int, bool>,
     /// Where the function starts over instead of returning what a call of itself
     /// gives, or -1.
     pub top: int,
@@ -874,6 +891,22 @@ impl Lower {
 
     /// `value`, but what it is loaded from an object as may still be one.
     fn loose(int at, bool returned) -> Val {
+        let v = self.plain(at, returned);
+        if self.named.contains(at) {
+            if let Val::Word(x) = v {
+                // The runtime makes a copy, as the object is pinned.
+                let src = self.retyped(x, Ty::HeapRef);
+                let own = self
+                    .ssa
+                    .emit(Ty::HeapRef, Op::Cow { src: src, unique: false, field: Option::None });
+                self.mixed(self.body.exprs[at].ty, own, own);
+                return Val::Word(own);
+            }
+        }
+        return v;
+    }
+
+    fn plain(int at, bool returned) -> Val {
         let node = self.body.exprs[at];
         return match node.kind {
             Kind::Int(k) => Val::Word(self.ssa.int(k)),
@@ -948,6 +981,8 @@ impl Lower {
             Kind::Call(f, _, args) => self.call(at, f, args, returned),
             Kind::CallValue(f, args) => self.call_value(at, f, args, returned),
             Kind::Lambda(f, _, held) => self.function_value(at, f, held),
+            Kind::Lend(x) => self.value(x, false),
+            Kind::Opaque(x) => self.opaque(at, x),
             Kind::Named(_, _) => panic "a named argument after `mono`",
             Kind::Spread(_) => panic "a `...` argument after `mono`",
             Kind::Fn(f, _) => self.function_value(at, f, Vec::new()),
@@ -964,7 +999,7 @@ impl Lower {
                     Option::None => Val::Unit,
                 }
             },
-            Kind::Let(l, init) => self.let_(l, init),
+            Kind::Let(l, init) => self.let_(at, l, init),
             Kind::Apart(p, x) => {
                 let v = self.loose(x, false);
                 if v == Val::Never {
@@ -976,7 +1011,7 @@ impl Lower {
             Kind::Assign(place, v, gives) => self.assign(place, v, gives),
             Kind::If(cond, then, other) => self.if_(cond, then, other, returned, node.ty),
             Kind::Loop(x) => self.loop_(x),
-            Kind::ForIn(l, range, x) => self.for_(l, range, x),
+            Kind::ForIn(l, range, x) => self.for_(at, l, range, x),
             Kind::Break => {
                 let top = self.loops.len() - 1;
                 if self.loops[top].exit < 0 {
@@ -1207,7 +1242,7 @@ impl Lower {
                 let v = self.ssa.read(l, Ty::HeapRef);
                 let ty = self.body.locals[l].ty;
                 self.mixed(ty, v, v);
-                if !self.in_place(l) && !self.lent.contains(at) {
+                if !self.in_place(l) && !self.lent.contains(at) && !is_lent(self.body, l) {
                     v = self.copy(v, ty);
                     self.ssa.write(l, v);
                 }
@@ -1422,14 +1457,8 @@ impl Lower {
         if !local {
             self.held.insert(v, true);
         }
-        self.ssa.emit(Ty::Bool, Op::RcInc { src: v, guard: Option::None });
         // The view's own name for it, whose count this is.
-        let bits = self.ssa.emit(Ty::I64, Op::Cast { kind: CastKind::Word, to: Ty::I64, src: v });
-        let word = self
-            .ssa
-            .emit(Ty::HeapRef, Op::Cast { kind: CastKind::Word, to: Ty::HeapRef, src: bits });
-        self.held.insert(word, true);
-        self.put_word(out, i, word, false);
+        self.put_word(out, i, self.unmarked(v), false);
     }
 
     // ------------------------------------------------------------------- Vecs
@@ -1580,7 +1609,16 @@ impl Lower {
                         shape: shape(ty, self.body.enums),
                     }
                 } else {
-                    Op::ArrayPush { array: array, value: words[0], owned: Option::Some(words[0]) }
+                    Op::ArrayPush {
+                        array: array,
+                        value: words[0],
+                        // A number that an enum held is no object of the enum.
+                        owned: if is_heap_word(self.word(ty)) || self.word(ty) == Ty::MaybeObj {
+                            Option::Some(words[0])
+                        } else {
+                            Option::None
+                        },
+                    }
                 },
             );
     }
@@ -1637,6 +1675,32 @@ impl Lower {
         return Val::Word(self.new_vec(ty, words));
     }
 
+    /// The words of `x` as the runtime hands them back.
+    fn opaque(int at, int x) -> Val {
+        let v = self.loose(x, false);
+        let ty = self.body.exprs[at].ty;
+        if v == Val::Never || ty == Type::Unit {
+            return v;
+        }
+        let w = flat(v)[0];
+        if self.ssa.ty(w) == Ty::HeapRef && heap_cases(ty, self.body.enums) == 0 && !is_tuple(ty) {
+            // It is a second name of the object, which nothing else tells.
+            let own = if can_change(ty, self.body.classes) {
+                self.ssa.emit(Ty::HeapRef, Op::Cow { src: w, unique: false, field: Option::None })
+            } else {
+                w
+            };
+            return self.form(ty, [self.host("black_box", Ty::HeapRef, [own])], 0, false);
+        }
+        return match ty {
+            Type::Int => Val::Word(self.host("black_box", Ty::I64, [w])),
+            Type::Float => Val::Word(self.host("black_box", Ty::F64, [w])),
+            Type::Bool => Val::Word(self.host("black_box", Ty::Bool, [w])),
+            // The parts of the others stay as they are.
+            default => v,
+        };
+    }
+
     /// A function of `Vec`. The arguments are ready before the `Vec` is made one
     /// that can be written to.
     fn vec(int at, VecFn f, Vec<int> args, Type ty) -> Val {
@@ -1652,6 +1716,10 @@ impl Lower {
                 },
                 Option::None => Val::Never,
             };
+        }
+        if f == VecFn::From {
+            // An array and a `Vec` are the same object.
+            return self.loose(args[0], false);
         }
         if f == VecFn::Capacity {
             return match self.look(args[0]) {
@@ -1781,10 +1849,70 @@ impl Lower {
         return self.join(ends, ty);
     }
 
-    fn let_(int l, Option<int> init) -> Val {
+    /// The object at the place `x`, for the name that node `at` makes.
+    fn borrow(int at, int x) -> Val {
+        let path: Vec<int> = [];
+        if !self.indices(x, path) {
+            return Val::Never;
+        }
+        let again = path;
+        let v = self.place(x, path);
+        if self.pins.contains(at) {
+            self.pin(x, again);
+        }
+        let own = match self.body.exprs[x].kind {
+            Kind::Local(_) => true,
+            default => false,
+        };
+        if !own {
+            self.borrowed.insert(v, true);
+        }
+        return Val::Word(v);
+    }
+
+    /// Pins the object at the place `at` and those it is in.
+    fn pin(int at, Vec<int> path) -> int {
+        if is_shared(self.body.exprs[at].ty, self.body.classes) {
+            let v = path[path.len() - 1];
+            path.pop();
+            return v;
+        }
+        let v = match self.body.exprs[at].kind {
+            Kind::Local(l) => self.ssa.read(l, Ty::HeapRef),
+            Kind::Static(_, i) => self
+                .ssa
+                .emit(
+                    Ty::HeapRef,
+                    Op::Cast {
+                        kind: CastKind::Word,
+                        to: Ty::HeapRef,
+                        src: self.raw(self.known.placed[i], 1)[0],
+                    },
+                ),
+            Kind::Field(x, i) => {
+                let of = self.pin(x, path);
+                self.ssa.emit(Ty::HeapRef, Op::ProductLoad { object: of, slot: i })
+            },
+            Kind::Index(x, _) => {
+                let i = path[path.len() - 1];
+                path.pop();
+                let of = self.pin(x, path);
+                self.ssa.emit(Ty::HeapRef, Op::Index { array: of, index: i, unchecked: true })
+            },
+            default => panic "a borrow of what is no place",
+        };
+        self.ssa.emit(Ty::Bool, Op::CowPin { src: v });
+        return v;
+    }
+
+    fn let_(int at, int l, Option<int> init) -> Val {
         let ty = self.body.locals[l].ty;
         if let Option::Some(x) = init {
-            let v = self.value(x, false);
+            let v = if is_lent(self.body, l) {
+                self.borrow(at, x)
+            } else {
+                self.value(x, false)
+            };
             self.store(l, v);
             return if v == Val::Never {
                 Val::Never
@@ -2124,6 +2252,18 @@ impl Lower {
         };
         self.located(at, from);
         return Val::Word(out);
+    }
+
+    /// The object `v` with an owner more and no mark: a write through either name
+    /// is to the one object. The word that is given is that owner's.
+    fn unmarked(int v) -> int {
+        self.ssa.emit(Ty::Bool, Op::RcInc { src: v, guard: Option::None });
+        let bits = self.ssa.emit(Ty::I64, Op::Cast { kind: CastKind::Word, to: Ty::I64, src: v });
+        let word = self
+            .ssa
+            .emit(Ty::HeapRef, Op::Cast { kind: CastKind::Word, to: Ty::HeapRef, src: bits });
+        self.held.insert(word, true);
+        return word;
     }
 
     /// The value of a constant.
@@ -2705,7 +2845,17 @@ impl Lower {
     /// Function `f` as a value that holds these.
     fn function_value(int at, int f, Vec<int> held) -> Val {
         let words: Vec<int> = [];
+        let lent: Vec<int> = [];
         for x in held {
+            if let Kind::Lend(place) = self.body.exprs[x].kind {
+                if can_change(self.body.exprs[x].ty, self.body.classes) {
+                    let v = self.borrow(at, place);
+                    let own = self.unmarked(flat(v)[0]);
+                    lent.push(own);
+                    words.push(own);
+                    continue;
+                }
+            }
             let v = self.value(x, false);
             if v == Val::Never {
                 return v;
@@ -2728,6 +2878,7 @@ impl Lower {
                 },
             );
         self.located(at, from);
+        self.let_go(lent);
         return Val::Word(out);
     }
 
@@ -3276,7 +3427,8 @@ impl Lower {
     /// each turn, so that the body may assign `l`. Over a `Vec` it counts the
     /// elements, and `l` is the one it is at. A write to the `Vec` in the body is
     /// to a copy: the loop still has the one it started with.
-    fn for_(Pat p, int range, int turn) -> Val {
+    fn for_(int at, Pat p, int range, int turn) -> Val {
+        let lent = lent_by(self.body, at).is_some();
         let start = -1;
         let end = -1;
         let inclusive = false;
@@ -3292,7 +3444,13 @@ impl Lower {
             },
             default => {
                 of = element(self.body.exprs[range].ty);
-                array = self.over(range, turn).unwrap_or(-1);
+                array = if !lent {
+                    self.over(range, turn).unwrap_or(-1)
+                } else if let Val::Word(v) = self.borrow(at, range) {
+                    v
+                } else {
+                    -1
+                };
                 if array >= 0 {
                     end = self.ssa.emit(Ty::I64, Op::ArrayLen { array: array });
                     start = self.ssa.int(0);
@@ -3325,7 +3483,18 @@ impl Lower {
         self.ssa.branch(more, into, exit);
         self.ssa.seal(into);
         self.switch(into);
-        if array >= 0 {
+        if lent {
+            self.ssa.emit(Ty::HeapRef, Op::CowIndex { array: array, index: i });
+            let v = self
+                .ssa
+                .emit(Ty::HeapRef, Op::Index { array: array, index: i, unchecked: true });
+            self.mixed(of, v, v);
+            self.borrowed.insert(v, true);
+            if self.pins.contains(at) {
+                self.ssa.emit(Ty::Bool, Op::CowPin { src: v });
+            }
+            self.take_apart(p, Val::Word(v), of);
+        } else if array >= 0 {
             self.take_apart(p, self.load(array, i, of, true), of);
         } else {
             self.take_apart(p, Val::Word(i), of);
@@ -3364,6 +3533,9 @@ impl Lower {
 
     /// The `Vec` a loop goes over.
     fn over(int x, int turn) -> Option<int> {
+        if self.named.contains(x) {
+            return self.operand(x);
+        }
         if let Kind::Local(l) = self.body.exprs[x].kind {
             if self.in_place(l) && writes_to(self.body, self.known.effects, x, turn, l) {
                 return self.operand(x);

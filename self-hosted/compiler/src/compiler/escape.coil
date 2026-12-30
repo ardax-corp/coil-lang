@@ -364,6 +364,12 @@ impl Follower {
                 if g == VecFn::Pop || g == VecFn::Remove {
                     out = self.of(f, b, args[0]);
                 }
+                if g == VecFn::From {
+                    out = self.of(f, b, args[0]);
+                }
+            },
+            Kind::Opaque(x) => {
+                out = self.of(f, b, x);
             },
             Kind::CallValue(_, args) => {
                 out = OUTSIDE | self.any(f, b, args);

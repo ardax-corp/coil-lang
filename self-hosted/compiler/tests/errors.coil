@@ -783,3 +783,28 @@ test("passing on errors") {
         errors("fn f() -> int { return 3?; }") == "E0114 `?` requires Option or Result, found `int`",
     );
 }
+
+test("function values that borrow and live too long") {
+    let c = "class C { pub x: int, } ";
+    let f = "fn () use (mut a) { a.x += 1; }";
+    let says = "E0149 this closure borrows `a` (`use (mut a)`) and ";
+    let long = ": the borrow would outlive `a`";
+    assert!(
+        errors(c + "fn f() -> fn() -> () { let a = new C(1); return " + f + "; }") ==
+        says + "is returned" + long,
+    );
+    assert!(
+        errors(
+            c + "class S { pub f: fn() -> (), } fn f() { let a = new C(1); let s = new S(" + f +
+            "); s.f(); }",
+        ) == says + "is stored" + long,
+    );
+    assert!(
+        errors(c + "fn f() { let a = new C(1); let g = " + f + "; a = new C(2); g(); }") == "E0149 `a` is replaced while the closure `g` borrows `a`: writes through the closure `g` would go to the old object",
+    );
+    assert!(
+        errors("fn f() { let a: Vec<int> = [1]; let b = Vec::from(a); }") ==
+        "E0102 Type mismatch: expected `[a]`, found `Vec<int>`",
+    );
+    assert!(errors("fn f() { black_box(1, 2); }") == "E0204 black_box expects 1 argument, got 2");
+}

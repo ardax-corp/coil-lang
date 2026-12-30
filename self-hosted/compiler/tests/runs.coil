@@ -735,6 +735,9 @@ fn host(string name, Vec<int> args, Heap heap) -> int {
         heap.store(args[1], 0, 114);
         return heap.object([0, 0, 0]);
     }
+    if name == "black_box" {
+        return args[0];
+    }
     if name == "hash_combine" {
         return (args[0] * 31 + args[1]) % 1000003;
     }
@@ -2467,4 +2470,57 @@ fn f(int n) -> string {
     assert!(text(source, "f", [2]) == "3 20 up 3");
     assert!(text(source, "f", [5]) == "b5 E up 6");
     assert!(text(source, "f", [0]) == "1 0 down 1");
+}
+
+test("names, loops and function values that borrow") {
+    let source = "
+class C { pub x: int, pub v: Vec<int> }
+class H { pub c: C, pub all: Vec<C> }
+fn names(int n) -> int {
+    let h = new H(new C(n, [n, 2]), [new C(1, []), new C(2, [])]);
+    let was = h;
+    let c = mut h.c;
+    c.x += 10;
+    c.v.push(5);
+    let kept = c.v;
+    let v = mut h.c.v;
+    v[0] = 40;
+    for mut e in h.all { e.x *= 2; e.v.push(e.x); }
+    return h.c.x + h.c.v[0] + h.all[1].v[0] + kept[0] * 1000 + was.c.x * 10000 + was.all[1].x * 100000;
+}
+fn values(int n) -> int {
+    let c = new C(n, [1]);
+    let add = fn (int by) use (mut c) { c.x += by; c.v.push(by); };
+    let before = c;
+    add(5);
+    add(6);
+    return c.x * 100 + c.v.len() * 10 + before.v.len();
+}
+fn nested() -> int {
+    let log: Vec<int> = Vec::new();
+    let f = fn (int a) use (mut log) { log.push(a); return fn (int b) use (mut log) { log.push(b); return log.len(); }; };
+    let g = f(1);
+    let _ = g(2);
+    return g(3) * 10 + log.len();
+}
+fn f(int n) -> string { return names(n).show() + \" \" + values(n).show() + \" \" + nested().show(); }";
+    assert!(text(source, "f", [3]) == "233057 1431 33");
+}
+
+test("Vec::from and black_box") {
+    let source = "
+class C { pub x: int }
+fn hidden(string s) -> string { return black_box(s + \"!\"); }
+fn f(int n) -> string {
+    let a = [new C(n), new C(2)];
+    let v = Vec::from(a);
+    v[0].x = 50;
+    v.push(new C(9));
+    let b = black_box(v);
+    b[1].x = 70;
+    let o = black_box(Option::Some(n));
+    let all: Vec<int> = [a[0].x, v[0].x, v[1].x, v.len(), b[1].x, o.unwrap_or(-1), black_box(n) + 1];
+    return hidden(all.show());
+}";
+    assert!(text(source, "f", [3]) == "[3, 50, 2, 3, 70, 3, 4]!");
 }

@@ -3,7 +3,9 @@
 // of `compiler/src/hir/mod.rs`.
 use collections::map::HashMap;
 use compiler::check::Local;
+use compiler::check::LocalKind;
 use compiler::constant::Known;
+use compiler::types::can_change;
 use compiler::types::is_float;
 use compiler::types::ClassDef;
 use compiler::types::EnumDef;
@@ -130,6 +132,10 @@ enum Kind {
     /// A lambda of the body by its place in `lambdas`, after `mono` a function of
     /// the program, how it is called, and what it holds.
     Lambda(int, string, Vec<int>),
+    /// The object at a place as a function value holds it that borrows the place.
+    Lend(int),
+    /// A value that no optimization sees through.
+    Opaque(int),
     /// A function of the program as a value, and how the program names it.
     Fn(int, string),
     /// A call of a value.
@@ -247,6 +253,12 @@ fn below(Kind k) -> Vec<int> {
         Kind::Spread(a) => {
             out = [a];
         },
+        Kind::Lend(a) => {
+            out = [a];
+        },
+        Kind::Opaque(a) => {
+            out = [a];
+        },
         Kind::CallValue(f, args) => {
             out.push(f);
             for a in args {
@@ -298,6 +310,7 @@ enum Gives {
 enum VecFn {
     New,
     WithCapacity,
+    From,
     Push,
     Pop,
     Insert,
@@ -329,6 +342,7 @@ fn vec_text(VecFn f) -> string {
     return match f {
         VecFn::New => "Vec::new",
         VecFn::WithCapacity => "Vec::with_capacity",
+        VecFn::From => "Vec::from",
         VecFn::Push => ".push",
         VecFn::Pop => ".pop",
         VecFn::Insert => ".insert",
@@ -344,6 +358,7 @@ fn vec_writes(VecFn f) -> bool {
     return match f {
         VecFn::New => false,
         VecFn::WithCapacity => false,
+        VecFn::From => false,
         VecFn::Capacity => false,
         default => true,
     };
@@ -468,4 +483,57 @@ fn is_float_op(Bin op) -> bool {
         Bin::FloatPow => true,
         default => false,
     };
+}
+
+/// Whether `at` names a local, a static or a part of one.
+fn is_place(Vec<Node> exprs, int at) -> bool {
+    return match exprs[at].kind {
+        Kind::Local(_) => true,
+        Kind::Static(_, _) => true,
+        Kind::Field(x, _) => is_place(exprs, x),
+        Kind::Index(x, _) => is_place(exprs, x),
+        default => false,
+    };
+}
+
+/// Whether local `l` is another name for an object that has one.
+fn is_lent(Body body, int l) -> bool {
+    return body.locals[l].kind == LocalKind::Borrow && can_change(body.locals[l].ty, body.classes);
+}
+
+/// The places that the function value made at `at` borrows.
+fn lent_to(Body body, int at) -> Vec<int> {
+    let out: Vec<int> = [];
+    if let Kind::Lambda(_, _, held) = body.exprs[at].kind {
+        for x in held {
+            if let Kind::Lend(place) = body.exprs[x].kind {
+                if can_change(body.exprs[x].ty, body.classes) {
+                    out.push(place);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// What node `at` lends to a name: the place, and the name.
+fn lent_by(Body body, int at) -> Option<(int, int)> {
+    match body.exprs[at].kind {
+        Kind::Let(l, init) => {
+            if let Option::Some(x) = init {
+                if is_lent(body, l) {
+                    return Option::Some((x, l));
+                }
+            }
+        },
+        Kind::ForIn(p, x, _) => {
+            if let Pat::Bind(l) = p {
+                if is_lent(body, l) {
+                    return Option::Some((x, l));
+                }
+            }
+        },
+        default => {},
+    }
+    return Option::None;
 }
