@@ -1250,6 +1250,45 @@ test("a generator that is left lets go of what it holds") {
     assert!(first == 7 && run.left() == 0);
 }
 
+test("an argument that moves to another home has one count") {
+    let g = func(
+        "moves",
+        [Ty::HeapRef],
+        "
+        bb0
+        v1 i64 = word v0
+        v2 bool = home 0 v1
+        v3 i64 = load v0 0
+        v4 bool = yield v3
+        v5 bool = home 1 v1
+        v6 i64 = const 0
+        v7 bool = home 0 v6
+        v8 bool = yield v6
+        v9 bool = home 1 v6
+        v10 bool = dec v0
+        return v6",
+    );
+    g.homes = [Ty::I64, Ty::I64];
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 heapref = tuple v0
+        v2 bool = inc v1
+        v3 heapref = coro 0 v1
+        v4 bool = inc v3
+        v5 bool = dec v1
+        v6 i64 = resume v3
+        v7 i64 = resume v3
+        v8 i64 = resume v3
+        v9 bool = dec v3
+        return v6",
+    );
+    let (first, run) = streamed([g, f], 7);
+    assert!(first == 7 && run.left() == 0);
+}
+
 test("an object only a clean-up reads is made") {
     let pad = func(
         "f",

@@ -598,7 +598,8 @@ fn held_by(Func g) -> Option<Holds> {
                         } else {
                             v
                         };
-                        if last && b.id == g.entry && holds(g.params, v) {
+                        // Its first home: it may move to another one.
+                        if last && b.id == g.entry && holds(g.params, v) && !has(out.start, v) {
                             out.start.push(new Held(v, home));
                         }
                     },
@@ -651,15 +652,20 @@ fn held_by(Func g) -> Option<Holds> {
     }
     // An argument whose count its body gives away without a home.
     for p in g.params {
-        let seen = false;
-        for x in out.start {
-            seen = seen || x.value == p;
-        }
-        if !seen && (is_heap_word(g.ty(p)) || g.ty(p) == Ty::MaybeObj || holds(owned, p)) {
+        if !has(out.start, p) && (is_heap_word(g.ty(p)) || g.ty(p) == Ty::MaybeObj || holds(owned, p)) {
             out.start.push(new Held(p, -1));
         }
     }
     return Option::Some(out);
+}
+
+fn has(Vec<Held> list, int value) -> bool {
+    for x in list {
+        if x.value == value {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// A resume whose way on is still open: `block` ends where the generator goes
