@@ -17,7 +17,7 @@ use text::Searchable;
 
 /// The program `source`, which needs nothing of the runtime.
 fn linked(string source) -> Result<Linked, string> {
-    return link([new Piece(compile(source), "", ["a.coil"], false)]);
+    return link([new Piece(compile(source), "", ["a.coil"], false)], false);
 }
 
 fn names(Linked l) -> string {
@@ -77,6 +77,17 @@ test("a file of tests gets a main that runs them") {
     assert!(l.main.is_some());
     assert!(names(l).contains("main"));
     assert!(l.strings[l.strings.len() - 1] == "> Test \"two\" failed\n");
+}
+
+test("each test gets a function that runs it alone") {
+    let source = "test(\"one\") { } fn f() { } test(\"two\") { f(); }";
+    let l = link([new Piece(compile(source), "", ["a.coil"], false)], true)?;
+    optimize_program(l.section, l.roots());
+    let all = names(l);
+    assert!(all.contains("__coil_case_0 __coil_case_1 "), all);
+    assert!(l.cases.len() == 2 && l.main.is_some());
+    let whole = linked(source)?;
+    assert!(whole.cases.len() == 0);
 }
 
 test("a function that is reached and has no code is named") {

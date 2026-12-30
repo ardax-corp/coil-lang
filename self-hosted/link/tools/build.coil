@@ -1,12 +1,13 @@
 // Compiles programs with nothing but what is here:
 //
-//     build [--root DIR]... [--opt] --prelude DIR FILE.coil OUT.ccoil
-//     build [--root DIR]... [--opt] --prelude DIR LIST OUT_DIR
+//     build [--root DIR]... [--opt] [--cases] --prelude DIR FILE.coil OUT.ccoil
+//     build [--root DIR]... [--opt] [--cases] --prelude DIR LIST OUT_DIR
 //
 // The second takes many: for the n-th file of LIST, it writes OUT_DIR/<n>.ccoil, or
 // OUT_DIR/<n>.no with why there is none. LIST.last names the file at hand.
 // `--prelude` has the text of the modules of the runtime (`compiler/src/prelude`),
-// and `--opt` makes the program faster.
+// and `--opt` makes the program faster. With `--cases`, `coil run --test-case N` runs
+// test N of a file alone, as `coil test` does.
 // What code that runs while compiling may do is in the file's `// @flags` line.
 use compiler::compile::compile_for;
 use compiler::program::Program;
@@ -31,13 +32,14 @@ fn main() {
 
 fn run(Vec<string> argv) -> Result<unit, string> {
     if argv.len() < 4 {
-        raise "usage: build [--root DIR]... [--opt] --prelude DIR FILE.coil OUT.ccoil";
+        raise "usage: build [--root DIR]... [--opt] [--cases] --prelude DIR FILE.coil OUT.ccoil";
     }
     let list = argv[argv.len() - 2];
     let out = argv[argv.len() - 1];
     let roots: Vec<string> = [];
     let prelude = "";
     let faster = false;
+    let cases = false;
     let i = 0;
     while i + 2 < argv.len() {
         if argv[i] == "--root" {
@@ -49,11 +51,14 @@ fn run(Vec<string> argv) -> Result<unit, string> {
         if argv[i] == "--opt" {
             faster = true;
         }
+        if argv[i] == "--cases" {
+            cases = true;
+        }
         i += 1;
     }
     let pieces = runtime(fn (string path) use (prelude) => read_text(prelude + "/" + path).ok())?;
     if list.ends_with(".coil") {
-        return save(out, built(pieces, list, roots, faster)?);
+        return save(out, built(pieces, list, roots, faster, cases)?);
     }
     let n = -1;
     let all = load(list)?;
@@ -63,7 +68,7 @@ fn run(Vec<string> argv) -> Result<unit, string> {
             continue;
         }
         save(list + ".last", to_bytes(file))?;
-        match built(pieces, file, roots, faster) {
+        match built(pieces, file, roots, faster, cases) {
             Result::Ok(bytes) => save(format("%s/%i.ccoil", out, n), bytes)?,
             Result::Err(why) => save(format("%s/%i.no", out, n), to_bytes(why))?,
         }
@@ -90,6 +95,7 @@ fn built(
     string file,
     Vec<string> roots,
     bool faster,
+    bool cases,
 ) -> Result<Vec<byte>, string> {
     let source = load(file)?;
     let parts = file.split("/");
@@ -111,7 +117,7 @@ fn built(
         return Result::Err(program.errors(file));
     }
     pieces.push(new Piece(program, "", files(program, file, roots, folder), false));
-    let l = link(pieces)?;
+    let l = link(pieces, cases)?;
     if faster {
         optimize_program(l.section, l.roots());
     }
