@@ -185,6 +185,10 @@ fn set_cwd(string path) -> Result<(), EnvError> {}
 fn exit(int code) -> () {}
 ";
 
+const FFI: string = "enum ErrorKind { LibraryNotFound, SymbolNotFound, ArityMismatch, Libffi, InvalidSignature, InvalidHandle, Unsupported, Other }
+enum Error { Error { kind: ErrorKind, message: string } }
+";
+
 const GC: string = "class Root<T> {}
 class Weak<T> {}
 fn root<T>(T value) -> Root<T> {}
@@ -344,6 +348,16 @@ fn region_enter() -> unit {}
 fn region_exit() -> unit {}
 fn hash_combine(int acc, int h) -> int {}
 fn float_bits(float x) -> int {}
+impl Into<float> for int { pub fn into(int x) -> float { return x as float; } }
+impl Into<float32> for int { pub fn into(int x) -> float32 { return x as float32; } }
+impl Into<byte> for int { pub fn into(int x) -> byte { return x as byte; } }
+impl Into<bool> for int { pub fn into(int x) -> bool { return x as bool; } }
+impl Into<int> for float { pub fn into(float x) -> int { return x as int; } }
+impl Into<float32> for float { pub fn into(float x) -> float32 { return x as float32; } }
+impl Into<int> for float32 { pub fn into(float32 x) -> int { return x as int; } }
+impl Into<float> for float32 { pub fn into(float32 x) -> float { return x as float; } }
+impl Into<int> for bool { pub fn into(bool x) -> int { return x as int; } }
+impl Into<int> for byte { pub fn into(byte x) -> int { return x as int; } }
 impl Hash for int { pub fn hash(int x) -> int { return x; } }
 impl Hash for byte { pub fn hash(byte x) -> int { return x as int; } }
 impl Hash for bool { pub fn hash(bool x) -> int { return if x { 1 } else { 0 }; } }
@@ -594,6 +608,7 @@ static let MODULES: Vec<Own> = [
     new Own("entropy", "entropy_", ENTROPY),
     new Own("env", "env_", ENV),
     new Own("gc", "gc_", GC),
+    new Own("ffi", "", FFI),
     new Own("symbol", "symbol_", SYMBOL),
     new Own("macro", "", MACRO),
     new Own("task", "", TASK),

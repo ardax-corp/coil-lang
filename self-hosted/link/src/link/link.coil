@@ -812,7 +812,7 @@ fn refused(Program program, int at) -> string {
         k += 1;
         let why = f.code.err().unwrap_or(CALLS_REFUSED);
         // A call of the runtime is code where it is.
-        if !why.starts_with(CALLS_REFUSED) && why != OF_RUNTIME {
+        if !why.starts_with(CALLS_REFUSED) && why != OF_RUNTIME && why != OF_IMPLS {
             return "`" + f.name + "`: " + why;
         }
         if let Option::Some(tree) = f.tree {

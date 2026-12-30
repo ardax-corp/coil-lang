@@ -614,6 +614,32 @@ fn has_param(Ty t, int i) -> bool {
     return false;
 }
 
+/// The types in `t` that are not known.
+fn open_in(Ty t) -> Vec<Ty> {
+    if let Ty::Var(_) = t {
+        return [t];
+    }
+    let out: Vec<Ty> = [];
+    for x in parts(t) {
+        for v in open_in(x) {
+            out.push(v);
+        }
+    }
+    return out;
+}
+
+/// Whether one of the types of `other` that are not known is in `t`.
+fn within(Ty t, Ty other) -> bool {
+    for v in open_in(other) {
+        for x in open_in(t) {
+            if same(v, x) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /// Whether a type parameter is in it.
 fn is_generic(Ty t) -> bool {
     if let Ty::Param(_, _) = t {
@@ -988,6 +1014,14 @@ fn is_two(Ty t, Vec<EnumDef> enums) -> bool {
 /// The most words a function gives back, and a tuple has in a field or an
 /// element.
 const MOST_WORDS: int = 16;
+
+/// The most a tuple has as a local.
+const MOST_WIDE: int = 256;
+
+/// Whether a function gives the tuple as one object.
+fn is_wide(Ty t, Vec<EnumDef> enums) -> bool {
+    return is_tuple(t) && words(t, enums) > MOST_WORDS;
+}
 
 /// Whether the leaves of a tuple stand side by side in a field or an element: two
 /// numbers, or more numbers and objects. Any other tuple is an object there.
@@ -1593,7 +1627,7 @@ fn has_form(Ty seen, Vec<EnumDef> enums) -> bool {
                     return false;
                 }
             }
-            words(t, enums) <= MOST_WORDS
+            items.len() <= MOST_WORDS && words(t, enums) <= MOST_WIDE
         },
         Ty::Enum(_, _, _) => true,
         default => {

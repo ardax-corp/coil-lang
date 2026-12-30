@@ -10,6 +10,7 @@ use compiler::builtin::native_writes;
 use compiler::check::LocalKind;
 use compiler::check::global;
 use compiler::hir::Body;
+use compiler::mono::REMADE;
 use compiler::hir::Kind;
 use compiler::hir::Node;
 use compiler::hir::Pat;
@@ -96,11 +97,7 @@ fn effects(Vec<Option<Body>> bodies, Vec<string> natives, HashMap<int, int> open
             for l in body.locals {
                 names
                     .push(
-                        if i < body.params + body.captures &&
-                           i < MOST &&
-                           (has_changing(l.ty, body.classes, body.enums) ||
-                            is_fn(l.ty) ||
-                            is_view(l.ty, body.classes)) {
+                        if i < body.params + body.captures && i < MOST && is_followed(l.ty, body) {
                             1 << i
                         } else {
                             0
@@ -608,6 +605,9 @@ fn by_value(Body body, int to, Vec<int> args) -> Effect {
     let keeps = 0;
     let i = 0;
     for a in args {
+        if i >= MOST {
+            break;
+        }
         if may_write(body, to, a, i) {
             writes = writes | 1 << i;
         }
@@ -670,6 +670,34 @@ fn are_apart(Body body, int a, int b) -> bool {
             return true;
         }
         i += 1;
+    }
+    return false;
+}
+
+/// Whether two places of one local may be one, or one of them in the other.
+fn is_same_way(Body body, int a, int b) -> bool {
+    return root(body, a) == root(body, b) && !are_apart(body, a, b);
+}
+
+fn is_pack(Body body, int at) -> bool {
+    return match body.exprs[at].kind {
+        Kind::Pack(_) => true,
+        default => false,
+    };
+}
+
+/// Whether argument `i` of a call may be in another one that the call writes to: a
+/// write to that may put another object where this one is.
+fn is_within(Body body, Vec<int> args, int writes, int i) -> bool {
+    let l = root(body, args[i]);
+    let own = fields_to(body, args[i]).len();
+    for j in 0..args.len() {
+        if j != i && has(writes, j) && root(body, args[j]) == l {
+            if l == IN_SHARED ||
+               fields_to(body, args[j]).len() < own && !are_apart(body, args[i], args[j]) {
+                return true;
+            }
+        }
     }
     return false;
 }
@@ -1204,10 +1232,30 @@ fn items_of(Ty t) -> Vec<Ty> {
     };
 }
 
+/// Whether a value of type `t` can be written to, or decides on writes.
+fn is_followed(Ty t, Body body) -> bool {
+    return has_changing(t, body.classes, body.enums) || is_fn(t) || is_view(t, body.classes);
+}
+
+/// Whether the argument `a` is another object made of what stands somewhere, for a
+/// function whose type parameter grows with each call (`mono`).
+fn is_remade(Body body, int a) -> bool {
+    if let Kind::Block(stmts, _) = body.exprs[a].kind {
+        if stmts.len() == 1 {
+            if let Kind::Let(l, Option::Some(x)) = body.exprs[stmts[0]].kind {
+                return body.locals[l].name == REMADE && root(body, x) != -1;
+            }
+        }
+    }
+    return false;
+}
+
 /// Why the body has writes the compiler does not do; none if it has none.
 fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
-    if body.params > MOST {
-        return Option::Some("too many parameters");
+    for i in MOST..body.params + body.captures {
+        if is_followed(body.locals[i].ty, body) {
+            return Option::Some("too many parameters");
+        }
     }
     let n = -1;
     for node in body.exprs {
@@ -1253,9 +1301,12 @@ fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
         }
         let called: Option<(Effect, Vec<int>)> = match node.kind {
             Kind::Call(f, _, args) => Option::Some((all[f], args)),
-            Kind::CallValue(to, args) => if args.len() > MOST {
-                return Option::Some("too many parameters");
-            } else {
+            Kind::CallValue(to, args) => {
+                for i in MOST..args.len() {
+                    if is_followed(body.exprs[args[i]].ty, body) {
+                        return Option::Some("too many parameters");
+                    }
+                }
                 Option::Some((by_value(body, to, args), args))
             },
             default => Option::None,
@@ -1267,9 +1318,8 @@ fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
                 let written: Vec<int> = [];
                 for a in args {
                     let l = root(body, a);
-                    let item = item_in(body, a);
-                    if has(effect.writes, i) && item >= 0 && is_spread(body, item) {
-                        return Option::Some("an item of `f(...t)` that the function changes");
+                    if has(effect.touches, i) && is_remade(body, a) {
+                        return Option::Some("a write to a value of a type that grows without end");
                     }
                     if has(effect.writes, i) && l != -1 {
                         for x in to {
@@ -1278,7 +1328,9 @@ fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
                             }
                         }
                         for x in written {
-                            if root(body, x) == l && !are_apart(body, x, a) {
+                            if root(body, x) == l &&
+                               (is_pack(body, x) || is_pack(body, a)) &&
+                               !are_apart(body, x, a) {
                                 return Option::Some("two arguments that are written of one object");
                             }
                         }

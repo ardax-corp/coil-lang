@@ -19,6 +19,8 @@ use compiler::types::is_bare;
 use compiler::types::is_beyond;
 use compiler::types::as_params;
 use compiler::types::is_generic;
+use compiler::types::open_in;
+use compiler::types::within;
 use compiler::types::is_open;
 use compiler::types::is_param;
 use compiler::types::with;
@@ -333,6 +335,8 @@ class Constant {
     /// Where the declaration is.
     pub start: int,
     pub end: int,
+    /// Whether the program writes into its object, which others may have.
+    pub changes: bool,
 }
 
 /// `type Name<params> = ty;`
@@ -375,11 +379,14 @@ class Names {
     pub others: HashMap<string, bool>,
     /// The trait of each trait method of the file.
     pub methods: HashMap<string, string>,
+    /// Other names for `Option` and `Result`.
+    pub built: HashMap<string, string>,
 }
 
 impl Names {
     pub static fn empty() -> Names {
         return new Names(
+            HashMap::new(),
             HashMap::new(),
             HashMap::new(),
             HashMap::new(),
@@ -861,6 +868,10 @@ fn check_once(Modules program, Vec<Copy> copies, bool last) -> Checked {
         Vec::new(),
         Vec::new(),
         0,
+        Vec::new(),
+        HashMap::new(),
+        Vec::new(),
+        Vec::new(),
         program.may,
         HashMap::new(),
         Vec::new(),
@@ -895,6 +906,7 @@ fn check_once(Modules program, Vec<Copy> copies, bool last) -> Checked {
     }
     for f in in_order(c.as_written()) {
         c.function(f);
+        c.close(f);
         c.tell_untyped();
         c.flows(f);
         locals[f] = c.locals;
@@ -911,9 +923,19 @@ fn check_once(Modules program, Vec<Copy> copies, bool last) -> Checked {
     }
     // It never returns, and no use of it says what it gives.
     for f in 0..c.functions.len() {
-        if refusals[f].is_none() && may_give(c.functions[f]) {
+        if refusals[f].is_none() && c.functions[f].decl.returns.is_none() {
             if let Ty::Var(_) = c.types.resolve(c.functions[f].returns) {
                 c.types.unify(c.functions[f].returns, Ty::Unit);
+            }
+        }
+    }
+    for (from, to, returns, given) in c.looped {
+        // The result of one that only calls itself this way is no type.
+        if !c.types.unify(returns, c.put(c.types.whole(c.functions[to].returns), given)) {
+            for f in [from, to] {
+                refusals[f] = Option::Some(
+                    refusals[f].unwrap_or("a generic function without a declared result"),
+                );
             }
         }
     }
@@ -945,13 +967,19 @@ fn check_once(Modules program, Vec<Copy> copies, bool last) -> Checked {
         }
         f += 1;
     }
-    for (from, to, returns) in c.looped {
-        if is_generic(c.types.whole(returns)) {
-            for f in [from, to] {
-                refusals[f] = Option::Some(
-                    refusals[f].unwrap_or("a generic function without a declared result"),
-                );
-            }
+    for (f, ty) in c.left {
+        if is_generic(c.types.whole(ty)) {
+            // That is a type parameter of whoever uses it.
+            refusals[f] = Option::Some(
+                refusals[f].unwrap_or("a result that a generic function tells the type of"),
+            );
+        }
+    }
+    for (f, ty, of) in c.left_bounds {
+        if c.lacking(ty, of, 0).is_some() {
+            refusals[f] = Option::Some(
+                refusals[f].unwrap_or("a result whose use tells a type without the trait it needs"),
+            );
         }
     }
     for (at, d) in c.crossings() {
@@ -2037,9 +2065,10 @@ class Checker {
     pub alias: HashMap<int, int>,
     /// The functions it calls that declare no result.
     pub open: Vec<int>,
-    /// The calls of generic functions whose result was not known yet: the caller,
-    /// the function and that result.
-    pub looped: Vec<(int, int, Ty)>,
+    /// The uses of generic functions whose result is not known yet, as they use
+    /// each other: the user, the function, that result and what its type
+    /// parameters stand for there.
+    pub looped: Vec<(int, int, Ty, Vec<Ty>)>,
     pub refusal: Option<string>,
     pub returns: Ty,
     /// Whether it passes on errors, or that there is nothing: with `raise` or `?`.
@@ -2220,6 +2249,15 @@ class Checker {
     /// this block start.
     pub own_aliases: Vec<BodyAlias>,
     pub alias_block: int,
+    /// The fields read with `?.` of values whose type is not known yet, and what
+    /// each gives.
+    pub late: Vec<(Expr, Ty, string, Ty)>,
+    /// The functions whose bodies are checked.
+    pub finished: HashMap<int, bool>,
+    /// What functions left open in their results, for the first use to tell: the
+    /// function and its result, and the traits that is to have.
+    pub left: Vec<(int, Ty)>,
+    pub left_bounds: Vec<(int, Ty, int)>,
     /// What the program may do when it runs.
     pub may: Permits,
     /// The names of generic functions that stand where one type is wanted.
@@ -2560,6 +2598,7 @@ impl Checker {
         }
         let from = x.module;
         let item = x.item;
+        let path = x.path;
         let steps = 0;
         while from >= 0 && steps < 20 {
             let there = own[from];
@@ -2611,6 +2650,7 @@ impl Checker {
                 if y.public && y.name == item {
                     next = y.module;
                     item = y.item;
+                    path = y.path;
                 }
             }
             if next < 0 && x.item == item && modules[from].path == x.path {
@@ -2624,6 +2664,12 @@ impl Checker {
             }
             from = next;
             steps += 1;
+        }
+        if (item == "Option" || item == "Result") && path == "prelude::" + item {
+            if name != item {
+                self.names.built.insert(name, item);
+            }
+            return;
         }
         self.other(name);
         if x.module >= 0 && from < 0 && !modules[x.module].native {
@@ -2929,6 +2975,7 @@ impl Checker {
                             -1,
                             item.start,
                             item.end,
+                            false,
                         ),
                     );
             },
@@ -3424,8 +3471,11 @@ impl Checker {
                 if self.refusal == Option::Some(NOT_YET) {
                     next.push(at);
                 } else {
-                    if self.refusal.is_none() && is_open(self.types.resolve(ty)) {
-                        self.refusal = Option::Some("a constant of no known type");
+                    // A generic function has the types of the first use, `None` too.
+                    if let Ty::Var(_) = self.types.resolve(ty) {
+                        self.refusal = Option::Some(
+                            self.refusal.unwrap_or("a constant of no known type"),
+                        );
                     }
                     if self.refusal.is_none() {
                         self.constants[at].value = value(
@@ -3784,6 +3834,7 @@ impl Checker {
                             -1,
                             f.start,
                             f.end,
+                            false,
                         ),
                     );
             }
@@ -4407,7 +4458,7 @@ impl Checker {
 
     /// `t` for a call or an object whose type parameters stand for `args`. What
     /// an instance names there is a variable until the instance is known.
-    fn put(Ty t, Vec<Ty> args) -> Ty {
+    pub fn put(Ty t, Vec<Ty> args) -> Ty {
         return if has_assoc(t) {
             self.put_parts(with(t, args))
         } else {
@@ -4699,6 +4750,7 @@ impl Checker {
                     continue;
                 }
                 if is_open(ty) {
+                    self.left_bounds.push((self.at, ty, b.of));
                     continue;
                 }
                 if let Option::Some(x) = self.lacking(ty, b.of, 0) {
@@ -6473,10 +6525,11 @@ impl Checker {
                             return Option::Some(applied(own, of));
                         }
                     }
-                    if self.wrong_type(path.text(), of, t) {
+                    let name = self.names.built.get(path.text()).unwrap_or(path.text());
+                    if self.wrong_type(name, of, t) {
                         return Option::Some(Ty::Unknown);
                     }
-                    let known = self.named_type(path.text(), of);
+                    let known = self.named_type(name, of);
                     return if known.is_none() && args.len() == 0 {
                         self.object_type(path, t)
                     } else {
@@ -6604,6 +6657,34 @@ impl Checker {
                     BinaryOp::Sub => Option::Some(a - b),
                     BinaryOp::Mul => Option::Some(a * b),
                     default => Option::None,
+                }
+            },
+            ExprKind::Call(f, args) => match f.kind {
+                ExprKind::Field(of, name) => if name.text == "len" && args.len() == 0 {
+                    self.measured(of, depth + 1)
+                } else {
+                    Option::None
+                },
+                default => Option::None,
+            },
+            default => Option::None,
+        };
+    }
+
+    /// The length of the text or the array `e`, or of the constant that it names.
+    fn measured(Expr e, int depth) -> Option<int> {
+        let x = peel(e);
+        if depth > 20 {
+            return Option::None;
+        }
+        return match x.kind {
+            ExprKind::Str(raw) => Option::Some(unescape(raw).len()),
+            ExprKind::Array(items) => Option::Some(items.len()),
+            ExprKind::Name(name) => {
+                let c = self.constants[self.names.constants.get(name)?].decl;
+                match c.kind {
+                    BindingKind::StaticLet => Option::None,
+                    default => self.measured(c.init, depth + 1),
                 }
             },
             default => Option::None,
@@ -6778,6 +6859,7 @@ impl Checker {
         self.jobs = Vec::new();
         self.job_of = HashMap::new();
         self.sent = Vec::new();
+        self.late = Vec::new();
     }
 
     pub fn function(int at) {
@@ -6841,8 +6923,8 @@ impl Checker {
                 let is_wrong = self.diagnostics.len() > told;
                 // Its first use may still say what it gives.
                 if is_wrong ||
-                   !may_give(sig) ||
-                   !same(self.good(), self.types.resolve(self.returns)) {
+                   !self.waits(self.good()) &&
+                   (!may_give(sig) || !same(self.good(), self.types.resolve(self.returns))) {
                     self
                         .types
                         .unify(
@@ -6859,6 +6941,7 @@ impl Checker {
             self.refuse("a function without a body");
         }
         self.after(sig.decl.contracts, kept(sig, self.rules).len() > 0);
+        self.late_fields();
         self.settle();
         if let Option::Some(of) = self.yields {
             if self.refusal.is_some() {
@@ -7961,8 +8044,13 @@ impl Checker {
                 let items = match ty {
                     Ty::Tuple(items) => items,
                     Ty::Var(_) => {
-                        self.refuse("a value of no known type taken apart");
-                        return;
+                        // It has as many items as the pattern says.
+                        let items: Vec<Ty> = [];
+                        for _ in parts {
+                            items.push(self.types.fresh());
+                        }
+                        self.types.unify(ty, Ty::Tuple(items));
+                        items
                     },
                     Ty::Unknown => {
                         self.refuse("a value of no known type taken apart");
@@ -10501,9 +10589,6 @@ impl Checker {
         let takes = sig.params;
         let returns = self.types.whole(sig.returns);
         if sig.decl.returns.is_none() {
-            if is_open(returns) && (at != self.at || sig.type_params.len() > 0) {
-                return self.refuse("a function without a declared result as a value");
-            }
             self.open.push(at);
         }
         if sig.type_params.len() > 0 {
@@ -10515,7 +10600,7 @@ impl Checker {
             for p in sig.params {
                 takes.push(self.put(p, given));
             }
-            returns = self.put(returns, given);
+            returns = self.result_of(at, given);
             self.given.insert(e.id, given);
             self.bounded.push((e, at));
             self.calls.push(e.id);
@@ -10523,6 +10608,66 @@ impl Checker {
         }
         self.callee_of[e.id] = at;
         return fn_type(takes, self.types.whole(returns));
+    }
+
+    /// What the generic function `at` gives where its type parameters are `given`.
+    /// What its body left open is one type for all its uses.
+    fn result_of(int at, Vec<Ty> given) -> Ty {
+        let returns = self.types.whole(self.functions[at].returns);
+        if self.functions[at].decl.returns.is_some() ||
+           !is_open(returns) ||
+           at == self.at ||
+           self.finished.contains(at) && !self.waits(returns) {
+            return self.put(returns, given);
+        }
+        // The two use each other.
+        let out = self.types.fresh();
+        self.looped.push((self.at, at, out, given));
+        return out;
+    }
+
+    /// Whether `t` has what a function gives in it that is not known yet.
+    fn waits(Ty t) -> bool {
+        let whole = self.types.whole(t);
+        if !is_open(whole) {
+            return false;
+        }
+        for x in self.looped {
+            if within(whole, self.types.whole(x[2])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// The body of function `f` is checked: tells its result to those before it that
+    /// use it.
+    pub fn close(int f) {
+        self.finished.insert(f, true);
+        let again = self.functions[f].decl.returns.is_none() || self.looped.len() > 0;
+        while again {
+            again = false;
+            let rest: Vec<(int, int, Ty, Vec<Ty>)> = [];
+            for x in self.looped {
+                let gives = self.types.whole(self.functions[x[1]].returns);
+                if self.finished.contains(x[1]) &&
+                   !self.waits(gives) &&
+                   self.types.unify(x[2], self.put(gives, x[3])) {
+                    again = true;
+                } else {
+                    rest.push(x);
+                }
+            }
+            self.looped = rest;
+        }
+        if self.functions[f].decl.returns.is_none() {
+            let gives = self.types.whole(self.functions[f].returns);
+            if is_open(gives) && !self.waits(gives) {
+                for v in open_in(gives) {
+                    self.left.push((f, v));
+                }
+            }
+        }
     }
 
     /// `fn (int x) use (y) => x + y`, a function of its own.
@@ -11123,7 +11268,7 @@ impl Checker {
             },
         };
         return if more {
-            self.over(e, gives, args, takes.len())
+            self.over(e, name, gives, args, takes.len(), 0)
         } else {
             out
         };
@@ -11132,7 +11277,13 @@ impl Checker {
     /// Whether a call with `args` of what takes `n` and gives a function calls that
     /// too.
     fn beyond(int n, Ty gives, Vec<Arg> args) -> bool {
-        if args.len() <= n || !is_fn(self.types.resolve(gives)) {
+        // What the arguments before are may say that it gives one.
+        let may = match self.types.resolve(gives) {
+            Ty::Fn(_, _) => true,
+            Ty::Var(_) => true,
+            default => false,
+        };
+        if args.len() <= n || !may {
             return false;
         }
         for a in args {
@@ -11145,8 +11296,18 @@ impl Checker {
 
     /// The arguments from `at` on are for the function that the call gives, and
     /// for the one that gives.
-    fn over(Expr e, Ty of, Vec<Arg> args, int at) -> Ty {
+    fn over(Expr e, string name, Ty of, Vec<Arg> args, int at, int before) -> Ty {
         let cuts: Vec<int> = [at];
+        if !is_fn(self.types.resolve(of)) {
+            return self.report(
+                "E0119",
+                "Function `" + name + "` was called with too many arguments (it accepts " +
+                (at + before).show() + ", but argument #" + (at + before + 1).show() + " was given)",
+                e.start,
+                e.end,
+                Option::Some("check the function signature or the number of arguments"),
+            );
+        }
         while at < args.len() {
             let (takes, gives) = match self.types.resolve(of) {
                 Ty::Fn(takes, gives) => (takes, gives),
@@ -11896,7 +12057,13 @@ impl Checker {
     /// Tells the operands of the function that never got a type.
     pub fn tell_untyped() {
         for (ty, told, d) in self.untyped {
-            if let Ty::Var(_) = self.types.resolve(ty) {
+            let none = if let Ty::Var(_) = self.types.resolve(ty) {
+                // The result of a function in a circle may still tell it.
+                !self.waits(ty)
+            } else {
+                false
+            };
+            if none {
                 self.diagnostics.push(d);
             } else if self.refusal.is_none() || told < self.sure {
                 self.refusal = Option::Some("an operand of no known type");
@@ -12136,9 +12303,7 @@ impl Checker {
                         if has_inside(self.types.resolve(self.constants[c].ty)) {
                             // Its object may change, and the constant with it.
                             if self.is_in_another(c) {
-                                return self.refuse(
-                                    "a write to a constant that another one is made of",
-                                );
+                                self.constants[c].changes = true;
                             }
                             let ty = self.constant(x, c);
                             self.node_types[x.id] = ty;
@@ -12539,7 +12704,7 @@ impl Checker {
                         }
                     }
                 }
-                if n == 2 {
+                if n == 2 || n > 2 && self.trait_at(p, n - 1).is_some() {
                     if let Option::Some(out) = self.trait_path(e, p, args) {
                         return out;
                     }
@@ -12688,31 +12853,37 @@ impl Checker {
         return self.called_one(e, path.text(), at, args);
     }
 
+    /// The trait that the first `n` names of `path` name.
+    fn trait_at(Path path, int n) -> Option<int> {
+        let name = path.segments[n - 1].text;
+        if n == 1 {
+            return self.trait_named(name);
+        }
+        let there = self.module_at(path, n - 1)?;
+        return there.traits.get(name);
+    }
+
     /// `T::name(args)` of a type `T` that has a trait with a function `name`, and
     /// `Trait::name(args)`.
     fn trait_path(Expr e, Path path, Vec<Arg> args) -> Option<Ty> {
         let owner = path.segments[path.segments.len() - 2].text;
         let name = path.leaf().text;
-        if path.segments.len() == 2 {
-            if let Option::Some(of) = self.trait_named(owner) {
-                let at = match self.traits.all[of].methods.get(name) {
-                    Option::Some(at) => at,
-                    Option::None => {
-                        return Option::Some(self.no_function_of(e, of, name));
-                    },
-                };
-                let out = self.trait_call(e, name, at, Option::None, Option::None, args);
-                // What a `readonly` value gives is `readonly`, as in `x.name()`.
-                return Option::Some(
-                    if self.functions[at].decl.is_static ||
-                       args.len() == 0 ||
-                       args[0].name.is_some() {
-                        out
-                    } else {
-                        self.given_by(e, self.node_types[args[0].value.id], out)
-                    },
-                );
-            }
+        if let Option::Some(of) = self.trait_at(path, path.segments.len() - 1) {
+            let at = match self.traits.all[of].methods.get(name) {
+                Option::Some(at) => at,
+                Option::None => {
+                    return Option::Some(self.no_function_of(e, of, name));
+                },
+            };
+            let out = self.trait_call(e, name, at, Option::None, Option::None, args);
+            // What a `readonly` value gives is `readonly`, as in `x.name()`.
+            return Option::Some(
+                if self.functions[at].decl.is_static || args.len() == 0 || args[0].name.is_some() {
+                    out
+                } else {
+                    self.given_by(e, self.node_types[args[0].value.id], out)
+                },
+            );
         }
         let own: Vec<Ty> = [];
         if let Option::Some(i) = self.class_at(path, path.segments.len() - 1) {
@@ -13352,17 +13523,9 @@ impl Checker {
                     for i in 0..given.len() {
                         self.types.unify(given[i], own[i]);
                     }
-                } else if match returns {
-                    Ty::Var(_) => true,
-                    default => false,
-                } {
-                    // The two call each other. Its result may not be of its types.
-                    self.looped.push((self.at, at, returns));
-                } else {
-                    return self.refuse("a generic function without a declared result");
                 }
             }
-            returns = self.put(returns, given);
+            returns = self.result_of(at, given);
             self.given.insert(e.id, given);
             self.bounded.push((e, at));
             self.calls.push(e.id);
@@ -13427,7 +13590,7 @@ impl Checker {
             return fn_type(left, self.types.whole(returns));
         }
         return if more {
-            self.over(e, returns, args, takes.len() - i)
+            self.over(e, name, returns, args, takes.len() - i, i)
         } else {
             returns
         };
@@ -14270,7 +14433,9 @@ impl Checker {
                 return Ty::Unknown;
             },
             Ty::Var(_) => {
-                return self.refuse("a field of another type");
+                let t = self.types.fresh();
+                self.types.unify(own, Ty::Option(t));
+                t
             },
             default => {
                 return self.report(
@@ -14282,12 +14447,35 @@ impl Checker {
                 );
             },
         };
+        if let Ty::Var(_) = self.types.resolve(inner) {
+            // What follows may say what it is.
+            let gives = self.types.fresh();
+            self.late.push((e, inner, name, gives));
+            return Ty::Option(gives);
+        }
         let of = self.field_type(e, inner, name);
         return if same(of, Ty::Unknown) {
             of
         } else {
             Ty::Option(self.read_of(own, of))
         };
+    }
+
+    /// The fields read with `?.` of values whose type was not known there. One that
+    /// nothing tells has no value, so it may be of a record with that field.
+    fn late_fields() {
+        for (e, inner, name, gives) in self.late {
+            if let Ty::Var(_) = self.types.resolve(inner) {
+                let at = self.record_class([name]);
+                let of: Vec<Ty> = [gives];
+                self.types.unify(inner, Ty::Class(at, self.classes[at].name, of));
+            }
+            let found = self.field_type(e, inner, name);
+            if !same(found, Ty::Unknown) {
+                self.expect(gives, found, e.start, e.end, "field access");
+            }
+        }
+        self.late = Vec::new();
     }
 
     /// `new C(args)`: a value for each field.
@@ -14734,6 +14922,7 @@ impl Checker {
             return Option::None;
         }
         let name = path.segments[0].text;
+        name = self.names.built.get(name).unwrap_or(name);
         let ty = match self.enum_at(path, n - 1) {
             Option::Some(i) => if self.enums[i].refusal.is_some() {
                 Ty::Unknown
@@ -15335,6 +15524,7 @@ impl Checker {
     /// Whether the path names an enum whose cases are all known.
     fn knows_enum(Path path) -> bool {
         let name = path.segments[0].text;
+        name = self.names.built.get(name).unwrap_or(name);
         if path.segments.len() < 2 {
             return false;
         }
@@ -16096,9 +16286,6 @@ impl Checker {
         if is_open(ty) || self.lost || self.names.others.contains("*") {
             return self.refuse("a call of a method");
         }
-        if name == "into" {
-            return self.refuse("a method of the runtime");
-        }
         if name == "hash" && self.is_kept_hash(e, ty) {
             return Ty::Unknown;
         }
@@ -16752,7 +16939,7 @@ impl Checker {
 
     /// The trait and the type that keep `ty` from having the trait `of`, or none
     /// where it has it.
-    fn lacking(Ty t, int of, int depth) -> Option<(int, Ty)> {
+    pub fn lacking(Ty t, int of, int depth) -> Option<(int, Ty)> {
         let ty = bare(self.types.resolve(t));
         if is_open(ty) || depth > 32 {
             return Option::None;

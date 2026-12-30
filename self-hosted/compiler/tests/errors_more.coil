@@ -143,14 +143,12 @@ test("a function that never returns is of the type its use wants") {
     );
 }
 
-test("a change of an item of `f(...t)` is not compiled") {
+test("a change of an item of `f(...t)` is compiled") {
     let program = compile(
         "class P { pub x: int } fn cut(P a, P b) { b.x = 0; } fn see(P a, P b) -> int { return b.x; } fn f((P, P) t) { cut(...t); } fn g((P, P) t) -> int { return see(...t); }",
     );
     for f in program.functions {
-        if f.name == "f" {
-            assert!(f.code.err() == Option::Some("an item of `f(...t)` that the function changes"));
-        } else if f.name == "g" {
+        if f.name == "f" || f.name == "g" {
             assert!(f.code.is_ok());
         }
     }

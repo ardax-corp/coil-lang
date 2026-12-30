@@ -108,7 +108,7 @@ parameter and a result, so making one and taking it apart costs nothing. A tuple
 numbers, or of 3 to 16 numbers and single objects at any depth, also is its words as a field
 and as an element of a `Vec`. Other tuples there, and all as a payload of an enum, are one
 object that never changes, as the Rust compiler has them. `==` compares item by item. Tuples with
-`()` in them are such objects everywhere, and one with more than 16 words is refused. `t[i]` with a computed
+`()` in them are such objects everywhere, and a result of more than 16 words is one too. `t[i]` with a computed
 `i` takes a tuple whose items all have one type, as `for x in t` does.
 
 `()` has no word as a local, a parameter or a result; as a field, an element or a payload it is an
@@ -177,11 +177,14 @@ they are, and a call finds their types from its arguments and from what is expec
 `compiler::mono` then makes a body for each list of types that is used, and a class or an enum
 of its own for each list of types, so everything after it only sees types it knows.
 A class of an `int` and one of a `string` have nothing in common but their name. A type parameter that only the result tells and nothing expects
-is left out, and so are types that grow without end (`fn f<T>(T x) { f((x, 1)); }`): they need one body
-for all types, which gets the size of `T` and its impls when it runs, and `mono` has none.
+is left out. Types that grow without end (`fn f<T>(T x) { f((x, 1)); }`) end in an object with any value: where a
+function has called itself with ever deeper types a few times, `T` is a class like that of the objects of a trait, with
+a tag for each type there is (`mono.call_of`). That is so for parameters of type `T` or of a class with `T` in fields,
+and for results of type `T`. With a `Vec<T>` or a function of `T` the call is refused, as is a write to such a class.
 
 A function without a declared result is checked before those that call it (`compiler::order`), so the callers know
-what it gives; where generic ones call each other in a circle, one has to declare it. `Option`, `Result`,
+what it gives. Generic ones may call each other in a circle: what one gives is told to the others when its body is
+checked (`Checker.close`). A type that a body leaves open, as `return None;` does, is one for all callers. `Option`, `Result`,
 `Sender`, `Thread` and the like without their arguments are of the types that the program uses them with.
 An `F: * -> *` stands for a type without its arguments: `F<A>` is `Ty::App` until a call tells `F`, and
 `Option` alone is `Option<_>` with `Ty::Slot`. An instance's `type Ref<T> = …;` has its own parameters
@@ -253,7 +256,8 @@ function writes to is the caller's object: `compiler::writes` finds those, throu
 all the calls a program makes, and the caller makes sure it is the only owner first.
 An argument that is a place gives the object that is there when its turn comes; what a
 later argument writes inside that object is seen (`compiler::later`), another object put there is not.
-Two written arguments may be in different fields of one object. Writes this does not tell apart yet refuse their function: two written arguments that are the same object, or in one.
+Two written arguments may be one object, or one in the other: the inner one is pinned for the call, so both names
+stay names of the one object. Only where one of them goes into an object of a trait is such a call refused.
 This also holds for a value that comes out of an `if`, a `match` or `??`, where the
 Rust compiler has a bug (#3796), and out of a call (#3800).
 
