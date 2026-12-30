@@ -1,0 +1,372 @@
+// Names that are gone before anything could let go of their object.
+//
+// A write to a part of a part, `a.b[i].c = v`, takes a name of each object on
+// its way: it marks the object shared, counts itself, and lets go once it has
+// the next one. The mark stays, so every later write asks anew whether there is
+// another owner. A name that only reads its object, or makes one of its parts
+// its own, needs neither the mark nor the count while who else owns the object
+// keeps it.
+use collections::map::HashMap;
+use mir::func::Func;
+use mir::inst::CastKind;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::reads;
+use mir::rename::renamed;
+use opt::effects::Danger;
+use opt::effects::SHARES;
+use opt::effects::World;
+use opt::settle::themselves;
+use opt::shape::filled;
+
+/// The most instructions between a name and its end.
+const FAR: int = 64;
+
+/// Leaves out the marks and counts of names that pass. Whether there were any.
+fn passing(Func f, World world) -> bool {
+    let marks = 0;
+    for b in f.blocks {
+        for i in b.insts {
+            if let Op::Cow { src: _, unique, field } = i.op {
+                if !unique && field.is_none() {
+                    marks += 1;
+                }
+            }
+        }
+    }
+    if marks == 0 {
+        return false;
+    }
+    let names = Names::of(f);
+    let any = false;
+    for b in 0..f.blocks.len() {
+        let insts = f.blocks[b].insts;
+        // Where one name ends no longer ends the next.
+        let k = 0;
+        let changed = false;
+        while k < insts.len() {
+            let gone = names.passes(f, world, insts, k);
+            if gone.len() > 0 {
+                insts = names.without(insts, k, gone);
+                changed = true;
+                // The name around it may pass now.
+                k = 0;
+            } else {
+                k += 1;
+            }
+        }
+        if changed {
+            f.blocks[b].insts = insts;
+            any = true;
+        }
+    }
+    return any;
+}
+
+/// What the names of objects in a function are used for.
+class Names {
+    /// How often each value is read.
+    uses: Vec<int>,
+    /// Those of an object that has an owner at any time it is used.
+    owned: Vec<bool>,
+    zeros: Vec<bool>,
+    /// The homes that hold something within a block only.
+    short: Vec<bool>,
+    /// The old name of each that is gone.
+    to: Vec<int>,
+}
+
+impl Names {
+    pub static fn of(Func f) -> Names {
+        let uses = filled(f.types.len(), 0);
+        let owned: Vec<bool> = [];
+        let zeros: Vec<bool> = [];
+        for _ in f.types {
+            owned.push(false);
+            zeros.push(false);
+        }
+        let short: Vec<bool> = [];
+        for _ in f.homes {
+            short.push(true);
+        }
+        for p in f.params {
+            owned[p] = true;
+        }
+        for b in f.blocks {
+            for i in b.insts {
+                for v in reads(i.op) {
+                    uses[v] += 1;
+                }
+                match i.op {
+                    Op::Const { value } => {
+                        if let Const::I64(n) = value {
+                            zeros[i.dest] = n == 0;
+                        }
+                    },
+                    Op::ProductLoad { object: _, slot: _ } => {
+                        owned[i.dest] = true;
+                    },
+                    Op::Index { array: _, index: _, unchecked: _ } => {
+                        owned[i.dest] = true;
+                    },
+                    Op::CowIndex { array: _, index: _ } => {
+                        owned[i.dest] = true;
+                    },
+                    Op::HomeLoad { home } => {
+                        short[home] = false;
+                    },
+                    default => {},
+                }
+            }
+            for v in b.end().uses() {
+                uses[v] += 1;
+            }
+        }
+        for b in f.blocks {
+            let full: HashMap<int, bool> = HashMap::new();
+            for i in b.insts {
+                if let Op::HomeStore { home, value } = i.op {
+                    let was = full.get(home).unwrap_or(false);
+                    if was && !zeros[value] {
+                        short[home] = false;
+                    }
+                    full.insert(home, !zeros[value]);
+                }
+            }
+            for h in 0..short.len() {
+                if full.get(h).unwrap_or(false) {
+                    short[h] = false;
+                }
+            }
+        }
+        return new Names(uses, owned, zeros, short, themselves(f));
+    }
+
+    /// The positions of the counts and homes of the name that `insts[k]` makes,
+    /// where it passes; else none.
+    pub fn passes(Func f, World world, Vec<Inst> insts, int k) -> Vec<int> {
+        let none: Vec<int> = [];
+        let name = insts[k].dest;
+        if let Op::Cow { src, unique, field } = insts[k].op {
+            if unique ||
+               field.is_some() ||
+               f.ty(src) != f.ty(name) ||
+               !self.has_owner(insts, k, src) {
+                return none;
+            }
+        } else {
+            return none;
+        }
+        let gone: Vec<int> = [k];
+        // The values that are the object, and how often they are still to be read.
+        let same: HashMap<int, bool> = HashMap::new();
+        same.insert(name, true);
+        // Those read from it: a write to one of them is none to the object.
+        let parts: HashMap<int, bool> = HashMap::new();
+        let left = self.uses[name];
+        let counted = false;
+        let held = -1;
+        let fresh: HashMap<int, bool> = HashMap::new();
+        for n in k + 1..insts.len() {
+            if n > k + FAR {
+                return none;
+            }
+            let i = insts[n];
+            let reads_it = 0;
+            for v in reads(i.op) {
+                if same.contains(v) {
+                    reads_it += 1;
+                }
+            }
+            left -= reads_it;
+            if reads_it == 0 {
+                if let Op::HomeStore { home, value: _ } = i.op {
+                    if home == held {
+                        gone.push(n);
+                        held = -1;
+                    }
+                    continue;
+                }
+                // One more owner of another object.
+                if let Op::RcInc { src: _, guard: _ } = i.op {
+                    continue;
+                }
+                // `let r = a` is a copy where another name of `a` writes in place.
+                let into = target(i.op);
+                if world.changed_by(i.op) & ~SHARES != 0 && !parts.contains(into) {
+                    return none;
+                }
+                if parts.contains(into) {
+                    parts.insert(i.dest, true);
+                }
+                match world.danger(f, i, fresh) {
+                    Danger::None => {},
+                    default => {
+                        return none;
+                    },
+                }
+                continue;
+            }
+            if reads_it > 1 {
+                return none;
+            }
+            let again = false;
+            match i.op {
+                Op::RcInc { src: _, guard } => {
+                    if counted || guard.is_some() {
+                        return none;
+                    }
+                    counted = true;
+                    gone.push(n);
+                },
+                Op::RcDec { src: _, guard } => {
+                    if !counted || guard.is_some() || held >= 0 || left != 0 {
+                        return none;
+                    }
+                    gone.push(n);
+                    return gone;
+                },
+                Op::HomeStore { home, value: _ } => {
+                    if held >= 0 || !self.short[home] {
+                        return none;
+                    }
+                    held = home;
+                    gone.push(n);
+                },
+                Op::Cast { kind, to: _, src: _ } => {
+                    if kind != CastKind::Word {
+                        return none;
+                    }
+                    again = true;
+                },
+                Op::ProductLoad { object: _, slot: _ } => {
+                    parts.insert(i.dest, true);
+                },
+                Op::ArrayLen { array: _ } => {},
+                Op::Index { array: _, index: _, unchecked: _ } => {
+                    parts.insert(i.dest, true);
+                },
+                // The part is not the object itself.
+                Op::CowIndex { array: _, index: _ } => {
+                    parts.insert(i.dest, true);
+                },
+                Op::Cow { src: _, unique: _, field } => {
+                    if field.is_none() {
+                        return none;
+                    }
+                    again = true;
+                },
+                Op::StoreIndex {
+                    array,
+                    index: _,
+                    value: _,
+                    unchecked: _,
+                    scalar,
+                    owned: _,
+                } => {
+                    if !scalar || !same.contains(array) {
+                        return none;
+                    }
+                    again = true;
+                },
+                Op::HeapFieldStore {
+                    object,
+                    value: _,
+                    index: _,
+                    scalar,
+                    owned: _,
+                } => {
+                    if !scalar || !same.contains(object) {
+                        return none;
+                    }
+                    again = true;
+                },
+                Op::ArrayPush { array, value: _, owned: _ } => {
+                    if !same.contains(array) {
+                        return none;
+                    }
+                    again = true;
+                },
+                default => {
+                    return none;
+                },
+            }
+            if again {
+                same.insert(i.dest, true);
+                left += self.uses[i.dest];
+            }
+        }
+        return none;
+    }
+
+    /// Whether something owns the object `v` where `insts[k]` uses it: one just
+    /// made may have no owner yet.
+    fn has_owner(Vec<Inst> insts, int k, int v) -> bool {
+        if self.owned[v] {
+            return true;
+        }
+        for n in 0..k {
+            if let Op::RcInc { src, guard } = insts[n].op {
+                if src == v && guard.is_none() {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// `insts` without those of `gone`, where the object has its old name again.
+    pub fn without(Vec<Inst> insts, int k, Vec<int> gone) -> Vec<Inst> {
+        let name = insts[k].dest;
+        let old = name;
+        if let Op::Cow { src, unique: _, field: _ } = insts[k].op {
+            old = src;
+        }
+        for n in gone {
+            for v in reads(insts[n].op) {
+                self.uses[v] -= 1;
+            }
+        }
+        self.to[name] = old;
+        let out: Vec<Inst> = [];
+        let at = 0;
+        for n in 0..insts.len() {
+            if at < gone.len() && gone[at] == n {
+                at += 1;
+                continue;
+            }
+            out.push(new Inst(insts[n].dest, renamed(insts[n].op, self.to)));
+        }
+        self.uses[old] += self.uses[name];
+        self.uses[name] = 0;
+        return out;
+    }
+}
+
+/// The object that `op` reads a word of or changes, or -1.
+fn target(Op op) -> int {
+    return match op {
+        Op::ProductLoad { object, slot: _ } => object,
+        Op::Index { array, index: _, unchecked: _ } => array,
+        Op::CowIndex { array, index: _ } => array,
+        Op::Cow { src, unique: _, field: _ } => src,
+        Op::StoreIndex {
+            array,
+            index: _,
+            value: _,
+            unchecked: _,
+            scalar: _,
+            owned: _,
+        } => array,
+        Op::HeapFieldStore {
+            object,
+            value: _,
+            index: _,
+            scalar: _,
+            owned: _,
+        } => object,
+        Op::ArrayPush { array, value: _, owned: _ } => array,
+        default => -1,
+    };
+}

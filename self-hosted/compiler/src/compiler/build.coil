@@ -1242,6 +1242,20 @@ impl Builder {
         return at;
     }
 
+    /// `x?.name`.
+    fn optional_field(Expr e, Expr x, Ty ty) -> int {
+        let of = self.expr(x);
+        let some = self.temp("some", parts(self.body.exprs[of].ty)[0]);
+        let read = self.field_read(e, some, parts(ty)[0]);
+        let hit = self.add(ty, e.start, e.end, Kind::Make(1, [read]));
+        let miss = self.add(ty, e.start, e.end, Kind::Make(0, []));
+        let arms: Vec<Arm> = [
+            new Arm(Pat::Case(1, [Pat::Bind(some)]), hit),
+            new Arm(Pat::Any, miss),
+        ];
+        return self.add(ty, e.start, e.end, Kind::Match(of, arms));
+    }
+
     fn value(Expr e) -> int {
         let ty = self.checked.types[e.id];
         return match e.kind {
@@ -1326,18 +1340,7 @@ impl Builder {
                     },
                 )
             },
-            ExprKind::OptionalField(x, _) => {
-                let of = self.expr(x);
-                let some = self.temp("some", parts(self.body.exprs[of].ty)[0]);
-                let read = self.field_read(e, some, parts(ty)[0]);
-                let hit = self.add(ty, e.start, e.end, Kind::Make(1, [read]));
-                let miss = self.add(ty, e.start, e.end, Kind::Make(0, []));
-                let arms: Vec<Arm> = [
-                    new Arm(Pat::Case(1, [Pat::Bind(some)]), hit),
-                    new Arm(Pat::Any, miss),
-                ];
-                self.add(ty, e.start, e.end, Kind::Match(of, arms))
-            },
+            ExprKind::OptionalField(x, _) => self.optional_field(e, x, ty),
             ExprKind::Index(x, i) => {
                 let v = self.expr(x);
                 if is_tuple(self.body.exprs[v].ty) {

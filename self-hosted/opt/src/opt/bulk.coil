@@ -44,7 +44,7 @@ enum Pushed {
 
 class Plan {
     pub turns: Turns,
-    /// The phi of the array that is pushed to.
+    /// The array that is pushed to, or its phi.
     pub out: int,
     pub pushed: Pushed,
     /// Whether the limit is the length of what is copied.
@@ -108,18 +108,21 @@ fn plan_of(Func f, Origins from, Turns t) -> Option<Plan> {
             },
         }
     }
-    if out < 0 {
-        return Option::None;
-    }
     // The last block: the push and the step.
     let value = -1;
     let taken = false;
+    // The value that gets an owner, for the push to take over.
+    let counted = -1;
     let read = -1;
     let byte: HashMap<int, int> = HashMap::new();
     for i in f.blocks[t.last].insts {
         match i.op {
             Op::Const { value: _ } => {},
             Op::ArrayPush { array, value: v, owned } => {
+                if out < 0 && t.before(from, array) {
+                    // It has one name all along.
+                    out = array;
+                }
                 if value >= 0 || array != out {
                     return Option::None;
                 }
@@ -131,6 +134,12 @@ fn plan_of(Func f, Origins from, Turns t) -> Option<Plan> {
                         return Option::None;
                     }
                 }
+            },
+            Op::RcInc { src, guard } => {
+                if counted >= 0 || value >= 0 || guard.is_some() {
+                    return Option::None;
+                }
+                counted = src;
             },
             Op::Bin {
                 op,
@@ -159,6 +168,18 @@ fn plan_of(Func f, Origins from, Turns t) -> Option<Plan> {
     }
     if value < 0 {
         return Option::None;
+    }
+    for p in lengths {
+        if p.value == out {
+            return Option::None;
+        }
+    }
+    if counted >= 0 {
+        // The call counts them.
+        if !taken || counted != value {
+            return Option::None;
+        }
+        taken = false;
     }
     let tests: Vec<int> = [];
     let stops = false;
@@ -246,11 +267,16 @@ fn plan_of(Func f, Origins from, Turns t) -> Option<Plan> {
             return Option::None;
         }
     }
+    if read == out {
+        return Option::None;
+    }
     if let Option::Some(x) = byte.get(value) {
         value = x;
     }
     if t.before(from, value) || from.constant(value).is_some() {
         let ty = f.ty(value);
+        // Nothing has to be taken over with a number.
+        taken = taken && from.constant(value).is_none();
         if read >= 0 || tests.len() > 0 || t.inclusive || taken {
             return Option::None;
         }
@@ -317,7 +343,8 @@ fn put(Func f, Plan plan) {
     let w = new Writer(f, []);
     let starts = w.enter(t.head, t.blocks, check);
     let first = -1;
-    let out = -1;
+    // What the loop starts with, where it is a phi.
+    let out = plan.out;
     let k = 0;
     for i in f.blocks[t.head].insts {
         if is_phi(i) {

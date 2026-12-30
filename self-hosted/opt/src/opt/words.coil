@@ -1,0 +1,1164 @@
+// A small object that only crosses a call crosses it as its words.
+//
+// A function that returns a tuple or an instance it just made, or only reads the
+// words of one it is given, gets a twin, `name$words`, that returns and takes
+// those words. A call of it whose result is only read, or whose argument is
+// made for it, calls the twin. There the object is made from the words, or its
+// words are read, so that `opt::apart` leaves it out. The function stays for
+// its other calls.
+use collections::map::HashMap;
+use mir::func::Block;
+use mir::func::Body;
+use mir::func::Func;
+use mir::func::Layout;
+use mir::func::Loc;
+use mir::func::LocOf;
+use mir::func::Section;
+use mir::host::host_id;
+use mir::inst::AllocKind;
+use mir::inst::CastKind;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PRODUCT_TAG;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::is_heap_word;
+use mir::inst::reads;
+use mir::rename::renamed;
+use mir::rename::renamed_term;
+use opt::apart::apart;
+use opt::apart::read_homes;
+use opt::effects::World;
+use opt::effects::field_bits;
+use opt::effects::only_releases;
+use opt::effects::yields;
+use opt::shape::holds;
+use opt::shape::preds_of;
+use text::Searchable;
+
+/// The most words that go one way.
+const MOST: int = 16;
+
+/// The longest end of a function that each way to it gets a copy of.
+const SHORT: int = 16;
+
+/// What the words of a result make.
+class Gives {
+    pub kind: AllocKind,
+    pub kinds: int,
+    pub types: Vec<Ty>,
+    /// Which of them are numbers, whatever their type says.
+    pub numbers: Vec<bool>,
+}
+
+/// The words a function reads of its parameter `at`.
+class Takes {
+    pub at: int,
+    pub slots: Vec<int>,
+    pub types: Vec<Ty>,
+}
+
+/// What a function's twin gives and takes, and the twin once a call wants it.
+class Twin {
+    /// The function, with a return on each way that makes a result.
+    pub from: Func,
+    pub gives: Option<Gives>,
+    pub takes: Vec<Takes>,
+    /// Its label, or -1.
+    pub label: int,
+    /// It could not be made.
+    pub failed: bool,
+}
+
+class Twins {
+    pub of: HashMap<int, Twin>,
+    /// A label no function has.
+    pub free: int,
+    /// The twins that were made and are not among the functions yet.
+    pub made: Vec<Body>,
+}
+
+impl Twins {
+    pub static fn of_section(Section s) -> Twins {
+        let free = s.bodies.len();
+        for b in s.bodies {
+            free = higher(higher(free, b.entry.unwrap_or(0)), b.id.unwrap_or(0));
+        }
+        return new Twins(HashMap::new(), free + 1, []);
+    }
+
+    /// Notes what the twin of `f`, which is done and has the label `own`, would
+    /// be.
+    pub fn plan(int own, Func f, World world) {
+        if !world.quiet || !may_have_one(f) || world.takers.contains(own) {
+            return;
+        }
+        let from = f;
+        with_returns(from);
+        let look = Look::of(from);
+        let gives = look.gives(own, self);
+        let takes = look.takes(own, self);
+        if gives.is_some() || takes.len() > 0 {
+            self.of.insert(own, new Twin(from, gives, takes, -1, false));
+        }
+    }
+
+    /// The twin of the function `own`, made if a call is the first to want it.
+    pub fn wanted(int own, World world, fn(Func) -> bool polish) -> Option<Twin> {
+        let t = self.of.get(own)?;
+        if t.failed {
+            return Option::None;
+        }
+        if t.label >= 0 {
+            return Option::Some(t);
+        }
+        t.label = self.free;
+        self.free += 1;
+        self.of.insert(own, t);
+        world.also(t.label, own);
+        if let Option::Some(g) = self.build(own, t, world, polish) {
+            self.made.push(new Body(g.name, Option::Some(t.label), Option::Some(t.label), g));
+            return Option::Some(t);
+        }
+        t.failed = true;
+        self.of.insert(own, t);
+        return Option::None;
+    }
+
+    fn build(int own, Twin t, World world, fn(Func) -> bool polish) -> Option<Func> {
+        let g = t.from;
+        g.name = g.name + "$words";
+        if let Option::Some(pad) = g.cleanup {
+            pad.name = g.name + "$pad";
+            g.cleanup = Option::Some(pad);
+        }
+        let roots: Vec<int> = [];
+        if let Option::Some(gives) = t.gives {
+            roots = words_returned(g, gives);
+        }
+        let views: HashMap<int, HashMap<int, int>> = HashMap::new();
+        let params: Vec<int> = [];
+        let taken = 0;
+        for p in 0..g.params.len() {
+            if taken < t.takes.len() && t.takes[taken].at == p {
+                let x = t.takes[taken];
+                taken += 1;
+                let words: HashMap<int, int> = HashMap::new();
+                for k in 0..x.slots.len() {
+                    let v = g.value(x.types[k]);
+                    words.insert(x.slots[k], v);
+                    params.push(v);
+                }
+                for v in Look::of(g).names(g.params[p]) {
+                    views.insert(v, words);
+                }
+            } else {
+                params.push(g.params[p]);
+            }
+        }
+        g.params = params;
+        let _ = self.switched(g, world, views, polish);
+        if !read_from(g, views) {
+            return Option::None;
+        }
+        // Each object it gave has to be gone.
+        let _ = apart(g, world);
+        for b in g.blocks {
+            for i in b.insts {
+                if holds(roots, i.dest) {
+                    return Option::None;
+                }
+            }
+        }
+        let _ = polish(g);
+        return Option::Some(g);
+    }
+
+    /// Calls twins in `f` where that spares an object. `views` has the words of
+    /// the values that are no object any more. Whether there was one.
+    pub fn switched(
+        Func f,
+        World world,
+        HashMap<int, HashMap<int, int>> views,
+        fn(Func) -> bool polish,
+    ) -> bool {
+        if self.of.len() == 0 {
+            return false;
+        }
+        let some = false;
+        for b in f.blocks {
+            for i in b.insts {
+                some = some || self.of.contains(called(i.op));
+            }
+        }
+        if !some {
+            return false;
+        }
+        let look = Look::of(f);
+        let found = false;
+        for b in 0..f.blocks.len() {
+            let insts: Vec<Inst> = [];
+            let changed = false;
+            for i in f.blocks[b].insts {
+                let target = called(i.op);
+                if self.fits(target, i, look, world, views) {
+                    if let Option::Some(t) = self.wanted(target, world, polish) {
+                        insts = call_twin(f, insts, i, t, views);
+                        changed = true;
+                        continue;
+                    }
+                }
+                insts.push(i);
+            }
+            if changed {
+                f.blocks[b].insts = insts;
+                found = true;
+            }
+        }
+        return found;
+    }
+
+    /// Whether the call `i` of `target` can take the twin and has something of
+    /// it.
+    fn fits(
+        int target,
+        Inst i,
+        Look look,
+        World world,
+        HashMap<int, HashMap<int, int>> views,
+    ) -> bool {
+        if target < 0 || !self.of.contains(target) || holds(look.f.tail_targets, target) {
+            return false;
+        }
+        let t = self.of.get(target).unwrap_or(nothing());
+        let args = args_of(i);
+        if t.failed || args.len() != t.from.params.len() {
+            return false;
+        }
+        let gives = t.gives.is_some() && look.only_read(i.dest, self);
+        let spared = false;
+        for x in t.takes {
+            let v = args[x.at];
+            if let Option::Some(words) = views.get(v) {
+                for s in x.slots {
+                    if !words.contains(s) {
+                        return false;
+                    }
+                }
+                spared = true;
+            } else if look.made_with(v, x.slots, self) {
+                spared = true;
+            } else {
+                // It may be anyone's. The call has to leave it as it is.
+                let bits = world.changes.get(target).unwrap_or(-1);
+                for k in 0..x.slots.len() {
+                    if bits & field_bits(x.slots[k], Ty::I64) != 0 {
+                        return false;
+                    }
+                }
+            }
+        }
+        return gives || spared;
+    }
+}
+
+fn nothing() -> Twin {
+    return new Twin(Func::named(""), Option::None, [], -1, true);
+}
+
+fn higher(int a, int b) -> int {
+    return if a > b {
+        a
+    } else {
+        b
+    };
+}
+
+/// The function that `op` calls for one word, or -1.
+fn called(Op op) -> int {
+    return match op {
+        Op::Call {
+            hi,
+            more,
+            target,
+            args: _,
+        } => if hi.is_none() && more.len() == 0 {
+            target
+        } else {
+            -1
+        },
+        default => -1,
+    };
+}
+
+fn args_of(Inst i) -> Vec<int> {
+    return match i.op {
+        Op::Call {
+            hi: _,
+            more: _,
+            target: _,
+            args,
+        } => args,
+        default => Vec::new(),
+    };
+}
+
+/// Whether `f` is a function whose calls may go elsewhere.
+fn may_have_one(Func f) -> bool {
+    if f.name.ends_with("::drop") ||
+       f.name.ends_with("$words") ||
+       f.name.starts_with("__coil_par_") ||
+       f.flags.opaque_words ||
+       f.refusal.is_some() ||
+       f.tail_targets.len() > 0 ||
+       f.home_base.is_some() ||
+       f.pair_twin.is_some() ||
+       f.ret_hi.is_some() ||
+       f.ret.is_none() ||
+       f.layout != Layout::Word ||
+       yields(f) {
+        return false;
+    }
+    if let Option::Some(pad) = f.cleanup {
+        if !only_releases(pad) {
+            return false;
+        }
+    }
+    // It names the function that called.
+    let fail = host_id("contract_fail");
+    for b in f.blocks {
+        for i in b.insts {
+            if let Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args: _,
+            } = i.op {
+                if id == fail {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+/// Whether an object of this kind is no more than its words, and how many it
+/// has.
+fn words_in(AllocKind kind, int elems) -> int {
+    return match kind {
+        AllocKind::Object(_, count) => count,
+        AllocKind::Enum(tag) => if tag == PRODUCT_TAG {
+            elems
+        } else {
+            0
+        },
+        default => 0,
+    };
+}
+
+/// The words that are in an object where it is made, or -1 for another
+/// instruction.
+fn size_of(Op op) -> int {
+    return match op {
+        Op::Alloc { kind, elems, kinds: _ } => words_in(kind, elems.len()),
+        Op::AllocAt {
+            slot: _,
+            owned: _,
+            kind,
+            elems,
+            kinds: _,
+        } => words_in(kind, elems.len()),
+        default => -1,
+    };
+}
+
+/// The values of a function, by what makes and what reads them.
+class Look {
+    pub f: Func,
+    pub made: Vec<Option<Op>>,
+    pub readers: Vec<Vec<Inst>>,
+    /// Whether the end of a block reads it.
+    pub ends: Vec<bool>,
+    /// The homes something reads.
+    pub kept: Vec<int>,
+    /// The numbers it has as constants.
+    numbers: Vec<bool>,
+}
+
+impl Look {
+    pub static fn of(Func f) -> Look {
+        let l = new Look(f, [], [], [], read_homes(f), []);
+        for _ in f.types {
+            l.made.push(Option::None);
+            l.readers.push(Vec::new());
+            l.ends.push(false);
+            l.numbers.push(false);
+        }
+        for b in f.blocks {
+            for i in b.insts {
+                l.made[i.dest] = Option::Some(i.op);
+                if let Op::Const { value: _ } = i.op {
+                    l.numbers[i.dest] = true;
+                }
+                for v in reads(i.op) {
+                    l.readers[v].push(i);
+                }
+            }
+            for v in b.end().uses() {
+                l.ends[v] = true;
+            }
+        }
+        return l;
+    }
+
+    /// `v` and the values that are the same object.
+    pub fn names(int v) -> Vec<int> {
+        let out: Vec<int> = [v];
+        let k = 0;
+        while k < out.len() {
+            for i in self.readers[out[k]] {
+                if is_name(i.op) && !holds(out, i.dest) {
+                    out.push(i.dest);
+                }
+            }
+            k += 1;
+        }
+        return out;
+    }
+
+    /// The value that `v` is another name of.
+    pub fn first(int v) -> int {
+        let n = 0;
+        while n < 8 {
+            n += 1;
+            match self.made[v].unwrap_or(Op::KeepAlive { value: v }) {
+                Op::Cast { kind: _, to: _, src } => {
+                    if self.f.ty(src) != Ty::HeapRef {
+                        return v;
+                    }
+                    v = src;
+                },
+                Op::GcBarrier { object } => {
+                    v = object;
+                },
+                default => {
+                    return v;
+                },
+            }
+        }
+        return v;
+    }
+
+    /// Whether the object `v`, or its twin's words, may go: nothing keeps it.
+    pub fn only_read(int v, Twins twins) -> bool {
+        for x in self.names(v) {
+            if self.ends[x] {
+                return false;
+            }
+            for i in self.readers[x] {
+                let fine = match i.op {
+                    Op::HeapFieldStore {
+                        object,
+                        value,
+                        index: _,
+                        scalar: _,
+                        owned: _,
+                    } => object == x && value != x,
+                    Op::RcReuse { src: _, moved: _ } => true,
+                    Op::Call {
+                        hi: _,
+                        more: _,
+                        target,
+                        args,
+                    } => taken_at(twins, target, args, x),
+                    default => self.leaves(i.op),
+                };
+                if !fine {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Whether `op` can do without the object it reads.
+    fn leaves(Op op) -> bool {
+        return match op {
+            Op::RcInc { src: _, guard } => guard.is_none(),
+            Op::RcDec { src: _, guard } => guard.is_none(),
+            Op::HomeStore { home, value: _ } => !holds(self.kept, home),
+            Op::ClearWord { value: _ } => true,
+            Op::KeepAlive { value: _ } => true,
+            Op::ProductLoad { object: _, slot: _ } => true,
+            Op::MatchPayload { scrutinee, index: _ } => self.f.ty(scrutinee) == Ty::HeapRef,
+            default => is_name(op),
+        };
+    }
+
+    /// Whether `v` is an object with the words `slots` that is made here for
+    /// this.
+    pub fn made_with(int v, Vec<int> slots, Twins twins) -> bool {
+        let root = self.first(v);
+        let n = match self.made[root] {
+            Option::Some(op) => if let Op::Call {
+                hi: _,
+                more: _,
+                target,
+                args: _,
+            } = op {
+                match twins.of.get(target) {
+                    Option::Some(t) => t.gives.map(fn (Gives g) => g.types.len()).unwrap_or(-1),
+                    Option::None => -1,
+                }
+            } else {
+                size_of(op)
+            },
+            Option::None => -1,
+        };
+        if n <= 0 || n > MOST {
+            return false;
+        }
+        for s in slots {
+            if s >= n {
+                return false;
+            }
+        }
+        return self.only_read(root, twins);
+    }
+
+    /// What the function, whose label is `own`, returns, if it is made in it
+    /// each time.
+    pub fn gives(int own, Twins twins) -> Option<Gives> {
+        if self.f.ret != Option::Some(Ty::HeapRef) {
+            return Option::None;
+        }
+        let out: Option<Gives> = Option::None;
+        for b in self.f.blocks {
+            if let Term::Return { lo, hi: _, more: _ } = b.end() {
+                let v = self.first(lo.unwrap_or(0));
+                let op = self.made[v]?;
+                let g = if let Op::Call {
+                    hi: _,
+                    more: _,
+                    target,
+                    args: _,
+                } = op {
+                    if target == own {
+                        continue;
+                    }
+                    let t = twins.of.get(target)?;
+                    t.gives?
+                } else {
+                    self.words_of(v, op)?
+                };
+                if let Option::Some(was) = out {
+                    if was.kind != g.kind || was.kinds != g.kinds || was.types != g.types {
+                        return Option::None;
+                    }
+                    for k in 0..was.numbers.len() {
+                        g.numbers[k] = g.numbers[k] && was.numbers[k];
+                    }
+                }
+                out = Option::Some(g);
+            }
+        }
+        return out;
+    }
+
+    /// The words of the object `v` that `op` makes.
+    fn words_of(int v, Op op) -> Option<Gives> {
+        let n = size_of(op);
+        if n <= 0 || n > MOST {
+            return Option::None;
+        }
+        let (kind, elems, kinds) = match op {
+            Op::Alloc { kind, elems, kinds } => (kind, elems, kinds),
+            Op::AllocAt {
+                slot: _,
+                owned: _,
+                kind,
+                elems,
+                kinds,
+            } => (kind, elems, kinds),
+            default => (AllocKind::Array, Vec::new(), 0),
+        };
+        let types: Vec<Ty> = [];
+        let numbers: Vec<bool> = [];
+        for k in 0..n {
+            types.push(Ty::Bottom);
+            numbers.push(true);
+            if k < elems.len() {
+                types[k] = self.f.ty(elems[k]);
+                numbers[k] = self.numbers[elems[k]] || (kinds >> 2 * k) & 3 == 1;
+            }
+        }
+        for x in self.names(v) {
+            for i in self.readers[x] {
+                if let Op::HeapFieldStore {
+                    object,
+                    value,
+                    index,
+                    scalar,
+                    owned: _,
+                } = i.op {
+                    if object != x || index >= n {
+                        return Option::None;
+                    }
+                    let t = self.f.ty(value);
+                    if types[index] != Ty::Bottom && types[index] != t {
+                        return Option::None;
+                    }
+                    types[index] = t;
+                    numbers[index] = numbers[index] && (scalar || self.numbers[value]);
+                }
+            }
+        }
+        for k in 0..n {
+            if types[k] == Ty::Bottom || types[k] == Ty::Value {
+                return Option::None;
+            }
+            // An `i64` that may be an object.
+            if types[k] == Ty::I64 && !numbers[k] {
+                return Option::None;
+            }
+        }
+        return Option::Some(new Gives(kind, kinds, types, numbers));
+    }
+
+    /// The parameters it only reads the words of. `own` is its label.
+    pub fn takes(int own, Twins twins) -> Vec<Takes> {
+        let out: Vec<Takes> = [];
+        for p in 0..self.f.params.len() {
+            if self.f.ty(self.f.params[p]) == Ty::HeapRef {
+                if let Option::Some(x) = self.taken(p, own, twins) {
+                    out.push(x);
+                }
+            }
+        }
+        // A call of itself hands on only what is taken.
+        let again = true;
+        while again {
+            again = false;
+            for k in 0..out.len() {
+                if !again && !self.handed_on(out[k].at, own, out, twins) {
+                    out.remove(k);
+                    again = true;
+                }
+            }
+        }
+        let words = 0;
+        for x in out {
+            words += x.slots.len();
+        }
+        if words > MOST {
+            return [];
+        }
+        return out;
+    }
+
+    fn taken(int p, int own, Twins twins) -> Option<Takes> {
+        let slots: Vec<int> = [];
+        let types: Vec<Ty> = [];
+        for x in self.names(self.f.params[p]) {
+            if self.ends[x] {
+                return Option::None;
+            }
+            for i in self.readers[x] {
+                let more: Vec<int> = [];
+                let theirs: Vec<Ty> = [];
+                match i.op {
+                    Op::ProductLoad { object: _, slot } => {
+                        more = [slot];
+                        theirs = [self.f.ty(i.dest)];
+                    },
+                    Op::MatchPayload { scrutinee: _, index } => {
+                        more = [index];
+                        theirs = [self.f.ty(i.dest)];
+                    },
+                    Op::Call {
+                        hi: _,
+                        more: _,
+                        target,
+                        args,
+                    } => {
+                        for k in 0..args.len() {
+                            if args[k] == x && target == own && k != p {
+                                return Option::None;
+                            }
+                        }
+                        if target != own {
+                            let t = twins.of.get(target)?;
+                            if !taken_at(twins, target, args, x) {
+                                return Option::None;
+                            }
+                            for y in t.takes {
+                                if args[y.at] == x {
+                                    for s in y.slots {
+                                        more.push(s);
+                                    }
+                                    for s in y.types {
+                                        theirs.push(s);
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    default => {},
+                }
+                for k in 0..more.len() {
+                    let at = 0;
+                    while at < slots.len() && slots[at] != more[k] {
+                        at += 1;
+                    }
+                    if at == slots.len() {
+                        slots.push(more[k]);
+                        types.push(theirs[k]);
+                    } else if types[at] != theirs[k] {
+                        return Option::None;
+                    }
+                }
+                let fine = match i.op {
+                    Op::Call {
+                        hi: _,
+                        more: _,
+                        target: _,
+                        args: _,
+                    } => true,
+                    default => self.leaves(i.op),
+                };
+                if !fine {
+                    return Option::None;
+                }
+            }
+        }
+        return Option::Some(new Takes(p, slots, types));
+    }
+
+    /// Whether each call that gets parameter `p` can call a twin, if the
+    /// function takes `all`.
+    fn handed_on(int p, int own, Vec<Takes> all, Twins twins) -> bool {
+        for x in self.names(self.f.params[p]) {
+            for i in self.readers[x] {
+                let target = called(i.op);
+                if target < 0 {
+                    continue;
+                }
+                let args = args_of(i);
+                let wants = all;
+                if target != own {
+                    let t = twins.of.get(target).unwrap_or(nothing());
+                    if t.failed || args.len() != t.from.params.len() {
+                        return false;
+                    }
+                    wants = t.takes;
+                } else if args.len() != self.f.params.len() {
+                    return false;
+                }
+                for y in wants {
+                    if !self.is_taken(args[y.at], all) &&
+                       !self.made_with(args[y.at], y.slots, twins) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    fn is_taken(int v, Vec<Takes> all) -> bool {
+        let root = self.first(v);
+        for x in all {
+            if self.f.params[x.at] == root {
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+/// Whether `op` gives another name to the object it reads.
+fn is_name(Op op) -> bool {
+    return match op {
+        Op::Cast { kind, to, src: _ } => kind == CastKind::Word &&
+                                         (to == Ty::HeapRef || to == Ty::I64 || to == Ty::MaybeObj),
+        Op::GcBarrier { object: _ } => true,
+        default => false,
+    };
+}
+
+/// Whether the function `target` takes the words of `v` wherever it is among
+/// `args`.
+fn taken_at(Twins twins, int target, Vec<int> args, int v) -> bool {
+    if let Option::Some(t) = twins.of.get(target) {
+        let n = 0;
+        for a in args {
+            if a == v {
+                n += 1;
+            }
+        }
+        for x in t.takes {
+            if x.at < args.len() && args[x.at] == v {
+                n -= 1;
+            }
+        }
+        return n == 0 && !t.failed;
+    }
+    return false;
+}
+
+/// Gives `f` a return on each way to one that returns what a phi there is.
+fn with_returns(Func f) {
+    if f.ret != Option::Some(Ty::HeapRef) {
+        return;
+    }
+    let n = 0;
+    let more = true;
+    while more && n < 8 {
+        n += 1;
+        more = false;
+        let preds = preds_of(f.blocks);
+        for b in 0..f.blocks.len() {
+            if !more && preds[b].len() > 1 && ends_with_phi(f, b, preds[b]) {
+                for p in preds[b] {
+                    end_with(f, p, b);
+                }
+                f.blocks[b].insts = [];
+                f.blocks[b].term = Option::Some(Term::Unreachable);
+                more = true;
+            }
+        }
+    }
+}
+
+fn ends_with_phi(Func f, int b, Vec<int> preds) -> bool {
+    let block = f.blocks[b];
+    if block.insts.len() > SHORT {
+        return false;
+    }
+    let v = match block.end() {
+        Term::Return { lo, hi: _, more: _ } => lo.unwrap_or(-1),
+        default => -1,
+    };
+    let found = false;
+    for i in block.insts {
+        let fine = match i.op {
+            Op::Phi { ty: _, args: _ } => {
+                found = found || i.dest == v;
+                true
+            },
+            Op::Const { value: _ } => true,
+            Op::HomeStore { home: _, value: _ } => true,
+            Op::RcDec { src: _, guard: _ } => true,
+            default => false,
+        };
+        if !fine {
+            return false;
+        }
+    }
+    for p in preds {
+        let jumps = match f.blocks[p].end() {
+            Term::Jump(_) => true,
+            default => false,
+        };
+        if !jumps || p == b {
+            return false;
+        }
+    }
+    return found;
+}
+
+/// Puts a copy of block `b` in place of the jump of `p` there.
+fn end_with(Func f, int p, int b) {
+    let to: Vec<int> = [];
+    for v in 0..f.types.len() {
+        to.push(v);
+    }
+    let insts = f.blocks[p].insts;
+    for i in f.blocks[b].insts {
+        if let Op::Phi { ty: _, args } = i.op {
+            for a in args {
+                if a.block == p {
+                    to[i.dest] = a.value;
+                }
+            }
+        }
+    }
+    for i in f.blocks[b].insts {
+        if let Op::Phi { ty: _, args: _ } = i.op {
+            continue;
+        }
+        let v = f.value(f.ty(i.dest));
+        to.push(v);
+        insts.push(new Inst(v, renamed(i.op, to)));
+        to[i.dest] = v;
+    }
+    let end = renamed_term(f.blocks[b].end(), to);
+    f.blocks[p].insts = insts;
+    f.blocks[p].term = Option::Some(end);
+}
+
+/// Returns the words of what `g` returned. The values that were it.
+fn words_returned(Func g, Gives gives) -> Vec<int> {
+    let look = Look::of(g);
+    let roots: Vec<int> = [];
+    for b in 0..g.blocks.len() {
+        if let Term::Return { lo, hi: _, more: _ } = g.blocks[b].end() {
+            let v = lo.unwrap_or(0);
+            roots.push(look.first(v));
+            let insts = g.blocks[b].insts;
+            let words: Vec<int> = [];
+            for k in 0..gives.types.len() {
+                let w = g.value(gives.types[k]);
+                insts.push(new Inst(w, Op::ProductLoad { object: v, slot: k }));
+                words.push(w);
+            }
+            for w in words {
+                if is_counted(g.ty(w)) {
+                    insts
+                        .push(
+                            new Inst(g.value(Ty::Bool), Op::RcInc { src: w, guard: Option::None }),
+                        );
+                }
+            }
+            insts.push(new Inst(g.value(Ty::Bool), Op::RcDec { src: v, guard: Option::None }));
+            g.blocks[b].insts = insts;
+            g.blocks[b].term = Option::Some(
+                Term::Return { lo: Option::Some(words[0]), hi: second(words), more: later(words) },
+            );
+        }
+    }
+    g.ret = Option::Some(gives.types[0]);
+    g.ret_hi = if gives.types.len() > 1 {
+        Option::Some(gives.types[1])
+    } else {
+        Option::None
+    };
+    if gives.types.len() > 1 {
+        g.layout = Layout::TwoSlot;
+    }
+    g.ret_more = [];
+    for k in 2..gives.types.len() {
+        g.ret_more.push(gives.types[k]);
+    }
+    return roots;
+}
+
+fn is_counted(Ty t) -> bool {
+    return is_heap_word(t) || t == Ty::MaybeObj;
+}
+
+fn second(Vec<int> words) -> Option<int> {
+    return if words.len() > 1 {
+        Option::Some(words[1])
+    } else {
+        Option::None
+    };
+}
+
+fn later(Vec<int> words) -> Vec<int> {
+    let out: Vec<int> = [];
+    for k in 2..words.len() {
+        out.push(words[k]);
+    }
+    return out;
+}
+
+/// Reads the words in `views` in place of the objects that had them. Whether
+/// nothing else is left of those.
+fn read_from(Func g, HashMap<int, HashMap<int, int>> views) -> bool {
+    if views.len() == 0 {
+        return true;
+    }
+    let to: Vec<int> = [];
+    for v in 0..g.types.len() {
+        to.push(v);
+    }
+    for b in 0..g.blocks.len() {
+        let insts: Vec<Inst> = [];
+        for i in g.blocks[b].insts {
+            let from = -1;
+            for v in reads(i.op) {
+                if views.contains(v) {
+                    from = v;
+                }
+            }
+            if from < 0 {
+                insts.push(i);
+                continue;
+            }
+            if let Op::HomeStore { home, value: _ } = i.op {
+                let zero = g.value(Ty::I64);
+                insts.push(new Inst(zero, Op::Const { value: Const::I64(0) }));
+                insts.push(new Inst(i.dest, Op::HomeStore { home: home, value: zero }));
+                continue;
+            }
+            if let Op::Call {
+                hi: _,
+                more: _,
+                target: _,
+                args: _,
+            } = i.op {
+                return false;
+            }
+            let slot = match i.op {
+                Op::ProductLoad { object: _, slot } => slot,
+                Op::MatchPayload { scrutinee: _, index } => index,
+                default => -1,
+            };
+            if slot < 0 {
+                // Its counts, and its other names.
+                continue;
+            }
+            let words = views.get(from).unwrap_or(HashMap::new());
+            let v = words.get(slot).unwrap_or(-1);
+            if v < 0 || g.ty(v) != g.ty(i.dest) {
+                return false;
+            }
+            to[i.dest] = v;
+        }
+        g.blocks[b].insts = insts;
+    }
+    for v in to.len()..g.types.len() {
+        to.push(v);
+    }
+    for b in 0..g.blocks.len() {
+        let insts: Vec<Inst> = [];
+        for i in g.blocks[b].insts {
+            insts.push(new Inst(i.dest, renamed(i.op, to)));
+        }
+        g.blocks[b].insts = insts;
+        g.blocks[b].term = Option::Some(renamed_term(g.blocks[b].end(), to));
+    }
+    return true;
+}
+
+/// The instructions `insts` and after them the call `i` as one of the twin `t`.
+fn call_twin(
+    Func f,
+    Vec<Inst> insts,
+    Inst i,
+    Twin t,
+    HashMap<int, HashMap<int, int>> views,
+) -> Vec<Inst> {
+    let old = args_of(i);
+    let args: Vec<int> = [];
+    let taken = 0;
+    for p in 0..old.len() {
+        if taken == t.takes.len() || t.takes[taken].at != p {
+            args.push(old[p]);
+            continue;
+        }
+        let x = t.takes[taken];
+        taken += 1;
+        for k in 0..x.slots.len() {
+            if let Option::Some(words) = views.get(old[p]) {
+                args.push(words.get(x.slots[k]).unwrap_or(0));
+            } else {
+                let w = f.value(x.types[k]);
+                insts.push(new Inst(w, Op::ProductLoad { object: old[p], slot: x.slots[k] }));
+                args.push(w);
+            }
+        }
+    }
+    if t.gives.is_none() {
+        insts
+            .push(
+                new Inst(
+                    i.dest,
+                    Op::Call { hi: Option::None, more: [], target: t.label, args: args },
+                ),
+            );
+        return insts;
+    }
+    let gives = t.gives.unwrap_or(new Gives(AllocKind::Array, 0, [], []));
+    let words: Vec<int> = [];
+    for ty in gives.types {
+        words.push(f.value(ty));
+    }
+    let call = Op::Call { hi: second(words), more: later(words), target: t.label, args: args };
+    insts.push(new Inst(words[0], call));
+    f.value_locs = placed(f.value_locs, i.dest, words[0]);
+    f.op_locs = placed(f.op_locs, i.dest, words[0]);
+    f.sets.pure_calls = without(f.sets.pure_calls, i.dest);
+    f.sets.steady_calls = without(f.sets.steady_calls, i.dest);
+    // The object has an owner, and it those the words came with.
+    let owned = 0;
+    for k in 0..words.len() {
+        if is_counted(gives.types[k]) {
+            owned |= 1 << k;
+        }
+    }
+    match gives.kind {
+        AllocKind::Object(_, _) => {
+            insts
+                .push(
+                    new Inst(i.dest, Op::Alloc { kind: gives.kind, elems: [], kinds: gives.kinds }),
+                );
+            insts.push(new Inst(f.value(Ty::Bool), Op::RcInc { src: i.dest, guard: Option::None }));
+            for k in 0..words.len() {
+                let mine = owned & (1 << k) != 0;
+                insts
+                    .push(
+                        new Inst(
+                            f.value(f.ty(words[k])),
+                            Op::HeapFieldStore {
+                                object: i.dest,
+                                value: words[k],
+                                index: k,
+                                scalar: !mine,
+                                owned: if mine {
+                                    Option::Some(words[k])
+                                } else {
+                                    Option::None
+                                },
+                            },
+                        ),
+                    );
+            }
+        },
+        default => {
+            insts
+                .push(
+                    new Inst(
+                        i.dest,
+                        Op::AllocAt {
+                            slot: Option::None,
+                            owned: owned,
+                            kind: gives.kind,
+                            elems: words,
+                            kinds: gives.kinds,
+                        },
+                    ),
+                );
+            insts.push(new Inst(f.value(Ty::Bool), Op::RcInc { src: i.dest, guard: Option::None }));
+        },
+    }
+    return insts;
+}
+
+/// `list` with the place of `old` for `now` too.
+fn placed(Vec<LocOf> list, int old, int now) -> Vec<LocOf> {
+    let at: Option<Loc> = Option::None;
+    for l in list {
+        if l.key == old {
+            at = Option::Some(l.loc);
+        }
+    }
+    if let Option::Some(l) = at {
+        list.push(new LocOf(now, l));
+    }
+    return list;
+}
+
+fn without(Vec<int> list, int v) -> Vec<int> {
+    let out: Vec<int> = [];
+    for x in list {
+        if x != v {
+            out.push(x);
+        }
+    }
+    return out;
+}

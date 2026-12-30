@@ -713,8 +713,10 @@ impl Counts {
                 for k in 0..self.waiting.len() {
                     self.waiting[k].homes = without(self.waiting[k].homes, home);
                 }
-                let k = self.at(self.object[value]);
-                if k >= 0 {
+                let x = self.object[value];
+                let k = self.at(x);
+                // Only one count waits: the home of another owner stays full.
+                if k >= 0 && (self.waiting[k].homes.len() == 0 || !self.owns(x, 2)) {
                     self.waiting[k].homes.push((home, value));
                     let zero = self.f.value(Ty::I64);
                     self.out.push(new Inst(zero, Op::Const { value: Const::I64(0) }));
