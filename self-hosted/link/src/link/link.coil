@@ -60,6 +60,9 @@ const SETUP: string = "__module_setup";
 /// What the compiler says of a function that is refused for another one.
 const CALLS_REFUSED: string = "a call of a function that is refused";
 
+/// And of a function of the runtime.
+const OF_RUNTIME: string = "a function of the runtime";
+
 /// Links what `main` of the last part reaches; its tests where it has some. An
 /// error names a function that is reached and has no code.
 fn link(Vec<Piece> parts) -> Result<Linked, string> {
@@ -604,7 +607,8 @@ fn refused(Program program, int at) -> string {
         let f = program.functions[all[k]];
         k += 1;
         let why = f.code.err().unwrap_or(CALLS_REFUSED);
-        if why != CALLS_REFUSED {
+        // A call of the runtime is code where it is.
+        if why != CALLS_REFUSED && why != OF_RUNTIME {
             return "`" + f.name + "`: " + why;
         }
         if let Option::Some(tree) = f.tree {

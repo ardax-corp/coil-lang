@@ -32,6 +32,7 @@ use compiler::derive::in_file;
 use compiler::effects::effect_mistakes;
 use compiler::outside::for_module;
 use compiler::escape::escape_mistakes;
+use compiler::later::Later;
 use compiler::lower::Tables;
 use compiler::lower::lower;
 use compiler::lower::slots_of;
@@ -361,7 +362,19 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
     for d in drops {
         any = any || d >= 0;
     }
-    let tables = new Tables(labels, cycle, known, takes, string_at, hosts, natives, slots, any);
+    let later = new Later(bodies, known, HashMap::new());
+    let tables = new Tables(
+        labels,
+        cycle,
+        known,
+        takes,
+        string_at,
+        hosts,
+        natives,
+        slots,
+        any,
+        later,
+    );
     let out: Vec<Compiled> = [];
     i = 0;
     for from in made.from {
@@ -377,7 +390,10 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
                     Option::None
                 },
                 match bodies[i] {
-                    Option::Some(b) => Result::Ok(new Made(b, lower(b, i, tables, f.module))),
+                    Option::Some(b) => {
+                        let code = lower(b, i, tables, f.module);
+                        Result::Ok(new Made(b, code))
+                    },
                     Option::None => Result::Err(why[i].unwrap_or("a function of the runtime")),
                 },
             ),
@@ -432,9 +448,8 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
         }
         tables.strings = string_at;
         for (f, body) in values {
-            whole.functions[f].code = Result::Ok(
-                new Made(body, lower(body, f, tables, whole.functions[f].module)),
-            );
+            let code = lower(body, f, tables, whole.functions[f].module);
+            whole.functions[f].code = Result::Ok(new Made(body, code));
         }
     }
     return whole;

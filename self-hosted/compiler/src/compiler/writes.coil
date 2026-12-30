@@ -596,6 +596,44 @@ fn root(Body body, int at) -> int {
     };
 }
 
+/// Whether two places of one local are in fields of it that are not the same.
+fn are_apart(Body body, int a, int b) -> bool {
+    let one = fields_to(body, a);
+    let other = fields_to(body, b);
+    let i = 0;
+    while i < one.len() && i < other.len() {
+        if one[i] < 0 || other[i] < 0 {
+            return false;
+        }
+        if one[i] != other[i] {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// The fields from the local of the place `at` to it, -1 for an element. None in a
+/// shared object, which may have other names.
+fn fields_to(Body body, int at) -> Vec<int> {
+    if root(body, at) == IN_SHARED {
+        return Vec::new();
+    }
+    return match body.exprs[at].kind {
+        Kind::Field(x, i) => {
+            let out = fields_to(body, x);
+            out.push(i);
+            out
+        },
+        Kind::Index(x, _) => {
+            let out = fields_to(body, x);
+            out.push(-1);
+            out
+        },
+        default => Vec::new(),
+    };
+}
+
 /// The item of a tuple that `at` is or is a part of, or -1.
 fn item_in(Body body, int at) -> int {
     return match body.exprs[at].kind {
@@ -1087,6 +1125,7 @@ fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
             Option::Some(c) => {
                 let (effect, args) = c;
                 let i = 0;
+                let written: Vec<int> = [];
                 for a in args {
                     let l = root(body, a);
                     if has(effect.writes, i) && l != -1 {
@@ -1095,9 +1134,17 @@ fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
                                 return Option::Some("two arguments that are written of one object");
                             }
                         }
-                        to.push(l);
+                        for x in written {
+                            if root(body, x) == l && !are_apart(body, x, a) {
+                                return Option::Some("two arguments that are written of one object");
+                            }
+                        }
+                        written.push(a);
                     }
                     i += 1;
+                }
+                for a in written {
+                    to.push(root(body, a));
                 }
             },
             default => {},

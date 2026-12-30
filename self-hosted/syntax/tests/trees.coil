@@ -91,6 +91,7 @@ test("no word is reserved") {
     same(e("from + with - default"), "(- (+ from with) default)");
     same(e("if with { 1 } else { in }"), "(if with { => 1 } else { => in })");
     same(e("resume g with with"), "(resume g with)");
+    same(e("if a == resume { 1 } else { 2 }"), "(if (== a resume) { => 1 } else { => 2 })");
     same(e("x.match(new)"), "(call (. x match) new)");
 }
 

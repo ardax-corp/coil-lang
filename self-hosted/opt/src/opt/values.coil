@@ -268,10 +268,12 @@ impl Memory {
     }
 
     pub fn set_slot(int k, int now) {
-        while self.slots.len() <= k {
-            self.slots.push(0);
+        let slots = self.slots;
+        while slots.len() <= k {
+            slots.push(0);
         }
-        self.slots[k] = now;
+        slots[k] = now;
+        self.slots = slots;
     }
 }
 
