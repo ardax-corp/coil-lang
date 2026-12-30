@@ -5,7 +5,8 @@ Builds every .coil program under the given folders (`tests` and `examples` by
 default) with both, runs it, and compares the output and what objects are left
 behind. Nothing of the Rust compiler is in the ones built here. What a program
 needs that the compiler here does not take is counted by reason, most programs
-first; `--opt` optimizes them with `self-hosted/opt`. With `--cases`, each test of a
+first; `--opt` optimizes them with `self-hosted/opt`. Each archive must be byte for byte what
+rkyv makes of what it reads there. With `--cases`, each test of a
 file whose tests all pass is also run alone, as `coil test` does.
 
 Needs `cargo build --release -p coil` and `cargo build --release -p compiler
@@ -52,6 +53,17 @@ def defines(file):
     return [x for a, b in zip(words, words[1:]) if a == "--define" or a.startswith("--comptime-") for x in (a, b)]
 
 
+def memory(file, given):
+    """The memory strategy of a program: its `// @memory` line's, or the one of the run."""
+    line = re.search(r"^// @memory (\w+)", file.read_text(errors="replace"), re.M)
+    return line[1] if line else given
+
+
+def skipped(file, given):
+    """Whether a test says it is not for programs under the strategy of the run."""
+    return given and re.search(rf"^// @skip memory-{given}\b", file.read_text(errors="replace"), re.M)
+
+
 def without_frames(errors):
     """The text without the frames of a backtrace: calls and the places in them
     are named in another way."""
@@ -66,15 +78,17 @@ def main():
     ap.add_argument("--show", type=int, default=10, metavar="N", help="print N cases of each kind")
     ap.add_argument("--opt", action="store_true", help="optimize the programs built here")
     ap.add_argument("--cases", action="store_true", help="also run each test alone")
+    ap.add_argument("--memory", default="", metavar="NAME", help="the strategy of the programs that name none, as `coil --memory` takes it")
     ap.add_argument("--keep", type=Path, help="work in this folder, and leave it for the next run with the same files")
+    ap.add_argument("--jobs", type=int, default=os.cpu_count(), metavar="N", help="run N processes at a time")
     args = ap.parse_args()
     check_tables()
     files = sorted(
         f for d in args.folders for f in ([d.resolve()] if d.is_file() else d.resolve().rglob("*.coil"))
-        if "compile_fail" not in f.parts
+        if "compile_fail" not in f.parts and not skipped(f, args.memory)
     )[::args.every]
     stdlib = args.stdlib.resolve()
-    pool = concurrent.futures.ThreadPoolExecutor(os.cpu_count())
+    pool = concurrent.futures.ThreadPoolExecutor(args.jobs)
     counts, reasons = collections.Counter(), collections.Counter()
     example, alone = {}, []
 
@@ -97,6 +111,7 @@ def main():
             if args.keep and made.exists() and made.stat().st_mtime > max(f.stat().st_mtime, (RELEASE / "coil").stat().st_mtime):
                 return i
             done = quiet([RELEASE / "coil", "compile", "-O", "0", "--no-build-cache", "--include-tests", *GRANTS, *defines(f),
+                          *(["--memory", m] if (m := memory(f, args.memory)) else []),
                           "--root", stdlib, "--root", REPO / "examples/src", "--root", f.parent, f, "-o", made], cwd=REPO)
             return i if done and done.returncode == 0 else None
 
@@ -104,13 +119,13 @@ def main():
 
         def ours(part):
             """The files whose build stopped the compiler."""
-            left, stopped = [i for i in built if i % os.cpu_count() == part], []
+            left, stopped = [i for i in built if i % args.jobs == part], []
             while left:
                 listing = tmp / f"list{part}"
                 wanted = set(left)
                 listing.write_text("".join(f"{f}\n" if i in wanted else "\n" for i, f in enumerate(files)))
                 done = subprocess.run([RELEASE / "coil", "run", "-A", tmp / "build.ccoil", "--", "--root", stdlib, "--root", REPO / "examples/src",
-                                       *(["--opt"] if args.opt else []), *(["--cases"] if args.cases else []), "--prelude", REPO / "compiler/src/prelude", listing, tmp / "here"], cwd=REPO, capture_output=True)
+                                       *(["--opt"] if args.opt else []), *(["--cases"] if args.cases else []), *(["--memory", args.memory] if args.memory else []), "--prelude", REPO / "compiler/src/prelude", listing, tmp / "here"], cwd=REPO, capture_output=True)
                 if done.returncode == 0:
                     break
                 at = files.index(Path(Path(f"{listing}.last").read_text()))
@@ -121,7 +136,7 @@ def main():
         for i in built:
             for end in ("ccoil", "no"):
                 (tmp / f"here/{i}.{end}").unlink(missing_ok=True)
-        stopped = dict(x for part in pool.map(ours, range(os.cpu_count())) for x in part)
+        stopped = dict(x for part in pool.map(ours, range(args.jobs)) for x in part)
 
         def check(i):
             f = files[i]
@@ -130,6 +145,8 @@ def main():
             if (no := tmp / f"here/{i}.no").exists():
                 why = no.read_text()
                 return i, "refused" if why.startswith("`") else "wrong", why
+            if b"as rkyv writes it: true" not in quiet([RELEASE / "examples/mir_section", "header", tmp / f"here/{i}.ccoil"]).stdout:
+                return i, "another form", "than rkyv gives the archive"
             leaks = dict(os.environ, COIL_RC_LEAKS="1")
             a, b, again = (quiet([RELEASE / "coil", "run", *GRANTS, x], cwd=f.parent, env=leaks)
                            for x in (tmp / f"rust/{i}.ccoil", tmp / f"here/{i}.ccoil", tmp / f"rust/{i}.ccoil"))
@@ -156,7 +173,7 @@ def main():
 
         for i, kind, why in pool.map(check, built):
             if kind == "refused":
-                reason = why.split("`: ", 1)[-1].split(": `")[0].strip()
+                reason = re.sub(r"\(perhaps .*?: ", "(", why.split("`: ", 1)[-1].split(": `")[0]).strip()
                 reasons[reason] += 1
                 example.setdefault(reason, (files[i], why))
                 counts[kind] += 1
@@ -170,7 +187,7 @@ def main():
     print(f"{len(files)} files, {len(built)} compile: " + ", ".join(f"{n} {k}" for k, n in counts.most_common()))
     if args.cases:
         print(f"{sum(alone)} tests pass alone")
-    sys.exit(any(counts[k] for k in ("other run", "a test fails alone", "wrong", "stopped the compiler")))
+    sys.exit(any(counts[k] for k in ("other run", "another form", "a test fails alone", "wrong", "stopped the compiler")))
 
 
 if __name__ == "__main__":
