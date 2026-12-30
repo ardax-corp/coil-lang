@@ -137,7 +137,7 @@ def main():
             leaks = dict(os.environ, COIL_RC_LEAKS="1")
             a, b, again = (quiet([RELEASE / "coil", "run", *GRANTS, x], cwd=f.parent, env=leaks) for x in (tmp / f"{i}.ccoil", new, tmp / f"{i}.ccoil"))
             if a is None or again is None or (a.stdout, a.returncode, a.stderr) != (again.stdout, again.returncode, again.stderr):
-                if a and b and a.returncode == again.returncode and a.returncode != b.returncode:
+                if a and b and again and a.returncode == again.returncode and a.returncode != b.returncode:
                     return i, [("other end", (b.stdout + b.stderr).decode(errors="replace")[-600:])]
                 return i, [("run differs each time", None)]
             if b is None or (a.stdout, a.returncode) != (b.stdout, b.returncode):

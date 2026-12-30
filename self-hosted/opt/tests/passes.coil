@@ -1,5 +1,6 @@
 // Each test gives a function as text, runs it before and after the passes,
 // and checks that it does the same with less.
+use string::format;
 use collections::map::HashMap;
 use mir::func::Block;
 use mir::func::Body;
@@ -227,6 +228,9 @@ fn op(string name, Ty ty, Vec<string> w, Func f) -> Op {
     }
     if name == "yield" {
         return Op::Yield { value: args[0], from: false, receive: false, missing: Option::None };
+    }
+    if name == "from" {
+        return Op::Yield { value: args[0], from: true, receive: true, missing: Option::None };
     }
     if name == "phi" {
         let from: Vec<PhiArg> = [];
@@ -1248,6 +1252,227 @@ test("a generator that is left lets go of what it holds") {
     );
     let (first, run) = streamed([g, f], 7);
     assert!(first == 7 && run.left() == 0);
+}
+
+/// `0..v0`, which returns how many those are.
+fn upto() -> Func {
+    return func(
+        "upto",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 0
+        jump bb1
+        bb1
+        v2 i64 = phi 0:v1 2:v6
+        v3 bool = lt v2 v0
+        br v3 bb2 bb3
+        bb2
+        v4 bool = yield v2
+        v5 i64 = const 1
+        v6 i64 = add v2 v5
+        jump bb1
+        bb3
+        return v2",
+    );
+}
+
+/// The sum of what generator 1 gives and returns.
+fn sum_of_one() -> Func {
+    return func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 0
+        v2 heapref = coro 1 v0
+        v3 bool = inc v2
+        jump bb1
+        bb1
+        v4 i64 = phi 0:v1 2:v6
+        v5 i64 = resume v2
+        v6 i64 = add v4 v5
+        v7 bool = done v2
+        br v7 bb3 bb2
+        bb2
+        jump bb1
+        bb3
+        v8 bool = dec v2
+        return v6",
+    );
+}
+
+test("a generator that delegates runs in place with the other one") {
+    let g = func(
+        "twice",
+        [Ty::I64],
+        "
+        bb0
+        v1 heapref = coro 0 v0
+        v2 bool = inc v1
+        v3 i64 = from v1
+        v4 bool = dec v1
+        v5 i64 = add v3 v3
+        v6 heapref = coro 0 v5
+        v7 bool = inc v6
+        v8 i64 = from v6
+        v9 bool = dec v6
+        v10 i64 = add v5 v8
+        return v10",
+    );
+    // 0..5, then 0..10, then 20.
+    let (sum, run) = streamed([upto(), g, sum_of_one()], 5);
+    assert!(sum == 10 + 45 + 20 && run.made() == 0, format("%i", sum));
+}
+
+test("a generator resumed before it is delegated to goes on there") {
+    let g = func(
+        "rest",
+        [Ty::I64],
+        "
+        bb0
+        v1 heapref = coro 0 v0
+        v2 bool = inc v1
+        v3 i64 = resume v1
+        v4 i64 = resume v1
+        v5 i64 = from v1
+        v6 bool = dec v1
+        return v4",
+    );
+    // 2, 3 and 4, then the 1 it kept.
+    let (sum, run) = streamed([upto(), g, sum_of_one()], 5);
+    assert!(sum == 10 && run.made() == 0, format("%i", sum));
+}
+
+test("an outer generator that is left lets go of what the inner one holds") {
+    let inner = func(
+        "first",
+        [Ty::HeapRef],
+        "
+        bb0
+        v1 i64 = word v0
+        v2 bool = home 0 v1
+        v3 i64 = load v0 0
+        v4 bool = yield v3
+        v5 i64 = const 0
+        v6 bool = home 0 v5
+        v7 bool = dec v0
+        return v5",
+    );
+    inner.homes = [Ty::I64];
+    let outer = func(
+        "outer",
+        [Ty::I64],
+        "
+        bb0
+        v1 heapref = tuple v0
+        v2 bool = inc v1
+        v3 heapref = coro 0 v1
+        v4 bool = inc v3
+        v5 bool = dec v1
+        v6 i64 = word v3
+        v7 bool = home 0 v6
+        v8 i64 = from v3
+        v9 i64 = const 0
+        v10 bool = home 0 v9
+        v11 bool = dec v3
+        return v8",
+    );
+    outer.homes = [Ty::I64];
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 heapref = coro 1 v0
+        v2 bool = inc v1
+        v3 i64 = resume v1
+        v4 bool = dec v1
+        return v3",
+    );
+    let (first, run) = streamed([inner, outer, f], 7);
+    assert!(first == 7 && run.left() == 0);
+}
+
+test("an argument that moves to another home has one count") {
+    let g = func(
+        "moves",
+        [Ty::HeapRef],
+        "
+        bb0
+        v1 i64 = word v0
+        v2 bool = home 0 v1
+        v3 i64 = load v0 0
+        v4 bool = yield v3
+        v5 bool = home 1 v1
+        v6 i64 = const 0
+        v7 bool = home 0 v6
+        v8 bool = yield v6
+        v9 bool = home 1 v6
+        v10 bool = dec v0
+        return v6",
+    );
+    g.homes = [Ty::I64, Ty::I64];
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 heapref = tuple v0
+        v2 bool = inc v1
+        v3 heapref = coro 0 v1
+        v4 bool = inc v3
+        v5 bool = dec v1
+        v6 i64 = resume v3
+        v7 i64 = resume v3
+        v8 i64 = resume v3
+        v9 bool = dec v3
+        return v6",
+    );
+    let (first, run) = streamed([g, f], 7);
+    assert!(first == 7 && run.left() == 0);
+}
+
+test("generators that make each other stay objects") {
+    let one = fn (string name, int other) => func(
+        name,
+        [Ty::I64],
+        format(
+            "
+        bb0
+        v1 i64 = const 0
+        v2 bool = lt v1 v0
+        br v2 bb1 bb2
+        bb1
+        v3 bool = yield v0
+        v4 i64 = const -1
+        v5 i64 = add v0 v4
+        v6 heapref = coro %i v5
+        v7 bool = inc v6
+        v8 i64 = from v6
+        v9 bool = dec v6
+        jump bb2
+        bb2
+        return v1",
+            other,
+        ),
+    );
+    let s = new Section([], []);
+    for f in [one("a", 1), one("b", 0), sum_of_one()] {
+        s.bodies.push(new Body(f.name, Option::None, Option::Some(s.bodies.len()), f));
+    }
+    optimize(s);
+    for b in s.bodies {
+        let made = 0;
+        for x in b.func.blocks {
+            for i in x.insts {
+                if let Op::Alloc { kind: _, elems: _, kinds: _ } = i.op {
+                    made += 1;
+                }
+            }
+        }
+        assert!(made == 1, func_text(b.func));
+    }
 }
 
 test("an object only a clean-up reads is made") {
