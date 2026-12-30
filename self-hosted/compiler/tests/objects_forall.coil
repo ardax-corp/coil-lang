@@ -1,0 +1,172 @@
+// @flags --allow-read --allow-write --allow-env
+// Objects of traits and values of `forall` types: what is taken and made of them, and
+// the mistakes. That such programs run is checked by `tools/compare.py`.
+use compiler::compile::compile;
+use mir::verify::verify;
+use tests::assert;
+use text::{Joined, Searchable};
+
+/// `CODE message` of each error of `source`.
+fn errors(string source) -> string {
+    let out: Vec<string> = [];
+    for d in compile(source).found[0].diagnostics {
+        out.push(d.code + " " + d.message);
+    }
+    return out.join("\n");
+}
+
+/// The functions that are made of `source`, with the types each is made for.
+fn made(string source) -> string {
+    let program = compile(source);
+    for d in program.found[0].diagnostics {
+        panic d.message;
+    }
+    let out: Vec<string> = [];
+    for f in program.functions {
+        if f.module == 0 {
+            if let Result::Ok(c) = f.code {
+                if let Result::Err(why) = verify(c.mir) {
+                    panic f.name + ": " + why;
+                }
+                out.push(f.name);
+            }
+        }
+    }
+    return out.join(", ");
+}
+
+const SHAPES: string = "trait Shape<S> { fn area(S s) -> int {} fn grow(S s) {} } trait Same<S: Eq> { fn at(readonly S s) -> int {} } class Sq { pub n: int } impl Shape for Sq { fn area(Sq s) -> int { return s.n; } fn grow(Sq s) { s.n += 1; } } impl Shape for int { fn area(int s) -> int { return s; } fn grow(int s) {} } impl Same for int { fn at(readonly int s) -> int { return s; } } ";
+
+const ID: string = "fn id<T>(T x) -> T { return x; } fn inc(int x) -> int { return x; } fn shown<T: Show>(T x) -> string { return x.show(); } fn app(forall T. T -> T f, int n) -> int { return f(n); } fn text(forall T: Show. T -> string f, int n) -> string { return f(n); } ";
+
+test("a value goes into an object where one is expected") {
+    let out = made(
+        SHAPES + "class H { pub s: Shape } fn f(Shape s) -> int { s.grow(); return s.area(); } fn mk(int k) -> Shape { if k > 0 { return new Sq(k); } return k; } fn main() { let h = new H(3); let v: Vec<Shape> = [new Sq(1), 2]; v.push(mk(1)); let _ = f(h.s) + f(v[0]) + f(4); }",
+    );
+    // One for each type, and the call that tells which.
+    assert!(out.split("Shape for Sq::area").len() == 2);
+    assert!(out.split("Shape for int::area").len() == 2);
+    assert!(out.split("Shape::area").len() == 2);
+}
+
+test("objects are compared by what their trait asks for") {
+    assert!(errors(SHAPES + "fn f(Same a, Same b) -> bool { return a == b; }") == "");
+    assert!(
+        errors(SHAPES + "fn f(Shape a, Shape b) -> bool { return a == b; }") ==
+        "E0119 Cannot compare `Shape` trait objects with `==`: `Shape` has no `Eq` superclass",
+    );
+}
+
+test("what cannot be an object") {
+    assert!(
+        errors(SHAPES + "fn f(Shape s) {} fn g() { f(\"a\"); }") ==
+        "E0119 No instance for `Shape<string>`",
+    );
+    assert!(
+        errors(SHAPES + "fn f<T: Shape>(T s) -> Shape { return s; }") ==
+        "E0119 Cannot pack open generic value as `Shape`",
+    );
+}
+
+test("an object may be written by a method that is not `readonly`") {
+    assert!(
+        errors(
+            SHAPES + "fn f(readonly Same s) -> int { return s.at(); } fn main() { let _ = f(1); }",
+        ) == "",
+    );
+    assert!(
+        errors(
+            SHAPES +
+            "fn f(readonly Shape s) -> int { return s.area(); } fn main() { let _ = f(1); }",
+        ) == "E0107 Cannot call `.area()` on a `readonly` value: it mutates `self`",
+    );
+}
+
+test("a generic function is a value of a `forall` type") {
+    let out = made(
+        ID + "fn both(forall T. T -> T f) -> string { return f(\"a\") + f(1).show(); } fn relay(forall T. T -> T f) -> string { return both(f); } fn main() { let _ = both(id) + relay(id); let g: forall T. T -> T = id; let _ = g(1.5); }",
+    );
+    assert!(out.split("id").len() == 4, "for a string, an int and a float");
+}
+
+test("the names and order of its type parameters make no other type") {
+    assert!(
+        errors(
+            "fn f(forall A, B. B -> A -> int g) -> int { return g(1, 2); } fn h(forall X, Y. X -> Y -> int g) -> int { return f(g); }",
+        ) == "",
+    );
+}
+
+test("a less general one takes it too") {
+    let out = made(
+        "fn two<A: Show, B>(A a, B b) -> string { return a.show(); } fn f(forall T: Show. T -> T -> string g) -> string { return g(1, 2); } fn h(forall A: Show, B. A -> B -> string g) -> string { return f(g) + g(1, \"a\"); } fn main() { let _ = h(two); }",
+    );
+    assert!(out.split("two").len() == 3);
+}
+
+test("what is of one type is of no `forall` type") {
+    let no = "E0102 Type mismatch: expected `forall a. a -> a`, found `int -> int`";
+    assert!(errors(ID + "fn f() -> int { return app(inc, 1); }") == no);
+    assert!(errors(ID + "fn f() -> int { return app(fn (int v) => v + 1, 1); }") == no);
+    assert!(
+        errors(ID + "fn f(forall T. T -> T g, int -> int h) { h = g; }") ==
+        "E0102 Type mismatch: expected `int -> int`, found `forall a. a -> a`",
+    );
+}
+
+test("bounds of a `forall` type") {
+    let no = "E0119 Cannot pass constrained polymorphic value where unconstrained `forall` is expected";
+    assert!(
+        errors(
+            ID + "fn f() -> string { return text(shown, 1) + text(id2, 1); } fn id2<T>(T x) -> string { return \"\"; }",
+        ) == "",
+    );
+    assert!(errors(ID + "fn g(forall T. T -> string f) {} fn f() { g(shown); }") == no);
+    assert!(
+        errors(
+            ID + "fn g(forall T. T -> string f) {} fn f(forall T: Show. T -> string h) { g(h); }",
+        ) == no,
+    );
+    assert!(
+        errors(
+            "class P { pub a: int } fn f(forall T: Ord. T -> int g) -> int { return g(new P(1)); }",
+        ) == "E0119 No instance for `Ord<P>`",
+    );
+}
+
+test("neither goes to another thread") {
+    let of = "use thread::spawn; ";
+    let end = " is not `Send`, so it cannot cross threads";
+    assert!(
+        errors(
+            of + SHAPES + "fn w(Shape s) -> int { return 1; } fn f(Shape s) { let _ = spawn(w, s); let _ = spawn(w, 1); }",
+        ) == "E0119 spawn argument type `Shape`" + end,
+    );
+    assert!(
+        errors(
+            of + ID + "fn w(forall T. T -> T s) -> int { return 1; } fn f(forall T. T -> T s) { let _ = spawn(w, s); }",
+        ) == "E0119 spawn argument type `forall a. a -> a`" + end,
+    );
+}
+
+test("what a call through either does") {
+    let of = "trait Sh<S> { fn a(S s) -> int {} pure fn p(S s) -> int {} } " + "impl Sh for int { fn a(int s) -> int { return s; } pure fn p(int s) -> int { return s; } } ";
+    assert!(errors(of + "pure fn f(Sh s) -> int { return s.p(); } fn g() { let _ = f(1); }") == "");
+    assert!(
+        errors(of + "pure fn f(Sh s) -> int { return s.a(); } fn g() { let _ = f(1); }")
+            .contains("it calls `.a()`, which this analysis does not resolve"),
+    );
+    let to = "static let n: int = 0; fn id<T>(T x) -> T { return x; } " +
+             "fn up<T>(T x) -> T { n = n + 1; return x; } " +
+             "pure fn f(forall T. T -> T g) -> int { return g(1); } ";
+    assert!(
+        errors(to + "pure fn a() -> int { return f(id); } fn b() -> int { return f(up); }") == "",
+    );
+    assert!(errors(to + "pure fn a() -> int { return f(up); }").contains("`a` is declared `pure`"));
+    assert!(
+        errors(
+            to + "class H { pub g: forall T. T -> T } pure fn a(H h) -> int { return h.g(1); } fn b() { let _ = a(new H(id)); }",
+        )
+            .contains("it calls a function value it cannot resolve"),
+    );
+}

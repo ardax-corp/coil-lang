@@ -185,7 +185,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
         natives.push("");
         i += 1;
     }
-    let known = effects(bodies, natives);
+    let known = effects(bodies, natives, made.open);
     let homes: Vec<int> = [];
     let own_names: Vec<string> = [];
     for j in 0..bodies.len() {
@@ -203,7 +203,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
                 },
             );
     }
-    let of_module = new Homes(homes, own_names);
+    let of_module = new Homes(homes, own_names, made.open);
     i = 0;
     for b in bodies {
         if let Option::Some(body) = b {

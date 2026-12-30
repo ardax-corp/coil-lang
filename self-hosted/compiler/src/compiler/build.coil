@@ -327,7 +327,7 @@ impl Builder {
         };
         let at = self.checked.callee_of[e.id];
         let of = if at == VALUE {
-            result(self.checked.types[f.id])
+            self.checked.result_of(f.id, e.id)
         } else {
             with(
                 self.checked.functions[at].returns,
@@ -372,7 +372,10 @@ impl Builder {
         }
         if self.checked.callee_of[e.id] == VALUE {
             let of = self.expr(f);
-            return self.add(ty, e.start, e.end, Kind::CallValue(of, self.arguments(args)));
+            return self.given(
+                e,
+                self.add(ty, e.start, e.end, Kind::CallValue(of, self.arguments(args))),
+            );
         }
         if let ExprKind::Field(x, name) = peel(f).kind {
             let v = self.expr(x);
@@ -1208,7 +1211,7 @@ impl Builder {
         if let Option::Some(t) = self.checked.based.get(e.id) {
             return self.add(t, e.start, e.end, Kind::Retype(at));
         }
-        return match e.kind {
+        let seen = match e.kind {
             ExprKind::Group(_) => at,
             ExprKind::Unary(op, _) => if op == UnaryOp::Readonly {
                 at
@@ -1219,6 +1222,14 @@ impl Builder {
             ExprKind::Assign(_, _, value) => self.as_seen(value.id, at),
             default => self.as_seen(e.id, at),
         };
+        if let Option::Some(t) = self.checked.packed.get(e.id) {
+            let all = self.add(t, e.start, e.end, Kind::Pack(seen));
+            if let Option::Some(of) = self.checked.ranked.get(e.id) {
+                self.body.given.insert(all, of);
+            }
+            return all;
+        }
+        return seen;
     }
 
     /// Keeps what the type of `at`, the node of `id`, says with its `readonly`s.

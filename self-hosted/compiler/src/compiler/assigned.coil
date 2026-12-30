@@ -100,6 +100,7 @@ impl Walk {
             Kind::And(a, b) => self.maybe(a, b),
             Kind::Or(a, b) => self.maybe(a, b),
             Kind::Un(_, x) => self.expr(x),
+            Kind::Pack(x) => self.expr(x),
             Kind::Cast(x) => self.expr(x),
             Kind::Named(_, x) => self.expr(x),
             Kind::Spread(x) => self.expr(x),

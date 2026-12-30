@@ -127,12 +127,17 @@ impl Archive {
                 w.u32(x.local);
                 w.name(names[i][1], x.type_text);
                 w.u8(x.kind);
-                // A parameter.
-                w.u8(1);
+                w.u8(
+                    if x.param {
+                        1
+                    } else {
+                        0
+                    },
+                );
                 w.align(4);
                 w.u32(l.file);
-                w.u32(l.start);
-                w.u32(l.end);
+                w.u32(x.start);
+                w.u32(x.end);
                 i += 1;
             }
         }

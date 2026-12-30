@@ -21,6 +21,7 @@ use opt::known::made_of;
 use opt::lanes::in_lanes;
 use opt::loops::out_of_loops;
 use opt::picks::with_picks;
+use opt::reach::by_class;
 use opt::scan::by_bytes;
 use opt::settle::settle;
 use opt::settle::themselves;
@@ -249,6 +250,7 @@ fn loops(Func f, World world) {
         settle(f, themselves(f));
         settled(f, world);
     }
+    by_class(f);
 }
 
 fn settled(Func f, World world) {

@@ -136,6 +136,10 @@ impl Later {
                         writes = writes || leads(own, path) || leads(path, own);
                         if own.len() < path.len() && leads(own, path) {
                             let rest: Vec<int> = [];
+                            if let Kind::Pack(_) = body.exprs[args[i]].kind {
+                                // There it is the value in an object.
+                                rest.push(1);
+                            }
                             for k in own.len()..path.len() {
                                 rest.push(path[k]);
                             }

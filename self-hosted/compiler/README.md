@@ -170,6 +170,18 @@ up when the program runs. The traits of the language (`Eq`, `Ord`, `Add` to `Rem
 A trait may ask for fields (`x: int`), which any class or record with those has.
 Traits with constants are left out.
 
+A type `Shape` that names a trait is an object with any value that has an impl of it. The checker says
+where a value is put into one (`Checked.packed`), and `mono` makes a class for each type that is: a
+tag, then the value. A method called on such an object is a function that `mono` makes last, when
+all these types are known: it reads the tag and calls the method of the type on the value where it
+is. An object that a call may write to is not a copy of the value but a view of its place
+(`Kind::Pack`). Static functions of the trait, and methods that take or give other things made of its
+type, are left out. An object goes to no other thread.
+
+A `forall T. T -> T` is made the same way: its class stands for what it says, whatever its type
+parameters are called, each generic function that is put into one has a tag, and a call is a function made for
+the types of that call. A value of one `forall` type may go to a less general one, which holds it.
+
 A macro is an ordinary function once `compiler::macros` has written its `quote` as joins of
 text (`__macro_x`, `__derive_X`, `__attr_x`). `compiler::expand` compiles the module that declares it as a program of its own and
 runs it in `compiler::run`, which knows the whole runtime a macro may use: objects, counts, and the functions of

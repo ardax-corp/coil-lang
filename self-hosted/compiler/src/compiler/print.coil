@@ -1,4 +1,5 @@
 // HIR as text, in the form of `coil dissect --hir`.
+use collections::map::HashMap;
 use compiler::check::INIT;
 use compiler::check::LocalKind;
 use compiler::check::name_of;
@@ -15,6 +16,7 @@ use compiler::hir::bin_text;
 use compiler::hir::un_text;
 use compiler::hir::vec_text;
 use compiler::types::Niche;
+use compiler::types::is_rank;
 use compiler::types::Ty;
 use compiler::types::as_params;
 use compiler::types::is_compound;
@@ -49,10 +51,10 @@ fn body_text(Body body) -> string {
     for b in body.lambdas {
         before += body_text(b) + "\n";
     }
-    if body.generic > 0 {
+    if body.generic > 0 || has_ranks(body) {
         body = renamed(body);
     }
-    let p = new Printer(body, Vec::new());
+    let p = new Printer(body, Vec::new(), HashMap::new());
     let params: Vec<string> = [];
     let i = 0;
     while i < body.params {
@@ -121,18 +123,18 @@ fn renamed(Body body) -> Body {
         names.push("t" + i.show());
     }
     let args = as_params(names);
-    body.returns = with(body.returns, args);
+    body.returns = ranked(body.returns, args);
     if let Option::Some(t) = body.gives {
-        body.gives = Option::Some(with(t, args));
+        body.gives = Option::Some(ranked(t, args));
     }
     for i in body.seen.keys() {
         let t = body.seen.get(i) ?? body.returns;
-        body.seen.insert(i, numbered(with(t, args), names, names.len()));
+        body.seen.insert(i, numbered(ranked(t, args), names, names.len()));
     }
     for mut l in body.locals {
-        l.ty = with(l.ty, args);
+        l.ty = ranked(l.ty, args);
         if let Option::Some(t) = l.seen {
-            l.seen = Option::Some(with(t, args));
+            l.seen = Option::Some(ranked(t, args));
         }
     }
     let i = 0;
@@ -145,8 +147,8 @@ fn renamed(Body body) -> Body {
     }
     body.returns = numbered(body.returns, named, names.len());
     for n in body.exprs {
-        let ty = numbered(with(n.ty, args), named, names.len());
-        if is_local(n.kind, 0) && body.locals[0].name == "self" {
+        let ty = numbered(ranked(n.ty, args), named, names.len());
+        if body.generic > 0 && is_local(n.kind, 0) && body.locals[0].name == "self" {
             if let Ty::Class(c, name, _) = ty {
                 ty = Ty::Class(c, name, Vec::new());
             }
@@ -155,6 +157,60 @@ fn renamed(Body body) -> Body {
         i += 1;
     }
     return body;
+}
+
+/// `t` with the type parameters replaced, and those of the `forall` types in it named
+/// as in the Rust compiler: `t` and a number of their own.
+fn ranked(Ty t, Vec<Ty> args) -> Ty {
+    return named_ranks(with(t, args));
+}
+
+fn has_ranks(Body body) -> bool {
+    for n in body.exprs {
+        if has_rank(n.ty) {
+            return true;
+        }
+    }
+    for l in body.locals {
+        if has_rank(l.ty) {
+            return true;
+        }
+    }
+    return has_rank(body.returns);
+}
+
+fn has_rank(Ty t) -> bool {
+    if is_rank(t) {
+        return true;
+    }
+    for x in parts(t) {
+        if has_rank(x) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn named_ranks(Ty t) -> Ty {
+    let of: Vec<Ty> = [];
+    for x in parts(t) {
+        of.push(named_ranks(x));
+    }
+    if let Ty::Class(i, name, _) = t {
+        if is_rank(t) {
+            let k = 0;
+            while name.contains("@" + k.show() + ";") {
+                name = name.replace_all("@" + k.show() + ";", "t" + (10 * i + k).show());
+                k += 1;
+            }
+            return Ty::Class(i, name, of);
+        }
+    }
+    return if of.len() == 0 {
+        t
+    } else {
+        rebuilt(t, of)
+    };
 }
 
 /// `t` with the types that instances name as more type parameters after the
@@ -202,6 +258,8 @@ fn is_call(Kind k) -> bool {
 class Printer {
     pub body: Body,
     pub lines: Vec<string>,
+    /// The enum that a local for an object of a trait begins with.
+    pub begins: HashMap<int, Ty>,
 }
 
 impl Printer {
@@ -328,6 +386,15 @@ impl Printer {
         };
     }
 
+    /// The value that `x` puts into an object of a trait, else `x`.
+    fn unpacked(int x) -> int {
+        return if let Kind::Pack(y) = self.body.exprs[x].kind {
+            y
+        } else {
+            x
+        };
+    }
+
     pub fn node(int at, string pad) {
         let n = self.body.exprs[at];
         let below: Vec<int> = [];
@@ -381,6 +448,10 @@ impl Printer {
                 below = [x];
                 "builtin Retype"
             },
+            Kind::Pack(x) => {
+                self.node(x, pad);
+                return;
+            },
             Kind::Global(name, _) => "global " + name,
             Kind::Static(name, _) => "global " + name,
             Kind::Call(_, name, args) => {
@@ -432,11 +503,12 @@ impl Printer {
                 let ty = self.body.locals[l].ty;
                 let seen: Option<Ty> = Option::None;
                 if let Option::Some(x) = init {
-                    let given = self.body.exprs[x].ty;
+                    let given = self.body.exprs[self.unpacked(x)].ty;
                     seen = self.body.seen.get(x);
                     if !is_enum(ty) && is_enum(given) {
                         // An enum with numbers, which is one.
                         ty = given;
+                        self.begins.insert(l, ty);
                     }
                 }
                 word + self.local(l) + ": " + ty_text(seen ?? ty)
@@ -446,6 +518,25 @@ impl Printer {
                 "let " + self.pattern(p, self.body.exprs[x].ty)
             },
             Kind::Assign(place, v, _) => {
+                let x = self.unpacked(v);
+                if x != v {
+                    // The place is one of the value there.
+                    let ty = self.body.exprs[x].ty;
+                    self.lines.push(pad + "assign : " + ty_text(ty) + self.layout(ty));
+                    let there = self.body.exprs[place];
+                    let own = there.ty;
+                    there.ty = if let Kind::Local(l) = there.kind {
+                        self.begins.get(l) ?? own
+                    } else {
+                        ty
+                    };
+                    self.body.exprs[place] = there;
+                    self.node(place, pad + "  ");
+                    there.ty = own;
+                    self.body.exprs[place] = there;
+                    self.node(x, pad + "  ");
+                    return;
+                }
                 below = [place, v];
                 "assign"
             },

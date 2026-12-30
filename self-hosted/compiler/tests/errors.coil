@@ -830,7 +830,7 @@ test("writes to readonly values") {
         errors(
             c + "trait T<A> { fn t(readonly A self) {} } impl T for C { fn t(C self) { self.x = 2; } } fn f() { " +
             a + "a.t(); }",
-        ) == "E0107 `T for C::t` implements `T::t`, which declares `self` `readonly`, but it mutates it: writes field `x`",
+        ) == "E0107 Cannot call `.t()` on a `readonly` value: it mutates `self` (writes field `x`)\n" + "E0107 `T for C::t` implements `T::t`, which declares `self` `readonly`, but it mutates it: writes field `x`",
     );
     // Whether a function that calls back writes is up to what it is given.
     let calls = "trait Each<V> { fn each(V xs, int -> C -> int f) -> int {} } impl Each for Vec<C> { fn each(Vec<C> xs, int -> C -> int f) -> int { return f(0, xs[0]); } } fn look(int i, C c) -> int { return c.x; } fn put(int i, C c) -> int { c.x = 5; return 1; } ";

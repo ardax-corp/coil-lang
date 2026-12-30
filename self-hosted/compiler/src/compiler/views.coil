@@ -593,6 +593,9 @@ impl Finder {
                     Kind::Array(_) => {
                         why = "is stored";
                     },
+                    Kind::Pack(_) => {
+                        why = "is stored";
+                    },
                     Kind::Yield(_) => {
                         why = "is yielded";
                     },
@@ -893,6 +896,7 @@ impl Finder {
                 Kind::Array(args) => {
                     all = args;
                 },
+                Kind::Pack(x) => all.push(x),
                 Kind::Make(_, args) => {
                     all = args;
                 },

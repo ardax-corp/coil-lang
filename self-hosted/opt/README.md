@@ -37,6 +37,7 @@ entered at, and drops the functions whose every call was copied.
 | `opt::scan` | finds the next byte a loop does something for, 64 at a time |
 | `opt::lanes` | runs loops over arrays of numbers eight elements at a time |
 | `opt::picks` | picks one of two numbers without a branch |
+| `opt::reach` | names an object anew where it is taken for one of a class with more fields |
 | `opt::homes` | drops stores to unwind homes that nothing can tell |
 | `opt::shape`, `opt::turns` | dominators and loops, and loops whose index goes by one |
 | `opt::effects`, `opt::host` | what an instruction or a function of the runtime may do |

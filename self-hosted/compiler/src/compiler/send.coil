@@ -76,6 +76,9 @@ class Fault {
 enum Why {
     Resource,
     Function,
+    /// An object of a trait or a value of a `forall` type: what is in it may be of any
+    /// type.
+    Opaque,
     Identity,
     /// It is no object: an instance of a `readonly class`, two words, or one.
     Value,
@@ -196,6 +199,9 @@ impl Threads {
         }
         self.seen.insert("class " + ty_text(ty), true);
         let def = self.classes[at];
+        if def.of >= 0 || def.rank.is_some() {
+            return Option::Some(new Fault(ty_text(ty), Why::Opaque));
+        }
         let one = def.shared || def.view || def.drop >= 0;
         for f in def.fields {
             if one && !def.sealed && !f.fixed && !is_shareable(f.ty) {
@@ -261,6 +267,7 @@ fn help(Why why, Prop what, string text, bool generic) -> string {
                        " put it in a `class` field if you need a weak handle",
         Why::Resource => RESOURCE,
         Why::Function => FUNCTION,
+        Why::Opaque => "the type is not known well enough to tell whether it may cross threads",
         Why::Identity => if what == Prop::Sync {
             READ
         } else {
