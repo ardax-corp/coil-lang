@@ -78,6 +78,7 @@ use syntax::ast::While;
 use syntax::diagnostic::Diagnostic;
 use syntax::diagnostic::Label;
 use syntax::diagnostic::slice;
+use syntax::lexer::Lexed;
 use syntax::lexer::lex;
 use syntax::text::byte_value;
 use syntax::token::Comment;
@@ -112,6 +113,23 @@ fn parse_at(string source, int offset, int first_id) -> Parsed<File> {
     let items = p.items(false);
     let end = p.here();
     return p.finish(new File(offset, end, items));
+}
+
+/// Parses the declarations made of `tokens`, which stand in `source` in any order:
+/// a file where some of them were replaced by others, which are behind the text of
+/// the file, from `made` on. `comments` are those of the file.
+fn parse_tokens(
+    string source,
+    Tokens tokens,
+    Vec<Comment> comments,
+    int made,
+    int first_id,
+) -> Parsed<File> {
+    let p = Parser::over(source, new Lexed(tokens, comments, Vec::new()), 0, first_id);
+    p.made = made;
+    let items = p.items(false);
+    let end = p.here();
+    return p.finish(new File(0, end, items));
 }
 
 /// Parses one expression.
@@ -356,6 +374,9 @@ fn int_value(string s, bool negative) -> Result<int, string> {
     };
 }
 
+/// Behind every position.
+const ANYWHERE: int = 1 << 31;
+
 class Parser {
     source: string,
     offset: int,
@@ -384,6 +405,8 @@ class Parser {
     /// is not worth a word.
     hopeless: bool,
     diagnostics: Vec<Diagnostic>,
+    /// Where the text begins that is not in its place (`parse_tokens`).
+    pub made: int,
     /// The token at which an unclosed block was reported.
     unclosed_at: int,
     /// How many errors there were when the last item began. A brace that
@@ -394,11 +417,12 @@ class Parser {
 impl Parser {
     pub static fn new(string source, int offset, int first_id) -> Parser {
         let lexed = lex(source);
-        let toks = lexed.tokens;
         if offset != 0 {
+            let toks = lexed.tokens;
             for i in 0..toks.spans.len() {
                 toks.spans[i] = span(toks.start(i) + offset, toks.end(i) + offset);
             }
+            lexed.tokens = toks;
             for mut c in lexed.comments {
                 c.start += offset;
                 c.end += offset;
@@ -412,6 +436,12 @@ impl Parser {
                 }
             }
         }
+        return Parser::over(source, lexed, offset, first_id);
+    }
+
+    /// A parser of what the lexer made of `source`, which stands at `offset`.
+    pub static fn over(string source, Lexed lexed, int offset, int first_id) -> Parser {
+        let toks = lexed.tokens;
         return new Parser(
             source,
             offset,
@@ -430,6 +460,7 @@ impl Parser {
             false,
             lexed.errors.len() > 0,
             lexed.errors,
+            ANYWHERE,
             -1,
             0,
         );
@@ -498,7 +529,7 @@ impl Parser {
     /// expected, is an empty range after the last token, inside its parent.
     fn start_of(int start) -> int {
         let end = self.prev_end;
-        return if start > end {
+        return if start > end && (start < self.made || end >= self.made) {
             end
         } else {
             start
