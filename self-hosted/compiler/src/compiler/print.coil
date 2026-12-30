@@ -17,6 +17,7 @@ use compiler::types::Niche;
 use compiler::types::Ty;
 use compiler::types::as_params;
 use compiler::types::is_compound;
+use compiler::types::is_coroutine;
 use compiler::types::cases;
 use compiler::types::enum_name;
 use compiler::types::element;
@@ -26,8 +27,11 @@ use compiler::types::is_enum;
 use compiler::types::is_fn;
 use compiler::types::is_pair;
 use compiler::types::is_readonly;
+use compiler::types::is_float;
 use compiler::types::is_tuple;
+use compiler::types::same_head;
 use compiler::types::is_two;
+use compiler::types::is_generic;
 use compiler::types::niche;
 use compiler::types::parts;
 use compiler::types::rebuilt;
@@ -80,8 +84,10 @@ fn body_text(Body body) -> string {
     p
         .lines
         .push(
-            head + "(" + params.join(", ") + ") -> " + ty_text(body.seen.get(-1) ?? body.returns) +
-            p.layout(body.returns) + (if body.generic > 0 && !body.method && !body.by_value {
+            head + "(" + params.join(", ") + ") -> " + (match body.gives {
+                Option::Some(t) => ty_text(body.seen.get(-1) ?? t) + " coro",
+                Option::None => ty_text(body.seen.get(-1) ?? body.returns) + p.layout(body.returns),
+            }) + (if body.generic > 0 && !body.method && !body.by_value {
                 " generic"
             } else {
                 ""
@@ -112,6 +118,9 @@ fn renamed(Body body) -> Body {
     }
     let args = as_params(names);
     body.returns = with(body.returns, args);
+    if let Option::Some(t) = body.gives {
+        body.gives = Option::Some(with(t, args));
+    }
     for i in body.seen.keys() {
         let t = body.seen.get(i) ?? body.returns;
         body.seen.insert(i, numbered(with(t, args), names, names.len()));
@@ -206,6 +215,10 @@ impl Printer {
             " [pair " + enum_name(t) + "]"
         } else if is_tuple(t) && is_two(t, self.body.enums) {
             " [pair product]"
+        } else if same_head(t, Ty::Range(Ty::Int)) {
+            " [pair range]"
+        } else if same_head(t, Ty::RangeInclusive(Ty::Int)) {
+            " [pair range_inclusive]"
         } else {
             ""
         };
@@ -245,14 +258,33 @@ impl Printer {
     }
 
     /// A `for` over a value with an iterator.
-    fn turn(Turn f, string pad) {
+    /// How a `for` over a `t` counts.
+    fn counted(Ty t) -> string {
+        if is_coroutine(t) {
+            return "Coroutine";
+        }
+        return match t {
+            Ty::Range(e) => "Range { inclusive: false, float: " + is_float(e).show() + " }",
+            Ty::RangeInclusive(e) => "Range { inclusive: true, float: " + is_float(e).show() + " }",
+            default => "Array",
+        };
+    }
+
+    fn turn(Turn f, Node n, string pad) {
+        let next = "None, counted: ";
+        if let Option::Some(name) = f.next {
+            next = "Some(\"" + name + "\"), counted: None";
+        }
+        if let Kind::ForIn(_, over, _) = n.kind {
+            next += "Some(" + self.counted(self.body.exprs[over].ty) + ")";
+        }
         self
             .lines
             .push(
                 pad + "for " + self.pattern(f.pat, f.item) + " in (Custom { into_iter_fqn: " + match f.into {
                     Option::Some(name) => "Some(\"" + name + "\")",
                     Option::None => "None",
-                } + ", next_fqn: Some(\"" + f.next + "\"), counted: None }) : unit",
+                } + ", next_fqn: " + next + " }) : unit",
             );
         self.node(f.over, pad + "  ");
         self.node(f.body, pad + "  ");
@@ -290,8 +322,10 @@ impl Printer {
         let layout = self.layout(n.ty);
         let arms: Vec<Arm> = [];
         let item: Option<int> = Option::None;
+        // Of a `yield`: the type of what it is without a value.
+        let zero: Option<Ty> = Option::None;
         if let Option::Some(f) = self.body.turns.get(at) {
-            self.turn(f, pad);
+            self.turn(f, n, pad);
             return;
         }
         let head = match n.kind {
@@ -354,13 +388,12 @@ impl Printer {
                 below = [x];
                 "call .show"
             },
+            Kind::Ends(x, _) => {
+                below = [x];
+                "ends"
+            },
             Kind::Range(a, b, inclusive) => {
                 below = [a, b];
-                layout = if inclusive {
-                    " [pair range_inclusive]"
-                } else {
-                    " [pair range]"
-                };
                 if inclusive {
                     "make range inclusive"
                 } else {
@@ -418,13 +451,8 @@ impl Printer {
             },
             Kind::ForIn(p, range, x) => {
                 below = [range, x];
-                "for " + self.pattern(p, element(self.body.exprs[range].ty)) + " in (" + match self
-                    .body
-                    .exprs[range]
-                    .kind {
-                    Kind::Range(_, _, i) => "Range { inclusive: " + i.show() + ", float: false }",
-                    default => "Array",
-                } + ")"
+                "for " + self.pattern(p, element(self.body.exprs[range].ty)) + " in (" +
+                self.counted(self.body.exprs[range].ty) + ")"
             },
             Kind::Break => "break",
             Kind::Continue => "continue",
@@ -507,6 +535,28 @@ impl Printer {
                 below = [x];
                 "call black_box"
             },
+            Kind::Yield(x) => {
+                below = [x];
+                if niche(n.ty, self.body.enums) == Niche::No && !is_generic(n.ty) {
+                    zero = Option::Some(n.ty);
+                }
+                "yield"
+            },
+            Kind::YieldFrom(x) => {
+                below = [x];
+                "yield from"
+            },
+            Kind::Resume(x, sent) => {
+                below = [x];
+                if let Option::Some(v) = sent {
+                    below.push(v);
+                }
+                "resume"
+            },
+            Kind::Done(x) => {
+                below = [x];
+                "builtin Done"
+            },
             Kind::Lend(x) => {
                 below = [x];
                 "lend"
@@ -533,6 +583,9 @@ impl Printer {
         }
         if is_blame {
             self.lines.push(pad + "  lit true : bool");
+        }
+        if let Option::Some(t) = zero {
+            self.lines.push(pad + "  make Option::None#0 : " + ty_text(t) + self.layout(t));
         }
         if let Option::Some(i) = item {
             self.lines.push(pad + "  lit " + i.show() + " : int");

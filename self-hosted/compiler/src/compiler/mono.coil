@@ -28,6 +28,7 @@ use compiler::types::Ty;
 use compiler::types::has_form;
 use compiler::types::is_beyond;
 use compiler::types::cases;
+use compiler::types::COROUTINE;
 use compiler::types::Niche;
 use compiler::types::is_float;
 use compiler::types::is_kept;
@@ -37,6 +38,9 @@ use compiler::types::is_tuple;
 use compiler::types::niche;
 use compiler::types::numbers;
 use compiler::types::is_refused;
+use compiler::types::is_apart;
+use compiler::types::is_range;
+use compiler::types::lowered;
 use compiler::types::parts;
 use compiler::types::passes;
 use compiler::types::words;
@@ -142,6 +146,19 @@ fn instances(Checked checked, Vec<Option<Body>> bodies) -> Instances {
             m.out.bodies[at] = m.whole(at, b, m.args_of(at));
         }
         i += 1;
+    }
+    for mut c in m.out.classes {
+        for mut f in c.fields {
+            c.apart = c.apart || is_apart(f.ty, m.out.classes, m.out.enums);
+            f.ty = lowered(f.ty);
+        }
+    }
+    for mut e in m.out.enums {
+        for mut c in e.cases {
+            for k in 0..c.payload.len() {
+                c.payload[k] = lowered(c.payload[k]);
+            }
+        }
     }
     spread_refusals(m.out.classes, m.out.enums);
     spread_apart(m.out.classes, m.out.enums);
@@ -252,16 +269,45 @@ impl Mono {
         if args.len() == 0 && self.is_done(b) {
             return b;
         }
+        b.apart = self.has_ranges(b.returns);
+        for k in 0..b.params {
+            b.apart = b.apart || self.has_ranges(b.locals[k].ty);
+        }
         let locals: Vec<Local> = [];
         for l in b.locals {
             locals.push(new Local(l.name, self.ty(l.ty, args), l.kind, l.seen));
         }
         b.locals = locals;
         b.returns = self.ty(b.returns, args);
+        if let Option::Some(t) = b.gives {
+            b.gives = Option::Some(self.ty(t, args));
+        }
         b.generic = 0;
         let i = 0;
+        // The ranges that a `for` counts through as they are written.
+        let counted: HashMap<int, bool> = HashMap::new();
+        for n in b.exprs {
+            if let Kind::ForIn(p, over, x) = n.kind {
+                if let Kind::Range(_, _, _) = b.exprs[over].kind {
+                    counted.insert(over, true);
+                } else if is_range(b.exprs[over].ty) {
+                    let inclusive = same_head(b.exprs[over].ty, Ty::RangeInclusive(Ty::Int));
+                    let ends = add(b, n, b.exprs[over].ty, Kind::Ends(over, inclusive));
+                    b.exprs[i].kind = Kind::ForIn(p, ends, x);
+                }
+            }
+            i += 1;
+        }
+        i = 0;
         for n in b.exprs {
             let ty = self.ty(n.ty, args);
+            if let Kind::Range(lo, hi, _) = n.kind {
+                if !counted.contains(i) {
+                    b.exprs[i] = new Node(ty, n.start, n.end, Kind::Make(0, [lo, hi]));
+                }
+                i += 1;
+                continue;
+            }
             if let Kind::Lambda(at, name, held) = n.kind {
                 n = new Node(
                     ty,
@@ -548,6 +594,8 @@ impl Mono {
             [],
             HashMap::new(),
             HashMap::new(),
+            false,
+            Option::None,
         );
         let words: Vec<int> = [];
         for i in 0..takes.len() {
@@ -620,10 +668,14 @@ impl Mono {
                 for i in 0..b.params {
                     takes.push(b.locals[i].ty);
                 }
-                gives = b.returns;
+                gives = b.gives ?? b.returns;
             }
         }
         let single = words(gives, self.out.enums) == 1;
+        if let Option::Some(b) = self.out.bodies[f] {
+            // Its body is run by the runtime.
+            single = single && b.gives.is_none();
+        }
         for t in takes {
             single = single && words(t, self.out.enums) == 1;
         }
@@ -655,6 +707,8 @@ impl Mono {
             [],
             HashMap::new(),
             HashMap::new(),
+            false,
+            Option::None,
         );
         let args: Vec<int> = [];
         for t in takes {
@@ -682,7 +736,16 @@ impl Mono {
                 return false;
             }
         }
+        let ranges = 0;
         for n in b.exprs {
+            if is_range(n.ty) {
+                ranges += 1;
+            }
+            if let Kind::ForIn(_, over, _) = n.kind {
+                if let Kind::Range(_, _, _) = b.exprs[over].kind {
+                    ranges -= 1;
+                }
+            }
             if !is_settled(n.ty) {
                 return false;
             }
@@ -701,7 +764,8 @@ impl Mono {
                 default => {},
             }
         }
-        return true;
+        // One that is a value becomes a tuple.
+        return ranges == 0;
     }
 
     /// What `format` writes for the value `x`, of type `ty`: itself, or the
@@ -1035,8 +1099,16 @@ impl Mono {
             Ty::Class(i, _, _) => self.class_for(i, all),
             Ty::Enum(i, _, _) => self.enum_for(i, all),
             Ty::Assoc(of, name, _) => self.named_by(of, name, all[0]),
+            Ty::Range(_) => Ty::Tuple([all[0], all[0]]),
+            Ty::RangeInclusive(_) => Ty::Tuple([all[0], all[0]]),
             default => rebuilt(t, all),
         };
+    }
+
+    /// Whether an object with ranges is in `t`, which the Rust compiler makes in
+    /// another form.
+    fn has_ranges(Ty t) -> bool {
+        return is_apart(t, self.out.classes, self.out.enums);
     }
 
     /// The type `name` of the instance of trait `of` for `t`.
@@ -1054,6 +1126,10 @@ impl Mono {
     fn class_for(int i, Vec<Ty> args) -> Ty {
         let key = "class " + i.show() + marks(args);
         let def = self.out.classes[i];
+        if def.name == COROUTINE {
+            // It has no fields that differ, and what it yields is asked of its type.
+            return Ty::Class(i, def.name, args);
+        }
         let name = ty_text(Ty::Class(i, def.name, args));
         if let Option::Some(at) = self.known.get(key) {
             return Ty::Class(at, name, []);

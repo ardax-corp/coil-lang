@@ -592,6 +592,9 @@ impl Finder {
                     Kind::Array(_) => {
                         why = "is stored";
                     },
+                    Kind::Yield(_) => {
+                        why = "is yielded";
+                    },
                     Kind::Vec(_, _) => {
                         why = "is stored";
                     },

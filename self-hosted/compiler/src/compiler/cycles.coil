@@ -2,9 +2,9 @@
 // nothing else owns only among the objects of those.
 //
 // A write to a value copies what has a second owner, so only an object of a
-// `shared class` closes a cycle, and one that holds a function, which may hold
-// anything.
-use compiler::types::{ClassDef, EnumDef, Ty, parts};
+// `shared class` closes a cycle, and one that holds a function or a
+// generator, which may hold anything.
+use compiler::types::{ClassDef, EnumDef, Ty, is_coroutine, parts};
 
 /// Can close a cycle.
 const CYCLIC: int = 65536;
@@ -87,6 +87,10 @@ impl Walk {
                     self.function = true;
                 },
                 Ty::Class(c, _, _) => {
+                    if is_coroutine(t) {
+                        // Its frame holds what it wants.
+                        self.function = true;
+                    }
                     if !self.seen[c] {
                         self.seen[c] = true;
                         for f in self.classes[c].fields {

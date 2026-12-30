@@ -128,22 +128,21 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
     }
     let slots = slots_in(program, section, own);
     // Leaving out one that has no other form leaves out those that call it.
-    let again = true;
-    while again {
-        again = false;
+    leave_out(program, own, taken, labels, slots);
+    if others_step(program, section, own, taken, labels) {
         let n = 0;
         for f in program.functions {
             if let Result::Ok(code) = f.code {
-                if taken[n] && !callable(code.mir, labels, slots, program.drops) {
+                if taken[n] && steps(code.mir) {
                     taken[n] = false;
                     if own[n] < 0 {
                         labels[n] = -1;
-                        again = true;
                     }
                 }
             }
             n += 1;
         }
+        leave_out(program, own, taken, labels, slots);
     }
     let names: Vec<string> = [];
     // What a value of a function names has a number of its own.
@@ -227,6 +226,27 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
         tell(section.bodies[at].func, program, labels, types);
     }
     return new Spliced(section, names, refused);
+}
+
+/// Leaves out what calls a function that is not there.
+fn leave_out(Program program, Vec<int> own, Vec<bool> taken, Vec<int> labels, Vec<int> slots) {
+    let again = true;
+    while again {
+        again = false;
+        let n = 0;
+        for f in program.functions {
+            if let Result::Ok(code) = f.code {
+                if taken[n] && !callable(code.mir, labels, slots, program.drops) {
+                    taken[n] = false;
+                    if own[n] < 0 {
+                        labels[n] = -1;
+                        again = true;
+                    }
+                }
+            }
+            n += 1;
+        }
+    }
 }
 
 /// Adds our classes to what `f` tells the runtime of the others.
@@ -347,7 +367,7 @@ fn takes_apart(Tree body) -> bool {
             return true;
         }
     }
-    return is_apart(body.returns, body.classes, body.enums);
+    return body.apart || is_apart(body.returns, body.classes, body.enums);
 }
 
 /// Whether the `$words` form of a function has the words of its parameters and
@@ -468,7 +488,8 @@ fn named(Func f, Vec<int> drops) -> Vec<int> {
     for b in f.blocks {
         for x in b.insts {
             if let Op::Alloc { kind, elems: _, kinds: _ } = x.op {
-                if let AllocKind::Fn(target, _, _) = kind {
+                let target = body_of(kind);
+                if target >= 0 {
                     out.push(target);
                 }
                 let class = class_of(kind);
@@ -484,6 +505,124 @@ fn named(Func f, Vec<int> drops) -> Vec<int> {
         }
     }
     return out;
+}
+
+/// The function whose body runs what `kind` makes, or -1.
+fn body_of(AllocKind kind) -> int {
+    return match kind {
+        AllocKind::Fn(target, _, _) => target,
+        AllocKind::Coro(target) => target,
+        default => -1,
+    };
+}
+
+/// Whether `f` makes, runs or is a generator.
+fn steps(Func f) -> bool {
+    for b in f.blocks {
+        for x in b.insts {
+            let any = match x.op {
+                Op::ResumeCoro { handle: _, send: _ } => true,
+                Op::DoneCoro { handle: _ } => true,
+                Op::Yield {
+                    value: _,
+                    from: _,
+                    receive: _,
+                    missing: _,
+                } => true,
+                Op::Alloc { kind, elems: _, kinds: _ } => match kind {
+                    AllocKind::Coro(_) => true,
+                    default => false,
+                },
+                default => false,
+            };
+            if any {
+                return true;
+            }
+        }
+    }
+    if let Option::Some(pad) = f.cleanup {
+        return steps(pad);
+    }
+    return false;
+}
+
+/// The labels of the functions that `f`, one of the archive, names.
+fn labels_in(Func f, Vec<int> out) {
+    for b in f.blocks {
+        for x in b.insts {
+            match x.op {
+                Op::Call {
+                    hi: _,
+                    more: _,
+                    target,
+                    args: _,
+                } => out.push(target),
+                Op::CodePtr { target } => out.push(target),
+                Op::Alloc { kind, elems: _, kinds: _ } => out.push(body_of(kind)),
+                default => {},
+            }
+        }
+    }
+    for t in f.tail_targets {
+        out.push(t);
+    }
+    if let Option::Some(twin) = f.pair_twin {
+        out.push(twin);
+    }
+    if let Option::Some(pad) = f.cleanup {
+        labels_in(pad, out);
+    }
+}
+
+/// Whether a function of the archive that still runs uses a generator. What it knows
+/// of one is not what ours do, so then none of ours may use any.
+fn others_step(
+    Program program,
+    Section section,
+    Vec<int> own,
+    Vec<bool> taken,
+    Vec<int> labels,
+) -> bool {
+    let bodies: HashMap<int, int> = HashMap::new();
+    let ours: HashMap<int, int> = HashMap::new();
+    let work: Vec<int> = [];
+    for i in 0..section.bodies.len() {
+        let b = section.bodies[i];
+        let label = b.entry.unwrap_or(-1);
+        bodies.insert(label, i);
+        if b.name == "main" || b.name.starts_with("__") {
+            work.push(label);
+        }
+    }
+    for n in 0..taken.len() {
+        if taken[n] {
+            ours.insert(labels[n], n);
+        }
+    }
+    let seen: HashMap<int, bool> = HashMap::new();
+    while let Option::Some(label) = work.pop() {
+        if seen.contains(label) {
+            continue;
+        }
+        seen.insert(label, true);
+        if let Option::Some(n) = ours.get(label) {
+            if let Result::Ok(code) = program.functions[n].code {
+                let named: Vec<int> = [];
+                labels_in(code.mir, named);
+                for t in named {
+                    if t >= 0 {
+                        work.push(labels[t]);
+                    }
+                }
+            }
+        } else if let Option::Some(i) = bodies.get(label) {
+            if steps(section.bodies[i].func) {
+                return true;
+            }
+            labels_in(section.bodies[i].func, work);
+        }
+    }
+    return false;
 }
 
 /// The place among the classes of the type that `kind` makes, or -1.
@@ -520,10 +659,9 @@ fn callable(Func f, Vec<int> labels, Vec<int> slots, Vec<int> drops) -> bool {
                 }
             }
             if let Op::Alloc { kind, elems: _, kinds: _ } = x.op {
-                if let AllocKind::Fn(target, _, _) = kind {
-                    if labels[target] < 0 {
-                        return false;
-                    }
+                let target = body_of(kind);
+                if target >= 0 && labels[target] < 0 {
+                    return false;
                 }
                 let class = class_of(kind);
                 if class >= 0 && drops[class] >= 0 && labels[drops[class]] < 0 {
@@ -566,6 +704,16 @@ fn linked(Func f, Vec<int> labels, Vec<int> slots, int file, int strings, int ty
             } else if let Op::String { index } = x.op {
                 f.blocks[b].insts[i] = new Inst(x.dest, Op::String { index: index + strings });
             } else if let Op::Alloc { kind, elems, kinds } = x.op {
+                if let AllocKind::Coro(target) = kind {
+                    f.blocks[b].insts[i] = new Inst(
+                        x.dest,
+                        Op::Alloc {
+                            kind: AllocKind::Coro(labels[target]),
+                            elems: elems,
+                            kinds: kinds,
+                        },
+                    );
+                }
                 if let AllocKind::Fn(target, takes, filled) = kind {
                     f.blocks[b].insts[i] = new Inst(
                         x.dest,

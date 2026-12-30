@@ -1,6 +1,6 @@
 // The types of expressions, and the unifier inference fills them in with.
 use collections::map::HashMap;
-use text::{Joined, Searchable};
+use text::{Joined, Searchable, Text};
 
 enum Ty {
     Int,
@@ -114,12 +114,31 @@ fn text_of(Ty t, string home) -> string {
     };
 }
 
+/// The name of the class whose objects are generators.
+const COROUTINE: string = "coroutine";
+
+fn is_coroutine(Ty t) -> bool {
+    return match t {
+        Ty::Class(_, name, args) => name == COROUTINE && args.len() == 3,
+        default => false,
+    };
+}
+
 fn with_args(string name, Vec<Ty> args, string home) -> string {
     if args.len() == 0 {
         return name;
     }
+    // The last are `unit` where nothing else is written.
+    let shown: Vec<Ty> = [];
+    let many = args.len();
+    while name == COROUTINE && many > 1 && args[many - 1] == Ty::Unit {
+        many -= 1;
+    }
+    for i in 0..many {
+        shown.push(args[i]);
+    }
     let out: Vec<string> = [];
-    for x in args {
+    for x in shown {
         out.push(text_of(x, home));
     }
     return name + "<" + out.join(", ") + ">";
@@ -210,6 +229,26 @@ fn fn_type(Vec<Ty> takes, Ty gives) -> Ty {
         }
     }
     return Ty::Fn(takes, gives);
+}
+
+/// `t` with a letter for each type that nothing tells, in the order they come.
+/// `vars` are those that have one.
+fn lettered(Ty t, Vec<int> vars) -> Ty {
+    if let Ty::Var(v) = t {
+        let i = 0;
+        while i < vars.len() && vars[i] != v {
+            i += 1;
+        }
+        if i == vars.len() {
+            vars.push(v);
+        }
+        return Ty::Param(i, "abcdefghijklmnopqrstuvwxyz".slice(i % 26, i % 26 + 1).unwrap_or("_"));
+    }
+    let of: Vec<Ty> = [];
+    for x in parts(t) {
+        of.push(lettered(x, vars));
+    }
+    return rebuilt(t, of);
 }
 
 /// `t` with these parts, as many as it has.
@@ -482,6 +521,8 @@ fn leaves(Ty t) -> Vec<Ty> {
             }
             out
         },
+        Ty::Range(e) => [e, e],
+        Ty::RangeInclusive(e) => [e, e],
         default => [t],
     };
 }
@@ -513,8 +554,29 @@ fn is_flat(Ty t, Vec<EnumDef> enums) -> bool {
             of.len() == 2 && items.len() == 2 && objects == 0 ||
             of.len() > 2 && of.len() <= MOST_WORDS
         },
+        Ty::Range(_) => true,
+        Ty::RangeInclusive(_) => true,
         default => false,
     };
+}
+
+/// `t` as the lowering has it: a range is a tuple of its ends.
+fn lowered(Ty t) -> Ty {
+    if let Ty::Range(e) = t {
+        return Ty::Tuple([e, e]);
+    }
+    if let Ty::RangeInclusive(e) = t {
+        return Ty::Tuple([e, e]);
+    }
+    let of = parts(t);
+    if of.len() == 0 {
+        return t;
+    }
+    let all: Vec<Ty> = [];
+    for x in of {
+        all.push(lowered(x));
+    }
+    return rebuilt(t, all);
 }
 
 fn is_float(Ty t) -> bool {
@@ -533,6 +595,9 @@ fn is_object(Ty t, Vec<EnumDef> enums) -> bool {
         Ty::Handle(_) => true,
         Ty::Fn(_, _) => true,
         Ty::Enum(_, _, _) => numbers(t, enums).is_none() && !is_pair(t, enums),
+        // There is nothing in it: what is left is which case it is.
+        Ty::Option(e) => e == Ty::Unit,
+        Ty::Result(e, f) => e == Ty::Unit && f == Ty::Unit,
         default => is_compound(t),
     };
 }
@@ -634,6 +699,11 @@ fn element(Ty t) -> Ty {
     return match t {
         Ty::Vec(e) => e,
         Ty::Array(e, _) => e,
+        Ty::Class(_, _, args) => if is_coroutine(t) {
+            args[0]
+        } else {
+            Ty::Unknown
+        },
         default => Ty::Unknown,
     };
 }
@@ -810,6 +880,8 @@ fn fills(Ty t, Vec<EnumDef> enums) -> bool {
     return match t {
         Ty::Enum(_, _, _) => numbers(t, enums).is_none(),
         Ty::Tuple(_) => true,
+        Ty::Range(_) => true,
+        Ty::RangeInclusive(_) => true,
         default => is_object(t, enums),
     };
 }
@@ -924,6 +996,8 @@ fn is_apart(Ty t, Vec<ClassDef> classes, Vec<EnumDef> enums) -> bool {
         // That is an object there.
         Ty::Option(e) => is_fn(e),
         Ty::Result(e, f) => is_fn(e) || is_fn(f),
+        Ty::Vec(e) => is_range(e),
+        Ty::Array(e, _) => is_range(e),
         default => false,
     };
     if own {
@@ -957,7 +1031,12 @@ fn is_refused(Ty t, Vec<ClassDef> classes, Vec<EnumDef> enums) -> bool {
 
 /// Whether the compiler has a form for a `Vec` of these.
 fn is_element(Ty e, Vec<EnumDef> enums) -> bool {
-    return (is_object(e, enums) || is_number(e, enums) || is_enum(e) || is_tuple(e) || is_param(e)) &&
+    return (is_object(e, enums) ||
+            is_number(e, enums) ||
+            is_enum(e) ||
+            is_tuple(e) ||
+            is_range(e) ||
+            is_param(e)) &&
            has_form(e, enums);
 }
 
@@ -969,7 +1048,7 @@ fn has_form(Ty seen, Vec<EnumDef> enums) -> bool {
     if parts(t).len() > 0 && is_open(t) {
         return false;
     }
-    if !is_enum(t) && !is_vec(t) && !is_tuple(t) && !is_fn(t) {
+    if !is_enum(t) && !is_vec(t) && !is_tuple(t) && !is_fn(t) && !is_range(t) {
         return true;
     }
     return match t {
@@ -984,9 +1063,11 @@ fn has_form(Ty seen, Vec<EnumDef> enums) -> bool {
         },
         Ty::Vec(e) => is_element(e, enums),
         Ty::Array(e, _) => is_element(e, enums),
+        Ty::Range(e) => is_plain_number(e) || is_param(e),
+        Ty::RangeInclusive(e) => is_plain_number(e) || is_param(e),
         Ty::Tuple(items) => {
             for x in items {
-                if x == Ty::Unit || x == Ty::Never || is_range(x) || !is_payload(x, enums) {
+                if x == Ty::Unit || x == Ty::Never || !is_payload(x, enums) {
                     return false;
                 }
             }
@@ -1002,14 +1083,14 @@ fn has_form(Ty seen, Vec<EnumDef> enums) -> bool {
                     }
                 }
             }
-            niche(t, enums) != Niche::No || is_pair(t, enums)
+            niche(t, enums) != Niche::No || is_pair(t, enums) || is_object(t, enums)
         },
     };
 }
 
 /// Whether a function that is a value can take it.
 fn passes(Ty t, Vec<EnumDef> enums) -> bool {
-    return t != Ty::Unit && t != Ty::Never && !is_range(t) && is_payload(t, enums);
+    return t != Ty::Unit && t != Ty::Never && is_payload(t, enums);
 }
 
 /// How many words a value is where it is not in an object.

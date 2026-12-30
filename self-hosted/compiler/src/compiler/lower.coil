@@ -53,8 +53,10 @@ use compiler::types::is_borrow;
 use compiler::types::is_kept;
 use compiler::types::is_shared;
 use compiler::types::cases;
+use compiler::types::parts;
 use compiler::types::Niche;
 use compiler::types::is_enum;
+use compiler::types::is_coroutine;
 use compiler::types::is_pair;
 use compiler::types::niche;
 use compiler::types::numbers;
@@ -138,15 +140,21 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
     }
     let out: Vec<Ty> = if body.by_value {
         [stored_word(body.returns, body.enums)]
+    } else if body.gives.is_some() {
+        // Of a step only what it holds: a test of the generator tells which it is.
+        [Ty::I64]
     } else {
         words_of(body.returns, body.enums)
     };
-    let ret = false;
+    let ret = body.gives.is_some() &&
+              is_heap_word(stored_word(held_by(body.returns, 1, body.enums), body.enums));
     for t in out {
         ret = ret || is_heap_word(t);
     }
-    for t in leaves(body.returns) {
-        ret = ret || heap_cases(t, body.enums) != 0;
+    if body.gives.is_none() {
+        for t in leaves(body.returns) {
+            ret = ret || heap_cases(t, body.enums) != 0;
+        }
     }
     l.ssa.func.ret = Option::Some(out[0]);
     if out.len() > 1 {
@@ -194,6 +202,10 @@ fn among(int x, Vec<int> list) -> bool {
 
 /// Whether function `own` returns what a call of itself gives.
 fn repeats(Body body, int own) -> bool {
+    if body.gives.is_some() {
+        // It makes another one.
+        return false;
+    }
     for n in body.exprs {
         if let Kind::Defer(_, _) = n.kind {
             // It runs behind the call.
@@ -508,6 +520,8 @@ class LoopAt {
     /// `Lower.waiting`.
     pub mark: int,
     pub before: int,
+    /// The generator that ends when the loop is left early, or -1.
+    pub closes: int,
 }
 
 /// A `defer` that runs when its block ends.
@@ -542,6 +556,8 @@ class Tables {
     /// Whether any object has a `drop`: it may run wherever one can go, and change
     /// what a shared object or a static holds.
     pub drops: bool,
+    /// Whether each is a generator.
+    pub gens: Vec<bool>,
     pub later: Later,
 }
 
@@ -611,6 +627,7 @@ impl Lower {
                 self.known.drops,
                 gives,
                 self.unwinds,
+                self.body.gives.is_some() && !self.unwinds,
             ),
         );
     }
@@ -934,7 +951,17 @@ impl Lower {
         }
         let waiting = self.waiting;
         let kept = self.ssa.kept;
-        self.run_defers(0);
+        let i = self.loops.len() - 1;
+        while i >= 0 {
+            if self.loops[i].closes >= 0 && !self.ssa.ended() {
+                self.run_defers(self.loops[i].before);
+                self.ends_early(self.loops[i]);
+            }
+            i -= 1;
+        }
+        if !self.ssa.ended() {
+            self.run_defers(0);
+        }
         self.waiting = waiting;
         self.ssa.kept = kept;
         if self.ssa.ended() {
@@ -943,7 +970,7 @@ impl Lower {
         self.keep(0);
         let words = flat(v);
         let more: Vec<int> = [];
-        let i = 0;
+        i = 0;
         for w in words {
             if i > 1 {
                 more.push(w);
@@ -1279,10 +1306,30 @@ impl Lower {
     }
 
     /// Leaves a turn of the loop `of` for the block `to`.
+    /// A generator that a loop made for itself ends where the loop is left.
+    fn ends_early(LoopAt of) {
+        if of.closes >= 0 && !self.ssa.ended() {
+            self.host("coro_close", Ty::I64, [of.closes]);
+        }
+    }
+
+    /// Whether a `return` ends no generator of a loop.
+    fn closes_none() -> bool {
+        for x in self.loops {
+            if x.closes >= 0 {
+                return false;
+            }
+        }
+        return true;
+    }
+
     fn leave_loop(LoopAt of, int to) {
         let waiting = self.waiting;
         let kept = self.ssa.kept;
         self.run_defers(of.before);
+        if to == of.exit {
+            self.ends_early(of);
+        }
         self.waiting = waiting;
         self.ssa.kept = kept;
         if !self.ssa.ended() {
@@ -1436,17 +1483,28 @@ impl Lower {
             Kind::Lambda(f, _, held) => self.function_value(at, f, held),
             Kind::Lend(x) => self.value(x, false),
             Kind::Opaque(x) => self.opaque(at, x),
+            Kind::Yield(x) => self.yield_(at, x, true),
+            Kind::YieldFrom(x) => self.yield_from(at, x),
+            Kind::Resume(x, sent) => self.resume_(at, x, sent),
+            Kind::Done(x) => match self.operand(x) {
+                Option::Some(v) => Val::Word(self.ssa.emit(Ty::Bool, Op::DoneCoro { handle: v })),
+                Option::None => Val::Never,
+            },
             Kind::Named(_, _) => panic "a named argument after `mono`",
             Kind::Spread(_) => panic "a `...` argument after `mono`",
             Kind::Fn(f, _) => self.function_value(at, f, Vec::new()),
             Kind::Over(_, _, _) => panic "an operator that `mono` left",
             Kind::Range(_, _, _) => panic "a range outside a for",
+            Kind::Ends(_, _) => panic "the ends of a range outside a for",
             Kind::Block(stmts, tail) => {
                 let mark = self.open.len();
                 let before = self.waiting.len();
                 let v = Val::Unit;
                 for s in stmts {
-                    v = self.loose(s, false);
+                    v = match self.body.exprs[s].kind {
+                        Kind::Yield(x) => self.yield_(s, x, false),
+                        default => self.loose(s, false),
+                    };
                     if v == Val::Never {
                         break;
                     }
@@ -2517,7 +2575,14 @@ impl Lower {
 
     fn return_(Option<int> v) -> Val {
         if let Option::Some(x) = v {
-            let out = self.value(x, self.waiting.len() == 0);
+            if self.body.gives.is_some() {
+                let last = self.payload_of(x);
+                if last != Val::Never {
+                    self.give(last);
+                }
+                return Val::Never;
+            }
+            let out = self.value(x, self.waiting.len() == 0 && self.closes_none());
             if out != Val::Never {
                 self.give(out);
             }
@@ -3100,7 +3165,10 @@ impl Lower {
 
     fn call(int at, int f, Vec<int> args, bool returned) -> Val {
         // What the open locals keep goes after the call.
-        returned = returned && self.open.len() == 0 && self.waiting.len() == 0;
+        returned = returned &&
+                   !self.known.gens[f] &&
+                   self.open.len() == 0 &&
+                   self.waiting.len() == 0;
         if self.known.natives[f] == "format" {
             return self.format(at, args);
         }
@@ -3129,6 +3197,21 @@ impl Lower {
             return self.native(at, self.known.natives[f], words);
         }
         let from = self.ssa.func.types.len();
+        if self.known.gens[f] {
+            let made = self
+                .ssa
+                .emit(
+                    Ty::HeapRef,
+                    Op::Alloc {
+                        kind: AllocKind::Coro(self.known.labels[f]),
+                        elems: words,
+                        kinds: self.kinds_of(words),
+                    },
+                );
+            self.located(at, from);
+            self.let_go(held);
+            return Val::Word(made);
+        }
         let ty = self.body.exprs[at].ty;
         let out: Vec<int> = [];
         for t in words_of(ty, self.body.enums) {
@@ -3157,6 +3240,210 @@ impl Lower {
         } else {
             v
         };
+    }
+
+    // ------------------------------------------------------------- generators
+    //
+    // What a step holds is one word on its way, a tuple or an enum of two words as an
+    // object, whatever the generator: the one who resumes it need not know which it is.
+    // Whether it has returned tells which case the step is of.
+
+    /// What the step `x`, which is made there, holds, as one word.
+    fn payload_of(int x) -> Val {
+        if let Kind::Make(tag, args) = self.body.exprs[x].kind {
+            let v = self.boxed(args[0]);
+            if v == Val::Never || v == Val::Unit {
+                return if v == Val::Unit {
+                    Val::Word(self.ssa.int(0))
+                } else {
+                    v
+                };
+            }
+            let ty = held_by(self.body.exprs[x].ty, tag, self.body.enums);
+            return Val::Word(self.retyped(self.stored(v, ty), Ty::I64));
+        }
+        panic "a step that is not made where it is given";
+    }
+
+    /// Gives the step `x` and goes on with what is sent back, where that is `used`.
+    fn yield_(int at, int x, bool used) -> Val {
+        let word = match self.payload_of(x) {
+            Val::Word(w) => w,
+            default => {
+                return Val::Never;
+            },
+        };
+        let from = self.ssa.func.types.len();
+        if !used {
+            self
+                .ssa
+                .emit(
+                    Ty::Bool,
+                    Op::Yield { value: word, from: false, receive: false, missing: Option::None },
+                );
+            self.located(at, from);
+            return Val::Unit;
+        }
+        let sent = self.ssa.value(Ty::I64);
+        let missing = self.ssa.value(Ty::Bool);
+        self
+            .ssa
+            .put(
+                sent,
+                Op::Yield {
+                    value: word,
+                    from: false,
+                    receive: true,
+                    missing: Option::Some(missing),
+                },
+            );
+        self.located(at, from);
+        let ty = self.body.exprs[at].ty;
+        let of = parts(ty)[0];
+        let ends: Vec<End> = [];
+        let none = self.ssa.block();
+        let some = self.ssa.block();
+        self.ssa.branch(missing, none, some);
+        self.ssa.seal(none);
+        self.ssa.seal(some);
+        self.switch(none);
+        ends.push(new End(none, self.cased(ty, 0, Vec::new())));
+        self.switch(some);
+        let words: Vec<int> = [];
+        if of != Type::Unit {
+            words.push(self.retyped(sent, stored_word(of, self.body.enums)));
+            let _ = self.payload(words[0], of);
+        }
+        ends.push(new End(some, self.cased(ty, 1, words)));
+        return self.join(ends, ty);
+    }
+
+    fn yield_from(int at, int x) -> Val {
+        let handle = match self.operand(x) {
+            Option::Some(v) => v,
+            Option::None => {
+                return Val::Never;
+            },
+        };
+        let ty = self.body.exprs[at].ty;
+        let word = stored_word(ty, self.body.enums);
+        let from = self.ssa.func.types.len();
+        let w = self
+            .ssa
+            .emit(
+                if is_heap_word(word) {
+                    Ty::HeapRef
+                } else {
+                    Ty::I64
+                },
+                Op::Yield { value: handle, from: true, receive: true, missing: Option::None },
+            );
+        self.located(at, from);
+        return self.payload(self.retyped(w, word), ty);
+    }
+
+    /// The next step of `handle`: the word it holds, and whether the
+    /// generator has returned.
+    fn step(int at, int handle, Option<int> sent) -> (int, int) {
+        self.risky.insert(handle, true);
+        let from = self.ssa.func.types.len();
+        let w = self.ssa.emit(Ty::I64, Op::ResumeCoro { handle: handle, send: sent });
+        let last = self.ssa.emit(Ty::Bool, Op::DoneCoro { handle: handle });
+        self.located(at, from);
+        return (w, last);
+    }
+
+    /// The step of type `ty` that holds the word `w`.
+    fn as_step(int w, int last, Type ty) -> Val {
+        let tag = self.ssa.emit(Ty::I64, Op::Cast { kind: CastKind::Word, to: Ty::I64, src: last });
+        let of = cases(ty, self.body.enums).unwrap_or(Vec::new());
+        if self.is_pair(ty) {
+            let word = self.word(ty);
+            let mine = if heap_cases(ty, self.body.enums) != 0 {
+                // The same word, but whether it is an object is known from here on.
+                self.ssa.bin(BinOp::Xor, Ty::I64, w, self.ssa.int(0))
+            } else {
+                self.retyped(w, word)
+            };
+            return self.form(ty, [mine, tag], 0, false);
+        }
+        return Val::Word(self.box(w, tag, ty));
+    }
+
+    fn resume_(int at, int x, Option<int> sent) -> Val {
+        let handle = match self.operand(x) {
+            Option::Some(v) => v,
+            Option::None => {
+                return Val::Never;
+            },
+        };
+        let word: Option<int> = Option::None;
+        if let Option::Some(s) = sent {
+            word = match self.payload_of(s) {
+                Val::Word(w) => Option::Some(w),
+                default => {
+                    return Val::Never;
+                },
+            };
+        }
+        let ty = self.body.exprs[at].ty;
+        let s = self.step(at, handle, word);
+        return self.as_step(s[0], s[1], ty);
+    }
+
+    /// `for p in x` over a generator: each item it yields.
+    fn for_steps(int at, Pat p, int x, int turn) -> Val {
+        let handle = match self.operand(x) {
+            Option::Some(v) => v,
+            Option::None => {
+                return Val::Never;
+            },
+        };
+        // One that has a name may go on behind the loop.
+        let closes = match self.body.exprs[x].kind {
+            Kind::Local(_) => -1,
+            Kind::Field(_, _) => -1,
+            Kind::Index(_, _) => -1,
+            default => handle,
+        };
+        let of = parts(self.body.exprs[x].ty);
+        let last = of[2];
+        let head = self.ssa.block();
+        let over = self.ssa.block();
+        let into = self.ssa.block();
+        let exit = self.ssa.block();
+        self.ssa.jump(head);
+        self.switch(head);
+        let s = self.step(at, handle, Option::None);
+        self.ssa.branch(s[1], over, into);
+        self.ssa.seal(over);
+        self.ssa.seal(into);
+        self.switch(over);
+        if last != Type::Unit {
+            // Nobody asks for it.
+            let v = self.retyped(s[0], stored_word(last, self.body.enums));
+            self.mixed(last, v, v);
+        }
+        self.ssa.jump(exit);
+        self.switch(into);
+        let mark = self.open.len();
+        if of[0] == Type::Unit {
+            self.take_apart(p, Val::Unit, of[0]);
+        } else {
+            let word = stored_word(of[0], self.body.enums);
+            let item = self.retyped(s[0], word);
+            self.take_apart(p, self.payload(item, of[0]), of[0]);
+        }
+        self.loops.push(new LoopAt(head, exit, mark, self.waiting.len(), closes));
+        self.needed();
+        if self.close(mark, self.value(turn, false)) != Val::Never {
+            self.ssa.jump(head);
+        }
+        self.loops.pop();
+        self.ssa.seal(head);
+        self.ssa.seal(exit);
+        self.switch(exit);
+        return Val::Unit;
     }
 
     /// The words of `args` for a function with this effect, and whether what it
@@ -3938,7 +4225,7 @@ impl Lower {
         let head = self.ssa.block();
         self.ssa.jump(head);
         self.switch(head);
-        self.loops.push(new LoopAt(head, -1, self.open.len(), self.waiting.len()));
+        self.loops.push(new LoopAt(head, -1, self.open.len(), self.waiting.len(), -1));
         self.needed();
         if self.value(turn, false) != Val::Never {
             self.ssa.jump(head);
@@ -3959,6 +4246,9 @@ impl Lower {
     /// elements, and `l` is the one it is at. A write to the `Vec` in the body is
     /// to a copy: the loop still has the one it started with.
     fn for_(int at, Pat p, int range, int turn) -> Val {
+        if is_coroutine(self.body.exprs[range].ty) {
+            return self.for_steps(at, p, range, turn);
+        }
         let lent = lent_by(self.body, at).is_some();
         let start = -1;
         let end = -1;
@@ -3966,8 +4256,18 @@ impl Lower {
         let array = -1;
         let of = Type::Int;
         match self.body.exprs[range].kind {
+            Kind::Ends(x, i) => {
+                inclusive = i;
+                of = leaves(self.body.exprs[x].ty)[0];
+                let words = flat(self.value(x, false));
+                if words.len() == 2 {
+                    start = words[0];
+                    end = words[1];
+                }
+            },
             Kind::Range(a, b, i) => {
                 inclusive = i;
+                of = self.body.exprs[a].ty;
                 start = self.operand(a).unwrap_or(-1);
                 if start >= 0 {
                     end = self.operand(b).unwrap_or(-1);
@@ -3992,13 +4292,19 @@ impl Lower {
             return Val::Never;
         }
         let counter = self.body.locals.len() + self.loops.len();
+        let real = of == Type::Float && array < 0;
+        let word = if real {
+            Ty::F64
+        } else {
+            Ty::I64
+        };
         self.ssa.write(counter, start);
         let head = self.ssa.block();
         let exit = self.ssa.block();
         let into = self.ssa.block();
         self.ssa.jump(head);
         self.switch(head);
-        let i = self.ssa.read(counter, Ty::I64);
+        let i = self.ssa.read(counter, word);
         let more = self
             .ssa
             .cmp(
@@ -4007,7 +4313,7 @@ impl Lower {
                 } else {
                     CmpOp::Lt
                 },
-                Ty::I64,
+                word,
                 i,
                 end,
             );
@@ -4031,7 +4337,7 @@ impl Lower {
         } else {
             self.take_apart(p, Val::Word(i), of);
         }
-        self.loops.push(new LoopAt(-1, exit, mark, self.waiting.len()));
+        self.loops.push(new LoopAt(-1, exit, mark, self.waiting.len(), -1));
         let v = self.close(mark, self.value(turn, false));
         let step = self.loops[self.loops.len() - 1].again;
         self.loops.pop();
@@ -4043,7 +4349,7 @@ impl Lower {
             self.switch(step);
         }
         if step >= 0 || v != Val::Never {
-            if inclusive {
+            if inclusive && !real {
                 // Stop at the end: a step past it could overflow.
                 let last = self.ssa.cmp(CmpOp::Eq, Ty::I64, self.ssa.read(counter, Ty::I64), end);
                 let on = self.ssa.block();
@@ -4053,7 +4359,16 @@ impl Lower {
             }
             let next = self
                 .ssa
-                .bin(BinOp::Add, Ty::I64, self.ssa.read(counter, Ty::I64), self.ssa.int(1));
+                .bin(
+                    BinOp::Add,
+                    word,
+                    self.ssa.read(counter, word),
+                    if real {
+                        self.ssa.emit(Ty::F64, Op::Const { value: Const::F64(float_bits(1.0)) })
+                    } else {
+                        self.ssa.int(1)
+                    },
+                );
             self.ssa.write(counter, next);
             self.ssa.jump(head);
         }
@@ -4075,6 +4390,11 @@ impl Lower {
         }
         return self.look(x);
     }
+}
+
+/// What case `tag` of `t` holds.
+fn held_by(Type t, int tag, Vec<EnumDef> enums) -> Type {
+    return (cases(t, enums) ?? Vec::new())[tag].payload[0];
 }
 
 /// The words of `v`.

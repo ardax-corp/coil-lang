@@ -41,6 +41,8 @@ use compiler::types::cases;
 use compiler::types::enum_name;
 use compiler::types::is_compound;
 use compiler::types::is_shared;
+use compiler::types::is_coroutine;
+use compiler::types::COROUTINE;
 use compiler::types::has_assoc;
 use compiler::types::has_changing;
 use compiler::types::has_form;
@@ -75,6 +77,7 @@ use compiler::builtin::native;
 use compiler::format::Piece;
 use compiler::format::pieces;
 use compiler::format::takes;
+use compiler::types::lettered;
 use compiler::types::same;
 use compiler::types::spread_refusals;
 use compiler::types::bare;
@@ -319,6 +322,12 @@ class Inner {
 /// What `callee_of` has for a call of a value.
 const OPAQUE: int = -5;
 
+/// `callee_of` for `done(h)`.
+const DONE: int = -6;
+
+/// The enum of what a `resume` gives.
+const STEP: string = "GeneratorStep";
+
 const VALUE: int = -2;
 
 /// What the checker found. The tables are indexed by node id; -1 where a node
@@ -496,7 +505,10 @@ fn check(Modules program) -> Checked {
         HashMap::new(),
         HashMap::new(),
         Traits::empty(),
+        Option::None,
+        false,
         Names::empty(),
+        0,
         Option::None,
         HashMap::new(),
         Option::None,
@@ -1017,6 +1029,13 @@ fn gives_value(Stmt s) -> bool {
     };
 }
 
+fn is_yield(Expr e) -> bool {
+    return match peel(e).kind {
+        ExprKind::Yield(_) => true,
+        default => false,
+    };
+}
+
 /// The names a type cannot have, in any letter case.
 const TAKEN: string = "int float float32 bool byte string void Option Result IoError TtyError StringError ThreadError ChannelError LockError EnvError ErrorKind";
 
@@ -1081,6 +1100,8 @@ fn name_of(Ty t) -> string {
         Ty::Enum(_, name, _) => name,
         Ty::Option(_) => "Option",
         Ty::Result(_, _) => "Result",
+        Ty::Range(_) => "Range",
+        Ty::RangeInclusive(_) => "RangeInclusive",
         default => ty_text(t),
     };
 }
@@ -1094,6 +1115,8 @@ fn head(Ty t) -> string {
         Ty::Result(_, _) => "Result",
         Ty::Vec(_) => "Vec",
         Ty::Array(_, _) => "Array",
+        Ty::Range(_) => "Range",
+        Ty::RangeInclusive(_) => "RangeInclusive",
         default => ty_text(t),
     };
 }
@@ -1232,8 +1255,14 @@ class Checker {
     /// What the type parameters of the function each call calls stand for there.
     pub given: HashMap<int, Vec<Ty>>,
     pub traits: Traits,
+    /// The types of what the generator being checked yields and is sent.
+    pub yields: Option<(Ty, Ty)>,
+    /// Whether a name gets what a `yield` of it gives.
+    pub replies: bool,
     /// The names of the traits every program has.
     pub prelude: Names,
+    /// The module of the traits every program has.
+    pub language: int,
     /// The type whose function of a trait the next call is.
     pub own_type: Option<Ty>,
     /// The case that locals are known to be of, in the arm for it.
@@ -1372,6 +1401,14 @@ impl Checker {
         self.know_types(modules, own);
         i = 0;
         for m in modules {
+            if m.path == PRELUDE_TRAITS {
+                // Any type may name its types.
+                self.prelude = self.all_names[i];
+            }
+            i += 1;
+        }
+        i = 0;
+        for m in modules {
             self.enter(i);
             let at = bases[i];
             for item in m.tree.items {
@@ -1406,6 +1443,7 @@ impl Checker {
         for m in modules {
             if m.path == PRELUDE_TRAITS {
                 self.prelude = self.all_names[i];
+                self.language = i;
             }
             i += 1;
         }
@@ -1683,6 +1721,18 @@ impl Checker {
         let is_main = false;
         if let ItemKind::Function(f) = item.kind {
             is_main = f.name.text == "main";
+            for a in item.attrs {
+                let name = a.name.text;
+                if f.is_gen && (name == "realtime" || name == "no_alloc") {
+                    self.report(
+                        "E0119",
+                        "`#[" + name + "]` applies to a function, not a generator",
+                        item.start,
+                        item.end,
+                        Option::None,
+                    );
+                }
+            }
         }
         for x in misuses(item.attrs, what, is_main) {
             self.report(x.code, x.message, item.start, item.end, x.help);
@@ -2310,7 +2360,8 @@ impl Checker {
                             names_of(c.type_params),
                             Vec::new(),
                             refusal,
-                            m.native,
+                            // A generator's type has parts.
+                            m.native && c.type_params.len() == 0,
                             false,
                             c.kind != ClassKind::Plain,
                             c.kind == ClassKind::View,
@@ -3114,6 +3165,12 @@ impl Checker {
             if path.text() == "Option" && all.len() == 1 {
                 return Ty::Option(all[0]);
             }
+            if path.text() == "Range" {
+                return Ty::Range(all[0]);
+            }
+            if path.text() == "RangeInclusive" {
+                return Ty::RangeInclusive(all[0]);
+            }
             if path.text() == "Result" && all.len() == 2 {
                 return Ty::Result(all[0], all[1]);
             }
@@ -3906,9 +3963,7 @@ impl Checker {
             return;
         }
         let refusal = self.functions[at].refusal;
-        if f.is_gen {
-            refusal = Option::Some("a generator");
-        }
+
         if f.exported {
             refusal = Option::Some("an exported function");
         }
@@ -3985,8 +4040,24 @@ impl Checker {
                     Ty::Unknown
                 },
             },
-            Option::None => self.types.fresh(),
+            Option::None => if f.is_gen {
+                self.coroutine(self.types.fresh(), self.types.fresh(), self.types.fresh())
+            } else {
+                self.types.fresh()
+            },
         };
+        if f.is_gen && refusal.is_none() && !is_coroutine(returns) {
+            if let Option::Some(t) = f.returns {
+                self.report(
+                    "E0119",
+                    "a generator signature needs `coroutine<Yield, Send, Return>` or an inferred result",
+                    t.start,
+                    t.end,
+                    Option::None,
+                );
+            }
+            refusal = Option::Some("a generator in error");
+        }
         if f.name.text == "main" && f.params.params.len() > 0 && self.functions[at].name == "main" {
             self.report(
                 "E0119",
@@ -4001,6 +4072,12 @@ impl Checker {
         self.functions[at].params = params;
         self.functions[at].returns = returns;
         self.functions[at].refusal = refusal;
+    }
+
+    /// The type of a generator.
+    fn coroutine(Ty item, Ty sent, Ty last) -> Ty {
+        let at = self.prelude.classes.get(COROUTINE).unwrap_or(0);
+        return Ty::Class(at, COROUTINE, [item, sent, last]);
     }
 
     /// The function of a trait that function `at` of an instance is for, or -1.
@@ -4119,7 +4196,7 @@ impl Checker {
     fn class_at(Path path, int n) -> Option<int> {
         let name = path.segments[n - 1].text;
         if n == 1 {
-            return self.names.classes.get(name);
+            return self.known_as(name, self.names.classes, self.prelude.classes);
         }
         return match self.module_at(path, n - 1) {
             Option::Some(there) => there.classes.get(name),
@@ -4151,11 +4228,21 @@ impl Checker {
         };
     }
 
+    /// What `name` is in the module, or in every one.
+    fn known_as(string name, HashMap<string, int> here, HashMap<string, int> all) -> Option<int> {
+        let own = here.get(name);
+        return if own.is_some() || self.names.others.contains(name) {
+            own
+        } else {
+            all.get(name)
+        };
+    }
+
     /// The enum the first `n` names of a path name.
     fn enum_at(Path path, int n) -> Option<int> {
         let name = path.segments[n - 1].text;
         if n == 1 {
-            return self.names.enums.get(name);
+            return self.known_as(name, self.names.enums, self.prelude.enums);
         }
         return match self.module_at(path, n - 1) {
             Option::Some(there) => there.enums.get(name),
@@ -4172,10 +4259,13 @@ impl Checker {
                 return Option::Some(t);
             }
         }
-        if let Option::Some(i) = self.names.enums.get(name) {
+        if let Option::Some(i) = self.known_as(name, self.names.enums, self.prelude.enums) {
             return self.whole_enum(i, args);
         }
-        if let Option::Some(i) = self.names.classes.get(name) {
+        if let Option::Some(i) = self.known_as(name, self.names.classes, self.prelude.classes) {
+            while self.classes[i].name == COROUTINE && args.len() > 0 && args.len() < 3 {
+                args.push(Ty::Unit);
+            }
             return self.whole_class(i, args);
         }
         if args.len() == 0 {
@@ -4192,6 +4282,12 @@ impl Checker {
         }
         if name == "Vec" && args.len() == 1 {
             return Option::Some(Ty::Vec(args[0]));
+        }
+        if name == "Range" && args.len() == 1 {
+            return Option::Some(Ty::Range(args[0]));
+        }
+        if name == "RangeInclusive" && args.len() == 1 {
+            return Option::Some(Ty::RangeInclusive(args[0]));
         }
         return Option::None;
     }
@@ -4213,6 +4309,8 @@ impl Checker {
         self.owner = "";
         self.params = HashMap::new();
         self.owed = Vec::new();
+        self.yields = Option::None;
+        self.replies = false;
     }
 
     pub fn function(int at) {
@@ -4223,6 +4321,11 @@ impl Checker {
             return;
         }
         let told = self.diagnostics.len();
+        if sig.decl.is_gen {
+            let of = parts(self.types.resolve(sig.returns));
+            self.yields = Option::Some((of[0], of[1]));
+            self.returns = of[2];
+        }
         self.owner = sig.owner;
         self.at = at;
         self.inside = sig.name;
@@ -4264,6 +4367,9 @@ impl Checker {
                 self.falls_off(sig.decl.name.text, body);
             } else if let Ty::Var(_) = self.good() {
                 // It never returns, unless something is wrong with what it returns.
+                if sig.decl.returns.is_none() && sig.decl.is_gen {
+                    self.node_types[body.id] = Ty::Never;
+                }
                 self
                     .types
                     .unify(
@@ -4280,6 +4386,17 @@ impl Checker {
         }
         self.after(sig.decl.contracts, kept(sig, self.rules).len() > 0);
         self.settle();
+        if let Option::Some(of) = self.yields {
+            // Nothing says what: there is nothing.
+            if let Ty::Var(_) = self.types.resolve(of[0]) {
+                self.types.unify(of[0], Ty::Unit);
+            }
+            if let Ty::Var(_) = self.types.resolve(of[1]) {
+                if !self.replies {
+                    self.types.unify(of[1], Ty::Unit);
+                }
+            }
+        }
         if self.owed.len() > 0 {
             self.refuse("a type of a trait that nothing tells");
         }
@@ -4496,9 +4613,12 @@ impl Checker {
             );
             return false;
         }
+        // What nothing tells has a letter.
+        let vars: Vec<int> = [];
+        let said = "Type mismatch: expected `" + ty_text(lettered(want, vars));
         self.report(
             "E0102",
-            "Type mismatch: expected `" + a + "`, found `" + b + "`",
+            said + "`, found `" + ty_text(lettered(found, vars)) + "`",
             start,
             end,
             Option::Some("while checking `" + context + "`"),
@@ -4819,6 +4939,16 @@ impl Checker {
             if !is_after {
                 continue;
             }
+            if self.yields.is_some() {
+                self.report(
+                    "E0119",
+                    "`ensures` on a `gen fn` is not supported yet",
+                    c.start,
+                    c.end,
+                    Option::None,
+                );
+                continue;
+            }
             if !is_declared {
                 if self.lookup("result") >= 0 {
                     self.report(
@@ -5011,6 +5141,7 @@ impl Checker {
         let lent = false;
         let ty = match l.init {
             Option::Some(e) => {
+                self.replies = self.replies || is_yield(e);
                 let of = borrowed(e);
                 let found = self.expr(of ?? e, want);
                 if of.is_some() {
@@ -5410,7 +5541,16 @@ impl Checker {
             self.refuse("contracts");
         }
         let item = match peel(f.iter).kind {
-            ExprKind::Range(lo, hi, inclusive) => self.range(f.iter, lo, hi, inclusive),
+            ExprKind::Range(_, _, _) => {
+                let ty = self.types.whole(self.expr(f.iter, Ty::Unknown));
+                let of = parts(ty);
+                if of.len() == 0 {
+                    ty
+                } else {
+                    self.steps(ty, of[0], f.iter.start, f.iter.end);
+                    of[0]
+                }
+            },
             default => self.each_of(f.iter, f.pattern.id),
         };
         if f.borrow && self.given.contains(f.pattern.id) {
@@ -5452,8 +5592,15 @@ impl Checker {
         if is_vec(ty) {
             return self.read_of(of, element(ty));
         }
+        if is_range(ty) {
+            self.steps(ty, parts(ty)[0], x.start, x.end);
+            return parts(ty)[0];
+        }
         if same(ty, Ty::Unknown) {
             return ty;
+        }
+        if is_coroutine(ty) {
+            return self.types.whole(parts(ty)[0]);
         }
         let next = self.prelude.traits.get("Iterator").unwrap_or(-1);
         let into = self.prelude.traits.get("IntoIterator").unwrap_or(-1);
@@ -5464,7 +5611,20 @@ impl Checker {
         };
         if own && !is_param(ty) && self.has(ty, into) {
             let iter = self.of_instance(into, "IntoIter", ty);
-            if is_open(iter) || is_range(iter) || is_vec(iter) {
+            if is_range(iter) || is_vec(iter) {
+                let item = if is_vec(iter) {
+                    element(iter)
+                } else {
+                    parts(iter)[0]
+                };
+                if is_range(iter) {
+                    self.steps(iter, item, x.start, x.end);
+                }
+                self.given.insert(id, [ty, iter, item]);
+                self.calls.push(id);
+                return item;
+            }
+            if is_open(iter) {
                 return self.refuse("a for over a value with another iterator");
             }
             if !self.has(iter, next) {
@@ -5508,23 +5668,79 @@ impl Checker {
         return self.types.resolve(out);
     }
 
-    /// The type of the elements of `lo..hi`.
+    /// Whether a loop can step through a range of `item`s.
+    fn steps(Ty whole, Ty item, int start, int end) {
+        let ty = self.types.resolve(item);
+        let known = same(ty, Ty::Int) ||
+                    same(ty, Ty::Byte) ||
+                    same(ty, Ty::Float) ||
+                    same(ty, Ty::Unknown);
+        if !known && !self.is_language() {
+            self.report(
+                "E0119",
+                "cannot iterate over `" + ty_text(whole) + "`",
+                start,
+                end,
+                Option::Some(
+                    "`for` and `.to_vec()` require element type `int`, `byte`, or `float` (construction only needs `Ord`; there is no successor protocol)",
+                ),
+            );
+        }
+    }
+
+    /// Whether the function being checked is one the language brings.
+    fn is_language() -> bool {
+        return self.module == self.language;
+    }
+
+    /// The type of `lo..hi`.
     fn range(Expr whole, Expr lo, Expr hi, bool inclusive) -> Ty {
         let a = self.expr(lo, Ty::Unknown);
         let b = self.expr(hi, Ty::Unknown);
+        let (a, b) = self.byte_operands(lo, a, hi, b);
         self.expect(a, b, whole.start, whole.end, "range bounds");
         let item = self.types.resolve(a);
-        if !same(item, Ty::Int) {
-            return self.refuse("a range of another type than int");
+        let ord = self.prelude.traits.get("Ord").unwrap_or(-1);
+        if let Ty::Var(_) = item {
+            self.types.unify(item, Ty::Int);
+            item = Ty::Int;
+        } else if same(item, Ty::String) {
+            return self.report(
+                "E0119",
+                "range bounds cannot be `string`",
+                whole.start,
+                whole.end,
+                Option::Some("ranges take `int`, `byte`, `float` or another scalar `Ord` type"),
+            );
+        } else if is_param(item) && !self.has(item, ord) {
+            return self.report(
+                "E0119",
+                "range bounds require bound `Ord`",
+                whole.start,
+                whole.end,
+                Option::Some(
+                    "add a `T: Ord` bound, or use a concrete ordered type (`int`, `byte`, `float`)",
+                ),
+            );
+        } else if !same(item, Ty::Unknown) &&
+                  !is_param(item) &&
+                  !is_plain(item) &&
+                  !self.has(item, ord) {
+            return self.report(
+                "E0119",
+                "range bounds require `T: Ord`, found `" + ty_text(item) + "`",
+                whole.start,
+                whole.end,
+                Option::Some(
+                    "both ends of `a..b` / `a..=b` must share a type that implements `Ord`",
+                ),
+            );
         }
-        let ty = if inclusive {
+        return if inclusive {
             Ty::RangeInclusive(item)
         } else {
             Ty::Range(item)
         };
-        self.node_types[whole.id] = ty;
-        self.node_types[peel(whole).id] = ty;
-        return item;
     }
 
     // ------------------------------------------------------------ expressions
@@ -5583,7 +5799,7 @@ impl Checker {
             ExprKind::New(path, args) => self.new_(e, path, args.unwrap_or(Vec::new())),
             ExprKind::Array(items) => self.array(e, items, want),
             ExprKind::Try(x) => self.try_(e, x),
-            ExprKind::Range(_, _, _) => self.refuse("a range as a value"),
+            ExprKind::Range(lo, hi, inclusive) => self.range(e, lo, hi, inclusive),
             ExprKind::Panic(x) => {
                 let ty = self.types.resolve(self.expr(x, Ty::Unknown));
                 if same(ty, Ty::String) {
@@ -5593,6 +5809,9 @@ impl Checker {
                 }
             },
             ExprKind::Raise(x) => self.raise_(e, x),
+            ExprKind::Yield(x) => self.yield_(e, x),
+            ExprKind::YieldFrom(x) => self.yield_from(e, x),
+            ExprKind::Resume(x, value) => self.resume_(e, x, value),
             ExprKind::MacroCall(name, args) => self.macro_(e, name.text, args),
             default => self.refuse("another expression: `" + self.said(e.start, e.end) + "`"),
         };
@@ -5625,6 +5844,101 @@ impl Checker {
             );
         }
         return Ty::Tuple(out);
+    }
+
+    fn yield_(Expr e, Expr x) -> Ty {
+        let (item, sent) = match self.yields {
+            Option::Some(of) => of,
+            Option::None => {
+                return self.report(
+                    "E0112",
+                    "yield outside gen function",
+                    e.start,
+                    e.end,
+                    Option::Some("yield may only appear inside a gen fn body"),
+                );
+            },
+        };
+        if self.leaving {
+            self.refuse("a yield in a defer");
+        }
+        let found = self.expr(x, item);
+        self.coerce(item, found, x, x.start, x.end, "yield value");
+        return Ty::Option(self.types.whole(sent));
+    }
+
+    /// `yield from x` gives what `x` returns.
+    fn yield_from(Expr e, Expr x) -> Ty {
+        let (item, sent) = match self.yields {
+            Option::Some(of) => of,
+            Option::None => {
+                return self.report(
+                    "E0112",
+                    "yield from outside gen function",
+                    e.start,
+                    e.end,
+                    Option::Some("yield from may only appear inside a gen fn body"),
+                );
+            },
+        };
+        if self.leaving {
+            self.refuse("a yield in a defer");
+        }
+        let of = self.generator(x, "yield from target", e);
+        if of.len() == 0 {
+            return Ty::Unknown;
+        }
+        self.expect(item, of[0], e.start, e.end, "yield from yield type");
+        self.expect(sent, of[1], e.start, e.end, "yield from send type");
+        if let Ty::Var(_) = self.types.resolve(of[1]) {
+            ();
+        } else if !same(self.types.resolve(of[1]), Ty::Unit) {
+            self.replies = true;
+        }
+        return self.types.whole(of[2]);
+    }
+
+    /// What the generator `x`, part of `e`, yields, is sent and returns; nothing
+    /// where it is none.
+    fn generator(Expr x, string context, Expr e) -> Vec<Ty> {
+        let found = self.expr(x, Ty::Unknown);
+        let ty = self.types.resolve(found);
+        if is_coroutine(ty) {
+            return parts(ty);
+        }
+        if !same(ty, Ty::Unknown) {
+            let any = self.coroutine(self.types.fresh(), self.types.fresh(), self.types.fresh());
+            if self.expect(found, any, e.start, e.end, context) {
+                return parts(any);
+            }
+        }
+        return Vec::new();
+    }
+
+    fn resume_(Expr e, Expr x, Option<Expr> value) -> Ty {
+        let of = self.generator(x, "resume target", e);
+        if of.len() == 0 {
+            if let Option::Some(v) = value {
+                let _ = self.expr(v, Ty::Unknown);
+            }
+            return Ty::Unknown;
+        }
+        if let Option::Some(v) = value {
+            let found = self.expr(v, of[1]);
+            self.coerce(of[1], found, v, v.start, v.end, "resume send value");
+        }
+        let at = self.prelude.enums.get(STEP).unwrap_or(0);
+        return Ty::Enum(at, STEP, [self.types.whole(of[0]), self.types.whole(of[2])]);
+    }
+
+    /// `done(h)`
+    fn done(Expr e, Vec<Arg> args) -> Ty {
+        if args.len() != 1 || args[0].name.is_some() || args[0].spread {
+            return self.refuse("a call of `done` with other arguments");
+        }
+        let _ = self.generator(args[0].value, "done argument", e);
+        self.callee_of[e.id] = DONE;
+        return Ty::Bool;
     }
 
     /// `raise e` is `return Err(e)`.
@@ -6035,6 +6349,8 @@ impl Checker {
         let leaving = self.leaving;
         let lost = self.lost_to;
         let block = self.block_at;
+        let yields = self.yields;
+        self.yields = Option::None;
         self.leaving = false;
         self.lost_to = HashMap::new();
         for l in scope {
@@ -6099,6 +6415,7 @@ impl Checker {
         self.narrow = narrow;
         self.loops = loops;
         self.returns = before;
+        self.yields = yields;
         self.passes = passes;
         self.inside = inside;
         self.around = around;
@@ -7071,6 +7388,9 @@ impl Checker {
                 if name == "black_box" && !self.names.others.contains("*") {
                     return self.opaque(e, args, want);
                 }
+                if name == "done" && !self.names.others.contains("done") {
+                    return self.done(e, args);
+                }
                 if self.foreign(name) {
                     return self.refuse("a name from elsewhere: `" + name + "`");
                 }
@@ -7828,6 +8148,12 @@ impl Checker {
             if name == "len" && args.len() == 0 {
                 return Ty::Int;
             }
+        }
+        if is_range(ty) {
+            if name == "to_vec" && args.len() == 0 {
+                self.steps(ty, parts(ty)[0], e.start, e.end);
+            }
+            return self.method_of(e, ty, name, args);
         }
         if is_plain(ty) && args.len() == 0 {
             if name == "show" {

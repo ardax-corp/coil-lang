@@ -20,6 +20,7 @@ use compiler::hir::lent_to;
 use compiler::hir::vec_text;
 use compiler::hir::vec_writes;
 use compiler::types::Ty;
+use compiler::types::is_coroutine;
 use compiler::types::is_fn;
 use compiler::types::EnumDef;
 use compiler::types::leaves;
@@ -213,6 +214,24 @@ impl Effects {
                         keeps = keeps | self.of(f, body, args[args.len() - 1]);
                     }
                 },
+                Kind::Yield(x) => {
+                    // The others go on meanwhile.
+                    replaces = true;
+                    keeps = keeps | self.of(f, body, x);
+                },
+                Kind::YieldFrom(x) => {
+                    replaces = true;
+                    keeps = keeps | self.of(f, body, x);
+                },
+                Kind::Resume(_, sent) => {
+                    replaces = true;
+                    if let Option::Some(x) = sent {
+                        keeps = keeps | self.of(f, body, x);
+                    }
+                },
+                Kind::ForIn(_, x, _) => {
+                    replaces = replaces || is_coroutine(body.exprs[x].ty);
+                },
                 Kind::Call(g, _, args) => {
                     replaces = replaces || self.all[g].replaces;
                     let i = 0;
@@ -285,6 +304,15 @@ impl Effects {
             shows = shows & own;
             keeps = keeps & own;
             gives = gives & own;
+        }
+        if body.gives.is_some() {
+            // A call only makes the generator, which holds its arguments.
+            writes = 0;
+            touches = 0;
+            replaces = false;
+            keeps = (1 << least(body.params, MOST)) - 1;
+            gives = 0;
+            shows = keeps;
         }
         let e = self.all[f];
         if asks.len() != e.asks.len() ||
@@ -402,6 +430,15 @@ impl Effects {
             },
             Kind::Opaque(x) => {
                 out = self.sources(f, body, x, wide);
+            },
+            Kind::YieldFrom(x) => {
+                out = self.sources(f, body, x, wide);
+            },
+            Kind::Resume(x, sent) => {
+                out = self.sources(f, body, x, wide);
+                if let Option::Some(v) = sent {
+                    out = out | self.sources(f, body, v, wide);
+                }
             },
             Kind::Lend(x) => {
                 if wide || !can_change(body.exprs[at].ty, body.classes) {

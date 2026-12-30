@@ -105,6 +105,16 @@ impl Walk {
             Kind::Len(x) => self.expr(x),
             Kind::Show(x) => self.expr(x),
             Kind::Opaque(x) => self.expr(x),
+            Kind::Yield(x) => self.expr(x),
+            Kind::YieldFrom(x) => self.expr(x),
+            Kind::Done(x) => self.expr(x),
+            Kind::Resume(x, v) => {
+                self.expr(x);
+                if let Option::Some(at) = v {
+                    self.expr(at);
+                }
+            },
+            Kind::Ends(x, _) => self.expr(x),
             Kind::Range(a, b, _) => {
                 self.expr(a);
                 self.expr(b);

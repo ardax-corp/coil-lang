@@ -221,6 +221,14 @@ impl Follower {
                         kept = kept | self.of(f, b, a);
                     }
                 },
+                Kind::Yield(x) => {
+                    kept = kept | self.of(f, b, x);
+                },
+                Kind::Resume(_, sent) => {
+                    if let Option::Some(x) = sent {
+                        kept = kept | self.of(f, b, x);
+                    }
+                },
                 Kind::Lambda(_, _, held) => {
                     for a in held {
                         kept = kept | self.of(f, b, a);
@@ -370,6 +378,15 @@ impl Follower {
             },
             Kind::Opaque(x) => {
                 out = self.of(f, b, x);
+            },
+            Kind::Yield(_) => {
+                out = OUTSIDE;
+            },
+            Kind::YieldFrom(x) => {
+                out = OUTSIDE | self.of(f, b, x);
+            },
+            Kind::Resume(x, _) => {
+                out = OUTSIDE | self.of(f, b, x);
             },
             Kind::CallValue(_, args) => {
                 out = OUTSIDE | self.any(f, b, args);
