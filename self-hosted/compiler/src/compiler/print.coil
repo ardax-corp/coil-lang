@@ -25,6 +25,7 @@ use compiler::types::has_fn;
 use compiler::types::is_enum;
 use compiler::types::is_fn;
 use compiler::types::is_pair;
+use compiler::types::is_readonly;
 use compiler::types::is_tuple;
 use compiler::types::is_two;
 use compiler::types::niche;
@@ -47,7 +48,7 @@ fn body_text(Body body) -> string {
     let params: Vec<string> = [];
     let i = 0;
     while i < body.params {
-        let ty = ty_text(body.locals[i].ty);
+        let ty = ty_text(body.locals[i].seen ?? body.locals[i].ty);
         if i == 0 && body.locals[0].name == "self" {
             let name = name_of(body.locals[0].ty);
             ty = if is_enum(body.locals[0].ty) {
@@ -55,6 +56,11 @@ fn body_text(Body body) -> string {
             } else {
                 last(name)
             };
+            if let Option::Some(t) = body.locals[0].seen {
+                if is_readonly(t) {
+                    ty = "readonly " + ty;
+                }
+            }
         }
         params.push(p.local(i) + ": " + ty);
         i += 1;
@@ -74,7 +80,7 @@ fn body_text(Body body) -> string {
     p
         .lines
         .push(
-            head + "(" + params.join(", ") + ") -> " + ty_text(body.returns) +
+            head + "(" + params.join(", ") + ") -> " + ty_text(body.seen.get(-1) ?? body.returns) +
             p.layout(body.returns) + (if body.generic > 0 && !body.method && !body.by_value {
                 " generic"
             } else {
@@ -106,13 +112,23 @@ fn renamed(Body body) -> Body {
     }
     let args = as_params(names);
     body.returns = with(body.returns, args);
+    for i in body.seen.keys() {
+        let t = body.seen.get(i) ?? body.returns;
+        body.seen.insert(i, numbered(with(t, args), names, names.len()));
+    }
     for mut l in body.locals {
         l.ty = with(l.ty, args);
+        if let Option::Some(t) = l.seen {
+            l.seen = Option::Some(with(t, args));
+        }
     }
     let i = 0;
     let named: Vec<string> = [];
     for mut l in body.locals {
         l.ty = numbered(l.ty, named, names.len());
+        if let Option::Some(t) = l.seen {
+            l.seen = Option::Some(numbered(t, named, names.len()));
+        }
     }
     body.returns = numbered(body.returns, named, names.len());
     for n in body.exprs {
@@ -366,14 +382,16 @@ impl Printer {
                     "let "
                 };
                 let ty = self.body.locals[l].ty;
+                let seen: Option<Ty> = Option::None;
                 if let Option::Some(x) = init {
                     let given = self.body.exprs[x].ty;
+                    seen = self.body.seen.get(x);
                     if ty == Ty::Int && is_enum(given) {
                         // An enum with numbers, which is one.
                         ty = given;
                     }
                 }
-                word + self.local(l) + ": " + ty_text(ty)
+                word + self.local(l) + ": " + ty_text(seen ?? ty)
             },
             Kind::Apart(p, x) => {
                 below = [x];
@@ -477,6 +495,10 @@ impl Printer {
                 below = [x];
                 "named " + name
             },
+            Kind::TypeOf(x, _) => {
+                below = [x];
+                "builtin TypeOf"
+            },
             Kind::Opaque(x) => {
                 below = [x];
                 "call black_box"
@@ -501,7 +523,7 @@ impl Printer {
                 "match"
             },
         };
-        self.lines.push(pad + head + " : " + ty_text(n.ty) + layout);
+        self.lines.push(pad + head + " : " + ty_text(self.body.seen.get(at) ?? n.ty) + layout);
         for x in below {
             self.node(x, pad + "  ");
         }

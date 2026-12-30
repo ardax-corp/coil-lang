@@ -228,7 +228,7 @@ impl Mono {
         }
         let locals: Vec<Local> = [];
         for l in b.locals {
-            locals.push(new Local(l.name, self.ty(l.ty, args), l.kind));
+            locals.push(new Local(l.name, self.ty(l.ty, args), l.kind, l.seen));
         }
         b.locals = locals;
         b.returns = self.ty(b.returns, args);
@@ -382,7 +382,7 @@ impl Mono {
             }
             let t = self.ty(b.exprs[x].ty, args);
             let l = b.locals.len();
-            b.locals.push(new Local("", t, LocalKind::Let));
+            b.locals.push(new Local("", t, LocalKind::Let, Option::None));
             stmts.push(add(b, n, Ty::Unit, Kind::Let(l, Option::Some(x))));
             let read = add(b, n, t, Kind::Local(l));
             words[k] = match kind {
@@ -489,7 +489,7 @@ impl Mono {
         }
         for i in left {
             all[i] = locals.len();
-            locals.push(new Local("a" + i.show(), takes[i], LocalKind::Param));
+            locals.push(new Local("a" + i.show(), takes[i], LocalKind::Param, Option::None));
         }
         let held: Vec<int> = [];
         // A value of no words is made now and not held.
@@ -500,7 +500,7 @@ impl Mono {
             } else if slots[i] >= 0 {
                 all[i] = locals.len();
                 held.push(slots[i]);
-                locals.push(new Local("a" + i.show(), takes[i], LocalKind::Let));
+                locals.push(new Local("a" + i.show(), takes[i], LocalKind::Let, Option::None));
             }
         }
         let name = b.name + "::<partial@" + n.start.show() + ">";
@@ -520,6 +520,7 @@ impl Mono {
             held.len(),
             true,
             [],
+            HashMap::new(),
             HashMap::new(),
         );
         let words: Vec<int> = [];
@@ -608,7 +609,7 @@ impl Mono {
         }
         let locals: Vec<Local> = [];
         for t in takes {
-            locals.push(new Local("a" + locals.len().show(), t, LocalKind::Param));
+            locals.push(new Local("a" + locals.len().show(), t, LocalKind::Param, Option::None));
         }
         let b = new Body(
             name,
@@ -626,6 +627,7 @@ impl Mono {
             0,
             true,
             [],
+            HashMap::new(),
             HashMap::new(),
         );
         let args: Vec<int> = [];
@@ -685,7 +687,7 @@ impl Mono {
         let of = b.exprs[x];
         if let Ty::Tuple(items) = ty {
             let l = b.locals.len();
-            b.locals.push(new Local("", ty, LocalKind::Let));
+            b.locals.push(new Local("", ty, LocalKind::Let, Option::None));
             let words: Vec<int> = [];
             let signs: Vec<string> = [];
             for i in 0..items.len() {
@@ -844,7 +846,7 @@ impl Mono {
             let lets: Vec<int> = [];
             for w in words {
                 let l = b.locals.len();
-                b.locals.push(new Local("", ty, LocalKind::Let));
+                b.locals.push(new Local("", ty, LocalKind::Let, Option::None));
                 lets.push(add(b, at, Ty::Unit, Kind::Let(l, Option::Some(w))));
             }
             let all = -1;
@@ -1036,7 +1038,19 @@ impl Mono {
         self
             .out
             .classes
-            .push(new ClassDef(name, [], [], def.refusal, def.native, false, def.shared, def.view));
+            .push(
+                new ClassDef(
+                    name,
+                    [],
+                    [],
+                    def.refusal,
+                    def.native,
+                    false,
+                    def.shared,
+                    def.view,
+                    def.sealed,
+                ),
+            );
         self.depths.insert("c" + at.show(), self.depth(args));
         if self.is_endless(args) {
             self.out.classes[at].refusal = Option::Some("types in types without end");

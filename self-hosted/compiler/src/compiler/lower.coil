@@ -963,6 +963,14 @@ impl Lower {
             Kind::Or(a, b) => self.logic(false, a, b),
             Kind::Un(op, x) => self.unary(at, op, x),
             Kind::Cast(x) => self.cast(x, node.ty),
+            Kind::TypeOf(_, name) => Val::Word(
+                self
+                    .ssa
+                    .emit(
+                        Ty::HeapRef,
+                        Op::String { index: self.known.strings.get(name).unwrap_or(0) },
+                    ),
+            ),
             Kind::Str(s) => Val::Word(
                 self
                     .ssa
@@ -2799,7 +2807,7 @@ impl Lower {
         };
         // The function may put another one where it came from.
         self.risky.insert(callee, true);
-        let (words, again, held) = match self.arguments(args, by_value(self.body, args), true) {
+        let (words, again, held) = match self.arguments(args, by_value(self.body, f, args), true) {
             Option::Some(all) => all,
             Option::None => {
                 return Val::Never;

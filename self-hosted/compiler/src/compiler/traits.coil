@@ -1,6 +1,6 @@
 // The traits of a program and which types have them.
 use collections::map::HashMap;
-use compiler::types::{Ty, has_assoc, parts, rebuilt, same_head};
+use compiler::types::{bare, Ty, has_assoc, parts, rebuilt, same_head};
 
 class Trait {
     /// With its module's path.
@@ -58,7 +58,9 @@ impl Instance {
 }
 
 /// Whether the two are one type, whatever its parameters are called.
-fn is_alike(Ty a, Ty b) -> bool {
+fn is_alike(Ty one, Ty two) -> bool {
+    let a = bare(one);
+    let b = bare(two);
     if a == b {
         return true;
     }
@@ -193,7 +195,9 @@ impl Traits {
 
 /// Whether a type like `pattern`, whose type parameters stand for any, can be
 /// `t`, whose variables can still become any.
-fn can_be(Ty pattern, Ty t) -> bool {
+fn can_be(Ty of, Ty seen) -> bool {
+    let pattern = bare(of);
+    let t = bare(seen);
     let any = match pattern {
         Ty::Param(_, _) => true,
         default => false,

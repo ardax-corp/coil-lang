@@ -43,6 +43,9 @@ class Body {
     pub lambdas: Vec<Body>,
     /// The `for`s it had over values with an iterator, by what stands for each.
     pub turns: HashMap<int, Turn>,
+    /// The types that are `readonly` or have a part that is, by expression, and
+    /// that of the result by -1. The types of `exprs` do not say it.
+    pub seen: HashMap<int, Ty>,
 }
 
 /// A `for` over a value with an iterator, as it was written.
@@ -136,6 +139,8 @@ enum Kind {
     Lend(int),
     /// A value that no optimization sees through.
     Opaque(int),
+    /// The name of the type of the first, which does not run.
+    TypeOf(int, string),
     /// A function of the program as a value, and how the program names it.
     Fn(int, string),
     /// A call of a value.

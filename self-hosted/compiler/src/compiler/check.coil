@@ -76,6 +76,12 @@ use compiler::format::pieces;
 use compiler::format::takes;
 use compiler::types::same;
 use compiler::types::spread_refusals;
+use compiler::types::bare;
+use compiler::types::has_readonly;
+use compiler::types::is_readonly;
+use compiler::types::is_sealed;
+use compiler::types::plain_type;
+use compiler::types::same_head;
 use compiler::types::ty_text;
 use collections::map::HashMap;
 use syntax::ast::Adjust;
@@ -142,6 +148,8 @@ class Local {
     pub name: string,
     pub ty: Ty,
     pub kind: LocalKind,
+    /// Its type where that is `readonly` or has a part that is.
+    pub seen: Option<Ty>,
 }
 
 class Signature {
@@ -173,6 +181,10 @@ class Signature {
     pub bounds: Vec<Bound>,
     /// The constant whose value it makes, or -1.
     pub makes: int,
+    /// The type of the result where that is `readonly` or has a part that is.
+    pub seen: Option<Ty>,
+    /// Bit `i` for a parameter `i` that is declared `readonly`.
+    pub seals: int,
 }
 
 /// A function of a trait without a default.
@@ -300,6 +312,7 @@ class Inner {
     /// The local of the function around that each captured one is.
     pub held: Vec<int>,
     pub returns: Ty,
+    pub seen: Option<Ty>,
 }
 
 /// What `callee_of` has for a call of a value.
@@ -316,6 +329,8 @@ class Checked {
     /// Why each function has no body to compile.
     pub refusals: Vec<Option<string>>,
     pub types: Vec<Ty>,
+    /// Those of them that are `readonly` or have a part that is.
+    pub seen: HashMap<int, Ty>,
     /// The local a name reads or a pattern binds.
     pub local_of: Vec<int>,
     /// The function a call calls.
@@ -342,6 +357,9 @@ class Checked {
     pub ends: Vec<int>,
     /// The kinds of the declarations it did not look into.
     pub skipped: Vec<string>,
+    /// The functions of instances: the function of the trait that each is for, and
+    /// where it starts and ends.
+    pub members: Vec<(int, int, int, int)>,
     /// The mistakes in each module.
     pub diagnostics: Vec<Vec<Diagnostic>>,
     pub traits: Traits,
@@ -359,6 +377,8 @@ class Rules {
     /// Where the class is, and only there they are checked.
     pub module: int,
     pub clauses: Vec<Contract>,
+    /// Whether it is of a `readonly class`.
+    pub sealed: bool,
 }
 
 impl Checked {
@@ -495,6 +515,8 @@ fn check(Modules program) -> Checked {
         HashMap::new(),
         HashMap::new(),
         HashMap::new(),
+        false,
+        true,
     );
     let i = 0;
     while i < next_id {
@@ -554,7 +576,7 @@ fn check(Modules program) -> Checked {
         for id in calls[f] {
             let out: Vec<Ty> = [];
             for t in c.given.get(id).unwrap_or(Vec::new()) {
-                let ty = c.types.resolve(t);
+                let ty = plain_type(c.types.whole(t));
                 if is_open(ty) && refusals[f].is_none() {
                     refusals[f] = Option::Some("a type parameter that nothing tells");
                 }
@@ -593,9 +615,21 @@ fn check(Modules program) -> Checked {
     // A type is known once every function that uses it is checked.
     f = 0;
     while f < c.functions.len() {
-        c.functions[f].returns = c.types.resolve(c.functions[f].returns);
+        let whole = c.types.whole(c.functions[f].returns);
+        c.functions[f].seen = sealed_type(whole);
+        c.functions[f].returns = plain_type(whole);
+        let takes: Vec<Ty> = [];
+        for t in c.functions[f].params {
+            if is_readonly(t) && takes.len() < 60 {
+                c.functions[f].seals = c.functions[f].seals | 1 << takes.len();
+            }
+            takes.push(plain_type(t));
+        }
+        c.functions[f].params = takes;
         for mut l in locals[f] {
-            l.ty = c.types.resolve(l.ty);
+            l.ty = c.types.whole(l.ty);
+            l.seen = sealed_type(l.ty);
+            l.ty = plain_type(l.ty);
             if refusals[f].is_none() && (is_open(l.ty) || !has_form(l.ty, c.enums)) {
                 refusals[f] = Option::Some("a local of no known type");
             }
@@ -605,9 +639,13 @@ fn check(Modules program) -> Checked {
     let lambdas: HashMap<int, Inner> = HashMap::new();
     for id in c.lambdas.keys() {
         if let Option::Some(x) = c.lambdas.get(id) {
-            x.returns = c.types.resolve(x.returns);
+            x.returns = c.types.whole(x.returns);
+            x.seen = sealed_type(x.returns);
+            x.returns = plain_type(x.returns);
             for mut l in x.locals {
-                l.ty = c.types.resolve(l.ty);
+                l.ty = c.types.whole(l.ty);
+                l.seen = sealed_type(l.ty);
+                l.ty = plain_type(l.ty);
                 if refusals[x.at].is_none() && (is_open(l.ty) || !has_form(l.ty, c.enums)) {
                     refusals[x.at] = Option::Some("a local of no known type");
                 }
@@ -616,14 +654,42 @@ fn check(Modules program) -> Checked {
         }
     }
     let types: Vec<Ty> = [];
+    let members: Vec<(int, int, int, int)> = [];
+    for (at, _, start, end) in c.members {
+        let of = c.is_for(at);
+        if of >= 0 {
+            members.push((at, of, start, end));
+        }
+    }
+    let seen: HashMap<int, Ty> = HashMap::new();
     for t in c.node_types {
-        types.push(c.types.resolve(t));
+        let whole = c.types.whole(t);
+        if has_readonly(whole) {
+            seen.insert(types.len(), whole);
+        }
+        types.push(plain_type(whole));
+    }
+    if c.sealing {
+        for mut e in c.enums {
+            for mut x in e.cases {
+                x.payload = all_plain(x.payload);
+            }
+        }
+        for mut x in c.classes {
+            for mut f in x.fields {
+                f.ty = plain_type(f.ty);
+            }
+        }
+        for mut x in c.constants {
+            x.ty = plain_type(x.ty);
+        }
     }
     return new Checked(
         c.functions,
         locals,
         refusals,
         types,
+        seen,
         c.local_of,
         c.callee_of,
         c.case_of,
@@ -638,6 +704,7 @@ fn check(Modules program) -> Checked {
         parts,
         ends,
         c.skipped,
+        members,
         found,
         c.traits,
         c.rules,
@@ -647,12 +714,17 @@ fn check(Modules program) -> Checked {
     );
 }
 
-/// The invariants that `sig` checks when it returns.
+/// The invariants that `sig` checks when it returns. An object of a `readonly
+/// class` keeps what its `new` found.
 fn kept(Signature sig, HashMap<int, Rules> rules) -> Vec<Contract> {
     if !sig.is_static && sig.public && sig.decl.name.text != "drop" {
         if let Ty::Class(i, _, _) = sig.of {
             if let Option::Some(r) = rules.get(i) {
-                return r.clauses;
+                return if r.sealed {
+                    Vec::new()
+                } else {
+                    r.clauses
+                };
             }
         }
     }
@@ -914,6 +986,8 @@ fn made(Constant x, int at, string path, Ty ty) -> Signature {
         -1,
         Vec::new(),
         at,
+        Option::None,
+        0,
     );
 }
 
@@ -1014,6 +1088,23 @@ fn head(Ty t) -> string {
     };
 }
 
+/// `t` where it is `readonly` or has a part that is.
+fn sealed_type(Ty t) -> Option<Ty> {
+    return if has_readonly(t) {
+        Option::Some(t)
+    } else {
+        Option::None
+    };
+}
+
+fn all_plain(Vec<Ty> all) -> Vec<Ty> {
+    let out: Vec<Ty> = [];
+    for t in all {
+        out.push(plain_type(t));
+    }
+    return out;
+}
+
 /// Why the compiler leaves out class `c`; none if it does not.
 fn left_out(Item item, Class c) -> Option<string> {
     for a in item.attrs {
@@ -1023,9 +1114,6 @@ fn left_out(Item item, Class c) -> Option<string> {
     }
     if !are_plain(c.type_params) {
         return Option::Some("a class with a bound on a type parameter");
-    }
-    if c.is_readonly {
-        return Option::Some("a readonly class");
     }
     for f in c.fields {
         let own = match f.modifier {
@@ -1070,6 +1158,9 @@ fn of_a_trait(string name) -> bool {
     }
     return false;
 }
+
+/// The methods of a `Vec` that change it.
+const GROWS = readonly ["push", "pop", "insert", "remove", "clear", "reserve"];
 
 class Checker {
     pub functions: Vec<Signature>,
@@ -1176,6 +1267,11 @@ class Checker {
     pub cuts: HashMap<int, Vec<int>>,
     /// The attributes with which a function says what it does with objects.
     pub states: HashMap<int, Vec<Attribute>>,
+    /// Whether something in the program is `readonly`.
+    pub sealing: bool,
+    /// Whether the classes and enums are not all known yet: a `readonly` before
+    /// a type is kept as it is written.
+    pub early: bool,
 }
 
 impl Checker {
@@ -1281,6 +1377,10 @@ impl Checker {
             found[i] = self.diagnostics;
             self.diagnostics = Vec::new();
             i += 1;
+        }
+        self.early = false;
+        if self.sealing {
+            self.sealed_parts();
         }
         spread_refusals(self.classes, self.enums);
         i = 0;
@@ -1654,6 +1754,8 @@ impl Checker {
                             -1,
                             Vec::new(),
                             -1,
+                            Option::None,
+                            0,
                         ),
                     );
             },
@@ -1692,6 +1794,8 @@ impl Checker {
                             -1,
                             Vec::new(),
                             -1,
+                            Option::None,
+                            0,
                         ),
                     );
             },
@@ -1882,6 +1986,8 @@ impl Checker {
                             at,
                             Vec::new(),
                             -1,
+                            Option::None,
+                            0,
                         ),
                     );
             }
@@ -1984,7 +2090,7 @@ impl Checker {
                         }
                     }
                     self.constants[at].ready = true;
-                    self.constants[at].ty = self.types.resolve(ty);
+                    self.constants[at].ty = self.types.whole(ty);
                     self.constants[at].refusal = self.refusal;
                 }
                 self.diagnostics = Vec::new();
@@ -2135,6 +2241,9 @@ impl Checker {
         for item in m.tree.items {
             if let ItemKind::Class(c) = item.kind {
                 let refusal = left_out(item, c);
+                if c.is_readonly {
+                    self.sealing = true;
+                }
                 if !m.native {
                     self.built_in(c.name.text, item.start, item.end);
                 }
@@ -2151,7 +2260,12 @@ impl Checker {
                 }
                 self.names.classes.insert(c.name.text, self.classes.len());
                 if c.invariants.len() > 0 {
-                    self.rules.insert(self.classes.len(), new Rules(self.module, c.invariants));
+                    self
+                        .rules
+                        .insert(
+                            self.classes.len(),
+                            new Rules(self.module, c.invariants, c.is_readonly),
+                        );
                 }
                 self
                     .classes
@@ -2169,6 +2283,7 @@ impl Checker {
                             false,
                             c.kind != ClassKind::Plain,
                             c.kind == ClassKind::View,
+                            c.is_readonly,
                         ),
                     );
             }
@@ -2331,6 +2446,8 @@ impl Checker {
                             -1,
                             bounds.unwrap_or(Vec::new()),
                             -1,
+                            Option::None,
+                            0,
                         ),
                     );
             }
@@ -2526,6 +2643,8 @@ impl Checker {
                             -1,
                             made.bounds,
                             -1,
+                            Option::None,
+                            0,
                         ),
                     );
             }
@@ -3473,6 +3592,14 @@ impl Checker {
         let whole = false;
         let good = true;
         let extra = 0;
+        // The type of the rest where these arguments say what it is: `readonly` as
+        // soon as one of them is.
+        let loose = -1;
+        if rest && self.sealing {
+            if let Ty::Var(v) = self.types.whole(element(self.types.resolve(takes[fixed]))) {
+                loose = v;
+            }
+        }
         for k in 0..args.len() {
             let a = args[k];
             if let Option::Some(n) = a.name {
@@ -3648,6 +3775,23 @@ impl Checker {
                 next += 1;
                 if a.spread {
                     self.expect(to, t, a.start, a.end, "function argument");
+                } else if loose >= 0 && extra > 1 {
+                    let found = if known.len() > 0 {
+                        known[k]
+                    } else {
+                        self.expr(a.value, to)
+                    };
+                    if self.drops(self.types.whole(to), self.types.whole(found)) {
+                        self.types.bound[loose] = Option::Some(self.sealed(to));
+                    }
+                    self.coerce(
+                        Ty::Var(loose),
+                        found,
+                        a.value,
+                        a.start,
+                        a.end,
+                        "function argument",
+                    );
                 } else {
                     self.argument(to, a.value, known, k);
                 }
@@ -3780,6 +3924,16 @@ impl Checker {
         self.functions[at].refusal = refusal;
     }
 
+    /// The function of a trait that function `at` of an instance is for, or -1.
+    pub fn is_for(int at) -> int {
+        let i = self.instance_of.get(at).unwrap_or(-1);
+        if i < 0 {
+            return -1;
+        }
+        let of = self.traits.all[self.traits.instances[i].of];
+        return of.methods.get(short(self.functions[at].name)).unwrap_or(-1);
+    }
+
     /// None for a type the compiler has no form for.
     fn type_of(Type t) -> Option<Ty> {
         if let Option::Some(ty) = self.any_type(t) {
@@ -3794,6 +3948,17 @@ impl Checker {
     fn any_type(Type t) -> Option<Ty> {
         return match t.kind {
             TypeKind::Group(x) => self.any_type(x),
+            TypeKind::Readonly(x) => {
+                self.sealing = true;
+                let of = self.any_type(x)?;
+                Option::Some(
+                    if self.early {
+                        rebuilt(Ty::Readonly(of), [of])
+                    } else {
+                        self.sealed(of)
+                    },
+                )
+            },
             TypeKind::Tuple(items) => {
                 if items.len() == 0 {
                     return Option::Some(Ty::Unit);
@@ -4266,6 +4431,269 @@ impl Checker {
         return numbers(self.types.resolve(t), self.enums).is_some();
     }
 
+    // --------------------------------------------------------------- readonly
+
+    /// The types of classes and enums with each `readonly` where it belongs.
+    fn sealed_parts() {
+        for i in 0..self.enums.len() {
+            for j in 0..self.enums[i].cases.len() {
+                let all: Vec<Ty> = [];
+                for t in self.enums[i].cases[j].payload {
+                    all.push(self.placed(t));
+                }
+                self.enums[i].cases[j].payload = all;
+            }
+        }
+        for i in 0..self.classes.len() {
+            for j in 0..self.classes[i].fields.len() {
+                let ty = self.placed(self.classes[i].fields[j].ty);
+                self.classes[i].fields[j].ty = ty;
+            }
+        }
+    }
+
+    /// `t` as it is written, with each `readonly` where it belongs.
+    fn placed(Ty t) -> Ty {
+        if !has_readonly(t) {
+            return t;
+        }
+        if let Ty::Readonly(of) = t {
+            return self.sealed(self.placed(of));
+        }
+        let out: Vec<Ty> = [];
+        for x in parts(t) {
+            out.push(self.placed(x));
+        }
+        return rebuilt(t, out);
+    }
+
+    /// `readonly t`: a type of which nothing can change is itself, that of a
+    /// tuple goes to its items and that of an enum to its type arguments.
+    pub fn sealed(Ty t) -> Ty {
+        let ty = self.types.whole(t);
+        if is_readonly(ty) {
+            return ty;
+        }
+        if is_param(ty) {
+            return Ty::Readonly(ty);
+        }
+        if let Ty::Var(_) = ty {
+            return Ty::Readonly(ty);
+        }
+        if is_tuple(ty) || is_enum(ty) {
+            let out: Vec<Ty> = [];
+            for x in parts(ty) {
+                out.push(self.sealed(x));
+            }
+            ty = rebuilt(ty, out);
+        }
+        return if self.may_write(ty, Vec::new()) {
+            Ty::Readonly(ty)
+        } else {
+            ty
+        };
+    }
+
+    /// The type of what is read of a `readonly` value, where it is `t` otherwise.
+    fn view(Ty t) -> Ty {
+        let ty = self.types.whole(t);
+        if let Ty::Var(_) = ty {
+            return ty;
+        }
+        return if is_param(ty) {
+            ty
+        } else {
+            self.sealed(ty)
+        };
+    }
+
+    /// The type of what is read of a value of type `of`, where it is `t`.
+    fn read_of(Ty of, Ty t) -> Ty {
+        if !self.sealing {
+            return t;
+        }
+        let whole = self.types.whole(of);
+        return if is_readonly(whole) || is_sealed(whole, self.classes) {
+            self.view(t)
+        } else {
+            t
+        };
+    }
+
+    /// Whether a write could change a value of type `t`: an object, or an enum
+    /// with one that is no type argument. `seen` are the enums looked into.
+    fn may_write(Ty t, Vec<int> seen) -> bool {
+        return match t {
+            Ty::Array(_, _) => true,
+            Ty::Vec(_) => true,
+            Ty::Class(i, _, _) => !self.classes[i].sealed,
+            Ty::Enum(i, _, _) => {
+                for x in seen {
+                    if x == i {
+                        return false;
+                    }
+                }
+                let below = seen;
+                below.push(i);
+                for c in self.enums[i].cases {
+                    for p in c.payload {
+                        if self.may_write(p, below) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            },
+            default => false,
+        };
+    }
+
+    /// Whether a `found` as a `want` could be written though it is `readonly`.
+    fn drops(Ty want, Ty found) -> bool {
+        if is_readonly(want) {
+            return false;
+        }
+        if let Ty::Var(_) = want {
+            return false;
+        }
+        if is_readonly(found) {
+            return self.may_write(want, Vec::new());
+        }
+        let a = parts(want);
+        let b = parts(found);
+        if a.len() != b.len() || !same_head(want, found) {
+            return false;
+        }
+        for i in 0..a.len() {
+            // A function takes what it is given.
+            let other = is_fn(want) && i + 1 < a.len();
+            if other && self.drops(b[i], a[i]) || !other && self.drops(a[i], b[i]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Whether a `found` as a `want` could be given a `readonly` part that its
+    /// other name writes to.
+    fn gains(Ty want, Ty found) -> bool {
+        if is_readonly(want) || is_fn(want) {
+            return false;
+        }
+        let a = parts(want);
+        let b = parts(found);
+        if a.len() != b.len() || !same_head(want, found) {
+            return false;
+        }
+        let own = self.may_write(want, Vec::new());
+        for i in 0..a.len() {
+            let open = match b[i] {
+                Ty::Var(_) => true,
+                default => is_readonly(b[i]),
+            };
+            if own && is_readonly(a[i]) && !open {
+                let of = bare(a[i]);
+                let any = match of {
+                    Ty::Var(_) => true,
+                    default => is_param(of),
+                };
+                if any || self.may_write(of, Vec::new()) {
+                    return true;
+                }
+            } else if self.gains(a[i], b[i]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Reports a `found` where a `want` is expected, if one of them alone is
+    /// `readonly` and that matters.
+    fn convert(Ty want, Ty found, int start, int end, string context) -> bool {
+        if !self.sealing {
+            return true;
+        }
+        let a = self.types.whole(want);
+        let b = self.types.whole(found);
+        if !has_readonly(a) && !has_readonly(b) {
+            return true;
+        }
+        let drops = self.drops(a, b);
+        if !drops && !self.gains(a, b) {
+            return true;
+        }
+        self.not_sealed(a, b, drops, start, end, context);
+        return false;
+    }
+
+    fn not_sealed(Ty want, Ty found, bool drops, int start, int end, string context) {
+        let text = ty_text(found);
+        self.report(
+            "E0107",
+            "Cannot use a `" + text + "` where `" + ty_text(want) + "` is expected (" + context +
+            ")",
+            start,
+            end,
+            Option::Some(
+                if drops {
+                    "a `readonly` value converts only to a `readonly` type, so it cannot be mutated through the new name; keep and pass the mutable value instead"
+                } else {
+                    "the new name could store a `readonly` element that the old one then mutates; a parameter that only reads can take a `readonly " +
+                    text + "`"
+                },
+            ),
+        );
+    }
+
+    /// The type of a value that is an `a` or a `b`: `readonly` if one of them is.
+    fn joined(Ty a, Ty b) -> Ty {
+        if !self.sealing {
+            return a;
+        }
+        let x = self.types.whole(a);
+        let y = self.types.whole(b);
+        return if self.drops(x, y) || self.gains(x, y) {
+            self.sealed(x)
+        } else {
+            x
+        };
+    }
+
+    /// Reports a write to a part of a value of type `of`, if that is `readonly`.
+    fn may_change(Expr e, Ty of, Option<string> field) {
+        if !self.sealing {
+            return;
+        }
+        let ty = self.types.whole(of);
+        if is_readonly(ty) {
+            self.report(
+                "E0107",
+                "Cannot mutate a `readonly` value",
+                e.start,
+                e.end,
+                Option::Some(
+                    "rebind the variable to another value, or mutate the value through a name that is not `readonly`",
+                ),
+            );
+        }
+        if is_sealed(bare(ty), self.classes) {
+            if let Option::Some(name) = field {
+                let own = short(name_of(bare(ty)));
+                self.report(
+                    "E0107",
+                    "Cannot assign to field `" + name + "` of `" + own + "`: `" + own +
+                    "` is a readonly class",
+                    e.start,
+                    e.end,
+                    Option::Some(
+                        "a readonly class instance never changes after `new`; build a new one with `new " +
+                        own + "(...)`",
+                    ),
+                );
+            }
+        }
+    }
+
     // ----------------------------------------------------------------- locals
 
     fn bind(int node, string name, Ty ty, LocalKind kind) {
@@ -4285,7 +4713,11 @@ impl Checker {
                         let x = o[1];
                         let ty = self.expr(x, Ty::Unknown);
                         self.local_of[o[0].id] = self.locals.len();
-                        self.locals.push(new Local("old$" + olds.show(), ty, LocalKind::Let));
+                        self
+                            .locals
+                            .push(
+                                new Local("old$" + olds.show(), ty, LocalKind::Let, Option::None),
+                            );
                         olds += 1;
                     }
                 },
@@ -4318,13 +4750,22 @@ impl Checker {
                         Option::None,
                     );
                 }
-                self.declare_local("result", self.types.resolve(self.returns), LocalKind::Let);
+                self.declare_local("result", self.types.whole(self.returns), LocalKind::Let);
                 is_declared = true;
             }
             self.clause(c.expr, c.start, c.end, "ensures");
         }
         if rules && !is_declared {
-            self.locals.push(new Local("result", self.types.resolve(self.returns), LocalKind::Let));
+            self
+                .locals
+                .push(
+                    new Local(
+                        "result",
+                        self.types.whole(self.returns),
+                        LocalKind::Let,
+                        Option::None,
+                    ),
+                );
         }
     }
 
@@ -4382,7 +4823,7 @@ impl Checker {
     }
 
     fn declare_local(string name, Ty ty, LocalKind kind) {
-        self.locals.push(new Local(name, ty, kind));
+        self.locals.push(new Local(name, ty, kind, Option::None));
         self.scope.push(self.locals.len() - 1);
     }
 
@@ -4576,7 +5017,7 @@ impl Checker {
     fn part(Pattern p, Ty of, LocalKind kind) {
         let ty = self.types.resolve(of);
         match p.kind {
-            PatternKind::Bind(name) => self.bind(p.id, name, ty, kind),
+            PatternKind::Bind(name) => self.bind(p.id, name, self.types.whole(of), kind),
             PatternKind::Wildcard => {},
             PatternKind::Tuple(parts) => {
                 let items = match ty {
@@ -4697,8 +5138,8 @@ impl Checker {
     fn good() -> Ty {
         let ty = self.types.resolve(self.returns);
         return match ty {
-            Ty::Result(ok, _) => self.types.resolve(ok),
-            default => ty,
+            Ty::Result(ok, _) => self.types.whole(ok),
+            default => self.types.whole(self.returns),
         };
     }
 
@@ -4782,9 +5223,10 @@ impl Checker {
     /// of the program says how, `given` has the type, that of its iterator where
     /// that is another, and that of an element.
     fn each_of(Expr x, int id) -> Ty {
-        let ty = self.types.resolve(self.expr(x, Ty::Unknown));
+        let of = self.expr(x, Ty::Unknown);
+        let ty = self.types.resolve(of);
         if is_vec(ty) {
-            return element(ty);
+            return self.read_of(of, element(ty));
         }
         if same(ty, Ty::Unknown) {
             return ty;
@@ -5127,7 +5569,18 @@ impl Checker {
                 return;
             }
         }
-        self.expect(want, found, start, end, context);
+        if self.sealing {
+            if let Ty::Array(of, _) = self.types.resolve(found) {
+                let to = self.types.whole(want);
+                if is_vec(to) && self.drops(element(to), self.types.whole(of)) {
+                    self.not_sealed(to, self.types.whole(found), true, start, end, context);
+                    return;
+                }
+            }
+        }
+        if self.convert(want, found, start, end, context) {
+            self.expect(want, found, start, end, context);
+        }
     }
 
     fn float(Expr e, string text, Ty want) -> Ty {
@@ -5282,7 +5735,7 @@ impl Checker {
             return self.refuse("a function of the runtime as a value");
         }
         let takes = sig.params;
-        let returns = self.types.resolve(sig.returns);
+        let returns = self.types.whole(sig.returns);
         if sig.decl.returns.is_none() {
             if is_open(returns) {
                 return self.refuse("a function without a declared result as a value");
@@ -5304,7 +5757,7 @@ impl Checker {
             self.calls.push(e.id);
         }
         self.callee_of[e.id] = at;
-        return fn_type(takes, self.types.resolve(returns));
+        return fn_type(takes, self.types.whole(returns));
     }
 
     /// `fn (int x) use (y) => x + y`, a function of its own.
@@ -5399,7 +5852,10 @@ impl Checker {
         self.lambda_body(f.body);
         self
             .lambdas
-            .insert(e.id, new Inner(self.at, self.inside, f, self.locals, held, self.returns));
+            .insert(
+                e.id,
+                new Inner(self.at, self.inside, f, self.locals, held, self.returns, Option::None),
+            );
         let gives = self.returns;
         self.locals = locals;
         self.scope = scope;
@@ -5411,7 +5867,7 @@ impl Checker {
         self.passes = passes;
         self.inside = inside;
         self.around = around;
-        return fn_type(takes, self.types.resolve(gives));
+        return fn_type(takes, self.types.whole(gives));
     }
 
     fn lambda_body(Expr body) {
@@ -5670,6 +6126,25 @@ impl Checker {
                 }
                 Ty::Bool
             },
+            UnaryOp::Readonly => {
+                self.sealing = true;
+                self.sealed(self.expr(x, want))
+            },
+            UnaryOp::TypeOf => {
+                let ty = self.types.whole(self.expr(x, Ty::Unknown));
+                if ty != Ty::Unknown && (is_open(ty) || is_generic(ty) || same(ty, Ty::Never)) {
+                    self.report(
+                        "E0119",
+                        "`typeof` requires a ground type, found `" + ty_text(ty) + "`",
+                        x.start,
+                        x.end,
+                        Option::Some(
+                            "specialize generic parameters or annotate the expression so its type is fully known",
+                        ),
+                    );
+                }
+                Ty::String
+            },
             default => self.refuse("another operator: `" + self.said(e.start, e.end) + "`"),
         };
     }
@@ -5714,7 +6189,7 @@ impl Checker {
                         "operands of `" + binary(op) + "`",
                     );
                     self.operator(e, at, ty);
-                    return ty;
+                    return self.types.whole(a);
                 }
                 self.arith(op, l, a, r, b, e.start, e.end, "`" + binary(op) + "`")
             },
@@ -5913,13 +6388,14 @@ impl Checker {
             }
             ty = pair[0];
         }
-        ty = self.types.resolve(ty);
+        let whole = self.types.whole(ty);
+        ty = bare(whole);
         if same(ty, Ty::Byte) && op == BinaryOp::Pow {
             return self.refuse("a power of a byte");
         }
         return match ty {
-            Ty::Int => ty,
-            Ty::Byte => ty,
+            Ty::Int => whole,
+            Ty::Byte => whole,
             Ty::Unknown => ty,
             Ty::Var(_) => self.refuse("an operand of no known type"),
             Ty::Float => if is_bitwise(op) {
@@ -6055,17 +6531,25 @@ impl Checker {
                 ExprKind::Field(_, _) => self.place_in(base, false),
                 ExprKind::Index(_, _) => self.place_in(base, false),
                 default => {
-                    let ty = self.types.resolve(self.expr(base, Ty::Unknown));
-                    if is_shared(ty, self.classes) {
+                    let ty = self.expr(base, Ty::Unknown);
+                    if is_shared(self.types.resolve(ty), self.classes) {
                         ty
                     } else {
                         self.refuse("an assignment to a part of a value")
                     }
                 },
             };
-            let out = self.field_type(x, ty, name.text);
+            if whole {
+                self.may_change(x, ty, Option::Some(name.text));
+            }
+            let own = self.field_type(x, ty, name.text);
+            let out = self.read_of(ty, own);
             self.node_types[x.id] = out;
-            return out;
+            return if whole {
+                own
+            } else {
+                out
+            };
         }
         if let ExprKind::Index(of, i) = x.kind {
             let base = peel(of);
@@ -6083,6 +6567,9 @@ impl Checker {
                     x.end,
                     Option::Some("strings are immutable; build a new one with `+` or `format`"),
                 );
+            }
+            if whole {
+                self.may_change(x, ty, Option::None);
             }
             let out = self.index(x, ty, i);
             self.node_types[x.id] = out;
@@ -6144,7 +6631,7 @@ impl Checker {
             },
         };
         if at == Ty::Int || at == Ty::Byte || at == Ty::Unknown {
-            return out;
+            return self.read_of(of, out);
         }
         if !is_plain(at) {
             return self.refuse("an index of another type");
@@ -6211,6 +6698,14 @@ impl Checker {
                same(self.types.resolve(found), Ty::Float) {
                 found = self.retype(x, found);
             }
+            let before = of;
+            if self.sealing {
+                before = self.types.whole(of);
+                if is_vec(is) && self.drops(before, self.types.whole(found)) {
+                    // What it is for says so.
+                    return Ty::Array(found, items.len());
+                }
+            }
             if !self.types.unify(of, found) {
                 if i == 0 {
                     if fixed {
@@ -6231,10 +6726,15 @@ impl Checker {
                     ),
                 );
             }
+            if self.sealing && fixed && i > 0 {
+                of = self.joined(before, found);
+            }
             i += 1;
         }
         return if fixed {
             Ty::Array(of, items.len())
+        } else if is_readonly(self.types.whole(want)) {
+            Ty::Readonly(Ty::Vec(of))
         } else {
             Ty::Vec(of)
         };
@@ -6825,7 +7325,7 @@ impl Checker {
             for p in sig.params {
                 takes.push(self.put(p, given));
             }
-            returns = self.types.resolve(returns);
+            returns = self.types.whole(returns);
             if sig.decl.returns.is_none() && is_open(returns) && at != self.at {
                 return self.refuse("a generic function without a declared result");
             }
@@ -6871,7 +7371,7 @@ impl Checker {
             if sig.decl.returns.is_none() && is_open(self.types.resolve(returns)) {
                 return self.refuse("a partial application of a function without a declared result");
             }
-            return fn_type(left, self.types.resolve(returns));
+            return fn_type(left, self.types.whole(returns));
         }
         return if more {
             self.over(e, returns, args, takes.len() - i)
@@ -7039,27 +7539,41 @@ impl Checker {
 
     /// `x.len()` of a string and `x.show()` of a plain value.
     fn method(Expr e, Expr callee, Expr x, string name, Vec<Arg> args) -> Ty {
-        let ty = self.types.resolve(self.expr(x, Ty::Unknown));
+        let own = self.types.whole(self.expr(x, Ty::Unknown));
+        let ty = bare(own);
         if let Ty::Class(i, _, _) = ty {
             let is_method = self.methods.contains(head(ty) + "." + name);
             for f in self.classes[i].fields {
                 if f.name == name && !is_method {
-                    let of = self.field_type(peel(callee), ty, name);
+                    let of = self.read_of(own, self.field_type(peel(callee), ty, name));
                     self.node_types[callee.id] = of;
                     self.node_types[peel(callee).id] = of;
                     return self.value_call(e, callee, of, args);
                 }
             }
-            return self.method_of(e, ty, name, args);
+            return self.given_by(e, own, self.method_of(e, ty, name, args));
         }
         if is_enum(ty) {
-            return self.method_of(e, ty, name, args);
+            return self.given_by(e, own, self.method_of(e, ty, name, args));
         }
         if let Ty::Vec(of) = ty {
+            for grows in GROWS {
+                if name == grows && is_readonly(own) {
+                    self.report(
+                        "E0107",
+                        "Cannot `" + name + "` on a `" + ty_text(own) + "`",
+                        e.start,
+                        e.end,
+                        Option::Some(
+                            "a `readonly` Vec cannot change; keep and use the mutable value instead",
+                        ),
+                    );
+                }
+            }
             return self.vec_method(e, of, name, args);
         }
         if is_array(ty) {
-            for grows in ["push", "pop", "insert", "remove", "clear", "reserve"] {
+            for grows in GROWS {
                 if name == grows {
                     return self.report(
                         "E0412",
@@ -7083,9 +7597,25 @@ impl Checker {
             }
         }
         if let Option::Some(out) = self.trait_method(e, ty, name, args) {
-            return out;
+            return self.given_by(e, own, out);
         }
         return self.refuse("a call of a method");
+    }
+
+    /// The type of what the method that `e` calls gives, `out` for any value, for
+    /// one of type `own`: a part of a `readonly` value is `readonly`, if the method
+    /// does not say that it is for such ones.
+    fn given_by(Expr e, Ty own, Ty out) -> Ty {
+        if !is_readonly(own) {
+            return out;
+        }
+        let at = self.callee_of[e.id];
+        if at >= 0 && self.functions[at].of_trait >= 0 && self.functions[at].params.len() > 0 {
+            if is_readonly(self.functions[at].params[0]) {
+                return out;
+            }
+        }
+        return self.view(out);
     }
 
     /// `x.name(args)` where `name` is a function of a trait `ty` has.
@@ -7146,7 +7676,8 @@ impl Checker {
 
     /// `x.name`
     fn field(Expr e, Expr x, string name) -> Ty {
-        let of = self.types.resolve(self.expr(x, Ty::Unknown));
+        let own = self.expr(x, Ty::Unknown);
+        let of = self.types.resolve(own);
         if is_enum(of) {
             let at = self.name_at(x);
             if let Option::Some(tag) = self.narrow.get(at) {
@@ -7158,13 +7689,13 @@ impl Checker {
                     if n == name {
                         self.field_of[e.id] = i;
                         self.case_of[e.id] = tag;
-                        return self.types.resolve(self.payload(of, tag)[i]);
+                        return self.read_of(own, self.types.whole(self.payload(of, tag)[i]));
                     }
                     i += 1;
                 }
             }
         }
-        return self.field_type(e, of, name);
+        return self.read_of(own, self.field_type(e, of, name));
     }
 
     /// Whether the function being checked has an assignment to `name`.
@@ -7312,7 +7843,7 @@ impl Checker {
         if let Option::Some(r) = self.rules.get(class) {
             if r.module == self.module {
                 self.local_of[e.id] = self.locals.len();
-                self.locals.push(new Local("self", made, LocalKind::Let));
+                self.locals.push(new Local("self", made, LocalKind::Let, Option::None));
             }
         }
     }
@@ -7753,6 +8284,16 @@ impl Checker {
                 payload[i]
             };
             let found = self.expr(a.value, hint);
+            if self.sealing {
+                self.convert(
+                    payload[i],
+                    found,
+                    a.value.start,
+                    a.value.end,
+                    "constructor `" + enum_name(self.types.resolve(ty)) + "::" +
+                    self.case_name(ty, tag) + "` argument",
+                );
+            }
             if !self.types.unify(payload[i], found) {
                 return self.refuse("a payload of another type");
             }
@@ -7866,9 +8407,10 @@ impl Checker {
 
     /// The type of what a pattern is matched with.
     fn scrutinee(Expr e) -> Ty {
-        let ty = self.types.resolve(self.expr(e, Ty::Unknown));
+        let of = self.types.whole(self.expr(e, Ty::Unknown));
+        let ty = bare(of);
         if is_enum(ty) || same(ty, Ty::Int) || same(ty, Ty::Byte) || is_tuple(ty) {
-            return ty;
+            return of;
         }
         return self.refuse("a match on another type");
     }
@@ -7876,7 +8418,7 @@ impl Checker {
     fn match_(Expr e, Expr x, Vec<MatchArm> arms, Ty want) -> Ty {
         let of = self.scrutinee(x);
         let named = self.name_at(x);
-        if named >= 0 && !is_enum(of) {
+        if named >= 0 && !is_enum(bare(of)) {
             named = -1;
         }
         let ty = Ty::Never;
@@ -7937,7 +8479,9 @@ impl Checker {
             if same(ty, Ty::Never) {
                 ty = found;
             } else if !same(found, Ty::Never) {
+                let before = self.types.whole(ty);
                 self.expect(ty, found, a.body.start, a.body.end, "match arm body");
+                ty = self.joined(before, found);
             }
         }
         if arms.len() == 0 {
@@ -8193,11 +8737,14 @@ impl Checker {
             for f in parts {
                 if f.name.text == n {
                     match f.pattern {
-                        Option::Some(x) => self.pattern(x, self.types.resolve(payload[i])),
+                        Option::Some(x) => self.pattern(
+                            x,
+                            self.read_of(of, self.types.whole(payload[i])),
+                        ),
                         Option::None => {
                             self.declare_local(
                                 n,
-                                self.types.resolve(payload[i]),
+                                self.read_of(of, self.types.whole(payload[i])),
                                 LocalKind::Pattern,
                             );
                             locals[i] = self.locals.len() - 1;
@@ -8281,7 +8828,7 @@ impl Checker {
         }
         let i = 0;
         for x in parts {
-            self.pattern(x, self.types.resolve(payload[i]));
+            self.pattern(x, self.read_of(of, self.types.whole(payload[i])));
             i += 1;
         }
     }
@@ -8520,8 +9067,9 @@ impl Checker {
         if same(b, Ty::Never) {
             return a;
         }
+        let before = self.types.whole(a);
         self.expect(a, b, other.start, other.end, "if branch");
-        return a;
+        return self.joined(before, b);
     }
 }
 

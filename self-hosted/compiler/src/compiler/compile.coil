@@ -40,6 +40,9 @@ use compiler::cycles::class_flags;
 use compiler::lower::word_kinds;
 use compiler::writes::Effect;
 use compiler::writes::effects;
+use compiler::writes::Homes;
+use compiler::writes::against_trait;
+use compiler::writes::into_readonly;
 use compiler::writes::into_tuples;
 use compiler::views::has_borrows;
 use compiler::views::view_mistakes;
@@ -53,7 +56,7 @@ use syntax::ast::BindingKind;
 use syntax::diagnostic::Diagnostic;
 use syntax::diagnostic::Severity;
 use syntax::text::unescape;
-use text::Searchable;
+use text::{Searchable, Text};
 use compiler::hir::Kind;
 
 /// Compiles `source` as a program of one file.
@@ -176,10 +179,31 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
         i += 1;
     }
     let known = effects(bodies, natives);
+    let homes: Vec<int> = [];
+    let own_names: Vec<string> = [];
+    for j in 0..bodies.len() {
+        let sig = checked.functions[made.from[j]];
+        homes.push(sig.module);
+        let path = program.modules[sig.module].path;
+        own_names
+            .push(
+                if made.names.contains(j) {
+                    ""
+                } else if path != "" && sig.name.starts_with(path + "::") {
+                    sig.name.slice(path.len() + 2, sig.name.len()).unwrap_or("")
+                } else {
+                    sig.name
+                },
+            );
+    }
+    let of_module = new Homes(homes, own_names);
     i = 0;
     for b in bodies {
         if let Option::Some(body) = b {
-            let mistakes = into_tuples(body, bodies, known);
+            let mistakes = into_tuples(i, body, bodies, known, of_module);
+            for d in into_readonly(i, body, bodies, known, of_module) {
+                mistakes.push(d);
+            }
             // A generic function that knows of no view has none of its own.
             let knows = match trees[made.from[i]] {
                 Option::Some(tree) => has_borrows(tree),
@@ -200,6 +224,33 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
             }
         }
         i += 1;
+    }
+    for (f, of, start, end) in checked.members {
+        let seals = checked.functions[of].seals;
+        if seals == 0 {
+            continue;
+        }
+        for j in 0..bodies.len() {
+            if made.from[j] != f || made.names.contains(j) || bodies[j].is_none() {
+                continue;
+            }
+            let own = last_two(checked.functions[of].name);
+            if let Option::Some(x) = against_trait(
+                j,
+                own,
+                seals,
+                start,
+                end,
+                bodies,
+                known,
+                of_module,
+            ) {
+                let d = placed(x, program.modules[homes[j]]);
+                if !is_told(found[homes[j]].diagnostics, d) {
+                    found[homes[j]].diagnostics.push(d);
+                }
+            }
+        }
     }
     let granted: Vec<bool> = [];
     for m in program.modules {
@@ -497,6 +548,9 @@ fn texts(Body body, Kind kind, Vec<string> natives) -> Vec<string> {
         Kind::Str(s) => {
             out.push(unescape(s));
         },
+        Kind::TypeOf(_, name) => {
+            out.push(name);
+        },
         Kind::Global(_, v) => {
             if let Known::Str(s) = v {
                 out.push(s);
@@ -654,4 +708,10 @@ fn cycles(Vec<Option<Body>> bodies) -> Vec<int> {
         root += 1;
     }
     return cycle;
+}
+
+/// `T::f` of `a::b::T::f`.
+fn last_two(string name) -> string {
+    let words = name.split("::");
+    return words[words.len() - 2] + "::" + words[words.len() - 1];
 }

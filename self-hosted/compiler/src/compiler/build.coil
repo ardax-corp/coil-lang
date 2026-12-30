@@ -35,6 +35,7 @@ use compiler::hir::is_total;
 use compiler::hir::un_text;
 use compiler::hir::vec_method;
 use compiler::types::Ty;
+use compiler::types::full_text;
 use compiler::types::cases;
 use compiler::types::is_enum;
 use compiler::types::is_float;
@@ -91,7 +92,11 @@ fn build(Checked checked, int at) -> Body {
         false,
         Vec::new(),
         HashMap::new(),
+        HashMap::new(),
     );
+    if let Option::Some(t) = sig.seen {
+        body.seen.insert(-1, t);
+    }
     let b = new Builder(
         checked,
         body,
@@ -218,7 +223,11 @@ impl Builder {
             true,
             Vec::new(),
             HashMap::new(),
+            HashMap::new(),
         );
+        if let Option::Some(t) = x.seen {
+            body.seen.insert(-1, t);
+        }
         let outer: Vec<Local> = [];
         for i in 0..x.held.len() {
             outer.push(x.locals[body.params + i]);
@@ -244,6 +253,9 @@ impl Builder {
             let l = self.held(x.held[n - inner.body.params]);
             let own = self.body.locals[l].ty;
             let v = self.add(own, e.start, e.end, Kind::Local(l));
+            if let Option::Some(t) = self.body.locals[l].seen {
+                self.body.seen.insert(v, t);
+            }
             if inner.body.locals[held.len() + inner.body.params].kind == LocalKind::Borrow {
                 v = self.add(own, e.start, e.end, Kind::Lend(v));
             }
@@ -689,7 +701,10 @@ impl Builder {
         let ty = self.body.exprs[value].ty;
         // The checker made one, the last.
         if self.result >= 0 {
-            self.body.locals.push(new Local("result", self.body.returns, LocalKind::Let));
+            self
+                .body
+                .locals
+                .push(new Local("result", self.body.returns, LocalKind::Let, Option::None));
         }
         self.result = self.body.locals.len() - 1;
         let stmts: Vec<int> = [];
@@ -890,7 +905,7 @@ impl Builder {
         }
         if l < 0 {
             l = self.body.locals.len();
-            self.body.locals.push(new Local("for$it", own, LocalKind::Let));
+            self.body.locals.push(new Local("for$it", own, LocalKind::Let, Option::None));
             before.push(self.add(Ty::Unit, s.start, s.end, Kind::Let(l, Option::Some(first))));
         }
         let it = self.add(own, s.start, s.end, Kind::Local(l));
@@ -900,7 +915,7 @@ impl Builder {
         let of = call;
         if !is_param(own) {
             let next = self.body.locals.len();
-            self.body.locals.push(new Local("for$next", gives, LocalKind::Let));
+            self.body.locals.push(new Local("for$next", gives, LocalKind::Let, Option::None));
             takes.push(self.add(Ty::Unit, s.start, s.end, Kind::Let(next, Option::Some(call))));
             of = self.add(gives, s.start, s.end, Kind::Local(next));
         }
@@ -959,6 +974,31 @@ impl Builder {
     }
 
     pub fn expr(Expr e) -> int {
+        let at = self.value(e);
+        return match e.kind {
+            ExprKind::Group(_) => at,
+            ExprKind::Unary(op, _) => if op == UnaryOp::Readonly {
+                at
+            } else {
+                self.as_seen(e.id, at)
+            },
+            // As what is assigned is.
+            ExprKind::Assign(_, _, value) => self.as_seen(value.id, at),
+            default => self.as_seen(e.id, at),
+        };
+    }
+
+    /// Keeps what the type of `at`, the node of `id`, says with its `readonly`s.
+    fn as_seen(int id, int at) -> int {
+        if let Option::Some(t) = self.checked.seen.get(id) {
+            if !self.body.seen.contains(at) {
+                self.body.seen.insert(at, t);
+            }
+        }
+        return at;
+    }
+
+    fn value(Expr e) -> int {
         let ty = self.checked.types[e.id];
         return match e.kind {
             ExprKind::Group(x) => self.expr(x),
@@ -1305,7 +1345,7 @@ impl Builder {
     }
 
     fn temp(string name, Ty ty) -> int {
-        self.body.locals.push(new Local(name, ty, LocalKind::Pattern));
+        self.body.locals.push(new Local(name, ty, LocalKind::Pattern, Option::None));
         return self.body.locals.len() - 1;
     }
 
@@ -1658,6 +1698,13 @@ impl Builder {
 
     fn unary(Expr e, UnaryOp op, Expr x, Ty ty) -> int {
         let v = self.expr(x);
+        if op == UnaryOp::TypeOf {
+            let of = self.checked.seen.get(x.id) ?? self.checked.types[x.id];
+            return self.add(ty, e.start, e.end, Kind::TypeOf(v, full_text(of)));
+        }
+        if op == UnaryOp::Readonly {
+            return v;
+        }
         let to = match op {
             UnaryOp::Neg => Un::Neg,
             UnaryOp::BitNot => Un::BitNot,

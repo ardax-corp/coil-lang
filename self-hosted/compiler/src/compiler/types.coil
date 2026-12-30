@@ -38,17 +38,33 @@ enum Ty {
     Assoc(int, string, Ty),
     /// An object of the runtime, which all who have it share: a `Stream`.
     Handle(string),
+    /// `readonly T`: no write goes through it. Only the checker has it; no value
+    /// has another form for it.
+    Readonly(Ty),
     /// Not known yet: `Types` may bind it.
     Var(int),
     /// Of an expression in error, which fits every other type.
     Unknown,
 }
 
+/// Whether they are one type, whatever is `readonly` in them.
 fn same(Ty a, Ty b) -> bool {
-    return a == b;
+    if a == b {
+        return true;
+    }
+    return (has_readonly(a) || has_readonly(b)) && plain_type(a) == plain_type(b);
 }
 
 fn ty_text(Ty t) -> string {
+    return text_of(t, "");
+}
+
+/// With the modules of the built-in types.
+fn full_text(Ty t) -> string {
+    return text_of(t, "prelude::");
+}
+
+fn text_of(Ty t, string home) -> string {
     return match t {
         Ty::Int => "int",
         Ty::Float => "float",
@@ -58,16 +74,16 @@ fn ty_text(Ty t) -> string {
         Ty::String => "string",
         Ty::Unit => "unit",
         Ty::Never => "never",
-        Ty::Range(e) => "Range<" + ty_text(e) + ">",
-        Ty::RangeInclusive(e) => "RangeInclusive<" + ty_text(e) + ">",
-        Ty::Option(t) => "Option<" + ty_text(t) + ">",
-        Ty::Result(t, e) => "Result<" + ty_text(t) + ", " + ty_text(e) + ">",
-        Ty::Vec(e) => "Vec<" + ty_text(e) + ">",
-        Ty::Array(e, n) => "[" + ty_text(e) + "; " + n.show() + "]",
+        Ty::Range(e) => home + "Range<" + text_of(e, home) + ">",
+        Ty::RangeInclusive(e) => home + "RangeInclusive<" + text_of(e, home) + ">",
+        Ty::Option(t) => home + "Option<" + text_of(t, home) + ">",
+        Ty::Result(t, e) => home + "Result<" + text_of(t, home) + ", " + text_of(e, home) + ">",
+        Ty::Vec(e) => home + "Vec<" + text_of(e, home) + ">",
+        Ty::Array(e, n) => "[" + text_of(e, home) + "; " + n.show() + "]",
         Ty::Tuple(items) => {
             let out: Vec<string> = [];
             for x in items {
-                out.push(ty_text(x));
+                out.push(text_of(x, home));
             }
             "(" + out.join(", ") + ")"
         },
@@ -78,32 +94,33 @@ fn ty_text(Ty t) -> string {
                 ""
             };
             for x in takes {
-                let text = ty_text(x);
+                let text = text_of(x, home);
                 out += if is_fn(x) {
                     "(" + text + ") -> "
                 } else {
                     text + " -> "
                 };
             }
-            out + ty_text(gives)
+            out + text_of(gives, home)
         },
-        Ty::Enum(_, name, args) => with_args(name, args),
-        Ty::Class(_, name, args) => with_args(name, args),
+        Ty::Enum(_, name, args) => with_args(name, args, home),
+        Ty::Class(_, name, args) => with_args(name, args, home),
         Ty::Param(_, name) => name,
-        Ty::Assoc(_, name, of) => ty_text(of) + "::" + name,
+        Ty::Assoc(_, name, of) => text_of(of, home) + "::" + name,
         Ty::Handle(name) => name,
+        Ty::Readonly(of) => "readonly " + text_of(of, home),
         Ty::Var(_) => "_",
         Ty::Unknown => "?",
     };
 }
 
-fn with_args(string name, Vec<Ty> args) -> string {
+fn with_args(string name, Vec<Ty> args, string home) -> string {
     if args.len() == 0 {
         return name;
     }
     let out: Vec<string> = [];
     for x in args {
-        out.push(ty_text(x));
+        out.push(text_of(x, home));
     }
     return name + "<" + out.join(", ") + ">";
 }
@@ -146,6 +163,7 @@ fn same_head(Ty a, Ty b) -> bool {
             Ty::Assoc(j, other, _) => i == j && name == other,
             default => false,
         },
+        Ty::Readonly(_) => is_readonly(b),
         default => a == b,
     };
 }
@@ -171,6 +189,7 @@ fn parts(Ty t) -> Vec<Ty> {
         Ty::Enum(_, _, args) => args,
         Ty::Class(_, _, args) => args,
         Ty::Assoc(_, _, of) => [of],
+        Ty::Readonly(of) => [of],
         default => Vec::new(),
     };
 }
@@ -214,8 +233,54 @@ fn rebuilt(Ty t, Vec<Ty> of) -> Ty {
         Ty::Enum(i, name, _) => Ty::Enum(i, name, of),
         Ty::Class(i, name, _) => Ty::Class(i, name, of),
         Ty::Assoc(i, name, _) => Ty::Assoc(i, name, of[0]),
+        Ty::Readonly(_) => if is_readonly(of[0]) {
+            of[0]
+        } else {
+            Ty::Readonly(of[0])
+        },
         default => t,
     };
+}
+
+fn is_readonly(Ty t) -> bool {
+    return match t {
+        Ty::Readonly(_) => true,
+        default => false,
+    };
+}
+
+/// `t` without a `readonly` before it.
+fn bare(Ty t) -> Ty {
+    return match t {
+        Ty::Readonly(of) => bare(of),
+        default => t,
+    };
+}
+
+/// Whether a `readonly` is in it.
+fn has_readonly(Ty t) -> bool {
+    if is_readonly(t) {
+        return true;
+    }
+    for x in parts(t) {
+        if has_readonly(x) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// `t` without any `readonly`.
+fn plain_type(Ty t) -> Ty {
+    if !has_readonly(t) {
+        return t;
+    }
+    let of = bare(t);
+    let out: Vec<Ty> = [];
+    for x in parts(of) {
+        out.push(plain_type(x));
+    }
+    return rebuilt(of, out);
 }
 
 /// Whether it has a variable or a part in error.
@@ -328,6 +393,8 @@ class ClassDef {
     /// Whether it is a `view class`: `shared` too, as a second name of one is
     /// the same borrow.
     pub view: bool,
+    /// Whether it is a `readonly class`: its objects are values that never change.
+    pub sealed: bool,
 }
 
 class Field {
@@ -519,7 +586,15 @@ fn is_borrow(Ty t, int i, Vec<ClassDef> classes) -> bool {
 /// Whether a part of a value can be written: such an object has to be copied
 /// before a write that another owner would see.
 fn can_change(Ty t, Vec<ClassDef> classes) -> bool {
-    return is_compound(t) && !is_shared(t, classes);
+    return is_compound(t) && !is_shared(t, classes) && !is_sealed(t, classes);
+}
+
+/// Whether it is a `readonly class`.
+fn is_sealed(Ty t, Vec<ClassDef> classes) -> bool {
+    return match t {
+        Ty::Class(i, _, _) => classes[i].sealed,
+        default => false,
+    };
 }
 
 /// The type of the elements of a `Vec` or array.
@@ -852,7 +927,8 @@ fn is_element(Ty e, Vec<EnumDef> enums) -> bool {
 /// Whether the compiler has a form for values of the type. One with a type
 /// parameter may have one: `mono` looks again at what stands for it. An enum of the
 /// program has one where nothing refused it.
-fn has_form(Ty t, Vec<EnumDef> enums) -> bool {
+fn has_form(Ty seen, Vec<EnumDef> enums) -> bool {
+    let t = plain_type(seen);
     if parts(t).len() > 0 && is_open(t) {
         return false;
     }
@@ -960,15 +1036,21 @@ impl Types {
         }
     }
 
-    /// `t` with the variables that are bound replaced.
+    /// `t` with the variables that are bound replaced, without a `readonly` before
+    /// it: what can be read of a value.
     pub fn resolve(Ty t) -> Ty {
+        return bare(self.whole(t));
+    }
+
+    /// `t` with the variables that are bound replaced.
+    pub fn whole(Ty t) -> Ty {
         return match t {
             Ty::Var(v) => match self.bound[v] {
-                Option::Some(b) => self.resolve(b),
+                Option::Some(b) => self.whole(b),
                 Option::None => t,
             },
-            Ty::Option(e) => Ty::Option(self.resolve(e)),
-            Ty::Vec(e) => Ty::Vec(self.resolve(e)),
+            Ty::Option(e) => Ty::Option(self.whole(e)),
+            Ty::Vec(e) => Ty::Vec(self.whole(e)),
             default => {
                 let of = parts(t);
                 if of.len() == 0 {
@@ -976,7 +1058,7 @@ impl Types {
                 }
                 let out: Vec<Ty> = [];
                 for x in of {
-                    out.push(self.resolve(x));
+                    out.push(self.whole(x));
                 }
                 rebuilt(t, out)
             },
@@ -1018,10 +1100,12 @@ impl Types {
         return self.unify(short[n], Ty::Fn(takes, long[long.len() - 1]));
     }
 
-    /// Makes the two types one, if they can be.
+    /// Makes the two types one, if they can be. A `readonly` makes no other type.
     pub fn unify(Ty a, Ty b) -> bool {
-        let x = self.resolve(a);
-        let y = self.resolve(b);
+        let whole_x = self.whole(a);
+        let whole_y = self.whole(b);
+        let x = bare(whole_x);
+        let y = bare(whole_y);
         if same(x, y) || same(x, Ty::Unknown) || same(y, Ty::Unknown) {
             return true;
         }
@@ -1029,11 +1113,11 @@ impl Types {
             return true;
         }
         if let Ty::Var(v) = x {
-            self.bound[v] = Option::Some(y);
+            self.bound[v] = Option::Some(whole_y);
             return true;
         }
         if let Ty::Var(v) = y {
-            self.bound[v] = Option::Some(x);
+            self.bound[v] = Option::Some(whole_x);
             return true;
         }
         if !same_head(x, y) {
