@@ -24,6 +24,9 @@ use opt::picks::with_picks;
 use opt::scan::by_bytes;
 use opt::settle::settle;
 use opt::settle::themselves;
+use opt::streams::in_place;
+use opt::streams::made_streams;
+use opt::streams::stream_of;
 use opt::thread::thread;
 use opt::values::simplify;
 use text::Searchable;
@@ -100,6 +103,9 @@ fn names(Func f) -> Vec<int> {
                     if let AllocKind::Fn(target, _, _) = kind {
                         out.push(target);
                     }
+                    if let AllocKind::Coro(target) = kind {
+                        out.push(target);
+                    }
                 },
                 default => {},
             }
@@ -113,8 +119,15 @@ fn alone_and_inlined(Section s) -> World {
     let world = World::of(s);
     let callees = Callees::of_section(s);
     let at = by_label(s);
+    let streams = made_streams(s);
     for k in callees_first(s) {
         let f = s.bodies[k].func;
+        if streams.len() > 0 {
+            if let Option::Some(g) = in_place(f, k, s, at, streams) {
+                f = g;
+                s.bodies[k].func = f;
+            }
+        }
         if !may_change(f) {
             continue;
         }
@@ -131,12 +144,24 @@ fn alone_and_inlined(Section s) -> World {
                     settle(f, themselves(f));
                     settled(f, world);
                 }
-                if !called_by_name(f, s, at) {
+                let streamed = false;
+                if streams.len() > 0 {
+                    if let Option::Some(g) = in_place(f, k, s, at, streams) {
+                        f = g;
+                        settled(f, world);
+                        streamed = true;
+                    }
+                }
+                if !called_by_name(f, s, at) && !streamed {
                     break;
                 }
             }
             let less = owners(f, world);
-            if apart(f, world) {
+            // The words of one may say which case another is.
+            for _ in 0..MOST_ROUNDS {
+                if !apart(f, world) {
+                    break;
+                }
                 settle(f, themselves(f));
                 settled(f, world);
                 less = true;
@@ -256,6 +281,11 @@ fn callees_first(Section s) -> Vec<int> {
                         list.push(x);
                     }
                 }
+                if let Option::Some(label) = stream_of(i.op) {
+                    if let Option::Some(x) = at.get(label) {
+                        list.push(x);
+                    }
+                }
                 if let Option::Some(label) = made_of(i.op) {
                     if let Option::Some(x) = at.get(label) {
                         list.push(x);
@@ -310,13 +340,6 @@ fn may_change(Func f) -> bool {
     for b in f.blocks {
         for i in b.insts {
             let fixed = match i.op {
-                Op::Yield {
-                    value: _,
-                    from: _,
-                    receive: _,
-                    missing: _,
-                } => true,
-                Op::ResumeWord { index: _ } => true,
                 Op::Probe { id: _ } => true,
                 Op::HostInvoke {
                     hi: _,
