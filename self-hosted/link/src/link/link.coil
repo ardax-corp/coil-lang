@@ -768,6 +768,15 @@ fn tester(Vec<int> tests, int first, int strings) -> Func {
 }
 
 impl Linked {
+    /// The labels of the functions the runtime calls.
+    pub fn roots() -> Vec<int> {
+        let out = self.startup;
+        if let Option::Some(label) = self.main {
+            out.push(label);
+        }
+        return out;
+    }
+
     /// All that a file of the program holds.
     pub fn archive(Vec<byte> section) -> Archive {
         let symbols: Vec<Symbol> = [];
