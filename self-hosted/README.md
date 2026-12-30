@@ -7,3 +7,4 @@ The parts of the toolchain that are written in Coil, on the branch
 - [`mir`](mir): MIR, its binary form and its checks.
 - [`compiler`](compiler): checker and lowering to MIR, for functions of
   numbers and control flow so far.
+- [`opt`](opt): makes MIR faster.

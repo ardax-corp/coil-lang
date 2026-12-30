@@ -1,0 +1,684 @@
+// An object nobody but its function sees becomes the words it holds.
+//
+// That is an object whose every use reads or writes one of its words, counts
+// its owners, or puts it in a home. Its words become values, also across
+// joins and loops, and while it has an owner, the objects it held have one
+// each in its place: they get it with the object's first owner and lose it
+// with the last.
+use collections::map::HashMap;
+use mir::func::Func;
+use mir::inst::AllocKind;
+use mir::inst::CastKind;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::cast_allows;
+use mir::inst::is_heap_word;
+use mir::inst::reads;
+use mir::rename::renamed;
+use mir::rename::renamed_term;
+use opt::effects::World;
+use opt::inline::MOST_HOMES;
+use opt::settle::actual;
+use opt::settle::themselves;
+use opt::shape::filled;
+use opt::shape::holds;
+use opt::shape::preds_of;
+
+/// The most words of an object that is taken apart.
+const MOST_WORDS: int = 16;
+
+/// Of a word of a new object: nothing set it.
+const NOT_SET: int = -2;
+
+/// An instruction by its block and its position there.
+class Spot {
+    pub block: int,
+    pub at: int,
+}
+
+/// Takes apart the objects of `f` that stay in it. Whether there was one.
+fn apart(Func f, World world) -> bool {
+    if !world.quiet || f.flags.opaque_words {
+        return false;
+    }
+    let found = false;
+    let tried: Vec<int> = [];
+    let more = true;
+    while more {
+        more = false;
+        let spots = uses_of(f);
+        for b in f.blocks {
+            for i in b.insts {
+                if more || holds(tried, i.dest) || !is_plain(i.op) {
+                    continue;
+                }
+                let o = new Object(f, spots, i.dest, i.op, b.id, [], [], [], [], []);
+                if o.stays() && o.count() && o.take_apart() {
+                    f.blocks = o.f.blocks;
+                    f.types = o.f.types;
+                    f.homes = o.f.homes;
+                    f.cleanup = o.f.cleanup;
+                    found = true;
+                    more = true;
+                }
+                tried.push(i.dest);
+            }
+            if more {
+                break;
+            }
+        }
+    }
+    return found;
+}
+
+fn is_plain(Op op) -> bool {
+    return match op {
+        Op::Alloc { kind, elems, kinds: _ } => match kind {
+            AllocKind::Enum(_) => elems.len() <= MOST_WORDS,
+            AllocKind::Object(_, count) => count <= MOST_WORDS,
+            default => false,
+        },
+        default => false,
+    };
+}
+
+/// Where each value is read; in the end of a block at -1.
+fn uses_of(Func f) -> Vec<Vec<Spot>> {
+    let out: Vec<Vec<Spot>> = [];
+    for _ in f.types {
+        out.push(Vec::new());
+    }
+    for b in f.blocks {
+        let at = 0;
+        for i in b.insts {
+            for v in reads(i.op) {
+                out[v].push(new Spot(b.id, at));
+            }
+            at += 1;
+        }
+        for v in b.end().uses() {
+            out[v].push(new Spot(b.id, -1));
+        }
+    }
+    return out;
+}
+
+class Object {
+    pub f: Func,
+    spots: Vec<Vec<Spot>>,
+    /// The allocation.
+    dest: int,
+    op: Op,
+    home: int,
+    /// The values that are the object, and those that are its word.
+    names: Vec<int>,
+    /// Of each block, the owners at its start and at its end; -1 for none
+    /// known.
+    starts: Vec<int>,
+    ends: Vec<int>,
+    /// Of each word, its type, and whether it may be an object.
+    types: Vec<Ty>,
+    counted: Vec<bool>,
+}
+
+impl Object {
+    fn words() -> int {
+        return match self.op {
+            Op::Alloc { kind, elems, kinds: _ } => match kind {
+                AllocKind::Object(_, count) => count,
+                default => elems.len(),
+            },
+            default => 0,
+        };
+    }
+
+    /// Whether every use is one that can go, and what each word is.
+    pub fn stays() -> bool {
+        let n = self.words();
+        for _ in 0..n {
+            self.types.push(Ty::Bottom);
+            self.counted.push(false);
+        }
+        if let Op::Alloc { kind: _, elems, kinds } = self.op {
+            for k in 0..elems.len() {
+                if !self.word(k, elems[k], (kinds >> 2 * k) & 3, kinds != 0) {
+                    return false;
+                }
+            }
+        }
+        let shares = false;
+        let stores = false;
+        self.names.push(self.dest);
+        let at = 0;
+        while at < self.names.len() {
+            let v = self.names[at];
+            at += 1;
+            for s in self.spots[v] {
+                if s.at < 0 {
+                    return false;
+                }
+                let i = self.f.blocks[s.block].insts[s.at];
+                let fine = match i.op {
+                    Op::Cast { kind, to, src: _ } => {
+                        self.names.push(i.dest);
+                        kind == CastKind::Word &&
+                        (to == Ty::I64 || to == Ty::MaybeObj || to == Ty::HeapRef)
+                    },
+                    Op::GcBarrier { object: _ } => {
+                        self.names.push(i.dest);
+                        true
+                    },
+                    Op::Cow { src: _, unique, field } => {
+                        self.names.push(i.dest);
+                        shares = shares || !unique;
+                        field.is_none()
+                    },
+                    Op::RcInc { src: _, guard } => guard.is_none(),
+                    Op::RcDec { src: _, guard } => guard.is_none(),
+                    Op::HomeStore { home: _, value: _ } => true,
+                    Op::ClearWord { value: _ } => true,
+                    Op::KeepAlive { value: _ } => true,
+                    Op::ProductLoad { object: _, slot } => slot < n,
+                    Op::MatchPayload { scrutinee: _, index } => index < n &&
+                                                                self.f.ty(v) == Ty::HeapRef,
+                    Op::HeapFieldStore {
+                        object,
+                        value,
+                        index,
+                        scalar,
+                        owned,
+                    } => {
+                        stores = true;
+                        object == v &&
+                        value != v &&
+                        index < n &&
+                        (owned.is_none() || owned.unwrap_or(-1) == value) &&
+                        self.word(
+                            index,
+                            value,
+                            if scalar {
+                                1
+                            } else {
+                                0
+                            },
+                            true,
+                        )
+                    },
+                    default => false,
+                };
+                if !fine {
+                    return false;
+                }
+            }
+        }
+        return !(shares && stores);
+    }
+
+    /// Word `k` may be `v`. `kind` says what the object takes it for: a
+    /// number for 1, an object for 2; not known for 0 if `told`.
+    fn word(int k, int v, int kind, bool told) -> bool {
+        let t = self.f.ty(v);
+        let own = match t {
+            Ty::F64 => false,
+            Ty::Bool => false,
+            Ty::I64 => {
+                if told && kind != 1 {
+                    return false;
+                }
+                false
+            },
+            Ty::MaybeObj => kind != 1,
+            default => {
+                if kind == 1 || kind == 3 {
+                    return false;
+                }
+                true
+            },
+        };
+        if self.types[k] == Ty::Bottom {
+            self.types[k] = t;
+            self.counted[k] = own;
+            return t != Ty::Bottom && t != Ty::Value;
+        }
+        return self.types[k] == t && self.counted[k] == own;
+    }
+
+    /// How many owners the object has at each place. Whether that can be
+    /// said, and none are left where nothing knows of it.
+    pub fn count() -> bool {
+        let n = self.f.blocks.len();
+        self.starts = filled(n, -1);
+        self.ends = filled(n, -1);
+        let work: Vec<int> = [self.home];
+        while work.len() > 0 {
+            let b = work[work.len() - 1];
+            work.pop();
+            let owners = self.starts[b];
+            for i in self.f.blocks[b].insts {
+                if i.dest == self.dest {
+                    // The one from the last time around is gone.
+                    if owners > 0 {
+                        return false;
+                    }
+                    owners = 0;
+                    continue;
+                }
+                match i.op {
+                    Op::RcInc { src, guard: _ } => {
+                        if holds(self.names, src) {
+                            if owners < 0 {
+                                return false;
+                            }
+                            owners += 1;
+                        }
+                    },
+                    Op::RcDec { src, guard: _ } => {
+                        if holds(self.names, src) {
+                            if owners < 1 {
+                                return false;
+                            }
+                            owners -= 1;
+                            if owners == 0 {
+                                // No name is good any more.
+                                owners = -1;
+                            }
+                        }
+                    },
+                    default => {
+                        if owners < 0 && self.names_in(i.op) {
+                            return false;
+                        }
+                    },
+                }
+            }
+            self.ends[b] = owners;
+            match self.f.blocks[b].end() {
+                Term::Return { lo: _, hi: _, more: _ } => {
+                    if owners > 0 {
+                        return false;
+                    }
+                },
+                default => {},
+            }
+            if owners == -1 {
+                continue;
+            }
+            for t in self.f.blocks[b].targets() {
+                if self.starts[t] == -1 {
+                    self.starts[t] = owners;
+                    work.push(t);
+                } else if self.starts[t] != owners {
+                    return false;
+                }
+            }
+        }
+        // Where a block is reached with the object and without it, nothing
+        // may be left of it.
+        let preds = preds_of(self.f.blocks);
+        for b in 0..n {
+            if self.starts[b] >= 0 {
+                for p in preds[b] {
+                    if self.ends[p] != self.starts[b] {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    fn names_in(Op op) -> bool {
+        for v in reads(op) {
+            if holds(self.names, v) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Puts values in place of the words. Whether it did.
+    pub fn take_apart() -> bool {
+        let n = self.words();
+        let w = new Words(
+            self.f,
+            themselves(self.f),
+            preds_of(self.f.blocks),
+            self.types,
+            self.counted,
+            filled(n, -1),
+            [],
+            [],
+            [],
+            false,
+        );
+        for _ in 0..n {
+            w.sets.push(HashMap::new());
+            w.starts.push(HashMap::new());
+        }
+        for b in self.f.blocks {
+            for i in b.insts {
+                if i.dest == self.dest {
+                    if let Op::Alloc { kind: _, elems, kinds: _ } = self.op {
+                        for k in 0..elems.len() {
+                            w.sets[k].insert(b.id, elems[k]);
+                        }
+                    }
+                }
+                if let Op::HeapFieldStore {
+                    object,
+                    value,
+                    index,
+                    scalar: _,
+                    owned: _,
+                } = i.op {
+                    if holds(self.names, object) {
+                        w.sets[index].insert(b.id, value);
+                    }
+                }
+            }
+        }
+        for k in 0..n {
+            // A word that is not set where the object is made is a 0 nobody
+            // has a value for.
+            if self.types[k] != Ty::Bottom && !w.sets[k].contains(self.home) {
+                return false;
+            }
+            if self.counted[k] && self.f.cleanup.is_some() {
+                w.homes[k] = w.f.homes.len();
+                w.f.homes.push(Ty::I64);
+            }
+        }
+        if w.f.homes.len() > MOST_HOMES {
+            return false;
+        }
+        for b in 0..self.f.blocks.len() {
+            if self.starts[b] >= 0 || b == self.home {
+                self.block(b, w);
+            }
+        }
+        if w.failed {
+            return false;
+        }
+        w.join();
+        rename_all(w.f, w.to);
+        clean_up(w.f, w.homes);
+        self.f = w.f;
+        return true;
+    }
+
+    /// Block `b` without the object.
+    fn block(int b, Words w) {
+        let n = self.words();
+        let owners = self.starts[b];
+        // The words at the instruction at hand: -1 for those `b` did not set
+        // yet.
+        let now = filled(n, -1);
+        let made = b != self.home;
+        w.out = [];
+        for i in self.f.blocks[b].insts {
+            if i.dest == self.dest {
+                made = true;
+                owners = 0;
+                now = filled(n, NOT_SET);
+                if let Op::Alloc { kind: _, elems, kinds: _ } = i.op {
+                    for k in 0..elems.len() {
+                        now[k] = elems[k];
+                    }
+                }
+                continue;
+            }
+            if !made || !self.names_in(i.op) {
+                w.out.push(i);
+                continue;
+            }
+            match i.op {
+                Op::RcInc { src: _, guard: _ } => {
+                    owners += 1;
+                    if owners == 1 {
+                        for k in 0..n {
+                            let v = w.at(k, b, now[k]);
+                            if self.counted[k] && v >= 0 {
+                                w.owned(k, v, true);
+                            }
+                        }
+                    }
+                },
+                Op::RcDec { src: _, guard: _ } => {
+                    owners -= 1;
+                    if owners == 0 {
+                        for k in 0..n {
+                            let v = w.at(k, b, now[k]);
+                            if self.counted[k] && v >= 0 {
+                                if w.homes[k] >= 0 {
+                                    w.put(w.homes[k], w.zero());
+                                }
+                                w.count(v, false);
+                            }
+                        }
+                    }
+                },
+                Op::HomeStore { home, value: _ } => w.put(home, w.zero()),
+                Op::ProductLoad { object: _, slot } => w.read(i.dest, w.at(slot, b, now[slot])),
+                Op::MatchPayload { scrutinee: _, index } => w.read(
+                    i.dest,
+                    w.at(index, b, now[index]),
+                ),
+                Op::HeapFieldStore {
+                    object: _,
+                    value,
+                    index,
+                    scalar: _,
+                    owned,
+                } => {
+                    let old = w.at(index, b, now[index]);
+                    now[index] = value;
+                    if self.counted[index] {
+                        if owners > 0 {
+                            w.owned(index, value, owned.is_none());
+                            if old >= 0 {
+                                w.count(old, false);
+                            }
+                        } else if owned.is_some() {
+                            w.failed = true;
+                        }
+                    }
+                    w.read(i.dest, value);
+                },
+                default => {},
+            }
+        }
+        w.f.blocks[b].insts = w.out;
+    }
+}
+
+/// The words of an object as values.
+class Words {
+    pub f: Func,
+    /// What the values that read them are now.
+    pub to: Vec<int>,
+    preds: Vec<Vec<int>>,
+    types: Vec<Ty>,
+    counted: Vec<bool>,
+    /// The home of each word that may be an object, or -1.
+    pub homes: Vec<int>,
+    /// Of each word, its value at the end of the blocks that set it, and at
+    /// the start of those that were asked for.
+    pub sets: Vec<HashMap<int, int>>,
+    pub starts: Vec<HashMap<int, int>>,
+    /// The instructions of the block at hand.
+    pub out: Vec<Inst>,
+    pub failed: bool,
+}
+
+impl Words {
+    /// Word `k` where the block `b` set it to `now` last.
+    pub fn at(int k, int b, int now) -> int {
+        if now != -1 || self.types[k] == Ty::Bottom {
+            return now;
+        }
+        return self.at_start(k, b);
+    }
+
+    fn at_end(int k, int b) -> int {
+        if let Option::Some(v) = self.sets[k].get(b) {
+            return v;
+        }
+        return self.at_start(k, b);
+    }
+
+    fn at_start(int k, int b) -> int {
+        let chain: Vec<int> = [];
+        let found = -1;
+        while found < 0 {
+            if let Option::Some(v) = self.starts[k].get(b) {
+                found = v;
+                break;
+            }
+            chain.push(b);
+            if self.preds[b].len() == 1 {
+                b = self.preds[b][0];
+                if let Option::Some(v) = self.sets[k].get(b) {
+                    found = v;
+                }
+            } else {
+                // A phi, which `join` gives its arguments.
+                found = self.f.value(self.types[k]);
+                self.to.push(found);
+            }
+        }
+        for c in chain {
+            self.starts[k].insert(c, found);
+        }
+        return found;
+    }
+
+    /// Defines the phis `at_start` asked for.
+    pub fn join() {
+        for k in 0..self.types.len() {
+            let done: HashMap<int, bool> = HashMap::new();
+            let more = true;
+            while more {
+                more = false;
+                for b in 0..self.preds.len() {
+                    if done.contains(b) || self.preds[b].len() < 2 {
+                        continue;
+                    }
+                    if let Option::Some(v) = self.starts[k].get(b) {
+                        done.insert(b, true);
+                        more = true;
+                        let args: Vec<PhiArg> = [];
+                        for p in self.preds[b] {
+                            args.push(new PhiArg(p, self.at_end(k, p)));
+                        }
+                        let insts: Vec<Inst> = [
+                            new Inst(v, Op::Phi { ty: self.types[k], args: args }),
+                        ];
+                        for i in self.f.blocks[b].insts {
+                            insts.push(i);
+                        }
+                        self.f.blocks[b].insts = insts;
+                    }
+                }
+            }
+        }
+    }
+
+    /// `dest` was read from the object: it is `v`.
+    pub fn read(int dest, int v) {
+        if v < 0 {
+            self.failed = true;
+        } else if self.f.ty(v) == self.f.ty(dest) {
+            self.to[dest] = v;
+        } else if cast_allows(CastKind::Word, self.f.ty(v), self.f.ty(dest)) {
+            self
+                .out
+                .push(
+                    new Inst(dest, Op::Cast { kind: CastKind::Word, to: self.f.ty(dest), src: v }),
+                );
+        } else {
+            self.failed = true;
+        }
+    }
+
+    /// The object has `v` as its word `k`, which gets an owner for it if it
+    /// does not come with one.
+    pub fn owned(int k, int v, bool count) {
+        if count {
+            self.count(v, true);
+        }
+        if self.homes[k] >= 0 {
+            let word = v;
+            if is_heap_word(self.f.ty(v)) {
+                word = self.new_value(Ty::I64);
+                self
+                    .out
+                    .push(new Inst(word, Op::Cast { kind: CastKind::Word, to: Ty::I64, src: v }));
+            }
+            self.put(self.homes[k], word);
+        }
+    }
+
+    pub fn put(int home, int v) {
+        self.out.push(new Inst(self.new_value(Ty::Bool), Op::HomeStore { home: home, value: v }));
+    }
+
+    pub fn zero() -> int {
+        let v = self.new_value(Ty::I64);
+        self.out.push(new Inst(v, Op::Const { value: Const::I64(0) }));
+        return v;
+    }
+
+    pub fn count(int v, bool more) {
+        let op = if more {
+            Op::RcInc { src: v, guard: Option::None }
+        } else {
+            Op::RcDec { src: v, guard: Option::None }
+        };
+        self.out.push(new Inst(self.new_value(Ty::Bool), op));
+    }
+
+    fn new_value(Ty t) -> int {
+        let v = self.f.value(t);
+        self.to.push(v);
+        return v;
+    }
+}
+
+fn rename_all(Func f, Vec<int> to) {
+    for v in 0..to.len() {
+        to[v] = actual(to, v);
+    }
+    for b in 0..f.blocks.len() {
+        let insts: Vec<Inst> = [];
+        for i in f.blocks[b].insts {
+            insts.push(new Inst(i.dest, renamed(i.op, to)));
+        }
+        f.blocks[b].insts = insts;
+        f.blocks[b].term = Option::Some(renamed_term(f.blocks[b].end(), to));
+    }
+}
+
+/// The clean-up of `f` lets go of what `homes` hold too.
+fn clean_up(Func f, Vec<int> homes) {
+    if let Option::Some(pad) = f.cleanup {
+        let insts: Vec<Inst> = [];
+        for h in homes {
+            if h >= 0 {
+                let v = pad.value(Ty::I64);
+                insts.push(new Inst(v, Op::HomeLoad { home: h }));
+                insts
+                    .push(new Inst(pad.value(Ty::Bool), Op::RcDec { src: v, guard: Option::None }));
+            }
+        }
+        for i in pad.blocks[pad.entry].insts {
+            insts.push(i);
+        }
+        pad.blocks[pad.entry].insts = insts;
+        pad.homes = f.homes;
+        f.cleanup = Option::Some(pad);
+    }
+}

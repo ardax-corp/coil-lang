@@ -1,0 +1,536 @@
+// What every pass leaves its clean-up to: values that are another one, unused
+// instructions, blocks nothing reaches or that need not be blocks, and the
+// numbers of what is left.
+use collections::sort_by;
+use mir::func::Bind;
+use mir::func::Block;
+use mir::func::Func;
+use mir::func::LocOf;
+use mir::inst::CastKind;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::defines;
+use mir::inst::reads;
+use mir::rename::each;
+use mir::rename::renamed;
+use mir::rename::renamed_term;
+use opt::effects::stays;
+use opt::shape::filled;
+use opt::shape::preds_of;
+use opt::shape::retargeted;
+
+/// Each value of `f` as itself, for a pass to write others in.
+fn themselves(Func f) -> Vec<int> {
+    let out: Vec<int> = [];
+    for i in 0..f.types.len() {
+        out.push(i);
+    }
+    return out;
+}
+
+/// The value `v` is, through `to`.
+fn actual(Vec<int> to, int v) -> int {
+    while to[v] != v {
+        v = to[v];
+    }
+    return v;
+}
+
+/// Makes `f` a function in the order `opt::shape::Shape` needs: `to[v]` in
+/// place of each value `v`, without what is not used or not reached.
+fn settle(Func f, Vec<int> to) {
+    reached_only(f);
+    merge_phis(f, to);
+    for v in 0..to.len() {
+        to[v] = actual(to, v);
+    }
+    for b in f.blocks {
+        let insts: Vec<Inst> = [];
+        for i in b.insts {
+            if to[i.dest] == i.dest {
+                insts.push(new Inst(i.dest, renamed(i.op, to)));
+            }
+        }
+        b.insts = insts;
+        b.term = Option::Some(renamed_term(b.end(), to));
+        f.blocks[b.id] = b;
+    }
+    join_blocks(f);
+    drop_unused(f);
+    number(f, to);
+}
+
+/// Numbers the blocks in an order where each comes after those that dominate
+/// it, and drops the rest.
+fn reached_only(Func f) {
+    let n = f.blocks.len();
+    let state = filled(n, 0);
+    let order: Vec<int> = [];
+    let stack: Vec<int> = [f.entry];
+    while stack.len() > 0 {
+        let b = stack[stack.len() - 1];
+        if state[b] == 0 {
+            state[b] = 1;
+            // The taken way is left last, so it comes right after the block
+            // and the way out of a loop after the loop.
+            let next = f.blocks[b].targets();
+            for t in next {
+                if state[t] == 0 {
+                    stack.push(t);
+                }
+            }
+        } else {
+            stack.pop();
+            if state[b] == 1 {
+                state[b] = 2;
+                order.push(b);
+            }
+        }
+    }
+    let place = filled(n, -1);
+    let k = order.len() - 1;
+    let at = 0;
+    while k >= 0 {
+        place[order[k]] = at;
+        at += 1;
+        k -= 1;
+    }
+    let same = order.len() == n;
+    if same {
+        for b in 0..n {
+            same = same && place[b] == b;
+        }
+    }
+    if same {
+        return;
+    }
+    let blocks: Vec<Block> = [];
+    k = order.len() - 1;
+    while k >= 0 {
+        let b = f.blocks[order[k]];
+        let insts: Vec<Inst> = [];
+        for i in b.insts {
+            insts.push(placed(i, place));
+        }
+        blocks.push(new Block(blocks.len(), insts, Option::Some(placed_term(b.end(), place))));
+        k -= 1;
+    }
+    f.blocks = blocks;
+    f.entry = 0;
+    f.term_locs = moved(f.term_locs, place);
+}
+
+/// The arguments of a phi that come from blocks that are left.
+fn placed(Inst i, Vec<int> place) -> Inst {
+    if let Op::Phi { ty, args } = i.op {
+        let out: Vec<PhiArg> = [];
+        for a in args {
+            if place[a.block] >= 0 {
+                out.push(new PhiArg(place[a.block], a.value));
+            }
+        }
+        return new Inst(i.dest, Op::Phi { ty: ty, args: sort_by(out, fn (PhiArg a) => a.block) });
+    }
+    return i;
+}
+
+fn placed_term(Term t, Vec<int> place) -> Term {
+    return match t {
+        Term::Jump(b) => Term::Jump(place[b]),
+        Term::Br { cond, taken, not_taken } => Term::Br {
+            cond: cond,
+            taken: place[taken],
+            not_taken: place[not_taken],
+        },
+        Term::JumpIfMatch {
+            scrutinee,
+            tag,
+            payloads,
+            taken,
+            not_taken,
+        } => Term::JumpIfMatch {
+            scrutinee: scrutinee,
+            tag: tag,
+            payloads: payloads,
+            taken: place[taken],
+            not_taken: place[not_taken],
+        },
+        default => t,
+    };
+}
+
+/// The locations whose key still has a number in `to`.
+fn moved(Vec<LocOf> locs, Vec<int> to) -> Vec<LocOf> {
+    let out: Vec<LocOf> = [];
+    for l in locs {
+        if to[l.key] >= 0 {
+            out.push(new LocOf(to[l.key], l.loc));
+        }
+    }
+    return sort_by(out, fn (LocOf l) => l.key);
+}
+
+/// A phi all of whose arguments are one value is that value.
+fn merge_phis(Func f, Vec<int> to) {
+    let again = true;
+    while again {
+        again = false;
+        for b in f.blocks {
+            for i in b.insts {
+                match i.op {
+                    Op::Phi { ty, args } => {
+                        if to[i.dest] != i.dest {
+                            continue;
+                        }
+                        let found = -1;
+                        let one = true;
+                        for a in args {
+                            let v = actual(to, a.value);
+                            if v != i.dest && v != found {
+                                one = one && found < 0;
+                                found = v;
+                            }
+                        }
+                        if one && found >= 0 && f.types[found] == f.types[i.dest] {
+                            to[i.dest] = found;
+                            again = true;
+                        }
+                    },
+                    default => {
+                        break;
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// Puts a block that alone goes to another in front of it as one, and takes
+/// edges past blocks that only jump on.
+fn join_blocks(Func f) {
+    let changed = false;
+    let preds = preds_of(f.blocks);
+    let b = f.blocks.len() - 1;
+    // From the last, so that a chain is taken in one go.
+    while b >= 0 {
+        match f.blocks[b].end() {
+            Term::Br { cond: _, taken, not_taken } => {
+                if taken == not_taken && !differs(f.blocks[taken], b) {
+                    f.blocks[b].term = Option::Some(Term::Jump(taken));
+                    changed = true;
+                }
+            },
+            Term::Jump(t) => {
+                if t != b && t != f.entry && preds[t].len() == 1 {
+                    changed = true;
+                    let into = f.blocks[b].insts;
+                    for i in f.blocks[t].insts {
+                        into.push(copied(i));
+                    }
+                    f.blocks[b].insts = into;
+                    f.blocks[b].term = Option::Some(f.blocks[t].end());
+                    f.blocks[t].insts = [];
+                    f.blocks[t].term = Option::Some(Term::Unreachable);
+                    for s in f.blocks[b].targets() {
+                        other_pred(f, s, t, b);
+                        for k in 0..preds[s].len() {
+                            if preds[s][k] == t {
+                                preds[s][k] = b;
+                            }
+                        }
+                    }
+                    move_term_loc(f, t, b);
+                } else if t != b &&
+                          b != f.entry &&
+                          f.blocks[b].insts.len() == 0 &&
+                          skip(f, preds, b, t) {
+                    changed = true;
+                }
+            },
+            default => {},
+        }
+        b -= 1;
+    }
+    if changed {
+        reached_only(f);
+    }
+}
+
+/// A phi of one way in, which only stands where its value has another type, as
+/// a cast.
+fn copied(Inst i) -> Inst {
+    if let Op::Phi { ty, args } = i.op {
+        return new Inst(i.dest, Op::Cast { kind: CastKind::Word, to: ty, src: args[0].value });
+    }
+    return i;
+}
+
+/// Whether a phi of `t` takes two values from `b`.
+fn differs(Block t, int b) -> bool {
+    for i in t.insts {
+        match i.op {
+            Op::Phi { ty: _, args } => {
+                let found = -1;
+                for a in args {
+                    if a.block == b {
+                        if found >= 0 && found != a.value {
+                            return true;
+                        }
+                        found = a.value;
+                    }
+                }
+            },
+            default => {
+                return false;
+            },
+        }
+    }
+    return false;
+}
+
+/// Points the blocks before the empty block `b` at `t`, where it jumps, if
+/// none of them goes there on its own.
+fn skip(Func f, Vec<Vec<int>> preds, int b, int t) -> bool {
+    let from = preds[b];
+    for p in from {
+        for s in f.blocks[p].targets() {
+            if s == t {
+                return false;
+            }
+        }
+    }
+    let phis = f.blocks[t].insts.len() > 0 && is_phi(f.blocks[t].insts[0]);
+    if phis {
+        // A branch right into a phi has nowhere to set it.
+        for p in from {
+            if f.blocks[p].targets().len() > 1 {
+                return false;
+            }
+        }
+    }
+    let kept: Vec<int> = [];
+    for p in preds[t] {
+        if p != b {
+            kept.push(p);
+        }
+    }
+    let seen = -1;
+    for p in from {
+        kept.push(p);
+        if p != seen {
+            f.blocks[p].term = Option::Some(retargeted(f.blocks[p].end(), b, t));
+        }
+        seen = p;
+    }
+    preds[t] = kept;
+    preds[b] = [];
+    f.blocks[b].term = Option::Some(Term::Unreachable);
+    for k in 0..f.blocks[t].insts.len() {
+        let i = f.blocks[t].insts[k];
+        match i.op {
+            Op::Phi { ty, args } => {
+                let out: Vec<PhiArg> = [];
+                for a in args {
+                    if a.block != b {
+                        out.push(a);
+                        continue;
+                    }
+                    for p in from {
+                        out.push(new PhiArg(p, a.value));
+                    }
+                }
+                f.blocks[t].insts[k] = new Inst(i.dest, Op::Phi { ty: ty, args: out });
+            },
+            default => {
+                break;
+            },
+        }
+    }
+    return true;
+}
+
+fn is_phi(Inst i) -> bool {
+    return match i.op {
+        Op::Phi { ty: _, args: _ } => true,
+        default => false,
+    };
+}
+
+/// The phis of `s` take from `to` what they took from `from`.
+fn other_pred(Func f, int s, int from, int to) {
+    for k in 0..f.blocks[s].insts.len() {
+        let i = f.blocks[s].insts[k];
+        match i.op {
+            Op::Phi { ty, args } => {
+                let out: Vec<PhiArg> = [];
+                for a in args {
+                    out.push(
+                        new PhiArg(
+                            if a.block == from {
+                                to
+                            } else {
+                                a.block
+                            },
+                            a.value,
+                        ),
+                    );
+                }
+                f.blocks[s].insts[k] = new Inst(i.dest, Op::Phi { ty: ty, args: out });
+            },
+            default => {
+                break;
+            },
+        }
+    }
+}
+
+/// The end of block `to` is now where that of `from` was.
+fn move_term_loc(Func f, int from, int to) {
+    let out: Vec<LocOf> = [];
+    for l in f.term_locs {
+        if l.key == from {
+            out.push(new LocOf(to, l.loc));
+        } else if l.key != to {
+            out.push(l);
+        }
+    }
+    f.term_locs = out;
+}
+
+/// Drops the instructions nothing needs.
+fn drop_unused(Func f) {
+    let n = f.types.len();
+    let block_of = filled(n, -1);
+    let place = filled(n, 0);
+    let live = filled(n, 0);
+    let work: Vec<int> = [];
+    for b in f.blocks {
+        for v in b.end().uses() {
+            work.push(v);
+        }
+        if let Term::JumpIfMatch {
+            scrutinee: _,
+            tag: _,
+            payloads,
+            taken: _,
+            not_taken: _,
+        } = b.end() {
+            for v in payloads {
+                work.push(v);
+            }
+        }
+        let k = 0;
+        for i in b.insts {
+            for d in defines(i) {
+                block_of[d] = b.id;
+                place[d] = k;
+            }
+            if stays(f, i) {
+                work.push(i.dest);
+            }
+            k += 1;
+        }
+    }
+    while work.len() > 0 {
+        let v = work[work.len() - 1];
+        work.pop();
+        if live[v] != 0 {
+            continue;
+        }
+        live[v] = 1;
+        let b = block_of[v];
+        if b < 0 {
+            continue;
+        }
+        let i = f.blocks[b].insts[place[v]];
+        if v != i.dest {
+            work.push(i.dest);
+        }
+        for r in reads(i.op) {
+            if live[r] == 0 {
+                work.push(r);
+            }
+        }
+    }
+    for b in f.blocks {
+        let insts: Vec<Inst> = [];
+        for i in b.insts {
+            let used = false;
+            for d in defines(i) {
+                used = used || live[d] != 0;
+            }
+            if used {
+                insts.push(i);
+            }
+        }
+        if insts.len() < b.insts.len() {
+            f.blocks[b.id].insts = insts;
+        }
+    }
+}
+
+/// Numbers the values from 0 in the order they are defined. `was` is what
+/// each value was replaced by.
+fn number(Func f, Vec<int> was) {
+    let to = filled(f.types.len(), -1);
+    let types: Vec<Ty> = [];
+    for p in f.params {
+        to[p] = types.len();
+        types.push(f.types[p]);
+    }
+    for b in f.blocks {
+        for i in b.insts {
+            for v in defines(i) {
+                to[v] = types.len();
+                types.push(f.types[v]);
+            }
+        }
+    }
+    for k in 0..f.blocks.len() {
+        let insts: Vec<Inst> = [];
+        for i in f.blocks[k].insts {
+            insts.push(new Inst(to[i.dest], renamed(i.op, to)));
+        }
+        f.blocks[k].insts = insts;
+        f.blocks[k].term = Option::Some(renamed_term(f.blocks[k].end(), to));
+    }
+    f.params = each(f.params, to);
+    f.types = types;
+    f.value_locs = moved(f.value_locs, to);
+    f.op_locs = moved(f.op_locs, to);
+    // Where a local was bound to a value that is another one now, it is
+    // bound to that one.
+    f.debug_slots = binds(f.debug_slots, was, to);
+    f.local_binds = binds(f.local_binds, was, to);
+    f.sets.pure_calls = left(f.sets.pure_calls, to);
+    f.sets.invariant_loads = left(f.sets.invariant_loads, to);
+    f.sets.byte_loads = left(f.sets.byte_loads, to);
+    f.sets.prefetch_loads = left(f.sets.prefetch_loads, to);
+    f.sets.region_allocs = left(f.sets.region_allocs, to);
+    f.sets.steady_calls = left(f.sets.steady_calls, to);
+    f.sets.bound_words = left(f.sets.bound_words, to);
+}
+
+fn binds(Vec<Bind> list, Vec<int> was, Vec<int> to) -> Vec<Bind> {
+    let out: Vec<Bind> = [];
+    for b in list {
+        let v = to[actual(was, b.value)];
+        if v >= 0 {
+            out.push(new Bind(b.local, v));
+        }
+    }
+    return out;
+}
+
+fn left(Vec<int> set, Vec<int> to) -> Vec<int> {
+    let out: Vec<int> = [];
+    for v in set {
+        if to[v] >= 0 {
+            out.push(to[v]);
+        }
+    }
+    return sort_by(out, fn (int v) => v);
+}

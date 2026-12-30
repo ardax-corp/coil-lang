@@ -1,0 +1,278 @@
+// The blocks of a function: which come before which, and its loops.
+use mir::func::Block;
+use mir::func::Func;
+use mir::inst::Term;
+
+/// What the blocks of a function say together. Only for a function as
+/// `opt::settle` leaves it: every block reached, the entry first, and a block
+/// after all that dominate it.
+class Shape {
+    /// The blocks that go to each, one that goes there twice twice.
+    pub preds: Vec<Vec<int>>,
+    /// The nearest block every way to it goes through; -1 for the entry.
+    pub parent: Vec<int>,
+    /// The blocks `parent` names each for.
+    pub children: Vec<Vec<int>>,
+    enter: Vec<int>,
+    leave: Vec<int>,
+    /// The head of the innermost loop a block is in, itself for a head, or -1.
+    pub head: Vec<int>,
+    /// Of a loop's head: the head of the loop around that one, or -1.
+    pub outer: Vec<int>,
+    /// How many loops a block is in.
+    pub depth: Vec<int>,
+    /// Whether every cycle is a loop with one head.
+    pub regular: bool,
+}
+
+impl Shape {
+    pub static fn of(Func f) -> Shape {
+        let n = f.blocks.len();
+        let s = new Shape(
+            preds_of(f.blocks),
+            filled(n, -1),
+            Vec::new(),
+            filled(n, 0),
+            filled(n, 0),
+            filled(n, -1),
+            filled(n, -1),
+            filled(n, 0),
+            true,
+        );
+        s.find_parents();
+        s.number();
+        s.find_loops();
+        return s;
+    }
+
+    fn find_parents() {
+        let n = self.preds.len();
+        let again = true;
+        while again {
+            again = false;
+            let b = 1;
+            while b < n {
+                let found = -1;
+                for p in self.preds[b] {
+                    if p != 0 && self.parent[p] < 0 {
+                        continue;
+                    }
+                    if found < 0 {
+                        found = p;
+                        continue;
+                    }
+                    let x = p;
+                    while x != found {
+                        if x > found {
+                            x = self.parent[x];
+                        } else {
+                            found = self.parent[found];
+                        }
+                    }
+                }
+                if found != self.parent[b] {
+                    self.parent[b] = found;
+                    again = true;
+                }
+                b += 1;
+            }
+        }
+        for _ in 0..n {
+            self.children.push(Vec::new());
+        }
+        let b = 1;
+        while b < n {
+            self.children[self.parent[b]].push(b);
+            b += 1;
+        }
+    }
+
+    /// Where a walk of the tree of `children` enters and leaves each block.
+    fn number() {
+        let time = 0;
+        let stack: Vec<int> = [0];
+        let at = filled(self.preds.len(), 0);
+        while stack.len() > 0 {
+            let b = stack[stack.len() - 1];
+            if at[b] < self.children[b].len() {
+                let c = self.children[b][at[b]];
+                at[b] += 1;
+                time += 1;
+                self.enter[c] = time;
+                stack.push(c);
+            } else {
+                self.leave[b] = time;
+                stack.pop();
+            }
+        }
+    }
+
+    /// Whether every way to `b` goes through `a`.
+    pub fn dominates(int a, int b) -> bool {
+        return self.enter[a] <= self.enter[b] && self.leave[b] <= self.leave[a];
+    }
+
+    fn find_loops() {
+        // An inner head comes after an outer one, so it is found first.
+        let h = self.preds.len() - 1;
+        while h >= 0 {
+            let work: Vec<int> = [];
+            for p in self.preds[h] {
+                if p < h {
+                    continue;
+                }
+                if self.dominates(h, p) {
+                    work.push(p);
+                } else {
+                    self.regular = false;
+                }
+            }
+            if work.len() > 0 {
+                self.head[h] = h;
+            }
+            while work.len() > 0 {
+                let b = work[work.len() - 1];
+                work.pop();
+                // The outermost loop found so far that `b` is in.
+                let inner = self.head[b];
+                if inner < 0 {
+                    self.head[b] = h;
+                } else {
+                    while inner != h && self.outer[inner] >= 0 {
+                        inner = self.outer[inner];
+                    }
+                    if inner == h {
+                        continue;
+                    }
+                    self.outer[inner] = h;
+                    b = inner;
+                }
+                for p in self.preds[b] {
+                    if self.dominates(h, p) {
+                        work.push(p);
+                    }
+                }
+            }
+            h -= 1;
+        }
+        let b = 0;
+        while b < self.head.len() {
+            let h = self.head[b];
+            while h >= 0 {
+                self.depth[b] += 1;
+                h = self.outer[h];
+            }
+            b += 1;
+        }
+    }
+
+    /// Whether `b` is in the loop with the head `h`.
+    pub fn inside(int b, int h) -> bool {
+        let at = self.head[b];
+        while at > h {
+            at = self.outer[at];
+        }
+        return at == h;
+    }
+
+    /// The block that alone goes to the head `h` from outside its loop, and
+    /// goes nowhere else, or -1.
+    pub fn before(Func f, int h) -> int {
+        let found = -1;
+        for p in self.preds[h] {
+            if p >= h {
+                continue;
+            }
+            if found >= 0 {
+                return -1;
+            }
+            found = p;
+        }
+        if found >= 0 && f.blocks[found].targets().len() != 1 {
+            return -1;
+        }
+        return found;
+    }
+}
+
+fn filled(int n, int x) -> Vec<int> {
+    let out: Vec<int> = Vec::new();
+    for _ in 0..n {
+        out.push(x);
+    }
+    return out;
+}
+
+/// Whether `x` is in `list`.
+fn holds(Vec<int> list, int x) -> bool {
+    for y in list {
+        if x == y {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The blocks that go to each block.
+fn preds_of(Vec<Block> blocks) -> Vec<Vec<int>> {
+    let out: Vec<Vec<int>> = Vec::new();
+    for _ in blocks {
+        out.push(Vec::new());
+    }
+    let b = 0;
+    for x in blocks {
+        for t in x.targets() {
+            out[t].push(b);
+        }
+        b += 1;
+    }
+    return out;
+}
+
+/// `t` with `to` in place of the block `from`.
+fn retargeted(Term t, int from, int to) -> Term {
+    return match t {
+        Term::Jump(b) => Term::Jump(
+            if b == from {
+                to
+            } else {
+                b
+            },
+        ),
+        Term::Br { cond, taken, not_taken } => Term::Br {
+            cond: cond,
+            taken: if taken == from {
+                to
+            } else {
+                taken
+            },
+            not_taken: if not_taken == from {
+                to
+            } else {
+                not_taken
+            },
+        },
+        Term::JumpIfMatch {
+            scrutinee,
+            tag,
+            payloads,
+            taken,
+            not_taken,
+        } => Term::JumpIfMatch {
+            scrutinee: scrutinee,
+            tag: tag,
+            payloads: payloads,
+            taken: if taken == from {
+                to
+            } else {
+                taken
+            },
+            not_taken: if not_taken == from {
+                to
+            } else {
+                not_taken
+            },
+        },
+        default => t,
+    };
+}

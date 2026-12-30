@@ -1,0 +1,778 @@
+// Calls of small functions become their bodies.
+//
+// A function borrows its arguments and hands over its result with a count of
+// its own, so the counts of a body stay right where it is copied to.
+use collections::map::HashMap;
+use mir::func::Block;
+use mir::func::Func;
+use mir::func::InlineScope;
+use mir::func::Layout;
+use mir::func::Loc;
+use mir::func::LocOf;
+use mir::func::Section;
+use mir::host::host_id;
+use mir::inst::CastKind;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::cast_allows;
+use mir::inst::defines;
+use mir::inst::is_heap_word;
+use mir::inst::reads;
+use mir::inst::word_class;
+use mir::rename::renamed;
+use mir::rename::renamed_term;
+use opt::effects::stays;
+use opt::settle::is_phi;
+use opt::settle::other_pred;
+use opt::shape::Shape;
+use opt::shape::holds;
+use opt::shape::filled;
+use text::Searchable;
+
+/// The cost of a body that is copied to every call.
+const SMALL: int = 24;
+
+/// The same for a call in a loop.
+const SMALL_IN_LOOP: int = 60;
+
+/// The same for a body that nothing else calls.
+const ONLY_CALL: int = 200;
+
+/// The most a function grows to.
+const LARGEST: int = 3000;
+
+/// The most frame words a function gets.
+const MOST_HOMES: int = 60;
+
+/// What a body has to say about being copied.
+class Callee {
+    /// Its position in the section, or -1 when it stays a call.
+    pub body: int,
+    pub cost: int,
+    pub calls: int,
+}
+
+/// What is known of each function by its label.
+class Callees {
+    pub of: HashMap<int, Callee>,
+    /// The functions made of a loop that may run on several threads. A
+    /// backtrace shows them as the function that has the loop, which it finds
+    /// by the frames, so they stay functions, and that one too.
+    loops: HashMap<int, bool>,
+}
+
+impl Callees {
+    /// How often each function of `s` is called.
+    pub static fn of_section(Section s) -> Callees {
+        let c = new Callees(HashMap::new(), HashMap::new());
+        for b in s.bodies {
+            if let Option::Some(label) = b.entry {
+                c.of.insert(label, new Callee(-1, 0, 0));
+                if b.name.starts_with("__coil_par_") {
+                    c.loops.insert(label, true);
+                }
+            }
+        }
+        for b in s.bodies {
+            for block in b.func.blocks {
+                for i in block.insts {
+                    match i.op {
+                        Op::Call {
+                            hi: _,
+                            more: _,
+                            target,
+                            args: _,
+                        } => c.counted(target, 1),
+                        // It may be called any number of times.
+                        Op::CodePtr { target } => c.counted(target, 2),
+                        default => {},
+                    }
+                }
+            }
+        }
+        return c;
+    }
+
+    fn counted(int label, int n) {
+        if let Option::Some(x) = self.of.get(label) {
+            x.calls += n;
+            self.of.insert(label, x);
+        }
+    }
+
+    fn calls_loop(Func f) -> bool {
+        for b in f.blocks {
+            for i in b.insts {
+                if let Op::Call {
+                    hi: _,
+                    more: _,
+                    target,
+                    args: _,
+                } = i.op {
+                    if self.loops.contains(target) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /// `f`, done and at `body` of the section, may be copied from here on.
+    pub fn offer(int label, int body, Func f) {
+        if let Option::Some(x) = self.of.get(label) {
+            if !self.loops.contains(label) && !self.calls_loop(f) && copies(f, label) {
+                x.body = body;
+                x.cost = cost(f);
+                self.of.insert(label, x);
+            }
+        }
+    }
+}
+
+/// Whether a copy of `f` does what a call of it does.
+fn copies(Func f, int label) -> bool {
+    // A call of a class's `drop` also notes that it ran.
+    if f.name.ends_with("::drop") && f.params.len() == 1 {
+        return false;
+    }
+    if f.tail_targets.len() > 0 || f.home_base.is_some() || f.homes.len() > 16 {
+        return false;
+    }
+    if let Option::Some(pad) = f.cleanup {
+        if !only_releases(pad) {
+            return false;
+        }
+    }
+    let fail = host_id("contract_fail");
+    let returns = false;
+    for b in f.blocks {
+        for i in b.insts {
+            match i.op {
+                Op::Call {
+                    hi: _,
+                    more: _,
+                    target,
+                    args: _,
+                } => {
+                    if target == label {
+                        return false;
+                    }
+                },
+                // It names the function that made the call.
+                Op::HostInvoke {
+                    hi: _,
+                    id,
+                    layout: _,
+                    args: _,
+                } => {
+                    if id == fail {
+                        return false;
+                    }
+                },
+                default => {},
+            }
+        }
+        if let Term::Return { lo: _, hi: _, more: _ } = b.end() {
+            returns = true;
+        }
+    }
+    return returns;
+}
+
+/// Whether a clean-up body only lets go of what homes hold.
+fn only_releases(Func pad) -> bool {
+    if pad.blocks.len() != 1 {
+        return false;
+    }
+    let resume = host_id("unwind_resume");
+    for i in pad.blocks[0].insts {
+        let fine = match i.op {
+            Op::HomeLoad { home: _ } => true,
+            Op::RcDec { src: _, guard } => guard.is_none(),
+            Op::Const { value: _ } => true,
+            Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args: _,
+            } => id == resume,
+            default => false,
+        };
+        if !fine {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// About how many machine instructions `f` is, without the ways that stop
+/// the program.
+fn cost(Func f) -> int {
+    let n = 0;
+    for b in f.blocks {
+        let cold = match b.end() {
+            Term::Unreachable => true,
+            default => false,
+        };
+        if cold {
+            n += 2;
+            continue;
+        }
+        n += 1;
+        for i in b.insts {
+            n += match i.op {
+                Op::Const { value: _ } => 0,
+                Op::Cast { kind: _, to: _, src: _ } => 0,
+                Op::Phi { ty: _, args: _ } => 1,
+                Op::Call {
+                    hi: _,
+                    more: _,
+                    target: _,
+                    args,
+                } => 4 + args.len(),
+                Op::HostInvoke {
+                    hi: _,
+                    id: _,
+                    layout: _,
+                    args,
+                } => 3 + args.len(),
+                Op::RcDec { src: _, guard: _ } => 3,
+                Op::RcInc { src: _, guard: _ } => 2,
+                Op::Alloc { kind: _, elems: _, kinds: _ } => 6,
+                Op::ArrayPush { array: _, value: _, owned: _ } => 6,
+                default => 1,
+            };
+        }
+    }
+    return n;
+}
+
+/// Puts the bodies of small functions in place of their calls in `f`, whose
+/// label is `own`. Whether there was one.
+fn inline(Func f, int own, Section s, Callees callees) -> bool {
+    let shape = Shape::of(f);
+    let size = 0;
+    for b in f.blocks {
+        size += b.insts.len();
+    }
+    let done = false;
+    let last = f.blocks.len();
+    for start in 0..last {
+        let b = start;
+        let loops = shape.depth[start] > 0;
+        let k = 0;
+        // What is cold stays small.
+        if let Term::Unreachable = f.blocks[b].end() {
+            continue;
+        }
+        while k < f.blocks[b].insts.len() {
+            if let Op::Call { hi, more, target, args } = f.blocks[b].insts[k].op {
+                if target != own {
+                    if let Option::Some(c) = callees.of.get(target) {
+                        let limit = if c.calls == 1 {
+                            ONLY_CALL
+                        } else if loops {
+                            SMALL_IN_LOOP
+                        } else {
+                            SMALL
+                        };
+                        if c.body >= 0 && c.cost <= limit && size + c.cost < LARGEST {
+                            let g = s.bodies[c.body].func;
+                            if fits_in(f, g, f.blocks[b].insts[k], hi, more, args) {
+                                b = splice(f, b, k, g, s);
+                                k = 0;
+                                size += c.cost;
+                                done = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            k += 1;
+        }
+    }
+    return done;
+}
+
+fn fits_in(Func f, Func g, Inst call, Option<int> hi, Vec<int> more, Vec<int> args) -> bool {
+    if g.homes.len() > 0 &&
+       (f.tail_targets.len() > 0 ||
+        f.home_base.is_some() ||
+        f.homes.len() + g.homes.len() > MOST_HOMES) {
+        return false;
+    }
+    // Of a body whose words may be anything, new objects say so.
+    if f.flags.opaque_words != g.flags.opaque_words && makes_objects(g) {
+        return false;
+    }
+    if args.len() > g.params.len() ||
+       hi.is_some() != g.ret_hi.is_some() ||
+       more.len() != g.ret_more.len() {
+        return false;
+    }
+    let i = 0;
+    for a in args {
+        if !turns(f.ty(a), g.ty(g.params[i])) {
+            return false;
+        }
+        i += 1;
+    }
+    // A method that does not read its receiver may be called without one.
+    while i < g.params.len() {
+        if reads_value(g, g.params[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    let results = defines(call);
+    for b in g.blocks {
+        if let Term::Return { lo, hi: high, more: rest } = b.end() {
+            let words: Vec<int> = [];
+            if let Option::Some(v) = lo {
+                words.push(v);
+            } else {
+                return false;
+            }
+            if let Option::Some(v) = high {
+                words.push(v);
+            }
+            for v in rest {
+                words.push(v);
+            }
+            if words.len() != results.len() {
+                return false;
+            }
+            for k in 0..words.len() {
+                if !turns(g.ty(words[k]), f.ty(results[k])) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+fn reads_value(Func g, int v) -> bool {
+    for b in g.blocks {
+        for i in b.insts {
+            if holds(reads(i.op), v) {
+                return true;
+            }
+        }
+        if holds(b.end().uses(), v) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn makes_objects(Func g) -> bool {
+    for b in g.blocks {
+        for i in b.insts {
+            let yes = match i.op {
+                Op::Alloc { kind: _, elems: _, kinds: _ } => true,
+                Op::AllocAt {
+                    slot: _,
+                    owned: _,
+                    kind: _,
+                    elems: _,
+                    kinds: _,
+                } => true,
+                default => false,
+            };
+            if yes {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Whether a value of type `from` is one of type `to` by a cast at most.
+fn turns(Ty from, Ty to) -> bool {
+    return from == to || cast_allows(CastKind::Word, from, to);
+}
+
+/// Copies `g` in place of the call at `k` in block `b` of `f`. The block that
+/// has what came after the call.
+fn splice(Func f, int b, int k, Func g, Section s) -> int {
+    let call = f.blocks[b].insts[k];
+    let args: Vec<int> = match call.op {
+        Op::Call {
+            hi: _,
+            more: _,
+            target: _,
+            args,
+        } => args,
+        default => [],
+    };
+    let before: Vec<Inst> = [];
+    let rest: Vec<Inst> = [];
+    let n = 0;
+    for i in f.blocks[b].insts {
+        if n < k {
+            before.push(i);
+        } else if n > k {
+            rest.push(i);
+        }
+        n += 1;
+    }
+    let first = f.blocks.len();
+    let after = first + g.blocks.len();
+    let homes = f.homes.len();
+
+    // The numbers of `g`'s values here.
+    let to: Vec<int> = [];
+    for t in g.types {
+        to.push(f.value(t));
+    }
+    let i = 0;
+    for a in args {
+        let p = g.params[i];
+        if f.ty(a) == g.ty(p) {
+            to[p] = a;
+        } else {
+            before.push(new Inst(to[p], Op::Cast { kind: CastKind::Word, to: g.ty(p), src: a }));
+        }
+        i += 1;
+    }
+
+    let results = defines(call);
+    let given: Vec<Vec<PhiArg>> = [];
+    for _ in results {
+        given.push(Vec::new());
+    }
+    let end = f.blocks[b].end();
+    let held = held_homes(g);
+    f.blocks[b].insts = before;
+    f.blocks[b].term = Option::Some(Term::Jump(first));
+    for x in g.blocks {
+        let insts: Vec<Inst> = [];
+        for i in x.insts {
+            let op = match i.op {
+                Op::Phi { ty, args: from } => {
+                    let out: Vec<PhiArg> = [];
+                    for a in from {
+                        out.push(new PhiArg(a.block + first, to[a.value]));
+                    }
+                    Op::Phi { ty: ty, args: out }
+                },
+                Op::HomeStore { home, value } => Op::HomeStore {
+                    home: home + homes,
+                    value: to[value],
+                },
+                Op::HomeLoad { home } => Op::HomeLoad { home: home + homes },
+                default => renamed(i.op, to),
+            };
+            insts.push(new Inst(to[i.dest], op));
+        }
+        let t = renamed_term(x.end(), to);
+        match t {
+            Term::Return { lo, hi, more } => {
+                // What the frame of the call would have held is not held.
+                for h in held[x.id] {
+                    let zero = f.value(Ty::I64);
+                    insts.push(new Inst(zero, Op::Const { value: Const::I64(0) }));
+                    insts
+                        .push(
+                            new Inst(
+                                f.value(Ty::Bool),
+                                Op::HomeStore { home: h + homes, value: zero },
+                            ),
+                        );
+                }
+                let words: Vec<int> = [lo.unwrap_or(0)];
+                if let Option::Some(v) = hi {
+                    words.push(v);
+                }
+                for v in more {
+                    words.push(v);
+                }
+                for w in 0..results.len() {
+                    let v = words[w];
+                    if f.ty(v) != f.ty(results[w]) {
+                        let c = f.value(f.ty(results[w]));
+                        insts
+                            .push(
+                                new Inst(
+                                    c,
+                                    Op::Cast { kind: CastKind::Word, to: f.ty(results[w]), src: v },
+                                ),
+                            );
+                        v = c;
+                    }
+                    given[w].push(new PhiArg(x.id + first, v));
+                }
+                t = Term::Jump(after);
+            },
+            Term::Jump(a) => {
+                t = Term::Jump(a + first);
+            },
+            Term::Br { cond, taken, not_taken } => {
+                t = Term::Br { cond: cond, taken: taken + first, not_taken: not_taken + first };
+            },
+            Term::JumpIfMatch {
+                scrutinee,
+                tag,
+                payloads,
+                taken,
+                not_taken,
+            } => {
+                t = Term::JumpIfMatch {
+                    scrutinee: scrutinee,
+                    tag: tag,
+                    payloads: payloads,
+                    taken: taken + first,
+                    not_taken: not_taken + first,
+                };
+            },
+            default => {},
+        }
+        f.blocks.push(new Block(x.id + first, insts, Option::Some(t)));
+    }
+    let joined: Vec<Inst> = [];
+    for w in 0..results.len() {
+        joined.push(new Inst(results[w], Op::Phi { ty: f.ty(results[w]), args: given[w] }));
+    }
+    for i in rest {
+        joined.push(i);
+    }
+    f.blocks.push(new Block(after, joined, Option::Some(end)));
+    let seen = -1;
+    for t in end.successors() {
+        if t != seen {
+            other_pred(f, t, b, after);
+        }
+        seen = t;
+    }
+    for h in g.homes {
+        f.homes.push(h);
+    }
+    add_cleanup(f, g, homes);
+    locations(f, g, s, call.dest, to, b, first, after);
+    f.flags.lengths_steady = f.flags.lengths_steady && g.flags.lengths_steady;
+    f.sets.pure_calls = with(f.sets.pure_calls, g.sets.pure_calls, to);
+    f.sets.invariant_loads = with(f.sets.invariant_loads, g.sets.invariant_loads, to);
+    f.sets.byte_loads = with(f.sets.byte_loads, g.sets.byte_loads, to);
+    f.sets.prefetch_loads = with(f.sets.prefetch_loads, g.sets.prefetch_loads, to);
+    f.sets.region_allocs = with(f.sets.region_allocs, g.sets.region_allocs, to);
+    f.sets.steady_calls = with(f.sets.steady_calls, g.sets.steady_calls, to);
+    f.sets.bound_words = with(f.sets.bound_words, g.sets.bound_words, to);
+    return after;
+}
+
+fn with(Vec<int> set, Vec<int> more, Vec<int> to) -> Vec<int> {
+    for v in more {
+        set.push(to[v]);
+    }
+    return set;
+}
+
+/// The homes that may hold an object at the end of each block of `g`.
+fn held_homes(Func g) -> Vec<Vec<int>> {
+    let out: Vec<Vec<int>> = [];
+    let zero: Vec<bool> = [];
+    for _ in g.types {
+        zero.push(false);
+    }
+    for b in g.blocks {
+        out.push(Vec::new());
+        for i in b.insts {
+            if let Op::Const { value } = i.op {
+                if let Const::I64(x) = value {
+                    zero[i.dest] = x == 0;
+                }
+            }
+        }
+    }
+    if g.homes.len() == 0 {
+        return out;
+    }
+    let shape = Shape::of(g);
+    let again = true;
+    while again {
+        again = false;
+        for b in g.blocks {
+            let held = filled(g.homes.len(), 0);
+            for p in shape.preds[b.id] {
+                for h in out[p] {
+                    held[h] = 1;
+                }
+            }
+            for i in b.insts {
+                if let Op::HomeStore { home, value } = i.op {
+                    held[home] = if zero[value] {
+                        0
+                    } else {
+                        1
+                    };
+                }
+            }
+            let list: Vec<int> = [];
+            for h in 0..held.len() {
+                if held[h] != 0 {
+                    list.push(h);
+                }
+            }
+            if list.len() != out[b.id].len() {
+                out[b.id] = list;
+                again = true;
+            }
+        }
+    }
+    return out;
+}
+
+/// The clean-up of `f` also lets go of what the homes of `g`, now after
+/// `homes` of its own, hold.
+fn add_cleanup(Func f, Func g, int homes) {
+    let own = f.cleanup;
+    if let Option::Some(pad) = g.cleanup {
+        let resume = host_id("unwind_resume");
+        if let Option::Some(mine) = own {
+            let insts: Vec<Inst> = [];
+            let to: Vec<int> = [];
+            for t in pad.types {
+                to.push(mine.value(t));
+            }
+            for i in pad.blocks[0].insts {
+                match i.op {
+                    Op::HomeLoad { home } => insts
+                        .push(new Inst(to[i.dest], Op::HomeLoad { home: home + homes })),
+                    Op::RcDec { src: _, guard: _ } => insts
+                        .push(new Inst(to[i.dest], renamed(i.op, to))),
+                    default => {},
+                }
+            }
+            for i in mine.blocks[mine.entry].insts {
+                insts.push(i);
+            }
+            mine.blocks[mine.entry].insts = insts;
+            mine.homes = f.homes;
+            f.cleanup = Option::Some(mine);
+        } else {
+            pad.name = f.name + "$pad";
+            let insts: Vec<Inst> = [];
+            for i in pad.blocks[0].insts {
+                if let Op::HomeLoad { home } = i.op {
+                    insts.push(new Inst(i.dest, Op::HomeLoad { home: home + homes }));
+                } else {
+                    insts.push(i);
+                }
+            }
+            pad.blocks[0].insts = insts;
+            pad.homes = f.homes;
+            f.cleanup = Option::Some(pad);
+        }
+    }
+}
+
+fn find(Vec<LocOf> locs, int key) -> Option<Loc> {
+    for l in locs {
+        if l.key == key {
+            return Option::Some(l.loc);
+        }
+    }
+    return Option::None;
+}
+
+/// Where the code of `g`, copied for the call that defined `call` in block
+/// `b`, comes from.
+fn locations(Func f, Func g, Section s, int call, Vec<int> to, int b, int first, int after) {
+    let at = match find(f.op_locs, call) {
+        Option::Some(l) => Option::Some(l),
+        Option::None => find(f.value_locs, call),
+    };
+    if let Option::Some(l) = find(f.term_locs, b) {
+        let kept: Vec<LocOf> = [];
+        for x in f.term_locs {
+            if x.key != b {
+                kept.push(x);
+            }
+        }
+        kept.push(new LocOf(after, l));
+        f.term_locs = kept;
+    }
+    if let Option::Some(l) = at {
+        // Code that says nothing of where it is has the place of the call.
+        let told = filled(g.types.len(), 0);
+        for x in g.value_locs {
+            told[x.key] = known(x.loc);
+        }
+        for x in g.op_locs {
+            told[x.key] = known(x.loc);
+        }
+        let scope = 0;
+        for x in g.blocks {
+            for i in x.insts {
+                if told[i.dest] != 0 || !stays(g, i) {
+                    continue;
+                }
+                if scope == 0 {
+                    s.scopes.push(new InlineScope(g.name, l, true));
+                    scope = s.scopes.len();
+                }
+                f.value_locs.push(new LocOf(to[i.dest], new Loc(l.file, l.start, l.end, scope)));
+            }
+        }
+    }
+    if g.value_locs.len() + g.op_locs.len() + g.term_locs.len() == 0 {
+        return;
+    }
+    s
+        .scopes
+        .push(
+            match at {
+                Option::Some(l) => new InlineScope(g.name, l, false),
+                Option::None => new InlineScope(g.name, new Loc(0, 0, 0, 0), true),
+            },
+        );
+    let scope = s.scopes.len();
+    let scopes: HashMap<int, int> = HashMap::new();
+    for l in g.value_locs {
+        if known(l.loc) == 0 {
+            continue;
+        }
+        f.value_locs.push(new LocOf(to[l.key], within(l.loc, scope, s, scopes)));
+    }
+    for l in g.op_locs {
+        if known(l.loc) == 0 {
+            continue;
+        }
+        f.op_locs.push(new LocOf(to[l.key], within(l.loc, scope, s, scopes)));
+    }
+    for l in g.term_locs {
+        f.term_locs.push(new LocOf(l.key + first, within(l.loc, scope, s, scopes)));
+    }
+}
+
+/// 1 for a location that names a place.
+fn known(Loc l) -> int {
+    return if l.file == 0xffffffff {
+        0
+    } else {
+        1
+    };
+}
+
+/// `l` of a copied body, whose call is scope `scope`. `scopes` has the copies
+/// of the scopes it names.
+fn within(Loc l, int scope, Section s, HashMap<int, int> scopes) -> Loc {
+    if l.scope == 0 {
+        return new Loc(l.file, l.start, l.end, scope);
+    }
+    if let Option::Some(x) = scopes.get(l.scope) {
+        return new Loc(l.file, l.start, l.end, x);
+    }
+    let old = s.scopes[l.scope - 1];
+    let call = within(old.call, scope, s, scopes);
+    s.scopes.push(new InlineScope(old.callee, call, old.at_call));
+    scopes.insert(l.scope, s.scopes.len());
+    return new Loc(l.file, l.start, l.end, s.scopes.len());
+}

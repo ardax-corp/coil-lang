@@ -6,6 +6,9 @@
 //!   body's text and what the verifier says of it, and to `OUT_DIR/<n>.strings`
 //!   the number of string literals and the highest number of a class.
 //! - `mir_section hosts`: the names of the runtime's functions, by number.
+//! - `mir_section effects`: what a call of each may do, as the bits of
+//!   `opt::host`: 1 it only computes, 2 it may also run where it did not, 4 it
+//!   is a leaf, 8 it only makes a new object.
 //! - `mir_section pack ARCHIVE SECTION OUT [STRINGS TYPES]`: `ARCHIVE` with its section
 //!   replaced and the literals of `STRINGS` after its own, each written as its
 //!   length in bytes, a new line and the bytes, and its classes with those of
@@ -56,6 +59,13 @@ fn main() {
                 println!("{}", n.name);
             }
         }
+        ["effects"] => {
+            for n in common::HOST_NATIVES {
+                let (e, text) = (n.effects, common::EffectFlags::from_bits(common::EffectFlags::ALLOC));
+                let bits = [e.is_pure(), e.is_pure() && !n.name.starts_with("packed_"), n.reach == common::HostReach::Leaf, e == text];
+                println!("{}", bits.iter().enumerate().map(|(i, &b)| u32::from(b) << i).sum::<u32>());
+            }
+        }
         ["pack", archive, section, out, ref more @ ..] if matches!(more.len(), 0 | 2) => {
             let mut program = load(archive);
             if let [strings, types] = more {
@@ -78,6 +88,6 @@ fn main() {
             let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&program).expect("encode the archive");
             std::fs::write(out, bytes).expect("write the archive");
         }
-        _ => panic!("usage: mir_section read OUT_DIR | hosts | pack ARCHIVE SECTION OUT [STRINGS TYPES]"),
+        _ => panic!("usage: mir_section read OUT_DIR | hosts | effects | pack ARCHIVE SECTION OUT [STRINGS TYPES]"),
     }
 }

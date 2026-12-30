@@ -1,0 +1,336 @@
+// What an instruction may do besides defining its value.
+use mir::func::Func;
+use mir::func::Section;
+use mir::host::host_id;
+use mir::inst::AllocKind;
+use mir::inst::BinOp;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::UnaryOp;
+use mir::inst::VecKind;
+use mir::inst::is_int;
+use collections::map::HashMap;
+use opt::host::{LEAF, MAKES, PURE, host_effects};
+use text::Searchable;
+
+/// Memory an instruction may change, as bits.
+const FIELDS: int = 1;
+
+const ELEMENTS: int = 2;
+
+/// The length of an array, also where it only grows.
+const LENGTHS: int = 4;
+
+/// The length of an array, to a smaller one.
+const SHRINKS: int = 8;
+
+const STATICS: int = 16;
+
+const EVERYTHING: int = 31;
+
+/// Functions of the runtime that read objects and change none.
+static let READERS: Vec<string> = [
+    "hash_string",
+    "key_index_find",
+    "map_find",
+    "map_probe",
+    "map_live",
+    "map_len",
+    "thread_buffer_get",
+    "thread_buffer_set",
+    "thread_buffer_fill",
+    "thread_atomic_load",
+    "string_byte_at",
+    "string_slice_bytes",
+    "string_find_from",
+    "string_rfind",
+    "string_match_at",
+    "string_compare",
+    "vec_capacity",
+];
+
+/// What is known of a program as a whole.
+class World {
+    /// Letting go of an object runs no code of the program: no class has a
+    /// `drop` and nothing yields.
+    pub quiet: bool,
+    /// What each function may change, by its label.
+    pub changes: HashMap<int, int>,
+    readers: HashMap<int, bool>,
+}
+
+impl World {
+    pub static fn of(Section s) -> World {
+        let w = new World(true, HashMap::new(), HashMap::new());
+        for name in READERS {
+            w.readers.insert(host_id(name), true);
+        }
+        for b in s.bodies {
+            if b.name.ends_with("drop") || yields(b.func) {
+                w.quiet = false;
+            }
+        }
+        let again = true;
+        while again {
+            again = false;
+            for b in s.bodies {
+                if let Option::Some(label) = b.entry {
+                    let old = w.changes.get(label).unwrap_or(0);
+                    let now = old;
+                    for block in b.func.blocks {
+                        for i in block.insts {
+                            now |= w.changed_by(i.op);
+                        }
+                    }
+                    if now != old {
+                        again = true;
+                    }
+                    w.changes.insert(label, now);
+                }
+            }
+        }
+        return w;
+    }
+
+    /// What letting go of an object may change.
+    fn released() -> int {
+        if self.quiet {
+            return 0;
+        }
+        return EVERYTHING;
+    }
+
+    /// The memory `op` may change. What a new object holds is not a change.
+    pub fn changed_by(Op op) -> int {
+        return match op {
+            Op::Call {
+                hi: _,
+                more: _,
+                target,
+                args: _,
+            } => self.changes.get(target).unwrap_or(EVERYTHING),
+            Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args: _,
+            } => {
+                let bits = host_effects(id);
+                if bits & (PURE | MAKES) != 0 || self.readers.contains(id) {
+                    0
+                } else if bits & LEAF != 0 {
+                    FIELDS | ELEMENTS | LENGTHS | SHRINKS
+                } else {
+                    EVERYTHING
+                }
+            },
+            Op::CallIndirect {
+                callee: _,
+                args: _,
+                dicts: _,
+                pair: _,
+            } => EVERYTHING,
+            Op::Ffi { op: _, operand: _, args: _ } => EVERYTHING,
+            Op::ExternCall { sig: _, args: _ } => EVERYTHING,
+            Op::ResumeCoro { handle: _, send: _ } => EVERYTHING,
+            Op::Yield {
+                value: _,
+                from: _,
+                receive: _,
+                missing: _,
+            } => EVERYTHING,
+            Op::Stringify { src: _, tag: _ } => EVERYTHING,
+            Op::Print { src: _ } => self.released(),
+            Op::StoreIndex {
+                array: _,
+                index: _,
+                value: _,
+                unchecked: _,
+                scalar,
+                owned: _,
+            } => if scalar {
+                ELEMENTS
+            } else {
+                ELEMENTS | self.released()
+            },
+            Op::LaneStore {
+                array: _,
+                index: _,
+                lo: _,
+                hi: _,
+                more: _,
+                shape: _,
+            } => ELEMENTS | self.released(),
+            Op::LanesToWords { array: _, shape: _ } => ELEMENTS | self.released(),
+            Op::ArrayPush { array: _, value: _, owned: _ } => ELEMENTS | LENGTHS | self.released(),
+            Op::LanePush {
+                array: _,
+                lo: _,
+                hi: _,
+                more: _,
+                shape: _,
+            } => ELEMENTS | LENGTHS | self.released(),
+            Op::HeapFieldStore {
+                object: _,
+                value: _,
+                index: _,
+                scalar,
+                owned: _,
+            } => if scalar {
+                FIELDS
+            } else {
+                FIELDS | self.released()
+            },
+            Op::Cow { src: _, unique: _, field } => if field.is_some() {
+                FIELDS | self.released()
+            } else {
+                self.released()
+            },
+            Op::CowIndex { array: _, index: _ } => ELEMENTS | self.released(),
+            Op::Alloc { kind: _, elems: _, kinds: _ } => self.released(),
+            // The old object of the slot is gone, and nothing names it.
+            Op::AllocAt {
+                slot: _,
+                owned: _,
+                kind: _,
+                elems: _,
+                kinds: _,
+            } => self.released(),
+            Op::GcBarrier { object: _ } => self.released(),
+            Op::RcDec { src: _, guard: _ } => self.released(),
+            Op::RcReuse { src: _, moved: _ } => self.released(),
+            Op::FreeEarly { value: _, deep: _ } => self.released(),
+            Op::StoreStatic { slot: _, value: _ } => STATICS | self.released(),
+            Op::VecLoop {
+                pos: _,
+                stop: _,
+                from: _,
+                to: _,
+                kind,
+            } => match kind {
+                VecKind::Push { out: _, ty: _, value: _ } => ELEMENTS | LENGTHS,
+                default => ELEMENTS,
+            },
+            default => 0,
+        };
+    }
+}
+
+fn yields(Func f) -> bool {
+    for b in f.blocks {
+        for i in b.insts {
+            let coroutine = match i.op {
+                Op::Yield {
+                    value: _,
+                    from: _,
+                    receive: _,
+                    missing: _,
+                } => true,
+                Op::Alloc { kind, elems: _, kinds: _ } => match kind {
+                    AllocKind::Coro(_) => true,
+                    AllocKind::DropEnum(_, _) => true,
+                    default => false,
+                },
+                default => false,
+            };
+            if coroutine {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Whether `op` may panic.
+fn traps(Func f, Op op) -> bool {
+    return match op {
+        Op::Bin {
+            op: o,
+            ty,
+            lhs: _,
+            rhs: _,
+        } => is_int(ty) && o != BinOp::BitAnd && o != BinOp::BitOr && o != BinOp::Xor,
+        Op::Unary { op: o, src } => o == UnaryOp::Neg && is_int(f.ty(src)),
+        Op::Index { array: _, index: _, unchecked } => !unchecked,
+        Op::LaneIndex {
+            hi: _,
+            more: _,
+            array: _,
+            index: _,
+            shape: _,
+        } => true,
+        default => false,
+    };
+}
+
+/// Whether `op` only computes its value from others, and from memory that
+/// nothing changed. It may trap.
+fn computes(Op op) -> bool {
+    return match op {
+        Op::Const { value: _ } => true,
+        Op::Bin {
+            op: _,
+            ty: _,
+            lhs: _,
+            rhs: _,
+        } => true,
+        Op::Cmp {
+            op: _,
+            ty: _,
+            lhs: _,
+            rhs: _,
+        } => true,
+        Op::Unary { op: _, src: _ } => true,
+        Op::Cast { kind: _, to: _, src: _ } => true,
+        Op::Phi { ty: _, args: _ } => true,
+        Op::Select {
+            ty: _,
+            cond: _,
+            yes: _,
+            no: _,
+        } => true,
+        Op::Index { array: _, index: _, unchecked: _ } => true,
+        Op::LaneIndex {
+            hi: _,
+            more: _,
+            array: _,
+            index: _,
+            shape: _,
+        } => true,
+        Op::ArrayLen { array: _ } => true,
+        Op::ProductLoad { object: _, slot: _ } => true,
+        Op::MatchPayload { scrutinee: _, index: _ } => true,
+        Op::String { index: _ } => true,
+        Op::StrEq {
+            lhs: _,
+            rhs: _,
+            ne: _,
+            strings: _,
+        } => true,
+        Op::LoadStatic { slot: _ } => true,
+        Op::HomeLoad { home: _ } => true,
+        Op::CodePtr { target: _ } => true,
+        Op::DoneCoro { handle: _ } => true,
+        Op::ByteScan {
+            from: _,
+            bound: _,
+            inclusive: _,
+            backward: _,
+            streams: _,
+            scalars: _,
+            expr: _,
+        } => true,
+        Op::HostInvoke {
+            hi: _,
+            id,
+            layout: _,
+            args: _,
+        } => host_effects(id) & PURE != 0,
+        default => false,
+    };
+}
+
+/// Whether `i` must run although nothing reads what it defines.
+fn stays(Func f, Inst i) -> bool {
+    return !computes(i.op) || traps(f, i.op);
+}

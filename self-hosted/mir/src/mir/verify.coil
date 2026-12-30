@@ -778,8 +778,7 @@ fn nests(LaneShape shape, int k) -> bool {
     }
     let depth = 0;
     let leaves = 0;
-    let i = 0;
-    while i < 64 {
+    for i in 0..64 {
         let half = if i < 32 {
             shape.payload_mask
         } else {
@@ -799,7 +798,6 @@ fn nests(LaneShape shape, int k) -> bool {
                 return false;
             }
         }
-        i += 1;
     }
     return depth == 0 && leaves == k;
 }

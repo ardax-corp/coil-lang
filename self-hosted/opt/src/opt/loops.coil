@@ -1,0 +1,321 @@
+// What a loop computes each time around alike is computed once before it.
+//
+// Such an instruction moves if computing it early changes nothing: it cannot
+// stop the program, or the head of the loop runs it before anything else that
+// can be seen. A read moves if nothing in the loop writes what it reads.
+use mir::func::Block;
+use mir::func::Func;
+use mir::inst::CastKind;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::defines;
+use mir::inst::reads;
+use mir::rename::renamed;
+use opt::effects::ELEMENTS;
+use opt::effects::FIELDS;
+use opt::effects::LENGTHS;
+use opt::effects::SHRINKS;
+use opt::effects::STATICS;
+use opt::effects::World;
+use opt::effects::computes;
+use opt::effects::traps;
+use opt::settle::is_phi;
+use opt::shape::Shape;
+use opt::shape::holds;
+use opt::shape::filled;
+use opt::shape::retargeted;
+
+/// Moves what it can out of the loops of `f`, which is as `opt::settle`
+/// leaves it. Whether anything moved; the blocks are then in no order.
+fn out_of_loops(Func f, World world) -> bool {
+    let shape = Shape::of(f);
+    if !shape.regular {
+        return false;
+    }
+    let made: Vec<Op> = [];
+    for _ in f.types {
+        made.push(Op::ResumeWord { index: 0 });
+    }
+    let place = filled(f.types.len(), 0);
+    for b in f.blocks {
+        for i in b.insts {
+            for d in defines(i) {
+                place[d] = b.id;
+                made[d] = i.op;
+            }
+        }
+    }
+    let around: Vec<int> = [];
+    for b in 0..f.blocks.len() {
+        around.push(shape.head[b]);
+    }
+    let m = new Mover(f, world, shape, made, place, around, 0);
+    let h = shape.head.len() - 1;
+    while h > 0 {
+        if shape.head[h] == h {
+            m.empty(h);
+        }
+        h -= 1;
+    }
+    if m.moves == 0 {
+        return false;
+    }
+    f.blocks = m.f.blocks;
+    f.types = m.f.types;
+    return true;
+}
+
+class Mover {
+    pub f: Func,
+    world: World,
+    shape: Shape,
+    made: Vec<Op>,
+    /// The block that defines a value; the entry for a parameter.
+    place: Vec<int>,
+    /// The head of the innermost loop around each block, also a new one.
+    around: Vec<int>,
+    pub moves: int,
+}
+
+impl Mover {
+    fn inside(int b, int h) -> bool {
+        let at = self.around[b];
+        while at > h {
+            at = self.shape.outer[at];
+        }
+        return at == h;
+    }
+
+    /// Moves what stays the same out of the loop with the head `h`.
+    pub fn empty(int h) {
+        let blocks: Vec<int> = [];
+        let changes = 0;
+        for b in 0..self.f.blocks.len() {
+            if self.inside(b, h) {
+                blocks.push(b);
+                for i in self.f.blocks[b].insts {
+                    changes |= self.world.changed_by(i.op);
+                }
+            }
+        }
+        let out: Vec<Inst> = [];
+        let again = true;
+        while again {
+            again = false;
+            for b in blocks {
+                let early = b == h;
+                let kept: Vec<Inst> = [];
+                for i in self.f.blocks[b].insts {
+                    if self.same_each_time(i, h, changes, early) {
+                        for v in reads(i.op) {
+                            if self.inside(self.place[v], h) {
+                                // A constant goes along as a new one.
+                                let c = self.f.value(self.f.ty(v));
+                                out.push(new Inst(c, self.made[v]));
+                                self.made.push(self.made[v]);
+                                self.place.push(self.shape.parent[h]);
+                                i = new Inst(i.dest, with(i.op, v, c, self.f));
+                            }
+                        }
+                        out.push(i);
+                        self.made[i.dest] = i.op;
+                        self.place[i.dest] = self.shape.parent[h];
+                        again = true;
+                        continue;
+                    }
+                    if !computes(i.op) || traps(self.f, i.op) {
+                        early = early && quiet(i.op);
+                    }
+                    kept.push(i);
+                }
+                if kept.len() < self.f.blocks[b].insts.len() {
+                    self.f.blocks[b].insts = kept;
+                }
+            }
+        }
+        if out.len() == 0 {
+            return;
+        }
+        self.moves += out.len();
+        let before = self.entry(h);
+        for i in out {
+            self.f.blocks[before].insts.push(i);
+            self.place[i.dest] = before;
+        }
+    }
+
+    fn same_each_time(Inst i, int h, int changes, bool early) -> bool {
+        if is_phi(i) {
+            return false;
+        }
+        if let Op::Const { value: _ } = i.op {
+            return false;
+        }
+        let may = match i.op {
+            Op::Bin {
+                op: _,
+                ty: _,
+                lhs: _,
+                rhs: _,
+            } => early || !traps(self.f, i.op),
+            Op::Unary { op: _, src: _ } => early || !traps(self.f, i.op),
+            Op::Cmp {
+                op: _,
+                ty: _,
+                lhs: _,
+                rhs: _,
+            } => true,
+            Op::Select {
+                ty: _,
+                cond: _,
+                yes: _,
+                no: _,
+            } => true,
+            Op::Cast { kind: _, to: _, src: _ } => true,
+            Op::CodePtr { target: _ } => true,
+            Op::String { index: _ } => true,
+            Op::LoadStatic { slot: _ } => changes & STATICS == 0,
+            Op::ArrayLen { array } => changes & (LENGTHS | SHRINKS) == 0 &&
+                                      (early || self.solid(array, 0)),
+            Op::ProductLoad { object, slot: _ } => (changes & FIELDS == 0 ||
+                                                    holds(self.f.sets.invariant_loads, i.dest)) &&
+                                                   (early || self.solid(object, 0)),
+            Op::Index { array: _, index: _, unchecked: _ } => early &&
+                                                              changes & (ELEMENTS | SHRINKS) == 0,
+            default => false,
+        };
+        if !may {
+            return false;
+        }
+        for v in reads(i.op) {
+            if self.inside(self.place[v], h) {
+                if let Op::Const { value: _ } = self.made[v] {
+                    continue;
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Whether `v` is an object wherever it is defined, not a word that is
+    /// one only in some cases.
+    fn solid(int v, int deep) -> bool {
+        if self.f.ty(v) != Ty::HeapRef || deep > 4 {
+            return false;
+        }
+        if holds(self.f.params, v) {
+            return true;
+        }
+        return match self.made[v] {
+            Op::Alloc { kind: _, elems: _, kinds: _ } => true,
+            Op::AllocAt {
+                slot: _,
+                owned: _,
+                kind: _,
+                elems: _,
+                kinds: _,
+            } => true,
+            Op::String { index: _ } => true,
+            Op::Call {
+                hi: _,
+                more: _,
+                target: _,
+                args: _,
+            } => true,
+            Op::ArrayPush { array: _, value: _, owned: _ } => true,
+            Op::GcBarrier { object } => self.solid(object, deep + 1),
+            Op::Cow { src, unique: _, field } => field.is_none() && self.solid(src, deep + 1),
+            Op::ProductLoad { object, slot: _ } => self.solid(object, deep + 1),
+            Op::Phi { ty: _, args } => {
+                let yes = true;
+                for a in args {
+                    if a.value != v && !self.solid(a.value, deep + 2) {
+                        yes = false;
+                    }
+                }
+                yes
+            },
+            default => false,
+        };
+    }
+
+    /// The block that alone goes to the head `h` from outside its loop, a
+    /// new one if there is none.
+    fn entry(int h) -> int {
+        let f = self.f;
+        let ways: Vec<int> = [];
+        for b in 0..f.blocks.len() {
+            if self.inside(b, h) {
+                continue;
+            }
+            for t in f.blocks[b].targets() {
+                if t == h && !holds(ways, b) {
+                    ways.push(b);
+                }
+            }
+        }
+        if ways.len() == 1 && f.blocks[ways[0]].targets().len() == 1 {
+            return ways[0];
+        }
+        let at = f.blocks.len();
+        let insts: Vec<Inst> = [];
+        for p in ways {
+            f.blocks[p].term = Option::Some(retargeted(f.blocks[p].end(), h, at));
+        }
+        for k in 0..f.blocks[h].insts.len() {
+            let i = f.blocks[h].insts[k];
+            match i.op {
+                Op::Phi { ty, args } => {
+                    let mine: Vec<PhiArg> = [];
+                    let kept: Vec<PhiArg> = [];
+                    for a in args {
+                        if holds(ways, a.block) {
+                            mine.push(a);
+                        } else {
+                            kept.push(a);
+                        }
+                    }
+                    let v = mine[0].value;
+                    if mine.len() > 1 {
+                        v = f.value(ty);
+                        let op = Op::Phi { ty: ty, args: mine };
+                        insts.push(new Inst(v, op));
+                        self.made.push(op);
+                        self.place.push(at);
+                    }
+                    kept.push(new PhiArg(at, v));
+                    f.blocks[h].insts[k] = new Inst(i.dest, Op::Phi { ty: ty, args: kept });
+                },
+                default => {
+                    break;
+                },
+            }
+        }
+        f.blocks.push(new Block(at, insts, Option::Some(Term::Jump(h))));
+        self.around.push(self.shape.outer[h]);
+        self.f = f;
+        return at;
+    }
+}
+
+/// Whether something that stops the program can as well come before `op`.
+fn quiet(Op op) -> bool {
+    return match op {
+        Op::HomeStore { home: _, value: _ } => true,
+        default => false,
+    };
+}
+
+/// `op` with the value `to` in place of `from`.
+fn with(Op op, int from, int to, Func f) -> Op {
+    let map: Vec<int> = [];
+    for v in 0..f.types.len() {
+        map.push(v);
+    }
+    map[from] = to;
+    return renamed(op, map);
+}

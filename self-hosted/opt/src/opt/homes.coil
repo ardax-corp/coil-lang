@@ -1,0 +1,543 @@
+// The words a panic must release, kept where they cost least.
+//
+// A home holds an object that the function owns, for the cleanup pad to
+// release when something below unwinds. So a home has to be right wherever
+// that may happen, and nowhere else: a store another store follows first is
+// not needed, one of what the home holds already neither, and one at the head
+// of a loop is as good on the ways into it.
+use collections::map::HashMap;
+use mir::func::Block;
+use mir::func::Func;
+use mir::host::host_id;
+use mir::inst::BinOp;
+use mir::inst::CastKind;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::defines;
+use mir::inst::is_int;
+use opt::effects::World;
+use opt::host::LEAF;
+use opt::host::PURE;
+use opt::host::host_effects;
+use opt::settle::is_phi;
+use opt::settle::themselves;
+use opt::shape::Shape;
+use opt::shape::holds;
+use opt::shape::filled;
+
+/// A home holds nothing.
+const EMPTY: int = -2;
+
+/// What a home holds is not known.
+const UNKNOWN: int = -1;
+
+/// Drops stores to homes nobody can tell from their absence. Whether there
+/// was one. `f` is as `opt::settle` leaves it.
+fn quiet_homes(Func f, World world) -> bool {
+    if f.homes.len() == 0 || f.homes.len() > 60 || f.home_base.is_some() {
+        return false;
+    }
+    let found = to_edges(f, world);
+    if unread(f, world) {
+        found = true;
+    }
+    if held_already(f) {
+        found = true;
+    }
+    return found;
+}
+
+/// Whether a panic, a collection or a `drop` may run at `op`.
+fn unwinds(Op op, World world) -> bool {
+    return match op {
+        Op::Const { value: _ } => false,
+        Op::Bin {
+            op: o,
+            ty,
+            lhs: _,
+            rhs: _,
+        } => is_int(ty) && o != BinOp::BitAnd && o != BinOp::BitOr && o != BinOp::Xor,
+        Op::Cmp {
+            op: _,
+            ty: _,
+            lhs: _,
+            rhs: _,
+        } => false,
+        Op::Cast { kind: _, to: _, src: _ } => false,
+        Op::Phi { ty: _, args: _ } => false,
+        Op::Select {
+            ty: _,
+            cond: _,
+            yes: _,
+            no: _,
+        } => false,
+        Op::ArrayLen { array: _ } => false,
+        Op::ProductLoad { object: _, slot: _ } => false,
+        Op::MatchPayload { scrutinee: _, index: _ } => false,
+        Op::Index { array: _, index: _, unchecked } => !unchecked,
+        Op::HomeStore { home: _, value: _ } => false,
+        Op::RcInc { src: _, guard: _ } => false,
+        Op::ClearWord { value: _ } => false,
+        Op::KeepAlive { value: _ } => false,
+        // These let go of an object, which runs a `drop` if there is one.
+        Op::RcDec { src: _, guard: _ } => !world.quiet,
+        Op::HeapFieldStore {
+            object: _,
+            value: _,
+            index: _,
+            scalar: _,
+            owned: _,
+        } => !world.quiet,
+        Op::ArrayPush { array: _, value: _, owned: _ } => !world.quiet,
+        Op::HostInvoke {
+            hi: _,
+            id,
+            layout: _,
+            args: _,
+        } => host_effects(id) & LEAF == 0 || !world.quiet,
+        default => true,
+    };
+}
+
+/// The sums `x + 1` made where `x` is known to be less than something: they
+/// always fit.
+fn small_steps(Func f, Shape shape) -> Vec<int> {
+    let compares: HashMap<int, int> = HashMap::new();
+    let ones: HashMap<int, bool> = HashMap::new();
+    for b in f.blocks {
+        for i in b.insts {
+            match i.op {
+                Op::Cmp { op, ty, lhs, rhs } => {
+                    if ty == Ty::I64 && op == CmpOp::Lt {
+                        compares.insert(i.dest, lhs);
+                    }
+                    if ty == Ty::I64 && op == CmpOp::Gt {
+                        compares.insert(i.dest, rhs);
+                    }
+                },
+                Op::Const { value } => {
+                    if let Const::I64(k) = value {
+                        if k == 1 {
+                            ones.insert(i.dest, true);
+                        }
+                    }
+                },
+                default => {},
+            }
+        }
+    }
+    // Where each value is known to be less.
+    let from: HashMap<int, Vec<int>> = HashMap::new();
+    for b in f.blocks {
+        if let Term::Br { cond, taken, not_taken } = b.end() {
+            if let Option::Some(x) = compares.get(cond) {
+                if taken != not_taken && shape.preds[taken].len() == 1 {
+                    let list: Vec<int> = [];
+                    list = from.get(x).unwrap_or(list);
+                    list.push(taken);
+                    from.insert(x, list);
+                }
+            }
+        }
+    }
+    let out: Vec<int> = [];
+    for b in f.blocks {
+        for i in b.insts {
+            if let Op::Bin {
+                op,
+                ty: _,
+                lhs,
+                rhs,
+            } = i.op {
+                if op != BinOp::Add {
+                    continue;
+                }
+                let x = if ones.contains(rhs) {
+                    lhs
+                } else if ones.contains(lhs) {
+                    rhs
+                } else {
+                    -1
+                };
+                if let Option::Some(blocks) = from.get(x) {
+                    for d in blocks {
+                        if shape.dominates(d, b.id) {
+                            out.push(i.dest);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// Moves the stores at the head of a loop to the ways into it.
+fn to_edges(Func f, World world) -> bool {
+    let shape = Shape::of(f);
+    if !shape.regular {
+        return false;
+    }
+    let found = false;
+    let h = f.blocks.len() - 1;
+    while h >= 0 {
+        if shape.head[h] == h && only_goes_there(f, shape.preds[h], h) {
+            let kept: Vec<Inst> = [];
+            let seen: Vec<int> = [];
+            let first = true;
+            for i in f.blocks[h].insts {
+                if first {
+                    match i.op {
+                        Op::HomeStore { home, value } => {
+                            if !holds(seen, home) && at_edges(f, shape, h, home, value) {
+                                found = true;
+                                continue;
+                            }
+                            seen.push(home);
+                        },
+                        Op::HomeLoad { home: _ } => {
+                            first = false;
+                        },
+                        default => {
+                            first = !unwinds(i.op, world);
+                        },
+                    }
+                }
+                kept.push(i);
+            }
+            f.blocks[h].insts = kept;
+        }
+        h -= 1;
+    }
+    return found;
+}
+
+fn only_goes_there(Func f, Vec<int> preds, int h) -> bool {
+    for p in preds {
+        if f.blocks[p].targets().len() != 1 {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Stores what `value` is on each way into the head `h` there. Whether that
+/// can be said.
+fn at_edges(Func f, Shape shape, int h, int home, int value) -> bool {
+    let from = value;
+    let cast = Option::None;
+    for i in f.blocks[h].insts {
+        if i.dest == value {
+            if let Op::Cast { kind, to, src } = i.op {
+                if kind != CastKind::Word {
+                    return false;
+                }
+                from = src;
+                cast = Option::Some(to);
+            }
+        }
+    }
+    let args: Vec<int> = [];
+    let own = false;
+    for i in f.blocks[h].insts {
+        if holds(defines(i), from) {
+            own = true;
+            if let Op::Phi { ty: _, args: a } = i.op {
+                for p in shape.preds[h] {
+                    for x in a {
+                        if x.block == p {
+                            args.push(x.value);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !own {
+        for _ in shape.preds[h] {
+            args.push(from);
+        }
+    }
+    if args.len() != shape.preds[h].len() {
+        return false;
+    }
+    let k = 0;
+    for p in shape.preds[h] {
+        let v = args[k];
+        k += 1;
+        if let Option::Some(to) = cast {
+            if f.ty(v) != to {
+                let w = f.value(to);
+                f.blocks[p]
+                    .insts
+                    .push(new Inst(w, Op::Cast { kind: CastKind::Word, to: to, src: v }));
+                v = w;
+            }
+        }
+        f.blocks[p].insts.push(new Inst(f.value(Ty::Bool), Op::HomeStore { home: home, value: v }));
+    }
+    return true;
+}
+
+/// Drops the stores another store follows before anything may unwind.
+fn unread(Func f, World world) -> bool {
+    let all = (1 << f.homes.len()) - 1;
+    let shape = Shape::of(f);
+    let steps = small_steps(f, shape);
+    let n = f.blocks.len();
+    // The homes something may read from the start of a block on.
+    let live = filled(n, 0);
+    let again = true;
+    while again {
+        again = false;
+        let b = n - 1;
+        while b >= 0 {
+            let bits = after(f, b, live, all, world);
+            let k = f.blocks[b].insts.len() - 1;
+            while k >= 0 {
+                bits = before(f.blocks[b].insts[k], steps, bits, all, world);
+                k -= 1;
+            }
+            if shape.head[b] == b || !shape.regular {
+                bits = all;
+            }
+            if bits != live[b] {
+                live[b] = bits;
+                again = true;
+            }
+            b -= 1;
+        }
+    }
+    let found = false;
+    for b in 0..n {
+        let bits = after(f, b, live, all, world);
+        let kept: Vec<Inst> = [];
+        let k = f.blocks[b].insts.len() - 1;
+        while k >= 0 {
+            let i = f.blocks[b].insts[k];
+            let idle = match i.op {
+                Op::HomeStore { home, value: _ } => bits & (1 << home) == 0,
+                default => false,
+            };
+            if idle {
+                found = true;
+            } else {
+                kept.push(i);
+                bits = before(i, steps, bits, all, world);
+            }
+            k -= 1;
+        }
+        if kept.len() < f.blocks[b].insts.len() {
+            let forward: Vec<Inst> = [];
+            k = kept.len() - 1;
+            while k >= 0 {
+                forward.push(kept[k]);
+                k -= 1;
+            }
+            f.blocks[b].insts = forward;
+        }
+    }
+    return found;
+}
+
+fn after(Func f, int b, Vec<int> live, int all, World world) -> int {
+    return match f.blocks[b].end() {
+        Term::Unreachable => 0,
+        Term::Return { lo: _, hi: _, more: _ } => if world.quiet {
+            0
+        } else {
+            all
+        },
+        default => {
+            let bits = 0;
+            for t in f.blocks[b].targets() {
+                bits |= live[t];
+            }
+            bits
+        },
+    };
+}
+
+fn before(Inst i, Vec<int> steps, int bits, int all, World world) -> int {
+    return match i.op {
+        Op::HomeStore { home, value: _ } => bits & ~(1 << home),
+        Op::HomeLoad { home } => bits | (1 << home),
+        default => if unwinds(i.op, world) && !holds(steps, i.dest) {
+            all
+        } else {
+            bits
+        },
+    };
+}
+
+/// Drops the stores of what the home holds already.
+fn held_already(Func f) -> bool {
+    let n = f.blocks.len();
+    let object = objects(f);
+    let count = f.homes.len();
+    let zero: Vec<bool> = [];
+    for _ in f.types {
+        zero.push(false);
+    }
+    for b in f.blocks {
+        for i in b.insts {
+            if let Op::Const { value } = i.op {
+                if let Const::I64(x) = value {
+                    zero[i.dest] = x == 0;
+                }
+            }
+        }
+    }
+    let shape = Shape::of(f);
+    // What each home holds at the end of a block.
+    let ends: Vec<Vec<int>> = [];
+    let ready: Vec<bool> = [];
+    for _ in 0..n {
+        ends.push(filled(count, UNKNOWN));
+        ready.push(false);
+    }
+    let again = true;
+    while again {
+        again = false;
+        for b in 0..n {
+            let now = at_start(shape, b, ends, ready, count);
+            for i in f.blocks[b].insts {
+                now = then(i, now, zero, object);
+            }
+            if !ready[b] || !same(now, ends[b]) {
+                ready[b] = true;
+                ends[b] = now;
+                again = true;
+            }
+        }
+    }
+    let found = false;
+    for b in 0..n {
+        let now = at_start(shape, b, ends, ready, count);
+        let kept: Vec<Inst> = [];
+        for i in f.blocks[b].insts {
+            let idle = match i.op {
+                Op::HomeStore { home, value } => now[home] == word(object[value], zero),
+                default => false,
+            };
+            if idle {
+                found = true;
+                continue;
+            }
+            now = then(i, now, zero, object);
+            kept.push(i);
+        }
+        if kept.len() < f.blocks[b].insts.len() {
+            f.blocks[b].insts = kept;
+        }
+    }
+    return found;
+}
+
+/// For each value one that is the same object: a push gives its array back.
+fn objects(Func f) -> Vec<int> {
+    let out = themselves(f);
+    let again = true;
+    let rounds = 0;
+    while again && rounds < 20 {
+        rounds += 1;
+        again = false;
+        for b in f.blocks {
+            for i in b.insts {
+                let from = match i.op {
+                    Op::Cast { kind, to: _, src } => if kind == CastKind::Word &&
+                                                        f.ty(src) == Ty::HeapRef {
+                        out[src]
+                    } else {
+                        i.dest
+                    },
+                    Op::ArrayPush { array, value: _, owned: _ } => out[array],
+                    Op::GcBarrier { object } => out[object],
+                    Op::Phi { ty: _, args } => {
+                        // All that is not the phi again.
+                        let one = -1;
+                        for a in args {
+                            let x = out[a.value];
+                            if x != i.dest && x != one {
+                                one = if one == -1 {
+                                    x
+                                } else {
+                                    i.dest
+                                };
+                            }
+                        }
+                        one
+                    },
+                    default => i.dest,
+                };
+                if from >= 0 && out[i.dest] != from {
+                    out[i.dest] = from;
+                    again = true;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn at_start(Shape shape, int b, Vec<Vec<int>> ends, Vec<bool> ready, int count) -> Vec<int> {
+    let out: Vec<int> = [];
+    let first = true;
+    if b == 0 {
+        out = filled(count, EMPTY);
+        first = false;
+    }
+    for p in shape.preds[b] {
+        if !ready[p] {
+            continue;
+        }
+        if first {
+            out = ends[p];
+            first = false;
+            continue;
+        }
+        for h in 0..count {
+            if out[h] != ends[p][h] {
+                out[h] = UNKNOWN;
+            }
+        }
+    }
+    if first {
+        return filled(count, UNKNOWN);
+    }
+    return out;
+}
+
+fn then(Inst i, Vec<int> now, Vec<bool> zero, Vec<int> object) -> Vec<int> {
+    // A value of a loop is another one the next time around.
+    for h in 0..now.len() {
+        if now[h] >= 0 && holds(defines(i), now[h]) {
+            now[h] = UNKNOWN;
+        }
+    }
+    if let Op::HomeStore { home, value } = i.op {
+        now[home] = word(object[value], zero);
+    }
+    return now;
+}
+
+fn word(int v, Vec<bool> zero) -> int {
+    if zero[v] {
+        return EMPTY;
+    }
+    return v;
+}
+
+fn same(Vec<int> a, Vec<int> b) -> bool {
+    for k in 0..a.len() {
+        if a[k] != b[k] {
+            return false;
+        }
+    }
+    return true;
+}

@@ -1,0 +1,346 @@
+// Copies of instructions with other values in place of the ones they name.
+use mir::inst::{IndirectPair, Op, PhiArg, ScanStream, Term, VecExpr, VecKind, VecStore};
+
+/// `op` with `to[v]` in place of each value `v` it reads or, past its `dest`,
+/// defines.
+fn renamed(Op op, Vec<int> to) -> Op {
+    return match op {
+        Op::Const { value: _ } => op,
+        Op::Bin {
+            op: o,
+            ty,
+            lhs,
+            rhs,
+        } => Op::Bin { op: o, ty: ty, lhs: to[lhs], rhs: to[rhs] },
+        Op::Cmp {
+            op: o,
+            ty,
+            lhs,
+            rhs,
+        } => Op::Cmp { op: o, ty: ty, lhs: to[lhs], rhs: to[rhs] },
+        Op::Unary { op: o, src } => Op::Unary { op: o, src: to[src] },
+        Op::Cast { kind, to: ty, src } => Op::Cast { kind: kind, to: ty, src: to[src] },
+        Op::Phi { ty, args } => {
+            let out: Vec<PhiArg> = [];
+            for a in args {
+                out.push(new PhiArg(a.block, to[a.value]));
+            }
+            Op::Phi { ty: ty, args: out }
+        },
+        Op::Select { ty, cond, yes, no } => Op::Select {
+            ty: ty,
+            cond: to[cond],
+            yes: to[yes],
+            no: to[no],
+        },
+        Op::Call { hi, more, target, args } => Op::Call {
+            hi: other(hi, to),
+            more: each(more, to),
+            target: target,
+            args: each(args, to),
+        },
+        Op::CallIndirect { callee, args, dicts, pair } => Op::CallIndirect {
+            callee: to[callee],
+            args: each(args, to),
+            dicts: dicts,
+            pair: match pair {
+                Option::Some(p) => Option::Some(new IndirectPair(to[p.hi], p.unpair)),
+                Option::None => pair,
+            },
+        },
+        Op::HostInvoke { hi, id, layout, args } => Op::HostInvoke {
+            hi: other(hi, to),
+            id: id,
+            layout: layout,
+            args: each(args, to),
+        },
+        Op::Ffi { op: o, operand, args } => Op::Ffi {
+            op: o,
+            operand: operand,
+            args: each(args, to),
+        },
+        Op::ExternCall { sig, args } => Op::ExternCall { sig: sig, args: each(args, to) },
+        Op::Index { array, index, unchecked } => Op::Index {
+            array: to[array],
+            index: to[index],
+            unchecked: unchecked,
+        },
+        Op::StoreIndex {
+            array,
+            index,
+            value,
+            unchecked,
+            scalar,
+            owned,
+        } => Op::StoreIndex {
+            array: to[array],
+            index: to[index],
+            value: to[value],
+            unchecked: unchecked,
+            scalar: scalar,
+            owned: other(owned, to),
+        },
+        Op::ArrayLen { array } => Op::ArrayLen { array: to[array] },
+        Op::ArrayPush { array, value, owned } => Op::ArrayPush {
+            array: to[array],
+            value: to[value],
+            owned: other(owned, to),
+        },
+        Op::LaneIndex {
+            hi,
+            more,
+            array,
+            index,
+            shape,
+        } => Op::LaneIndex {
+            hi: to[hi],
+            more: each(more, to),
+            array: to[array],
+            index: to[index],
+            shape: shape,
+        },
+        Op::LaneStore {
+            array,
+            index,
+            lo,
+            hi,
+            more,
+            shape,
+        } => Op::LaneStore {
+            array: to[array],
+            index: to[index],
+            lo: to[lo],
+            hi: to[hi],
+            more: each(more, to),
+            shape: shape,
+        },
+        Op::LanePush {
+            array,
+            lo,
+            hi,
+            more,
+            shape,
+        } => Op::LanePush {
+            array: to[array],
+            lo: to[lo],
+            hi: to[hi],
+            more: each(more, to),
+            shape: shape,
+        },
+        Op::LanesToWords { array, shape } => Op::LanesToWords { array: to[array], shape: shape },
+        Op::ProductLoad { object, slot } => Op::ProductLoad { object: to[object], slot: slot },
+        Op::HeapFieldStore {
+            object,
+            value,
+            index,
+            scalar,
+            owned,
+        } => Op::HeapFieldStore {
+            object: to[object],
+            value: to[value],
+            index: index,
+            scalar: scalar,
+            owned: other(owned, to),
+        },
+        Op::MatchPayload { scrutinee, index } => Op::MatchPayload {
+            scrutinee: to[scrutinee],
+            index: index,
+        },
+        Op::Alloc { kind, elems, kinds } => Op::Alloc {
+            kind: kind,
+            elems: each(elems, to),
+            kinds: kinds,
+        },
+        Op::AllocAt {
+            slot,
+            owned,
+            kind,
+            elems,
+            kinds,
+        } => Op::AllocAt {
+            slot: other(slot, to),
+            owned: owned,
+            kind: kind,
+            elems: each(elems, to),
+            kinds: kinds,
+        },
+        Op::String { index: _ } => op,
+        Op::Stringify { src, tag } => Op::Stringify { src: to[src], tag: tag },
+        Op::StrEq { lhs, rhs, ne, strings } => Op::StrEq {
+            lhs: to[lhs],
+            rhs: to[rhs],
+            ne: ne,
+            strings: strings,
+        },
+        Op::Cow { src, unique, field } => Op::Cow { src: to[src], unique: unique, field: field },
+        Op::CowIndex { array, index } => Op::CowIndex { array: to[array], index: to[index] },
+        Op::CowPin { src } => Op::CowPin { src: to[src] },
+        Op::CowUnpin { src, saved } => Op::CowUnpin { src: to[src], saved: to[saved] },
+        Op::RcInc { src, guard } => Op::RcInc { src: to[src], guard: other(guard, to) },
+        Op::RcDec { src, guard } => Op::RcDec { src: to[src], guard: other(guard, to) },
+        Op::RcReuse { src, moved } => Op::RcReuse { src: to[src], moved: moved },
+        Op::GcBarrier { object } => Op::GcBarrier { object: to[object] },
+        Op::FreeEarly { value, deep } => Op::FreeEarly { value: to[value], deep: deep },
+        Op::ClearWord { value } => Op::ClearWord { value: to[value] },
+        Op::KeepAlive { value } => Op::KeepAlive { value: to[value] },
+        Op::LoadStatic { slot: _ } => op,
+        Op::StoreStatic { slot, value } => Op::StoreStatic { slot: slot, value: to[value] },
+        Op::HomeLoad { home: _ } => op,
+        Op::HomeStore { home, value } => Op::HomeStore { home: home, value: to[value] },
+        Op::CodePtr { target: _ } => op,
+        Op::Panic { msg, explicit } => Op::Panic { msg: to[msg], explicit: explicit },
+        Op::Print { src } => Op::Print { src: to[src] },
+        Op::Probe { id: _ } => op,
+        Op::ResumeCoro { handle, send } => Op::ResumeCoro {
+            handle: to[handle],
+            send: other(send, to),
+        },
+        Op::DoneCoro { handle } => Op::DoneCoro { handle: to[handle] },
+        Op::Yield { value, from, receive, missing } => Op::Yield {
+            value: to[value],
+            from: from,
+            receive: receive,
+            missing: other(missing, to),
+        },
+        Op::YieldWord { index, value } => Op::YieldWord { index: index, value: to[value] },
+        Op::ResumeWord { index: _ } => op,
+        Op::ByteScan {
+            from,
+            bound,
+            inclusive,
+            backward,
+            streams,
+            scalars,
+            expr,
+        } => {
+            let out: Vec<ScanStream> = [];
+            for s in streams {
+                out.push(new ScanStream(to[s.array], to[s.index]));
+            }
+            Op::ByteScan {
+                from: to[from],
+                bound: to[bound],
+                inclusive: inclusive,
+                backward: backward,
+                streams: out,
+                scalars: each(scalars, to),
+                expr: expr,
+            }
+        },
+        Op::VecLoop {
+            pos,
+            stop,
+            from,
+            to: end,
+            kind,
+        } => Op::VecLoop {
+            pos: other(pos, to),
+            stop: other(stop, to),
+            from: to[from],
+            to: to[end],
+            kind: renamed_kind(kind, to),
+        },
+    };
+}
+
+/// `t` with `to[v]` in place of each value `v`.
+fn renamed_term(Term t, Vec<int> to) -> Term {
+    return match t {
+        Term::Br { cond, taken, not_taken } => Term::Br {
+            cond: to[cond],
+            taken: taken,
+            not_taken: not_taken,
+        },
+        Term::JumpIfMatch {
+            scrutinee,
+            tag,
+            payloads,
+            taken,
+            not_taken,
+        } => Term::JumpIfMatch {
+            scrutinee: to[scrutinee],
+            tag: tag,
+            payloads: each(payloads, to),
+            taken: taken,
+            not_taken: not_taken,
+        },
+        Term::Return { lo, hi, more } => Term::Return {
+            lo: other(lo, to),
+            hi: other(hi, to),
+            more: each(more, to),
+        },
+        default => t,
+    };
+}
+
+fn each(Vec<int> list, Vec<int> to) -> Vec<int> {
+    let out: Vec<int> = [];
+    for v in list {
+        out.push(to[v]);
+    }
+    return out;
+}
+
+fn other(Option<int> v, Vec<int> to) -> Option<int> {
+    return match v {
+        Option::Some(x) => Option::Some(to[x]),
+        Option::None => Option::None,
+    };
+}
+
+fn renamed_kind(VecKind kind, Vec<int> to) -> VecKind {
+    return match kind {
+        VecKind::Reduce {
+            init,
+            ty,
+            fold,
+            term,
+            stores,
+        } => VecKind::Reduce {
+            init: to[init],
+            ty: ty,
+            fold: fold,
+            term: renamed_vec(term, to),
+            stores: renamed_stores(stores, to),
+        },
+        VecKind::Store(stores) => VecKind::Store(renamed_stores(stores, to)),
+        VecKind::Push { out, ty, value } => VecKind::Push {
+            out: to[out],
+            ty: ty,
+            value: renamed_vec(value, to),
+        },
+    };
+}
+
+fn renamed_stores(Vec<VecStore> stores, Vec<int> to) -> Vec<VecStore> {
+    let out: Vec<VecStore> = [];
+    for s in stores {
+        out.push(new VecStore(to[s.array], to[s.off], s.ty, renamed_vec(s.value, to)));
+    }
+    return out;
+}
+
+fn renamed_vec(VecExpr e, Vec<int> to) -> VecExpr {
+    return match e {
+        VecExpr::Splat { v, ty } => VecExpr::Splat { v: to[v], ty: ty },
+        VecExpr::Index => e,
+        VecExpr::Load { array, off, ty } => VecExpr::Load { array: to[array], off: to[off], ty: ty },
+        VecExpr::Bin { kind, lhs, rhs } => VecExpr::Bin {
+            kind: kind,
+            lhs: renamed_vec(lhs, to),
+            rhs: renamed_vec(rhs, to),
+        },
+        VecExpr::Unary { kind, src } => VecExpr::Unary { kind: kind, src: renamed_vec(src, to) },
+        VecExpr::Select { mask, yes, no } => VecExpr::Select {
+            mask: renamed_vec(mask, to),
+            yes: renamed_vec(yes, to),
+            no: renamed_vec(no, to),
+        },
+        VecExpr::Fma { ty, a, b, c } => VecExpr::Fma {
+            ty: ty,
+            a: renamed_vec(a, to),
+            b: renamed_vec(b, to),
+            c: renamed_vec(c, to),
+        },
+    };
+}

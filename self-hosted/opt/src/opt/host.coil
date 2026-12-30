@@ -1,0 +1,36 @@
+// What a call of each of the runtime's functions may do, by number. Written by
+// `target/release/examples/mir_section effects`; `tools/compare.py` tells when
+// it is out of date.
+
+/// It only computes its result.
+const PURE: int = 1;
+
+/// It may also run where the program does not call it.
+const MOVES: int = 2;
+
+/// It cannot panic, collect, run code of the program or release an object.
+const LEAF: int = 4;
+
+/// It only makes a new object.
+const MAKES: int = 8;
+
+static let EFFECTS: Vec<int> = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 7, 7, 7, 7, 7, 7, 7, 7, 7, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 7, 3, 0, 0, 4, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0,
+    3, 0, 8, 12, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 12, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 3, 0, 7, 7, 0, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 12, 4, 0, 0, 0, 0, 0, 0, 4,
+    0, 0, 0, 0, 0, 0, 0, 7, 7, 7, 7, 7, 7, 0, 0, 12, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 4,
+    4, 7, 0, 0, 0, 4, 4, 4, 4, 7, 0, 0, 4, 4, 4, 4, 0, 4, 0,
+];
+
+/// The bits of function `id`.
+fn host_effects(int id) -> int {
+    if id < EFFECTS.len() {
+        return EFFECTS[id];
+    }
+    return 0;
+}
