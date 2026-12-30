@@ -6,6 +6,7 @@
 use collections::map::HashMap;
 use compiler::describe::Given;
 use compiler::describe::Wire;
+use compiler::describe::after_space;
 use compiler::describe::bare_start;
 use compiler::describe::given;
 use compiler::builtin::is_attribute;
@@ -13,19 +14,26 @@ use compiler::derive::can_derive;
 use compiler::load::Loader;
 use compiler::load::Module;
 use compiler::macros::Macro;
+use compiler::macros::declared;
 use compiler::program::Program;
 use compiler::run::Machine;
 use compiler::run::machine;
+use compiler::run::place_text;
 use compiler::stage::Edit;
+use compiler::stage::Excerpt;
 use compiler::stage::Part;
 use compiler::stage::copies;
+use compiler::stage::excerpt;
 use compiler::stage::insert;
 use compiler::stage::part_of;
 use compiler::stage::replace;
+use compiler::outside::allowed;
+use compiler::target::Target;
 use syntax::ast::Arg;
 use syntax::ast::AttrArg;
 use syntax::ast::AttrValue;
 use syntax::ast::Attribute;
+use syntax::ast::Block;
 use syntax::ast::Expr;
 use syntax::ast::ExprKind;
 use syntax::ast::Item;
@@ -46,9 +54,6 @@ use text::{Joined, Searchable, Text};
 /// How often what a macro writes may use macros again.
 const ROUNDS: int = 16;
 
-/// How many jumps back and calls a macro may do.
-const STEPS: int = 10000000;
-
 /// What is known of the macros of a program and of the programs that run them.
 shared class Macros {
     /// The modules whose macros are being compiled.
@@ -56,6 +61,8 @@ shared class Macros {
     pub providers: HashMap<string, Provider>,
     /// What a macro wrote, by its module, its function and what it was given.
     pub known: HashMap<string, string>,
+    /// The machine the program is for.
+    pub target: Target,
 }
 
 /// The program that runs the macros of a module.
@@ -65,8 +72,8 @@ shared class Provider {
     pub why: string,
 }
 
-fn no_macros() -> Macros {
-    return new Macros(Vec::new(), HashMap::new(), HashMap::new());
+fn no_macros(Target target) -> Macros {
+    return new Macros(Vec::new(), HashMap::new(), HashMap::new(), target);
 }
 
 /// The macro a use names, or why there is none.
@@ -88,62 +95,90 @@ enum Outcome {
 /// Expands what the modules of `loader` use, and what that brings in.
 /// `compile` makes a program that runs macros.
 fn expand(Loader loader, string -> Option<string> find, string -> Program compile, Macros macros) {
+    let begun: HashMap<int, bool> = HashMap::new();
     let i = 0;
     while i < loader.modules.len() {
-        if loader.modules[i].open {
-            let stuck: HashMap<int, string> = HashMap::new();
-            let last = "";
-            let round = 0;
-            while true {
-                let e = new Expansion(
-                    loader.modules,
-                    i,
-                    macros,
-                    compile,
-                    Vec::new(),
-                    Vec::new(),
-                    stuck,
-                    last,
-                );
-                for item in loader.modules[i].tree.items {
-                    e.item(item, "");
-                }
-                stuck = e.stuck;
-                last = e.last;
-                for d in e.diagnostics {
-                    loader.modules[i].diagnostics.push(d);
-                }
-                if e.edits.len() == 0 {
-                    break;
-                }
-                if round == ROUNDS {
-                    let part = e.edits[0].part;
-                    loader.modules[i]
-                        .diagnostics
-                        .push(
-                            Diagnostic::error(
-                                "E0119",
-                                "macro expansion did not finish after " + ROUNDS.show() +
-                                " rounds (`" + last + "` keeps generating macro uses)",
-                                part.from,
-                                part.to,
-                            ),
-                        );
-                    break;
-                }
-                round += 1;
-                loader.change(i, e.edits);
-                loader.link(i, find);
-                if any_error(loader.modules[i].diagnostics) {
-                    break;
-                }
-            }
-            loader.close(i);
-            loader.link(i, find);
-        }
+        expand_module(loader, i, find, compile, macros, begun);
         i += 1;
-        loader.link_new(find);
     }
+}
+
+/// Expands module `i` after those it names, as these may write macros.
+fn expand_module(
+    Loader loader,
+    int i,
+    string -> Option<string> find,
+    string -> Program compile,
+    Macros macros,
+    HashMap<int, bool> begun,
+) {
+    if begun.contains(i) {
+        return;
+    }
+    begun.insert(i, true);
+    let stuck: HashMap<int, string> = HashMap::new();
+    let last = "";
+    let round = 0;
+    while true {
+        for x in loader.modules[i].imports {
+            if x.module >= 0 {
+                expand_module(loader, x.module, find, compile, macros, begun);
+            }
+        }
+        if !loader.modules[i].open {
+            return;
+        }
+        let e = new Expansion(
+            loader.modules,
+            i,
+            macros,
+            compile,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            stuck,
+            last,
+        );
+        for item in loader.modules[i].tree.items {
+            e.item(item, "");
+        }
+        stuck = e.stuck;
+        last = e.last;
+        for d in e.diagnostics {
+            loader.modules[i].diagnostics.push(d);
+        }
+        if e.edits.len() == 0 {
+            for d in e.later {
+                loader.modules[i].diagnostics.push(d);
+            }
+            break;
+        }
+        if round == ROUNDS {
+            let part = e.edits[0].part;
+            loader.modules[i]
+                .diagnostics
+                .push(
+                    Diagnostic::error(
+                        "E0119",
+                        "macro expansion did not finish after " + ROUNDS.show() + " rounds (`" +
+                        last + "` keeps generating macro uses)",
+                        part.from,
+                        part.to,
+                    ),
+                );
+            break;
+        }
+        round += 1;
+        loader.change(i, e.edits);
+        loader.link(i, find);
+        loader.link_new(find);
+        if any_error(loader.modules[i].diagnostics) {
+            break;
+        }
+    }
+    loader.close(i);
+    loader.link(i, find);
+    loader.link_new(find);
 }
 
 fn any_error(Vec<Diagnostic> list) -> bool {
@@ -163,6 +198,8 @@ class Expansion {
     pub compile: string -> Program,
     pub edits: Vec<Edit>,
     pub diagnostics: Vec<Diagnostic>,
+    /// What is wrong unless something written in this round changes it.
+    pub later: Vec<Diagnostic>,
     /// The uses that nothing can be done about, by where they start, and why.
     pub stuck: HashMap<int, string>,
     /// The macro used last.
@@ -241,7 +278,11 @@ impl Expansion {
                     }
                 }
             },
-            ItemKind::ComptimeIf(_) => {},
+            ItemKind::Comptime(b) => {
+                if !self.stuck.contains(item.start) {
+                    self.block(item, b);
+                }
+            },
             default => {
                 for n in children(Node::Item(item)) {
                     self.node(n);
@@ -402,7 +443,10 @@ impl Expansion {
             let compile = self.compile;
             let program = compile(program_of(path, self.modules[module].macros));
             self.macros.open.pop();
-            self.macros.providers.insert(path, provider_of(program));
+            self
+                .macros
+                .providers
+                .insert(path, provider_of(program, path, self.macros.target.steps));
         }
         let failed = describe(m.kind) + " `" + m.name + "` failed: ";
         if let Option::Some(provider) = self.macros.providers.get(path) {
@@ -437,10 +481,8 @@ impl Expansion {
                 true
             },
             Found::Nothing => {
-                self.wrong(
-                    "unknown macro `" + name + "!`",
-                    e.start,
-                    e.end,
+                let d = Diagnostic::error("E0119", "unknown macro `" + name + "!`", e.start, e.end);
+                d.help = Option::Some(
                     if writer < 0 {
                         "import a `macro " + name + "` with `use module::{" + name + "};`"
                     } else {
@@ -449,6 +491,7 @@ impl Expansion {
                         "` there or import one with `use`"
                     },
                 );
+                self.later.push(d);
                 true
             },
         };
@@ -532,6 +575,133 @@ impl Expansion {
                 return false;
             },
         }
+    }
+
+    /// A `comptime { … }` that stands as a declaration: what it returns takes its place.
+    fn block(Item item, Block b) {
+        let m = self.modules[self.at];
+        let tokens = m.stage.tokens;
+        let key = item.start + "comptime".len();
+        self.last = "comptime";
+        let first = 0;
+        while tokens.start(first) != b.start {
+            first += 1;
+        }
+        let last = first + 1;
+        while tokens.end(last - 1) != b.end {
+            last += 1;
+        }
+        let head = "";
+        for x in m.tree.items {
+            if let ItemKind::Use(_) = x.kind {
+                head += m.stage.whole.slice(x.start, x.end).unwrap_or("") + "\n";
+            }
+        }
+        head += "use macro::Code as __coil_Made;\nfn __coil_block() -> __coil_Made ";
+        let body = excerpt(m.stage, first, last);
+        let program = head + body.text +
+                      "\nfn __coil_run(string input) -> string { return __coil_block().src(); }\n";
+        let out = if let Option::Some(text) = self.macros.known.get(m.path + "\n" + program) {
+            Outcome::Text(text)
+        } else {
+            for p in self.macros.open {
+                if p == m.path {
+                    self.wrong(
+                        "macro expansion cycle: this `comptime` block needs its own module compiled to run",
+                        item.start,
+                        key,
+                        "",
+                    );
+                    return;
+                }
+            }
+            self.macros.open.push(m.path);
+            let compile = self.compile;
+            let made = compile(program);
+            self.macros.open.pop();
+            if self.block_mistakes(made, item, head.len(), body) {
+                return;
+            }
+            let machine = maker(made, m.path, self.macros.target.steps);
+            let run = run_text(machine, "__coil_run", "");
+            if let Outcome::Mistake(why) = run {
+                let at = machine.place[1] - head.len();
+                if machine.place[0] == 0 && at >= 0 && at < body.text.len() {
+                    let from = body.origin(at);
+                    if from < m.source.len() {
+                        run = Outcome::Mistake(why + place_text(m.source, from));
+                    }
+                }
+            }
+            if let Outcome::Text(text) = run {
+                self.macros.known.insert(m.path + "\n" + program, text);
+            }
+            run
+        };
+        match out {
+            Outcome::Text(text) => {
+                if let Option::Some(d) = mistake_in(text, "declarations") {
+                    self.wrong(
+                        "`comptime` block produced code that does not parse: " + d.message,
+                        item.start,
+                        key,
+                        "generated code:\n" + text,
+                    );
+                    return;
+                }
+                let part = new Part(0, 0, item.start, key, "a `comptime` block", -1, Vec::new());
+                self.edits.push(replace(item.start, item.end, text, part));
+            },
+            Outcome::Mistake(why) => self.wrong(
+                "`comptime` block failed: " + why,
+                item.start,
+                key,
+                "",
+            ),
+            Outcome::Refused(why) => {
+                self.stuck.insert(item.start, why);
+            },
+        }
+    }
+
+    /// Tells what is wrong in the program of the block `item`, whose `body` stands at
+    /// `start` there. Whether anything is.
+    fn block_mistakes(Program made, Item item, int start, Excerpt body) -> bool {
+        let wrong = false;
+        for i in 0..made.found.len() {
+            for d in made.found[i].diagnostics {
+                if d.severity != Severity::Error {
+                    continue;
+                }
+                if i > 0 || d.start < start || d.start >= start + body.text.len() {
+                    if !wrong {
+                        self.wrong(
+                            "`comptime` block failed: its code does not compile: " + d.message,
+                            item.start,
+                            item.start + "comptime".len(),
+                            "",
+                        );
+                    }
+                    wrong = true;
+                    continue;
+                }
+                wrong = true;
+                d.start = body.origin(d.start - start);
+                d.end = body.origin(d.end - 1 - start) + 1;
+                d.related = Vec::new();
+                for x in self.modules[self.at].tree.items {
+                    if let Option::Some(own) = declared(x) {
+                        if d.message.ends_with("`" + own + "`") {
+                            d.help = Option::Some(
+                                "`" + own + "` is declared in this module; a `comptime` block can only use code from other modules, which compile before it",
+                            );
+                        }
+                    }
+                }
+                self.diagnostics.push(d);
+            }
+        }
+        return wrong;
     }
 
     /// `#[name(…)]` on `item`. False when it is no macro, or one that cannot run yet.
@@ -779,7 +949,8 @@ fn pieces_of(Item item, string source) -> Vec<(string, int)> {
     let out: Vec<(string, int)> = [(source.slice(start, item.end).unwrap_or(""), start)];
     if let ItemKind::Function(f) = item.kind {
         if let Option::Some(b) = f.body {
-            out.push((source.slice(b.start, b.end).unwrap_or(""), b.start));
+            let text = after_space(source.slice(b.start + 1, b.end).unwrap_or(""));
+            out.push((text, b.end - text.len()));
         }
     }
     return out;
@@ -920,7 +1091,7 @@ fn program_of(string path, Vec<Macro> macros) -> string {
     return "use macro::Reader;\nuse " + path + "::{" + names.join(", ") + "};\n" + out.join("");
 }
 
-fn provider_of(Program program) -> Provider {
+fn provider_of(Program program, string path, int steps) -> Provider {
     for f in program.found {
         for d in f.diagnostics {
             if d.severity == Severity::Error {
@@ -928,7 +1099,14 @@ fn provider_of(Program program) -> Provider {
             }
         }
     }
-    return new Provider(Option::Some(machine(program, STEPS)), "");
+    return new Provider(Option::Some(maker(program, path, steps)), "");
+}
+
+/// The machine that runs the macros or a block of module `path`.
+fn maker(Program program, string path, int steps) -> Machine {
+    let m = machine(program, steps);
+    m.outside = Option::Some(allowed(program.grants, path));
+    return m;
 }
 
 /// What the function `name` of the program gives for `input`.
@@ -940,10 +1118,12 @@ fn run_text(Machine m, string name, string input) -> Outcome {
     if let Result::Err(why) = m.program.functions[f].code {
         return Outcome::Refused(why);
     }
-    m.steps = STEPS;
+    m.steps = m.limit;
+    m.place = (-1, 0);
     let word = m.heap.text(input);
     m.heap.inc(word);
     let out = m.call(f, [word]);
+    m.shut();
     m.heap.dec(word);
     return match out {
         Result::Ok(words) => {
@@ -954,7 +1134,14 @@ fn run_text(Machine m, string name, string input) -> Outcome {
         Result::Err(why) => if why.starts_with("not yet: ") {
             Outcome::Refused(why)
         } else {
-            Outcome::Mistake(why)
+            // The program's own file is one nobody wrote.
+            Outcome::Mistake(
+                if m.place[0] > 0 {
+                    why + m.told_place()
+                } else {
+                    why
+                },
+            )
         },
     };
 }

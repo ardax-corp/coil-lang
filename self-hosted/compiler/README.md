@@ -19,11 +19,15 @@ gets a path like `a/b`.
 |--------|------|
 | `compiler::load` | the program's file and the modules it names, parsed |
 | `compiler::builtin` | the modules the compiler answers itself (`string`, `io`), as Coil declarations |
+| `compiler::target` | the machine the program is for and what compile-time code may do; the branch of each `comptime if` |
+| `compiler::comptime` | each `comptime` expression as a constant of its own |
 | `compiler::macros` | the macros a file declares, as functions of `macro` |
 | `compiler::expand` | what macros write, put where they are called; it runs them |
 | `compiler::stage` | the tokens of a file while macros write parts of it, and where each part belongs |
 | `compiler::describe` | declarations and expressions as the text a macro gets |
 | `compiler::run` | runs compiled functions inside the compiler, with `compiler::code`, `compiler::heap` and `compiler::natives` |
+| `compiler::outside` | files and the environment for code that runs while compiling, where a grant allows it |
+| `compiler::bake` | a computed value as the code that makes it |
 | `compiler::derive` | the impls that `derive` asks for and the text every type has, as Coil source |
 | `compiler::check` | names and types; errors with the codes and words of the Rust compiler |
 | `compiler::traits` | the traits of a program and which impl a type has |
@@ -125,12 +129,20 @@ Traits with constants or types in them are left out.
 A macro is an ordinary function once `compiler::macros` has written its `quote` as joins of
 text (`__macro_x`, `__derive_X`, `__attr_x`). `compiler::expand` compiles the module that declares it as a program of its own and
 runs it in `compiler::run`, which knows the whole runtime a macro may use: objects, counts, and the functions of
-`string` and `HashMap`; what asks for anything outside fails there. What it gives is read as tokens
+`string` and `HashMap`; what asks for anything outside needs a grant. What it gives is read as tokens
 that go where the call was, while its text goes behind the text of the file. So positions of what the
 file says itself never change, and a mistake in what a macro wrote is told at its call (`compiler::stage.settle`)
 with the line it wrote. A name a macro binds with `let` ends in `__m`, and names of its module are written with their path.
 Calls in what was written are taken in the next round, 16 at most. A macro whose function the compiler does
 not take yet refuses the functions that call it. `assert!` is made by the checker, without a macro.
+
+Constants that no literal gives are computed once the program is compiled, in the same machine. A panic in one is an
+error at the constant that names the line it happened at. The value then stands in the program in place of what computed it: `compiler::bake`
+writes it as a typed tree of its parts, which goes to MIR as any other. Not so for a `HashMap`, whose places differ in each run, for a large value and for one
+that has something only a running program can have: the program makes those as it starts. A `comptime` expression whose value has a
+function is an error, as is one that read a file and cannot stay.
+Reading or writing a file and reading the environment there needs `--comptime-read`, `--comptime-write` or `--comptime-env` for the
+module (`Target.grants`); each path is looked at without its links as the code asks for it.
 
 `compiler::derive` writes the impls of `derive` as Coil, and the loader parses them after the
 file they belong to. An error in one is told at the type, and only where the file has no error
@@ -214,7 +226,7 @@ From this directory, with `coil-stdlib` beside `coil-lang`:
 ```sh
 roots="--root src --root ../syntax/src --root ../mir/src --root ../../../coil-stdlib/src"
 coil test tests $roots
-coil --allow-read --allow-env $roots tools/dump.coil -- FILE.coil
+coil --allow-read --allow-write --allow-env $roots tools/dump.coil -- FILE.coil
 cargo build --release -p coil
 cargo build --release -p compiler --example mir_section --example compile_time
 python3 tools/compare.py --every 10

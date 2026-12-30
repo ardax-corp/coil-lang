@@ -1,3 +1,4 @@
+// @flags --allow-read --allow-write --allow-env
 // What compiled functions compute, by walking their MIR.
 use text::Searchable;
 use string::from_bytes;

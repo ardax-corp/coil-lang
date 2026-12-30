@@ -1,0 +1,173 @@
+// @flags --allow-read --allow-write --allow-env
+// Code that runs while compiling: `target`, `comptime` and the values of constants.
+use compiler::compile::compile_for;
+use compiler::outside::Grant;
+use compiler::outside::allowed;
+use compiler::outside::grant;
+use compiler::outside::is_under;
+use compiler::program::Program;
+use compiler::run::machine;
+use compiler::target::Target;
+use compiler::target::define;
+use compiler::target::this_target;
+use mir::inst::Op;
+use tests::assert;
+use text::{Joined, Searchable, Text};
+
+const KIT: string = "
+use macro::{Code, Expr, lit};
+fn names() -> Vec<string> { return [\"a\", \"bc\"]; }
+fn stop() -> Code { panic \"no code today\"; }
+macro over(Expr e) -> Code { let n = 0; while true { n += 1; } return lit(\"\"); }
+";
+
+fn module(string path) -> Option<string> {
+    return if path == "kit" {
+        Option::Some(KIT)
+    } else {
+        Option::None
+    };
+}
+
+fn on(string os) -> Target {
+    let t = this_target();
+    t.os = os;
+    t.steps = 10000;
+    t.defines.push(define("LEVEL=3"));
+    return t;
+}
+
+/// What `f` of `source` gives. No function that makes a constant calls another: its
+/// value is in the program.
+fn value(string source) -> int {
+    let program = compile_for(source, module, on("plan9"));
+    if program.functions.len() == 0 {
+        panic program.errors("test");
+    }
+    for s in program.made {
+        if let Result::Ok(made) = program.functions[s.made_by].code {
+            for b in made.mir.blocks {
+                for i in b.insts {
+                    if let Op::Call {
+                        hi: _,
+                        more: _,
+                        target: _,
+                        args: _,
+                    } = i.op {
+                        panic "a constant is not computed";
+                    }
+                }
+            }
+        }
+    }
+    let i = 0;
+    while program.functions[i].name != "f" {
+        i += 1;
+    }
+    let m = machine(program, 100000);
+    let out = m.call(i, Vec::new());
+    if let Result::Err(why) = out {
+        panic why;
+    }
+    m.close();
+    if m.heap.live != 0 {
+        panic "objects are left";
+    }
+    return out.unwrap_or(Vec::new())[0];
+}
+
+/// `text: CODE message` of each error of `source`.
+fn errors(string source) -> string {
+    let program: Program = compile_for(source, module, on("plan9"));
+    let out: Vec<string> = [];
+    for d in program.found[0].diagnostics {
+        out.push(source.slice(d.start, d.end).unwrap_or("?") + ": " + d.code + " " + d.message);
+    }
+    return out.join("\n");
+}
+
+test("the branch for the machine is kept") {
+    assert!(
+        value(
+            "use target; comptime if target::os() == \"plan9\" { fn f() -> int { return 1; } } else { fn f() -> int { return missing(); } }",
+        ) == 1,
+    );
+    assert!(value("use target; fn f() -> int { return target::value(\"LEVEL\").len(); }") == 1);
+}
+
+test("values of constants are in the program") {
+    let types = "enum E { No, One(int), Two(string, int) }
+#[derive(Eq)] class C { pub n: int, pub s: string, pub o: Option<string>, pub e: E, pub t: (int, int) }
+fn twice(int n) -> int { return n * 2; }
+fn make(int n) -> C { return new C(twice(n), n.show(), Option::Some(\"abc\"), E::Two(\"x\", n), (n, twice(n))); }\n";
+    assert!(
+        value(
+            types + "const A = make(3); fn f() -> int { return A.n * 100 + A.t[1] * 10 + A.s.len() + (A.o ?? \"\").len(); }",
+        ) == 664,
+    );
+    assert!(
+        value(
+            types + "const A = [make(1), make(2)]; fn f() -> int { return match A[1].e { E::Two(s, n) => n + s.len(), default => 0 }; }",
+        ) == 3,
+    );
+    assert!(
+        value(
+            types + "fn all() -> Vec<(int, string)> { return [(twice(4), \"a\"), (5, \"bcd\")]; } const A = all(); fn f() -> int { return A[0][0] + A[1][1].len(); }",
+        ) == 11,
+    );
+    assert!(
+        value(
+            types + "fn all() -> (Option<int>, float, bool, Result<int, string>) { return (Option::Some(twice(1)), 0.5, true, Result::Err(\"no\")); } const A = all();
+fn f() -> int { let (a, b, c, d) = A; return (a ?? 0) + (b * 4.0) as int + c as int + match d { Result::Ok(n) => n, Result::Err(e) => e.len() * 100 }; }",
+        ) == 205,
+    );
+    assert!(
+        value(
+            "fn f() -> int { let x = comptime { let n = 1; while n < 100 { n *= 2; } return n; }; return x; }",
+        ) == 128,
+    );
+}
+
+test("what cannot be computed") {
+    assert!(
+        errors("fn g() -> int { panic \"big\"; }\nconst A = g(); fn f() -> int { return A; }")
+            .ends_with(
+                "E0134 const `A` could not be computed while compiling: big at line 1, column 17",
+            ),
+    );
+    assert!(
+        errors(
+            "fn g() -> int { let n = 0; while true { n += 1; } return n; } const A = g(); fn f() -> int { return A; }",
+        )
+            .contains("it ran too long at line 1, column "),
+    );
+    assert!(
+        errors(
+            "fn g(int n) -> int { return n; } fn h() -> Vec<int -> int> { return [g]; } fn f() -> int { return (comptime h()).len(); }",
+        )
+            .contains("`value[0]` is a function value, which exists only while a program runs"),
+    );
+    assert!(
+        errors("use kit::stop;\ncomptime { return stop(); }\nfn f() -> int { return 1; }")
+            .starts_with(
+                "comptime: E0119 `comptime` block failed: no code today at line 4, column ",
+            ),
+    );
+}
+
+test("what may be read") {
+    assert!(grant("--allow-read", "x").is_none());
+    let one = grant("--comptime-read", "gen::api=tests");
+    let two = grant("--comptime-env", "A=B");
+    assert!(one.map_or("", fn (Grant g) => g.module + "|" + g.what) == "gen::api|tests");
+    assert!(two.map_or("", fn (Grant g) => g.module + "|" + g.what) == "A|B");
+    if let Option::Some(g) = one {
+        assert!(allowed([g], "gen::api::x").reads.len() == 1);
+        assert!(allowed([g], "gen").reads.len() == 0);
+        let roots = allowed([g], "gen::api").reads;
+        assert!(is_under("tests/a/none.txt", roots));
+        assert!(!is_under("tests/../src", roots));
+        assert!(!is_under("tests/none/../../src/none", roots));
+        assert!(!is_under("tests2", roots));
+    }
+}

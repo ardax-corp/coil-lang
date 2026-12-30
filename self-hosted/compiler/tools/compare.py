@@ -74,6 +74,7 @@ def same_form(text):
     text = re.sub(r"\bassign : \[(.+); \d+\]$", r"assign : Vec<\1>", text, flags=re.M)
     text = re.sub(r"\bfor (item|_)%", "for %", text)
     text = re.sub(r"\$lit\d+%", "$lit%", text)
+    text = re.sub(r"\b__comptime_\d+", "__comptime_", text)
     text = unnamed(text)
     # The type parameters, which its first line names.
     named = dict.fromkeys(re.findall(r"\bt\d+\b", re.sub(r"\A(Function.*\)) -> t\d+$", r"\1", text.split("\n")[0])))
@@ -110,6 +111,13 @@ def byte(literal):
     if raw.startswith("\\u"):
         return int(raw[3:-1], 16)
     return {"\\n": 10, "\\r": 13, "\\t": 9, "\\0": 0, "\\e": 27}.get(raw, ord(raw[-1]))
+
+
+def defines(file):
+    """What the `// @flags` line of a test gives compile-time code."""
+    line = re.search(r"^// @flags (.*)$", file.read_text(errors="replace"), re.M)
+    words = line[1].split() if line else []
+    return [x for a, b in zip(words, words[1:]) if a == "--define" or a.startswith("--comptime-") for x in (a, b)]
 
 
 def unnamed(text):
@@ -293,7 +301,7 @@ def main():
         def compile_all(rust):
             listing = tmp / "list"
             listing.write_text("".join(f"{f}\n" for f in files))
-            done = subprocess.run([RELEASE / "coil", "run", "-A", tmp / "compile.ccoil", "--", "--root", stdlib, "--root", REPO / "examples/src", tmp / "coil", rust, listing], cwd=PACKAGE)
+            done = subprocess.run([RELEASE / "coil", "run", "-A", tmp / "compile.ccoil", "--", "--root", stdlib, "--root", REPO / "examples/src", tmp / "coil", rust, listing], cwd=REPO)
             if done.returncode:
                 last = tmp / "coil/last"
                 sys.exit(f"stopped at {last.read_text()}" if last.exists() else "not started")
@@ -309,7 +317,7 @@ def main():
 
         def build(job):
             i, f = job
-            done = quiet([RELEASE / "coil", "compile", "-O", "0", "--no-build-cache", "--include-tests", *GRANTS, *roots(f), f, "-o", tmp / f"{i}.ccoil"], cwd=f.parent)
+            done = quiet([RELEASE / "coil", "compile", "-O", "0", "--no-build-cache", "--include-tests", *GRANTS, *defines(f), *roots(f), f, "-o", tmp / f"{i}.ccoil"], cwd=REPO)
             return i if done and done.returncode == 0 else None
 
         built = [i for i in pool.map(build, enumerate(files)) if i is not None]
@@ -330,7 +338,7 @@ def main():
                     out.append(("an error in a good program", err))
             if not got:
                 return i, out
-            dis = quiet([RELEASE / "coil", "dissect", "-O", "0", "--hir", "--tests", "--no-build-cache", *GRANTS, *roots(f), f], cwd=f.parent)
+            dis = quiet([RELEASE / "coil", "dissect", "-O", "0", "--hir", "--tests", "--no-build-cache", *GRANTS, *defines(f), *roots(f), f], cwd=REPO)
             want = functions(dis.stdout.decode(errors="replace"))
             for name, text in got.items():
                 # Of functions of one name the one with these parameters.

@@ -1,0 +1,529 @@
+// What a program can ask of the machine it is built for: `target::os()` and the rest,
+// and `comptime if`, which keeps the code of one branch.
+//
+// Both are done before anything else looks at a module, so a branch that is not taken
+// may name what does not exist.
+use compiler::outside::{Grant, grant};
+use conv::parse_int;
+use compiler::stage::{Edit, Part, replace};
+use syntax::ast::Arg;
+use syntax::ast::BinaryOp;
+use syntax::ast::Block;
+use syntax::ast::ComptimeBranch;
+use syntax::ast::Expr;
+use syntax::ast::ExprKind;
+use syntax::ast::File;
+use syntax::ast::Item;
+use syntax::ast::ItemKind;
+use syntax::ast::Stmt;
+use syntax::ast::StmtKind;
+use syntax::ast::UnaryOp;
+use syntax::diagnostic::Diagnostic;
+use syntax::text::unescape;
+use syntax::walk::Node;
+use syntax::walk::children;
+use syntax::walk::roots;
+use target;
+use text::{Joined, Searchable};
+
+/// What is known of the machine.
+class Target {
+    pub os: string,
+    pub arch: string,
+    pub family: string,
+    pub env: string,
+    pub pointer_width: int,
+    pub endian: string,
+    /// Each a name and its value, as `--define` gives them.
+    pub defines: Vec<(string, string)>,
+    /// What code that runs while compiling may do.
+    pub grants: Vec<Grant>,
+    /// How many jumps back and calls each such run may take.
+    pub steps: int,
+}
+
+/// So many end in a few seconds.
+const STEPS: int = 100000000;
+
+/// The machine this compiler runs on.
+fn this_target() -> Target {
+    return new Target(
+        target::os(),
+        target::arch(),
+        target::family(),
+        target::env(),
+        target::pointer_width(),
+        target::endian(),
+        Vec::new(),
+        Vec::new(),
+        STEPS,
+    );
+}
+
+/// `NAME` or `NAME=VALUE`.
+fn define(string text) -> (string, string) {
+    let parts = text.split("=");
+    let name = parts[0];
+    parts.remove(0);
+    return (name, parts.join("="));
+}
+
+/// This machine with what a test's line `// @flags --define NAME=VALUE` says, and its
+/// grants.
+fn machine_of(string source) -> Target {
+    let t = this_target();
+    for line in source.split("\n") {
+        if !line.starts_with("// @flags ") {
+            continue;
+        }
+        let words = line.split(" ");
+        for i in 0..words.len() - 1 {
+            if words[i] == "--define" {
+                t.defines.push(define(words[i + 1]));
+            } else if words[i] == "--comptime-steps" {
+                t.steps = parse_int(words[i + 1]).unwrap_or(STEPS);
+            } else if let Option::Some(g) = grant(words[i], words[i + 1]) {
+                t.grants.push(g);
+            }
+        }
+    }
+    return t;
+}
+
+const FUNCTIONS: string = "os, arch, family, env, pointer_width, endian, defined, value";
+
+/// A name a file has for `target`, or for a function of it.
+class TargetName {
+    pub name: string,
+    /// "" for `target` itself.
+    pub function: string,
+}
+
+/// What a condition is made of.
+enum Fact {
+    Text(string),
+    Number(int),
+    Flag(bool),
+}
+
+fn kind(Fact f) -> string {
+    return match f {
+        Fact::Text(_) => "string",
+        Fact::Number(_) => "int",
+        Fact::Flag(_) => "bool",
+    };
+}
+
+/// The names `tree` brings in, in addition to `names`.
+fn target_names(File tree, Vec<TargetName> names) -> Vec<TargetName> {
+    let out = names;
+    for item in tree.items {
+        if let ItemKind::Use(u) = item.kind {
+            for n in u.names {
+                let path: Vec<string> = [];
+                for p in u.prefix {
+                    path.push(p.text);
+                }
+                for p in n.path.segments {
+                    path.push(p.text);
+                }
+                if path[0] != "target" || path.len() > 2 {
+                    continue;
+                }
+                let name = match n.rename {
+                    Option::Some(r) => r.text,
+                    Option::None => path[path.len() - 1],
+                };
+                out.push(
+                    new TargetName(
+                        name,
+                        if path.len() == 2 {
+                            path[1]
+                        } else {
+                            ""
+                        },
+                    ),
+                );
+            }
+        }
+    }
+    return out;
+}
+
+/// What stands in `tree` for what the program says of `machine`.
+fn gate(File tree, Target machine, Vec<TargetName> names) -> Gate {
+    let g = new Gate(machine, names, Vec::new(), Vec::new());
+    for n in roots(tree) {
+        g.node(n);
+    }
+    return g;
+}
+
+class Gate {
+    pub machine: Target,
+    pub names: Vec<TargetName>,
+    pub edits: Vec<Edit>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// A place in a module's own text.
+fn here(int start, int end) -> Part {
+    return new Part(0, 0, start, end, "", -1, Vec::new());
+}
+
+impl Gate {
+    fn wrong(string message, int start, int end) {
+        self.diagnostics.push(Diagnostic::error("E0156", message, start, end));
+    }
+
+    pub fn node(Node n) {
+        match n {
+            Node::Item(item) => match item.kind {
+                ItemKind::ComptimeIf(branches) => {
+                    if let Option::Some(items) = self.choose(branches) {
+                        let start = -1;
+                        let end = -1;
+                        for x in items {
+                            if start < 0 {
+                                start = x.start;
+                            }
+                            end = x.end;
+                        }
+                        self.open(item.start, item.end, start);
+                        for x in items {
+                            self.node(Node::Item(x));
+                        }
+                        self.shut(item.end, end, "", item.start);
+                    } else {
+                        self.open(item.start, item.end, -1);
+                    }
+                    return;
+                },
+                ItemKind::Use(u) => {
+                    if self.is_own(item) {
+                        self.open(item.start, item.end, -1);
+                    }
+                    return;
+                },
+                default => {},
+            },
+            Node::Stmt(s) => {
+                if let StmtKind::ComptimeIf(branches) = s.kind {
+                    self.stmt(s, branches);
+                    return;
+                }
+            },
+            Node::Expr(e) => {
+                if let ExprKind::Call(callee, args) = e.kind {
+                    let function = self.function(callee);
+                    if function != "" {
+                        if let Option::Some(fact) = self.call(e, function, args) {
+                            self
+                                .edits
+                                .push(replace(e.start, e.end, literal(fact), here(e.start, e.end)));
+                        }
+                        return;
+                    }
+                }
+            },
+            default => {},
+        }
+        for c in children(n) {
+            self.node(c);
+        }
+    }
+
+    fn stmt(Stmt s, Vec<ComptimeBranch<Block>> branches) {
+        let chosen = self.choose(branches);
+        if chosen.is_none() {
+            self.open(s.start, s.end, -1);
+            return;
+        }
+        if let Option::Some(b) = chosen {
+            let start = -1;
+            let end = -1;
+            for x in b.stmts {
+                if start < 0 {
+                    start = x.start;
+                }
+                end = x.end;
+            }
+            let more = "";
+            if let Option::Some(t) = b.tail {
+                if start < 0 {
+                    start = t.start;
+                }
+                end = t.end;
+                more = ";";
+            }
+            self.open(s.start, s.end, start);
+            for x in b.stmts {
+                self.node(Node::Stmt(x));
+            }
+            if let Option::Some(t) = b.tail {
+                self.node(Node::Expr(t));
+            }
+            self.shut(s.end, end, more, s.start);
+        }
+    }
+
+    /// Drops what stands between `start` and `to`, or all up to `end` where `to` is -1.
+    fn open(int start, int end, int to) {
+        self
+            .edits
+            .push(
+                new Edit(
+                    start,
+                    false,
+                    if to < 0 {
+                        end
+                    } else {
+                        to
+                    },
+                    to < 0,
+                    "",
+                    here(start, end),
+                ),
+            );
+    }
+
+    /// Puts `more` for what stands between `from` and `end`, unless there is nothing at `from`.
+    fn shut(int end, int from, string more, int start) {
+        if from >= 0 {
+            self.edits.push(new Edit(from, true, end, true, more, here(start, end)));
+        }
+    }
+
+    /// Whether a `use` names nothing but `target`.
+    fn is_own(Item item) -> bool {
+        if let ItemKind::Use(u) = item.kind {
+            for n in u.names {
+                let first = if u.prefix.len() > 0 {
+                    u.prefix[0].text
+                } else {
+                    n.path.segments[0].text
+                };
+                return first == "target";
+            }
+        }
+        return false;
+    }
+
+    /// The branch whose condition holds.
+    fn choose<T>(Vec<ComptimeBranch<T>> branches) -> Option<T> {
+        for b in branches {
+            if let Option::Some(cond) = b.cond {
+                let fact = self.fact(cond);
+                if fact.is_none() {
+                    return Option::None;
+                }
+                match fact.unwrap_or(Fact::Flag(false)) {
+                    Fact::Flag(yes) => {
+                        if yes {
+                            return Option::Some(b.body);
+                        }
+                    },
+                    default => {
+                        self.wrong(
+                            "a `comptime if` condition must be a bool, found a " +
+                            kind(fact.unwrap_or(Fact::Flag(false))),
+                            cond.start,
+                            cond.end,
+                        );
+                        return Option::None;
+                    },
+                }
+            } else {
+                return Option::Some(b.body);
+            }
+        }
+        return Option::None;
+    }
+
+    /// The function of `target` that `callee` names, or "".
+    fn function(Expr callee) -> string {
+        match callee.kind {
+            ExprKind::Path(p) => {
+                if p.segments.len() == 2 {
+                    let owner = p.segments[0].text;
+                    if owner == "target" {
+                        return p.segments[1].text;
+                    }
+                    for n in self.names {
+                        if n.name == owner && n.function == "" {
+                            return p.segments[1].text;
+                        }
+                    }
+                }
+            },
+            ExprKind::Name(name) => {
+                for n in self.names {
+                    if n.name == name {
+                        return n.function;
+                    }
+                }
+            },
+            default => {},
+        }
+        return "";
+    }
+
+    fn call(Expr e, string function, Vec<Arg> args) -> Option<Fact> {
+        let m = self.machine;
+        let fact = if function == "os" {
+            Fact::Text(m.os)
+        } else if function == "arch" {
+            Fact::Text(m.arch)
+        } else if function == "family" {
+            Fact::Text(m.family)
+        } else if function == "env" {
+            Fact::Text(m.env)
+        } else if function == "endian" {
+            Fact::Text(m.endian)
+        } else if function == "pointer_width" {
+            Fact::Number(m.pointer_width)
+        } else {
+            Fact::Flag(false)
+        };
+        if function == "defined" || function == "value" {
+            if args.len() != 1 {
+                self.wrong(
+                    "`target::" + function + "(name)` takes one string literal",
+                    e.start,
+                    e.end,
+                );
+                return Option::None;
+            }
+            if let ExprKind::Str(raw) = args[0].value.kind {
+                let name = unescape(raw);
+                let value: Option<string> = Option::None;
+                for d in m.defines {
+                    if d[0] == name {
+                        value = Option::Some(d[1]);
+                    }
+                }
+                return Option::Some(
+                    if function == "defined" {
+                        Fact::Flag(value.is_some())
+                    } else {
+                        Fact::Text(value.unwrap_or(""))
+                    },
+                );
+            }
+            self.wrong(
+                "`target::" + function + "(name)` takes a string literal",
+                args[0].start,
+                args[0].end,
+            );
+            return Option::None;
+        }
+        if let Fact::Flag(_) = fact {
+            self.wrong(
+                "`target` has no function `" + function + "` (it has " + FUNCTIONS + ")",
+                e.start,
+                e.end,
+            );
+            return Option::None;
+        }
+        if args.len() > 0 {
+            self.wrong("`target::" + function + "()` takes no arguments", e.start, e.end);
+            return Option::None;
+        }
+        return Option::Some(fact);
+    }
+
+    fn flag(Expr e) -> Option<bool> {
+        let fact = self.fact(e)?;
+        if let Fact::Flag(yes) = fact {
+            return Option::Some(yes);
+        }
+        self.wrong("expected a bool here, found a " + kind(fact), e.start, e.end);
+        return Option::None;
+    }
+
+    /// The value of a condition, or of a part of one.
+    fn fact(Expr e) -> Option<Fact> {
+        return match e.kind {
+            ExprKind::Str(raw) => Option::Some(Fact::Text(unescape(raw))),
+            ExprKind::Int(n) => Option::Some(Fact::Number(n)),
+            ExprKind::Bool(b) => Option::Some(Fact::Flag(b)),
+            ExprKind::Group(x) => self.fact(x),
+            ExprKind::Unary(op, x) => {
+                if op != UnaryOp::Not {
+                    return self.other(e);
+                }
+                let yes = self.flag(x)?;
+                Option::Some(Fact::Flag(!yes))
+            },
+            ExprKind::Binary(op, a, b) => match op {
+                BinaryOp::And => {
+                    let yes = self.flag(a)?;
+                    if yes {
+                        yes = self.flag(b)?;
+                    }
+                    Option::Some(Fact::Flag(yes))
+                },
+                BinaryOp::Or => {
+                    let yes = self.flag(a)?;
+                    if !yes {
+                        yes = self.flag(b)?;
+                    }
+                    Option::Some(Fact::Flag(yes))
+                },
+                BinaryOp::Eq => self.equal(e, a, b, true),
+                BinaryOp::Ne => self.equal(e, a, b, false),
+                default => self.other(e),
+            },
+            ExprKind::Call(callee, args) => {
+                let function = self.function(callee);
+                if function == "" {
+                    self.wrong(
+                        "`" + named(callee) + "` is not a `target::` function: a `comptime if` condition reads only the build target",
+                        e.start,
+                        e.end,
+                    );
+                    return Option::None;
+                }
+                self.call(e, function, args)
+            },
+            default => self.other(e),
+        };
+    }
+
+    fn other(Expr e) -> Option<Fact> {
+        self.wrong(
+            "a `comptime if` condition is literals, `target::` calls, `==`, `!=`, `&&`, `||`, `!` and parentheses",
+            e.start,
+            e.end,
+        );
+        return Option::None;
+    }
+
+    fn equal(Expr e, Expr a, Expr b, bool wanted) -> Option<Fact> {
+        let x = self.fact(a)?;
+        let y = self.fact(b)?;
+        if kind(x) != kind(y) {
+            self.wrong("cannot compare a " + kind(x) + " with a " + kind(y), e.start, e.end);
+            return Option::None;
+        }
+        return Option::Some(Fact::Flag((literal(x) == literal(y)) == wanted));
+    }
+}
+
+fn named(Expr e) -> string {
+    return match e.kind {
+        ExprKind::Name(n) => n,
+        ExprKind::Path(p) => p.text(),
+        ExprKind::Field(x, name) => named(x) + "." + name.text,
+        default => "it",
+    };
+}
+
+/// `f` as Coil source.
+fn literal(Fact f) -> string {
+    return match f {
+        Fact::Text(s) => "\"" + s.split("\\").join("\\\\").split("\"").join("\\\"") + "\"",
+        Fact::Number(n) => n.show(),
+        Fact::Flag(b) => b.show(),
+    };
+}

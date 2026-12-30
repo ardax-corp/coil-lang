@@ -1,5 +1,6 @@
 // A compiled program.
 use compiler::hir::Body;
+use compiler::outside::Grant;
 use compiler::print::body_text;
 use mir::func::Func;
 use mir::text::func_text;
@@ -48,6 +49,8 @@ class Program {
     pub found: Vec<Found>,
     /// What is made before `main` runs, in this order.
     pub made: Vec<Static>,
+    /// What its code may do while compiling.
+    pub grants: Vec<Grant>,
 }
 
 /// A `const` or `static let` whose value a function of the program makes.

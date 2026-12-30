@@ -1,0 +1,164 @@
+// Values computed while compiling: `comptime e` and `comptime { … }` where a value stands.
+//
+// Each becomes a constant of its own in front of the declaration it is in, and a block
+// also a function that the constant calls.
+use compiler::stage::{Copy, Edit, Part, Stage, excerpt, part_of, replace};
+use syntax::ast::Expr;
+use syntax::ast::ExprKind;
+use syntax::ast::File;
+use syntax::ast::ItemKind;
+use syntax::ast::UnaryOp;
+use syntax::diagnostic::Diagnostic;
+use syntax::token::Tok;
+use syntax::token::Tokens;
+use syntax::walk::Node;
+use syntax::walk::children;
+use text::{Searchable, Text};
+
+/// How the names begin that this makes.
+const PREFIX: string = "__comptime_";
+
+fn is_comptime(string name) -> bool {
+    return name.starts_with(PREFIX);
+}
+
+/// "const `N`", or what the program says for one made here.
+fn const_name(string name) -> string {
+    return if is_comptime(name) {
+        "this `comptime` expression"
+    } else {
+        "const `" + name + "`"
+    };
+}
+
+/// Whether tokens have a `comptime` that `comptime if` did not take.
+fn has_comptime(Tokens tokens) -> bool {
+    for k in tokens.kinds {
+        if k == Tok::Comptime {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Moves the `comptime`s that have none in them. Done again until it gives nothing, it
+/// moves all.
+fn hoisted(File tree, Stage stage) -> Vec<Edit> {
+    let out: Vec<Edit> = [];
+    for item in tree.items {
+        if let ItemKind::Comptime(_) = item.kind {
+            continue;
+        }
+        let found: Vec<Expr> = [];
+        inner(Node::Item(item), found);
+        for e in found {
+            out.push(moved(item.start, e, stage));
+        }
+        for e in found {
+            out.push(
+                replace(
+                    e.start,
+                    e.end,
+                    PREFIX + e.start.show(),
+                    new Part(0, 0, e.start, e.end, "", -1, Vec::new()),
+                ),
+            );
+        }
+    }
+    return out;
+}
+
+/// Puts the `comptime`s below `n` that have none in them into `out`. Whether there is any.
+fn inner(Node n, Vec<Expr> out) -> bool {
+    let any = false;
+    for c in children(n) {
+        if inner(c, out) {
+            any = true;
+        }
+    }
+    if any {
+        return true;
+    }
+    if let Node::Expr(e) = n {
+        let is_one = match e.kind {
+            ExprKind::Comptime(_) => true,
+            ExprKind::Unary(op, _) => op == UnaryOp::Comptime,
+            default => false,
+        };
+        if is_one {
+            out.push(e);
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The constant for `e`, in front of what starts at `at`.
+fn moved(int at, Expr e, Stage stage) -> Edit {
+    let name = PREFIX + e.start.show();
+    let head = "const " + name + " = ";
+    let tail = ";";
+    let start = 0;
+    let end = e.end;
+    match e.kind {
+        ExprKind::Comptime(b) => {
+            head = "fn " + name + "_body() ";
+            tail = "\nconst " + name + " = " + name + "_body();";
+            start = b.start;
+        },
+        ExprKind::Unary(_, x) => {
+            start = x.start;
+        },
+        default => {},
+    }
+    let first = 0;
+    while stage.tokens.start(first) != start {
+        first += 1;
+    }
+    let last = first + 1;
+    while stage.tokens.end(last - 1) != end {
+        last += 1;
+    }
+    let text = excerpt(stage, first, last);
+    let copies: Vec<Copy> = [];
+    for i in 0..text.at.len() {
+        let length = stage.tokens.end(first + i) - text.from[i];
+        let n = copies.len();
+        // What stands together as it did is one piece.
+        if n > 0 &&
+           text.at[i] - copies[n - 1].at == text.from[i] - copies[n - 1].from &&
+           text.from[i] >= text.from[i - 1] {
+            let c = copies[n - 1];
+            c.end = text.at[i] + length;
+            copies[n - 1] = c;
+        } else {
+            copies.push(new Copy(text.at[i], text.at[i] + length, text.from[i]));
+        }
+    }
+    for mut c in copies {
+        c.at += head.len();
+        c.end += head.len();
+    }
+    return new Edit(
+        at,
+        false,
+        -1,
+        false,
+        head + text.text + tail,
+        new Part(0, 0, e.start, e.end, "", -1, copies),
+    );
+}
+
+/// Says why a name of a function is not known in what this moved.
+fn explain(Diagnostic d, string whole, Vec<Part> parts) {
+    let p = part_of(parts, d.start);
+    if p < 0 || d.code != "E0100" || d.help.is_some() {
+        return;
+    }
+    let text = whole.slice(parts[p].at, parts[p].end).unwrap_or("");
+    if text.starts_with("const " + PREFIX) || text.starts_with("fn " + PREFIX) {
+        d.help = Option::Some(
+            "a `comptime` expression is computed while compiling, so it cannot use local variables or parameters",
+        );
+    }
+}

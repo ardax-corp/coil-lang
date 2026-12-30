@@ -135,6 +135,9 @@ shared class Code {
     pub slots: Vec<int>,
     /// The numbers of `SERVICES`.
     pub services: HashMap<string, int>,
+    /// Where instructions begin, and for each the module it is from and its place there.
+    pub marks: Vec<int>,
+    pub places: Vec<(int, int)>,
 }
 
 fn new_code() -> Code {
@@ -150,6 +153,8 @@ fn new_code() -> Code {
         Vec::new(),
         Vec::new(),
         services,
+        Vec::new(),
+        Vec::new(),
     );
 }
 
@@ -189,6 +194,25 @@ impl Code {
         }
     }
 
+    /// The module and the place that the word `pc` comes from.
+    pub fn place(int pc) -> (int, int) {
+        let low = 0;
+        let high = self.marks.len();
+        while low < high {
+            let mid = (low + high) / 2;
+            if self.marks[mid] <= pc {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        return if low == 0 {
+            (-1, 0)
+        } else {
+            self.places[low - 1]
+        };
+    }
+
     /// `words` with their count before them.
     fn list(Vec<int> words) {
         self.words.push(words.len());
@@ -205,10 +229,22 @@ impl Code {
         // The places of blocks' numbers, which their places replace.
         let jumps: Vec<int> = [];
         let extra = 0;
+        let places: Vec<(int, int)> = [];
+        while places.len() < size {
+            places.push((-1, 0));
+        }
+        for l in f.value_locs {
+            places[l.key] = (l.loc.file, l.loc.start);
+        }
         for b in f.blocks {
             blocks.push(self.words.len());
             let tested = b.term.unwrap_or(Term::Unreachable);
             for x in b.insts {
+                let (file, _) = places[x.dest];
+                if file >= 0 {
+                    self.marks.push(self.words.len());
+                    self.places.push(places[x.dest]);
+                }
                 self.instruction(f, x.dest, x.op, tested, heap, work);
             }
             match tested {

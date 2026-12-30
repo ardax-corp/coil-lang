@@ -4,12 +4,18 @@ use compiler::builtin::PRELUDE_TRAITS;
 use compiler::builtin::declarations;
 use compiler::builtin::home;
 use compiler::builtin::is_attribute;
+use compiler::comptime::has_comptime;
+use compiler::comptime::hoisted;
 use compiler::derive::Derived;
 use compiler::derive::derived;
 use compiler::macros::Macro;
 use compiler::macros::lowered;
 use compiler::stage::Edit;
 use compiler::stage::Stage;
+use compiler::target::Target;
+use compiler::target::TargetName;
+use compiler::target::gate;
+use compiler::target::target_names;
 use syntax::ast::Expr;
 use syntax::ast::ExprKind;
 use syntax::ast::File;
@@ -42,6 +48,8 @@ class Module {
     pub stage: Stage,
     /// Whether its macros are not done.
     pub open: bool,
+    /// What it calls the module `target`.
+    pub target: Vec<TargetName>,
 }
 
 /// A name a `use` brings in.
@@ -121,8 +129,8 @@ const DONE: int = 2;
 
 /// Reads `source` and what it needs. `find` gives the text of the module at a
 /// path like `a/b`, if there is one.
-fn read(string source, string -> Option<string> find) -> Loader {
-    let l = new Loader(Vec::new(), 0, HashMap::new(), 0);
+fn read(string source, string -> Option<string> find, Target target) -> Loader {
+    let l = new Loader(Vec::new(), 0, HashMap::new(), 0, target);
     l.add("", source, false);
     l.link_new(find);
     // `string::format` is known without a `use`.
@@ -200,13 +208,14 @@ class Loader {
     pub known: HashMap<string, int>,
     /// How many of the modules have their imports.
     pub linked: int,
+    pub target: Target,
 }
 
 impl Loader {
     pub fn add(string path, string source, bool native) -> int {
         let parsed = parse_at(source, 0, self.next_id);
         self.next_id = parsed.next_id;
-        let (has_macros, uses) = marks(parsed.tokens, source);
+        let (has_macros, uses, asks) = marks(parsed.tokens, source);
         let m = new Module(
             path,
             source,
@@ -220,7 +229,7 @@ impl Loader {
             Vec::new(),
             new Stage(
                 source + "\n",
-                if has_macros || uses {
+                if has_macros || uses || asks {
                     parsed.tokens
                 } else {
                     new Tokens(Vec::new(), Vec::new())
@@ -228,18 +237,47 @@ impl Loader {
                 parsed.comments,
                 Vec::new(),
             ),
-            uses,
+            false,
+            Vec::new(),
         );
         self.modules.push(m);
         let at = self.modules.len() - 1;
         self.known.insert(path, at);
+        if asks && self.gate(at) {
+            let (still, more, _) = marks(
+                self.modules[at].stage.tokens,
+                self.modules[at].stage.whole,
+            );
+            has_macros = still;
+            uses = more;
+        }
         if has_macros {
             self.lower(at);
         }
-        if !uses {
+        if uses {
+            self.modules[at].open = true;
+        } else {
             self.close(at);
         }
         return at;
+    }
+
+    /// Puts in place what module `at` asks of the machine. Whether that changed it.
+    fn gate(int at) -> bool {
+        let m = self.modules[at];
+        if m.diagnostics.len() > 0 {
+            return false;
+        }
+        let names = target_names(m.tree, m.target);
+        let done = gate(m.tree, self.target, names);
+        self.modules[at].target = names;
+        for d in done.diagnostics {
+            self.modules[at].diagnostics.push(d);
+        }
+        if done.edits.len() > 0 {
+            self.edit(at, done.edits);
+        }
+        return done.edits.len() > 0;
     }
 
     /// Makes the macros and templates of module `at` what they are.
@@ -282,7 +320,13 @@ impl Loader {
     /// Changes the text of module `at`.
     pub fn change(int at, Vec<Edit> edits) {
         self.edit(at, edits);
-        let (has_macros, _) = marks(self.modules[at].stage.tokens, self.modules[at].stage.whole);
+        let (has_macros, _, asks) = marks(
+            self.modules[at].stage.tokens,
+            self.modules[at].stage.whole,
+        );
+        if asks || self.modules[at].target.len() > 0 {
+            self.gate(at);
+        }
         if has_macros {
             self.lower(at);
         }
@@ -290,6 +334,13 @@ impl Loader {
 
     /// Adds what `derive` writes to module `at`, whose macros are done.
     pub fn close(int at) {
+        while has_comptime(self.modules[at].stage.tokens) && self.modules[at].diagnostics.len() == 0 {
+            let edits = hoisted(self.modules[at].tree, self.modules[at].stage);
+            if edits.len() == 0 {
+                break;
+            }
+            self.edit(at, edits);
+        }
         let m = self.modules[at];
         let whole = m.stage.whole;
         let end = whole.len();
@@ -422,9 +473,11 @@ impl Loader {
     }
 }
 
-/// Whether tokens declare macros or have templates, and whether they may use a
-/// macro other than `assert!`.
-fn marks(Tokens tokens, string source) -> (bool, bool) {
+/// Whether tokens declare macros or have templates, whether they may use a
+/// macro other than `assert!` or have a `comptime`, and whether they may ask
+/// something of the machine.
+fn marks(Tokens tokens, string source) -> (bool, bool, bool) {
+    let asks = false;
     let macros = false;
     let uses = false;
     let n = tokens.kinds.len();
@@ -432,6 +485,13 @@ fn marks(Tokens tokens, string source) -> (bool, bool) {
         let k = tokens.kinds[i];
         if k == Tok::Quote || k == Tok::Macro || k == Tok::Derive || k == Tok::Attr {
             macros = true;
+        }
+        if k == Tok::Comptime && i + 1 < n {
+            asks = asks || tokens.kinds[i + 1] == Tok::If;
+            uses = uses || tokens.kinds[i + 1] != Tok::If;
+        }
+        if !asks && is_word(k) && tokens.end(i) - tokens.start(i) == 6 {
+            asks = source.slice(tokens.start(i), tokens.end(i)).unwrap_or("") == "target";
         }
         if uses || i == 0 || i + 1 >= n {
             continue;
@@ -453,7 +513,7 @@ fn marks(Tokens tokens, string source) -> (bool, bool) {
             }
         }
     }
-    return (macros, uses);
+    return (macros, uses, asks);
 }
 
 /// The names that an assignment, `++` or `--` anywhere in the program writes

@@ -48,6 +48,19 @@ static let SERVICES: Vec<string> = [
     "map_remove",
     "map_compact",
     "map_clear",
+    // `compiler::outside` does those from here on.
+    "open",
+    "close",
+    "read",
+    "write",
+    "write_from",
+    "await_readable",
+    "await_writable",
+    "env_var",
+    "fs_exists",
+    "fs_is_file",
+    "fs_is_dir",
+    "fs_list_dir",
 ];
 
 const S_SHOW_INT: int = 0;
@@ -131,6 +144,9 @@ const S_MAP_LEN: int = 38;
 const S_MAP_REMOVE: int = 39;
 
 const S_MAP_COMPACT: int = 40;
+
+/// The first that `compiler::outside` does.
+const S_OUTSIDE: int = 42;
 
 /// What a function of the runtime gives.
 shared class Answer {
