@@ -20,6 +20,8 @@ use compiler::hir::Un;
 use compiler::hir::VecFn;
 use compiler::hir::vec_writes;
 use compiler::hir::may_trap;
+use compiler::later::Later;
+use compiler::later::sees;
 use compiler::ssa::Ssa;
 use compiler::tidy::holds;
 use compiler::tidy::numbered;
@@ -540,6 +542,7 @@ class Tables {
     /// Whether any object has a `drop`: it may run wherever one can go, and change
     /// what a shared object or a static holds.
     pub drops: bool,
+    pub later: Later,
 }
 
 class Lower {
@@ -1933,17 +1936,28 @@ impl Lower {
 
     /// `x[i]`. Panics outside of `x`.
     fn index(int at, int x, int i, Type ty) -> Val {
-        let of = match self.look(x) {
-            Option::Some(v) => v,
-            Option::None => {
-                return Val::Never;
-            },
-        };
+        // The index may write to what it is one of.
+        let last = can_change(self.body.exprs[x].ty, self.body.classes) &&
+                   sees(self.known.later, self.body, x, x + 1, i);
+        let first = 0;
+        if !last {
+            first = match self.look(x) {
+                Option::Some(v) => v,
+                Option::None => {
+                    return Val::Never;
+                },
+            };
+        }
         let n = match self.at_word(i) {
             Option::Some(v) => v,
             Option::None => {
                 return Val::Never;
             },
+        };
+        let of = if last {
+            self.look(x).unwrap_or(first)
+        } else {
+            first
         };
         let from = self.ssa.func.types.len();
         let out = if self.body.exprs[x].ty == Type::String {
@@ -3159,10 +3173,15 @@ impl Lower {
         // may change them.
         let late: Vec<(int, int, int)> = [];
         let paths: Vec<Vec<int>> = [];
+        // And before those the ones that show what the others write.
+        let shown: Vec<(int, int, int)> = [];
         let i = 0;
         for a in args {
             let to = root(self.body, a);
-            if has(effect.writes, i) && to != -1 {
+            if self.is_shown(a, effect, i, args) {
+                shown.push((words.len(), a, i));
+                words.push(0);
+            } else if has(effect.writes, i) && to != -1 {
                 let path: Vec<int> = [];
                 if !self.indices(a, path) {
                     return Option::None;
@@ -3204,6 +3223,18 @@ impl Lower {
             }
             i += 1;
         }
+        for x in shown {
+            let given = if by_value {
+                self.one_word(x[1], effect, x[2], args)
+            } else {
+                self.argument(x[1], effect, x[2], args)
+            };
+            let v = flat(given)[0];
+            if effect.replaces {
+                self.risky.insert(v, true);
+            }
+            words[x[0]] = v;
+        }
         // The result may be a parameter's object that is written to again.
         let again = false;
         let held: Vec<int> = [];
@@ -3241,6 +3272,25 @@ impl Lower {
             i += 1;
         }
         return Option::Some((words, again, held));
+    }
+
+    /// Whether argument `i`, the node `a`, is an object that a later argument writes to
+    /// in place, and the function does not.
+    fn is_shown(int a, Effect effect, int i, Vec<int> args) -> bool {
+        let last = args[args.len() - 1];
+        let l = root(self.body, a);
+        if a == last ||
+           l < 0 ||
+           !can_change(self.body.exprs[a].ty, self.body.classes) ||
+           is_shared(self.body.exprs[a].ty, self.body.classes) {
+            return false;
+        }
+        for j in 0..args.len() {
+            if has(effect.writes, j) && root(self.body, args[j]) == l {
+                return false;
+            }
+        }
+        return sees(self.known.later, self.body, a, a + 1, last);
     }
 
     fn let_go(Vec<int> held) {

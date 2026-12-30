@@ -178,7 +178,9 @@ Classes and `Vec`s are values: a second name is a second value. An object is cop
 is written to while something else owns it, which its count says. A parameter that a
 function writes to is the caller's object: `compiler::writes` finds those, through
 all the calls a program makes, and the caller makes sure it is the only owner first.
-Writes this does not tell apart yet refuse their function: two written arguments that are the same object.
+An argument that is a place gives the object that is there when its turn comes; what a
+later argument writes inside that object is seen (`compiler::later`), another object put there is not.
+Two written arguments may be in different fields of one object. Writes this does not tell apart yet refuse their function: two written arguments that are the same object, or in one.
 This also holds for a value that comes out of an `if`, a `match` or `??`, where the
 Rust compiler has a bug (#3796), and out of a call (#3800).
 

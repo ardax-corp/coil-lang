@@ -1,0 +1,200 @@
+// What an argument sees of the ones after it.
+//
+// Arguments are made ready from the left. In `f(a.b, g(a))` the call of `g` may
+// write inside the object `a.b` is. That object is still the one `f` gets, so it
+// gets it with the write. Where `g` puts another object into `a.b`, `f` gets the one
+// that was there before.
+use collections::map::HashMap;
+use compiler::hir::Body;
+use compiler::hir::Kind;
+use compiler::hir::VecFn;
+use compiler::hir::lent_by;
+use compiler::hir::lent_to;
+use compiler::hir::vec_writes;
+use compiler::types::is_borrow;
+use compiler::writes::Effect;
+use compiler::writes::fields_to;
+use compiler::writes::has;
+use compiler::writes::root;
+
+/// The bodies of a program, and what was found of them. One for all, as finding it
+/// takes a while.
+shared class Later {
+    pub bodies: Vec<Option<Body>>,
+    pub effects: Vec<Effect>,
+    /// What function, parameter and part of it, as text, was asked for: whether the
+    /// function may put another object there.
+    pub asked: HashMap<string, bool>,
+}
+
+/// Whether the nodes from `from` to `to` write inside the object at the place `at`,
+/// and none may put another one there. The place is a local or in one.
+fn sees(Later later, Body body, int at, int from, int to) -> bool {
+    let l = root(body, at);
+    if l < 0 {
+        return false;
+    }
+    let path = fields_to(body, at);
+    for k in path {
+        if k < 0 && !steady(body, at, from, to) {
+            return false;
+        }
+    }
+    let met: Vec<string> = [];
+    let (writes, replaces) = later.look(body, l, path, from, to, met);
+    if replaces {
+        // Some were found while others were still open.
+        for m in met {
+            if !later.asked.get(m).unwrap_or(true) {
+                later.asked.remove(m);
+            }
+        }
+    }
+    return writes && !replaces;
+}
+
+/// Whether the indices in the place `at` are numbers, or locals that the nodes from
+/// `from` to `to` do not write to.
+fn steady(Body body, int at, int from, int to) -> bool {
+    return match body.exprs[at].kind {
+        Kind::Field(x, _) => steady(body, x, from, to),
+        Kind::Index(x, i) => {
+            let good = match body.exprs[i].kind {
+                Kind::Int(_) => true,
+                Kind::Local(l) => {
+                    let same = true;
+                    for k in from..to + 1 {
+                        if let Kind::Assign(place, _, _) = body.exprs[k].kind {
+                            same = same && root(body, place) != l;
+                        }
+                    }
+                    same
+                },
+                default => false,
+            };
+            good && steady(body, x, from, to)
+        },
+        default => true,
+    };
+}
+
+impl Later {
+    /// Whether the nodes write inside what `path` of local `l` leads to, and whether
+    /// they may put another object there. `met` gets what was asked on the way.
+    pub fn look(
+        Body body,
+        int l,
+        Vec<int> path,
+        int from,
+        int to,
+        Vec<string> met,
+    ) -> (bool, bool) {
+        let writes = false;
+        let at = from;
+        while at <= to {
+            // The places written below, by something that only its own code tells.
+            let below: Vec<int> = lent_to(body, at);
+            if let Option::Some(x) = lent_by(body, at) {
+                below.push(x[0]);
+            }
+            match body.exprs[at].kind {
+                Kind::Assign(place, _, _) => {
+                    if root(body, place) == l {
+                        if leads(fields_to(body, place), path) {
+                            return (true, true);
+                        }
+                        writes = writes || leads(path, fields_to(body, place));
+                    }
+                },
+                Kind::Vec(g, args) => {
+                    if vec_writes(g) && root(body, args[0]) == l {
+                        let own = fields_to(body, args[0]);
+                        if own.len() < path.len() && leads(own, path) && g != VecFn::Push {
+                            return (true, true);
+                        }
+                        writes = writes || leads(path, own);
+                    }
+                },
+                Kind::New(args, k) => {
+                    for i in 0..args.len() {
+                        if is_borrow(body.exprs[at].ty, k[i], body.classes) {
+                            below.push(args[i]);
+                        }
+                    }
+                },
+                Kind::CallValue(_, args) => {
+                    for a in args {
+                        below.push(a);
+                    }
+                },
+                Kind::Call(g, _, args) => {
+                    for i in 0..args.len() {
+                        if !has(self.effects[g].writes, i) || root(body, args[i]) != l {
+                            continue;
+                        }
+                        let own = fields_to(body, args[i]);
+                        writes = writes || leads(own, path) || leads(path, own);
+                        if own.len() < path.len() && leads(own, path) {
+                            let rest: Vec<int> = [];
+                            for k in own.len()..path.len() {
+                                rest.push(path[k]);
+                            }
+                            if self.replaces(g, i, rest, met) {
+                                return (true, true);
+                            }
+                        }
+                    }
+                },
+                default => {},
+            }
+            for x in below {
+                if root(body, x) == l {
+                    let own = fields_to(body, x);
+                    if own.len() < path.len() && leads(own, path) {
+                        return (true, true);
+                    }
+                    writes = writes || leads(path, own);
+                }
+            }
+            at += 1;
+        }
+        return (writes, false);
+    }
+
+    /// Whether function `f` may put another object where `path` of its parameter `p`
+    /// leads to.
+    fn replaces(int f, int p, Vec<int> path, Vec<string> met) -> bool {
+        let name = f.show() + " " + p.show();
+        for k in path {
+            name += " " + k.show();
+        }
+        if let Option::Some(known) = self.asked.get(name) {
+            return known;
+        }
+        let out = match self.bodies[f] {
+            Option::Some(body) => {
+                // One that is asked for again on the way adds nothing.
+                self.asked.insert(name, false);
+                met.push(name);
+                let (_, replaces) = self.look(body, p, path, 0, body.exprs.len() - 1, met);
+                replaces
+            },
+            Option::None => false,
+        };
+        self.asked.insert(name, out);
+        return out;
+    }
+}
+
+/// Whether the fields `path` begin with `first`.
+fn leads(Vec<int> first, Vec<int> path) -> bool {
+    if first.len() > path.len() {
+        return false;
+    }
+    for i in 0..first.len() {
+        if first[i] != path[i] {
+            return false;
+        }
+    }
+    return true;
+}

@@ -2584,3 +2584,52 @@ fn copies(int n) -> string {
     assert!(text(source, "f", [5]) == "8 3 [7, 17, 27, 37, 99]");
     assert!(text(source, "copies", [3]) == "[3, 0][3, 5]");
 }
+
+test("an argument sees what a later one writes in place") {
+    let source = "
+class T { pub items: Vec<int> }
+impl T { pub fn count(int n) -> int { return self.items.len() * 100 + n; } }
+class C { pub t: T, pub all: Vec<T> }
+fn total(T t, int n) -> int { return t.items.len() * 100 + n; }
+fn size(Vec<int> t, int n) -> int { return t.len() * 100 + n; }
+impl C {
+    pub fn grow() -> int { self.t.items.push(1); self.all[0].items.push(3); return self.t.items.len() - 1; }
+    pub fn swap() -> int { self.t.items = [1, 2, 3, 4]; self.t = new T([1, 2, 3, 4, 5]); return 1; }
+    pub fn calls() -> Vec<int> {
+        return [total(self.t, self.grow()), self.t.count(self.grow()), size(self.t.items, self.grow())];
+    }
+    pub fn others() -> Vec<int> {
+        return [total(self.all[0], self.grow()), self.t.items[self.grow()]];
+    }
+    pub fn swapped() -> int { return total(self.t, self.swap()); }
+}
+fn f(int n) -> string {
+    let c = new C(new T([n]), [new T([n])]);
+    let was = c;
+    let calls = c.calls().show();
+    let others = c.others().show();
+    let gone = size(c.t.items, c.swap());
+    return calls + others + gone.show() + \" \" + was.t.items.len().show();
+}";
+    let got = text(source, "f", [8]);
+    assert!(got == "[201, 302, 403][504, 1]601 1", got);
+}
+
+test("two arguments written in different fields of one object") {
+    let source = "
+class In { pub a: Vec<int>, pub b: Vec<int> }
+class Out { pub in_: In, pub c: Vec<int> }
+fn both(Vec<int> x, Vec<int> y) { x.push(1); y.push(2); y.push(x.len()); }
+fn ab(Out o) { both(o.in_.a, o.in_.b); both(o.c, o.in_.a); }
+fn f(int n) -> string {
+    let o = new Out(new In([], []), [n]);
+    let copy = o;
+    let deep = o.in_;
+    ab(o);
+    both(o.in_.b, o.c);
+    let kept = copy.c.len() * 100 + copy.in_.a.len() * 10 + deep.a.len();
+    return o.in_.a.show() + o.in_.b.show() + o.c.show() + kept.show();
+}";
+    let got = text(source, "f", [7]);
+    assert!(got == "[1, 2, 2][2, 1, 1][7, 1, 2, 3]100", got);
+}

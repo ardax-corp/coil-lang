@@ -1539,7 +1539,8 @@ impl Counter {
         if let Option::Some(g) = guard {
             word = self.make(out, ty, Op::Select { ty: ty, cond: g, yes: word, no: r });
         }
-        return new Owner(out, self.like(out, v, r, word));
+        let same = self.like(out, v, r, word);
+        return new Owner(out, same);
     }
 
     /// The word made of `word` as `v` is made of `r`.
