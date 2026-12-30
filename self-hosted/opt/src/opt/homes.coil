@@ -23,6 +23,7 @@ use opt::host::PURE;
 use opt::host::host_effects;
 use opt::settle::is_phi;
 use opt::shape::Shape;
+use opt::shape::holds;
 use opt::shape::filled;
 
 /// A home holds nothing.
@@ -414,13 +415,4 @@ fn same(Vec<int> a, Vec<int> b) -> bool {
         }
     }
     return true;
-}
-
-fn holds(Vec<int> list, int x) -> bool {
-    for y in list {
-        if x == y {
-            return true;
-        }
-    }
-    return false;
 }

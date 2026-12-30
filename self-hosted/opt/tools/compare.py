@@ -41,6 +41,12 @@ def quiet(cmd, **kw):
         return None
 
 
+def without_places(errors):
+    """A check of the runtime that was called for a line names the line too
+    once its caller has the call itself."""
+    return re.sub(rb"(?m)^(panic: .*?) at \S+:\d+:\d+$", rb"\1", errors)
+
+
 def instructions(archive, seen):
     """What a run of the archive takes, its machine code taken from the cache.
     `seen` holds the counts of earlier runs."""
@@ -70,7 +76,7 @@ def main():
     ap.add_argument("--every", type=int, default=1, metavar="N", help="take one file of N")
     ap.add_argument("--show", type=int, default=10, metavar="N", help="print N cases of each kind")
     ap.add_argument("--cost", action="store_true", help="count instructions")
-    ap.add_argument("--keep", type=Path, help="work in this folder, and leave it")
+    ap.add_argument("--keep", type=Path, help="work in this folder, and leave it for the next run with the same files")
     args = ap.parse_args()
     check_hosts()
     files = sorted(
@@ -96,18 +102,25 @@ def main():
 
         def build(job, level=("-O", "0"), end="ccoil"):
             i, f = job
+            made = tmp / f"{i}.{end}"
+            if args.keep and made.exists() and made.stat().st_mtime > max(f.stat().st_mtime, (RELEASE / "coil").stat().st_mtime):
+                return i
             tests = [] if args.cost else ["--include-tests"]
             done = quiet([RELEASE / "coil", "compile", *level, "--fold-calls", "off" if args.cost else "on", "--no-build-cache", *tests, *GRANTS,
-                          "--root", stdlib, "--root", REPO / "examples/src", "--root", f.parent, f, "-o", tmp / f"{i}.{end}"], cwd=f.parent)
+                          "--root", stdlib, "--root", REPO / "examples/src", "--root", f.parent, f, "-o", made], cwd=f.parent)
             return i if done and done.returncode == 0 else None
 
         built = [i for i in pool.map(build, enumerate(files)) if i is not None]
         subprocess.run([SECTION, "read", tmp / "raw"], input="".join(f"{tmp}/{i}.ccoil\n" for i in built), text=True, check=True)
-        listing = tmp / "list"
-        listing.write_text("".join(f"{tmp}/raw/{n}.cnmir\n" for n in range(len(built))))
-        if subprocess.run([RELEASE / "coil", "run", "-A", tmp / "opt.ccoil", "--", tmp / "opt", listing]).returncode:
-            at = int(Path((tmp / "opt/last").read_text()).stem)
-            sys.exit(f"stopped at {files[built[at]]}")
+
+        def optimize(part):
+            listing = tmp / f"list{part}"
+            listing.write_text("".join(f"{tmp}/raw/{n}.cnmir\n" for n in range(part, len(built), os.cpu_count())))
+            if subprocess.run([RELEASE / "coil", "run", "-A", tmp / "opt.ccoil", "--", tmp / "opt", listing]).returncode:
+                return files[built[int(Path(Path(f"{listing}.last").read_text()).stem)]]
+
+        if stopped := [f for f in pool.map(optimize, range(os.cpu_count())) if f]:
+            sys.exit(f"stopped at {', '.join(map(str, stopped))}")
 
         def check(job):
             n, i = job
@@ -129,7 +142,7 @@ def main():
                 return i, [("run differs each time", None)]
             if b is None or (a.stdout, a.returncode) != (b.stdout, b.returncode):
                 return i, [("other run", "no end" if b is None else (b.stdout + b.stderr).decode(errors="replace")[-600:])]
-            if a.stderr != b.stderr:
+            if without_places(a.stderr) != without_places(b.stderr):
                 return i, [("other errors", f"\n{a.stderr.decode(errors='replace')[-700:]}\n----\n{b.stderr.decode(errors='replace')[-700:]}")]
             return i, [("same run", None)]
 

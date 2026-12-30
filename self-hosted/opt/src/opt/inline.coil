@@ -21,12 +21,15 @@ use mir::inst::Ty;
 use mir::inst::cast_allows;
 use mir::inst::defines;
 use mir::inst::is_heap_word;
+use mir::inst::reads;
 use mir::inst::word_class;
 use mir::rename::renamed;
 use mir::rename::renamed_term;
+use opt::effects::stays;
 use opt::settle::is_phi;
 use opt::settle::other_pred;
 use opt::shape::Shape;
+use opt::shape::holds;
 use opt::shape::filled;
 
 /// The cost of a body that is copied to every call.
@@ -278,7 +281,7 @@ fn fits_in(Func f, Func g, Inst call, Option<int> hi, Vec<int> more, Vec<int> ar
     if f.flags.opaque_words != g.flags.opaque_words && makes_objects(g) {
         return false;
     }
-    if args.len() != g.params.len() ||
+    if args.len() > g.params.len() ||
        hi.is_some() != g.ret_hi.is_some() ||
        more.len() != g.ret_more.len() {
         return false;
@@ -286,6 +289,13 @@ fn fits_in(Func f, Func g, Inst call, Option<int> hi, Vec<int> more, Vec<int> ar
     let i = 0;
     for a in args {
         if !turns(f.ty(a), g.ty(g.params[i])) {
+            return false;
+        }
+        i += 1;
+    }
+    // A method that does not read its receiver may be called without one.
+    while i < g.params.len() {
+        if reads_value(g, g.params[i]) {
             return false;
         }
         i += 1;
@@ -316,6 +326,20 @@ fn fits_in(Func f, Func g, Inst call, Option<int> hi, Vec<int> more, Vec<int> ar
         }
     }
     return true;
+}
+
+fn reads_value(Func g, int v) -> bool {
+    for b in g.blocks {
+        for i in b.insts {
+            if holds(reads(i.op), v) {
+                return true;
+            }
+        }
+        if holds(b.end().uses(), v) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn makes_objects(Func g) -> bool {
@@ -645,6 +669,29 @@ fn locations(Func f, Func g, Section s, int call, Vec<int> to, int b, int first,
         kept.push(new LocOf(after, l));
         f.term_locs = kept;
     }
+    if let Option::Some(l) = at {
+        // Code that says nothing of where it is has the place of the call.
+        let told = filled(g.types.len(), 0);
+        for x in g.value_locs {
+            told[x.key] = known(x.loc);
+        }
+        for x in g.op_locs {
+            told[x.key] = known(x.loc);
+        }
+        let scope = 0;
+        for x in g.blocks {
+            for i in x.insts {
+                if told[i.dest] != 0 || !stays(g, i) {
+                    continue;
+                }
+                if scope == 0 {
+                    s.scopes.push(new InlineScope(g.name, l, true));
+                    scope = s.scopes.len();
+                }
+                f.value_locs.push(new LocOf(to[i.dest], new Loc(l.file, l.start, l.end, scope)));
+            }
+        }
+    }
     if g.value_locs.len() + g.op_locs.len() + g.term_locs.len() == 0 {
         return;
     }
@@ -659,14 +706,29 @@ fn locations(Func f, Func g, Section s, int call, Vec<int> to, int b, int first,
     let scope = s.scopes.len();
     let scopes: HashMap<int, int> = HashMap::new();
     for l in g.value_locs {
+        if known(l.loc) == 0 {
+            continue;
+        }
         f.value_locs.push(new LocOf(to[l.key], within(l.loc, scope, s, scopes)));
     }
     for l in g.op_locs {
+        if known(l.loc) == 0 {
+            continue;
+        }
         f.op_locs.push(new LocOf(to[l.key], within(l.loc, scope, s, scopes)));
     }
     for l in g.term_locs {
         f.term_locs.push(new LocOf(l.key + first, within(l.loc, scope, s, scopes)));
     }
+}
+
+/// 1 for a location that names a place.
+fn known(Loc l) -> int {
+    return if l.file == 0xffffffff {
+        0
+    } else {
+        1
+    };
 }
 
 /// `l` of a copied body, whose call is scope `scope`. `scopes` has the copies

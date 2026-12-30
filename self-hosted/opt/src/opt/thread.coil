@@ -23,6 +23,7 @@ use mir::rename::renamed;
 use mir::rename::renamed_term;
 use opt::settle::is_phi;
 use opt::shape::Shape;
+use opt::shape::holds;
 use opt::shape::filled;
 use opt::shape::preds_of;
 use opt::shape::retargeted;
@@ -467,15 +468,6 @@ fn compared(CmpOp o, int x, int y) -> Word {
     } else {
         0
     });
-}
-
-fn holds(Vec<int> list, int x) -> bool {
-    for y in list {
-        if x == y {
-            return true;
-        }
-    }
-    return false;
 }
 
 /// The value `v` of block `home` is also defined at the end of other blocks:

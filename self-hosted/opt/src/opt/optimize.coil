@@ -3,6 +3,7 @@ use collections::map::HashMap;
 use mir::func::Func;
 use mir::func::Section;
 use mir::inst::Op;
+use opt::apart::apart;
 use opt::effects::World;
 use opt::inline::Callees;
 use opt::homes::quiet_homes;
@@ -27,6 +28,10 @@ fn optimize(Section s) {
         settled(f, world);
         if let Option::Some(label) = s.bodies[k].entry {
             if inline(f, label, s, callees) {
+                settle(f, themselves(f));
+                settled(f, world);
+            }
+            if apart(f, world) {
                 settle(f, themselves(f));
                 settled(f, world);
             }

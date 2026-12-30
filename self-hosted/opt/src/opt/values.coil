@@ -6,6 +6,7 @@
 // blocks below it. Memory has a version for each kind of word, which an
 // instruction that may write one makes new; a read is the same read again
 // when its version is.
+use collections::map::HashMap;
 use mir::func::Func;
 use mir::inst::AllocKind;
 use mir::inst::BinOp;
@@ -22,6 +23,7 @@ use mir::inst::Ty;
 use mir::inst::UnaryOp;
 use mir::inst::defines;
 use mir::inst::is_int;
+use mir::inst::reads;
 use mir::rename::renamed;
 use mir::rename::renamed_term;
 use opt::effects::ELEMENTS;
@@ -30,12 +32,14 @@ use opt::effects::LENGTHS;
 use opt::effects::SHRINKS;
 use opt::effects::STATICS;
 use opt::effects::World;
+use opt::effects::computes;
 use opt::host::PURE;
 use opt::host::host_effects;
 use opt::settle::actual;
 use opt::settle::settle;
 use opt::settle::themselves;
 use opt::shape::Shape;
+use opt::shape::holds;
 use opt::shape::filled;
 
 /// What a row of the table is about, its first word. Operators come on top of
@@ -186,6 +190,22 @@ impl Memory {
         return self.fields;
     }
 
+    /// The version of the last change of any kind.
+    pub fn latest() -> int {
+        let x = self.fields;
+        for y in [self.elements, self.lengths, self.shrinks, self.globals] {
+            if y > x {
+                x = y;
+            }
+        }
+        for y in self.slots {
+            if y > x {
+                x = y;
+            }
+        }
+        return x;
+    }
+
     /// All that `changed` names is new, from version `now`.
     pub fn change(int changed, int now) {
         if changed & FIELDS != 0 {
@@ -242,6 +262,12 @@ class Walk {
     block: int,
     pub changed: bool,
     pure: Vec<bool>,
+    /// How much was done so far that is more than to compute a value, and
+    /// that number at each addition.
+    done: int,
+    added: HashMap<int, int>,
+    /// Additions that a later one stops the program for as well.
+    pub covered: Vec<int>,
 }
 
 /// Rewrites `f` with what one walk finds. Whether it found anything.
@@ -293,6 +319,9 @@ fn simplify(Func f, World world) -> bool {
         0,
         false,
         pure,
+        0,
+        HashMap::new(),
+        [],
     );
     let stack: Vec<int> = [0];
     while stack.len() > 0 {
@@ -304,8 +333,39 @@ fn simplify(Func f, World world) -> bool {
         }
     }
     f.blocks = w.f.blocks;
+    f.types = w.f.types;
+    drop_covered(f, w.covered, w.to);
     settle(f, w.to);
     return w.changed;
+}
+
+/// Drops the additions in `covered` nothing reads any more.
+fn drop_covered(Func f, Vec<int> covered, Vec<int> to) {
+    if covered.len() == 0 {
+        return;
+    }
+    let used = filled(f.types.len(), 0);
+    for b in f.blocks {
+        for i in b.insts {
+            for v in reads(i.op) {
+                used[actual(to, v)] += 1;
+            }
+        }
+        for v in b.end().uses() {
+            used[actual(to, v)] += 1;
+        }
+    }
+    for b in 0..f.blocks.len() {
+        let kept: Vec<Inst> = [];
+        for i in f.blocks[b].insts {
+            if used[i.dest] != 0 || !holds(covered, i.dest) {
+                kept.push(i);
+            }
+        }
+        if kept.len() < f.blocks[b].insts.len() {
+            f.blocks[b].insts = kept;
+        }
+    }
 }
 
 /// Which values are an `int` no less than 0. Adding two of them stops the
@@ -457,6 +517,7 @@ impl Walk {
 
     pub fn walk(int b) {
         self.block = b;
+        self.done += 1;
         let m = self.before(b);
         self.arrive(b);
         self.out = [];
@@ -486,10 +547,24 @@ impl Walk {
                 self.out.push(new Inst(i.dest, op));
                 continue;
             }
+            if self.counts_nothing(op) {
+                self.changed = true;
+                continue;
+            }
             op = self.step(i.dest, op, m);
             if self.to[i.dest] == i.dest {
                 self.made[i.dest] = op;
                 self.out.push(new Inst(i.dest, op));
+            }
+            if !computes(op) {
+                self.done += 1;
+            } else if let Op::Bin {
+                op: _,
+                ty: _,
+                lhs: _,
+                rhs: _,
+            } = op {
+                self.added.insert(i.dest, self.done);
             }
             let changed = self.world.changed_by(op);
             if changed != 0 {
@@ -500,6 +575,42 @@ impl Walk {
         self.f.blocks[b].insts = self.out;
         self.memory[b] = m;
         self.f.blocks[b].term = Option::Some(self.end(b));
+    }
+
+    /// Whether `op` counts an owner of a word that is no object.
+    fn counts_nothing(Op op) -> bool {
+        return match op {
+            Op::RcInc { src, guard: _ } => self.bare(src, 0),
+            Op::RcDec { src, guard: _ } => self.bare(src, 0),
+            default => false,
+        };
+    }
+
+    /// Whether `v` is a constant whichever way led here.
+    fn bare(int v, int deep) -> bool {
+        match self.known[v] {
+            Known::Nothing => {},
+            default => {
+                return true;
+            },
+        }
+        if deep > 3 {
+            return false;
+        }
+        return match self.made[v] {
+            Op::Phi { ty: _, args } => {
+                let yes = true;
+                for a in args {
+                    if a.value != v && !self.bare(a.value, deep + 1) {
+                        yes = false;
+                    }
+                }
+                yes
+            },
+            Op::Cast { kind, to: _, src } => kind == CastKind::Word &&
+                                             (self.f.ty(src) == Ty::Bool || self.bare(src, deep + 1)),
+            default => false,
+        };
     }
 
     /// What is known in `b` because of the test before it.
@@ -673,6 +784,11 @@ impl Walk {
                     if let Option::Some(x) = found {
                         return x;
                     }
+                    if o == BinOp::Add {
+                        if let Option::Some(x) = self.one_sum(dest, lhs, rhs, ty) {
+                            return self.step(dest, x, m);
+                        }
+                    }
                     // The operands of these in one order.
                     if lhs > rhs &&
                        (o == BinOp::Add ||
@@ -681,6 +797,10 @@ impl Walk {
                         o == BinOp::BitOr ||
                         o == BinOp::Xor) {
                         op = Op::Bin { op: o, ty: ty, lhs: rhs, rhs: lhs };
+                    }
+                } else if ty == Ty::Bool {
+                    if let Option::Some(x) = self.either(dest, o, lhs, rhs, op) {
+                        return x;
                     }
                 }
                 return self.again(dest, op, m);
@@ -957,13 +1077,28 @@ impl Walk {
                 more: _,
                 target,
                 args,
-            } => if self.pure[dest] && hi.is_none() && args.len() <= 3 {
+            } => if !self.pure[dest] || hi.is_some() {
+                []
+            } else if self.numbers(args) && args.len() <= 3 {
                 [CALL + target, word(args, 0), word(args, 1), word(args, 2)]
+            } else if args.len() <= 2 {
+                // It may look into its objects.
+                [CALL + target, word(args, 0), word(args, 1), -2 - m.latest()]
             } else {
                 []
             },
             default => [],
         };
+    }
+
+    fn numbers(Vec<int> args) -> bool {
+        for a in args {
+            let t = self.f.ty(a);
+            if t != Ty::I64 && t != Ty::F64 && t != Ty::Bool {
+                return false;
+            }
+        }
+        return true;
     }
 
     /// What `op`, which may write memory, leaves of what is known.
@@ -1120,6 +1255,78 @@ impl Walk {
         return Option::None;
     }
 
+    /// A sum of a sum with a constant and another constant. Only for two of
+    /// one sign: then the one addition stops the program where one of the two
+    /// did.
+    fn one_sum(int dest, int lhs, int rhs, Ty ty) -> Option<Op> {
+        if let Known::Int(_) = self.value_of(lhs) {
+            let other = lhs;
+            lhs = rhs;
+            rhs = other;
+        }
+        if let Known::Int(y) = self.value_of(rhs) {
+            if let Op::Bin {
+                op: o,
+                ty: _,
+                lhs: a,
+                rhs: b,
+            } = self.made[lhs] {
+                if o != BinOp::Add {
+                    return Option::None;
+                }
+                if let Known::Int(_) = self.known[a] {
+                    let other = a;
+                    a = b;
+                    b = other;
+                }
+                if let Known::Int(x) = self.known[b] {
+                    if x > 0 == y > 0 {
+                        if let Option::Some(z) = computed(BinOp::Add, x, y) {
+                            let c = self.f.value(Ty::I64);
+                            let made = Op::Const { value: Const::I64(z) };
+                            self.to.push(c);
+                            self.made.push(made);
+                            self.known.push(Known::Int(z));
+                            self.natural.push(z >= 0);
+                            self.pure.push(false);
+                            self.out.push(new Inst(c, made));
+                            if self.added.get(lhs).unwrap_or(-1) == self.done {
+                                self.covered.push(lhs);
+                            }
+                            self.changed = true;
+                            return Option::Some(Op::Bin { op: BinOp::Add, ty: ty, lhs: a, rhs: c });
+                        }
+                    }
+                }
+            }
+        }
+        return Option::None;
+    }
+
+    /// `and`, `or` and `xor` of `bool`s one of which is known.
+    fn either(int dest, BinOp o, int lhs, int rhs, Op op) -> Option<Op> {
+        if let Known::Bool(_) = self.value_of(lhs) {
+            let other = lhs;
+            lhs = rhs;
+            rhs = other;
+        }
+        if lhs == rhs && (o == BinOp::BitAnd || o == BinOp::BitOr) {
+            return Option::Some(self.is(dest, lhs, op));
+        }
+        if let Known::Bool(x) = self.value_of(rhs) {
+            if o == BinOp::BitAnd || o == BinOp::BitOr {
+                if x == (o == BinOp::BitOr) {
+                    return Option::Some(self.is_bool(dest, x));
+                }
+                return Option::Some(self.is(dest, lhs, op));
+            }
+            if o == BinOp::Xor && !x {
+                return Option::Some(self.is(dest, lhs, op));
+            }
+        }
+        return Option::None;
+    }
+
     /// How a comparison comes out, where that is known.
     fn outcome(CmpOp o, Ty ty, int lhs, int rhs) -> Option<bool> {
         if ty == Ty::F64 {
@@ -1166,6 +1373,22 @@ impl Walk {
                 if o == CmpOp::Lt {
                     return Option::Some(false);
                 }
+            }
+        }
+        // Below as words without a sign is from 0 and below.
+        if self.natural[lhs] {
+            match o {
+                CmpOp::ULt => {
+                    if self.find(LESS, lhs, rhs, 0) == TRUE {
+                        return Option::Some(true);
+                    }
+                },
+                CmpOp::UGe => {
+                    if self.find(LESS, lhs, rhs, 0) == TRUE {
+                        return Option::Some(false);
+                    }
+                },
+                default => {},
             }
         }
         return match o {
@@ -1305,15 +1528,6 @@ fn word(Vec<int> args, int i) -> int {
         return args[i];
     }
     return -1;
-}
-
-fn holds(Vec<int> list, int x) -> bool {
-    for y in list {
-        if x == y {
-            return true;
-        }
-    }
-    return false;
 }
 
 fn opposite(CmpOp op, Ty ty) -> Option<CmpOp> {

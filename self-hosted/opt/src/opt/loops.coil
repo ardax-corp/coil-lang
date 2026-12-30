@@ -24,6 +24,7 @@ use opt::effects::computes;
 use opt::effects::traps;
 use opt::settle::is_phi;
 use opt::shape::Shape;
+use opt::shape::holds;
 use opt::shape::filled;
 use opt::shape::retargeted;
 
@@ -317,13 +318,4 @@ fn with(Op op, int from, int to, Func f) -> Op {
     }
     map[from] = to;
     return renamed(op, map);
-}
-
-fn holds(Vec<int> list, int x) -> bool {
-    for y in list {
-        if x == y {
-            return true;
-        }
-    }
-    return false;
 }

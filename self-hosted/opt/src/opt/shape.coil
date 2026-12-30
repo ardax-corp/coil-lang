@@ -203,6 +203,16 @@ fn filled(int n, int x) -> Vec<int> {
     return out;
 }
 
+/// Whether `x` is in `list`.
+fn holds(Vec<int> list, int x) -> bool {
+    for y in list {
+        if x == y {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// The blocks that go to each block.
 fn preds_of(Vec<Block> blocks) -> Vec<Vec<int>> {
     let out: Vec<Vec<int>> = Vec::new();
