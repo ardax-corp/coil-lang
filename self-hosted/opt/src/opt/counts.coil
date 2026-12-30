@@ -235,7 +235,7 @@ impl Counts {
             f,
             world,
             first_stores(f),
-            same_objects(f, nothing),
+            same_objects(f, nothing, []),
             births,
             Vec::new(),
             first,

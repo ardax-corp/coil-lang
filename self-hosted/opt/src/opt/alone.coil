@@ -31,34 +31,48 @@ const MOST: int = 60;
 /// their place. Whether there were any.
 fn alone(Func f, World world, Vec<int> to) -> bool {
     let checks: Vec<int> = [];
+    let shares: Vec<int> = [];
     for b in f.blocks {
         for i in b.insts {
-            if is_check(i.op) {
-                checks.push(i.dest);
+            if let Op::Cow { src, unique, field } = i.op {
+                if field.is_none() {
+                    if unique {
+                        checks.push(i.dest);
+                    } else {
+                        shares.push(i.dest);
+                    }
+                }
             }
         }
     }
     if checks.len() == 0 {
         return false;
     }
+    let preds = preds_of(f.blocks);
+    let moves = moves_of(f, shares);
     // Those thought to copy nothing, until all are right.
     let dropped = checks;
-    let preds = preds_of(f.blocks);
     let good = false;
     while !good && dropped.len() > 0 {
-        let l = Lone::of(f, world, dropped);
+        let l = Lone::of(f, world, dropped, moves);
         good = l.holds_true(preds);
         dropped = l.same;
     }
     if dropped.len() == 0 {
         return false;
     }
-    let object = same_objects(f, dropped);
+    let object = same_objects(f, dropped, moves);
+    let moved: Vec<int> = [];
+    for m in moves {
+        if holds(dropped, m.check) {
+            moved.push(m.share);
+        }
+    }
     let merged: HashMap<int, bool> = HashMap::new();
     for b in f.blocks {
         for i in b.insts {
             if let Op::Cow { src, unique: _, field: _ } = i.op {
-                if holds(dropped, i.dest) {
+                if holds(dropped, i.dest) || holds(moved, i.dest) {
                     to[i.dest] = src;
                     merged.insert(object[src], true);
                 }
@@ -70,7 +84,7 @@ fn alone(Func f, World world, Vec<int> to) -> bool {
         for i in f.blocks[b].insts {
             // Nothing was made that has to be told.
             if let Op::GcBarrier { object: o } = i.op {
-                if holds(dropped, o) {
+                if holds(dropped, o) || holds(moved, o) {
                     to[i.dest] = o;
                     continue;
                 }
@@ -96,9 +110,138 @@ fn is_check(Op op) -> bool {
     };
 }
 
+/// An object is given away: marked shared by `share` for its new name, the
+/// result of `check`, and never used by an old one again.
+class Move {
+    pub share: int,
+    pub check: int,
+}
+
+fn moves_of(Func f, Vec<int> shares) -> Vec<Move> {
+    let out: Vec<Move> = [];
+    if shares.len() == 0 {
+        return out;
+    }
+    let names = same_objects(f, [], []);
+    for b in f.blocks {
+        for k in 0..b.insts.len() {
+            let share = b.insts[k];
+            if !holds(shares, share.dest) {
+                continue;
+            }
+            let old = -1;
+            if let Op::Cow { src, unique: _, field: _ } = share.op {
+                old = names[src];
+            }
+            // Up to the check nothing else happens.
+            for n in k + 1..b.insts.len() {
+                let i = b.insts[n];
+                if let Op::Cow { src, unique, field } = i.op {
+                    if unique &&
+                       field.is_none() &&
+                       names[src] == names[share.dest] &&
+                       !used_after(f, names, [old, names[share.dest]], b.id, n) {
+                        out.push(new Move(share.dest, i.dest));
+                    }
+                    break;
+                }
+                if !only_keeps(i.op) {
+                    break;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// Whether `op` only says who owns an object.
+fn only_keeps(Op op) -> bool {
+    return match op {
+        Op::Const { value: _ } => true,
+        Op::Cast { kind, to: _, src: _ } => kind == CastKind::Word,
+        Op::GcBarrier { object: _ } => true,
+        Op::RcInc { src: _, guard } => guard.is_none(),
+        Op::HomeStore { home: _, value: _ } => true,
+        default => false,
+    };
+}
+
+/// Whether an object of `gone` is used by one of its names after instruction
+/// `at` of block `b`, more than to let go of it.
+fn used_after(Func f, Vec<int> names, Vec<int> gone, int b, int at) -> bool {
+    // The blocks where a name is made anew are not gone past.
+    let seen = filled(f.blocks.len(), 0);
+    let work: Vec<int> = [];
+    let first = true;
+    while first || work.len() > 0 {
+        let from = 0;
+        if first {
+            from = at + 1;
+            first = false;
+        } else {
+            b = work[work.len() - 1];
+            work.pop();
+        }
+        let ends = false;
+        for k in from..f.blocks[b].insts.len() {
+            let i = f.blocks[b].insts[k];
+            if is_phi(i) {
+                ends = ends || holds(gone, i.dest);
+                continue;
+            }
+            if holds(gone, i.dest) {
+                ends = true;
+            }
+            if ends {
+                break;
+            }
+            let fine = match i.op {
+                Op::RcDec { src: _, guard } => guard.is_none(),
+                Op::HomeStore { home: _, value: _ } => true,
+                Op::ClearWord { value: _ } => true,
+                default => false,
+            };
+            if !fine {
+                for v in reads(i.op) {
+                    if holds(gone, names[v]) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if ends {
+            continue;
+        }
+        for v in f.blocks[b].end().uses() {
+            if holds(gone, names[v]) {
+                return true;
+            }
+        }
+        for t in f.blocks[b].targets() {
+            for i in f.blocks[t].insts {
+                if let Op::Phi { ty: _, args } = i.op {
+                    for a in args {
+                        if a.block == b && holds(gone, names[a.value]) {
+                            return true;
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+            if seen[t] == 0 {
+                seen[t] = 1;
+                work.push(t);
+            }
+        }
+    }
+    return false;
+}
+
 /// For each value the first one that names the same object, whatever its type.
-/// `checks` are those of `cow.unique` that copy nothing.
-fn same_objects(Func f, Vec<int> checks) -> Vec<int> {
+/// `checks` are those of `cow.unique` that copy nothing, with `moves` after
+/// which nothing knows the object by another name.
+fn same_objects(Func f, Vec<int> checks, Vec<Move> moves) -> Vec<int> {
     let out = themselves(f);
     let same: Vec<bool> = [];
     for _ in out {
@@ -106,6 +249,9 @@ fn same_objects(Func f, Vec<int> checks) -> Vec<int> {
     }
     for v in checks {
         same[v] = true;
+    }
+    for m in moves {
+        same[m.share] = same[m.check];
     }
     // The constants that take the mark of a case off a word.
     let marks: HashMap<int, int> = HashMap::new();
@@ -202,11 +348,12 @@ class Lone {
     /// The objects that may have had another name before their last check, so
     /// that what is done to others may share them.
     wide: int,
+    moves: Vec<Move>,
 }
 
 impl Lone {
-    pub static fn of(Func f, World world, Vec<int> same) -> Lone {
-        let object = same_objects(f, same);
+    pub static fn of(Func f, World world, Vec<int> same, Vec<Move> moves) -> Lone {
+        let object = same_objects(f, same, moves);
         let bit = filled(f.types.len(), 0);
         let phis: HashMap<int, Vec<int>> = HashMap::new();
         let checked: HashMap<int, bool> = HashMap::new();
@@ -273,7 +420,7 @@ impl Lone {
                 }
             }
         }
-        return new Lone(f, world, same, object, bit, wide);
+        return new Lone(f, world, same, object, bit, wide, moves);
     }
 
     /// Whether each check of `same` finds its object alone. Takes those out that
@@ -354,6 +501,11 @@ impl Lone {
     fn then(Inst i, int now) -> int {
         if is_phi(i) {
             return now;
+        }
+        for m in self.moves {
+            if m.share == i.dest && holds(self.same, m.check) {
+                return now;
+            }
         }
         let looks = looks_only(i.op);
         for v in reads(i.op) {

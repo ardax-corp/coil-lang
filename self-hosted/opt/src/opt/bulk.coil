@@ -273,8 +273,7 @@ fn plan_of(Func f, Origins from, Turns t) -> Option<Plan> {
         } => true,
         default => false,
     };
-    // An object would need an owner more.
-    if !element || read < 0 || f.ty(value) == Ty::HeapRef || f.ty(read) != Ty::HeapRef {
+    if !element || taken || read < 0 || f.ty(read) != Ty::HeapRef {
         return Option::None;
     }
     let whole = false;

@@ -1,0 +1,165 @@
+// What both ways of a test compute, computed once in front of it.
+use collections::map::HashMap;
+use mir::func::Func;
+use mir::inst::BinOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::reads;
+use mir::rename::renamed;
+use opt::effects::computes;
+use opt::effects::traps;
+use opt::settle::is_phi;
+use opt::shape::holds;
+use opt::shape::preds_of;
+
+/// How many instructions of a block are looked at.
+const MOST: int = 24;
+
+/// Moves what both ways of a test start with in front of it. `to` tells what
+/// the second is now. Whether there was any.
+fn before_tests(Func f, Vec<int> to) -> bool {
+    let preds = preds_of(f.blocks);
+    let any = false;
+    for b in 0..f.blocks.len() {
+        if let Term::Br { cond: _, taken, not_taken } = f.blocks[b].end() {
+            if taken == not_taken || preds[taken].len() != 1 || preds[not_taken].len() != 1 {
+                continue;
+            }
+            // Only what the one block has, by its values: once a pair is out,
+            // what reads it may follow.
+            let mine = starts_of(f, taken);
+            let other = starts_of(f, not_taken);
+            let gone: Vec<int> = [];
+            for i in mine {
+                if reads_any(i.op, mine, gone) {
+                    continue;
+                }
+                for j in other {
+                    if holds(gone, j.dest) ||
+                       renamed(j.op, to) != i.op ||
+                       f.ty(i.dest) != f.ty(j.dest) {
+                        continue;
+                    }
+                    f.blocks[b].insts.push(i);
+                    to[j.dest] = i.dest;
+                    gone.push(i.dest);
+                    gone.push(j.dest);
+                    break;
+                }
+            }
+            if gone.len() > 0 {
+                any = true;
+                drop_from(f, taken, gone);
+                drop_from(f, not_taken, gone);
+            }
+        }
+    }
+    return any;
+}
+
+/// The first instructions of block `b` that may go in front of it.
+fn starts_of(Func f, int b) -> Vec<Inst> {
+    let out: Vec<Inst> = [];
+    let quiet = true;
+    let n = 0;
+    for i in f.blocks[b].insts {
+        n += 1;
+        if n > MOST {
+            break;
+        }
+        // Past one that does more than to compute only what cannot stop the
+        // program, and reads no memory.
+        let plain = match i.op {
+            Op::Const { value: _ } => true,
+            Op::Bin {
+                op: _,
+                ty: _,
+                lhs: _,
+                rhs: _,
+            } => true,
+            Op::Cmp {
+                op: _,
+                ty: _,
+                lhs: _,
+                rhs: _,
+            } => true,
+            Op::Cast { kind: _, to: _, src: _ } => true,
+            default => false,
+        };
+        if plain && (quiet || !traps(f, i.op)) {
+            out.push(i);
+        }
+        quiet = quiet && computes(i.op) && !is_phi(i);
+    }
+    return out;
+}
+
+/// Whether `op` reads one of `mine` that did not go yet.
+fn reads_any(Op op, Vec<Inst> mine, Vec<int> gone) -> bool {
+    for v in reads(op) {
+        for i in mine {
+            if i.dest == v && !holds(gone, v) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn drop_from(Func f, int b, Vec<int> gone) {
+    let kept: Vec<Inst> = [];
+    for i in f.blocks[b].insts {
+        if !holds(gone, i.dest) {
+            kept.push(i);
+        }
+    }
+    f.blocks[b].insts = kept;
+}
+
+/// Makes a division by a power of two the product with its inverse, which is
+/// exact. Whether there was any.
+fn by_inverses(Func f) -> bool {
+    let powers: HashMap<int, int> = HashMap::new();
+    for b in f.blocks {
+        for i in b.insts {
+            if let Op::Const { value } = i.op {
+                if let Const::F64(bits) = value {
+                    let power = (bits >> 52) & 2047;
+                    if bits & 0xfffffffffffff == 0 && power >= 1 && power <= 2045 {
+                        powers.insert(i.dest, bits);
+                    }
+                }
+            }
+        }
+    }
+    let any = false;
+    for b in 0..f.blocks.len() {
+        let out: Vec<Inst> = [];
+        for i in f.blocks[b].insts {
+            if let Op::Bin { op, ty, lhs, rhs } = i.op {
+                if let Option::Some(bits) = powers.get(rhs) {
+                    if op == BinOp::Div && ty == Ty::F64 {
+                        let power = (bits >> 52) & 2047;
+                        let flip = (bits ^ (power << 52)) | (2046 - power) << 52;
+                        let v = f.value(Ty::F64);
+                        out.push(new Inst(v, Op::Const { value: Const::F64(flip) }));
+                        out.push(
+                            new Inst(
+                                i.dest,
+                                Op::Bin { op: BinOp::Mul, ty: Ty::F64, lhs: lhs, rhs: v },
+                            ),
+                        );
+                        any = true;
+                        continue;
+                    }
+                }
+            }
+            out.push(i);
+        }
+        f.blocks[b].insts = out;
+    }
+    return any;
+}

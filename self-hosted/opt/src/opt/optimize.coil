@@ -7,10 +7,15 @@ use opt::alone::alone;
 use opt::apart::apart;
 use opt::bulk::in_bulk;
 use opt::counts::fewer_counts;
+use opt::early::before_tests;
+use opt::early::by_inverses;
 use opt::effects::World;
 use opt::inline::Callees;
 use opt::homes::quiet_homes;
 use opt::inline::inline;
+use opt::known::by_label;
+use opt::known::called_by_name;
+use opt::known::made_of;
 use opt::lanes::in_lanes;
 use opt::loops::out_of_loops;
 use opt::scan::by_bytes;
@@ -20,10 +25,14 @@ use opt::thread::thread;
 use opt::values::simplify;
 use text::Searchable;
 
+/// How often calls found by name are copied, each in the last.
+const MOST_ROUNDS: int = 4;
+
 /// Rewrites the functions of `s` as faster ones that do the same.
 fn optimize(Section s) {
     let world = World::of(s);
     let callees = Callees::of_section(s);
+    let at = by_label(s);
     for k in callees_first(s) {
         let f = s.bodies[k].func;
         if !may_change(f) {
@@ -37,9 +46,14 @@ fn optimize(Section s) {
                 settle(f, themselves(f));
                 settled(f, world);
             }
-            if inline(f, label, s, callees) {
+            let rounds = 0;
+            while inline(f, label, s, callees) || rounds == 0 {
+                rounds += 1;
                 settle(f, themselves(f));
                 settled(f, world);
+                if rounds > MOST_ROUNDS || !called_by_name(f, s, at) {
+                    break;
+                }
             }
             owners(f, world);
             if apart(f, world) {
@@ -75,6 +89,9 @@ fn owners(Func f, World world) {
 
 /// What is best done once to a loop, so after every copy was made.
 fn loops(Func f, World world) {
+    if by_inverses(f) {
+        settle(f, themselves(f));
+    }
     if quiet_homes(f, world) {
         settle(f, themselves(f));
     }
@@ -112,7 +129,12 @@ fn settled(Func f, World world) {
     while n < 6 {
         n += 1;
         let more = simplify(f, world);
-        if thread(f) {
+        let to = themselves(f);
+        let early = before_tests(f, to);
+        if early {
+            settle(f, to);
+        }
+        if thread(f) || early {
             settle(f, themselves(f));
         } else if !more {
             break;
@@ -123,15 +145,8 @@ fn settled(Func f, World world) {
 /// The positions of the bodies, those a body calls before it where they do
 /// not call it back.
 fn callees_first(Section s) -> Vec<int> {
-    let at: HashMap<int, int> = HashMap::new();
+    let at = by_label(s);
     let calls: Vec<Vec<int>> = [];
-    let k = 0;
-    for b in s.bodies {
-        if let Option::Some(label) = b.entry {
-            at.insert(label, k);
-        }
-        k += 1;
-    }
     for b in s.bodies {
         let list: Vec<int> = [];
         for block in b.func.blocks {
@@ -144,6 +159,16 @@ fn callees_first(Section s) -> Vec<int> {
                 } = i.op {
                     if let Option::Some(x) = at.get(target) {
                         list.push(x);
+                    }
+                }
+                if let Option::Some(label) = made_of(i.op) {
+                    if let Option::Some(x) = at.get(label) {
+                        list.push(x);
+                        if let Option::Some(twin) = s.bodies[x].func.pair_twin {
+                            if let Option::Some(y) = at.get(twin) {
+                                list.push(y);
+                            }
+                        }
                     }
                 }
             }
