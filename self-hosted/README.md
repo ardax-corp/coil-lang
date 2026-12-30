@@ -8,3 +8,5 @@ The parts of the toolchain that are written in Coil, on the branch
 - [`compiler`](compiler): checker and lowering to MIR, for functions of
   numbers and control flow so far.
 - [`opt`](opt): makes MIR faster.
+- [`link`](link): makes programs that run, with nothing of the Rust compiler in
+  them.

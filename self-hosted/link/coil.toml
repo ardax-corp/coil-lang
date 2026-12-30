@@ -1,0 +1,6 @@
+[package]
+name = "link"
+version = "0.1.0"
+
+[module]
+roots = ["./src", "../syntax/src", "../mir/src", "../compiler/src", "../opt/src"]

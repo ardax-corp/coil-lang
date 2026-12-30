@@ -1,0 +1,241 @@
+// The modules of the runtime that are in every program: the functions that write
+// text, and those that count and free objects, which native code puts in place.
+use compiler::compile::compile_with;
+use compiler::program::Program;
+use link::link::Piece;
+use string::slice_bytes;
+use text::{Joined, Searchable};
+
+/// A module, and the file in the folder of the runtime's sources.
+static let MODULES: Vec<(string, string)> = [
+    ("string::formatting", "string/formatting.coil"),
+    ("mem_rc", "mem_rc.coil"),
+    ("mem::slab", "mem/slab.coil"),
+    ("mem_region", "mem_region.coil"),
+];
+
+/// The modules whose functions nothing calls by name.
+fn is_hooks(string path) -> bool {
+    return path != "string::formatting";
+}
+
+/// The names of the numbers `mem::raw::layout` gives
+/// (`common::memory_layout::NAMES`). `tools/compare.py` checks them.
+static let LAYOUT: Vec<string> = [
+    "HEADER_COUNT",
+    "HEADER_FLAGS",
+    "FLAG_XHEAP",
+    "COUNT_IMMORTAL",
+    "HEAP_SLAB_LO",
+    "HEAP_SLAB_HI",
+    "HEAP_PUBLISHED_SPAN",
+    "COUNTS_GATE",
+    "COUNTS_FIN_WORDS",
+    "COUNTS_FIN_LEN",
+    "COUNTS_ALLOC_BYTES",
+    "COUNTS_LIVE",
+    "BUMP_NEXT",
+    "BUMP_END",
+    "BUMP_FREE",
+    "BUMP_BYTES",
+    "BUMP_FREE_LINK",
+    "HEAP_REGION_BUMPS",
+    "HEAP_FREE_GATE",
+    "HEAP_FREED_EARLY",
+    "HEADER_KEEP",
+    "STRING_HEADER_MASK",
+    "STRING_HEADER_WANT",
+    "STRING_CLASS",
+    "STRING_SIZE",
+    "STRING_TAG_AT",
+    "STRING_INLINE_TAG",
+    "STRING_SHARED_TAG",
+    "STRING_BUF_AT",
+    "STRING_ACCOUNTED_AT",
+    "STRING_REFS_AT",
+    "ENUM_HEADER_WANT",
+    "ENUM_TYPE_ID_AT",
+    "STORE_TAG_AT",
+    "STORE_INLINE_TAG",
+    "STORE_LEN_AT",
+    "STORE_KINDS_AT",
+    "STORE_SLOTS_AT",
+    "ENUM_CLASS",
+    "ENUM_SIZE",
+    "INSTANCE_HEADER_WANT",
+    "INSTANCE_TYPE_ID_AT",
+    "INSTANCE_CLASS",
+    "INSTANCE_SIZE",
+    "HEAP_CLASS_PLAIN",
+    "HEAP_CLASS_PLAIN_LEN",
+    "RECORD_TYPE_BASE",
+    "RECORD_TYPE_END",
+    "BUMP_USED",
+    "BUMP_SPARE",
+    "CHUNK_PTR",
+    "CHUNK_LINK",
+    "CHUNK_FIRST",
+    "CHUNK_END",
+    "TABLE_SEGS",
+    "TABLE_LEN",
+    "TABLE_LO",
+    "TABLE_HI",
+    "TABLE_ROOT",
+    "CHUNK_BYTES",
+    "CHUNK_INDEX",
+    "CHUNK_SLOT_SIZE",
+    "HEAP_CLASS_WIDE",
+    "STORE_SPILL_TAG",
+    "STORE_SPILL_PTR_AT",
+    "STORE_SPILL_LEN_AT",
+    "STORE_SPILL_CAP_AT",
+    "STORE_SPILL_KINDS_AT",
+    "WIDE_TAIL_AT",
+    "WIDE_CLASS",
+    "WIDE_SIZE",
+    "WIDE_EXCLUDED_FLAGS",
+    "CTX_BAIL",
+    "CTX_STACK_LIMIT",
+    "CTX_TRAP",
+    "CTX_TRACE",
+    "CTX_STATICS",
+    "BAIL_PANIC",
+    "TRAP_HELPER",
+    "NO_SITE",
+    "CTX_STRING_CACHE",
+    "CTX_HEAP",
+    "CTX_ALLOC_COUNTS",
+    "CTX_ALLOC_BUMPS",
+    "CTX_RT",
+    "CTX_GC_DUE",
+    "CTX_RET_HI",
+    "GEN_YOUNG",
+    "ARRAY_SIZE",
+    "ARRAY_DATA_AT",
+    "ARRAY_WORDS_TAG",
+    "ARRAY_PTR_AT",
+    "ARRAY_LEN_AT",
+    "ARRAY_CAP_AT",
+    "ARRAY_BYTES_TAG",
+    "ARRAY_BYTES_PTR_AT",
+    "ARRAY_BYTES_LEN_AT",
+    "ARRAY_BYTES_CAP_AT",
+    "ARRAY_SINGLES_TAG",
+    "ARRAY_SINGLES_PTR_AT",
+    "ARRAY_SINGLES_LEN_AT",
+    "ARRAY_SINGLES_CAP_AT",
+    "ARRAY_LANES_TAG",
+    "ARRAY_LANES_PTR_AT",
+    "ARRAY_LANES_LEN_AT",
+    "ARRAY_LANES_CAP_AT",
+    "ARRAY_REFS_AT",
+    "ARRAY_ELEM_KIND_AT",
+    "ARRAY_STRIDE_AT",
+    "ARRAY_TAG_MASK_AT",
+    "ARRAY_ACCOUNTED_AT",
+    "STRING_HASH_AT",
+    "STRING_INLINE_LEN_AT",
+    "STRING_INLINE_BYTES_AT",
+    "STRING_OWNED_TAG",
+    "STRING_OWNED_PTR_AT",
+    "STRING_OWNED_LEN_AT",
+    "STRING_OWNED_CAP_AT",
+    "STRING_SHARED_START_AT",
+    "STRING_SHARED_LEN_AT",
+    "STRING_SHARED_BYTES_AT",
+    "STRING_INLINE_MAX",
+    "ENUM_TAG_AT",
+    "PRODUCT_TAG",
+    "INLINE_CLASSES",
+    "FLAG_SHARED",
+    "FLAG_PINNED",
+    "FLAG_FINALIZED",
+    "CTX_HASH_SEED",
+    "STRING_HASH_SET",
+    "CTX_GC_EPOCH",
+    "CTX_GEN_HOMES",
+    "CTX_GEN_MASK",
+    "CORO_STATE_AT",
+    "CORO_DONE",
+    "CTX_STRINGS_LEN",
+    "CTX_CALLS",
+    "CTX_BYTES",
+    "COUNTS_BYTES",
+    "CTX_STATICS_LEN",
+    "MUTEX_CELLS",
+    "COUNTS_REGION_BUMPS",
+    "COUNTS_REGION_DIRTY",
+    "CHUNK_CLASS_LINK",
+    "CHUNK_STATE",
+    "CHUNK_REGION",
+    "CHUNK_SLOT_MAGIC",
+    "CTX_FAST",
+    "CTX_FAST_LEN",
+    "HEADER_GEN",
+    "GEN_MARKED",
+    "CORO_PHASE",
+    "CORO_RECORD",
+    "GEN_CODE",
+    "GEN_WORDS",
+];
+
+/// The parts of a program that are of the runtime. `find` gives the text of a file
+/// of its sources.
+fn runtime(string -> Option<string> find) -> Result<Vec<Piece>, string> {
+    let out: Vec<Piece> = [];
+    for (path, file) in MODULES {
+        let source = match find(file) {
+            Option::Some(text) => text,
+            Option::None => {
+                return Result::Err("no `" + file + "` in the sources of the runtime");
+            },
+        };
+        let program = compile_with(numbered(source), nothing);
+        if program.functions.len() == 0 {
+            return Result::Err(program.errors("<coil>/" + file));
+        }
+        let files: Vec<string> = [];
+        for m in program.found {
+            files
+                .push(
+                    "<coil>/" + if m.module == "" {
+                        file
+                    } else {
+                        m.module.replace_all("::", "/") + ".coil"
+                    },
+                );
+        }
+        out.push(new Piece(program, path, files, is_hooks(path)));
+    }
+    return Result::Ok(out);
+}
+
+fn nothing(string path) -> Option<string> {
+    return Option::None;
+}
+
+/// `source` with the number of each `LAYOUT_…` in its place.
+fn numbered(string source) -> string {
+    // A string's bytes are in the object itself where nothing else is said.
+    let parts = source
+        .replace_all("DIRECT_INLINE_TAG", "LAYOUT_STRING_INLINE_TAG")
+        .split("LAYOUT_");
+    let out: Vec<string> = [parts[0]];
+    for k in 1..parts.len() {
+        let best = -1;
+        for i in 0..LAYOUT.len() {
+            if parts[k].starts_with(LAYOUT[i]) && (best < 0 || LAYOUT[i].len() > LAYOUT[best].len()) {
+                best = i;
+            }
+        }
+        out.push(
+            if best < 0 {
+                "LAYOUT_" + parts[k]
+            } else {
+                "layout(" + best.show() + ")" +
+                slice_bytes(parts[k], LAYOUT[best].len(), parts[k].len()).unwrap_or("")
+            },
+        );
+    }
+    return out.join("");
+}

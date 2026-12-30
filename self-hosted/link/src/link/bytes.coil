@@ -1,0 +1,115 @@
+// The binary form of an archive: rkyv 0.8's, little endian, with offsets of 32
+// bits. What a value points at comes before it, in the order of its fields: the
+// reader checks that.
+use string::to_bytes;
+
+/// A string's or list's bytes, written before what names it.
+class Far {
+    pub at: int,
+    pub len: int,
+}
+
+class Bytes {
+    pub out: Vec<byte>,
+}
+
+impl Bytes {
+    pub fn u8(int x) {
+        self.out.push(x as byte);
+    }
+
+    pub fn u32(int x) {
+        let out = mut self.out;
+        out.push(x as byte);
+        out.push((x >> 8) as byte);
+        out.push((x >> 16) as byte);
+        out.push((x >> 24) as byte);
+    }
+
+    pub fn u64(int x) {
+        self.u32(x);
+        self.u32(x >> 32);
+    }
+
+    /// Zeros up to a multiple of `n`.
+    pub fn align(int n) {
+        while self.out.len() % n != 0 {
+            self.out.push(0 as byte);
+        }
+    }
+
+    /// Where a list of `len` things begins, each a multiple of `size` in place.
+    pub fn list(int len, int size) -> Far {
+        self.align(size);
+        return new Far(self.out.len(), len);
+    }
+
+    pub fn raw(Vec<byte> x) -> Far {
+        let at = new Far(self.out.len(), x.len());
+        for b in x {
+            self.out.push(b);
+        }
+        return at;
+    }
+
+    /// The bytes of `s`, but for those of a short one, which are in its name.
+    pub fn text(string s) -> Far {
+        let at = new Far(self.out.len(), s.len());
+        if s.len() > 8 {
+            for b in to_bytes(s) {
+                self.out.push(b);
+            }
+        }
+        return at;
+    }
+
+    /// The texts of `all`, and a list of them.
+    pub fn texts(Vec<string> all) -> Far {
+        let far: Vec<Far> = [];
+        for s in all {
+            far.push(self.text(s));
+        }
+        let list = self.list(all.len(), 4);
+        let i = 0;
+        for s in all {
+            self.name(far[i], s);
+            i += 1;
+        }
+        return list;
+    }
+
+    /// Names a list.
+    pub fn far(Far x) {
+        self.u32(x.at - self.out.len());
+        self.u32(x.len);
+    }
+
+    /// Names the string `s`, whose bytes are at `x`.
+    pub fn name(Far x, string s) {
+        if s.len() <= 8 {
+            let out = mut self.out;
+            for b in to_bytes(s) {
+                out.push(b);
+            }
+            for i in s.len()..8 {
+                out.push(
+                    if i == s.len() {
+                        255 as byte
+                    } else {
+                        0 as byte
+                    },
+                );
+            }
+            return;
+        }
+        let at = self.out.len();
+        self.u32((s.len() & 63) | 128 | (s.len() >> 6) << 8);
+        self.u32(x.at - at);
+    }
+
+    /// A number that may be none.
+    pub fn maybe(Option<int> x) {
+        self.u32(x.is_some() as int);
+        self.u32(x.unwrap_or(0));
+    }
+}

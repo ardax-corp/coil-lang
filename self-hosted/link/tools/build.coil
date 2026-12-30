@@ -1,0 +1,155 @@
+// Compiles programs with nothing but what is here:
+//
+//     build [--root DIR]... [--opt] --prelude DIR FILE.coil OUT.ccoil
+//     build [--root DIR]... [--opt] --prelude DIR LIST OUT_DIR
+//
+// The second takes many: for the n-th file of LIST, it writes OUT_DIR/<n>.ccoil, or
+// OUT_DIR/<n>.no with why there is none. LIST.last names the file at hand.
+// `--prelude` has the text of the modules of the runtime (`compiler/src/prelude`),
+// and `--opt` makes the program faster.
+use compiler::compile::compile_with;
+use compiler::program::Program;
+use env::args;
+use io::file::{read_text, write_bytes};
+use link::link::Linked;
+use link::link::Piece;
+use link::link::link;
+use link::runtime::runtime;
+use mir::verify::verify;
+use mir::write::write_section;
+use opt::optimize::optimize;
+use string::{format, to_bytes};
+use text::{Joined, Searchable, Text};
+
+fn main() {
+    if let Result::Err(why) = run(args().unwrap_or(Vec::new())) {
+        panic why;
+    }
+}
+
+fn run(Vec<string> argv) -> Result<unit, string> {
+    if argv.len() < 4 {
+        raise "usage: build [--root DIR]... [--opt] --prelude DIR FILE.coil OUT.ccoil";
+    }
+    let list = argv[argv.len() - 2];
+    let out = argv[argv.len() - 1];
+    let roots: Vec<string> = [];
+    let prelude = "";
+    let faster = false;
+    let i = 0;
+    while i + 2 < argv.len() {
+        if argv[i] == "--root" {
+            roots.push(argv[i + 1]);
+        }
+        if argv[i] == "--prelude" {
+            prelude = argv[i + 1];
+        }
+        if argv[i] == "--opt" {
+            faster = true;
+        }
+        i += 1;
+    }
+    let pieces = runtime(fn (string path) use (prelude) => read_text(prelude + "/" + path).ok())?;
+    if list.ends_with(".coil") {
+        return save(out, built(pieces, list, roots, faster)?);
+    }
+    let n = -1;
+    let all = load(list)?;
+    for file in all.split("\n") {
+        n += 1;
+        if file == "" {
+            continue;
+        }
+        save(list + ".last", to_bytes(file))?;
+        match built(pieces, file, roots, faster) {
+            Result::Ok(bytes) => save(format("%s/%i.ccoil", out, n), bytes)?,
+            Result::Err(why) => save(format("%s/%i.no", out, n), to_bytes(why))?,
+        }
+    }
+    return Result::Ok(());
+}
+
+fn load(string path) -> Result<string, string> {
+    return match read_text(path) {
+        Result::Ok(text) => Result::Ok(text),
+        Result::Err(_) => Result::Err("cannot read " + path),
+    };
+}
+
+fn save(string path, Vec<byte> bytes) -> Result<unit, string> {
+    return match write_bytes(path, bytes) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(_) => Result::Err("cannot write " + path),
+    };
+}
+
+fn built(
+    Vec<Piece> pieces,
+    string file,
+    Vec<string> roots,
+    bool faster,
+) -> Result<Vec<byte>, string> {
+    let source = load(file)?;
+    let parts = file.split("/");
+    parts.pop();
+    let folder = if parts.len() == 0 {
+        "."
+    } else {
+        parts.join("/")
+    };
+    let program = compile_with(
+        source,
+        fn (string path) use (roots, folder) => match place(roots, folder, path) {
+            Option::Some(at) => read_text(at).ok(),
+            Option::None => Option::None,
+        },
+    );
+    if program.functions.len() == 0 {
+        return Result::Err(program.errors(file));
+    }
+    pieces.push(new Piece(program, "", files(program, file, roots, folder), false));
+    let l = link(pieces)?;
+    if faster {
+        optimize(l.section);
+    }
+    for b in l.section.bodies {
+        if let Result::Err(why) = verify(b.func) {
+            return Result::Err("bad MIR: " + b.name + ": " + why);
+        }
+    }
+    return Result::Ok(l.archive(write_section(l.section)).bytes());
+}
+
+/// Where the text of each module of `program` is.
+fn files(Program program, string file, Vec<string> roots, string folder) -> Vec<string> {
+    let out: Vec<string> = [];
+    for m in program.found {
+        out.push(
+            if m.module == "" {
+                file
+            } else {
+                let path = m.module.replace_all("::", "/");
+                place(roots, folder, path).unwrap_or("<coil>/" + path + ".coil")
+            },
+        );
+    }
+    return out;
+}
+
+/// The file of the module at `path`, beside the program's file or under the
+/// first of `roots` that has it.
+fn place(Vec<string> roots, string folder, string path) -> Option<string> {
+    for r in roots {
+        if is_file(r + "/" + path + ".coil") {
+            return Option::Some(r + "/" + path + ".coil");
+        }
+    }
+    if is_file(folder + "/" + path + ".coil") {
+        return Option::Some(folder + "/" + path + ".coil");
+    }
+    return Option::None;
+}
+
+fn is_file(string path) -> bool {
+    return read_text(path).is_ok();
+}
