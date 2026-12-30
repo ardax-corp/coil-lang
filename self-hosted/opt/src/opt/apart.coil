@@ -645,7 +645,8 @@ impl Object {
             Ty::F64 => false,
             Ty::Bool => false,
             Ty::I64 => {
-                if told && kind != 1 {
+                // A constant is a number whatever it is stored as.
+                if told && kind != 1 && !self.numbers.contains(v) && !self.is_number(k) {
                     return false;
                 }
                 false
@@ -664,6 +665,17 @@ impl Object {
             return t != Ty::Bottom && t != Ty::Value;
         }
         return self.types[k] == t && self.counted[k] == own;
+    }
+
+    /// Whether the object only holds numbers in word `k`.
+    fn is_number(int k) -> bool {
+        return match self.op {
+            Op::Alloc { kind, elems: _, kinds } => match kind {
+                AllocKind::Object(_, _) => k < 31 && (kinds >> 2 * k) & 3 == 1,
+                default => false,
+            },
+            default => false,
+        };
     }
 
     /// How many owners the object has at each place. Whether that can be

@@ -1,0 +1,1363 @@
+// Objects that all go at one time are made in a region, which frees them at
+// once.
+//
+// A tree that a call builds, or an array that a loop fills, is often read and
+// then let go of in the same turn of a loop. A region is opened in front of it
+// and closed behind it. A function that builds such objects gets a twin,
+// `name$region`, that makes them in the open region. The counts stay: an object
+// of a region has a count that never changes, and the runtime makes one in the
+// heap where it has to.
+//
+// The objects of a region must not be found once it is closed. So each value
+// that may be one of them, or was read from one, is followed: nothing may keep it
+// but another of them.
+use collections::map::HashMap;
+use mir::func::Block;
+use mir::func::Body;
+use mir::func::Func;
+use mir::func::Section;
+use mir::host::host_id;
+use mir::inst::AllocKind;
+use mir::inst::BinOp;
+use mir::inst::CastKind;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::defines;
+use mir::inst::is_heap_word;
+use mir::inst::reads;
+use opt::effects::World;
+use opt::effects::first_stores;
+use opt::effects::only_releases;
+use opt::effects::yields;
+use opt::host::LEAF;
+use opt::host::MAKES;
+use opt::host::PURE;
+use opt::host::host_effects;
+use opt::known::by_label;
+use opt::shape::Shape;
+use opt::shape::filled;
+use opt::shape::holds;
+use opt::words::Look;
+use text::Searchable;
+
+/// The hook that makes an object of a region.
+const HOOK: string = "mem_region::alloc";
+
+/// Where a function may leave what it is given: nowhere, in its result, or
+/// anywhere.
+const LEFT: int = 0;
+
+const IN_RESULT: int = 1;
+
+const KEPT: int = 2;
+
+/// The most frame words of a function that gets regions.
+const MOST_HOMES: int = 48;
+
+/// The most regions in a function.
+const MOST_REGIONS: int = 8;
+
+/// The objects of a function that go into one, by the values that define them:
+/// those it makes, and the calls that build others.
+class Parts {
+    pub made: Vec<int>,
+    pub calls: Vec<int>,
+}
+
+/// From one instruction to another, and all between.
+class Scope {
+    pub first: int,
+    pub last: int,
+    /// The blocks they are in, and whether each block is one in between.
+    pub from: int,
+    pub to: int,
+    pub between: Vec<bool>,
+    /// The blocks that make what goes into its objects.
+    pub makes: Vec<int>,
+}
+
+impl Scope {
+    /// Whether `b` has some of it.
+    pub fn has(int b) -> bool {
+        return b == self.from || self.between[b];
+    }
+
+    /// Whether `o` is in it, and what is made there is none of its own.
+    pub fn is_around(Scope o) -> bool {
+        for b in 0..o.between.len() {
+            if o.has(b) && (!self.between[b] || b == self.to || holds(self.makes, b)) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+class Regions {
+    s: Section,
+    world: World,
+    at: HashMap<int, int>,
+    looks: HashMap<int, Look>,
+    /// Of each function, where it leaves each parameter.
+    leaves: HashMap<int, Vec<int>>,
+    /// Of each function that builds objects for its result, what they are.
+    builders: HashMap<int, Option<Parts>>,
+    /// The functions that open no region and run nothing that waits.
+    plain: HashMap<int, bool>,
+    /// The twins, by the function each is of.
+    twins: HashMap<int, int>,
+    free: int,
+}
+
+/// Opens regions in the functions of the program `s`, which are done.
+fn in_regions(Section s, World world) {
+    if !world.quiet {
+        return;
+    }
+    let hook = false;
+    let free = s.bodies.len();
+    for b in s.bodies {
+        hook = hook || b.name == HOOK;
+        for label in [b.entry.unwrap_or(0), b.id.unwrap_or(0)] {
+            if label > free {
+                free = label;
+            }
+        }
+    }
+    if !hook {
+        return;
+    }
+    let r = new Regions(
+        s,
+        world,
+        by_label(s),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        free + 1,
+    );
+    let done: Vec<Func> = [];
+    for b in s.bodies {
+        done.push(b.func);
+    }
+    for k in 0..s.bodies.len() {
+        if let Option::Some(f) = r.opened(s.bodies[k]) {
+            done[k] = f;
+        }
+    }
+    // The twins are of the functions as they were.
+    let more = r.made();
+    for k in 0..done.len() {
+        s.bodies[k].func = done[k];
+    }
+    for b in more {
+        s.bodies.push(b);
+    }
+}
+
+/// Whether a value of type `t` may be an object.
+fn may_be_object(Ty t) -> bool {
+    return is_heap_word(t) || t == Ty::MaybeObj;
+}
+
+/// The object or array that `op` stores in, or -1.
+fn stores_in(Op op) -> int {
+    return match op {
+        Op::HeapFieldStore {
+            object,
+            value: _,
+            index: _,
+            scalar: _,
+            owned: _,
+        } => object,
+        Op::StoreIndex {
+            array,
+            index: _,
+            value: _,
+            unchecked: _,
+            scalar: _,
+            owned: _,
+        } => array,
+        Op::ArrayPush { array, value: _, owned: _ } => array,
+        default => -1,
+    };
+}
+
+/// The value that `op` stores in another, or -1.
+fn stored(Op op) -> int {
+    return match op {
+        Op::HeapFieldStore {
+            object: _,
+            value,
+            index: _,
+            scalar: _,
+            owned: _,
+        } => value,
+        Op::StoreIndex {
+            array: _,
+            index: _,
+            value,
+            unchecked: _,
+            scalar: _,
+            owned: _,
+        } => value,
+        Op::ArrayPush { array: _, value, owned: _ } => value,
+        default => -1,
+    };
+}
+
+/// The words a new object is made with.
+fn words_of(Op op) -> Vec<int> {
+    return match op {
+        Op::Alloc { kind: _, elems, kinds: _ } => elems,
+        Op::AllocAt {
+            slot: _,
+            owned: _,
+            kind: _,
+            elems,
+            kinds: _,
+        } => elems,
+        default => Vec::new(),
+    };
+}
+
+/// The values `op` may be, without being read from one of them.
+fn sources_of(Op op) -> Vec<int> {
+    return match op {
+        Op::Cast { kind: _, to: _, src } => [src],
+        Op::GcBarrier { object } => [object],
+        Op::Cow { src, unique, field } => if unique || field.is_some() {
+            Vec::new()
+        } else {
+            [src]
+        },
+        Op::ArrayPush { array, value: _, owned: _ } => [array],
+        Op::Phi { ty: _, args } => {
+            let out: Vec<int> = [];
+            for a in args {
+                out.push(a.value);
+            }
+            out
+        },
+        Op::Select {
+            ty: _,
+            cond: _,
+            yes,
+            no,
+        } => [yes, no],
+        default => Vec::new(),
+    };
+}
+
+fn is_new(Op op) -> bool {
+    return match op {
+        Op::Alloc { kind, elems: _, kinds: _ } => is_plain(kind),
+        Op::AllocAt {
+            slot,
+            owned: _,
+            kind,
+            elems: _,
+            kinds: _,
+        } => slot.is_none() && is_plain(kind),
+        default => false,
+    };
+}
+
+fn is_plain(AllocKind kind) -> bool {
+    return match kind {
+        AllocKind::Array => true,
+        AllocKind::Enum(_) => true,
+        AllocKind::Object(_, _) => true,
+        default => false,
+    };
+}
+
+fn target_of(Op op) -> int {
+    return match op {
+        Op::Call {
+            hi: _,
+            more: _,
+            target,
+            args: _,
+        } => target,
+        default => -1,
+    };
+}
+
+impl Regions {
+    fn look(int label) -> Option<Look> {
+        if let Option::Some(x) = self.looks.get(label) {
+            return Option::Some(x);
+        }
+        let k = self.at.get(label)?;
+        let x = Look::of(self.s.bodies[k].func);
+        self.looks.insert(label, x);
+        return Option::Some(x);
+    }
+
+    /// Whether a call of `label` runs nothing that may wait, and nothing that is
+    /// not known.
+    fn is_plain(int label) -> bool {
+        if let Option::Some(x) = self.plain.get(label) {
+            return x;
+        }
+        // One that calls itself is what the rest of it is.
+        self.plain.insert(label, true);
+        let k = self.at.get(label).unwrap_or(-1);
+        let good = k >= 0;
+        if good {
+            let b = self.s.bodies[k];
+            good = !b.name.starts_with("__coil_par_") &&
+                   !yields(b.func) &&
+                   b.func.refusal.is_none() &&
+                   !b.func.flags.opaque_words &&
+                   b.func.tail_targets.len() == 0 &&
+                   b.func.cleanup.map(fn (Func pad) => only_releases(pad)).unwrap_or(true);
+            for block in b.func.blocks {
+                for i in block.insts {
+                    good = good && self.runs_plain(i.op);
+                }
+            }
+        }
+        self.plain.insert(label, good);
+        return good;
+    }
+
+    fn runs_plain(Op op) -> bool {
+        return match op {
+            Op::Call {
+                hi: _,
+                more: _,
+                target,
+                args: _,
+            } => self.is_plain(target),
+            Op::CallIndirect {
+                callee: _,
+                args: _,
+                dicts: _,
+                pair: _,
+            } => false,
+            Op::Ffi { op: _, operand: _, args: _ } => false,
+            Op::ExternCall { sig: _, args: _ } => false,
+            Op::ResumeCoro { handle: _, send: _ } => false,
+            Op::Yield {
+                value: _,
+                from: _,
+                receive: _,
+                missing: _,
+            } => false,
+            Op::Stringify { src: _, tag: _ } => false,
+            Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args: _,
+            } => host_effects(id) & (PURE | LEAF | MAKES) != 0,
+            Op::Alloc { kind, elems: _, kinds: _ } => match kind {
+                AllocKind::Coro(_) => false,
+                default => true,
+            },
+            default => true,
+        };
+    }
+
+    /// Where the function `label` leaves its parameter `p`.
+    fn left(int label, int p) -> int {
+        if let Option::Some(x) = self.leaves.get(label) {
+            return x[p];
+        }
+        // All that it may call are looked at together, from the best there is.
+        let group: Vec<int> = [label];
+        let k = 0;
+        while k < group.len() {
+            let x = self.look(group[k]);
+            if let Option::Some(look) = x {
+                self.leaves.insert(group[k], filled(look.f.params.len(), LEFT));
+                for b in look.f.blocks {
+                    for i in b.insts {
+                        let t = target_of(i.op);
+                        if t >= 0 && !self.leaves.contains(t) && !holds(group, t) {
+                            group.push(t);
+                        }
+                    }
+                }
+            }
+            k += 1;
+        }
+        let again = true;
+        while again {
+            again = false;
+            for g in group {
+                let x = self.look(g);
+                if let Option::Some(look) = x {
+                    let list = self.leaves.get(g).unwrap_or(Vec::new());
+                    for n in 0..list.len() {
+                        if list[n] == KEPT || !may_be_object(look.f.ty(look.f.params[n])) {
+                            continue;
+                        }
+                        let now = if self.world.takers.contains(g) {
+                            KEPT
+                        } else {
+                            match self.followed(look, [look.f.params[n]]) {
+                                Option::Some(seen) => if returned(look, seen) {
+                                    IN_RESULT
+                                } else {
+                                    LEFT
+                                },
+                                Option::None => KEPT,
+                            }
+                        };
+                        if now > list[n] {
+                            list[n] = now;
+                            self.leaves.insert(g, list);
+                            again = true;
+                        }
+                    }
+                }
+            }
+        }
+        let x = self.leaves.get(label).unwrap_or(Vec::new());
+        return if p < x.len() {
+            x[p]
+        } else {
+            KEPT
+        };
+    }
+
+    /// The values that may be one of the objects `from`, or one that is in them.
+    /// None if one may be kept where this does not see it.
+    fn followed(Look look, Vec<int> from) -> Option<Vec<int>> {
+        let f = look.f;
+        let seen = filled(f.types.len(), 0);
+        let list = from;
+        for v in from {
+            seen[v] = 1;
+        }
+        let k = 0;
+        while k < list.len() {
+            let v = list[k];
+            k += 1;
+            for i in look.readers[v] {
+                let more = self.next(look, v, i)?;
+                for x in more {
+                    if seen[x] == 0 {
+                        seen[x] = 1;
+                        list.push(x);
+                    }
+                }
+            }
+        }
+        return Option::Some(list);
+    }
+
+    /// The values that may be, or have in them, what is in the object `v` once
+    /// `i` read it.
+    fn next(Look look, int v, Inst i) -> Option<Vec<int>> {
+        let f = look.f;
+        let nothing: Vec<int> = [];
+        return match i.op {
+            Op::Cast { kind, to, src: _ } => if kind != CastKind::Word {
+                Option::None
+            } else if to == Ty::I64 && !only_tested(look, i.dest) {
+                Option::None
+            } else {
+                Option::Some([i.dest])
+            },
+            Op::GcBarrier { object: _ } => Option::Some([i.dest]),
+            Op::Phi { ty: _, args: _ } => Option::Some([i.dest]),
+            Op::Select {
+                ty: _,
+                cond: _,
+                yes: _,
+                no: _,
+            } => Option::Some([i.dest]),
+            Op::Cow { src: _, unique, field } => if unique || field.is_some() {
+                Option::None
+            } else {
+                Option::Some([i.dest])
+            },
+            Op::RcInc { src: _, guard } => if guard == Option::Some(v) {
+                Option::None
+            } else {
+                Option::Some(nothing)
+            },
+            Op::RcDec { src: _, guard } => if guard == Option::Some(v) {
+                Option::None
+            } else {
+                Option::Some(nothing)
+            },
+            Op::HomeStore { home, value: _ } => if holds(look.kept, home) {
+                Option::None
+            } else {
+                Option::Some(nothing)
+            },
+            Op::ClearWord { value: _ } => Option::Some(nothing),
+            Op::KeepAlive { value: _ } => Option::Some(nothing),
+            Op::ArrayLen { array: _ } => Option::Some(nothing),
+            Op::Cmp {
+                op: _,
+                ty: _,
+                lhs: _,
+                rhs: _,
+            } => Option::Some(nothing),
+            Op::StrEq {
+                lhs: _,
+                rhs: _,
+                ne: _,
+                strings: _,
+            } => Option::Some(nothing),
+            Op::Unary { op: _, src: _ } => if f.ty(i.dest) == Ty::Bool {
+                Option::Some(nothing)
+            } else {
+                Option::None
+            },
+            Op::ProductLoad { object: _, slot: _ } => self.loaded(look, i.dest),
+            Op::MatchPayload { scrutinee: _, index: _ } => self.loaded(look, i.dest),
+            Op::Index { array, index: _, unchecked: _ } => if array == v {
+                self.loaded(look, i.dest)
+            } else {
+                Option::None
+            },
+            Op::Alloc { kind: _, elems: _, kinds: _ } => if is_new(i.op) {
+                Option::Some([i.dest])
+            } else {
+                Option::None
+            },
+            Op::AllocAt {
+                slot,
+                owned: _,
+                kind: _,
+                elems: _,
+                kinds: _,
+            } => if is_new(i.op) && slot != Option::Some(v) {
+                Option::Some([i.dest])
+            } else {
+                Option::None
+            },
+            Op::HeapFieldStore {
+                object: _,
+                value: _,
+                index: _,
+                scalar: _,
+                owned: _,
+            } => self.put(look, v, i),
+            Op::StoreIndex {
+                array: _,
+                index: _,
+                value: _,
+                unchecked: _,
+                scalar: _,
+                owned: _,
+            } => self.put(look, v, i),
+            Op::ArrayPush { array: _, value: _, owned: _ } => self.put(look, v, i),
+            Op::Call {
+                hi: _,
+                more: _,
+                target,
+                args,
+            } => {
+                let to = LEFT;
+                for p in 0..args.len() {
+                    if args[p] == v {
+                        let x = self.left(target, p);
+                        if x > to {
+                            to = x;
+                        }
+                    }
+                }
+                if to == KEPT {
+                    Option::None
+                } else if to == LEFT {
+                    Option::Some(nothing)
+                } else {
+                    let out: Vec<int> = [];
+                    for x in defines(i) {
+                        if may_be_object(f.ty(x)) {
+                            out.push(x);
+                        } else if f.ty(x) == Ty::I64 && !only_number(look, x) {
+                            return Option::None;
+                        }
+                    }
+                    Option::Some(out)
+                }
+            },
+            Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args: _,
+            } => if id == host_id("vec_reserve") || id == host_id("string_byte_at") {
+                Option::Some(nothing)
+            } else {
+                Option::None
+            },
+            default => Option::None,
+        };
+    }
+
+    /// What `v`, read from an object, is.
+    fn loaded(Look look, int v) -> Option<Vec<int>> {
+        let t = look.f.ty(v);
+        if may_be_object(t) {
+            return Option::Some([v]);
+        }
+        if t == Ty::I64 && !only_number(look, v) {
+            return Option::None;
+        }
+        return Option::Some(Vec::new());
+    }
+
+    /// The new objects that have `v` in them once `i` stored it, or none if it was
+    /// stored in `v`.
+    fn put(Look look, int v, Inst i) -> Option<Vec<int>> {
+        // The value of a store is what it stored, that of a push the array.
+        let out: Vec<int> = [];
+        if stored(i.op) == v || holds(sources_of(i.op), v) {
+            out.push(i.dest);
+        }
+        if stored(i.op) == v {
+            for x in new_ones(look, stores_in(i.op))? {
+                out.push(x);
+            }
+        }
+        return Option::Some(out);
+    }
+
+    /// What the objects `from` of `look` are made of, as far as `scope` goes.
+    fn parts(Look look, Vec<int> from, int own) -> Parts {
+        let out = new Parts([], []);
+        let seen = filled(look.f.types.len(), 0);
+        let work = from;
+        while work.len() > 0 {
+            let v = work[work.len() - 1];
+            work.pop();
+            if seen[v] != 0 {
+                continue;
+            }
+            seen[v] = 1;
+            if let Option::Some(op) = look.made[v] {
+                for x in sources_of(op) {
+                    work.push(x);
+                }
+                if is_new(op) {
+                    out.made.push(v);
+                    for x in words_of(op) {
+                        if may_be_object(look.f.ty(x)) {
+                            work.push(x);
+                        }
+                    }
+                    for x in same(look, v) {
+                        for i in look.readers[x] {
+                            if stores_in(i.op) == x && may_be_object(look.f.ty(stored(i.op))) {
+                                work.push(stored(i.op));
+                            }
+                        }
+                    }
+                }
+                let t = target_of(op);
+                if t >= 0 && (t == own || self.builder(t).is_some()) {
+                    out.calls.push(v);
+                }
+            }
+        }
+        return out;
+    }
+
+    /// The objects the function `label` builds for its result, if they are no
+    /// one else's, and there are many of them.
+    fn builder(int label) -> Option<Parts> {
+        if let Option::Some(x) = self.builders.get(label) {
+            return x;
+        }
+        // Two that build for each other do not count.
+        self.builders.insert(label, Option::None);
+        let look = self.look(label)?;
+        let f = look.f;
+        if !self.is_plain(label) || self.world.takers.contains(label) || f.pair_twin.is_some() {
+            return Option::None;
+        }
+        let results: Vec<int> = [];
+        for b in f.blocks {
+            if let Term::Return { lo: _, hi: _, more: _ } = b.end() {
+                for v in b.end().uses() {
+                    if may_be_object(f.ty(v)) {
+                        results.push(v);
+                    }
+                }
+            }
+        }
+        let parts = self.parts(look, results, label);
+        if parts.made.len() == 0 {
+            return Option::None;
+        }
+        let shape = Shape::of(f);
+        if !shape.regular || !self.is_much(look, shape, parts, 0, label) {
+            return Option::None;
+        }
+        let all = objects(look, parts);
+        let _ = self.followed(look, all)?;
+        if lets_go(look, shape, all, 0) {
+            return Option::None;
+        }
+        self.builders.insert(label, Option::Some(parts));
+        return Option::Some(parts);
+    }
+
+    /// Whether `parts` are more than a few, seen from `depth` loops deep.
+    fn is_much(Look look, Shape shape, Parts parts, int depth, int own) -> bool {
+        for v in parts.calls {
+            // It builds many, or is one that does.
+            if let Option::Some(op) = look.made[v] {
+                if target_of(op) == own || self.builder(target_of(op)).is_some() {
+                    return true;
+                }
+            }
+        }
+        for b in look.f.blocks {
+            if shape.depth[b.id] > depth {
+                for i in b.insts {
+                    if holds(parts.made, i.dest) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /// The function of `b` with its regions, if there is one.
+    pub fn opened(Body b) -> Option<Func> {
+        let f = b.func;
+        let label = b.entry?;
+        if f.name.starts_with("mem_") ||
+           f.name.starts_with("mem::") ||
+           f.name.starts_with("__coil_par_") ||
+           f.flags.opaque_words ||
+           f.flags.debug_keep ||
+           f.flags.keep_lines ||
+           f.refusal.is_some() ||
+           f.home_base.is_some() ||
+           f.homes.len() > MOST_HOMES ||
+           yields(f) {
+            return Option::None;
+        }
+        let roots: Vec<int> = [];
+        for block in f.blocks {
+            for i in block.insts {
+                match i.op {
+                    Op::Alloc { kind, elems: _, kinds: _ } => {
+                        if kind == AllocKind::Array {
+                            roots.push(i.dest);
+                        }
+                    },
+                    Op::Call {
+                        hi: _,
+                        more: _,
+                        target,
+                        args: _,
+                    } => {
+                        if target != label && f.ty(i.dest) == Ty::HeapRef && self.builds(target) {
+                            roots.push(i.dest);
+                        }
+                    },
+                    // The program opens its own.
+                    Op::HostInvoke {
+                        hi: _,
+                        id,
+                        layout: _,
+                        args: _,
+                    } => {
+                        if id == host_id("mem_region_enter") {
+                            return Option::None;
+                        }
+                    },
+                    default => {},
+                }
+            }
+        }
+        if roots.len() == 0 {
+            return Option::None;
+        }
+        let look = self.look(label)?;
+        let shape = Shape::of(f);
+        if !shape.regular {
+            return Option::None;
+        }
+        let scopes: Vec<Scope> = [];
+        for r in roots {
+            if scopes.len() == MOST_REGIONS {
+                break;
+            }
+            if let Option::Some(x) = self.region(look, shape, r, label) {
+                let (scope, parts) = x;
+                if !meets(scopes, scope) {
+                    scopes.push(scope);
+                    f = self.in_region(f, parts);
+                }
+            }
+        }
+        if scopes.len() == 0 {
+            return Option::None;
+        }
+        return Option::Some(with_scopes(f, scopes));
+    }
+
+    fn builds(int label) -> bool {
+        return self.builder(label).is_some();
+    }
+
+    /// Where a region for the object `r` begins and ends, and what is in it.
+    fn region(Look look, Shape shape, int r, int own) -> Option<(Scope, Parts)> {
+        let names = same(look, r);
+        let last = -1;
+        let owners = if is_new(look.made[r]?) {
+            0
+        } else {
+            1
+        };
+        for v in names {
+            for i in look.readers[v] {
+                match i.op {
+                    Op::RcInc { src: _, guard: _ } => {
+                        owners += 1;
+                    },
+                    Op::RcDec { src: _, guard } => {
+                        if last >= 0 || guard.is_some() {
+                            return Option::None;
+                        }
+                        last = i.dest;
+                    },
+                    default => {},
+                }
+            }
+        }
+        if last < 0 || owners != 1 {
+            return Option::None;
+        }
+        let scope = scope_of(look.f, shape, r, last)?;
+        let parts = self.parts(look, [r], -1);
+        let depth = shape.depth[scope.from];
+        if !self.is_much(look, shape, parts, depth, -1) {
+            return Option::None;
+        }
+        let all = objects(look, parts);
+        let seen = self.followed(look, all)?;
+        if returned(look, seen) || lets_go(look, shape, all, depth) {
+            return Option::None;
+        }
+        let mine: Vec<bool> = [];
+        for _ in look.f.types {
+            mine.push(false);
+        }
+        for v in seen {
+            mine[v] = true;
+        }
+        // All of it is in the scope.
+        for b in look.f.blocks {
+            let within = scope.between[b.id] && b.id != scope.from;
+            for i in b.insts {
+                if b.id == scope.from && i.dest == scope.first {
+                    within = true;
+                }
+                if within {
+                    if holds(parts.made, i.dest) || holds(parts.calls, i.dest) {
+                        scope.makes.push(b.id);
+                    }
+                    if !self.runs_plain(i.op) {
+                        return Option::None;
+                    }
+                } else {
+                    if mine[i.dest] {
+                        return Option::None;
+                    }
+                    for v in reads(i.op) {
+                        if mine[v] {
+                            return Option::None;
+                        }
+                    }
+                }
+                if b.id == scope.to && i.dest == scope.last {
+                    within = false;
+                }
+            }
+            if !within {
+                for v in b.end().uses() {
+                    if mine[v] {
+                        return Option::None;
+                    }
+                }
+            }
+        }
+        return Option::Some((scope, parts));
+    }
+
+    /// `f` with what `parts` are made in the open region.
+    fn in_region(Func f, Parts parts) -> Func {
+        f.sets.region_allocs = with_all(f.sets.region_allocs, parts.made);
+        for b in 0..f.blocks.len() {
+            let insts: Vec<Inst> = [];
+            let changed = false;
+            for i in f.blocks[b].insts {
+                if holds(parts.calls, i.dest) {
+                    if let Op::Call { hi, more, target, args } = i.op {
+                        let op = Op::Call {
+                            hi: hi,
+                            more: more,
+                            target: self.twin(target),
+                            args: args,
+                        };
+                        insts.push(new Inst(i.dest, op));
+                        changed = true;
+                        continue;
+                    }
+                }
+                insts.push(i);
+            }
+            if changed {
+                f.blocks[b].insts = insts;
+            }
+        }
+        return f;
+    }
+
+    /// The label of the twin of `label`.
+    fn twin(int label) -> int {
+        if let Option::Some(x) = self.twins.get(label) {
+            return x;
+        }
+        let x = self.free;
+        self.free += 1;
+        self.twins.insert(label, x);
+        return x;
+    }
+
+    /// The twins, and those they call.
+    pub fn made() -> Vec<Body> {
+        let out: Vec<Body> = [];
+        let done: HashMap<int, bool> = HashMap::new();
+        let more = true;
+        while more {
+            more = false;
+            for b in self.s.bodies {
+                let label = b.entry.unwrap_or(-1);
+                if let Option::Some(x) = self.twins.get(label) {
+                    if done.contains(label) {
+                        continue;
+                    }
+                    done.insert(label, true);
+                    more = true;
+                    if let Option::Some(parts) = self.builder(label) {
+                        let g = self.in_region(b.func, parts);
+                        g.name = g.name + "$region";
+                        if let Option::Some(pad) = g.cleanup {
+                            pad.name = g.name + "$pad";
+                            g.cleanup = Option::Some(pad);
+                        }
+                        out.push(new Body(g.name, Option::Some(x), Option::Some(x), g));
+                    }
+                }
+            }
+        }
+        return out;
+    }
+}
+
+/// `v` and the values that are the same object each time, also an array with
+/// more pushed.
+fn same(Look look, int v) -> Vec<int> {
+    let out: Vec<int> = [v];
+    let k = 0;
+    while k < out.len() {
+        for i in look.readers[out[k]] {
+            let yes = match i.op {
+                Op::Phi { ty: _, args: _ } => false,
+                Op::Select {
+                    ty: _,
+                    cond: _,
+                    yes: _,
+                    no: _,
+                } => false,
+                default => holds(sources_of(i.op), out[k]),
+            };
+            if yes && !holds(out, i.dest) {
+                out.push(i.dest);
+            }
+        }
+        k += 1;
+    }
+    return out;
+}
+
+/// The new objects that `v` may be; none if it may be another.
+fn new_ones(Look look, int v) -> Option<Vec<int>> {
+    let out: Vec<int> = [];
+    let seen: Vec<int> = [v];
+    let k = 0;
+    while k < seen.len() {
+        let op = look.made[seen[k]]?;
+        k += 1;
+        if is_new(op) {
+            out.push(seen[k - 1]);
+            continue;
+        }
+        let from = sources_of(op);
+        if from.len() == 0 {
+            return Option::None;
+        }
+        for x in from {
+            if !holds(seen, x) {
+                seen.push(x);
+            }
+        }
+    }
+    return Option::Some(out);
+}
+
+/// The values that are what `parts` make.
+fn objects(Look look, Parts parts) -> Vec<int> {
+    let out = parts.made;
+    for v in parts.calls {
+        if let Option::Some(op) = look.made[v] {
+            for x in defines(new Inst(v, op)) {
+                if may_be_object(look.f.ty(x)) {
+                    out.push(x);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// Whether the function returns one of `values`.
+fn returned(Look look, Vec<int> values) -> bool {
+    for b in look.f.blocks {
+        if let Term::Return { lo: _, hi: _, more: _ } = b.end() {
+            for v in b.end().uses() {
+                if holds(values, v) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/// Whether one of the new objects `from` may lose an owner more than `depth`
+/// loops deep, also to one that takes its place: it would stay until the region
+/// ends.
+fn lets_go(Look look, Shape shape, Vec<int> from, int depth) -> bool {
+    let list = from;
+    let k = 0;
+    while k < list.len() {
+        for i in look.readers[list[k]] {
+            if holds(sources_of(i.op), list[k]) && !holds(list, i.dest) {
+                list.push(i.dest);
+            }
+        }
+        k += 1;
+    }
+    let first = first_stores(look.f);
+    for b in look.f.blocks {
+        if shape.depth[b.id] > depth {
+            for i in b.insts {
+                let lost = match i.op {
+                    Op::RcDec { src, guard: _ } => src,
+                    Op::StoreIndex {
+                        array: _,
+                        index: _,
+                        value,
+                        unchecked: _,
+                        scalar: _,
+                        owned: _,
+                    } => value,
+                    Op::HeapFieldStore {
+                        object: _,
+                        value,
+                        index: _,
+                        scalar: _,
+                        owned: _,
+                    } => if first.contains(i.dest) {
+                        -1
+                    } else {
+                        value
+                    },
+                    default => -1,
+                };
+                if holds(list, lost) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/// Whether the word `v`, an object as a number, is only looked at or put in a
+/// home.
+fn only_tested(Look look, int v) -> bool {
+    if look.ends[v] {
+        return false;
+    }
+    for i in look.readers[v] {
+        let fine = match i.op {
+            Op::HomeStore { home: _, value: _ } => true,
+            Op::Cmp {
+                op: _,
+                ty: _,
+                lhs: _,
+                rhs: _,
+            } => true,
+            default => false,
+        };
+        if !fine {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Whether nothing takes the `int` `v` for an object.
+fn only_number(Look look, int v) -> bool {
+    let list: Vec<int> = [v];
+    let k = 0;
+    while k < list.len() {
+        for i in look.readers[list[k]] {
+            let fine = match i.op {
+                Op::RcInc { src, guard: _ } => src != list[k],
+                Op::RcDec { src, guard: _ } => src != list[k],
+                Op::Cast { kind: _, to, src: _ } => !may_be_object(to),
+                default => true,
+            };
+            if !fine {
+                return false;
+            }
+            for x in sources_of(i.op) {
+                if x == list[k] && look.f.ty(i.dest) == Ty::I64 && !holds(list, i.dest) {
+                    list.push(i.dest);
+                }
+            }
+        }
+        k += 1;
+    }
+    return true;
+}
+
+/// From where `f` defines `first` to where it defines `last`, if each way from
+/// the one meets the other and none comes from elsewhere.
+fn scope_of(Func f, Shape shape, int first, int last) -> Option<Scope> {
+    let from = -1;
+    let to = -1;
+    let before = false;
+    for b in f.blocks {
+        for i in b.insts {
+            if i.dest == first {
+                from = b.id;
+                before = true;
+            }
+            if i.dest == last {
+                to = b.id;
+                if from == to && !before {
+                    return Option::None;
+                }
+            }
+        }
+    }
+    let between: Vec<bool> = [];
+    for _ in f.blocks {
+        between.push(false);
+    }
+    let scope = new Scope(first, last, from, to, between, []);
+    if from == to {
+        return Option::Some(scope);
+    }
+    if from < 0 || to < 0 || !shape.dominates(from, to) || shape.head[from] != shape.head[to] {
+        return Option::None;
+    }
+    let work: Vec<int> = [from];
+    while work.len() > 0 {
+        let b = work[work.len() - 1];
+        work.pop();
+        match f.blocks[b].end() {
+            Term::Return { lo: _, hi: _, more: _ } => {
+                return Option::None;
+            },
+            default => {},
+        }
+        for t in f.blocks[b].targets() {
+            if t == from || !shape.dominates(from, t) {
+                return Option::None;
+            }
+            if !scope.between[t] {
+                scope.between[t] = true;
+                if t != to {
+                    work.push(t);
+                }
+            }
+        }
+    }
+    for p in shape.preds[to] {
+        if p != from && !scope.between[p] {
+            return Option::None;
+        }
+    }
+    return if scope.between[to] {
+        Option::Some(scope)
+    } else {
+        Option::None
+    };
+}
+
+/// Whether `scope` has something in common with one of `others` and is not in it or
+/// around it.
+fn meets(Vec<Scope> others, Scope scope) -> bool {
+    for o in others {
+        if o.is_around(scope) || scope.is_around(o) {
+            continue;
+        }
+        for b in 0..scope.between.len() {
+            if o.has(b) && scope.has(b) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// `f` with a region opened and closed for each of `scopes`. A home says while it
+/// is open, for a panic to close it.
+fn with_scopes(Func f, Vec<Scope> scopes) -> Func {
+    let homes = f.homes.len();
+    for _ in scopes {
+        f.homes.push(Ty::Bool);
+    }
+    for b in 0..f.blocks.len() {
+        let insts: Vec<Inst> = [];
+        let changed = false;
+        for i in f.blocks[b].insts {
+            for k in 0..scopes.len() {
+                if i.dest == scopes[k].first {
+                    insts.push(region_op(f, "mem_region_enter"));
+                    insts = marked(f, insts, homes + k, true);
+                    changed = true;
+                }
+            }
+            insts.push(i);
+            for k in 0..scopes.len() {
+                if i.dest == scopes[k].last {
+                    insts = marked(f, insts, homes + k, false);
+                    insts.push(region_op(f, "mem_region_exit"));
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            f.blocks[b].insts = insts;
+        }
+    }
+    let pad = f.cleanup.unwrap_or(resuming(f.name));
+    pad.homes = f.homes;
+    for k in 0..scopes.len() {
+        pad = closing(pad, homes + k);
+    }
+    f.cleanup = Option::Some(pad);
+    return f;
+}
+
+fn region_op(Func f, string name) -> Inst {
+    return new Inst(
+        f.value(Ty::I64),
+        Op::HostInvoke { hi: Option::None, id: host_id(name), layout: 0, args: [] },
+    );
+}
+
+/// `insts` and after them a store of `open` in `home`.
+fn marked(Func f, Vec<Inst> insts, int home, bool open) -> Vec<Inst> {
+    let v = f.value(Ty::Bool);
+    insts.push(new Inst(v, Op::Const { value: Const::Bool(open) }));
+    insts.push(new Inst(f.value(Ty::Bool), Op::HomeStore { home: home, value: v }));
+    return insts;
+}
+
+/// What a panic runs that passes the function `name`: nothing yet.
+fn resuming(string name) -> Func {
+    let pad = Func::named(name + "$pad");
+    pad.ret = Option::Some(Ty::I64);
+    let resume = region_op(pad, "unwind_resume");
+    let zero = new Inst(pad.value(Ty::I64), Op::Const { value: Const::I64(0) });
+    let end = Term::Return { lo: Option::Some(zero.dest), hi: Option::None, more: [] };
+    pad.blocks.push(new Block(0, [resume, zero], Option::Some(end)));
+    return pad;
+}
+
+/// The clean-up `pad`, which closes the region that `home` says is open once it
+/// let go of all else.
+fn closing(Func pad, int home) -> Func {
+    let resume = host_id("unwind_resume");
+    for b in 0..pad.blocks.len() {
+        let at = -1;
+        for k in 0..pad.blocks[b].insts.len() {
+            if let Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args: _,
+            } = pad.blocks[b].insts[k].op {
+                if id == resume {
+                    at = k;
+                }
+            }
+        }
+        if at < 0 {
+            continue;
+        }
+        let first: Vec<Inst> = [];
+        let rest: Vec<Inst> = [];
+        for k in 0..pad.blocks[b].insts.len() {
+            if k < at {
+                first.push(pad.blocks[b].insts[k]);
+            } else {
+                rest.push(pad.blocks[b].insts[k]);
+            }
+        }
+        let open = pad.value(Ty::Bool);
+        first.push(new Inst(open, Op::HomeLoad { home: home }));
+        let shut = pad.blocks.len();
+        let end = pad.blocks[b].term;
+        pad.blocks[b].insts = first;
+        pad.blocks[b].term = Option::Some(
+            Term::Br { cond: open, taken: shut, not_taken: shut + 1 },
+        );
+        let exit = region_op(pad, "mem_region_exit");
+        pad.blocks.push(new Block(shut, [exit], Option::Some(Term::Jump(shut + 1))));
+        pad.blocks.push(new Block(shut + 1, rest, end));
+        return pad;
+    }
+    return pad;
+}
+
+/// The set `list` with `more` in it.
+fn with_all(Vec<int> list, Vec<int> more) -> Vec<int> {
+    for x in more {
+        let at = list.len();
+        while at > 0 && list[at - 1] > x {
+            at -= 1;
+        }
+        if at > 0 && list[at - 1] == x {
+            continue;
+        }
+        list.push(x);
+        let k = list.len() - 1;
+        while k > at {
+            list[k] = list[k - 1];
+            k -= 1;
+        }
+        list[at] = x;
+    }
+    return list;
+}

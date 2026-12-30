@@ -17,7 +17,8 @@ let bytes = write_section(section);
 
 `optimize` keeps every function, for a section whose callers are elsewhere.
 `optimize_program(section, roots)` takes a whole program and the labels it is
-entered at, and drops the functions whose every call was copied.
+entered at, drops the functions whose every call was copied, and may add twins of
+others (`opt::words`, `opt::regions`).
 
 | Module | Does |
 |--------|------|
@@ -29,7 +30,11 @@ entered at, and drops the functions whose every call was copied.
 | `opt::known` | calls a function value that can only be one function by its name |
 | `opt::streams` | runs a generator in the function that makes and reads it, or in the generator that delegates to it (`yield from`) |
 | `opt::apart` | keeps the words of an object or a small array that stays in its function as values, and drops objects that nothing reads |
+| `opt::cuts` | reads a piece cut out of a string, one that is only read, in the string it was cut from |
+| `opt::words` | gives a function that returns or only reads a small object a twin that returns or takes its words, for calls that need no object |
+| `opt::regions` | makes objects that all go at one time in a region, which frees them at once |
 | `opt::alone` | drops the check that an object has one owner where it cannot have two, also where it is given away |
+| `opt::passing` | drops the mark and the count of a name on the way to a part of an object, `a.b[i].c = v` |
 | `opt::counts` | drops counts of an object that another count keeps |
 | `opt::early` | computes once in front of a test what both its ways compute |
 | `opt::loops` | computes before a loop what is the same each time around, behind a copy of its test if it may stop the program |
@@ -55,6 +60,9 @@ it leaves it otherwise.
 - **Traps.** `int` arithmetic stops the program when it does not fit. It is
   not dropped, and not moved to where it did not run, unless another
   instruction stops for the same values.
+- **Regions.** No object of a region is found once it is closed, and none is
+  let go of over and over inside it: it would stay until the end. A home says
+  while it is open, for the clean-up of a panic to close it.
 - **Places.** A panic names the calls it came through. Inlined code keeps them
   in an `InlineScope`. The functions of a loop that may run on several threads
   (`__coil_par_*`) are found by their frames, so they and what calls them are
@@ -74,6 +82,11 @@ cargo build --release -p compiler --example mir_section
 python3 tools/compare.py --every 40        # seconds; without it, minutes
 python3 tools/loops.py /tmp/loops --count 100 --seed 1   # random loops
 python3 tools/compare.py /tmp/loops
+python3 tools/cuts.py /tmp/cuts --count 100 --seed 1     # random strings cut apart
+python3 tools/calls.py /tmp/calls --count 100 --seed 1   # random small objects across calls
+python3 tools/trees.py /tmp/calls --count 100 --seed 1   # random trees, read and kept
+python3 tools/parts.py /tmp/calls --count 100 --seed 1   # random writes to parts of objects with more owners
+python3 ../link/tools/compare.py /tmp/calls --opt
 python3 tools/compare.py --cost ../../examples/perf/nbody.coil
 ```
 

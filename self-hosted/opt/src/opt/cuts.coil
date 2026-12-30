@@ -1,0 +1,760 @@
+// A piece cut out of a string that is only read is no string of its own.
+//
+// Its length and its bytes are read from the string it was cut from, which
+// gets the owners the piece had: so it stays while the piece would have. The
+// piece may be one of several where ways join, and be cut again.
+use collections::map::HashMap;
+use mir::func::Func;
+use mir::host::host_id;
+use mir::inst::BinOp;
+use mir::inst::CastKind;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Ty;
+use mir::inst::UnaryOp;
+use mir::inst::is_heap_word;
+use mir::inst::reads;
+use mir::rename::renamed;
+use opt::apart::read_homes;
+use opt::settle::settle;
+use opt::settle::themselves;
+use opt::shape::holds;
+
+/// The start of a byte that goes on a character, and the bits that tell.
+const GOES_ON: int = 128;
+
+const FIRST_BITS: int = 192;
+
+/// An index no string has, also with the start of a piece added.
+const NOWHERE: int = -0x4000000000000000;
+
+/// Reads the pieces cut out of strings in place where nothing else is done with
+/// them. Whether there was one.
+fn cuts_in_place(Func f) -> bool {
+    let slice = host_id("string_slice_bytes");
+    let found = false;
+    let more = true;
+    while more {
+        more = false;
+        let cuts: Vec<int> = [];
+        for b in f.blocks {
+            for i in b.insts {
+                if is_host(i.op, slice) && f.ty(i.dest) == Ty::NicheRes {
+                    cuts.push(i.dest);
+                }
+            }
+        }
+        if cuts.len() == 0 {
+            return found;
+        }
+        let w = Web::of(f);
+        // An inner piece first: it may be the only use of an outer one.
+        let k = cuts.len() - 1;
+        while k >= 0 && !more {
+            more = w.grow(cuts[k], true) || w.grow(cuts[k], false);
+            k -= 1;
+        }
+        if more {
+            w.replace();
+            f.blocks = w.f.blocks;
+            f.types = w.f.types;
+            settle(f, themselves(f));
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn is_host(Op op, int name) -> bool {
+    return match op {
+        Op::HostInvoke {
+            hi,
+            id,
+            layout: _,
+            args: _,
+        } => id == name && hi.is_none(),
+        default => false,
+    };
+}
+
+fn host_args(Op op) -> Vec<int> {
+    return match op {
+        Op::HostInvoke {
+            hi: _,
+            id: _,
+            layout: _,
+            args,
+        } => args,
+        default => Vec::new(),
+    };
+}
+
+/// Where a piece is.
+class Piece {
+    /// Where it starts in the string it is cut from, and its length.
+    pub start: int,
+    pub len: int,
+    /// Whether it could not be cut there, as a `bool`.
+    pub bad: int,
+}
+
+/// The values that are pieces and go together.
+class Web {
+    pub f: Func,
+    slice: int,
+    byte_at: int,
+    match_at: int,
+    /// The numbers the function has as constants.
+    numbers: HashMap<int, int>,
+    /// The instruction that defines each value.
+    made: Vec<Option<Op>>,
+    /// The instructions that read each value, and whether the end of a block
+    /// does.
+    readers: Vec<Vec<Inst>>,
+    ends: Vec<bool>,
+    /// The homes something reads.
+    kept: Vec<int>,
+    /// The values, and of each the one that says where it is: a cut or a phi.
+    names: Vec<int>,
+    root: HashMap<int, int>,
+    /// The strings that stand for those of a type that has none of its own.
+    bases: HashMap<int, int>,
+    /// The strings pieces are compared with, none a piece.
+    others: Vec<int>,
+    places: HashMap<int, Piece>,
+    out: Vec<Inst>,
+}
+
+impl Web {
+    pub static fn of(Func f) -> Web {
+        let w = new Web(
+            f,
+            host_id("string_slice_bytes"),
+            host_id("string_byte_at"),
+            host_id("string_match_at"),
+            HashMap::new(),
+            [],
+            [],
+            [],
+            read_homes(f),
+            [],
+            HashMap::new(),
+            HashMap::new(),
+            [],
+            HashMap::new(),
+            [],
+        );
+        for _ in f.types {
+            w.made.push(Option::None);
+            w.readers.push(Vec::new());
+            w.ends.push(false);
+        }
+        for b in f.blocks {
+            for i in b.insts {
+                if let Op::Const { value } = i.op {
+                    if let Const::I64(n) = value {
+                        w.numbers.insert(i.dest, n);
+                    }
+                }
+                w.made[i.dest] = Option::Some(i.op);
+                for v in reads(i.op) {
+                    w.readers[v].push(i);
+                }
+            }
+            for v in b.end().uses() {
+                w.ends[v] = true;
+            }
+        }
+        return w;
+    }
+
+    fn add(int v, int root) {
+        if !self.root.contains(v) {
+            self.root.insert(v, root);
+            self.names.push(v);
+        }
+    }
+
+    /// Finds the values the piece `cut` may be. Whether each use of them is
+    /// one that can do without. With `wide` other pieces that may be in its
+    /// place are taken too.
+    pub fn grow(int cut, bool wide) -> bool {
+        self.names = [];
+        self.root = HashMap::new();
+        self.others = [];
+        self.add(cut, cut);
+        let k = 0;
+        while k < self.names.len() {
+            let v = self.names[k];
+            k += 1;
+            if self.ends[v] || (wide && !self.sources(v)) {
+                return false;
+            }
+            for i in self.readers[v] {
+                if !self.fits(v, i, wide) {
+                    return false;
+                }
+            }
+        }
+        for v in self.others {
+            if self.root.contains(v) {
+                return false;
+            }
+        }
+        // What else a phi may be is a string, or the web has it.
+        for v in self.names {
+            if let Option::Some(Op::Phi { ty, args }) = self.made[v] {
+                for a in args {
+                    if !self.root.contains(a.value) && !self.is_string(ty, a.value) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Whether `v`, which a phi of type `ty` may be, is a string, or none.
+    fn is_string(Ty ty, int v) -> bool {
+        if ty == Ty::HeapRef {
+            return self.f.ty(v) == Ty::HeapRef;
+        }
+        return ty == Ty::NicheOpt && (self.is_none(v) || self.inner(v) >= 0);
+    }
+
+    fn is_none(int v) -> bool {
+        let src = -1;
+        if let Option::Some(Op::Cast { kind: _, to: _, src: x }) = self.made[v] {
+            src = x;
+        }
+        return self.numbers.get(src) == Option::Some(0);
+    }
+
+    /// The string that the `Option` `v` always has, or -1.
+    fn inner(int v) -> int {
+        if let Option::Some(Op::Cast { kind: _, to: _, src }) = self.made[v] {
+            if self.f.ty(src) == Ty::HeapRef {
+                return src;
+            }
+        }
+        return -1;
+    }
+
+    /// Takes in what `v` may be: other pieces and joins of them.
+    fn sources(int v) -> bool {
+        match self.made[v].unwrap_or(Op::KeepAlive { value: v }) {
+            Op::Phi { ty: _, args } => {
+                for a in args {
+                    self.source(a.value);
+                }
+            },
+            Op::Cast { kind: _, to: _, src } => self.source(src),
+            Op::GcBarrier { object } => self.source(object),
+            Op::HostInvoke {
+                hi: _,
+                id: _,
+                layout: _,
+                args,
+            } => self.source(args[0]),
+            default => {
+                return false;
+            },
+        }
+        return true;
+    }
+
+    /// Takes `v` in if it comes from a cut.
+    fn source(int v) {
+        let chain: Vec<int> = [];
+        while chain.len() < 8 {
+            if self.root.contains(v) {
+                return;
+            }
+            chain.push(v);
+            match self.made[v].unwrap_or(Op::KeepAlive { value: v }) {
+                Op::Cast { kind, to: _, src } => {
+                    if kind != CastKind::Word {
+                        return;
+                    }
+                    v = src;
+                },
+                Op::GcBarrier { object } => {
+                    v = object;
+                },
+                Op::Phi { ty, args: _ } => {
+                    if is_heap_word(ty) {
+                        self.add(v, v);
+                    }
+                    return;
+                },
+                default => {
+                    if let Option::Some(op) = self.made[v] {
+                        if is_host(op, self.slice) && self.f.ty(v) == Ty::NicheRes {
+                            self.add(v, v);
+                        }
+                    }
+                    return;
+                },
+            }
+        }
+    }
+
+    /// Whether `i`, which reads the piece `v`, can do without it.
+    fn fits(int v, Inst i, bool wide) -> bool {
+        let root = self.root.get(v).unwrap_or(v);
+        return match i.op {
+            Op::Cast { kind, to, src: _ } => {
+                self.add(i.dest, root);
+                kind == CastKind::Word &&
+                (to == Ty::HeapRef ||
+                 to == Ty::NicheOpt ||
+                 to == Ty::I64 ||
+                 to == Ty::MaybeObj ||
+                 to == Ty::NicheRes && self.f.ty(v) == Ty::HeapRef)
+            },
+            Op::GcBarrier { object: _ } => {
+                self.add(i.dest, root);
+                true
+            },
+            Op::Phi { ty: _, args: _ } => {
+                self.add(i.dest, i.dest);
+                true
+            },
+            Op::RcInc { src: _, guard } => guard.is_none(),
+            Op::RcDec { src: _, guard } => guard.is_none(),
+            Op::HomeStore { home, value: _ } => !holds(self.kept, home),
+            Op::ClearWord { value: _ } => true,
+            Op::KeepAlive { value: _ } => true,
+            Op::ArrayLen { array: _ } => true,
+            // Whether an `Option` has one.
+            Op::Unary { op: _, src: _ } => self.f.ty(v) == Ty::NicheOpt,
+            Op::Cmp {
+                op,
+                ty: _,
+                lhs,
+                rhs,
+            } => (op == CmpOp::Eq || op == CmpOp::Ne) &&
+                 self
+                .numbers
+                .get(
+                    if lhs == v {
+                        rhs
+                    } else {
+                        lhs
+                    },
+                ) == Option::Some(0),
+            Op::Bin {
+                op,
+                ty: _,
+                lhs,
+                rhs,
+            } => op == BinOp::BitAnd &&
+                 self
+                .numbers
+                .get(
+                    if lhs == v {
+                        rhs
+                    } else {
+                        lhs
+                    },
+                ) == Option::Some(1),
+            Op::StrEq {
+                lhs,
+                rhs,
+                ne: _,
+                strings,
+            } => {
+                self
+                    .others
+                    .push(
+                        if lhs == v {
+                            rhs
+                        } else {
+                            lhs
+                        },
+                    );
+                strings
+            },
+            Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args,
+            } => if id == self.byte_at {
+                true
+            } else if id == self.match_at {
+                self.others.push(args[1]);
+                true
+            } else if id == self.slice && wide && self.f.ty(i.dest) == Ty::NicheRes {
+                self.add(i.dest, i.dest);
+                true
+            } else {
+                false
+            },
+            default => false,
+        };
+    }
+
+    /// The string in place of the name `v`, or `v` for a value that is no piece.
+    /// Only a phi or a cast names it by itself then.
+    fn base(int v) -> int {
+        if !self.root.contains(v) {
+            return v;
+        }
+        if let Option::Some(x) = self.bases.get(v) {
+            return x;
+        }
+        let t = self.f.ty(v);
+        let out = match self.made[v].unwrap_or(Op::KeepAlive { value: v }) {
+            Op::Cast { kind: _, to: _, src } => if (t == Ty::HeapRef || t == Ty::NicheRes) &&
+                                                   (self.f.ty(src) == Ty::HeapRef ||
+                                                    self.f.ty(src) == Ty::NicheRes) {
+                self.base(src)
+            } else {
+                v
+            },
+            Op::GcBarrier { object } => if self.f.ty(object) == Ty::NicheOpt {
+                v
+            } else {
+                self.base(object)
+            },
+            Op::HostInvoke {
+                hi: _,
+                id: _,
+                layout: _,
+                args,
+            } => self.base(args[0]),
+            default => if t == Ty::NicheRes {
+                self.f.value(Ty::HeapRef)
+            } else {
+                v
+            },
+        };
+        self.bases.insert(v, out);
+        return out;
+    }
+
+    /// Puts what it is cut from in place of the piece.
+    pub fn replace() {
+        self.places = HashMap::new();
+        self.bases = HashMap::new();
+        for v in self.names {
+            if self.root.get(v) == Option::Some(v) {
+                let start = self.f.value(Ty::I64);
+                let len = self.f.value(Ty::I64);
+                self.places.insert(v, new Piece(start, len, self.f.value(Ty::Bool)));
+            }
+        }
+        let to = themselves(self.f);
+        for v in self.names {
+            to[v] = self.base(v);
+        }
+        // The strings a phi may be besides pieces, by the block they come from.
+        let last: Vec<Vec<Inst>> = [];
+        for _ in self.f.blocks {
+            last.push(Vec::new());
+        }
+        for b in 0..self.f.blocks.len() {
+            self.out = [];
+            for i in self.f.blocks[b].insts {
+                if let Op::Phi { ty: _, args } = i.op {
+                    if let Option::Some(p) = self.places.get(i.dest) {
+                        last = self.join(i.dest, p, args, last);
+                    } else {
+                        self.out.push(i);
+                    }
+                    continue;
+                }
+                self.step(i);
+            }
+            self.f.blocks[b].insts = self.out;
+        }
+        for b in 0..last.len() {
+            for i in last[b] {
+                self.f.blocks[b].insts.push(i);
+            }
+        }
+        while to.len() < self.f.types.len() {
+            to.push(to.len());
+        }
+        for b in 0..self.f.blocks.len() {
+            let insts: Vec<Inst> = [];
+            for i in self.f.blocks[b].insts {
+                insts.push(new Inst(i.dest, renamed(i.op, to)));
+            }
+            self.f.blocks[b].insts = insts;
+        }
+    }
+
+    /// Where the piece `v` is, or `None` for something else.
+    fn place(int v) -> Option<Piece> {
+        let root = self.root.get(v)?;
+        return self.places.get(root);
+    }
+
+    fn word(int dest, int v) -> Inst {
+        return new Inst(dest, Op::Cast { kind: CastKind::Word, to: self.f.ty(dest), src: v });
+    }
+
+    /// Makes the phis of the piece `dest`, at `p`, for one of `args`. What a block
+    /// has to compute for them goes in `last`.
+    fn join(int dest, Piece p, Vec<PhiArg> args, Vec<Vec<Inst>> last) -> Vec<Vec<Inst>> {
+        let bases: Vec<PhiArg> = [];
+        let starts: Vec<PhiArg> = [];
+        let lens: Vec<PhiArg> = [];
+        let bads: Vec<PhiArg> = [];
+        for a in args {
+            let q = new Piece(-1, -1, -1);
+            if let Option::Some(x) = self.place(a.value) {
+                q = x;
+            } else {
+                q = new Piece(self.f.value(Ty::I64), self.f.value(Ty::I64), self.f.value(Ty::Bool));
+                let zero = Op::Const { value: Const::I64(0) };
+                let string = if self.f.ty(a.value) == Ty::NicheOpt {
+                    self.inner(a.value)
+                } else {
+                    a.value
+                };
+                last[a.block].push(new Inst(q.start, zero));
+                last[a.block]
+                    .push(
+                        new Inst(
+                            q.len,
+                            if string < 0 {
+                                zero
+                            } else {
+                                Op::ArrayLen { array: string }
+                            },
+                        ),
+                    );
+                last[a.block].push(new Inst(q.bad, Op::Const { value: Const::Bool(false) }));
+            }
+            bases.push(new PhiArg(a.block, a.value));
+            starts.push(new PhiArg(a.block, q.start));
+            lens.push(new PhiArg(a.block, q.len));
+            bads.push(new PhiArg(a.block, q.bad));
+        }
+        let base = self.base(dest);
+        self.out.push(new Inst(base, Op::Phi { ty: self.f.ty(base), args: bases }));
+        self.out.push(new Inst(p.start, Op::Phi { ty: Ty::I64, args: starts }));
+        self.out.push(new Inst(p.len, Op::Phi { ty: Ty::I64, args: lens }));
+        self.out.push(new Inst(p.bad, Op::Phi { ty: Ty::Bool, args: bads }));
+        return last;
+    }
+
+    fn put(Ty t, Op op) -> int {
+        let v = self.f.value(t);
+        self.out.push(new Inst(v, op));
+        return v;
+    }
+
+    fn number(int x) -> int {
+        return self.put(Ty::I64, Op::Const { value: Const::I64(x) });
+    }
+
+    fn bin(BinOp op, int a, int b) -> int {
+        return self.put(Ty::I64, Op::Bin { op: op, ty: Ty::I64, lhs: a, rhs: b });
+    }
+
+    fn compare(CmpOp op, int a, int b) -> int {
+        return self.put(Ty::Bool, Op::Cmp { op: op, ty: Ty::I64, lhs: a, rhs: b });
+    }
+
+    fn select(int cond, int yes, int no) -> int {
+        return self.put(Ty::I64, Op::Select { ty: Ty::I64, cond: cond, yes: yes, no: no });
+    }
+
+    fn host(int id, Ty t, Vec<int> args) -> int {
+        return self.put(t, Op::HostInvoke { hi: Option::None, id: id, layout: 0, args: args });
+    }
+
+    /// The place in the string of byte `i` of the piece `p`, or one it has not.
+    fn index(Piece p, int i) -> int {
+        return self.placed(p, i, self.compare(CmpOp::ULt, i, p.len));
+    }
+
+    /// The same where `there` tells whether the piece has it.
+    fn placed(Piece p, int i, int there) -> int {
+        return self.bin(BinOp::Add, p.start, self.select(there, i, self.number(NOWHERE)));
+    }
+
+    /// Whether a character goes on at the byte `at` of `base`; none does at its
+    /// end.
+    fn inside(int base, int at) -> int {
+        let byte = self.host(self.byte_at, Ty::I64, [base, at]);
+        let bits = self.bin(BinOp::BitAnd, byte, self.number(FIRST_BITS));
+        return self.compare(CmpOp::Eq, bits, self.number(GOES_ON));
+    }
+
+    /// `i` without the piece.
+    fn step(Inst i) {
+        let named = false;
+        for v in reads(i.op) {
+            named = named || self.root.contains(v);
+        }
+        if !named && !self.root.contains(i.dest) {
+            self.out.push(i);
+            return;
+        }
+        match i.op {
+            Op::Cast { kind: _, to: _, src: _ } => {
+                if self.base(i.dest) == i.dest {
+                    self.out.push(i);
+                }
+            },
+            Op::GcBarrier { object } => {
+                if self.base(i.dest) == i.dest {
+                    self.out.push(self.word(i.dest, object));
+                }
+            },
+            Op::ClearWord { value: _ } => {},
+            Op::ArrayLen { array } => {
+                if let Option::Some(p) = self.place(array) {
+                    // The number under the name it had.
+                    let zero = self.number(0);
+                    self
+                        .out
+                        .push(
+                            new Inst(
+                                i.dest,
+                                Op::Bin { op: BinOp::Xor, ty: Ty::I64, lhs: p.len, rhs: zero },
+                            ),
+                        );
+                }
+            },
+            Op::Bin {
+                op: _,
+                ty: _,
+                lhs,
+                rhs,
+            } => {
+                let p = self.place(lhs).or(self.place(rhs));
+                if let Option::Some(q) = p {
+                    self.out.push(self.word(i.dest, q.bad));
+                }
+            },
+            Op::StrEq {
+                lhs,
+                rhs,
+                ne,
+                strings: _,
+            } => {
+                let piece = lhs;
+                let other = rhs;
+                if !self.root.contains(lhs) {
+                    piece = rhs;
+                    other = lhs;
+                }
+                let p = self.place(piece);
+                if let Option::Some(q) = p {
+                    let n = self.put(Ty::I64, Op::ArrayLen { array: other });
+                    let same = self.compare(CmpOp::Eq, q.len, n);
+                    let there = self.host(
+                        self.match_at,
+                        Ty::Bool,
+                        [self.base(piece), other, q.start],
+                    );
+                    let both = Op::Bin { op: BinOp::BitAnd, ty: Ty::Bool, lhs: same, rhs: there };
+                    if ne {
+                        let yes = self.put(Ty::Bool, both);
+                        self.out.push(new Inst(i.dest, Op::Unary { op: UnaryOp::Not, src: yes }));
+                    } else {
+                        self.out.push(new Inst(i.dest, both));
+                    }
+                }
+            },
+            Op::HostInvoke {
+                hi: _,
+                id,
+                layout,
+                args,
+            } => {
+                if id == self.slice {
+                    self.cut(i.dest, args);
+                } else if let Option::Some(p) = self.place(args[0]) {
+                    if id == self.byte_at {
+                        let at = self.index(p, args[1]);
+                        let op = Op::HostInvoke {
+                            hi: Option::None,
+                            id: id,
+                            layout: layout,
+                            args: [self.base(args[0]), at],
+                        };
+                        self.out.push(new Inst(i.dest, op));
+                    } else {
+                        self.matched(i.dest, p, args);
+                    }
+                }
+            },
+            default => self.out.push(i),
+        }
+    }
+
+    /// `dest` is whether the string `args[1]` is in the piece `p` at `args[2]`.
+    fn matched(int dest, Piece p, Vec<int> args) {
+        let n = self.put(Ty::I64, Op::ArrayLen { array: args[1] });
+        // It must not go on past the end of the piece.
+        let last = self.bin(BinOp::Sub, p.len, n);
+        let fits = self.compare(CmpOp::Le, args[2], last);
+        let there = self.host(
+            self.match_at,
+            Ty::Bool,
+            [
+                self.base(args[0]),
+                args[1],
+                self.placed(p, args[2], self.compare(CmpOp::ULe, args[2], p.len)),
+            ],
+        );
+        self
+            .out
+            .push(
+                new Inst(dest, Op::Bin { op: BinOp::BitAnd, ty: Ty::Bool, lhs: fits, rhs: there }),
+            );
+    }
+
+    /// Computes where the piece `dest` is that `args` say.
+    fn cut(int dest, Vec<int> args) {
+        let p = self.places.get(dest).unwrap_or(new Piece(-1, -1, -1));
+        let zero = self.number(0);
+        let from = args[1];
+        let to = args[2];
+        let outer = self.place(args[0]);
+        let n = match outer {
+            Option::Some(q) => q.len,
+            Option::None => self.put(Ty::I64, Op::ArrayLen { array: args[0] }),
+        };
+        from = self.select(self.compare(CmpOp::Lt, from, zero), zero, from);
+        from = self.select(self.compare(CmpOp::Gt, from, n), n, from);
+        to = self.select(self.compare(CmpOp::Gt, to, n), n, to);
+        to = self.select(self.compare(CmpOp::Lt, to, from), from, to);
+        let end = to;
+        if let Option::Some(q) = outer {
+            end = self.bin(BinOp::Add, q.start, to);
+            self
+                .out
+                .push(
+                    new Inst(
+                        p.start,
+                        Op::Bin { op: BinOp::Add, ty: Ty::I64, lhs: q.start, rhs: from },
+                    ),
+                );
+        } else {
+            self
+                .out
+                .push(
+                    new Inst(
+                        p.start,
+                        Op::Bin { op: BinOp::BitOr, ty: Ty::I64, lhs: from, rhs: zero },
+                    ),
+                );
+        }
+        self.out.push(new Inst(p.len, Op::Bin { op: BinOp::Sub, ty: Ty::I64, lhs: to, rhs: from }));
+        let base = self.base(dest);
+        let a = self.inside(base, p.start);
+        let b = self.inside(base, end);
+        self.out.push(new Inst(p.bad, Op::Bin { op: BinOp::BitOr, ty: Ty::Bool, lhs: a, rhs: b }));
+    }
+}

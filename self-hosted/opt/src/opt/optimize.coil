@@ -9,6 +9,7 @@ use opt::alone::alone;
 use opt::apart::apart;
 use opt::bulk::in_bulk;
 use opt::counts::fewer_counts;
+use opt::cuts::cuts_in_place;
 use opt::early::before_tests;
 use opt::early::by_inverses;
 use opt::effects::World;
@@ -21,6 +22,8 @@ use opt::known::made_of;
 use opt::lanes::in_lanes;
 use opt::loops::out_of_loops;
 use opt::picks::with_picks;
+use opt::passing::passing;
+use opt::regions::in_regions;
 use opt::reach::by_class;
 use opt::scan::by_bytes;
 use opt::settle::settle;
@@ -30,6 +33,7 @@ use opt::streams::made_streams;
 use opt::streams::stream_of;
 use opt::thread::thread;
 use opt::values::simplify;
+use opt::words::Twins;
 use text::Searchable;
 
 /// How often calls found by name are copied, each in the last.
@@ -37,15 +41,16 @@ const MOST_ROUNDS: int = 4;
 
 /// Rewrites the functions of `s` as faster ones that do the same.
 fn optimize(Section s) {
-    looped(s, alone_and_inlined(s));
+    looped(s, alone_and_inlined(s, false));
 }
 
 /// The same for a whole program, which is entered at the functions with the labels
 /// `roots`. A function whose every call was copied is gone then.
 fn optimize_program(Section s, Vec<int> roots) {
-    let world = alone_and_inlined(s);
+    let world = alone_and_inlined(s, true);
     reached(s, roots);
     looped(s, world);
+    in_regions(s, world);
 }
 
 /// Drops the functions that nothing names from `roots` and what the runtime calls
@@ -123,11 +128,18 @@ fn names(Func f) -> Vec<int> {
 }
 
 /// What is done to each function after those it calls, whose bodies it may take.
-fn alone_and_inlined(Section s) -> World {
+/// With `whole`, for a program, it may get new functions.
+fn alone_and_inlined(Section s, bool whole) -> World {
     let world = World::of(s);
     let callees = Callees::of_section(s);
     let at = by_label(s);
     let streams = made_streams(s);
+    let twins = Twins::of_section(s);
+    let polish = fn (Func g) use (world) {
+        settle(g, themselves(g));
+        settled(g, world);
+        return on_its_own(g, world);
+    };
     for k in callees_first(s) {
         let f = s.bodies[k].func;
         if streams.len() > 0 {
@@ -164,24 +176,46 @@ fn alone_and_inlined(Section s) -> World {
                     break;
                 }
             }
-            let less = owners(f, world);
-            // The words of one may say which case another is.
-            for _ in 0..MOST_ROUNDS {
-                if !apart(f, world) {
-                    break;
-                }
+            if whole && twins.switched(f, world, HashMap::new(), polish) {
                 settle(f, themselves(f));
                 settled(f, world);
-                less = true;
             }
-            if less {
-                let _ = owners(f, world);
-            }
+            let _ = on_its_own(f, world);
             callees.offer(label, k, f);
+            if whole {
+                twins.plan(label, f, world);
+                // Its calls of itself.
+                if twins.switched(f, world, HashMap::new(), polish) {
+                    let _ = polish(f);
+                }
+            }
         }
         s.bodies[k].func = f;
     }
+    for b in twins.made {
+        s.bodies.push(b);
+    }
     return world;
+}
+
+/// Takes apart what stays in `f` and leaves out what counts for nothing. Whether
+/// there was such.
+fn on_its_own(Func f, World world) -> bool {
+    let less = owners(f, world);
+    // The words of one may say which case another is.
+    for _ in 0..MOST_ROUNDS {
+        let cut = cuts_in_place(f);
+        if !apart(f, world) && !cut {
+            break;
+        }
+        settle(f, themselves(f));
+        settled(f, world);
+        less = true;
+    }
+    if less {
+        let _ = owners(f, world);
+    }
+    return less;
 }
 
 /// What is done once every copy was made.
@@ -197,6 +231,11 @@ fn looped(Section s, World world) {
 
 /// Leaves out copies and counts that change nothing. Whether there was one.
 fn owners(Func f, World world) -> bool {
+    let names = passing(f, world);
+    if names {
+        settle(f, themselves(f));
+        settled(f, world);
+    }
     let to = themselves(f);
     let copies = alone(f, world, to);
     if copies {
@@ -208,7 +247,7 @@ fn owners(Func f, World world) -> bool {
         settle(f, themselves(f));
         settled(f, world);
     }
-    return copies || counts;
+    return names || copies || counts;
 }
 
 /// What is best done once to a loop, so after every copy was made.

@@ -1,0 +1,71 @@
+// @skip memory-arena checks that counts give memory back; an Arena program frees at heap end
+// @skip memory-gc checks that counts give memory back at once; a MarkSweep program frees at a collection, and a stale stack word may keep an object
+// A loop that writes to parts of an object has names for the object and for
+// what it writes through. A panic in the loop unwinds the frame, which frees
+// the object once however many of the names have a count of their own.
+use tests::assert;
+use gc::{collect, heap_bytes};
+use task::{scope, Scope, TaskError};
+
+class Leaf {
+    pub n: int,
+    pub list: Vec<int>,
+}
+
+class Mid {
+    pub leaf: Leaf,
+    pub leaves: Vec<Leaf>,
+}
+
+class Top {
+    pub mid: Mid,
+    pub mids: Vec<Mid>,
+}
+
+fn leaf(int n) -> Leaf {
+    return new Leaf(n, [n, n + 1, n + 2]);
+}
+
+fn mid(int n) -> Mid {
+    return new Mid(leaf(n), [leaf(n + 1), leaf(n + 2)]);
+}
+
+fn top(int n) -> Top {
+    return new Top(mid(n), [mid(n + 3), mid(n + 5)]);
+}
+
+fn read(Top t) -> int {
+    return t.mids.len() + t.mid.leaf.list.len();
+}
+
+/// Panics in its third turn: there are two leaves.
+fn change(Top t, int turns) -> int {
+    let u = top(9);
+    for i in 0..turns {
+        u.mids[1].leaves[i % 5].list.push(1);
+    }
+    return read(t) + read(u);
+}
+
+fn boom() -> bool {
+    let r = scope(fn (Scope s) {
+        s.spawn(fn () => change(top(1), 4));
+        0
+    });
+    return match r {
+        Result::Err(TaskError::Panicked(_)) => true,
+        default => false,
+    };
+}
+
+test("a panic in a loop frees what the loop writes to") {
+    assert!(change(top(1), 2) == 10);
+    assert!(boom());
+    collect();
+    let before = heap_bytes();
+    for _ in 0..50 {
+        assert!(boom());
+    }
+    collect();
+    assert!(heap_bytes() <= before + 1024);
+}

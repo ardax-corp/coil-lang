@@ -1554,7 +1554,11 @@ impl Walk {
                     CmpOp::Ge => Option::Some(x >= y),
                     CmpOp::Eq => Option::Some(x == y),
                     CmpOp::Ne => Option::Some(x != y),
-                    default => Option::None,
+                    // Below as words without a sign.
+                    CmpOp::ULt => Option::Some(before(x, y)),
+                    CmpOp::ULe => Option::Some(!before(y, x)),
+                    CmpOp::UGt => Option::Some(before(y, x)),
+                    CmpOp::UGe => Option::Some(!before(x, y)),
                 };
             }
             if x == 0 && self.natural[rhs] {
@@ -1734,6 +1738,14 @@ fn word(Vec<int> args, int i) -> int {
         return args[i];
     }
     return -1;
+}
+
+/// Whether `x` is less than `y` as words without a sign.
+fn before(int x, int y) -> bool {
+    if x < 0 == y < 0 {
+        return x < y;
+    }
+    return y < 0;
 }
 
 fn opposite(CmpOp op, Ty ty) -> Option<CmpOp> {

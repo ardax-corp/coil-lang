@@ -24,7 +24,7 @@ use mir::inst::VecKind;
 use mir::inst::is_heap_word;
 use mir::text::func_text;
 use mir::verify::verify;
-use opt::optimize::optimize;
+use opt::optimize::{optimize, optimize_program};
 use string::to_bytes;
 use tests::assert;
 use text::{Searchable, Text};
@@ -48,7 +48,18 @@ fn type_of(string s) -> Ty {
     if s == "heapref" {
         return Ty::HeapRef;
     }
+    if s == "result" {
+        return Ty::NicheRes;
+    }
+    if s == "option" {
+        return Ty::NicheOpt;
+    }
     return Ty::I64;
+}
+
+/// A call of the runtime's function `name`.
+fn host(string name, Vec<int> args) -> Op {
+    return Op::HostInvoke { hi: Option::None, id: host_id(name), layout: 0, args: args };
 }
 
 fn returned(int v) -> Term {
@@ -111,6 +122,9 @@ fn op(string name, Ty ty, Vec<string> w, Func f) -> Op {
     if name == "add" {
         return Op::Bin { op: BinOp::Add, ty: ty, lhs: args[0], rhs: args[1] };
     }
+    if name == "sub" {
+        return Op::Bin { op: BinOp::Sub, ty: ty, lhs: args[0], rhs: args[1] };
+    }
     if name == "mul" {
         return Op::Bin { op: BinOp::Mul, ty: ty, lhs: args[0], rhs: args[1] };
     }
@@ -157,6 +171,9 @@ fn op(string name, Ty ty, Vec<string> w, Func f) -> Op {
     if name == "tuple" {
         return Op::Alloc { kind: AllocKind::Enum(PRODUCT_TAG), elems: args, kinds: 0 };
     }
+    if name == "numbers" {
+        return Op::Alloc { kind: AllocKind::Enum(PRODUCT_TAG), elems: args, kinds: 5 };
+    }
     if name == "load" {
         return Op::ProductLoad { object: args[0], slot: args[1] };
     }
@@ -168,6 +185,25 @@ fn op(string name, Ty ty, Vec<string> w, Func f) -> Op {
             scalar: true,
             owned: Option::None,
         };
+    }
+    if name == "take" {
+        // A store that takes over the count of its value.
+        return Op::HeapFieldStore {
+            object: args[0],
+            value: args[1],
+            index: args[2],
+            scalar: false,
+            owned: Option::Some(args[1]),
+        };
+    }
+    if name == "cut" {
+        return host("string_slice_bytes", args);
+    }
+    if name == "char" {
+        return host("string_byte_at", args);
+    }
+    if name == "same" {
+        return Op::StrEq { lhs: args[0], rhs: args[1], ne: false, strings: true };
     }
     if name == "inc" {
         return Op::RcInc { src: args[0], guard: Option::None };
@@ -188,6 +224,9 @@ fn op(string name, Ty ty, Vec<string> w, Func f) -> Op {
     if name == "push" {
         return Op::ArrayPush { array: args[0], value: args[1], owned: Option::None };
     }
+    if name == "give" {
+        return Op::ArrayPush { array: args[0], value: args[1], owned: Option::Some(args[1]) };
+    }
     if name == "alone" {
         return Op::CowIndex { array: args[0], index: args[1] };
     }
@@ -199,6 +238,16 @@ fn op(string name, Ty ty, Vec<string> w, Func f) -> Op {
             scalar: true,
             unchecked: false,
             owned: Option::None,
+        };
+    }
+    if name == "own" {
+        return Op::StoreIndex {
+            array: args[0],
+            index: args[1],
+            value: args[2],
+            scalar: false,
+            unchecked: false,
+            owned: Option::Some(args[2]),
         };
     }
     if name == "len" {
@@ -246,16 +295,23 @@ fn op(string name, Ty ty, Vec<string> w, Func f) -> Op {
 /// A run of a program: the objects it made, and what it took.
 class Run {
     s: Section,
-    objects: Vec<Vec<int>>,
-    owners: Vec<int>,
+    pub objects: Vec<Vec<int>>,
+    pub owners: Vec<int>,
     pub steps: int,
     /// The checks that an object has one owner.
     pub checks: int,
+    /// The words the last call returned after its first.
+    rest: Vec<int>,
+    /// How many regions are open, and how many there were.
+    pub open: int,
+    pub regions: int,
+    /// The frame words.
+    pub held: Vec<int>,
 }
 
 impl Run {
     pub static fn of(Section s) -> Run {
-        return new Run(s, [], [], 0, 0);
+        return new Run(s, [], [], 0, 0, [], 0, 0, [0, 0, 0, 0]);
     }
 
     /// The objects that were made, and those still owned.
@@ -294,6 +350,25 @@ impl Run {
             let before = v;
             for i in block.insts {
                 self.steps += 1;
+                if let Op::Call {
+                    hi,
+                    more,
+                    target,
+                    args: a,
+                } = i.op {
+                    let words: Vec<int> = [];
+                    for x in a {
+                        words.push(v[x]);
+                    }
+                    v[i.dest] = self.call(target, words);
+                    if let Option::Some(x) = hi {
+                        v[x] = self.rest[0];
+                    }
+                    for k in 0..more.len() {
+                        v[more[k]] = self.rest[k + 1];
+                    }
+                    continue;
+                }
                 v[i.dest] = match i.op {
                     Op::Phi { ty: _, args: a } => {
                         let x = 0;
@@ -339,7 +414,14 @@ impl Run {
                         not_taken
                     };
                 },
-                Term::Return { lo, hi: _, more: _ } => {
+                Term::Return { lo, hi, more } => {
+                    self.rest = [];
+                    if let Option::Some(x) = hi {
+                        self.rest.push(v[x]);
+                    }
+                    for x in more {
+                        self.rest.push(v[x]);
+                    }
                     return v[lo.unwrap_or(0)];
                 },
                 default => panic "no way on",
@@ -364,6 +446,7 @@ impl Run {
                 BinOp::Mul => v[lhs] * v[rhs],
                 BinOp::Sub => v[lhs] - v[rhs],
                 BinOp::BitAnd => v[lhs] & v[rhs],
+                BinOp::BitOr => v[lhs] | v[rhs],
                 default => panic "operator",
             },
             Op::Cmp {
@@ -383,18 +466,6 @@ impl Run {
                 v[no]
             },
             Op::Cast { kind: _, to: _, src } => v[src],
-            Op::Call {
-                hi: _,
-                more: _,
-                target,
-                args,
-            } => {
-                let words: Vec<int> = [];
-                for a in args {
-                    words.push(v[a]);
-                }
-                self.call(target, words)
-            },
             Op::CallIndirect {
                 callee,
                 args,
@@ -432,6 +503,13 @@ impl Run {
                 self.owners.push(0);
                 self.objects.len() - 1
             },
+            Op::AllocAt {
+                slot: _,
+                owned: _,
+                kind,
+                elems,
+                kinds,
+            } => self.does(Op::Alloc { kind: kind, elems: elems, kinds: kinds }, v),
             Op::ProductLoad { object, slot } => self.objects[v[object]][slot],
             Op::HeapFieldStore {
                 object,
@@ -451,7 +529,11 @@ impl Run {
                 self.owners[v[src]] -= 1;
                 0
             },
-            Op::HomeStore { home: _, value: _ } => 0,
+            Op::HomeStore { home, value } => {
+                self.held[home] = v[value];
+                0
+            },
+            Op::HomeLoad { home } => self.held[home],
             Op::ArrayLen { array } => self.objects[v[array]].len(),
             Op::Index { array, index, unchecked: _ } => self.objects[v[array]][v[index]],
             Op::StoreIndex {
@@ -480,6 +562,35 @@ impl Run {
                 layout: _,
                 args,
             } => {
+                let words: Vec<int> = [];
+                for a in args {
+                    words.push(v[a]);
+                }
+                if id == host_id("unwind_resume") {
+                    return 0;
+                }
+                if id == host_id("mem_region_enter") {
+                    self.open += 1;
+                    self.regions += 1;
+                    return 0;
+                }
+                if id == host_id("mem_region_exit") {
+                    self.open -= 1;
+                    return 0;
+                }
+                if id == host_id("string_slice_bytes") {
+                    return self.cut(words[0], words[1], words[2]);
+                }
+                if id == host_id("string_byte_at") {
+                    let string = self.objects[words[0]];
+                    if words[1] < 0 || words[1] >= string.len() {
+                        return -1;
+                    }
+                    return string[words[1]];
+                }
+                if id == host_id("string_match_at") {
+                    return bit(self.has(words[0], words[1], words[2]));
+                }
                 let out = self.objects[v[args[0]]];
                 let n = v[args[2]];
                 if id == host_id("vec_fill") {
@@ -499,6 +610,12 @@ impl Run {
                 self.objects[v[args[0]]] = out;
                 n
             },
+            Op::StrEq {
+                lhs,
+                rhs,
+                ne: _,
+                strings: _,
+            } => bit(self.objects[v[lhs]] == self.objects[v[rhs]]),
             Op::ByteScan {
                 from,
                 bound,
@@ -528,10 +645,42 @@ impl Run {
             default => panic "instruction",
         };
     }
+
+    /// A new string of the bytes `from..to` of `string`, each of which is a
+    /// character. Its number is even: the low bit would mark an error.
+    fn cut(int string, int from, int to) -> int {
+        let bytes: Vec<int> = [];
+        for k in from..to {
+            if k < self.objects[string].len() {
+                bytes.push(self.objects[string][k]);
+            }
+        }
+        self.objects.push(bytes);
+        self.owners.push(0);
+        if self.objects.len() % 2 == 0 {
+            self.objects.push(bytes);
+            self.owners.push(0);
+        }
+        return self.objects.len() - 1;
+    }
+
+    fn has(int string, int what, int at) -> bool {
+        let n = self.objects[what].len();
+        if at < 0 || at + n > self.objects[string].len() {
+            return false;
+        }
+        for k in 0..n {
+            if self.objects[string][at + k] != self.objects[what][k] {
+                return false;
+            }
+        }
+        return true;
+    }
 }
 
 fn compared(CmpOp op, int a, int b) -> bool {
     return match op {
+        CmpOp::ULt => a >= 0 && a < b,
         CmpOp::Lt => a < b,
         CmpOp::Ge => a >= b,
         CmpOp::Le => a <= b,
@@ -818,6 +967,470 @@ test("an object another function gets stays") {
         return v4",
     );
     assert!(both([g, f], [5])[1].made() == 1, "it is still made");
+}
+
+/// The same as `both` for a whole program, which may get new functions.
+fn both_whole(Vec<Func> functions, Vec<int> args) -> Vec<Run> {
+    let s = new Section([], []);
+    for f in functions {
+        if let Result::Err(why) = verify(f) {
+            panic why + "\n" + func_text(f);
+        }
+        // The runtime calls a hook, by its name.
+        let label = if f.name.starts_with("mem_") {
+            Option::None
+        } else {
+            Option::Some(s.bodies.len())
+        };
+        s.bodies.push(new Body(f.name, Option::None, label, f));
+    }
+    let last = s.bodies.len() - 1;
+    let was = Run::of(s);
+    let expected = was.call(last, args);
+    optimize_program(s, [last]);
+    for b in s.bodies {
+        if let Result::Err(why) = verify(b.func) {
+            panic why + "\n" + func_text(b.func);
+        }
+    }
+    let now = Run::of(s);
+    let got = now.call(last, args);
+    if got != expected {
+        panic func_text(s.bodies[0].func);
+    }
+    if now.left() != was.left() || now.open != 0 {
+        panic "owners";
+    }
+    return [was, now];
+}
+
+/// Turns a pair `v1` times.
+fn turned() -> Func {
+    let f = func(
+        "turned",
+        [Ty::HeapRef, Ty::I64],
+        "
+        bb0
+        v2 i64 = const 0
+        v3 i64 = const 1
+        v4 bool = eq v1 v2
+        br v4 bb1 bb2
+        bb1
+        v5 i64 = load v0 1
+        v6 i64 = load v0 0
+        v7 heapref = numbers v5 v6
+        v8 bool = inc v7
+        jump bb3
+        bb2
+        v9 i64 = sub v1 v3
+        v10 heapref = call 0 v0 v9
+        v11 i64 = load v10 1
+        v12 i64 = load v10 0
+        v13 bool = dec v10
+        v14 i64 = add v11 v1
+        v15 heapref = numbers v14 v12
+        v16 bool = inc v15
+        jump bb3
+        bb3
+        v17 heapref = phi 1:v7 2:v15
+        return v17",
+    );
+    f.ret = Option::Some(Ty::HeapRef);
+    return f;
+}
+
+test("a pair crosses a call as its words") {
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 5
+        v2 heapref = numbers v0 v1
+        v3 bool = inc v2
+        v4 heapref = call 0 v2 v1
+        v5 bool = dec v2
+        v6 i64 = load v4 0
+        v7 i64 = load v4 1
+        v8 bool = dec v4
+        v9 i64 = mul v6 v1
+        v10 i64 = add v9 v7
+        return v10",
+    );
+    let runs = both_whole([turned(), f], [7]);
+    assert!(runs[0].made() == 7, "a pair for each call");
+    assert!(runs[1].made() == 0, "none after");
+}
+
+test("a pair that is kept is made where it is wanted") {
+    // An array gets it.
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 2
+        v2 heapref = numbers v0 v1
+        v3 bool = inc v2
+        v4 heapref = call 0 v2 v1
+        v5 heapref = array
+        v6 bool = inc v5
+        v7 heapref = give v5 v4
+        v8 i64 = load v2 0
+        v9 bool = dec v2
+        v10 i64 = const 0
+        v11 heapref = elem v5 v10
+        v12 i64 = load v11 0
+        v13 bool = dec v5
+        v14 i64 = add v8 v12
+        return v14",
+    );
+    let runs = both_whole([turned(), f], [7]);
+    assert!(runs[1].made() == 2, "the array and the pair");
+}
+
+test("a pair that is changed for a call is not the caller's") {
+    // `g` sets a word of its parameter's copy.
+    let g = func(
+        "g",
+        [Ty::HeapRef, Ty::I64],
+        "
+        bb0
+        v2 i64 = const 0
+        v3 i64 = const 1
+        v4 bool = inc v0
+        v5 heapref = unique v0
+        v6 i64 = store v5 v1 0
+        v7 bool = eq v1 v2
+        br v7 bb1 bb2
+        bb1
+        v8 i64 = load v5 0
+        v9 bool = dec v5
+        return v8
+        bb2
+        v10 i64 = sub v1 v3
+        v11 i64 = call 0 v5 v10
+        v12 i64 = load v5 0
+        v13 bool = dec v5
+        v14 i64 = add v11 v12
+        return v14",
+    );
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 3
+        v2 heapref = numbers v0 v1
+        v3 bool = inc v2
+        v4 i64 = call 0 v2 v1
+        v5 i64 = load v2 0
+        v6 bool = dec v2
+        v7 i64 = add v4 v5
+        return v7",
+    );
+    let _ = both_whole([g, f], [40]);
+}
+
+/// The hook a program with regions has.
+fn hook() -> Func {
+    return func("mem_region::alloc", [Ty::I64], "
+        bb0
+        return v0");
+}
+
+/// A list of `v0` pairs, each with the one before.
+fn linked() -> Func {
+    let f = func(
+        "linked",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 0
+        v2 bool = eq v0 v1
+        br v2 bb1 bb2
+        bb1
+        v3 heapref = tuple v1
+        v4 bool = inc v3
+        return v3
+        bb2
+        v5 i64 = const 1
+        v6 i64 = sub v0 v5
+        v7 heapref = call 0 v6
+        v8 heapref = tuple v0 v7
+        v9 bool = inc v8
+        return v8",
+    );
+    f.ret = Option::Some(Ty::HeapRef);
+    return f;
+}
+
+/// How deep it is.
+fn depth() -> Func {
+    return func(
+        "depth",
+        [Ty::HeapRef],
+        "
+        bb0
+        v1 i64 = load v0 0
+        v2 i64 = const 0
+        v3 bool = eq v1 v2
+        br v3 bb1 bb2
+        bb1
+        return v2
+        bb2
+        v4 heapref = load v0 1
+        v5 i64 = call 1 v4
+        v6 i64 = const 1
+        v7 i64 = add v5 v6
+        return v7",
+    );
+}
+
+/// The depths of lists of up to `v0` pairs, each made in its turn.
+fn turns() -> Func {
+    return func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 0
+        v2 i64 = const 1
+        jump bb1
+        bb1
+        v3 i64 = phi 0:v1 2:v9
+        v4 i64 = phi 0:v1 2:v8
+        v5 bool = lt v3 v0
+        br v5 bb2 bb3
+        bb2
+        v6 heapref = call 0 v3
+        v7 i64 = call 1 v6
+        v8 i64 = add v4 v7
+        v9 i64 = add v3 v2
+        v10 bool = dec v6
+        jump bb1
+        bb3
+        return v4",
+    );
+}
+
+test("what a call builds and the next one reads is made in a region") {
+    let runs = both_whole([linked(), depth(), hook(), turns()], [4]);
+    assert!(runs[1].regions == 4, "one a turn");
+}
+
+/// How many marks of a second name there are in `f`.
+fn marks(Func f) -> int {
+    let n = 0;
+    for b in f.blocks {
+        for i in b.insts {
+            if let Op::Cow { src: _, unique, field } = i.op {
+                if !unique && field.is_none() {
+                    n += 1;
+                }
+            }
+        }
+    }
+    return n;
+}
+
+test("a name on the way to a write is no owner") {
+    // Element 1 of the array in `v0`.
+    let f = func(
+        "f",
+        [Ty::HeapRef, Ty::I64],
+        "
+        bb0
+        v2 i64 = const 0
+        v3 i64 = const 1
+        v4 heapref = load v0 0
+        v5 heapref = share v4
+        v6 bool = inc v5
+        v7 i64 = word v5
+        v8 bool = home 0 v7
+        v9 heapref = alone v5 v3
+        v10 heapref = share v9
+        v11 bool = inc v10
+        v12 bool = home 0 v2
+        v13 bool = dec v5
+        v14 i64 = store v10 v1 0
+        v15 bool = dec v10
+        return v2",
+    );
+    f.homes = [Ty::I64];
+    let s = new Section([], [new Body("f", Option::Some(0), Option::Some(0), f)]);
+    optimize(s);
+    let now = s.bodies[0].func;
+    assert!(marks(now) == 0, func_text(now));
+    let run = Run::of(s);
+    // Two elements, the array and what holds it.
+    let of: Vec<int> = [1];
+    let both: Vec<int> = [0, 1];
+    let last: Vec<int> = [2];
+    let ones: Vec<int> = [1, 1, 1, 1];
+    run.objects = [of, of, both, last];
+    run.owners = ones;
+    let _ = run.call(0, [3, 7]);
+    assert!(run.objects[1][0] == 7, func_text(now));
+    assert!(run.owners == ones, func_text(now));
+}
+
+test("a name read after a write to its object by another is an owner") {
+    // Where `v0` is pinned, `v1` is a copy.
+    let f = func(
+        "f",
+        [Ty::HeapRef],
+        "
+        bb0
+        v1 heapref = share v0
+        v2 bool = inc v1
+        v3 i64 = const 5
+        v4 i64 = store v0 v3 0
+        v5 i64 = load v1 0
+        v6 bool = dec v1
+        return v5",
+    );
+    let s = new Section([], [new Body("f", Option::Some(0), Option::Some(0), f)]);
+    optimize(s);
+    assert!(marks(s.bodies[0].func) == 1, func_text(s.bodies[0].func));
+}
+
+test("a name that outlives what it was read from is an owner") {
+    let f = func(
+        "f",
+        [Ty::HeapRef],
+        "
+        bb0
+        v1 i64 = const 5
+        v2 heapref = load v0 0
+        v3 heapref = share v2
+        v4 bool = inc v3
+        v5 bool = dec v0
+        v6 i64 = store v3 v1 0
+        v7 i64 = load v3 0
+        v8 bool = dec v3
+        return v7",
+    );
+    let s = new Section([], [new Body("f", Option::Some(0), Option::Some(0), f)]);
+    optimize(s);
+    let incs = 0;
+    for b in s.bodies[0].func.blocks {
+        for i in b.insts {
+            if let Op::RcInc { src: _, guard: _ } = i.op {
+                incs += 1;
+            }
+        }
+    }
+    assert!(incs == 1, func_text(s.bodies[0].func));
+}
+
+test("a panic closes the region it leaves, and no other") {
+    let bodies: Vec<Body> = [];
+    let k = 0;
+    for g in [linked(), depth(), hook(), turns()] {
+        let label = if k == 2 {
+            Option::None
+        } else {
+            Option::Some(k)
+        };
+        bodies.push(new Body(g.name, Option::None, label, g));
+        k += 1;
+    }
+    let s = new Section([], bodies);
+    optimize_program(s, [3]);
+    let pad = Func::named("");
+    for b in s.bodies {
+        if b.name == "f" {
+            pad = b.func.cleanup.unwrap_or(pad);
+        }
+    }
+    assert!(pad.blocks.len() > 0, "f has a clean-up");
+    let alone = new Section([], [new Body("pad", Option::None, Option::Some(0), pad)]);
+    let run = Run::of(alone);
+    let none: Vec<int> = [];
+    run.open = 1;
+    let _ = run.call(0, none);
+    assert!(run.open == 1, "none of its own is open");
+    run.held[0] = 1;
+    let _ = run.call(0, none);
+    assert!(run.open == 0, "its own is closed");
+}
+
+test("what is kept past its turn is in no region") {
+    // The last list is read behind the loop.
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 0
+        v2 i64 = const 1
+        v3 heapref = call 0 v1
+        jump bb1
+        bb1
+        v4 i64 = phi 0:v1 2:v9
+        v5 heapref = phi 0:v3 2:v7
+        v6 bool = lt v4 v0
+        br v6 bb2 bb3
+        bb2
+        v7 heapref = call 0 v4
+        v8 i64 = call 1 v7
+        v9 i64 = add v4 v2
+        v10 bool = dec v5
+        jump bb1
+        bb3
+        v11 i64 = call 1 v5
+        v12 bool = dec v5
+        return v11",
+    );
+    assert!(both_whole([linked(), depth(), hook(), f], [4])[1].regions == 0, "none");
+    // A part of the list, with an owner of its own.
+    let g = func(
+        "g",
+        [Ty::I64],
+        "
+        bb0
+        v1 heapref = call 0 v0
+        v2 heapref = load v1 1
+        v3 bool = inc v2
+        v4 bool = dec v1
+        v5 i64 = call 1 v2
+        v6 bool = dec v2
+        return v5",
+    );
+    assert!(both_whole([linked(), depth(), hook(), g], [4])[1].regions == 0, "none here");
+}
+
+test("an array whose elements are replaced in a loop is in no region") {
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 0
+        v2 i64 = const 1
+        v3 heapref = tuple v1
+        v4 heapref = array v3
+        v5 bool = inc v4
+        jump bb1
+        bb1
+        v6 i64 = phi 0:v1 2:v12
+        v7 bool = lt v6 v0
+        br v7 bb2 bb3
+        bb2
+        v8 heapref = tuple v6
+        v9 bool = inc v8
+        v10 heapref = own v4 v1 v8
+        v11 i64 = load v10 0
+        v12 i64 = add v6 v2
+        jump bb1
+        bb3
+        v13 heapref = elem v4 v1
+        v14 i64 = load v13 0
+        v15 bool = dec v4
+        return v14",
+    );
+    assert!(both_whole([hook(), f], [4])[1].regions == 0, "each would stay");
 }
 
 /// Whether `f` runs a loop in vector lanes once optimized.
@@ -1561,4 +2174,260 @@ test("an object of one of two classes has another name where it is taken for the
         }
     }
     assert!(stored >= 0 && most.get(stored).unwrap_or(0) == 0, "it must have six fields");
+}
+
+test("a piece of a string that is only read is not made") {
+    // The words of each turn: a piece of two, its last one, and whether it is
+    // the first piece again; past the end it is the whole string.
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 5
+        v2 i64 = const 6
+        v3 heapref = array v1 v2 v1 v2 v2 v1 v0
+        v4 bool = inc v3
+        v5 heapref = array v1 v2
+        v6 bool = inc v5
+        v7 i64 = const 0
+        v8 i64 = const 2
+        v9 i64 = const 1
+        jump bb1
+        bb1
+        v10 i64 = phi 0:v7 7:v31
+        v11 i64 = phi 0:v7 7:v30
+        v12 bool = lt v10 v1
+        br v12 bb2 bb8
+        bb2
+        v13 i64 = add v10 v8
+        v14 result = cut v3 v10 v13
+        v15 bool = inc v14
+        v16 i64 = and v14 v9
+        v17 bool = eq v16 v7
+        br v17 bb3 bb4
+        bb3
+        v18 heapref = word v14
+        jump bb5
+        bb4
+        v19 bool = dec v14
+        v20 bool = inc v3
+        jump bb5
+        bb5
+        v21 heapref = phi 3:v18 4:v3
+        v22 bool = same v21 v5
+        v23 i64 = len v21
+        v24 i64 = char v21 v9
+        v25 i64 = add v24 v23
+        v26 i64 = add v11 v25
+        br v22 bb6 bb7
+        bb6
+        v27 i64 = add v26 v0
+        jump bb7
+        bb7
+        v28 i64 = phi 5:v26 6:v27
+        v29 bool = dec v21
+        v30 i64 = add v28 v7
+        v31 i64 = add v10 v9
+        jump bb1
+        bb8
+        v32 bool = dec v3
+        v33 bool = dec v5
+        return v11",
+    );
+    let runs = both([f], [100]);
+    assert!(runs[0].made() > 6, "a string each turn");
+    assert!(runs[1].made() == 2, func_text(f));
+}
+
+test("a piece of a piece reads the string") {
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 1
+        v2 i64 = const 5
+        v3 heapref = array v0 v1 v2 v0 v1 v2
+        v4 bool = inc v3
+        v5 result = cut v3 v1 v2
+        v6 bool = inc v5
+        v7 heapref = word v5
+        v8 result = cut v7 v1 v2
+        v9 bool = inc v8
+        v10 heapref = word v8
+        v11 bool = dec v7
+        v12 i64 = char v10 v1
+        v13 i64 = char v10 v2
+        v14 i64 = len v10
+        v15 i64 = mul v12 v14
+        v16 i64 = add v15 v13
+        v17 bool = dec v10
+        v18 bool = dec v3
+        return v16",
+    );
+    assert!(both([f], [7])[1].made() == 1, func_text(f));
+}
+
+test("a piece there may be none of is not made") {
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 0
+        v2 i64 = const 1
+        v3 heapref = array v0 v2 v0 v2
+        v4 bool = inc v3
+        v5 bool = lt v0 v2
+        br v5 bb2 bb1
+        bb1
+        v6 result = cut v3 v2 v0
+        v7 bool = inc v6
+        v8 heapref = word v6
+        v9 option = word v8
+        jump bb3
+        bb2
+        v10 option = word v1
+        jump bb3
+        bb3
+        v11 option = phi 1:v9 2:v10
+        v12 i64 = word v11
+        v13 bool = eq v12 v1
+        br v13 bb5 bb4
+        bb4
+        v14 heapref = word v11
+        v15 i64 = len v14
+        v16 bool = dec v14
+        jump bb5
+        bb5
+        v17 i64 = phi 3:v2 4:v15
+        v18 bool = dec v3
+        return v17",
+    );
+    let runs = both([f], [0]);
+    assert!(runs[1].made() == 1, func_text(f));
+    let _ = both([f], [2]);
+}
+
+test("a piece that is kept is made") {
+    let g = func(
+        "g",
+        [Ty::HeapRef, Ty::I64],
+        "
+        bb0
+        v2 i64 = const 0
+        jump bb1
+        bb1
+        v3 i64 = phi 0:v2 2:v5
+        v4 bool = lt v3 v1
+        br v4 bb2 bb3
+        bb2
+        v5 i64 = call 0 v0 v3
+        jump bb1
+        bb3
+        v6 i64 = len v0
+        return v6",
+    );
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 1
+        v2 heapref = array v0 v1 v0 v1
+        v3 bool = inc v2
+        v4 result = cut v2 v1 v0
+        v5 bool = inc v4
+        v6 heapref = word v4
+        v7 i64 = const 0
+        v8 i64 = call 0 v6 v7
+        v9 bool = dec v6
+        v10 bool = dec v2
+        return v8",
+    );
+    assert!(both([g, f], [3])[1].made() > 1, "it is still made");
+}
+
+test("an object given a number to own is its words") {
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 3
+        v2 heapref = tuple v0 v0
+        v3 bool = inc v2
+        v4 i64 = take v2 v1 0
+        v5 i64 = load v2 0
+        v6 i64 = load v2 1
+        v7 i64 = add v5 v6
+        v8 bool = dec v2
+        return v7",
+    );
+    assert!(both([f], [5])[1].made() == 0, func_text(f));
+}
+
+test("a number is pushed at once, also where it is given away") {
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 0
+        v2 heapref = array v0
+        v3 bool = inc v2
+        jump bb1
+        bb1
+        v4 i64 = phi 0:v1 2:v9
+        v5 heapref = phi 0:v2 2:v7
+        v6 bool = lt v4 v0
+        br v6 bb2 bb3
+        bb2
+        v7 heapref = give v5 v1
+        v8 i64 = const 1
+        v9 i64 = add v4 v8
+        jump bb1
+        bb3
+        v10 i64 = len v5
+        v11 bool = dec v5
+        return v10",
+    );
+    let runs = both([f], [50]);
+    assert!(runs[1].steps < 40, func_text(f));
+}
+
+test("an object is pushed at once to an array with one name") {
+    let f = func(
+        "f",
+        [Ty::I64, Ty::HeapRef],
+        "
+        bb0
+        v2 i64 = const 0
+        v3 heapref = array v0
+        v4 bool = inc v3
+        jump bb1
+        bb1
+        v5 i64 = phi 0:v2 2:v10
+        v6 bool = lt v5 v0
+        br v6 bb2 bb3
+        bb2
+        v7 bool = inc v1
+        v8 heapref = give v3 v1
+        v9 i64 = const 1
+        v10 i64 = add v5 v9
+        jump bb1
+        bb3
+        v11 i64 = len v3
+        v12 bool = dec v3
+        return v11",
+    );
+    let s = new Section([], [new Body("f", Option::Some(0), Option::Some(0), f)]);
+    optimize(s);
+    let run = Run::of(s);
+    let one: Vec<int> = [1];
+    run.objects = [one];
+    run.owners = one;
+    assert!(run.call(0, [50, 0]) == 51, func_text(s.bodies[0].func));
+    assert!(run.steps < 40, func_text(s.bodies[0].func));
 }

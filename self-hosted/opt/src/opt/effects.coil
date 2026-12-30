@@ -146,7 +146,7 @@ impl World {
             w.readers.insert(host_id(name), true);
         }
         for b in s.bodies {
-            if b.name.ends_with("drop") ||
+            if b.name.ends_with("::drop") ||
                yields(b.func) &&
                b.func.cleanup.map(fn (Func pad) => !only_releases(pad)).unwrap_or(false) {
                 w.quiet = false;
@@ -176,6 +176,16 @@ impl World {
         }
         w.find_calm(s);
         return w;
+    }
+
+    /// The new function `label` does what `old` does.
+    pub fn also(int label, int old) {
+        if let Option::Some(x) = self.changes.get(old) {
+            self.changes.insert(label, x);
+        }
+        if self.calm.contains(old) {
+            self.calm.insert(label, true);
+        }
     }
 
     /// What letting go of an object may change.
