@@ -1,0 +1,206 @@
+// A test that only picks numbers, as a `select`.
+//
+// `if x > n { x = n }` and `if c { 1 } else { 2 }` need no branch: both ways
+// are computed, which has to be cheap and cannot stop the program, and native
+// code takes one of the two with a conditional move.
+use mir::func::Func;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::reads;
+use opt::effects::traps;
+use opt::settle::is_phi;
+use opt::shape::preds_of;
+
+/// The most a way may compute, and the numbers one test may pick.
+const MOST_WAY: int = 3;
+
+const MOST_PICKS: int = 4;
+
+class Pick {
+    /// The blocks whose code goes in front of the test, or -1.
+    pub yes: int,
+    pub no: int,
+    pub join: int,
+    pub picks: Vec<Inst>,
+}
+
+/// Picks with a `select` what a test of `f` chooses between. Whether there was
+/// one; the blocks are then in no order.
+fn with_picks(Func f) -> bool {
+    let any = false;
+    let b = f.blocks.len() - 1;
+    let preds = preds_of(f.blocks);
+    // Those of an inner test first, so that one around it may follow.
+    while b >= 0 {
+        if let Option::Some(p) = pick_of(f, preds, b) {
+            for way in [p.yes, p.no] {
+                if way >= 0 {
+                    for i in f.blocks[way].insts {
+                        f.blocks[b].insts.push(i);
+                    }
+                    f.blocks[way].insts = [];
+                    f.blocks[way].term = Option::Some(Term::Unreachable);
+                    preds[way] = [];
+                }
+            }
+            for i in p.picks {
+                f.blocks[b].insts.push(i);
+            }
+            let kept: Vec<Inst> = [];
+            for i in f.blocks[p.join].insts {
+                if !is_phi(i) {
+                    kept.push(i);
+                }
+            }
+            f.blocks[p.join].insts = kept;
+            f.blocks[b].term = Option::Some(Term::Jump(p.join));
+            preds[p.join] = [b];
+            any = true;
+        }
+        b -= 1;
+    }
+    return any;
+}
+
+fn pick_of(Func f, Vec<Vec<int>> preds, int b) -> Option<Pick> {
+    let end = f.blocks[b].end();
+    if let Term::Br { cond, taken, not_taken } = end {
+        if taken == not_taken || taken == b || not_taken == b || f.ty(cond) != Ty::Bool {
+            return Option::None;
+        }
+        let first = way_to(f, preds, b, taken);
+        let second = way_to(f, preds, b, not_taken);
+        let p = new Pick(taken, not_taken, first, []);
+        if first < 0 || first != second {
+            if first == not_taken {
+                p.no = -1;
+            } else if second == taken {
+                p.yes = -1;
+                p.join = taken;
+            } else {
+                return Option::None;
+            }
+        }
+        if p.join < 0 || p.join == f.entry || preds[p.join].len() != 2 {
+            return Option::None;
+        }
+        let yes = if p.yes < 0 {
+            b
+        } else {
+            p.yes
+        };
+        let no = if p.no < 0 {
+            b
+        } else {
+            p.no
+        };
+        for i in f.blocks[p.join].insts {
+            if let Op::Phi { ty, args } = i.op {
+                if p.picks.len() == MOST_PICKS || args.len() != 2 {
+                    return Option::None;
+                }
+                let x = -1;
+                let y = -1;
+                for a in args {
+                    if a.block == yes {
+                        x = a.value;
+                    } else if a.block == no {
+                        y = a.value;
+                    }
+                }
+                if x < 0 || y < 0 || f.ty(x) != ty || f.ty(y) != ty {
+                    return Option::None;
+                }
+                let fine = match ty {
+                    Ty::I64 => true,
+                    Ty::Bool => true,
+                    // A `select` waits for its test where a branch is guessed.
+                    // Only the smaller or the larger of two needs no test.
+                    Ty::F64 => x == y || is_compared(f, b, cond, x, y),
+                    default => false,
+                };
+                if !fine {
+                    return Option::None;
+                }
+                p.picks.push(new Inst(i.dest, Op::Select { ty: ty, cond: cond, yes: x, no: y }));
+            } else {
+                break;
+            }
+        }
+        if p.picks.len() == 0 {
+            return Option::None;
+        }
+        return Option::Some(p);
+    }
+    return Option::None;
+}
+
+/// Where the block `way` after `b` goes, if it does nothing but a little.
+fn way_to(Func f, Vec<Vec<int>> preds, int b, int way) -> int {
+    if way == f.entry || preds[way].len() != 1 || f.blocks[way].insts.len() > MOST_WAY {
+        return -1;
+    }
+    for i in f.blocks[way].insts {
+        let cheap = match i.op {
+            Op::Const { value: _ } => true,
+            Op::Cmp {
+                op: _,
+                ty: _,
+                lhs: _,
+                rhs: _,
+            } => true,
+            Op::Bin {
+                op: _,
+                ty: _,
+                lhs: _,
+                rhs: _,
+            } => true,
+            Op::Unary { op: _, src: _ } => true,
+            Op::Select {
+                ty: _,
+                cond: _,
+                yes: _,
+                no: _,
+            } => true,
+            Op::Cast { kind: _, to: _, src: _ } => true,
+            default => false,
+        };
+        if !cheap || traps(f, i.op) || !is_number(f.ty(i.dest)) {
+            return -1;
+        }
+        for v in reads(i.op) {
+            if !is_number(f.ty(v)) {
+                return -1;
+            }
+        }
+    }
+    if let Term::Jump(to) = f.blocks[way].end() {
+        if to != way && to != b {
+            return to;
+        }
+    }
+    return -1;
+}
+
+fn is_number(Ty t) -> bool {
+    return t == Ty::I64 || t == Ty::F64 || t == Ty::Bool;
+}
+
+/// Whether `cond` compares `x` with `y`.
+fn is_compared(Func f, int b, int cond, int x, int y) -> bool {
+    for i in f.blocks[b].insts {
+        if i.dest == cond {
+            if let Op::Cmp {
+                op: _,
+                ty: _,
+                lhs,
+                rhs,
+            } = i.op {
+                return lhs == x && rhs == y || lhs == y && rhs == x;
+            }
+        }
+    }
+    return false;
+}

@@ -19,6 +19,7 @@ use mir::rename::renamed;
 use mir::rename::renamed_term;
 use opt::effects::stays;
 use opt::shape::filled;
+use opt::shape::holds;
 use opt::shape::preds_of;
 use opt::shape::retargeted;
 
@@ -295,14 +296,23 @@ fn differs(Block t, int b) -> bool {
 /// none of them goes there on its own.
 fn skip(Func f, Vec<Vec<int>> preds, int b, int t) -> bool {
     let from = preds[b];
+    let phis = f.blocks[t].insts.len() > 0 && is_phi(f.blocks[t].insts[0]);
+    // The blocks for which both ways are one then.
+    let both: Vec<int> = [];
     for p in from {
         for s in f.blocks[p].targets() {
             if s == t {
-                return false;
+                let tests = match f.blocks[p].end() {
+                    Term::Br { cond: _, taken: _, not_taken: _ } => true,
+                    default => false,
+                };
+                if phis || !tests {
+                    return false;
+                }
+                both.push(p);
             }
         }
     }
-    let phis = f.blocks[t].insts.len() > 0 && is_phi(f.blocks[t].insts[0]);
     if phis {
         // A branch right into a phi has nowhere to set it.
         for p in from {
@@ -319,6 +329,10 @@ fn skip(Func f, Vec<Vec<int>> preds, int b, int t) -> bool {
     }
     let seen = -1;
     for p in from {
+        if holds(both, p) {
+            f.blocks[p].term = Option::Some(Term::Jump(t));
+            continue;
+        }
         kept.push(p);
         if p != seen {
             f.blocks[p].term = Option::Some(retargeted(f.blocks[p].end(), b, t));

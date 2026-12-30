@@ -18,6 +18,7 @@ use opt::known::called_by_name;
 use opt::known::made_of;
 use opt::lanes::in_lanes;
 use opt::loops::out_of_loops;
+use opt::picks::with_picks;
 use opt::scan::by_bytes;
 use opt::settle::settle;
 use opt::settle::themselves;
@@ -121,6 +122,10 @@ fn loops(Func f, World world) {
             settle(f, themselves(f));
             settled(f, world);
         }
+    }
+    if with_picks(f) {
+        settle(f, themselves(f));
+        settled(f, world);
     }
 }
 
