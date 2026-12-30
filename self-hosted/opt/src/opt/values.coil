@@ -681,7 +681,8 @@ impl Walk {
         };
     }
 
-    /// Whether `v` is a constant whichever way led here.
+    /// Whether `v` is a constant, or a case without a payload, of which there
+    /// is one for the whole run, whichever way led here.
     fn bare(int v, int deep) -> bool {
         match self.known[v] {
             Known::Nothing => {},
@@ -704,6 +705,14 @@ impl Walk {
             },
             Op::Cast { kind, to: _, src } => kind == CastKind::Word &&
                                              (self.f.ty(src) == Ty::Bool || self.bare(src, deep + 1)),
+            Op::Alloc { kind, elems, kinds: _ } => {
+                if let AllocKind::Enum(tag) = kind {
+                    tag != PRODUCT_TAG && elems.len() == 0
+                } else {
+                    false
+                }
+            },
+            Op::GcBarrier { object } => self.bare(object, deep + 1),
             default => false,
         };
     }
@@ -975,6 +984,9 @@ impl Walk {
                         },
                         default => {},
                     }
+                }
+                if o == UnaryOp::Not && f.ty(src) == Ty::NicheOpt && self.is_object(src) {
+                    return self.is_bool(dest, false);
                 }
                 if o == UnaryOp::Neg && f.ty(src) == Ty::I64 {
                     if let Known::Int(x) = self.value_of(src) {
@@ -1288,9 +1300,12 @@ impl Walk {
                     self.learn(ELEMENT, array, index, m.elements(Ty::HeapRef), dest);
                 }
             },
+            Op::GcBarrier { object } => self.same_case(dest, object, m),
             Op::Cow { src, unique: _, field } => {
                 if let Option::Some(k) = field {
                     self.learn(OWN_FIELD, src, k, m.shares, TRUE);
+                } else {
+                    self.same_case(dest, src, m);
                 }
             },
             Op::ArrayLen { array } => self.learn(
@@ -1302,6 +1317,46 @@ impl Walk {
             ),
             default => {},
         }
+    }
+
+    /// `dest` is the object `v`, or a copy of it.
+    fn same_case(int dest, int v, Memory m) {
+        if let Op::Alloc { kind, elems, kinds: _ } = self.made[v] {
+            self.made_object(dest, kind, elems, m);
+        }
+    }
+
+    /// Whether `v` is the word of an object made here, which is not 0.
+    fn is_object(int v) -> bool {
+        for _ in 0..4 {
+            match self.made[v] {
+                Op::Alloc { kind: _, elems: _, kinds: _ } => {
+                    return true;
+                },
+                Op::AllocAt {
+                    slot: _,
+                    owned: _,
+                    kind: _,
+                    elems: _,
+                    kinds: _,
+                } => {
+                    return true;
+                },
+                Op::Cast { kind, to: _, src } => {
+                    if kind != CastKind::Word {
+                        return false;
+                    }
+                    v = src;
+                },
+                Op::GcBarrier { object } => {
+                    v = object;
+                },
+                default => {
+                    return false;
+                },
+            }
+        }
+        return false;
     }
 
     fn made_object(int dest, AllocKind kind, Vec<int> elems, Memory m) {
@@ -1514,6 +1569,11 @@ impl Walk {
                     return Option::Some(false);
                 }
             }
+        }
+        if (o == CmpOp::Eq || o == CmpOp::Ne) &&
+           self.value_of(rhs) == Known::Int(0) &&
+           self.is_object(lhs) {
+            return Option::Some(o == CmpOp::Ne);
         }
         // Below as words without a sign is from 0 and below.
         if self.natural[lhs] {

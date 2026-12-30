@@ -264,6 +264,12 @@ impl Threader {
             } else {
                 Word::Other
             },
+            Op::GcBarrier { object } => self.word(object, known, deep + 1),
+            Op::Cow { src, unique: _, field } => if field.is_none() {
+                self.word(src, known, deep + 1)
+            } else {
+                Word::Other
+            },
             default => Word::Other,
         };
     }
@@ -287,6 +293,7 @@ impl Threader {
             } else {
                 Word::Other
             },
+            Op::GcBarrier { object } => self.word(object, known, 0),
             Op::Unary { op: o, src } => {
                 if o == UnaryOp::Not {
                     if let Word::Number(x) = self.word(src, known, 0) {
