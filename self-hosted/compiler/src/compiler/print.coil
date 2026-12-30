@@ -6,6 +6,7 @@ use compiler::hir::Arm;
 use compiler::hir::Bin;
 use compiler::hir::Body;
 use compiler::hir::Kind;
+use compiler::hir::is_local;
 use compiler::hir::Node;
 use compiler::hir::Pat;
 use compiler::hir::Turn;
@@ -18,6 +19,9 @@ use compiler::types::Ty;
 use compiler::types::as_params;
 use compiler::types::is_compound;
 use compiler::types::is_coroutine;
+use compiler::types::is_record;
+use compiler::types::record_fields;
+use compiler::types::parts as type_parts;
 use compiler::types::cases;
 use compiler::types::enum_name;
 use compiler::types::element;
@@ -142,7 +146,7 @@ fn renamed(Body body) -> Body {
     body.returns = numbered(body.returns, named, names.len());
     for n in body.exprs {
         let ty = numbered(with(n.ty, args), named, names.len());
-        if n.kind == Kind::Local(0) && body.locals[0].name == "self" {
+        if is_local(n.kind, 0) && body.locals[0].name == "self" {
             if let Ty::Class(c, name, _) = ty {
                 ty = Ty::Class(c, name, Vec::new());
             }
@@ -234,6 +238,16 @@ impl Printer {
             Pat::Any => "_",
             Pat::Bind(l) => self.local(l),
             Pat::Int(n) => n.show(),
+            Pat::Is(_) => "",
+            Pat::Fields(all) => {
+                let parts: Vec<string> = [];
+                let names = record_fields(t);
+                let of = type_parts(t);
+                for (i, x) in all {
+                    parts.push(names[i] + ": " + self.pattern(x, of[i]));
+                }
+                "{ " + parts.join(", ") + " }"
+            },
             Pat::Case(tag, inner) => {
                 if let Ty::Tuple(items) = t {
                     let parts: Vec<string> = [];
@@ -340,12 +354,9 @@ impl Printer {
                 if is_enum(self.body.exprs[a].ty) ||
                    is_fn(self.body.exprs[a].ty) ||
                    is_tuple(self.body.exprs[a].ty) ||
-                   is_compound(self.body.exprs[a].ty) {
-                    "bin overloaded `" + (if op == Bin::Eq {
-                        "=="
-                    } else {
-                        "!="
-                    }) + "`"
+                   is_compound(self.body.exprs[a].ty) ||
+                   is_enum(self.body.exprs[b].ty) {
+                    "bin overloaded `" + sign_of(op) + "`"
                 } else {
                     "bin " + bin_text(op)
                 }
@@ -365,6 +376,10 @@ impl Printer {
             Kind::Cast(x) => {
                 below = [x];
                 "cast"
+            },
+            Kind::Retype(x) => {
+                below = [x];
+                "builtin Retype"
             },
             Kind::Global(name, _) => "global " + name,
             Kind::Static(name, _) => "global " + name,
@@ -419,7 +434,7 @@ impl Printer {
                 if let Option::Some(x) = init {
                     let given = self.body.exprs[x].ty;
                     seen = self.body.seen.get(x);
-                    if ty == Ty::Int && is_enum(given) {
+                    if !is_enum(ty) && is_enum(given) {
                         // An enum with numbers, which is one.
                         ty = given;
                     }
@@ -485,9 +500,18 @@ impl Printer {
                 let all = cases(self.body.exprs[x].ty, self.body.enums).unwrap_or(Vec::new());
                 "field ." + all[tag].fields[i]
             },
-            Kind::New(args, _) => {
+            Kind::New(args, at) => {
                 below = args;
-                "make class " + last(name_of(n.ty))
+                if is_record(n.ty) {
+                    let names = record_fields(n.ty);
+                    let all: Vec<string> = [];
+                    for i in at {
+                        all.push(names[i]);
+                    }
+                    "make record {" + all.join(", ") + "}"
+                } else {
+                    "make class " + last(name_of(n.ty))
+                }
             },
             Kind::Index(x, i) => {
                 below = [x, i];
@@ -639,4 +663,16 @@ fn quoted(string s) -> string {
         i += 1;
     }
     return out + s.slice(from, s.len()).unwrap_or("") + "\"";
+}
+
+/// How a comparison is written.
+fn sign_of(Bin op) -> string {
+    return match op {
+        Bin::Eq => "==",
+        Bin::Ne => "!=",
+        Bin::Lt => "<",
+        Bin::Le => "<=",
+        Bin::Gt => ">",
+        default => ">=",
+    };
 }

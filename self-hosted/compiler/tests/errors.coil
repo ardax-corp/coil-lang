@@ -983,3 +983,80 @@ test("what a generic function needs of a type for a thread or a weak handle") {
         "E0119 `weak()` is not allowed on `Option<int>`, a two-word value",
     );
 }
+
+test("records") {
+    let r = "fn f() { let r = { a: 1, b: true }; ";
+    assert!(errors(r + "let { a, b } = r; let _ = if b { a } else { 0 }; }") == "");
+    assert!(
+        errors(r + "let _ = r.c; }") ==
+        "E0119 Cannot find field `c` on record `record { a: int, b: bool }`",
+    );
+    assert!(
+        errors(r + "for x in r {} }") == "E0119 records are not iterable: `record { a: int, b: bool }` is a fixed set of named fields",
+    );
+    assert!(
+        errors(r + "let _ = r?.a; }") ==
+        "E0116 `?.` requires Option, found `record { a: int, b: bool }`",
+    );
+    assert!(
+        errors("fn f<T>(T x) -> string { return { a: x }.show(); }") ==
+        "E0119 No instance for `Show<T>` (needed by `Show<record { a: T }>`)",
+    );
+    assert!(
+        errors("fn f(int n) { let _ = n.x; }") == "E0119 Cannot access field `x` on non-record type",
+    );
+}
+
+test("the fields of an enum's cases") {
+    let e = "enum E { A { x: int, y: int }, B { y: int }, C } ";
+    assert!(errors(e + "fn f(E e) -> int { return e.x; }") == "");
+    assert!(
+        errors(e + "fn f(E e) -> int { return e.y; }") ==
+        "E0119 Field `y` exists in multiple variants of `E`; narrow with match first",
+    );
+    assert!(errors(e + "fn f(E e) -> int { return e.z; }") == "E0119 Type `E` has no field `z`");
+    assert!(errors(e + "fn f(E e) { e.x = 1; }") == "E0107 Invalid assignment target");
+}
+
+test("a part of a tuple does not change") {
+    let c = "class C { pub x: int } fn f(C c, Vec<C> v) { let t = (c, v); ";
+    let why = "; a tuple cannot be changed in place";
+    assert!(errors(c + "t[0].x += 1; }") == "E0107 Cannot assign through a tuple element" + why);
+    assert!(errors(c + "t[0].x++; }") == "E0107 Cannot assign through a tuple element" + why);
+    assert!(
+        errors(c + "let w = mut t[0]; w.x = 1; }") ==
+        "E0107 Cannot borrow a tuple element with `mut`" + why,
+    );
+    assert!(
+        errors(c + "for mut x in t[1] { x.x = 1; } }") ==
+        "E0107 Cannot iterate a tuple element with `for mut`" + why,
+    );
+}
+
+test("operators on each element that are wrong") {
+    assert!(
+        errors("fn f() { let _ = (1, 2.0) * 2; }") ==
+        "E0119 heterogeneous tuple: element types `int` and `float` do not match",
+    );
+    assert!(
+        errors("fn f() { let _ = [1, 2] + [1, 2, 3]; }") ==
+        "E0119 cannot zip arrays of length 2 and 3 with `+`",
+    );
+    assert!(
+        errors("fn f(Vec<int> a) { let _ = a + a; }") == "E0119 cannot zip dynamic-length arrays with `+`; use fixed-length `[T; N]` or broadcast a scalar",
+    );
+    assert!(
+        errors("fn g<T: Num>(T x) {} fn f(Vec<int> v) { g(v); g(1); }") ==
+        "E0119 No instance for `Num<Vec<int>>`",
+    );
+}
+
+test("constants and statics of a class, and names for types") {
+    let c = "class C { const id: int, static n: int = 1 } ";
+    assert!(errors(c + "impl C { fn f() -> int { C::n = 2; return self.id + C::n; } }") == "");
+    assert!(
+        errors(c + "impl C { fn f() { self.id = 2; } }") ==
+        "E0107 Cannot assign to const field `id` of `C`",
+    );
+    assert!(errors("type P<T> = (T, T); fn f(P<int> p) -> int { return p[0]; }") == "");
+}

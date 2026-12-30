@@ -8,7 +8,7 @@ use compiler::check::DONE;
 use compiler::check::STEP;
 use compiler::check::VALUE;
 use compiler::check::global;
-use compiler::constant::Known;
+use compiler::types::Known;
 use compiler::check::gives_value;
 use compiler::check::literal;
 use compiler::check::old_values;
@@ -31,16 +31,19 @@ use compiler::hir::Turn;
 use compiler::hir::Un;
 use compiler::hir::VecFn;
 use compiler::hir::below;
+use compiler::hir::is_any;
 use compiler::hir::is_float_op;
 use compiler::hir::is_place;
 use compiler::hir::is_total;
 use compiler::hir::un_text;
 use compiler::hir::vec_method;
+use compiler::power::byte_power;
 use compiler::types::Ty;
 use compiler::types::full_text;
 use compiler::types::cases;
 use compiler::types::is_enum;
 use compiler::types::is_coroutine;
+use compiler::types::record_fields;
 use compiler::types::is_float;
 use compiler::types::is_param;
 use compiler::types::is_range;
@@ -208,6 +211,29 @@ impl Builder {
         self.named.push(l);
         self.body.locals[first + i] = self.outer[l - first];
         return first + i;
+    }
+
+    /// What a name or path stands for.
+    fn named_value(Expr e, Ty ty) -> int {
+        return if self.checked.callee_of[e.id] >= 0 {
+            self.function_value(e, ty)
+        } else if self.checked.case_of[e.id] >= 0 {
+            self.add(ty, e.start, e.end, Kind::Make(self.checked.case_of[e.id], Vec::new()))
+        } else if self.checked.local_of[e.id] < -1 {
+            let c = self.checked.constants[global(self.checked.local_of[e.id])];
+            if c.made_by >= 0 {
+                self.static_(e, ty)
+            } else {
+                self.add(
+                    ty,
+                    e.start,
+                    e.end,
+                    Kind::Global(spelled(e), c.value.unwrap_or(Known::Int(0))),
+                )
+            }
+        } else {
+            self.add(ty, e.start, e.end, Kind::Local(self.local(e.id)))
+        };
     }
 
     fn function_value(Expr e, Ty ty) -> int {
@@ -430,6 +456,51 @@ impl Builder {
             },
         );
         return self.given(e, id);
+    }
+
+    /// The field that `e` names of what local `of` holds.
+    fn field_read(Expr e, int of, Ty ty) -> int {
+        let own = self.body.locals[of].ty;
+        let v = self.add(own, e.start, e.end, Kind::Local(of));
+        let i = self.checked.field_of[e.id];
+        if self.checked.unsure.contains(e.id) {
+            return self.sure_field(e, v, i, ty);
+        }
+        return self.add(
+            ty,
+            e.start,
+            e.end,
+            if is_enum(own) {
+                Kind::Part(v, self.checked.case_of[e.id], i)
+            } else {
+                Kind::Field(v, i)
+            },
+        );
+    }
+
+    /// Field `i` of the enum `v`, which may be of a case that has none.
+    fn sure_field(Expr e, int v, int i, Ty ty) -> int {
+        let tag = self.checked.case_of[e.id];
+        let of = self.body.exprs[v].ty;
+        let case = cases(of, self.body.enums).unwrap_or(Vec::new())[tag];
+        let l = self.temp(case.fields[i], ty);
+        let binds: Vec<Pat> = [];
+        for k in 0..case.fields.len() {
+            binds
+                .push(
+                    if k == i {
+                        Pat::Bind(l)
+                    } else {
+                        Pat::Any
+                    },
+                );
+        }
+        let hit = self.add(ty, e.start, e.end, Kind::Local(l));
+        let why = "field `" + case.fields[i] + "` read from another case than `" + case.name + "`";
+        let text = self.add(Ty::String, e.start, e.end, Kind::Str(why));
+        let miss = self.add(Ty::Never, e.start, e.end, Kind::Panic(text));
+        let arms: Vec<Arm> = [new Arm(Pat::Case(tag, binds), hit), new Arm(Pat::Any, miss)];
+        return self.add(ty, e.start, e.end, Kind::Match(v, arms));
     }
 
     /// What the step `v` holds, which must be of case `tag`.
@@ -937,7 +1008,7 @@ impl Builder {
                 if let Option::Some(x) = init {
                     self.no_place(self.checked.local_of[l.pattern.id], x);
                 }
-                let kind = if let PatternKind::Tuple(_) = l.pattern.kind {
+                let kind = if takes_apart(l.pattern) {
                     Kind::Apart(self.parts(l.pattern), init.unwrap_or(0))
                 } else {
                     Kind::Let(self.checked.local_of[l.pattern.id], init)
@@ -998,7 +1069,7 @@ impl Builder {
             },
             StmtKind::For(f) => {
                 let range = self.expr(f.iter);
-                let pat = if let PatternKind::Tuple(_) = f.pattern.kind {
+                let pat = if takes_apart(f.pattern) {
                     self.parts(f.pattern)
                 } else {
                     self.no_place(self.checked.local_of[f.pattern.id], range);
@@ -1134,6 +1205,9 @@ impl Builder {
 
     pub fn expr(Expr e) -> int {
         let at = self.value(e);
+        if let Option::Some(t) = self.checked.based.get(e.id) {
+            return self.add(t, e.start, e.end, Kind::Retype(at));
+        }
         return match e.kind {
             ExprKind::Group(_) => at,
             ExprKind::Unary(op, _) => if op == UnaryOp::Readonly {
@@ -1180,35 +1254,27 @@ impl Builder {
                 }
                 self.add(ty, e.start, e.end, Kind::Make(0, words))
             },
-            ExprKind::Path(_) => if self.checked.callee_of[e.id] >= 0 {
-                self.function_value(e, ty)
-            } else {
-                self.add(ty, e.start, e.end, Kind::Make(self.checked.case_of[e.id], Vec::new()))
+            ExprKind::Record(fields) => {
+                let names = record_fields(ty);
+                let words: Vec<int> = [];
+                let at: Vec<int> = [];
+                for f in fields {
+                    words.push(self.expr(f.value));
+                    let i = 0;
+                    while names[i] != f.name.text {
+                        i += 1;
+                    }
+                    at.push(i);
+                }
+                self.add(ty, e.start, e.end, Kind::New(words, at))
             },
+            ExprKind::Path(_) => self.named_value(e, ty),
             ExprKind::Lambda(_) => match self.checked.lambdas.get(e.id) {
                 Option::Some(x) => self.lambda(e, x, ty),
                 Option::None => panic "a lambda the checker took",
             },
             ExprKind::Construct(_, given) => self.construct(e, given, ty),
-            ExprKind::Name(_) => if self.checked.callee_of[e.id] >= 0 {
-                self.function_value(e, ty)
-            } else if self.checked.case_of[e.id] >= 0 {
-                self.add(ty, e.start, e.end, Kind::Make(self.checked.case_of[e.id], Vec::new()))
-            } else if self.checked.local_of[e.id] < -1 {
-                let c = self.checked.constants[global(self.checked.local_of[e.id])];
-                if c.made_by >= 0 {
-                    self.static_(e, ty)
-                } else {
-                    self.add(
-                        ty,
-                        e.start,
-                        e.end,
-                        Kind::Global(spelled(e), c.value.unwrap_or(Known::Int(0))),
-                    )
-                }
-            } else {
-                self.add(ty, e.start, e.end, Kind::Local(self.local(e.id)))
-            },
+            ExprKind::Name(_) => self.named_value(e, ty),
             ExprKind::Unary(op, x) => self.unary(e, op, x, ty),
             ExprKind::Binary(op, l, r) => self.binary(e, op, l, r, ty),
             ExprKind::Assign(target, op, value) => self.assign(e, target, op, value, ty),
@@ -1235,6 +1301,9 @@ impl Builder {
             ExprKind::Field(x, _) => {
                 let v = self.expr(x);
                 let i = self.checked.field_of[e.id];
+                if self.checked.unsure.contains(e.id) {
+                    return self.sure_field(e, v, i, ty);
+                }
                 self.add(
                     ty,
                     e.start,
@@ -1245,6 +1314,18 @@ impl Builder {
                         Kind::Field(v, i)
                     },
                 )
+            },
+            ExprKind::OptionalField(x, _) => {
+                let of = self.expr(x);
+                let some = self.temp("some", parts(self.body.exprs[of].ty)[0]);
+                let read = self.field_read(e, some, parts(ty)[0]);
+                let hit = self.add(ty, e.start, e.end, Kind::Make(1, [read]));
+                let miss = self.add(ty, e.start, e.end, Kind::Make(0, []));
+                let arms: Vec<Arm> = [
+                    new Arm(Pat::Case(1, [Pat::Bind(some)]), hit),
+                    new Arm(Pat::Any, miss),
+                ];
+                self.add(ty, e.start, e.end, Kind::Match(of, arms))
             },
             ExprKind::Index(x, i) => {
                 let v = self.expr(x);
@@ -1635,7 +1716,7 @@ impl Builder {
                     Kind::Block([named], Option::Some(out[0].body)),
                 );
             }
-            if out[0].pat == Pat::Any {
+            if is_any(out[0].pat) {
                 return self.add(ty, e.start, e.end, Kind::Block([of], Option::Some(out[0].body)));
             }
         }
@@ -1701,6 +1782,19 @@ impl Builder {
                     out.push(self.parts(x));
                 }
                 Pat::Case(0, out)
+            },
+            PatternKind::Record(list) => {
+                let out: Vec<(int, Pat)> = [];
+                let bound = self.checked.bound.get(p.id).unwrap_or(Vec::new());
+                for f in list {
+                    let i = out.len() * 2;
+                    let own = match f.pattern {
+                        Option::Some(x) => self.parts(x),
+                        Option::None => Pat::Bind(bound[i + 1]),
+                    };
+                    out.push((bound[i], own));
+                }
+                Pat::Fields(out)
             },
             PatternKind::Bind(_) => Pat::Bind(self.checked.local_of[p.id]),
             default => Pat::Any,
@@ -1954,6 +2048,10 @@ impl Builder {
         if node.ty != Ty::Byte {
             return at;
         }
+        if let Kind::Bin(Bin::IntPow, a, e) = node.kind {
+            let steps = byte_power(self.body, a, e, node.start, node.end);
+            return self.add(Ty::Byte, node.start, node.end, steps);
+        }
         let wraps = match node.kind {
             Kind::Bin(op, _, _) => match op {
                 Bin::IntAdd => true,
@@ -1980,9 +2078,12 @@ impl Builder {
         if let Option::Some(o) = op {
             let old = self.target(target, ty);
             let v = self.expr(value);
-            let sum = self.wrapped(
-                self.add(ty, e.start, e.end, Kind::Bin(resolved(o, ty), old, v)),
-            );
+            let at = self.checked.callee_of[e.id];
+            let sum = if at >= 0 {
+                self.given(e, self.add(ty, e.start, e.end, Kind::Over(binary(o), at, [old, v])))
+            } else {
+                self.wrapped(self.add(ty, e.start, e.end, Kind::Bin(resolved(o, ty), old, v)))
+            };
             let place = self.target(target, ty);
             let id = self.add(ty, e.start, e.end, Kind::Assign(place, sum, Gives::Nothing));
             return self.once(old, place, id);
@@ -2332,4 +2433,13 @@ fn word_of(string text) -> string {
         );
     }
     return out.join("");
+}
+
+/// Whether a `let` or `for` gives names to parts of its value.
+fn takes_apart(Pattern p) -> bool {
+    return match p.kind {
+        PatternKind::Tuple(_) => true,
+        PatternKind::Record(_) => true,
+        default => false,
+    };
 }

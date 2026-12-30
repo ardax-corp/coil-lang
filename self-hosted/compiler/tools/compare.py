@@ -30,8 +30,16 @@ RELEASE = REPO / "target/release"
 GRANTS = ["-A", "--allow-libc", "--allow-memory", "--allow-ffi-exec"]
 # Programs whose output depends on a bug of the Rust compiler.
 KNOWN = {
+    "record_variant_field_access.coil": "a field of one case of an enum: the other reads it from any case (#3856)",
+    "record.coil": "a field of one case of an enum: the other reads it from any case (#3856)",
+    "byte_wrap.coil": "`x **= f()` of bytes: the other runs the right side first",
     "phi_object_fields.coil": "what the test wants, which the other has right on main (#3796)",
+    "static_method_value.coil": "the name of a generic function that a local holds",
+    "reexport_qualified_paths.coil": "the name of a constant that another module gives on",
+    "for_record_patterns.coil": "a record in a pattern, which the other takes apart field by field",
+    "let_nested_record_patterns.coil": "a record in a pattern, which the other takes apart field by field",
     "thread_job_queue.coil": "whether a `match` at the end of a loop is its value",
+    "tuple_ordering.coil": "a `readonly` tuple as it is written, where nothing writes to its items",
     "thread_shared.coil": "a string made of a `readonly` one is new, not `readonly`",
     "enum_unit_payload_shapes.coil": "a `()` in an enum has no word, and code of the other reads one",
     "task_panic_scope.coil": "what a lambda that only panics gives, `int` there", "task_scope.coil": "what a lambda that only panics gives, `int` there", "polyfn_local_escape.coil": "a generic function as a value of one type", "range_of_ord_type_param.coil": "a call of a local that is one generic function", "gen_state_machine.coil": "a generator there drops what it has when its function ends, not its block", "cow_callback_element_writes.coil": "what `.map()` of a `readonly` value makes is new, not `readonly`", "cow_open_callback_writes.coil": "what `.map()` of a `readonly` value makes is new, not `readonly`", "aliased_elements_equal.coil": "a match on a nested number is not the value of its block", "sroa_box_once_identity.coil": "an array given twice to a call that writes one (#3826)", "auto_par_static_nested.coil": "an array in a tuple that is assigned to a static", "auto_par_static_nested_alias.coil": "an array in a tuple that is assigned to a static", "for_mut_shared_generic.coil": "a class with a one-letter name, no type parameter", "prelude_enum_alias.coil": "the name of a case, not its alias", "instance_heads_imported_enums.coil": "the name of a case, not its alias"}

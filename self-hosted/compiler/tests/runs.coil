@@ -214,8 +214,10 @@ impl Heap {
 
     /// The place of what `word` names, -1 for a number.
     fn at(int word) -> int {
-        return if word > FIRST {
-            ((word & ~1) - FIRST) / 2 - 1
+        // A `float` looks like a word far behind the last.
+        let i = ((word & ~1) - FIRST) / 2 - 1;
+        return if word > FIRST && i < self.counts.len() {
+            i
         } else {
             -1
         };
@@ -2837,4 +2839,123 @@ fn f(int n) -> string {
 }";
     let got = text(source, "f", [7]);
     assert!(got == "[1, 2, 2][2, 1, 1][7, 1, 2, 3]100", got);
+}
+
+test("records, by their own shape and by the fields a trait asks for") {
+    let source = "
+fn f(int n) -> string {
+    let r = { b: \"x\", a: n };
+    let s = { a: r.b, b: r.a };
+    let { a, b: other } = s;
+    let all = [{ n: 1, on: true }, { n: n, on: false }];
+    let out = s.show() + a + other.show() + (r == { a: n, b: \"x\" }).show();
+    for { n, on } in all { out = out + n.show() + on.show(); }
+    r.a += 1;
+    return out + r.a.show();
+}";
+    let got = text(source, "f", [4]);
+    assert!(got == "{ a: x, b: 4 }x4true1true4false5", got);
+}
+
+test("statics and constants of a class") {
+    let source = "
+class C { const id: int, pub static made: int = 0, static names: Vec<string> = [], n: int }
+impl C {
+    pub static fn of(int n) -> C { C::made += 1; C::names.push(n.show()); return new C(C::made, n); }
+    pub static fn all() -> string { return C::names[0] + \"-\" + C::names[1]; }
+    pub fn both() -> int { return self.id * 100 + self.n; }
+}
+fn f(int n) -> string {
+    let a = C::of(n);
+    let b = C::of(n + 1);
+    return a.both().show() + \" \" + b.both().show() + \" \" + C::made.show() + C::all();
+}";
+    let got = text(source, "f", [7]);
+    assert!(got == "107 208 27-8", got);
+}
+
+test("enums that stand for strings and bools") {
+    let source = "
+enum S { A = \"a\", B = \"b\" }
+enum On { Yes = true, No = false }
+#[derive(Eq, Ord)]
+enum N { One = 1, Two = 2 }
+fn name(S s) -> int { return match s { S::A => 1, S::B => 2 }; }
+fn f(int n) -> string {
+    let s = if n > 3 { S::B } else { S::A };
+    let on = On::Yes;
+    let out = s + \"!\" + name(s).show() + (s == S::B).show();
+    let two = N::Two;
+    return out + (if on { \"on\" } else { \"off\" }) + (two + n).show() + (N::One < two).show();
+}";
+    let got = text(source, "f", [4]);
+    assert!(got == "b!2trueon6true", got);
+}
+
+test("names for types") {
+    let source = "
+const N: int = 2;
+const M: int = N * 2;
+type Pair<T> = (T, T);
+type Row = [int; M];
+type Step = int -> int;
+fn sum(Row r) -> int { return r[0] + r[1] + r[2] + r[3]; }
+fn turn<T>(Pair<T> p) -> Pair<T> { return (p[1], p[0]); }
+fn f(int n) -> int {
+    let step: Step = fn (int k) => k + 1;
+    let p = turn((n, 1));
+    return sum([p[0], p[1], step(n), 0]);
+}";
+    assert!(run(source, "f", [10]) == 22);
+}
+
+test("operators on each element") {
+    let source = "
+fn dot<T: Num>([T; 3] a, [T; 3] b) -> T { let c = a * b; return c[0] + c[1] + c[2]; }
+fn f(int n) -> string {
+    let a = [1, 2, n];
+    let long = [1, 1, 1, 1, 1, 1, 1, 1, n] * 2;
+    let v = Vec::from([1, 2]);
+    v *= 2;
+    let few: [byte; 2] = [250, 1];
+    let one: byte = 10;
+    let t = (1, 2) + (n, n);
+    t *= 2;
+    return dot(a, a + 1).show() + (10 - a).show() + long[8].show() + (-v).show() +
+           ((few + one)[0] as int).show() + t.show() + dot(a, [n, 0, 1]).show();
+}";
+    let got = text(source, "f", [3]);
+    assert!(got == "20[9, 8, 7]6[-2, -4]4(8, 10)6", got);
+}
+
+test("the power of a byte keeps its low 8 bits") {
+    let source = "
+fn next(Vec<int> v) -> byte { v.push(v.len()); return v.len() as byte; }
+fn f(int n) -> string {
+    let b = n as byte;
+    let v: Vec<int> = [];
+    let first = next(v) ** next(v);
+    let p = b ** (200 as byte);
+    b **= 3;
+    return (p as int).show() + \" \" + (b as int).show() + \" \" + (first as int).show() + v.show();
+}";
+    let got = text(source, "f", [7]);
+    assert!(got == "193 87 1[0, 1]", got);
+}
+
+test("fields of cases, and of what an Option may hold") {
+    let source = "
+enum Shape { Dot, Box { w: int, name: string } }
+class In { pub n: int }
+class Out { pub in_: In, pub name: string }
+fn wide(Shape s) -> int { return s.w; }
+fn some(int n) -> Option<Out> { return if n > 0 { Some(new Out(new In(n), \"o\")) } else { None }; }
+fn f(int n) -> string {
+    let s = Shape::Box { w: n, name: \"b\" };
+    let got = (some(n)?.in_?.n ?? -1).show() + (some(0)?.in_?.n ?? -1).show();
+    return wide(s).show() + s.name + got + (some(n)?.name ?? \"none\");
+}
+fn dot(int n) -> int { return wide(Shape::Dot); }";
+    let got = text(source, "f", [5]);
+    assert!(got == "5b5-1o", got);
 }

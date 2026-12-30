@@ -1,0 +1,94 @@
+//! `a ** e` of bytes: the product keeps its low 8 bits after each step, where
+//! that of `int`s would stop the program.
+
+use compiler::check::Local;
+use compiler::check::LocalKind;
+use compiler::hir::Bin;
+use compiler::hir::Body;
+use compiler::hir::Kind;
+use compiler::hir::Node;
+use compiler::hir::is_place;
+use compiler::types::Ty;
+
+/// Puts `a ** e` in the body, by the 8 bits of `e` from the lowest:
+/// `acc = acc * (bit * sq + (bit ^ 1))`, then `sq = sq * sq`.
+fn byte_power(Body b, int a, int e, int start, int end) -> Kind {
+    let p = new Power(start, end, []);
+    // `a` runs first, which only matters if one of them does something.
+    let first = is_still(b, a) && is_still(b, e);
+    let exp = if first {
+        p.hold(b, "pow$exp", e)
+    } else {
+        -1
+    };
+    let sq = p.hold(b, "pow$sq", a);
+    if !first {
+        exp = p.hold(b, "pow$exp", e);
+    }
+    let acc = p.hold(b, "pow$acc", p.number(b, 1));
+    for i in 0..8 {
+        if i > 0 {
+            sq = p.hold(
+                b,
+                "pow$sq",
+                p.low(b, p.bin(b, Bin::IntMul, p.read(b, sq), p.read(b, sq)), 255),
+            );
+        }
+        let bit = p.hold(
+            b,
+            "pow$bit",
+            p.low(b, p.bin(b, Bin::Shr, p.read(b, exp), p.number(b, i)), 1),
+        );
+        let taken = p.bin(b, Bin::IntMul, p.read(b, bit), p.read(b, sq));
+        let not = p.bin(b, Bin::BitXor, p.read(b, bit), p.number(b, 1));
+        let by = p.bin(b, Bin::IntAdd, taken, not);
+        acc = p.hold(b, "pow$acc", p.low(b, p.bin(b, Bin::IntMul, p.read(b, acc), by), 255));
+    }
+    return Kind::Block(p.steps, Option::Some(p.read(b, acc)));
+}
+
+/// Whether it neither does anything nor can be changed by what runs next to it
+/// that is still too.
+fn is_still(Body b, int at) -> bool {
+    return match b.exprs[at].kind {
+        Kind::Int(_) => true,
+        Kind::Cast(x) => is_still(b, x),
+        default => is_place(b.exprs, at),
+    };
+}
+
+class Power {
+    pub start: int,
+    pub end: int,
+    pub steps: Vec<int>,
+}
+
+impl Power {
+    fn add(Body b, Ty ty, Kind kind) -> int {
+        b.exprs.push(new Node(ty, self.start, self.end, kind));
+        return b.exprs.len() - 1;
+    }
+
+    pub fn hold(Body b, string name, int value) -> int {
+        b.locals.push(new Local(name, Ty::Byte, LocalKind::Let, Option::None));
+        let l = b.locals.len() - 1;
+        self.steps.push(self.add(b, Ty::Unit, Kind::Let(l, Option::Some(value))));
+        return l;
+    }
+
+    pub fn read(Body b, int l) -> int {
+        return self.add(b, Ty::Byte, Kind::Local(l));
+    }
+
+    pub fn number(Body b, int n) -> int {
+        return self.add(b, Ty::Byte, Kind::Int(n));
+    }
+
+    pub fn bin(Body b, Bin op, int x, int y) -> int {
+        return self.add(b, Ty::Byte, Kind::Bin(op, x, y));
+    }
+
+    pub fn low(Body b, int x, int mask) -> int {
+        return self.bin(b, Bin::BitAnd, x, self.number(b, mask));
+    }
+}

@@ -17,9 +17,13 @@ use compiler::hir::Bin;
 use compiler::hir::Body;
 use compiler::hir::is_float_op;
 use compiler::hir::Kind;
+use compiler::hir::Arm;
 use compiler::hir::Node;
+use compiler::erase::erase;
+use compiler::hir::Pat;
 use compiler::hir::Un;
 use compiler::traits::Traits;
+use compiler::power::byte_power;
 use compiler::types::Case;
 use compiler::types::ClassDef;
 use compiler::types::EnumDef;
@@ -27,6 +31,9 @@ use compiler::types::Field;
 use compiler::types::Ty;
 use compiler::types::has_form;
 use compiler::types::is_beyond;
+use compiler::types::is_record;
+use compiler::types::is_array;
+use compiler::types::element;
 use compiler::types::cases;
 use compiler::types::COROUTINE;
 use compiler::types::Niche;
@@ -36,7 +43,7 @@ use compiler::types::is_loose;
 use compiler::types::is_pair;
 use compiler::types::is_tuple;
 use compiler::types::niche;
-use compiler::types::numbers;
+use compiler::types::backing;
 use compiler::types::is_refused;
 use compiler::types::is_apart;
 use compiler::types::is_range;
@@ -74,6 +81,9 @@ class Instances {
     pub names: HashMap<int, string>,
 }
 
+/// The most elements of an array that an operator on each is written out for.
+const MANY: int = 8;
+
 /// Makes the functions for all calls that the ones without type parameters
 /// lead to.
 fn instances(Checked checked, Vec<Option<Body>> bodies) -> Instances {
@@ -101,10 +111,20 @@ fn instances(Checked checked, Vec<Option<Body>> bodies) -> Instances {
         traits_function(checked.traits, "show"),
         traits_function(checked.traits, "eq"),
         traits_function(checked.traits, "__same"),
+        -1,
+        HashMap::new(),
+        [],
     );
     for f in 0..checked.functions.len() {
+        let name = short(checked.functions[f].name);
+        if name.starts_with("__") {
+            m.each.insert(name, f);
+        }
         if checked.functions[f].native == "format" {
             m.format = f;
+        }
+        if checked.functions[f].native == "hash_combine" {
+            m.combine = f;
         }
     }
     let i = 0;
@@ -147,6 +167,7 @@ fn instances(Checked checked, Vec<Option<Body>> bodies) -> Instances {
         }
         i += 1;
     }
+    erase(m.out.bodies, m.out.classes, m.out.enums);
     for mut c in m.out.classes {
         for mut f in c.fields {
             c.apart = c.apart || is_apart(f.ty, m.out.classes, m.out.enums);
@@ -246,6 +267,12 @@ class Mono {
     pub eq: int,
     /// `==` of an `Option`, `Result` or `Vec`, part by part.
     pub same: int,
+    /// `hash_combine`.
+    pub combine: int,
+    /// The functions of the prelude that operators on many elements call, by name.
+    pub each: HashMap<string, int>,
+    /// What the type parameters stand for in the body that is made.
+    pub own: Vec<Ty>,
 }
 
 impl Mono {
@@ -266,6 +293,7 @@ impl Mono {
 
     /// `b` for these types, its calls of functions made for theirs.
     pub fn made(Body b, int from, Vec<Ty> args) -> Body {
+        self.own = args;
         for n in b.exprs {
             let named = match n.kind {
                 Kind::Call(f, _, _) => f,
@@ -310,6 +338,60 @@ impl Mono {
         }
         i = 0;
         for n in b.exprs {
+            if let Kind::Block(stmts, tail) = n.kind {
+                let all: Vec<int> = [];
+                for x in stmts {
+                    match b.exprs[x].kind {
+                        Kind::Apart(p, y) => {
+                            let lets: Vec<int> = [];
+                            let own = self.split(b, n, p, self.ty(b.exprs[y].ty, args), lets);
+                            if lets.len() > 0 {
+                                if let Pat::Bind(l) = own {
+                                    b.exprs[x].kind = Kind::Let(l, Option::Some(y));
+                                } else {
+                                    b.exprs[x].kind = Kind::Apart(own, y);
+                                }
+                            }
+                            all.push(x);
+                            for l in lets {
+                                all.push(l);
+                            }
+                        },
+                        default => all.push(x),
+                    }
+                }
+                if all.len() > stmts.len() {
+                    n = new Node(n.ty, n.start, n.end, Kind::Block(all, tail));
+                    b.exprs[i] = n;
+                }
+            }
+            if let Kind::Match(x, arms) = n.kind {
+                let own: Vec<Arm> = [];
+                let split = false;
+                for a in arms {
+                    let lets: Vec<int> = [];
+                    let p = self.split(b, n, a.pat, self.ty(b.exprs[x].ty, args), lets);
+                    let body = a.body;
+                    if lets.len() > 0 {
+                        split = true;
+                        body = add(b, n, b.exprs[body].ty, Kind::Block(lets, Option::Some(body)));
+                    }
+                    own.push(new Arm(p, body));
+                }
+                if split {
+                    n = new Node(n.ty, n.start, n.end, Kind::Match(x, own));
+                    b.exprs[i] = n;
+                }
+            }
+            if let Kind::ForIn(p, over, x) = n.kind {
+                let lets: Vec<int> = [];
+                let own = self.split(b, n, p, self.ty(element(b.exprs[over].ty), args), lets);
+                if lets.len() > 0 {
+                    let body = add(b, n, b.exprs[x].ty, Kind::Block(lets, Option::Some(x)));
+                    n = new Node(n.ty, n.start, n.end, Kind::ForIn(own, over, body));
+                    b.exprs[i] = n;
+                }
+            }
             let ty = self.ty(n.ty, args);
             if let Kind::Range(lo, hi, _) = n.kind {
                 if !counted.contains(i) {
@@ -785,26 +867,344 @@ impl Mono {
             return x;
         }
         let of = b.exprs[x];
-        if let Ty::Tuple(items) = ty {
-            let l = b.locals.len();
-            b.locals.push(new Local("", ty, LocalKind::Let, Option::None));
+        if ty == Ty::Unit {
+            return add(
+                b,
+                of,
+                Ty::String,
+                Kind::Block([x], Option::Some(add(b, of, Ty::String, Kind::Str("()")))),
+            );
+        }
+        if let Option::Some(items) = self.items(ty) {
+            let (first, all) = self.taken(b, of, x, ty, items);
             let words: Vec<int> = [];
             let signs: Vec<string> = [];
+            let names = self.field_names(ty);
             for i in 0..items.len() {
-                signs.push("%v");
-                let whole = add(b, of, ty, Kind::Local(l));
-                words.push(self.text(b, add(b, of, items[i], Kind::Item(whole, i)), items[i]));
+                signs
+                    .push(
+                        if names.len() > 0 {
+                            names[i] + ": %v"
+                        } else {
+                            "%v"
+                        },
+                    );
+                words.push(self.text(b, all[i], items[i]));
             }
-            let text = add(b, of, Ty::String, Kind::Str("(" + signs.join(", ") + ")"));
-            let all: Vec<int> = [text];
+            let form = signs.join(", ");
+            let text = add(
+                b,
+                of,
+                Ty::String,
+                Kind::Str(
+                    if names.len() > 0 {
+                        "{ " + form + " }"
+                    } else {
+                        "(" + form + ")"
+                    },
+                ),
+            );
+            let given: Vec<int> = [text];
             for w in words {
-                all.push(w);
+                given.push(w);
             }
-            let made = add(b, of, Ty::String, Kind::Call(self.format, "string::format", all));
-            let first = add(b, of, Ty::Unit, Kind::Let(l, Option::Some(x)));
+            let made = add(b, of, Ty::String, Kind::Call(self.format, "string::format", given));
             return add(b, of, Ty::String, Kind::Block([first], Option::Some(made)));
         }
+        if let Ty::Array(e, _) = ty {
+            // The same words are in both.
+            ty = Ty::Vec(e);
+        }
         return add(b, of, Ty::String, self.call(b, of, Kind::Call(self.show, "show", [x]), [ty]));
+    }
+
+    /// `p`, for a value of type `of`, with a local for each record in it that is taken
+    /// apart. What then takes it apart goes into `lets`.
+    fn split(Body b, Node at, Pat p, Ty of, Vec<int> lets) -> Pat {
+        match p {
+            Pat::Fields(all) => {
+                let l = b.locals.len();
+                b.locals.push(new Local("", of, LocalKind::Let, Option::None));
+                let items = self.items(of).unwrap_or(Vec::new());
+                for (i, x) in all {
+                    let whole = add(b, at, of, Kind::Local(l));
+                    let read = add(b, at, items[i], Kind::Field(whole, i));
+                    let more: Vec<int> = [];
+                    let own = self.split(b, at, x, items[i], more);
+                    match own {
+                        Pat::Any => {},
+                        Pat::Bind(to) => {
+                            lets.push(add(b, at, Ty::Unit, Kind::Let(to, Option::Some(read))));
+                        },
+                        default => {
+                            lets.push(add(b, at, Ty::Unit, Kind::Apart(own, read)));
+                        },
+                    }
+                    for y in more {
+                        lets.push(y);
+                    }
+                }
+                return Pat::Bind(l);
+            },
+            Pat::Case(tag, parts) => {
+                let types = cases(of, self.out.enums).unwrap_or(Vec::new())[tag].payload;
+                let out: Vec<Pat> = [];
+                for x in parts {
+                    out.push(self.split(b, at, x, types[out.len()], lets));
+                }
+                return Pat::Case(tag, out);
+            },
+            default => {
+                return p;
+            },
+        }
+    }
+
+    /// What a tuple or record is made of.
+    fn items(Ty ty) -> Option<Vec<Ty>> {
+        return match ty {
+            Ty::Tuple(items) => Option::Some(items),
+            Ty::Class(i, _, _) => if is_record(ty) {
+                let out: Vec<Ty> = [];
+                for f in self.out.classes[i].fields {
+                    out.push(f.ty);
+                }
+                Option::Some(out)
+            } else {
+                Option::None
+            },
+            default => Option::None,
+        };
+    }
+
+    /// The names of the fields of a record; none of a tuple.
+    fn field_names(Ty ty) -> Vec<string> {
+        let out: Vec<string> = [];
+        if let Ty::Class(i, _, _) = ty {
+            for f in self.out.classes[i].fields {
+                out.push(f.name);
+            }
+        }
+        return out;
+    }
+
+    /// A local for the tuple or record `x`, and each of its `items` read of it.
+    fn taken(Body b, Node at, int x, Ty ty, Vec<Ty> items) -> (int, Vec<int>) {
+        let l = b.locals.len();
+        b.locals.push(new Local("", ty, LocalKind::Let, Option::None));
+        let first = add(b, at, Ty::Unit, Kind::Let(l, Option::Some(x)));
+        let out: Vec<int> = [];
+        for i in 0..items.len() {
+            let whole = add(b, at, ty, Kind::Local(l));
+            out.push(
+                add(
+                    b,
+                    at,
+                    items[i],
+                    if is_tuple(ty) {
+                        Kind::Item(whole, i)
+                    } else {
+                        Kind::Field(whole, i)
+                    },
+                ),
+            );
+        }
+        return (first, out);
+    }
+
+    /// The function `method` of a trait every program has, for what is made of values
+    /// that have the trait: a tuple, an array, a record or `()`.
+    fn structural(Body b, Node at, string method, Ty ty, Vec<int> words) -> Option<Kind> {
+        if method == "show" {
+            if ty != Ty::Unit && !is_array(ty) && self.items(ty).is_none() {
+                return Option::None;
+            }
+            return Option::Some(Kind::Block([], Option::Some(self.text(b, words[0], ty))));
+        }
+        if method == "len" {
+            // What is written out is counted and does not run.
+            let written = match b.exprs[words[0]].kind {
+                Kind::Array(_) => is_tuple(ty),
+                Kind::New(_, _) => is_record(ty),
+                default => false,
+            };
+            if is_array(ty) {
+                return Option::Some(Kind::Len(words[0]));
+            }
+            let all = self.items(ty)?;
+            let n = all.len();
+            if written {
+                return Option::Some(Kind::Int(n));
+            }
+            return Option::Some(
+                Kind::Block([words[0]], Option::Some(add(b, at, Ty::Int, Kind::Int(n)))),
+            );
+        }
+        if method == "hash" {
+            if ty == Ty::Unit {
+                return Option::Some(
+                    Kind::Block([words[0]], Option::Some(add(b, at, Ty::Int, Kind::Int(0)))),
+                );
+            }
+            if let Ty::Array(e, _) = ty {
+                let f = traits_function(self.traits, "__hashes");
+                return Option::Some(
+                    self.call(b, at, Kind::Call(f, "__hashes", words), [Ty::Vec(e)]),
+                );
+            }
+            let items = self.items(ty)?;
+            let (first, all) = self.taken(b, at, words[0], ty, items);
+            let f = traits_function(self.traits, "hash");
+            let sum = -1;
+            for i in 0..items.len() {
+                let one = add(
+                    b,
+                    at,
+                    Ty::Int,
+                    self.call(b, at, Kind::Call(f, "hash", [all[i]]), [items[i]]),
+                );
+                sum = if sum < 0 {
+                    one
+                } else {
+                    add(b, at, Ty::Int, Kind::Call(self.combine, "hash_combine", [sum, one]))
+                };
+            }
+            return Option::Some(Kind::Block([first], Option::Some(sum)));
+        }
+        if method == "lt" || method == "le" || method == "gt" || method == "ge" {
+            return self.order(b, at, method, ty, words);
+        }
+        return self.elements(b, at, method, ty, words);
+    }
+
+    /// `-x` or `~x` of a number.
+    fn unary(Body b, Node at, string method, int x, Ty ty) -> Kind {
+        let of = Kind::Un(
+            if method == "neg" {
+                Un::Neg
+            } else {
+                Un::BitNot
+            },
+            x,
+        );
+        if ty != Ty::Byte {
+            return of;
+        }
+        let wide = add(b, at, ty, of);
+        return Kind::Bin(Bin::BitAnd, wide, add(b, at, ty, Kind::Int(255)));
+    }
+
+    /// An operator on each element of a tuple, an array or a `Vec`: with those of
+    /// another, or with one value.
+    fn elements(Body b, Node at, string method, Ty ty, Vec<int> words) -> Option<Kind> {
+        if parts(ty).len() == 0 {
+            return Option::None;
+        }
+        let every = traits_function(self.traits, method);
+        let elem = parts(ty)[0];
+        // Which operand is one value.
+        let one = -1;
+        for i in 0..words.len() {
+            if self.ty(b.exprs[words[i]].ty, self.own) == elem {
+                one = i;
+            }
+        }
+        let n = match ty {
+            Ty::Tuple(items) => items.len(),
+            Ty::Array(_, n) => n,
+            default => MANY + 1,
+        };
+        if n > MANY && !is_tuple(ty) {
+            let name = if one < 0 {
+                "__each_"
+            } else if one == 0 {
+                "__left_"
+            } else {
+                "__right_"
+            } + method;
+            let f = self.each.get(name)?;
+            return Option::Some(Kind::Call(self.function(f, [elem]), name, words));
+        }
+        let lets: Vec<int> = [];
+        let sides: Vec<Vec<int>> = [];
+        for i in 0..words.len() {
+            let of = if i == one {
+                elem
+            } else {
+                ty
+            };
+            let l = b.locals.len();
+            b.locals.push(new Local("", of, LocalKind::Let, Option::None));
+            lets.push(add(b, at, Ty::Unit, Kind::Let(l, Option::Some(words[i]))));
+            let side: Vec<int> = [];
+            for k in 0..n {
+                let whole = add(b, at, of, Kind::Local(l));
+                side.push(
+                    if i == one {
+                        whole
+                    } else if is_tuple(ty) {
+                        add(b, at, elem, Kind::Item(whole, k))
+                    } else {
+                        let place = add(b, at, Ty::Int, Kind::Int(k));
+                        add(b, at, elem, Kind::Index(whole, place))
+                    },
+                );
+            }
+            sides.push(side);
+        }
+        let all: Vec<int> = [];
+        for k in 0..n {
+            let pair: Vec<int> = [];
+            for side in sides {
+                pair.push(side[k]);
+            }
+            all.push(add(b, at, elem, self.call(b, at, Kind::Call(every, method, pair), [elem])));
+        }
+        let out = add(
+            b,
+            at,
+            ty,
+            if is_tuple(ty) {
+                Kind::Make(0, all)
+            } else {
+                Kind::Array(all)
+            },
+        );
+        return Option::Some(Kind::Block(lets, Option::Some(out)));
+    }
+
+    /// Which of two tuples is before the other: the first item that differs says it.
+    /// One that is neither before nor after nor equal, a NaN, makes it false.
+    fn order(Body b, Node at, string method, Ty ty, Vec<int> words) -> Option<Kind> {
+        let items = self.items(ty)?;
+        let (one, xs) = self.taken(b, at, words[0], ty, items);
+        let (two, ys) = self.taken(b, at, words[1], ty, items);
+        let strict = if method == "lt" || method == "le" {
+            "lt"
+        } else {
+            "gt"
+        };
+        let last = items.len() - 1;
+        let all = self.compared(b, at, method, items[last], xs[last], ys[last]);
+        let i = last;
+        while i > 0 {
+            i -= 1;
+            let before = self.compared(b, at, strict, items[i], xs[i], ys[i]);
+            let le = self.compared(b, at, "le", items[i], xs[i], ys[i]);
+            let ge = self.compared(b, at, "le", items[i], ys[i], xs[i]);
+            let same = add(b, at, Ty::Bool, Kind::And(le, ge));
+            let rest = add(b, at, Ty::Bool, Kind::And(same, all));
+            all = add(b, at, Ty::Bool, Kind::Or(before, rest));
+        }
+        return Option::Some(Kind::Block([one, two], Option::Some(all)));
+    }
+
+    /// `x` and `y` by the function `method` of the trait it is of.
+    fn compared(Body b, Node at, string method, Ty ty, int x, int y) -> int {
+        let f = traits_function(self.traits, method);
+        let l = add(b, at, ty, b.exprs[x].kind);
+        let r = add(b, at, ty, b.exprs[y].kind);
+        return add(b, at, Ty::Bool, self.call(b, at, Kind::Call(f, method, [l, r]), [ty]));
     }
 
     /// The call `k` of a function whose type parameters are `args`.
@@ -833,7 +1233,8 @@ impl Mono {
                 }
                 return Kind::Call(self.function(g, own), name, words);
             }
-        } else if self.traits.is_given(sig.of_trait, args[0]) {
+        } else if self.traits.is_given(sig.of_trait, args[0]) ||
+                  args[0] == Ty::Byte && self.traits.is_given(sig.of_trait, Ty::Int) {
             let method = short(sig.name);
             if method == "show" {
                 return Kind::Show(words[0]);
@@ -843,15 +1244,11 @@ impl Mono {
             }
             if let Option::Some(op) = operator(method, args[0]) {
                 return if words.len() == 1 {
-                    Kind::Un(
-                        if method == "neg" {
-                            Un::Neg
-                        } else {
-                            Un::BitNot
-                        },
-                        words[0],
-                    )
-                } else if method == "shl" && args[0] == Ty::Byte {
+                    self.unary(b, at, method, words[0], args[0])
+                } else if args[0] == Ty::Byte && method == "pow" {
+                    byte_power(b, words[0], words[1], at.start, at.end)
+                } else if args[0] == Ty::Byte &&
+                          (method == "shl" || method == "add" || method == "sub" || method == "mul") {
                     // It keeps the low 8 bits.
                     let wide = add(b, at, Ty::Byte, Kind::Bin(op, words[0], words[1]));
                     Kind::Bin(Bin::BitAnd, wide, add(b, at, Ty::Byte, Kind::Int(255)))
@@ -865,6 +1262,12 @@ impl Mono {
             return self.equal(b, at, args[0], words);
         } else if self.traits.all[sig.of_trait].native && short(sig.name) == "ne" {
             return Kind::Un(Un::Not, add(b, at, Ty::Bool, self.equal(b, at, args[0], words)));
+        } else if let Option::Some(k) = if self.traits.all[sig.of_trait].native {
+            self.structural(b, at, short(sig.name), args[0], words)
+        } else {
+            Option::None
+        } {
+            return k;
         } else {
             self.missing = true;
         }
@@ -908,8 +1311,8 @@ impl Mono {
             Ty::Enum(_, _, _) => if self.instance(self.functions[self.eq].of_trait, [t]).is_some() ||
                                     self.has_own(t, Vec::new()) {
                 0
-            } else if numbers(t, self.out.enums).is_some() {
-                1
+            } else if let Option::Some(of) = backing(t, self.out.enums) {
+                self.eq_mode(of)
             } else if has_payload(t, self.out.enums) {
                 0
             } else {
@@ -922,9 +1325,10 @@ impl Mono {
     /// What an element of type `t` is in a `Vec`: 1 a number, 2 an object, and 0
     /// anything but a whole word.
     fn word_mode(Ty t) -> int {
+        t = backing(t, self.out.enums) ?? t;
         return if t == Ty::Byte || t == Ty::Bool || !self.is_word(t) {
             0
-        } else if t == Ty::Int || is_float(t) || numbers(t, self.out.enums).is_some() {
+        } else if t == Ty::Int || is_float(t) {
             1
         } else if niche(t, self.out.enums) != Niche::No {
             0
@@ -941,30 +1345,24 @@ impl Mono {
         if !self.has_own(ty, Vec::new()) && !is_beyond(ty, self.out.enums) {
             return Kind::Bin(Bin::Eq, words[0], words[1]);
         }
-        if let Ty::Tuple(items) = ty {
-            let first = b.locals.len();
-            let lets: Vec<int> = [];
-            for w in words {
-                let l = b.locals.len();
-                b.locals.push(new Local("", ty, LocalKind::Let, Option::None));
-                lets.push(add(b, at, Ty::Unit, Kind::Let(l, Option::Some(w))));
-            }
+        if let Option::Some(items) = self.items(ty) {
+            let (one, xs) = self.taken(b, at, words[0], ty, items);
+            let (two, ys) = self.taken(b, at, words[1], ty, items);
             let all = -1;
             for i in 0..items.len() {
-                let sides: Vec<int> = [];
-                for l in first..first + 2 {
-                    let whole = add(b, at, ty, Kind::Local(l));
-                    sides.push(add(b, at, items[i], Kind::Item(whole, i)));
-                }
-                let one = Kind::Call(self.eq, "eq", sides);
-                let same = add(b, at, Ty::Bool, self.call(b, at, one, [items[i]]));
+                let same = add(
+                    b,
+                    at,
+                    Ty::Bool,
+                    self.call(b, at, Kind::Call(self.eq, "eq", [xs[i], ys[i]]), [items[i]]),
+                );
                 all = if all < 0 {
                     same
                 } else {
                     add(b, at, Ty::Bool, Kind::And(all, same))
                 };
             }
-            return Kind::Block(lets, Option::Some(all));
+            return Kind::Block([one, two], Option::Some(all));
         }
         // The same words are in both.
         let of = if let Ty::Array(e, _) = ty {
@@ -981,6 +1379,9 @@ impl Mono {
 
     /// Whether a value of type `t` has something in it with an `Eq` of its own.
     fn has_own(Ty t, Vec<string> seen) -> bool {
+        if is_record(t) {
+            return true;
+        }
         let all = parts(t);
         if let Ty::Enum(_, _, _) = t {
             for s in seen {
@@ -1175,7 +1576,8 @@ impl Mono {
             if is_loose(f.ty, args, self.out.enums) {
                 self.out.classes[at].apart = true;
             }
-            fields.push(new Field(f.name, self.ty(f.ty, args), f.public, f.borrow, f.fixed));
+            fields
+                .push(new Field(f.name, self.ty(f.ty, args), f.public, f.borrow, f.fixed, f.once));
         }
         self.out.classes[at].fields = fields;
         if def.drop >= 0 {
@@ -1212,7 +1614,7 @@ impl Mono {
                     name,
                     [],
                     [],
-                    def.numbers,
+                    def.values,
                     def.refusal,
                     false,
                     def.drop,

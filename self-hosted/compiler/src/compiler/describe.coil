@@ -1,6 +1,6 @@
 // What a macro is given, as one string: fields of `<length>:<bytes>`, a list as its
 // length and then its items. The `Reader` of the module `macro` reads them back.
-use compiler::constant::Known;
+use compiler::types::Known;
 use compiler::constant::fold;
 use compiler::derive::enum_value;
 use syntax::ast::AttrArg;

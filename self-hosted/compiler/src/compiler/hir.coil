@@ -4,7 +4,7 @@
 use collections::map::HashMap;
 use compiler::check::Local;
 use compiler::check::LocalKind;
-use compiler::constant::Known;
+use compiler::types::Known;
 use compiler::types::can_change;
 use compiler::types::is_float;
 use compiler::types::ClassDef;
@@ -87,6 +87,8 @@ enum Kind {
     Un(Un, int),
     /// To the type of the node.
     Cast(int),
+    /// An enum whose cases are values, as one.
+    Retype(int),
     /// A constant of a module: its name and value.
     Global(string, Known),
     /// A constant that a function makes when the program starts, by its place in
@@ -188,6 +190,9 @@ fn below(Kind k) -> Vec<int> {
             out = [a];
         },
         Kind::Cast(a) => {
+            out = [a];
+        },
+        Kind::Retype(a) => {
             out = [a];
         },
         Kind::Call(_, _, args) => {
@@ -333,6 +338,34 @@ enum Pat {
     Bind(int),
     Int(int),
     Case(int, Vec<Pat>),
+    /// This value, which stands for a case of an enum. Before `mono` there is none.
+    Is(Known),
+    /// The fields of a record, by their places. After `mono` there is none.
+    Fields(Vec<(int, Pat)>),
+}
+
+/// Whether it is `_`. `==` of two patterns goes into all of both.
+fn is_any(Pat p) -> bool {
+    return match p {
+        Pat::Any => true,
+        default => false,
+    };
+}
+
+/// Whether it reads the local `l`. `==` of two of these goes into all of both.
+fn is_local(Kind k, int l) -> bool {
+    return match k {
+        Kind::Local(x) => x == l,
+        default => false,
+    };
+}
+
+/// Whether it is `true` as it is written.
+fn is_true(Kind k) -> bool {
+    return match k {
+        Kind::Bool(b) => b,
+        default => false,
+    };
 }
 
 /// Whether it matches every value.

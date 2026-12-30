@@ -1,0 +1,129 @@
+// Enums whose cases are values, `enum E { A = "a" }`, as those values: behind
+// `mono`, which finds the functions for their types, nothing else has to know them.
+use compiler::hir::Body;
+use compiler::hir::Kind;
+use compiler::hir::Pat;
+use compiler::types::Case;
+use compiler::types::ClassDef;
+use compiler::types::EnumDef;
+use compiler::types::Known;
+use compiler::types::Ty;
+use compiler::types::backing;
+use compiler::types::cases;
+use compiler::types::element;
+use compiler::types::parts;
+use compiler::types::rebuilt;
+
+/// Puts the values in all of these.
+fn erase(Vec<Option<Body>> bodies, Vec<ClassDef> classes, Vec<EnumDef> enums) {
+    let any = false;
+    for e in enums {
+        any = any || e.values.is_some();
+    }
+    if !any {
+        return;
+    }
+    for i in 0..bodies.len() {
+        if let Option::Some(body) = bodies[i] {
+            bodies[i] = Option::None;
+            erase_in(body, enums);
+            bodies[i] = Option::Some(body);
+        }
+    }
+    for mut c in classes {
+        for mut f in c.fields {
+            f.ty = erased(f.ty, enums);
+        }
+    }
+    for mut e in enums {
+        for mut c in e.cases {
+            for k in 0..c.payload.len() {
+                c.payload[k] = erased(c.payload[k], enums);
+            }
+        }
+    }
+}
+
+fn erase_in(Body b, Vec<EnumDef> enums) {
+    for i in 0..b.exprs.len() {
+        let n = b.exprs[i];
+        match n.kind {
+            Kind::Make(tag, _) => {
+                if let Option::Some(v) = value_of(n.ty, tag, enums) {
+                    b.exprs[i].kind = Kind::Global("", v);
+                }
+            },
+            Kind::Match(x, arms) => {
+                for mut a in arms {
+                    a.pat = valued(a.pat, b.exprs[x].ty, enums);
+                }
+                b.exprs[i].kind = Kind::Match(x, arms);
+            },
+            Kind::Apart(p, x) => {
+                b.exprs[i].kind = Kind::Apart(valued(p, b.exprs[x].ty, enums), x);
+            },
+            Kind::ForIn(p, over, body) => {
+                let item = element(b.exprs[over].ty);
+                b.exprs[i].kind = Kind::ForIn(valued(p, item, enums), over, body);
+            },
+            default => {},
+        }
+    }
+    for i in 0..b.exprs.len() {
+        b.exprs[i].ty = erased(b.exprs[i].ty, enums);
+    }
+    for i in 0..b.locals.len() {
+        b.locals[i].ty = erased(b.locals[i].ty, enums);
+    }
+    b.returns = erased(b.returns, enums);
+    if let Option::Some(t) = b.gives {
+        b.gives = Option::Some(erased(t, enums));
+    }
+}
+
+fn erased(Ty t, Vec<EnumDef> enums) -> Ty {
+    if let Option::Some(of) = backing(t, enums) {
+        return of;
+    }
+    let of = parts(t);
+    if of.len() == 0 {
+        return t;
+    }
+    let all: Vec<Ty> = [];
+    for x in of {
+        all.push(erased(x, enums));
+    }
+    return rebuilt(t, all);
+}
+
+/// The value of the case `tag`, for an enum with values.
+fn value_of(Ty t, int tag, Vec<EnumDef> enums) -> Option<Known> {
+    return match t {
+        Ty::Enum(i, _, _) => match enums[i].values {
+            Option::Some(all) => Option::Some(all[tag]),
+            Option::None => Option::None,
+        },
+        default => Option::None,
+    };
+}
+
+/// `p`, which matches a `t`, with values for the cases that are some.
+fn valued(Pat p, Ty t, Vec<EnumDef> enums) -> Pat {
+    return match p {
+        Pat::Case(tag, items) => {
+            if let Option::Some(v) = value_of(t, tag, enums) {
+                Pat::Is(v)
+            } else if items.len() == 0 {
+                p
+            } else {
+                let of: Vec<Case> = cases(t, enums).unwrap_or(Vec::new());
+                let all: Vec<Pat> = [];
+                for i in 0..items.len() {
+                    all.push(valued(items[i], of[tag].payload[i], enums));
+                }
+                Pat::Case(tag, all)
+            }
+        },
+        default => p,
+    };
+}

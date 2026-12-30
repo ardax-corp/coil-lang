@@ -19,7 +19,7 @@ use compiler::check::Checked;
 use compiler::check::NO_BODY;
 use compiler::check::Signature;
 use compiler::check::short;
-use compiler::constant::Known;
+use compiler::types::Known;
 use compiler::hir::Body;
 use compiler::hir::Kind;
 use compiler::hir::Node;

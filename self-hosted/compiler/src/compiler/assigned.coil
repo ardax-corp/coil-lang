@@ -2,6 +2,7 @@
 // none. Numbers and bools start as zero and `false`.
 use compiler::hir::Body;
 use compiler::hir::Kind;
+use compiler::hir::is_true;
 use compiler::types::Ty;
 use syntax::diagnostic::Diagnostic;
 
@@ -155,7 +156,7 @@ impl Walk {
                 let after = self.bare;
                 self.bare = before;
                 if let Option::Some(x) = other {
-                    if self.body.exprs[cond].kind == Kind::Bool(true) {
+                    if is_true(self.body.exprs[cond].kind) {
                         // `while true` leaves by its breaks alone.
                         self.gone();
                     } else {
