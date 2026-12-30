@@ -4,6 +4,7 @@
 use collections::map::HashMap;
 use compiler::check::Local;
 use compiler::constant::Known;
+use compiler::types::is_float;
 use compiler::types::ClassDef;
 use compiler::types::EnumDef;
 use compiler::types::Ty;
@@ -434,7 +435,7 @@ fn may_trap(Body body, int at) -> bool {
             default => false,
         },
         Kind::Un(op, _) => match op {
-            Un::Neg => body.exprs[at].ty != Ty::Float,
+            Un::Neg => !is_float(body.exprs[at].ty),
             default => false,
         },
         default => false,
@@ -452,6 +453,19 @@ fn literal(Body body, int at) -> string {
 fn small(Body body, int count) -> bool {
     return match body.exprs[count].kind {
         Kind::Int(k) => k >= 0 && k < 64,
+        default => false,
+    };
+}
+
+/// Whether `op` gives a `float`.
+fn is_float_op(Bin op) -> bool {
+    return match op {
+        Bin::FloatAdd => true,
+        Bin::FloatSub => true,
+        Bin::FloatMul => true,
+        Bin::FloatDiv => true,
+        Bin::FloatRem => true,
+        Bin::FloatPow => true,
         default => false,
     };
 }

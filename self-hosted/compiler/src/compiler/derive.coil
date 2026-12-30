@@ -563,7 +563,7 @@ impl Shape {
 fn empty(string t) -> string {
     return if t == "int" || t == "byte" {
         "0"
-    } else if t == "float" {
+    } else if t == "float" || t == "float32" {
         "0.0"
     } else if t == "bool" {
         "false"

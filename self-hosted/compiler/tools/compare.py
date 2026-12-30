@@ -233,6 +233,10 @@ def functions(text):
                 while f"{name} #{n}" in out:
                     n += 1
                 name = f"{name} #{n}"
+            # `let v: Vec<byte> = "ab"` is a `[byte; 2]` in Rust.
+            x = re.sub(r"^( +let \w+%\d+): (?:Vec<byte>|\[byte; \d+\]) : unit\n(?= +make array : \[byte; \d+\]\n)", r"\1: bytes : unit\n", x, flags=re.M)
+            # `v[i] += 0.5` of a `float32` is a `float` in Rust; nothing reads it.
+            x = x.replace(" assign : float32\n", " assign : float\n")
             out.setdefault(name, same_form(by_name(x, others)))
     return out
 
@@ -323,6 +327,10 @@ def main():
             dis = quiet([RELEASE / "coil", "dissect", "-O", "0", "--hir", "--tests", "--no-build-cache", *GRANTS, *roots(f), f], cwd=f.parent)
             want = functions(dis.stdout.decode(errors="replace"))
             for name, text in got.items():
+                # Of functions of one name the one with these parameters.
+                head = text.split("\n", 1)[0]
+                base = name.split(" #")[0]
+                name = next((x for x, y in want.items() if x.split(" #")[0] == base and y.split("\n", 1)[0] == head), name)
                 if name not in want:
                     out.append(("HIR of an unused function", None))
                 elif want[name] == re.sub(r" overload#\d+", lambda m: m[0] if m[0] in want[name] else "", text) or "contract violated" in text and no_numbers(want[name]) == no_numbers(text):

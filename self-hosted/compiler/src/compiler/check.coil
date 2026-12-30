@@ -44,7 +44,9 @@ use compiler::types::has_assoc;
 use compiler::types::has_changing;
 use compiler::types::has_form;
 use compiler::types::is_enum;
+use compiler::types::is_float;
 use compiler::types::is_fn;
+use conv::parse_float;
 use compiler::types::is_payload;
 use compiler::types::is_tuple;
 use compiler::types::element;
@@ -60,8 +62,10 @@ use compiler::traits::Trait as KnownTrait;
 use compiler::traits::Traits;
 use compiler::traits::is_alike;
 use compiler::attribute::misuses;
+use compiler::attribute::is_stated;
 use compiler::attribute::only_hints;
 use compiler::builtin::PRELUDE_TRAITS;
+use compiler::builtin::is_missing;
 use compiler::builtin::native;
 use compiler::format::Piece;
 use compiler::format::pieces;
@@ -328,6 +332,8 @@ class Checked {
     pub place_of: HashMap<int, int>,
     /// For a call that calls what it gives too: where the arguments of each end.
     pub cuts: HashMap<int, Vec<int>>,
+    /// The attributes with which a function says what it does with objects.
+    pub states: HashMap<int, Vec<Attribute>>,
 }
 
 class Rules {
@@ -456,6 +462,7 @@ fn check(Program program) -> Checked {
         Vec::new(),
         Vec::new(),
         Vec::new(),
+        HashMap::new(),
         HashMap::new(),
         HashMap::new(),
         HashMap::new(),
@@ -611,6 +618,7 @@ fn check(Program program) -> Checked {
         c.rules,
         c.place_of,
         c.cuts,
+        c.states,
     );
 }
 
@@ -678,6 +686,12 @@ fn names_result(Expr e) -> bool {
     };
 }
 
+/// The functions of `math` that were built in once.
+static let MOVED: Vec<string> = [
+    "sin", "cos", "tan", "sqrt", "floor", "ceil", "exp", "ln", "atan", "atan2", "asin", "acos",
+    "log10", "log2", "cbrt", "sinh", "cosh", "tanh",
+];
+
 /// Names every module has that are no functions of the file.
 /// The attributes and the traits `derive` knows that add no names.
 static let ATTRIBUTES: Vec<string> = [
@@ -686,16 +700,21 @@ static let ATTRIBUTES: Vec<string> = [
     "cold",
     "derive",
     "doc",
+    "extern",
+    "ffi",
     "fresh",
     "hot",
     "inline",
+    "lang",
     "memory",
     "memory_strategy",
     "no_alloc",
     "noescape",
     "realtime",
     "repr",
+    "shared",
     "test",
+    "view",
     "Arbitrary",
     "Clone",
     "Default",
@@ -744,6 +763,31 @@ fn old_value(Node n) -> Option<(Expr, Expr)> {
 
 /// Whether the attribute changes nothing about its type. What a `derive` writes
 /// is in the module already, but for a trait it does not know.
+/// What to say of a function that was built in once, and the help.
+fn moved(string name) -> Option<(string, string)> {
+    if name == "ord" || name == "char" {
+        return Option::Some(
+            (
+                "there is no built-in `" + name +
+                "`; `ord` and `char` moved from the prelude to coil-stdlib's `text` module",
+                "add `use text::{" + name +
+                "};`, or use `string::to_bytes` / `from_bytes` for UTF-8 bytes",
+            ),
+        );
+    }
+    for x in MOVED {
+        if x == name {
+            return Option::Some(
+                (
+                    "there is no built-in `" + name + "`; the float functions moved from `prelude::math` to coil-stdlib's `math` module",
+                    "add `use math::{" + name + "};`",
+                ),
+            );
+        }
+    }
+    return Option::None;
+}
+
 fn is_told(Attribute a) -> bool {
     if a.name.text == "derive" {
         for name in derives([a]) {
@@ -816,6 +860,9 @@ fn scalar(string name) -> Option<Ty> {
     }
     if name == "float" {
         return Option::Some(Ty::Float);
+    }
+    if name == "float32" {
+        return Option::Some(Ty::Float32);
     }
     if name == "bool" {
         return Option::Some(Ty::Bool);
@@ -1137,6 +1184,8 @@ class Checker {
     /// Where the second and later functions of a name are.
     pub spans: HashMap<int, (int, int)>,
     pub cuts: HashMap<int, Vec<int>>,
+    /// The attributes with which a function says what it does with objects.
+    pub states: HashMap<int, Vec<Attribute>>,
 }
 
 impl Checker {
@@ -1500,7 +1549,9 @@ impl Checker {
                     "`" + there + "` declares nothing named `" + x.item + "`; check the spelling",
                 ),
             );
-        } else if !x.builtin && from < 0 {
+        } else if from < 0 &&
+                  !is_missing(x.path) &&
+                  (!x.builtin || x.module >= 0 || x.path.starts_with("io::")) {
             self.report(
                 "E0900",
                 "Module not found: `use " + x.path + "`",
@@ -1513,8 +1564,25 @@ impl Checker {
 
     /// Reports what is wrong with the hints of `item`, which is `what`.
     fn hints(Item item, string what) {
-        for x in misuses(item.attrs, what) {
+        let is_main = false;
+        if let ItemKind::Function(f) = item.kind {
+            is_main = f.name.text == "main";
+        }
+        for x in misuses(item.attrs, what, is_main) {
             self.report(x.code, x.message, item.start, item.end, x.help);
+        }
+    }
+
+    /// Keeps what `attrs` state of the next function.
+    fn stated(Vec<Attribute> attrs) {
+        let list: Vec<Attribute> = [];
+        for a in attrs {
+            if is_stated(a) {
+                list.push(a);
+            }
+        }
+        if list.len() > 0 {
+            self.states.insert(self.functions.len(), list);
         }
     }
 
@@ -1526,7 +1594,8 @@ impl Checker {
         }
         for a in item.attrs {
             if generates(a) {
-                self.other("*");
+                // The attribute itself may be one that nobody declares.
+                self.names.others.insert("*", self.may_have_any());
             }
         }
         self.hints(
@@ -1537,12 +1606,24 @@ impl Checker {
                 default => "",
             },
         );
+        if let ItemKind::Function(f) = item.kind {
+            if f.name.text == "drop" {
+                self.report(
+                    "E0126",
+                    "fn drop(self) is only allowed as an inherent class method",
+                    item.start,
+                    item.end,
+                    Option::None,
+                );
+            }
+        }
         match item.kind {
             ItemKind::Function(f) => {
                 let refusal: Option<string> = Option::None;
                 if !only_hints(item.attrs) {
                     refusal = Option::Some("attributes");
                 }
+                self.stated(item.attrs);
                 if let Option::Some(at) = self.names.functions.get(f.name.text) {
                     self.add_rival(at, item);
                 } else {
@@ -1917,15 +1998,42 @@ impl Checker {
         }
     }
 
-    /// Reports what `derive` names that is no trait it knows and no macro.
+    /// Whether something other than an attribute may declare any name.
+    fn may_have_any() -> bool {
+        return self.names.others.get("*").unwrap_or(false);
+    }
+
+    /// Reports what `derive` names that is no trait it knows and no macro, and
+    /// the attributes that are neither.
     fn may_derive(Item item) {
         for a in item.attrs {
+            let name = a.name.text;
+            if !is_builtin(name) && !self.names.others.contains(name) && !self.may_have_any() {
+                self.report(
+                    "E0119",
+                    "Unknown attribute `" + name + "`",
+                    item.start,
+                    item.end,
+                    Option::None,
+                );
+            }
+            if name == "lang" {
+                if let ItemKind::Enum(_) = item.kind {
+                    self.report(
+                        "E0119",
+                        "`#[lang]` is reserved for the core prelude",
+                        item.start,
+                        item.end,
+                        Option::None,
+                    );
+                }
+            }
             for x in a.args {
                 if let AttrValue::Name(name) = x.value {
                     if a.name.text == "derive" &&
                        !can_derive(name) &&
                        !self.names.others.contains(name) &&
-                       !self.names.others.contains("*") {
+                       !self.may_have_any() {
                         self.report(
                             "E0119",
                             "Cannot derive unknown or non-derivable trait `" + name + "`",
@@ -2059,6 +2167,34 @@ impl Checker {
         }
     }
 
+    /// Whether `x` is no impl but of a trait, which is reported.
+    fn is_on_trait(Impl x, Item item) -> bool {
+        if x.of.is_some() {
+            return false;
+        }
+        let name = match x.target.kind {
+            TypeKind::Named(path, _) => path.text(),
+            default => "",
+        };
+        if self.names.classes.contains(name) ||
+           self.names.enums.contains(name) ||
+           self.trait_named(name).is_none() {
+            return false;
+        }
+        let fix = "impl " + name + " for Type";
+        if x.type_params.len() == 1 {
+            fix = "impl " + name + " for " + x.type_params[0].name.text;
+        }
+        self.report(
+            "E0119",
+            "`" + name + "` is a trait; trait instances are written `impl Trait for Type`",
+            item.start,
+            item.end,
+            Option::Some("write `" + fix + "`"),
+        );
+        return true;
+    }
+
     /// The methods of an `impl` of a class or an enum.
     fn declare_methods(Item item, Impl x) {
         let of = Ty::Unknown;
@@ -2080,6 +2216,9 @@ impl Checker {
                 params = names_of(x.type_params);
                 of = self.target_of(path, params);
             }
+        }
+        if self.is_on_trait(x, item) {
+            return;
         }
         for p in x.type_params {
             let name = p.name.text;
@@ -2114,6 +2253,7 @@ impl Checker {
                 if !only_hints(m.attrs) || item.attrs.len() > 0 {
                     refusal = Option::Some("attributes");
                 }
+                self.stated(m.attrs);
                 if bounds.is_none() {
                     refusal = Option::Some("a bound on a type parameter");
                 }
@@ -2183,6 +2323,21 @@ impl Checker {
             }
             return;
         }
+        if let Option::Some(path) = x.of {
+            if path.segments.len() > 1 {
+                self.report(
+                    "E0119",
+                    "module-qualified trait `" + path.text() +
+                    "` in an `impl` head is only written by macros",
+                    item.start,
+                    item.end,
+                    Option::Some(
+                        "`use " + path.text() + ";` and write `impl " + path.leaf().text +
+                        " for …`",
+                    ),
+                );
+            }
+        }
         let types = args.unwrap_or(Vec::new());
         let made = new Instance(
             of,
@@ -2192,6 +2347,8 @@ impl Checker {
             HashMap::new(),
             self.instance_types(x, params, bounds.unwrap_or(Vec::new())),
             Option::None,
+            item.start,
+            item.end,
         );
         for name in self.traits.all[of].types {
             if !made.types.contains(name) {
@@ -2242,8 +2399,16 @@ impl Checker {
                 self.report(
                     "E0119",
                     "Overlapping instance `" + text + "` conflicts with existing `" + text + "`",
-                    item.start,
-                    item.end,
+                    if item.start >= self.ends[self.module] {
+                        self.traits.instances[i].start
+                    } else {
+                        item.start
+                    },
+                    if item.start >= self.ends[self.module] {
+                        self.traits.instances[i].end
+                    } else {
+                        item.end
+                    },
                     Option::None,
                 );
                 break;
@@ -2599,6 +2764,7 @@ impl Checker {
                 let known = match ty {
                     Ty::Int => true,
                     Ty::Float => true,
+                    Ty::Float32 => true,
                     Ty::Bool => true,
                     Ty::Byte => true,
                     Ty::String => true,
@@ -3493,9 +3659,6 @@ impl Checker {
             refusal = Option::Some("two type parameters of one name");
         }
         self.enter_types(at);
-        if f.effects.is_some() {
-            refusal = Option::Some("effects");
-        }
         for i in 1..f.params.params.len() {
             let was = f.params.params[i - 1];
             if was.rest && was.name.is_some() {
@@ -4591,7 +4754,7 @@ impl Checker {
     fn expr(Expr e, Ty want) -> Ty {
         let ty = match e.kind {
             ExprKind::Int(n) => self.int(e, n, want),
-            ExprKind::Float(_) => Ty::Float,
+            ExprKind::Float(text) => self.float(e, text, want),
             ExprKind::Byte(_) => Ty::Byte,
             ExprKind::Bool(_) => Ty::Bool,
             ExprKind::Name(name) => self.name(e, name, want),
@@ -4778,19 +4941,79 @@ impl Checker {
                 }
             }
         }
-        if let ExprKind::Str(_) = e.kind {
-            if is_vec(self.types.resolve(want)) && !is_array(self.types.resolve(want)) {
-                self.refuse("the bytes of a string literal");
+        if same(self.types.resolve(want), Ty::Float32) {
+            if same(self.types.resolve(found), Ty::Float) {
+                found = self.retype(e, found);
+            }
+        }
+        if let ExprKind::Str(s) = peel(e).kind {
+            let to = self.types.resolve(want);
+            if is_vec(to) && same(self.types.resolve(element(to)), Ty::Byte) {
+                self.bytes(e, unescape(s).len(), to);
                 return;
             }
         }
         self.expect(want, found, start, end, context);
     }
 
+    fn float(Expr e, string text, Ty want) -> Ty {
+        if !same(self.types.resolve(want), Ty::Float32) {
+            return Ty::Float;
+        }
+        let v = parse_float(text.replace_all("_", "")).unwrap_or(0.0);
+        if v - v == 0.0 && v as float32 as float > v * 2.0 {
+            return self.report(
+                "E0102",
+                "float32 literal out of range: `" + v.show() +
+                "` is larger than the largest `float32`",
+                e.start,
+                e.end,
+                Option::Some(
+                    "a `float32` holds magnitudes up to 3.4028235e38; use a `float` for this value",
+                ),
+            );
+        }
+        return Ty::Float32;
+    }
+
+    /// A string literal of `n` bytes where a `to` goes, which has bytes.
+    fn bytes(Expr e, int n, Ty to) {
+        if is_array(to) && !same(to, Ty::Array(Ty::Byte, n)) {
+            self.report(
+                "E0102",
+                "string literal has " + n.show() + if n == 1 {
+                    " byte"
+                } else {
+                    " bytes"
+                } + ", but expected `" + ty_text(to) + "`",
+                e.start,
+                e.end,
+                Option::Some(
+                    "fixed-length `[byte; N]` requires a string literal with exactly N UTF-8 bytes",
+                ),
+            );
+            return;
+        }
+        let x = e;
+        while true {
+            self.node_types[x.id] = Ty::Array(Ty::Byte, n);
+            if let ExprKind::Group(y) = x.kind {
+                x = y;
+            } else {
+                return;
+            }
+        }
+    }
+
     /// An operand beside a `byte`: an integer literal is a `byte` too, and a
-    /// string literal of one.
+    /// string literal of one. Beside a `float32` a float literal is one.
     fn retype(Expr e, Ty found) -> Ty {
         return match e.kind {
+            ExprKind::Float(text) => {
+                let ty = self.float(e, text, Ty::Float32);
+                self.node_types[e.id] = ty;
+                ty
+            },
             ExprKind::Int(n) => {
                 let ty = self.byte_literal(e, n);
                 self.node_types[e.id] = ty;
@@ -4810,7 +5033,18 @@ impl Checker {
                 self.node_types[e.id] = ty;
                 ty
             },
-            ExprKind::Unary(_, _) => self.refuse("a negative literal beside a byte"),
+            ExprKind::Unary(op, x) => {
+                if !same(found, Ty::Float) {
+                    return self.refuse("a negative literal beside a byte");
+                }
+                let ty = if op == UnaryOp::Neg {
+                    self.retype(x, found)
+                } else {
+                    found
+                };
+                self.node_types[e.id] = ty;
+                ty
+            },
             default => found,
         };
     }
@@ -5202,6 +5436,7 @@ impl Checker {
                 match ty {
                     Ty::Int => ty,
                     Ty::Float => ty,
+                    Ty::Float32 => ty,
                     Ty::Byte => match peel(x).kind {
                         ExprKind::Int(_) => self.refuse("a negative literal beside a byte"),
                         default => ty,
@@ -5234,7 +5469,7 @@ impl Checker {
                 let ty = self.types.resolve(self.expr(x, Ty::Unknown));
                 if is_enum(ty) || is_compound(ty) || is_tuple(ty) || is_param(ty) {
                     self.refuse("an operator on an enum or class");
-                } else if same(ty, Ty::Float) || same(ty, Ty::String) {
+                } else if is_float(ty) || same(ty, Ty::String) {
                     self.report(
                         "E0119",
                         "Logical NOT requires a `bool` or `int` operand",
@@ -5454,6 +5689,12 @@ impl Checker {
         if same(y, Ty::Byte) && (same(x, Ty::Int) || same(x, Ty::String)) {
             return (self.retype(l, x), y);
         }
+        if same(x, Ty::Float32) && same(y, Ty::Float) {
+            return (x, self.retype(r, y));
+        }
+        if same(y, Ty::Float32) && same(x, Ty::Float) {
+            return (self.retype(l, x), y);
+        }
         return (a, b);
     }
 
@@ -5493,6 +5734,11 @@ impl Checker {
             Ty::Unknown => ty,
             Ty::Var(_) => self.refuse("an operand of no known type"),
             Ty::Float => if is_bitwise(op) {
+                self.cannot_apply(op, sign, ty, start, end)
+            } else {
+                ty
+            },
+            Ty::Float32 => if is_bitwise(op) {
                 self.cannot_apply(op, sign, ty, start, end)
             } else {
                 ty
@@ -5750,7 +5996,11 @@ impl Checker {
         if items.len() == 0 && !is_vec(is) {
             return self.report(
                 "E0119",
-                "empty array literal `[]` requires a type annotation",
+                if is_open(is) {
+                    "empty array literal `[]` requires a type annotation"
+                } else {
+                    "empty array literal `[]` cannot be `" + ty_text(is) + "`"
+                },
                 e.start,
                 e.end,
                 Option::Some("annotate as `Vec<T>` (growable) or `[T; 0]` (fixed empty array)"),
@@ -5766,6 +6016,10 @@ impl Checker {
         for x in items {
             let found = self.expr(x, of);
             if self.types.resolve(of) == Ty::Byte && self.types.resolve(found) == Ty::Int {
+                found = self.retype(x, found);
+            }
+            if same(self.types.resolve(of), Ty::Float32) &&
+               same(self.types.resolve(found), Ty::Float) {
                 found = self.retype(x, found);
             }
             if !self.types.unify(of, found) {
@@ -5802,6 +6056,7 @@ impl Checker {
         return match ty {
             Ty::Int => ty,
             Ty::Float => ty,
+            Ty::Float32 => ty,
             Ty::Unknown => ty,
             default => self.refuse("`++` or `--` of another type"),
         };
@@ -5887,7 +6142,11 @@ impl Checker {
                 if self.foreign(name) {
                     return self.refuse("a name from elsewhere");
                 }
-                if let Option::Some(t) = self.names.methods.get(name) {
+                let of = self.names.methods.get(name);
+                if of.is_none() {
+                    of = self.prelude.methods.get(name);
+                }
+                if let Option::Some(t) = of {
                     return self.report(
                         "E0153",
                         "`" + name + "` is a method of trait `" + t + "`, not a function",
@@ -5896,6 +6155,21 @@ impl Checker {
                         Option::Some(
                             "call it as a method: `a." + name + "()`, or name the trait: `" + t +
                             "::" + name + "(a)`",
+                        ),
+                    );
+                }
+                if let Option::Some(was) = moved(name) {
+                    let (message, help) = was;
+                    return self.report("E0101", message, e.start, e.end, Option::Some(help));
+                }
+                if name == "dload" || name == "declare" || name == "invoke" {
+                    return self.report(
+                        "E0100",
+                        "`" + name + "` was removed",
+                        e.start,
+                        e.end,
+                        Option::Some(
+                            "declare the library's functions in an `extern \"lib\" { ... }` block, or load one while the program runs with the coil-ffi package (`use coil_ffi::{Library}`)",
                         ),
                     );
                 }
@@ -6277,6 +6551,27 @@ impl Checker {
         };
         if want == "" {
             let show = self.prelude.traits.get("Show").unwrap_or(-1);
+            let of: Vec<Ty> = [found];
+            if is_tuple(found) {
+                of = parts(found);
+            }
+            for t in of {
+                if is_param(t) && !self.has(t, show) {
+                    let text = "Show<" + ty_text(found) + ">";
+                    self.report(
+                        "E0119",
+                        "No instance for `Show<" + ty_text(t) + ">`" + if is_tuple(found) {
+                            " (needed by `" + text + "`)"
+                        } else {
+                            ""
+                        },
+                        x.start,
+                        x.end,
+                        Option::None,
+                    );
+                    return;
+                }
+            }
             if same(found, Ty::Unit) ||
                !is_plain(found) && !self.has(found, show) && !is_tuple(found) {
                 self.refuse("the text of a value");
@@ -6288,11 +6583,25 @@ impl Checker {
             self.types.unify(found, ty);
             return;
         }
-        if same(found, ty) || same(found, Ty::Unknown) || same(ty, Ty::Int) && same(found, Ty::Byte) {
+        if same(found, ty) ||
+           same(found, Ty::Unknown) ||
+           same(ty, Ty::Int) && same(found, Ty::Byte) ||
+           same(ty, Ty::Float) && same(found, Ty::Float32) {
             return;
         }
         if is_enum(found) && numbers(found, self.enums).is_some() {
             self.refuse("an enum as a number");
+            return;
+        }
+        if is_param(found) {
+            self.report(
+                "E0300",
+                "Format specifier `%" + spec + "` cannot be used with an open type `" +
+                ty_text(found) + "`",
+                x.start,
+                x.end,
+                Option::Some("use `%v` (requires `Show`) instead of `%" + spec + "`; " + context),
+            );
             return;
         }
         self.report(
@@ -6850,6 +7159,12 @@ impl Checker {
                 return to;
             }
         }
+        if let ExprKind::Str(_) = peel(x).kind {
+            if self.is_bytes(to) {
+                self.coerce(to, self.expr(x, to), x, x.start, x.end, "cast");
+                return to;
+            }
+        }
         let from = self.types.resolve(self.expr(x, Ty::Unknown));
         if same(to, Ty::String) && !same(from, Ty::Unknown) {
             return self.report(
@@ -6862,9 +7177,33 @@ impl Checker {
                 ),
             );
         }
+        let bytes = self.is_bytes(to);
+        if bytes && is_plain(from) {
+            let what = "cannot cast `" + ty_text(from) + "` to `" + ty_text(to) + "`: ";
+            if !same(from, Ty::String) {
+                what += "only a byte array or a string converts to a byte array";
+            } else if is_array(to) {
+                what += "only a string literal of that many bytes converts";
+            } else {
+                what += "a cast does not encode a `string`";
+            }
+            return self.report(
+                "E0102",
+                what,
+                e.start,
+                e.end,
+                if same(from, Ty::String) {
+                    Option::Some("use `to_bytes(s)` to encode a string as UTF-8 bytes")
+                } else {
+                    Option::None
+                },
+            );
+        }
         let object = match to {
             Ty::Class(_, _, _) => true,
             Ty::Tuple(_) => true,
+            Ty::Vec(_) => true,
+            Ty::Array(_, _) => true,
             default => false,
         };
         if object && is_plain(from) {
@@ -6877,9 +7216,10 @@ impl Checker {
             );
         }
         let known = match from {
-            Ty::Int => !same(to, Ty::Unit),
+            Ty::Int => is_plain(to),
             Ty::Unknown => true,
-            Ty::Float => same(to, Ty::Int) || same(to, from),
+            Ty::Float => same(to, Ty::Int) || is_float(to),
+            Ty::Float32 => same(to, Ty::Int) || is_float(to),
             Ty::Bool => same(to, Ty::Int) || same(to, from),
             Ty::Byte => same(to, Ty::Int) || same(to, from),
             Ty::String => {
@@ -6887,6 +7227,42 @@ impl Checker {
             },
             default => false,
         };
+        if !known && is_plain(to) {
+            if is_plain(from) {
+                return self.report(
+                    "E0102",
+                    "cannot cast `" + ty_text(from) + "` to `" + ty_text(to) + "`",
+                    e.start,
+                    e.end,
+                    Option::Some(
+                        if same(to, Ty::Bool) && same(from, Ty::Float) {
+                            "compare with zero instead: `x != 0.0`"
+                        } else {
+                            "convert through `int`: `x as int as " + ty_text(to) + "`"
+                        },
+                    ),
+                );
+            }
+            let never = match from {
+                Ty::Class(_, _, _) => true,
+                Ty::Tuple(_) => true,
+                Ty::Vec(_) => true,
+                Ty::Array(_, _) => true,
+                Ty::Option(_) => true,
+                Ty::Result(_, _) => true,
+                default => false,
+            };
+            if never {
+                return self.report(
+                    "E0102",
+                    "cannot cast `" + ty_text(from) + "` to `" + ty_text(to) +
+                    "`: only `int`, `float`, `byte` and `bool` values convert with `as`",
+                    e.start,
+                    e.end,
+                    Option::None,
+                );
+            }
+        }
         if !known {
             return self.refuse("a cast between these types");
         }
@@ -6906,6 +7282,11 @@ impl Checker {
             }
         }
         return to;
+    }
+
+    /// Whether it is a `Vec<byte>` or a `[byte; N]`.
+    fn is_bytes(Ty t) -> bool {
+        return is_vec(t) && same(self.types.resolve(element(t)), Ty::Byte);
     }
 
     fn string_cast(Ty to, Expr e) -> Ty {
@@ -7804,6 +8185,7 @@ fn is_plain(Ty t) -> bool {
     return match t {
         Ty::Int => true,
         Ty::Float => true,
+        Ty::Float32 => true,
         Ty::Bool => true,
         Ty::Byte => true,
         Ty::String => true,
