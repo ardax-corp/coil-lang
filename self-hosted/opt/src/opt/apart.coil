@@ -56,16 +56,27 @@ fn apart(Func f, World world) -> bool {
                 if more || holds(tried, i.dest) || !is_plain(i.op) {
                     continue;
                 }
-                let o = new Object(f, spots, i.dest, i.op, b.id, [], [], [], [], []);
+                let (_, taken) = words_of(i.op);
+                let slot = slot_of(i.op);
+                if slot >= 0 && !can_go(f, slot, spots[slot]) {
+                    continue;
+                }
+                let o = new Object(f, spots, i.dest, i.op, b.id, [], [], [], [], [], taken);
                 if o.stays() && o.count() && o.take_apart() {
                     f.blocks = o.f.blocks;
                     f.types = o.f.types;
                     f.homes = o.f.homes;
                     f.cleanup = o.f.cleanup;
+                    if slot >= 0 {
+                        no_slot(f, slot);
+                    }
                     found = true;
                     more = true;
+                    // What it held may be held by nothing else.
+                    tried = [];
+                } else {
+                    tried.push(i.dest);
                 }
-                tried.push(i.dest);
             }
             if more {
                 break;
@@ -77,13 +88,87 @@ fn apart(Func f, World world) -> bool {
 
 fn is_plain(Op op) -> bool {
     return match op {
-        Op::Alloc { kind, elems, kinds: _ } => match kind {
-            AllocKind::Enum(_) => elems.len() <= MOST_WORDS,
-            AllocKind::Object(_, count) => count <= MOST_WORDS,
-            default => false,
-        },
+        Op::Alloc { kind, elems, kinds: _ } => is_small(kind, elems.len()),
+        Op::AllocAt {
+            slot: _,
+            owned: _,
+            kind,
+            elems,
+            kinds: _,
+        } => is_small(kind, elems.len()),
         default => false,
     };
+}
+
+fn is_small(AllocKind kind, int elems) -> bool {
+    return match kind {
+        AllocKind::Enum(_) => elems <= MOST_WORDS,
+        AllocKind::Object(_, count) => count <= MOST_WORDS,
+        default => false,
+    };
+}
+
+/// The first words of a new object, and which of them, as bits, it takes over
+/// a count of.
+fn words_of(Op op) -> (Vec<int>, int) {
+    return match op {
+        Op::Alloc { kind: _, elems, kinds: _ } => (elems, 0),
+        Op::AllocAt {
+            slot: _,
+            owned,
+            kind: _,
+            elems,
+            kinds: _,
+        } => (elems, owned),
+        default => (Vec::new(), 0),
+    };
+}
+
+/// The value that is the memory a new object gets, or -1.
+fn slot_of(Op op) -> int {
+    return match op {
+        Op::AllocAt {
+            slot,
+            owned: _,
+            kind: _,
+            elems: _,
+            kinds: _,
+        } => slot.unwrap_or(-1),
+        default => -1,
+    };
+}
+
+/// Whether the object that leaves the memory `slot` may as well free it, or
+/// there is none.
+fn can_go(Func f, int slot, Vec<Spot> used) -> bool {
+    for b in f.blocks {
+        for i in b.insts {
+            if i.dest == slot {
+                return match i.op {
+                    Op::Const { value: _ } => true,
+                    Op::RcReuse { src: _, moved } => moved == 0 && used.len() == 1,
+                    default => false,
+                };
+            }
+        }
+    }
+    return false;
+}
+
+/// Lets the object that left the memory `slot` free it.
+fn no_slot(Func f, int slot) {
+    for b in 0..f.blocks.len() {
+        for k in 0..f.blocks[b].insts.len() {
+            let i = f.blocks[b].insts[k];
+            if i.dest == slot {
+                if let Op::RcReuse { src, moved: _ } = i.op {
+                    let op = Op::RcDec { src: src, guard: Option::None };
+                    f.blocks[b].insts[k] = new Inst(f.value(Ty::Bool), op);
+                }
+                return;
+            }
+        }
+    }
 }
 
 /// Where each value is read; in the end of a block at -1.
@@ -123,16 +208,27 @@ class Object {
     /// Of each word, its type, and whether it may be an object.
     types: Vec<Ty>,
     counted: Vec<bool>,
+    /// The words it takes over a count of, as bits.
+    taken: int,
 }
 
 impl Object {
     fn words() -> int {
-        return match self.op {
-            Op::Alloc { kind, elems, kinds: _ } => match kind {
-                AllocKind::Object(_, count) => count,
-                default => elems.len(),
-            },
-            default => 0,
+        let (elems, _) = words_of(self.op);
+        let kind = match self.op {
+            Op::Alloc { kind, elems: _, kinds: _ } => kind,
+            Op::AllocAt {
+                slot: _,
+                owned: _,
+                kind,
+                elems: _,
+                kinds: _,
+            } => kind,
+            default => AllocKind::Array,
+        };
+        return match kind {
+            AllocKind::Object(_, count) => count,
+            default => elems.len(),
         };
     }
 
@@ -143,11 +239,21 @@ impl Object {
             self.types.push(Ty::Bottom);
             self.counted.push(false);
         }
-        if let Op::Alloc { kind: _, elems, kinds } = self.op {
-            for k in 0..elems.len() {
-                if !self.word(k, elems[k], (kinds >> 2 * k) & 3, kinds != 0) {
-                    return false;
-                }
+        let kinds = match self.op {
+            Op::Alloc { kind: _, elems: _, kinds } => kinds,
+            Op::AllocAt {
+                slot: _,
+                owned: _,
+                kind: _,
+                elems: _,
+                kinds,
+            } => kinds,
+            default => 0,
+        };
+        let (elems, _) = words_of(self.op);
+        for k in 0..elems.len() {
+            if !self.word(k, elems[k], (kinds >> 2 * k) & 3, kinds != 0) {
+                return false;
             }
         }
         let shares = false;
@@ -179,6 +285,7 @@ impl Object {
                     },
                     Op::RcInc { src: _, guard } => guard.is_none(),
                     Op::RcDec { src: _, guard } => guard.is_none(),
+                    Op::RcReuse { src: _, moved: _ } => true,
                     Op::HomeStore { home: _, value: _ } => true,
                     Op::ClearWord { value: _ } => true,
                     Op::KeepAlive { value: _ } => true,
@@ -288,6 +395,17 @@ impl Object {
                             }
                         }
                     },
+                    Op::RcReuse { src, moved: _ } => {
+                        if holds(self.names, src) {
+                            if owners < 1 {
+                                return false;
+                            }
+                            owners -= 1;
+                            if owners == 0 {
+                                owners = -1;
+                            }
+                        }
+                    },
                     default => {
                         if owners < 0 && self.names_in(i.op) {
                             return false;
@@ -362,10 +480,9 @@ impl Object {
         for b in self.f.blocks {
             for i in b.insts {
                 if i.dest == self.dest {
-                    if let Op::Alloc { kind: _, elems, kinds: _ } = self.op {
-                        for k in 0..elems.len() {
-                            w.sets[k].insert(b.id, elems[k]);
-                        }
+                    let (elems, _) = words_of(self.op);
+                    for k in 0..elems.len() {
+                        w.sets[k].insert(b.id, elems[k]);
                     }
                 }
                 if let Op::HeapFieldStore {
@@ -418,16 +535,18 @@ impl Object {
         // yet.
         let now = filled(n, -1);
         let made = b != self.home;
+        // The counts it took over with its words and nothing owns yet.
+        let taken = 0;
         w.out = [];
         for i in self.f.blocks[b].insts {
             if i.dest == self.dest {
                 made = true;
                 owners = 0;
                 now = filled(n, NOT_SET);
-                if let Op::Alloc { kind: _, elems, kinds: _ } = i.op {
-                    for k in 0..elems.len() {
-                        now[k] = elems[k];
-                    }
+                taken = self.taken;
+                let (elems, _) = words_of(i.op);
+                for k in 0..elems.len() {
+                    now[k] = elems[k];
                 }
                 continue;
             }
@@ -442,24 +561,20 @@ impl Object {
                         for k in 0..n {
                             let v = w.at(k, b, now[k]);
                             if self.counted[k] && v >= 0 {
-                                w.owned(k, v, true);
+                                w.owned(k, v, k > 61 || taken & (1 << k) == 0);
                             }
                         }
+                        taken = 0;
                     }
                 },
                 Op::RcDec { src: _, guard: _ } => {
                     owners -= 1;
-                    if owners == 0 {
-                        for k in 0..n {
-                            let v = w.at(k, b, now[k]);
-                            if self.counted[k] && v >= 0 {
-                                if w.homes[k] >= 0 {
-                                    w.put(w.homes[k], w.zero());
-                                }
-                                w.count(v, false);
-                            }
-                        }
-                    }
+                    self.less(b, w, now, owners, 0);
+                },
+                Op::RcReuse { src: _, moved } => {
+                    owners -= 1;
+                    self.less(b, w, now, owners, moved);
+                    w.out.push(new Inst(i.dest, Op::Const { value: Const::I64(0) }));
                 },
                 Op::HomeStore { home, value: _ } => w.put(home, w.zero()),
                 Op::ProductLoad { object: _, slot } => w.read(i.dest, w.at(slot, b, now[slot])),
@@ -476,6 +591,9 @@ impl Object {
                 } => {
                     let old = w.at(index, b, now[index]);
                     now[index] = value;
+                    if index < 62 && taken & (1 << index) != 0 {
+                        w.failed = true;
+                    }
                     if self.counted[index] {
                         if owners > 0 {
                             w.owned(index, value, owned.is_none());
@@ -491,7 +609,33 @@ impl Object {
                 default => {},
             }
         }
+        if taken != 0 {
+            w.failed = true;
+        }
         w.f.blocks[b].insts = w.out;
+    }
+
+    /// The object lost an owner and has `owners` left. The function took a count
+    /// of each word in `moved` over from it.
+    fn less(int b, Words w, Vec<int> now, int owners, int moved) {
+        for k in 0..now.len() {
+            if !self.counted[k] {
+                continue;
+            }
+            let v = w.at(k, b, now[k]);
+            let mine = k < 62 && moved & (1 << k) != 0;
+            if v >= 0 && owners > 0 && mine {
+                w.count(v, true);
+            }
+            if v >= 0 && owners == 0 {
+                if w.homes[k] >= 0 {
+                    w.put(w.homes[k], w.zero());
+                }
+                if !mine {
+                    w.count(v, false);
+                }
+            }
+        }
     }
 }
 
