@@ -6,6 +6,7 @@ use syntax::ast::Class;
 use syntax::ast::Enum;
 use syntax::ast::Expr;
 use syntax::ast::ExprKind;
+use syntax::ast::FieldModifier;
 use syntax::ast::Item;
 use syntax::ast::ItemKind;
 use syntax::ast::Type;
@@ -89,7 +90,7 @@ fn derived(Vec<Item> items, string source, int at, bool native) -> Written {
             for name in shown {
                 has_show = has_show || name == t.name;
             }
-            for name in derives(item.attrs) {
+            for name in all_derives(item, items) {
                 has_show = has_show || name == "Show";
                 if name == "Hash" && !combines {
                     combines = true;
@@ -128,6 +129,134 @@ fn can_derive(string name) -> bool {
     for x in all {
         if x == name {
             return true;
+        }
+    }
+    return false;
+}
+
+/// What `item` derives, and what a `readonly class` has without saying so: `==`
+/// compares its fields, and it hashes if they all do.
+fn all_derives(Item item, Vec<Item> items) -> Vec<string> {
+    let out = derives(item.attrs);
+    if let ItemKind::Class(c) = item.kind {
+        if c.is_readonly {
+            for name in ["Eq", "Hash"] {
+                let has = has_impl(items, name, c.name.text) ||
+                          name == "Hash" && !hashes(items, c, []);
+                for x in out {
+                    has = has || x == name;
+                }
+                if !has {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// Whether an `impl` for the type `name` is written among `items`.
+fn has_impl(Vec<Item> items, string of, string name) -> bool {
+    for item in items {
+        if let ItemKind::Impl(x) = item.kind {
+            if let Option::Some(path) = x.of {
+                if let TypeKind::Named(target, _) = x.target.kind {
+                    if path.leaf().text == of && target.leaf().text == name {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/// Whether all fields of the readonly class `c` hash, as far as `items` say.
+/// `seen` are the classes looked into.
+fn hashes(Vec<Item> items, Class c, Vec<string> seen) -> bool {
+    for name in seen {
+        if name == c.name.text {
+            return true;
+        }
+    }
+    let below = seen;
+    below.push(c.name.text);
+    for f in c.fields {
+        let own = match f.modifier {
+            FieldModifier::Static => false,
+            default => true,
+        };
+        if own && !type_hashes(items, f.ty, names(c.type_params), below) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn type_hashes(Vec<Item> items, Type t, Vec<string> params, Vec<string> seen) -> bool {
+    let parts: Vec<Type> = match t.kind {
+        TypeKind::Readonly(x) => [x],
+        TypeKind::Group(x) => [x],
+        TypeKind::Tuple(all) => all,
+        TypeKind::Named(path, args) => {
+            let name = path.leaf().text;
+            let known = path.segments.len() == 1 &&
+                        (args.len() == 0 && is_plain_name(name, params) ||
+                         name_hashes(items, name, seen));
+            if !known {
+                return false;
+            }
+            args
+        },
+        default => {
+            return false;
+        },
+    };
+    for x in parts {
+        if !type_hashes(items, x, params, seen) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn is_plain_name(string name, Vec<string> params) -> bool {
+    for x in ["int", "bool", "byte", "string"] {
+        if x == name {
+            return true;
+        }
+    }
+    for x in params {
+        if x == name {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether the type `name` of the module hashes.
+fn name_hashes(Vec<Item> items, string name, Vec<string> seen) -> bool {
+    if has_impl(items, "Hash", name) {
+        return true;
+    }
+    for item in items {
+        let own = match item.kind {
+            ItemKind::Class(c) => c.name.text == name,
+            ItemKind::Enum(e) => e.name.text == name,
+            default => false,
+        };
+        if !own {
+            continue;
+        }
+        for x in derives(item.attrs) {
+            if x == "Hash" {
+                return true;
+            }
+        }
+        if let ItemKind::Class(c) = item.kind {
+            if c.is_readonly && hashes(items, c, seen) {
+                return true;
+            }
         }
     }
     return false;

@@ -2524,3 +2524,26 @@ fn f(int n) -> string {
 }";
     assert!(text(source, "f", [3]) == "[3, 50, 2, 3, 70, 3, 4]!");
 }
+
+test("readonly values and typeof") {
+    let source = "
+class P { pub x: int, pub all: Vec<int> }
+readonly class K { pub a: int, pub s: string }
+trait Sum<A> { fn sum(readonly A self) -> int {} }
+impl Sum for P { fn sum(P self) -> int { return self.x + self.all.len(); } }
+impl P { pub fn bump() -> int { self.x += 1; return self.x; } }
+const TABLE = readonly [1, 2, 3];
+fn total(readonly P p) -> int { return p.sum() + p.all[0]; }
+fn f(int n) -> string {
+    let p = new P(n, [4, 5]);
+    let r = readonly p;
+    let _ = p.bump();
+    let k = new K(n, \"k\");
+    let same = k == new K(n, \"k\");
+    let names = typeof r + \" \" + typeof [r] + \" \" + typeof k + \" \" + typeof Option::Some(n);
+    return names + \" \" + same.show() + \" \" + (total(r) * 100 + total(p) * 10 + TABLE[n - 1]).show();
+}";
+    assert!(
+        text(source, "f", [3]) == "readonly P [readonly P; 1] K prelude::Option<int> true 1003",
+    );
+}

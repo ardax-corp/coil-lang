@@ -29,7 +29,7 @@ REPO = PACKAGE.parent.parent
 RELEASE = REPO / "target/release"
 GRANTS = ["-A", "--allow-libc", "--allow-memory", "--allow-ffi-exec"]
 # Programs whose output depends on a bug of the Rust compiler.
-KNOWN = {"aliased_elements_equal.coil": "a match on a nested number is not the value of its block", "sroa_box_once_identity.coil": "an array given twice to a call that writes one (#3826)", "auto_par_static_nested.coil": "an array in a tuple that is assigned to a static", "auto_par_static_nested_alias.coil": "an array in a tuple that is assigned to a static", "for_mut_shared_generic.coil": "a class with a one-letter name, no type parameter", "prelude_enum_alias.coil": "the name of a case, not its alias", "instance_heads_imported_enums.coil": "the name of a case, not its alias"}
+KNOWN = {"cow_callback_element_writes.coil": "what `.map()` of a `readonly` value makes is new, not `readonly`", "cow_open_callback_writes.coil": "what `.map()` of a `readonly` value makes is new, not `readonly`", "aliased_elements_equal.coil": "a match on a nested number is not the value of its block", "sroa_box_once_identity.coil": "an array given twice to a call that writes one (#3826)", "auto_par_static_nested.coil": "an array in a tuple that is assigned to a static", "auto_par_static_nested_alias.coil": "an array in a tuple that is assigned to a static", "for_mut_shared_generic.coil": "a class with a one-letter name, no type parameter", "prelude_enum_alias.coil": "the name of a case, not its alias", "instance_heads_imported_enums.coil": "the name of a case, not its alias"}
 HEAD = re.compile(r"^\S.*$", re.M)
 
 
@@ -197,7 +197,11 @@ def ranked(text):
 
 
 def untold(want, got):
-    """Whether they differ only in types that nothing tells: `int` or `()` in Coil."""
+    """Whether they differ only in types that nothing tells, `int` or `()` in Coil, or
+    in the `readonly` parameters of a trait's own method, which Rust does not say."""
+    if got.startswith("Method ") and "readonly " in got:
+        head, _, rest = got.partition("\n")
+        got = head.replace("readonly ", "") + "\n" + rest
     form = re.sub(r"\bT\d+\b", r"(?:T\\d+|int|unit)", re.escape(want))
     return "(?:T" in form and re.fullmatch(form, got) is not None
 

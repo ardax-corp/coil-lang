@@ -27,7 +27,12 @@ use compiler::types::can_change;
 use compiler::types::has_changing;
 use compiler::types::is_borrow;
 use compiler::types::is_shared;
+use compiler::types::bare;
 use compiler::types::is_view;
+use compiler::types::is_enum;
+use compiler::types::is_readonly;
+use compiler::types::is_tuple;
+use compiler::types::parts;
 use syntax::diagnostic::Diagnostic;
 use text::Joined;
 
@@ -42,6 +47,16 @@ class Effect {
     /// It may put another object in the place of one in a static or in an object
     /// of a `shared class`.
     pub replaces: bool,
+    /// It writes to the object or to one that was read of it, which may be a copy.
+    /// What a closure captures comes after the parameters.
+    pub touches: int,
+    /// Its result may be read of the object.
+    pub shows: int,
+    /// The parameters that each local may be read of.
+    pub names: Vec<int>,
+    /// Writes that a function it is given decides on: it calls its parameter `[1]`
+    /// with what may be read of its parameter `[0]` as the argument `[2]`.
+    pub asks: Vec<(int, int, int)>,
 }
 
 /// More parameters than bits.
@@ -54,7 +69,7 @@ fn has(int bits, int i) -> bool {
 /// The effects of each function; none for the ones without a body. `natives`
 /// has the names of those of the runtime.
 fn effects(Vec<Option<Body>> bodies, Vec<string> natives) -> Vec<Effect> {
-    let e = new Effects(Vec::new(), Vec::new(), true);
+    let e = new Effects(Vec::new(), Vec::new(), Vec::new(), true, bodies);
     for b in bodies {
         e
             .all
@@ -64,6 +79,10 @@ fn effects(Vec<Option<Body>> bodies, Vec<string> natives) -> Vec<Effect> {
                     native_keeps(natives[e.all.len()]),
                     0,
                     false,
+                    native_writes(natives[e.all.len()]),
+                    0,
+                    Vec::new(),
+                    Vec::new(),
                 ),
             );
         let names: Vec<int> = [];
@@ -72,7 +91,7 @@ fn effects(Vec<Option<Body>> bodies, Vec<string> natives) -> Vec<Effect> {
             for l in body.locals {
                 names
                     .push(
-                        if i < body.params &&
+                        if i < body.params + body.captures &&
                            i < MOST &&
                            (has_changing(l.ty, body.classes, body.enums) ||
                             is_fn(l.ty) ||
@@ -85,6 +104,7 @@ fn effects(Vec<Option<Body>> bodies, Vec<string> natives) -> Vec<Effect> {
                 i += 1;
             }
         }
+        e.wide.push(names);
         e.names.push(names);
     }
     while e.changed {
@@ -97,14 +117,32 @@ fn effects(Vec<Option<Body>> bodies, Vec<string> natives) -> Vec<Effect> {
             f += 1;
         }
     }
-    return e.all;
+    let out: Vec<Effect> = [];
+    let i = 0;
+    for x in e.all {
+        x.names = e.wide[i];
+        out.push(x);
+        i += 1;
+    }
+    return out;
+}
+
+fn least(int a, int b) -> int {
+    return if a < b {
+        a
+    } else {
+        b
+    };
 }
 
 class Effects {
     pub all: Vec<Effect>,
     /// The parameters whose object each local may name, by function.
     pub names: Vec<Vec<int>>,
+    /// Those that it may be read of.
+    pub wide: Vec<Vec<int>>,
     pub changed: bool,
+    pub bodies: Vec<Option<Body>>,
 }
 
 impl Effects {
@@ -112,32 +150,38 @@ impl Effects {
     pub fn walk(int f, Body body) {
         let writes = 0;
         let whole = 0;
+        let touches = 0;
+        let shows = self.from(f, body, body.root);
         let keeps = 0;
         let gives = self.of(f, body, body.root);
         let replaces = self.all[f].replaces;
+        let asks = self.all[f].asks;
         let at = -1;
         for node in body.exprs {
             at += 1;
             if let Option::Some(x) = lent_by(body, at) {
                 replaces = replaces || root(body, x[0]) < -1;
                 writes = writes | bit(body, root(body, x[0]));
+                touches = touches | self.named(f, body, x[0]);
             }
             for x in lent_to(body, at) {
                 writes = writes | bit(body, root(body, x));
+                touches = touches | self.named(f, body, x);
             }
             match node.kind {
                 Kind::Let(l, init) => {
                     if let Option::Some(x) = init {
-                        self.name(f, l, self.of(f, body, x));
+                        self.name(f, l, self.of(f, body, x), self.from(f, body, x));
                     }
                 },
                 Kind::Assign(place, value, _) => {
                     replaces = replaces || root(body, place) < -1;
                     if let Kind::Local(l) = body.exprs[place].kind {
                         whole = whole | bit(body, l);
-                        self.name(f, l, self.of(f, body, value));
+                        self.name(f, l, self.of(f, body, value), self.from(f, body, value));
                     } else {
                         writes = writes | bit(body, root(body, place));
+                        touches = touches | self.named(f, body, place);
                         keeps = keeps | self.of(f, body, value);
                     }
                 },
@@ -147,6 +191,7 @@ impl Effects {
                         if is_borrow(node.ty, at[i], body.classes) {
                             replaces = replaces || root(body, a) < -1;
                             writes = writes | bit(body, root(body, a));
+                            touches = touches | self.named(f, body, a);
                         } else {
                             keeps = keeps | self.of(f, body, a);
                         }
@@ -162,6 +207,7 @@ impl Effects {
                     if vec_writes(g) {
                         replaces = replaces || root(body, args[0]) < -1;
                         writes = writes | bit(body, root(body, args[0]));
+                        touches = touches | self.named(f, body, args[0]);
                     }
                     if g == VecFn::Push || g == VecFn::Insert {
                         keeps = keeps | self.of(f, body, args[args.len() - 1]);
@@ -175,62 +221,139 @@ impl Effects {
                             replaces = replaces || root(body, a) < -1;
                             writes = writes | bit(body, root(body, a));
                         }
+                        let by: Vec<int> = [];
+                        if touched(self.all, self.bodies, self.wide[f], body, g, args, i, by) {
+                            touches = touches | self.named(f, body, a);
+                        }
+                        self.asked(asks, self.named(f, body, a), by);
                         if has(self.all[g].keeps, i) {
                             keeps = keeps | self.of(f, body, a);
                         }
                         i += 1;
                     }
                 },
-                Kind::CallValue(_, args) => {
+                Kind::CallValue(to, args) => {
                     replaces = true;
+                    let i = 0;
                     for a in args {
-                        if can_change(body.exprs[a].ty, body.classes) {
+                        i += 1;
+                        if may_write(body, to, a, i - 1) {
                             writes = writes | bit(body, root(body, a));
+                            let by: Vec<int> = [];
+                            if asked(self.all, self.bodies, self.wide[f], body, to, i - 1, by) {
+                                touches = touches | bit(body, root(body, a));
+                            }
+                            self.asked(asks, bit(body, root(body, a)), by);
                         }
                         keeps = keeps | self.of(f, body, a);
                     }
                 },
-                Kind::Lambda(_, _, held) => {
+                Kind::Lambda(g, _, held) => {
+                    let i = match self.bodies[g] {
+                        Option::Some(b) => b.params,
+                        Option::None => MOST,
+                    };
                     for a in held {
                         keeps = keeps | self.of(f, body, a);
+                        if has(self.all[g].touches, i) {
+                            touches = touches | self.from(f, body, a);
+                        }
+                        i += 1;
                     }
                 },
                 Kind::Match(x, arms) => {
                     let held = self.of(f, body, x);
+                    let wide = self.from(f, body, x);
                     for a in arms {
-                        self.pattern(f, a.pat, held);
+                        self.pattern(f, a.pat, held, wide);
                     }
                 },
-                Kind::Apart(p, x) => self.pattern(f, p, self.of(f, body, x)),
+                Kind::Apart(p, x) => self.pattern(f, p, self.of(f, body, x), self.from(f, body, x)),
                 Kind::Return(value) => {
                     if let Option::Some(x) = value {
                         gives = gives | self.of(f, body, x);
+                        shows = shows | self.from(f, body, x);
                     }
                 },
                 default => {},
             }
         }
         writes = writes & ~whole;
+        touches = touches & ~whole;
+        if body.captures > 0 {
+            let own = (1 << least(body.params, MOST)) - 1;
+            shows = shows & own;
+            keeps = keeps & own;
+            gives = gives & own;
+        }
         let e = self.all[f];
-        if e.writes != writes || e.keeps != keeps || e.gives != gives || e.replaces != replaces {
-            self.all[f] = new Effect(writes, keeps, gives, replaces);
+        if asks.len() != e.asks.len() ||
+           e.touches != touches ||
+           e.shows != shows ||
+           e.writes != writes ||
+           e.keeps != keeps ||
+           e.gives != gives ||
+           e.replaces != replaces {
+            self.all[f] = new Effect(
+                writes,
+                keeps,
+                gives,
+                replaces,
+                touches,
+                shows,
+                Vec::new(),
+                asks,
+            );
             self.changed = true;
         }
     }
 
-    fn pattern(int f, Pat p, int held) {
+    /// Adds to `asks` that each of `params` goes to those of `by`, which are pairs of
+    /// a parameter and the argument it is there.
+    fn asked(Vec<(int, int, int)> asks, int params, Vec<int> by) {
+        for p in 0..MOST {
+            if !has(params, p) {
+                continue;
+            }
+            for j in 0..by.len() / 2 {
+                let known = false;
+                for x in asks {
+                    known = known || x[0] == p && x[1] == by[2 * j] && x[2] == by[2 * j + 1];
+                }
+                if !known {
+                    asks.push((p, by[2 * j], by[2 * j + 1]));
+                }
+            }
+        }
+    }
+
+    /// The parameters that the place `at` is, or may be read of.
+    fn named(int f, Body body, int at) -> int {
+        let l = root(body, at);
+        return if l >= 0 {
+            self.wide[f][l] | bit(body, l)
+        } else {
+            0
+        };
+    }
+
+    fn pattern(int f, Pat p, int held, int wide) {
         match p {
-            Pat::Bind(l) => self.name(f, l, held),
+            Pat::Bind(l) => self.name(f, l, held, wide),
             Pat::Case(_, parts) => {
                 for x in parts {
-                    self.pattern(f, x, held);
+                    self.pattern(f, x, held, wide);
                 }
             },
             default => {},
         }
     }
 
-    fn name(int f, int l, int held) {
+    fn name(int f, int l, int held, int wide) {
+        if (self.wide[f][l] | wide) != self.wide[f][l] {
+            self.wide[f][l] = self.wide[f][l] | wide;
+            self.changed = true;
+        }
         if (self.names[f][l] | held) != self.names[f][l] {
             self.names[f][l] = self.names[f][l] | held;
             self.changed = true;
@@ -239,62 +362,85 @@ impl Effects {
 
     /// The parameters whose object the value of `at` may be or hold.
     fn of(int f, Body body, int at) -> int {
+        return self.sources(f, body, at, false);
+    }
+
+    /// The parameters that the value of `at` may be read of.
+    fn from(int f, Body body, int at) -> int {
+        return self.sources(f, body, at, true);
+    }
+
+    fn sources(int f, Body body, int at, bool wide) -> int {
         let out = 0;
         match body.exprs[at].kind {
             Kind::Local(l) => {
-                out = self.names[f][l];
+                out = if wide {
+                    self.wide[f][l]
+                } else {
+                    self.names[f][l]
+                };
             },
             Kind::Block(_, tail) => {
                 if let Option::Some(x) = tail {
-                    out = self.of(f, body, x);
+                    out = self.sources(f, body, x, wide);
                 }
             },
             Kind::If(_, then, other) => {
                 if let Option::Some(x) = other {
-                    out = self.of(f, body, then) | self.of(f, body, x);
+                    out = self.sources(f, body, then, wide) | self.sources(f, body, x, wide);
                 }
             },
             Kind::Match(_, arms) => {
                 for a in arms {
-                    out = out | self.of(f, body, a.body);
+                    out = out | self.sources(f, body, a.body, wide);
                 }
             },
             Kind::Make(_, args) => {
                 for a in args {
-                    out = out | self.of(f, body, a);
+                    out = out | self.sources(f, body, a, wide);
                 }
             },
             Kind::Opaque(x) => {
-                out = self.of(f, body, x);
+                out = self.sources(f, body, x, wide);
             },
             Kind::Lend(x) => {
-                if !can_change(body.exprs[at].ty, body.classes) {
-                    out = self.of(f, body, x);
+                if wide || !can_change(body.exprs[at].ty, body.classes) {
+                    out = self.sources(f, body, x, wide);
                 }
             },
             Kind::Item(x, _) => {
                 if has_changing(body.exprs[at].ty, body.classes, body.enums) {
-                    out = self.of(f, body, x);
+                    out = self.sources(f, body, x, wide);
                 }
             },
             Kind::Part(x, _, _) => {
                 if has_changing(body.exprs[at].ty, body.classes, body.enums) {
-                    out = self.of(f, body, x);
+                    out = self.sources(f, body, x, wide);
+                }
+            },
+            Kind::Field(x, _) => {
+                if wide && has_changing(body.exprs[at].ty, body.classes, body.enums) {
+                    out = self.sources(f, body, x, wide);
+                }
+            },
+            Kind::Index(x, _) => {
+                if wide && has_changing(body.exprs[at].ty, body.classes, body.enums) {
+                    out = self.sources(f, body, x, wide);
                 }
             },
             Kind::Assign(_, value, _) => {
-                out = self.of(f, body, value);
+                out = self.sources(f, body, value, wide);
             },
             Kind::CallValue(_, args) => {
                 for a in args {
-                    out = out | self.of(f, body, a);
+                    out = out | self.sources(f, body, a, wide);
                 }
             },
             Kind::Call(g, _, args) => {
                 let i = 0;
                 for a in args {
-                    if has(self.all[g].gives, i) {
-                        out = out | self.of(f, body, a);
+                    if has(self.all[g].gives, i) || wide && has(self.all[g].shows, i) {
+                        out = out | self.sources(f, body, a, wide);
                     }
                     i += 1;
                 }
@@ -305,22 +451,117 @@ impl Effects {
     }
 }
 
-/// What a call of a value may do with `args`: all that a function can.
-fn by_value(Body body, Vec<int> args) -> Effect {
+/// Whether a call of `g` with `args` writes to what its argument `i` is or was read
+/// of. `by` gets the functions that decide it, as for `asked`.
+fn touched(
+    Vec<Effect> all,
+    Vec<Option<Body>> bodies,
+    Vec<int> names,
+    Body body,
+    int g,
+    Vec<int> args,
+    int i,
+    Vec<int> by,
+) -> bool {
+    if has(all[g].touches, i) {
+        return true;
+    }
+    for x in all[g].asks {
+        if x[0] == i && x[1] < args.len() && asked(all, bodies, names, body, args[x[1]], x[2], by) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether the function value `to` writes to its argument `i`. Where it is a
+/// parameter of `body`, or what that captures, the caller knows: `by` gets the
+/// number of that and `i`. `names` are the parameters each local may be.
+fn asked(
+    Vec<Effect> all,
+    Vec<Option<Body>> bodies,
+    Vec<int> names,
+    Body body,
+    int to,
+    int i,
+    Vec<int> by,
+) -> bool {
+    if let Option::Some(t) = body.seen.get(to) {
+        if let Ty::Fn(takes, _) = bare(t) {
+            if i < takes.len() && is_readonly(takes[i]) {
+                return false;
+            }
+        }
+    }
+    match body.exprs[to].kind {
+        Kind::Fn(h, _) => {
+            return has(all[h].touches, i);
+        },
+        Kind::Lambda(h, _, held) => {
+            if has(all[h].touches, i) {
+                return true;
+            }
+            let own = match bodies[h] {
+                Option::Some(b) => b.params,
+                Option::None => 0,
+            };
+            for x in all[h].asks {
+                if x[0] == i &&
+                   x[1] >= own &&
+                   asked(all, bodies, names, body, held[x[1] - own], x[2], by) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        Kind::Lend(x) => {
+            return asked(all, bodies, names, body, x, i, by);
+        },
+        Kind::Local(l) => {
+            if names[l] == 0 {
+                return true;
+            }
+            for p in 0..MOST {
+                if has(names[l], p) {
+                    by.push(p);
+                    by.push(i);
+                }
+            }
+            return false;
+        },
+        default => {
+            return true;
+        },
+    }
+}
+
+/// Whether the value `to`, called with `a` as its argument `i`, may write to it.
+fn may_write(Body body, int to, int a, int i) -> bool {
+    if let Option::Some(t) = body.seen.get(to) {
+        if let Ty::Fn(takes, _) = bare(t) {
+            if is_readonly(takes[i]) {
+                return false;
+            }
+        }
+    }
+    return can_change(body.exprs[a].ty, body.classes);
+}
+
+/// What a call of the value `to` may do with `args`: all that a function can.
+fn by_value(Body body, int to, Vec<int> args) -> Effect {
     let writes = 0;
     let keeps = 0;
     let i = 0;
     for a in args {
-        let ty = body.exprs[a].ty;
-        if can_change(ty, body.classes) {
+        if may_write(body, to, a, i) {
             writes = writes | 1 << i;
         }
-        if has_changing(ty, body.classes, body.enums) {
+        if has_changing(body.exprs[a].ty, body.classes, body.enums) {
             keeps = keeps | 1 << i;
         }
         i += 1;
     }
-    return new Effect(writes, keeps, keeps, true);
+    return new Effect(writes, keeps, keeps, true, writes, keeps, Vec::new(), Vec::new());
 }
 
 /// The bit of local `l`, 0 where it is no parameter.
@@ -376,10 +617,300 @@ fn named(Option<Body> body, int param) -> string {
     };
 }
 
+/// The module of each function and its name there.
+class Homes {
+    pub homes: Vec<int>,
+    pub names: Vec<string>,
+}
+
+class Why {
+    pub bodies: Vec<Option<Body>>,
+    pub all: Vec<Effect>,
+    pub known: Homes,
+}
+
+impl Why {
+    /// ` (writes field `x`)`: why function `f` writes to its parameter `param`.
+    pub fn told(int f, int param) -> string {
+        return if self.bodies[f].is_none() {
+            ""
+        } else {
+            " (" + self.reason(f, param) + ")"
+        };
+    }
+
+    pub fn reason(int f, int param) -> string {
+        let words: Vec<string> = [];
+        let seen: Vec<(int, int)> = [(f, param)];
+        while true {
+            let (text, g, i) = self.first(f, param);
+            let known = g < 0 ||
+                        self.bodies[g].is_none() ||
+                        self.known.homes[g] != self.known.homes[f];
+            for x in seen {
+                known = known || x[0] == g && x[1] == i;
+            }
+            if known {
+                words.push(text);
+                break;
+            }
+            words
+                .push(
+                    if self.known.names[g] == "" {
+                        "passes it to a lambda, which"
+                    } else {
+                        "calls `" + self.known.names[g] + "`, which"
+                    },
+                );
+            seen.push((g, i));
+            f = g;
+            param = i;
+        }
+        return words.join(" ");
+    }
+
+    /// The first write of function `f` to its parameter `param`, with the function
+    /// that does it and which parameter it is there, or -1.
+    fn first(int f, int param) -> (string, int, int) {
+        let body = match self.bodies[f] {
+            Option::Some(b) => b,
+            Option::None => {
+                return ("mutates it", -1, 0);
+            },
+        };
+        for node in body.exprs {
+            match node.kind {
+                Kind::Assign(place, _, _) => {
+                    let at = body.exprs[place].kind;
+                    if self.is_of(f, body, place, param) && at != Kind::Local(param) {
+                        return (
+                            match at {
+                                Kind::Field(x, i) => "writes field `" + field_name(body, x, i) + "`",
+                                default => "writes an element",
+                            },
+                            -1,
+                            0,
+                        );
+                    }
+                },
+                Kind::Vec(g, args) => {
+                    if vec_writes(g) && self.is_of(f, body, args[0], param) {
+                        return ("calls `" + vec_text(g) + "()` on a `Vec`", -1, 0);
+                    }
+                },
+                Kind::New(args, at) => {
+                    for i in 0..args.len() {
+                        if is_borrow(node.ty, at[i], body.classes) &&
+                           self.is_of(f, body, args[i], param) {
+                            return ("borrows it in a view", -1, 0);
+                        }
+                    }
+                },
+                Kind::Call(g, name, args) => {
+                    for i in 0..args.len() {
+                        if has(self.all[g].touches, i) && self.is_of(f, body, args[i], param) {
+                            return ("passes it to `" + shown(name) + "`", g, i);
+                        }
+                    }
+                },
+                Kind::CallValue(_, args) => {
+                    for a in args {
+                        if self.is_of(f, body, a, param) {
+                            return ("passes it to `a function value`", -1, 0);
+                        }
+                    }
+                },
+                Kind::Lambda(g, _, held) => {
+                    let i = match self.bodies[g] {
+                        Option::Some(b) => b.params,
+                        Option::None => MOST,
+                    };
+                    for x in held {
+                        if has(self.all[g].touches, i) && self.is_of(f, body, x, param) {
+                            return ("passes it to a lambda", g, i);
+                        }
+                        i += 1;
+                    }
+                },
+                default => {},
+            }
+        }
+        return ("mutates it", -1, 0);
+    }
+
+    /// Whether the place `at` is or may be read of the parameter `param`.
+    fn is_of(int f, Body body, int at, int param) -> bool {
+        let l = match body.exprs[at].kind {
+            Kind::Lend(x) => place_of(body, x),
+            default => place_of(body, at),
+        };
+        return l == param || l >= 0 && has(self.all[f].names[l], param);
+    }
+}
+
+/// The local that `at` is or is a part of, or -1.
+fn place_of(Body body, int at) -> int {
+    return match body.exprs[at].kind {
+        Kind::Local(l) => l,
+        Kind::Field(x, _) => place_of(body, x),
+        Kind::Index(x, _) => place_of(body, x),
+        default => -1,
+    };
+}
+
+fn field_name(Body body, int x, int i) -> string {
+    return match body.exprs[x].ty {
+        Ty::Class(c, _, _) => body.classes[c].fields[i].name,
+        default => "",
+    };
+}
+
+/// How a message has the function `name` of a call.
+fn shown(string name) -> string {
+    return if name[0] == "." {
+        name + "()"
+    } else {
+        name
+    };
+}
+
+/// The calls that give a `readonly` value to a function that writes to it, which
+/// is a mistake.
+fn into_readonly(
+    int own,
+    Body body,
+    Vec<Option<Body>> bodies,
+    Vec<Effect> all,
+    Homes known,
+) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = [];
+    if body.seen.keys().len() == 0 {
+        return out;
+    }
+    let why = new Why(bodies, all, known);
+    for node in body.exprs {
+        if let Kind::Call(f, name, args) = node.kind {
+            for i in 0..args.len() {
+                let seals = match body.seen.get(args[i]) {
+                    Option::Some(t) => is_sealed_at_top(t),
+                    Option::None => false,
+                };
+                if !seals || item_in(body, args[i]) >= 0 {
+                    continue;
+                }
+                let by: Vec<int> = [];
+                if !touched(all, bodies, all[own].names, body, f, args, i, by) && by.len() == 0 {
+                    continue;
+                }
+                let method = name[0] == ".";
+                let param = match bodies[f] {
+                    Option::Some(b) => if method && i == 0 || b.locals[i].name == "self" {
+                        "`self`"
+                    } else {
+                        "parameter `" + b.locals[i].name + "`"
+                    },
+                    Option::None => if i > 0 {
+                        "argument " + (i + 1).show()
+                    } else if method {
+                        "`self`"
+                    } else {
+                        "its first argument"
+                    },
+                };
+                let what = if method && i == 0 {
+                    "Cannot call `" + shown(name) + "` on a `readonly` value"
+                } else if let Kind::Local(l) = body.exprs[args[i]].kind {
+                    "Cannot pass the `readonly` `" + body.locals[l].name + "` to `" + shown(name) +
+                    "`"
+                } else {
+                    "Cannot pass a `readonly` value to `" + shown(name) + "`"
+                };
+                let d = Diagnostic::error(
+                    "E0107",
+                    what + ": it mutates " + param + why.told(f, i),
+                    node.start,
+                    node.end,
+                );
+                d.help = Option::Some(
+                    "only a function or method that does not mutate it accepts a `readonly` value; mutate through a name that is not `readonly`",
+                );
+                out.push(d);
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+/// Whether a write to a value of type `t` goes through a `readonly`.
+fn is_sealed_at_top(Ty t) -> bool {
+    if is_readonly(t) {
+        return true;
+    }
+    if is_tuple(t) || is_enum(t) {
+        for x in parts(t) {
+            if is_sealed_at_top(x) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Why the function `f` of an instance does what its trait says it does not: it
+/// writes to a parameter whose bit is in `seals`. `of` is that of the trait.
+fn against_trait(
+    int f,
+    string of,
+    int seals,
+    int start,
+    int end,
+    Vec<Option<Body>> bodies,
+    Vec<Effect> all,
+    Homes known,
+) -> Option<Diagnostic> {
+    let bad = all[f].touches;
+    for x in all[f].asks {
+        bad = bad | 1 << x[0];
+    }
+    bad = bad & seals;
+    if bad == 0 {
+        return Option::None;
+    }
+    let i = 0;
+    while !has(bad, i) {
+        i += 1;
+    }
+    let name = named(bodies[f], i);
+    let param = if name == "self" {
+        "`self`"
+    } else {
+        "parameter `" + name + "`"
+    };
+    let d = Diagnostic::error(
+        "E0107",
+        "`" + known.names[f] + "` implements `" + of + "`, which declares " + param +
+        " `readonly`, but it mutates it: " + new Why(bodies, all, known).reason(f, i),
+        start,
+        end,
+    );
+    d.help = Option::Some(
+        "an impl must keep to the trait's `readonly` parameters; drop the write, or the `readonly` from the trait",
+    );
+    return Option::Some(d);
+}
+
 static let NTH: Vec<string> = ["first", "second", "third"];
 
 /// The writes to a part of a tuple, which is a mistake.
-fn into_tuples(Body body, Vec<Option<Body>> bodies, Vec<Effect> all) -> Vec<Diagnostic> {
+fn into_tuples(
+    int f,
+    Body body,
+    Vec<Option<Body>> bodies,
+    Vec<Effect> all,
+    Homes known,
+) -> Vec<Diagnostic> {
+    let why = new Why(bodies, all, known);
     let out: Vec<Diagnostic> = [];
     for node in body.exprs {
         match node.kind {
@@ -402,10 +933,10 @@ fn into_tuples(Body body, Vec<Option<Body>> bodies, Vec<Effect> all) -> Vec<Diag
                     );
                 }
             },
-            Kind::CallValue(_, args) => {
+            Kind::CallValue(to, args) => {
                 let i = 0;
                 for a in args {
-                    if can_change(body.exprs[a].ty, body.classes) {
+                    if may_write(body, to, a, i) {
                         into_tuple(
                             out,
                             body,
@@ -431,10 +962,12 @@ fn into_tuples(Body body, Vec<Option<Body>> bodies, Vec<Effect> all) -> Vec<Diag
                             node,
                             a,
                             if i == 0 && name[0] == "." {
-                                "Cannot call `" + name + "()` on a tuple element: it mutates `self`"
+                                "Cannot call `" + name + "()` on a tuple element: it mutates `self`" +
+                                why.told(f, i)
                             } else {
                                 "Cannot pass a tuple element to `" + name +
-                                "`: it mutates parameter `" + named(bodies[f], i) + "`"
+                                "`: it mutates parameter `" + named(bodies[f], i) + "`" +
+                                why.told(f, i)
                             },
                         );
                     }
@@ -543,10 +1076,10 @@ fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
         }
         let called: Option<(Effect, Vec<int>)> = match node.kind {
             Kind::Call(f, _, args) => Option::Some((all[f], args)),
-            Kind::CallValue(_, args) => if args.len() > MOST {
+            Kind::CallValue(to, args) => if args.len() > MOST {
                 return Option::Some("too many parameters");
             } else {
-                Option::Some((by_value(body, args), args))
+                Option::Some((by_value(body, to, args), args))
             },
             default => Option::None,
         };

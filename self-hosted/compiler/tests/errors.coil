@@ -302,7 +302,7 @@ test("tuples") {
         errors("fn f((Vec<int>, int) t) { t[0].push(1); }") == "E0107 Cannot call `.push()` on a tuple element: it changes the `Vec`; a tuple cannot be changed in place",
     );
     assert!(
-        errors("class C { pub n: int, } fn put(C c) { c.n = 1; } fn f((C, int) t) { put(t[0]); }") == "E0107 Cannot pass a tuple element to `put`: it mutates parameter `c`; a tuple cannot be changed in place",
+        errors("class C { pub n: int, } fn put(C c) { c.n = 1; } fn f((C, int) t) { put(t[0]); }") == "E0107 Cannot pass a tuple element to `put`: it mutates parameter `c` (writes field `n`); a tuple cannot be changed in place",
     );
     assert!(
         errors("fn f() { let t: (int, string) = (1, 2); }") ==
@@ -807,4 +807,46 @@ test("function values that borrow and live too long") {
         "E0102 Type mismatch: expected `[a]`, found `Vec<int>`",
     );
     assert!(errors("fn f() { black_box(1, 2); }") == "E0204 black_box expects 1 argument, got 2");
+}
+
+test("writes to readonly values") {
+    let c = "class C { pub x: int, pub v: Vec<int> } impl C { pub fn set() { self.x = 1; } pub fn both() { self.set(); } pub fn part() { let v = self.v; v.push(1); } } ";
+    let a = "let a = readonly new C(1, []); ";
+    assert!(
+        errors(c + "fn f() { " + a + "a.set(); }") ==
+        "E0107 Cannot call `.set()` on a `readonly` value: it mutates `self` (writes field `x`)",
+    );
+    assert!(
+        errors(c + "fn f() { " + a + "a.both(); }") == "E0107 Cannot call `.both()` on a `readonly` value: it mutates `self` (calls `C::set`, which writes field `x`)",
+    );
+    assert!(
+        errors(c + "fn f() { " + a + "a.part(); }") == "E0107 Cannot call `.part()` on a `readonly` value: it mutates `self` (calls `.push()` on a `Vec`)",
+    );
+    assert!(
+        errors(c + "fn g(C c) { c.x = 2; } fn f() { " + a + "g(a); }") ==
+        "E0107 Cannot use a `readonly C` where `C` is expected (function argument)",
+    );
+    assert!(
+        errors(
+            c + "trait T<A> { fn t(readonly A self) {} } impl T for C { fn t(C self) { self.x = 2; } } fn f() { " +
+            a + "a.t(); }",
+        ) == "E0107 `T for C::t` implements `T::t`, which declares `self` `readonly`, but it mutates it: writes field `x`",
+    );
+    // Whether a function that calls back writes is up to what it is given.
+    let calls = "trait Each<V> { fn each(V xs, int -> C -> int f) -> int {} } impl Each for Vec<C> { fn each(Vec<C> xs, int -> C -> int f) -> int { return f(0, xs[0]); } } fn look(int i, C c) -> int { return c.x; } fn put(int i, C c) -> int { c.x = 5; return 1; } ";
+    let all = "let v: Vec<C> = [new C(1, [])]; let all = readonly v; ";
+    assert!(errors(c + calls + "fn f() -> int { " + all + "return all.each(look); }") == "");
+    assert!(
+        errors(c + calls + "fn f() -> int { " + all + "return all.each(put); }") == "E0107 Cannot call `.each()` on a `readonly` value: it mutates `self` (passes it to `a function value`)",
+    );
+    assert!(
+        errors(
+            c + "fn n<B>(B... rest) -> int { return rest.len(); } fn f() -> int { " + a +
+            "return n(new C(2, []), a, new C(3, [])); }",
+        ) == "",
+    );
+    assert!(
+        errors("fn f<T>(T x) -> string { return typeof x; }") ==
+        "E0119 `typeof` requires a ground type, found `T`",
+    );
 }
