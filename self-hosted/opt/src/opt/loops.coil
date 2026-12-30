@@ -15,7 +15,9 @@ use mir::inst::Ty;
 use mir::inst::defines;
 use mir::inst::reads;
 use mir::rename::renamed;
+use mir::rename::renamed_term;
 use opt::effects::LENGTHS;
+use opt::effects::OBJECTS;
 use opt::effects::SHARES;
 use opt::effects::SHRINKS;
 use opt::effects::STATICS;
@@ -84,6 +86,41 @@ class Mover {
     /// The head of the innermost loop around each block, also a new one.
     around: Vec<int>,
     pub moves: int,
+}
+
+/// The places a loop reads in the same way in each turn: a field or an element
+/// of an object from before it, or of what is at another one.
+class Ways {
+    /// The place that has the object, or -1 less the value that is it.
+    pub from: Vec<int>,
+    /// The value that is the index or, below 0, the field.
+    pub keys: Vec<int>,
+    /// What the loop changes besides what checks do.
+    pub changes: int,
+}
+
+impl Ways {
+    pub fn number(int from, int key) -> int {
+        for k in 0..self.from.len() {
+            if self.from[k] == from && self.keys[k] == key {
+                return k;
+            }
+        }
+        self.from.push(from);
+        self.keys.push(key);
+        return self.from.len() - 1;
+    }
+
+    /// Whether the elements on the way to the place `at` are among `read`.
+    pub fn is_there(int at, Vec<int> read) -> bool {
+        while at >= 0 {
+            if self.keys[at] >= 0 && !holds(read, at) {
+                return false;
+            }
+            at = self.from[at];
+        }
+        return true;
+    }
 }
 
 impl Mover {
@@ -232,10 +269,232 @@ impl Mover {
                 b = self.next_of_turn(b, h);
             }
         }
+        self.paths_before(h, blocks, first, homes, out);
         if out.len() > 0 {
             self.moves += out.len();
             self.guard(h, first, out);
         }
+    }
+
+    /// Puts the checks on the way to a write, as in `a.b[i].c[k] = v`, in `out`
+    /// where each turn goes the same way. A check may put another object in its
+    /// place, so what is read on the way is read anew there; and once each place
+    /// has an object of its own, the loop only reads them.
+    fn paths_before(int h, Vec<int> blocks, int first, bool homes, Vec<Inst> out) {
+        // What the other instructions change.
+        let changes = 0;
+        let some = false;
+        for b in blocks {
+            for i in self.f.blocks[b].insts {
+                if is_check(i.op) {
+                    some = true;
+                } else {
+                    changes |= self.world.changed_by(i.op);
+                }
+            }
+        }
+        if !some || !self.world.quiet || changes & (SHARES | SHRINKS) != 0 {
+            return;
+        }
+        let ways = new Ways([], [], changes);
+        // The elements read before all else that can be seen: they are there.
+        let read: Vec<int> = [];
+        let checked: Vec<int> = [];
+        let early = true;
+        let b = h;
+        while b >= 0 {
+            let list = self.f.blocks[b].insts;
+            for k in 0..list.len() {
+                let op = list[k].op;
+                if let Op::Index { array: _, index: _, unchecked } = op {
+                    let at = self.way(ways, op, h, 0);
+                    if at >= 0 && (early || unchecked) {
+                        read.push(at);
+                    }
+                }
+                if is_check(op) {
+                    if k + 1 < list.len() {
+                        if let Op::GcBarrier { object: _ } = list[k + 1].op {
+                            return;
+                        }
+                    }
+                    let at = self.way(ways, op, h, 0);
+                    if at >= 0 && !holds(checked, at) && ways.is_there(at, read) {
+                        checked.push(at);
+                    }
+                }
+                early = early && (is_phi(list[k]) || is_check(op) || self.unseen(op, homes));
+            }
+            b = if b == h {
+                first
+            } else {
+                self.next_of_turn(b, h)
+            };
+        }
+        if checked.len() == 0 {
+            return;
+        }
+        // One that stays may copy an object, which shares those in it.
+        for b in blocks {
+            for i in self.f.blocks[b].insts {
+                if is_check(i.op) && !holds(checked, self.way(ways, i.op, h, 0)) {
+                    let (object, _) = checked_place(i.op);
+                    if !self.is_under(ways, checked, object, h, 0) {
+                        return;
+                    }
+                }
+            }
+        }
+        for at in checked {
+            let object = self.again(ways, ways.from[at], h, out);
+            let key = ways.keys[at];
+            let op = if key < 0 {
+                Op::Cow { src: object, unique: true, field: Option::Some(-1 - key) }
+            } else {
+                Op::CowIndex { array: object, index: self.index_before(key, h, out) }
+            };
+            out.push(new Inst(self.new_value(Ty::HeapRef, op, self.shape.parent[h]), op));
+        }
+        let to: Vec<int> = [];
+        for v in 0..self.f.types.len() {
+            to.push(v);
+        }
+        for b in blocks {
+            let kept: Vec<Inst> = [];
+            for i in self.f.blocks[b].insts {
+                if is_check(i.op) && holds(checked, self.way(ways, i.op, h, 0)) {
+                    match i.op {
+                        Op::CowIndex { array, index } => {
+                            i = new Inst(
+                                i.dest,
+                                Op::Index { array: array, index: index, unchecked: true },
+                            );
+                        },
+                        Op::Cow { src, unique: _, field: _ } => {
+                            to[i.dest] = src;
+                            continue;
+                        },
+                        default => {},
+                    }
+                }
+                kept.push(i);
+            }
+            self.f.blocks[b].insts = kept;
+        }
+        // A name may stand for another that is gone.
+        for v in 0..to.len() {
+            while to[v] != to[to[v]] {
+                to[v] = to[to[v]];
+            }
+        }
+        for b in 0..self.f.blocks.len() {
+            let insts: Vec<Inst> = [];
+            for i in self.f.blocks[b].insts {
+                let op = renamed(i.op, to);
+                self.made[i.dest] = op;
+                insts.push(new Inst(i.dest, op));
+            }
+            self.f.blocks[b].insts = insts;
+            self.f.blocks[b].term = Option::Some(renamed_term(self.f.blocks[b].end(), to));
+        }
+    }
+
+    /// The number in `ways` of the place that `op` reads or checks, if it is the
+    /// same in each turn of the loop with the head `h`, or -1.
+    fn way(Ways ways, Op op, int h, int deep) -> int {
+        let (object, key) = match op {
+            Op::ProductLoad { object, slot } => (object, -1 - slot),
+            Op::Index { array, index, unchecked: _ } => (array, index),
+            default => checked_place(op),
+        };
+        if object < 0 || deep > 8 {
+            return -1;
+        }
+        if key >= 0 && self.inside(self.place[key], h) {
+            if let Op::Const { value: _ } = self.made[key] {} else {
+                // Two of the same value are two places, both checked.
+
+                return -1;
+            }
+        }
+        if !self.inside(self.place[object], h) {
+            return ways.number(-1 - object, key);
+        }
+        let from = self.made[object];
+        let steady = match from {
+            Op::ProductLoad { object: _, slot } => ways.changes & field_bits(slot, Ty::HeapRef) == 0,
+            Op::Index { array: _, index: _, unchecked: _ } => ways.changes & OBJECTS == 0,
+            Op::CowIndex { array: _, index: _ } => ways.changes & OBJECTS == 0,
+            // The object it was given.
+            Op::Cow { src, unique: _, field } => {
+                return if field.is_none() {
+                    -1
+                } else {
+                    self.way(ways, on(op, src), h, deep + 1)
+                };
+            },
+            default => false,
+        };
+        if !steady || self.f.ty(object) != Ty::HeapRef {
+            return -1;
+        }
+        let at = self.way(ways, from, h, deep + 1);
+        return if at < 0 {
+            -1
+        } else {
+            ways.number(at, key)
+        };
+    }
+
+    /// Whether `v` was read from one of the places `checked`, or from an object
+    /// that was.
+    fn is_under(Ways ways, Vec<int> checked, int v, int h, int deep) -> bool {
+        if deep > 8 || !self.inside(self.place[v], h) {
+            return false;
+        }
+        let from = self.made[v];
+        let object = match from {
+            Op::ProductLoad { object, slot: _ } => object,
+            Op::Index { array, index: _, unchecked: _ } => array,
+            Op::CowIndex { array, index: _ } => array,
+            Op::Cow { src, unique: _, field } => {
+                return field.is_some() && self.is_under(ways, checked, src, h, deep + 1);
+            },
+            default => -1,
+        };
+        if object < 0 {
+            return false;
+        }
+        return holds(checked, self.way(ways, from, h, 0)) ||
+               self.is_under(ways, checked, object, h, deep + 1);
+    }
+
+    /// Reads the object at the place `at` of `ways`, or names it.
+    fn again(Ways ways, int at, int h, Vec<Inst> out) -> int {
+        if at < 0 {
+            return -1 - at;
+        }
+        let object = self.again(ways, ways.from[at], h, out);
+        let key = ways.keys[at];
+        let op = if key < 0 {
+            Op::ProductLoad { object: object, slot: -1 - key }
+        } else {
+            Op::Index { array: object, index: self.index_before(key, h, out), unchecked: true }
+        };
+        let v = self.new_value(Ty::HeapRef, op, self.shape.parent[h]);
+        out.push(new Inst(v, op));
+        return v;
+    }
+
+    /// The index `v`, which is one from before the loop with the head `h` or a
+    /// constant.
+    fn index_before(int v, int h, Vec<Inst> out) -> int {
+        if !self.inside(self.place[v], h) {
+            return v;
+        }
+        let c = self.new_value(self.f.ty(v), self.made[v], self.shape.parent[h]);
+        out.push(new Inst(c, self.made[v]));
+        return c;
     }
 
     /// Puts `i` in `out`, with the constants of the loop it reads.
@@ -667,6 +926,21 @@ impl Mover {
         self.f = f;
         return at;
     }
+}
+
+/// The check `op`, or what reads a word, of the object `to`.
+fn on(Op op, int to) -> Op {
+    return match op {
+        Op::ProductLoad { object: _, slot } => Op::ProductLoad { object: to, slot: slot },
+        Op::Index { array: _, index, unchecked } => Op::Index {
+            array: to,
+            index: index,
+            unchecked: unchecked,
+        },
+        Op::Cow { src: _, unique, field } => Op::Cow { src: to, unique: unique, field: field },
+        Op::CowIndex { array: _, index } => Op::CowIndex { array: to, index: index },
+        default => op,
+    };
 }
 
 /// Whether `op` makes the object of a field or an element its place's own.
