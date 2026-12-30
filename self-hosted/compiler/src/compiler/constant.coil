@@ -110,7 +110,7 @@ fn value(Expr e, HashMap<int, Known> known, Vec<int> local_of, Vec<Ty> types) ->
         ExprKind::Int(v) => Option::Some(Known::Int(v)),
         ExprKind::Byte(v) => Option::Some(Known::Int(v)),
         ExprKind::Float(text) => match parse_float(text.replace_all("_", "")) {
-            Result::Ok(v) => Option::Some(Known::Float(v)),
+            Result::Ok(v) => Option::Some(Known::Float(rounded(v, ty))),
             Result::Err(_) => Option::None,
         },
         ExprKind::Str(raw) => {
@@ -135,9 +135,24 @@ fn value(Expr e, HashMap<int, Known> known, Vec<int> local_of, Vec<Ty> types) ->
                 // It wraps.
                 return Option::None;
             }
+            if ty == Ty::Float32 {
+                return match computed(op, a, b)? {
+                    Known::Float(v) => Option::Some(Known::Float(rounded(v, ty))),
+                    default => Option::None,
+                };
+            }
             computed(op, a, b)
         },
         default => Option::None,
+    };
+}
+
+/// `v` as a value of type `ty`.
+fn rounded(float v, Ty ty) -> float {
+    return if ty == Ty::Float32 {
+        v as float32 as float
+    } else {
+        v
     };
 }
 

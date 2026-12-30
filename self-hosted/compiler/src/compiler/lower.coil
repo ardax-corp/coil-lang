@@ -193,6 +193,7 @@ fn ends_in(Body body, int at, int own) -> bool {
 fn word(Type t, Vec<EnumDef> enums) -> Ty {
     return match t {
         Type::Float => Ty::F64,
+        Type::Float32 => Ty::F64,
         Type::Bool => Ty::Bool,
         Type::Tuple(_) => Ty::HeapRef,
         default => if is_object(t, enums) {
@@ -353,6 +354,7 @@ static let RUNTIME: Vec<string> = [
     "Show__float__show",
     "Show__bool__show",
     "Show__byte__show",
+    "Show__float32__show",
     "string::formatting::push_text",
     "string::formatting::push_int",
     "string::formatting::push_uint",
@@ -369,15 +371,17 @@ const SHOW_BOOL: int = 2;
 
 const SHOW_BYTE: int = 3;
 
-const PUSH_TEXT: int = 4;
+const SHOW_FLOAT32: int = 4;
 
-const PUSH_INT: int = 5;
+const PUSH_TEXT: int = 5;
 
-const PUSH_UINT: int = 6;
+const PUSH_INT: int = 6;
 
-const PUSH_RADIX: int = 7;
+const PUSH_UINT: int = 7;
 
-const FINISH: int = 8;
+const PUSH_RADIX: int = 8;
+
+const FINISH: int = 9;
 
 /// The kinds of the words of a class's object, for the runtime: 1 for a number,
 /// 2 for a pointer, 4 for a word that is one in some cases. For each 4 the slot
@@ -1600,6 +1604,9 @@ impl Lower {
                         } else if of == Type::Byte || of == Type::Bool {
                             // One byte each.
                             3
+                        } else if of == Type::Float32 {
+                            // Four bytes each.
+                            5
                         } else {
                             1
                         },
@@ -2148,6 +2155,7 @@ impl Lower {
         return match ty {
             Type::Int => self.runtime(SHOW_INT, Ty::HeapRef, [v]),
             Type::Float => self.runtime(SHOW_FLOAT, Ty::HeapRef, [v]),
+            Type::Float32 => self.runtime(SHOW_FLOAT32, Ty::HeapRef, [v]),
             Type::Bool => self.runtime(SHOW_BOOL, Ty::HeapRef, [v]),
             Type::Byte => self.runtime(SHOW_BYTE, Ty::HeapRef, [v]),
             default => v,
@@ -2411,18 +2419,41 @@ impl Lower {
                 return Val::Never;
             },
         };
-        if from == to {
+        // An array of bytes is a `Vec` past the types.
+        if from == to || is_vec(from) {
             return Val::Word(v);
         }
         return Val::Word(
             match to {
-                Type::Float => self
-                    .ssa
-                    .emit(Ty::F64, Op::Cast { kind: CastKind::IntToFloat, to: Ty::F64, src: v }),
+                Type::Float => if from == Type::Float32 {
+                    v
+                } else {
+                    self
+                        .ssa
+                        .emit(Ty::F64, Op::Cast { kind: CastKind::IntToFloat, to: Ty::F64, src: v })
+                },
+                Type::Float32 => {
+                    let of = if from == Type::Float {
+                        v
+                    } else {
+                        self
+                            .ssa
+                            .emit(
+                                Ty::F64,
+                                Op::Cast { kind: CastKind::IntToFloat, to: Ty::F64, src: v },
+                            )
+                    };
+                    self
+                        .ssa
+                        .emit(Ty::F64, Op::Cast { kind: CastKind::RoundF32, to: Ty::F64, src: of })
+                },
                 Type::Bool => self.ssa.cmp(CmpOp::Ne, Ty::I64, v, self.ssa.int(0)),
                 Type::Byte => self.ssa.bin(BinOp::BitAnd, Ty::I64, v, self.ssa.int(255)),
                 default => match from {
                     Type::Float => self
+                        .ssa
+                        .emit(Ty::I64, Op::Cast { kind: CastKind::FloatToInt, to: Ty::I64, src: v }),
+                    Type::Float32 => self
                         .ssa
                         .emit(Ty::I64, Op::Cast { kind: CastKind::FloatToInt, to: Ty::I64, src: v }),
                     Type::Byte => self.ssa.bin(BinOp::BitAnd, Ty::I64, v, self.ssa.int(255)),

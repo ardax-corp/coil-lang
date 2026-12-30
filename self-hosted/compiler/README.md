@@ -174,6 +174,16 @@ and the pin ends with the call (#3819).
 `requires` is a check in front of the body and `ensures` one behind it, where each `return` goes;
 `old(x)` is kept at the start. Those on traits, impls of traits and classes are left out.
 
+`float32` is held as the `float` of the same value, and what makes a new one rounds it (`RoundF32`). A
+string literal where a `Vec<byte>` or a `[byte; N]` is expected is an array of its bytes.
+
+What `pure fn` and `uses {…}` say is checked by `compiler::effects`, on functions made for their types, so that a
+call of a trait's function has the effects of the impl it runs. A generic function that says what it
+does is looked at as it is written: a function of a trait does what the trait says. A write counts where somebody
+else sees it: through a parameter, a static or a shared object. As classes and `Vec`s are values, a write to a
+second name of an object is none, where the Rust compiler still takes it for one. Contracts and the values of
+constants may do nothing. `compiler::escape` checks `#[fresh]` and `#[noescape]`.
+
 `HashMap` is the one of the standard library, compiled as any other class. What it asks the runtime, how the keys of a
 type compare (`key_index::eq_mode`) and whether a value is one word, is a number here once the type is known.
 The methods of `Option` and `Result` are Coil in `compiler::builtin`, as in the Rust compiler's prelude.

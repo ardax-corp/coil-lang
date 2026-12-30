@@ -15,6 +15,7 @@ use compiler::check::names_in;
 use compiler::check::short;
 use compiler::hir::Bin;
 use compiler::hir::Body;
+use compiler::hir::is_float_op;
 use compiler::hir::Kind;
 use compiler::hir::Node;
 use compiler::hir::Un;
@@ -28,6 +29,7 @@ use compiler::types::has_form;
 use compiler::types::is_beyond;
 use compiler::types::cases;
 use compiler::types::Niche;
+use compiler::types::is_float;
 use compiler::types::is_loose;
 use compiler::types::is_pair;
 use compiler::types::is_tuple;
@@ -751,6 +753,8 @@ impl Mono {
                     // It keeps the low 8 bits.
                     let wide = add(b, at, Ty::Byte, Kind::Bin(op, words[0], words[1]));
                     Kind::Bin(Bin::BitAnd, wide, add(b, at, Ty::Byte, Kind::Int(255)))
+                } else if args[0] == Ty::Float32 && is_float_op(op) {
+                    Kind::Cast(add(b, at, Ty::Float, Kind::Bin(op, words[0], words[1])))
                 } else {
                     Kind::Bin(op, words[0], words[1])
                 };
@@ -818,7 +822,7 @@ impl Mono {
     fn word_mode(Ty t) -> int {
         return if t == Ty::Byte || t == Ty::Bool || !self.is_word(t) {
             0
-        } else if t == Ty::Int || t == Ty::Float || numbers(t, self.out.enums).is_some() {
+        } else if t == Ty::Int || is_float(t) || numbers(t, self.out.enums).is_some() {
             1
         } else if niche(t, self.out.enums) != Niche::No {
             0
@@ -1152,6 +1156,7 @@ fn is_scalar(Ty t) -> bool {
         Ty::Bool => true,
         Ty::String => true,
         Ty::Float => true,
+        Ty::Float32 => true,
         default => false,
     };
 }

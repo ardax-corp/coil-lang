@@ -33,6 +33,9 @@ class Instance {
     /// `type Item = T;`
     pub types: HashMap<string, Ty>,
     pub refusal: Option<string>,
+    /// Where it is written.
+    pub start: int,
+    pub end: int,
 }
 
 impl Instance {
@@ -155,7 +158,7 @@ impl Traits {
             return false;
         }
         let name = self.all[of].name;
-        let number = t == Ty::Int || t == Ty::Float;
+        let number = t == Ty::Int || t == Ty::Float || t == Ty::Float32;
         return if name == "Show" {
             number || t == Ty::Byte || t == Ty::Bool || t == Ty::String
         } else if name == "Eq" {
