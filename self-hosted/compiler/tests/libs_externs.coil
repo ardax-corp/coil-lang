@@ -1,0 +1,229 @@
+// @flags --allow-read --allow-write --allow-env
+// What the libraries beside coil-lang need of C, and of places that a call writes to
+// twice.
+use text::{Joined, Searchable};
+use compiler::compile::compile_for;
+use compiler::program::Program;
+use compiler::target::machine_of;
+use mir::func::Func;
+use mir::text::func_text;
+use syntax::diagnostic::Severity;
+use tests::assert;
+
+/// `source`, which may use C.
+fn taken(string source) -> Program {
+    return compile_for(
+        source,
+        fn (string path) => Option::None,
+        machine_of(["-A", "--allow-libc"], source),
+    );
+}
+
+/// `CODE message` of each error of `source`.
+fn errors(string source) -> string {
+    let out: Vec<string> = [];
+    for d in taken(source).found[0].diagnostics {
+        if d.severity == Severity::Error {
+            out.push(d.code + " " + d.message);
+        }
+    }
+    return out.join("\n");
+}
+
+/// What only has a name is no function of its own.
+static let NAMES: Vec<string> = ["a function of the runtime", "a function that only impls have"];
+
+/// The first reason why a function of the program has no code, "" when all have.
+fn refused(Program program) -> string {
+    for f in program.functions {
+        if f.module == 0 && f.tree.is_none() {
+            if let Result::Err(why) = f.code {
+                if why != NAMES[0] && why != NAMES[1] {
+                    return f.name + ": " + why;
+                }
+            }
+        }
+    }
+    return if program.skipped.len() > 0 {
+        program.skipped[0]
+    } else {
+        ""
+    };
+}
+
+/// Why the function `name` has no code.
+fn why_not(Program program, string name) -> string {
+    for f in program.functions {
+        if let Result::Err(why) = f.code {
+            if f.name == name {
+                return why;
+            }
+        }
+    }
+    return "";
+}
+
+/// `source`, where every function has code.
+fn whole(string source) -> Program {
+    let wrong = errors(source);
+    if wrong != "" {
+        panic wrong;
+    }
+    let program = taken(source);
+    let why = refused(program);
+    if why != "" {
+        panic why;
+    }
+    return program;
+}
+
+/// The MIR of the function `name`.
+fn mir_of(string source, string name) -> Func {
+    for f in whole(source).functions {
+        if f.name == name {
+            if let Result::Ok(c) = f.code {
+                return c.mir;
+            }
+        }
+    }
+    panic "no function `" + name + "`";
+}
+
+/// How often `what` is in the MIR of the function `name`.
+fn count(string source, string name, string what) -> int {
+    return func_text(mir_of(source, name)).split(what).len() - 1;
+}
+
+const SHAPES: string = "extern struct P { x: int32, y: int32 }; extern struct D { n: int, name: string, all: readonly Vec<int32>, names: readonly Vec<string> }; ";
+
+test("a pointer to a function of C is called") {
+    let source = "type Add = extern fn(int a, int32 b) -> int; extern \"c\" { fn find(string name) -> ptr; } fn f(int n) -> int { let g = find(\"add\") as Add; return g(n, 2) + (g as ptr as Add)(1, n); }";
+    // `find`, and the two calls, which no library is behind.
+    assert!(count(source, "f", "= extern ") == 3);
+    assert!(count(source, "f", "loadstatic") == 3);
+    assert!(
+        errors(
+            "type Add = extern fn(int a, int b) -> int; fn f(ptr p) -> int { return (p as Add)(1); }",
+        )
+            .starts_with("E0119 A C function pointer of type `extern fn("),
+    );
+}
+
+test("a function that C gets with userdata may hold values") {
+    let source = "extern \"c\" { fn each(fn(int x, userdata ud) -> int cb, userdata ud, int n) -> int; } fn f(int k) -> int { return each(fn (int x) use (k) => x + k, 3); }";
+    assert!(count(source, "f", "alloc.fn") == 1);
+    assert!(errors("extern \"c\" { fn each(int n, userdata ud) -> int; }").starts_with("E0403 "));
+    assert!(
+        errors(
+            "extern \"c\" { fn each(fn(int x) -> int cb) -> int; } fn f(int k) -> int { return each(fn (int x) use (k) => x + k); }",
+        ) == "E0403 A C callback must name a top-level function",
+    );
+}
+
+test("structs and arrays are lent") {
+    let source = SHAPES + "extern \"c\" { fn turn(mut P p); fn look(readonly P p) -> int; fn all(readonly Vec<P> p, int n) -> int; fn names(readonly Vec<string> v) -> int; fn put(readonly D d); } fn f(readonly Vec<int> v, readonly Vec<string> w) -> int { let p: P = { x: 1, y: 2 }; turn(mut p); let d: D = { n: 1, name: \"a\", all: v, names: w }; put(d); return look(p) + all([p], 1) + names([\"a\"]); }";
+    assert!(count(source, "f", "= extern ") == 5);
+    // What is lent to be read is not copied.
+    assert!(count(source, "f", "cow.unique") <= 2);
+}
+
+test("two functions of one name are told apart by how much they take") {
+    let source = "extern \"c\" { #[symbol(\"one\")] fn add(int a) -> int; #[symbol(\"two\")] fn add(int a, int b) -> int; } fn f() -> int { return add(1) + add(b: 1, a: 2); }";
+    let text = func_text(mir_of(source, "f"));
+    assert!(text.contains("extern one") && text.contains("extern two"));
+}
+
+test("text of C is freed by the function named") {
+    let source = "extern \"c\" { #[owned(free = \"let_go\")] fn made(int n) -> string; fn let_go(ptr p); } fn f() -> string { return made(1); }";
+    assert!(count(source, "f", "host.ffi_take_c_string") == 1);
+    assert!(
+        errors("extern \"c\" { #[owned(free = \"nothing\")] fn made(int n) -> string; } fn f() { }") !=
+        "",
+    );
+}
+
+test("a struct for `...` is laid out by the `extern struct` with its fields") {
+    let call = "extern \"c\" { fn rest(int32 n, ...) -> int; fn turn(mut P p); } fn f() -> int { let p: P = { x: 1, y: 2 }; return rest(1, p); }";
+    assert!(count(SHAPES + call, "f", "= extern rest") == 1);
+    // The Rust compiler takes the first one, whose fields are wider.
+    let program = taken("extern struct W { x: int, y: int }; " + SHAPES + call);
+    assert!(refused(program).contains("two `extern struct`s"));
+}
+
+test("pointers are equal where they are one address") {
+    whole(
+        "fn f(ptr a, ptr b) -> bool { return a == b || a != ptr::null() && Option::Some(a) == Option::Some(b); }",
+    );
+}
+
+test("a match says what it is of") {
+    whole(
+        "enum E { A, B } fn is_a(Result r) -> bool { return match r { Result::Ok(_) => false, Result::Err(e) => match e { E::A => true, default => false, }, }; } fn f(Result<int, E> r) -> bool { return is_a(r); }",
+    );
+}
+
+const PART: string = "class S { pub v: Vec<int>, pub n: int } impl S { pub fn both(Vec<int> w) { w[0] = 5; self.v[1] = 6; } pub fn other(Vec<int> w) { self.v = [9]; w[0] = 5; } pub fn deep(Vec<int> w) { self.other(w); } } ";
+
+test("a call writes to an object and to a part of it") {
+    // The object is made one with no other owner once.
+    assert!(count(PART + "fn f(S s) { let t = s; t.both(t.v); }", "f", "cow.unique ") == 1);
+    // Also where what is put into `v` would let go of the argument.
+    for name in ["other", "deep"] {
+        whole(PART + "fn f(S s) { s." + name + "(s.v); }");
+    }
+}
+
+test("what C gives has an owner, and what it may write to is copied where others have it") {
+    let source = SHAPES + "extern \"c\" { fn turned(P p) -> P; fn scale(Vec<float> v, int n); } fn f(P p) -> int { let q = turned(p); return q.x; } fn g(Vec<float> v) -> float { let w = v; scale(w, 2); return w[0]; }";
+    assert!(count(source, "f", "rc.inc") == 0 && count(source, "f", "rc.dec") == 1);
+    assert!(count(source, "g", "cow.unique") == 1);
+}
+
+test("C writes to a buffer for it, and to nothing else that a call gives") {
+    let c = "extern \"c\" { fn mix(Bytes b, int n); } ";
+    let source = "use ffi::types::{Bytes, Float32Buf}; " + c +
+                 "fn f(Float32Buf b) { mix(b.bytes(), b.len()); }";
+    assert!(count(source, "f", "cow.unique") == 0);
+    let program = taken(
+        "use ffi::types::{Bytes}; class B { pub b: Vec<byte> } impl B { pub fn all() -> Vec<byte> { return self.b; } } " +
+        c + "fn f(B b) { mix(b.all(), 1); }",
+    );
+    assert!(why_not(program, "f") == "a C function that writes to what a call gives");
+}
+
+test("an enum of a module in Coil shows its name") {
+    let source = "use task::TaskError; use io::IoError; fn f(TaskError e) -> string { return e.show(); } fn g(IoError e) -> string { return e.show(); }";
+    let texts = whole(source).strings.join(" ");
+    assert!(texts.contains("TaskError::TimedOut") && !texts.contains("IoError::NotFound"));
+}
+
+test("the functions that find those of C are part of the setup") {
+    // The back end copies the statics for calls back from C where one that is not declares a
+    // function.
+    let program = whole(
+        "extern \"c\" { fn abs(int32 a) -> int32; } fn f() -> int { return abs(1); }",
+    );
+    let n = 0;
+    for f in program.functions {
+        if let Result::Ok(made) = f.code {
+            if func_text(made.mir).contains("ffi.") {
+                assert!(f.name.starts_with("__module_setup_part"));
+                n += 1;
+            }
+        }
+    }
+    assert!(n == 3);
+}
+
+test("what is lent to C for a call does not come back, and `mut` is for structs that do") {
+    let c = "extern struct Code { words: readonly Vec<uint32>, n: int }; extern struct Q { x: int32, y: int32 }; ";
+    assert!(
+        errors(c + "extern \"c\" { fn load(Vec<Code> codes, int n); }") ==
+        "E0403 A `Vec` of a struct with `readonly` pointer fields is not written back",
+    );
+    assert!(errors(c + "extern \"c\" { fn load(readonly Vec<Code> codes, int n); }") == "");
+    assert!(
+        errors(c + "extern \"c\" { fn code(Q p) -> int; } fn f(Q p) -> int { return code(mut p); }") ==
+        "E0150 `mut` here borrows nothing: parameter 1 of `code` is not a `mut` struct",
+    );
+}

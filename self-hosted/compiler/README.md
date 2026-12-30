@@ -300,10 +300,11 @@ and the pin ends with the call (#3819).
 
 `extern "lib" { }` declares functions of C, `extern struct` records that C lays out, and `ptr` and `ptr<T>` are
 numbers. The library and the address of a function are statics, made before the program runs, and a call is one
-`extern` instruction (`Program.externs`). `extern fn` is a function that C may call (`Program.exports`). Left out:
-`mut S`, `readonly S`, function pointers as types, `userdata` and `#[owned(free = …)]`. `#[inline]`, `#[cold]` and
-`#[hot]` are in `Func.hints` for the optimizer. A `let` with a `Stream` or a generator keeps it open until its
-block ends. Grants (E0410, E0414) are for the program that uses the compiler to check.
+`extern` instruction (`Program.externs`). `extern fn` is a function that C may call (`Program.exports`). A
+pointer to a function of C (`extern fn(int) -> int` as a type) is an `External` without a symbol whose first argument
+is the address. A struct for the `...` of a function is laid out by the `extern struct` that has its fields; two that
+lay them out in two ways are refused. `#[inline]`, `#[cold]` and `#[hot]` are in `Func.hints` for the optimizer. A `let` with a `Stream` or a generator keeps it open until its
+block ends. What a program may ask of C is in its grants (below).
 
 `float32` is held as the `float` of the same value, and what makes a new one rounds it (`RoundF32`). A
 string literal where a `Vec<byte>` or a `[byte; N]` is expected is an array of its bytes.

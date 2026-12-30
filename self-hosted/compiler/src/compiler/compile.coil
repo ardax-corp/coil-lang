@@ -42,6 +42,7 @@ use compiler::effects::effect_mistakes;
 use compiler::outside::for_module;
 use compiler::escape::escape_mistakes;
 use compiler::later::Later;
+use compiler::later::lost_to_c;
 use compiler::lower::Tables;
 use compiler::externs::Externs;
 use compiler::externs::no_externs;
@@ -382,9 +383,18 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
     let statics: Vec<Static> = [];
     // What the runtime says of the C functions comes first: the constants may
     // need them.
-    let externs = new Externs(checked.externs, checked.shapes, [], 0);
+    let externs = new Externs(checked.externs, checked.shapes, [], 0, HashMap::new());
+    for i in 0..made.from.len() {
+        if found[checked.functions[made.from[i]].module].module == "ffi_buffers" {
+            externs.lending.insert(i, true);
+        }
+    }
     let library_names: Vec<string> = [];
     for x in checked.externs {
+        if x.pointer != "" {
+            externs.libraries.push(-1);
+            continue;
+        }
         let k = 0;
         while k < library_names.len() && library_names[k] != x.library {
             k += 1;
@@ -424,7 +434,17 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
     for i in 0..bodies.len() {
         called.push(made.names.get(i).unwrap_or(checked.functions[made.from[i]].name));
     }
-    let why = left_out(bodies, known, made.refusals, makers, made.classes, made.enums, called);
+    let why = left_out(
+        bodies,
+        known,
+        made.refusals,
+        makers,
+        made.classes,
+        made.enums,
+        called,
+        natives,
+        externs,
+    );
     let cycle = cycles(bodies);
     let strings: Vec<string> = [];
     let string_at: HashMap<string, int> = HashMap::new();
@@ -560,9 +580,11 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
         }
         i = 0;
         for f in starts {
+            // The back end knows them by this name as setup, which no function
+            // of C calls back from.
             out.push(
                 new Compiled(
-                    "__extern_" + i.show(),
+                    "__module_setup_part" + i.show(),
                     0,
                     "",
                     Option::None,
@@ -744,7 +766,7 @@ fn compute(
         number += 1;
         // Those before are of C functions.
         while i < program.made.len() &&
-              program.functions[program.made[i].made_by].name.starts_with("__extern_") {
+              program.functions[program.made[i].made_by].name.starts_with("__module_setup_part") {
             i += 1;
         }
         if i == program.made.len() || program.made[i].made_by != c.made_by {
@@ -951,13 +973,19 @@ fn left_out(
     Vec<ClassDef> classes,
     Vec<EnumDef> enums,
     Vec<string> names,
+    Vec<string> natives,
+    Externs externs,
 ) -> Vec<Option<string>> {
     let why: Vec<Option<string>> = [];
     let i = 0;
+    let later = new Later(bodies, known, HashMap::new());
     for b in bodies {
         let reason = before[i];
         if let Option::Some(body) = b {
             reason = unwritable(body, known);
+            if reason.is_none() {
+                reason = lost_to_c(later, body, natives, externs);
+            }
         }
         why.push(reason);
         i += 1;

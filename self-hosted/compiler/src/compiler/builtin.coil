@@ -51,8 +51,8 @@ fn capture_end() -> (string, string) {}
 fn open(string path, string mode) -> Result<Stream, IoError> {}
 fn close(Stream s) -> Result<(), IoError> {}
 fn read(Stream s, Vec<byte> buf) -> Result<Option<int>, IoError> {}
-fn write(Stream s, Vec<byte> buf) -> Result<int, IoError> {}
-fn write_from(Stream s, Vec<byte> buf, int offset) -> Result<int, IoError> {}
+fn write(Stream s, readonly Vec<byte> buf) -> Result<int, IoError> {}
+fn write_from(Stream s, readonly Vec<byte> buf, int offset) -> Result<int, IoError> {}
 fn wait_readable(Stream s) -> Result<(), IoError> {}
 fn wait_writable(Stream s) -> Result<(), IoError> {}
 fn await_readable(Stream s) -> Result<(), IoError> {}
@@ -71,9 +71,9 @@ trait Read<S> {
     fn wait_readable(S s) -> Result<unit, IoError> {}
 }
 trait Write<S> {
-    fn write(S s, Vec<byte> buf) -> Result<int, IoError> {}
+    fn write(S s, readonly Vec<byte> buf) -> Result<int, IoError> {}
     fn wait_writable(S s) -> Result<unit, IoError> {}
-    fn write_from(S s, Vec<byte> buf, int offset) -> Result<int, IoError> {
+    fn write_from(S s, readonly Vec<byte> buf, int offset) -> Result<int, IoError> {
         if offset == 0 {
             return s.write(buf);
         }
@@ -99,13 +99,13 @@ impl Read for Stream {
     }
 }
 impl Write for Stream {
-    fn write(Stream s, Vec<byte> buf) -> Result<int, IoError> {
+    fn write(Stream s, readonly Vec<byte> buf) -> Result<int, IoError> {
         return stream_write(s, buf);
     }
     fn wait_writable(Stream s) -> Result<unit, IoError> {
         return stream_wait_writable(s);
     }
-    fn write_from(Stream s, Vec<byte> buf, int offset) -> Result<int, IoError> {
+    fn write_from(Stream s, readonly Vec<byte> buf, int offset) -> Result<int, IoError> {
         return stream_write_from(s, buf, offset);
     }
 }

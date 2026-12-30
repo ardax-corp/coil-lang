@@ -6,11 +6,13 @@ use compiler::externs::CALLBACK;
 use compiler::externs::EXTERN;
 use compiler::externs::Externs;
 use compiler::externs::PTR;
+use compiler::externs::STRUCT;
 use compiler::externs::VARIADIC;
 use compiler::externs::extern_number;
 use compiler::externs::passed;
-use compiler::externs::points_at;
+use compiler::externs::structs_like;
 use compiler::externs::structs_of;
+use compiler::externs::tagged;
 use compiler::externs::tag_of;
 use compiler::counts::Mixed;
 use compiler::counts::count;
@@ -43,6 +45,7 @@ use compiler::types::Case;
 use compiler::types::EnumDef;
 use compiler::types::ClassDef;
 use compiler::types::tails;
+use compiler::types::is_c_pointer;
 use compiler::types::is_flat;
 use compiler::types::is_wide;
 use compiler::types::is_tuple;
@@ -271,6 +274,12 @@ fn declared(Body blank, Tables known, int which, bool address) -> Func {
     l.ssa.func.ret = Option::Some(Ty::I64);
     let of = known.externs;
     let x = of.all[which];
+    if x.pointer != "" {
+        // A program has its address.
+        let none = l.ssa.int(0);
+        l.ssa.end(Term::Return { lo: Option::Some(none), hi: Option::None, more: [] });
+        return l.done(false);
+    }
     let library = l.ssa.emit(Ty::I64, Op::LoadStatic { slot: of.libraries[which] });
     let v = 0;
     if address {
@@ -3368,21 +3377,62 @@ impl Lower {
         let of = self.known.externs;
         let x = of.all[which];
         let from = self.ssa.func.types.len();
-        let all: Vec<int> = [
-            self.ssa.emit(Ty::I64, Op::LoadStatic { slot: of.libraries[which] }),
-            self.ssa.emit(Ty::I64, Op::LoadStatic { slot: of.first + 2 * which }),
-            self.ssa.emit(Ty::I64, Op::LoadStatic { slot: of.first + 2 * which + 1 }),
-        ];
+        let all: Vec<int> = if x.pointer != "" {
+            // The first argument is the address.
+            [self.ssa.int(0), self.ssa.int(0)]
+        } else {
+            [
+                self.ssa.emit(Ty::I64, Op::LoadStatic { slot: of.libraries[which] }),
+                self.ssa.emit(Ty::I64, Op::LoadStatic { slot: of.first + 2 * which }),
+                self.ssa.emit(Ty::I64, Op::LoadStatic { slot: of.first + 2 * which + 1 }),
+            ]
+        };
         let more: Vec<int> = [];
+        // The function that C gets as userdata.
+        let function = -1;
+        let back = all.len() + x.userdata;
         for i in 0..args.len() {
             let v = words[i];
-            if i < x.params.len() && tag_of(x.params[i]) == CALLBACK {
-                if let Kind::Fn(f, _) = self.body.exprs[args[i]].kind {
+            let to = if x.userdata >= 0 && i >= x.userdata {
+                i + 1
+            } else {
+                i
+            };
+            if x.pointer == "" && to < x.params.len() && tag_of(x.params[to]) == CALLBACK {
+                if to == x.callback {
+                    function = v;
+                    v = self.ssa.int(0);
+                } else if let Kind::Fn(f, _) = self.body.exprs[args[i]].kind {
                     v = self.ssa.emit(Ty::I64, Op::CodePtr { target: self.known.labels[f] });
                 }
             }
             all.push(v);
-            more.push(passed(self.body.exprs[args[i]].ty).unwrap_or(PTR));
+            let own = self.body.exprs[args[i]].ty;
+            more.push(
+                if let Option::Some(tag) = passed(own) {
+                    tag
+                } else {
+                    let like = structs_like(own, of.shapes, self.body.classes);
+                    if x.variadic && like.len() > 0 {
+                        tagged(STRUCT, like[0])
+                    } else {
+                        PTR
+                    }
+                },
+            );
+        }
+        if function >= 0 {
+            let last: Vec<int> = [];
+            for i in 0..all.len() {
+                if i == back {
+                    last.push(function);
+                }
+                last.push(all[i]);
+            }
+            if back == all.len() {
+                last.push(function);
+            }
+            all = last;
         }
         let ty = self.body.exprs[at].ty;
         let to = if ty == Type::Unit || x.owned {
@@ -3393,6 +3443,11 @@ impl Lower {
         let named: Vec<int> = [];
         for p in x.params {
             named.push(p);
+        }
+        if x.variadic {
+            for p in more {
+                named.push(p);
+            }
         }
         named.push(x.gives);
         let out = self
@@ -3415,7 +3470,12 @@ impl Lower {
                 },
             );
         if x.owned {
-            out = self.host("ffi_take_c_string", Ty::HeapRef, [out, self.ssa.int(0)]);
+            let free = if x.free < 0 {
+                self.ssa.int(0)
+            } else {
+                self.ssa.emit(Ty::I64, Op::LoadStatic { slot: of.first + 2 * x.free + 1 })
+            };
+            out = self.host("ffi_take_c_string", Ty::HeapRef, [out, free]);
         }
         self.located(at, from);
         self.let_go(held);
@@ -3539,7 +3599,7 @@ impl Lower {
             },
         };
         // An array of bytes is a `Vec` past the types, and a pointer of C a number.
-        if from == to || is_vec(from) || points_at(from).is_some() || points_at(to).is_some() {
+        if from == to || is_vec(from) || is_c_pointer(from) || is_c_pointer(to) {
             return Val::Word(v);
         }
         return Val::Word(
@@ -3611,7 +3671,17 @@ impl Lower {
         if gives_away(self.known.natives[f]) {
             return self.given_away(at, self.known.natives[f], args);
         }
-        let (words, again, held) = match self.arguments(args, self.known.effects[f], false) {
+        let effect = self.known.effects[f];
+        if self.known.natives[f].starts_with(EXTERN) {
+            for i in 0..args.len() {
+                if let Kind::Call(g, _, _) = self.body.exprs[args[i]].kind {
+                    if has(effect.writes, i) && self.known.externs.lending.contains(g) {
+                        effect.writes ^= 1 << i;
+                    }
+                }
+            }
+        }
+        let (words, again, held) = match self.arguments(args, effect, false) {
             Option::Some(all) => all,
             Option::None => {
                 return Val::Never;

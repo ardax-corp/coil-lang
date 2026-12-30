@@ -1,7 +1,9 @@
 // From the syntax tree and what the checker found to HIR.
 use compiler::externs::PTR;
 use compiler::externs::Shaped;
+use compiler::externs::EXTERN;
 use compiler::externs::c_tag;
+use compiler::externs::extern_number;
 use compiler::externs::points_at;
 use compiler::externs::width;
 use compiler::check::in_order_of;
@@ -523,9 +525,17 @@ impl Builder {
             };
             return self.add(ty, e.start, e.end, kind);
         }
-        let words = self.arguments(args);
         let tag = self.checked.case_of[e.id];
         let at = self.checked.callee_of[e.id];
+        if tag < 0 && at >= 0 && self.calls_pointer(at) {
+            // The address is the first argument.
+            let words: Vec<int> = [self.expr(f)];
+            for x in self.arguments(args) {
+                words.push(x);
+            }
+            return self.given(e, self.add(ty, e.start, e.end, Kind::Call(at, "value", words)));
+        }
+        let words = self.arguments(args);
         if tag < 0 && at >= 0 {
             let name = match peel(f).kind {
                 ExprKind::Path(p) => self.called(p, at),
@@ -838,11 +848,18 @@ impl Builder {
         return self.add(ty, e.start, e.end, Kind::Match(v, arms));
     }
 
+    /// Whether function `at` is one of C that a pointer names.
+    fn calls_pointer(int at) -> bool {
+        let native = self.checked.functions[at].native;
+        return native.starts_with(EXTERN) &&
+               self.checked.externs[extern_number(native)].pointer != "";
+    }
+
     /// The arguments as they are written.
     fn arguments(Vec<Arg> args) -> Vec<int> {
         let out: Vec<int> = [];
         for a in args {
-            let x = self.expr(a.value);
+            let x = self.expr(borrowed(a.value).unwrap_or(a.value));
             let node = self.body.exprs[x];
             if let Option::Some(n) = a.name {
                 x = self.add(node.ty, a.start, a.end, Kind::Named(n.text, x));

@@ -40,6 +40,7 @@ use compiler::externs::BOOL;
 use compiler::externs::BYTES;
 use compiler::externs::CALLBACK;
 use compiler::externs::CONST_BYTES;
+use compiler::externs::CONST_STRUCTS;
 use compiler::externs::EXTERN;
 use compiler::externs::External;
 use compiler::externs::Export;
@@ -52,9 +53,13 @@ use compiler::externs::ONLY_READ;
 use compiler::externs::PTR;
 use compiler::externs::RAW;
 use compiler::externs::STRING;
+use compiler::externs::STRINGS;
 use compiler::externs::STRUCT;
 use compiler::externs::STRUCTS;
+use compiler::externs::STRUCT_MUT;
+use compiler::externs::STRUCT_REF;
 use compiler::externs::Shaped;
+use compiler::externs::USERDATA;
 use compiler::externs::VOID;
 use compiler::externs::aux_of;
 use compiler::externs::c_tag;
@@ -63,11 +68,15 @@ use compiler::externs::changes;
 use compiler::externs::extern_number;
 use compiler::externs::in_arrays;
 use compiler::externs::is_sized;
+use compiler::externs::is_lent;
+use compiler::externs::laid_out_alike;
 use compiler::externs::lay_out;
+use compiler::externs::lends;
 use compiler::externs::number_name;
 use compiler::externs::passed;
 use compiler::externs::plain_of;
 use compiler::externs::pointer;
+use compiler::externs::structs_like;
 use compiler::externs::points_at;
 use compiler::externs::tag_of;
 use compiler::externs::tagged;
@@ -122,6 +131,7 @@ use compiler::types::ClassDef;
 use compiler::types::EnumDef;
 use compiler::types::Field;
 use compiler::types::FORALL;
+use compiler::types::C_FUNCTION;
 use compiler::types::RIGID;
 use compiler::types::Rank;
 use compiler::types::instead;
@@ -130,6 +140,8 @@ use compiler::types::Ty;
 use compiler::types::Types;
 use compiler::types::cases;
 use compiler::types::enum_name;
+use compiler::types::is_c_function;
+use compiler::types::is_c_pointer;
 use compiler::types::is_compound;
 use compiler::types::is_shared;
 use compiler::types::is_coroutine;
@@ -909,6 +921,15 @@ fn check_once(Modules program, Vec<Copy> copies, bool last) -> Checked {
         c.close(f);
         c.tell_untyped();
         c.flows(f);
+        while refusals.len() < c.functions.len() {
+            // Pointers to functions of C that it names.
+            locals.push(Vec::new());
+            refusals.push(Option::None);
+            open.push(Vec::new());
+            mistakes.push(Vec::new());
+            sums.push(Vec::new());
+            calls.push(Vec::new());
+        }
         locals[f] = c.locals;
         refusals[f] = c.refusal;
         open[f] = c.open;
@@ -1904,6 +1925,32 @@ fn spelled_type(Type t) -> string {
         TypeKind::Named(path, _) => path.text(),
         default => "",
     };
+}
+
+fn spelled(Option<Type> t) -> string {
+    return match t {
+        Option::Some(x) => spelled_type(x),
+        Option::None => "",
+    };
+}
+
+/// The name of `T` where `t` is `Vec<T>`.
+fn vec_of(Type t) -> string {
+    if let TypeKind::Named(path, args) = t.kind {
+        if path.text() == "Vec" && args.len() == 1 {
+            return spelled_type(args[0]);
+        }
+    }
+    return "";
+}
+
+fn is_among(Vec<int> list, int x) -> bool {
+    for y in list {
+        if x == y {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// Whether operators work on each element of a `t`.
@@ -6465,10 +6512,7 @@ impl Checker {
                 Option::Some(fn_type(takes, self.any_type(gives)?))
             },
             TypeKind::Forall(names, body) => self.forall_type(names, body),
-            TypeKind::ExternFn(params, gives) => {
-                self.extern_fn(params, gives);
-                Option::None
-            },
+            TypeKind::ExternFn(params, gives) => self.c_function(t, params, gives),
             TypeKind::Fn(params, gives) => {
                 let takes: Vec<Ty> = [];
                 for p in params.params {
@@ -7431,7 +7475,7 @@ impl Checker {
     /// Whether a `found` as a `want` could be given a `readonly` part that its
     /// other name writes to.
     fn gains(Ty want, Ty found) -> bool {
-        if is_readonly(want) || is_fn(want) {
+        if is_readonly(want) || is_fn(want) || is_record(want) {
             return false;
         }
         let a = parts(want);
@@ -8420,7 +8464,7 @@ impl Checker {
                 self.expect(Ty::Bool, found, e.start, e.end, context);
             },
             Condition::Let(p, e) => {
-                let ty = self.scrutinee(e);
+                let ty = self.scrutinee(e, Option::Some(p));
                 self.pattern(p, ty);
             },
         }
@@ -9185,6 +9229,7 @@ impl Checker {
         let refusal: Option<string> = Option::None;
         let symbol = f.name.text;
         let owned = false;
+        let free = -1;
         for a in f.attrs {
             let given: Option<string> = Option::None;
             if a.args.len() == 1 {
@@ -9198,6 +9243,12 @@ impl Checker {
                 symbol = given.unwrap_or("");
             } else if a.name.text == "owned" && a.args.len() == 0 {
                 owned = true;
+            } else if a.name.text == "owned" && text_given(a.args[0], "free").is_some() {
+                owned = true;
+                free = self.freed_by(b, f, text_given(a.args[0], "free").unwrap_or(""));
+                if free < 0 {
+                    refusal = Option::Some("an attribute of an extern function");
+                }
             } else {
                 refusal = Option::Some("an attribute of an extern function");
             }
@@ -9212,12 +9263,51 @@ impl Checker {
                 Option::Some("pass `--allow-ffi-exec`"),
             );
         }
-        if self.names.functions.contains(f.name.text) {
-            refusal = Option::Some("two extern functions of one name");
+        let userdata = -1;
+        let takes = f.params;
+        let left: Vec<Param> = [];
+        for i in 0..takes.params.len() {
+            if spelled(takes.params[i].ty) == "userdata" {
+                userdata = i;
+            } else {
+                left.push(takes.params[i]);
+            }
         }
+        takes.params = left;
         let native = EXTERN + self.externs.len().show();
-        self.externs.push(new External(b.library, symbol, [], VOID, f.variadic, owned));
-        self.names.functions.insert(f.name.text, self.functions.len());
+        self
+            .externs
+            .push(
+                new External(
+                    b.library,
+                    symbol,
+                    [],
+                    VOID,
+                    f.variadic,
+                    owned,
+                    free,
+                    userdata,
+                    -1,
+                    "",
+                    -1,
+                ),
+            );
+        if let Option::Some(first) = self.names.functions.get(f.name.text) {
+            // One of several, by how many arguments they take.
+            let all = self.rivals.get(first).unwrap_or([first]);
+            for i in all {
+                if self.functions[i].module != self.module ||
+                   !self.functions[i].native.starts_with(EXTERN) ||
+                   self.functions[i].decl.params.params.len() == left.len() ||
+                   f.variadic {
+                    refusal = Option::Some("two extern functions of one name");
+                }
+            }
+            all.push(self.functions.len());
+            self.rivals.insert(first, all);
+        } else {
+            self.names.functions.insert(f.name.text, self.functions.len());
+        }
         let none = new Type(-1, f.start, f.end, TypeKind::Tuple([]));
         let decl = new Function(
             f.name,
@@ -9225,7 +9315,7 @@ impl Checker {
             true,
             false,
             [],
-            f.params,
+            takes,
             Option::Some(f.returns.unwrap_or(none)),
             [],
             Option::None,
@@ -9324,6 +9414,26 @@ impl Checker {
         }
     }
 
+    /// The number that the C function `name` has or will have, which frees what `f` of
+    /// the same block gives; -1 if it is not there.
+    fn freed_by(ExternBlock b, ExternFunction f, string name) -> int {
+        let own = 0;
+        let found = -1;
+        for i in 0..b.functions.len() {
+            if b.functions[i].name.text == name {
+                found = i;
+            }
+            if b.functions[i].id == f.id {
+                own = i;
+            }
+        }
+        return if found < 0 {
+            -1
+        } else {
+            self.externs.len() + found - own
+        };
+    }
+
     /// What C is to know of an `extern fn`.
     fn export_of(Function f) -> Option<Export> {
         if f.type_params.len() > 0 {
@@ -9388,14 +9498,35 @@ impl Checker {
         let native = self.functions[at].native;
         let refusal = self.functions[at].refusal;
         let which = extern_number(native);
+        if self.externs[which].pointer != "" {
+            return;
+        }
         let params: Vec<Ty> = [];
         let words: Vec<int> = [];
         native += " ";
+        let back = 0;
         for p in f.params.params {
             let word: Option<(int, Ty, string)> = Option::None;
+            if words.len() == self.externs[which].userdata {
+                words.push(INT);
+            }
             if let Option::Some(t) = p.ty {
-                if !p.rest && !p.borrow {
+                if !p.rest {
                     word = self.c_type(t, true);
+                }
+                if p.borrow {
+                    word = match word {
+                        Option::Some(c) => if tag_of(c[0]) == STRUCT {
+                            Option::Some((tagged(STRUCT_MUT, aux_of(c[0])), c[1], ""))
+                        } else {
+                            Option::None
+                        },
+                        Option::None => Option::None,
+                    };
+                }
+                if self.takes_back(t) {
+                    back += 1;
+                    self.externs[which].callback = words.len();
                 }
                 if word.is_none() && refusal.is_none() {
                     refusal = Option::Some(
@@ -9406,13 +9537,36 @@ impl Checker {
                 refusal = Option::Some("a parameter without a type");
             }
             let (tag, ty, _) = word.unwrap_or((0, Ty::Unknown, ""));
+            if tag_of(tag) == STRUCTS && lends(aux_of(tag), self.shapes) {
+                self.report(
+                    "E0403",
+                    "A `Vec` of a struct with `readonly` pointer fields is not written back",
+                    p.start,
+                    p.ty.map(fn (Type t) => t.end).unwrap_or(p.end),
+                    Option::Some("declare it `readonly Vec<S>`"),
+                );
+            }
             params.push(ty);
             words.push(tag);
-            native += if changes(tag) {
+            native += if changes(tag, ty) {
                 "1"
             } else {
                 "0"
             };
+        }
+        let userdata = self.externs[which].userdata;
+        if userdata == words.len() {
+            words.push(INT);
+        }
+        if userdata >= 0 && (back != 1 || self.externs[which].variadic) || userdata < 0 && back > 0 {
+            self.externs[which].callback = -1;
+            self.not_c(
+                "Expected one `userdata` parameter for one callback's `userdata`",
+                f.params.start + 1,
+                f.params.end - 1,
+                "a closure callback is `fn(..., userdata ud) -> T cb` with one `userdata ud` parameter of the function itself, where C passes back what it was given; a function with C `...` cannot have one",
+            );
+            refusal = Option::Some("a userdata without a callback for it");
         }
         self.externs[which].params = words;
         if let Option::Some(t) = f.returns {
@@ -9429,18 +9583,251 @@ impl Checker {
                 let (tag, ty, _) = c;
                 self.externs[which].gives = tag;
                 self.functions[at].returns = ty;
-                if self.externs[which].owned && tag != STRING {
+                if tag_of(tag) == STRUCT && lends(aux_of(tag), self.shapes) {
+                    self.report(
+                        "E0403",
+                        "An extern result cannot be a struct with `readonly` pointer fields",
+                        t.start,
+                        t.end,
+                        Option::Some(
+                            "those fields lend coil data for a call only; return a pointer as `ptr`",
+                        ),
+                    );
+                }
+                if self.externs[which].owned && tag == STRING {
+                    // What it is made of is taken and freed after the call.
+                    self.externs[which].gives = PTR;
+                } else if self.externs[which].owned {
                     refusal = Option::Some("an attribute of an extern function");
                 }
-            } else if refusal.is_none() {
-                refusal = Option::Some(
-                    "the type of a C result: `" + self.said(t.start, t.end) + "`",
-                );
+            } else {
+                if let TypeKind::Readonly(x) = t.kind {
+                    if self.c_type(t, true).is_some() {
+                        self.not_c(
+                            "An extern result cannot be `readonly` or `mut`",
+                            t.start,
+                            t.end,
+                            "return a struct by value as `S`, or a pointer as `ptr`",
+                        );
+                    }
+                }
+                if refusal.is_none() {
+                    refusal = Option::Some(
+                        "the type of a C result: `" + self.said(t.start, t.end) + "`",
+                    );
+                }
             }
         }
         self.functions[at].params = params;
         self.functions[at].native = native;
         self.functions[at].refusal = refusal;
+    }
+
+    /// Whether `t` is a callback that C gives the userdata back to.
+    fn takes_back(Type t) -> bool {
+        if let TypeKind::Fn(params, _) = t.kind {
+            for p in params.params {
+                if spelled(p.ty) == "userdata" {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// `ty` where C only reads it.
+    fn only_read(Ty ty) -> Ty {
+        self.sealing = true;
+        return if self.early {
+            rebuilt(Ty::Readonly(ty), [ty])
+        } else {
+            self.sealed(ty)
+        };
+    }
+
+    /// The type of a pointer to a function of C, `t`. A call of one is a call of a
+    /// function that is made here.
+    fn c_function(Type t, ParamList params, Option<Type> gives) -> Option<Ty> {
+        self.extern_fn(params, gives);
+        let words: Vec<int> = [];
+        let takes: Vec<Ty> = [];
+        let shown: Vec<string> = [];
+        let native = " 0";
+        for p in params.params {
+            if p.rest || p.ty.is_none() {
+                return Option::None;
+            }
+            let of = p.ty?;
+            if let TypeKind::Fn(_, _) = of.kind {
+                p.borrow = true;
+            }
+            if p.borrow {
+                return Option::None;
+            }
+            let c = self.c_type(of, true);
+            if c.is_none() {
+                self.no_tag(of);
+            }
+            let (tag, ty, _) = c?;
+            words.push(tag);
+            takes.push(ty);
+            shown.push(self.said(of.start, of.end));
+            native += if changes(tag, ty) {
+                "1"
+            } else {
+                "0"
+            };
+        }
+        let name = C_FUNCTION + shown.join(", ") + ")";
+        let gives_tag = VOID;
+        let gives_ty = Ty::Unit;
+        if let Option::Some(r) = gives {
+            let nothing = spelled(gives) == "unit" ||
+                          match r.kind {
+                TypeKind::Tuple(items) => items.len() == 0,
+                default => false,
+            };
+            if !nothing {
+                if let TypeKind::Readonly(_) = r.kind {
+                    return Option::None;
+                }
+                if is_fn_type(r) {
+                    return Option::None;
+                }
+                let c = self.c_type(r, false);
+                if c.is_none() {
+                    self.no_tag(r);
+                }
+                let (tag, ty, _) = c?;
+                if tag_of(tag) == STRUCT && lends(aux_of(tag), self.shapes) {
+                    return Option::None;
+                }
+                gives_tag = tag;
+                gives_ty = ty;
+                name += " -> " + self.said(r.start, r.end);
+            }
+        }
+        let own = Ty::Handle(name);
+        let all: Vec<Ty> = [own];
+        for x in takes {
+            all.push(x);
+        }
+        for x in self.externs {
+            if x.pointer == name {
+                // The same words may name structs of two modules.
+                return if x.params == words && x.gives == gives_tag {
+                    Option::Some(own)
+                } else {
+                    Option::None
+                };
+            }
+        }
+        let at = self.functions.len();
+        native = EXTERN + self.externs.len().show() + native;
+        self
+            .externs
+            .push(new External("", "", words, gives_tag, false, false, -1, -1, -1, name, at));
+        let first = new Param(-1, t.start, t.end, [], Option::None, Option::None, false, false);
+        let list: Vec<Param> = [first];
+        for p in params.params {
+            list.push(p);
+        }
+        let decl = new Function(
+            new Ident(t.start, t.end, "value"),
+            false,
+            true,
+            false,
+            [],
+            new ParamList(t.start, t.end, list),
+            Option::Some(gives.unwrap_or(new Type(-1, t.start, t.end, TypeKind::Tuple([])))),
+            [],
+            Option::None,
+            [],
+            Option::None,
+        );
+        self
+            .functions
+            .push(
+                new Signature(
+                    "value",
+                    self.module,
+                    Option::None,
+                    "",
+                    Ty::Unknown,
+                    [],
+                    true,
+                    true,
+                    all,
+                    gives_ty,
+                    Option::None,
+                    decl,
+                    native,
+                    -1,
+                    [],
+                    -1,
+                    Option::None,
+                    0,
+                ),
+            );
+        return Option::Some(own);
+    }
+
+    /// A call of `callee`, a pointer to a function of C.
+    fn pointer_call(Expr e, Ty of, Vec<Arg> args) -> Ty {
+        let name = ty_text(of);
+        for x in self.externs {
+            if x.pointer != name {
+                continue;
+            }
+            let takes = self.functions[x.function].params;
+            let n = takes.len() - 1;
+            if n == 0 && args.len() == 1 && args[0].name.is_none() && !args[0].spread {
+                if same(self.types.resolve(self.expr(args[0].value, Ty::Unknown)), Ty::Unit) {
+                    return self.refuse("a `()` for a function of C that takes nothing");
+                }
+            }
+            for a in args {
+                if a.name.is_some() || a.spread {
+                    return self.refuse("a named argument");
+                }
+            }
+            if args.len() != n {
+                return self.report(
+                    "E0119",
+                    "A C function pointer of type `" + name + "` takes " + n.show() + " argument" + if n == 1 {
+                        ""
+                    } else {
+                        "s"
+                    } + "; this call passes " + args.len().show(),
+                    e.start,
+                    e.end,
+                    Option::Some("pass every argument: a C function cannot be applied in part"),
+                );
+            }
+            for i in 0..n {
+                self.c_argument(args[i].value, takes[i + 1], x.params[i]);
+            }
+            self.callee_of[e.id] = x.function;
+            return self.functions[x.function].returns;
+        }
+        return self.refuse("a call of a value");
+    }
+
+    /// Reports a type that C has none for.
+    fn no_tag(Type t) {
+        let known = match t.kind {
+            TypeKind::Named(path, args) => args.len() > 0 || self.names.others.contains(path.text()),
+            TypeKind::Array(_, _) => true,
+            default => false,
+        };
+        if !known {
+            self.not_c(
+                "Expected an FFI type tag",
+                t.start,
+                t.end,
+                "use `Int`/`Ptr` after `use ffi::types::{Int, Ptr, …}`, a bare type name (int, void, …), [T], (T, U), or a declared extern struct",
+            );
+        }
     }
 
     /// The tag of a type in an `extern` block or struct, the type it is here, and
@@ -9463,11 +9850,32 @@ impl Checker {
                 if !lent {
                     return Option::None;
                 }
-                let (tag, ty, _) = self.c_type(x, true)?;
-                if tag_of(tag) == INTS {
-                    return Option::Some((tagged(INTS, aux_of(tag) | ONLY_READ), ty, ""));
+                let item = vec_of(x);
+                if item == "byte" {
+                    return Option::Some((CONST_BYTES, self.only_read(Ty::Vec(Ty::Byte)), ""));
                 }
-                Option::None
+                if item == "string" {
+                    return Option::Some((STRINGS, self.only_read(Ty::Vec(Ty::String)), ""));
+                }
+                let (tag, ty, _) = self.c_type(x, true)?;
+                let of = aux_of(tag);
+                let read = match tag_of(tag) {
+                    INTS => tagged(INTS, of | ONLY_READ),
+                    STRUCT => tagged(STRUCT_REF, of),
+                    STRUCTS => tagged(CONST_STRUCTS, of),
+                    FLOATS32 => {
+                        // Its type is as the one without `readonly`.
+                        return Option::Some((tag, ty, ""));
+                    },
+                    default => {
+                        return Option::None;
+                    },
+                };
+                Option::Some((read, self.only_read(ty), ""))
+            },
+            TypeKind::ExternFn(params, gives) => {
+                let ty = self.c_function(t, params, gives)?;
+                Option::Some((PTR, ty, ""))
             },
             TypeKind::Fn(params, gives) => {
                 if !lent {
@@ -9485,6 +9893,10 @@ impl Checker {
                 let words: Vec<int> = [];
                 let takes: Vec<Ty> = [];
                 for p in params.params {
+                    if spelled(p.ty) == "userdata" {
+                        words.push(USERDATA);
+                        continue;
+                    }
                     let (tag, ty, _) = self.c_type(p.ty?, false)?;
                     if tag == VOID && params.params.len() == 1 {
                         continue;
@@ -9549,8 +9961,25 @@ impl Checker {
                 if name == "Vec" && args.len() == 1 && lent {
                     return self.c_vec(args[0]);
                 }
+                if lent && args.len() == 0 && name == "bytes" {
+                    return Option::Some((BYTES, Ty::Vec(Ty::Byte), ""));
+                }
+                if lent && args.len() == 0 && (name == "constbytes" || name == "const_bytes") {
+                    return Option::Some((CONST_BYTES, Ty::Vec(Ty::Byte), ""));
+                }
                 if args.len() > 0 {
                     return Option::None;
+                }
+                if let Option::Some(i) = self.alias_at(path) {
+                    // It may be a pointer to a function.
+                    if self.aliases[i].fields.is_none() {
+                        let ty = self.any_type(t)?;
+                        return if is_c_function(ty) {
+                            Option::Some((PTR, ty, ""))
+                        } else {
+                            Option::None
+                        };
+                    }
                 }
                 let tag = c_tag(name)?;
                 Option::Some((tag, plain_of(tag)?, number_name(tag).unwrap_or("")))
@@ -9611,14 +10040,17 @@ impl Checker {
         return Option::None;
     }
 
+    fn alias_at(Path path) -> Option<int> {
+        if path.segments.len() == 1 {
+            return self.names.aliases.get(path.text());
+        }
+        let there = self.module_at(path, path.segments.len() - 1)?;
+        return there.aliases.get(path.leaf().text);
+    }
+
     /// The `extern struct` that `path` names, by its place among the aliases.
     fn shape_named(Path path) -> Option<int> {
-        let i = if path.segments.len() == 1 {
-            self.names.aliases.get(path.text())?
-        } else {
-            let there = self.module_at(path, path.segments.len() - 1)?;
-            there.aliases.get(path.leaf().text)?
-        };
+        let i = self.alias_at(path)?;
         return if self.aliases[i].fields.is_some() {
             Option::Some(i)
         } else {
@@ -9641,8 +10073,15 @@ impl Checker {
         let x = new Shaped(a.key, [], [], [], [], [], 0, 1, true);
         let whole = true;
         for f in a.fields.unwrap_or(Vec::new()) {
-            if let Option::Some(c) = self.c_type(f.ty, false) {
+            let lent = match f.ty.kind {
+                TypeKind::Readonly(_) => true,
+                default => false,
+            };
+            if let Option::Some(c) = self.c_type(f.ty, lent) {
                 let (tag, ty, of) = c;
+                if tag == FLOATS32 {
+                    ty = self.only_read(ty);
+                }
                 x.names.push(f.name.text);
                 x.tags.push(tag);
                 x.types.push(ty);
@@ -9867,17 +10306,24 @@ impl Checker {
     }
 
     /// Function `at`, where its arguments are not checked as those of others are.
-    fn own_way(int at) -> Option<External> {
+    fn own_way(int at, Vec<Arg> args) -> Option<External> {
         if self.functions[at].refusal.is_some() {
             return Option::None;
         }
         let x = self.externs[extern_number(self.functions[at].native)];
         let own = x.variadic;
         for p in x.params {
-            own = own || tag_of(p) == CALLBACK || tag_of(p) == CONST_BYTES;
+            own = own ||
+                  tag_of(p) == CALLBACK ||
+                  tag_of(p) == CONST_BYTES ||
+                  tag_of(p) == STRUCT_MUT;
         }
         for t in self.functions[at].params {
-            own = own || is_vec(t);
+            own = own || is_vec(bare(t));
+        }
+        for a in args {
+            // A mistake, which is told there.
+            own = own || borrowed(a.value).is_some() && args.len() == x.params.len();
         }
         return if own {
             Option::Some(x)
@@ -9888,10 +10334,27 @@ impl Checker {
 
     fn extern_call(Expr e, string name, int at, External x, Vec<Arg> args) -> Ty {
         let takes = self.functions[at].params;
+        let named = false;
         for a in args {
-            if a.name.is_some() || a.spread {
+            if a.spread || a.name.is_some() && x.variadic {
                 return self.refuse("a named argument");
             }
+            named = named || a.name.is_some();
+        }
+        // The parameter each argument is for.
+        let slots: Vec<int> = [];
+        let names = names_in(self.functions[at]);
+        for i in 0..args.len() {
+            let k = i;
+            if let Option::Some(n) = args[i].name {
+                k = at_name(names, n.text);
+            } else if i > 0 && args[i - 1].name.is_some() {
+                k = -1;
+            }
+            if named && (k < 0 || k >= takes.len() || is_among(slots, k)) {
+                return self.refuse("a named argument");
+            }
+            slots.push(k);
         }
         if args.len() < takes.len() && x.variadic {
             return self.report(
@@ -9912,11 +10375,28 @@ impl Checker {
             if i >= takes.len() {
                 let ty = self.types.resolve(self.expr(v, Ty::Unknown));
                 if passed(bare(ty)).is_none() {
-                    self.refuse("an argument for the `...` of a C function");
+                    let like = structs_like(ty, self.shapes, self.classes);
+                    if like.len() == 0 {
+                        self.refuse("an argument for the `...` of a C function");
+                    }
+                    for i in like {
+                        // The Rust compiler takes the first one.
+                        let one = self.shapes[like[0]];
+                        if !laid_out_alike(self.shapes[i], one) {
+                            self.refuse("a struct for `...` that two `extern struct`s lay out");
+                        }
+                    }
                 }
                 continue;
             }
-            if tag_of(x.params[i]) == CALLBACK && !self.is_top_function(v) {
+            let to = slots[i];
+            let tag = x.params[if x.userdata >= 0 && to >= x.userdata {
+                to + 1
+            } else {
+                to
+            }];
+            let open = x.callback >= 0 && x.userdata >= 0;
+            if tag_of(tag) == CALLBACK && !open && !self.is_top_function(v) {
                 return self.report(
                     "E0403",
                     "A C callback must name a top-level function",
@@ -9927,29 +10407,85 @@ impl Checker {
                     ),
                 );
             }
-            let found = self.expr(v, takes[i]);
-            if tag_of(x.params[i]) == CONST_BYTES {
-                let given = bare(self.types.resolve(found));
-                // C only reads it.
-                if same(given, Ty::String) || same(given, Ty::Vec(Ty::Byte)) {
-                    continue;
-                }
+            let place = borrowed(v);
+            if tag_of(tag) == STRUCT_MUT || place.is_some() {
+                self.lent_place(v, name, to, tag_of(tag) == STRUCT_MUT);
             }
-            if is_vec(takes[i]) && is_array(bare(self.types.resolve(found))) {
-                // C sees where the elements are.
-                self.expect(
-                    element(takes[i]),
-                    element(bare(self.types.resolve(found))),
-                    v.start,
-                    v.end,
-                    "function argument",
-                );
-                continue;
-            }
-            self.coerce(takes[i], found, v, v.start, v.end, "function argument");
+            self.c_argument(place ?? v, takes[to], tag);
         }
         self.callee_of[e.id] = at;
         return self.functions[at].returns;
+    }
+
+    /// The argument `v` for a parameter of C, `want` with this tag.
+    fn c_argument(Expr v, Ty want, int tag) {
+        let found = self.expr(v, want);
+        if tag_of(tag) == CONST_BYTES {
+            let given = bare(self.types.resolve(found));
+            // C only reads it.
+            if same(given, Ty::String) || same(given, Ty::Vec(Ty::Byte)) {
+                return;
+            }
+        }
+        if is_vec(bare(want)) && is_array(bare(self.types.resolve(found))) {
+            // C sees where the elements are.
+            self.expect(
+                element(bare(want)),
+                element(bare(self.types.resolve(found))),
+                v.start,
+                v.end,
+                "function argument",
+            );
+            return;
+        }
+        self.coerce(want, found, v, v.start, v.end, "function argument");
+    }
+
+    /// Whether argument `v` for parameter `i` of the C function `name` is `mut place`,
+    /// as it is where C writes a struct back and only there.
+    fn lent_place(Expr v, string name, int i, bool wanted) {
+        let of = "parameter " + (i + 1).show();
+        let place = borrowed(peel(v));
+        if place.is_none() {
+            self.report(
+                "E0150",
+                of + " of `" + name +
+                "` is `mut`: C writes the struct back, so it takes `mut place`",
+                v.start,
+                v.end,
+                Option::Some(
+                    "write `mut` before the variable or field C fills, as in `f(mut props)`",
+                ),
+            );
+            return;
+        }
+        if !wanted {
+            self.report(
+                "E0150",
+                "`mut` here borrows nothing: " + of + " of `" + name + "` is not a `mut` struct",
+                v.start,
+                v.end,
+                Option::Some(
+                    "drop the `mut`, or declare the parameter `mut S` when C writes the struct",
+                ),
+            );
+            return;
+        }
+        let is_place = match peel(place ?? v).kind {
+            ExprKind::Name(_) => true,
+            ExprKind::Field(_, _) => true,
+            ExprKind::Index(_, _) => true,
+            default => false,
+        };
+        if !is_place {
+            self.report(
+                "E0150",
+                of + " of `" + name + "` writes back: `mut` takes a variable, a field or an element",
+                v.start,
+                v.end,
+                Option::Some("store the record in a variable first: `let p = …; f(mut p);`"),
+            );
+        }
     }
 
     /// Whether `e` names a function of the program that is not generic.
@@ -11197,6 +11733,9 @@ impl Checker {
             default => "",
         };
         let ty = self.types.resolve(of);
+        if is_c_function(ty) {
+            return self.pointer_call(e, bare(ty), args);
+        }
         let of_rank = self.rank(ty);
         let (takes, gives) = match ty {
             Ty::Fn(takes, gives) => (takes, gives),
@@ -11651,7 +12190,7 @@ impl Checker {
             self.no_ordering(e, op, ty);
             return Ty::Bool;
         }
-        if has_handle(ty) {
+        if has_handle(ty) || !equality && is_c_pointer(ty) {
             self.refuse("a comparison of handles");
         }
         if is_tuple(ty) && !equality {
@@ -13284,7 +13823,7 @@ impl Checker {
                     Option::Some("pass `--allow-ffi-exec`"),
                 );
             }
-            if let Option::Some(x) = self.own_way(at) {
+            if let Option::Some(x) = self.own_way(at, args) {
                 return self.extern_call(e, name, at, x, args);
             }
         }
@@ -14714,6 +15253,9 @@ impl Checker {
                 ),
             );
         }
+        if is_c_pointer(from) && is_c_pointer(to) && (is_c_function(from) || is_c_function(to)) {
+            return to;
+        }
         if let Option::Some(a) = points_at(from) {
             if let Option::Some(b) = points_at(to) {
                 if a == "" || b == "" {
@@ -15235,10 +15777,34 @@ impl Checker {
         return c[0];
     }
 
-    /// The type of what a pattern is matched with.
-    fn scrutinee(Expr e) -> Ty {
+    /// The type that a pattern says, where it says one.
+    fn type_by(Pattern p) -> Option<Ty> {
+        return match p.kind {
+            PatternKind::Group(x) => self.type_by(x),
+            PatternKind::Or(all) => self.type_by(all[0]),
+            PatternKind::Int(_) => Option::Some(Ty::Int),
+            PatternKind::Case(path, _) => match self.case_at(path) {
+                Option::Some(c) => Option::Some(c[0]),
+                Option::None => Option::None,
+            },
+            default => Option::None,
+        };
+    }
+
+    /// The type of what a pattern is matched with, `first` or one after it.
+    fn scrutinee(Expr e, Option<Pattern> first) -> Ty {
         self.replies = self.replies || is_yield(e);
         let of = self.types.whole(self.expr(e, Ty::Unknown));
+        if let Ty::Var(_) = bare(of) {
+            // Its uses did not say yet.
+            if let Option::Some(p) = first {
+                if let Option::Some(ty) = self.type_by(p) {
+                    if self.expect(bare(of), ty, e.start, e.end, "match") {
+                        of = self.types.whole(of);
+                    }
+                }
+            }
+        }
         let ty = bare(of);
         if is_enum(ty) ||
            same(ty, Ty::Int) ||
@@ -15256,7 +15822,14 @@ impl Checker {
             self.replies = self.replies || is_yield(x);
             self.types.whole(self.expr(x, Ty::Unknown))
         } else {
-            self.scrutinee(x)
+            self.scrutinee(
+                x,
+                if arms.len() > 0 {
+                    Option::Some(arms[0].pattern)
+                } else {
+                    Option::None
+                },
+            )
         };
         if self.refusal.is_some() && self.sure == self.diagnostics.len() {
             self.values_in(arms);
@@ -17242,7 +17815,7 @@ fn is_rigid(Ty t) -> bool {
 
 fn has_handle(Ty t) -> bool {
     if let Ty::Handle(_) = t {
-        return true;
+        return !is_c_pointer(t);
     }
     for x in parts(t) {
         if has_handle(x) {

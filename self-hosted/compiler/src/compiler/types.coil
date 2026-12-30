@@ -1076,15 +1076,26 @@ fn is_plain_number(Ty t) -> bool {
     return t == Ty::Int || is_float(t) || t == Ty::Bool || t == Ty::Byte;
 }
 
+/// What the name of the type of a pointer to a function of C begins with.
+const C_FUNCTION: string = "extern fn(";
+
 /// Whether the type of this name is a pointer that C gave.
 fn is_pointer(string name) -> bool {
-    return name == "ptr" || name.starts_with("ptr<");
+    return name == "ptr" || name.starts_with("ptr<") || name.starts_with(C_FUNCTION);
 }
 
 /// Whether it is a pointer of C.
 fn is_c_pointer(Ty t) -> bool {
     return match t {
         Ty::Handle(name) => is_pointer(name),
+        default => false,
+    };
+}
+
+/// Whether it is a pointer to a function of C.
+fn is_c_function(Ty t) -> bool {
+    return match t {
+        Ty::Handle(name) => name.starts_with(C_FUNCTION),
         default => false,
     };
 }
