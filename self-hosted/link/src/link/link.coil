@@ -197,15 +197,20 @@ impl Linker {
         let files: Vec<string> = [];
         let sources: Vec<string> = [];
         let classes: Vec<Row> = [];
-        let flags: Vec<(int, int)> = [];
+        let flags: Vec<(int, int, int)> = [];
         p = 0;
         for part in self.parts {
             let types = classes.len();
             let k = 0;
             for row in part.program.classes {
                 classes.push(new Row(classes.len() + 1, row));
-                if part.program.flags[k] != 0 {
-                    flags.push((classes.len(), part.program.flags[k]));
+                let drop = part.program.drops[k];
+                if drop >= 0 {
+                    // -1 where nothing makes such an object.
+                    drop = self.places[self.firsts[p] + drop];
+                }
+                if part.program.flags[k] != 0 || drop >= 0 {
+                    flags.push((classes.len(), part.program.flags[k], drop));
                 }
                 k += 1;
             }
@@ -305,7 +310,7 @@ impl Linker {
     fn reach(int f) -> Result<unit, string> {
         let p = self.part_of(f);
         if p < 0 {
-            for t in names(self.extra[f - self.total()]) {
+            for t in names(self.extra[f - self.total()], Vec::new()) {
                 self.take(t);
             }
             return Result::Ok(());
@@ -318,7 +323,7 @@ impl Linker {
                 return Result::Err(refused(program, f - self.firsts[p]));
             },
         };
-        for t in names(mir) {
+        for t in names(mir, program.drops) {
             self.take(self.number(p, t)?);
         }
         for slot in slots_of(mir) {
@@ -434,6 +439,10 @@ impl Linker {
                     Op::Alloc { kind, elems, kinds } => Op::Alloc {
                         kind: match kind {
                             AllocKind::Object(class, n) => AllocKind::Object(types + 1 + class, n),
+                            AllocKind::DropEnum(tag, place) => AllocKind::DropEnum(
+                                tag,
+                                types + 1 + place,
+                            ),
                             default => kind,
                         },
                         elems: elems,
@@ -451,7 +460,13 @@ impl Linker {
             f.value_locs[v].loc.file += files;
             v += 1;
         }
-        return pointed(f, labels);
+        let pad = f.cleanup;
+        f.cleanup = Option::None;
+        let out = pointed(f, labels);
+        if let Option::Some(x) = pad {
+            out.cleanup = Option::Some(self.linked(x, p, labels, strings, types, files));
+        }
+        return out;
     }
 
     /// `f` with the functions it calls in their places.
@@ -459,18 +474,25 @@ impl Linker {
         return pointed(f, self.places);
     }
 
-    fn setup(Vec<(int, int)> flags) -> Func {
+    /// What runs before `main`. `flags` has the types that the runtime has to know
+    /// something of: their number, what it is, and the body of their `drop`, or -1.
+    fn setup(Vec<(int, int, int)> flags) -> Func {
         let s = Ssa::begin(SETUP);
         s.func.ret = Option::Some(Ty::I64);
-        for (type_id, of) in flags {
+        for (type_id, of, drop) in flags {
             let id = s.int(type_id | of);
+            let run = if drop < 0 {
+                s.int(0)
+            } else {
+                s.emit(Ty::I64, Op::CodePtr { target: drop })
+            };
             s.emit(
                 Ty::I64,
                 Op::HostInvoke {
                     hi: Option::None,
                     id: host_id("gc_register_finalizer"),
                     layout: 0,
-                    args: [id, s.int(0)],
+                    args: [id, run],
                 },
             );
         }
@@ -611,8 +633,9 @@ fn title(Program program, int f) -> string {
     };
 }
 
-/// The functions `f` names.
-fn names(Func f) -> Vec<int> {
+/// The functions `f` names, and the `drop`s of what it makes. `drops` has those of
+/// each class.
+fn names(Func f, Vec<int> drops) -> Vec<int> {
     let out: Vec<int> = [];
     for t in f.tail_targets {
         out.push(t);
@@ -628,12 +651,23 @@ fn names(Func f) -> Vec<int> {
                 } => out.push(target),
                 Op::CodePtr { target } => out.push(target),
                 Op::Alloc { kind, elems: _, kinds: _ } => {
-                    if let AllocKind::Fn(target, _, _) = kind {
-                        out.push(target);
+                    let of = match kind {
+                        AllocKind::Fn(target, _, _) => target,
+                        AllocKind::Object(class, _) => drops[class],
+                        AllocKind::DropEnum(_, place) => drops[place],
+                        default => -1,
+                    };
+                    if of >= 0 {
+                        out.push(of);
                     }
                 },
                 default => {},
             }
+        }
+    }
+    if let Option::Some(pad) = f.cleanup {
+        for t in names(pad, drops) {
+            out.push(t);
         }
     }
     return out;
@@ -649,6 +683,11 @@ fn slots_of(Func f) -> Vec<int> {
                 Op::StoreStatic { slot, value: _ } => out.push(slot),
                 default => {},
             }
+        }
+    }
+    if let Option::Some(pad) = f.cleanup {
+        for t in slots_of(pad) {
+            out.push(t);
         }
     }
     return out;
@@ -692,6 +731,9 @@ fn pointed(Func f, Vec<int> labels) -> Func {
     while t < f.tail_targets.len() {
         f.tail_targets[t] = labels[f.tail_targets[t]];
         t += 1;
+    }
+    if let Option::Some(pad) = f.cleanup {
+        f.cleanup = Option::Some(pointed(pad, labels));
     }
     return f;
 }

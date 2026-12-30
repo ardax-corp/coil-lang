@@ -29,7 +29,7 @@ REPO = PACKAGE.parent.parent
 RELEASE = REPO / "target/release"
 GRANTS = ["-A", "--allow-libc", "--allow-memory", "--allow-ffi-exec"]
 # Programs whose output depends on a bug of the Rust compiler.
-KNOWN = {"cow_callback_element_writes.coil": "what `.map()` of a `readonly` value makes is new, not `readonly`", "cow_open_callback_writes.coil": "what `.map()` of a `readonly` value makes is new, not `readonly`", "aliased_elements_equal.coil": "a match on a nested number is not the value of its block", "sroa_box_once_identity.coil": "an array given twice to a call that writes one (#3826)", "auto_par_static_nested.coil": "an array in a tuple that is assigned to a static", "auto_par_static_nested_alias.coil": "an array in a tuple that is assigned to a static", "for_mut_shared_generic.coil": "a class with a one-letter name, no type parameter", "prelude_enum_alias.coil": "the name of a case, not its alias", "instance_heads_imported_enums.coil": "the name of a case, not its alias"}
+KNOWN = {"gen_state_machine.coil": "a generator there drops what it has when its function ends, not its block", "cow_callback_element_writes.coil": "what `.map()` of a `readonly` value makes is new, not `readonly`", "cow_open_callback_writes.coil": "what `.map()` of a `readonly` value makes is new, not `readonly`", "aliased_elements_equal.coil": "a match on a nested number is not the value of its block", "sroa_box_once_identity.coil": "an array given twice to a call that writes one (#3826)", "auto_par_static_nested.coil": "an array in a tuple that is assigned to a static", "auto_par_static_nested_alias.coil": "an array in a tuple that is assigned to a static", "for_mut_shared_generic.coil": "a class with a one-letter name, no type parameter", "prelude_enum_alias.coil": "the name of a case, not its alias", "instance_heads_imported_enums.coil": "the name of a case, not its alias"}
 HEAD = re.compile(r"^\S.*$", re.M)
 
 
@@ -377,6 +377,11 @@ def main():
                 return i, out + [("not packed", packed.stderr)]
             leaks = dict(os.environ, COIL_RC_LEAKS="1")
             a, b, again = (quiet([RELEASE / "coil", "run", *GRANTS, x], cwd=f.parent, env=leaks) for x in (tmp / f"{i}.ccoil", new, tmp / f"{i}.ccoil"))
+            if a and b and again and "fn drop(" in f.read_text(errors="replace"):
+                # The order in which objects go at one place is not specified, and
+                # Rust's -O 0 keeps those of a block until its function returns.
+                for r in a, b, again:
+                    r.stdout = b"\n".join(sorted(r.stdout.split(b"\n")))
             if a is None or again is None or (a.stdout, a.returncode) != (again.stdout, again.returncode):
                 out.append(("run differs each time", None))
             elif b is not None and (a.stdout, a.returncode) != (b.stdout, b.returncode) and f.name in KNOWN:

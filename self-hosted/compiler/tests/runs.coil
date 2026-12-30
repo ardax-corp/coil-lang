@@ -2547,3 +2547,40 @@ fn f(int n) -> string {
         text(source, "f", [3]) == "readonly P [readonly P; 1] K prelude::Option<int> true 1003",
     );
 }
+
+test("a defer runs at the end of its block, however that is left") {
+    let source = "
+class P { pub x: int, pub all: Vec<int> }
+fn part(int n) -> Result<int, string> { if n == 0 { raise \"zero\"; } return n; }
+fn walk(P log, int n) -> Result<int, string> {
+    let last = 7;
+    {
+        defer use (mut last) { last += 1; }
+        for i in 0..5 {
+            defer use (mut log, last, i) { log.all.push(i * 10 + last); }
+            if i == 1 { continue; }
+            defer use (mut log) { log.x += 1; }
+            let _ = part(n - i)?;
+            if i == 3 { break; }
+        }
+    }
+    defer use (mut log) { log.all.push(99); }
+    if last == n { return log.all.len(); }
+    return last;
+}
+fn f(int n) -> string {
+    let log = new P(0, []);
+    let was = match walk(log, n) { Ok(v) => v.show(), Err(e) => e };
+    return was + \" \" + log.x.show() + \" \" + log.all.show();
+}
+fn copies(int n) -> string {
+    let v: Vec<int> = [n];
+    let out = \"\";
+    { defer use (v, mut out) { v.push(0); out = v.show(); } v.push(5); }
+    return out + v.show();
+}";
+    assert!(text(source, "f", [2]) == "zero 2 [7, 17, 27]");
+    assert!(text(source, "f", [8]) == "4 3 [7, 17, 27, 37, 99]");
+    assert!(text(source, "f", [5]) == "8 3 [7, 17, 27, 37, 99]");
+    assert!(text(source, "copies", [3]) == "[3, 0][3, 5]");
+}

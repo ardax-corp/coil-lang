@@ -154,6 +154,11 @@ impl Walk {
                 }
                 self.join(after);
             },
+            Kind::Defer(_, x) => {
+                let before = self.bare;
+                self.expr(x);
+                self.bare = before;
+            },
             Kind::Loop(x) => {
                 self.exits.push(self.none());
                 self.expr(x);

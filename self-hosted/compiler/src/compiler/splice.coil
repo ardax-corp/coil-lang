@@ -134,7 +134,7 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
         let n = 0;
         for f in program.functions {
             if let Result::Ok(code) = f.code {
-                if taken[n] && !callable(code.mir, labels, slots) {
+                if taken[n] && !callable(code.mir, labels, slots, program.drops) {
                     taken[n] = false;
                     if own[n] < 0 {
                         labels[n] = -1;
@@ -155,7 +155,7 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
     for f in program.functions {
         if let Result::Ok(code) = f.code {
             if taken[n] {
-                for t in named(code.mir) {
+                for t in named(code.mir, program.drops) {
                     values[t] = true;
                 }
             }
@@ -224,20 +224,30 @@ fn splice(Program program, Section section, int strings, int types) -> Spliced {
         n += 1;
     }
     if let Option::Some(at) = place.get("__finalizer_setup") {
-        tell(section.bodies[at].func, program.flags, types);
+        tell(section.bodies[at].func, program, labels, types);
     }
     return new Spliced(section, names, refused);
 }
 
 /// Adds our classes to what `f` tells the runtime of the others.
-fn tell(Func f, Vec<int> flags, int types) {
+fn tell(Func f, Program program, Vec<int> labels, int types) {
     let next = f.types.len();
     let all: Vec<Inst> = [];
     let i = 0;
-    for n in flags {
-        if n != 0 {
+    for n in program.flags {
+        let drop = program.drops[i];
+        if n != 0 || drop >= 0 && labels[drop] >= 0 {
             all.push(new Inst(next, Op::Const { value: Const::I64(n | types + 1 + i) }));
-            all.push(new Inst(next + 1, Op::Const { value: Const::I64(0) }));
+            all.push(
+                new Inst(
+                    next + 1,
+                    if drop >= 0 && labels[drop] >= 0 {
+                        Op::CodePtr { target: labels[drop] }
+                    } else {
+                        Op::Const { value: Const::I64(0) }
+                    },
+                ),
+            );
             all.push(
                 new Inst(
                     next + 2,
@@ -452,8 +462,8 @@ fn same(Option<Ty> a, Option<Ty> b) -> bool {
     };
 }
 
-/// The functions that `f` makes values of.
-fn named(Func f) -> Vec<int> {
+/// The functions that `f` makes values of, and the `drop`s of its objects.
+fn named(Func f, Vec<int> drops) -> Vec<int> {
     let out: Vec<int> = [];
     for b in f.blocks {
         for x in b.insts {
@@ -461,14 +471,32 @@ fn named(Func f) -> Vec<int> {
                 if let AllocKind::Fn(target, _, _) = kind {
                     out.push(target);
                 }
+                let class = class_of(kind);
+                if class >= 0 && drops[class] >= 0 {
+                    out.push(drops[class]);
+                }
             }
+        }
+    }
+    if let Option::Some(pad) = f.cleanup {
+        for t in named(pad, drops) {
+            out.push(t);
         }
     }
     return out;
 }
 
+/// The place among the classes of the type that `kind` makes, or -1.
+fn class_of(AllocKind kind) -> int {
+    return match kind {
+        AllocKind::Object(class, _) => class,
+        AllocKind::DropEnum(_, place) => place,
+        default => -1,
+    };
+}
+
 /// Whether all that `f` calls has a label.
-fn callable(Func f, Vec<int> labels, Vec<int> slots) -> bool {
+fn callable(Func f, Vec<int> labels, Vec<int> slots, Vec<int> drops) -> bool {
     for b in f.blocks {
         for x in b.insts {
             if let Op::Call {
@@ -497,6 +525,10 @@ fn callable(Func f, Vec<int> labels, Vec<int> slots) -> bool {
                         return false;
                     }
                 }
+                let class = class_of(kind);
+                if class >= 0 && drops[class] >= 0 && labels[drops[class]] < 0 {
+                    return false;
+                }
             }
         }
     }
@@ -504,6 +536,9 @@ fn callable(Func f, Vec<int> labels, Vec<int> slots) -> bool {
         if labels[t] < 0 {
             return false;
         }
+    }
+    if let Option::Some(pad) = f.cleanup {
+        return callable(pad, labels, slots, drops);
     }
     return true;
 }
@@ -551,6 +586,16 @@ fn linked(Func f, Vec<int> labels, Vec<int> slots, int file, int strings, int ty
                         },
                     );
                 }
+                if let AllocKind::DropEnum(tag, place) = kind {
+                    f.blocks[b].insts[i] = new Inst(
+                        x.dest,
+                        Op::Alloc {
+                            kind: AllocKind::DropEnum(tag, types + 1 + place),
+                            elems: elems,
+                            kinds: kinds,
+                        },
+                    );
+                }
             }
             i += 1;
         }
@@ -565,6 +610,9 @@ fn linked(Func f, Vec<int> labels, Vec<int> slots, int file, int strings, int ty
     while v < f.value_locs.len() {
         f.value_locs[v].loc.file = file;
         v += 1;
+    }
+    if let Option::Some(pad) = f.cleanup {
+        f.cleanup = Option::Some(linked(pad, labels, slots, file, strings, types));
     }
     return f;
 }

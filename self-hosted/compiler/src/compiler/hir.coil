@@ -104,6 +104,9 @@ enum Kind {
     Assign(int, int, Gives),
     If(int, int, Option<int>),
     Loop(int),
+    /// A body that runs when the block ends, with the locals it has of others and
+    /// whether it borrows each.
+    Defer(Vec<(int, bool)>, int),
     /// What each turn binds, a range or `Vec`, the body.
     ForIn(Pat, int, int),
     Break,
@@ -210,6 +213,9 @@ fn below(Kind k) -> Vec<int> {
             if let Option::Some(x) = other {
                 out.push(x);
             }
+        },
+        Kind::Defer(_, a) => {
+            out = [a];
         },
         Kind::Loop(a) => {
             out = [a];

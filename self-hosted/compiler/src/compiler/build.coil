@@ -542,6 +542,10 @@ impl Builder {
             if self.is_other_name(s) {
                 continue;
             }
+            if let StmtKind::Defer(d) = s.kind {
+                self.defer_(s, d.body, stmts);
+                continue;
+            }
             let x = self.stmt(s);
             if i == b.stmts.len() && b.tail.is_none() && (gives_value(s) || body && is_expr(s)) {
                 tail = Option::Some(x);
@@ -553,6 +557,28 @@ impl Builder {
             tail = Option::Some(self.expr(e));
         }
         return self.add(self.checked.types[b.id], b.start, b.end, Kind::Block(stmts, tail));
+    }
+
+    /// Adds the copies that `defer` takes, and itself.
+    fn defer_(Stmt s, Block body, Vec<int> stmts) {
+        let held: Vec<(int, bool)> = [];
+        for c in self.checked.deferred.get(s.id).unwrap_or(Vec::new()) {
+            let from = self.held(c[0]);
+            if c[0] == c[1] {
+                held.push((from, true));
+                continue;
+            }
+            let own = self.body.locals[from];
+            self.body.locals[c[1]].seen = own.seen;
+            let v = self.add(own.ty, s.start, s.end, Kind::Local(from));
+            if let Option::Some(t) = own.seen {
+                self.body.seen.insert(v, t);
+            }
+            stmts.push(self.add(Ty::Unit, s.start, s.end, Kind::Let(c[1], Option::Some(v))));
+            held.push((c[1], false));
+        }
+        let x = self.block(body, false);
+        stmts.push(self.add(Ty::Unit, s.start, s.end, Kind::Defer(held, x)));
     }
 
     /// The checks of the `requires` clauses, then what `old` keeps.

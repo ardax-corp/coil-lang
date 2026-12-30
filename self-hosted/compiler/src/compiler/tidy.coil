@@ -173,6 +173,7 @@ fn renamed(Op op, Vec<int> to) -> Op {
         },
         Op::Cow { src, unique, field } => Op::Cow { src: to[src], unique: unique, field: field },
         Op::CowPin { src } => Op::CowPin { src: to[src] },
+        Op::KeepAlive { value } => Op::KeepAlive { value: to[value] },
         Op::CowUnpin { src, saved } => Op::CowUnpin { src: to[src], saved: to[saved] },
         Op::CowIndex { array, index } => Op::CowIndex { array: to[array], index: to[index] },
         Op::Index { array, index, unchecked } => Op::Index {
@@ -244,6 +245,7 @@ fn renamed(Op op, Vec<int> to) -> Op {
         Op::Panic { msg, explicit } => Op::Panic { msg: to[msg], explicit: explicit },
         Op::RcInc { src, guard } => Op::RcInc { src: to[src], guard: other(guard, to) },
         Op::HomeStore { home, value } => Op::HomeStore { home: home, value: to[value] },
+        Op::HomeLoad { home: _ } => op,
         Op::RcDec { src, guard } => Op::RcDec { src: to[src], guard: other(guard, to) },
         default => panic "an operation lowering does not make",
     };

@@ -22,6 +22,7 @@ use compiler::load::written_below;
 use syntax::walk::Node;
 use syntax::walk::children;
 use syntax::ast::Contract;
+use syntax::ast::Defer;
 use syntax::ast::ContractKind;
 use compiler::constant::eval;
 use compiler::constant::peel;
@@ -342,6 +343,9 @@ class Checked {
     pub field_of: Vec<int>,
     /// The lambda that an expression is.
     pub lambdas: HashMap<int, Inner>,
+    /// What a `defer` captures: the local, and the one that its body has of it, the
+    /// same where it borrows.
+    pub deferred: HashMap<int, Vec<(int, int)>>,
     /// What the type parameters of a called function stand for in a call.
     pub given: HashMap<int, Vec<Ty>>,
     /// The locals of `E::Case { a, b }`, for each payload, -1 where it has a
@@ -504,6 +508,11 @@ fn check(Modules program) -> Checked {
         "",
         "",
         HashMap::new(),
+        HashMap::new(),
+        false,
+        HashMap::new(),
+        0,
+        0,
         Vec::new(),
         HashMap::new(),
         Vec::new(),
@@ -695,6 +704,7 @@ fn check(Modules program) -> Checked {
         c.case_of,
         c.field_of,
         lambdas,
+        c.deferred,
         given,
         c.bound,
         c.enums,
@@ -1246,6 +1256,15 @@ class Checker {
     /// The name of the function or lambda being checked.
     pub inside: string,
     pub lambdas: HashMap<int, Inner>,
+    pub deferred: HashMap<int, Vec<(int, int)>>,
+    /// Whether the body of a `defer` is being checked, and the locals an assignment
+    /// in it is lost to: a copy, or one of the block that has ended then.
+    pub leaving: bool,
+    pub lost_to: HashMap<int, bool>,
+    /// How many of the locals a lambda takes and captures.
+    pub caught: int,
+    /// The first of the locals of the block in `scope`.
+    pub block_at: int,
     /// The locals in scope around the lambda being checked.
     pub around: Vec<string>,
     /// The instance that each function of one is of.
@@ -1921,6 +1940,15 @@ impl Checker {
                 if f.contracts.len() > 0 {
                     refusal = Option::Some("a trait with contracts");
                 }
+                if f.name.text == "drop" {
+                    self.report(
+                        "E0126",
+                        "fn drop(self) is only allowed on inherent class impls, not traits",
+                        m.start,
+                        m.end,
+                        Option::None,
+                    );
+                }
             } else if is_type_name(m) {
                 types.push(type_name(m));
             } else {
@@ -2231,6 +2259,9 @@ impl Checker {
                             Option::None,
                             refusal,
                             false,
+                            -1,
+                            false,
+                            -1,
                         ),
                     );
             }
@@ -2284,6 +2315,8 @@ impl Checker {
                             c.kind != ClassKind::Plain,
                             c.kind == ClassKind::View,
                             c.is_readonly,
+                            -1,
+                            false,
                         ),
                     );
             }
@@ -2379,6 +2412,13 @@ impl Checker {
         if self.is_on_trait(x, item) {
             return;
         }
+        for m in x.members {
+            if let ItemKind::Function(f) = m.kind {
+                if f.name.text == "drop" {
+                    self.drop_mistake(m, f, x);
+                }
+            }
+        }
         for p in x.type_params {
             let name = p.name.text;
             if x.of.is_none() && (name == "string" || scalar(name).is_some()) {
@@ -2421,6 +2461,13 @@ impl Checker {
                     refusal = Option::Some("a bound on a type parameter");
                 }
                 let key = head(of) + "." + f.name.text;
+                if f.name.text == "drop" {
+                    if let Ty::Class(at, _, _) = of {
+                        self.classes[at].drop = self.functions.len();
+                    } else if let Ty::Enum(at, _, _) = of {
+                        self.enums[at].drop = self.functions.len();
+                    }
+                }
                 if let Option::Some(at) = self.methods.get(key) {
                     self.add_rival(at, m);
                 } else {
@@ -2541,6 +2588,9 @@ impl Checker {
         for m in x.members {
             if let ItemKind::Function(f) = m.kind {
                 self.hints(m, "");
+                if f.name.text == "drop" {
+                    self.drop_mistake(m, f, x);
+                }
                 if !self.traits.all[of].methods.contains(f.name.text) {
                     self.report(
                         "E0119",
@@ -3071,43 +3121,72 @@ impl Checker {
         return Ty::Unknown;
     }
 
-    /// Refuses the enums with a `drop`, which needs the object even where the
-    /// cases are plain, or with a `==` of their own. By name alone: the `impl`
-    /// may stand in another module than the enum.
+    /// Finds the classes with a `drop`. An object of one owns something outside, so
+    /// nothing copies it, like one of a `shared class`. The `impl` may stand in
+    /// another module than the class.
     fn own_methods(Vec<Module> modules) {
-        let own: HashMap<string, string> = HashMap::new();
+        let i = 0;
         for m in modules {
+            self.enter(i);
+            i += 1;
             for item in m.tree.items {
                 if let ItemKind::Impl(x) = item.kind {
+                    if x.of.is_some() || !has_drop(x) {
+                        continue;
+                    }
                     if let TypeKind::Named(path, _) = x.target.kind {
-                        for f in x.members {
-                            if let ItemKind::Function(f) = f.kind {
-                                let name = f.name.text;
-                                if name == "drop" {
-                                    own.insert(path.segments[path.segments.len() - 1].text, name);
-                                    break;
-                                }
+                        if let Option::Some(at) = self.class_at(path, path.segments.len()) {
+                            if !self.classes[at].sealed {
+                                self.classes[at].shared = true;
                             }
                         }
                     }
                 }
             }
         }
-        let i = 0;
-        while i < self.enums.len() {
-            let parts = self.enums[i].name.split("::");
-            if let Option::Some(name) = own.get(parts[parts.len() - 1]) {
-                self.enums[i].refusal = Option::Some("an enum with its own `" + name + "`");
+    }
+
+    /// Reports what is wrong with the `drop` that `m` declares for `of`, the type of
+    /// an `impl`.
+    fn drop_mistake(Item m, Function f, Impl x) {
+        let sealed = false;
+        let backed = false;
+        let known = false;
+        let again = false;
+        if let TypeKind::Named(path, _) = x.target.kind {
+            if let Option::Some(at) = self.class_at(path, path.segments.len()) {
+                sealed = self.classes[at].sealed;
+                known = !self.classes[at].native;
+                again = self.classes[at].drop != -1;
+                self.classes[at].drop = -2;
+            } else if let Option::Some(at) = self.enum_at(path, path.segments.len()) {
+                backed = self.enums[at].numbers.is_some();
+                known = true;
+                again = self.enums[at].drop != -1;
+                self.enums[at].drop = -2;
             }
-            i += 1;
         }
-        i = 0;
-        while i < self.classes.len() {
-            let parts = self.classes[i].name.split("::");
-            if own.get(parts[parts.len() - 1]) == Option::Some("drop") {
-                self.classes[i].refusal = Option::Some("a class with a `drop`");
-            }
-            i += 1;
+        let why = if x.of.is_some() {
+            "fn drop(self) is only allowed on inherent class impls, not trait instances"
+        } else if !known {
+            "fn drop(self) is only allowed on nominal classes and enums"
+        } else if sealed {
+            "fn drop(self) is not allowed on a readonly class: its instances are values, with no identity to finalise"
+        } else if backed {
+            "fn drop(self) is not allowed on scalar-backed enums (they are not heap values)"
+        } else if f.is_static {
+            "fn drop must take self by value; static drop is not allowed"
+        } else if f.params.params.len() > 0 {
+            "fn drop(self) must have no extra parameters"
+        } else if again {
+            "duplicate fn drop(self) for this class"
+        } else if f.is_gen || !gives_unit(f) {
+            "fn drop(self) must return unit"
+        } else {
+            ""
+        };
+        if why != "" {
+            self.report("E0126", why, m.start, m.end, Option::None);
         }
     }
 
@@ -4851,6 +4930,8 @@ impl Checker {
     /// The type of the block's value, checked against `want`.
     fn block(Block b, Ty want) -> Ty {
         let depth = self.scope.len();
+        let around = self.block_at;
+        self.block_at = depth;
         let ty = Ty::Unit;
         let i = 0;
         for s in b.stmts {
@@ -4861,6 +4942,7 @@ impl Checker {
             ty = self.effect(e, want);
         }
         self.leave_scope(depth);
+        self.block_at = around;
         self.node_types[b.id] = ty;
         return ty;
     }
@@ -4874,8 +4956,8 @@ impl Checker {
                 default => self.refuse("a declaration in a body"),
             },
             StmtKind::Return(value) => self.return_(value, s),
-            StmtKind::Break => self.jump(),
-            StmtKind::Continue => self.jump(),
+            StmtKind::Break => self.jump("`break`", s),
+            StmtKind::Continue => self.jump("`continue`", s),
             StmtKind::For(f) => self.for_(f, s),
             StmtKind::While(w) => self.while_(w),
             StmtKind::Block(b) => if last {
@@ -4900,7 +4982,7 @@ impl Checker {
                 }
             },
             StmtKind::Error => Ty::Unknown,
-            StmtKind::Defer(_) => self.refuse("defer"),
+            StmtKind::Defer(d) => self.defer_(d, s),
             StmtKind::Region(_) => self.refuse("region"),
             StmtKind::ComptimeIf(_) => self.refuse("comptime"),
         };
@@ -5095,6 +5177,9 @@ impl Checker {
     }
 
     fn return_(Option<Expr> value, Stmt s) -> Ty {
+        if !self.stays("`return`", s.start, s.end) {
+            return Ty::Never;
+        }
         if let Option::Some(e) = value {
             let want = if names_result(e) {
                 self.returns
@@ -5143,7 +5228,146 @@ impl Checker {
         };
     }
 
-    fn jump() -> Ty {
+    /// `defer use (x, mut y) { … }`: the body sees only what it captures.
+    fn defer_(Defer d, Stmt s) -> Ty {
+        let of: Vec<int> = [];
+        for c in d.captures {
+            let l = self.lookup(c.name.text);
+            if l < 0 {
+                if self.is_around(c.name.text) ||
+                   self.names.functions.contains(c.name.text) ||
+                   self.names.constants.contains(c.name.text) {
+                    return self.refuse("a capture of no local");
+                }
+                return self.report(
+                    "E0100",
+                    "Cannot find value `" + c.name.text + "` in this scope",
+                    s.start,
+                    s.end,
+                    Option::None,
+                );
+            }
+            if c.borrow && self.locals[l].kind == LocalKind::Borrow && l >= self.caught {
+                return self.refuse("a defer that borrows what a name borrows");
+            }
+            of.push(l);
+        }
+        let scope = self.scope;
+        let narrow = self.narrow;
+        let loops = self.loops;
+        let around = self.around;
+        let leaving = self.leaving;
+        let lost = self.lost_to;
+        let block = self.block_at;
+        for l in scope {
+            self.around.push(self.locals[l].name);
+        }
+        self.scope = Vec::new();
+        self.narrow = HashMap::new();
+        self.loops = 0;
+        self.leaving = true;
+        let held: Vec<(int, int)> = [];
+        let i = 0;
+        for c in d.captures {
+            let l = of[i];
+            i += 1;
+            if c.borrow {
+                for k in block..scope.len() {
+                    if scope[k] == l {
+                        self.lost_to.insert(l, false);
+                    }
+                }
+                self.scope.push(l);
+                held.push((l, l));
+                continue;
+            }
+            if let Option::Some(at) = self.alias.get(l) {
+                self.alias.insert(self.locals.len(), at);
+            }
+            if let Option::Some(v) = self.known.get(l) {
+                self.known.insert(self.locals.len(), v);
+            }
+            self.lost_to.insert(self.locals.len(), true);
+            held.push((l, self.locals.len()));
+            let own = self.locals[l];
+            self.declare_local(
+                own.name,
+                own.ty,
+                if own.kind == LocalKind::Const {
+                    LocalKind::Const
+                } else {
+                    LocalKind::Let
+                },
+            );
+        }
+        self.block(d.body, Ty::Unknown);
+        self.deferred.insert(s.id, held);
+        self.scope = scope;
+        self.narrow = narrow;
+        self.loops = loops;
+        self.around = around;
+        self.leaving = leaving;
+        self.lost_to = lost;
+        self.block_at = block;
+        return Ty::Unit;
+    }
+
+    /// Reports `what`, which leaves the function or a loop, where it would leave a
+    /// `defer`.
+    fn stays(string what, int start, int end) -> bool {
+        if !self.leaving {
+            return true;
+        }
+        self.report(
+            "E0146",
+            what + " cannot leave a `defer` body",
+            start,
+            end,
+            Option::Some(
+                "a defer runs while its function is already returning or unwinding; handle the error inside the block (`match`, `if let`, `.unwrap_or(..)`) or move the code out of the defer",
+            ),
+        );
+        return false;
+    }
+
+    /// An assignment to a local in a `defer` has to reach one that is still there.
+    fn reaches(Expr target, int start, int end) {
+        let name = match peel(target).kind {
+            ExprKind::Name(n) => n,
+            default => {
+                return;
+            },
+        };
+        let copy = match self.lost_to.get(self.lookup(name)) {
+            Option::Some(copy) => copy,
+            Option::None => {
+                return;
+            },
+        };
+        self.report(
+            "E0152",
+            if copy {
+                "this assigns the defer's copy of `" + name + "`, which nothing reads after it"
+            } else {
+                "`" + name +
+                "` is declared in the block this defer ends: it is gone when the defer runs"
+            },
+            start,
+            end,
+            Option::Some(
+                if copy {
+                    "capture it with `use (mut " + name + ")` to change the variable"
+                } else {
+                    "declare `" + name + "` in an outer block, or drop the assignment"
+                },
+            ),
+        );
+    }
+
+    fn jump(string what, Stmt s) -> Ty {
+        if self.loops == 0 && !self.stays(what, s.start, s.end) {
+            return Ty::Unknown;
+        }
         if self.loops == 0 {
             // The Rust compiler reports it after the checker.
             self.refuse("a break or continue outside a loop");
@@ -5405,6 +5629,9 @@ impl Checker {
 
     /// `raise e` is `return Err(e)`.
     fn raise_(Expr e, Expr x) -> Ty {
+        if !self.stays("`raise`", e.start, e.end) {
+            return Ty::Never;
+        }
         if let ExprKind::Try(_) = peel(x).kind {
             return self.report(
                 "E0114",
@@ -5805,6 +6032,11 @@ impl Checker {
         let passes = self.passes;
         let inside = self.inside;
         let around = self.around;
+        let leaving = self.leaving;
+        let lost = self.lost_to;
+        let block = self.block_at;
+        self.leaving = false;
+        self.lost_to = HashMap::new();
         for l in scope {
             self.around.push(locals[l].name);
         }
@@ -5849,7 +6081,10 @@ impl Checker {
             );
             i += 1;
         }
+        let caught = self.caught;
+        self.caught = self.locals.len();
         self.lambda_body(f.body);
+        self.caught = caught;
         self
             .lambdas
             .insert(
@@ -5867,6 +6102,9 @@ impl Checker {
         self.passes = passes;
         self.inside = inside;
         self.around = around;
+        self.leaving = leaving;
+        self.lost_to = lost;
+        self.block_at = block;
         return fn_type(takes, self.types.whole(gives));
     }
 
@@ -6443,6 +6681,7 @@ impl Checker {
     }
 
     fn assign(Expr e, Expr target, Option<BinaryOp> op, Expr value) -> Ty {
+        self.reaches(target, e.start, e.end);
         if let ExprKind::Name(n) = peel(target).kind {
             if self.alias.contains(self.lookup(n)) {
                 return self.refuse("another value for the name of a generic function");
@@ -6741,6 +6980,7 @@ impl Checker {
     }
 
     fn adjust(Expr e, Adjust a) -> Ty {
+        self.reaches(a.target, e.start, e.end);
         let ty = self.types.resolve(self.place(a.target));
         return match ty {
             Ty::Int => ty,
@@ -7096,7 +7336,8 @@ impl Checker {
 
     /// Reports the use of a private member outside of the class's methods.
     fn may_use(Expr e, string what, string name, Ty owner, bool open) {
-        if open || head(owner) == self.owner {
+        // Anyone may let an object go early.
+        if open || head(owner) == self.owner || name == "drop" && what == "method" {
             return;
         }
         let of = short(name_of(owner));
@@ -8926,6 +9167,9 @@ impl Checker {
                 Option::Some("use `raise err;` — `raise` already early-returns `Err`"),
             );
         }
+        if !self.stays("`?`", e.start, e.end) {
+            return Ty::Unknown;
+        }
         let ty = self.types.resolve(self.expr(x, Ty::Unknown));
         let test = self.functions[self.at].test.is_some();
         if let Ty::Option(t) = ty {
@@ -9255,4 +9499,28 @@ fn is_result(Ty t) -> bool {
         Ty::Result(_, _) => true,
         default => false,
     };
+}
+
+/// Whether an `impl` has a method `drop`.
+fn has_drop(Impl x) -> bool {
+    for m in x.members {
+        if let ItemKind::Function(f) = m.kind {
+            if f.name.text == "drop" {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Whether `f` does not say that it gives something.
+fn gives_unit(Function f) -> bool {
+    if let Option::Some(t) = f.returns {
+        return match t.kind {
+            TypeKind::Tuple(of) => of.len() == 0,
+            TypeKind::Named(path, _) => path.text() == "unit",
+            default => false,
+        };
+    }
+    return true;
 }

@@ -850,3 +850,37 @@ test("writes to readonly values") {
         "E0119 `typeof` requires a ground type, found `T`",
     );
 }
+
+test("what a defer cannot do, and a drop") {
+    let c = "class C { pub x: int } ";
+    assert!(
+        errors("fn f() -> int { defer { return 1; } return 2; }") ==
+        "E0146 `return` cannot leave a `defer` body",
+    );
+    assert!(
+        errors("fn f() { for i in 0..3 { defer { break; } } }") ==
+        "E0146 `break` cannot leave a `defer` body",
+    );
+    assert!(
+        errors("fn f() { let n = 1; { defer use (n) { n = 2; } } }") ==
+        "E0152 this assigns the defer's copy of `n`, which nothing reads after it",
+    );
+    assert!(
+        errors("fn f() { let n = 1; defer use (mut n) { n = 2; } }") ==
+        "E0152 `n` is declared in the block this defer ends: it is gone when the defer runs",
+    );
+    assert!(
+        errors(
+            "fn g() -> Option<int> { return None; } fn f() -> Option<int> { defer { let _ = g()?; } return None; }",
+        ) == "E0146 `?` cannot leave a `defer` body",
+    );
+    assert!(
+        errors(c + "impl C { fn drop(int n) {} }") ==
+        "E0126 fn drop(self) must have no extra parameters",
+    );
+    assert!(
+        errors(c + "impl C { fn drop() -> int { return 1; } }") ==
+        "E0126 fn drop(self) must return unit",
+    );
+    assert!(errors(c + "impl C { fn drop() {} } fn f(C c) { c.drop(); }") == "");
+}
