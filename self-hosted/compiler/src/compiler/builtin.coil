@@ -319,6 +319,8 @@ impl Option<T> {
     pub fn filter(T -> bool pred) -> Option<T> { let keep = match self { Option::Some(v) => pred(v), Option::None => false }; if keep { return self; } return Option::None; }
     pub fn ok_or<E>(E err) -> Result<T, E> { return match self { Option::Some(v) => Result::Ok(v), Option::None => Result::Err(err) }; }
 }
+impl Range<T> { pub fn to_vec() -> Vec<T> { let out: Vec<T> = Vec::new(); for x in self { out.push(x); } return out; } }
+impl RangeInclusive<T> { pub fn to_vec() -> Vec<T> { let out: Vec<T> = Vec::new(); for x in self { out.push(x); } return out; } }
 impl Result<T, E> {
     pub fn is_ok() -> bool { return match self { Result::Ok(_) => true, Result::Err(_) => false }; }
     pub fn is_err() -> bool { return match self { Result::Ok(_) => false, Result::Err(_) => true }; }
@@ -331,6 +333,22 @@ impl Result<T, E> {
     pub fn and_then<U>(T -> Result<U, E> f) -> Result<U, E> { return match self { Result::Ok(v) => f(v), Result::Err(e) => Result::Err(e) }; }
     pub fn or_else<F>(E -> Result<T, F> f) -> Result<T, F> { return match self { Result::Ok(v) => Result::Ok(v), Result::Err(e) => f(e) }; }
 }
+enum GeneratorStep<Y, R> { Yielded(Y), Returned(R) }
+impl GeneratorStep<Y, R> {
+    pub fn expect_yield() -> Y {
+        return match self {
+            GeneratorStep::Yielded(item) => item,
+            GeneratorStep::Returned(_) => panic \"expected a yield, generator finished\",
+        };
+    }
+    pub fn expect_return() -> R {
+        return match self {
+            GeneratorStep::Returned(value) => value,
+            GeneratorStep::Yielded(_) => panic \"expected completion, generator yielded\",
+        };
+    }
+}
+shared class coroutine<Y, S, R> {}
 trait __Same<T> { fn __same(T a, T b) -> bool {} }
 impl __Same for Option<T: Eq> {
     pub fn __same(Option<T> a, Option<T> b) -> bool {

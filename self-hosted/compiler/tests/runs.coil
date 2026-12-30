@@ -41,6 +41,23 @@ class Heap {
     pub widths: Vec<int>,
     /// The words of the program's statics.
     pub globals: Vec<int>,
+    pub frames: Vec<Frame>,
+}
+
+/// How far a call has come. That of a generator stops at each `yield`.
+shared class Frame {
+    pub at: int,
+    /// What it is given and lets go of, until it is started.
+    pub args: Vec<int>,
+    pub v: Vec<int>,
+    /// The words it has to let go of where it does not go on.
+    pub homes: Vec<int>,
+    pub from: int,
+    pub block: int,
+    pub inst: int,
+    /// Where it goes on by taking what is sent, or its first step.
+    pub waits: bool,
+    pub done: bool,
 }
 
 /// The count of a literal, which nothing lets go of.
@@ -50,6 +67,9 @@ const FIRST: int = 1000000;
 
 /// The width of a function value is this and which function it is.
 const FUNCTIONS: int = 1000;
+
+/// The width of a generator is this and which frame it is.
+const GENERATORS: int = 1000000;
 
 impl Heap {
     pub fn add(string s, int count) -> int {
@@ -97,6 +117,21 @@ impl Heap {
         for w in words {
             self.count(w, 1);
         }
+        return v;
+    }
+
+    /// Function `target` before its first step.
+    pub fn generator(Program program, int target, Vec<int> words) -> int {
+        let f = match program.functions[target].code {
+            Result::Ok(c) => c.mir,
+            Result::Err(why) => panic why,
+        };
+        let v = self.object(Vec::new());
+        self.widths[self.widths.len() - 1] = GENERATORS + self.frames.len();
+        for w in words {
+            self.count(w, 1);
+        }
+        self.frames.push(begun(f, target, words));
         return v;
     }
 
@@ -208,6 +243,23 @@ impl Heap {
             for w in self.words[i] {
                 self.count(w, -1);
             }
+            if self.widths[i] >= GENERATORS {
+                let f = self.frames[self.widths[i] - GENERATORS];
+                self.leave(f);
+            }
+        }
+    }
+
+    /// `f` does not go on: it lets go of what it holds.
+    pub fn leave(Frame f) {
+        if !f.done {
+            f.done = true;
+            for w in f.homes {
+                self.count(w, -1);
+            }
+            for w in f.args {
+                self.count(w, -1);
+            }
         }
     }
 
@@ -268,6 +320,7 @@ impl Heap {
 
 fn empty() -> Heap {
     return new Heap(
+        Vec::new(),
         Vec::new(),
         Vec::new(),
         Vec::new(),
@@ -391,6 +444,10 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
         Result::Ok(c) => c.mir,
         Result::Err(why) => panic why,
     };
+    return go(program, begun(f, at, args), Option::None, heap);
+}
+
+fn begun(Func f, int at, Vec<int> args) -> Frame {
     let v: Vec<int> = [];
     for t in f.types {
         v.push(0);
@@ -400,11 +457,75 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
         v[p] = args[i];
         i += 1;
     }
-    let from = -1;
-    let b = 0;
+    let homes: Vec<int> = [];
+    for t in f.homes {
+        homes.push(0);
+    }
+    return new Frame(at, args, v, homes, -1, 0, 0, false, false);
+}
+
+/// The next step of a generator, which is sent `sent`.
+fn step(Program program, int handle, Option<int> sent, Heap heap) -> int {
+    let frame = heap.frames[heap.width(handle) - GENERATORS];
+    need(!frame.done, "a generator that is done goes on");
+    return go(program, frame, sent, heap)[0];
+}
+
+/// Goes on with `frame` to its next `yield` or its end: the words of either.
+fn go(Program program, Frame frame, Option<int> sent, Heap heap) -> Vec<int> {
+    let f = match program.functions[frame.at].code {
+        Result::Ok(c) => c.mir,
+        Result::Err(why) => panic why,
+    };
+    let v = frame.v;
+    frame.args = [];
+    let from = frame.from;
+    let b = frame.block;
+    let start = frame.inst;
     while true {
         let next: Vec<int> = v;
-        for x in f.blocks[b].insts {
+        for i in start..f.blocks[b].insts.len() {
+            let x = f.blocks[b].insts[i];
+            if let Op::Yield {
+                value,
+                from: other,
+                receive: _,
+                missing,
+            } = x.op {
+                if other || !frame.waits {
+                    let word = v[value];
+                    if other {
+                        let inner = heap.frames[heap.width(word) - GENERATORS];
+                        word = step(
+                            program,
+                            word,
+                            if frame.waits {
+                                sent
+                            } else {
+                                Option::None
+                            },
+                            heap,
+                        );
+                        if inner.done {
+                            frame.waits = false;
+                            v[x.dest] = word;
+                            continue;
+                        }
+                    }
+                    frame.v = v;
+                    frame.from = from;
+                    frame.block = b;
+                    frame.inst = i;
+                    frame.waits = true;
+                    return [word];
+                }
+                frame.waits = false;
+                v[x.dest] = sent ?? 0;
+                if let Option::Some(m) = missing {
+                    v[m] = sent.is_none() as int;
+                }
+                continue;
+            }
             // Phis read what was there before the block.
             v[x.dest] = match x.op {
                 Op::Phi { ty: _, args: list } => next[incoming(list, from)],
@@ -500,6 +621,7 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                     AllocKind::Lanes(_, n) => heap.array(read(v, elems), 2 + n),
                     AllocKind::Enum(tag) => heap.case_(tag, read(v, elems), 0),
                     AllocKind::Fn(target, _, _) => heap.function(target, read(v, elems)),
+                    AllocKind::Coro(target) => heap.generator(program, target, read(v, elems)),
                     default => panic "an object the test does not know",
                 },
                 Op::AllocAt {
@@ -589,8 +711,13 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                     let at = heap.element(v[array], v[index]);
                     own_part(heap, v[array], at)
                 },
-                // What a panic lets go of; none is caught here.
-                Op::HomeStore { home: _, value: _ } => 0,
+                // What a panic lets go of, and a generator that is left.
+                Op::HomeStore { home, value } => {
+                    frame.homes[home] = v[value];
+                    0
+                },
+                Op::ResumeCoro { handle, send } => step(program, v[handle], word_of(v, send), heap),
+                Op::DoneCoro { handle } => heap.frames[heap.width(v[handle]) - GENERATORS].done as int,
                 Op::ProductLoad { object, slot } => heap.load(v[object], slot),
                 Op::HeapFieldStore {
                     object,
@@ -631,6 +758,7 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                 default => panic "an operation the test does not know",
             };
         }
+        start = 0;
         from = b;
         match f.blocks[b].term.unwrap_or(Term::Unreachable) {
             Term::Jump(to) => {
@@ -659,6 +787,7 @@ fn call(Program program, int at, Vec<int> args, Heap heap) -> Vec<int> {
                 };
             },
             Term::Return { lo, hi, more } => {
+                frame.done = true;
                 return lane(v, lo.unwrap_or(0), hi.unwrap_or(0), more);
             },
             default => {
@@ -724,6 +853,10 @@ fn counted(Heap heap, int word, Option<int> guard, int by) -> int {
 }
 
 fn host(string name, Vec<int> args, Heap heap) -> int {
+    if name == "coro_close" {
+        heap.leave(heap.frames[heap.width(args[0]) - GENERATORS]);
+        return 0;
+    }
     if name.starts_with("vec_") {
         return host_vec(name, args, heap);
     }
@@ -763,6 +896,7 @@ fn host(string name, Vec<int> args, Heap heap) -> int {
         append(heap, out, a);
         return out;
     }
+    need(args.len() > 1, "it calls `" + name + "`: " + a);
     let b = heap.get(args[1]);
     if name == "string_concat" {
         return heap.add(a + b, 0);
@@ -2583,6 +2717,77 @@ fn copies(int n) -> string {
     assert!(text(source, "f", [8]) == "4 3 [7, 17, 27, 37, 99]");
     assert!(text(source, "f", [5]) == "8 3 [7, 17, 27, 37, 99]");
     assert!(text(source, "copies", [3]) == "[3, 0][3, 5]");
+}
+
+test("a range is a value") {
+    let source = "
+class Span { pub at: Range<int>, pub to: RangeInclusive<byte> }
+class Deck { pub n: int }
+impl IntoIterator for Deck {
+    type Item = int;
+    type IntoIter = Range<int>;
+    fn into_iter(Deck self) -> Range<int> { return 0..self.n; }
+}
+fn upto(int n) -> Range<int> { return 0..n; }
+fn total(Range<int> r) -> int { let t = 0; for i in r { t += i; } return t; }
+fn f(int n) -> string {
+    let s = new Span(2..n, (1 as byte)..=(3 as byte));
+    let out = total(upto(n)).show() + \" \" + total(s.at).show();
+    for b in s.to { out = out + \" \" + (b as int).show(); }
+    let all: Vec<Range<int>> = [0..2, 5..7];
+    all.push(n..n);
+    for r in all { out = out + \" \" + r.to_vec().show(); }
+    for i in new Deck(3) { out = out + i.show(); }
+    return out + (n..=n + 1).to_vec().show();
+}";
+    assert!(text(source, "f", [5]) == "10 9 1 2 3 [0, 1] [5, 6] []012[5, 6]");
+}
+
+test("generators") {
+    let source = "
+class A { pub n: int, }
+gen fn upto(int n) { let i = 0; while i < n { yield i; i += 1; } return n * 100; }
+fn sum(int n) -> int { let t = 0; for x in upto(n) { if x == 7 { break; } t += x; } return t; }
+fn by_hand(int n) -> int {
+    let g = upto(n);
+    let a = (resume g).expect_yield();
+    let t = a;
+    while !done(g) {
+        match resume g { Yielded(x) => { t += x; }, Returned(x) => { t += x; } }
+    }
+    return t;
+}
+gen fn echo(string first) -> coroutine<string, string, int> {
+    let k = 0;
+    let said = yield first;
+    while let Some(s) = said { k += 1; said = yield s + first; }
+    return k;
+}
+fn talk(string s) -> string {
+    let g = echo(s);
+    let a = (resume g).expect_yield();
+    let b = (resume g with \"b\").expect_yield();
+    let c = (resume g with \"c\").expect_yield();
+    return a + b + c + (resume g).expect_return().show();
+}
+gen fn inner(A a) { a.n += 1; yield a; yield a; return a.n; }
+gen fn outer(A a) -> coroutine<A> { let n = yield from inner(a); yield new A(n * 10); }
+fn both(int n) -> int { let a = new A(n); let t = a.n; for x in outer(a) { t = t * 10 + x.n; } return t; }
+gen fn pairs(Vec<string> v) -> coroutine<(int, string)> { let i = 0; for s in v { yield (i, s); i += 1; } }
+fn first(string s) -> string {
+    let out = \"\";
+    for (i, x) in pairs([s, \"y\", \"z\"]) { out = out + x + i.show(); if i == 1 { break; } }
+    return out;
+}
+gen fn may(int n) -> coroutine<Option<string>> { yield None; yield Some(n.show()); }
+fn some(int n) -> string { let out = \"\"; for o in may(n) { out = out + (o ?? \"-\"); } return out; }
+fn never(int n) -> int { let g = pairs([n.show()]); return n; }
+fn shown(int n) -> string { return talk(\"a\") + \" \" + first(\"x\") + \" \" + some(n) + never(n).show(); }";
+    assert!(run(source, "sum", [5]) == 10);
+    assert!(run(source, "sum", [9]) == 21);
+    assert!(run(source, "by_hand", [4]) == 406);
+    assert!(run(source, "both", [2]) == 2000 + 300 + 30 + 30);
+    assert!(text(source, "shown", [6]) == "abaca2 x0y1 -66");
 }
 
 test("an argument sees what a later one writes in place") {

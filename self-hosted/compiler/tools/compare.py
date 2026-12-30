@@ -29,7 +29,10 @@ REPO = PACKAGE.parent.parent
 RELEASE = REPO / "target/release"
 GRANTS = ["-A", "--allow-libc", "--allow-memory", "--allow-ffi-exec"]
 # Programs whose output depends on a bug of the Rust compiler.
-KNOWN = {"gen_state_machine.coil": "a generator there drops what it has when its function ends, not its block", "cow_callback_element_writes.coil": "what `.map()` of a `readonly` value makes is new, not `readonly`", "cow_open_callback_writes.coil": "what `.map()` of a `readonly` value makes is new, not `readonly`", "aliased_elements_equal.coil": "a match on a nested number is not the value of its block", "sroa_box_once_identity.coil": "an array given twice to a call that writes one (#3826)", "auto_par_static_nested.coil": "an array in a tuple that is assigned to a static", "auto_par_static_nested_alias.coil": "an array in a tuple that is assigned to a static", "for_mut_shared_generic.coil": "a class with a one-letter name, no type parameter", "prelude_enum_alias.coil": "the name of a case, not its alias", "instance_heads_imported_enums.coil": "the name of a case, not its alias"}
+KNOWN = {
+    "phi_object_fields.coil": "what the test wants, which the other has right on main (#3796)",
+    "enum_unit_payload_shapes.coil": "a `()` in an enum has no word, and code of the other reads one",
+    "polyfn_local_escape.coil": "a generic function as a value of one type", "range_of_ord_type_param.coil": "a call of a local that is one generic function", "gen_state_machine.coil": "a generator there drops what it has when its function ends, not its block", "cow_callback_element_writes.coil": "what `.map()` of a `readonly` value makes is new, not `readonly`", "cow_open_callback_writes.coil": "what `.map()` of a `readonly` value makes is new, not `readonly`", "aliased_elements_equal.coil": "a match on a nested number is not the value of its block", "sroa_box_once_identity.coil": "an array given twice to a call that writes one (#3826)", "auto_par_static_nested.coil": "an array in a tuple that is assigned to a static", "auto_par_static_nested_alias.coil": "an array in a tuple that is assigned to a static", "for_mut_shared_generic.coil": "a class with a one-letter name, no type parameter", "prelude_enum_alias.coil": "the name of a case, not its alias", "instance_heads_imported_enums.coil": "the name of a case, not its alias"}
 HEAD = re.compile(r"^\S.*$", re.M)
 
 
@@ -56,6 +59,7 @@ def same_form(text):
     what order the locals were numbered, how a class is spelled where one is made or its
     function called, whether the last statement of a `()`
     block is its value, and the `return Ok(())` at the end of a body."""
+    text = without_end(text)
     text = re.sub(r"enum ([\w:]+) \{(?:[^{}]|\{[^{}]*\})*\}", r"\1", text)
     text = re.sub(r" \[(pair|niche)[ :\w]+\]", "", text)
     text = re.sub(r"::v\d+\b", "", text).replace(" result-mode", "")
@@ -65,6 +69,7 @@ def same_form(text):
     text = re.sub(r"\b(?:\w+::)+(\w+::\w+#)", r"\1", text)
     text = re.sub(r"\bmake class [\w:]+ :", "make class :", text)
     text = re.sub(r"\bcall (?:\w+::)+(\w+ :)", r"call \1", text)
+    text = stepped(text)
     order = {}
     text = re.sub(r"%(\d+)", lambda m: f"%{order.setdefault(m[1], len(order))}", text)
     text = re.sub(r" \{(?:nonneg|in-bounds)\}", "", text)
@@ -101,6 +106,41 @@ def same_form(text):
         text = re.sub(r'" : string\nlit "', "", text)
         text = re.sub(r'^lit "" : string\n', "", text, flags=re.M)
     return re.sub(r"\n    return : unit\n      make Result::Ok#0 : Result<unit, \w+>\n        make tuple : unit\Z", "", text)
+
+
+def without_end(text):
+    """A generator there has a `return` after a body that never ends."""
+    out = []
+    for part in re.split(r"(?m)^(?=Function )", text):
+        lines = part.rstrip("\n").split("\n")
+        end = ["    return : never", "      make GeneratorStep::Returned#1", "        make tuple : unit"]
+        if (
+            lines[0].endswith(" coro")
+            and lines[1:3] == ["  block : never", "    block : never"]
+            and len(lines) > 6
+            and all(a.startswith(b) for a, b in zip(lines[-3:], end))
+        ):
+            part = "\n".join([lines[0]] + [l[2:] for l in lines[2:-3]]) + "\n"
+        out.append(part)
+    return "".join(out)
+
+
+def stepped(text):
+    """The text of a generator, or of what runs one, without the type an endless
+    one returns, which nothing tells, what the last `yield` of a block leaves, and
+    whether `expect_yield` is called or the `match` it is."""
+    if not text.split("\n")[0].endswith(" generic"):
+        one = r"[^<>,()]+(?:<[^<>]*>)?|\([^()]*\)"
+        text = re.sub(rf"(coroutine<(?:{one}))(, (?:{one})), [tT]\d+>", lambda m: m[1] + ("" if m[2] == ", unit" else m[2]) + ">", text)
+    if " coro" in text.split("\n")[0]:
+        text = re.sub(r"^( *(?:block|if|match)) : Option<unit>$", r"\1 : unit", text, flags=re.M)
+    for case, name, why in ("Yielded#0", "yield", "expected a yield, generator finished"), ("Returned#1", "return", "expected completion, generator yielded"):
+        text = re.sub(rf"""^( *)match( : .*\n(?:\1  .*\n)+?)\1  GeneratorStep::{case}\(payload%\d+\) =>
+\1    local payload%\d+ : .*
+\1  _ =>
+\1    builtin Panic .*
+\1      lit "{why}" : string$""", rf"\1call .expect_{name}\2", text, flags=re.M)
+    return re.sub(r"\n+(?=\n)", "", text)
 
 
 def byte(literal):

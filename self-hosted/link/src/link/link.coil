@@ -657,6 +657,7 @@ fn names(Func f, Vec<int> drops) -> Vec<int> {
                 Op::Alloc { kind, elems: _, kinds: _ } => {
                     let of = match kind {
                         AllocKind::Fn(target, _, _) => target,
+                        AllocKind::Coro(target) => target,
                         AllocKind::Object(class, _) => drops[class],
                         AllocKind::DropEnum(_, place) => drops[place],
                         default => -1,
@@ -714,6 +715,7 @@ fn pointed(Func f, Vec<int> labels) -> Func {
                 Op::CodePtr { target } => Op::CodePtr { target: labels[target] },
                 Op::Alloc { kind, elems, kinds } => Op::Alloc {
                     kind: match kind {
+                        AllocKind::Coro(target) => AllocKind::Coro(labels[target]),
                         AllocKind::Fn(target, takes, filled) => AllocKind::Fn(
                             labels[target],
                             takes,

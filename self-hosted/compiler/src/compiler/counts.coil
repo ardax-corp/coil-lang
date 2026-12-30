@@ -64,6 +64,7 @@ class Mixed {
 /// `exposed`: those loaded from an object that a `drop` may change, which can run
 /// wherever an object goes. `drops`: there are any.
 /// `gives`: the result holds an object, whose count it takes along.
+/// `owns`: its parameters are its own, as those of a generator are.
 /// `unwinds`: this is what runs the `defer`s of another function when a panic
 /// passes that.
 fn count(
@@ -80,6 +81,7 @@ fn count(
     bool drops,
     bool gives,
     bool unwinds,
+    bool owns,
 ) -> Func {
     let c = new Counter(
         s,
@@ -107,6 +109,7 @@ fn count(
         HashMap::new(),
         drops,
         false,
+        owns,
     );
     for v in exposed.keys() {
         c.exposed.insert(s.actual(v), true);
@@ -208,6 +211,7 @@ class Counter {
     /// Whether an object is kept until its block ends. A part that is used behind
     /// that is not to keep it longer.
     pub keeps: bool,
+    pub owns: bool,
 }
 
 impl Counter {
@@ -381,7 +385,11 @@ impl Counter {
             Option::None => own,
             Option::Some(op) => match op {
                 Op::Cast { kind, to: _, src } => if kind == CastKind::Word {
-                    self.root(src)
+                    if self.is_step(src) || self.is_sent(src) {
+                        own
+                    } else {
+                        self.root(src)
+                    }
                 } else {
                     NO_ROOT
                 },
@@ -391,13 +399,25 @@ impl Counter {
                     ty: _,
                     lhs,
                     rhs: _,
-                } => if o == BinOp::Xor {
+                } => if o == BinOp::Xor && self.is_step(lhs) {
+                    own
+                } else if o == BinOp::Xor {
                     self.root(lhs)
                 } else {
                     NO_ROOT
                 },
                 Op::Phi { ty: _, args: _ } => own,
                 Op::HomeLoad { home: _ } => own,
+                Op::Yield {
+                    value: _,
+                    from,
+                    receive: _,
+                    missing: _,
+                } => if from {
+                    own
+                } else {
+                    NO_ROOT
+                },
                 // A case without a payload is one object for all, never let go.
                 Op::Alloc { kind: _, elems, kinds: _ } => if elems.len() == 0 && makes_enum(op) {
                     NO_ROOT
@@ -458,6 +478,42 @@ impl Counter {
         };
         self.roots[v] = r;
         return r;
+    }
+
+    /// Whether `v` is the word that a `resume` gives. What it is tells the word behind
+    /// it, so its owner is the copy of it made there.
+    fn is_step(int v) -> bool {
+        return match self.ops[v] {
+            Option::Some(op) => match op {
+                Op::ResumeCoro { handle: _, send: _ } => true,
+                default => false,
+            },
+            Option::None => false,
+        };
+    }
+
+    /// Whether `v` is what is sent to a generator: the one who sends keeps its own.
+    fn is_sent(int v) -> bool {
+        return match self.ops[v] {
+            Option::Some(op) => match op {
+                Op::Yield {
+                    value: _,
+                    from,
+                    receive: _,
+                    missing: _,
+                } => !from,
+                default => false,
+            },
+            Option::None => false,
+        };
+    }
+
+    /// Whether what `op` gives is the second name of an object.
+    fn is_second(Op op) -> bool {
+        return match op {
+            Op::Cast { kind: _, to: _, src } => self.is_sent(src),
+            default => is_load(op),
+        };
     }
 
     /// The root of what was loaded from `object`: that object's own where the
@@ -742,6 +798,13 @@ impl Counter {
                 Op::CowIndex { array: _, index: _ } => false,
                 Op::StoreStatic { slot: _, value: _ } => false,
                 Op::RcDec { src: _, guard: _ } => false,
+                Op::ResumeCoro { handle: _, send: _ } => false,
+                Op::Yield {
+                    value: _,
+                    from: _,
+                    receive: _,
+                    missing: _,
+                } => false,
                 Op::KeepAlive { value: _ } => false,
                 default => true,
             };
@@ -923,7 +986,7 @@ impl Counter {
             if self.roots[v] == v {
                 if self.phi_args(v).len() > 0 {
                     phis.push(v);
-                } else if self.ops[v].is_some() && !self.is_lent_home(v) {
+                } else if (self.ops[v].is_some() || self.owns) && !self.is_lent_home(v) {
                     self.owned[v] = v;
                 }
             }
@@ -1182,6 +1245,9 @@ impl Counter {
             self.block(b, ends[b]);
             b += 1;
         }
+        if self.owns {
+            self.own_params();
+        }
         let i = 0;
         for e in edges {
             let list = on_edge[i];
@@ -1293,6 +1359,21 @@ impl Counter {
         }
     }
 
+    /// The parameters are the function's from its start.
+    fn own_params() {
+        let list: Vec<Inst> = [];
+        for v in self.ssa.func.params {
+            if self.owned[v] >= 0 {
+                if self.alive[0].contains(v) {
+                    add(list, self.settle(v));
+                } else {
+                    list.push(self.dec(v));
+                }
+            }
+        }
+        self.blocks[0].insts = joined(list, self.blocks[0].insts);
+    }
+
     fn block(int b, HashMap<int, bool> live) {
         // From the end; `out` is the other way round.
         let out: Vec<Inst> = [];
@@ -1354,6 +1435,7 @@ impl Counter {
                 // that dies here, or the runtime sees whether the word is an
                 // object, and counts it. A function value counts all it holds.
                 let makes = makes_enum(x.op);
+                let yields = is_yield(x.op);
                 let takes = makes || takes_count(x.op);
                 let to: Vec<int> = [];
                 let met: HashMap<int, bool> = HashMap::new();
@@ -1363,7 +1445,7 @@ impl Counter {
                     let word = v;
                     if r >= 0 {
                         if self.owned[r] < 0 || live.contains(r) || met.contains(r) {
-                            let late = takes && may_panic(x.op);
+                            let late = takes && !yields && may_panic(x.op);
                             if late {
                                 // Counted once it is in its place, which a panic
                                 // may keep it from.
@@ -1378,7 +1460,12 @@ impl Counter {
                             word = more.value;
                         } else if takes {
                             live.insert(r, true);
-                            add(out, turned(self.leave(r)));
+                            if yields {
+                                // The one who resumed has it from here on.
+                                first = joined(turned(self.leave(r)), first);
+                            } else {
+                                add(out, turned(self.leave(r)));
+                            }
                             given = given | 1 << to.len();
                         }
                         met.insert(r, true);
@@ -1455,7 +1542,7 @@ impl Counter {
                     add(out, turned(self.settle(v)));
                     if self.borrowed.contains(v) {
                         out.push(self.inc(v));
-                    } else if is_load(x.op) {
+                    } else if self.is_second(x.op) {
                         let more = self.again(v);
                         add(out, turned(more.insts));
                         if more.value != v {
@@ -1794,6 +1881,16 @@ fn kept(Op op) -> Vec<int> {
             shape: _,
         } => before(lo, hi, more),
         Op::Alloc { kind: _, elems, kinds: _ } => elems,
+        Op::Yield {
+            value,
+            from,
+            receive: _,
+            missing: _,
+        } => if from {
+            []
+        } else {
+            [value]
+        },
         Op::HostInvoke {
             hi: _,
             id,
@@ -1846,12 +1943,24 @@ fn takes_count(Op op) -> bool {
         } => owned.is_some(),
         Op::ArrayPush { array: _, value: _, owned } => owned.is_some(),
         Op::StoreStatic { slot: _, value: _ } => true,
-        default => false,
+        default => is_yield(op),
     };
 }
 
 /// Whether it makes an enum that is an object. The runtime counts the payloads
 /// but those it is told to take over the count of.
+fn is_yield(Op op) -> bool {
+    return match op {
+        Op::Yield {
+            value: _,
+            from,
+            receive: _,
+            missing: _,
+        } => !from,
+        default => false,
+    };
+}
+
 fn makes_enum(Op op) -> bool {
     return match op {
         Op::Alloc { kind, elems: _, kinds: _ } => match kind {
@@ -2117,6 +2226,13 @@ fn may_panic(Op op) -> bool {
              host_name(id) != "string_concat" &&
              host_name(id) != "vec_reserve",
         Op::Panic { msg: _, explicit: _ } => true,
+        Op::ResumeCoro { handle: _, send: _ } => true,
+        Op::Yield {
+            value: _,
+            from: _,
+            receive: _,
+            missing: _,
+        } => true,
         Op::Index { array: _, index: _, unchecked } => !unchecked,
         Op::CowIndex { array: _, index: _ } => true,
         Op::StoreIndex {

@@ -884,3 +884,40 @@ test("what a defer cannot do, and a drop") {
     );
     assert!(errors(c + "impl C { fn drop() {} } fn f(C c) { c.drop(); }") == "");
 }
+
+test("what a range can be of") {
+    assert!(
+        errors("fn f(string a) { for x in a..=a {} }") == "E0119 range bounds cannot be `string`",
+    );
+    assert!(
+        errors("fn f<T: Ord>(T a, T b) { for x in a..=b {} }") ==
+        "E0119 cannot iterate over `RangeInclusive<T>`",
+    );
+    assert!(
+        errors("fn f<T: Ord>(T a, T b) { let _ = (a..b).to_vec(); }") ==
+        "E0119 cannot iterate over `Range<T>`",
+    );
+    assert!(errors("fn f<T: Ord>(T a, T b) -> Range<T> { return a..b; }") == "");
+}
+
+test("generators that are wrong") {
+    let g = "gen fn g(int n) { let s = yield n; if let Some(x) = s { let _ = x + 1; } return true; } ";
+    assert!(errors(g + "fn f() { let c = g(1); let _ = resume c with 2; let _ = done(c); }") == "");
+    assert!(errors("fn f() { yield 1; }") == "E0112 yield outside gen function");
+    assert!(
+        errors("gen fn g() { yield 1; yield true; }") ==
+        "E0102 Type mismatch: expected `int`, found `bool`",
+    );
+    assert!(
+        errors("fn f(int n) { let _ = done(n); }") ==
+        "E0102 Type mismatch: expected `int`, found `coroutine<a, b, c>`",
+    );
+    assert!(
+        errors("#[no_alloc] gen fn g() { yield 1; }") ==
+        "E0119 `#[no_alloc]` applies to a function, not a generator",
+    );
+    assert!(
+        errors("gen fn g(int n) -> coroutine<int, unit, int> ensures n > 0 { yield n; return n; }") ==
+        "E0119 `ensures` on a `gen fn` is not supported yet",
+    );
+}

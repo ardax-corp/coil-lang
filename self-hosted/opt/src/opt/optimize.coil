@@ -100,8 +100,10 @@ fn names(Func f) -> Vec<int> {
                 } => out.push(target),
                 Op::CodePtr { target } => out.push(target),
                 Op::Alloc { kind, elems: _, kinds: _ } => {
-                    if let AllocKind::Fn(target, _, _) = kind {
-                        out.push(target);
+                    match kind {
+                        AllocKind::Fn(target, _, _) => out.push(target),
+                        AllocKind::Coro(target) => out.push(target),
+                        default => {},
                     }
                     if let AllocKind::Coro(target) = kind {
                         out.push(target);

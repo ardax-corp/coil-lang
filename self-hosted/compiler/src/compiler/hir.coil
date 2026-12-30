@@ -46,6 +46,11 @@ class Body {
     /// The types that are `readonly` or have a part that is, by expression, and
     /// that of the result by -1. The types of `exprs` do not say it.
     pub seen: HashMap<int, Ty>,
+    /// Whether it takes or gives an object the Rust compiler makes in another
+    /// form, as `mono` has it.
+    pub apart: bool,
+    /// The type of the generator whose body it is. `returns` is a `GeneratorStep` then.
+    pub gives: Option<Ty>,
 }
 
 /// A `for` over a value with an iterator, as it was written.
@@ -58,7 +63,8 @@ class Turn {
     /// The functions that give the iterator, where the value is none itself, and
     /// each element.
     pub into: Option<string>,
-    pub next: string,
+    /// None where the iterator is a range or a `Vec`.
+    pub next: Option<string>,
 }
 
 class Node {
@@ -96,6 +102,9 @@ enum Kind {
     /// The text of a number, a bool or a string.
     Show(int),
     Range(int, int, bool),
+    /// The ends a range has that a `for` goes over, a tuple once it is lowered;
+    /// whether the last is one of its numbers.
+    Ends(int, bool),
     /// Statements, then the value.
     Block(Vec<int>, Option<int>),
     Let(int, Option<int>),
@@ -130,6 +139,14 @@ enum Kind {
     Array(Vec<int>),
     /// A function of `Vec`. The first argument of a method is the `Vec`.
     Vec(VecFn, Vec<int>),
+    /// In a generator: gives this step to who resumed it, and is what is sent back.
+    Yield(int),
+    /// What the generator returns, once each step of it is yielded.
+    YieldFrom(int),
+    /// The next step of a generator, which may be sent a value.
+    Resume(int, Option<int>),
+    /// Whether a generator has returned.
+    Done(int),
     /// Ends the program with a message.
     Panic(int),
     /// The panic of a `requires` clause, which names the caller.
@@ -184,6 +201,9 @@ fn below(Kind k) -> Vec<int> {
         },
         Kind::Show(a) => {
             out = [a];
+        },
+        Kind::Ends(x, _) => {
+            out = [x];
         },
         Kind::Range(a, b, _) => {
             out = [a, b];
@@ -250,6 +270,21 @@ fn below(Kind k) -> Vec<int> {
             out = args;
         },
         Kind::Panic(a) => {
+            out = [a];
+        },
+        Kind::Yield(a) => {
+            out = [a];
+        },
+        Kind::YieldFrom(a) => {
+            out = [a];
+        },
+        Kind::Resume(a, v) => {
+            out = [a];
+            if let Option::Some(x) = v {
+                out.push(x);
+            }
+        },
+        Kind::Done(a) => {
             out = [a];
         },
         Kind::Blame(a) => {

@@ -4,6 +4,8 @@ use compiler::check::Checked;
 use compiler::check::borrowed;
 use compiler::check::Inner;
 use compiler::check::OPAQUE;
+use compiler::check::DONE;
+use compiler::check::STEP;
 use compiler::check::VALUE;
 use compiler::check::global;
 use compiler::constant::Known;
@@ -38,8 +40,10 @@ use compiler::types::Ty;
 use compiler::types::full_text;
 use compiler::types::cases;
 use compiler::types::is_enum;
+use compiler::types::is_coroutine;
 use compiler::types::is_float;
 use compiler::types::is_param;
+use compiler::types::is_range;
 use compiler::types::is_tuple;
 use compiler::types::is_vec;
 use compiler::types::parts;
@@ -93,9 +97,14 @@ fn build(Checked checked, int at) -> Body {
         Vec::new(),
         HashMap::new(),
         HashMap::new(),
+        false,
+        Option::None,
     );
     if let Option::Some(t) = sig.seen {
         body.seen.insert(-1, t);
+    }
+    if sig.decl.is_gen {
+        body.returns = parts(sig.returns)[2];
     }
     let b = new Builder(
         checked,
@@ -122,11 +131,20 @@ fn build(Checked checked, int at) -> Body {
         if checked.case_of[block.id] >= 0 {
             b.ends_well(b.body.root);
         }
+        if sig.decl.is_gen &&
+           sig.returns != Ty::Unit &&
+           b.body.returns == Ty::Unit &&
+           checked.types[block.id] != Ty::Never {
+            b.ends_none(b.body.root);
+        }
         if first.len() > 0 {
             b.starts(b.body.root, first);
         }
         if clauses.len() > 0 {
             b.after(clauses);
+        }
+        if sig.decl.is_gen {
+            b.steps(sig.returns);
         }
     }
     return b.body;
@@ -224,6 +242,8 @@ impl Builder {
             Vec::new(),
             HashMap::new(),
             HashMap::new(),
+            false,
+            Option::None,
         );
         if let Option::Some(t) = x.seen {
             body.seen.insert(-1, t);
@@ -320,6 +340,10 @@ impl Builder {
             let x = self.expr(args[0].value);
             return self.add(ty, e.start, e.end, Kind::Opaque(x));
         }
+        if self.checked.callee_of[e.id] == DONE {
+            let x = self.expr(args[0].value);
+            return self.add(ty, e.start, e.end, Kind::Done(x));
+        }
         if self.checked.callee_of[e.id] == VALUE {
             let of = self.expr(f);
             return self.add(ty, e.start, e.end, Kind::CallValue(of, self.arguments(args)));
@@ -327,6 +351,22 @@ impl Builder {
         if let ExprKind::Field(x, name) = peel(f).kind {
             let v = self.expr(x);
             let at = self.checked.callee_of[e.id];
+            if at >= 0 && !is_param(ty) {
+                if let Kind::Resume(_, _) = self.body.exprs[v].kind {
+                    if name.text == "expect_yield" {
+                        return self.only_step(e, v, 0, "expected a yield, generator finished", ty);
+                    }
+                    if name.text == "expect_return" {
+                        return self.only_step(
+                            e,
+                            v,
+                            1,
+                            "expected completion, generator yielded",
+                            ty,
+                        );
+                    }
+                }
+            }
             if at >= 0 {
                 let words: Vec<int> = [v];
                 for x in self.arguments(args) {
@@ -390,6 +430,19 @@ impl Builder {
             },
         );
         return self.given(e, id);
+    }
+
+    /// What the step `v` holds, which must be of case `tag`.
+    fn only_step(Expr e, int v, int tag, string why, Ty ty) -> int {
+        let l = self.temp("payload", ty);
+        let hit = self.add(ty, e.start, e.end, Kind::Local(l));
+        let text = self.add(Ty::String, e.start, e.end, Kind::Str(why));
+        let miss = self.add(Ty::Never, e.start, e.end, Kind::Panic(text));
+        let arms: Vec<Arm> = [
+            new Arm(Pat::Case(tag, [Pat::Bind(l)]), hit),
+            new Arm(Pat::Any, miss),
+        ];
+        return self.add(ty, e.start, e.end, Kind::Match(v, arms));
     }
 
     /// The arguments as they are written.
@@ -749,6 +802,61 @@ impl Builder {
         return self.add(ty, start, end, Kind::Block(stmts, Option::Some(tail)));
     }
 
+    /// A generator that returns nothing does so at its end.
+    pub fn ends_none(int root) {
+        let node = self.body.exprs[root];
+        if let Kind::Block(stmts, tail) = node.kind {
+            let end = if tail.is_some() {
+                tail
+            } else {
+                stmts.pop()
+            };
+            if let Option::Some(x) = end {
+                // An expression at the end is what the block leaves.
+                let ty = self.body.exprs[x].ty;
+                if ty != Ty::Unit && ty != Ty::Never {
+                    self.body.exprs[root] = new Node(
+                        ty,
+                        node.start,
+                        node.end,
+                        Kind::Block(stmts, Option::Some(x)),
+                    );
+                }
+            }
+        }
+        let unit = self.add(Ty::Unit, node.end, node.end, Kind::Unit);
+        let last = self.add(Ty::Never, node.end, node.end, Kind::Return(Option::Some(unit)));
+        self.body.root = self.add(
+            Ty::Never,
+            node.start,
+            node.end,
+            Kind::Block([root, last], Option::None),
+        );
+    }
+
+    /// What the body of a generator of type `t` yields and returns are its steps.
+    pub fn steps(Ty t) {
+        let of = parts(t);
+        let step = 0;
+        while self.body.enums[step].name != STEP {
+            step += 1;
+        }
+        let ty = Ty::Enum(step, STEP, [of[0], of[2]]);
+        self.body.returns = ty;
+        self.body.gives = Option::Some(t);
+        for i in 0..self.body.exprs.len() {
+            let n = self.body.exprs[i];
+            let kind = match n.kind {
+                Kind::Return(v) => Kind::Return(
+                    Option::Some(self.add(ty, n.start, n.end, Kind::Make(1, [v.unwrap_or(0)]))),
+                ),
+                Kind::Yield(v) => Kind::Yield(self.add(ty, n.start, n.end, Kind::Make(0, [v]))),
+                default => n.kind,
+            };
+            self.body.exprs[i] = new Node(n.ty, n.start, n.end, kind);
+        }
+    }
+
     /// The body ends in `return Ok(());`.
     pub fn ends_well(int root) {
         let node = self.body.exprs[root];
@@ -897,6 +1005,30 @@ impl Builder {
                 };
                 let body = self.block(f.body, false);
                 if let Option::Some(types) = self.checked.given.get(f.pattern.id) {
+                    if types.len() == 3 && (is_range(types[1]) || is_vec(types[1])) {
+                        let from = types[0];
+                        let name = self.instance_name("IntoIterator", "into_iter", from);
+                        let over = range;
+                        range = self.trait_call(
+                            s,
+                            "IntoIterator",
+                            "into_iter",
+                            over,
+                            from,
+                            types[1],
+                        );
+                        let all = self.add(Ty::Unit, s.start, s.end, Kind::ForIn(pat, range, body));
+                        let turn = new Turn(
+                            pat,
+                            types[2],
+                            over,
+                            body,
+                            Option::Some(name),
+                            Option::None,
+                        );
+                        self.body.turns.insert(all, turn);
+                        return all;
+                    }
                     return self.turns(s, range, pat, body, types);
                 }
                 self.add(Ty::Unit, s.start, s.end, Kind::ForIn(pat, range, body))
@@ -972,7 +1104,7 @@ impl Builder {
                         } else {
                             Option::None
                         },
-                        self.instance_name("Iterator", "next", own),
+                        Option::Some(self.instance_name("Iterator", "next", own)),
                     ),
                 );
         }
@@ -1189,6 +1321,24 @@ impl Builder {
             ExprKind::Raise(x) => {
                 let why = self.expr(x);
                 self.raise_(why, e.start, e.end)
+            },
+            ExprKind::Yield(x) => self.add(ty, e.start, e.end, Kind::Yield(self.expr(x))),
+            ExprKind::YieldFrom(x) => self.add(ty, e.start, e.end, Kind::YieldFrom(self.expr(x))),
+            ExprKind::Resume(x, value) => {
+                let of = self.expr(x);
+                let sent: Option<int> = Option::None;
+                if let Option::Some(v) = value {
+                    let item = self.expr(v);
+                    sent = Option::Some(
+                        self.add(
+                            Ty::Option(parts(self.body.exprs[of].ty)[1]),
+                            v.start,
+                            v.end,
+                            Kind::Make(1, [item]),
+                        ),
+                    );
+                }
+                self.add(ty, e.start, e.end, Kind::Resume(of, sent))
             },
             ExprKind::MacroCall(_, args) => self.assert_(e, args),
             default => panic "an expression the checker took",

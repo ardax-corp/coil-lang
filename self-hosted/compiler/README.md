@@ -48,7 +48,7 @@ gets a path like `a/b`.
 ## What it takes
 
 Functions whose parameters, result and locals are `int`, `float`, `bool`,
-`byte`, `string`, `()`, a class, a `Vec`, a tuple, a function or an enum of those, made of `let`, `const`, assignments,
+`byte`, `string`, `()`, a class, a `Vec`, a tuple, a range, a function or an enum of those, made of `let`, `const`, assignments,
 arithmetic, joins, comparisons, `.len()` of a string, `.show()`, casts, calls of such functions, `if`, `while`, `for` over a range, a `Vec` and what has an iterator,
 `match`, `if let`, `while let`, `?`, `??`, `break`, `continue`, `return` and `panic`; and of `new`
 with its arguments in order or by name, fields read and written, and methods and static functions of a class or an enum.
@@ -120,6 +120,14 @@ A class or an enum with a `drop` runs it when its last name ends, at the end of 
 has it; the runtime finds it through the table of classes (`Compiled.classes`), where the enums
 come after the classes. An object like that is kept to the end of its block, not to its last use
 (`Op::KeepAlive`).
+
+A `Range<T>` or `RangeInclusive<T>` is the words of its two ends, as a tuple is. `mono` makes
+tuples of them; only a `for` over one still knows whether its end belongs to it.
+
+A `gen fn` gives a `coroutine<Y, S, R>`, an object that runs its body on a stack of its own. Its
+steps are a `GeneratorStep<Y, R>`: `yield` and `return` hand over one word and the runtime says
+which it was, so a step becomes an enum only in the function that asked for it. The body owns
+its parameters. A `for` over a generator that nothing else has closes it on each way out.
 
 A `defer` runs at the end of its block. What it captures without `mut` is copied where it
 stands. Each way out of the block that is known when compiling (its end, `break`, `return`, `?`)

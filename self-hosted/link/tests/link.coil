@@ -80,7 +80,7 @@ test("a file of tests gets a main that runs them") {
 }
 
 test("a function that is reached and has no code is named") {
-    let source = "gen fn g() -> int { yield 1; } fn f() { for x in g() { let _ = x; } } fn main() { f(); }";
+    let source = "fn f() { let r = { a: 1 }; let _ = r.a; } fn main() { f(); }";
     assert!(linked(source).is_err());
     assert!(linked(source.replace_all("{ f(); }", "{ }")).is_ok(), "nothing needs it");
 }

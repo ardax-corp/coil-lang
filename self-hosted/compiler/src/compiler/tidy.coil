@@ -247,6 +247,17 @@ fn renamed(Op op, Vec<int> to) -> Op {
         Op::HomeStore { home, value } => Op::HomeStore { home: home, value: to[value] },
         Op::HomeLoad { home: _ } => op,
         Op::RcDec { src, guard } => Op::RcDec { src: to[src], guard: other(guard, to) },
+        Op::ResumeCoro { handle, send } => Op::ResumeCoro {
+            handle: to[handle],
+            send: other(send, to),
+        },
+        Op::DoneCoro { handle } => Op::DoneCoro { handle: to[handle] },
+        Op::Yield { value, from, receive, missing } => Op::Yield {
+            value: to[value],
+            from: from,
+            receive: receive,
+            missing: other(missing, to),
+        },
         default => panic "an operation lowering does not make",
     };
 }

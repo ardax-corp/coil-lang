@@ -362,6 +362,15 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
     for d in drops {
         any = any || d >= 0;
     }
+    let gens: Vec<bool> = [];
+    for b in bodies {
+        gens.push(
+            match b {
+                Option::Some(x) => x.gives.is_some(),
+                Option::None => false,
+            },
+        );
+    }
     let later = new Later(bodies, known, HashMap::new());
     let tables = new Tables(
         labels,
@@ -373,6 +382,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
         natives,
         slots,
         any,
+        gens,
         later,
     );
     let out: Vec<Compiled> = [];
