@@ -12,9 +12,9 @@ use mir::inst::Op;
 use mir::inst::PhiArg;
 use mir::inst::Term;
 use mir::inst::Ty;
+use mir::inst::add_reads;
 use mir::inst::defines;
 use mir::inst::has_more;
-use mir::inst::reads;
 use mir::rename::each;
 use mir::rename::renamed;
 use mir::rename::renamed_term;
@@ -31,6 +31,16 @@ fn themselves(Func f) -> Vec<int> {
         out.push(i);
     }
     return out;
+}
+
+/// Whether each is itself.
+fn are_themselves(Vec<int> to) -> bool {
+    for v in 0..to.len() {
+        if to[v] != v {
+            return false;
+        }
+    }
+    return true;
 }
 
 /// The value `v` is, through `to`.
@@ -54,8 +64,9 @@ fn settle(Func f, Vec<int> to) {
     if !same {
         rename(f, to);
     }
-    join_blocks(f);
-    drop_unused(f, to);
+    while join_blocks(f) {}
+    // A block that is empty then, or a test nothing needs, may join more.
+    while drop_unused(f, to) && join_blocks(f) {}
     number(f, to);
 }
 
@@ -96,11 +107,14 @@ fn reached_only(Func f) {
             state[b] = 1;
             // The taken way is left last, so it comes right after the block
             // and the way out of a loop after the loop.
-            let next = f.blocks[b].targets();
-            for t in next {
-                if state[t] == 0 {
-                    stack.push(t);
-                }
+            let end = f.blocks[b].end();
+            let one = end.taken();
+            if one >= 0 && state[one] == 0 {
+                stack.push(one);
+            }
+            let two = end.other();
+            if two >= 0 && state[two] == 0 {
+                stack.push(two);
             }
         } else {
             stack.pop();
@@ -131,9 +145,14 @@ fn reached_only(Func f) {
     k = order.len() - 1;
     while k >= 0 {
         let b = f.blocks[order[k]];
-        let insts: Vec<Inst> = [];
-        for i in b.insts {
-            insts.push(placed(i, place));
+        // Its list is this one's own now.
+        f.blocks[order[k]].insts = [];
+        let insts = b.insts;
+        b.insts = [];
+        let n = 0;
+        while n < insts.len() && is_phi(insts[n]) {
+            insts[n] = placed(insts[n], place);
+            n += 1;
         }
         blocks.push(new Block(blocks.len(), insts, Option::Some(placed_term(b.end(), place))));
         k -= 1;
@@ -245,8 +264,8 @@ fn merge_phis(Func f, Vec<int> to) {
 }
 
 /// Puts a block that alone goes to another in front of it as one, and takes
-/// edges past blocks that only jump on.
-fn join_blocks(Func f) {
+/// edges past blocks that only jump on. Whether there was any.
+fn join_blocks(Func f) -> bool {
     let changed = false;
     let preds = preds_of(f.blocks);
     let b = f.blocks.len() - 1;
@@ -293,6 +312,7 @@ fn join_blocks(Func f) {
     if changed {
         reached_only(f);
     }
+    return changed;
 }
 
 /// A phi of one way in, which only stands where its value has another type, as
@@ -449,8 +469,9 @@ fn move_term_loc(Func f, int from, int to) {
     f.term_locs = out;
 }
 
-/// Drops the instructions nothing needs. `to` has what each value is.
-fn drop_unused(Func f, Vec<int> to) {
+/// Drops the instructions nothing needs. `to` has what each value is. Whether there
+/// were any.
+fn drop_unused(Func f, Vec<int> to) -> bool {
     let n = f.types.len();
     let block_of = filled(n, -1);
     let place = filled(n, 0);
@@ -488,7 +509,7 @@ fn drop_unused(Func f, Vec<int> to) {
         }
     }
     while work.len() > 0 {
-        let v = work[work.len() - 1];
+        let v = to[work[work.len() - 1]];
         work.pop();
         if live[v] != 0 {
             continue;
@@ -502,12 +523,9 @@ fn drop_unused(Func f, Vec<int> to) {
         if v != i.dest {
             work.push(i.dest);
         }
-        for r in reads(i.op) {
-            if live[to[r]] == 0 {
-                work.push(to[r]);
-            }
-        }
+        add_reads(i.op, work);
     }
+    let any = false;
     for b in f.blocks {
         let insts: Vec<Inst> = [];
         for i in b.insts {
@@ -523,8 +541,10 @@ fn drop_unused(Func f, Vec<int> to) {
         }
         if insts.len() < b.insts.len() {
             f.blocks[b.id].insts = insts;
+            any = true;
         }
     }
+    return any;
 }
 
 /// Numbers the values from 0 in the order they are defined. `was` is what

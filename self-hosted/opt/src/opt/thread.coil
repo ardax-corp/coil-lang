@@ -2,6 +2,7 @@
 // way, without the test. So `a && b` in an `if`, and a call that returns
 // `None` in one arm to a `match` on it, go where they end up at once.
 use collections::map::HashMap;
+use collections::sort_by;
 use mir::func::Block;
 use mir::func::Func;
 use mir::func::LocOf;
@@ -16,6 +17,7 @@ use mir::inst::PhiArg;
 use mir::inst::Term;
 use mir::inst::Ty;
 use mir::inst::UnaryOp;
+use mir::inst::add_reads;
 use mir::inst::defines;
 use mir::inst::is_int;
 use mir::inst::reads;
@@ -26,7 +28,6 @@ use opt::settle::themselves;
 use opt::shape::Shape;
 use opt::shape::holds;
 use opt::shape::filled;
-use opt::shape::preds_of;
 use opt::shape::retargeted;
 
 /// The most instructions that are copied for one way into a block.
@@ -55,7 +56,7 @@ fn thread(Func f) -> bool {
             made[i.dest] = i.op;
         }
     }
-    let t = new Threader(f, made, [], 0);
+    let t = new Threader(f, made, shape.preds, 0);
     let n = f.blocks.len();
     for b in 1..n {
         if shape.head[b] != b && tests_little(f.blocks[b]) {
@@ -125,9 +126,8 @@ enum Word {
 class Threader {
     pub f: Func,
     made: Vec<Op>,
-    /// Where each copied value has another definition: its block and the
-    /// value there.
-    others: Vec<PhiArg>,
+    /// The blocks that go to each.
+    preds: Vec<Vec<int>>,
     pub copies: int,
 }
 
@@ -136,7 +136,7 @@ impl Threader {
     pub fn around(int b, Shape shape) {
         let ways: Vec<int> = [];
         let to: Vec<int> = [];
-        for p in preds_of(self.f.blocks)[b] {
+        for p in self.preds[b] {
             // A copy on the way back to the head of a loop would give it a
             // second head.
             if p >= shape.preds.len() || holds(ways, p) || shape.inside(p, b) {
@@ -169,19 +169,26 @@ impl Threader {
             maps.push(map);
             self.copies += 1;
         }
-        let used = read_outside(self.f, b);
+        let mine: Vec<int> = [];
         for i in self.f.blocks[b].insts {
             for v in defines(i) {
-                if !used[v] {
-                    continue;
-                }
-                let defs: HashMap<int, int> = HashMap::new();
-                defs.insert(b, v);
-                for k in 0..copies.len() {
-                    defs.insert(copies[k], maps[k].get(v).unwrap_or(v));
-                }
-                repair(self.f, v, defs);
+                mine.push(v);
             }
+        }
+        let readers = readers_of(self.f, b, mine);
+        for n in 0..mine.len() {
+            if readers[n].len() == 0 {
+                continue;
+            }
+            let v = mine[n];
+            // The phis of `b` itself are looked at too.
+            readers[n].push(b);
+            let defs: HashMap<int, int> = HashMap::new();
+            defs.insert(b, v);
+            for k in 0..copies.len() {
+                defs.insert(copies[k], maps[k].get(v).unwrap_or(v));
+            }
+            repair(self.f, v, self.preds, defs, sort_by(readers[n], fn (int x) => x));
         }
     }
 
@@ -366,6 +373,15 @@ impl Threader {
         // The payloads the test bound are read by those that need them.
         f.blocks.push(new Block(at, insts, Option::Some(Term::Jump(goes))));
         f.blocks[p].term = Option::Some(retargeted(f.blocks[p].end(), b, at));
+        let others: Vec<int> = [];
+        for x in self.preds[b] {
+            if x != p {
+                others.push(x);
+            }
+        }
+        self.preds[b] = others;
+        self.preds.push([p]);
+        self.preds[goes].push(at);
         // Each phi there takes what it took from `b`, as it is here.
         for k in 0..f.blocks[goes].insts.len() {
             let i = f.blocks[goes].insts[k];
@@ -491,11 +507,12 @@ fn compared(CmpOp o, int x, int y) -> Word {
 
 /// The value `v` of block `home` is also defined at the end of other blocks:
 /// `defs` has each block and the value there. Every use outside those reads
-/// the one that reaches it, through new phis where several do.
-fn repair(Func f, int v, HashMap<int, int> defs) {
+/// the one that reaches it, through new phis where several do. `readers` are the blocks
+/// that read `v`.
+fn repair(Func f, int v, Vec<Vec<int>> preds, HashMap<int, int> defs, Vec<int> readers) {
     let to = themselves(f);
-    let r = new Repair(f, v, preds_of(f.blocks), defs, HashMap::new(), []);
-    for b in 0..f.blocks.len() {
+    let r = new Repair(f, v, preds, defs, HashMap::new(), []);
+    for b in readers {
         let inside = defs.contains(b);
         let insts: Vec<Inst> = [];
         let changed = false;
@@ -560,24 +577,33 @@ fn one_renamed_term(Term t, int from, int to, Vec<int> map) -> Term {
     return out;
 }
 
-/// Which values blocks other than `b` read. A phi may read one in `b` itself, from
-/// the way back into it: then that way has the value.
-fn read_outside(Func f, int b) -> Vec<bool> {
-    let out: Vec<bool> = [];
-    for _ in f.types {
-        out.push(false);
+/// The blocks other than `b` that read each of the values `list`, which `b` defines. A
+/// phi may read one in `b` itself, from the way back into it: then that way has the
+/// value.
+fn readers_of(Func f, int b, Vec<int> list) -> Vec<Vec<int>> {
+    let out: Vec<Vec<int>> = [];
+    let place = filled(f.types.len(), -1);
+    for v in list {
+        place[v] = out.len();
+        out.push(Vec::new());
     }
+    let all: Vec<int> = [];
     for x in f.blocks {
         if x.id == b {
             continue;
         }
+        all.clear();
         for i in x.insts {
-            for v in reads(i.op) {
-                out[v] = true;
-            }
+            add_reads(i.op, all);
         }
         for v in x.end().uses() {
-            out[v] = true;
+            all.push(v);
+        }
+        for v in all {
+            let k = place[v];
+            if k >= 0 && (out[k].len() == 0 || out[k][out[k].len() - 1] != x.id) {
+                out[k].push(x.id);
+            }
         }
     }
     return out;

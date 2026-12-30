@@ -24,6 +24,7 @@ use opt::effects::World;
 use opt::effects::first_stores;
 use opt::homes::read_homes;
 use opt::settle::is_phi;
+use opt::shape::Stale;
 use opt::shape::filled;
 use opt::shape::holds;
 use opt::shape::preds_of;
@@ -79,6 +80,12 @@ fn fewer_counts(Func f, World world) -> bool {
         ends.push(Vec::new());
         ready.push(false);
     }
+    // The blocks where no count may start to wait.
+    let still: Vec<bool> = [];
+    for b in f.blocks {
+        still.push(starts_none(b));
+    }
+    let stale = Stale::all(n);
     let again = true;
     let rounds = 0;
     while again {
@@ -88,11 +95,17 @@ fn fewer_counts(Func f, World world) -> bool {
         }
         again = false;
         for b in 0..n {
+            if !stale.take(b) {
+                continue;
+            }
             c.waiting = c.arriving(preds[b], ends, ready);
-            c.through(f.blocks[b]);
+            if !still[b] || c.waiting.len() > 0 {
+                c.through(f.blocks[b]);
+            }
             if !ready[b] || !same(c.waiting, ends[b]) {
                 ready[b] = true;
                 ends[b] = c.waiting;
+                stale.after(f.blocks[b].end());
                 again = true;
             }
         }
@@ -102,6 +115,10 @@ fn fewer_counts(Func f, World world) -> bool {
     let starts: Vec<Vec<Waiting>> = [];
     for b in 0..n {
         starts.push(c.arriving(preds[b], ends, ready));
+        if still[b] && starts[b].len() == 0 {
+            made.push(f.blocks[b].insts);
+            continue;
+        }
         c.waiting = starts[b];
         c.through(f.blocks[b]);
         made.push(c.out);
@@ -144,6 +161,17 @@ fn fewer_counts(Func f, World world) -> bool {
                 for i in made_now(f, w) {
                     f.blocks[at].insts.push(i);
                 }
+            }
+        }
+    }
+    return true;
+}
+
+fn starts_none(Block b) -> bool {
+    for i in b.insts {
+        if let Op::RcInc { src: _, guard } = i.op {
+            if guard.is_none() {
+                return false;
             }
         }
     }
@@ -396,10 +424,14 @@ impl Counts {
         let ends = self.owners;
         ends[0] = filled(self.rows, MOST);
         let found = false;
+        let stale = Stale::all(n);
         let again = true;
         while again {
             again = false;
             for b in 0..n {
+                if !stale.take(b) {
+                    continue;
+                }
                 let now = self.owners[b];
                 if b > 0 {
                     now = filled(self.rows, MOST);
@@ -437,6 +469,7 @@ impl Counts {
                 }
                 if now != ends[b] {
                     ends[b] = now;
+                    stale.after(self.f.blocks[b].end());
                     again = true;
                 }
             }

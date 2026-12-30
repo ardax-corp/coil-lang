@@ -221,12 +221,53 @@ fn preds_of(Vec<Block> blocks) -> Vec<Vec<int>> {
     }
     let b = 0;
     for x in blocks {
-        for t in x.targets() {
-            out[t].push(b);
+        let end = x.end();
+        let one = end.taken();
+        if one >= 0 {
+            out[one].push(b);
+        }
+        let two = end.other();
+        if two >= 0 {
+            out[two].push(b);
         }
         b += 1;
     }
     return out;
+}
+
+/// The blocks a walk that goes on until nothing changes still has to look at: all,
+/// and then those behind one that changed.
+class Stale {
+    marks: Vec<bool>,
+}
+
+impl Stale {
+    pub static fn all(int n) -> Stale {
+        let marks: Vec<bool> = [];
+        for _ in 0..n {
+            marks.push(true);
+        }
+        return new Stale(marks);
+    }
+
+    /// Whether `b` is one, which it is no longer then.
+    pub fn take(int b) -> bool {
+        let is = self.marks[b];
+        self.marks[b] = false;
+        return is;
+    }
+
+    /// What a block leaves changed that ends in `end`.
+    pub fn after(Term end) {
+        let one = end.taken();
+        if one >= 0 {
+            self.marks[one] = true;
+        }
+        let two = end.other();
+        if two >= 0 {
+            self.marks[two] = true;
+        }
+    }
 }
 
 /// `t` with `to` in place of the block `from`.

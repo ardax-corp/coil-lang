@@ -20,6 +20,7 @@ use opt::host::PURE;
 use opt::host::host_effects;
 use opt::settle::is_phi;
 use opt::settle::themselves;
+use opt::shape::Stale;
 use opt::shape::filled;
 use opt::shape::holds;
 use opt::shape::preds_of;
@@ -429,16 +430,21 @@ impl Lone {
         let n = self.f.blocks.len();
         let all = (1 << MOST) - 1;
         let ends = filled(n, all);
+        let stale = Stale::all(n);
         let again = true;
         while again {
             again = false;
             for b in 0..n {
+                if !stale.take(b) {
+                    continue;
+                }
                 let now = self.start(b, preds[b], ends);
                 for i in self.f.blocks[b].insts {
                     now = self.then(i, now);
                 }
                 if now != ends[b] {
                     ends[b] = now;
+                    stale.after(self.f.blocks[b].end());
                     again = true;
                 }
             }
