@@ -1,0 +1,234 @@
+// A value that was computed while compiling, written as the code that makes it: an
+// object with its fields, a `Vec` with its elements and so on. That code takes the
+// place of what computed the value.
+use collections::map::HashMap;
+use compiler::constant::Known;
+use compiler::heap::FUNCTION;
+use compiler::heap::Heap;
+use compiler::heap::is_object as names_object;
+use compiler::hir::Body;
+use compiler::hir::Kind;
+use compiler::hir::Node;
+use compiler::natives::float_of;
+use compiler::types::Case;
+use compiler::types::ClassDef;
+use compiler::types::EnumDef;
+use compiler::types::Niche;
+use compiler::types::Ty;
+use compiler::types::cases;
+use compiler::types::element;
+use compiler::types::is_flat;
+use compiler::types::is_pair;
+use compiler::types::is_tuple;
+use compiler::types::niche;
+use compiler::types::numbers;
+use compiler::types::tails;
+use text::Searchable;
+
+/// Why a value cannot be written so.
+enum Left {
+    /// It has a function value, at this place in it.
+    Function(string),
+    /// It has something else that only a running program can have.
+    Other(string),
+    /// It has more parts than are worth their code.
+    Large,
+}
+
+class Baker {
+    heap: Heap,
+    classes: Vec<ClassDef>,
+    enums: Vec<EnumDef>,
+    pub body: Body,
+    /// How many parts it may have.
+    most: int,
+    /// The objects of shared classes that it has. A second one of the same would be
+    /// another object.
+    seen: HashMap<int, bool>,
+}
+
+/// The body of `maker` with the code of the value that `words` are.
+fn baked(Body maker, Vec<int> words, Heap heap, int most) -> Result<Body, Left> {
+    let body = maker;
+    body.locals = Vec::new();
+    body.lambdas = Vec::new();
+    body.turns = HashMap::new();
+    body.given = HashMap::new();
+    body.exprs = Vec::new();
+    let first = maker.exprs[maker.root];
+    let b = new Baker(heap, body.classes, body.enums, body, most, HashMap::new());
+    let root = b.slot(body.returns, words, 0, "value", first)?;
+    let out = b.body;
+    out.root = root;
+    return out;
+}
+
+impl Baker {
+    fn add(Ty ty, Kind kind, Node at) -> int {
+        self.body.exprs.push(new Node(ty, at.start, at.end, kind));
+        return self.body.exprs.len() - 1;
+    }
+
+    /// A `t` in the words from `at` on of an object or a static.
+    pub fn slot(Ty t, Vec<int> words, int at, string path, Node n) -> Result<int, Left> {
+        return if is_tuple(t) && !is_flat(t, self.enums) {
+            self.stored(t, words[at], path, n)?
+        } else {
+            let next: Vec<int> = [at];
+            self.flat(t, words, next, path, n)?
+        };
+    }
+
+    /// The same where each part of a tuple has its own words. `at[0]` is the next.
+    fn flat(Ty t, Vec<int> words, Vec<int> at, string path, Node n) -> Result<int, Left> {
+        if let Ty::Tuple(items) = t {
+            let out: Vec<int> = [];
+            for x in items {
+                out.push(self.flat(x, words, at, path + "." + out.len().show(), n)?);
+            }
+            return self.add(t, Kind::Make(0, out), n);
+        }
+        let w = words[at[0]];
+        at[0] += 1;
+        if !is_pair(t, self.enums) {
+            return self.one(t, w, path, n)?;
+        }
+        let tag = words[at[0]];
+        at[0] += 1;
+        return self.case_(t, tag, [w], path, n)?;
+    }
+
+    /// A `t` in the one word of a payload.
+    fn stored(Ty t, int w, string path, Node n) -> Result<int, Left> {
+        if t == Ty::Unit {
+            return self.add(t, Kind::Unit, n);
+        }
+        if let Ty::Tuple(items) = t {
+            let of = self.heap.at(w).words;
+            let out: Vec<int> = [];
+            for x in items {
+                let i = out.len();
+                out.push(self.stored(x, of[i], path + "." + i.show(), n)?);
+            }
+            return self.add(t, Kind::Make(0, out), n);
+        }
+        if is_pair(t, self.enums) {
+            return self.object(t, w, path, n)?;
+        }
+        return self.one(t, w, path, n)?;
+    }
+
+    /// An enum that is the object `w`.
+    fn object(Ty t, int w, string path, Node n) -> Result<int, Left> {
+        let o = self.heap.at(w);
+        return self.case_(t, o.tag, o.words, path, n)?;
+    }
+
+    fn case_(Ty t, int tag, Vec<int> words, string path, Node n) -> Result<int, Left> {
+        let of: Vec<Case> = cases(t, self.enums).unwrap_or(Vec::new());
+        let out: Vec<int> = [];
+        for p in of[tag].payload {
+            out.push(self.stored(p, words[out.len()], path, n)?);
+        }
+        return self.add(t, Kind::Make(tag, out), n);
+    }
+
+    /// A `t` that is the word `w`.
+    fn one(Ty t, int w, string path, Node n) -> Result<int, Left> {
+        if self.body.exprs.len() > self.most {
+            raise Left::Large;
+        }
+        if let Option::Some(all) = numbers(t, self.enums) {
+            for i in 0..all.len() {
+                if all[i] == w {
+                    return self.add(t, Kind::Make(i, Vec::new()), n);
+                }
+            }
+            raise Left::Other("a value of no case");
+        }
+        let how = niche(t, self.enums);
+        if how == Niche::One {
+            return if w == 0 {
+                // `Ok(())` has a payload, which is nothing.
+                self.case_(t, 0, [0], path, n)?
+            } else {
+                self.case_(t, 1, [w], path, n)?
+            };
+        }
+        if how == Niche::Both {
+            return self.case_(t, w & 1, [w - (w & 1)], path, n)?;
+        }
+        if names_object(w) {
+            if self.heap.at(w).kind == FUNCTION {
+                raise Left::Function(path);
+            }
+        }
+        if let Ty::Class(i, name, _) = t {
+            return self.instance(t, i, name, w, path, n)?;
+        }
+        if let Ty::Enum(_, _, _) = t {
+            return self.object(t, w, path, n)?;
+        }
+        let kind = match t {
+            Ty::Int => Kind::Int(w),
+            Ty::Byte => Kind::Int(w),
+            Ty::Bool => Kind::Bool(w == 1),
+            Ty::Float => Kind::Float(float_of(w)),
+            Ty::Float32 => Kind::Float(float_of(w)),
+            Ty::Unit => Kind::Unit,
+            Ty::String => Kind::Global("", Known::Str(self.heap.at(w).text)),
+            Ty::Vec(e) => self.elements(e, w, path, n)?,
+            Ty::Array(e, _) => self.elements(e, w, path, n)?,
+            Ty::Option(_) => {
+                return self.object(t, w, path, n)?;
+            },
+            Ty::Result(_, _) => {
+                return self.object(t, w, path, n)?;
+            },
+            default => raise Left::Other("a handle"),
+        };
+        return self.add(t, kind, n);
+    }
+
+    fn elements(Ty of, int w, string path, Node n) -> Result<Kind, Left> {
+        let o = self.heap.at(w);
+        let out: Vec<int> = [];
+        let i = 0;
+        while i < o.words.len() {
+            out.push(self.slot(of, o.words, i, path + "[" + out.len().show() + "]", n)?);
+            i += o.width;
+        }
+        return Kind::Array(out);
+    }
+
+    fn instance(Ty t, int class_, string name, int w, string path, Node n) -> Result<int, Left> {
+        let def = self.classes[class_];
+        if def.native || def.view || def.refusal.is_some() {
+            raise Left::Other("a handle");
+        }
+        if name.starts_with("HashMap<") {
+            // Where its entries are is different in each run.
+            raise Left::Other("a `HashMap`");
+        }
+        if def.shared {
+            if self.seen.contains(w) {
+                raise Left::Other("an object of a `shared class` with two names");
+            }
+            self.seen.insert(w, true);
+        }
+        let o = self.heap.at(w);
+        let rest = tails(def, self.enums);
+        let args: Vec<int> = [];
+        let fields: Vec<int> = [];
+        for f in def.fields {
+            let i = args.len();
+            let words: Vec<int> = [o.words[i]];
+            for k in rest[i] {
+                words.push(o.words[k]);
+            }
+            args.push(self.slot(f.ty, words, 0, path + "." + f.name, n)?);
+            fields.push(i);
+        }
+        return self.add(t, Kind::New(args, fields), n);
+    }
+}

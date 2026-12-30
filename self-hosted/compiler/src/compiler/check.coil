@@ -189,6 +189,9 @@ class Constant {
     /// The function that makes its value when the program starts, or -1 where
     /// the value stands for it.
     pub made_by: int,
+    /// Where the declaration is.
+    pub start: int,
+    pub end: int,
 }
 
 /// What the names of a module stand for, imported ones too.
@@ -1704,6 +1707,8 @@ impl Checker {
                             b,
                             false,
                             -1,
+                            item.start,
+                            item.end,
                         ),
                     );
             },
@@ -1920,19 +1925,18 @@ impl Checker {
             let next: Vec<int> = [];
             for at in wait {
                 let x = self.constants[at];
-                self.enter(x.module);
-                self.begin(x.refusal, Ty::Unknown);
-                let ty = self.expr(x.decl.init, x.ty);
-                if x.decl.ty.is_some() {
-                    self.coerce(
-                        x.ty,
-                        ty,
-                        x.decl.init,
-                        x.decl.init.start,
-                        x.decl.init.end,
-                        "const binding",
-                    );
-                    ty = x.ty;
+                let ty = self.constant_type(x);
+                if self.refusal.is_none() && is_open(self.types.resolve(ty)) {
+                    // A function it calls says what it gives only in its body.
+                    let seen: HashMap<int, bool> = HashMap::new();
+                    self.diagnostics = Vec::new();
+                    if self.infer(Node::Expr(x.decl.init), seen) {
+                        next.push(at);
+                        self.diagnostics = Vec::new();
+                        continue;
+                    }
+                    self.diagnostics = Vec::new();
+                    ty = self.constant_type(x);
                 }
                 if self.refusal == Option::Some(NOT_YET) {
                     next.push(at);
@@ -1973,6 +1977,46 @@ impl Checker {
         for at in wait {
             self.constants[at].refusal = Option::Some("a constant of itself");
         }
+    }
+
+    fn constant_type(Constant x) -> Ty {
+        self.enter(x.module);
+        self.begin(x.refusal, Ty::Unknown);
+        let ty = self.expr(x.decl.init, x.ty);
+        if x.decl.ty.is_some() {
+            self.coerce(x.ty, ty, x.decl.init, x.decl.init.start, x.decl.init.end, "const binding");
+            return x.ty;
+        }
+        return ty;
+    }
+
+    /// Checks the functions without a declared result that `n` calls, for what they
+    /// give. Whether one needs a constant that is not known yet.
+    fn infer(Node n, HashMap<int, bool> seen) -> bool {
+        let late = false;
+        if let Node::Expr(e) = n {
+            let f = self.callee_of[e.id];
+            if f >= 0 && !seen.contains(f) {
+                seen.insert(f, true);
+                let sig = self.functions[f];
+                if sig.type_params.len() == 0 && sig.native == "" && sig.decl.returns.is_none() {
+                    if let Option::Some(body) = sig.decl.body {
+                        self.function(f);
+                        late = self.refusal == Option::Some(NOT_YET);
+                        if self.infer(Node::Block(body), seen) {
+                            late = true;
+                        }
+                        self.function(f);
+                    }
+                }
+            }
+        }
+        for c in children(n) {
+            if self.infer(c, seen) {
+                late = true;
+            }
+        }
+        return late;
     }
 
     /// Whether a macro wrote what is at `at`.
@@ -3910,6 +3954,7 @@ impl Checker {
         if sig.refusal.is_some() || sig.native != "" {
             return;
         }
+        let told = self.diagnostics.len();
         self.owner = sig.owner;
         self.at = at;
         self.inside = sig.name;
@@ -3950,8 +3995,17 @@ impl Checker {
             if !self.leaves(body) {
                 self.falls_off(sig.decl.name.text, body);
             } else if let Ty::Var(_) = self.good() {
-                // It never returns.
-                self.types.unify(self.good(), Ty::Unit);
+                // It never returns, unless something is wrong with what it returns.
+                self
+                    .types
+                    .unify(
+                        self.good(),
+                        if self.diagnostics.len() > told {
+                            Ty::Unknown
+                        } else {
+                            Ty::Unit
+                        },
+                    );
             }
         } else {
             self.refuse("a function without a body");

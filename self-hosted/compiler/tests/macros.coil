@@ -1,3 +1,4 @@
+// @flags --allow-read --allow-write --allow-env
 // What macros write, and what is said of them.
 use compiler::compile::compile_with;
 use compiler::program::Program;
@@ -102,7 +103,7 @@ fn f() -> int { return new C(1, 2).fields(); }",
 test("a macro that does not work") {
     assert!(
         errors("use kit::stop; fn f() -> int { return stop!(a); }") ==
-        "stop!(a): E0119 macro `stop` failed: no a",
+        "stop!(a): E0119 macro `stop` failed: no a at line 14, column 30 of `kit`",
     );
     assert!(
         errors("use kit::wrong; fn f() -> int { return wrong!(1); }")

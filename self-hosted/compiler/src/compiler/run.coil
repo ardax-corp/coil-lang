@@ -56,7 +56,13 @@ use compiler::natives::Answer;
 use compiler::natives::bits_of;
 use compiler::natives::float_of;
 use compiler::natives::product;
+use compiler::natives::S_OUTSIDE;
+use compiler::natives::SERVICES;
 use compiler::natives::serve;
+use compiler::outside::Grant;
+use compiler::outside::Outside;
+use compiler::outside::allowed;
+use syntax::diagnostic::{LineMap, line_column};
 use prelude::num::{wrapping_add, wrapping_sub};
 
 shared class Machine {
@@ -70,6 +76,16 @@ shared class Machine {
     pub steps: int,
     /// How many it may do for one call of `call`.
     pub limit: int,
+    /// The module and the place where the program went wrong; -1 is none.
+    pub place: (int, int),
+    /// What it may do with files and the environment; a running program would do that
+    /// itself where there is none.
+    pub outside: Option<Outside>,
+    /// What the constants of each module may do.
+    pub grants: Vec<Grant>,
+    /// Which of `program.made` did something with those as they got their value.
+    pub reached: Vec<bool>,
+    reaches: bool,
 }
 
 /// More calls in each other than a program needs.
@@ -84,7 +100,26 @@ fn machine(Program program, int steps) -> Machine {
             statics.push(0);
         }
     }
-    return new Machine(program, new_heap(), new_code(), statics, made, steps, steps);
+    return new Machine(
+        program,
+        new_heap(),
+        new_code(),
+        statics,
+        made,
+        steps,
+        steps,
+        (-1, 0),
+        Option::None,
+        program.grants,
+        made,
+        false,
+    );
+}
+
+/// " at line 3, column 5".
+fn place_text(string source, int at) -> string {
+    let (line, column) = line_column(source, LineMap::of(source), at);
+    return " at line " + line.show() + ", column " + column.show();
 }
 
 impl Machine {
@@ -105,12 +140,8 @@ impl Machine {
             from += 1;
             let i = 0;
             for s in self.program.made {
-                if slot >= s.slot && slot < s.slot + s.words && !self.made[i] {
-                    self.made[i] = true;
-                    let words = self.call(s.made_by, Vec::new())?;
-                    for k in 0..s.words {
-                        self.globals[s.slot + k] = words[k];
-                    }
+                if slot >= s.slot && slot < s.slot + s.words {
+                    self.make(i)?;
                 }
                 i += 1;
             }
@@ -118,9 +149,83 @@ impl Machine {
         return Result::Ok(());
     }
 
-    fn too_long() -> string {
-        return "it ran too long: " + self.limit.show() +
-               " steps (loop iterations + calls) is the limit; is there an infinite loop?";
+    /// Gives static `i` of `program.made` its value, unless it has it.
+    pub fn make(int i) -> Result<(), string> {
+        if self.made[i] {
+            return Result::Ok(());
+        }
+        self.made[i] = true;
+        let s = self.program.made[i];
+        let before = self.outside;
+        if s.constant {
+            let module = self.program.functions[s.made_by].module;
+            self.outside = Option::Some(allowed(self.grants, self.program.found[module].module));
+        }
+        let reaches = self.reaches;
+        self.reaches = false;
+        let words = self.call(s.made_by, Vec::new())?;
+        self.reached[i] = self.reaches;
+        self.reaches = self.reaches || reaches;
+        if s.constant {
+            self.shut();
+        }
+        self.outside = before;
+        for k in 0..s.words {
+            self.globals[s.slot + k] = words[k];
+        }
+        return Result::Ok(());
+    }
+
+    /// The words of static `i`, which has its value.
+    pub fn value(int i) -> Vec<int> {
+        let s = self.program.made[i];
+        let out: Vec<int> = [];
+        for k in 0..s.words {
+            out.push(self.globals[s.slot + k]);
+        }
+        return out;
+    }
+
+    /// Closes the files it has open.
+    pub fn shut() {
+        if let Option::Some(o) = self.outside {
+            o.close();
+        }
+    }
+
+    /// The program went wrong at `pc`.
+    fn wrong(int pc, string why) -> Result<Vec<int>, string> {
+        if self.place[0] < 0 {
+            self.place = self.code.place(pc);
+        }
+        return Result::Err(why);
+    }
+
+    /// As in " at line 3, column 5 of `a::b`", where it went wrong.
+    pub fn told_place() -> string {
+        let (file, start) = self.place;
+        if file < 0 {
+            return "";
+        }
+        let of = self.program.found[file];
+        if start > of.source.len() {
+            return "";
+        }
+        return place_text(of.source, start) + if of.module == "" {
+            ""
+        } else {
+            " of `" + of.module + "`"
+        };
+    }
+
+    fn too_long(int pc) -> Result<Vec<int>, string> {
+        self.place = self.code.place(pc);
+        let at = self.told_place();
+        // It says where already.
+        self.place = (-1, 0);
+        return Result::Err(
+            "it ran too long" + at + ": " + self.limit.show() + " steps (loop iterations + calls) is the limit; is there an infinite loop? Raise it with `--comptime-steps N`",
+        );
     }
 
     /// Lets go of the statics.
@@ -199,7 +304,7 @@ impl Machine {
                     if to <= pc {
                         steps -= 1;
                         if steps < 0 {
-                            return Result::Err(self.too_long());
+                            return self.too_long(pc);
                         }
                     }
                     pc = to;
@@ -224,12 +329,12 @@ impl Machine {
                     if how == 0 {
                         v = wrapping_add(x, y);
                         if ((x ^ v) & (y ^ v)) < 0 {
-                            return Result::Err("integer overflow");
+                            return self.wrong(pc, "integer overflow");
                         }
                     } else if how == 1 {
                         v = wrapping_sub(x, y);
                         if ((x ^ y) & (x ^ v)) < 0 {
-                            return Result::Err("integer overflow");
+                            return self.wrong(pc, "integer overflow");
                         }
                     } else if how == 5 {
                         v = x & y;
@@ -257,7 +362,7 @@ impl Machine {
                     }
                     steps -= 1;
                     if steps < 0 {
-                        return Result::Err(self.too_long());
+                        return self.too_long(pc);
                     }
                     let next = at + 1 + n;
                     if code[next] == RETURN {
@@ -272,7 +377,7 @@ impl Machine {
                         }
                     }
                     if back.len() > DEEP * 3 {
-                        return Result::Err("stack overflow");
+                        return self.wrong(pc, "stack overflow");
                     }
                     back.push(next);
                     back.push(b);
@@ -290,7 +395,7 @@ impl Machine {
                         }
                         self.steps = steps;
                         if heap.broken {
-                            return Result::Err("an object let go twice");
+                            return self.wrong(pc, "an object let go twice");
                         }
                         return Result::Ok(out);
                     }
@@ -316,7 +421,7 @@ impl Machine {
                     let o = heap.at(r[b + code[pc + 2]]);
                     let at = r[b + code[pc + 3]];
                     if at < 0 || at >= o.words.len() {
-                        return Result::Err(outside(at, o.words.len()));
+                        return self.wrong(pc, outside(at, o.words.len()));
                     }
                     r[b + code[pc + 1]] = o.words[at];
                     pc += 4;
@@ -324,7 +429,7 @@ impl Machine {
                     let o = heap.at(r[b + code[pc + 2]]);
                     let at = r[b + code[pc + 3]];
                     if at < 0 || at >= o.words.len() {
-                        return Result::Err(outside(at, o.words.len()));
+                        return self.wrong(pc, outside(at, o.words.len()));
                     }
                     let v = r[b + code[pc + 4]];
                     let how = code[pc + 5];
@@ -434,7 +539,7 @@ impl Machine {
                 } else if op == NEG {
                     let v = r[b + code[pc + 2]];
                     if v != 0 && v == wrapping_sub(0, v) {
-                        return Result::Err("integer overflow");
+                        return self.wrong(pc, "integer overflow");
                     }
                     r[b + code[pc + 1]] = -v;
                     pc += 3;
@@ -459,7 +564,7 @@ impl Machine {
                     let o = heap.at(array);
                     let n = o.words.len() / o.width;
                     if at < 0 || at >= n {
-                        return Result::Err(outside(at, n));
+                        return self.wrong(pc, outside(at, n));
                     }
                     r[b + code[pc + 1]] = heap.own_part(array, at * o.width);
                     pc += 4;
@@ -477,7 +582,7 @@ impl Machine {
                 let at = r[b + code[pc + 2]] * o.width;
                 let n = code[pc + 3];
                 if at < 0 || at >= o.words.len() {
-                    return Result::Err(outside(at / o.width, o.words.len() / o.width));
+                    return self.wrong(pc, outside(at / o.width, o.words.len() / o.width));
                 }
                 for k in 0..n {
                     r[b + code[pc + 4 + k]] = o.words[at + k];
@@ -488,7 +593,7 @@ impl Machine {
                 let at = r[b + code[pc + 2]] * o.width;
                 let n = code[pc + 3];
                 if at < 0 || at >= o.words.len() {
-                    return Result::Err(outside(at / o.width, o.words.len() / o.width));
+                    return self.wrong(pc, outside(at / o.width, o.words.len() / o.width));
                 }
                 for k in 0..n {
                     let v = r[b + code[pc + 4 + k]];
@@ -541,10 +646,10 @@ impl Machine {
                 }
                 steps -= 1;
                 if steps < 0 {
-                    return Result::Err(self.too_long());
+                    return self.too_long(pc);
                 }
                 if back.len() > DEEP * 3 {
-                    return Result::Err("stack overflow");
+                    return self.wrong(pc, "stack overflow");
                 }
                 back.push(at + 1 + n);
                 back.push(b);
@@ -559,9 +664,21 @@ impl Machine {
                 for k in 0..n {
                     given.push(r[b + code[pc + 6 + k]]);
                 }
-                serve(code[pc + 1], given, heap, answer);
+                let which = code[pc + 1];
+                if which < S_OUTSIDE {
+                    serve(which, given, heap, answer);
+                } else if let Option::Some(o) = self.outside {
+                    self.reaches = true;
+                    o.reach(which, given, heap, answer);
+                    if answer.panic_ != "" {
+                        // Where the standard library asks for it says nothing.
+                        return Result::Err(answer.panic_);
+                    }
+                } else {
+                    answer.panic_ = "needs `" + SERVICES[which] + "` of a running program";
+                }
                 if answer.panic_ != "" {
-                    return Result::Err(answer.panic_);
+                    return self.wrong(pc, answer.panic_);
                 }
                 let layout = code[pc + 2];
                 if answer.tag < 0 {
@@ -588,7 +705,7 @@ impl Machine {
                 self.globals[code[pc + 1]] = r[b + code[pc + 2]];
                 pc += 3;
             } else if op == PANIC {
-                return Result::Err(heap.at(r[b + code[pc + 1]]).text);
+                return self.wrong(pc, heap.at(r[b + code[pc + 1]]).text);
             } else if op == FLOAT_ARITH {
                 let x = float_of(r[b + code[pc + 3]]);
                 let y = float_of(r[b + code[pc + 4]]);
@@ -621,7 +738,7 @@ impl Machine {
                 };
                 pc += 4;
             } else {
-                return Result::Err(heap.at(code[pc + 1]).text);
+                return self.wrong(pc, heap.at(code[pc + 1]).text);
             }
         }
     }

@@ -125,6 +125,54 @@ impl Stage {
     }
 }
 
+/// The tokens `first..last` of a stage as text of their own.
+class Excerpt {
+    pub text: string,
+    /// Where each token is in `text`, and where it comes from.
+    pub at: Vec<int>,
+    pub from: Vec<int>,
+}
+
+fn excerpt(Stage s, int first, int last) -> Excerpt {
+    let out: Vec<string> = [];
+    let e = new Excerpt("", Vec::new(), Vec::new());
+    let length = 0;
+    for i in first..last {
+        let start = s.tokens.start(i);
+        let gap = "";
+        if i > first {
+            let before = s.tokens.end(i - 1);
+            // What stood between may be gone.
+            let between = s.whole.slice(before, start).unwrap_or("\n");
+            gap = if between.trim() == "" {
+                between
+            } else if between.contains("\n") {
+                "\n"
+            } else {
+                " "
+            };
+        }
+        let text = s.whole.slice(start, s.tokens.end(i)).unwrap_or("");
+        out.push(gap + text);
+        e.at.push(length + gap.len());
+        e.from.push(start);
+        length += gap.len() + text.len();
+    }
+    e.text = out.join("");
+    return e;
+}
+
+impl Excerpt {
+    /// Where position `at` of the text comes from.
+    pub fn origin(int at) -> int {
+        let i = 0;
+        while i + 1 < self.at.len() && self.at[i + 1] <= at {
+            i += 1;
+        }
+        return self.from[i] + at - self.at[i];
+    }
+}
+
 /// The part of `parts` that has position `at`, by number, or -1.
 fn part_of(Vec<Part> parts, int at) -> int {
     let low = 0;

@@ -38,17 +38,23 @@ def main():
     files = [f.resolve() for x in args.files for f in (sorted(x.rglob("*.coil")) if x.is_dir() else [x])]
     files = files or sorted(f for d in ("tests", "examples") for f in (REPO / d).rglob("*.coil") if "compile_fail" in f.parts)
 
+    def flags(f):
+        """What a test's `// @flags` line gives compile-time code."""
+        line = re.search(r"^// @flags (.*)$", f.read_text(errors="replace"), re.M)
+        words = line[1].split() if line else []
+        return [x for a, b in zip(words, words[1:]) if a == "--define" or a.startswith("--comptime-") for x in (a, b)]
+
     def rust(f):
         # No function has the name: only the errors are printed.
-        done = subprocess.run([COIL, "dissect", "--tests", "-A", "--root", stdlib, "--root", EXAMPLES, "--root", f.parent, "--fn", "no such function", f], capture_output=True, text=True)
+        done = subprocess.run([COIL, "dissect", "--tests", "-A", *flags(f), "--root", stdlib, "--root", EXAMPLES, "--root", f.parent, "--fn", "no such function", f], capture_output=True, text=True, cwd=REPO)
         return errors(done.stdout + done.stderr)
 
     counts = collections.Counter()
     with tempfile.TemporaryDirectory() as tmp, concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
         tmp = Path(tmp)
         (tmp / "list").write_text("".join(f"{f}\n" for f in files))
-        subprocess.run([COIL, "-A", "--root", "src", "--root", "../syntax/src", "--root", "../mir/src", "--root", stdlib,
-                        "tools/compile.coil", "--", "--root", stdlib, "--root", EXAMPLES, tmp, tmp / "none", tmp / "list"], cwd=PACKAGE, check=True)
+        subprocess.run([COIL, "-A", *(x for r in ("src", "../syntax/src", "../mir/src") for x in ("--root", PACKAGE / r)), "--root", stdlib,
+                        PACKAGE / "tools/compile.coil", "--", "--root", stdlib, "--root", EXAMPLES, tmp, tmp / "none", tmp / "list"], cwd=REPO, check=True)
         for i, (f, want) in enumerate(zip(files, pool.map(rust, files))):
             got = errors((tmp / f"{i}.err").read_text())
             left = (tmp / f"{i}.no").read_text()

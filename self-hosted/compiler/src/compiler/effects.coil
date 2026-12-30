@@ -13,6 +13,8 @@
 // says, or nobody knows.
 use collections::map::HashMap;
 use compiler::builtin::native_writes;
+use compiler::comptime::const_name;
+use compiler::comptime::is_comptime;
 use compiler::check::Checked;
 use compiler::check::NO_BODY;
 use compiler::check::Signature;
@@ -184,6 +186,7 @@ fn effect_mistakes(
     Vec<Option<Body>> trees,
     Instances made,
     Vec<string> natives,
+    Vec<bool> granted,
 ) -> Vec<(int, Diagnostic)> {
     let out: Vec<(int, Diagnostic)> = [];
     let promised: HashMap<int, int> = HashMap::new();
@@ -249,7 +252,7 @@ fn effect_mistakes(
         f.solve(one);
         for i in one {
             let at = made.from[i];
-            f.report(checked, i, at, promised.get(at).unwrap_or(-1), out);
+            f.report(checked, i, at, promised.get(at).unwrap_or(-1), granted, out);
         }
     }
     if any.len() > 0 {
@@ -268,7 +271,7 @@ fn effect_mistakes(
         );
         f.solve(any);
         for i in any {
-            f.report(checked, i, i, promised.get(i).unwrap_or(-1), out);
+            f.report(checked, i, i, promised.get(i).unwrap_or(-1), granted, out);
         }
     }
     return out;
@@ -803,8 +806,16 @@ impl Finder {
     }
 
     /// The mistakes of function `at`, whose body is `i`. It is the function `of`
-    /// of a trait, unless that is -1.
-    pub fn report(Checked checked, int i, int at, int of, Vec<(int, Diagnostic)> out) {
+    /// of a trait, unless that is -1. `granted` says of which modules the constants
+    /// may do something with files.
+    pub fn report(
+        Checked checked,
+        int i,
+        int at,
+        int of,
+        Vec<bool> granted,
+        Vec<(int, Diagnostic)> out,
+    ) {
         let sig = checked.functions[at];
         let source = checked.sources[sig.module];
         self.in_contracts(checked, i, sig, out);
@@ -842,7 +853,7 @@ impl Finder {
             }
         }
         if is_const(checked, sig) {
-            self.in_const(checked, i, sig, out);
+            self.in_const(checked, i, sig, granted[sig.module], out);
         }
     }
 
@@ -899,7 +910,7 @@ impl Finder {
 
     /// What the value of a `const` does as it is made. What nobody knows is left
     /// to when it is.
-    fn in_const(Checked checked, int i, Signature sig, Vec<(int, Diagnostic)> out) {
+    fn in_const(Checked checked, int i, Signature sig, bool granted, Vec<(int, Diagnostic)> out) {
         let bits = self.seen(i) & ~UNKNOWN;
         if bits == 0 {
             return;
@@ -908,6 +919,10 @@ impl Finder {
         let only = true;
         let state = false;
         for c in self.explain(i) {
+            // What it does with files is looked at as it runs.
+            if granted && c.bits & MUTATE == 0 && !c.what.starts_with("reads static ") {
+                continue;
+            }
             let opens = false;
             for name in OPENS {
                 opens = opens || c.body < 0 && name == c.name;
@@ -928,16 +943,53 @@ impl Finder {
         let c = checked.constants[sig.makes];
         let d = Diagnostic::error(
             "E0134",
-            "const `" + short(c.name) + "` is computed while compiling, but its initializer uses {" +
-            names_of(bits) + "}: " + parts.join("; "),
+            const_name(short(c.name)) + " is computed while compiling, but " + (if is_comptime(
+                short(c.name),
+            ) {
+                "it"
+            } else {
+                "its initializer"
+            }) + " uses {" + names_of(bits) + "}: " + parts.join("; "),
             c.decl.init.start,
             c.decl.init.end,
         );
         d.help = Option::Some(
-            "a `const` cannot read or change the program's state; use `static let` to compute it when the program starts",
+            grants_for(parts, bits) ??
+            (if is_comptime(short(c.name)) {
+                "a `comptime` expression cannot read or change the program's state; without `comptime` it is computed when the program runs"
+            } else {
+                "a `const` cannot read or change the program's state; use `static let` to compute it when the program starts"
+            }),
         );
         out.push((sig.module, d));
     }
+}
+
+/// The flags that would let compile-time code do `bits`, unless `causes` has one that
+/// no flag allows.
+fn grants_for(Vec<string> causes, int bits) -> Option<string> {
+    for c in causes {
+        if c.contains(" static ") || c.contains("mutate)") {
+            return Option::None;
+        }
+    }
+    let flags: Vec<string> = [];
+    if bits & READ != 0 {
+        flags.push("`--comptime-read PATH`");
+    } else if bits & WRITE != 0 {
+        flags.push("`--comptime-write PATH`");
+    }
+    if bits & ENV != 0 {
+        flags.push("`--comptime-env NAME`");
+    }
+    return if flags.len() == 0 {
+        Option::None
+    } else {
+        Option::Some(
+            "code run while compiling does IO only when the build grants it: pass " +
+            flags.join(" and "),
+        )
+    };
 }
 
 fn either(Cost a, Cost b) -> Cost {

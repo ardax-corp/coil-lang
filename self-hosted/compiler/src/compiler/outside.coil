@@ -1,0 +1,381 @@
+// What code that runs while compiling does with files and the environment, where that
+// is allowed: a `Grant` allows a path or a name for the modules it is for.
+use compiler::heap::ARRAY;
+use compiler::heap::CASE;
+use compiler::heap::Heap;
+use compiler::heap::INSTANCE;
+use compiler::natives::Answer;
+use env::{EnvError, cwd, var};
+use io::IoError;
+use io::Stream;
+use io::close;
+use io::open;
+use io::read;
+use io::write_from;
+use io::fs::exists;
+use io::fs::is_dir;
+use io::fs::is_file;
+use io::fs::list_dir;
+use io::fs::realpath;
+use text::{Joined, Searchable};
+
+/// `--comptime-read gen=api/`: the modules `gen` and `gen::…` may read what is in `api`.
+class Grant {
+    /// `""` for every module.
+    pub module: string,
+    /// `read`, `write` or `env`.
+    pub kind: string,
+    pub what: string,
+}
+
+/// The grant of the flag `--comptime-<kind>` with the value `text`, unless there is no
+/// such flag.
+fn grant(string flag, string text) -> Option<Grant> {
+    for kind in ["read", "write", "env"] {
+        if flag == "--comptime-" + kind {
+            let parts = text.split("=");
+            if parts.len() > 1 && is_path(parts[0]) {
+                let module = parts[0];
+                parts.remove(0);
+                return Option::Some(new Grant(module, kind, parts.join("=")));
+            }
+            return Option::Some(new Grant("", kind, text));
+        }
+    }
+    return Option::None;
+}
+
+/// `a` or `a::b`.
+fn is_path(string s) -> bool {
+    for part in s.split("::") {
+        let i = 0;
+        while i < part.len() {
+            let c = part[i] as int | 32;
+            let letter = c >= 97 && c <= 122 || part[i] as int == 95;
+            if !letter && (i == 0 || part[i] as int < 48 || part[i] as int > 57) {
+                return false;
+            }
+            i += 1;
+        }
+        if part.len() == 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// What the code of one module may do, and the files it has open.
+shared class Outside {
+    pub reads: Vec<string>,
+    pub writes: Vec<string>,
+    pub names: Vec<string>,
+    pub streams: Vec<Option<Stream>>,
+}
+
+fn allowed(Vec<Grant> grants, string module) -> Outside {
+    let out = new Outside(Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for g in for_module(grants, module) {
+        if g.kind == "read" {
+            out.reads.push(whole(g.what));
+        } else if g.kind == "write" {
+            out.writes.push(whole(g.what));
+        } else {
+            out.names.push(g.what);
+        }
+    }
+    return out;
+}
+
+fn for_module(Vec<Grant> grants, string module) -> Vec<Grant> {
+    let out: Vec<Grant> = [];
+    for g in grants {
+        if g.module == "" || g.module == module || module.starts_with(g.module + "::") {
+            out.push(g);
+        }
+    }
+    return out;
+}
+
+/// `path` from the root and without links as far as it exists. What does not exist
+/// yet stays as it is written.
+fn whole(string path) -> string {
+    if path.starts_with("/") || path.len() > 1 && path[1] as int == 58 {
+        return resolved(path);
+    }
+    let from = cwd().unwrap_or("");
+    return resolved(if path == "" {
+        from
+    } else {
+        from + "/" + path
+    });
+}
+
+fn resolved(string path) -> string {
+    if let Result::Ok(real) = realpath(path) {
+        return real;
+    }
+    let parts = path.split("/");
+    let rest: Vec<string> = [];
+    while parts.len() > 1 {
+        rest.insert(0, parts[parts.len() - 1]);
+        parts.pop();
+        let base = parts.join("/");
+        if let Result::Ok(real) = realpath(
+            if base == "" {
+                "/"
+            } else {
+                base
+            },
+        ) {
+            return (if real == "/" {
+                ""
+            } else {
+                real
+            }) + "/" + rest.join("/");
+        }
+    }
+    return path;
+}
+
+/// Whether `path` is one of `roots` or in one. One with a `..` that is left is in
+/// none: it may lead out through a link that does not exist yet.
+fn is_under(string path, Vec<string> roots) -> bool {
+    let real = whole(path);
+    for part in real.split("/") {
+        if part == ".." {
+            return false;
+        }
+    }
+    for r in roots {
+        if real == r ||
+           real.starts_with(
+            if r == "/" {
+                r
+            } else {
+                r + "/"
+            },
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// What to allow for `path`: the folder it is in.
+fn folder(string path) -> string {
+    if is_dir(path).unwrap_or(false) {
+        return path;
+    }
+    let parts = path.split("/");
+    if parts.len() < 2 {
+        return ".";
+    }
+    parts.pop();
+    return parts.join("/") + "/";
+}
+
+/// Those of `compiler::natives::SERVICES` that `reach` does.
+const O_OPEN: int = 42;
+
+const O_CLOSE: int = 43;
+
+const O_READ: int = 44;
+
+const O_WRITE: int = 45;
+
+const O_WRITE_FROM: int = 46;
+
+const O_WAIT_READ: int = 47;
+
+const O_WAIT_WRITE: int = 48;
+
+const O_VAR: int = 49;
+
+const O_EXISTS: int = 50;
+
+const O_IS_FILE: int = 51;
+
+const O_IS_DIR: int = 52;
+
+const O_LIST: int = 53;
+
+impl Outside {
+    fn check(string doing, string path) -> string {
+        let read = doing == "read";
+        let roots = if read {
+            self.reads
+        } else {
+            self.writes
+        };
+        if is_under(path, roots) {
+            return "";
+        }
+        return (if read {
+            "reading"
+        } else {
+            "writing"
+        }) + " `" + path + "` while compiling needs `--comptime-" + doing + " " + folder(path) + "`";
+    }
+
+    /// Does service `which` on `args`.
+    pub fn reach(int which, Vec<int> args, Heap heap, Answer out) {
+        out.word = 0;
+        out.tag = 0;
+        if which == O_VAR {
+            let name = heap.at(args[0]).text;
+            let may = false;
+            for n in self.names {
+                may = may || n == name;
+            }
+            if !may {
+                out.panic_ = "reading environment variable `" + name +
+                             "` while compiling needs `--comptime-env " + name + "`";
+                return;
+            }
+            match var(name) {
+                Result::Ok(s) => {
+                    out.word = heap.text(s);
+                },
+                Result::Err(e) => {
+                    out.tag = 1;
+                    out.word = heap.unit(
+                        match e {
+                            EnvError::InvalidInput => 0,
+                            EnvError::NotFound => 1,
+                            default => 2,
+                        },
+                    );
+                },
+            }
+            return;
+        }
+        let done = if which == O_OPEN {
+            self.open_(heap.at(args[0]).text, heap.at(args[1]).text, heap, out)
+        } else if which >= O_EXISTS {
+            self.ask(which, heap.at(args[0]).text, heap, out)
+        } else {
+            self.stream(which, args, heap)
+        };
+        match done {
+            Result::Ok(word) => {
+                out.word = word;
+            },
+            Result::Err(e) => {
+                out.tag = 1;
+                out.word = heap.unit(number(e));
+            },
+        }
+    }
+
+    fn open_(string path, string mode, Heap heap, Answer out) -> Result<int, IoError> {
+        if mode.contains("r") || mode.contains("+") {
+            out.panic_ = self.check("read", path);
+        }
+        if out.panic_ == "" && (!mode.contains("r") || mode.contains("+")) {
+            out.panic_ = self.check("write", path);
+        }
+        if out.panic_ != "" {
+            return Result::Ok(0);
+        }
+        let s = open(path, mode)?;
+        self.streams.push(Option::Some(s));
+        return Result::Ok(heap.object(INSTANCE, 0, 1, [self.streams.len() - 1]));
+    }
+
+    fn ask(int which, string path, Heap heap, Answer out) -> Result<int, IoError> {
+        out.panic_ = self.check("read", path);
+        if out.panic_ != "" {
+            return Result::Ok(0);
+        }
+        if which == O_LIST {
+            let names: Vec<int> = [];
+            for name in list_dir(path)? {
+                names.push(heap.text(name));
+            }
+            return Result::Ok(heap.object(ARRAY, 0, 1, names));
+        }
+        let yes = if which == O_EXISTS {
+            exists(path)?
+        } else if which == O_IS_FILE {
+            is_file(path)?
+        } else {
+            is_dir(path)?
+        };
+        return Result::Ok(yes as int);
+    }
+
+    fn stream(int which, Vec<int> args, Heap heap) -> Result<int, IoError> {
+        let at = heap.at(args[0]).words[0];
+        let s = match self.streams[at] {
+            Option::Some(s) => s,
+            Option::None => {
+                return Result::Err(IoError::AlreadyClosed);
+            },
+        };
+        if which == O_CLOSE {
+            self.streams[at] = Option::None;
+            close(s)?;
+            return Result::Ok(0);
+        }
+        if which == O_WAIT_READ || which == O_WAIT_WRITE {
+            // A file is always ready.
+            return Result::Ok(0);
+        }
+        let buf: Vec<byte> = [];
+        let words = heap.at(args[1]);
+        if which == O_READ {
+            for _ in 0..words.words.len() {
+                buf.push(0);
+            }
+            let n = match read(s, buf)? {
+                Option::Some(n) => n,
+                Option::None => {
+                    return Result::Ok(heap.unit(0));
+                },
+            };
+            for i in 0..n {
+                words.words[i] = buf[i] as int;
+            }
+            return Result::Ok(heap.object(CASE, 1, 0, [n]));
+        }
+        for w in words.words {
+            buf.push(w as byte);
+        }
+        return write_from(
+            s,
+            buf,
+            if which == O_WRITE_FROM {
+                args[2]
+            } else {
+                0
+            },
+        );
+    }
+
+    /// Closes what is still open.
+    pub fn close() {
+        for s in self.streams {
+            if let Option::Some(x) = s {
+                close(x).is_ok();
+            }
+        }
+        self.streams = Vec::new();
+    }
+}
+
+fn number(IoError e) -> int {
+    return match e {
+        IoError::WouldBlock => 0,
+        IoError::NotFound => 1,
+        IoError::PermissionDenied => 2,
+        IoError::AlreadyClosed => 3,
+        IoError::InvalidInput => 4,
+        IoError::NotADirectory => 6,
+        IoError::AlreadyExists => 7,
+        IoError::TimedOut => 8,
+        IoError::Truncated => 9,
+        IoError::Protocol => 10,
+        IoError::TooManyOpenFiles => 11,
+        default => 5,
+    };
+}

@@ -2,7 +2,10 @@
 //
 // walk [--why] [--root DIR]... FILE...: says of each test that does not pass why, and
 // how many did; `--why` of each that is not compiled as well. A test that needs something from outside the program is counted alone.
-use compiler::compile::compile_with;
+use compiler::compile::compile_for;
+use compiler::target::machine_of;
+use compiler::target::machine_of;
+use compiler::target::machine_of;
 use compiler::run::machine;
 use env::args;
 use io::file::read_text;
@@ -32,9 +35,11 @@ fn main() {
     let outside = 0;
     let not_yet = 0;
     for file in files {
-        let program = compile_with(
-            read_text(file).unwrap_or(""),
+        let source = read_text(file).unwrap_or("");
+        let program = compile_for(
+            source,
             fn (string path) use (roots) => find(roots, path),
+            machine_of(source),
         );
         if program.functions.len() == 0 {
             println(program.errors(file));
@@ -53,12 +58,17 @@ fn main() {
                 } else {
                     let m = machine(program, 100000000);
                     let why = match m.call(f, Vec::new()) {
-                        Result::Ok(_) => {
-                            m.close();
-                            if m.heap.live == 0 {
-                                ""
+                        Result::Ok(words) => {
+                            // A failed `assert!` gives the text of its error.
+                            if name != "main" && words.len() == 1 && words[0] != 0 {
+                                m.heap.at(words[0]).text
                             } else {
-                                m.heap.live.show() + " objects are left"
+                                m.close();
+                                if m.heap.live == 0 {
+                                    ""
+                                } else {
+                                    m.heap.live.show() + " objects are left"
+                                }
                             }
                         },
                         Result::Err(e) => e,

@@ -6,6 +6,14 @@ use compiler::format::Piece;
 use compiler::format::pieces;
 use compiler::assigned::unassigned;
 use compiler::check::check;
+use compiler::bake::Left;
+use compiler::bake::baked;
+use compiler::check::short;
+use compiler::check::Constant;
+use compiler::comptime::const_name;
+use compiler::comptime::explain;
+use compiler::comptime::is_comptime;
+use compiler::run::machine;
 use compiler::constant::Known;
 use compiler::hir::Body;
 use compiler::hir::literal;
@@ -17,9 +25,12 @@ use compiler::expand::Macros;
 use compiler::expand::expand;
 use compiler::expand::no_macros;
 use compiler::stage::settle;
+use compiler::target::Target;
+use compiler::target::this_target;
 use compiler::lower::OUTSIDE;
 use compiler::derive::in_file;
 use compiler::effects::effect_mistakes;
+use compiler::outside::for_module;
 use compiler::escape::escape_mistakes;
 use compiler::lower::Tables;
 use compiler::lower::lower;
@@ -42,6 +53,7 @@ use syntax::ast::BindingKind;
 use syntax::diagnostic::Diagnostic;
 use syntax::diagnostic::Severity;
 use syntax::text::unescape;
+use text::Searchable;
 use compiler::hir::Kind;
 
 /// Compiles `source` as a program of one file.
@@ -57,13 +69,19 @@ fn alone(string path) -> Option<string> {
 /// `find` gives for a path like `a/b`. A call's target is the called
 /// function's place in `functions`. A program with an error has no functions.
 fn compile_with(string source, string -> Option<string> find) -> Program {
-    return compile_in(source, find, no_macros());
+    return compile_for(source, find, this_target());
+}
+
+/// The same for another machine.
+fn compile_for(string source, string -> Option<string> find, Target target) -> Program {
+    return compile_in(source, find, no_macros(target));
 }
 
 /// The same for a program that may be one that runs the macros of another. `macros`
 /// is what they know.
 fn compile_in(string source, string -> Option<string> find, Macros macros) -> Program {
-    let loader = read(source, find);
+    let loader = read(source, find, macros.target);
+    let grants = macros.target.grants;
     let cyclic = loader.cycles();
     if loader.is_open() && !cyclic && !any_error(mistakes(loader.modules)) {
         expand(
@@ -85,6 +103,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
             Vec::new(),
             found,
             Vec::new(),
+            grants,
         );
     }
     let checked = check(program);
@@ -105,6 +124,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
             checked.skipped,
             found,
             Vec::new(),
+            grants,
         );
     }
     let labels: Vec<int> = [];
@@ -143,6 +163,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
             checked.skipped,
             found,
             Vec::new(),
+            grants,
         );
     }
     let trees = bodies;
@@ -180,7 +201,11 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
         }
         i += 1;
     }
-    let told = effect_mistakes(checked, trees, made, natives);
+    let granted: Vec<bool> = [];
+    for m in program.modules {
+        granted.push(for_module(grants, m.path).len() > 0);
+    }
+    let told = effect_mistakes(checked, trees, made, natives, granted);
     for x in escape_mistakes(checked, made) {
         told.push(x);
     }
@@ -199,6 +224,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
             checked.skipped,
             found,
             Vec::new(),
+            grants,
         );
     }
     let slots: Vec<int> = [];
@@ -292,7 +318,141 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
             );
     }
     let flags = class_flags(made.classes, made.enums);
-    return new Program(out, strings, classes, flags, checked.skipped, found, statics);
+    let whole = new Program(out, strings, classes, flags, checked.skipped, found, statics, grants);
+    // What runs a macro makes the constants it reads.
+    if macros.open.len() == 0 {
+        let values: Vec<(int, Body)> = [];
+        if compute(whole, checked.constants, program.modules, macros.target.steps, values) {
+            whole.functions = Vec::new();
+            return whole;
+        }
+        for (f, body) in values {
+            for node in body.exprs {
+                for text in texts(body, node.kind, natives) {
+                    if !string_at.contains(text) {
+                        string_at.insert(text, whole.strings.len());
+                        whole.strings.push(text);
+                    }
+                }
+            }
+        }
+        tables.strings = string_at;
+        for (f, body) in values {
+            whole.functions[f].code = Result::Ok(
+                new Made(body, lower(body, f, tables, whole.functions[f].module)),
+            );
+        }
+    }
+    return whole;
+}
+
+/// How many parts a constant's value may have to be in the program. A larger one is
+/// computed there again, unless that needs what only the compiler was given.
+const PARTS: int = 4096;
+
+/// Computes the constants. Adds to `values` the functions that make them, with the
+/// value in place of what computes it, and reports the constants that have none.
+/// Whether there are any.
+fn compute(
+    Program program,
+    Vec<Constant> constants,
+    Vec<Module> modules,
+    int steps,
+    Vec<(int, Body)> values,
+) -> bool {
+    let wrong = false;
+    let told: Vec<string> = [];
+    let m = machine(program, steps);
+    let i = 0;
+    for c in constants {
+        if i == program.made.len() || program.made[i].made_by != c.made_by {
+            continue;
+        }
+        let at = i;
+        i += 1;
+        if !program.made[at].constant || program.functions[c.made_by].code.is_err() {
+            continue;
+        }
+        m.steps = steps;
+        if let Result::Err(why) = m.make(at) {
+            // Something only a running program has is made there.
+            let refused = why.contains("while compiling needs `--comptime-");
+            let text = why + m.told_place();
+            m.shut();
+            m = machine(program, steps);
+            if why.starts_with("not yet: ") || why.starts_with("needs ") || is_in(told, text) {
+                continue;
+            }
+            told.push(text);
+            wrong = true;
+            let d = Diagnostic::error(
+                "E0134",
+                const_name(short(c.name)) + " could not be computed while compiling: " + text,
+                c.start,
+                c.end,
+            );
+            d.help = Option::Some(
+                if refused {
+                    "the build decides which files and environment variables compile-time code may use"
+                } else if is_comptime(short(c.name)) {
+                    "a `comptime` expression is computed while compiling; without `comptime` it is computed when the program runs"
+                } else {
+                    "a `const` is computed while compiling; use `static let` to compute it when the program starts"
+                },
+            );
+            program.found[c.module].diagnostics.push(placed(d, modules[c.module]));
+            continue;
+        }
+        let maker: Vec<Body> = [];
+        if let Result::Ok(x) = program.functions[c.made_by].code {
+            maker.push(x.hir);
+        }
+        let most = if m.reached[at] {
+            PARTS * 1000
+        } else {
+            PARTS
+        };
+        let why = "";
+        match baked(maker[0], m.value(at), m.heap, most) {
+            Result::Ok(body) => {
+                values.push((c.made_by, body));
+            },
+            Result::Err(Left::Function(path)) => {
+                why = "`" + path + "` is a function value, which exists only while a program runs";
+            },
+            Result::Err(Left::Large) => {
+                // The program computes it as it starts.
+                if m.reached[at] {
+                    why = "it is too large";
+                }
+            },
+            Result::Err(Left::Other(what)) => {
+                if m.reached[at] {
+                    why = "it has " + what;
+                }
+            },
+        }
+        if why != "" && (is_comptime(short(c.name)) || m.reached[at]) {
+            wrong = true;
+            let d = Diagnostic::error(
+                "E0134",
+                const_name(short(c.name)) + " cannot keep its value: " + why,
+                c.start,
+                c.end,
+            );
+            program.found[c.module].diagnostics.push(placed(d, modules[c.module]));
+        }
+    }
+    return wrong;
+}
+
+fn is_in(Vec<string> list, string text) -> bool {
+    for x in list {
+        if x == text {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// What is wrong with the modules so far.
@@ -315,6 +475,7 @@ fn in_place(Vec<Diagnostic> list, Module m) -> Vec<Diagnostic> {
 
 fn placed(Diagnostic d, Module m) -> Diagnostic {
     if m.stage.parts.len() > 0 {
+        explain(d, m.whole, m.stage.parts);
         settle(d, m.whole, m.stage.parts);
     }
     return d;

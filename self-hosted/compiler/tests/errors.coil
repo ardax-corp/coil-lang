@@ -1,3 +1,4 @@
+// @flags --allow-read --allow-write --allow-env
 // What the checker says of a wrong program, and what it leaves alone.
 use text::Searchable;
 use compiler::compile::{compile, compile_with};

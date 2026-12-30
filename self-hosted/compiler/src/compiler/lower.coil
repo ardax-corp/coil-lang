@@ -36,7 +36,9 @@ use compiler::types::is_object;
 use compiler::types::is_number;
 use compiler::views::borrowed_places;
 use compiler::writes::Effect;
+use compiler::check::INIT;
 use compiler::writes::by_value;
+use text::Searchable;
 use compiler::writes::has;
 use compiler::writes::root;
 use compiler::writes::writes_to;
@@ -59,6 +61,10 @@ use mir::inst::{AllocKind, BinOp, CastKind, CmpOp, Const, LaneShape, Op, PRODUCT
 /// The function `body` in MIR. `own` is its number and `file` that of the
 /// source file.
 fn lower(Body body, int own, Tables known, int file) -> Func {
+    if body.name.contains(INIT) && is_tuple(body.returns) && !is_flat(body.returns, body.enums) {
+        // The static has one word for it.
+        body.by_value = true;
+    }
     let l = new Lower(
         body,
         own,
