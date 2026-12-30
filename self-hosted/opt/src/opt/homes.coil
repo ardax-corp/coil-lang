@@ -5,11 +5,13 @@
 // that may happen, and nowhere else: a store another store follows first is
 // not needed, one of what the home holds already neither, and one at the head
 // of a loop is as good on the ways into it.
+use collections::map::HashMap;
 use mir::func::Block;
 use mir::func::Func;
 use mir::host::host_id;
 use mir::inst::BinOp;
 use mir::inst::CastKind;
+use mir::inst::CmpOp;
 use mir::inst::Const;
 use mir::inst::Inst;
 use mir::inst::Op;
@@ -22,6 +24,7 @@ use opt::host::LEAF;
 use opt::host::PURE;
 use opt::host::host_effects;
 use opt::settle::is_phi;
+use opt::settle::themselves;
 use opt::shape::Shape;
 use opt::shape::holds;
 use opt::shape::filled;
@@ -98,6 +101,80 @@ fn unwinds(Op op, World world) -> bool {
         } => host_effects(id) & LEAF == 0 || !world.quiet,
         default => true,
     };
+}
+
+/// The sums `x + 1` made where `x` is known to be less than something: they
+/// always fit.
+fn small_steps(Func f, Shape shape) -> Vec<int> {
+    let compares: HashMap<int, int> = HashMap::new();
+    let ones: HashMap<int, bool> = HashMap::new();
+    for b in f.blocks {
+        for i in b.insts {
+            match i.op {
+                Op::Cmp { op, ty, lhs, rhs } => {
+                    if ty == Ty::I64 && op == CmpOp::Lt {
+                        compares.insert(i.dest, lhs);
+                    }
+                    if ty == Ty::I64 && op == CmpOp::Gt {
+                        compares.insert(i.dest, rhs);
+                    }
+                },
+                Op::Const { value } => {
+                    if let Const::I64(k) = value {
+                        if k == 1 {
+                            ones.insert(i.dest, true);
+                        }
+                    }
+                },
+                default => {},
+            }
+        }
+    }
+    // Where each value is known to be less.
+    let from: HashMap<int, Vec<int>> = HashMap::new();
+    for b in f.blocks {
+        if let Term::Br { cond, taken, not_taken } = b.end() {
+            if let Option::Some(x) = compares.get(cond) {
+                if taken != not_taken && shape.preds[taken].len() == 1 {
+                    let list: Vec<int> = [];
+                    list = from.get(x).unwrap_or(list);
+                    list.push(taken);
+                    from.insert(x, list);
+                }
+            }
+        }
+    }
+    let out: Vec<int> = [];
+    for b in f.blocks {
+        for i in b.insts {
+            if let Op::Bin {
+                op,
+                ty: _,
+                lhs,
+                rhs,
+            } = i.op {
+                if op != BinOp::Add {
+                    continue;
+                }
+                let x = if ones.contains(rhs) {
+                    lhs
+                } else if ones.contains(lhs) {
+                    rhs
+                } else {
+                    -1
+                };
+                if let Option::Some(blocks) = from.get(x) {
+                    for d in blocks {
+                        if shape.dominates(d, b.id) {
+                            out.push(i.dest);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out;
 }
 
 /// Moves the stores at the head of a loop to the ways into it.
@@ -211,6 +288,7 @@ fn at_edges(Func f, Shape shape, int h, int home, int value) -> bool {
 fn unread(Func f, World world) -> bool {
     let all = (1 << f.homes.len()) - 1;
     let shape = Shape::of(f);
+    let steps = small_steps(f, shape);
     let n = f.blocks.len();
     // The homes something may read from the start of a block on.
     let live = filled(n, 0);
@@ -222,7 +300,7 @@ fn unread(Func f, World world) -> bool {
             let bits = after(f, b, live, all, world);
             let k = f.blocks[b].insts.len() - 1;
             while k >= 0 {
-                bits = before(f.blocks[b].insts[k].op, bits, all, world);
+                bits = before(f.blocks[b].insts[k], steps, bits, all, world);
                 k -= 1;
             }
             if shape.head[b] == b || !shape.regular {
@@ -250,7 +328,7 @@ fn unread(Func f, World world) -> bool {
                 found = true;
             } else {
                 kept.push(i);
-                bits = before(i.op, bits, all, world);
+                bits = before(i, steps, bits, all, world);
             }
             k -= 1;
         }
@@ -285,11 +363,11 @@ fn after(Func f, int b, Vec<int> live, int all, World world) -> int {
     };
 }
 
-fn before(Op op, int bits, int all, World world) -> int {
-    return match op {
+fn before(Inst i, Vec<int> steps, int bits, int all, World world) -> int {
+    return match i.op {
         Op::HomeStore { home, value: _ } => bits & ~(1 << home),
         Op::HomeLoad { home } => bits | (1 << home),
-        default => if unwinds(op, world) {
+        default => if unwinds(i.op, world) && !holds(steps, i.dest) {
             all
         } else {
             bits
@@ -300,6 +378,7 @@ fn before(Op op, int bits, int all, World world) -> int {
 /// Drops the stores of what the home holds already.
 fn held_already(Func f) -> bool {
     let n = f.blocks.len();
+    let object = objects(f);
     let count = f.homes.len();
     let zero: Vec<bool> = [];
     for _ in f.types {
@@ -328,7 +407,7 @@ fn held_already(Func f) -> bool {
         for b in 0..n {
             let now = at_start(shape, b, ends, ready, count);
             for i in f.blocks[b].insts {
-                now = then(i, now, zero);
+                now = then(i, now, zero, object);
             }
             if !ready[b] || !same(now, ends[b]) {
                 ready[b] = true;
@@ -343,14 +422,14 @@ fn held_already(Func f) -> bool {
         let kept: Vec<Inst> = [];
         for i in f.blocks[b].insts {
             let idle = match i.op {
-                Op::HomeStore { home, value } => now[home] == word(value, zero),
+                Op::HomeStore { home, value } => now[home] == word(object[value], zero),
                 default => false,
             };
             if idle {
                 found = true;
                 continue;
             }
-            now = then(i, now, zero);
+            now = then(i, now, zero, object);
             kept.push(i);
         }
         if kept.len() < f.blocks[b].insts.len() {
@@ -358,6 +437,52 @@ fn held_already(Func f) -> bool {
         }
     }
     return found;
+}
+
+/// For each value one that is the same object: a push gives its array back.
+fn objects(Func f) -> Vec<int> {
+    let out = themselves(f);
+    let again = true;
+    let rounds = 0;
+    while again && rounds < 20 {
+        rounds += 1;
+        again = false;
+        for b in f.blocks {
+            for i in b.insts {
+                let from = match i.op {
+                    Op::Cast { kind, to: _, src } => if kind == CastKind::Word &&
+                                                        f.ty(src) == Ty::HeapRef {
+                        out[src]
+                    } else {
+                        i.dest
+                    },
+                    Op::ArrayPush { array, value: _, owned: _ } => out[array],
+                    Op::GcBarrier { object } => out[object],
+                    Op::Phi { ty: _, args } => {
+                        // All that is not the phi again.
+                        let one = -1;
+                        for a in args {
+                            let x = out[a.value];
+                            if x != i.dest && x != one {
+                                one = if one == -1 {
+                                    x
+                                } else {
+                                    i.dest
+                                };
+                            }
+                        }
+                        one
+                    },
+                    default => i.dest,
+                };
+                if from >= 0 && out[i.dest] != from {
+                    out[i.dest] = from;
+                    again = true;
+                }
+            }
+        }
+    }
+    return out;
 }
 
 fn at_start(Shape shape, int b, Vec<Vec<int>> ends, Vec<bool> ready, int count) -> Vec<int> {
@@ -388,7 +513,7 @@ fn at_start(Shape shape, int b, Vec<Vec<int>> ends, Vec<bool> ready, int count) 
     return out;
 }
 
-fn then(Inst i, Vec<int> now, Vec<bool> zero) -> Vec<int> {
+fn then(Inst i, Vec<int> now, Vec<bool> zero, Vec<int> object) -> Vec<int> {
     // A value of a loop is another one the next time around.
     for h in 0..now.len() {
         if now[h] >= 0 && holds(defines(i), now[h]) {
@@ -396,7 +521,7 @@ fn then(Inst i, Vec<int> now, Vec<bool> zero) -> Vec<int> {
         }
     }
     if let Op::HomeStore { home, value } = i.op {
-        now[home] = word(value, zero);
+        now[home] = word(object[value], zero);
     }
     return now;
 }
