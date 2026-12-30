@@ -4,6 +4,7 @@ use compiler::builtin::PRELUDE_TRAITS;
 use compiler::builtin::declarations;
 use compiler::builtin::home;
 use compiler::builtin::is_attribute;
+use compiler::builtin::is_whole;
 use compiler::comptime::has_comptime;
 use compiler::comptime::hoisted;
 use compiler::derive::Derived;
@@ -347,7 +348,7 @@ impl Loader {
         let m = self.modules[at];
         let whole = m.stage.whole;
         let end = whole.len();
-        let more = derived(m.tree.items, whole, end, m.native);
+        let more = derived(m.tree.items, whole, end, m.native && !is_whole(m.path));
         if more.text != "" {
             let behind = parse_at(more.text, end, self.next_id);
             self.next_id = behind.next_id;

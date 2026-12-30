@@ -1,9 +1,10 @@
 //! What C knows of the functions of an `extern` block: the tags of their types and
 //! the layouts of the `extern struct`s.
 
-use compiler::types::Ty;
+use compiler::types::{ClassDef, Ty, bare, element, is_c_pointer, is_readonly, is_record, is_vec, same};
 use mir::inst::{CField, CStruct};
 use text::{Searchable, Text};
+use collections::map::HashMap;
 
 const INT: int = 0;
 
@@ -31,9 +32,19 @@ const FLOAT32: int = 17;
 
 const ARRAY: int = 18;
 
+/// What C gives back to a callback: a parameter of the callback and of the function.
+const USERDATA: int = 19;
+
 const FLOATS32: int = 20;
 
 const STRUCTS: int = 21;
+
+/// `readonly S`, `mut S` and `readonly Vec<S>`.
+const STRUCT_REF: int = 22;
+
+const STRUCT_MUT: int = 23;
+
+const CONST_STRUCTS: int = 24;
 
 const INTS: int = 25;
 
@@ -107,6 +118,17 @@ class External {
     pub variadic: bool,
     /// Whether what it gives is the caller's to free.
     pub owned: bool,
+    /// The number of the function that frees it; -1 for C's own.
+    pub free: int,
+    /// Which parameter is the userdata, for which a call has no argument, and which
+    /// the callback that gets it; -1 for none.
+    pub userdata: int,
+    pub callback: int,
+    /// For a pointer to a function of C, the name of its type and the function of the
+    /// program that stands for a call of one: its first argument is the pointer. The
+    /// program does not declare these to the runtime.
+    pub pointer: string,
+    pub function: int,
 }
 
 /// How C lays an `extern struct` out.
@@ -145,10 +167,13 @@ class Externs {
     /// The static with the number of the first; its address follows, and those of
     /// the others.
     pub first: int,
+    /// The functions of `ffi_buffers`: C writes to the object that one gives, not to a
+    /// copy of it, as in `mix(buf.bytes(), buf.len())`.
+    pub lending: HashMap<int, bool>,
 }
 
 fn no_externs() -> Externs {
-    return new Externs([], [], [], 0);
+    return new Externs([], [], [], 0, HashMap::new());
 }
 
 fn tagged(int tag, int aux) -> int {
@@ -264,8 +289,34 @@ fn room(int word, Vec<Shaped> all) -> Option<(int, int)> {
         let one = width(aux & 31)?;
         return Option::Some((one * (aux >> 5), one));
     }
-    let one = width(tag)?;
+    let one = if is_lent(tag) {
+        8
+    } else {
+        width(tag)?
+    };
     return Option::Some((one, one));
+}
+
+/// Whether a field of this tag is a pointer to what the program has, for the time of a
+/// call: that of a `readonly` one.
+fn is_lent(int tag) -> bool {
+    return tag == STRUCT_REF ||
+           tag == CONST_STRUCTS ||
+           tag == INTS ||
+           tag == CONST_BYTES ||
+           tag == FLOATS32 ||
+           tag == STRINGS;
+}
+
+/// Whether struct `id` or one in it has such a field.
+fn lends(int id, Vec<Shaped> all) -> bool {
+    for word in all[id].tags {
+        let tag = tag_of(word);
+        if is_lent(tag) || tag == STRUCT && lends(aux_of(word), all) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// Whether C has arrays of these in a struct.
@@ -289,9 +340,12 @@ fn lay_out(Shaped x, Vec<Shaped> all) -> Option<Shaped> {
     return Option::Some(x);
 }
 
+/// The number of parameters a callback can have.
+const CALLBACK_MOST: int = 8;
+
 /// The tags of a callback's parameters and result as one number.
 fn callback(Vec<int> params, int gives) -> Option<int> {
-    let takes: Vec<int> = [INT, FLOAT, BOOL, PTR, STRING, FLOAT32];
+    let takes: Vec<int> = [INT, FLOAT, BOOL, PTR, STRING, FLOAT32, USERDATA];
     let results: Vec<int> = [VOID, INT, FLOAT, BOOL, PTR, FLOAT32];
     let r = place(results, gives)?;
     let narrow = params.len() <= 5 && r < 5;
@@ -306,7 +360,7 @@ fn callback(Vec<int> params, int gives) -> Option<int> {
     } else {
         8
     };
-    if params.len() > 5 {
+    if params.len() > CALLBACK_MOST {
         return Option::None;
     }
     let digits = 0;
@@ -341,7 +395,7 @@ fn passed(Ty t) -> Option<int> {
         Ty::String => Option::Some(STRING),
         Ty::Bool => Option::Some(BOOL),
         Ty::Byte => Option::Some(UINT8),
-        default => if points_at(t).is_some() {
+        default => if is_c_pointer(t) {
             Option::Some(PTR)
         } else {
             Option::None
@@ -349,10 +403,87 @@ fn passed(Ty t) -> Option<int> {
     };
 }
 
-/// Whether C may change what an argument of this tag holds.
-fn changes(int word) -> bool {
+/// The structs that a value of type `t` can be passed as behind the arguments that a
+/// function names: those with its fields.
+fn structs_like(Ty t, Vec<Shaped> all, Vec<ClassDef> classes) -> Vec<int> {
+    let out: Vec<int> = [];
+    for i in 0..all.len() {
+        if is_like(bare(t), all[i], all, classes) {
+            out.push(i);
+        }
+    }
+    return out;
+}
+
+/// Whether two structs with the same types have the same C types too.
+fn laid_out_alike(Shaped a, Shaped b) -> bool {
+    if a.names.len() != b.names.len() {
+        return false;
+    }
+    for i in 0..a.names.len() {
+        if a.names[i] != b.names[i] || a.tags[i] != b.tags[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn is_like(Ty t, Shaped s, Vec<Shaped> all, Vec<ClassDef> classes) -> bool {
+    if !is_record(t) {
+        return false;
+    }
+    return match t {
+        Ty::Class(at, _, args) => {
+            let fields = classes[at].fields;
+            let k = 0;
+            for f in fields {
+                let i = place_of(s.names, f.name);
+                if i < 0 {
+                    return false;
+                }
+                let own = bare(
+                    match f.ty {
+                        Ty::Param(p, _) => args[p],
+                        default => f.ty,
+                    },
+                );
+                let tag = tag_of(s.tags[i]);
+                let matches = if tag == STRUCT || tag == STRUCT_REF {
+                    is_like(own, all[aux_of(s.tags[i])], all, classes)
+                } else if tag == STRUCTS || tag == CONST_STRUCTS {
+                    is_like(bare(element(own)), all[aux_of(s.tags[i])], all, classes)
+                } else if tag == ARRAY {
+                    same(element(own), element(bare(s.types[i])))
+                } else {
+                    same(own, bare(s.types[i]))
+                };
+                if !matches {
+                    return false;
+                }
+                k += 1;
+            }
+            k == s.names.len()
+        },
+        default => false,
+    };
+}
+
+fn place_of(Vec<string> names, string name) -> int {
+    for i in 0..names.len() {
+        if names[i] == name {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/// Whether C may change what an argument of this tag holds. A record is a place, so
+/// a `mut S` needs no copy of its own.
+fn changes(int word, Ty ty) -> bool {
     let tag = tag_of(word);
-    return tag == BYTES ||
+    // The words of a `Vec` of `int`, `float` or `bool` are lent as they are.
+    return tag == PTR && is_vec(ty) && !is_readonly(ty) ||
+           tag == BYTES ||
            tag == FLOATS32 ||
            tag == STRUCTS ||
            tag == INTS && aux_of(word) & ONLY_READ == 0;
@@ -363,7 +494,11 @@ fn structs_of(Vec<int> words, Vec<Shaped> all) -> Vec<CStruct> {
     let out: Vec<CStruct> = [];
     for word in words {
         let tag = tag_of(word);
-        if tag != STRUCT && tag != STRUCTS {
+        if tag != STRUCT &&
+           tag != STRUCTS &&
+           tag != STRUCT_REF &&
+           tag != STRUCT_MUT &&
+           tag != CONST_STRUCTS {
             continue;
         }
         let id = aux_of(word);

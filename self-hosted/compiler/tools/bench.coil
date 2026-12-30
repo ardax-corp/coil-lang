@@ -13,7 +13,9 @@ use io::file::read_text;
 use io::sync::print;
 use string::format;
 use conv::parse_int;
-use compiler::load::load;
+use compiler::load::read;
+use compiler::load::Modules;
+use compiler::target::this_target;
 
 fn main() {
     let argv = args().unwrap_or(Vec::new());
@@ -28,7 +30,9 @@ fn main() {
         let best = [9223372036854775807, 9223372036854775807, 9223372036854775807];
         for _ in 0..runs {
             let start = mono_nanos();
-            let parsed = load(source, none);
+            let loader = read(source, none, this_target());
+            loader.cycles();
+            let parsed = new Modules(loader.modules, loader.next_id, this_target().may);
             let after = mono_nanos();
             best[0] = least(best[0], after - start);
             let checked = check(parsed);

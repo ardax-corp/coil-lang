@@ -45,6 +45,9 @@ compiler does not take yet, by how many programs need it, and checks that the
 version of the archive and the names of the runtime's layout are those of the Rust
 side.
 
+`tools/libs.py` does the same for the repositories beside coil-lang, the packages here
+and `examples/projects`, each with the roots of its `coil.toml`, and prints a line for each.
+
 The compiler makes itself: `tools/itself.py` has it compile its own source, has the
 result compile that source again, and checks that both are the same file.
 

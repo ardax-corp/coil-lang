@@ -474,6 +474,7 @@ impl Counter {
                     args: _,
                 } => own,
                 Op::Ffi { op: _, operand: _, args: _ } => own,
+                Op::ExternCall { sig: _, args: _ } => own,
                 default => NO_ROOT,
             },
         };
@@ -754,6 +755,8 @@ impl Counter {
             }
             still = still &&
                     match x.op {
+                // It may call back.
+                Op::ExternCall { sig: _, args: _ } => false,
                 Op::Call {
                     hi: _,
                     more: _,
@@ -1990,6 +1993,7 @@ fn with_given(Op op, int given) -> Op {
 /// Whether what reads `v` takes no second name of it.
 fn only_looks(Op op, int v) -> bool {
     return match op {
+        Op::ExternCall { sig: _, args: _ } => true,
         Op::Cast { kind: _, to: _, src: _ } => true,
         Op::Bin {
             op: _,
@@ -2228,6 +2232,7 @@ fn may_panic(Op op) -> bool {
              host_name(id) != "string_concat" &&
              host_name(id) != "vec_reserve",
         Op::Panic { msg: _, explicit: _ } => true,
+        Op::ExternCall { sig: _, args: _ } => true,
         Op::ResumeCoro { handle: _, send: _ } => true,
         Op::Yield {
             value: _,

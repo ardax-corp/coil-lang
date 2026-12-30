@@ -80,7 +80,7 @@ use text::{Joined, Searchable};
 /// is taken for one that makes new ones without end.
 const DEEPEST: int = 16;
 
-const LONGEST: int = 1000;
+const LONGEST: int = 20000;
 
 /// How often a function calls itself with a deeper type before that is taken for a
 /// type that grows with each call.

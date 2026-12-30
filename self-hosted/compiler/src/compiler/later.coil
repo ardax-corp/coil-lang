@@ -5,6 +5,8 @@
 // gets it with the write. Where `g` puts another object into `a.b`, `f` gets the one
 // that was there before.
 use collections::map::HashMap;
+use compiler::externs::EXTERN;
+use compiler::externs::Externs;
 use compiler::hir::Body;
 use compiler::hir::Kind;
 use compiler::hir::VecFn;
@@ -16,6 +18,7 @@ use compiler::writes::Effect;
 use compiler::writes::fields_to;
 use compiler::writes::has;
 use compiler::writes::root;
+use text::Searchable;
 
 /// The bodies of a program, and what was found of them. One for all, as finding it
 /// takes a while.
@@ -43,14 +46,33 @@ fn sees(Later later, Body body, int at, int from, int to) -> bool {
     let met: Vec<string> = [];
     let (writes, replaces) = later.look(body, l, path, from, to, met);
     if replaces {
-        // Some were found while others were still open.
-        for m in met {
-            if !later.asked.get(m).unwrap_or(true) {
-                later.asked.remove(m);
+        later.forget(met);
+    }
+    return writes && !replaces;
+}
+
+/// Why `body` has a call of a C function that writes to what another function gave of an
+/// object it has: C would write to a copy, or to what others have too.
+fn lost_to_c(Later later, Body body, Vec<string> natives, Externs externs) -> Option<string> {
+    for n in body.exprs {
+        if let Kind::Call(f, _, args) = n.kind {
+            if !natives[f].starts_with(EXTERN) {
+                continue;
+            }
+            for i in 0..args.len() {
+                if !has(later.effects[f].writes, i) {
+                    continue;
+                }
+                if let Kind::Call(g, _, _) = body.exprs[args[i]].kind {
+                    let of = later.effects[g];
+                    if (of.gives | of.shows) != 0 && !externs.lending.contains(g) {
+                        return Option::Some("a C function that writes to what a call gives");
+                    }
+                }
             }
         }
     }
-    return writes && !replaces;
+    return Option::None;
 }
 
 /// Whether the indices in the place `at` are numbers, or locals that the nodes from
@@ -163,6 +185,15 @@ impl Later {
             at += 1;
         }
         return (writes, false);
+    }
+
+    /// Some of `met` were found while others were still open.
+    pub fn forget(Vec<string> met) {
+        for m in met {
+            if !self.asked.get(m).unwrap_or(true) {
+                self.asked.remove(m);
+            }
+        }
     }
 
     /// Whether function `f` may put another object where `path` of its parameter `p`
