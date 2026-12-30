@@ -527,8 +527,56 @@ impl Term {
     }
 }
 
+/// Whether an instruction may define more than its `dest`.
+fn has_more(Op op) -> bool {
+    return match op {
+        Op::Call {
+            hi,
+            more,
+            target: _,
+            args: _,
+        } => hi.is_some() || more.len() > 0,
+        Op::HostInvoke {
+            hi,
+            id: _,
+            layout: _,
+            args: _,
+        } => hi.is_some(),
+        Op::CallIndirect {
+            callee: _,
+            args: _,
+            dicts: _,
+            pair,
+        } => pair.is_some(),
+        Op::Yield {
+            value: _,
+            from: _,
+            receive: _,
+            missing: _,
+        } => true,
+        Op::LaneIndex {
+            hi: _,
+            more: _,
+            array: _,
+            index: _,
+            shape: _,
+        } => true,
+        Op::VecLoop {
+            pos: _,
+            stop: _,
+            from: _,
+            to: _,
+            kind: _,
+        } => true,
+        default => false,
+    };
+}
+
 /// The values `i` defines, `dest` first.
 fn defines(Inst i) -> Vec<int> {
+    if !has_more(i.op) {
+        return [i.dest];
+    }
     let second: Option<int> = match i.op {
         Op::Call {
             hi,

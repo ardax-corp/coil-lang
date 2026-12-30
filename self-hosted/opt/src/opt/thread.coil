@@ -22,6 +22,7 @@ use mir::inst::reads;
 use mir::rename::renamed;
 use mir::rename::renamed_term;
 use opt::settle::is_phi;
+use opt::settle::themselves;
 use opt::shape::Shape;
 use opt::shape::holds;
 use opt::shape::filled;
@@ -34,6 +35,13 @@ const MOST: int = 10;
 /// Sends the ways into blocks whose test they decide past that test. Whether
 /// there was one; the blocks of `f` are then in no order.
 fn thread(Func f) -> bool {
+    let any = false;
+    for b in f.blocks {
+        any = any || tests_little(b);
+    }
+    if !any {
+        return false;
+    }
     let shape = Shape::of(f);
     if !shape.regular {
         return false;
@@ -161,14 +169,18 @@ impl Threader {
             maps.push(map);
             self.copies += 1;
         }
+        let used = read_outside(self.f, b);
         for i in self.f.blocks[b].insts {
             for v in defines(i) {
+                if !used[v] {
+                    continue;
+                }
                 let defs: HashMap<int, int> = HashMap::new();
                 defs.insert(b, v);
                 for k in 0..copies.len() {
                     defs.insert(copies[k], maps[k].get(v).unwrap_or(v));
                 }
-                repair(self.f, v, defs, b);
+                repair(self.f, v, defs);
             }
         }
     }
@@ -473,24 +485,8 @@ fn compared(CmpOp o, int x, int y) -> Word {
 /// The value `v` of block `home` is also defined at the end of other blocks:
 /// `defs` has each block and the value there. Every use outside those reads
 /// the one that reaches it, through new phis where several do.
-fn repair(Func f, int v, HashMap<int, int> defs, int home) {
-    let used = false;
-    for b in f.blocks {
-        if b.id == home {
-            continue;
-        }
-        for i in b.insts {
-            used = used || holds(reads(i.op), v);
-        }
-        used = used || holds(b.end().uses(), v);
-        if used {
-            break;
-        }
-    }
-    // A phi may read it in the block itself, from the way back into it.
-    if !used {
-        return;
-    }
+fn repair(Func f, int v, HashMap<int, int> defs) {
+    let to = themselves(f);
     let r = new Repair(f, v, preds_of(f.blocks), defs, HashMap::new(), []);
     for b in 0..f.blocks.len() {
         let inside = defs.contains(b);
@@ -517,7 +513,7 @@ fn repair(Func f, int v, HashMap<int, int> defs, int home) {
                     if inside {
                         insts.push(i);
                     } else {
-                        insts.push(new Inst(i.dest, one_renamed(i.op, v, r.at_start(b), f)));
+                        insts.push(new Inst(i.dest, one_renamed(i.op, v, r.at_start(b), to)));
                         changed = true;
                     }
                 },
@@ -528,7 +524,7 @@ fn repair(Func f, int v, HashMap<int, int> defs, int home) {
         }
         if !inside && holds(f.blocks[b].end().uses(), v) {
             f.blocks[b].term = Option::Some(
-                one_renamed_term(f.blocks[b].end(), v, r.at_start(b), f),
+                one_renamed_term(f.blocks[b].end(), v, r.at_start(b), to),
             );
         }
     }
@@ -542,22 +538,42 @@ fn repair(Func f, int v, HashMap<int, int> defs, int home) {
     }
 }
 
-fn one_renamed(Op op, int from, int to, Func f) -> Op {
-    let map: Vec<int> = [];
-    for v in 0..f.types.len() {
-        map.push(v);
-    }
+/// `op` with `to` in place of `from`. `map` has each value as itself.
+fn one_renamed(Op op, int from, int to, Vec<int> map) -> Op {
     map[from] = to;
-    return renamed(op, map);
+    let out = renamed(op, map);
+    map[from] = from;
+    return out;
 }
 
-fn one_renamed_term(Term t, int from, int to, Func f) -> Term {
-    let map: Vec<int> = [];
-    for v in 0..f.types.len() {
-        map.push(v);
-    }
+fn one_renamed_term(Term t, int from, int to, Vec<int> map) -> Term {
     map[from] = to;
-    return renamed_term(t, map);
+    let out = renamed_term(t, map);
+    map[from] = from;
+    return out;
+}
+
+/// Which values blocks other than `b` read. A phi may read one in `b` itself, from
+/// the way back into it: then that way has the value.
+fn read_outside(Func f, int b) -> Vec<bool> {
+    let out: Vec<bool> = [];
+    for _ in f.types {
+        out.push(false);
+    }
+    for x in f.blocks {
+        if x.id == b {
+            continue;
+        }
+        for i in x.insts {
+            for v in reads(i.op) {
+                out[v] = true;
+            }
+        }
+        for v in x.end().uses() {
+            out[v] = true;
+        }
+    }
+    return out;
 }
 
 /// Finds which definition of one value reaches a block.

@@ -22,6 +22,7 @@ use mir::inst::Term;
 use mir::inst::Ty;
 use mir::inst::UnaryOp;
 use mir::inst::defines;
+use mir::inst::has_more;
 use mir::inst::is_int;
 use mir::inst::reads;
 use mir::rename::renamed;
@@ -440,8 +441,10 @@ fn naturals(Func f) -> Vec<bool> {
             for i in b.insts {
                 if !out[i.dest] {
                     // The other results of a call are no such thing either.
-                    for d in defines(i) {
-                        out[d] = false;
+                    if has_more(i.op) {
+                        for d in defines(i) {
+                            out[d] = false;
+                        }
                     }
                     continue;
                 }
@@ -488,8 +491,11 @@ fn naturals(Func f) -> Vec<bool> {
                     default => false,
                 };
                 if !yes {
-                    for d in defines(i) {
-                        out[d] = false;
+                    out[i.dest] = false;
+                    if has_more(i.op) {
+                        for d in defines(i) {
+                            out[d] = false;
+                        }
                     }
                     again = true;
                 }
