@@ -1,0 +1,68 @@
+# opt
+
+Makes the functions of a program in MIR faster. It takes a `mir::func::Section`
+as the compiler lowered it, with the reference counts and what a panic must
+release already in it, and changes its bodies in place. It depends on
+`coil-stdlib` and `mir`, and needs no grants.
+
+```coil
+use mir::read::read_section;
+use mir::write::write_section;
+use opt::optimize::optimize;
+
+let section = read_section(bytes)?;
+optimize(section);
+let bytes = write_section(section);
+```
+
+| Module | Does |
+|--------|------|
+| `opt::optimize` | runs the passes, the functions a body calls before it |
+| `opt::settle` | tidies: blocks in order, joined where they can be, no unused values |
+| `opt::values` | folds constants and tests, reuses what was computed or read before, drops bounds checks that cannot fail |
+| `opt::thread` | goes past a test whose outcome the way to it decides |
+| `opt::inline` | copies small functions to their calls |
+| `opt::apart` | keeps the words of an object that stays in its function as values |
+| `opt::loops` | computes before a loop what is the same each time around |
+| `opt::homes` | drops stores to unwind homes that nothing can tell |
+| `opt::shape` | dominators and loops |
+| `opt::effects`, `opt::host` | what an instruction or a function of the runtime may do |
+
+A pass may count on a function being as `opt::settle` leaves it, and says so if
+it leaves it otherwise.
+
+## What has to stay as it is
+
+- **Counts.** An object gets its owners from `rc.inc` and loses them with
+  `rc.dec`. A pass that removes a use must not leave a count behind.
+- **Homes.** Where a panic, a collection or a `drop` may run, each home holds
+  an object the frame owns, or 0. `opt::homes` says which instructions those
+  are.
+- **Traps.** `int` arithmetic stops the program when it does not fit. It is
+  not dropped, and not moved to where it did not run, unless another
+  instruction stops for the same values.
+- **Places.** A panic names the calls it came through. Inlined code keeps them
+  in an `InlineScope`.
+
+The hooks of the memory strategy (`mem_*`), generators and bodies a debugger or
+a coverage run looks at are left alone.
+
+## Working on it
+
+From this directory, with `coil-stdlib` beside `coil-lang`:
+
+```sh
+coil test tests --root src --root ../mir/src --root ../../../coil-stdlib/src
+cargo build --release -p coil
+cargo build --release -p compiler --example mir_section
+python3 tools/compare.py --every 40        # seconds; without it, minutes
+python3 tools/compare.py --cost ../../examples/perf/nbody.coil
+```
+
+`compare.py` compiles the corpus with the Rust compiler at `-O 0`, runs each
+program with and without these passes, and compares what it prints, how it ends
+and what it leaves on the heap. `--cost` counts instructions instead, next to
+those of the Rust compiler's own passes.
+
+`opt::host` is generated from `target/release/examples/mir_section effects`;
+`compare.py` says when it is not current.

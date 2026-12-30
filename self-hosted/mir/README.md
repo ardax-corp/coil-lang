@@ -23,6 +23,7 @@ for body in section.bodies {
 | `mir::read`, `mir::write` | the MIR section of an archive |
 | `mir::text` | a function as text |
 | `mir::verify` | structure, types and dominance |
+| `mir::rename` | an instruction with other values in place of the ones it reads |
 | `mir::host` | the names of the runtime's functions |
 
 `docs/internals/pipeline.md` says what MIR means. The binary form is
