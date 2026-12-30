@@ -1,6 +1,7 @@
 // @flags --allow-read --allow-write --allow-env
 // What `main` says of memory, and programs that are not counted.
 use compiler::compile::compile;
+use compiler::grants::anything;
 use link::link::Linked;
 use link::link::Piece;
 use link::link::link;
@@ -26,7 +27,7 @@ fn module(string path) -> Option<string> {
 }
 
 fn chosen(string source, string flag) -> Result<Chosen, string> {
-    return choose(source, flag, module);
+    return choose(source, flag, anything(), module);
 }
 
 fn strategy(string source, string flag) -> Result<Strategy, string> {

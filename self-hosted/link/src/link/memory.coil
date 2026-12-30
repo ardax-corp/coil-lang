@@ -1,6 +1,7 @@
 // How the memory of a program is managed: by counting, or as its `main` or the
 // command line says (`docs/internals/memory.md`).
 use collections::map::HashMap;
+use compiler::grants::Permits;
 use string::slice_bytes;
 use syntax::ast::AttrArg;
 use syntax::ast::AttrValue;
@@ -147,7 +148,12 @@ impl Registered {
 
 /// The strategy that `source` names on its `main`, or else `flag`, as `--memory`
 /// takes it, "" for none. `find` gives the text of a module (`a/b`).
-fn choose(string source, string flag, string -> Option<string> find) -> Result<Chosen, string> {
+fn choose(
+    string source,
+    string flag,
+    Permits may,
+    string -> Option<string> find,
+) -> Result<Chosen, string> {
     let modules: HashMap<string, string> = HashMap::new();
     let plain = position(FLAGS, flag);
     if !source.contains("#[memory") && !source.contains("#[allocator") && (flag == "" || plain >= 0) {
@@ -213,6 +219,11 @@ fn choose(string source, string flag, string -> Option<string> find) -> Result<C
         }
         if name != "" && flag != "" && flag != r.key && flag != path {
             return Result::Err(disagrees(name, flag));
+        }
+        if !may.raw_memory(r.module.replace_all("/", "::")) {
+            return Result::Err(
+                "allocator `" + r.key + "` (" + path + ") requires `--allow-memory`",
+            );
         }
         let text = with_fields(r, given)?;
         if r.module == "" {

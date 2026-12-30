@@ -1087,7 +1087,11 @@ impl Finder {
                                     "`" + (self.text(place) ?? b.text) + "` is replaced while " +
                                     name + " borrows `" + b.text + "`: writes through " + name +
                                     " would go to the old object",
-                                    last + ", or borrow again after it",
+                                    last + if self.is_closure(b.made) {
+                                        ", or make the closure after it"
+                                    } else {
+                                        ", or borrow again after it"
+                                    },
                                 );
                             }
                         },

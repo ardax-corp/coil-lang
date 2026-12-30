@@ -415,6 +415,19 @@ fn fn_type(Vec<Ty> takes, Ty gives) -> Ty {
     return Ty::Fn(takes, gives);
 }
 
+/// Whether the variable `v` is in `t`.
+fn has_var(Ty t, int v) -> bool {
+    if let Ty::Var(i) = t {
+        return i == v;
+    }
+    for x in parts(t) {
+        if has_var(x, v) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// `t` with a letter for each type that nothing tells, in the order they come.
 /// `vars` are those that have one.
 fn lettered(Ty t, Vec<int> vars) -> Ty {
@@ -1630,11 +1643,14 @@ fn is_payload(Ty t, Vec<EnumDef> enums) -> bool {
 /// What each type variable stands for.
 class Types {
     pub bound: Vec<Option<Ty>>,
+    /// The variable that would be in its own type, and that type, of a `unify` that
+    /// said no.
+    pub endless: Option<(Ty, Ty)>,
 }
 
 impl Types {
     pub static fn empty() -> Types {
-        return new Types(Vec::new());
+        return new Types(Vec::new(), Option::None);
     }
 
     /// A new variable.
@@ -1732,10 +1748,18 @@ impl Types {
             return true;
         }
         if let Ty::Var(v) = x {
+            if has_var(y, v) {
+                self.endless = Option::Some((x, y));
+                return false;
+            }
             self.bound[v] = Option::Some(whole_y);
             return true;
         }
         if let Ty::Var(v) = y {
+            if has_var(x, v) {
+                self.endless = Option::Some((y, x));
+                return false;
+            }
             self.bound[v] = Option::Some(whole_x);
             return true;
         }

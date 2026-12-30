@@ -926,6 +926,9 @@ impl Builder {
             );
             stmts.push(self.add(Ty::Unit, e.start, e.end, Kind::Let(t, Option::Some(x))));
             let read = self.add(node.ty, e.start, e.end, Kind::Local(t));
+            if let Option::Some(seen) = self.body.seen.get(x) {
+                self.body.seen.insert(read, seen);
+            }
             out.push(
                 match self.body.exprs[words[i]].kind {
                     Kind::Named(n, _) => self.add(node.ty, e.start, e.end, Kind::Named(n, read)),

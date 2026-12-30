@@ -1,0 +1,311 @@
+// What a program may do when it runs: nothing that reaches outside it, unless the build
+// says so with a flag (`--allow-read`, `--allow-libc`, …). That is looked at while
+// compiling and not again, so what is not allowed has to be a mistake here.
+//
+// What code that runs while compiling may do is another matter: `compiler::outside`.
+use text::{Joined, Searchable, Text};
+
+const MAY_READ: int = 1;
+
+const MAY_WRITE: int = 2;
+
+const MAY_NET: int = 4;
+
+const MAY_ENV: int = 8;
+
+const MAY_EXEC: int = 16;
+
+const MAY_EXIT: int = 32;
+
+/// The names of these, as `--allow-<name>` has them.
+static let CAPS: Vec<string> = ["read", "write", "net", "env", "exec", "exit"];
+
+/// The functions of the runtime that need one, as the Rust compiler's `HOST_NATIVES` has
+/// them. What `open` needs is in its mode.
+static let NEEDS: Vec<(int, string)> = [
+    (
+        MAY_READ,
+        "fs_exists fs_is_file fs_is_dir fs_is_symlink fs_metadata fs_read_link fs_list_dir fs_realpath",
+    ),
+    (
+        MAY_WRITE,
+        "fs_create_dir fs_create_dir_all fs_remove_file fs_remove_dir fs_remove_dir_all fs_rename fs_symlink",
+    ),
+    (MAY_READ | MAY_WRITE, "open fs_copy"),
+    (MAY_NET, "tcp_connect tcp_connect_timeout tcp_listen udp_bind udp_connect udp_send_to"),
+    (MAY_ENV, "env_var env_set_var env_remove_var env_set_cwd"),
+    (MAY_EXEC, "process_spawn env_exec"),
+    (MAY_EXIT, "env_exit"),
+];
+
+/// What a program may do.
+class Permits {
+    pub caps: int,
+    /// Name the C functions that start a program (`--allow-ffi-exec`).
+    pub ffi_exec: bool,
+    /// Call the C library and those of the system (`--allow-libc`).
+    pub libc: bool,
+    /// The modules that may use raw memory (`--allow-memory`), `""` for all.
+    pub memory: Vec<string>,
+    /// The other libraries it may call (`--allow-dload`).
+    pub libraries: Vec<string>,
+}
+
+fn nothing() -> Permits {
+    return new Permits(0, false, false, [], []);
+}
+
+/// For what is the compiler's own, like the runtime.
+fn anything() -> Permits {
+    let p = nothing();
+    p.all();
+    p.libc = true;
+    p.memory.push("");
+    return p;
+}
+
+impl Permits {
+    /// `--allow-all`, which leaves out what reaches past every other flag.
+    pub fn all() {
+        self.caps = 63;
+        self.ffi_exec = true;
+    }
+
+    /// Takes the flags among `words`. What it does not know is left.
+    pub fn take(Vec<string> words) {
+        for i in 0..words.len() {
+            let w = words[i];
+            for c in 0..CAPS.len() {
+                if w == "--allow-" + CAPS[c] {
+                    self.caps = self.caps | 1 << c;
+                }
+            }
+            if w == "-A" || w == "--allow-all" {
+                self.all();
+            } else if w == "--allow-ffi-exec" {
+                self.ffi_exec = true;
+            } else if w == "--allow-libc" {
+                self.libc = true;
+            } else if w == "--allow-memory" {
+                self.memory.push("");
+            } else if w.starts_with("--allow-memory=") {
+                self.memory.push(w.slice(15, w.len()).unwrap_or(""));
+            } else if w == "--allow-dload" && i + 1 < words.len() {
+                self.libraries.push(words[i + 1]);
+            } else if w.starts_with("--allow-dload=") {
+                self.libraries.push(w.slice(14, w.len()).unwrap_or(""));
+            }
+        }
+    }
+
+    /// Whether the module `path` may use raw memory.
+    pub fn raw_memory(string path) -> bool {
+        for m in self.memory {
+            if m == "" || path == m || path.starts_with(m + "::") {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Whether it may read and write where a pointer of C points.
+    pub fn pointers(string path) -> bool {
+        return self.libc || self.libraries.len() > 0 || self.raw_memory(path);
+    }
+
+    /// Why no block may be of the library `name`, and the help, if that is so.
+    pub fn library(string name) -> Option<(string, string)> {
+        if is_system(name) {
+            if self.libc {
+                return Option::None;
+            }
+            return Option::Some(
+                (
+                    "`extern \"" + name + "\"` (" + (if is_c(name) || is_c(stem(name)) {
+                        "the C library"
+                    } else {
+                        "a system library"
+                    }) + ") requires `--allow-libc`",
+                    "C and system library functions reach past every other grant: pass `--allow-libc` (spool: `libc = true` under `[permissions]`) only for code you trust",
+                ),
+            );
+        }
+        let own = stem(name);
+        for x in self.libraries {
+            if stem(x) == stem(own) && !is_system(own) {
+                return Option::None;
+            }
+        }
+        return Option::Some(
+            (
+                "`dload` of `" + own + "` requires `--allow-dload " + own + "`",
+                "pass `--allow-dload STEM` (a run also needs `--dload-pin` or `--dload-trusted`)",
+            ),
+        );
+    }
+}
+
+/// What the function `native` of the runtime needs.
+fn needed(string native) -> int {
+    for row in NEEDS {
+        for name in row[1].split(" ") {
+            if name == native {
+                return row[0];
+            }
+        }
+    }
+    return 0;
+}
+
+/// What `open` needs for a mode; for one that nobody knows, `""`, both.
+fn for_mode(string mode) -> int {
+    let out = 0;
+    if mode.contains("r") || mode.contains("+") {
+        out = MAY_READ;
+    }
+    if mode.contains("w") || mode.contains("a") || mode.contains("x") || mode.contains("+") {
+        out = out | MAY_WRITE;
+    }
+    return if out == 0 {
+        MAY_READ | MAY_WRITE
+    } else {
+        out
+    };
+}
+
+/// The flags that allow `caps`.
+fn flags_of(int caps) -> string {
+    let out: Vec<string> = [];
+    for c in 0..CAPS.len() {
+        if (caps >> c) & 1 == 1 {
+            out.push("--allow-" + CAPS[c]);
+        }
+    }
+    return out.join(" ");
+}
+
+/// How a program names the function `native` of the runtime.
+fn named_as(string native) -> string {
+    if native == "process_spawn" {
+        return "running a program (`process`)";
+    }
+    if native == "open" {
+        return "`io::open`";
+    }
+    for of in [
+        ("fs_", "io::fs::"),
+        ("tcp_", "io::net::tcp::"),
+        ("udp_", "io::net::udp::"),
+        ("env_", "env::"),
+    ] {
+        if native.starts_with(of[0]) {
+            return "`" + of[1] + native.slice(of[0].len(), native.len()).unwrap_or("") + "`";
+        }
+    }
+    return "`" + native + "`";
+}
+
+/// The code of the mistake that this is missing.
+fn code_of(int caps) -> string {
+    return if caps & MAY_EXEC != 0 {
+        "E0406"
+    } else if caps & MAY_EXIT != 0 {
+        "E0407"
+    } else {
+        "E0414"
+    };
+}
+
+/// What the program that runs the macros of one that may do `p` may do. What it does
+/// outside is looked at as it runs.
+fn of_macros(Permits p) -> Permits {
+    let out = nothing();
+    out.all();
+    out.libc = p.libc;
+    out.memory = p.memory;
+    out.libraries = p.libraries;
+    return out;
+}
+
+/// The name of a library without its folder, `lib` and ending: `foo` of
+/// `/abs/libfoo.so.1`.
+fn stem(string path) -> string {
+    let parts = path.split("/");
+    while parts.len() > 1 && (parts[parts.len() - 1] == "" || parts[parts.len() - 1] == ".") {
+        parts.pop();
+    }
+    return plain(
+        if parts[parts.len() - 1] == "" || parts[parts.len() - 1] == ".." {
+            path
+        } else {
+            parts[parts.len() - 1]
+        },
+    );
+}
+
+fn plain(string file) -> string {
+    let name = file;
+    if name.contains(".so.") {
+        name = name.split(".so.")[0];
+    } else {
+        for end in [".so", ".dylib", ".dll"] {
+            if name.ends_with(end) {
+                name = name.slice(0, name.len() - end.len()).unwrap_or("");
+                break;
+            }
+        }
+    }
+    return if name.starts_with("lib") && name.len() > 3 {
+        name.slice(3, name.len()).unwrap_or("")
+    } else {
+        name
+    };
+}
+
+/// Whether `name` is the C library.
+fn is_c(string name) -> bool {
+    let low = name.to_lower();
+    return among(low, "c libc libc.so.6 libsystem libsystem.b.dylib ucrtbase msvcrt") ||
+           among(plain(low), "c system system.b ucrtbase msvcrt");
+}
+
+/// Whether `name` is the C library or another one that the system has.
+fn is_system(string name) -> bool {
+    return is_known(name) || is_known(stem(name));
+}
+
+fn is_known(string name) -> bool {
+    let low = name.to_lower();
+    return is_c(name) ||
+           among(
+        low,
+        "corefoundation corefoundation.framework coreservices coreservices.framework",
+    ) ||
+           among(low, "kernel32 kernel32.dll");
+}
+
+/// The C functions that start a program, or that reach one that does.
+const STARTS: string = "system wsystem libc_system exec execl execle execlp execv execvp execvpe execve fexecve execveat posix_spawn posix_spawnp popen createprocessa createprocessw createprocessasusera createprocessasuserw shellexecutea shellexecutew shellexecuteexa shellexecuteexw winexec syscall fork vfork clone clone3 ptrace dlopen dlmopen dlsym dlvsym loadlibrarya loadlibraryw loadlibraryexa loadlibraryexw getprocaddress loadpackagedlibrary loadmodule createprocessinternalw lsopencfurlref lsopenfromurlspec lsopenurlswithrole lsopenfsref lsopenfromrefspec lsopenapplication lsopenitemswithrole cfbundleloadexecutable cfbundleloadexecutableandreturnerror cfbundlegetfunctionpointerforname cfbundlegetfunctionpointersfornames cfbundlegetdatapointerforname cfbundlegetdatapointersfornames";
+
+/// Whether the C function `symbol` is one of those.
+fn starts_programs(string symbol) -> bool {
+    let s = symbol.trim();
+    let from = 0;
+    let to = s.len();
+    while from < to && s[from] == "_"[0] {
+        from += 1;
+    }
+    while to > from && s[to - 1] == "_"[0] {
+        to -= 1;
+    }
+    return among(s.slice(from, to).unwrap_or(s).to_lower(), STARTS);
+}
+
+fn among(string name, string all) -> bool {
+    for x in all.split(" ") {
+        if x == name {
+            return true;
+        }
+    }
+    return false;
+}

@@ -61,6 +61,7 @@ use compiler::types::backing;
 use compiler::types::is_refused;
 use compiler::types::is_apart;
 use compiler::types::is_range;
+use compiler::types::is_readonly;
 use compiler::types::is_param;
 use compiler::types::lowered;
 use compiler::types::parts;
@@ -866,6 +867,13 @@ impl Mono {
                         },
                         default => {
                             slots[fixed] = x;
+                            if let Option::Some(Ty::Vec(of)) = b.seen.get(x) {
+                                if is_readonly(of) {
+                                    // The function gets the elements, which may not change.
+                                    slots[fixed] = again(b, x, t);
+                                    b.seen.insert(slots[fixed], Ty::Readonly(Ty::Vec(of)));
+                                }
+                            }
                         },
                     }
                 },
@@ -900,6 +908,13 @@ impl Mono {
                     Kind::Array(more)
                 },
             );
+            for x in more {
+                if let Option::Some(whole) = b.seen.get(x) {
+                    if is_readonly(whole) && !is_tuple(takes[fixed]) {
+                        b.seen.insert(slots[fixed], Ty::Readonly(takes[fixed]));
+                    }
+                }
+            }
         }
         let left: Vec<int> = [];
         for i in 0..takes.len() {

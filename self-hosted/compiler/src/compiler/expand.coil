@@ -17,7 +17,7 @@ use compiler::macros::Macro;
 use compiler::macros::declared;
 use compiler::program::Program;
 use compiler::run::Machine;
-use compiler::run::machine;
+use compiler::run::machine_for;
 use compiler::run::place_text;
 use compiler::stage::Edit;
 use compiler::stage::Excerpt;
@@ -443,10 +443,7 @@ impl Expansion {
             let compile = self.compile;
             let program = compile(program_of(path, self.modules[module].macros));
             self.macros.open.pop();
-            self
-                .macros
-                .providers
-                .insert(path, provider_of(program, path, self.macros.target.steps));
+            self.macros.providers.insert(path, provider_of(program, path, self.macros.target));
         }
         let failed = describe(m.kind) + " `" + m.name + "` failed: ";
         if let Option::Some(provider) = self.macros.providers.get(path) {
@@ -622,7 +619,7 @@ impl Expansion {
             if self.block_mistakes(made, item, head.len(), body) {
                 return;
             }
-            let machine = maker(made, m.path, self.macros.target.steps);
+            let machine = maker(made, m.path, self.macros.target);
             let run = run_text(machine, "__coil_run", "");
             if let Outcome::Mistake(why) = run {
                 let at = machine.place[1] - head.len();
@@ -1091,7 +1088,7 @@ fn program_of(string path, Vec<Macro> macros) -> string {
     return "use macro::Reader;\nuse " + path + "::{" + names.join(", ") + "};\n" + out.join("");
 }
 
-fn provider_of(Program program, string path, int steps) -> Provider {
+fn provider_of(Program program, string path, Target target) -> Provider {
     for f in program.found {
         for d in f.diagnostics {
             if d.severity == Severity::Error {
@@ -1099,12 +1096,12 @@ fn provider_of(Program program, string path, int steps) -> Provider {
             }
         }
     }
-    return new Provider(Option::Some(maker(program, path, steps)), "");
+    return new Provider(Option::Some(maker(program, path, target)), "");
 }
 
 /// The machine that runs the macros or a block of module `path`.
-fn maker(Program program, string path, int steps) -> Machine {
-    let m = machine(program, steps);
+fn maker(Program program, string path, Target target) -> Machine {
+    let m = machine_for(program, target);
     m.outside = Option::Some(allowed(program.grants, path));
     return m;
 }
@@ -1119,6 +1116,7 @@ fn run_text(Machine m, string name, string input) -> Outcome {
         return Outcome::Refused(why);
     }
     m.steps = m.limit;
+    m.heap.starts();
     m.place = (-1, 0);
     let word = m.heap.text(input);
     m.heap.inc(word);

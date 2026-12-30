@@ -1,0 +1,365 @@
+// What a program may do when it runs has to be allowed while it is compiled.
+use compiler::compile::compile_for;
+use compiler::grants::flags_of;
+use compiler::grants::for_mode;
+use compiler::grants::is_system;
+use compiler::grants::needed;
+use compiler::grants::starts_programs;
+use compiler::grants::stem;
+use compiler::program::Program;
+use compiler::target::machine_of;
+use mir::host::HOSTS;
+use tests::assert;
+use text::{Joined, Searchable, Text};
+
+static let FILES: Vec<(string, string)> = [
+    ("raw", "use mem::raw::load8; fn peek(int a) -> int { return load8(a); }"),
+    ("raw/more", "use mem::raw::load8; fn peek(int a) -> int { return load8(a); }"),
+    ("rawer", "use mem::raw::load8; fn peek(int a) -> int { return load8(a); }"),
+    ("again", "pub use mem::raw::load8;"),
+    ("libc", "extern \"c\" { fn abs(int32 x) -> int32; }"),
+    ("low", "use env::exit; fn stop() { exit(3); }"),
+    ("point", "fn read(ptr<int32> p) -> int { return p.read(); }"),
+    ("area", "fn f() -> int { #[memory(Arena)] region { let a = [1, 2]; } return 1; }"),
+    (
+        "own",
+        "use mem::Strategy; #[memory_strategy(slow)] class Slow { x: int, } impl Strategy for Slow { #[no_alloc] pub static fn counts() -> bool { return true; } #[no_alloc] pub static fn counts_all() -> bool { return true; } #[no_alloc] pub static fn frees() -> bool { return true; } #[no_alloc] pub static fn collects() -> bool { return true; } #[no_alloc] pub static fn traces() -> bool { return false; } }",
+    ),
+];
+
+fn find(string path) -> Option<string> {
+    for f in FILES {
+        if f[0] == path {
+            return Option::Some(f[1]);
+        }
+    }
+    return Option::None;
+}
+
+fn compiled(string source, string flags) -> Program {
+    return compile_for(source, find, machine_of(flags.split(" "), source));
+}
+
+/// `CODE message` of each error of `source` where `flags` are given, those of a module
+/// behind its name.
+fn told(string source, string flags) -> string {
+    let out: Vec<string> = [];
+    for f in compiled(source, flags).found {
+        for d in f.diagnostics {
+            if d.code != "E0118" {
+                out.push(
+                    (if f.module == "" {
+                        ""
+                    } else {
+                        f.module + ": "
+                    }) + d.code + " " + d.message,
+                );
+            }
+        }
+    }
+    return out.join("\n");
+}
+
+/// Whether `source` is refused for `flag` alone: with every other one it has one mistake,
+/// which starts with `says` and names it, and with it alone none.
+fn needs(string source, string flag, string says) -> bool {
+    let others: Vec<string> = [];
+    for f in [
+        "--allow-read",
+        "--allow-write",
+        "--allow-net",
+        "--allow-env",
+        "--allow-exec",
+        "--allow-exit",
+        "--allow-ffi-exec",
+    ] {
+        if f != flag {
+            others.push(f);
+        }
+    }
+    let without = told(source, others.join(" "));
+    return without.starts_with(says) &&
+           without.contains("requires `" + flag + "`") &&
+           !without.contains("\n") &&
+           told(source, "") == without &&
+           told(source, flag) == "" &&
+           told(source, "-A") == "" &&
+           told(source, "--allow-all") == "";
+}
+
+test("what a function of the runtime does outside the program") {
+    assert!(
+        needs(
+            "use io::open; fn main() { let _ = open(\"x\", \"r\"); }",
+            "--allow-read",
+            "E0414 `io::open`",
+        ),
+    );
+    assert!(
+        needs(
+            "use io::open; fn main() { let _ = open(\"x\", \"a\"); }",
+            "--allow-write",
+            "E0414 `io::open`",
+        ),
+    );
+    assert!(
+        needs(
+            "use io::fs::exists; fn main() { let _ = exists(\"x\"); }",
+            "--allow-read",
+            "E0414 `io::fs::exists`",
+        ),
+    );
+    assert!(
+        needs(
+            "use io::fs::remove_file; fn main() { let _ = remove_file(\"x\"); }",
+            "--allow-write",
+            "E0414 `io::fs::remove_file`",
+        ),
+    );
+    assert!(
+        needs(
+            "use io::net::tcp::listen; fn main() { let _ = listen(\"x\", 1); }",
+            "--allow-net",
+            "E0414 `io::net::tcp::listen`",
+        ),
+    );
+    assert!(
+        needs("use env::var; fn main() { let _ = var(\"x\"); }", "--allow-env", "E0414 `env::var`"),
+    );
+    assert!(needs("use env::exit; fn main() { exit(1); }", "--allow-exit", "E0407 `env::exit`"));
+    assert!(
+        needs(
+            "use process::exec; fn main() { let _ = exec(\"x\", []); }",
+            "--allow-exec",
+            "E0406 running a program (`process`)",
+        ),
+    );
+}
+
+test("a file that is read and written") {
+    let copy = "use io::fs::copy; fn main() { let _ = copy(\"x\", \"y\"); }";
+    assert!(
+        told(copy, "") ==
+        "E0414 `io::fs::copy` requires `--allow-read --allow-write`: reached from `main`",
+    );
+    assert!(told(copy, "--allow-read").contains("requires `--allow-write`"));
+    assert!(told(copy, "--allow-read --allow-write") == "");
+    let open = "use io::open; fn f(string m) { let _ = open(\"x\", m); } fn main() { f(\"r\"); }";
+    assert!(told(open, "--allow-read").contains("requires `--allow-write`"));
+    assert!(for_mode("r") == 1 && for_mode("w") == 2 && for_mode("r+") == 3 && for_mode("") == 3);
+}
+
+test("how the program comes to it") {
+    let f = "use env::exit; fn stop() { exit(1); } ";
+    assert!(
+        told(f + "fn main() { stop(); }", "") ==
+        "E0407 `env::exit` requires `--allow-exit`: reached from `main` → `stop`",
+    );
+    assert!(told(f + "fn main() { }", "") == "");
+    assert!(told(f, "") == "");
+    assert!(
+        told(f + "test(\"it stops\") { stop(); }", "") ==
+        "E0407 `env::exit` requires `--allow-exit`: reached from test \"it stops\" → `stop`",
+    );
+    assert!(
+        told(f + "fn n() -> int { stop(); return 1; } static let N: int = n(); fn main() { }", "") == "E0407 `env::exit` requires `--allow-exit`: reached from the initializer of static `N` → `n` → `stop`",
+    );
+    assert!(
+        told("use low::stop; fn main() { stop(); }", "") ==
+        "low: E0407 `env::exit` requires `--allow-exit`: reached from `main` → `low::stop`",
+    );
+    assert!(told("use low::stop; fn main() { stop(); }", "--allow-exit") == "");
+}
+
+test("ways that are not a call by name") {
+    let e = "use env::exit; ";
+    assert!(
+        told(e + "fn main() { let f = fn (int x) { exit(x); }; f(1); }", "").starts_with("E0407"),
+    );
+    assert!(
+        told(
+            e + "fn stop(int x) { exit(x); } fn on(int -> unit f) { f(1); } fn main() { on(stop); }",
+            "",
+        )
+            .starts_with("E0407"),
+    );
+    // What runs when an object goes.
+    assert!(
+        told(
+            e + "class A { n: int, } impl A { fn drop() { exit(self.n); } } fn main() { let a = new A(1); }",
+            "",
+        ) == "E0407 `env::exit` requires `--allow-exit`: reached from `main` → `A::drop`",
+    );
+    let t = e + "trait T<S> { fn go(S s) -> int; } class A { n: int, } class B { n: int, } impl T for A { fn go(A a) -> int { exit(a.n); return 1; } } impl T for B { fn go(B b) -> int { return b.n; } } ";
+    assert!(
+        told(t + "fn run<X: T>(X x) -> int { return x.go(); } fn main() { run(new A(1)); }", "")
+            .starts_with("E0407"),
+    );
+    assert!(
+        told(t + "fn run<X: T>(X x) -> int { return x.go(); } fn main() { run(new B(1)); }", "") ==
+        "",
+    );
+    assert!(
+        told(t + "fn main() { let v: Vec<T> = [new B(1), new A(2)]; for x in v { x.go(); } }", "")
+            .starts_with("E0407"),
+    );
+    assert!(told(e + "fn main() { defer { exit(1); } }", "").starts_with("E0407"));
+    // What never runs needs nothing.
+    assert!(told(e + "fn main() { if false { exit(1); } return; exit(2); }", "") == "");
+}
+
+test("libraries of C") {
+    let c = "extern \"c\" { fn abs(int32 x) -> int32; } fn main() { let _ = abs(1); }";
+    assert!(told(c, "") == "E0410 `extern \"c\"` (the C library) requires `--allow-libc`");
+    // Nothing else stands for it.
+    assert!(told(c, "-A --allow-memory --allow-dload c") == told(c, ""));
+    assert!(told(c, "--allow-libc") == "");
+    let z = "extern \"/lib/libz.so.1\" { fn zlibVersion() -> string; } fn main() { let _ = zlibVersion(); }";
+    assert!(told(z, "") == "E0410 `dload` of `z` requires `--allow-dload z`");
+    assert!(told(z, "-A --allow-libc --allow-memory --allow-dload zz") == told(z, ""));
+    assert!(told(z, "--allow-dload z") == "" && told(z, "--allow-dload libz.so") == "");
+    assert!(
+        told(
+            "extern \"kernel32\" { fn Beep(int32 a, int32 b) -> bool; } fn main() { }",
+            "--allow-dload kernel32",
+        ) == "E0410 `extern \"kernel32\"` (a system library) requires `--allow-libc`",
+    );
+    assert!(
+        told("use libc::abs; fn main() { let _ = abs(1); }", "-A") ==
+        "libc: E0410 `extern \"c\"` (the C library) requires `--allow-libc`",
+    );
+    assert!(told("use libc::abs; fn main() { let _ = abs(1); }", "--allow-libc") == "");
+}
+
+test("which library a name is") {
+    assert!(stem("/a/libfoo.so.1.2") == "foo" && stem("foo.dll") == "foo" && stem("lib") == "lib");
+    for x in [
+        "c",
+        "C",
+        "libc",
+        "libc.so.6",
+        "/usr/lib/libc.so.6",
+        "libSystem.B.dylib",
+        "msvcrt.dll",
+        "Kernel32.DLL",
+        "CoreServices.framework",
+    ] {
+        assert!(is_system(x), x);
+    }
+    for x in ["z", "libcrypto.so", "cc", "kernel32x"] {
+        assert!(!is_system(x), x);
+    }
+}
+
+test("functions of C that start a program") {
+    let s = "extern \"c\" { fn system(string s) -> int32; } fn main() { let _ = system(\"x\"); }";
+    assert!(
+        told(s, "--allow-libc") == "E0409 FFI process-exec `system` requires `--allow-ffi-exec`\nE0409 call to FFI process-exec `system` requires `--allow-ffi-exec`",
+    );
+    assert!(told(s, "--allow-libc --allow-ffi-exec") == "");
+    // Under another name too.
+    assert!(
+        told(
+            "extern \"c\" { #[symbol(\"execve\")] fn fine() -> int32; } fn main() { }",
+            "--allow-libc",
+        )
+            .starts_with("E0409"),
+    );
+    assert!(
+        starts_programs("_wsystem") &&
+        starts_programs("__libc_system") &&
+        starts_programs("CreateProcessW") &&
+        !starts_programs("strlen"),
+    );
+}
+
+test("raw memory") {
+    let own = "use mem::raw::load8; fn main() { let _ = load8(1); }";
+    let entry = "E0414 raw memory (`mem::raw`) in the entry module requires `--allow-memory`";
+    assert!(told(own, "-A --allow-libc --allow-memory=raw") == entry);
+    assert!(told(own, "--allow-memory") == "");
+    for from in ["mem::os::map", "mem::host::alloc", "mem::region::enter", "mem::counting::bumps"] {
+        assert!(told("use " + from + "; fn main() { }", "-A") == entry, from);
+        assert!(told("use " + from + "; fn main() { }", "--allow-memory") == "", from);
+    }
+    // For a module and those under it alone.
+    let other = "use raw::peek; fn main() { let _ = peek(1); }";
+    assert!(
+        told(other, "-A") ==
+        "raw: E0414 raw memory (`mem::raw`) in module `raw` requires `--allow-memory`",
+    );
+    assert!(told(other, "--allow-memory=raw") == "" && told(other, "--allow-memory") == "");
+    assert!(
+        told("use raw::more::peek; fn main() { let _ = peek(1); }", "--allow-memory=raw") == "",
+    );
+    assert!(
+        told("use rawer::peek; fn main() { let _ = peek(1); }", "--allow-memory=raw")
+            .starts_with("rawer: E0414"),
+    );
+    // One that hands it on allows nothing for who takes it.
+    assert!(
+        told("use again::load8; fn main() { let _ = load8(1); }", "--allow-memory=again") == entry,
+    );
+    assert!(
+        told("use again; fn main() { let _ = again::load8(1); }", "--allow-memory=again") == entry,
+    );
+}
+
+test("pointers of C") {
+    let p = "fn f(ptr<int32> p) -> int { return p.read(); } fn main() { }";
+    let why = "E0414 reading or writing through a C pointer requires a C grant";
+    assert!(told(p, "-A") == why);
+    assert!(
+        told(p, "--allow-libc") == "" &&
+        told(p, "--allow-memory") == "" &&
+        told(p, "--allow-dload z") == "",
+    );
+    assert!(told("fn f(ptr<int32> p) { p.write(1); } fn main() { }", "") == why);
+    assert!(told("fn f(ptr<int32> p) { let _ = p.at(1); } fn main() { }", "") == why);
+    assert!(told("fn f(ptr<int32> p) -> bool { return p.is_null(); } fn main() { }", "") == "");
+    assert!(told("fn main() { let n: ptr<int32> = ffi::out(); }", "") == why);
+    assert!(told("use point::read; fn main() { }", "--allow-memory=raw") == "point: " + why);
+    assert!(told("use point::read; fn main() { }", "--allow-memory=point") == "");
+}
+
+test("regions and strategies of other modules") {
+    let a = "use area::f; fn main() { let _ = f(); }";
+    assert!(
+        told(a, "-A") ==
+        "area: E0414 `#[memory(Arena)]` on a region in module `area` requires `--allow-memory`",
+    );
+    assert!(told(a, "--allow-memory=area") == "");
+    assert!(told("fn main() { #[memory(Arena)] region { let a = [1]; } }", "") == "");
+    let s = "use own::Slow; #[allocator(Slow)] fn main() { }";
+    assert!(told(s, "-A").contains("E0414 allocator `slow` (own::Slow) requires `--allow-memory`"));
+    assert!(!told(s, "--allow-memory=own").contains("E0414"));
+}
+
+test("the flags of a file count only when that is asked for") {
+    let s = "// @flags --allow-exit\nuse env::exit; fn main() { exit(1); }";
+    assert!(told(s, "").starts_with("E0407"));
+    assert!(told(s, "--file-flags") == "");
+}
+
+test("each function of the runtime that needs something is there") {
+    let n = 0;
+    for h in HOSTS {
+        if needed(h) != 0 {
+            n += 1;
+            assert!(flags_of(needed(h)).starts_with("--allow-"));
+        }
+    }
+    assert!(n == 30, n.show());
+}
+
+test("code that runs while compiling has a limit of memory") {
+    let long = "fn long() -> int { let s = \"x\"; for _ in 0..21 { s = s + s; } return s.len(); } const N: int = long(); fn f() -> int { return N; }";
+    assert!(told(long, "") == "");
+    let few = told(long, "--comptime-mem 1");
+    assert!(few.contains("it used too much memory"));
+    assert!(few.contains("1 MiB of live objects is the limit; raise it with `--comptime-mem MIB`"));
+    let grows = "fn long() -> int { let v: Vec<int> = []; for i in 0..300000 { v.push(i); } return v.len(); } const N: int = long(); fn f() -> int { return N; }";
+    assert!(told(grows, "") == "");
+    assert!(told(grows, "--comptime-mem 1").contains("it used too much memory"));
+    assert!(told(grows, "--comptime-mem 8") == "");
+}

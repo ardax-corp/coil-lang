@@ -24,6 +24,8 @@ enum Need {
     Result,
     /// What a function that goes to a thread captures, by name.
     Capture(string),
+    /// The same of a function that a signal calls.
+    Handler(string),
     /// The same of a function that is sent.
     Held(string),
     /// By the name of the function that sends it.
@@ -303,6 +305,7 @@ fn at_use(Use u, Fault f) -> Diagnostic {
         Need::Argument => "spawn argument type " + is,
         Need::Result => "the spawned function's result type " + is,
         Need::Capture(name) => "spawn closure capture `" + name + "` of type " + is,
+        Need::Handler(name) => "signal handler capture `" + name + "` of type " + is,
         Need::Held(name) => "job capture `" + name + "` of type " + is,
         Need::Sent(name) => name + " sent value type " + is,
         Need::Locked(name) => name + " lock value type " + is,
@@ -314,6 +317,7 @@ fn at_use(Use u, Fault f) -> Diagnostic {
         match u.need {
             Need::Bound => text,
             Need::Weak => text,
+            Need::Handler(_) => text + "; the handler runs on the signal thread",
             default => text + ", so it cannot cross threads",
         },
         u.start,
@@ -328,6 +332,7 @@ fn does(Need need) -> string {
     return match need {
         Need::Argument => "hands it to another thread",
         Need::Capture(_) => "hands it to another thread",
+        Need::Handler(_) => "hands it to another thread",
         Need::Held(_) => "hands it to another thread",
         Need::Result => "returns it from another thread",
         Need::Sent(_) => "sends it on a channel",
@@ -419,7 +424,12 @@ fn crossings(
                     let key = c.at.show() + " " + c.start.show() + " " + c.end.show();
                     if !told.contains(key) {
                         told.insert(key, true);
-                        out.push((c.at, at_call(c, ty, r, f, r.module == modules[c.at])));
+                        // In the order of the source.
+                        let k = out.len();
+                        while k > 0 && out[k - 1][0] == c.at && out[k - 1][1].start > c.start {
+                            k -= 1;
+                        }
+                        out.insert(k, (c.at, at_call(c, ty, r, f, r.module == modules[c.at])));
                     }
                     continue;
                 }

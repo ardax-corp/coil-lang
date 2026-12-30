@@ -1066,7 +1066,7 @@ impl Parser {
         let v = match int_value(s, negative) {
             Result::Ok(v) => v,
             Result::Err(e) => {
-                self.report(e, self.here(), self.here_end(), "", "");
+                self.report(e, self.here(), self.here_end(), e, "");
                 0
             },
         };
@@ -3055,6 +3055,17 @@ impl Parser {
         let start = self.here();
         let word = self.token_text(self.pos);
         let end = self.here_end();
+        if self.at(Tok::Pub) && self.peek(1) == Tok::Use {
+            self.report(
+                "`pub use` is allowed only at the top level of a module",
+                start,
+                end,
+                "`pub use` re-exports a name from a module",
+                "move it to the top level of the module",
+            );
+            let item = self.item(false);
+            return self.stmt_node(start, StmtKind::Item(item));
+        }
         if self.at(Tok::Pub) {
             let next = self.token_text(self.pos + 1);
             self.report(

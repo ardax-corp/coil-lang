@@ -33,6 +33,8 @@ A function the compiler refuses makes an error only where the program reaches it
         --prelude ../../compiler/src/prelude hello.coil hello.ccoil
     coil run hello.ccoil
 
+What the program may do is said with the flags of `coil` (`-A`, `--allow-net`, `--allow-dload m`),
+and nothing is allowed without them; `--file-flags` takes the `// @flags` line of the file too.
 `--memory` names a strategy as `coil --memory` does, for a program whose `main` and
 `// @memory` line name none. `--opt` optimizes the program with [`opt`](../opt). With `--cases` a file of tests also
 gets a function for each of them, as `coil test` has them: `coil run --test-case N` runs test N.

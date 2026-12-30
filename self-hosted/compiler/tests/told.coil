@@ -1,0 +1,115 @@
+// What the checker says of instances, of calls that miss something, and of what goes
+// to threads by way of a trait.
+use compiler::compile::compile;
+use syntax::diagnostic::{Diagnostic, Severity, render};
+use tests::assert;
+use text::{Joined, Searchable};
+
+fn found(string source) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = [];
+    for d in compile(source).found[0].diagnostics {
+        if d.severity == Severity::Error {
+            out.push(d);
+        }
+    }
+    return out;
+}
+
+/// `CODE message` of each error of `source`.
+fn errors(string source) -> string {
+    let out: Vec<string> = [];
+    for d in found(source) {
+        out.push(d.code + " " + d.message);
+    }
+    return out.join("\n");
+}
+
+/// The help of the first one.
+fn help(string source) -> string {
+    return found(source)[0].help.unwrap_or("");
+}
+
+const BOX: string = "class Box<T> { pub v: T } trait Go<C> { fn go(C c) -> int; } ";
+
+test("instances that can be of one type") {
+    let two = BOX + "impl Go for Box<T> { pub fn go(Box<T> b) -> int { return 1; } } ";
+    assert!(
+        errors(two + "impl Go for Box<int> { pub fn go(Box<int> b) -> int { return 1; } }") ==
+        "E0119 Overlapping instance `Go<Box<int>>` conflicts with existing `Go<Box<T>>`",
+    );
+    let one = BOX + "impl Go for Box<string> { pub fn go(Box<string> b) -> int { return 1; } } ";
+    assert!(
+        errors(one + "impl Go for Box<int> { pub fn go(Box<int> b) -> int { return 1; } }") == "",
+    );
+}
+
+test("a call without its arguments") {
+    assert!(
+        errors("fn f(int x) -> int { return x; } fn g() -> int { return f(); }") ==
+        "E0102 Type mismatch: expected `int`, found `unit`",
+    );
+}
+
+test("a type that has itself in it") {
+    assert!(errors("fn f() { return f; }").starts_with("E0103 Cannot construct infinite type"));
+}
+
+test("`==` of a generic class whose parameter is not bound") {
+    let c = "#[derive(Eq)] class Box<T> { pub v: T } ";
+    assert!(
+        errors(c + "fn f<T>(Box<T> a, Box<T> b) -> bool { return a == b; }") ==
+        "E0119 `==` on `Box<T>` needs `Eq` for `T`, and `T` has no `Eq` bound",
+    );
+    assert!(errors(c + "fn f<T: Eq>(Box<T> a, Box<T> b) -> bool { return a == b; }") == "");
+}
+
+test("an instance whose method calls `weak()`") {
+    let weak = "use gc::{weak, Weak}; readonly class P { pub x: int } class Q { pub x: int } " + BOX + "impl Go for Box<T> { pub fn go(Box<T> b) -> int { let w = weak(b.v); return 1; } } fn via<C: Go>(C c) -> int { return c.go(); } fn twice<C: Go>(C c) -> int { return via(c); } ";
+    let why = "E0119 `weak()` is not allowed on `P`, an instance of a readonly class: this call passes it to a generic that calls `weak()` on it";
+    assert!(errors(weak + "fn f() -> int { return new Box(new P(1)).go(); }") == why);
+    assert!(errors(weak + "fn f() -> int { return Go::go(new Box(new P(1))); }") == why);
+    assert!(errors(weak + "fn f() -> int { return via(new Box(new P(1))); }") == why);
+    assert!(errors(weak + "fn f() -> int { return twice(new Box(new P(1))); }") == why);
+    assert!(errors(weak + "fn f() -> int { return twice(new Box(new Q(1))); }") == "");
+}
+
+test("an instance whose method gives a value to a thread") {
+    let sends = "use thread::spawn; shared class S { pub x: int } " + BOX + "impl Go for Box<T> { pub fn go(Box<T> b) -> int { let v = b.v; let _ = spawn(fn () use (v) { let w = v; }); return 1; } } fn via<C: Go>(C c) -> int { return c.go(); } ";
+    let why = "E0119 `S` is not `Send`: this call passes it to a generic that hands it to another thread";
+    assert!(errors(sends + "fn f() -> int { return via(new Box(new S(1))); }") == why);
+    assert!(errors(sends + "fn f() -> int { return new Box(new S(1)).go(); }") == why);
+    assert!(errors(sends + "fn f() -> int { return via(new Box(1)); }") == "");
+}
+
+test("what is wrong for some arguments of `... xs`") {
+    let source = "fn total(... xs) -> int { return xs[0] + 1; } fn f() -> int { return total(\"a\"); }";
+    assert!(errors(source) == "E0102 Type mismatch: expected `string`, found `int`");
+    assert!(help(source).ends_with("\nin `total` called with `(string)`"));
+}
+
+test("a help of two lines") {
+    let d = Diagnostic::error("E0001", "no", 0, 1);
+    d.help = Option::Some("one\ntwo");
+    let text = render([d], "a", "x", 0);
+    assert!(text.contains("│ Help: one\n"));
+    assert!(text.contains("│       two\n"));
+}
+
+test("the help says what to write") {
+    let e = "enum E { V(int), W } ";
+    assert!(
+        help(e + "fn f() -> E { return E::V { x: 1 }; }").contains("construct with `E::V(value)`"),
+    );
+    assert!(help("fn f() -> bool { return true < false; }").contains("`Lt` instance"));
+    assert!(help("static const N: int = 1; fn f() { N = 2; }").contains("after initialization"));
+}
+
+test("`==` where nothing says more of the parameter") {
+    let c = "class Plain<T> { pub v: T } ";
+    assert!(errors(c + "fn f<T: Eq>(Plain<T> a, Plain<T> b) -> bool { return a == b; }") == "");
+    let own = "class Box<T> { pub v: T } impl Lt for Box<T: Lt> { pub fn lt(Box<T> a, Box<T> b) -> bool { return a.v < b.v; } } class P { pub x: int } ";
+    assert!(
+        errors(own + "fn f(Box<P> a) -> bool { return a < a; }").contains("No instance for `Lt<P>`"),
+    );
+    assert!(errors(own + "fn f(Box<int> a) -> bool { return a < a; }") == "");
+}

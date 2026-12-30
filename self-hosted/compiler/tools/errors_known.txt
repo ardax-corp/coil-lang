@@ -106,3 +106,216 @@ tests/types/compile_fail/readonly_trait_operator.coil: the operator as it is wri
 tests/traits/compile_fail/qualified_trait_uninferable.coil: says that nothing tells the type, and which instances there are
 tests/traits/compile_fail/trait_static_uninferable.coil: says that nothing tells the type, and which instances there are
 tests/tasks/compile_fail/resume_send_type_mismatch.coil: the value sent is what is wrong; the arm is not told to be
+examples/src/compile_fail/derive_macros_unparsed.coil: says what was found, and what is missing there
+examples/src/compile_fail/ns_unparseable.coil: says what was found, and what is missing there
+tests/collections/compile_fail/array_oob_static_store.coil: a help that says what the length is, what the case holds or how it is written
+tests/collections/compile_fail/dict_duplicate_field.coil: at the second field of the name, and shows the first
+tests/collections/compile_fail/empty_index_expr.coil: says in words what the grammar does not have, at the place where it starts
+tests/collections/compile_fail/readonly_array_append.coil: says in words what the grammar does not have, at the place where it starts
+tests/collections/compile_fail/simd_integer_lanes.coil: the whole types
+tests/collections/compile_fail/simd_width.coil: at the argument that has the wrong type, not at the call
+tests/collections/compile_fail/spread_non_aggregate.coil: the first mistake says it; what follows from it is not told again
+tests/collections/compile_fail/spread_vec_into_params.coil: the first mistake says it; what follows from it is not told again
+tests/collections/compile_fail/string_array_arith.coil: the first mistake says it; what follows from it is not told again
+tests/comptime/compile_fail/block_not_code.coil: the first mistake says it; what follows from it is not told again
+tests/comptime/compile_fail/block_same_module.coil: the first mistake says it; what follows from it is not told again
+tests/comptime/compile_fail/comptime_if_untaken_still_parses.coil: says what was found, and what is missing there
+tests/comptime/compile_fail/const_function_value.coil: at the whole `comptime` expression
+tests/contracts/compile_fail/clause_message_not_string.coil: says in words what the grammar does not have, at the place where it starts
+tests/contracts/compile_fail/for_binding_in_invariant.coil: at the name, not at the space before it
+tests/contracts/compile_fail/for_decreases.coil: says in words what the grammar does not have, at the place where it starts
+tests/contracts/compile_fail/gen_fn_ensures.coil: the first mistake says it; what follows from it is not told again
+tests/contracts/compile_fail/old_in_requires.coil: at the name, not at the space before it
+tests/contracts/compile_fail/result_in_requires.coil: at the name, not at the space before it
+tests/control_flow/compile_fail/c_style_for.coil: says in words what the grammar does not have, at the place where it starts
+tests/control_flow/compile_fail/else_without_if.coil: says in words what the grammar does not have, at the place where it starts
+tests/data/compile_fail/derive_empty.coil: says what was found, and what is missing there
+tests/data/compile_fail/duplicate_class_const_field.coil: at the second field of the name, and shows the first
+tests/data/compile_fail/duplicate_class_field.coil: at the second field of the name, and shows the first
+tests/data/compile_fail/duplicate_class_static_field.coil: at the second field of the name, and shows the first
+tests/data/compile_fail/duplicate_construct_field.coil: at the second field of the name, and shows the first
+tests/data/compile_fail/duplicate_enum_variant_field.coil: at the second field of the name, and shows the first
+tests/data/compile_fail/duplicate_record_field.coil: at the second field of the name, and shows the first
+tests/data/compile_fail/duplicate_record_field_non_adjacent.coil: at the second field of the name, and shows the first
+tests/data/compile_fail/duplicate_variant.coil: the first mistake says it; what follows from it is not told again
+tests/data/compile_fail/enum_constructor_arity.coil: a help that says what the length is, what the case holds or how it is written
+tests/data/compile_fail/enum_dot_constructor.coil: a help that says what the length is, what the case holds or how it is written
+tests/data/compile_fail/enum_fn_payload_derive_show.coil: nothing is said of code that the program does not show
+tests/data/compile_fail/enum_unknown_field_read.coil: a help that says what the length is, what the case holds or how it is written
+tests/data/compile_fail/field_access_on_int.coil: a help that says what the length is, what the case holds or how it is written
+tests/data/compile_fail/field_of_int_field.coil: a help that says what the length is, what the case holds or how it is written
+tests/data/compile_fail/impl_forward_helper_arg_type.coil: at the argument that has the wrong type, not at the call
+tests/data/compile_fail/int_as_status.coil: at the argument that has the wrong type, not at the call
+tests/data/compile_fail/record_variant_field_assign.coil: a help that says what the length is, what the case holds or how it is written
+tests/data/compile_fail/scalar_enum_duplicate_value.coil: the first mistake says it; what follows from it is not told again
+tests/effects/compile_fail/pure_and_uses.coil: what is wrong as the message, what to do as the help
+tests/effects/compile_fail/unknown_effect_name.coil: what is wrong as the message, what to do as the help
+tests/errors/compile_fail/raise_in_non_result_fn.coil: the first mistake says it; what follows from it is not told again
+tests/errors/compile_fail/unparseable_dependency.coil: says what was found, and what is missing there
+tests/functions/compile_fail/arg_type_mismatch.coil: at the argument that has the wrong type, not at the call
+tests/functions/compile_fail/fn_type_alias_param_mismatch.coil: at the argument that has the wrong type, not at the call
+tests/functions/compile_fail/fn_type_param_mismatch.coil: at the argument that has the wrong type, not at the call
+tests/functions/compile_fail/fn_value_param_type_mismatch.coil: at the argument that has the wrong type, not at the call
+tests/functions/compile_fail/forward_call_result_mismatch.coil: at the `let`, as for every other value that does not fit it
+tests/functions/compile_fail/lambda_arg_type_mismatch.coil: at the argument that has the wrong type, not at the call
+tests/functions/compile_fail/lambda_calls_uncaptured_lambda.coil: says how to give the lambda the other one
+tests/functions/compile_fail/nested_fn_decl.coil: says in words what the grammar does not have, at the place where it starts
+tests/functions/compile_fail/rest_param_not_last.coil: at the argument that has the wrong type, not at the call
+tests/functions/compile_fail/signature_only_fn.coil: says what was found, and what is missing there
+tests/functions/compile_fail/spread_element_type_mismatch.coil: at the argument that has the wrong type, not at the call
+tests/functions/compile_fail/spread_non_pack.coil: the first mistake says it; what follows from it is not told again
+tests/functions/compile_fail/test_attribute.coil: the first mistake says it; what follows from it is not told again
+tests/functions/compile_fail/too_many_args_before_named.coil: the first mistake says it; what follows from it is not told again
+tests/functions/compile_fail/vec_spread_into_fixed_params.coil: the first mistake says it; what follows from it is not told again
+tests/generics/compile_fail/add_bound_mul.coil: says which bound to add
+tests/generics/compile_fail/annotated_let_generic_fn_arg.coil: at the argument that has the wrong type, not at the call
+tests/generics/compile_fail/annotated_let_generic_fn_capture.coil: at the argument that has the wrong type, not at the call
+tests/generics/compile_fail/annotated_let_generic_fn_result.coil: the whole types
+tests/generics/compile_fail/annotated_let_static_method_arg.coil: at the argument that has the wrong type, not at the call
+tests/generics/compile_fail/binary_hkt_instance_wrong_kind.coil: the first mistake says it; what follows from it is not told again
+tests/generics/compile_fail/constraint_param_wrong_kind.coil: at the bound
+tests/generics/compile_fail/fn_key_generic_value.coil: this compiler has a form for it and the program runs
+tests/generics/compile_fail/forall_param_monomorphic_fn.coil: says where the type is wanted
+tests/generics/compile_fail/forall_param_monomorphic_lambda.coil: says where the type is wanted
+tests/generics/compile_fail/forall_relay_less_general.coil: this compiler has a form for it and the program runs
+tests/generics/compile_fail/forall_static_not_general.coil: says where the type is wanted
+tests/generics/compile_fail/forward_generic_call_result_mismatch.coil: at the `let`, as for every other value that does not fit it
+tests/generics/compile_fail/generic_bitand_without_bound.coil: says which bound to add
+tests/generics/compile_fail/generic_bitnot_without_bound.coil: says which bound to add
+tests/generics/compile_fail/generic_class_wrong_arity.coil: the first mistake says it; what follows from it is not told again
+tests/generics/compile_fail/generic_neg_without_bound.coil: says which bound to add
+tests/generics/compile_fail/generic_rem_without_bound.coil: says which bound to add
+tests/generics/compile_fail/hkt_instance_applied_type.coil: the first mistake says it; what follows from it is not told again
+tests/generics/compile_fail/hkt_instance_wrong_kind.coil: the first mistake says it; what follows from it is not told again
+tests/generics/compile_fail/hkt_var_as_type_arg.coil: the first mistake says it; what follows from it is not told again
+tests/generics/compile_fail/inherent_impl_concrete_arg.coil: says why, or what it is for
+tests/generics/compile_fail/lt_bound_gt.coil: says which bound to add
+tests/generics/compile_fail/same_type_param_mismatch.coil: at the argument that has the wrong type, not at the call
+tests/generics/compile_fail/type_param_rigid_distinct_impl.coil: at what uses the type parameter, not at the function around it
+tests/generics/compile_fail/type_param_rigid_distinct_trait_default.coil: at what uses the type parameter, not at the function around it
+tests/generics/compile_fail/type_param_rigid_impl.coil: at what uses the type parameter, not at the function around it
+tests/generics/compile_fail/type_param_rigid_trait_default.coil: at what uses the type parameter, not at the function around it
+tests/host/compile_fail/exec_ungranted.coil: names what the program calls, not what the library does inside
+tests/host/compile_fail/exit_in_task.coil: a function value is part of the function it is in
+tests/host/compile_fail/extern_fn_enum_param.coil: at the name of the function
+tests/host/compile_fail/extern_fn_generic.coil: at the name of the function
+tests/host/compile_fail/extern_fn_too_many_params.coil: at the name of the function
+tests/host/compile_fail/extern_libc_exec_symbol.coil: at the name of the function, and only the flag is a help to who runs it
+tests/host/compile_fail/extern_stream_arg.coil: at the argument that has the wrong type, not at the call
+tests/host/compile_fail/extern_system_library_exec_symbol.coil: at the name of the function, and only the flag is a help to who runs it
+tests/host/compile_fail/extern_typed_ptr_mismatch.coil: at the argument that has the wrong type, not at the call
+tests/host/compile_fail/host_ffi_exec_call.coil: at the name of the function, and only the flag is a help to who runs it
+tests/host/compile_fail/readonly_ffi_bytes.coil: at the argument that has the wrong type, not at the call
+tests/host/compile_fail/write_int_array.coil: at the argument that has the wrong type, not at the call
+tests/macros/compile_fail/attr_macro_unknown_field_attr.coil: at the class that the macro gives back, not at the macro
+tests/macros/compile_fail/derive_user_on_method.coil: at the function that has the attribute
+tests/macros/compile_fail/macro_duplicate_import.coil: the first mistake says it; what follows from it is not told again
+tests/macros/compile_fail/macro_fn_bad_arg.coil: says what was found, and what is missing there
+tests/macros/compile_fail/macro_fn_output_unknown.coil: nothing is said of code that the program does not show
+tests/macros/compile_fail/macro_fn_space_before_paren.coil: says what was found, and what is missing there
+tests/macros/compile_fail/macro_memory_cap.coil: names the place, as for the other limits
+tests/macros/compile_fail/macro_provider_parse_error.coil: says what was found, and what is missing there
+tests/macros/compile_fail/macro_qualified_call.coil: says what was found, and what is missing there
+tests/mem/compile_fail/no_alloc_callee.coil: one word for giving up an object, at the place that does
+tests/mem/compile_fail/no_alloc_closure.coil: both at the function value
+tests/memory/compile_fail/drop_trait.coil: the first mistake says it; what follows from it is not told again
+tests/memory/compile_fail/gc_get_non_root.coil: at the argument that has the wrong type, not at the call
+tests/memory/compile_fail/mut_scalar_slot.coil: at the `mut` that is to go
+tests/memory/compile_fail/view_escape_assign_static.coil: the first mistake says it; what follows from it is not told again
+tests/modules/compile_fail/brace_group_not_last.coil: says what was found, and what is missing there
+tests/modules/compile_fail/const_startup_reassign.coil: the program says `const`, not `static const`
+tests/modules/compile_fail/import_keyword.coil: says in words what the grammar does not have, at the place where it starts
+tests/modules/compile_fail/import_keyword_alias.coil: says in words what the grammar does not have, at the place where it starts
+tests/modules/compile_fail/import_keyword_brace.coil: says in words what the grammar does not have, at the place where it starts
+tests/modules/compile_fail/import_keyword_glob.coil: says in words what the grammar does not have, at the place where it starts
+tests/modules/compile_fail/imported_fn_arg_type.coil: at the argument that has the wrong type, not at the call
+tests/modules/compile_fail/io_from_bytes_removed.coil: the first mistake says it; what follows from it is not told again
+tests/modules/compile_fail/io_to_bytes_removed.coil: the first mistake says it; what follows from it is not told again
+tests/modules/compile_fail/missing_module_call.coil: the first mistake says it; what follows from it is not told again
+tests/modules/compile_fail/prelude_trait_conflict.coil: the first mistake says it; what follows from it is not told again
+tests/modules/compile_fail/pub_use_in_function.coil: the statement `use` it proposes does not parse in a function
+tests/modules/compile_fail/readonly_trait_call_dial_method.coil: the method of the impl writes, so `readonly` in the trait would not help
+tests/modules/compile_fail/readonly_trait_call_generic_method.coil: the method of the impl writes, so `readonly` in the trait would not help
+tests/modules/compile_fail/readonly_trait_call_probe_method.coil: the method of the impl writes, so `readonly` in the trait would not help
+tests/modules/compile_fail/readonly_trait_call_same_name_method.coil: the method of the impl writes, so `readonly` in the trait would not help
+tests/modules/compile_fail/readonly_trait_call_store_method.coil: the method of the impl writes, so `readonly` in the trait would not help
+tests/modules/compile_fail/use_missing_fn_call.coil: the first mistake says it; what follows from it is not told again
+tests/modules/compile_fail/use_missing_value.coil: the first mistake says it; what follows from it is not told again
+tests/modules/compile_fail/variadic_across_modules_copy_error.coil: the first mistake says it; what follows from it is not told again
+tests/patterns/compile_fail/bare_unit_pattern_wrong_enum.coil: says of which enum the case is, and what is matched
+tests/patterns/compile_fail/bool_literal_pattern.coil: what is wrong as the message, what to do as the help
+tests/patterns/compile_fail/bool_literal_payload_pattern.coil: what is wrong as the message, what to do as the help
+tests/patterns/compile_fail/case_keyword.coil: says in words what the grammar does not have, at the place where it starts
+tests/patterns/compile_fail/case_keyword_nested.coil: says in words what the grammar does not have, at the place where it starts
+tests/patterns/compile_fail/case_keyword_single_arm.coil: says in words what the grammar does not have, at the place where it starts
+tests/patterns/compile_fail/case_keyword_wildcard.coil: says in words what the grammar does not have, at the place where it starts
+tests/patterns/compile_fail/duplicate_let_binder.coil: at the pattern
+tests/patterns/compile_fail/duplicate_let_record_field.coil: at the second field of the name, and shows the first
+tests/patterns/compile_fail/duplicate_match_record_field.coil: at the second field of the name, and shows the first
+tests/patterns/compile_fail/guard_not_syntax.coil: says in words what the grammar does not have, at the place where it starts
+tests/patterns/compile_fail/if_let_type_mismatch.coil: says of which enum the case is, and what is matched
+tests/patterns/compile_fail/let_record_unknown_field.coil: at the pattern
+tests/patterns/compile_fail/let_tuple_arity_mismatch.coil: at the pattern
+tests/patterns/compile_fail/let_tuple_on_int.coil: at the pattern
+tests/patterns/compile_fail/match_underscore_catchall.coil: the first mistake says it; what follows from it is not told again
+tests/patterns/compile_fail/mixed_enum_arms.coil: says of which enum the case is, and what is matched
+tests/patterns/compile_fail/option_patterns_on_result.coil: says of which enum the case is, and what is matched
+tests/patterns/compile_fail/or_pattern_not_syntax.coil: says in words what the grammar does not have, at the place where it starts
+tests/patterns/compile_fail/other_enum_pattern.coil: says of which enum the case is, and what is matched
+tests/patterns/compile_fail/other_enum_pattern_with_default.coil: says of which enum the case is, and what is matched
+tests/patterns/compile_fail/result_pattern_on_option.coil: says of which enum the case is, and what is matched
+tests/patterns/compile_fail/string_literal_pattern.coil: says in words what the grammar does not have, at the place where it starts
+tests/patterns/compile_fail/user_enum_patterns_on_option.coil: says of which enum the case is, and what is matched
+tests/patterns/compile_fail/variant_pattern_on_int.coil: says of which enum the case is, and what is matched
+tests/strings/compile_fail/char_literal_out_of_range.coil: at the argument that has the wrong type, not at the call
+tests/strings/compile_fail/format_too_few_args.coil: `%i`, as it is written, not `%%i`
+tests/strings/compile_fail/string_var_as_fixed_bytes.coil: says the length
+tests/strings/compile_fail/to_bytes_int.coil: at the argument that has the wrong type, not at the call
+tests/syntax/compile_fail/async_fn_removed.coil: what is wrong as the message, what to do as the help
+tests/syntax/compile_fail/const_redeclared_startup.coil: the first mistake says it; what follows from it is not told again
+tests/syntax/compile_fail/float_without_fraction.coil: says in words what the grammar does not have, at the place where it starts
+tests/syntax/compile_fail/let_is_not_an_expression.coil: says in words what the grammar does not have, at the place where it starts
+tests/syntax/compile_fail/parse_garbage.coil: says what was found, and what is missing there
+tests/syntax/compile_fail/signature_only_fn.coil: says what was found, and what is missing there
+tests/syntax/compile_fail/test_attribute_rejected.coil: the first mistake says it; what follows from it is not told again
+tests/syntax/compile_fail/top_level_statement.coil: says why, or what it is for
+tests/syntax/compile_fail/unbalanced_nested_comment.coil: what is wrong as the message, what to do as the help
+tests/syntax/compile_fail/unterminated_block_comment.coil: what is wrong as the message, what to do as the help
+tests/tasks/compile_fail/blocking_with_arg_type.coil: at the argument that has the wrong type, not at the call
+tests/tasks/compile_fail/channel_send_wrong_type.coil: at the argument that has the wrong type, not at the call
+tests/tasks/compile_fail/generic_generator_receive_forall.coil: this compiler has a form for it and the program runs
+tests/testing/compile_fail/assert_message_not_string.coil: at the argument that has the wrong type, not at the call
+tests/testing/compile_fail/assert_not_imported.coil: the module that has the macro
+tests/testing/compile_fail/attr_test.coil: the first mistake says it; what follows from it is not told again
+tests/testing/compile_fail/test_without_name.coil: says what was found, and what is missing there
+tests/traits/compile_fail/assoc_projection_rigid_call_result.coil: at what uses the type parameter, not at the function around it
+tests/traits/compile_fail/assoc_projection_rigid_concrete.coil: at what uses the type parameter, not at the function around it
+tests/traits/compile_fail/assoc_projection_rigid_other_owner.coil: at what uses the type parameter, not at the function around it
+tests/traits/compile_fail/assoc_projection_rigid_to_type_param.coil: at what uses the type parameter, not at the function around it
+tests/traits/compile_fail/assoc_projection_rigid_type_param.coil: at what uses the type parameter, not at the function around it
+tests/traits/compile_fail/derive_empty.coil: says what was found, and what is missing there
+tests/traits/compile_fail/derive_ord_generic_missing_context.coil: the first mistake says it; what follows from it is not told again
+tests/traits/compile_fail/derive_ord_without_eq.coil: nothing is said of code that the program does not show
+tests/traits/compile_fail/derive_show_and_impl_show.coil: shows the other impl, and names no module that has no name
+tests/traits/compile_fail/duplicate_impl.coil: shows the other impl, and names no module that has no name
+tests/traits/compile_fail/duplicate_trait.coil: the first mistake says it; what follows from it is not told again
+tests/traits/compile_fail/existential_multi_param_bare.coil: says why, or what it is for
+tests/traits/compile_fail/existential_multi_param_trait.coil: the first mistake says it; what follows from it is not told again
+tests/traits/compile_fail/gat_impl_param_count.coil: the first mistake says it; what follows from it is not told again
+tests/traits/compile_fail/gat_projection_arg_count.coil: the first mistake says it; what follows from it is not told again
+tests/traits/compile_fail/generic_instance_overlap.coil: the type parameter by its own name
+tests/traits/compile_fail/into_bound_no_instance.coil: says which value has no known type; without it no instance can be looked for
+tests/traits/compile_fail/multi_param_missing_instance.coil: says which value has no known type; without it no instance can be looked for
+tests/traits/compile_fail/option_instance_dict_no_clone.coil: this compiler has a form for it and the program runs
+tests/types/compile_fail/cast_literal_to_byte_out_of_range.coil: says why, or what it is for
+tests/types/compile_fail/duplicate_class.coil: the first mistake says it; what follows from it is not told again
+tests/types/compile_fail/fixed_byte_array_length_mismatch.coil: the first mistake says it; what follows from it is not told again
+tests/types/compile_fail/infinite_type_self_return.coil: at what uses the type parameter, not at the function around it
+tests/types/compile_fail/math_pow_removed.coil: the first mistake says it; what follows from it is not told again
+tests/types/compile_fail/math_rem_removed.coil: the first mistake says it; what follows from it is not told again
+tests/types/compile_fail/math_sqrt_use_removed.coil: the first mistake says it; what follows from it is not told again
+tests/types/compile_fail/new_readonly.coil: says in words what the grammar does not have, at the place where it starts
+tests/types/compile_fail/readonly_class_weak_instance_param.coil: the first mistake says it; what follows from it is not told again
+tests/types/compile_fail/readonly_named_arg_reordered.coil: names the variable
+tests/types/compile_fail/readonly_rest_arg.coil: the function changes its own copies; the `readonly` value stays as it is
+tests/types/compile_fail/readonly_vec_spread_rest.coil: the function changes its own copies; the `readonly` value stays as it is

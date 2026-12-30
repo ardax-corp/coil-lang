@@ -1,7 +1,7 @@
 // Compiles programs with nothing but what is here:
 //
-//     build [--root DIR]... [--opt] [--cases] [--memory NAME] --prelude DIR FILE.coil OUT.ccoil
-//     build [--root DIR]... [--opt] [--cases] [--memory NAME] --prelude DIR LIST OUT_DIR
+//     build [--root DIR]... [FLAGS] [--opt] [--cases] [--memory NAME] --prelude DIR FILE.coil OUT.ccoil
+//     build [--root DIR]... [FLAGS] [--opt] [--cases] [--memory NAME] --prelude DIR LIST OUT_DIR
 //
 // The second takes many: for the n-th file of LIST, it writes OUT_DIR/<n>.ccoil, or
 // OUT_DIR/<n>.no with why there is none. LIST.last names the file at hand.
@@ -10,7 +10,9 @@
 // test N of a file alone, as `coil test` does.
 // `--memory` names a strategy, as `coil --memory` takes it, where neither the `main` of the
 // file nor its `// @memory` line does.
-// What code that runs while compiling may do is in the file's `// @flags` line.
+// What a program may do is said as `coil` takes it: `--allow-…` for when it runs and
+// `--comptime-…` for its compile-time code, nothing by default. `--file-flags` takes the
+// flags of a file's `// @flags` line too, as for a test.
 use compiler::compile::compile_for;
 use compiler::program::Program;
 use compiler::target::machine_of;
@@ -71,6 +73,7 @@ fn run(Vec<string> argv) -> Result<unit, string> {
         faster,
         cases,
         memory,
+        argv,
         [Option::None, Option::None, Option::None, Option::None],
     );
     if list.ends_with(".coil") {
@@ -123,6 +126,8 @@ class Builder {
     faster: bool,
     cases: bool,
     memory: string,
+    /// Those with what its programs may do among them.
+    flags: Vec<string>,
     runtimes: Vec<Option<Vec<Piece>>>,
 }
 
@@ -143,6 +148,7 @@ impl Builder {
 
     pub fn built(string file) -> Result<Vec<byte>, string> {
         let source = load(file)?;
+        let machine = machine_of(self.flags, source);
         let parts = file.split("/");
         parts.pop();
         let folder = if parts.len() == 0 {
@@ -163,6 +169,7 @@ impl Builder {
             } else {
                 self.memory
             },
+            machine.may,
             find,
         )?;
         let changed = chosen.modules;
@@ -173,7 +180,7 @@ impl Builder {
                 Option::Some(text) => Option::Some(text),
                 Option::None => find(path),
             },
-            machine_of(source),
+            machine,
         );
         if program.functions.len() == 0 {
             return Result::Err(program.errors(file));

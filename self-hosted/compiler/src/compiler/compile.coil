@@ -19,8 +19,10 @@ use compiler::check::NO_BODY;
 use compiler::comptime::const_name;
 use compiler::comptime::explain;
 use compiler::comptime::is_comptime;
-use compiler::run::machine;
+use compiler::reached::reached;
+use compiler::run::machine_for;
 use compiler::types::Known;
+use compiler::grants::of_macros;
 use compiler::hir::Body;
 use compiler::hir::literal;
 use compiler::mono::instances;
@@ -119,7 +121,15 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
         );
         loader.cycles();
     }
-    let program = new Modules(loader.modules, loader.next_id);
+    let program = new Modules(
+        loader.modules,
+        loader.next_id,
+        if macros.open.len() > 0 {
+            of_macros(macros.target.may)
+        } else {
+            macros.target.may
+        },
+    );
     let found = mistakes(program.modules);
     if any_error(found) {
         return new Program(
@@ -137,7 +147,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
             Vec::new(),
         );
     }
-    let options = choose(program.modules);
+    let options = choose(program.modules, program.may);
     program.next_id = inherit(program.modules, program.next_id);
     found = mistakes(program.modules);
     let checked = check(program);
@@ -339,6 +349,15 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
         let d = placed(x, program.modules[m]);
         if !is_told(found[m].diagnostics, d) {
             found[m].diagnostics.push(d);
+        }
+    }
+    if !any_error(found) {
+        let ours: Vec<bool> = [];
+        for m in program.modules {
+            ours.push(m.native);
+        }
+        for (m, x) in reached(checked, made, natives, ours, program.may) {
+            found[m].diagnostics.push(placed(x, program.modules[m]));
         }
     }
     if any_error(found) {
@@ -622,7 +641,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
     // What runs a macro makes the constants it reads.
     if macros.open.len() == 0 {
         let values: Vec<(int, Body)> = [];
-        if compute(whole, checked.constants, program.modules, macros.target.steps, values) {
+        if compute(whole, checked.constants, program.modules, macros.target, values) {
             whole.functions = Vec::new();
             return whole;
         }
@@ -709,12 +728,12 @@ fn compute(
     Program program,
     Vec<Constant> constants,
     Vec<Module> modules,
-    int steps,
+    Target target,
     Vec<(int, Body)> values,
 ) -> bool {
     let wrong = false;
     let told: Vec<string> = [];
-    let m = machine(program, steps);
+    let m = machine_for(program, target);
     let i = 0;
     for c in constants {
         // Those before are of C functions.
@@ -730,13 +749,14 @@ fn compute(
         if !program.made[at].constant || program.functions[c.made_by].code.is_err() {
             continue;
         }
-        m.steps = steps;
+        m.steps = target.steps;
+        m.heap.starts();
         if let Result::Err(why) = m.make(at) {
             // Something only a running program has is made there.
             let refused = why.contains("while compiling needs `--comptime-");
             let text = why + m.told_place();
             m.shut();
-            m = machine(program, steps);
+            m = machine_for(program, target);
             if why.starts_with("not yet: ") || why.starts_with("needs ") || is_in(told, text) {
                 continue;
             }
@@ -750,7 +770,7 @@ fn compute(
             );
             d.help = Option::Some(
                 if refused {
-                    "the build decides which files and environment variables compile-time code may use"
+                    "the build decides which files, environment variables and programs compile-time code may use"
                 } else if is_comptime(short(c.name)) {
                     "a `comptime` expression is computed while compiling; without `comptime` it is computed when the program runs"
                 } else {
@@ -797,6 +817,11 @@ fn compute(
                 c.start,
                 c.end,
             );
+            if is_comptime(short(c.name)) {
+                d.help = Option::Some(
+                    "a `comptime` expression is computed while compiling; without `comptime` it is computed when the program runs",
+                );
+            }
             program.found[c.module].diagnostics.push(placed(d, modules[c.module]));
         }
     }

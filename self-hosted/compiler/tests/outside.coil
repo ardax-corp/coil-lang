@@ -2,14 +2,24 @@
 // What a program says to the world outside plain functions: contracts, attributes,
 // regions, builtin modules and C.
 use text::{Joined, Searchable};
-use compiler::compile::compile;
+use compiler::compile::compile_for;
 use compiler::program::Program;
+use compiler::target::machine_of;
 use mir::func::Func;
 use mir::func::INLINE;
 use mir::func::NEVER;
 use mir::text::func_text;
 use syntax::diagnostic::Severity;
 use tests::assert;
+
+/// `source`, which may call the C library.
+fn compile(string source) -> Program {
+    return compile_for(
+        source,
+        fn (string path) => Option::None,
+        machine_of(["-A", "--allow-libc"], source),
+    );
+}
 
 /// `CODE message` of each error of `source`.
 fn errors(string source) -> string {

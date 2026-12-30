@@ -3,13 +3,15 @@
 // is known once it is checked, so the program is checked again with the copies
 // that the calls wanted, until none is missing.
 use compiler::load::Modules;
-use text::{Searchable, Text};
 use compiler::types::Ty;
+use compiler::types::ty_text;
 use syntax::ast::Function;
 use syntax::ast::Impl;
 use syntax::ast::Item;
 use syntax::ast::ItemKind;
+use syntax::diagnostic::Diagnostic;
 use syntax::parser::parse_at;
+use text::{Searchable, Text};
 
 /// The copies of functions there can be: one that calls itself with more each time
 /// has no end.
@@ -85,6 +87,32 @@ fn copy_in(Item item, Copy c) -> Option<Item> {
         },
         default => Option::None,
     };
+}
+
+/// What is wrong in the copy `f` of a function, which the program knows as `name`:
+/// by that name, and with the call that the copy is for.
+fn in_copy(Diagnostic d, Function f, string name, Vec<Copy> copies, int module) -> Diagnostic {
+    let suffix = copy_suffix(f);
+    for c in copies {
+        if suffix == "" || c.name != f.name.text || c.module != module {
+            continue;
+        }
+        let takes = match c.takes {
+            Ty::Unit => "()",
+            default => ty_text(c.takes),
+        };
+        d.message = d.message.replace_all(suffix, "");
+        let help = "in `" + name.replace_all(suffix, "") + "` called with `" + takes + "`";
+        if let Option::Some(h) = d.help {
+            help = h.replace_all(suffix, "") + "\n" + help;
+        }
+        d.help = Option::Some(help);
+        for mut l in d.related {
+            l.message = l.message.replace_all(suffix, "");
+        }
+        break;
+    }
+    return d;
 }
 
 /// `__va0` of a copy, `__vx0` of one that another module calls.

@@ -42,7 +42,15 @@ shared class Object {
     pub pinned: bool,
     pub words: Vec<int>,
     pub text: string,
+    /// The bytes it is counted for in `Heap::held`.
+    pub size: int,
 }
+
+/// What an object takes besides its words.
+const HEAD_SIZE: int = 48;
+
+/// How many bytes the objects of one run may take (`--comptime-mem 1024`).
+const MOST_BYTES: int = 1073741824;
 
 shared class Heap {
     pub objects: Vec<Object>,
@@ -56,10 +64,15 @@ shared class Heap {
     pub due: Vec<int>,
     /// Set when a count is wrong.
     pub broken: bool,
+    /// The bytes of the live objects, and how many there may be. `full` says that there
+    /// were more.
+    pub held: int,
+    pub most: int,
+    pub full: bool,
 }
 
 fn new_heap() -> Heap {
-    return new Heap(Vec::new(), Vec::new(), Vec::new(), 0, Vec::new(), false);
+    return new Heap(Vec::new(), Vec::new(), Vec::new(), 0, Vec::new(), false, 0, MOST_BYTES, false);
 }
 
 fn is_object(int word) -> bool {
@@ -74,6 +87,11 @@ impl Heap {
 
     fn make(int kind, int tag, int width, Vec<int> words, string text) -> int {
         self.live += 1;
+        let bytes = HEAD_SIZE + words.len() * 8 + text.len();
+        self.held += bytes;
+        if self.held > self.most {
+            self.full = true;
+        }
         let i = 0;
         if self.free.len() > 0 {
             i = self.free[self.free.len() - 1];
@@ -87,11 +105,31 @@ impl Heap {
             o.pinned = false;
             o.words = words;
             o.text = text;
+            o.size = bytes;
         } else {
             i = self.objects.len();
-            self.objects.push(new Object(kind, tag, width, 0, false, false, words, text));
+            self.objects.push(new Object(kind, tag, width, 0, false, false, words, text, bytes));
         }
         return FIRST_WORD + i * 2;
+    }
+
+    /// `o` has got more words. They count once it is twice as long, so that most of the
+    /// calls do nothing.
+    pub fn grown(Object o) {
+        let bytes = HEAD_SIZE + o.words.len() * 8;
+        if bytes > o.size * 2 {
+            self.held += bytes - o.size;
+            o.size = bytes;
+            if self.held > self.most {
+                self.full = true;
+            }
+        }
+    }
+
+    /// Counts from here on what a run takes.
+    pub fn starts() {
+        self.held = 0;
+        self.full = false;
     }
 
     /// A string nobody has a count of yet.
@@ -184,6 +222,7 @@ impl Heap {
             o.count = GONE;
             o.words = Vec::new();
             o.text = "";
+            self.held -= o.size;
             self.live -= 1;
             self.free.push((w & 0xffffffffffff) >> 1);
         }
@@ -222,7 +261,10 @@ impl Heap {
         }
         let out = self.object(o.kind, o.tag, o.width, words);
         if o.kind == TEXT {
-            self.at(out).text = o.text;
+            let new_ = self.at(out);
+            new_.text = o.text;
+            new_.size += o.text.len();
+            self.held += o.text.len();
         }
         return out | word & 1;
     }

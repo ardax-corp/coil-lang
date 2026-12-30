@@ -941,9 +941,12 @@ fn into_readonly(
                 };
                 let what = if method && i == 0 {
                     "Cannot call `" + shown(name) + "` on a `readonly` value"
-                } else if let Kind::Local(l) = body.exprs[args[i]].kind {
-                    "Cannot pass the `readonly` `" + body.locals[l].name + "` to `" + shown(name) +
-                    "`"
+                } else if let Option::Some(l) = passed_local(body, args[i]) {
+                    "Cannot pass the `readonly` " + (if holds_sealed(body, l) {
+                        "values of "
+                    } else {
+                        ""
+                    }) + "`" + body.locals[l].name + "` to `" + shown(name) + "`"
                 } else {
                     "Cannot pass a `readonly` value to `" + shown(name) + "`"
                 };
@@ -980,6 +983,45 @@ fn into_readonly(
         }
     }
     return out;
+}
+
+/// The local that the argument `at` is, as the program names it: not what holds it
+/// until the call, and of the ones a `...` parameter gets the first that is
+/// `readonly`.
+fn passed_local(Body body, int at) -> Option<int> {
+    let node = body.exprs[at];
+    if let Kind::Array(items) = node.kind {
+        for x in items {
+            if let Option::Some(t) = body.seen.get(x) {
+                if is_readonly(t) {
+                    return passed_local(body, x);
+                }
+            }
+        }
+        return Option::None;
+    }
+    let l = match node.kind {
+        Kind::Local(l) => l,
+        default => {
+            return Option::None;
+        },
+    };
+    for x in body.exprs {
+        if let Kind::Let(to, Option::Some(v)) = x.kind {
+            if to == l && x.start == node.start && x.end == node.end {
+                return passed_local(body, v);
+            }
+        }
+    }
+    return Option::Some(l);
+}
+
+/// Whether local `l` is a `Vec` of `readonly` values that may itself change.
+fn holds_sealed(Body body, int l) -> bool {
+    if let Option::Some(Ty::Vec(of)) = body.locals[l].seen {
+        return is_readonly(of);
+    }
+    return false;
 }
 
 /// Whether a write to a value of type `t` goes through a `readonly`.

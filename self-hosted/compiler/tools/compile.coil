@@ -1,6 +1,6 @@
 // Compiles what it can of many files, for `tools/compare.py`.
 //
-// compile [--root DIR]... OUT_DIR RUST_DIR LIST: for the n-th file of LIST, writes
+// compile [--root DIR]... [FLAGS] OUT_DIR RUST_DIR LIST: for the n-th file of LIST, writes
 // OUT_DIR/<n>.hir with the HIR of the functions it takes, OUT_DIR/<n>.no with
 // a line `name: why` for each of the others, OUT_DIR/<n>.err with what is
 // wrong with the program, and, where the Rust compiler left its MIR section at
@@ -11,6 +11,8 @@
 // a new line, OUT_DIR/<n>.types with a line for each of their classes, the kinds of
 // its words, OUT_DIR/<n>.in with their names and OUT_DIR/<n>.bad with what the verifier
 // refuses.
+//
+// FLAGS are what the programs may do, as `coil` takes them (`compiler::target::machine_of`).
 use compiler::compile::WITHOUT_BODY;
 use compiler::compile::compile_for;
 use compiler::target::machine_of;
@@ -51,7 +53,7 @@ fn main() {
         let program = compile_for(
             source,
             fn (string path) use (roots, folder) => find(roots, folder, path),
-            machine_of(source),
+            machine_of(argv, source),
         );
         let hir: Vec<string> = [];
         let no: Vec<string> = [];

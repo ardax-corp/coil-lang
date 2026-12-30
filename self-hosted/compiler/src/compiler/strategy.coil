@@ -2,6 +2,7 @@
 // `main`, and the classes that are strategies of their own, `#[memory_strategy(x)]`.
 //
 // Only `Counting` is made: `main` with another strategy is refused by the checker.
+use compiler::grants::Permits;
 use compiler::load::Module;
 use syntax::ast::AttrValue;
 use syntax::ast::Attribute;
@@ -65,13 +66,15 @@ fn named(Attribute a) -> string {
 /// The options of the memory that the program's `main` states, 0 where it states none.
 /// What is wrong with that and with the strategies of the program is added to the
 /// mistakes of the modules.
-fn choose(Vec<Module> modules) -> Vec<int> {
+fn choose(Vec<Module> modules, Permits may) -> Vec<int> {
     let options: Vec<int> = [];
     for _ in 0..OPTIONS {
         options.push(0);
     }
     let names: Vec<string> = [];
     let types: Vec<string> = [];
+    // The place of each of these: its module.
+    let homes: Vec<string> = [];
     for i in 0..modules.len() {
         if modules[i].native {
             continue;
@@ -83,6 +86,7 @@ fn choose(Vec<Module> modules) -> Vec<int> {
                         if key != "" {
                             names.push(key);
                             types.push(c.name.text);
+                            homes.push(modules[i].path);
                         }
                     },
                     Result::Err(why) => modules[i]
@@ -107,6 +111,20 @@ fn choose(Vec<Module> modules) -> Vec<int> {
                         if !has(types, name) {
                             why = unknown(name);
                         }
+                        for t in 0..types.len() {
+                            if types[t] == name && !may.raw_memory(homes[t]) {
+                                modules[i]
+                                    .diagnostics
+                                    .push(
+                                        Diagnostic::error(
+                                            "E0414",
+                                            may_not_allocate(names[t], homes[t], name),
+                                            item.start,
+                                            item.end,
+                                        ),
+                                    );
+                            }
+                        }
                     } else if a.name.text == "allocator" {
                         why = apply(a, name, options);
                     }
@@ -118,6 +136,16 @@ fn choose(Vec<Module> modules) -> Vec<int> {
         }
     }
     return options;
+}
+
+/// What is wrong with the strategy `key`, class `name` of the module `home`, where that
+/// may not use raw memory.
+fn may_not_allocate(string key, string home, string name) -> string {
+    return "allocator `" + key + "` (" + (if home == "" {
+        name
+    } else {
+        home + "::" + name
+    }) + ") requires `--allow-memory`";
 }
 
 /// What is wrong with a strategy that nobody knows.

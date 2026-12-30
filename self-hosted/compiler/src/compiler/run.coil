@@ -62,6 +62,7 @@ use compiler::natives::serve;
 use compiler::outside::Grant;
 use compiler::outside::Outside;
 use compiler::outside::allowed;
+use compiler::target::Target;
 use syntax::diagnostic::{LineMap, line_column};
 use prelude::num::{wrapping_add, wrapping_sub};
 
@@ -116,6 +117,13 @@ fn machine(Program program, int steps) -> Machine {
     );
 }
 
+/// The same with what `target` lets a run take.
+fn machine_for(Program program, Target target) -> Machine {
+    let m = machine(program, target.steps);
+    m.heap.most = target.memory;
+    return m;
+}
+
 /// " at line 3, column 5".
 fn place_text(string source, int at) -> string {
     let (line, column) = line_column(source, LineMap::of(source), at);
@@ -126,7 +134,11 @@ impl Machine {
     /// The words that function `f` gives for `args`, or why it gives none.
     pub fn call(int f, Vec<int> args) -> Result<Vec<int>, string> {
         self.prepare(f)?;
-        return self.run(f, args);
+        let out = self.run(f, args)?;
+        if self.heap.full {
+            return Result::Err(self.too_much(""));
+        }
+        return Result::Ok(out);
     }
 
     /// Decodes `f` and makes the statics it reads.
@@ -218,11 +230,19 @@ impl Machine {
         };
     }
 
+    fn too_much(string at) -> string {
+        return "it used too much memory" + at + ": " + (self.heap.most / 1048576).show() +
+               " MiB of live objects is the limit; raise it with `--comptime-mem MIB`";
+    }
+
     fn too_long(int pc) -> Result<Vec<int>, string> {
         self.place = self.code.place(pc);
         let at = self.told_place();
         // It says where already.
         self.place = (-1, 0);
+        if self.heap.full {
+            return Result::Err(self.too_much(at));
+        }
         return Result::Err(
             "it ran too long" + at + ": " + self.limit.show() + " steps (loop iterations + calls) is the limit; is there an infinite loop? Raise it with `--comptime-steps N`",
         );
@@ -319,7 +339,7 @@ impl Machine {
                     let to = code[pc + 1];
                     if to <= pc {
                         steps -= 1;
-                        if steps < 0 {
+                        if steps < 0 || heap.full {
                             return self.too_long(pc);
                         }
                     }
@@ -377,7 +397,7 @@ impl Machine {
                         k += 1;
                     }
                     steps -= 1;
-                    if steps < 0 {
+                    if steps < 0 || heap.full {
                         return self.too_long(pc);
                     }
                     let next = at + 1 + n;
@@ -471,7 +491,9 @@ impl Machine {
                         heap.inc(v);
                     }
                     let to = r[b + code[pc + 2]];
-                    heap.at(to).words.push(v);
+                    let o = heap.at(to);
+                    o.words.push(v);
+                    heap.grown(o);
                     r[b + code[pc + 1]] = to;
                     pc += 5;
                 } else {
@@ -634,6 +656,7 @@ impl Machine {
                     heap.inc(v);
                     o.words.push(v);
                 }
+                heap.grown(o);
                 r[b + code[pc + 1]] = to;
                 pc += 4 + n;
             } else if op == CALL_VALUE {
@@ -667,7 +690,7 @@ impl Machine {
                     r[top + to[held + k]] = r[b + code[at + 1 + k]];
                 }
                 steps -= 1;
-                if steps < 0 {
+                if steps < 0 || heap.full {
                     return self.too_long(pc);
                 }
                 if back.len() > DEEP * 3 {
