@@ -7,16 +7,24 @@ use mir::inst::BinOp;
 use mir::inst::Inst;
 use mir::inst::Op;
 use mir::inst::UnaryOp;
+use mir::inst::Ty;
 use mir::inst::VecKind;
 use mir::inst::is_int;
 use collections::map::HashMap;
-use opt::host::{LEAF, MAKES, PURE, host_effects};
+use opt::host::LEAF;
+use opt::host::MAKES;
+use opt::host::PURE;
+use opt::host::host_effects;
+use opt::shape::holds;
 use text::Searchable;
 
-/// Memory an instruction may change, as bits.
-const FIELDS: int = 1;
+/// Memory an instruction may change, as bits. The elements that are numbers,
+/// and those that may be objects.
+const NUMBERS: int = 1;
 
-const ELEMENTS: int = 2;
+const OBJECTS: int = 2;
+
+const ELEMENTS: int = 3;
 
 /// The length of an array, also where it only grows.
 const LENGTHS: int = 4;
@@ -26,7 +34,39 @@ const SHRINKS: int = 8;
 
 const STATICS: int = 16;
 
-const EVERYTHING: int = 31;
+/// Not memory: whether an object may get a second owner that is to keep its
+/// words as they are, or a place another object.
+const SHARES: int = 32;
+
+/// The fields, two bits for each of the first ones and two for all others: for
+/// the numbers and the objects in them.
+const FIELDS: int = 0xffffffff00;
+
+const FIRST_FIELD: int = 8;
+
+const OTHER_FIELDS: int = 15;
+
+const EVERYTHING: int = 0xffffffff3f;
+
+/// The bits of field `k` where it holds a word of type `ty`.
+fn field_bits(int k, Ty ty) -> int {
+    let at = FIRST_FIELD + 2 * if k < OTHER_FIELDS {
+        k
+    } else {
+        OTHER_FIELDS
+    };
+    return elements_of(ty) << at;
+}
+
+/// `NUMBERS` or `OBJECTS`, or both where `ty` does not tell.
+fn elements_of(Ty ty) -> int {
+    return match ty {
+        Ty::F64 => NUMBERS,
+        Ty::Bool => NUMBERS,
+        Ty::HeapRef => OBJECTS,
+        default => ELEMENTS,
+    };
+}
 
 /// Functions of the runtime that read objects and change none.
 static let READERS: Vec<string> = [
@@ -49,6 +89,17 @@ static let READERS: Vec<string> = [
     "vec_capacity",
 ];
 
+/// What an instruction may do to the count of an object the frame has a name for.
+enum Danger {
+    None,
+    /// Let go of what a place in memory held.
+    Overwrites,
+    /// That, and copy an object that has more than one owner.
+    Calls,
+    /// Anything.
+    All,
+}
+
 /// What is known of a program as a whole.
 class World {
     /// Letting go of an object runs no code of the program: no class has a
@@ -57,17 +108,23 @@ class World {
     /// What each function may change, by its label.
     pub changes: HashMap<int, int>,
     readers: HashMap<int, bool>,
+    calm: HashMap<int, bool>,
+    /// The functions that take over a count of each argument.
+    pub takers: HashMap<int, bool>,
 }
 
 impl World {
     pub static fn of(Section s) -> World {
-        let w = new World(true, HashMap::new(), HashMap::new());
+        let w = new World(true, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
         for name in READERS {
             w.readers.insert(host_id(name), true);
         }
         for b in s.bodies {
             if b.name.ends_with("drop") || yields(b.func) {
                 w.quiet = false;
+            }
+            if b.name.ends_with("$own") {
+                w.takers.insert(b.entry.unwrap_or(-1), true);
             }
         }
         let again = true;
@@ -89,6 +146,7 @@ impl World {
                 }
             }
         }
+        w.find_calm(s);
         return w;
     }
 
@@ -119,7 +177,7 @@ impl World {
                 if bits & (PURE | MAKES) != 0 || self.readers.contains(id) {
                     0
                 } else if bits & LEAF != 0 {
-                    FIELDS | ELEMENTS | LENGTHS | SHRINKS
+                    FIELDS | ELEMENTS | LENGTHS | SHRINKS | SHARES
                 } else {
                     EVERYTHING
                 }
@@ -149,9 +207,9 @@ impl World {
                 scalar,
                 owned: _,
             } => if scalar {
-                ELEMENTS
+                NUMBERS
             } else {
-                ELEMENTS | self.released()
+                ELEMENTS | SHARES | self.released()
             },
             Op::LaneStore {
                 array: _,
@@ -160,8 +218,8 @@ impl World {
                 hi: _,
                 more: _,
                 shape: _,
-            } => ELEMENTS | self.released(),
-            Op::LanesToWords { array: _, shape: _ } => ELEMENTS | self.released(),
+            } => ELEMENTS | SHARES | self.released(),
+            Op::LanesToWords { array: _, shape: _ } => ELEMENTS | SHARES | self.released(),
             Op::ArrayPush { array: _, value: _, owned: _ } => ELEMENTS | LENGTHS | self.released(),
             Op::LanePush {
                 array: _,
@@ -169,24 +227,25 @@ impl World {
                 hi: _,
                 more: _,
                 shape: _,
-            } => ELEMENTS | LENGTHS | self.released(),
+            } => ELEMENTS | LENGTHS | SHARES | self.released(),
             Op::HeapFieldStore {
                 object: _,
                 value: _,
-                index: _,
+                index,
                 scalar,
                 owned: _,
             } => if scalar {
-                FIELDS
+                field_bits(index, Ty::F64)
             } else {
-                FIELDS | self.released()
+                field_bits(index, Ty::I64) | SHARES | self.released()
             },
-            Op::Cow { src: _, unique: _, field } => if field.is_some() {
-                FIELDS | self.released()
-            } else {
-                self.released()
+            Op::Cow { src: _, unique: _, field } => match field {
+                Option::Some(k) => field_bits(k, Ty::I64) | self.released(),
+                Option::None => SHARES | self.released(),
             },
-            Op::CowIndex { array: _, index: _ } => ELEMENTS | self.released(),
+            Op::CowIndex { array: _, index: _ } => OBJECTS | self.released(),
+            Op::CowPin { src: _ } => SHARES,
+            Op::CowUnpin { src: _, saved: _ } => SHARES,
             Op::Alloc { kind: _, elems: _, kinds: _ } => self.released(),
             // The old object of the slot is gone, and nothing names it.
             Op::AllocAt {
@@ -200,7 +259,7 @@ impl World {
             Op::RcDec { src: _, guard: _ } => self.released(),
             Op::RcReuse { src: _, moved: _ } => self.released(),
             Op::FreeEarly { value: _, deep: _ } => self.released(),
-            Op::StoreStatic { slot: _, value: _ } => STATICS | self.released(),
+            Op::StoreStatic { slot: _, value: _ } => STATICS | SHARES | self.released(),
             Op::VecLoop {
                 pos: _,
                 stop: _,
@@ -213,6 +272,218 @@ impl World {
             },
             default => 0,
         };
+    }
+
+    /// What `i` may do to the counts of objects it does not name as given.
+    /// `fresh` is what `first_stores` finds.
+    pub fn danger(Func f, Inst i, HashMap<int, bool> fresh) -> Danger {
+        return match i.op {
+            Op::Const { value: _ } => Danger::None,
+            Op::Bin {
+                op: _,
+                ty: _,
+                lhs: _,
+                rhs: _,
+            } => Danger::None,
+            Op::Unary { op: _, src: _ } => Danger::None,
+            Op::Cast { kind: _, to: _, src: _ } => Danger::None,
+            Op::Cmp {
+                op: _,
+                ty: _,
+                lhs: _,
+                rhs: _,
+            } => Danger::None,
+            Op::Select {
+                ty: _,
+                cond: _,
+                yes: _,
+                no: _,
+            } => Danger::None,
+            Op::ProductLoad { object: _, slot: _ } => Danger::None,
+            Op::MatchPayload { scrutinee: _, index: _ } => Danger::None,
+            Op::Index { array: _, index: _, unchecked: _ } => Danger::None,
+            Op::LaneIndex {
+                hi: _,
+                more: _,
+                array: _,
+                index: _,
+                shape: _,
+            } => Danger::None,
+            Op::ArrayLen { array: _ } => Danger::None,
+            Op::StrEq {
+                lhs: _,
+                rhs: _,
+                ne: _,
+                strings: _,
+            } => Danger::None,
+            Op::String { index: _ } => Danger::None,
+            Op::LoadStatic { slot: _ } => Danger::None,
+            Op::CodePtr { target: _ } => Danger::None,
+            Op::ByteScan {
+                from: _,
+                bound: _,
+                inclusive: _,
+                backward: _,
+                streams: _,
+                scalars: _,
+                expr: _,
+            } => Danger::None,
+            Op::VecLoop {
+                pos: _,
+                stop: _,
+                from: _,
+                to: _,
+                kind: _,
+            } => Danger::None,
+            // What is in the array stays.
+            Op::ArrayPush { array: _, value: _, owned: _ } => Danger::None,
+            Op::LanePush {
+                array: _,
+                lo: _,
+                hi: _,
+                more: _,
+                shape: _,
+            } => Danger::None,
+            Op::Alloc { kind, elems: _, kinds: _ } => match kind {
+                AllocKind::Coro(_) => Danger::All,
+                default => Danger::None,
+            },
+            Op::AllocAt {
+                slot: _,
+                owned: _,
+                kind: _,
+                elems: _,
+                kinds: _,
+            } => Danger::None,
+            // Counts down what it names, which is given.
+            Op::RcReuse { src: _, moved: _ } => if self.quiet {
+                Danger::None
+            } else {
+                Danger::All
+            },
+            Op::GcBarrier { object: _ } => if self.quiet {
+                Danger::None
+            } else {
+                Danger::All
+            },
+            // The word it stores is one, or takes the place of none.
+            Op::StoreIndex {
+                array: _,
+                index: _,
+                value: _,
+                unchecked: _,
+                scalar,
+                owned: _,
+            } => if scalar {
+                Danger::None
+            } else {
+                Danger::Overwrites
+            },
+            Op::HeapFieldStore {
+                object: _,
+                value: _,
+                index: _,
+                scalar,
+                owned: _,
+            } => if scalar || fresh.contains(i.dest) {
+                Danger::None
+            } else {
+                Danger::Overwrites
+            },
+            // Marks the object only, but for a pinned one.
+            Op::Cow { src: _, unique, field } => if unique || field.is_some() {
+                Danger::All
+            } else {
+                Danger::None
+            },
+            Op::Call {
+                hi: _,
+                more: _,
+                target,
+                args: _,
+            } => if holds(f.tail_targets, target) {
+                Danger::All
+            } else if self.is_calm(target) {
+                Danger::None
+            } else if self.quiet {
+                Danger::Calls
+            } else {
+                Danger::All
+            },
+            Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args: _,
+            } => if host_effects(id) & (LEAF | PURE) != 0 {
+                Danger::None
+            } else if self.quiet {
+                Danger::Calls
+            } else {
+                Danger::All
+            },
+            default => Danger::All,
+        };
+    }
+
+    /// Whether a call of `label` leaves each object it did not make with its
+    /// owners, and copies none.
+    fn is_calm(int label) -> bool {
+        return self.calm.contains(label);
+    }
+
+    fn find_calm(Section s) {
+        let fresh: Vec<HashMap<int, bool>> = [];
+        for b in s.bodies {
+            fresh.push(first_stores(b.func));
+            if let Option::Some(label) = b.entry {
+                self.calm.insert(label, true);
+            }
+        }
+        let again = true;
+        while again {
+            again = false;
+            let k = 0;
+            for b in s.bodies {
+                let label = b.entry.unwrap_or(-1);
+                if self.calm.contains(label) && !self.calmly(b.func, fresh[k]) {
+                    self.calm.remove(label);
+                    again = true;
+                }
+                k += 1;
+            }
+        }
+    }
+
+    fn calmly(Func f, HashMap<int, bool> fresh) -> bool {
+        for b in f.blocks {
+            for i in b.insts {
+                let fine = match i.op {
+                    Op::Phi { ty: _, args: _ } => true,
+                    Op::RcInc { src: _, guard: _ } => true,
+                    Op::RcDec { src: _, guard: _ } => self.quiet,
+                    Op::HomeStore { home: _, value: _ } => true,
+                    Op::HomeLoad { home: _ } => true,
+                    Op::ClearWord { value: _ } => true,
+                    Op::KeepAlive { value: _ } => true,
+                    Op::Panic { msg: _, explicit: _ } => true,
+                    Op::Call {
+                        hi: _,
+                        more: _,
+                        target,
+                        args: _,
+                    } => self.is_calm(target),
+                    default => match self.danger(f, i, fresh) {
+                        Danger::None => true,
+                        default => false,
+                    },
+                };
+                if !fine {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 }
 
@@ -239,6 +510,40 @@ fn yields(Func f) -> bool {
         }
     }
     return false;
+}
+
+/// The stores to fields of an object made just before that held nothing yet,
+/// by the value they define.
+fn first_stores(Func f) -> HashMap<int, bool> {
+    let out: HashMap<int, bool> = HashMap::new();
+    for b in f.blocks {
+        let made: HashMap<int, bool> = HashMap::new();
+        let stored: HashMap<int, bool> = HashMap::new();
+        for i in b.insts {
+            match i.op {
+                Op::Alloc { kind: _, elems: _, kinds: _ } => {
+                    made.insert(i.dest, true);
+                    ();
+                },
+                Op::HeapFieldStore {
+                    object,
+                    value: _,
+                    index,
+                    scalar: _,
+                    owned: _,
+                } => {
+                    let place = object * 4096 + index;
+                    if index < 4096 && made.contains(object) && !stored.contains(place) {
+                        stored.insert(place, true);
+                        out.insert(i.dest, true);
+                    }
+                    ();
+                },
+                default => {},
+            }
+        }
+    }
+    return out;
 }
 
 /// Whether `op` may panic.

@@ -1,0 +1,561 @@
+// Copies of objects that nothing else has.
+//
+// A write to an object goes through `cow.unique`, which copies it if it was
+// marked shared and has more than one owner. An object made here that was
+// given to nothing yet is not, nor is one a check just went over.
+use collections::map::HashMap;
+use mir::func::Func;
+use mir::inst::BinOp;
+use mir::inst::CastKind;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::VecKind;
+use mir::inst::defines;
+use mir::inst::reads;
+use opt::effects::EVERYTHING;
+use opt::effects::World;
+use opt::host::LEAF;
+use opt::host::PURE;
+use opt::host::host_effects;
+use opt::settle::is_phi;
+use opt::settle::themselves;
+use opt::shape::filled;
+use opt::shape::holds;
+use opt::shape::preds_of;
+
+/// How many objects one round looks at: a bit each.
+const MOST: int = 60;
+
+/// Drops the checks of objects that are not shared: `to` tells what stands in
+/// their place. Whether there were any.
+fn alone(Func f, World world, Vec<int> to) -> bool {
+    let checks: Vec<int> = [];
+    for b in f.blocks {
+        for i in b.insts {
+            if is_check(i.op) {
+                checks.push(i.dest);
+            }
+        }
+    }
+    if checks.len() == 0 {
+        return false;
+    }
+    // Those thought to copy nothing, until all are right.
+    let dropped = checks;
+    let preds = preds_of(f.blocks);
+    let good = false;
+    while !good && dropped.len() > 0 {
+        let l = Lone::of(f, world, dropped);
+        good = l.holds_true(preds);
+        dropped = l.same;
+    }
+    if dropped.len() == 0 {
+        return false;
+    }
+    let object = same_objects(f, dropped);
+    let merged: HashMap<int, bool> = HashMap::new();
+    for b in f.blocks {
+        for i in b.insts {
+            if let Op::Cow { src, unique: _, field: _ } = i.op {
+                if holds(dropped, i.dest) {
+                    to[i.dest] = src;
+                    merged.insert(object[src], true);
+                }
+            }
+        }
+    }
+    for b in 0..f.blocks.len() {
+        let kept: Vec<Inst> = [];
+        for i in f.blocks[b].insts {
+            // Nothing was made that has to be told.
+            if let Op::GcBarrier { object: o } = i.op {
+                if holds(dropped, o) {
+                    to[i.dest] = o;
+                    continue;
+                }
+            }
+            // The word is one still in use.
+            let gone = match i.op {
+                Op::ClearWord { value } => merged.contains(object[value]),
+                default => false,
+            };
+            if !gone {
+                kept.push(i);
+            }
+        }
+        f.blocks[b].insts = kept;
+    }
+    return true;
+}
+
+fn is_check(Op op) -> bool {
+    return match op {
+        Op::Cow { src: _, unique, field } => unique && field.is_none(),
+        default => false,
+    };
+}
+
+/// For each value the first one that names the same object, whatever its type.
+/// `checks` are those of `cow.unique` that copy nothing.
+fn same_objects(Func f, Vec<int> checks) -> Vec<int> {
+    let out = themselves(f);
+    let same: Vec<bool> = [];
+    for _ in out {
+        same.push(false);
+    }
+    for v in checks {
+        same[v] = true;
+    }
+    // The constants that take the mark of a case off a word.
+    let marks: HashMap<int, int> = HashMap::new();
+    for b in f.blocks {
+        for i in b.insts {
+            if let Op::Const { value } = i.op {
+                if let Const::I64(n) = value {
+                    if n == 1 || n == -2 {
+                        marks.insert(i.dest, n);
+                    }
+                }
+            }
+        }
+    }
+    let again = true;
+    let rounds = 0;
+    while again {
+        rounds += 1;
+        if rounds > 30 {
+            return themselves(f);
+        }
+        again = false;
+        for b in f.blocks {
+            for i in b.insts {
+                let from = match i.op {
+                    Op::Cast { kind, to: _, src } => if kind == CastKind::Word {
+                        out[src]
+                    } else {
+                        i.dest
+                    },
+                    Op::ArrayPush { array, value: _, owned: _ } => out[array],
+                    Op::GcBarrier { object } => out[object],
+                    Op::Bin {
+                        op,
+                        ty: _,
+                        lhs,
+                        rhs,
+                    } => if op == BinOp::Xor && marks.get(rhs) == Option::Some(1) ||
+                            op == BinOp::BitAnd && marks.get(rhs) == Option::Some(-2) {
+                        out[lhs]
+                    } else {
+                        i.dest
+                    },
+                    Op::VecLoop {
+                        pos: _,
+                        stop: _,
+                        from: _,
+                        to: _,
+                        kind,
+                    } => match kind {
+                        VecKind::Push { out: o, ty: _, value: _ } => out[o],
+                        default => i.dest,
+                    },
+                    Op::Cow { src, unique: _, field: _ } => if same[i.dest] {
+                        out[src]
+                    } else {
+                        i.dest
+                    },
+                    Op::Phi { ty: _, args } => {
+                        // All that is not the phi again.
+                        let one = -1;
+                        for a in args {
+                            let x = out[a.value];
+                            if x != i.dest && x != one {
+                                one = if one == -1 {
+                                    x
+                                } else {
+                                    i.dest
+                                };
+                            }
+                        }
+                        one
+                    },
+                    default => i.dest,
+                };
+                if from >= 0 && out[i.dest] != from {
+                    out[i.dest] = from;
+                    again = true;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+class Lone {
+    f: Func,
+    world: World,
+    /// The checks taken to copy nothing.
+    pub same: Vec<int>,
+    object: Vec<int>,
+    /// The bit of an object, 0 for one that is not looked at.
+    bit: Vec<int>,
+    /// The objects that may have had another name before their last check, so
+    /// that what is done to others may share them.
+    wide: int,
+}
+
+impl Lone {
+    pub static fn of(Func f, World world, Vec<int> same) -> Lone {
+        let object = same_objects(f, same);
+        let bit = filled(f.types.len(), 0);
+        let phis: HashMap<int, Vec<int>> = HashMap::new();
+        let checked: HashMap<int, bool> = HashMap::new();
+        for b in f.blocks {
+            for i in b.insts {
+                match i.op {
+                    Op::Phi { ty: _, args } => {
+                        let list: Vec<int> = [];
+                        for a in args {
+                            list.push(object[a.value]);
+                        }
+                        phis.insert(i.dest, list);
+                    },
+                    default => {
+                        if is_check(i.op) && !holds(same, i.dest) {
+                            checked.insert(i.dest, true);
+                        }
+                    },
+                }
+            }
+        }
+        let work: Vec<int> = [];
+        for b in f.blocks {
+            for i in b.insts {
+                if let Op::Cow { src, unique: _, field: _ } = i.op {
+                    if holds(same, i.dest) {
+                        work.push(object[src]);
+                    }
+                }
+            }
+        }
+        let n = 0;
+        let k = 0;
+        let list: Vec<int> = [];
+        while k < work.len() && n < MOST {
+            let x = work[k];
+            k += 1;
+            if bit[x] != 0 {
+                continue;
+            }
+            bit[x] = 1 << n;
+            n += 1;
+            list.push(x);
+            if let Option::Some(from) = phis.get(x) {
+                for y in from {
+                    work.push(y);
+                }
+            }
+        }
+        let wide = 0;
+        let again = true;
+        while again {
+            again = false;
+            for x in list {
+                let is = checked.contains(x);
+                if let Option::Some(from) = phis.get(x) {
+                    for y in from {
+                        is = is || (wide & bit[y]) != 0;
+                    }
+                }
+                if is && (wide & bit[x]) == 0 {
+                    wide |= bit[x];
+                    again = true;
+                }
+            }
+        }
+        return new Lone(f, world, same, object, bit, wide);
+    }
+
+    /// Whether each check of `same` finds its object alone. Takes those out that
+    /// do not.
+    pub fn holds_true(Vec<Vec<int>> preds) -> bool {
+        let n = self.f.blocks.len();
+        let all = (1 << MOST) - 1;
+        let ends = filled(n, all);
+        let again = true;
+        while again {
+            again = false;
+            for b in 0..n {
+                let now = self.start(b, preds[b], ends);
+                for i in self.f.blocks[b].insts {
+                    now = self.then(i, now);
+                }
+                if now != ends[b] {
+                    ends[b] = now;
+                    again = true;
+                }
+            }
+        }
+        let kept: Vec<int> = [];
+        for b in 0..n {
+            let now = self.start(b, preds[b], ends);
+            for i in self.f.blocks[b].insts {
+                if let Op::Cow { src, unique: _, field: _ } = i.op {
+                    if holds(self.same, i.dest) && (now & self.bit[self.object[src]]) != 0 {
+                        kept.push(i.dest);
+                    }
+                }
+                now = self.then(i, now);
+            }
+        }
+        let good = kept.len() == self.same.len();
+        self.same = kept;
+        return good;
+    }
+
+    /// The objects that are alone at the start of a block.
+    fn start(int b, Vec<int> preds, Vec<int> ends) -> int {
+        if b == 0 {
+            return 0;
+        }
+        let now = (1 << MOST) - 1;
+        for p in preds {
+            now &= ends[p];
+        }
+        let joined = 0;
+        let gone = 0;
+        for i in self.f.blocks[b].insts {
+            if let Op::Phi { ty: _, args } = i.op {
+                let mine = self.bit[i.dest];
+                if self.object[i.dest] != i.dest {
+                    continue;
+                }
+                let yes = true;
+                for a in args {
+                    let x = self.bit[self.object[a.value]];
+                    // One object has two names from here on.
+                    gone |= x;
+                    if x == 0 || (ends[a.block] & x) == 0 {
+                        yes = false;
+                    }
+                }
+                if yes {
+                    joined |= mine;
+                } else {
+                    gone |= mine;
+                }
+            } else {
+                break;
+            }
+        }
+        return (now & ~gone) | joined;
+    }
+
+    fn then(Inst i, int now) -> int {
+        if is_phi(i) {
+            return now;
+        }
+        let looks = looks_only(i.op);
+        for v in reads(i.op) {
+            let x = self.bit[self.object[v]];
+            if x != 0 && !holds(looks, v) && !holds(self.same, i.dest) {
+                now &= ~x;
+            }
+        }
+        if self.wide != 0 && !holds(self.same, i.dest) && may_share(i.op, self.world) {
+            now &= ~self.wide;
+        }
+        for d in defines(i) {
+            if self.bit[d] != 0 && self.object[d] == d {
+                let new = match i.op {
+                    Op::Alloc { kind: _, elems: _, kinds: _ } => true,
+                    default => is_check(i.op),
+                };
+                if new {
+                    now |= self.bit[d];
+                } else {
+                    now &= ~self.bit[d];
+                }
+            }
+        }
+        return now;
+    }
+}
+
+/// The objects `op` reads without giving them another name, or a holder.
+fn looks_only(Op op) -> Vec<int> {
+    return match op {
+        Op::ArrayPush { array, value, owned: _ } => other(array, value),
+        Op::StoreIndex {
+            array,
+            index: _,
+            value,
+            unchecked: _,
+            scalar: _,
+            owned: _,
+        } => other(array, value),
+        Op::HeapFieldStore {
+            object,
+            value,
+            index: _,
+            scalar: _,
+            owned: _,
+        } => other(object, value),
+        Op::LanePush {
+            array,
+            lo,
+            hi,
+            more,
+            shape: _,
+        } => if lo == array || hi == array || holds(more, array) {
+            Vec::new()
+        } else {
+            [array]
+        },
+        Op::LaneStore {
+            array,
+            index: _,
+            lo,
+            hi,
+            more,
+            shape: _,
+        } => if lo == array || hi == array || holds(more, array) {
+            Vec::new()
+        } else {
+            [array]
+        },
+        Op::HostInvoke {
+            hi: _,
+            id,
+            layout: _,
+            args,
+        } => if host_effects(id) & PURE != 0 {
+            args
+        } else if host_effects(id) & LEAF != 0 && args.len() > 0 {
+            // It may put the others in the first.
+            let first = args[0];
+            args.remove(0);
+            if holds(args, first) {
+                Vec::new()
+            } else {
+                [first]
+            }
+        } else {
+            Vec::new()
+        },
+        Op::Index { array: _, index: _, unchecked: _ } => reads(op),
+        Op::LaneIndex {
+            hi: _,
+            more: _,
+            array: _,
+            index: _,
+            shape: _,
+        } => reads(op),
+        Op::ArrayLen { array: _ } => reads(op),
+        Op::ProductLoad { object: _, slot: _ } => reads(op),
+        Op::MatchPayload { scrutinee: _, index: _ } => reads(op),
+        Op::HomeStore { home: _, value: _ } => reads(op),
+        Op::RcInc { src: _, guard: _ } => reads(op),
+        Op::RcDec { src: _, guard: _ } => reads(op),
+        Op::ClearWord { value: _ } => reads(op),
+        Op::KeepAlive { value: _ } => reads(op),
+        Op::GcBarrier { object: _ } => reads(op),
+        Op::Cmp {
+            op: _,
+            ty: _,
+            lhs: _,
+            rhs: _,
+        } => reads(op),
+        Op::StrEq {
+            lhs: _,
+            rhs: _,
+            ne: _,
+            strings: _,
+        } => reads(op),
+        Op::Cast { kind: _, to: _, src: _ } => reads(op),
+        Op::CowIndex { array: _, index: _ } => reads(op),
+        Op::Cow { src: _, unique: _, field } => if field.is_some() {
+            reads(op)
+        } else {
+            Vec::new()
+        },
+        Op::ByteScan {
+            from: _,
+            bound: _,
+            inclusive: _,
+            backward: _,
+            streams: _,
+            scalars: _,
+            expr: _,
+        } => reads(op),
+        Op::VecLoop {
+            pos: _,
+            stop: _,
+            from: _,
+            to: _,
+            kind: _,
+        } => reads(op),
+        default => Vec::new(),
+    };
+}
+
+fn other(int x, int value) -> Vec<int> {
+    if x == value {
+        return Vec::new();
+    }
+    return [x];
+}
+
+/// Whether `op` may share an object it does not name.
+fn may_share(Op op, World world) -> bool {
+    return match op {
+        Op::Call {
+            hi: _,
+            more: _,
+            target: _,
+            args: _,
+        } => true,
+        Op::CallIndirect {
+            callee: _,
+            args: _,
+            dicts: _,
+            pair: _,
+        } => true,
+        Op::HostInvoke {
+            hi: _,
+            id,
+            layout: _,
+            args: _,
+        } => host_effects(id) & (LEAF | PURE) == 0,
+        // A copy shares what is in it.
+        Op::Cow { src: _, unique: _, field } => field.is_none(),
+        Op::CowPin { src: _ } => true,
+        Op::CowUnpin { src: _, saved: _ } => true,
+        Op::StoreIndex {
+            array: _,
+            index: _,
+            value: _,
+            unchecked: _,
+            scalar,
+            owned: _,
+        } => !scalar,
+        Op::HeapFieldStore {
+            object: _,
+            value: _,
+            index: _,
+            scalar,
+            owned: _,
+        } => !scalar,
+        Op::StoreStatic { slot: _, value: _ } => true,
+        Op::ResumeCoro { handle: _, send: _ } => true,
+        Op::Yield {
+            value: _,
+            from: _,
+            receive: _,
+            missing: _,
+        } => true,
+        Op::Ffi { op: _, operand: _, args: _ } => true,
+        Op::ExternCall { sig: _, args: _ } => true,
+        default => world.changed_by(op) == EVERYTHING,
+    };
+}

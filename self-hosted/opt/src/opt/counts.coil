@@ -1,0 +1,960 @@
+// Fewer changes of reference counts.
+//
+// A name of an object that something else keeps alive needs no count of its
+// own as long as nothing lets go of that something, and nothing asks whether
+// the object has one owner only. So an `rc.inc` moves down to where that may
+// happen, and vanishes where it meets the `rc.dec` it was made for first. It
+// may do so on some ways on from it and stay on the others.
+//
+// What the frame owns also stands in a home for the cleanup pad to release;
+// while the count waits, the home is empty.
+use collections::map::HashMap;
+use mir::func::Block;
+use mir::func::Func;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::defines;
+use mir::inst::reads;
+use opt::alone::same_objects;
+use opt::effects::Danger;
+use opt::effects::World;
+use opt::effects::first_stores;
+use opt::settle::is_phi;
+use opt::shape::filled;
+use opt::shape::holds;
+use opt::shape::preds_of;
+use opt::shape::retargeted;
+
+/// How the first owner of an object comes about.
+enum Birth {
+    /// The caller's, all the while. Where the function lets go of it, it is
+    /// one of `Owned`.
+    Param,
+    /// The frame owns it from the start: what a call gives.
+    Owned,
+    /// Nothing owns it until its first `rc.inc`.
+    Bare,
+    /// Read out of another object, that owns it.
+    Loaded(int),
+    /// Read from a static.
+    Static,
+    /// Any of these.
+    One(Vec<int>),
+    /// Never freed.
+    Forever,
+    Unknown,
+}
+
+/// How many counts of an object are told apart.
+const MOST: int = 3;
+
+/// A count not made yet.
+class Waiting {
+    /// The object, as `opt::alone::same_objects` names it, and the value to count.
+    pub object: int,
+    pub value: int,
+    /// The homes it would be in, and the word there.
+    pub homes: Vec<(int, int)>,
+}
+
+/// Leaves out counts that change nothing. Whether there were any. `f` is as
+/// `opt::settle` leaves it.
+fn fewer_counts(Func f, World world) -> bool {
+    let c = Counts::of(f, world);
+    if !c.any {
+        return false;
+    }
+    let preds = preds_of(f.blocks);
+    let n = f.blocks.len();
+    let ends: Vec<Vec<Waiting>> = [];
+    let ready: Vec<bool> = [];
+    for _ in 0..n {
+        ends.push(Vec::new());
+        ready.push(false);
+    }
+    let again = true;
+    let rounds = 0;
+    while again {
+        rounds += 1;
+        if rounds > 40 {
+            return false;
+        }
+        again = false;
+        for b in 0..n {
+            c.waiting = c.arriving(preds[b], ends, ready);
+            c.through(f.blocks[b]);
+            if !ready[b] || !same(c.waiting, ends[b]) {
+                ready[b] = true;
+                ends[b] = c.waiting;
+                again = true;
+            }
+        }
+    }
+    c.met = 0;
+    let made: Vec<Vec<Inst>> = [];
+    let starts: Vec<Vec<Waiting>> = [];
+    for b in 0..n {
+        starts.push(c.arriving(preds[b], ends, ready));
+        c.waiting = starts[b];
+        c.through(f.blocks[b]);
+        made.push(c.out);
+    }
+    if c.met == 0 {
+        return false;
+    }
+    f.types = c.f.types;
+    for b in 0..n {
+        f.blocks[b].insts = made[b];
+    }
+    // What waits at the end of a block and not at the start of the next is
+    // counted between them.
+    for b in 0..n {
+        for t in f.blocks[b].targets() {
+            if t >= n || ends[b].len() == 0 {
+                continue;
+            }
+            let now: Vec<Waiting> = [];
+            for w in ends[b] {
+                if !stands(starts[t], w) {
+                    now.push(w);
+                }
+            }
+            if now.len() == 0 {
+                continue;
+            }
+            let at = b;
+            if f.blocks[b].targets().len() > 1 {
+                at = f.blocks.len();
+                f.blocks.push(new Block(at, Vec::new(), Option::Some(Term::Jump(t))));
+                f.blocks[b].term = Option::Some(retargeted(f.blocks[b].end(), t, at));
+                let k = 0;
+                while k < f.blocks[t].insts.len() && is_phi(f.blocks[t].insts[k]) {
+                    f.blocks[t].insts[k] = from_block(f.blocks[t].insts[k], b, at);
+                    k += 1;
+                }
+            }
+            for w in now {
+                for i in made_now(f, w) {
+                    f.blocks[at].insts.push(i);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+fn from_block(Inst i, int from, int to) -> Inst {
+    if let Op::Phi { ty, args } = i.op {
+        for k in 0..args.len() {
+            if args[k].block == from {
+                args[k].block = to;
+            }
+        }
+        return new Inst(i.dest, Op::Phi { ty: ty, args: args });
+    }
+    return i;
+}
+
+/// The instructions that make the count `w` waits for.
+fn made_now(Func f, Waiting w) -> Vec<Inst> {
+    let out: Vec<Inst> = [
+        new Inst(f.value(Ty::Bool), Op::RcInc { src: w.value, guard: Option::None }),
+    ];
+    for (h, v) in w.homes {
+        out.push(new Inst(f.value(Ty::Bool), Op::HomeStore { home: h, value: v }));
+    }
+    return out;
+}
+
+/// Whether `w` is in `list`.
+fn stands(Vec<Waiting> list, Waiting w) -> bool {
+    for x in list {
+        if x.object == w.object {
+            return x.value == w.value && x.homes == w.homes;
+        }
+    }
+    return false;
+}
+
+fn same(Vec<Waiting> a, Vec<Waiting> b) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for w in a {
+        if !stands(b, w) {
+            return false;
+        }
+    }
+    return true;
+}
+
+class Counts {
+    pub f: Func,
+    world: World,
+    /// The stores to fields that held nothing.
+    fresh: HashMap<int, bool>,
+    /// Each value's object, by the first value that names it.
+    object: Vec<int>,
+    births: Vec<Birth>,
+    /// The objects each is alive for as long as they are, itself first.
+    /// Empty where that is not known.
+    keepers: Vec<Vec<int>>,
+    /// The instructions that give an object its first owner.
+    first: Vec<bool>,
+    /// The place in `owners` of an object the frame may own, or -1.
+    row: Vec<int>,
+    rows: int,
+    /// The objects with a count.
+    counted: HashMap<int, bool>,
+    /// How many counts the frame has of those at the start of each block, and
+    /// where the walk is.
+    owners: Vec<Vec<int>>,
+    now: Vec<int>,
+    /// Whether a count and its end are there to meet.
+    pub any: bool,
+    pub waiting: Vec<Waiting>,
+    pub out: Vec<Inst>,
+    /// How many met.
+    pub met: int,
+}
+
+impl Counts {
+    pub static fn of(Func f, World world) -> Counts {
+        let n = f.types.len();
+        let nothing: Vec<int> = [];
+        let births: Vec<Birth> = [];
+        let first: Vec<bool> = [];
+        for _ in 0..n {
+            births.push(Birth::Unknown);
+            first.push(false);
+        }
+        let c = new Counts(
+            f,
+            world,
+            first_stores(f),
+            same_objects(f, nothing),
+            births,
+            Vec::new(),
+            first,
+            Vec::new(),
+            0,
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            0,
+        );
+        c.find_births();
+        if c.any {
+            c.find_keepers();
+        }
+        return c;
+    }
+
+    fn find_births() {
+        for p in self.f.params {
+            self.births[p] = Birth::Param;
+        }
+        for b in self.f.blocks {
+            for i in b.insts {
+                let birth = born(i.op);
+                for d in defines(i) {
+                    self.births[d] = birth;
+                }
+            }
+            if let Term::JumpIfMatch {
+                scrutinee,
+                tag: _,
+                payloads,
+                taken: _,
+                not_taken: _,
+            } = b.end() {
+                for d in payloads {
+                    self.births[d] = Birth::Loaded(scrutinee);
+                }
+            }
+        }
+        let counted: HashMap<int, bool> = HashMap::new();
+        for b in self.f.blocks {
+            // The bare objects of this block without an owner yet.
+            let bare: Vec<int> = [];
+            for i in b.insts {
+                if let Op::RcInc { src, guard } = i.op {
+                    let x = self.object[src];
+                    self.counted.insert(x, true);
+                    let k = 0;
+                    while k < bare.len() && bare[k] != x {
+                        k += 1;
+                    }
+                    if k < bare.len() {
+                        bare.remove(k);
+                        self.first[i.dest] = true;
+                    } else if guard.is_none() {
+                        counted.insert(x, true);
+                    }
+                }
+                for d in defines(i) {
+                    if self.object[d] == d {
+                        if let Birth::Bare = self.births[d] {
+                            bare.push(d);
+                        }
+                    }
+                }
+            }
+            // One counted elsewhere first, or never.
+            for x in bare {
+                self.births[x] = Birth::Unknown;
+            }
+        }
+        for b in self.f.blocks {
+            for i in b.insts {
+                if let Op::RcDec { src, guard } = i.op {
+                    self.counted.insert(self.object[src], true);
+                    if guard.is_none() && counted.contains(self.object[src]) {
+                        self.any = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn find_keepers() {
+        for v in 0..self.object.len() {
+            let mine = match self.births[v] {
+                Birth::Owned => true,
+                Birth::Bare => true,
+                Birth::One(_) => true,
+                Birth::Param => true,
+                default => false,
+            };
+            self
+                .row
+                .push(
+                    if mine && self.object[v] == v && self.counted.contains(v) {
+                        self.rows += 1;
+                        self.rows - 1
+                    } else {
+                        -1
+                    },
+                );
+        }
+        // A phi may own what it joins, or be another name of it, and a function
+        // may own what it is called with. One whose count goes down before it
+        // went up owns it.
+        let again = true;
+        while again {
+            again = self.count_owners();
+        }
+        for v in 0..self.object.len() {
+            self
+                .keepers
+                .push(
+                    if self.object[v] == v {
+                        self.kept_by(v)
+                    } else {
+                        Vec::new()
+                    },
+                );
+        }
+        // A home that is read, for a `defer`, has a count of its own.
+        let read: HashMap<int, bool> = HashMap::new();
+        for b in self.f.blocks {
+            for i in b.insts {
+                if let Op::HomeLoad { home } = i.op {
+                    read.insert(home, true);
+                }
+            }
+        }
+        for b in self.f.blocks {
+            for i in b.insts {
+                if let Op::HomeStore { home, value } = i.op {
+                    if read.contains(home) {
+                        self.keepers[self.object[value]] = Vec::new();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Finds how many counts the frame has of each object at the start of each
+    /// block, at least. Whether a phi turned out to own one, so that it has to be
+    /// done again.
+    fn count_owners() -> bool {
+        let n = self.f.blocks.len();
+        let preds = preds_of(self.f.blocks);
+        self.owners = Vec::new();
+        for _ in 0..n {
+            self.owners.push(filled(self.rows, MOST));
+        }
+        let start = filled(self.rows, 0);
+        for p in self.f.params {
+            self.set_out(start, p);
+        }
+        self.owners[0] = start;
+        let ends = self.owners;
+        ends[0] = filled(self.rows, MOST);
+        let found = false;
+        let again = true;
+        while again {
+            again = false;
+            for b in 0..n {
+                let now = self.owners[b];
+                if b > 0 {
+                    now = filled(self.rows, MOST);
+                    for p in preds[b] {
+                        let end = self.over(p, b, ends[p]);
+                        for r in 0..self.rows {
+                            if end[r] < now[r] {
+                                now[r] = end[r];
+                            }
+                        }
+                    }
+                }
+                self.owners[b] = now;
+                for i in self.f.blocks[b].insts {
+                    let x = match i.op {
+                        Op::RcDec { src, guard: _ } => self.object[src],
+                        Op::HomeStore { home: _, value } => self.object[value],
+                        default => -1,
+                    };
+                    if x >= 0 && self.row[x] >= 0 && now[self.row[x]] == 0 {
+                        let owned = match self.births[x] {
+                            Birth::Param => true,
+                            Birth::One(_) => match i.op {
+                                Op::RcDec { src: _, guard: _ } => true,
+                                default => false,
+                            },
+                            default => false,
+                        };
+                        if owned {
+                            self.births[x] = Birth::Owned;
+                            found = true;
+                        }
+                    }
+                    self.counting(i, now);
+                }
+                if now != ends[b] {
+                    ends[b] = now;
+                    again = true;
+                }
+            }
+            if found {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// The counts on the way from the end of `p` to the start of `b`.
+    fn over(int p, int b, Vec<int> end) -> Vec<int> {
+        let now = end;
+        let phis: Vec<int> = [];
+        for i in self.f.blocks[b].insts {
+            if let Op::Phi { ty: _, args } = i.op {
+                if self.object[i.dest] == i.dest {
+                    phis.push(i.dest);
+                }
+                for a in args {
+                    let x = self.object[a.value];
+                    if a.block == p && x != self.object[i.dest] {
+                        self.changed(now, x, -1);
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        for v in phis {
+            self.set_out(now, v);
+        }
+        return now;
+    }
+
+    /// What `i` does to the counts of the frame.
+    fn counting(Inst i, Vec<int> now) {
+        match i.op {
+            Op::Phi { ty: _, args: _ } => {
+                return;
+            },
+            Op::RcInc { src, guard } => {
+                if guard.is_none() {
+                    self.changed(now, self.object[src], 1);
+                }
+            },
+            Op::RcDec { src, guard: _ } => {
+                self.changed(now, self.object[src], -1);
+            },
+            default => {
+                for v in self.gives(i.op) {
+                    self.changed(now, self.object[v], -1);
+                }
+            },
+        }
+        for d in defines(i) {
+            if self.object[d] == d {
+                self.set_out(now, d);
+            }
+        }
+    }
+
+    fn changed(Vec<int> now, int x, int by) {
+        let r = self.row[x];
+        if r >= 0 {
+            let n = now[r] + by;
+            now[r] = if n < 0 {
+                0
+            } else if n > MOST {
+                MOST
+            } else {
+                n
+            };
+        }
+    }
+
+    /// A new object `x`.
+    fn set_out(Vec<int> now, int x) {
+        let r = self.row[x];
+        if r >= 0 {
+            now[r] = match self.births[x] {
+                Birth::Owned => 1,
+                default => 0,
+            };
+        }
+    }
+
+    /// Whether the frame has `n` counts of `x` now.
+    fn owns(int x, int n) -> bool {
+        let r = self.row[x];
+        return r >= 0 && self.now[r] >= n;
+    }
+
+    /// Whether what keeps `x` alive does so now.
+    fn is_kept(int x) -> bool {
+        for k in self.keepers[x] {
+            let mine = match self.births[k] {
+                Birth::Owned => true,
+                Birth::Bare => true,
+                default => false,
+            };
+            if mine && !self.owns(k, 1) {
+                return false;
+            }
+        }
+        return self.keepers[x].len() > 0;
+    }
+
+    fn kept_by(int x) -> Vec<int> {
+        let out: Vec<int> = [x];
+        let k = 0;
+        while k < out.len() {
+            if out.len() > 12 {
+                return Vec::new();
+            }
+            let more: Vec<int> = [];
+            match self.births[out[k]] {
+                Birth::Loaded(from) => more.push(self.object[from]),
+                Birth::One(list) => {
+                    for v in list {
+                        more.push(self.object[v]);
+                    }
+                },
+                Birth::Unknown => {
+                    return Vec::new();
+                },
+                default => {},
+            }
+            for v in more {
+                if !holds(out, v) {
+                    out.push(v);
+                }
+            }
+            k += 1;
+        }
+        return out;
+    }
+
+    /// Whether something in memory keeps `x` alive, so that a write may end it.
+    fn is_loaded(int x) -> bool {
+        for k in self.keepers[x] {
+            let read = match self.births[k] {
+                Birth::Loaded(_) => true,
+                Birth::Static => true,
+                default => false,
+            };
+            if read {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// What waits on every way into a block.
+    pub fn arriving(Vec<int> preds, Vec<Vec<Waiting>> ends, Vec<bool> ready) -> Vec<Waiting> {
+        let out: Vec<Waiting> = [];
+        let first = true;
+        for p in preds {
+            if !ready[p] {
+                continue;
+            }
+            if first {
+                out = ends[p];
+                first = false;
+                continue;
+            }
+            let kept: Vec<Waiting> = [];
+            for w in out {
+                if stands(ends[p], w) {
+                    kept.push(w);
+                }
+            }
+            out = kept;
+        }
+        return out;
+    }
+
+    /// Goes through a block with what waits at its start, and leaves what waits
+    /// at its end, and its instructions in `out`.
+    pub fn through(Block b) {
+        self.out = Vec::new();
+        self.now = self.owners[b.id];
+        for n in 0..b.insts.len() {
+            let i = b.insts[n];
+            // A barrier follows what it is for at once.
+            if n + 1 < b.insts.len() {
+                if let Op::GcBarrier { object: _ } = b.insts[n + 1].op {
+                    self.meet(b.insts[n + 1]);
+                }
+            }
+            self.pass(i);
+            self.counting(i, self.now);
+        }
+        match b.end() {
+            Term::Return { lo: _, hi: _, more: _ } => self.make_all(),
+            default => {
+                for t in b.targets() {
+                    self.go(b.id, self.f.blocks[t]);
+                }
+            },
+        }
+    }
+
+    fn pass(Inst i) {
+        match i.op {
+            Op::RcInc { src, guard } => {
+                let x = self.object[src];
+                if guard.is_none() && !self.first[i.dest] && self.is_kept(x) && self.at(x) < 0 {
+                    self.waiting.push(new Waiting(x, src, Vec::new()));
+                    return;
+                }
+            },
+            Op::RcDec { src, guard } => {
+                let x = self.object[src];
+                let k = self.at(x);
+                if k >= 0 {
+                    if guard.is_none() {
+                        // The owner that is left is the one of the homes.
+                        for (h, v) in self.waiting[k].homes {
+                            self
+                                .out
+                                .push(
+                                    new Inst(
+                                        self.f.value(Ty::Bool),
+                                        Op::HomeStore { home: h, value: v },
+                                    ),
+                                );
+                        }
+                        self.waiting.remove(k);
+                        self.met += 1;
+                        return;
+                    }
+                    self.make(k);
+                }
+                self.let_go(x);
+                if !self.world.quiet {
+                    self.make_all();
+                }
+            },
+            Op::HomeStore { home, value } => {
+                for k in 0..self.waiting.len() {
+                    self.waiting[k].homes = without(self.waiting[k].homes, home);
+                }
+                let k = self.at(self.object[value]);
+                if k >= 0 {
+                    self.waiting[k].homes.push((home, value));
+                    let zero = self.f.value(Ty::I64);
+                    self.out.push(new Inst(zero, Op::Const { value: Const::I64(0) }));
+                    self.out.push(new Inst(i.dest, Op::HomeStore { home: home, value: zero }));
+                    return;
+                }
+            },
+            default => self.meet(i),
+        }
+        self.out.push(i);
+    }
+
+    /// Makes the counts that `op` needs.
+    fn meet(Inst i) {
+        if self.waiting.len() == 0 || is_phi(i) {
+            return;
+        }
+        for v in self.gives(i.op) {
+            let x = self.object[v];
+            let k = self.at(x);
+            if k >= 0 {
+                self.make(k);
+            }
+            self.let_go(x);
+        }
+        // A check asks for the owners of one object, which nothing else has
+        // that the frame owns and gave to nothing.
+        let checked = match i.op {
+            Op::CowIndex { array, index: _ } => array,
+            Op::Cow { src, unique, field } => if field.is_some() || unique {
+                src
+            } else {
+                -1
+            },
+            default => -1,
+        };
+        if checked >= 0 && self.world.quiet {
+            let x = self.object[checked];
+            let whole = match i.op {
+                Op::Cow { src: _, unique: _, field } => field.is_none(),
+                default => false,
+            };
+            let k = self.waiting.len() - 1;
+            while k >= 0 {
+                let y = self.waiting[k].object;
+                let safe = if y == x {
+                    !whole
+                } else {
+                    self.owns(y, 2)
+                };
+                if !safe {
+                    self.make(k);
+                }
+                k -= 1;
+            }
+            return;
+        }
+        match self.world.danger(self.f, i, self.fresh) {
+            Danger::None => {},
+            Danger::Overwrites => {
+                let k = self.waiting.len() - 1;
+                while k >= 0 {
+                    if self.is_loaded(self.waiting[k].object) {
+                        self.make(k);
+                    }
+                    k -= 1;
+                }
+                if !self.world.quiet {
+                    self.make_all();
+                }
+            },
+            Danger::Calls => {
+                let k = self.waiting.len() - 1;
+                while k >= 0 {
+                    if !self.owns(self.waiting[k].object, 2) {
+                        self.make(k);
+                    }
+                    k -= 1;
+                }
+            },
+            Danger::All => self.make_all(),
+        }
+    }
+
+    /// The values whose owner `op` takes over from the frame.
+    fn gives(Op op) -> Vec<int> {
+        return match op {
+            Op::ArrayPush { array: _, value: _, owned } => given(owned),
+            Op::StoreIndex {
+                array: _,
+                index: _,
+                value: _,
+                unchecked: _,
+                scalar: _,
+                owned,
+            } => given(owned),
+            Op::HeapFieldStore {
+                object: _,
+                value: _,
+                index: _,
+                scalar: _,
+                owned,
+            } => given(owned),
+            Op::AllocAt {
+                slot: _,
+                owned,
+                kind: _,
+                elems,
+                kinds: _,
+            } => {
+                let out: Vec<int> = [];
+                for k in 0..elems.len() {
+                    if k < 62 && (owned & (1 << k)) != 0 {
+                        out.push(elems[k]);
+                    }
+                }
+                out
+            },
+            Op::Call {
+                hi: _,
+                more: _,
+                target,
+                args,
+            } => if self.world.takers.contains(target) {
+                args
+            } else {
+                Vec::new()
+            },
+            Op::RcReuse { src, moved: _ } => [src],
+            Op::FreeEarly { value, deep: _ } => [value],
+            default => Vec::new(),
+        };
+    }
+
+    /// The phis of `to` take over what they join.
+    fn go(int from, Block to) {
+        for i in to.insts {
+            if let Op::Phi { ty: _, args } = i.op {
+                for a in args {
+                    if a.block == from {
+                        let x = self.object[a.value];
+                        if x != self.object[i.dest] {
+                            let k = self.at(x);
+                            if k >= 0 {
+                                self.make(k);
+                            }
+                            self.let_go(x);
+                        }
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// The frame gives up a count of `x`: what is alive for as long as it is
+    /// gets its own.
+    fn let_go(int x) {
+        let k = self.waiting.len() - 1;
+        while k >= 0 {
+            if self.waiting[k].object != x && holds(self.keepers[self.waiting[k].object], x) {
+                self.make(k);
+            }
+            k -= 1;
+        }
+    }
+
+    fn at(int x) -> int {
+        for k in 0..self.waiting.len() {
+            if self.waiting[k].object == x {
+                return k;
+            }
+        }
+        return -1;
+    }
+
+    fn make(int k) {
+        for i in made_now(self.f, self.waiting[k]) {
+            self.out.push(i);
+        }
+        self.waiting.remove(k);
+    }
+
+    fn make_all() {
+        while self.waiting.len() > 0 {
+            self.make(0);
+        }
+    }
+}
+
+fn given(Option<int> v) -> Vec<int> {
+    return match v {
+        Option::Some(x) => [x],
+        Option::None => Vec::new(),
+    };
+}
+
+fn without(Vec<(int, int)> list, int home) -> Vec<(int, int)> {
+    let out: Vec<(int, int)> = [];
+    for (h, v) in list {
+        if h != home {
+            out.push((h, v));
+        }
+    }
+    return out;
+}
+
+fn born(Op op) -> Birth {
+    return match op {
+        Op::Call {
+            hi: _,
+            more: _,
+            target: _,
+            args: _,
+        } => Birth::Owned,
+        Op::CallIndirect {
+            callee: _,
+            args: _,
+            dicts: _,
+            pair: _,
+        } => Birth::Owned,
+        Op::Alloc { kind: _, elems: _, kinds: _ } => Birth::Bare,
+        Op::AllocAt {
+            slot: _,
+            owned: _,
+            kind: _,
+            elems: _,
+            kinds: _,
+        } => Birth::Bare,
+        Op::HostInvoke {
+            hi: _,
+            id: _,
+            layout: _,
+            args: _,
+        } => Birth::Bare,
+        Op::Stringify { src: _, tag: _ } => Birth::Bare,
+        // The object itself or a copy.
+        Op::Cow { src, unique: _, field } => if field.is_some() {
+            Birth::Loaded(src)
+        } else {
+            Birth::Bare
+        },
+        Op::CowIndex { array, index: _ } => Birth::Loaded(array),
+        Op::ProductLoad { object, slot: _ } => Birth::Loaded(object),
+        Op::MatchPayload { scrutinee, index: _ } => Birth::Loaded(scrutinee),
+        Op::Index { array, index: _, unchecked: _ } => Birth::Loaded(array),
+        Op::LaneIndex {
+            hi: _,
+            more: _,
+            array,
+            index: _,
+            shape: _,
+        } => Birth::Loaded(array),
+        Op::LoadStatic { slot: _ } => Birth::Static,
+        Op::Phi { ty: _, args } => {
+            let list: Vec<int> = [];
+            for a in args {
+                list.push(a.value);
+            }
+            Birth::One(list)
+        },
+        Op::Select {
+            ty: _,
+            cond: _,
+            yes,
+            no,
+        } => Birth::One([yes, no]),
+        Op::String { index: _ } => Birth::Forever,
+        Op::Const { value: _ } => Birth::Forever,
+        default => Birth::Unknown,
+    };
+}
