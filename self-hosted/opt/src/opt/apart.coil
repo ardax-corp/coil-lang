@@ -45,7 +45,8 @@ fn apart(Func f, World world) -> bool {
     if !world.quiet || f.flags.opaque_words {
         return false;
     }
-    let found = false;
+    let kept = read_homes(f);
+    let found = without_unread(f, kept);
     let tried: Vec<int> = [];
     let numbers = numbers_of(f);
     let more = true;
@@ -75,6 +76,7 @@ fn apart(Func f, World world) -> bool {
                     [],
                     taken,
                     numbers,
+                    kept,
                 );
                 if o.stays() && o.count() && o.take_apart() {
                     f.blocks = o.f.blocks;
@@ -98,6 +100,195 @@ fn apart(Func f, World world) -> bool {
         }
     }
     return found;
+}
+
+/// The homes whose objects a `defer` uses, here or in the clean-up, for more
+/// than letting go of them.
+fn read_homes(Func f) -> Vec<int> {
+    let out = homes_read_in(f);
+    if let Option::Some(pad) = f.cleanup {
+        for h in homes_read_in(pad) {
+            out.push(h);
+        }
+    }
+    return out;
+}
+
+fn homes_read_in(Func f) -> Vec<int> {
+    let out: Vec<int> = [];
+    let loaded: HashMap<int, int> = HashMap::new();
+    for b in f.blocks {
+        for i in b.insts {
+            if let Op::HomeLoad { home } = i.op {
+                loaded.insert(i.dest, home);
+            }
+        }
+    }
+    if loaded.len() == 0 {
+        return out;
+    }
+    for b in f.blocks {
+        for i in b.insts {
+            let lets_go = match i.op {
+                Op::RcDec { src: _, guard } => guard.is_none(),
+                default => false,
+            };
+            if !lets_go {
+                for v in reads(i.op) {
+                    if let Option::Some(home) = loaded.get(v) {
+                        out.push(home);
+                    }
+                }
+            }
+        }
+        for v in b.end().uses() {
+            if let Option::Some(home) = loaded.get(v) {
+                out.push(home);
+            }
+        }
+    }
+    return out;
+}
+
+/// Leaves out the objects of numbers that nothing reads, also where a phi may
+/// be one of several: they are only counted and put in homes. Whether there was
+/// one.
+fn without_unread(Func f, Vec<int> kept) -> bool {
+    let zero: Vec<bool> = [];
+    let unread: Vec<bool> = [];
+    for _ in f.types {
+        zero.push(false);
+        unread.push(false);
+    }
+    let some = false;
+    for b in f.blocks {
+        for i in b.insts {
+            match i.op {
+                Op::Const { value } => {
+                    zero[i.dest] = value == Const::I64(0);
+                },
+                Op::Alloc { kind, elems, kinds } => {
+                    if is_small(kind, elems.len()) &&
+                       kind != AllocKind::Array &&
+                       only_numbers(f, elems, kinds) {
+                        unread[i.dest] = true;
+                        some = true;
+                    }
+                },
+                Op::Phi { ty: _, args: _ } => {
+                    unread[i.dest] = true;
+                },
+                Op::Cast { kind, to: _, src: _ } => {
+                    unread[i.dest] = kind == CastKind::Word;
+                },
+                Op::GcBarrier { object: _ } => {
+                    unread[i.dest] = true;
+                },
+                default => {},
+            }
+        }
+    }
+    if !some {
+        return false;
+    }
+    let again = true;
+    while again {
+        again = false;
+        for b in f.blocks {
+            for i in b.insts {
+                let passes = match i.op {
+                    Op::Phi { ty: _, args: _ } => true,
+                    Op::Cast { kind: _, to: _, src: _ } => true,
+                    Op::GcBarrier { object: _ } => true,
+                    default => false,
+                };
+                let only_kept = match i.op {
+                    Op::RcInc { src: _, guard } => guard.is_none(),
+                    Op::RcDec { src: _, guard } => guard.is_none(),
+                    Op::HomeStore { home, value: _ } => !holds(kept, home),
+                    default => passes && unread[i.dest],
+                };
+                for v in reads(i.op) {
+                    if unread[v] {
+                        if !only_kept {
+                            unread[v] = false;
+                            again = true;
+                        }
+                    } else if passes && unread[i.dest] && !zero[v] {
+                        unread[i.dest] = false;
+                        again = true;
+                    }
+                }
+            }
+            for v in b.end().uses() {
+                if unread[v] {
+                    unread[v] = false;
+                    again = true;
+                }
+            }
+        }
+    }
+    let found = false;
+    for b in f.blocks {
+        for i in b.insts {
+            if let Op::Alloc { kind: _, elems: _, kinds: _ } = i.op {
+                found = found || unread[i.dest];
+            }
+        }
+    }
+    if !found {
+        return false;
+    }
+    for b in 0..f.blocks.len() {
+        let insts: Vec<Inst> = [];
+        let changed = false;
+        for i in f.blocks[b].insts {
+            let gone = match i.op {
+                Op::RcInc { src, guard: _ } => unread[src],
+                Op::RcDec { src, guard: _ } => unread[src],
+                default => false,
+            };
+            let made = match i.op {
+                Op::Alloc { kind: _, elems: _, kinds: _ } => unread[i.dest],
+                Op::GcBarrier { object: _ } => unread[i.dest],
+                default => false,
+            };
+            if made {
+                let v = f.value(Ty::I64);
+                insts.push(new Inst(v, Op::Const { value: Const::I64(0) }));
+                insts
+                    .push(
+                        new Inst(
+                            i.dest,
+                            Op::Cast { kind: CastKind::Word, to: f.ty(i.dest), src: v },
+                        ),
+                    );
+                changed = true;
+            } else if gone {
+                changed = true;
+            } else {
+                insts.push(i);
+            }
+        }
+        if changed {
+            f.blocks[b].insts = insts;
+        }
+    }
+    return true;
+}
+
+/// Whether the words of an object are numbers, also by what `kinds` says.
+fn only_numbers(Func f, Vec<int> words, int kinds) -> bool {
+    for k in 0..words.len() {
+        let t = f.ty(words[k]);
+        if kinds != 0 && (kinds >> 2 * k) & 3 != 1 {
+            return false;
+        }
+        if t != Ty::I64 && t != Ty::F64 && t != Ty::Bool {
+            return false;
+        }
+    }
+    return true;
 }
 
 fn numbers_of(Func f) -> HashMap<int, int> {
@@ -261,6 +452,8 @@ class Object {
     taken: int,
     /// The numbers the function has as constants.
     numbers: HashMap<int, int>,
+    /// The homes something reads.
+    kept: Vec<int>,
 }
 
 impl Object {
@@ -351,7 +544,7 @@ impl Object {
                     Op::RcInc { src: _, guard } => guard.is_none(),
                     Op::RcDec { src: _, guard } => guard.is_none(),
                     Op::RcReuse { src: _, moved: _ } => true,
-                    Op::HomeStore { home: _, value: _ } => true,
+                    Op::HomeStore { home, value: _ } => !holds(self.kept, home),
                     Op::ClearWord { value: _ } => true,
                     Op::KeepAlive { value: _ } => true,
                     Op::ProductLoad { object: _, slot } => slot < n,

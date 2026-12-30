@@ -100,10 +100,36 @@ enum Danger {
     All,
 }
 
+/// Whether a clean-up body only lets go of what homes hold.
+fn only_releases(Func pad) -> bool {
+    if pad.blocks.len() != 1 {
+        return false;
+    }
+    let resume = host_id("unwind_resume");
+    for i in pad.blocks[0].insts {
+        let fine = match i.op {
+            Op::HomeLoad { home: _ } => true,
+            Op::RcDec { src: _, guard } => guard.is_none(),
+            Op::Const { value: _ } => true,
+            Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args: _,
+            } => id == resume,
+            default => false,
+        };
+        if !fine {
+            return false;
+        }
+    }
+    return true;
+}
+
 /// What is known of a program as a whole.
 class World {
     /// Letting go of an object runs no code of the program: no class has a
-    /// `drop` and nothing yields.
+    /// `drop`, and no generator, which it closes, a `defer`.
     pub quiet: bool,
     /// What each function may change, by its label.
     pub changes: HashMap<int, int>,
@@ -120,7 +146,9 @@ impl World {
             w.readers.insert(host_id(name), true);
         }
         for b in s.bodies {
-            if b.name.ends_with("drop") || yields(b.func) {
+            if b.name.ends_with("drop") ||
+               yields(b.func) &&
+               b.func.cleanup.map(fn (Func pad) => !only_releases(pad)).unwrap_or(false) {
                 w.quiet = false;
             }
             if b.name.ends_with("$own") {

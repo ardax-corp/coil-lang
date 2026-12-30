@@ -25,6 +25,7 @@ use mir::inst::reads;
 use mir::inst::word_class;
 use mir::rename::renamed;
 use mir::rename::renamed_term;
+use opt::effects::only_releases;
 use opt::effects::stays;
 use opt::settle::is_phi;
 use opt::settle::other_pred;
@@ -182,32 +183,6 @@ fn copies(Func f, int label) -> bool {
         }
     }
     return returns;
-}
-
-/// Whether a clean-up body only lets go of what homes hold.
-fn only_releases(Func pad) -> bool {
-    if pad.blocks.len() != 1 {
-        return false;
-    }
-    let resume = host_id("unwind_resume");
-    for i in pad.blocks[0].insts {
-        let fine = match i.op {
-            Op::HomeLoad { home: _ } => true,
-            Op::RcDec { src: _, guard } => guard.is_none(),
-            Op::Const { value: _ } => true,
-            Op::HostInvoke {
-                hi: _,
-                id,
-                layout: _,
-                args: _,
-            } => id == resume,
-            default => false,
-        };
-        if !fine {
-            return false;
-        }
-    }
-    return true;
 }
 
 /// About how many machine instructions `f` is, without the ways that stop

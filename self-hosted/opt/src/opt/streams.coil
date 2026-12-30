@@ -1,0 +1,1893 @@
+// A generator read in the function that makes it runs there in place.
+//
+//     for x in upto(n) { f(x); }      i = 0;
+//                                →    while i < n { f(i); i += 1; }
+//
+// Its handle must stay in the function: resumed, asked whether it is done,
+// closed. Each resume then goes into a copy of the generator's body, and each
+// `yield` in it back to what follows the resume. A word, the state, says which
+// `yield` the generator waits at, and the next resume goes on behind that one.
+//
+// Where the ways to a point say what the state is, nothing tests it: a loop's
+// first resume enters the copy ahead of the loop, and what tests whether the
+// generator is done is there twice. So a `for` over a generator with one
+// `yield` keeps no state at all.
+//
+// The object that goes held the generator's arguments and, while it waited,
+// what its body holds. Where the handle's last count goes, or the generator is
+// closed, code lets go of what it holds in each state it may be in.
+//
+// The new function defines some values more than once, each a definition of one
+// name, and gets phis for them at the end.
+use collections::map::HashMap;
+use mir::func::Block;
+use mir::func::Body;
+use mir::func::Func;
+use mir::func::Bind;
+use mir::func::LocOf;
+use mir::func::Section;
+use mir::host::host_id;
+use mir::inst::AllocKind;
+use mir::inst::CastKind;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::defines;
+use mir::inst::is_heap_word;
+use mir::inst::reads;
+use mir::rename::renamed;
+use mir::rename::renamed_term;
+use opt::effects::only_releases;
+use opt::inline::add_cleanup;
+use opt::inline::locations;
+use opt::inline::turns;
+use opt::known::by_label;
+use opt::settle::is_phi;
+use opt::settle::move_term_loc;
+use opt::settle::other_pred;
+use opt::settle::reached_only;
+use opt::settle::settle;
+use opt::settle::themselves;
+use opt::shape::Shape;
+use opt::shape::filled;
+use opt::shape::holds;
+use opt::shape::preds_of;
+use opt::shape::retargeted;
+
+/// The most instructions copies of a generator add where something else still
+/// needs it, or where more than one place resumes it.
+const MOST_COPIED: int = 160;
+
+/// The most instructions of a generator that only one place resumes.
+const MOST_MOVED: int = 4000;
+
+/// The most `yield`s: a resume may have to test for each.
+const MOST_YIELDS: int = 12;
+
+/// The most instructions that are there twice around a resume.
+const MOST_PARTED: int = 24;
+
+/// The most frame words a function gets.
+const MOST_HOMES: int = 60;
+
+/// A home that holds nothing, one that may hold one of several values, and one
+/// that no way was followed to yet.
+const EMPTY: int = -2;
+
+const MIXED: int = -1;
+
+const UNSEEN: int = -3;
+
+/// How often each generator is made in the program, by its label.
+fn made_streams(Section s) -> HashMap<int, int> {
+    let out: HashMap<int, int> = HashMap::new();
+    for b in s.bodies {
+        for h in handles_in(b.func) {
+            out.insert(h.label, out.get(h.label).unwrap_or(0) + 1);
+        }
+    }
+    return out;
+}
+
+/// The value of a new generator, and its body's label.
+class Made {
+    pub value: int,
+    pub label: int,
+}
+
+fn handles_in(Func f) -> Vec<Made> {
+    let out: Vec<Made> = [];
+    for b in f.blocks {
+        for i in b.insts {
+            if let Option::Some(label) = stream_of(i.op) {
+                out.push(new Made(i.dest, label));
+            }
+        }
+    }
+    return out;
+}
+
+/// The body of the generator that `op` makes.
+fn stream_of(Op op) -> Option<int> {
+    if let Op::Alloc { kind, elems: _, kinds: _ } = op {
+        if let AllocKind::Coro(label) = kind {
+            return Option::Some(label);
+        }
+    }
+    return Option::None;
+}
+
+/// Runs the generators that `f`, at `own` of the section, makes and keeps to
+/// itself in place: the new function, if there was one. `made` is what
+/// `made_streams` said.
+fn in_place(
+    Func f,
+    int own,
+    Section s,
+    HashMap<int, int> at,
+    HashMap<int, int> made,
+) -> Option<Func> {
+    let any = false;
+    let again = true;
+    let refused: Vec<int> = [];
+    while again {
+        again = false;
+        for h in handles_in(f) {
+            let body = at.get(h.label).unwrap_or(-1);
+            if body < 0 || body == own || holds(refused, h.label) {
+                continue;
+            }
+            let shared = made.get(h.label).unwrap_or(2) > 1;
+            if let Option::Some(g) = placed(f, h.value, s.bodies[body].func, shared, s) {
+                f = g;
+                any = true;
+                again = true;
+                break;
+            }
+            refused.push(h.label);
+        }
+    }
+    if any {
+        return Option::Some(f);
+    }
+    return Option::None;
+}
+
+/// `f` with the generator `g` it makes as `h` in place, if it may be.
+fn placed(Func f, int h, Func g, bool shared, Section s) -> Option<Func> {
+    let sites = Sites::of(f, h)?;
+    if sites.resumes == 0 || !fits(f, g) {
+        return Option::None;
+    }
+    let copied = size(g) * sites.resumes;
+    let most = if shared || sites.resumes > 1 {
+        MOST_COPIED
+    } else {
+        MOST_MOVED
+    };
+    if copied > most {
+        return Option::None;
+    }
+    let made = Splice::of(f, g, sites, s)?;
+    let first = made;
+    if first.finish(true) {
+        return Option::Some(first.f);
+    }
+    if made.finish(false) {
+        return Option::Some(made.f);
+    }
+    return Option::None;
+}
+
+/// About how many instructions `g` is without what only counts objects.
+fn size(Func g) -> int {
+    let n = 0;
+    for b in g.blocks {
+        n += 1;
+        for i in b.insts {
+            n += match i.op {
+                Op::Const { value: _ } => 0,
+                Op::Cast { kind: _, to: _, src: _ } => 0,
+                Op::HomeStore { home: _, value: _ } => 0,
+                Op::RcInc { src: _, guard: _ } => 0,
+                Op::RcDec { src: _, guard: _ } => 0,
+                default => 1,
+            };
+        }
+    }
+    return n;
+}
+
+fn plain(Func f) -> bool {
+    return !f.flags.debug_keep &&
+           !f.flags.keep_lines &&
+           f.refusal.is_none() &&
+           f.tail_targets.len() == 0 &&
+           f.home_base.is_none();
+}
+
+/// Whether `f`'s frame can hold what `g`'s does, and nothing of `g` needs a
+/// frame of its own.
+fn fits(Func f, Func g) -> bool {
+    if !plain(f) || !plain(g) || f.flags.opaque_words != g.flags.opaque_words {
+        return false;
+    }
+    if f.homes.len() + g.homes.len() > MOST_HOMES || g.ret_hi.is_some() || g.ret_more.len() > 0 {
+        return false;
+    }
+    if let Option::Some(pad) = g.cleanup {
+        if !only_releases(pad) {
+            return false;
+        }
+    }
+    if preds_of(f.blocks)[f.entry].len() > 0 || preds_of(g.blocks)[g.entry].len() > 0 {
+        return false;
+    }
+    for t in g.types {
+        if t == Ty::Bottom || t == Ty::Value {
+            return false;
+        }
+    }
+    let yields = 0;
+    for b in g.blocks {
+        if let Term::JumpIfMatch {
+            scrutinee: _,
+            tag: _,
+            payloads,
+            taken: _,
+            not_taken: _,
+        } = b.end() {
+            if payloads.len() > 0 {
+                return false;
+            }
+        }
+        for i in b.insts {
+            match i.op {
+                Op::Yield {
+                    value: _,
+                    from,
+                    receive: _,
+                    missing: _,
+                } => {
+                    yields += 1;
+                    if from {
+                        return false;
+                    }
+                },
+                // Something with a `drop`, which runs when the generator is
+                // closed.
+                Op::KeepAlive { value: _ } => {
+                    return false;
+                },
+                // What a `defer` reads.
+                Op::HomeLoad { home: _ } => {
+                    return false;
+                },
+                default => {},
+            }
+        }
+    }
+    return yields >= 1 && yields <= MOST_YIELDS;
+}
+
+/// What a function does with the handle of a generator it makes.
+class Sites {
+    pub made: int,
+    /// The values that are the handle, and those that are its word for a home.
+    handles: Vec<bool>,
+    words: Vec<bool>,
+    pub resumes: int,
+    /// The `RcDec`s of the handle that take its last count, by their values.
+    last: Vec<bool>,
+}
+
+impl Sites {
+    /// Nothing where the handle goes anywhere else.
+    pub static fn of(Func f, int h) -> Option<Sites> {
+        let none: Vec<bool> = [];
+        for _ in f.types {
+            none.push(false);
+        }
+        let s = new Sites(h, none, none, 0, none);
+        s.handles[h] = true;
+        let again = true;
+        while again {
+            again = false;
+            for b in f.blocks {
+                for i in b.insts {
+                    let from = match i.op {
+                        Op::GcBarrier { object } => object,
+                        Op::Cow { src, unique, field } => if unique || field.is_some() {
+                            -1
+                        } else {
+                            src
+                        },
+                        default => -1,
+                    };
+                    if from >= 0 && s.handles[from] && !s.handles[i.dest] {
+                        s.handles[i.dest] = true;
+                        again = true;
+                    }
+                }
+            }
+        }
+        if s.stays(f) && s.count(f) {
+            return Option::Some(s);
+        }
+        return Option::None;
+    }
+
+    pub fn is(int v) -> bool {
+        return self.handles[v];
+    }
+
+    /// Whether `i` only names the handle for the counts and homes of `f`.
+    pub fn goes(Inst i) -> bool {
+        return match i.op {
+            Op::GcBarrier { object } => self.handles[object],
+            Op::Cow { src, unique: _, field: _ } => self.handles[src],
+            Op::Cast { kind: _, to: _, src } => self.handles[src],
+            Op::HomeStore { home: _, value } => self.words[value],
+            Op::RcInc { src, guard: _ } => self.handles[src],
+            Op::RcDec { src, guard: _ } => self.handles[src] && !self.last[i.dest],
+            Op::KeepAlive { value } => self.handles[value],
+            Op::FreeEarly { value, deep: _ } => self.handles[value],
+            Op::ClearWord { value } => self.handles[value],
+            default => false,
+        };
+    }
+
+    /// Whether every use of the handle is one that `Splice` takes out.
+    fn stays(Func f) -> bool {
+        let close = host_id("coro_close");
+        // Tokens of what goes: nothing may read them.
+        let tokens = self.words;
+        for b in f.blocks {
+            for i in b.insts {
+                match i.op {
+                    Op::Cast { kind, to, src } => {
+                        if self.handles[src] {
+                            if kind != CastKind::Word || to != Ty::I64 {
+                                return false;
+                            }
+                            self.words[i.dest] = true;
+                        }
+                    },
+                    default => {},
+                }
+            }
+        }
+        for b in f.blocks {
+            for i in b.insts {
+                let some = false;
+                for v in reads(i.op) {
+                    if self.words[v] {
+                        let home = match i.op {
+                            Op::HomeStore { home: _, value: _ } => true,
+                            default => false,
+                        };
+                        if !home {
+                            return false;
+                        }
+                    }
+                    some = some || self.handles[v];
+                }
+                if !some {
+                    continue;
+                }
+                let fine = match i.op {
+                    Op::GcBarrier { object: _ } => true,
+                    Op::Cow { src: _, unique, field } => !unique && field.is_none(),
+                    Op::Cast { kind: _, to: _, src: _ } => true,
+                    Op::RcInc { src: _, guard } => guard.is_none(),
+                    Op::RcDec { src: _, guard } => guard.is_none(),
+                    Op::DoneCoro { handle: _ } => true,
+                    Op::ResumeCoro { handle: _, send } => {
+                        self.resumes += 1;
+                        if let Option::Some(v) = send {
+                            !self.handles[v]
+                        } else {
+                            true
+                        }
+                    },
+                    Op::HostInvoke {
+                        hi,
+                        id,
+                        layout: _,
+                        args,
+                    } => id == close && hi.is_none() && args.len() == 1,
+                    Op::KeepAlive { value: _ } => true,
+                    Op::FreeEarly { value: _, deep: _ } => true,
+                    Op::ClearWord { value: _ } => true,
+                    default => false,
+                };
+                if !fine {
+                    return false;
+                }
+                match i.op {
+                    Op::RcInc { src: _, guard: _ } => {
+                        tokens[i.dest] = true;
+                    },
+                    Op::RcDec { src: _, guard: _ } => {
+                        tokens[i.dest] = true;
+                    },
+                    Op::HostInvoke {
+                        hi: _,
+                        id: _,
+                        layout: _,
+                        args: _,
+                    } => {
+                        tokens[i.dest] = true;
+                    },
+                    Op::KeepAlive { value: _ } => {
+                        tokens[i.dest] = true;
+                    },
+                    Op::FreeEarly { value: _, deep: _ } => {
+                        tokens[i.dest] = true;
+                    },
+                    Op::ClearWord { value: _ } => {
+                        tokens[i.dest] = true;
+                    },
+                    default => {},
+                }
+            }
+            for v in b.end().uses() {
+                if self.handles[v] || self.words[v] {
+                    return false;
+                }
+            }
+        }
+        for b in f.blocks {
+            for i in b.insts {
+                for v in reads(i.op) {
+                    if tokens[v] {
+                        return false;
+                    }
+                }
+            }
+            for v in b.end().uses() {
+                if tokens[v] {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Finds where the handle's last count goes. Whether its counts are the
+    /// same on each way to a block.
+    fn count(Func f) -> bool {
+        let entry = filled(f.blocks.len(), -1);
+        entry[f.entry] = 0;
+        let work: Vec<int> = [f.entry];
+        while work.len() > 0 {
+            let b = work[work.len() - 1];
+            work.pop();
+            let n = entry[b];
+            for i in f.blocks[b].insts {
+                match i.op {
+                    Op::Alloc { kind: _, elems: _, kinds: _ } => {
+                        if i.dest == self.made && n != 0 {
+                            return false;
+                        }
+                    },
+                    Op::RcInc { src, guard: _ } => {
+                        if self.handles[src] {
+                            n += 1;
+                        }
+                    },
+                    Op::RcDec { src, guard: _ } => {
+                        if self.handles[src] {
+                            if n == 0 {
+                                return false;
+                            }
+                            n -= 1;
+                            self.last[i.dest] = n == 0;
+                        }
+                    },
+                    default => {},
+                }
+            }
+            for t in f.blocks[b].targets() {
+                if entry[t] < 0 {
+                    entry[t] = n;
+                    work.push(t);
+                } else if entry[t] != n {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+}
+
+/// A value of a generator that a count belongs to, and the home that says so
+/// or -1.
+class Held {
+    pub value: int,
+    pub home: int,
+}
+
+/// What a generator holds before it starts, at each `yield` and at each end of
+/// a block.
+class Holds {
+    pub start: Vec<Held>,
+    pub waiting: Vec<Vec<Held>>,
+    pub at_end: Vec<Vec<int>>,
+}
+
+/// What the homes of `g` say it holds. Nothing where one may hold one of
+/// several values.
+fn held_by(Func g) -> Option<Holds> {
+    let zero: Vec<bool> = [];
+    let from: Vec<int> = [];
+    for _ in g.types {
+        zero.push(false);
+        from.push(-1);
+    }
+    for b in g.blocks {
+        for i in b.insts {
+            match i.op {
+                Op::Const { value } => {
+                    if let Const::I64(x) = value {
+                        zero[i.dest] = x == 0;
+                    }
+                },
+                Op::Cast { kind, to: _, src } => {
+                    if kind == CastKind::Word {
+                        from[i.dest] = src;
+                    }
+                },
+                default => {},
+            }
+        }
+    }
+    let n = g.homes.len();
+    let out = new Holds([], [], []);
+    let owned: Vec<int> = [];
+    let end: Vec<Vec<int>> = [];
+    for _ in g.blocks {
+        end.push(filled(n, UNSEEN));
+        out.at_end.push(Vec::new());
+    }
+    let preds = preds_of(g.blocks);
+    let again = true;
+    let last = false;
+    while again || last {
+        again = false;
+        for b in g.blocks {
+            let now = filled(
+                n,
+                if b.id == g.entry {
+                    EMPTY
+                } else {
+                    UNSEEN
+                },
+            );
+            for p in preds[b.id] {
+                for h in 0..n {
+                    let x = end[p][h];
+                    if now[h] == UNSEEN {
+                        now[h] = x;
+                    } else if x != UNSEEN && x != now[h] {
+                        now[h] = MIXED;
+                    }
+                }
+            }
+            for i in b.insts {
+                for d in defines(i) {
+                    for h in 0..n {
+                        if now[h] == d {
+                            now[h] = MIXED;
+                        }
+                    }
+                }
+                match i.op {
+                    Op::HomeStore { home, value } => {
+                        let v = value;
+                        // The object whose word this is.
+                        if from[v] >= 0 && is_heap_word(g.ty(from[v])) {
+                            v = from[v];
+                        }
+                        now[home] = if zero[value] {
+                            EMPTY
+                        } else {
+                            v
+                        };
+                        if last && b.id == g.entry && holds(g.params, v) {
+                            out.start.push(new Held(v, home));
+                        }
+                    },
+                    Op::RcDec { src, guard: _ } => {
+                        if last {
+                            owned.push(src);
+                        }
+                    },
+                    Op::Yield {
+                        value: _,
+                        from: _,
+                        receive: _,
+                        missing: _,
+                    } => {
+                        if last {
+                            let list: Vec<Held> = [];
+                            for h in 0..n {
+                                if now[h] == MIXED {
+                                    return Option::None;
+                                }
+                                if now[h] >= 0 {
+                                    list.push(new Held(now[h], h));
+                                }
+                            }
+                            out.waiting.push(list);
+                        }
+                    },
+                    default => {},
+                }
+            }
+            if last {
+                for h in 0..n {
+                    if now[h] >= MIXED {
+                        out.at_end[b.id].push(h);
+                    }
+                }
+            }
+            for h in 0..n {
+                if end[b.id][h] != now[h] {
+                    end[b.id] = now;
+                    again = true;
+                    break;
+                }
+            }
+        }
+        if last {
+            break;
+        }
+        last = !again;
+    }
+    // An argument whose count its body gives away without a home.
+    for p in g.params {
+        let seen = false;
+        for x in out.start {
+            seen = seen || x.value == p;
+        }
+        if !seen && (is_heap_word(g.ty(p)) || g.ty(p) == Ty::MaybeObj || holds(owned, p)) {
+            out.start.push(new Held(p, -1));
+        }
+    }
+    return Option::Some(out);
+}
+
+/// A resume whose way on is still open: `block` ends where the generator goes
+/// on, at the start of its copy or behind one of its `yield`s.
+class Resume {
+    pub block: int,
+    /// -1 for a resume that sends a word, which cannot start one.
+    pub start: int,
+    pub behind: Vec<int>,
+    /// What follows it, for a yielded word and at the end.
+    pub after: int,
+    pub ended: int,
+    pub dest: int,
+    pub words: Vec<int>,
+    pub places: Vec<int>,
+    pub send: Option<int>,
+}
+
+/// Where the generator goes, or is closed: `block` ends there.
+class Release {
+    pub block: int,
+    pub closed: bool,
+}
+
+/// The new function before it has its phis. The states are 0 before the first
+/// resume, then one for each `yield`, then `done`. A set of them is a bit each.
+class Splice {
+    pub f: Func,
+    state: int,
+    done: int,
+    /// The name of each value that is defined more than once, else -1. A use
+    /// is by name.
+    names: Vec<int>,
+    /// The state a value puts in the state word, else -1.
+    sets: Vec<int>,
+    /// Which values say whether the generator is done.
+    asked: Vec<bool>,
+    resumes: Vec<Resume>,
+    releases: Vec<Release>,
+    holds: Holds,
+    homes: int,
+    /// The names of the generator's values.
+    named: Vec<int>,
+}
+
+impl Splice {
+    pub static fn of(Func f, Func g, Sites sites, Section s) -> Option<Splice> {
+        let held = held_by(g)?;
+        let done = held.waiting.len() + 1;
+        let state = f.value(Ty::I64);
+        let homes = f.homes.len();
+        for t in g.homes {
+            f.homes.push(t);
+        }
+        add_cleanup(f, g, homes);
+        f.flags.lengths_steady = f.flags.lengths_steady && g.flags.lengths_steady;
+        let x = new Splice(f, state, done, [], [], [], [], [], held, homes, []);
+        x.name(state, state);
+        x.take_handle(g, sites)?;
+        for k in 0..x.resumes.len() {
+            x.copy_body(g, k, s)?;
+        }
+        return Option::Some(x);
+    }
+
+    /// `v` is a definition of the name `n`.
+    fn name(int v, int n) {
+        while self.names.len() <= v {
+            self.names.push(-1);
+            self.sets.push(-1);
+            self.asked.push(false);
+        }
+        self.names[v] = n;
+    }
+
+    pub fn name_of(int v) -> int {
+        return if v < self.names.len() {
+            self.names[v]
+        } else {
+            -1
+        };
+    }
+
+    fn set_by(int v) -> int {
+        return if v < self.sets.len() {
+            self.sets[v]
+        } else {
+            -1
+        };
+    }
+
+    /// Another definition of what `v` is.
+    fn again(int v) -> int {
+        let n = self.name_of(v);
+        if n < 0 {
+            self.name(v, v);
+            n = v;
+        }
+        let d = self.f.value(self.f.ty(v));
+        self.name(d, n);
+        note(self.f, v, d);
+        return d;
+    }
+
+    fn number(int x) -> Inst {
+        return new Inst(self.f.value(Ty::I64), Op::Const { value: Const::I64(x) });
+    }
+
+    fn token(Op op) -> Inst {
+        return new Inst(self.f.value(Ty::Bool), op);
+    }
+
+    fn set_state(int k) -> Inst {
+        let d = self.again(self.state);
+        self.sets[d] = k;
+        return new Inst(d, Op::Const { value: Const::I64(k) });
+    }
+
+    /// `d` is the word `v`. A cast to the type it has is a copy, which
+    /// `finish` reads through.
+    fn is_now(int d, int v) -> Inst {
+        return new Inst(d, Op::Cast { kind: CastKind::Word, to: self.f.ty(d), src: v });
+    }
+
+    /// `d` is a word of zeros.
+    fn zero(int d) -> Vec<Inst> {
+        return zero_word(self.f, d);
+    }
+
+    /// A new block after what `f` has.
+    fn block() -> int {
+        self.f.blocks.push(new Block(self.f.blocks.len(), [], Option::Some(Term::Unreachable)));
+        return self.f.blocks.len() - 1;
+    }
+
+    fn end(int b, Vec<Inst> insts, Term t) {
+        self.f.blocks[b].insts = insts;
+        self.f.blocks[b].term = Option::Some(t);
+    }
+
+    /// Takes the handle out of the function and cuts its blocks behind each
+    /// resume and each place where the generator goes.
+    fn take_handle(Func g, Sites sites) -> Option<bool> {
+        let close = host_id("coro_close");
+        for t in g.types {
+            let v = self.f.value(t);
+            self.named.push(v);
+            self.name(v, v);
+        }
+        let taken: Vec<bool> = [];
+        for _ in self.f.types {
+            taken.push(false);
+        }
+        let blocks = self.f.blocks.len();
+        for b in 0..blocks {
+            let here = b;
+            let out: Vec<Inst> = [];
+            let end = self.f.blocks[b].end();
+            let k = 0;
+            let insts = self.f.blocks[b].insts;
+            while k < insts.len() {
+                let i = insts[k];
+                k += 1;
+                if sites.goes(i) || taken[i.dest] {
+                    continue;
+                }
+                match i.op {
+                    Op::Alloc { kind: _, elems, kinds: _ } => {
+                        if i.dest == sites.made {
+                            if elems.len() != g.params.len() {
+                                return Option::None;
+                            }
+                            for x in self.begin(g, elems)? {
+                                out.push(x);
+                            }
+                            continue;
+                        }
+                    },
+                    Op::DoneCoro { handle } => {
+                        if sites.is(handle) {
+                            let rhs = self.number(self.done);
+                            out.push(rhs);
+                            out.push(
+                                new Inst(
+                                    i.dest,
+                                    Op::Cmp {
+                                        op: CmpOp::Eq,
+                                        ty: Ty::I64,
+                                        lhs: self.state,
+                                        rhs: rhs.dest,
+                                    },
+                                ),
+                            );
+                            self.name(i.dest, -1);
+                            self.asked[i.dest] = true;
+                            continue;
+                        }
+                    },
+                    Op::ResumeCoro { handle, send } => {
+                        if sites.is(handle) {
+                            let words: Vec<int> = [];
+                            let places: Vec<int> = [];
+                            // The words of a tuple are read somewhere behind it.
+                            for x in k..insts.len() {
+                                if resumes_one(insts[x].op) {
+                                    break;
+                                }
+                                if let Op::ResumeWord { index } = insts[x].op {
+                                    words.push(insts[x].dest);
+                                    places.push(index);
+                                    taken[insts[x].dest] = true;
+                                }
+                            }
+                            let after = self.block();
+                            self.end(here, out, Term::Jump(after));
+                            self
+                                .resumes
+                                .push(
+                                    new Resume(
+                                        here,
+                                        -1,
+                                        [],
+                                        after,
+                                        after,
+                                        i.dest,
+                                        words,
+                                        places,
+                                        send,
+                                    ),
+                                );
+                            here = after;
+                            out = [];
+                            continue;
+                        }
+                    },
+                    default => {},
+                }
+                let closed = match i.op {
+                    Op::HostInvoke {
+                        hi: _,
+                        id,
+                        layout: _,
+                        args,
+                    } => id == close && sites.is(args[0]),
+                    default => false,
+                };
+                let gone = match i.op {
+                    Op::RcDec { src, guard: _ } => sites.is(src),
+                    default => false,
+                };
+                if closed || gone {
+                    let after = self.block();
+                    self.end(here, out, Term::Jump(after));
+                    self.releases.push(new Release(here, closed));
+                    here = after;
+                    out = [self.set_state(self.done)];
+                    continue;
+                }
+                out.push(i);
+            }
+            self.end(here, out, end);
+            if here != b {
+                let seen = -1;
+                for t in end.successors() {
+                    if t != seen {
+                        other_pred(self.f, t, b, here);
+                    }
+                    seen = t;
+                }
+                move_term_loc(self.f, b, here);
+            }
+        }
+        return Option::Some(true);
+    }
+
+    /// Where the generator was made: its parameters get their words, and a
+    /// count for each.
+    fn begin(Func g, Vec<int> args) -> Option<Vec<Inst>> {
+        let out: Vec<Inst> = [];
+        for k in 0..args.len() {
+            let p = g.params[k];
+            if self.f.ty(args[k]) == g.ty(p) {
+                // The one definition: a use reads the argument.
+                self.named[p] = args[k];
+            } else if turns(self.f.ty(args[k]), g.ty(p)) {
+                out.push(self.is_now(self.again(self.named[p]), args[k]));
+            } else {
+                return Option::None;
+            }
+        }
+        for h in self.holds.start {
+            let v = self.named[h.value];
+            out.push(self.token(Op::RcInc { src: v, guard: Option::None }));
+            if h.home >= 0 {
+                let w = v;
+                if self.f.ty(v) != Ty::I64 && self.f.ty(v) != Ty::MaybeObj {
+                    w = self.f.value(Ty::I64);
+                    out.push(new Inst(w, Op::Cast { kind: CastKind::Word, to: Ty::I64, src: v }));
+                }
+                out.push(self.token(Op::HomeStore { home: h.home + self.homes, value: w }));
+            }
+        }
+        out.push(self.set_state(0));
+        return Option::Some(out);
+    }
+
+    /// Puts a copy of the generator at resume `r`.
+    fn copy_body(Func g, int r, Section s) -> Option<bool> {
+        let it = self.resumes[r];
+        let first = self.f.blocks.len();
+        // This copy's definitions.
+        let defs = self.named;
+        for b in g.blocks {
+            let _ = self.block();
+            for i in b.insts {
+                for d in defines(i) {
+                    if r > 0 {
+                        defs[d] = self.again(self.named[d]);
+                    }
+                }
+            }
+        }
+        note_all(self.f, g, defs);
+        // The last piece of each block: what a phi comes from.
+        let ends: Vec<int> = [];
+        let to = self.named;
+        for x in g.blocks {
+            let here = x.id + first;
+            let out: Vec<Inst> = [];
+            let words = filled(it.words.len(), -1);
+            for i in x.insts {
+                match i.op {
+                    Op::YieldWord { index, value } => {
+                        for w in 0..words.len() {
+                            if it.places[w] == index {
+                                words[w] = self.named[value];
+                            }
+                        }
+                        continue;
+                    },
+                    Op::Yield {
+                        value,
+                        from: _,
+                        receive,
+                        missing,
+                    } => {
+                        it.behind.push(0);
+                        let k = it.behind.len();
+                        if !self.give(here, out, self.named[value], words, k, it) {
+                            return Option::None;
+                        }
+                        words = filled(it.words.len(), -1);
+                        here = self.block();
+                        it.behind[k - 1] = here;
+                        // Behind it, the word a resume sent.
+                        out = [];
+                        let d = defs[i.dest];
+                        let sent = if receive {
+                            it.send.unwrap_or(-1)
+                        } else {
+                            -1
+                        };
+                        if sent >= 0 {
+                            if !turns(self.f.ty(sent), self.f.ty(d)) {
+                                return Option::None;
+                            }
+                            out.push(self.is_now(d, sent));
+                        } else {
+                            out = self.zero(d);
+                        }
+                        if let Option::Some(m) = missing {
+                            let none = sent < 0;
+                            out.push(
+                                new Inst(
+                                    defs[m],
+                                    Op::Const {
+                                        value: if g.ty(m) == Ty::Bool {
+                                            Const::Bool(none)
+                                        } else if none {
+                                            Const::I64(1)
+                                        } else {
+                                            Const::I64(0)
+                                        },
+                                    },
+                                ),
+                            );
+                        }
+                        continue;
+                    },
+                    default => {},
+                }
+                let own = defines(i);
+                for d in own {
+                    to[d] = defs[d];
+                }
+                let op = match i.op {
+                    Op::Phi { ty, args } => {
+                        let list: Vec<PhiArg> = [];
+                        for a in args {
+                            list.push(new PhiArg(a.block + first, self.named[a.value]));
+                        }
+                        Op::Phi { ty: ty, args: list }
+                    },
+                    Op::HomeStore { home, value } => Op::HomeStore {
+                        home: home + self.homes,
+                        value: to[value],
+                    },
+                    default => renamed(i.op, to),
+                };
+                out.push(new Inst(defs[i.dest], op));
+                for d in own {
+                    to[d] = self.named[d];
+                }
+            }
+            match x.end() {
+                Term::Return { lo, hi: _, more: _ } => {
+                    for h in self.holds.at_end[x.id] {
+                        let zero = self.number(0);
+                        out.push(zero);
+                        out.push(
+                            self.token(Op::HomeStore { home: h + self.homes, value: zero.dest }),
+                        );
+                    }
+                    let v = match lo {
+                        Option::Some(v) => self.named[v],
+                        Option::None => -1,
+                    };
+                    if !self.give(here, out, v, filled(it.words.len(), -1), self.done, it) {
+                        return Option::None;
+                    }
+                },
+                default => {
+                    let t = renamed_term(x.end(), self.named);
+                    let on = match t {
+                        Term::Jump(a) => Term::Jump(a + first),
+                        Term::Br { cond, taken, not_taken } => Term::Br {
+                            cond: cond,
+                            taken: taken + first,
+                            not_taken: not_taken + first,
+                        },
+                        Term::JumpIfMatch {
+                            scrutinee,
+                            tag,
+                            payloads,
+                            taken,
+                            not_taken,
+                        } => Term::JumpIfMatch {
+                            scrutinee: scrutinee,
+                            tag: tag,
+                            payloads: payloads,
+                            taken: taken + first,
+                            not_taken: not_taken + first,
+                        },
+                        default => t,
+                    };
+                    self.end(here, out, on);
+                },
+            }
+            ends.push(here);
+        }
+        for x in g.blocks {
+            let b = x.id + first;
+            for k in 0..self.f.blocks[b].insts.len() {
+                let i = self.f.blocks[b].insts[k];
+                if let Op::Phi { ty, args } = i.op {
+                    let list: Vec<PhiArg> = [];
+                    for a in args {
+                        list.push(new PhiArg(ends[a.block - first], a.value));
+                    }
+                    self.f.blocks[b].insts[k] = new Inst(i.dest, Op::Phi { ty: ty, args: list });
+                } else {
+                    break;
+                }
+            }
+        }
+        locations(self.f, g, s, it.dest, defs, it.block, first, it.after);
+        for x in g.blocks {
+            if ends[x.id] != x.id + first {
+                move_term_loc(self.f, x.id + first, ends[x.id]);
+            }
+        }
+        if it.send.is_none() {
+            it.start = g.entry + first;
+        }
+        self.resumes[r] = it;
+        return Option::Some(true);
+    }
+
+    /// Ends the piece `here` of a copy with `value` and `words` for resume
+    /// `it`, which leaves the generator in state `k`.
+    fn give(int here, Vec<Inst> out, int value, Vec<int> words, int k, Resume it) -> bool {
+        for w in 0..words.len() + 1 {
+            let (dest, v) = if w == 0 {
+                (it.dest, value)
+            } else {
+                (it.words[w - 1], words[w - 1])
+            };
+            let d = self.again(dest);
+            if v < 0 {
+                for i in self.zero(d) {
+                    out.push(i);
+                }
+            } else if turns(self.f.ty(v), self.f.ty(d)) {
+                out.push(self.is_now(d, v));
+            } else {
+                return false;
+            }
+        }
+        out.push(self.set_state(k));
+        self.end(here, out, Term::Jump(it.after));
+        return true;
+    }
+
+    /// The state block `b` leaves, or -1 when it is the one it came with.
+    fn state_set(int b) -> int {
+        let found = -1;
+        for i in self.f.blocks[b].insts {
+            let k = self.set_by(i.dest);
+            if k >= 0 {
+                found = k;
+            }
+        }
+        return found;
+    }
+
+    /// The states the generator may be in at the end of each block, 0 for one
+    /// nothing reaches.
+    fn flow() -> Vec<int> {
+        let n = self.f.blocks.len();
+        let at_end = filled(n, 0);
+        let place = filled(n, -1);
+        for r in 0..self.resumes.len() {
+            place[self.resumes[r].block] = r;
+        }
+        let work: Vec<int> = [self.f.entry];
+        let came: Vec<int> = [1];
+        while work.len() > 0 {
+            let b = work[work.len() - 1];
+            let on_entry = came[came.len() - 1];
+            work.pop();
+            came.pop();
+            let set = self.state_set(b);
+            let now = at_end[b] | if set >= 0 {
+                1 << set
+            } else {
+                on_entry
+            };
+            if now == at_end[b] {
+                continue;
+            }
+            at_end[b] = now;
+            let next = self.f.blocks[b].targets();
+            if place[b] >= 0 {
+                next = [];
+                let r = self.resumes[place[b]];
+                if now & 1 != 0 && r.start >= 0 {
+                    next.push(r.start);
+                }
+                for k in 0..r.behind.len() {
+                    if (now >> k + 1) & 1 != 0 {
+                        next.push(r.behind[k]);
+                    }
+                }
+            }
+            for t in next {
+                work.push(t);
+                came.push(now);
+            }
+        }
+        return at_end;
+    }
+
+    /// Whether the generator goes on or goes at the end of `b`.
+    fn is_place(int b) -> bool {
+        for r in self.resumes {
+            if r.block == b {
+                return true;
+            }
+        }
+        for r in self.releases {
+            if r.block == b {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// A copy of block `b`.
+    fn copy_block(int b) -> int {
+        let new_one = self.block();
+        let to = themselves(self.f);
+        let insts: Vec<Inst> = [];
+        for i in self.f.blocks[b].insts {
+            let own = defines(i);
+            for d in own {
+                let k = self.set_by(d);
+                let asks = d < self.asked.len() && self.asked[d];
+                to[d] = self.again(d);
+                self.sets[to[d]] = k;
+                self.asked[to[d]] = asks;
+                copy_locs(self.f, d, to[d]);
+            }
+            insts.push(new Inst(to[i.dest], renamed(i.op, to)));
+            // Uses are by name.
+            for d in own {
+                to[d] = d;
+            }
+        }
+        self.end(new_one, insts, self.f.blocks[b].end());
+        let seen = -1;
+        for t in self.f.blocks[b].targets() {
+            if t != seen {
+                for k in 0..self.f.blocks[t].insts.len() {
+                    let i = self.f.blocks[t].insts[k];
+                    if let Op::Phi { ty, args } = i.op {
+                        for a in args {
+                            if a.block == b {
+                                args.push(new PhiArg(new_one, a.value));
+                                break;
+                            }
+                        }
+                        self.f.blocks[t].insts[k] = new Inst(
+                            i.dest,
+                            Op::Phi { ty: ty, args: args },
+                        );
+                    } else {
+                        break;
+                    }
+                }
+            }
+            seen = t;
+        }
+        return new_one;
+    }
+
+    /// Block `b` goes to `to`, which its branch chose over `other`.
+    fn choose(int b, int to, int other) {
+        self.f.blocks[b].term = Option::Some(Term::Jump(to));
+        keep_ways(self.f, other, [b], false);
+    }
+
+    /// What follows a resume and tests whether the generator is done: one copy
+    /// for a yielded word, one for the end.
+    fn part_at_done() {
+        for r in 0..self.resumes.len() {
+            let b = self.resumes[r].after;
+            if self.f.blocks[b].insts.len() > MOST_PARTED ||
+               self.is_place(b) ||
+               self.state_set(b) >= 0 {
+                continue;
+            }
+            if let Term::Br { cond, taken, not_taken } = self.f.blocks[b].end() {
+                let here = false;
+                for i in self.f.blocks[b].insts {
+                    here = here || (i.dest == cond && self.asked.len() > cond && self.asked[cond]);
+                }
+                if !here || taken == not_taken {
+                    continue;
+                }
+                let ended = self.copy_block(b);
+                self.choose(ended, taken, not_taken);
+                self.choose(b, not_taken, taken);
+                self.resumes[r].ended = ended;
+                for x in 0..self.f.blocks.len() {
+                    if x == ended || self.state_set(x) != self.done {
+                        continue;
+                    }
+                    if let Term::Jump(t) = self.f.blocks[x].end() {
+                        if t == b {
+                            self.f.blocks[x].term = Option::Some(Term::Jump(ended));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A copy of `b` for the ways in from `from`, which it takes off `b`.
+    fn part(int b, Vec<int> from) -> int {
+        let copy = self.copy_block(b);
+        for p in from {
+            self.f.blocks[p].term = Option::Some(retargeted(self.f.blocks[p].end(), b, copy));
+        }
+        keep_ways(self.f, b, from, false);
+        keep_ways(self.f, copy, from, true);
+        return copy;
+    }
+
+    /// Where the ways to a resume from ahead of the first one meet those from
+    /// behind it (a loop's head): a copy of the code from there to the resume
+    /// for the first, so that the loop tests no state for it.
+    fn part_at_start() {
+        let left = 2 * MOST_PARTED;
+        let again = true;
+        while again {
+            again = false;
+            let at_end = self.flow();
+            let preds = preds_of(self.f.blocks);
+            for b in self.ahead(preds) {
+                let n = self.f.blocks[b].insts.len();
+                if n > left || self.state_set(b) >= 0 {
+                    continue;
+                }
+                let first: Vec<int> = [];
+                let mixed = false;
+                let later = false;
+                for p in preds[b] {
+                    if at_end[p] == 1 {
+                        first.push(p);
+                    } else if at_end[p] != 0 {
+                        later = true;
+                        mixed = mixed || at_end[p] & 1 != 0;
+                    }
+                }
+                if first.len() == 0 || !later || mixed {
+                    continue;
+                }
+                left -= n;
+                let copy = self.part(b, first);
+                for r in self.resumes {
+                    if r.block == b {
+                        r.block = copy;
+                        self.resumes.push(r);
+                        break;
+                    }
+                }
+                again = true;
+                break;
+            }
+        }
+    }
+
+    /// The blocks from which a resume follows with nothing between that moves
+    /// the generator on.
+    fn ahead(Vec<Vec<int>> preds) -> Vec<int> {
+        let seen = filled(self.f.blocks.len(), 0);
+        let stop = filled(self.f.blocks.len(), 0);
+        let work: Vec<int> = [];
+        for r in self.resumes {
+            stop[r.block] = 1;
+            if r.start >= 0 {
+                work.push(r.block);
+            }
+        }
+        for r in self.releases {
+            stop[r.block] = 1;
+        }
+        while work.len() > 0 {
+            let b = work[work.len() - 1];
+            work.pop();
+            if seen[b] != 0 {
+                continue;
+            }
+            seen[b] = 1;
+            if self.state_set(b) < 0 {
+                for p in preds[b] {
+                    if stop[p] == 0 {
+                        work.push(p);
+                    }
+                }
+            }
+        }
+        let out: Vec<int> = [];
+        for b in 0..seen.len() {
+            if seen[b] != 0 {
+                out.push(b);
+            }
+        }
+        return out;
+    }
+
+    /// Closes each open way over the states that can reach it, and puts in the
+    /// phis. Whether the function has no loop with two heads.
+    pub fn finish(bool part) -> bool {
+        self.part_at_done();
+        if part {
+            self.part_at_start();
+        }
+        let at_end = self.flow();
+        for r in self.resumes {
+            let states: Vec<int> = [];
+            let ways: Vec<int> = [];
+            for k in 0..self.done + 1 {
+                if (at_end[r.block] >> k) & 1 == 0 {
+                    continue;
+                }
+                states.push(k);
+                ways.push(
+                    if k == 0 {
+                        if r.start >= 0 {
+                            r.start
+                        } else {
+                            self.refuse(1, r)
+                        }
+                    } else if k == self.done {
+                        self.refuse(0, r)
+                    } else {
+                        r.behind[k - 1]
+                    },
+                );
+            }
+            self.dispatch(r.block, states, ways);
+        }
+        for r in self.releases {
+            let after = self.f.blocks[r.block].targets()[0];
+            let states: Vec<int> = [];
+            let ways: Vec<int> = [];
+            // Closed before it started, it could still start.
+            if r.closed && at_end[r.block] & 1 != 0 {
+                return false;
+            }
+            for k in 0..self.done + 1 {
+                if (at_end[r.block] >> k) & 1 == 0 {
+                    continue;
+                }
+                let held: Vec<Held> = [];
+                if k == 0 {
+                    held = self.holds.start;
+                } else if k < self.done {
+                    held = self.holds.waiting[k - 1];
+                }
+                states.push(k);
+                ways.push(self.let_go(held, after));
+            }
+            self.dispatch(r.block, states, ways);
+        }
+        reached_only(self.f);
+        if !Shape::of(self.f).regular {
+            return false;
+        }
+        let n = new Naming(
+            self,
+            HashMap::new(),
+            HashMap::new(),
+            preds_of(self.f.blocks),
+            HashMap::new(),
+            [],
+            [],
+        );
+        n.run();
+        self.f = n.s.f;
+        return true;
+    }
+
+    /// Block `b` goes to `ways[k]` where the generator is in `states[k]`.
+    fn dispatch(int b, Vec<int> states, Vec<int> ways) {
+        if ways.len() == 0 {
+            self.f.blocks[b].term = Option::Some(Term::Unreachable);
+            return;
+        }
+        for k in 0..ways.len() - 1 {
+            let next = self.block();
+            let rhs = self.number(states[k]);
+            self.f.blocks[b].insts.push(rhs);
+            let c = self.token(
+                Op::Cmp { op: CmpOp::Eq, ty: Ty::I64, lhs: self.state, rhs: rhs.dest },
+            );
+            self.f.blocks[b].insts.push(c);
+            self.f.blocks[b].term = Option::Some(
+                Term::Br { cond: c.dest, taken: ways[k], not_taken: next },
+            );
+            b = next;
+        }
+        self.f.blocks[b].term = Option::Some(Term::Jump(ways[ways.len() - 1]));
+    }
+
+    /// A block that lets go of `held` and goes on at `after`.
+    fn let_go(Vec<Held> held, int after) -> int {
+        let b = self.block();
+        let out: Vec<Inst> = [];
+        for h in held {
+            if h.home >= 0 {
+                let zero = self.number(0);
+                out.push(zero);
+                out.push(self.token(Op::HomeStore { home: h.home + self.homes, value: zero.dest }));
+            }
+            out.push(self.token(Op::RcDec { src: self.named[h.value], guard: Option::None }));
+        }
+        self.end(b, out, Term::Jump(after));
+        return b;
+    }
+
+    /// A block that stops the program: `r` resumed a generator that is done
+    /// (`why` 0), or sent a word to one that has not started (1).
+    fn refuse(int why, Resume r) -> int {
+        let b = self.block();
+        let arg = self.number(why);
+        let call = new Inst(
+            self.f.value(Ty::I64),
+            Op::HostInvoke {
+                hi: Option::None,
+                id: host_id("coro_refuse"),
+                layout: 0,
+                args: [arg.dest],
+            },
+        );
+        copy_locs(self.f, r.dest, call.dest);
+        self.end(b, [arg, call], Term::Unreachable);
+        return b;
+    }
+}
+
+fn resumes_one(Op op) -> bool {
+    return match op {
+        Op::ResumeCoro { handle: _, send: _ } => true,
+        default => false,
+    };
+}
+
+/// The phis of `b` keep the ways in from `from`, or all others.
+fn keep_ways(Func f, int b, Vec<int> from, bool those) {
+    for k in 0..f.blocks[b].insts.len() {
+        let i = f.blocks[b].insts[k];
+        if let Op::Phi { ty, args } = i.op {
+            let list: Vec<PhiArg> = [];
+            for a in args {
+                if holds(from, a.block) == those {
+                    list.push(a);
+                }
+            }
+            f.blocks[b].insts[k] = new Inst(i.dest, Op::Phi { ty: ty, args: list });
+        } else {
+            break;
+        }
+    }
+}
+
+fn zero_word(Func f, int d) -> Vec<Inst> {
+    let t = f.ty(d);
+    if t == Ty::Bool {
+        return [new Inst(d, Op::Const { value: Const::Bool(false) })];
+    }
+    if t == Ty::F64 {
+        return [new Inst(d, Op::Const { value: Const::F64(0) })];
+    }
+    if t == Ty::I64 {
+        return [new Inst(d, Op::Const { value: Const::I64(0) })];
+    }
+    let v = f.value(Ty::I64);
+    return [
+        new Inst(v, Op::Const { value: Const::I64(0) }),
+        new Inst(d, Op::Cast { kind: CastKind::Word, to: t, src: v }),
+    ];
+}
+
+/// `d`, a copy of `v`, comes from where `v` does.
+fn copy_locs(Func f, int v, int d) {
+    let more: Vec<LocOf> = [];
+    for l in f.value_locs {
+        if l.key == v {
+            more.push(new LocOf(d, l.loc));
+        }
+    }
+    for l in more {
+        f.value_locs.push(l);
+    }
+    more = [];
+    for l in f.op_locs {
+        if l.key == v {
+            more.push(new LocOf(d, l.loc));
+        }
+    }
+    for l in more {
+        f.op_locs.push(l);
+    }
+}
+
+/// What the function records of `v` holds for `d` too.
+fn note(Func f, int v, int d) {
+    if holds(f.sets.pure_calls, v) {
+        f.sets.pure_calls.push(d);
+    }
+    if holds(f.sets.invariant_loads, v) {
+        f.sets.invariant_loads.push(d);
+    }
+    if holds(f.sets.byte_loads, v) {
+        f.sets.byte_loads.push(d);
+    }
+    if holds(f.sets.prefetch_loads, v) {
+        f.sets.prefetch_loads.push(d);
+    }
+    if holds(f.sets.region_allocs, v) {
+        f.sets.region_allocs.push(d);
+    }
+    if holds(f.sets.steady_calls, v) {
+        f.sets.steady_calls.push(d);
+    }
+    if holds(f.sets.bound_words, v) {
+        f.sets.bound_words.push(d);
+    }
+}
+
+/// What `g` records of its values holds for `to` of each.
+fn note_all(Func f, Func g, Vec<int> to) {
+    for v in g.sets.pure_calls {
+        f.sets.pure_calls.push(to[v]);
+    }
+    for v in g.sets.invariant_loads {
+        f.sets.invariant_loads.push(to[v]);
+    }
+    for v in g.sets.byte_loads {
+        f.sets.byte_loads.push(to[v]);
+    }
+    for v in g.sets.prefetch_loads {
+        f.sets.prefetch_loads.push(to[v]);
+    }
+    for v in g.sets.region_allocs {
+        f.sets.region_allocs.push(to[v]);
+    }
+    for v in g.sets.steady_calls {
+        f.sets.steady_calls.push(to[v]);
+    }
+    for v in g.sets.bound_words {
+        f.sets.bound_words.push(to[v]);
+    }
+}
+
+/// A phi to put ahead of block `block`.
+class NewPhi {
+    pub block: int,
+    pub inst: Inst,
+}
+
+/// Uses by name to uses of the definition that reaches them, with phis where
+/// several do. Where none does, a name is a zero: a value the generator has
+/// not made yet.
+class Naming {
+    pub s: Splice,
+    /// The definition of a name a block ends with, and the one it starts with,
+    /// by `key`.
+    last: HashMap<int, int>,
+    starts: HashMap<int, int>,
+    preds: Vec<Vec<int>>,
+    zeros: HashMap<int, int>,
+    at_entry: Vec<Inst>,
+    phis: Vec<NewPhi>,
+}
+
+fn key(int block, int name) -> int {
+    return block * 0x100000000 + name;
+}
+
+impl Naming {
+    pub fn run() {
+        for b in self.s.f.blocks {
+            for i in b.insts {
+                for d in defines(i) {
+                    let n = self.s.name_of(d);
+                    if n >= 0 {
+                        self.last.insert(key(b.id, n), d);
+                    }
+                }
+            }
+        }
+        let to = themselves(self.s.f);
+        let some = to.len();
+        for b in 0..self.s.f.blocks.len() {
+            let now: HashMap<int, int> = HashMap::new();
+            let insts: Vec<Inst> = [];
+            for i in self.s.f.blocks[b].insts {
+                let own = defines(i);
+                if let Op::Phi { ty, args } = i.op {
+                    let list: Vec<PhiArg> = [];
+                    for a in args {
+                        let n = self.s.name_of(a.value);
+                        list.push(
+                            new PhiArg(
+                                a.block,
+                                if n < 0 {
+                                    a.value
+                                } else {
+                                    self.at_end(a.block, n)
+                                },
+                            ),
+                        );
+                    }
+                    insts.push(new Inst(i.dest, Op::Phi { ty: ty, args: list }));
+                } else {
+                    let changed: Vec<int> = [];
+                    for v in reads(i.op) {
+                        let n = self.s.name_of(v);
+                        if n >= 0 {
+                            to[v] = self.here(b, n, now);
+                            changed.push(v);
+                        }
+                    }
+                    if changed.len() > 0 {
+                        // What it defines keeps its own number.
+                        insts.push(new Inst(i.dest, renamed(i.op, to)));
+                        for v in changed {
+                            to[v] = v;
+                        }
+                    } else {
+                        insts.push(i);
+                    }
+                }
+                for d in own {
+                    let n = self.s.name_of(d);
+                    if n >= 0 {
+                        now.insert(n, d);
+                    }
+                }
+            }
+            self.s.f.blocks[b].insts = insts;
+            let end = self.s.f.blocks[b].end();
+            let changed: Vec<int> = [];
+            for v in end.uses() {
+                let n = self.s.name_of(v);
+                if n >= 0 {
+                    to[v] = self.here(b, n, now);
+                    changed.push(v);
+                }
+            }
+            if changed.len() > 0 {
+                self.s.f.blocks[b].term = Option::Some(renamed_term(end, to));
+                for v in changed {
+                    to[v] = v;
+                }
+            }
+        }
+        self.put_in();
+    }
+
+    /// Puts the phis in front of their blocks, and tidies.
+    fn put_in() {
+        let ahead: Vec<Vec<Inst>> = [];
+        for _ in self.s.f.blocks {
+            ahead.push(Vec::new());
+        }
+        for p in self.phis {
+            ahead[p.block].push(p.inst);
+        }
+        for i in self.at_entry {
+            ahead[self.s.f.entry].push(i);
+        }
+        for b in 0..ahead.len() {
+            if ahead[b].len() > 0 {
+                for i in self.s.f.blocks[b].insts {
+                    ahead[b].push(i);
+                }
+                self.s.f.blocks[b].insts = ahead[b];
+            }
+        }
+        // Names past the last use of what they stood for.
+        self.s.f.debug_slots = self.unnamed(self.s.f.debug_slots);
+        self.s.f.local_binds = self.unnamed(self.s.f.local_binds);
+        let to = themselves(self.s.f);
+        for b in self.s.f.blocks {
+            for i in b.insts {
+                if let Op::Cast { kind, to: ty, src } = i.op {
+                    if kind == CastKind::Word && ty == self.s.f.ty(src) {
+                        to[i.dest] = src;
+                    }
+                }
+            }
+        }
+        settle(self.s.f, to);
+    }
+
+    fn unnamed(Vec<Bind> list) -> Vec<Bind> {
+        let out: Vec<Bind> = [];
+        for b in list {
+            if self.s.name_of(b.value) < 0 {
+                out.push(b);
+            }
+        }
+        return out;
+    }
+
+    /// What the name `n` is behind the definitions `now` of block `b`.
+    fn here(int b, int n, HashMap<int, int> now) -> int {
+        if let Option::Some(d) = now.get(n) {
+            return d;
+        }
+        return self.at_start(b, n);
+    }
+
+    fn at_end(int b, int n) -> int {
+        if let Option::Some(d) = self.last.get(key(b, n)) {
+            return d;
+        }
+        return self.at_start(b, n);
+    }
+
+    fn at_start(int b, int n) -> int {
+        // Up the blocks with one way in.
+        let run: Vec<int> = [];
+        let v = -1;
+        while v < 0 {
+            if let Option::Some(d) = self.starts.get(key(b, n)) {
+                v = d;
+                break;
+            }
+            run.push(b);
+            let from = self.preds[b];
+            if from.len() == 0 {
+                v = self.zero(n);
+            } else if from.len() == 1 {
+                b = from[0];
+                if let Option::Some(d) = self.last.get(key(b, n)) {
+                    v = d;
+                }
+            } else {
+                let ty = self.s.f.ty(n);
+                v = self.s.f.value(ty);
+                self.starts.insert(key(b, n), v);
+                let args: Vec<PhiArg> = [];
+                for p in from {
+                    args.push(new PhiArg(p, self.at_end(p, n)));
+                }
+                self.phis.push(new NewPhi(b, new Inst(v, Op::Phi { ty: ty, args: args })));
+            }
+        }
+        for x in run {
+            self.starts.insert(key(x, n), v);
+        }
+        return v;
+    }
+
+    fn zero(int n) -> int {
+        if let Option::Some(v) = self.zeros.get(n) {
+            return v;
+        }
+        let v = self.s.f.value(self.s.f.ty(n));
+        for i in zero_word(self.s.f, v) {
+            self.at_entry.push(i);
+        }
+        self.zeros.insert(n, v);
+        return v;
+    }
+}
