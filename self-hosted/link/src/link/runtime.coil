@@ -3,6 +3,7 @@
 use compiler::compile::compile_with;
 use compiler::program::Program;
 use link::link::Piece;
+use link::memory::Memory;
 use string::slice_bytes;
 use text::{Joined, Searchable};
 
@@ -12,6 +13,12 @@ static let MODULES: Vec<(string, string)> = [
     ("mem_rc", "mem_rc.coil"),
     ("mem::slab", "mem/slab.coil"),
     ("mem_region", "mem_region.coil"),
+];
+
+/// Those that only a program with another strategy than counting has.
+static let OTHERS: Vec<(string, string)> = [
+    ("mem_arena", "mem_arena.coil"),
+    ("mem_gc", "mem_gc.coil"),
 ];
 
 /// The modules whose functions nothing calls by name.
@@ -179,11 +186,17 @@ static let LAYOUT: Vec<string> = [
     "GEN_WORDS",
 ];
 
-/// The parts of a program that are of the runtime. `find` gives the text of a file
-/// of its sources.
-fn runtime(string -> Option<string> find) -> Result<Vec<Piece>, string> {
+/// The parts of a program that are of the runtime, for one whose memory is managed as
+/// `memory` says. `find` gives the text of a file of its sources.
+fn runtime(string -> Option<string> find, Memory memory) -> Result<Vec<Piece>, string> {
     let out: Vec<Piece> = [];
-    for (path, file) in MODULES {
+    let modules = MODULES;
+    for x in OTHERS {
+        if x[0] == memory.module() {
+            modules.push(x);
+        }
+    }
+    for (path, file) in modules {
         let source = match find(file) {
             Option::Some(text) => text,
             Option::None => {
@@ -205,7 +218,7 @@ fn runtime(string -> Option<string> find) -> Result<Vec<Piece>, string> {
                     },
                 );
         }
-        out.push(new Piece(program, path, files, is_hooks(path)));
+        out.push(new Piece(program, path, files, is_hooks(path), []));
     }
     return Result::Ok(out);
 }

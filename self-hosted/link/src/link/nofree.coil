@@ -1,0 +1,414 @@
+// A program whose objects all stay to its end: nothing is counted. What `drop` an object
+// has runs where its last owner would let go, if it is plain in the function that it
+// goes nowhere else; else at the end of the program, as the runtime does it. What such an
+// object holds alone has its own at the end too.
+use collections::map::HashMap;
+use mir::func::Func;
+use mir::func::Section;
+use mir::host::host_id;
+use mir::inst::AllocKind;
+use mir::inst::CastKind;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::Term;
+use mir::inst::reads;
+
+/// The runtime runs a `drop` before the end only where the type's number says this: that
+/// the `drop` does not keep the object (`common::EARLY_DROP_FLAG`).
+const EARLY: int = 32768;
+
+/// Takes the counts out of the program. `dropped` has the numbers of the types with a
+/// `drop`.
+fn uncounted(Section s, Vec<int> dropped) {
+    let facts = new Facts(dropped, HashMap::new(), HashMap::new());
+    for b in s.bodies {
+        if let Option::Some(label) = b.entry {
+            let all: Vec<bool> = [];
+            for _ in b.func.params {
+                all.push(true);
+            }
+            facts.stays.insert(label, all);
+        }
+    }
+    let again = dropped.len() > 0;
+    while again {
+        again = false;
+        for b in s.bodies {
+            if let Option::Some(label) = b.entry {
+                if facts.weigh(label, b.func) {
+                    again = true;
+                }
+            }
+        }
+    }
+    again = dropped.len() > 0;
+    while again {
+        again = false;
+        for b in s.bodies {
+            if let Option::Some(label) = b.entry {
+                if !facts.gives.contains(label) && facts.gives_new(b.func) {
+                    facts.gives.insert(label, true);
+                    again = true;
+                }
+            }
+        }
+    }
+    let k = 0;
+    while k < s.bodies.len() {
+        s.bodies[k].func = facts.told(facts.without(s.bodies[k].func));
+        k += 1;
+    }
+}
+
+/// How a function uses a value.
+class Uses {
+    /// Whether it may be seen elsewhere than in what is counted here.
+    pub kept: bool,
+    pub returned: bool,
+    pub taken: int,
+}
+
+class Facts {
+    pub dropped: Vec<int>,
+    /// By function: the parameters that it does not keep.
+    pub stays: HashMap<int, Vec<bool>>,
+    /// The functions that give an object nobody else has.
+    pub gives: HashMap<int, bool>,
+}
+
+impl Facts {
+    /// Notes the parameters of `f` that it keeps; whether there is a new one.
+    pub fn weigh(int label, Func f) -> bool {
+        let known = self.stays.get(label).unwrap_or(Vec::new());
+        let new = false;
+        let uses = self.uses(f);
+        for i in 0..f.params.len() {
+            let u = uses[f.params[i]];
+            if known[i] && (u.kept || u.returned) {
+                known[i] = false;
+                new = true;
+            }
+        }
+        self.stays.insert(label, known);
+        return new;
+    }
+
+    /// `f` with `EARLY` in the numbers of the types it registers whose `drop` keeps
+    /// nothing.
+    pub fn told(Func f) -> Func {
+        let made: HashMap<int, int> = HashMap::new();
+        let early: HashMap<int, bool> = HashMap::new();
+        for b in f.blocks {
+            for x in b.insts {
+                match x.op {
+                    Op::CodePtr { target } => {
+                        made.insert(x.dest, target);
+                    },
+                    Op::HostInvoke {
+                        hi: _,
+                        id,
+                        layout: _,
+                        args,
+                    } => {
+                        if id == host_id("gc_register_finalizer") {
+                            let drop = made.get(args[1]).unwrap_or(-1);
+                            if self.stays.get(drop).unwrap_or([false])[0] {
+                                early.insert(args[0], true);
+                            }
+                        }
+                    },
+                    default => {},
+                }
+            }
+        }
+        if early.len() == 0 {
+            return f;
+        }
+        let b = 0;
+        while b < f.blocks.len() {
+            let i = 0;
+            while i < f.blocks[b].insts.len() {
+                let x = f.blocks[b].insts[i];
+                if let Op::Const { value } = x.op {
+                    if let Const::I64(n) = value {
+                        if early.contains(x.dest) {
+                            f.blocks[b].insts[i] = new Inst(
+                                x.dest,
+                                Op::Const { value: Const::I64(n | EARLY) },
+                            );
+                        }
+                    }
+                }
+                i += 1;
+            }
+            b += 1;
+        }
+        return f;
+    }
+
+    /// How `f` uses each value.
+    fn uses(Func f) -> Vec<Uses> {
+        let out: Vec<Uses> = [];
+        for _ in f.types {
+            out.push(new Uses(false, false, 0));
+        }
+        // A word for a home of the frame stands for its object.
+        let of: Vec<int> = [];
+        for v in 0..f.types.len() {
+            of.push(v);
+        }
+        for b in f.blocks {
+            for x in b.insts {
+                if let Op::Cast { kind, to: _, src } = x.op {
+                    if kind == CastKind::Word {
+                        of[x.dest] = of[src];
+                    }
+                }
+            }
+        }
+        for b in f.blocks {
+            for x in b.insts {
+                match x.op {
+                    Op::Cast { kind, to: _, src } => {
+                        if kind != CastKind::Word {
+                            out[of[src]].kept = true;
+                        }
+                    },
+                    Op::ProductLoad { object: _, slot: _ } => {},
+                    Op::KeepAlive { value: _ } => {},
+                    Op::HomeStore { home: _, value: _ } => {},
+                    Op::HeapFieldStore {
+                        object: _,
+                        value,
+                        index: _,
+                        scalar: _,
+                        owned: _,
+                    } => {
+                        out[of[value]].kept = true;
+                    },
+                    Op::RcInc { src, guard } => {
+                        out[of[src]].taken += if guard.is_some() {
+                            2
+                        } else {
+                            1
+                        };
+                    },
+                    Op::RcDec { src, guard } => {
+                        if guard.is_some() {
+                            out[of[src]].kept = true;
+                        }
+                    },
+                    Op::Call {
+                        hi: _,
+                        more: _,
+                        target,
+                        args,
+                    } => {
+                        let stays = self.stays.get(target).unwrap_or(Vec::new());
+                        for i in 0..args.len() {
+                            if i >= stays.len() || !stays[i] {
+                                out[of[args[i]]].kept = true;
+                            }
+                        }
+                    },
+                    default => {
+                        for v in reads(x.op) {
+                            out[of[v]].kept = true;
+                        }
+                    },
+                }
+            }
+            match b.end() {
+                Term::Return { lo, hi, more } => {
+                    if let Option::Some(v) = lo {
+                        out[of[v]].returned = true;
+                    }
+                    if let Option::Some(v) = hi {
+                        out[of[v]].kept = true;
+                    }
+                    for v in more {
+                        out[of[v]].kept = true;
+                    }
+                },
+                default => {
+                    for v in b.end().uses() {
+                        out[of[v]].kept = true;
+                    }
+                },
+            }
+        }
+        return out;
+    }
+
+    /// The objects with a `drop` that `f` alone has, with how often it counts itself as
+    /// their owner.
+    fn own(Func f) -> HashMap<int, int> {
+        let out: HashMap<int, int> = HashMap::new();
+        for b in f.blocks {
+            for x in b.insts {
+                match x.op {
+                    Op::Alloc { kind, elems: _, kinds: _ } => {
+                        if self.has_drop(kind) {
+                            out.insert(x.dest, 1);
+                        }
+                    },
+                    Op::AllocAt {
+                        slot: _,
+                        owned: _,
+                        kind,
+                        elems: _,
+                        kinds: _,
+                    } => {
+                        if self.has_drop(kind) {
+                            out.insert(x.dest, 1);
+                        }
+                    },
+                    Op::Call {
+                        hi: _,
+                        more: _,
+                        target,
+                        args: _,
+                    } => {
+                        if self.gives.contains(target) {
+                            // Its result has an owner already.
+                            out.insert(x.dest, 0);
+                        }
+                    },
+                    default => {},
+                }
+            }
+        }
+        return out;
+    }
+
+    fn has_drop(AllocKind kind) -> bool {
+        let of = match kind {
+            AllocKind::Object(id, _) => id,
+            AllocKind::DropEnum(_, id) => id,
+            default => -1,
+        };
+        for d in self.dropped {
+            if d == of {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Whether each result of `f` is an object with a `drop` that is new.
+    pub fn gives_new(Func f) -> bool {
+        let own = self.own(f);
+        if own.len() == 0 {
+            return false;
+        }
+        let uses = self.uses(f);
+        let some = false;
+        for b in f.blocks {
+            if let Term::Return { lo, hi, more: _ } = b.end() {
+                let v = lo.unwrap_or(-1);
+                if hi.is_some() ||
+                   !own.contains(v) ||
+                   uses[v].kept ||
+                   uses[v].taken != own.get(v).unwrap_or(-1) {
+                    return false;
+                }
+                some = true;
+            }
+        }
+        return some;
+    }
+
+    /// `f` without counts.
+    pub fn without(Func f) -> Func {
+        let own = self.own(f);
+        let uses = if own.len() > 0 {
+            self.uses(f)
+        } else {
+            Vec::new()
+        };
+        let ends: HashMap<int, bool> = HashMap::new();
+        for x in own {
+            let v = x.key;
+            let counts = x.value;
+            if !uses[v].kept && !uses[v].returned && uses[v].taken == counts {
+                ends.insert(v, true);
+            }
+        }
+        let b = 0;
+        while b < f.blocks.len() {
+            let out: Vec<Inst> = [];
+            for x in f.blocks[b].insts {
+                match x.op {
+                    Op::RcInc { src: _, guard: _ } => {},
+                    Op::RcReuse { src: _, moved: _ } => {},
+                    Op::RcDec { src, guard: _ } => {
+                        if ends.contains(src) {
+                            out.push(new Inst(x.dest, Op::FreeEarly { value: src, deep: false }));
+                        }
+                    },
+                    Op::AllocAt {
+                        slot: _,
+                        owned: _,
+                        kind,
+                        elems,
+                        kinds,
+                    } => out.push(
+                        new Inst(x.dest, Op::Alloc { kind: kind, elems: elems, kinds: kinds }),
+                    ),
+                    Op::StoreIndex {
+                        array,
+                        index,
+                        value,
+                        unchecked,
+                        scalar,
+                        owned: _,
+                    } => out.push(
+                        new Inst(
+                            x.dest,
+                            Op::StoreIndex {
+                                array: array,
+                                index: index,
+                                value: value,
+                                unchecked: unchecked,
+                                scalar: scalar,
+                                owned: Option::None,
+                            },
+                        ),
+                    ),
+                    Op::ArrayPush { array, value, owned: _ } => out.push(
+                        new Inst(
+                            x.dest,
+                            Op::ArrayPush { array: array, value: value, owned: Option::None },
+                        ),
+                    ),
+                    Op::HeapFieldStore {
+                        object,
+                        value,
+                        index,
+                        scalar,
+                        owned: _,
+                    } => out.push(
+                        new Inst(
+                            x.dest,
+                            Op::HeapFieldStore {
+                                object: object,
+                                value: value,
+                                index: index,
+                                scalar: scalar,
+                                owned: Option::None,
+                            },
+                        ),
+                    ),
+                    default => out.push(x),
+                }
+            }
+            f.blocks[b].insts = out;
+            b += 1;
+        }
+        if let Option::Some(pad) = f.cleanup {
+            f.cleanup = Option::Some(self.without(pad));
+        }
+        return f;
+    }
+}

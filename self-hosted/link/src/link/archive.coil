@@ -1,11 +1,12 @@
 // Writes a `.ccoil` archive, `ArchivedProgram` of `common/src/archive.rs`.
-use link::bytes::{Bytes, Far};
+use link::bytes::Bytes;
+use link::bytes::Far;
+use link::exports::Export;
+use link::locals::Locals;
+use link::memory::Memory;
 
 /// Major 11, minor 2.
 const VERSION: int = 720898;
-
-/// The memory strategy the hooks of the runtime are.
-const STRATEGY: string = "mem::Counting";
 
 /// A place in a source file.
 class Place {
@@ -44,6 +45,9 @@ class Archive {
     pub main: Option<int>,
     /// The MIR section.
     pub section: Vec<byte>,
+    pub exports: Vec<Export>,
+    pub locals: Vec<Locals>,
+    pub memory: Memory,
 }
 
 impl Archive {
@@ -95,9 +99,58 @@ impl Archive {
             w.u32(0);
         }
         let section = w.raw(self.section);
-        let none = w.list(0, 8);
-        let strategy = w.text(STRATEGY);
-        let more = w.list(0, 4);
+        let given: Vec<(Far, Far, Far)> = [];
+        for x in self.exports {
+            given.push((w.text(x.symbol), w.text(x.function), w.list(0, 4)));
+        }
+        let exports = w.list(self.exports.len(), 8);
+        i = 0;
+        for x in self.exports {
+            w.name(given[i][0], x.symbol);
+            w.name(given[i][1], x.function);
+            w.u64(x.sig);
+            // The structs in it.
+            w.far(given[i][2]);
+            i += 1;
+        }
+        let told: Vec<(Far, Far)> = [];
+        for l in self.locals {
+            let name = w.text(l.function);
+            let names: Vec<(Far, Far)> = [];
+            for x in l.names {
+                names.push((w.text(x.name), w.text(x.type_text)));
+            }
+            told.push((name, w.list(l.names.len(), 4)));
+            i = 0;
+            for x in l.names {
+                w.name(names[i][0], x.name);
+                w.u32(x.local);
+                w.name(names[i][1], x.type_text);
+                w.u8(x.kind);
+                // A parameter.
+                w.u8(1);
+                w.align(4);
+                w.u32(l.file);
+                w.u32(l.start);
+                w.u32(l.end);
+                i += 1;
+            }
+        }
+        let locals = w.list(self.locals.len(), 4);
+        i = 0;
+        for l in self.locals {
+            w.name(told[i][0], l.function);
+            w.far(told[i][1]);
+            i += 1;
+        }
+        let strategy = w.text(self.memory.name);
+        let code = w.list(0, 1);
+        let externs = w.list(0, 4);
+        let hooks: Vec<string> = [];
+        for h in self.memory.hooks {
+            hooks.push(h[0]);
+        }
+        let replaced = w.texts(hooks);
         w.align(8);
         w.u32(VERSION);
         w.u32(self.globals.len());
@@ -113,21 +166,21 @@ impl Archive {
         w.far(startup);
         w.maybe(self.main);
         w.far(section);
-        // The functions for C, and the locals for a debugger.
-        w.far(none);
-        w.far(none);
+        w.far(exports);
+        // The names of locals, for a debugger.
+        w.far(locals);
         // The kind of memory, and four options of it.
         w.align(8);
-        w.u32(0);
+        w.u32(self.memory.strategy);
         w.align(8);
-        for _ in 0..4 {
-            w.u64(0);
+        for x in self.memory.options {
+            w.u64(x);
         }
-        w.name(strategy, STRATEGY);
+        w.name(strategy, self.memory.name);
         // The code for a host, the C functions and the hooks.
-        w.far(more);
-        w.far(more);
-        w.far(more);
+        w.far(code);
+        w.far(externs);
+        w.far(replaced);
         w.align(8);
         return w.out;
     }

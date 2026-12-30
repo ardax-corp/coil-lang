@@ -1,0 +1,63 @@
+// The names a debugger has for the values of a function: those of its parameters, which
+// is what the compiler says of them.
+use compiler::hir::Body;
+use compiler::lower::words_of;
+use compiler::types::Ty;
+use compiler::types::plain_type;
+use compiler::types::ty_text;
+use mir::func::Bind;
+
+/// A parameter (`DebugLocal` in `common/src/debug.rs`).
+class Named {
+    pub name: string,
+    /// The number `Func.local_binds` has for it.
+    pub local: int,
+    pub type_text: string,
+    /// How its word is read.
+    pub kind: int,
+}
+
+/// Those of one function, which are there in all of it.
+class Locals {
+    pub function: string,
+    pub names: Vec<Named>,
+    pub file: int,
+    pub start: int,
+    pub end: int,
+}
+
+/// The parameters of `f` that are one word, and which of `values`, its words, each is.
+fn named(Body f, Vec<int> values) -> (Vec<Named>, Vec<Bind>) {
+    let names: Vec<Named> = [];
+    let binds: Vec<Bind> = [];
+    if f.by_value {
+        return (names, binds);
+    }
+    let at = 0;
+    for i in 0..f.params {
+        let x = f.locals[i];
+        let words = words_of(x.ty, f.enums).len();
+        if words == 1 && at < values.len() && x.name != "_" && x.name != "" {
+            names.push(new Named(x.name, i, ty_text(x.ty), kind_of(plain_type(x.ty))));
+            binds.push(new Bind(i, values[at]));
+        }
+        at += words;
+    }
+    return (names, binds);
+}
+
+/// `var_kind` there.
+fn kind_of(Ty t) -> int {
+    return match t {
+        Ty::Int => 0,
+        Ty::Float => 1,
+        Ty::Bool => 2,
+        Ty::Byte => 3,
+        Ty::String => 4,
+        Ty::Class(_, _, _) => 4,
+        Ty::Vec(_) => 4,
+        Ty::Array(_, _) => 4,
+        Ty::Tuple(_) => 4,
+        default => 5,
+    };
+}

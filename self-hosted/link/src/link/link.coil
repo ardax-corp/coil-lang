@@ -7,7 +7,17 @@ use compiler::lower::RUNTIME;
 use compiler::program::Program;
 use compiler::splice::in_rust;
 use compiler::ssa::Ssa;
-use link::archive::{Archive, Place, Row, Symbol};
+use link::archive::Archive;
+use link::archive::Place;
+use link::archive::Row;
+use link::archive::Symbol;
+use link::exports::Export;
+use link::exports::signature;
+use link::locals::Locals;
+use link::locals::named;
+use link::memory::Memory;
+use link::memory::Strategy;
+use link::nofree::uncounted;
 use mir::func::Body;
 use mir::func::Func;
 use mir::func::InlineScope;
@@ -36,6 +46,8 @@ class Piece {
     pub files: Vec<string>,
     /// Whether they are the functions native code puts in place, which nothing calls.
     pub hooks: bool,
+    /// The names of its functions for C.
+    pub exports: Vec<string>,
 }
 
 /// A program whose functions call each other by their labels, and all that its
@@ -53,6 +65,14 @@ class Linked {
     pub main: Option<int>,
     /// The functions that run one test each.
     pub cases: Vec<int>,
+    pub memory: Memory,
+    /// The numbers of the types with a `drop`.
+    pub dropped: Vec<int>,
+    pub exports: Vec<Export>,
+    /// The bodies of those.
+    pub exported: Vec<int>,
+    /// What a debugger calls the values of each function.
+    pub locals: Vec<Locals>,
 }
 
 /// What runs before `main`: it tells the runtime of the classes, and makes the
@@ -76,9 +96,11 @@ const CASE_ERR: string = "\x01coil-test-err:";
 
 /// Links what `main` of the last part reaches; its tests where it has some. An
 /// error names a function that is reached and has no code. With `cases` there is also a
-/// function for each test, which `coil run --test-case N` starts with.
-fn link(Vec<Piece> parts, bool cases) -> Result<Linked, string> {
-    let l = new Linker(parts, [], [], [], [], HashMap::new(), [], [], []);
+/// function for each test, which `coil run --test-case N` starts with. The functions of
+/// the runtime among `parts` are those `memory` needs (`link::runtime::runtime`).
+/// `Linked.settle` goes before the archive is written.
+fn link(Vec<Piece> parts, bool cases, Memory memory) -> Result<Linked, string> {
+    let l = new Linker(parts, [], [], [], [], HashMap::new(), [], [], [], memory, HashMap::new());
     for p in parts {
         l.firsts.push(l.total());
         l.count.push(p.program.functions.len());
@@ -103,6 +125,9 @@ class Linker {
     pub slots: Vec<(int, int)>,
     pub made: Vec<(int, int)>,
     pub extra: Vec<Func>,
+    pub memory: Memory,
+    /// Those that native code puts in place, and the names it knows them by.
+    pub hooks: HashMap<int, string>,
 }
 
 impl Linker {
@@ -187,18 +212,17 @@ impl Linker {
         for f in each {
             self.take(f);
         }
-        p = 0;
-        for part in self.parts {
-            if part.hooks {
-                let i = 0;
-                for f in part.program.functions {
-                    if f.module == 0 && f.name != "runtime_alloc" {
-                        self.take(self.firsts[p] + i);
-                    }
-                    i += 1;
+        self.take_hooks()?;
+        let outside: Vec<int> = [];
+        let i = 0;
+        for f in self.parts[last].program.functions {
+            for name in self.parts[last].exports {
+                if f.module == 0 && f.name == name {
+                    outside.push(i);
+                    self.take(self.firsts[last] + i);
                 }
             }
-            p += 1;
+            i += 1;
         }
         let at = 0;
         while at < self.taken.len() {
@@ -227,6 +251,7 @@ impl Linker {
         let sources: Vec<string> = [];
         let classes: Vec<Row> = [];
         let flags: Vec<(int, int, int)> = [];
+        let locals: Vec<Locals> = [];
         p = 0;
         for part in self.parts {
             let types = classes.len();
@@ -252,7 +277,8 @@ impl Linker {
                 let place = self.places[self.firsts[p] + i];
                 if place >= 0 {
                     if let Result::Ok(code) = f.code {
-                        let name = shown(part.path, f.name, f.types);
+                        let hook = self.hooks.get(self.firsts[p] + i);
+                        let name = hook.unwrap_or(shown(part.path, f.name, f.types));
                         let times = used.get(name).unwrap_or(0);
                         used.insert(name, times + 1);
                         if times > 0 {
@@ -260,7 +286,22 @@ impl Linker {
                         }
                         let func = self.linked(code.mir, p, labels, firsts[p], types, files.len());
                         func.name = name;
-                        bodies[place] = if part.hooks {
+                        let (params, binds) = named(code.hir, func.params);
+                        if params.len() > 0 && hook.is_none() {
+                            func.local_binds = binds;
+                            let all = code.hir.exprs[code.hir.root];
+                            locals
+                                .push(
+                                    new Locals(
+                                        name,
+                                        params,
+                                        files.len() + f.module,
+                                        all.start,
+                                        all.end,
+                                    ),
+                                );
+                        }
+                        bodies[place] = if hook.is_some() {
                             // Nothing names it by a number.
                             new Body(name, Option::None, Option::None, func)
                         } else {
@@ -293,9 +334,25 @@ impl Linker {
             startup.push(bodies.len());
             bodies.push(body(SETUP, bodies.len(), self.setup(flags)));
         }
+        let dropped: Vec<int> = [];
+        for (type_id, _, drop) in flags {
+            if drop >= 0 {
+                dropped.push(type_id);
+            }
+        }
         let statics: Vec<int> = [];
         for (p, slot) in self.slots {
             statics.push(self.kind_of(p, slot));
+        }
+        let exports: Vec<Export> = [];
+        let exported: Vec<int> = [];
+        for i in outside {
+            let f = self.parts[last].program.functions[i];
+            if let Result::Ok(code) = f.code {
+                let place = self.places[self.firsts[last] + i];
+                exports.push(new Export(f.name, bodies[place].name, signature(code.hir)?));
+                exported.push(place);
+            }
         }
         let starts: Vec<int> = [];
         for f in each {
@@ -316,8 +373,123 @@ impl Linker {
                     Option::Some(self.places[main])
                 },
                 starts,
+                self.memory,
+                dropped,
+                exports,
+                exported,
+                locals,
             ),
         );
+    }
+
+    /// Takes the functions of the runtime that native code puts in place, or those the
+    /// program's strategy has for them.
+    fn take_hooks() -> Result<unit, string> {
+        let last = self.parts.len() - 1;
+        let p = 0;
+        for part in self.parts {
+            if part.hooks {
+                let i = 0;
+                for f in part.program.functions {
+                    let name = part.path + "::" + f.name;
+                    // Another strategy's are in a module of their own, but for the stacks.
+                    let other = part.path == "mem_rc" &&
+                                self.memory.module() != "mem_rc" &&
+                                !f.name.contains("stack");
+                    if f.module == 0 &&
+                       f.name != "runtime_alloc" &&
+                       !other &&
+                       self.memory.replaced(name).is_none() {
+                        self.hooks.insert(self.firsts[p] + i, name);
+                        self.take(self.firsts[p] + i);
+                    }
+                    i += 1;
+                }
+            }
+            p += 1;
+        }
+        for (hook, by) in self.memory.hooks {
+            let at = -1;
+            let i = 0;
+            for f in self.parts[last].program.functions {
+                if f.name == by {
+                    at = i;
+                }
+                i += 1;
+            }
+            if at < 0 {
+                return Result::Err("the program has no `" + by + "`");
+            }
+            self.settle(last, at)?;
+            self.hooks.insert(self.firsts[last] + at, hook);
+            self.take(self.firsts[last] + at);
+        }
+        return Result::Ok(());
+    }
+
+    /// Puts the values of the statics function `at` of part `p` reads in their place: it
+    /// runs where there are none.
+    fn settle(int p, int at) -> Result<unit, string> {
+        let f = self.parts[p].program.functions[at];
+        let code = match f.code {
+            Result::Ok(code) => code,
+            Result::Err(_) => {
+                return Result::Err(refused(self.parts[p].program, at));
+            },
+        };
+        let mir = code.mir;
+        let b = 0;
+        while b < mir.blocks.len() {
+            let i = 0;
+            while i < mir.blocks[b].insts.len() {
+                let x = mir.blocks[b].insts[i];
+                if let Op::LoadStatic { slot } = x.op {
+                    let value = match self.first_value(p, slot) {
+                        Option::Some(c) => c,
+                        Option::None => {
+                            return Result::Err(
+                                "`" + f.name + "`: a static in a function of a strategy",
+                            );
+                        },
+                    };
+                    mir.blocks[b].insts[i] = new Inst(x.dest, Op::Const { value: value });
+                }
+                i += 1;
+            }
+            b += 1;
+        }
+        if names(mir, []).len() > 0 {
+            return Result::Err("`" + f.name + "`: a call in a function of a strategy");
+        }
+        code.mir = mir;
+        f.code = Result::Ok(code);
+        self.parts[p].program.functions[at] = f;
+        return Result::Ok(());
+    }
+
+    /// The constant that a static starts with.
+    fn first_value(int p, int slot) -> Option<Const> {
+        let program = self.parts[p].program;
+        for x in program.made {
+            if x.slot != slot || x.words != 1 {
+                continue;
+            }
+            if let Result::Ok(code) = program.functions[x.made_by].code {
+                if code.mir.blocks.len() != 1 {
+                    return Option::None;
+                }
+                if let Term::Return { lo, hi: _, more: _ } = code.mir.blocks[0].end() {
+                    for i in code.mir.blocks[0].insts {
+                        if let Op::Const { value } = i.op {
+                            if i.dest == lo.unwrap_or(-1) {
+                                return Option::Some(value);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Option::None;
     }
 
     /// Function `f` of all is one of the program.
@@ -657,7 +829,19 @@ fn refused(Program program, int at) -> string {
             }
         }
     }
-    return "`" + program.functions[at].name + "`: " + CALLS_REFUSED;
+    // Nothing says which. It is likely one of the same file.
+    let f = program.functions[at];
+    let more = "";
+    for g in program.functions {
+        let why = g.code.err().unwrap_or(CALLS_REFUSED);
+        if more == "" && g.module == f.module && why != CALLS_REFUSED && why != OF_RUNTIME {
+            more = " (perhaps " + g.name + ": " + why + ")";
+        }
+    }
+    if more == "" && f.module == 0 && program.skipped.len() > 0 {
+        more = " (left out: " + program.skipped[0] + ")";
+    }
+    return "`" + f.name + "`: " + CALLS_REFUSED + more;
 }
 
 /// The name of test `f`.
@@ -869,7 +1053,7 @@ fn one_case(string name, int f, int strings) -> Func {
 }
 
 impl Linked {
-    /// The labels of the functions the runtime calls.
+    /// The labels of the functions the runtime or a host calls.
     pub fn roots() -> Vec<int> {
         let out = self.startup;
         if let Option::Some(label) = self.main {
@@ -878,15 +1062,33 @@ impl Linked {
         for label in self.cases {
             out.push(label);
         }
+        for label in self.exported {
+            out.push(label);
+        }
         return out;
+    }
+
+    /// Makes the functions what the strategy asks for, once they are optimized.
+    pub fn settle() {
+        if self.memory.strategy == Strategy::NoFree {
+            uncounted(self.section, self.dropped);
+        }
     }
 
     /// All that a file of the program holds.
     pub fn archive(Vec<byte> section) -> Archive {
         let symbols: Vec<Symbol> = [];
+        let there: HashMap<string, bool> = HashMap::new();
         for b in self.section.bodies {
             if b.name != SETUP && b.id.is_some() {
                 symbols.push(new Symbol(b.name, b.id.unwrap_or(0)));
+                there.insert(b.name, true);
+            }
+        }
+        let locals: Vec<Locals> = [];
+        for l in self.locals {
+            if there.contains(l.function) {
+                locals.push(l);
             }
         }
         return new Archive(
@@ -899,6 +1101,9 @@ impl Linked {
             self.startup,
             self.main,
             section,
+            self.exports,
+            locals,
+            self.memory,
         );
     }
 }
