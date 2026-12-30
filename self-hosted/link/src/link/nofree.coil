@@ -13,6 +13,7 @@ use mir::inst::Inst;
 use mir::inst::Op;
 use mir::inst::Term;
 use mir::inst::reads;
+use mir::inst::Ty;
 
 /// The runtime runs a `drop` before the end only where the type's number says this: that
 /// the `drop` does not keep the object (`common::EARLY_DROP_FLAG`).
@@ -98,12 +99,18 @@ impl Facts {
     /// nothing.
     pub fn told(Func f) -> Func {
         let made: HashMap<int, int> = HashMap::new();
-        let early: HashMap<int, bool> = HashMap::new();
+        let numbers: HashMap<int, int> = HashMap::new();
+        let early: HashMap<int, int> = HashMap::new();
         for b in f.blocks {
             for x in b.insts {
                 match x.op {
                     Op::CodePtr { target } => {
                         made.insert(x.dest, target);
+                    },
+                    Op::Const { value } => {
+                        if let Const::I64(n) = value {
+                            numbers.insert(x.dest, n);
+                        }
                     },
                     Op::HostInvoke {
                         hi: _,
@@ -114,7 +121,9 @@ impl Facts {
                         if id == host_id("gc_register_finalizer") {
                             let drop = made.get(args[1]).unwrap_or(-1);
                             if self.stays.get(drop).unwrap_or([false])[0] {
-                                early.insert(args[0], true);
+                                if let Option::Some(n) = numbers.get(args[0]) {
+                                    early.insert(args[0], n);
+                                }
                             }
                         }
                     },
@@ -127,21 +136,41 @@ impl Facts {
         }
         let b = 0;
         while b < f.blocks.len() {
-            let i = 0;
-            while i < f.blocks[b].insts.len() {
-                let x = f.blocks[b].insts[i];
-                if let Op::Const { value } = x.op {
-                    if let Const::I64(n) = value {
-                        if early.contains(x.dest) {
-                            f.blocks[b].insts[i] = new Inst(
-                                x.dest,
-                                Op::Const { value: Const::I64(n | EARLY) },
+            let out: Vec<Inst> = [];
+            for x in f.blocks[b].insts {
+                match x.op {
+                    Op::HostInvoke { hi, id, layout, args } => {
+                        if id == host_id("gc_register_finalizer") && early.contains(args[0]) {
+                            // A number of its own: another use may share the old one.
+                            let number = f.types.len();
+                            f.types.push(Ty::I64);
+                            out.push(
+                                new Inst(
+                                    number,
+                                    Op::Const {
+                                        value: Const::I64(early.get(args[0]).unwrap_or(0) | EARLY),
+                                    },
+                                ),
                             );
+                            out.push(
+                                new Inst(
+                                    x.dest,
+                                    Op::HostInvoke {
+                                        hi: hi,
+                                        id: id,
+                                        layout: layout,
+                                        args: [number, args[1]],
+                                    },
+                                ),
+                            );
+                        } else {
+                            out.push(x);
                         }
-                    }
+                    },
+                    default => out.push(x),
                 }
-                i += 1;
             }
+            f.blocks[b].insts = out;
             b += 1;
         }
         return f;
