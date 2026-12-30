@@ -1,0 +1,891 @@
+// Makes one program of what the compiler made of its parts: the program itself
+// and the functions of the runtime that its code calls.
+use collections::map::HashMap;
+use compiler::check::INIT;
+use compiler::hir::Kind;
+use compiler::lower::RUNTIME;
+use compiler::program::Program;
+use compiler::splice::in_rust;
+use compiler::ssa::Ssa;
+use link::archive::{Archive, Place, Row, Symbol};
+use mir::func::Body;
+use mir::func::Func;
+use mir::func::InlineScope;
+use mir::func::Loc;
+use mir::func::LocOf;
+use mir::func::Section;
+use mir::host::host_id;
+use mir::inst::AllocKind;
+use mir::inst::BinOp;
+use mir::inst::CastKind;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PRODUCT_TAG;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use text::{Joined, Searchable, Text};
+
+/// A program and the module it is of the whole, `""` for the program's own.
+class Piece {
+    pub program: Program,
+    pub path: string,
+    /// Where its files are, in the order of `program.found`.
+    pub files: Vec<string>,
+    /// Whether they are the functions native code puts in place, which nothing calls.
+    pub hooks: bool,
+}
+
+/// A program whose functions call each other by their labels, and all that its
+/// archive says besides them.
+class Linked {
+    pub section: Section,
+    pub strings: Vec<string>,
+    pub files: Vec<string>,
+    /// The text of each file.
+    pub sources: Vec<string>,
+    pub classes: Vec<Row>,
+    /// The kinds of the words of the statics.
+    pub globals: Vec<int>,
+    pub startup: Vec<int>,
+    pub main: Option<int>,
+}
+
+/// What runs before `main`: it tells the runtime of the classes, and makes the
+/// statics.
+const SETUP: string = "__module_setup";
+
+/// What the compiler says of a function that is refused for another one.
+const CALLS_REFUSED: string = "a call of a function that is refused";
+
+/// Links what `main` of the last part reaches; its tests where it has some. An
+/// error names a function that is reached and has no code.
+fn link(Vec<Piece> parts) -> Result<Linked, string> {
+    let l = new Linker(parts, [], [], [], [], HashMap::new(), [], [], []);
+    for p in parts {
+        l.firsts.push(l.total());
+        l.count.push(p.program.functions.len());
+    }
+    return l.link();
+}
+
+class Linker {
+    pub parts: Vec<Piece>,
+    /// The number of the first function of each part among those of all, and how
+    /// many it has.
+    pub firsts: Vec<int>,
+    pub count: Vec<int>,
+    /// The number of each function in what comes out, or -1.
+    pub places: Vec<int>,
+    /// Those that are reached, in the order they were found.
+    pub taken: Vec<int>,
+    /// Those that others call by name.
+    pub names: HashMap<string, int>,
+    /// Which part each word of the statics that is used is of, and which word
+    /// there.
+    pub slots: Vec<(int, int)>,
+    pub made: Vec<(int, int)>,
+    pub extra: Vec<Func>,
+}
+
+impl Linker {
+    pub fn total() -> int {
+        let n = 0;
+        for c in self.count {
+            n += c;
+        }
+        return n;
+    }
+
+    pub fn link() -> Result<Linked, string> {
+        let last = self.parts.len() - 1;
+        let p = 0;
+        for part in self.parts {
+            if part.path != "" {
+                let i = 0;
+                for f in part.program.functions {
+                    self.names.insert(part.path + "::" + f.name, self.firsts[p] + i);
+                    i += 1;
+                }
+            }
+            p += 1;
+        }
+        // Behind those of the parts: the functions that write numbers.
+        for f in all_shows() {
+            self.names.insert(f.name, self.total() + self.extra.len());
+            self.extra.push(f);
+        }
+        let main = -1;
+        let tests: Vec<int> = [];
+        let titles: Vec<string> = [];
+        let i = 0;
+        for f in self.parts[last].program.functions {
+            if f.module == 0 {
+                if f.name == "main" {
+                    main = i;
+                }
+                // Not the lambdas in one.
+                if f.name == "__zs_test_" + tests.len().show() {
+                    tests.push(i);
+                    titles.push(title(self.parts[last].program, i));
+                }
+            }
+            i += 1;
+        }
+        let strings: Vec<string> = [];
+        let firsts: Vec<int> = [];
+        for part in self.parts {
+            firsts.push(strings.len());
+            for s in part.program.strings {
+                strings.push(s);
+            }
+        }
+        if main < 0 && tests.len() > 0 {
+            self.extra.push(tester(tests, self.firsts[last], strings.len()));
+            main = self.total() + self.extra.len() - 1;
+            strings.push("tests failed");
+            for t in titles {
+                strings.push("> Test \"" + t + "\" failed\n");
+            }
+        } else if main >= 0 {
+            main += self.firsts[last];
+        }
+        for _ in 0..self.total() + self.extra.len() {
+            self.places.push(-1);
+        }
+        if main >= 0 {
+            self.take(main);
+        }
+        p = 0;
+        for part in self.parts {
+            if part.hooks {
+                let i = 0;
+                for f in part.program.functions {
+                    if f.module == 0 && f.name != "runtime_alloc" {
+                        self.take(self.firsts[p] + i);
+                    }
+                    i += 1;
+                }
+            }
+            p += 1;
+        }
+        let at = 0;
+        while at < self.taken.len() {
+            self.reach(self.taken[at])?;
+            at += 1;
+        }
+        for (part, i) in self.made {
+            let kept = self.parts[part].program.made[i].words;
+            let given = self.words(part, i).len();
+            if given != kept && (given != 2 || kept != 1) {
+                return Result::Err("a static of a tuple of these");
+            }
+        }
+        // In the order of the source, for the same text each time.
+        let bodies: Vec<Body> = [];
+        let n = 0;
+        while n < self.places.len() {
+            if self.places[n] >= 0 {
+                self.places[n] = bodies.len();
+                bodies.push(new Body("", Option::None, Option::None, Func::named("")));
+            }
+            n += 1;
+        }
+        let used: HashMap<string, int> = HashMap::new();
+        let files: Vec<string> = [];
+        let sources: Vec<string> = [];
+        let classes: Vec<Row> = [];
+        let flags: Vec<(int, int)> = [];
+        p = 0;
+        for part in self.parts {
+            let types = classes.len();
+            let k = 0;
+            for row in part.program.classes {
+                classes.push(new Row(classes.len() + 1, row));
+                if part.program.flags[k] != 0 {
+                    flags.push((classes.len(), part.program.flags[k]));
+                }
+                k += 1;
+            }
+            let labels: Vec<int> = [];
+            for t in 0..self.count[p] + RUNTIME.len() {
+                labels.push(self.places[self.number(p, t).unwrap_or(0)]);
+            }
+            let i = 0;
+            for f in part.program.functions {
+                let place = self.places[self.firsts[p] + i];
+                if place >= 0 {
+                    if let Result::Ok(code) = f.code {
+                        let name = shown(part.path, f.name, f.types);
+                        let times = used.get(name).unwrap_or(0);
+                        used.insert(name, times + 1);
+                        if times > 0 {
+                            name = name + "$" + times.show();
+                        }
+                        let func = self.linked(code.mir, p, labels, firsts[p], types, files.len());
+                        func.name = name;
+                        bodies[place] = if part.hooks {
+                            // Nothing names it by a number.
+                            new Body(name, Option::None, Option::None, func)
+                        } else {
+                            body(name, place, func)
+                        };
+                    }
+                }
+                i += 1;
+            }
+            for f in part.files {
+                files.push(f);
+            }
+            for m in part.program.found {
+                sources.push(m.source);
+            }
+            p += 1;
+        }
+        i = self.total();
+        for f in self.extra {
+            let place = self.places[i];
+            if place >= 0 {
+                // It names functions by their numbers among all.
+                f = self.placed(f);
+                bodies[place] = body(f.name, place, f);
+            }
+            i += 1;
+        }
+        let startup: Vec<int> = [];
+        if flags.len() > 0 || self.made.len() > 0 {
+            startup.push(bodies.len());
+            bodies.push(body(SETUP, bodies.len(), self.setup(flags)));
+        }
+        let statics: Vec<int> = [];
+        for (p, slot) in self.slots {
+            statics.push(self.kind_of(p, slot));
+        }
+        return Result::Ok(
+            new Linked(
+                new Section(Vec::new(), bodies),
+                strings,
+                files,
+                sources,
+                classes,
+                statics,
+                startup,
+                if main < 0 {
+                    Option::None
+                } else {
+                    Option::Some(self.places[main])
+                },
+            ),
+        );
+    }
+
+    /// Function `f` of all is one of the program.
+    fn take(int f) {
+        if self.places[f] < 0 {
+            self.places[f] = 0;
+            self.taken.push(f);
+        }
+    }
+
+    /// The part function `f` is of, or -1 for one of `extra`.
+    fn part_of(int f) -> int {
+        let p = self.parts.len() - 1;
+        while p >= 0 {
+            if f >= self.firsts[p] && f < self.firsts[p] + self.count[p] {
+                return p;
+            }
+            p -= 1;
+        }
+        return -1;
+    }
+
+    /// Takes what function `f` names.
+    fn reach(int f) -> Result<unit, string> {
+        let p = self.part_of(f);
+        if p < 0 {
+            for t in names(self.extra[f - self.total()]) {
+                self.take(t);
+            }
+            return Result::Ok(());
+        }
+        let program = self.parts[p].program;
+        let from = program.functions[f - self.firsts[p]];
+        let mir = match from.code {
+            Result::Ok(code) => code.mir,
+            Result::Err(_) => {
+                return Result::Err(refused(program, f - self.firsts[p]));
+            },
+        };
+        for t in names(mir) {
+            self.take(self.number(p, t)?);
+        }
+        for slot in slots_of(mir) {
+            self.keep(p, slot);
+        }
+        return Result::Ok(());
+    }
+
+    /// The number among all of the function that part `p` names `t`.
+    fn number(int p, int t) -> Result<int, string> {
+        if t < self.count[p] {
+            return Result::Ok(self.firsts[p] + t);
+        }
+        let name = RUNTIME[t - self.count[p]];
+        return match self.names.get(name) {
+            Option::Some(f) => Result::Ok(f),
+            Option::None => Result::Err("the runtime has no `" + name + "`"),
+        };
+    }
+
+    /// The static with word `slot` of part `p` is one of the program.
+    fn keep(int p, int slot) {
+        let i = 0;
+        for x in self.parts[p].program.made {
+            if slot >= x.slot && slot < x.slot + x.words {
+                for m in self.made {
+                    if m[0] == p && m[1] == i {
+                        return;
+                    }
+                }
+                self.made.push((p, i));
+                for w in 0..x.words {
+                    self.slots.push((p, x.slot + w));
+                }
+                self.take(self.firsts[p] + x.made_by);
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    fn slot(int p, int slot) -> int {
+        let i = 0;
+        for x in self.slots {
+            if x[0] == p && x[1] == slot {
+                return i;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    /// The words of what the function gives that makes the static.
+    fn words(int p, int made) -> Vec<Ty> {
+        let program = self.parts[p].program;
+        let out: Vec<Ty> = [];
+        if let Result::Ok(code) = program.functions[program.made[made].made_by].code {
+            if let Option::Some(t) = code.mir.ret {
+                out.push(t);
+            }
+            if let Option::Some(t) = code.mir.ret_hi {
+                out.push(t);
+            }
+            for t in code.mir.ret_more {
+                out.push(t);
+            }
+        }
+        return out;
+    }
+
+    /// What a word of the statics holds: 1 a number, 2 an object, 0 either.
+    fn kind_of(int p, int slot) -> int {
+        let i = 0;
+        for x in self.parts[p].program.made {
+            if slot >= x.slot && slot < x.slot + x.words {
+                let words = self.words(p, i);
+                return if words.len() != x.words {
+                    2
+                } else {
+                    match words[slot - x.slot] {
+                        Ty::HeapRef => 2,
+                        Ty::F64 => 1,
+                        Ty::Bool => 1,
+                        Ty::I64 => if x.words == 1 {
+                            1
+                        } else {
+                            0
+                        },
+                        default => 0,
+                    }
+                };
+            }
+            i += 1;
+        }
+        return 0;
+    }
+
+    /// `f`, of part `p`, with what it names by its number in the whole; `labels`
+    /// has those of the functions.
+    fn linked(Func f, int p, Vec<int> labels, int strings, int types, int files) -> Func {
+        let b = 0;
+        while b < f.blocks.len() {
+            let i = 0;
+            while i < f.blocks[b].insts.len() {
+                let x = f.blocks[b].insts[i];
+                let op = match x.op {
+                    Op::LoadStatic { slot } => Op::LoadStatic { slot: self.slot(p, slot) },
+                    Op::StoreStatic { slot, value } => Op::StoreStatic {
+                        slot: self.slot(p, slot),
+                        value: value,
+                    },
+                    Op::String { index } => Op::String { index: index + strings },
+                    Op::Alloc { kind, elems, kinds } => Op::Alloc {
+                        kind: match kind {
+                            AllocKind::Object(class, n) => AllocKind::Object(types + 1 + class, n),
+                            default => kind,
+                        },
+                        elems: elems,
+                        kinds: kinds,
+                    },
+                    default => x.op,
+                };
+                f.blocks[b].insts[i] = new Inst(x.dest, op);
+                i += 1;
+            }
+            b += 1;
+        }
+        let v = 0;
+        while v < f.value_locs.len() {
+            f.value_locs[v].loc.file += files;
+            v += 1;
+        }
+        return pointed(f, labels);
+    }
+
+    /// `f` with the functions it calls in their places.
+    fn placed(Func f) -> Func {
+        return pointed(f, self.places);
+    }
+
+    fn setup(Vec<(int, int)> flags) -> Func {
+        let s = Ssa::begin(SETUP);
+        s.func.ret = Option::Some(Ty::I64);
+        for (type_id, of) in flags {
+            let id = s.int(type_id | of);
+            s.emit(
+                Ty::I64,
+                Op::HostInvoke {
+                    hi: Option::None,
+                    id: host_id("gc_register_finalizer"),
+                    layout: 0,
+                    args: [id, s.int(0)],
+                },
+            );
+        }
+        let i = 0;
+        // In the order of the source.
+        let p = 0;
+        for part in self.parts {
+            let k = 0;
+            for x in part.program.made {
+                for m in self.made {
+                    if m[0] != p || m[1] != k {
+                        continue;
+                    }
+                    let words = self.words(p, k);
+                    let values: Vec<int> = [];
+                    for t in words {
+                        values.push(s.value(t));
+                    }
+                    let more: Vec<int> = [];
+                    for w in 2..words.len() {
+                        more.push(values[w]);
+                    }
+                    s.put(
+                        values[0],
+                        Op::Call {
+                            hi: if words.len() > 1 {
+                                Option::Some(values[1])
+                            } else {
+                                Option::None
+                            },
+                            more: more,
+                            target: self.places[self.firsts[p] + x.made_by],
+                            args: [],
+                        },
+                    );
+                    if x.words < values.len() {
+                        // A tuple of two is one object here.
+                        let kinds = 0;
+                        for w in 0..values.len() {
+                            kinds |= (if words[w] == Ty::HeapRef {
+                                2
+                            } else {
+                                1
+                            }) << 2 * w;
+                        }
+                        let of = values;
+                        values = [
+                            s.emit(
+                                Ty::HeapRef,
+                                Op::Alloc {
+                                    kind: AllocKind::Enum(PRODUCT_TAG),
+                                    elems: of,
+                                    kinds: kinds,
+                                },
+                            ),
+                        ];
+                        // It counts its owner and those of what it holds itself.
+                        s.emit(Ty::Bool, Op::RcInc { src: values[0], guard: Option::None });
+                        for w in 0..of.len() {
+                            if words[w] == Ty::HeapRef {
+                                s.emit(Ty::Bool, Op::RcDec { src: of[w], guard: Option::None });
+                            }
+                        }
+                    }
+                    for w in 0..x.words {
+                        s.emit(
+                            Ty::Bool,
+                            Op::StoreStatic { slot: self.slot(p, x.slot + w), value: values[w] },
+                        );
+                    }
+                }
+                k += 1;
+            }
+            p += 1;
+        }
+        s.end(Term::Return { lo: Option::Some(s.int(0)), hi: Option::None, more: [] });
+        return s.func;
+    }
+}
+
+fn body(string name, int n, Func f) -> Body {
+    f.name = name;
+    return new Body(name, Option::Some(n), Option::Some(n), f);
+}
+
+/// The name of a function in a backtrace and to the backend.
+fn shown(string path, string name, string types) -> string {
+    let out = if name.starts_with(INIT) {
+        name
+    } else {
+        in_rust(name)
+    };
+    if path != "" {
+        out = path + "::" + out;
+    }
+    return if types == "" {
+        out
+    } else {
+        out + "$mono"
+    };
+}
+
+/// Why function `at` has no code: the function it calls that is refused itself.
+fn refused(Program program, int at) -> string {
+    let seen: HashMap<int, bool> = HashMap::new();
+    let all: Vec<int> = [at];
+    let k = 0;
+    while k < all.len() {
+        let f = program.functions[all[k]];
+        k += 1;
+        let why = f.code.err().unwrap_or(CALLS_REFUSED);
+        if why != CALLS_REFUSED {
+            return "`" + f.name + "`: " + why;
+        }
+        if let Option::Some(tree) = f.tree {
+            for x in tree.exprs {
+                let to = match x.kind {
+                    Kind::Call(g, _, _) => g,
+                    Kind::Lambda(g, _, _) => g,
+                    Kind::Fn(g, _) => g,
+                    default => -1,
+                };
+                if to >= 0 && !seen.contains(to) {
+                    seen.insert(to, true);
+                    all.push(to);
+                }
+            }
+        }
+    }
+    return "`" + program.functions[at].name + "`: " + CALLS_REFUSED;
+}
+
+/// The name of test `f`.
+fn title(Program program, int f) -> string {
+    return match program.functions[f].code {
+        Result::Ok(code) => code.hir.test.unwrap_or(""),
+        Result::Err(_) => "",
+    };
+}
+
+/// The functions `f` names.
+fn names(Func f) -> Vec<int> {
+    let out: Vec<int> = [];
+    for t in f.tail_targets {
+        out.push(t);
+    }
+    for b in f.blocks {
+        for x in b.insts {
+            match x.op {
+                Op::Call {
+                    hi: _,
+                    more: _,
+                    target,
+                    args: _,
+                } => out.push(target),
+                Op::CodePtr { target } => out.push(target),
+                Op::Alloc { kind, elems: _, kinds: _ } => {
+                    if let AllocKind::Fn(target, _, _) = kind {
+                        out.push(target);
+                    }
+                },
+                default => {},
+            }
+        }
+    }
+    return out;
+}
+
+/// The words of the statics that `f` reads and writes.
+fn slots_of(Func f) -> Vec<int> {
+    let out: Vec<int> = [];
+    for b in f.blocks {
+        for x in b.insts {
+            match x.op {
+                Op::LoadStatic { slot } => out.push(slot),
+                Op::StoreStatic { slot, value: _ } => out.push(slot),
+                default => {},
+            }
+        }
+    }
+    return out;
+}
+
+/// `f` with `labels[t]` where it named the function `t`.
+fn pointed(Func f, Vec<int> labels) -> Func {
+    let b = 0;
+    while b < f.blocks.len() {
+        let i = 0;
+        while i < f.blocks[b].insts.len() {
+            let x = f.blocks[b].insts[i];
+            let op = match x.op {
+                Op::Call { hi, more, target, args } => Op::Call {
+                    hi: hi,
+                    more: more,
+                    target: labels[target],
+                    args: args,
+                },
+                Op::CodePtr { target } => Op::CodePtr { target: labels[target] },
+                Op::Alloc { kind, elems, kinds } => Op::Alloc {
+                    kind: match kind {
+                        AllocKind::Fn(target, takes, filled) => AllocKind::Fn(
+                            labels[target],
+                            takes,
+                            filled,
+                        ),
+                        default => kind,
+                    },
+                    elems: elems,
+                    kinds: kinds,
+                },
+                default => x.op,
+            };
+            f.blocks[b].insts[i] = new Inst(x.dest, op);
+            i += 1;
+        }
+        b += 1;
+    }
+    let t = 0;
+    while t < f.tail_targets.len() {
+        f.tail_targets[t] = labels[f.tail_targets[t]];
+        t += 1;
+    }
+    return f;
+}
+
+/// The functions that write a number, which no module has.
+fn all_shows() -> Vec<Func> {
+    return [
+        shows("int", Ty::I64, 0),
+        shows("float", Ty::F64, 1),
+        shows("bool", Ty::Bool, 2),
+        shows("byte", Ty::I64, 0),
+        shows("float32", Ty::F64, 256),
+    ];
+}
+
+fn shows(string name, Ty takes, int tag) -> Func {
+    let s = Ssa::begin("Show__" + name + "__show");
+    s.func.ret = Option::Some(Ty::HeapRef);
+    let x = s.param(takes);
+    let text = s.emit(Ty::HeapRef, Op::Stringify { src: x, tag: Option::Some(tag) });
+    s.emit(Ty::Bool, Op::RcInc { src: text, guard: Option::None });
+    s.end(Term::Return { lo: Option::Some(text), hi: Option::None, more: [] });
+    return s.func;
+}
+
+/// The `main` of a file of tests: runs each, tells the names of those that gave
+/// an error, and panics if there were some. `first` is the number of the first function of
+/// `program`; literal `strings` is what it panics with, and those after it what it
+/// tells of each test.
+fn tester(Vec<int> tests, int first, int strings) -> Func {
+    let s = Ssa::begin("main");
+    s.func.ret = Option::Some(Ty::I64);
+    let failed = s.int(0);
+    let k = 1;
+    for t in tests {
+        let from = s.current;
+        // The error's text, or 0.
+        let out = s.emit(
+            Ty::NicheOpt,
+            Op::Call { hi: Option::None, more: [], target: first + t, args: [] },
+        );
+        let word = s.emit(Ty::I64, Op::Cast { kind: CastKind::Word, to: Ty::I64, src: out });
+        let bad = s.block();
+        let next = s.block();
+        s.branch(s.cmp(CmpOp::Ne, Ty::I64, word, s.int(0)), bad, next);
+        s.current = bad;
+        let why = s.emit(
+            Ty::HeapRef,
+            Op::Cast { kind: CastKind::Word, to: Ty::HeapRef, src: word },
+        );
+        s.emit(Ty::Bool, Op::Print { src: s.emit(Ty::HeapRef, Op::String { index: strings + k }) });
+        s.emit(Ty::Bool, Op::RcDec { src: why, guard: Option::None });
+        let more = s.bin(BinOp::Add, Ty::I64, failed, s.int(1));
+        s.jump(next);
+        s.current = next;
+        failed = s.emit(
+            Ty::I64,
+            Op::Phi { ty: Ty::I64, args: [new PhiArg(from, failed), new PhiArg(bad, more)] },
+        );
+        k += 1;
+    }
+    let bad = s.block();
+    let good = s.block();
+    s.branch(s.cmp(CmpOp::Ne, Ty::I64, failed, s.int(0)), bad, good);
+    s.current = bad;
+    s.emit(
+        Ty::Bool,
+        Op::Panic { msg: s.emit(Ty::HeapRef, Op::String { index: strings }), explicit: true },
+    );
+    s.end(Term::Unreachable);
+    s.current = good;
+    s.end(Term::Return { lo: Option::Some(s.int(0)), hi: Option::None, more: [] });
+    return s.func;
+}
+
+impl Linked {
+    /// All that a file of the program holds.
+    pub fn archive(Vec<byte> section) -> Archive {
+        let symbols: Vec<Symbol> = [];
+        for b in self.section.bodies {
+            if b.name != SETUP && b.id.is_some() {
+                symbols.push(new Symbol(b.name, b.id.unwrap_or(0)));
+            }
+        }
+        return new Archive(
+            self.strings,
+            self.files,
+            places(self.section, self.sources),
+            symbols,
+            self.classes,
+            self.globals,
+            self.startup,
+            self.main,
+            section,
+        );
+    }
+}
+
+/// Every place the functions name, sorted, with its line.
+fn places(Section s, Vec<string> sources) -> Vec<Place> {
+    let all: Vec<Loc> = [];
+    for b in s.bodies {
+        for list in [b.func.value_locs, b.func.op_locs, b.func.term_locs] {
+            for l in list {
+                all.push(l.loc);
+            }
+        }
+    }
+    for x in s.scopes {
+        all.push(x.call);
+    }
+    all = sorted(all);
+    let out: Vec<Place> = [];
+    let file = -1;
+    // What was counted of the file: how far, the line there, and the characters
+    // in it before.
+    let at = 0;
+    let line = 1;
+    let column = 0;
+    for l in all {
+        if out.len() > 0 {
+            let x = out[out.len() - 1];
+            if x.file == l.file && x.start == l.start && x.end == l.end {
+                continue;
+            }
+        }
+        if l.file != file {
+            file = l.file;
+            at = 0;
+            line = 1;
+            column = 0;
+        }
+        if file >= sources.len() || l.start > sources[file].len() {
+            out.push(new Place(l.file, l.start, l.end, 0, 0));
+            continue;
+        }
+        while at < l.start {
+            let c = sources[file][at] as int;
+            if c == 10 {
+                line += 1;
+                column = 0;
+            } else if c & 192 != 128 {
+                // Not the first byte of a character.
+                column += 1;
+            }
+            at += 1;
+        }
+        out.push(new Place(l.file, l.start, l.end, line, column));
+    }
+    return out;
+}
+
+/// `all` by file, start and end.
+fn sorted(Vec<Loc> all) -> Vec<Loc> {
+    let width = 1;
+    while width < all.len() {
+        let out: Vec<Loc> = [];
+        let from = 0;
+        while from < all.len() {
+            let mid = min(from + width, all.len());
+            let end = min(mid + width, all.len());
+            let a = from;
+            let b = mid;
+            while a < mid || b < end {
+                if b >= end || a < mid && !before(all[b], all[a]) {
+                    out.push(all[a]);
+                    a += 1;
+                } else {
+                    out.push(all[b]);
+                    b += 1;
+                }
+            }
+            from = end;
+        }
+        all = out;
+        width *= 2;
+    }
+    return all;
+}
+
+fn min(int a, int b) -> int {
+    return if a < b {
+        a
+    } else {
+        b
+    };
+}
+
+fn before(Loc a, Loc b) -> bool {
+    return if a.file != b.file {
+        a.file < b.file
+    } else if a.start != b.start {
+        a.start < b.start
+    } else {
+        a.end < b.end
+    };
+}

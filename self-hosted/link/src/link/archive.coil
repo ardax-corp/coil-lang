@@ -1,0 +1,142 @@
+// Writes a `.ccoil` archive, `ArchivedProgram` of `common/src/archive.rs`.
+use link::bytes::{Bytes, Far};
+
+/// Major 11, minor 2.
+const VERSION: int = 720898;
+
+/// The memory strategy the hooks of the runtime are.
+const STRATEGY: string = "mem::Counting";
+
+/// A place in a source file.
+class Place {
+    pub file: int,
+    pub start: int,
+    pub end: int,
+    /// From 1, or 0 where it is not known.
+    pub line: int,
+    /// From 0, in characters.
+    pub column: int,
+}
+
+/// What the runtime has to know of the words of a class's object.
+class Row {
+    pub type_id: int,
+    pub kinds: Vec<int>,
+}
+
+class Symbol {
+    pub name: string,
+    pub body: int,
+}
+
+class Archive {
+    pub strings: Vec<string>,
+    pub files: Vec<string>,
+    /// Sorted, none twice.
+    pub places: Vec<Place>,
+    /// By body.
+    pub symbols: Vec<Symbol>,
+    pub classes: Vec<Row>,
+    /// A kind for each word of the statics.
+    pub globals: Vec<int>,
+    /// The bodies that run before `main`.
+    pub startup: Vec<int>,
+    pub main: Option<int>,
+    /// The MIR section.
+    pub section: Vec<byte>,
+}
+
+impl Archive {
+    pub fn bytes() -> Vec<byte> {
+        let w = new Bytes(Vec::new());
+        let constants = w.list(0, 8);
+        let strings = w.texts(self.strings);
+        let files = w.texts(self.files);
+        let places = w.list(self.places.len(), 4);
+        for p in self.places {
+            w.u32(p.file);
+            w.u32(p.start);
+            w.u32(p.end);
+        }
+        let lines = w.list(self.places.len(), 4);
+        for p in self.places {
+            w.u32(p.line);
+            w.u32(p.column);
+        }
+        let far: Vec<Far> = [];
+        for s in self.symbols {
+            far.push(w.text(s.name));
+        }
+        let symbols = w.list(self.symbols.len(), 4);
+        let i = 0;
+        for s in self.symbols {
+            w.name(far[i], s.name);
+            w.u32(s.body);
+            i += 1;
+        }
+        let structs = w.list(0, 4);
+        let rows: Vec<Far> = [];
+        for c in self.classes {
+            rows.push(w.raw(all_bytes(c.kinds)));
+        }
+        let classes = w.list(self.classes.len(), 4);
+        i = 0;
+        for c in self.classes {
+            w.u32(c.type_id);
+            w.far(rows[i]);
+            i += 1;
+        }
+        let statics = w.raw(all_bytes(self.globals));
+        let startup = w.list(self.startup.len(), 4);
+        for body in self.startup {
+            // `StartupOp::Call`, of the size of the largest case.
+            w.u32(0);
+            w.u32(body);
+            w.u32(0);
+        }
+        let section = w.raw(self.section);
+        let none = w.list(0, 8);
+        let strategy = w.text(STRATEGY);
+        let more = w.list(0, 4);
+        w.align(8);
+        w.u32(VERSION);
+        w.u32(self.globals.len());
+        w.far(constants);
+        w.far(strings);
+        w.far(files);
+        w.far(places);
+        w.far(lines);
+        w.far(symbols);
+        w.far(structs);
+        w.far(classes);
+        w.far(statics);
+        w.far(startup);
+        w.maybe(self.main);
+        w.far(section);
+        // The functions for C, and the locals for a debugger.
+        w.far(none);
+        w.far(none);
+        // The kind of memory, and four options of it.
+        w.align(8);
+        w.u32(0);
+        w.align(8);
+        for _ in 0..4 {
+            w.u64(0);
+        }
+        w.name(strategy, STRATEGY);
+        // The code for a host, the C functions and the hooks.
+        w.far(more);
+        w.far(more);
+        w.far(more);
+        w.align(8);
+        return w.out;
+    }
+}
+
+fn all_bytes(Vec<int> x) -> Vec<byte> {
+    let out: Vec<byte> = [];
+    for n in x {
+        out.push(n as byte);
+    }
+    return out;
+}

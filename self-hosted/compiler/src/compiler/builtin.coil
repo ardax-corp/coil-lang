@@ -204,6 +204,49 @@ fn map_compact(Vec<int> ix) -> int {}
 fn map_clear(Vec<int> ix) -> () {}
 ";
 
+const MEM_RAW: string = "fn load8(int addr) -> int {}
+fn load16(int addr) -> int {}
+fn load32(int addr) -> int {}
+fn load64(int addr) -> int {}
+fn store8(int addr, int v) -> () {}
+fn store16(int addr, int v) -> () {}
+fn store32(int addr, int v) -> () {}
+fn store64(int addr, int v) -> () {}
+fn cas64(int addr, int expected, int new) -> int {}
+fn fetch_add64(int addr, int delta) -> int {}
+fn copy(int dst, int src, int n) -> () {}
+fn heap() -> int {}
+fn shares() -> bool {}
+fn cyclic() -> bool {}
+fn layout(int which) -> int {}
+";
+
+const MEM_COUNTING: string = "fn count_shared(int word, int dec) -> () {}
+fn release_last(int word) -> () {}
+fn release_word(int word, int typed) -> () {}
+fn release_tree(int word) -> () {}
+fn counters() -> int {}
+fn bumps() -> int {}
+";
+
+const MEM_REGION: string = "fn enter() -> () {}
+fn exit() -> () {}
+fn refill(int class, int size) -> int {}
+";
+
+const MEM_HOST: string = "fn available() -> bool {}
+fn alloc(int size) -> int {}
+fn resize(int addr, int old_size, int size) -> int {}
+fn free(int addr, int size) -> () {}
+";
+
+const MEM_OS: string = "fn map(int len) -> int {}
+fn unmap(int addr, int len) -> () {}
+fn release(int addr, int len) -> () {}
+fn protect(int addr, int len, int access) -> bool {}
+fn page_size() -> int {}
+";
+
 /// The module of the traits whose names every module has.
 const PRELUDE_TRAITS: string = "prelude::ops";
 
@@ -374,6 +417,11 @@ static let MODULES: Vec<Own> = [
     new Own("prelude::hash", "hash_", HASH),
     new Own("key_index", "key_index_", KEY_INDEX),
     new Own("prelude::ops", "", OPS),
+    new Own("mem::raw", "mem_", MEM_RAW),
+    new Own("mem::counting", "mem_", MEM_COUNTING),
+    new Own("mem::region", "mem_region_", MEM_REGION),
+    new Own("mem::host", "mem_host_", MEM_HOST),
+    new Own("mem::os", "mem_os_", MEM_OS),
 ];
 
 /// What the modules above lack so far.

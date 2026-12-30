@@ -1084,7 +1084,7 @@ impl Counter {
             for x in self.blocks[b].insts {
                 if let Op::RcDec { src, guard: _ } = x.op {
                     if let Option::Some(r) = root_of.get(src) {
-                        out = joined(out, self.leave(r));
+                        add(out, self.leave(r));
                     }
                 }
                 out.push(x);
@@ -1166,10 +1166,10 @@ impl Counter {
             }
             if gone.contains(r) {
                 gone.remove(r);
-                out = joined(out, self.leave(r));
+                add(out, self.leave(r));
             } else {
                 let more = self.again(v);
-                out = joined(out, more.insts);
+                add(out, more.insts);
                 if more.value != v {
                     self.take(from, to, v, more.value);
                 }
@@ -1252,7 +1252,7 @@ impl Counter {
                         out.push(self.dec(r));
                     } else if self.gives && !mine {
                         let more_ = self.again(v);
-                        out = joined(out, turned(more_.insts));
+                        add(out, turned(more_.insts));
                         words[words.len() - 1] = more_.value;
                     }
                 }
@@ -1317,7 +1317,7 @@ impl Counter {
                             word = more.value;
                         } else if takes {
                             live.insert(r, true);
-                            out = joined(out, turned(self.leave(r)));
+                            add(out, turned(self.leave(r)));
                             given = given | 1 << to.len();
                         }
                         met.insert(r, true);
@@ -1366,7 +1366,7 @@ impl Counter {
                         for i in 0..args.len() {
                             if has(keeps, i) {
                                 let more = self.marked(args[i]);
-                                first = joined(first, turned(more.insts));
+                                add(first, turned(more.insts));
                                 to[i] = more.value;
                             }
                         }
@@ -1391,10 +1391,10 @@ impl Counter {
                         out.push(self.dec(v));
                     }
                     live.remove(v);
-                    out = joined(out, turned(self.settle(v)));
+                    add(out, turned(self.settle(v)));
                     if is_load(x.op) {
                         let more = self.again(v);
-                        out = joined(out, turned(more.insts));
+                        add(out, turned(more.insts));
                         if more.value != v {
                             self.second.insert(v, more.value);
                             for m in more.insts {
@@ -1407,7 +1407,7 @@ impl Counter {
                 }
             }
             out.push(x);
-            out = joined(out, first);
+            add(out, first);
         }
         // A phi nothing uses is let go after the last one.
         let phis: Vec<Inst> = [];
@@ -1600,28 +1600,28 @@ impl Counter {
             let late: Vec<Inst> = [];
             if b == 0 {
                 for p in self.ssa.func.params {
-                    out = joined(out, self.tests.get(p).unwrap_or(Vec::new()));
+                    add(out, self.tests.get(p).unwrap_or(Vec::new()));
                 }
             }
             let phis = true;
             for x in self.blocks[b].insts {
                 if phis && !is_phi(x.op) {
-                    out = joined(out, late);
+                    add(out, late);
                     phis = false;
                 }
                 out.push(x);
                 let test: Vec<Inst> = [];
                 for v in defines(x) {
-                    test = joined(test, self.tests.get(v).unwrap_or(Vec::new()));
+                    add(test, self.tests.get(v).unwrap_or(Vec::new()));
                 }
                 if phis {
-                    late = joined(late, test);
+                    add(late, test);
                 } else {
-                    out = joined(out, test);
+                    add(out, test);
                 }
             }
             if phis {
-                out = joined(out, late);
+                add(out, late);
             }
             self.blocks[b].insts = out;
             b += 1;
@@ -1995,6 +1995,13 @@ fn turned(Vec<Inst> a) -> Vec<Inst> {
         i -= 1;
     }
     return out;
+}
+
+/// Puts `more` behind what `to` has.
+fn add(Vec<Inst> to, Vec<Inst> more) {
+    for x in more {
+        to.push(x);
+    }
 }
 
 fn joined(Vec<Inst> a, Vec<Inst> b) -> Vec<Inst> {

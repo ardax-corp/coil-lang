@@ -23,7 +23,7 @@ fn only_hints(Vec<Attribute> attrs) -> bool {
 
 /// Whether it states what a function does with the objects it is given.
 fn is_stated(Attribute a) -> bool {
-    return a.name.text == "fresh" || a.name.text == "noescape";
+    return a.name.text == "no_alloc" || a.name.text == "fresh" || a.name.text == "noescape";
 }
 
 fn is_hint(Attribute a) -> bool {

@@ -1,0 +1,100 @@
+// @flags --allow-read --allow-write --allow-env
+// Links small programs and looks at what comes out. That they run is checked by
+// `tools/compare.py`.
+use compiler::compile::compile;
+use link::archive::VERSION;
+use link::link::Linked;
+use link::link::Piece;
+use link::link::link;
+use mir::text::func_text;
+use mir::verify::verify;
+use mir::write::write_section;
+use tests::assert;
+use text::Searchable;
+
+/// The program `source`, which needs nothing of the runtime.
+fn linked(string source) -> Result<Linked, string> {
+    return link([new Piece(compile(source), "", ["a.coil"], false)]);
+}
+
+fn names(Linked l) -> string {
+    let out = "";
+    for b in l.section.bodies {
+        if let Result::Err(why) = verify(b.func) {
+            panic why;
+        }
+        out += b.name + " ";
+    }
+    return out;
+}
+
+test("only what main reaches is in the program") {
+    let l = linked(
+        "fn f(int x) -> int { return g(x) + 1; } fn g(int x) -> int { return x; } fn h() -> int { return 1; } fn main() { let _ = f(2); }",
+    )?;
+    assert!(names(l) == "f g main ");
+    assert!(l.main == Option::Some(2));
+    assert!(func_text(l.section.bodies[0].func).contains("call.i64 1 "));
+}
+
+test("a static is made before main, and one nobody reads is not") {
+    let l = linked(
+        "static let A: Vec<int> = [1]; static let B: Vec<int> = [2]; static let C: Vec<int> = [3]; fn main() { let _ = B[0]; }",
+    )?;
+    assert!(l.globals.len() == 1 && l.globals[0] == 2, "one word, an object");
+    assert!(l.startup.len() == 1);
+    assert!(names(l).contains("__module_setup"));
+    assert!(!names(l).contains("$A") && !names(l).contains("$C"));
+}
+
+test("functions of one name get names of their own") {
+    let l = linked(
+        "fn same<T>(T x) -> T { return x; } fn main() { let _ = same(1); let _ = same(true); let _ = same(1.5); }",
+    )?;
+    let seen: Vec<string> = [];
+    for b in l.section.bodies {
+        for s in seen {
+            assert!(s != b.name);
+        }
+        seen.push(b.name);
+    }
+    assert!(seen.len() == 4);
+}
+
+test("a file of tests gets a main that runs them") {
+    let l = linked("test(\"one\") { } test(\"two\") { }")?;
+    assert!(l.main.is_some());
+    assert!(names(l).contains("main"));
+    assert!(l.strings[l.strings.len() - 1] == "> Test \"two\" failed\n");
+}
+
+test("a function that is reached and has no code is named") {
+    let source = "gen fn g() -> int { yield 1; } fn f() { for x in g() { let _ = x; } } fn main() { f(); }";
+    assert!(linked(source).is_err());
+    assert!(linked(source.replace_all("{ f(); }", "{ }")).is_ok(), "nothing needs it");
+}
+
+test("each place has its line and column") {
+    let l = linked("fn f(int x) -> int {\n    return 10 / x;\n}\nfn main() { let _ = f(2); }")?;
+    let a = l.archive(write_section(l.section));
+    let found = false;
+    for p in a.places {
+        if p.line == 2 && p.column == 11 {
+            found = true;
+        }
+    }
+    assert!(found);
+}
+
+test("an archive ends with its root") {
+    let l = linked("fn main() { }")?;
+    let out = l.archive(write_section(l.section)).bytes();
+    assert!(out.len() % 8 == 0);
+    let root = out.len() - 192;
+    let version = 0;
+    for k in 0..4 {
+        let part = out[root + k] as int;
+        version |= part << 8 * k;
+    }
+    assert!(version == VERSION);
+}

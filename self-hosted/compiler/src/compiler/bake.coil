@@ -71,12 +71,12 @@ impl Baker {
 
     /// A `t` in the words from `at` on of an object or a static.
     pub fn slot(Ty t, Vec<int> words, int at, string path, Node n) -> Result<int, Left> {
-        return if is_tuple(t) && !is_flat(t, self.enums) {
-            self.stored(t, words[at], path, n)?
-        } else {
-            let next: Vec<int> = [at];
-            self.flat(t, words, next, path, n)?
-        };
+        if is_tuple(t) && !is_flat(t, self.enums) {
+            return self.stored(t, words[at], path, n);
+        }
+        let next: Vec<int> = [at];
+        let out = self.flat(t, words, next, path, n)?;
+        return Result::Ok(out);
     }
 
     /// The same where each part of a tuple has its own words. `at[0]` is the next.
