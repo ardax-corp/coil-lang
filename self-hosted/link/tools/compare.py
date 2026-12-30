@@ -143,7 +143,7 @@ def main():
 
         for i, kind, why in pool.map(check, built):
             if kind == "refused":
-                reason = why.split("`: ", 1)[-1].strip()
+                reason = why.split("`: ", 1)[-1].split(": `")[0].strip()
                 reasons[reason] += 1
                 example.setdefault(reason, (files[i], why))
                 counts[kind] += 1
