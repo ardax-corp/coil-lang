@@ -2379,7 +2379,8 @@ impl Parser {
             let e = self.expr();
             return self.expr_node(start, ExprKind::Yield(e));
         }
-        if t == Tok::Resume {
+        // No generator is a block: `if id == resume {` names a value.
+        if t == Tok::Resume && next != Tok::LBrace {
             self.advance();
             let e = self.expr();
             let with_: Option<Expr> = Option::None;
