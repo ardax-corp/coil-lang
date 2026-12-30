@@ -143,9 +143,9 @@ test("enums that cannot be") {
 test("no mistake is found in what the compiler does not know") {
     let program = compile(
         "
-use gc::weak;
-fn a() -> int { return weak(1); }
-fn b(weak s) -> int { return s; }
+use symbol::fn_key;
+fn a() -> int { return fn_key(1); }
+fn b(fn_key s) -> int { return s; }
 fn c() { panic a(); }
 fn d() -> int { return c(); }",
     );
@@ -919,5 +919,67 @@ test("generators that are wrong") {
     assert!(
         errors("gen fn g(int n) -> coroutine<int, unit, int> ensures n > 0 { yield n; return n; }") ==
         "E0119 `ensures` on a `gen fn` is not supported yet",
+    );
+}
+
+test("what may not go to another thread") {
+    let uses = "use thread::{channel, mutex, send, spawn, Receiver}; use io::Stream; ";
+    let sent = "fn f(int k) { let (tx, rx) = match channel() { Ok(c) => c, Err(_) => panic \"\" }; let _: Receiver<int -> int> = rx; ";
+    assert!(
+        errors(uses + "fn g(int n) -> int { return n; } fn f() { let _ = spawn(g, 1); }") == "",
+    );
+    assert!(
+        errors(uses + "fn g(Stream s) -> int { return 1; } fn f(Stream s) { let _ = spawn(g, s); }") ==
+        "E0119 spawn argument type `Stream` is not `Send`, so it cannot cross threads",
+    );
+    assert!(
+        errors(uses + "shared class C { n: int } fn f(C c) { let _ = spawn(fn () use (c) => 1); }") ==
+        "E0119 spawn closure capture `c` of type `C` is not `Send`, so it cannot cross threads",
+    );
+    assert!(
+        errors(uses + "shared class C { n: readonly int } fn f(C c) { let _ = mutex(c); }") == "",
+    );
+    assert!(
+        errors(uses + "class C { s: Stream } fn f(C c) { let _ = mutex([c]); }") == "E0119 mutex lock value type `[C; 1]` is not `Send` (`Stream` in it is not), so it cannot cross threads",
+    );
+    // What a function has with it is known where its name is.
+    assert!(
+        errors(uses + sent + "let g = fn (int n) use (k) => n + k; let _ = send(tx, g); }") == "",
+    );
+    assert!(
+        errors(
+            uses + sent + "let g = fn (int n) => n; let _ = send(tx, g); g = fn (int n) => n + 1; }",
+        ) == "E0119 cannot reassign `g` because it is transferred to another thread",
+    );
+    assert!(
+        errors(
+            uses + sent + "let g = fn (int n) => n; g = fn (int n) => n + 1; let _ = send(tx, g); }",
+        ) == "E0119 send sent value type `int -> int` is not `Send`, so it cannot cross threads",
+    );
+    assert!(
+        errors(uses + "fn f() { let _ = spawn(); }") ==
+        "E0119 spawn expects a function (and optional sendable argument)",
+    );
+}
+
+test("what a generic function needs of a type for a thread or a weak handle") {
+    let uses = "use thread::mutex; use gc::{weak, Weak}; use io::Stream; ";
+    let two = "fn a<T>(T x) { let _ = mutex(x); } fn b<U>(Vec<U> x) { a(x); } ";
+    assert!(errors(uses + two + "fn f() { b([1]); }") == "");
+    assert!(
+        errors(uses + two + "fn f(Stream s) { b([s]); }") ==
+        "E0119 `Stream` is not `Send`: this call passes it to a generic that puts it in a lock",
+    );
+    assert!(
+        errors(uses + "fn a<T: Send>(T x) { } fn f(Stream s) { a(1); a((1, s)); }") == "E0119 `(int, Stream)` is not `Send` (`Stream` in it is not), which a `Send` bound on the type parameter it is passed for requires",
+    );
+    let weakly = "fn a<T>(T x) -> Weak<T> { return weak(x); } readonly class P { n: int } ";
+    assert!(errors(uses + weakly + "fn f() { let _ = a(\"s\"); }") == "");
+    assert!(
+        errors(uses + weakly + "fn f(P p) { let _ = a(p); }") == "E0119 `weak()` is not allowed on `P`, an instance of a readonly class: this call passes it to a generic that calls `weak()` on it",
+    );
+    assert!(
+        errors(uses + "fn f(Option<int> n) { let _ = weak(n); }") ==
+        "E0119 `weak()` is not allowed on `Option<int>`, a two-word value",
     );
 }

@@ -136,3 +136,11 @@ test("an object a defer reads stays one") {
     optimize(l.section);
     let _ = names(l);
 }
+
+test("threads, tasks and handles are in the program") {
+    let l = linked(
+        "use gc::{weak, upgrade}; use task::{scope, Scope}; use thread::{spawn, join, Atomic}; class P { pub n: int } " + "fn work(Atomic a, int n) -> int { return a.add(n); } fn count(P p) -> int { let w = weak(p); return match upgrade(w) { Some(q) => q.n, None => 0 }; } " + "fn main() { let a = Atomic::new(1); let _ = match spawn(fn (int n) use (a) => work(a, n), 2) { Ok(t) => join(t).ok(), Err(_) => None }; " + "let _ = scope(fn (Scope s) { let t = s.spawn(fn () => count(new P(3))); t.join().ok() ?? 0 }); }",
+    )?;
+    assert!(names(l).contains("work ") && names(l).contains("count "));
+    optimize(l.section);
+}

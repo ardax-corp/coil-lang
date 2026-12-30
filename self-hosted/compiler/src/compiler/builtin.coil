@@ -2,6 +2,11 @@
 // function of the runtime each of their functions is. What is not here yet is
 // a name that a function is left out for.
 use compiler::model::MACRO;
+use compiler::tasks::PRELUDE_TASK;
+use compiler::tasks::PRELUDE_THREAD;
+use compiler::tasks::TASK;
+use compiler::tasks::THREAD;
+use compiler::tasks::THREAD_LOCKS;
 use text::Searchable;
 
 const STRING: string = "enum StringError { InvalidUtf8, NotCharBoundary }
@@ -162,7 +167,14 @@ fn set_cwd(string path) -> Result<(), EnvError> {}
 fn exit(int code) -> () {}
 ";
 
-const GC: string = "fn heap_bytes() -> int {}
+const GC: string = "class Root<T> {}
+class Weak<T> {}
+fn root<T>(T value) -> Root<T> {}
+fn unroot<T>(Root<T> r) -> Option<T> {}
+fn get<T>(Root<T> r) -> Option<T> {}
+fn weak<T>(T value) -> Weak<T> {}
+fn upgrade<T>(Weak<T> w) -> Option<T> {}
+fn heap_bytes() -> int {}
 fn collect() -> int {}
 fn set_auto_collect(bool on) -> bool {}
 ";
@@ -431,6 +443,11 @@ static let MODULES: Vec<Own> = [
     new Own("gc", "gc_", GC),
     new Own("symbol", "symbol_", SYMBOL),
     new Own("macro", "", MACRO),
+    new Own("task", "", TASK),
+    new Own("thread", "thread_", THREAD),
+    new Own("thread_locks", "", THREAD_LOCKS),
+    new Own("prelude::task", "", PRELUDE_TASK),
+    new Own("prelude::thread", "", PRELUDE_THREAD),
     new Own("prelude::num", "num_", NUM),
     new Own("prelude::hash", "hash_", HASH),
     new Own("key_index", "key_index_", KEY_INDEX),
@@ -449,13 +466,7 @@ static let MISSING: Vec<string> = [
     "io::drive",
     "io::wait_ready",
     "io::fs::metadata",
-    "gc::Root",
-    "gc::Weak",
-    "gc::get",
-    "gc::root",
-    "gc::unroot",
-    "gc::upgrade",
-    "gc::weak",
+
     "symbol::fn_key",
 ];
 
@@ -477,10 +488,41 @@ static let RENAMED: Vec<(string, string)> = [
     ("wait_handle", "io_wait_handle"),
     ("capture_begin", "io_capture_begin"),
     ("capture_end", "io_capture_end"),
+    ("freeze", "thread_freeze"),
+    ("atomic_new", "thread_atomic_new"),
+    ("atomic_load", "thread_atomic_load"),
+    ("atomic_store", "thread_atomic_store"),
+    ("atomic_add", "thread_atomic_add"),
+    ("atomic_swap", "thread_atomic_swap"),
+    ("atomic_cas", "thread_atomic_cas"),
+    ("buffer_new", "thread_buffer_new"),
+    ("buffer_get", "thread_buffer_get"),
+    ("buffer_set", "thread_buffer_set"),
+    ("buffer_fill", "thread_buffer_fill"),
+    ("buffer_to_vec", "thread_buffer_to_vec"),
+    ("buffer_copy_from", "thread_buffer_copy_from"),
+];
+
+/// What `thread_locks` has of `thread`.
+static let LOCKS: Vec<string> = [
+    "with_lock",
+    "with_read",
+    "with_write",
+    "try_read",
+    "try_write",
+    "Shared",
+    "Atomic",
+    "SharedBuffer",
+    "BufferElement",
 ];
 
 /// The module that has `item` where the program says `module::item`.
 fn home(string module, string item) -> string {
+    for x in LOCKS {
+        if module == "thread" && item == x {
+            return "thread_locks";
+        }
+    }
     return if module == "io" && (item == "Read" || item == "Write" || item == "Close") {
         "stream_io"
     } else {

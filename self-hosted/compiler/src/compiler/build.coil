@@ -541,7 +541,8 @@ impl Builder {
 
     /// What tells function `at` from others of its name.
     fn place_text(int at) -> string {
-        if self.checked.functions[at].owner != "" {
+        let f = self.checked.functions[at];
+        if f.owner != "" || f.native != "" {
             return "";
         }
         return match self.checked.place_of.get(at) {

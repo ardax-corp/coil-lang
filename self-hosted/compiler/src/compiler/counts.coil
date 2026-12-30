@@ -2295,7 +2295,9 @@ fn released(Func pad, Vec<Ty> homes, int n) -> Func {
                 args: _,
             } = x.op {
                 if id == host_id("unwind_resume") {
-                    for h in homes.len() - n..homes.len() {
+                    // What was made last goes first.
+                    for k in 1..=n {
+                        let h = homes.len() - k;
                         let v = pad.value(Ty::I64);
                         out.push(new Inst(v, Op::HomeLoad { home: h }));
                         out.push(

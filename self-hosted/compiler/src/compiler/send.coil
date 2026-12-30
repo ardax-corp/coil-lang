@@ -1,0 +1,426 @@
+// Which values may go to another thread (docs/internals/send-sync.md), and which
+// `gc::weak` takes.
+//
+// A type says it by its parts. Where it has a type parameter, the function needs
+// it of each call: the same is found out about what a call has for the parameter,
+// and so on to the callers of generic functions.
+use collections::map::HashMap;
+use compiler::types::{COROUTINE, ClassDef, EnumDef, Ty, cases, is_coroutine, is_number, is_pair, is_range, is_tuple, is_two, parts, with, ty_text};
+use syntax::diagnostic::{Diagnostic, Label};
+
+/// What a type may be.
+enum Prop {
+    /// A thread may give a value of it to another.
+    Send,
+    /// Threads may read one value of it at one time.
+    Sync,
+    /// Its values are objects, and `gc::weak` can tell when one goes.
+    Weak,
+}
+
+/// What a value is needed for.
+enum Need {
+    Argument,
+    Result,
+    /// What a function that goes to a thread captures, by name.
+    Capture(string),
+    /// The same of a function that is sent.
+    Held(string),
+    /// By the name of the function that sends it.
+    Sent(string),
+    Locked(string),
+    /// `T: Send`
+    Bound,
+    /// `gc::weak`
+    Weak,
+}
+
+/// A value of type `ty` that function `at` gives to another thread, or lets more
+/// than one read.
+class Use {
+    pub at: int,
+    pub need: Need,
+    pub ty: Ty,
+    /// What the type has to be.
+    pub what: Prop,
+    pub start: int,
+    pub end: int,
+}
+
+/// A call or a name of a generic function.
+class Call {
+    pub at: int,
+    pub callee: int,
+    pub given: Vec<Ty>,
+    pub start: int,
+    pub end: int,
+}
+
+/// What a function needs of a type parameter.
+class Rule {
+    pub param: int,
+    pub what: Prop,
+    pub need: Need,
+    /// Where it comes from.
+    pub module: int,
+    pub start: int,
+    pub end: int,
+}
+
+/// Why a type may not: its part that does not.
+class Fault {
+    pub part: string,
+    pub why: Why,
+}
+
+enum Why {
+    Resource,
+    Function,
+    Identity,
+    /// It is no object: an instance of a `readonly class`, two words, or one.
+    Value,
+    Words,
+    Number,
+}
+
+class Threads {
+    pub classes: Vec<ClassDef>,
+    pub enums: Vec<EnumDef>,
+    /// The classes and enums that are being looked into.
+    pub seen: HashMap<string, bool>,
+    /// The type parameters that decide, and what for.
+    pub open: Vec<(int, Prop)>,
+}
+
+/// What `gc::weak` says of a value that is no object.
+fn kind_of(Why why) -> string {
+    return match why {
+        Why::Value => "an instance of a readonly class",
+        Why::Words => "a two-word value",
+        default => "a value with no object",
+    };
+}
+
+const RESOURCE: string = "streams, coroutines, thread handles, libraries, `gc::Weak`, `gc::Root` and FFI pointers belong to the thread that made them";
+
+const FUNCTION: string = "pass a fixed-arity closure with sendable, by-value captures or a non-generic top-level function to `send`, `try_send` or `spawn`";
+
+const SENT: string = "an instance of a `shared`, `view` or `drop` class is one identity: sending it would let two threads write it. Make every field `readonly`, or hold the mutable state in a `Mutex`";
+
+const READ: string = "an instance of a `shared`, `view` or `drop` class may be written in place, so threads may not read it at the same time. Make every field `readonly`, or hold the mutable state in a `Mutex`";
+
+impl Threads {
+    /// What is wrong with a `ty` that goes to another thread; `open` has the type
+    /// parameters it is up to.
+    pub fn whole(Ty ty, Prop what) -> Option<Fault> {
+        self.seen = HashMap::new();
+        self.open = Vec::new();
+        return self.fault(ty, what);
+    }
+
+    fn no_object(Ty ty) -> Option<Fault> {
+        if let Ty::Param(i, _) = ty {
+            self.open.push((i, Prop::Weak));
+            return Option::None;
+        }
+        if let Ty::Class(at, _, _) = ty {
+            if self.classes[at].sealed && !is_handle(ty) {
+                return Option::Some(new Fault(ty_text(ty), Why::Value));
+            }
+        }
+        if ty == Ty::Unit || is_number(ty, self.enums) {
+            return Option::Some(new Fault(ty_text(ty), Why::Number));
+        }
+        if is_range(ty) || is_pair(ty, self.enums) || is_tuple(ty) && is_two(ty, self.enums) {
+            return Option::Some(new Fault(ty_text(ty), Why::Words));
+        }
+        return Option::None;
+    }
+
+    fn fault(Ty ty, Prop what) -> Option<Fault> {
+        if what == Prop::Weak {
+            return self.no_object(ty);
+        }
+        return match ty {
+            Ty::Param(i, _) => {
+                self.open.push((i, what));
+                Option::None
+            },
+            Ty::Readonly(of) => self.fault(of, what),
+            Ty::Handle(_) => Option::Some(new Fault(ty_text(ty), Why::Resource)),
+            Ty::Fn(_, _) => Option::Some(new Fault(ty_text(ty), Why::Function)),
+            Ty::Class(i, name, args) => self.object(ty, i, name, args, what),
+            Ty::Enum(i, name, args) => {
+                if self.seen.contains("enum " + ty_text(ty)) {
+                    return Option::None;
+                }
+                self.seen.insert("enum " + ty_text(ty), true);
+                for c in cases(ty, self.enums).unwrap_or(Vec::new()) {
+                    for x in c.payload {
+                        let found = self.fault(x, what);
+                        if found.is_some() {
+                            return found;
+                        }
+                    }
+                }
+                Option::None
+            },
+            default => {
+                for x in parts(ty) {
+                    let found = self.fault(x, what);
+                    if found.is_some() {
+                        return found;
+                    }
+                }
+                Option::None
+            },
+        };
+    }
+
+    fn object(Ty ty, int at, string name, Vec<Ty> args, Prop what) -> Option<Fault> {
+        if name == "Thread" || name == COROUTINE || name == "Weak" || name == "Root" {
+            return Option::Some(new Fault(ty_text(ty), Why::Resource));
+        }
+        if is_shareable(ty) {
+            if name == "Sender" || name == "Receiver" {
+                if let Ty::Fn(_, _) = args[0] {
+                    // Each `send` looks at the function it gets.
+                    return Option::None;
+                }
+            }
+            return self.fault(args[0], Prop::Send);
+        }
+        // An object that has one of its own type is what the others are.
+        if self.seen.contains("class " + ty_text(ty)) {
+            return Option::None;
+        }
+        self.seen.insert("class " + ty_text(ty), true);
+        let def = self.classes[at];
+        let one = def.shared || def.view || def.drop >= 0;
+        for f in def.fields {
+            if one && !def.sealed && !f.fixed && !is_shareable(f.ty) {
+                return Option::Some(new Fault(ty_text(ty), Why::Identity));
+            }
+            // Threads with one object read its fields at one time.
+            let found = self.fault(
+                with(f.ty, args),
+                if one {
+                    Prop::Sync
+                } else {
+                    what
+                },
+            );
+            if found.is_some() {
+                return found;
+            }
+        }
+        return Option::None;
+    }
+}
+
+/// A class of the runtime.
+fn is_handle(Ty t) -> bool {
+    return is_shareable(t) ||
+           is_coroutine(t) ||
+           match t {
+        Ty::Class(_, name, _) => name == "Thread" || name == "Weak" || name == "Root",
+        default => false,
+    };
+}
+
+/// A lock, or an end of a channel: who has it may be in another thread.
+fn is_shareable(Ty t) -> bool {
+    return match t {
+        Ty::Class(_, name, _) => name == "Mutex" ||
+                                 name == "RwLock" ||
+                                 name == "Sender" ||
+                                 name == "Receiver",
+        default => false,
+    };
+}
+
+fn help(Why why, Prop what, string text, bool generic) -> string {
+    let first = "a `" + text + "` is a value held in its word, with no object";
+    let keep = "keep the value itself, or";
+    if why == Why::Words {
+        first = "a value of type `" + text + "` is held in its two words, with no object";
+    }
+    if generic {
+        keep = "keep it out of this generic, or";
+    }
+    return match why {
+        Why::Value => "a readonly class instance is a value, with no identity or lifetime to observe; keep the `" +
+                      text + "` " + (if generic {
+            "out of this generic"
+        } else {
+            "itself"
+        }) + ", or make it a plain `class` if you need a weak handle",
+        Why::Words => first + " whose identity or lifetime a weak handle could observe; " + keep +
+                      " put it in a `class` field if you need a weak handle",
+        Why::Number => first + " whose identity or lifetime a weak handle could observe; " + keep +
+                       " put it in a `class` field if you need a weak handle",
+        Why::Resource => RESOURCE,
+        Why::Function => FUNCTION,
+        Why::Identity => if what == Prop::Sync {
+            READ
+        } else {
+            SENT
+        },
+    };
+}
+
+fn property(Prop what) -> string {
+    return if what == Prop::Sync {
+        "Sync"
+    } else {
+        "Send"
+    };
+}
+
+/// `T` is not `Send` (`U` in it is not)
+fn said(Ty ty, Prop what, Fault f) -> string {
+    let text = ty_text(ty);
+    return "`" + text + "` is not `" + property(what) + "`" + if f.part == text {
+        ""
+    } else {
+        " (`" + f.part + "` in it is not)"
+    };
+}
+
+fn at_use(Use u, Fault f) -> Diagnostic {
+    let is = said(u.ty, u.what, f);
+    let text = match u.need {
+        Need::Weak => "`weak()` is not allowed on `" + ty_text(u.ty) + "`, " + kind_of(f.why),
+        Need::Argument => "spawn argument type " + is,
+        Need::Result => "the spawned function's result type " + is,
+        Need::Capture(name) => "spawn closure capture `" + name + "` of type " + is,
+        Need::Held(name) => "job capture `" + name + "` of type " + is,
+        Need::Sent(name) => name + " sent value type " + is,
+        Need::Locked(name) => name + " lock value type " + is,
+        Need::Bound => is + ", which a `" + property(u.what) +
+                       "` bound on the class's type parameter requires",
+    };
+    let d = Diagnostic::error(
+        "E0119",
+        match u.need {
+            Need::Bound => text,
+            Need::Weak => text,
+            default => text + ", so it cannot cross threads",
+        },
+        u.start,
+        u.end,
+    );
+    d.help = Option::Some(help(f.why, u.what, ty_text(u.ty), false));
+    return d;
+}
+
+/// What a generic function does with a value of the type.
+fn does(Need need) -> string {
+    return match need {
+        Need::Argument => "hands it to another thread",
+        Need::Capture(_) => "hands it to another thread",
+        Need::Held(_) => "hands it to another thread",
+        Need::Result => "returns it from another thread",
+        Need::Sent(_) => "sends it on a channel",
+        Need::Locked(_) => "puts it in a lock",
+        Need::Bound => "declares the bound",
+        Need::Weak => "calls `weak()` on it",
+    };
+}
+
+fn at_call(Call c, Ty ty, Rule r, Fault f, bool here) -> Diagnostic {
+    let is = said(ty, r.what, f);
+    let d = Diagnostic::error(
+        "E0119",
+        match r.need {
+            Need::Bound => is + ", which a `" + property(r.what) +
+                           "` bound on the type parameter it is passed for requires",
+            Need::Weak => "`weak()` is not allowed on `" + ty_text(ty) + "`, " + kind_of(f.why) +
+                          ": this call passes it to a generic that calls `weak()` on it",
+            default => is + ": this call passes it to a generic that " + does(r.need),
+        },
+        c.start,
+        c.end,
+    );
+    d.label = "this call sets a type parameter to `" + ty_text(ty) + "`";
+    if here {
+        d
+            .related
+            .push(
+                new Label(
+                    r.start,
+                    r.end,
+                    match r.need {
+                        Need::Bound => "`" + property(r.what) + "` is required here",
+                        Need::Weak => "`weak()` is called on it here",
+                        default => "it " + does(r.need) + " here",
+                    },
+                ),
+            );
+    }
+    d.help = Option::Some(help(f.why, r.what, ty_text(ty), true));
+    return d;
+}
+
+/// Adds `r` to the rules of function `at`; whether it is new.
+fn add(HashMap<int, Vec<Rule>> rules, int at, Rule r) -> bool {
+    let all = rules.get(at).unwrap_or(Vec::new());
+    for x in all {
+        if x.param == r.param && x.what == r.what {
+            return false;
+        }
+    }
+    all.push(r);
+    rules.insert(at, all);
+    return true;
+}
+
+/// The mistakes in what the program gives to threads, each with its function.
+/// `rules` has what functions say they need; `modules`, where each one is.
+fn crossings(
+    Vec<Use> uses,
+    Vec<Call> calls,
+    HashMap<int, Vec<Rule>> rules,
+    Vec<int> modules,
+    Vec<ClassDef> classes,
+    Vec<EnumDef> enums,
+) -> Vec<(int, Diagnostic)> {
+    let out: Vec<(int, Diagnostic)> = [];
+    let t = new Threads(classes, enums, HashMap::new(), Vec::new());
+    for u in uses {
+        if let Option::Some(f) = t.whole(u.ty, u.what) {
+            out.push((u.at, at_use(u, f)));
+            continue;
+        }
+        for (i, what) in t.open {
+            let _ = add(rules, u.at, new Rule(i, what, u.need, modules[u.at], u.start, u.end));
+        }
+    }
+    let told: HashMap<string, bool> = HashMap::new();
+    let again = rules.keys().len() > 0;
+    while again {
+        again = false;
+        for c in calls {
+            for r in rules.get(c.callee).unwrap_or(Vec::new()) {
+                if r.param >= c.given.len() {
+                    continue;
+                }
+                let ty = c.given[r.param];
+                if let Option::Some(f) = t.whole(ty, r.what) {
+                    let key = c.at.show() + " " + c.start.show() + " " + c.end.show();
+                    if !told.contains(key) {
+                        told.insert(key, true);
+                        out.push((c.at, at_call(c, ty, r, f, r.module == modules[c.at])));
+                    }
+                    continue;
+                }
+                for (i, what) in t.open {
+                    if add(rules, c.at, new Rule(i, what, r.need, r.module, r.start, r.end)) {
+                        again = true;
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}

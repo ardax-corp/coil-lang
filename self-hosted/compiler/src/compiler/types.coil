@@ -457,6 +457,8 @@ class Field {
     /// Whether it is a borrow of what the view was made with: the object is
     /// written in place, whoever else has it.
     pub borrow: bool,
+    /// Whether it is declared `readonly`, which the type of a number does not say.
+    pub fixed: bool,
 }
 
 /// Where the words of each field stand that are behind its first one: past all

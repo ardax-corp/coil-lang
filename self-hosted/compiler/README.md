@@ -129,6 +129,12 @@ steps are a `GeneratorStep<Y, R>`: `yield` and `return` hand over one word and t
 which it was, so a step becomes an enum only in the function that asked for it. The body owns
 its parameters. A `for` over a generator that nothing else has closes it on each way out.
 
+`task`, `thread` and the locks are modules in Coil (`compiler::tasks`) over functions of the runtime.
+What takes a value of any type, such as `send`, `mutex`, `gc::root`, gets it in one word.
+`compiler::send` finds the values that may not go to another thread, and those `gc::weak` does not
+take: a use in a generic function becomes something each call of it has to have. What a closure
+captures is known where a local has it, until the local gets another value.
+
 A `defer` runs at the end of its block. What it captures without `mut` is copied where it
 stands. Each way out of the block that is known when compiling (its end, `break`, `return`, `?`)
 has the body in line. For a panic the function keeps in homes what the bodies need and which of them
