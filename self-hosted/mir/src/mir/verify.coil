@@ -13,6 +13,7 @@ use mir::inst::Term;
 use mir::inst::Ty;
 use mir::inst::UnaryOp;
 use mir::inst::VecKind;
+use mir::inst::add_reads;
 use mir::inst::cast_allows;
 use mir::inst::defines;
 use mir::inst::fits;
@@ -21,7 +22,6 @@ use mir::inst::is_int;
 use mir::inst::is_numeric;
 use mir::inst::is_specialized;
 use mir::inst::is_unsigned;
-use mir::inst::reads;
 use mir::inst::requires_int;
 use mir::inst::ty_text;
 use mir::inst::uses_index;
@@ -142,6 +142,7 @@ impl Verifier {
         }
         let b = f.blocks[id];
         let phis = true;
+        let read: Vec<int> = [];
         let at = 0;
         for i in b.insts {
             if let Op::Phi { ty: _, args: _ } = i.op {
@@ -165,7 +166,9 @@ impl Verifier {
                 raise format("v%i %s", i.dest, why);
             }
             if !phis {
-                for v in reads(i.op) {
+                read.clear();
+                add_reads(i.op, read);
+                for v in read {
                     if v >= f.types.len() || self.block_of[v] == UNDEFINED {
                         raise format("v%i uses undefined v%i", i.dest, v);
                     }
@@ -683,6 +686,7 @@ impl Verifier {
     /// Every value is defined where it is read, on every way there.
     pub fn dominance() -> Result<bool, string> {
         let dom = dominators(self.f, self.preds);
+        let read: Vec<int> = [];
         for b in self.f.blocks {
             let at = 0;
             for i in b.insts {
@@ -698,7 +702,9 @@ impl Verifier {
                         }
                     }
                 } else {
-                    for v in reads(i.op) {
+                    read.clear();
+                    add_reads(i.op, read);
+                    for v in read {
                         if !self.reaches(dom, v, b.id, at) {
                             raise format(
                                 "v%i in bb%i reads v%i before its def dominates it",

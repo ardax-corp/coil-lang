@@ -498,6 +498,37 @@ impl Term {
         };
     }
 
+    /// Where it goes: by the first way, or -1.
+    pub fn taken() -> int {
+        return match self {
+            Term::Jump(b) => b,
+            Term::Br { cond: _, taken, not_taken: _ } => taken,
+            Term::JumpIfMatch {
+                scrutinee: _,
+                tag: _,
+                payloads: _,
+                taken,
+                not_taken: _,
+            } => taken,
+            default => -1,
+        };
+    }
+
+    /// By the second, or -1.
+    pub fn other() -> int {
+        return match self {
+            Term::Br { cond: _, taken: _, not_taken } => not_taken,
+            Term::JumpIfMatch {
+                scrutinee: _,
+                tag: _,
+                payloads: _,
+                taken: _,
+                not_taken,
+            } => not_taken,
+            default => -1,
+        };
+    }
+
     /// The values it reads.
     pub fn uses() -> Vec<int> {
         return match self {
@@ -656,75 +687,70 @@ fn with(Vec<int> vs, Option<int> v) -> Vec<int> {
     return vs;
 }
 
-fn joined(Vec<int> a, Vec<int> b) -> Vec<int> {
-    for v in b {
-        a.push(v);
-    }
-    return a;
-}
-
-/// `vs` and then the value a store takes the count of, when that is not the
-/// stored one, the last of `vs`.
-fn with_owner(Vec<int> vs, Option<int> owned) -> Vec<int> {
-    if owned == Option::Some(vs[vs.len() - 1]) {
-        return vs;
-    }
-    return with(vs, owned);
-}
-
 /// The values an instruction reads. A `Phi` reads each in the block it comes
 /// from.
 fn reads(Op op) -> Vec<int> {
-    return match op {
-        Op::Const { value: _ } => [],
+    let out: Vec<int> = [];
+    add_reads(op, out);
+    return out;
+}
+
+/// Puts the values an instruction reads behind those in `out`.
+fn add_reads(Op op, Vec<int> out) {
+    match op {
+        Op::Const { value: _ } => {},
         Op::Bin {
             op: _,
             ty: _,
             lhs,
             rhs,
-        } => [lhs, rhs],
+        } => two(out, lhs, rhs),
         Op::Cmp {
             op: _,
             ty: _,
             lhs,
             rhs,
-        } => [lhs, rhs],
-        Op::Unary { op: _, src } => [src],
-        Op::Cast { kind: _, to: _, src } => [src],
+        } => two(out, lhs, rhs),
+        Op::Unary { op: _, src } => out.push(src),
+        Op::Cast { kind: _, to: _, src } => out.push(src),
         Op::Phi { ty: _, args } => {
-            let out: Vec<int> = [];
             for a in args {
                 out.push(a.value);
             }
-            out
         },
         Op::Select {
             ty: _,
             cond,
             yes,
             no,
-        } => [cond, yes, no],
+        } => {
+            out.push(cond);
+            two(out, yes, no);
+        },
         Op::Call {
             hi: _,
             more: _,
             target: _,
             args,
-        } => args,
+        } => all(out, args),
         Op::CallIndirect {
             callee,
             args,
             dicts: _,
             pair: _,
-        } => joined([callee], args),
+        } => {
+            out.push(callee);
+            all(out, args);
+        },
         Op::HostInvoke {
             hi: _,
             id: _,
             layout: _,
             args,
-        } => args,
-        Op::Ffi { op: _, operand: _, args } => args,
-        Op::ExternCall { sig: _, args } => args,
-        Op::Index { array, index, unchecked: _ } => [array, index],
+        } => all(out, args),
+        Op::Ffi { op: _, operand: _, args } => all(out, args),
+        Op::ExternCall { sig: _, args } => all(out, args),
+        Op::Index { array, index, unchecked: _ } => two(out, array, index),
         Op::StoreIndex {
             array,
             index,
@@ -732,16 +758,22 @@ fn reads(Op op) -> Vec<int> {
             unchecked: _,
             scalar: _,
             owned,
-        } => with_owner([array, index, value], owned),
-        Op::ArrayLen { array } => [array],
-        Op::ArrayPush { array, value, owned } => with_owner([array, value], owned),
+        } => {
+            two(out, array, index);
+            stored(out, value, owned);
+        },
+        Op::ArrayLen { array } => out.push(array),
+        Op::ArrayPush { array, value, owned } => {
+            out.push(array);
+            stored(out, value, owned);
+        },
         Op::LaneIndex {
             hi: _,
             more: _,
             array,
             index,
             shape: _,
-        } => [array, index],
+        } => two(out, array, index),
         Op::LaneStore {
             array,
             index,
@@ -749,69 +781,92 @@ fn reads(Op op) -> Vec<int> {
             hi,
             more,
             shape: _,
-        } => joined([array, index, lo, hi], more),
+        } => {
+            two(out, array, index);
+            two(out, lo, hi);
+            all(out, more);
+        },
         Op::LanePush {
             array,
             lo,
             hi,
             more,
             shape: _,
-        } => joined([array, lo, hi], more),
-        Op::LanesToWords { array, shape: _ } => [array],
-        Op::ProductLoad { object, slot: _ } => [object],
+        } => {
+            out.push(array);
+            two(out, lo, hi);
+            all(out, more);
+        },
+        Op::LanesToWords { array, shape: _ } => out.push(array),
+        Op::ProductLoad { object, slot: _ } => out.push(object),
         Op::HeapFieldStore {
             object,
             value,
             index: _,
             scalar: _,
             owned,
-        } => with_owner([object, value], owned),
-        Op::MatchPayload { scrutinee, index: _ } => [scrutinee],
-        Op::Alloc { kind: _, elems, kinds: _ } => elems,
+        } => {
+            out.push(object);
+            stored(out, value, owned);
+        },
+        Op::MatchPayload { scrutinee, index: _ } => out.push(scrutinee),
+        Op::Alloc { kind: _, elems, kinds: _ } => all(out, elems),
         Op::AllocAt {
             slot,
             owned: _,
             kind: _,
             elems,
             kinds: _,
-        } => joined(with([], slot), elems),
-        Op::String { index: _ } => [],
-        Op::Stringify { src, tag: _ } => [src],
+        } => {
+            maybe(out, slot);
+            all(out, elems);
+        },
+        Op::String { index: _ } => {},
+        Op::Stringify { src, tag: _ } => out.push(src),
         Op::StrEq {
             lhs,
             rhs,
             ne: _,
             strings: _,
-        } => [lhs, rhs],
-        Op::Cow { src, unique: _, field: _ } => [src],
-        Op::CowIndex { array, index } => [array, index],
-        Op::CowPin { src } => [src],
-        Op::CowUnpin { src, saved } => [src, saved],
-        Op::RcInc { src, guard } => with([src], guard),
-        Op::RcDec { src, guard } => with([src], guard),
-        Op::RcReuse { src, moved: _ } => [src],
-        Op::GcBarrier { object } => [object],
-        Op::FreeEarly { value, deep: _ } => [value],
-        Op::ClearWord { value } => [value],
-        Op::KeepAlive { value } => [value],
-        Op::LoadStatic { slot: _ } => [],
-        Op::StoreStatic { slot: _, value } => [value],
-        Op::HomeLoad { home: _ } => [],
-        Op::HomeStore { home: _, value } => [value],
-        Op::CodePtr { target: _ } => [],
-        Op::Panic { msg, explicit: _ } => [msg],
-        Op::Print { src } => [src],
-        Op::Probe { id: _ } => [],
-        Op::ResumeCoro { handle, send } => with([handle], send),
-        Op::DoneCoro { handle } => [handle],
+        } => two(out, lhs, rhs),
+        Op::Cow { src, unique: _, field: _ } => out.push(src),
+        Op::CowIndex { array, index } => two(out, array, index),
+        Op::CowPin { src } => out.push(src),
+        Op::CowUnpin { src, saved } => two(out, src, saved),
+        Op::RcInc { src, guard } => {
+            out.push(src);
+            maybe(out, guard);
+        },
+        Op::RcDec { src, guard } => {
+            out.push(src);
+            maybe(out, guard);
+        },
+        Op::RcReuse { src, moved: _ } => out.push(src),
+        Op::GcBarrier { object } => out.push(object),
+        Op::FreeEarly { value, deep: _ } => out.push(value),
+        Op::ClearWord { value } => out.push(value),
+        Op::KeepAlive { value } => out.push(value),
+        Op::LoadStatic { slot: _ } => {},
+        Op::StoreStatic { slot: _, value } => out.push(value),
+        Op::HomeLoad { home: _ } => {},
+        Op::HomeStore { home: _, value } => out.push(value),
+        Op::CodePtr { target: _ } => {},
+        Op::Panic { msg, explicit: _ } => out.push(msg),
+        Op::Print { src } => out.push(src),
+        Op::Probe { id: _ } => {},
+        Op::ResumeCoro { handle, send } => {
+            out.push(handle);
+            maybe(out, send);
+        },
+        Op::DoneCoro { handle } => out.push(handle),
         Op::Yield {
             value,
             from: _,
             receive: _,
             missing: _,
-        } => [value],
-        Op::YieldWord { index: _, value } => [value],
-        Op::ResumeWord { index: _ } => [],
+        } => out.push(value),
+        Op::YieldWord { index: _, value } => out.push(value),
+        Op::ResumeWord { index: _ } => {},
         Op::ByteScan {
             from,
             bound,
@@ -821,12 +876,11 @@ fn reads(Op op) -> Vec<int> {
             scalars,
             expr: _,
         } => {
-            let out: Vec<int> = [from, bound];
+            two(out, from, bound);
             for s in streams {
-                out.push(s.array);
-                out.push(s.index);
+                two(out, s.array, s.index);
             }
-            joined(out, scalars)
+            all(out, scalars);
         },
         Op::VecLoop {
             pos: _,
@@ -834,48 +888,91 @@ fn reads(Op op) -> Vec<int> {
             from,
             to,
             kind,
-        } => match kind {
-            VecKind::Reduce {
-                init,
-                ty: _,
-                fold: _,
-                term,
-                stores,
-            } => joined([from, to, init], joined(vec_reads(term), store_reads(stores))),
-            VecKind::Store(stores) => joined([from, to], store_reads(stores)),
-            VecKind::Push { out, ty: _, value } => joined([from, to, out], vec_reads(value)),
+        } => {
+            two(out, from, to);
+            match kind {
+                VecKind::Reduce {
+                    init,
+                    ty: _,
+                    fold: _,
+                    term,
+                    stores,
+                } => {
+                    out.push(init);
+                    vec_reads(term, out);
+                    store_reads(stores, out);
+                },
+                VecKind::Store(stores) => store_reads(stores, out),
+                VecKind::Push { out: into, ty: _, value } => {
+                    out.push(into);
+                    vec_reads(value, out);
+                },
+            }
         },
-    };
+    }
 }
 
-fn vec_reads(VecExpr e) -> Vec<int> {
-    return match e {
-        VecExpr::Splat { v, ty: _ } => [v],
-        VecExpr::Index => [],
-        VecExpr::Load { array, off, ty: _ } => [array, off],
-        VecExpr::Bin { kind: _, lhs, rhs } => joined(vec_reads(lhs), vec_reads(rhs)),
-        VecExpr::Unary { kind: _, src } => vec_reads(src),
-        VecExpr::Select { mask, yes, no } => joined(
-            vec_reads(mask),
-            joined(vec_reads(yes), vec_reads(no)),
-        ),
+fn two(Vec<int> out, int a, int b) {
+    out.push(a);
+    out.push(b);
+}
+
+fn all(Vec<int> out, Vec<int> vs) {
+    for v in vs {
+        out.push(v);
+    }
+}
+
+fn maybe(Vec<int> out, Option<int> v) {
+    if let Option::Some(x) = v {
+        out.push(x);
+    }
+}
+
+/// The value a store takes the count of comes after the stored one, when it is
+/// another.
+fn stored(Vec<int> out, int value, Option<int> owned) {
+    out.push(value);
+    if let Option::Some(x) = owned {
+        if x != value {
+            out.push(x);
+        }
+    }
+}
+
+fn vec_reads(VecExpr e, Vec<int> out) {
+    match e {
+        VecExpr::Splat { v, ty: _ } => out.push(v),
+        VecExpr::Index => {},
+        VecExpr::Load { array, off, ty: _ } => two(out, array, off),
+        VecExpr::Bin { kind: _, lhs, rhs } => {
+            vec_reads(lhs, out);
+            vec_reads(rhs, out);
+        },
+        VecExpr::Unary { kind: _, src } => vec_reads(src, out),
+        VecExpr::Select { mask, yes, no } => {
+            vec_reads(mask, out);
+            vec_reads(yes, out);
+            vec_reads(no, out);
+        },
         VecExpr::Fma {
             ty: _,
             a,
             b,
             c,
-        } => joined(vec_reads(a), joined(vec_reads(b), vec_reads(c))),
-    };
+        } => {
+            vec_reads(a, out);
+            vec_reads(b, out);
+            vec_reads(c, out);
+        },
+    }
 }
 
-fn store_reads(Vec<VecStore> stores) -> Vec<int> {
-    let out: Vec<int> = [];
+fn store_reads(Vec<VecStore> stores, Vec<int> out) {
     for s in stores {
-        out.push(s.array);
-        out.push(s.off);
-        out = joined(out, vec_reads(s.value));
+        two(out, s.array, s.off);
+        vec_reads(s.value, out);
     }
-    return out;
 }
 
 /// Whether a vector loop's lanes use their index.
