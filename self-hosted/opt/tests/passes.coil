@@ -1,0 +1,579 @@
+// Each test gives a function as text, runs it before and after the passes,
+// and checks that it does the same with less.
+use collections::map::HashMap;
+use mir::func::Block;
+use mir::func::Body;
+use mir::func::Func;
+use mir::func::Section;
+use mir::inst::AllocKind;
+use mir::inst::BinOp;
+use mir::inst::CastKind;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PRODUCT_TAG;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::is_heap_word;
+use mir::text::func_text;
+use mir::verify::verify;
+use opt::optimize::optimize;
+use string::to_bytes;
+use tests::assert;
+use text::{Searchable, Text};
+
+/// The number of `v12`, `bb12` or `12`.
+fn number(string s) -> int {
+    let n = 0;
+    for c in to_bytes(s) {
+        if c >= 48 && c <= 57 {
+            let digit = c as int;
+            n = 10 * n + digit - 48;
+        }
+    }
+    return n;
+}
+
+fn type_of(string s) -> Ty {
+    if s == "bool" {
+        return Ty::Bool;
+    }
+    if s == "heapref" {
+        return Ty::HeapRef;
+    }
+    return Ty::I64;
+}
+
+fn returned(int v) -> Term {
+    return Term::Return { lo: Option::Some(v), hi: Option::None, more: [] };
+}
+
+/// The function `text` is: a line for each instruction, `v3 i64 = add v1 v2`,
+/// `v4 bool = lt v1 v2`, `v5 i64 = phi 0:v1 2:v4`.
+fn func(string name, Vec<Ty> params, string text) -> Func {
+    let f = Func::named(name);
+    f.ret = Option::Some(Ty::I64);
+    for p in params {
+        f.params.push(f.value(p));
+    }
+    for raw in text.split("\n") {
+        let line = raw.trim();
+        if line == "" {
+            continue;
+        }
+        let w = line.split(" ");
+        let last = f.blocks.len() - 1;
+        if line.starts_with("bb") {
+            f.blocks.push(new Block(last + 1, [], Option::None));
+        } else if w[0] == "jump" {
+            f.blocks[last].term = Option::Some(Term::Jump(number(w[1])));
+        } else if w[0] == "br" {
+            f.blocks[last].term = Option::Some(
+                Term::Br { cond: number(w[1]), taken: number(w[2]), not_taken: number(w[3]) },
+            );
+        } else if w[0] == "return" {
+            f.blocks[last].term = Option::Some(returned(number(w[1])));
+        } else {
+            let ty = type_of(w[1]);
+            let v = f.value(ty);
+            if v != number(w[0]) {
+                panic line;
+            }
+            f.blocks[last].insts.push(new Inst(v, op(w[3], ty, w, f)));
+        }
+    }
+    return f;
+}
+
+fn op(string name, Ty ty, Vec<string> w, Func f) -> Op {
+    let args: Vec<int> = [];
+    for k in 4..w.len() {
+        if name != "phi" {
+            args.push(number(w[k]));
+        }
+    }
+    if name == "const" {
+        return Op::Const {
+            value: if ty == Ty::Bool {
+                Const::Bool(args[0] != 0)
+            } else {
+                Const::I64(args[0])
+            },
+        };
+    }
+    if name == "add" {
+        return Op::Bin { op: BinOp::Add, ty: ty, lhs: args[0], rhs: args[1] };
+    }
+    if name == "mul" {
+        return Op::Bin { op: BinOp::Mul, ty: ty, lhs: args[0], rhs: args[1] };
+    }
+    if name == "and" {
+        return Op::Bin { op: BinOp::BitAnd, ty: ty, lhs: args[0], rhs: args[1] };
+    }
+    if name == "lt" {
+        return Op::Cmp { op: CmpOp::Lt, ty: Ty::I64, lhs: args[0], rhs: args[1] };
+    }
+    if name == "eq" {
+        return Op::Cmp { op: CmpOp::Eq, ty: Ty::I64, lhs: args[0], rhs: args[1] };
+    }
+    if name == "call" {
+        let rest: Vec<int> = [];
+        for a in 1..args.len() {
+            rest.push(args[a]);
+        }
+        return Op::Call { hi: Option::None, more: [], target: args[0], args: rest };
+    }
+    if name == "tuple" {
+        return Op::Alloc { kind: AllocKind::Enum(PRODUCT_TAG), elems: args, kinds: 0 };
+    }
+    if name == "load" {
+        return Op::ProductLoad { object: args[0], slot: args[1] };
+    }
+    if name == "store" {
+        return Op::HeapFieldStore {
+            object: args[0],
+            value: args[1],
+            index: args[2],
+            scalar: true,
+            owned: Option::None,
+        };
+    }
+    if name == "inc" {
+        return Op::RcInc { src: args[0], guard: Option::None };
+    }
+    if name == "dec" {
+        return Op::RcDec { src: args[0], guard: Option::None };
+    }
+    if name == "word" {
+        return Op::Cast { kind: CastKind::Word, to: ty, src: args[0] };
+    }
+    if name == "home" {
+        return Op::HomeStore { home: args[0], value: args[1] };
+    }
+    if name == "phi" {
+        let from: Vec<PhiArg> = [];
+        for a in 4..w.len() {
+            let pair = w[a].split(":");
+            from.push(new PhiArg(number(pair[0]), number(pair[1])));
+        }
+        return Op::Phi { ty: ty, args: from };
+    }
+    panic "no op " + name;
+}
+
+/// A run of a program: the objects it made, and what it took.
+class Run {
+    s: Section,
+    objects: Vec<Vec<int>>,
+    owners: Vec<int>,
+    pub steps: int,
+}
+
+impl Run {
+    pub static fn of(Section s) -> Run {
+        return new Run(s, [], [], 0);
+    }
+
+    /// The objects that were made, and those still owned.
+    pub fn made() -> int {
+        return self.objects.len();
+    }
+
+    pub fn left() -> int {
+        let n = 0;
+        for o in self.owners {
+            if o != 0 {
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    pub fn call(int label, Vec<int> args) -> int {
+        let f = Func::named("");
+        for b in self.s.bodies {
+            if b.entry.unwrap_or(-1) == label {
+                f = b.func;
+            }
+        }
+        let v: Vec<int> = [];
+        for _ in f.types {
+            v.push(0);
+        }
+        for k in 0..args.len() {
+            v[f.params[k]] = args[k];
+        }
+        let from = -1;
+        let at = 0;
+        while true {
+            let block = f.blocks[at];
+            let before = v;
+            for i in block.insts {
+                self.steps += 1;
+                v[i.dest] = match i.op {
+                    Op::Phi { ty: _, args: a } => {
+                        let x = 0;
+                        for p in a {
+                            if p.block == from {
+                                x = before[p.value];
+                            }
+                        }
+                        x
+                    },
+                    default => self.does(i.op, v),
+                };
+            }
+            from = at;
+            match block.end() {
+                Term::Jump(b) => {
+                    at = b;
+                },
+                Term::Br { cond, taken, not_taken } => {
+                    at = if v[cond] != 0 {
+                        taken
+                    } else {
+                        not_taken
+                    };
+                },
+                Term::Return { lo, hi: _, more: _ } => {
+                    return v[lo.unwrap_or(0)];
+                },
+                default => panic "no way on",
+            }
+        }
+    }
+
+    fn does(Op op, Vec<int> v) -> int {
+        return match op {
+            Op::Const { value } => match value {
+                Const::I64(x) => x,
+                Const::Bool(x) => bit(x),
+                Const::F64(_) => 0,
+            },
+            Op::Bin {
+                op: o,
+                ty: _,
+                lhs,
+                rhs,
+            } => match o {
+                BinOp::Add => v[lhs] + v[rhs],
+                BinOp::Mul => v[lhs] * v[rhs],
+                BinOp::BitAnd => v[lhs] & v[rhs],
+                default => panic "operator",
+            },
+            Op::Cmp {
+                op: o,
+                ty: _,
+                lhs,
+                rhs,
+            } => bit(
+                match o {
+                    CmpOp::Lt => v[lhs] < v[rhs],
+                    CmpOp::Ge => v[lhs] >= v[rhs],
+                    CmpOp::Eq => v[lhs] == v[rhs],
+                    CmpOp::Ne => v[lhs] != v[rhs],
+                    default => panic "comparison",
+                },
+            ),
+            Op::Select {
+                ty: _,
+                cond,
+                yes,
+                no,
+            } => if v[cond] != 0 {
+                v[yes]
+            } else {
+                v[no]
+            },
+            Op::Cast { kind: _, to: _, src } => v[src],
+            Op::Call {
+                hi: _,
+                more: _,
+                target,
+                args,
+            } => {
+                let words: Vec<int> = [];
+                for a in args {
+                    words.push(v[a]);
+                }
+                self.call(target, words)
+            },
+            Op::Alloc { kind: _, elems, kinds: _ } => {
+                let words: Vec<int> = [];
+                for a in elems {
+                    words.push(v[a]);
+                }
+                self.objects.push(words);
+                self.owners.push(0);
+                self.objects.len() - 1
+            },
+            Op::ProductLoad { object, slot } => self.objects[v[object]][slot],
+            Op::HeapFieldStore {
+                object,
+                value,
+                index,
+                scalar: _,
+                owned: _,
+            } => {
+                self.objects[v[object]][index] = v[value];
+                v[value]
+            },
+            Op::RcInc { src, guard: _ } => {
+                self.owners[v[src]] += 1;
+                0
+            },
+            Op::RcDec { src, guard: _ } => {
+                self.owners[v[src]] -= 1;
+                0
+            },
+            Op::HomeStore { home: _, value: _ } => 0,
+            default => panic "instruction",
+        };
+    }
+}
+
+fn bit(bool b) -> int {
+    return if b {
+        1
+    } else {
+        0
+    };
+}
+
+/// Optimizes the functions, whose labels are their positions, and runs the
+/// last before and after. What they gave has to be the same; the two runs.
+fn both(Vec<Func> functions, Vec<int> args) -> Vec<Run> {
+    let s = new Section([], []);
+    for f in functions {
+        if let Result::Err(why) = verify(f) {
+            panic why + "\n" + func_text(f);
+        }
+        s.bodies.push(new Body(f.name, Option::None, Option::Some(s.bodies.len()), f));
+    }
+    let last = s.bodies.len() - 1;
+    let was = Run::of(s);
+    let expected = was.call(last, args);
+    optimize(s);
+    for b in s.bodies {
+        if let Result::Err(why) = verify(b.func) {
+            panic why + "\n" + func_text(b.func);
+        }
+    }
+    let now = Run::of(s);
+    let got = now.call(last, args);
+    if got != expected {
+        panic func_text(s.bodies[last].func);
+    }
+    if now.left() != was.left() {
+        panic "owners";
+    }
+    return [was, now];
+}
+
+test("a sum of constants is one") {
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 3
+        v2 i64 = add v0 v1
+        v3 i64 = const 4
+        v4 i64 = add v3 v2
+        return v4",
+    );
+    let runs = both([f], [5]);
+    assert!(runs[1].steps == 2, "a constant and an addition");
+}
+
+test("what was computed is not computed again") {
+    let f = func(
+        "f",
+        [Ty::I64, Ty::I64],
+        "
+        bb0
+        v2 i64 = mul v0 v1
+        v3 i64 = mul v1 v0
+        v4 i64 = add v2 v3
+        return v4",
+    );
+    assert!(both([f], [5, 6])[1].steps == 2, "one multiplication");
+}
+
+test("a known test is not asked again") {
+    let f = func(
+        "f",
+        [Ty::I64, Ty::I64],
+        "
+        bb0
+        v2 bool = lt v0 v1
+        br v2 bb1 bb4
+        bb1
+        v3 bool = lt v0 v1
+        br v3 bb2 bb3
+        bb2
+        return v0
+        bb3
+        return v1
+        bb4
+        return v1",
+    );
+    assert!(both([f], [5, 6])[1].steps == 1, "one test");
+}
+
+test("a join of constants goes where they lead") {
+    // `(a < b && b < c)` as a value, then tested.
+    let f = func(
+        "f",
+        [Ty::I64, Ty::I64, Ty::I64],
+        "
+        bb0
+        v3 bool = lt v0 v1
+        br v3 bb1 bb2
+        bb1
+        v4 bool = lt v1 v2
+        jump bb3
+        bb2
+        v5 bool = const 0
+        jump bb3
+        bb3
+        v6 bool = phi 1:v4 2:v5
+        br v6 bb4 bb5
+        bb4
+        return v0
+        bb5
+        return v2",
+    );
+    assert!(both([f], [2, 1, 7])[1].steps == 1, "the first test alone");
+    assert!(both([f], [1, 2, 7])[1].steps == 2, "both tests");
+}
+
+test("a small function is copied to its call") {
+    let g = func(
+        "g",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 1
+        v2 i64 = add v0 v1
+        return v2",
+    );
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = call 0 v0
+        v2 i64 = call 0 v1
+        return v2",
+    );
+    assert!(both([g, f], [5])[1].steps == 2, "one addition of 2");
+}
+
+test("a loop does not repeat what stays the same") {
+    let f = func(
+        "f",
+        [Ty::HeapRef, Ty::I64],
+        "
+        bb0
+        v2 i64 = const 0
+        jump bb1
+        bb1
+        v3 i64 = phi 0:v2 2:v10
+        v4 i64 = phi 0:v2 2:v8
+        v5 i64 = load v0 1
+        v6 bool = lt v3 v5
+        br v6 bb2 bb3
+        bb2
+        v7 i64 = and v5 v1
+        v8 i64 = add v4 v7
+        v9 i64 = const 1
+        v10 i64 = add v3 v9
+        jump bb1
+        bb3
+        return v4",
+    );
+    let main = func(
+        "main",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 100
+        v2 heapref = tuple v0 v1
+        v3 bool = inc v2
+        v4 i64 = call 0 v2 v0
+        v5 bool = dec v2
+        return v4",
+    );
+    let runs = both([f, main], [7]);
+    assert!(runs[1].steps < runs[0].steps - 150, func_text(f));
+}
+
+test("an object that stays is its words") {
+    // A pair that a loop changes.
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 i64 = const 0
+        v2 i64 = const 1
+        v3 heapref = tuple v1 v2
+        v4 bool = inc v3
+        jump bb1
+        bb1
+        v5 i64 = load v3 0
+        v6 bool = lt v5 v0
+        br v6 bb2 bb3
+        bb2
+        v7 i64 = add v5 v2
+        v8 i64 = store v3 v7 0
+        v9 i64 = load v3 1
+        v10 i64 = mul v9 v7
+        v11 i64 = store v3 v10 1
+        jump bb1
+        bb3
+        v12 i64 = load v3 1
+        v13 bool = dec v3
+        return v12",
+    );
+    let runs = both([f], [5]);
+    assert!(runs[0].made() == 1, "one object before");
+    assert!(runs[1].made() == 0, "none after");
+}
+
+test("an object another function gets stays") {
+    let g = func(
+        "g",
+        [Ty::HeapRef, Ty::I64],
+        "
+        bb0
+        v2 i64 = const 0
+        jump bb1
+        bb1
+        v3 i64 = phi 0:v2 2:v5
+        v4 bool = lt v3 v1
+        br v4 bb2 bb3
+        bb2
+        v5 i64 = call 0 v0 v3
+        jump bb1
+        bb3
+        v6 i64 = load v0 0
+        return v6",
+    );
+    let f = func(
+        "f",
+        [Ty::I64],
+        "
+        bb0
+        v1 heapref = tuple v0
+        v2 bool = inc v1
+        v3 i64 = const 0
+        v4 i64 = call 0 v1 v3
+        v5 bool = dec v1
+        return v4",
+    );
+    assert!(both([g, f], [5])[1].made() == 1, "it is still made");
+}
