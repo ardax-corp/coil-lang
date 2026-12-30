@@ -5,6 +5,9 @@
 //!   writes its section to `OUT_DIR/<n>.cnmir` and to `OUT_DIR/<n>.txt` each
 //!   body's text and what the verifier says of it, and to `OUT_DIR/<n>.strings`
 //!   the number of string literals and the highest number of a class.
+//! - `mir_section header ARCHIVE`: what the archive has besides its MIR.
+//! - `mir_section archive`: the version an archive has, and the names of the
+//!   numbers of `mem::raw::layout`, for `link`.
 //! - `mir_section hosts`: the names of the runtime's functions, by number.
 //! - `mir_section effects`: what a call of each may do, as the bits of
 //!   `opt::host`: 1 it only computes, 2 it may also run where it did not, 4 it
@@ -54,6 +57,29 @@ fn main() {
                 std::fs::write(format!("{dir}/{n}.strings"), format!("{} {}", program.strings.len(), last_type(&program))).expect("write the count");
             }
         }
+        ["header", archive] => {
+            let bytes = std::fs::read(archive).expect("the archive");
+            if let Err(e) = rkyv::access::<common::ArchivedArchivedProgram, rkyv::rancor::Error>(&bytes) {
+                println!("{e}");
+            }
+            let p = load(archive);
+            let again = rkyv::to_bytes::<rkyv::rancor::Error>(&p).expect("encode the archive");
+            println!("as rkyv writes it: {}", again[..] == bytes[..]);
+            println!("statics {} constants {} main {:?} memory {} {:?} {:?}", p.static_slot_count, p.constants.len(), p.main, p.memory, p.memory_options, p.strategy_type);
+            println!("startup {:?}", p.startup);
+            println!("static kinds {:?}", p.static_word_kinds);
+            println!("classes {:?}", p.class_word_kinds);
+            println!("hooks {:?} externs {:?} exports {:?} structs {:?}", p.strategy_hooks, p.externs, p.exports, p.struct_layouts);
+            println!("files {:?} locs {} lines {} locals {}", p.source_files, p.debug_locs.len(), p.debug_lines.len(), p.fn_locals.len());
+            println!("symbols {:?}", p.fn_symbols);
+            println!("strings {:?}", p.strings);
+        }
+        ["archive"] => {
+            println!("{}", common::ARCHIVE_VERSION);
+            for n in common::memory_layout::NAMES {
+                println!("{n}");
+            }
+        }
         ["hosts"] => {
             for n in common::HOST_NATIVES {
                 println!("{}", n.name);
@@ -88,6 +114,6 @@ fn main() {
             let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&program).expect("encode the archive");
             std::fs::write(out, bytes).expect("write the archive");
         }
-        _ => panic!("usage: mir_section read OUT_DIR | hosts | effects | pack ARCHIVE SECTION OUT [STRINGS TYPES]"),
+        _ => panic!("usage: mir_section read OUT_DIR | header ARCHIVE | archive | hosts | effects | pack ARCHIVE SECTION OUT [STRINGS TYPES]"),
     }
 }
