@@ -51,6 +51,8 @@ class Linked {
     pub globals: Vec<int>,
     pub startup: Vec<int>,
     pub main: Option<int>,
+    /// The functions that run one test each.
+    pub cases: Vec<int>,
 }
 
 /// What runs before `main`: it tells the runtime of the classes, and makes the
@@ -63,15 +65,25 @@ const CALLS_REFUSED: string = "a call of a function that is refused";
 /// And of a function of the runtime.
 const OF_RUNTIME: string = "a function of the runtime";
 
+/// The name of the function that runs test `n` alone, with `n` after it, and what it
+/// prints last: that the test passed, or this before the text of its error. `coil test`
+/// looks for both (`TEST_CASE_WRAPPER`, `TEST_CASE_OK` and `TEST_CASE_ERR` there).
+const CASE: string = "__coil_case_";
+
+const CASE_OK: string = "\x01coil-test-ok\n";
+
+const CASE_ERR: string = "\x01coil-test-err:";
+
 /// Links what `main` of the last part reaches; its tests where it has some. An
-/// error names a function that is reached and has no code.
-fn link(Vec<Piece> parts) -> Result<Linked, string> {
+/// error names a function that is reached and has no code. With `cases` there is also a
+/// function for each test, which `coil run --test-case N` starts with.
+fn link(Vec<Piece> parts, bool cases) -> Result<Linked, string> {
     let l = new Linker(parts, [], [], [], [], HashMap::new(), [], [], []);
     for p in parts {
         l.firsts.push(l.total());
         l.count.push(p.program.functions.len());
     }
-    return l.link();
+    return l.link(cases);
 }
 
 class Linker {
@@ -102,7 +114,7 @@ impl Linker {
         return n;
     }
 
-    pub fn link() -> Result<Linked, string> {
+    pub fn link(bool cases) -> Result<Linked, string> {
         let last = self.parts.len() - 1;
         let p = 0;
         for part in self.parts {
@@ -155,11 +167,25 @@ impl Linker {
         } else if main >= 0 {
             main += self.firsts[last];
         }
+        let each: Vec<int> = [];
+        if cases && tests.len() > 0 {
+            let k = 0;
+            for t in tests {
+                each.push(self.total() + self.extra.len());
+                self.extra.push(one_case(CASE + k.show(), self.firsts[last] + t, strings.len()));
+                k += 1;
+            }
+            strings.push(CASE_OK);
+            strings.push(CASE_ERR);
+        }
         for _ in 0..self.total() + self.extra.len() {
             self.places.push(-1);
         }
         if main >= 0 {
             self.take(main);
+        }
+        for f in each {
+            self.take(f);
         }
         p = 0;
         for part in self.parts {
@@ -271,6 +297,10 @@ impl Linker {
         for (p, slot) in self.slots {
             statics.push(self.kind_of(p, slot));
         }
+        let starts: Vec<int> = [];
+        for f in each {
+            starts.push(self.places[f]);
+        }
         return Result::Ok(
             new Linked(
                 new Section(Vec::new(), bodies),
@@ -285,6 +315,7 @@ impl Linker {
                 } else {
                     Option::Some(self.places[main])
                 },
+                starts,
             ),
         );
     }
@@ -815,11 +846,36 @@ fn tester(Vec<int> tests, int first, int strings) -> Func {
     return s.func;
 }
 
+/// The function `name`, which runs test `f` alone and prints how it ended. Literal
+/// `strings` is what it prints of one that passed, and the next one goes before an error.
+fn one_case(string name, int f, int strings) -> Func {
+    let s = Ssa::begin(name);
+    s.func.ret = Option::Some(Ty::I64);
+    let out = s.emit(Ty::NicheOpt, Op::Call { hi: Option::None, more: [], target: f, args: [] });
+    let word = s.emit(Ty::I64, Op::Cast { kind: CastKind::Word, to: Ty::I64, src: out });
+    let bad = s.block();
+    let good = s.block();
+    s.branch(s.cmp(CmpOp::Ne, Ty::I64, word, s.int(0)), bad, good);
+    s.current = bad;
+    let why = s.emit(Ty::HeapRef, Op::Cast { kind: CastKind::Word, to: Ty::HeapRef, src: word });
+    s.emit(Ty::Bool, Op::Print { src: s.emit(Ty::HeapRef, Op::String { index: strings + 1 }) });
+    s.emit(Ty::Bool, Op::Print { src: why });
+    s.emit(Ty::Bool, Op::RcDec { src: why, guard: Option::None });
+    s.end(Term::Return { lo: Option::Some(s.int(0)), hi: Option::None, more: [] });
+    s.current = good;
+    s.emit(Ty::Bool, Op::Print { src: s.emit(Ty::HeapRef, Op::String { index: strings }) });
+    s.end(Term::Return { lo: Option::Some(s.int(0)), hi: Option::None, more: [] });
+    return s.func;
+}
+
 impl Linked {
     /// The labels of the functions the runtime calls.
     pub fn roots() -> Vec<int> {
         let out = self.startup;
         if let Option::Some(label) = self.main {
+            out.push(label);
+        }
+        for label in self.cases {
             out.push(label);
         }
         return out;

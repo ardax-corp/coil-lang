@@ -23,7 +23,8 @@ A function the compiler refuses makes an error only where the program reaches it
         --prelude ../../compiler/src/prelude hello.coil hello.ccoil
     coil run hello.ccoil
 
-`--opt` optimizes the program with [`opt`](../opt).
+`--opt` optimizes the program with [`opt`](../opt). With `--cases` a file of tests also
+gets a function for each of them, as `coil test` has them: `coil run --test-case N` runs test N.
 
 `tools/compare.py` builds the corpus with this and with the Rust compiler, runs
 both, and compares what they print and leave behind. It also lists what the
