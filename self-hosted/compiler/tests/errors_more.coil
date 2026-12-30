@@ -1,0 +1,157 @@
+// @flags --allow-read --allow-write --allow-env
+// More of what the checker says of a wrong program: warnings, `#[allow(…)]`, and
+// what it says nothing of.
+use compiler::compile::compile;
+use syntax::diagnostic::Severity;
+use tests::assert;
+use text::Joined;
+
+/// `CODE message` of each error of `source`, with `warnings` of each warning.
+fn told(string source, bool warnings) -> string {
+    let out: Vec<string> = [];
+    for d in compile(source).found[0].diagnostics {
+        if (d.severity == Severity::Warning) == warnings {
+            out.push(d.code + " " + d.message);
+        }
+    }
+    return out.join("\n");
+}
+
+fn errors(string source) -> string {
+    return told(source, false);
+}
+
+fn warnings(string source) -> string {
+    return told(source, true);
+}
+
+test("statements that never run") {
+    assert!(warnings("fn f() -> int { return 1; let x = 2; }") == "E0118 unreachable code");
+    assert!(warnings("fn f(int n) -> int { if n > 1 { return 1; } return 2; }") == "");
+}
+
+test("a result that nothing looks at") {
+    let g = "fn g() -> Result<int, string> { return Result::Ok(1); } ";
+    assert!(
+        warnings(g + "fn f() { g(); }") ==
+        "E0136 unused `Result` value: an error it holds is dropped",
+    );
+    assert!(warnings(g + "fn f() { let _ = g(); }") == "");
+}
+
+test("bytes that wrap") {
+    assert!(
+        warnings("fn f(byte a, byte b) -> byte { return a + b; }") ==
+        "E0130 `byte` `+` wraps modulo 256",
+    );
+    assert!(
+        warnings("fn f([byte; 2] a, [byte; 2] b) -> [byte; 2] { return a * b; }") ==
+        "E0130 `byte` `*` wraps modulo 256",
+    );
+    assert!(warnings("fn f(byte a, byte b) -> int { return a as int + b as int; }") == "");
+}
+
+test("writes that are lost") {
+    let p = "class P { pub x: int } ";
+    assert!(
+        warnings(p + "fn f(P a) -> int { let b = a; b.x = 1; return a.x; }") ==
+        "E0141 this write is lost: it changes `b`, a copy of `a` that is not used afterwards",
+    );
+    assert!(warnings(p + "fn f(P a) -> int { let b = a; b.x = 1; return a.x + b.x; }") == "");
+}
+
+test("warnings that are allowed") {
+    let of = "fn f(byte a) -> byte { return a + a; }";
+    assert!(warnings("#[allow(E0130)] " + of) == "");
+    assert!(warnings("#[allow(warnings)] " + of) == "");
+    assert!(warnings("#[allow(E0118)] " + of) != "");
+}
+
+test("an alias in a body is one of its block") {
+    assert!(
+        errors("fn f() { type A = int; type A = string; }") == "E0119 Duplicate type alias `A`",
+    );
+    assert!(
+        errors(
+            "type A = int; fn f() -> int { { type A = string; let a: A = \"\"; } let a: A = 1; return a; }",
+        ) == "",
+    );
+    assert!(
+        errors("fn f() { type P<T> = (T, T); let a: P<int, int> = (1, 2); }") ==
+        "E0119 Type constructor `P` expects 1 type arguments, got 2",
+    );
+}
+
+test("casts between byte arrays") {
+    let why = ": only a byte array or a string converts to a byte array";
+    assert!(
+        errors("fn f([byte; 2] a) { let b = a as [byte; 3]; }") ==
+        "E0102 cannot cast `[byte; 2]` to `[byte; 3]`" + why,
+    );
+    assert!(
+        errors("fn f(Vec<int> a) { let b = a as Vec<byte>; }") ==
+        "E0102 cannot cast `Vec<int>` to `Vec<byte>`" + why,
+    );
+    assert!(errors("fn f(Vec<byte> a) -> [byte; 3] { return a as [byte; 3]; }") == "");
+}
+
+test("a constant is not assigned to, its parts are") {
+    assert!(errors("const C = [1]; fn f() { C[0] = 2; }") == "");
+    assert!(errors("fn f() { const c = { a: 1 }; c.a = 2; }") == "");
+    assert!(errors("fn f() { const c = 1; c = 2; }") == "E0107 Cannot assign to constant `c`");
+}
+
+test("a tuple that is gone over has items of one type") {
+    assert!(errors("fn f() { for x in (1, 2) {} }") == "");
+    assert!(
+        errors("fn f() { for x in (1, \"a\") {} }") == "E0119 heterogeneous tuple: element types `int` and `string` do not match\nE0119 type `(int, string)` is not iterable",
+    );
+}
+
+test("derives and bounds that do not hold") {
+    assert!(
+        errors("#[derive(Eq, Ord)] enum E { No = false, Yes = true }") ==
+        "E0119 Cannot derive `Ord` for `E`: its backing type `bool` has no ordering",
+    );
+}
+
+test("the items of a tuple as arguments") {
+    let g = "class P { pub x: int } fn cut(P a, P b) { b.x = 0; } ";
+    assert!(errors(g + "fn f((P, P) t) { cut(...t); }") == "");
+    assert!(
+        errors(g + "fn f((P, P) t) { cut(t[0], t[1]); }") == "E0107 Cannot pass a tuple element to `cut`: it mutates parameter `b` (writes field `x`); a tuple cannot be changed in place",
+    );
+    assert!(
+        errors(g + "fn f(P a) { let p = readonly new P(1); let t = (a, p); cut(...t); }") ==
+        "E0107 Cannot pass a `readonly` value to `cut`: it mutates parameter `b` (writes field `x`)",
+    );
+}
+
+test("a generic function as a value") {
+    assert!(
+        errors(
+            "fn same<T: Eq>(T a, T b) -> bool { return a == b; } fn f() -> bool { let s = same; return s(1, 1) && s(\"a\", \"b\"); }",
+        ) == "",
+    );
+}
+
+test("a function that never returns is of the type its use wants") {
+    assert!(errors("fn c() { panic \"x\"; } fn d() -> int { return c(); }") == "");
+    assert!(
+        errors("fn h() { return; } fn d() -> int { return h(); }") ==
+        "E0102 Type mismatch: expected `int`, found `unit`",
+    );
+}
+
+test("a change of an item of `f(...t)` is not compiled") {
+    let program = compile(
+        "class P { pub x: int } fn cut(P a, P b) { b.x = 0; } fn see(P a, P b) -> int { return b.x; } fn f((P, P) t) { cut(...t); } fn g((P, P) t) -> int { return see(...t); }",
+    );
+    for f in program.functions {
+        if f.name == "f" {
+            assert!(f.code.err() == Option::Some("an item of `f(...t)` that the function changes"));
+        } else if f.name == "g" {
+            assert!(f.code.is_ok());
+        }
+    }
+}

@@ -1,0 +1,157 @@
+// @flags --allow-read --allow-write --allow-env
+// What generic functions, traits and tuples compute, run by the compiler.
+use text::Joined;
+use compiler::compile::compile;
+use compiler::run::machine;
+use tests::assert;
+
+/// What `f() -> int` of `source` gives, or why it cannot be told.
+fn result(string source) -> string {
+    let program = compile(source);
+    let out: Vec<string> = [];
+    for d in program.found[0].diagnostics {
+        out.push(d.code + " " + d.message);
+    }
+    for f in program.functions {
+        if f.module == 0 && f.name == "f" {
+            if let Result::Err(why) = f.code {
+                out.push(why);
+            }
+        }
+    }
+    if out.len() > 0 {
+        return out.join("\n");
+    }
+    let m = machine(program, 100000);
+    for i in 0..program.functions.len() {
+        if program.functions[i].module == 0 && program.functions[i].name == "f" {
+            return match m.call(i, Vec::new()) {
+                Result::Ok(words) => words[0].show(),
+                Result::Err(why) => why,
+            };
+        }
+    }
+    return "no f";
+}
+
+test("traits of tuples, arrays, functions and ()") {
+    assert!(
+        result(
+            "trait Size<T> { fn size(T x) -> int {} }
+             impl Size for (int, int) { pub fn size((int, int) x) -> int { return x[0] + x[1]; } }
+             impl Size for () { pub fn size(() x) -> int { return 100; } }
+             impl Size for [int; 2] { pub fn size([int; 2] x) -> int { return x[1] * 1000; } }
+             fn f() -> int { return (1, 2).size() + ().size() + [5, 6].size(); }",
+        ) == "6103",
+    );
+}
+
+test("() as a value") {
+    assert!(
+        result(
+            "enum E { A((), int), B } class C<T> { pub t: T, pub n: int }
+             fn id<T>(T x) -> T { return x; }
+             fn f() -> int {
+                 let v: Vec<()> = [(), ()];
+                 v.push(id(()));
+                 let c = new C((), 20);
+                 let n = match E::A((), 300) { E::A(_, n) => n, E::B => 0 };
+                 return v.len() + c.n + n + if Option::Some(()) == Option::Some(c.t) { 4000 } else { 0 };
+             }",
+        ) == "4323",
+    );
+}
+
+test("generic functions without a declared result") {
+    assert!(
+        result(
+            "fn swap<T, U>(T a, U b) { return (b, a); } fn first<T>(Vec<T> v) { return v[0]; }
+             fn f() -> int { let (a, b) = swap(1, 20); return a * 100 + b + first([7]); }",
+        ) == "2008",
+    );
+}
+
+test("bounds of classes and of more than one type") {
+    assert!(
+        result(
+            "class Top<T: Ord> { pub v: T }
+             impl Top<T> { pub fn more(T x) -> bool { return self.v < x; } }
+             trait To<A, B> { fn to(A x) -> B {} }
+             impl To<bool> for int { pub fn to(int x) -> bool { return x > 3; } }
+             fn has<A, B>(A x, B y) -> B where To<A, B> { return x.to(); }
+             fn f() -> int { return if new Top(1).more(2) && has(4, false) { 1 } else { 0 }; }",
+        ) == "1",
+    );
+    assert!(
+        result(
+            "class Top<T: Ord> { pub v: T } class P { pub x: int }
+             fn f() -> int { let t = new Top(new P(1)); return t.v.x; }",
+        ) == "E0119 No instance for `Ord<P>`",
+    );
+}
+
+test("type parameters that take types") {
+    assert!(
+        result(
+            "trait First<F: * -> *> { type Got<T>; fn first<A>(F<A> x, A y) -> Got<A> {} }
+             class Two<T> { pub a: T, pub b: T }
+             impl First for Option {
+                 type Got<T> = T;
+                 pub fn first<A>(Option<A> x, A y) -> A { return x ?? y; }
+             }
+             impl First for Two {
+                 type Got<T> = (T, int);
+                 pub fn first<A>(Two<A> x, A y) -> (A, int) { return (x.b, 5); }
+             }
+             fn get<F: First, A>(F<A> x, A y) -> F::Got<A> { return x.first(y); }
+             fn f() -> int { let t = get(new Two(1, 20), 0); return get(Option::Some(300), 0) + t[0] + t[1]; }",
+        ) == "325",
+    );
+    assert!(
+        result(
+            "trait First<F: * -> *> { fn first<A>(F<A> x) -> int {} } impl First for int { }
+             fn f() -> int { return 1; }",
+        ) == "E0119 Instance of constructor-kinded class `First` expects argument 1 to have kind `* -> *`, found kind `*`",
+    );
+}
+
+test("a rest of any types") {
+    assert!(
+        result(
+            "fn total(... xs) -> int { let n = 0; for i in 0..xs.len() { n += 1; } return n * 10; }
+             fn last(... xs) { return xs[xs.len() - 1]; }
+             fn f() -> int { return total(1, \"a\", true) + total() + last(\"b\", 7); }",
+        ) == "37",
+    );
+}
+
+test("loops over tuples and items by number") {
+    assert!(
+        result(
+            "fn at((int, int, int) t, int i) -> int { return t[i]; }
+             fn f() -> int { let n = 0; for x in (1, 20, 300) { n += x; } return n + at((0, 1000, 0), 1); }",
+        ) == "1321",
+    );
+    assert!(
+        result("fn f() -> int { let n = 0; for x in (1, \"a\") { n += 1; } return n; }") == "E0119 heterogeneous tuple: element types `int` and `string` do not match\nE0119 type `(int, string)` is not iterable",
+    );
+}
+
+test("enums compared by what is in them") {
+    assert!(
+        result(
+            "class P { pub x: int }
+             impl Eq for P {
+                 pub fn eq(P a, P b) -> bool { return a.x % 10 == b.x % 10; }
+                 pub fn ne(P a, P b) -> bool { return a.x % 10 != b.x % 10; }
+             }
+             enum L { Nil, Cons(P, L) }
+             fn f() -> int {
+                 let a = L::Cons(new P(1), L::Cons(new P(2), L::Nil));
+                 let b = L::Cons(new P(11), L::Cons(new P(12), L::Nil));
+                 let c = L::Cons(new P(11), L::Nil);
+                 return if a == b && a != c { 1 } else { 0 };
+             }",
+        ) == "1",
+    );
+}

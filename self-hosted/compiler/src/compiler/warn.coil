@@ -1,0 +1,683 @@
+// Warnings that the tree of a function tells: what never runs, and what a
+// contract decides already.
+use collections::map::HashMap;
+use compiler::constant::eval;
+use compiler::constant::peel;
+use compiler::types::Known;
+use syntax::ast::BinaryOp;
+use syntax::ast::Block;
+use syntax::ast::Condition;
+use syntax::ast::Contract;
+use syntax::ast::ContractKind;
+use syntax::ast::Expr;
+use syntax::ast::ExprKind;
+use syntax::ast::Function;
+use syntax::ast::IfExpr;
+use syntax::ast::Item;
+use syntax::ast::ItemKind;
+use syntax::ast::MatchArm;
+use syntax::ast::Pattern;
+use syntax::ast::PatternKind;
+use syntax::ast::Stmt;
+use syntax::ast::StmtKind;
+use syntax::ast::UnaryOp;
+use syntax::ast::AttrValue;
+use syntax::ast::Attribute;
+use syntax::diagnostic::Diagnostic;
+use syntax::diagnostic::Label;
+use syntax::diagnostic::Severity;
+use syntax::walk::Node;
+use syntax::walk::children;
+use text::Text;
+
+fn warning(string code, string message, int start, int end, string help) -> Diagnostic {
+    let d = Diagnostic::error(code, message, start, end);
+    d.severity = Severity::Warning;
+    if help != "" {
+        d.help = Option::Some(help);
+    }
+    return d;
+}
+
+/// What never runs in the body `b`. `known` has the values of constants by local,
+/// `local_of` the locals names stand for.
+fn never_run(Block b, HashMap<int, Known> known, Vec<int> local_of) -> Vec<Diagnostic> {
+    let f = new Flow(known, local_of, Vec::new(), Vec::new());
+    f.block(b);
+    return f.found;
+}
+
+/// Arithmetic of bytes keeps the low 8 bits.
+fn wraps(string what, int start, int end) -> Diagnostic {
+    return warning(
+        "E0130",
+        what + " wraps modulo 256",
+        start,
+        end,
+        "the result keeps its low 8 bits; convert to `int` first (`x as int`) for exact arithmetic",
+    );
+}
+
+/// `static const`.
+fn old_const(string name, int start, int end) -> Diagnostic {
+    return warning(
+        "E0129",
+        "`static const` is deprecated",
+        start,
+        end,
+        "write `const " + name + " = …;`: a module `const` that does not fold is set once at startup; `coil fmt` rewrites it",
+    );
+}
+
+/// A statement that drops an error.
+fn unused(int start, int end) -> Diagnostic {
+    return warning(
+        "E0136",
+        "unused `Result` value: an error it holds is dropped",
+        start,
+        end,
+        "handle it with `?` or `match`, or write `let _ = …;` to discard it on purpose",
+    );
+}
+
+/// The name `name` does not change, but its value may. Of a `comptime` expression
+/// `name` is empty.
+fn shallow(string name, string ty, int start, int end) -> Diagnostic {
+    if name == "" {
+        return warning(
+            "E0119",
+            "this `comptime` value of type `" + ty + "` is made once and shared by every use",
+            start,
+            end,
+            "changes through fields, indices, or `vec.push` are seen by later uses",
+        );
+    }
+    return warning(
+        "E0119",
+        "binding `" + name + "` is constant, but the underlying value of type `" + ty +
+        "` is still mutable",
+        start,
+        end,
+        "mutations through fields, indices, or `vec.push` will still succeed",
+    );
+}
+
+class Flow {
+    pub known: HashMap<int, Known>,
+    pub local_of: Vec<int>,
+    /// The places of the `defer`s that nothing runs yet.
+    pub waits: Vec<(int, int)>,
+    pub found: Vec<Diagnostic>,
+}
+
+impl Flow {
+    /// Whether nothing after the block runs.
+    pub fn block(Block b) -> bool {
+        let first = self.waits.len();
+        let out = false;
+        let start = 0;
+        let end = 0;
+        for s in b.stmts {
+            if out {
+                self.dead(s.start, s.end, start, end);
+                self.stmt(s);
+            } else {
+                if let StmtKind::Defer(_) = s.kind {
+                    self.waits.push((s.start, s.end));
+                }
+                out = self.stmt(s);
+                if self.endless(s) {
+                    for (from, to) in self.waits {
+                        let d = warning("E0123", "defer will never run", from, to, "");
+                        d
+                            .related
+                            .push(
+                                new Label(
+                                    s.start,
+                                    s.end,
+                                    "its block never ends: this loop does not terminate",
+                                ),
+                            );
+                        self.found.push(d);
+                    }
+                    self.waits.clear();
+                }
+            }
+            start = s.start;
+            end = s.end;
+        }
+        if let Option::Some(e) = b.tail {
+            if out {
+                self.dead(e.start, e.end, start, end);
+                self.expr(e);
+            } else {
+                out = self.expr(e);
+            }
+        }
+        while self.waits.len() > first {
+            self.waits.pop();
+        }
+        return out;
+    }
+
+    fn dead(int start, int end, int from, int to) {
+        let d = warning("E0118", "unreachable code", start, end, "");
+        d.related.push(new Label(from, to, "any code after this is unreachable"));
+        self.found.push(d);
+    }
+
+    fn endless(Stmt s) -> bool {
+        return match s.kind {
+            StmtKind::While(w) => match w.cond {
+                Condition::Test(e) => eval(e, self.known, self.local_of) ==
+                                      Option::Some(Known::Bool(true)) &&
+                                      !stops(w.body),
+                Condition::Let(_, _) => false,
+            },
+            default => false,
+        };
+    }
+
+    fn stmt(Stmt s) -> bool {
+        return match s.kind {
+            StmtKind::Return(_) => true,
+            StmtKind::Block(b) => self.block(b),
+            StmtKind::Expr(e) => self.expr(e),
+            StmtKind::While(w) => {
+                self.block(w.body);
+                self.endless(s)
+            },
+            StmtKind::For(x) => {
+                self.block(x.body);
+                false
+            },
+            StmtKind::Defer(d) => {
+                // It runs by itself.
+                let waits = self.waits;
+                self.waits = Vec::new();
+                self.block(d.body);
+                self.waits = waits;
+                false
+            },
+            default => false,
+        };
+    }
+
+    fn expr(Expr e) -> bool {
+        return match e.kind {
+            ExprKind::Group(x) => self.expr(x),
+            ExprKind::Raise(_) => true,
+            ExprKind::Panic(_) => true,
+            ExprKind::Block(b) => self.block(b),
+            ExprKind::If(x) => {
+                let out = self.block(x.then);
+                match x.otherwise {
+                    Option::Some(o) => self.expr(o) && out,
+                    Option::None => false,
+                }
+            },
+            ExprKind::Match(_, arms) => {
+                let out = arms.len() > 0;
+                for a in arms {
+                    out = self.expr(a.body) && out;
+                }
+                out
+            },
+            default => false,
+        };
+    }
+}
+
+/// Whether a `break` in the body of a loop ends it.
+fn stops(Block b) -> bool {
+    for s in b.stmts {
+        let out = match s.kind {
+            StmtKind::Break => true,
+            StmtKind::Block(x) => stops(x),
+            StmtKind::Defer(d) => stops(d.body),
+            StmtKind::Expr(e) => stops_in(e),
+            default => false,
+        };
+        if out {
+            return true;
+        }
+    }
+    return match b.tail {
+        Option::Some(e) => stops_in(e),
+        Option::None => false,
+    };
+}
+
+fn stops_in(Expr e) -> bool {
+    return match e.kind {
+        ExprKind::Group(x) => stops_in(x),
+        ExprKind::Block(b) => stops(b),
+        ExprKind::If(x) => stops(x.then) ||
+                           match x.otherwise {
+            Option::Some(o) => stops_in(o),
+            Option::None => false,
+        },
+        ExprKind::Match(_, arms) => {
+            let out = false;
+            for a in arms {
+                out = out || stops_in(a.body);
+            }
+            out
+        },
+        default => false,
+    };
+}
+
+/// What a clause says of a name: `n >= 1`.
+class Limit {
+    pub op: BinaryOp,
+    pub k: int,
+    /// The clause as it is written.
+    pub clause: string,
+    /// The clause, or the call it is about.
+    pub start: int,
+    pub end: int,
+}
+
+/// What a contract says about the `int` result of each function of a module.
+fn result_bounds(Vec<Item> items, string source) -> HashMap<string, Vec<Limit>> {
+    let out: HashMap<string, Vec<Limit>> = HashMap::new();
+    let seen: HashMap<string, int> = HashMap::new();
+    for item in items {
+        if let ItemKind::Function(f) = item.kind {
+            let name = f.name.text;
+            let n = seen.get(name).unwrap_or(0);
+            seen.insert(name, n + 1);
+            out.remove(name);
+            let is_int = match f.returns {
+                Option::Some(t) => source.slice(t.start, t.end).unwrap_or("") == "int",
+                Option::None => false,
+            };
+            if n > 0 || !is_int || f.is_gen || f.body.is_none() {
+                continue;
+            }
+            let bounds: Vec<Limit> = [];
+            for c in f.contracts {
+                if c.kind == ContractKind::Ensures {
+                    for (who, op, k) in compares(c.expr) {
+                        if who == "result" {
+                            let text = source.slice(c.expr.start, c.expr.end).unwrap_or("");
+                            bounds
+                                .push(new Limit(op, k, name + " ensures " + text, c.start, c.end));
+                        }
+                    }
+                }
+            }
+            if bounds.len() > 0 {
+                out.insert(name, bounds);
+            }
+        }
+    }
+    return out;
+}
+
+/// The conditions of `f` that its contract, or that of a function it calls, decides.
+/// `ints` are its parameters of type `int`.
+fn covered(
+    Function f,
+    Vec<string> ints,
+    HashMap<string, Vec<Limit>> results,
+    string source,
+) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = [];
+    let facts: Vec<(string, Vec<Limit>)> = [];
+    for name in ints {
+        let bounds: Vec<Limit> = [];
+        for c in f.contracts {
+            if c.kind == ContractKind::Requires {
+                for (who, op, k) in compares(c.expr) {
+                    if who == name {
+                        let text = source.slice(c.expr.start, c.expr.end).unwrap_or("");
+                        bounds.push(new Limit(op, k, "requires " + text, c.start, c.end));
+                    }
+                }
+            }
+        }
+        if bounds.len() > 0 {
+            facts.push((name, bounds));
+        }
+    }
+    if facts.len() == 0 && results.len() == 0 {
+        return out;
+    }
+    let stmts: Vec<Stmt> = match f.body {
+        Option::Some(b) => b.stmts,
+        Option::None => Vec::new(),
+    };
+    for s in stmts {
+        if let StmtKind::Expr(e) = s.kind {
+            tested(peel(e), facts, out);
+        }
+        let left: Vec<(string, Vec<Limit>)> = [];
+        for (name, bounds) in facts {
+            if !changes(Node::Stmt(s), name) {
+                left.push((name, bounds));
+            }
+        }
+        facts = left;
+        if let StmtKind::Let(l) = s.kind {
+            if let Option::Some(init) = l.init {
+                for (name, bounds) in given(l.pattern, init, results) {
+                    facts.push((name, bounds));
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// What `let pattern = init` tells of the name it binds.
+fn given(
+    Pattern pattern,
+    Expr init,
+    HashMap<string, Vec<Limit>> results,
+) -> Vec<(string, Vec<Limit>)> {
+    let out: Vec<(string, Vec<Limit>)> = [];
+    if let PatternKind::Bind(name) = pattern.kind {
+        if let ExprKind::Call(f, _) = peel(init).kind {
+            if let ExprKind::Name(called) = f.kind {
+                if let Option::Some(bounds) = results.get(called) {
+                    let here: Vec<Limit> = [];
+                    for b in bounds {
+                        here.push(new Limit(b.op, b.k, b.clause, init.start, init.end));
+                    }
+                    out.push((name, here));
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// Looks at the conditions of an `if` and its `else if`s.
+fn tested(Expr e, Vec<(string, Vec<Limit>)> facts, Vec<Diagnostic> out) {
+    if let ExprKind::If(x) = e.kind {
+        if let Condition::Test(c) = x.cond {
+            for (name, op, k) in compare(c) {
+                for (who, bounds) in facts {
+                    if who == name {
+                        if let Option::Some(d) = decided(c, op, k, bounds) {
+                            out.push(d);
+                        }
+                    }
+                }
+            }
+            if let Option::Some(o) = x.otherwise {
+                tested(o, facts, out);
+            }
+        }
+    }
+}
+
+const LEAST: int = -9223372036854775807 - 1;
+
+const MOST: int = 9223372036854775807;
+
+/// The numbers `x` with `x op k`; none for `!=`.
+fn interval(BinaryOp op, int k) -> Option<(int, int)> {
+    return match op {
+        BinaryOp::Lt => if k == LEAST {
+            Option::None
+        } else {
+            Option::Some((LEAST, k - 1))
+        },
+        BinaryOp::Le => Option::Some((LEAST, k)),
+        BinaryOp::Gt => if k == MOST {
+            Option::None
+        } else {
+            Option::Some((k + 1, MOST))
+        },
+        BinaryOp::Ge => Option::Some((k, MOST)),
+        BinaryOp::Eq => Option::Some((k, k)),
+        default => Option::None,
+    };
+}
+
+/// A warning where `bounds` tell whether the condition `c`, `name op k`, holds.
+fn decided(Expr c, BinaryOp op, int k, Vec<Limit> bounds) -> Option<Diagnostic> {
+    let lo = LEAST;
+    let hi = MOST;
+    let never = false;
+    let used: Vec<Limit> = [];
+    for b in bounds {
+        if b.op == BinaryOp::Ne {
+            never = never || b.k == k;
+            used.push(b);
+            continue;
+        }
+        if let Option::Some(range) = interval(b.op, b.k) {
+            if range[0] > lo || range[1] < hi {
+                used.push(b);
+            }
+            if range[0] > lo {
+                lo = range[0];
+            }
+            if range[1] < hi {
+                hi = range[1];
+            }
+        }
+    }
+    if lo > hi {
+        return Option::None;
+    }
+    let from = lo;
+    let to = hi;
+    if op != BinaryOp::Eq && op != BinaryOp::Ne {
+        let range = interval(op, k)?;
+        from = range[0];
+        to = range[1];
+    } else {
+        from = k;
+        to = k;
+        if never {
+            lo = k;
+            hi = k;
+            from = MOST;
+        }
+    }
+    let holds = from <= lo && hi <= to;
+    let fails = never && from > to || hi < from || to < lo;
+    if !holds && !fails {
+        return Option::None;
+    }
+    if op == BinaryOp::Ne {
+        holds = !holds;
+    }
+    let d = warning(
+        "E0157",
+        if holds {
+            "this check always holds"
+        } else {
+            "this check never holds"
+        },
+        c.start,
+        c.end,
+        "remove the check, or the clause if the check should stay",
+    );
+    d.label = if holds {
+        "always true"
+    } else {
+        "never true"
+    };
+    for b in used {
+        d.related.push(new Label(b.start, b.end, "`" + b.clause + "` covers it"));
+    }
+    return Option::Some(d);
+}
+
+/// Each `name op k` that `e` says, joined by `&&`.
+fn compares(Expr e) -> Vec<(string, BinaryOp, int)> {
+    if let ExprKind::Binary(op, l, r) = peel(e).kind {
+        if op == BinaryOp::And {
+            let out = compares(l);
+            for x in compares(r) {
+                out.push(x);
+            }
+            return out;
+        }
+    }
+    return compare(e);
+}
+
+/// `name op k` or `k op name`; empty for anything else.
+fn compare(Expr e) -> Vec<(string, BinaryOp, int)> {
+    let out: Vec<(string, BinaryOp, int)> = [];
+    if let ExprKind::Binary(op, l, r) = peel(e).kind {
+        let back = match op {
+            BinaryOp::Lt => BinaryOp::Gt,
+            BinaryOp::Le => BinaryOp::Ge,
+            BinaryOp::Gt => BinaryOp::Lt,
+            BinaryOp::Ge => BinaryOp::Le,
+            BinaryOp::Eq => op,
+            BinaryOp::Ne => op,
+            default => BinaryOp::And,
+        };
+        if back == BinaryOp::And {
+            return out;
+        }
+        if let ExprKind::Name(n) = peel(l).kind {
+            if let Option::Some(k) = number(r) {
+                out.push((n, op, k));
+            }
+        } else if let ExprKind::Name(n) = peel(r).kind {
+            if let Option::Some(k) = number(l) {
+                out.push((n, back, k));
+            }
+        }
+    }
+    return out;
+}
+
+fn number(Expr e) -> Option<int> {
+    return match peel(e).kind {
+        ExprKind::Int(k) => Option::Some(k),
+        ExprKind::Unary(op, x) => match peel(x).kind {
+            ExprKind::Int(k) => if op == UnaryOp::Neg && k != LEAST {
+                Option::Some(-k)
+            } else {
+                Option::None
+            },
+            default => Option::None,
+        },
+        default => Option::None,
+    };
+}
+
+/// Whether `n` may give `name` another value, or binds another `name`.
+fn changes(Node n, string name) -> bool {
+    let hit = match n {
+        Node::Expr(e) => match e.kind {
+            ExprKind::Assign(target, _, _) => is_name(target, name),
+            ExprKind::Adjust(a) => is_name(a.target, name),
+            ExprKind::Lambda(_) => true,
+            ExprKind::Match(_, _) => true,
+            ExprKind::If(x) => !is_test(x.cond),
+            ExprKind::Unary(op, x) => op == UnaryOp::Mut && is_name(x, name),
+            default => false,
+        },
+        Node::Pattern(p) => match p.kind {
+            PatternKind::Bind(x) => x == name,
+            PatternKind::Record(_) => true,
+            default => false,
+        },
+        Node::Stmt(s) => match s.kind {
+            StmtKind::While(w) => !is_test(w.cond),
+            default => false,
+        },
+        default => false,
+    };
+    if hit {
+        return true;
+    }
+    for c in children(n) {
+        if changes(c, name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn is_test(Condition c) -> bool {
+    return match c {
+        Condition::Test(_) => true,
+        Condition::Let(_, _) => false,
+    };
+}
+
+fn is_name(Expr e, string name) -> bool {
+    return match peel(e).kind {
+        ExprKind::Name(x) => x == name,
+        default => false,
+    };
+}
+
+/// Where an `#[allow(…)]` stands for, and what it names.
+class Allow {
+    pub start: int,
+    pub end: int,
+    pub names: Vec<string>,
+}
+
+/// The `#[allow(…)]`s of a file.
+fn allows(Vec<Node> nodes) -> Vec<Allow> {
+    let out: Vec<Allow> = [];
+    for n in nodes {
+        allows_in(n, out);
+    }
+    return out;
+}
+
+fn allows_in(Node n, Vec<Allow> out) {
+    match n {
+        Node::Item(x) => allowed_by(x.attrs, x.start, x.end, out),
+        Node::Stmt(s) => match s.kind {
+            StmtKind::Region(r) => allowed_by(r.attrs, s.start, s.end, out),
+            default => (),
+        },
+        default => (),
+    }
+    for c in children(n) {
+        allows_in(c, out);
+    }
+}
+
+fn allowed_by(Vec<Attribute> attrs, int start, int end, Vec<Allow> out) {
+    for a in attrs {
+        if a.name.text == "allow" {
+            let names: Vec<string> = [];
+            for x in a.args {
+                if let AttrValue::Name(name) = x.value {
+                    names.push(name);
+                }
+            }
+            out.push(new Allow(start, end, names));
+        }
+    }
+}
+
+/// `list` without the warnings that `allows` name.
+fn without(Vec<Diagnostic> list, Vec<Allow> allows) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = [];
+    for d in list {
+        let hide = false;
+        if d.severity != Severity::Error {
+            for a in allows {
+                for name in a.names {
+                    hide = hide ||
+                           (name == "warnings" || name == d.code) &&
+                           a.start <= d.start &&
+                           d.start < a.end;
+                }
+            }
+        }
+        if !hide {
+            out.push(d);
+        }
+    }
+    return out;
+}

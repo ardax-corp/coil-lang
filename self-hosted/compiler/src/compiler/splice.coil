@@ -26,6 +26,7 @@ use compiler::types::EnumDef;
 use compiler::types::Niche;
 use compiler::types::Ty as Type;
 use compiler::types::cases;
+use compiler::types::is_odd;
 use compiler::types::is_apart;
 use compiler::types::is_number;
 use compiler::types::is_pair;
@@ -385,6 +386,10 @@ fn plain(Tree body) -> bool {
 }
 
 fn in_the_same_words(Type t, Vec<EnumDef> enums) -> bool {
+    if is_odd(t) {
+        // It is an object there.
+        return false;
+    }
     for x in leaves(t) {
         if x == Type::String || x == Type::Unit || is_number(x, enums) || is_vec(x) {
             continue;

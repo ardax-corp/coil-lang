@@ -1699,7 +1699,7 @@ impl Parser {
             self.fail(
                 "a range is not a pattern",
                 "",
-                "bind the value and test it with a guard: `n if n >= 1 && n < 9 => …`",
+                "bind the value and test it in the arm: `n => if n >= 1 && n < 9 { … } else { … }`",
             );
         }
         return p;
@@ -1748,7 +1748,7 @@ impl Parser {
                     "a float is not a pattern"
                 },
                 "",
-                "bind the value and compare it in a guard: `x if x == … => …`",
+                "bind the value and compare it in the arm: `x => if x == … { … } else { … }`",
             );
             return self.pattern_node(start, PatternKind::Error);
         }
@@ -1780,7 +1780,7 @@ impl Parser {
                 start,
                 self.before(),
                 "",
-                "patterns take no bool literals; use `if` / `else` on a bool, or a guard",
+                "patterns take no bool literals; use `if` / `else` on a bool",
             );
         }
         return self.pattern_node(start, PatternKind::Bind(path.segments[0].text));

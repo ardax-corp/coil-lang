@@ -1,6 +1,6 @@
 // The traits of a program and which types have them.
 use collections::map::HashMap;
-use compiler::types::{bare, Ty, has_assoc, parts, rebuilt, same_head};
+use compiler::types::{args_of, bare, bare_of, Ty, has_assoc, parts, rebuilt, same_head, with};
 
 class Trait {
     /// With its module's path.
@@ -8,17 +8,32 @@ class Trait {
     /// The names of its type parameters. The first is the type that has the
     /// trait.
     pub params: Vec<string>,
+    /// How many types each of them takes: 1 for `F: * -> *`, 0 for a type.
+    pub arity: Vec<int>,
     /// Its functions, by name.
     pub methods: HashMap<string, int>,
     /// Their names in the order they stand.
     pub order: Vec<string>,
     /// The names of the types that each instance has: `type Item;`
     pub types: Vec<string>,
+    /// How many types each of these takes: 1 for `type Ref<T>;`
+    pub takes: Vec<int>,
     /// The traits a type with this one has too.
     pub above: Vec<int>,
     /// Whether it is one every program has.
     pub native: bool,
     pub refusal: Option<string>,
+}
+
+impl Trait {
+    /// How many types the one that has the trait takes.
+    pub fn kind() -> int {
+        return if self.arity.len() == 0 {
+            0
+        } else {
+            self.arity[0]
+        };
+    }
 }
 
 /// `impl Trait for Type { … }`
@@ -39,6 +54,16 @@ class Instance {
 }
 
 impl Instance {
+    /// Whether it can be the instance for these arguments of its trait.
+    pub fn takes(Vec<Ty> all) -> bool {
+        for i in 0..self.args.len() {
+            if !can_be(self.args[i], all[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /// `t` of a function of the trait with the types this instance names in it.
     pub fn named(Ty t) -> Ty {
         if !has_assoc(t) {
@@ -47,6 +72,12 @@ impl Instance {
         if let Ty::Assoc(of, name, own) = t {
             if of == self.of && is_alike(own, self.args[0]) {
                 return self.types.get(name).unwrap_or(t);
+            }
+            if let Option::Some(head) = bare_of(own) {
+                if of == self.of && head == self.args[0] {
+                    // `Ref<T>`: its own types are those of `own`.
+                    return with(self.types.get(name).unwrap_or(t), args_of(own));
+                }
             }
         }
         let out: Vec<Ty> = [];
@@ -82,10 +113,11 @@ fn is_alike(Ty one, Ty two) -> bool {
     return true;
 }
 
-/// Type parameter `param` has the trait `of`.
+/// Type parameter `param` has the trait `of`, whose other arguments are `more`.
 class Bound {
     pub param: int,
     pub of: int,
+    pub more: Vec<Ty>,
 }
 
 class Traits {

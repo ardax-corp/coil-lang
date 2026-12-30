@@ -1,0 +1,348 @@
+// What a program says of its memory: `#[memory(X)]` or `#[allocator(X, …)]` on
+// `main`, and the classes that are strategies of their own, `#[memory_strategy(x)]`.
+//
+// Only `Counting` is made: `main` with another strategy is refused by the checker.
+use compiler::load::Module;
+use syntax::ast::AttrValue;
+use syntax::ast::Attribute;
+use syntax::ast::Class;
+use syntax::ast::ExprKind;
+use syntax::ast::Function;
+use syntax::ast::Impl;
+use syntax::ast::Item;
+use syntax::ast::ItemKind;
+use syntax::ast::StmtKind;
+use syntax::ast::Type;
+use syntax::ast::TypeKind;
+use syntax::diagnostic::Diagnostic;
+use text::Joined;
+
+/// The class of `mem` and the name of each strategy of the compiler.
+static let OWN: Vec<(string, string)> = [
+    ("Counting", "rc"),
+    ("NoFree", "none"),
+    ("Arena", "arena"),
+    ("MarkSweep", "gc"),
+];
+
+static let CAPABILITIES: Vec<string> = ["counts", "counts_all", "frees", "collects", "traces"];
+
+/// How many numbers `choose` gives: the capacity, when to collect, how far the heap
+/// grows until it collects again, and how deep a collection goes.
+const OPTIONS: int = 4;
+
+/// Whether `name` is a strategy that comes with the compiler.
+fn is_own(string name) -> bool {
+    for x in OWN {
+        if x[0] == name {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The attribute that chooses the memory of the program.
+fn choice(Vec<Attribute> attrs) -> Option<Attribute> {
+    for a in attrs {
+        if a.name.text == "memory" || a.name.text == "allocator" {
+            return Option::Some(a);
+        }
+    }
+    return Option::None;
+}
+
+/// The strategy that `a` names, or "".
+fn named(Attribute a) -> string {
+    if a.args.len() == 0 || a.args[0].key.is_some() {
+        return "";
+    }
+    return match a.args[0].value {
+        AttrValue::Name(n) => n,
+        default => "",
+    };
+}
+
+/// The options of the memory that the program's `main` states, 0 where it states none.
+/// What is wrong with that and with the strategies of the program is added to the
+/// mistakes of the modules.
+fn choose(Vec<Module> modules) -> Vec<int> {
+    let options: Vec<int> = [];
+    for _ in 0..OPTIONS {
+        options.push(0);
+    }
+    let names: Vec<string> = [];
+    let types: Vec<string> = [];
+    for i in 0..modules.len() {
+        if modules[i].native {
+            continue;
+        }
+        for item in modules[i].tree.items {
+            if let ItemKind::Class(c) = item.kind {
+                match registered(modules[i], item, c, names) {
+                    Result::Ok(key) => {
+                        if key != "" {
+                            names.push(key);
+                            types.push(c.name.text);
+                        }
+                    },
+                    Result::Err(why) => modules[i]
+                        .diagnostics
+                        .push(Diagnostic::error("E0416", why, item.start, item.end)),
+                }
+            }
+        }
+    }
+    for i in 0..modules.len() {
+        for item in modules[i].tree.items {
+            let why = "";
+            if let ItemKind::Function(f) = item.kind {
+                if f.name.text != "main" {
+                    continue;
+                }
+                if let Option::Some(a) = choice(item.attrs) {
+                    let name = named(a);
+                    if i > 0 {
+                        why = "`#[allocator(...)]` or `#[memory(...)]` chooses the program's memory strategy, so only the entry module's `fn main` may carry it";
+                    } else if !is_own(name) {
+                        if !has(types, name) {
+                            why = unknown(name);
+                        }
+                    } else if a.name.text == "allocator" {
+                        why = apply(a, name, options);
+                    }
+                }
+            }
+            if why != "" {
+                modules[i].diagnostics.push(Diagnostic::error("E0416", why, item.start, item.end));
+            }
+        }
+    }
+    return options;
+}
+
+/// What is wrong with a strategy that nobody knows.
+fn unknown(string name) -> string {
+    let all: Vec<string> = [];
+    for x in OWN {
+        all.push("`" + x[0] + "`");
+    }
+    return "unknown memory strategy `" + name + "` (expected " + all.join(" or ") + ")";
+}
+
+/// Puts what `a` states in `options`; gives what is wrong, or "".
+fn apply(Attribute a, string strategy, Vec<int> options) -> string {
+    let seen: Vec<string> = [];
+    for x in a.args {
+        let key = match x.key {
+            Option::Some(k) => k.text,
+            Option::None => "",
+        };
+        if key == "" {
+            continue;
+        }
+        let name = if key == "arena_size" && strategy == "Arena" {
+            "capacity"
+        } else {
+            key
+        };
+        if has(seen, name) {
+            return "duplicate allocator argument `" + key + "`";
+        }
+        seen.push(name);
+        let collects = strategy == "Counting" || strategy == "MarkSweep";
+        let at = if name == "capacity" {
+            0
+        } else if name == "gc_threshold" && collects {
+            1
+        } else if name == "growth_factor" && collects {
+            2
+        } else if name == "max_depth" && strategy == "Counting" {
+            3
+        } else {
+            -1
+        };
+        if at < 0 {
+            return "unknown allocator argument `" + key + "` for " + strategy;
+        }
+        let least = if at == 2 {
+            2
+        } else {
+            1
+        };
+        let n = match x.value {
+            AttrValue::Int(n) => n,
+            default => 0,
+        };
+        if n < least {
+            return "allocator argument `" + key + "` must be an integer >= " + least.show();
+        }
+        options[at] = n;
+    }
+    return "";
+}
+
+/// The name under which class `c` is a strategy, or "" where it is none. `names` are
+/// those of others.
+fn registered(Module m, Item item, Class c, Vec<string> names) -> Result<string, string> {
+    let key = "";
+    let marks = 0;
+    for a in item.attrs {
+        if a.name.text == "memory_strategy" {
+            marks += 1;
+            if a.args.len() == 1 {
+                key = named(a);
+            }
+        }
+    }
+    if marks == 0 {
+        return Result::Ok("");
+    }
+    if marks > 1 || key == "" || c.type_params.len() > 0 {
+        return Result::Err("expected one `#[memory_strategy(Name)]` on a concrete class");
+    }
+    let found = false;
+    for other in m.tree.items {
+        if let ItemKind::Impl(x) = other.kind {
+            if is_strategy(m, x) && is_type(x.target, c.name.text) {
+                found = true;
+                capable(x)?;
+                break;
+            }
+        }
+    }
+    if !found {
+        return Result::Err(
+            "allocator `" + c.name.text + "` needs an impl of `mem::Strategy` in its module",
+        );
+    }
+    let taken = is_own(key) || is_own(c.name.text);
+    for x in OWN {
+        taken = taken || x[1] == key;
+    }
+    if taken {
+        return Result::Err("allocator name `" + key + "` is reserved for a built-in strategy");
+    }
+    if has(names, key) {
+        return Result::Err("duplicate allocator name `" + key + "` in this program");
+    }
+    return Result::Ok(key);
+}
+
+/// Whether `x` is an impl of `mem::Strategy`, which the module has to import.
+fn is_strategy(Module m, Impl x) -> bool {
+    let own = "";
+    for i in m.imports {
+        if i.item == "Strategy" {
+            own = i.name;
+        }
+    }
+    return match x.of {
+        Option::Some(p) => own != "" && p.segments.len() == 1 && p.segments[0].text == own,
+        Option::None => false,
+    };
+}
+
+fn is_type(Type t, string name) -> bool {
+    return match t.kind {
+        TypeKind::Named(p, args) => args.len() == 0 &&
+                                    p.segments.len() == 1 &&
+                                    p.segments[0].text == name,
+        default => false,
+    };
+}
+
+/// Whether the functions of `x` say what the runtime can do.
+fn capable(Impl x) -> Result<unit, string> {
+    let said: Vec<string> = [];
+    let bits = 0;
+    if x.type_params.len() > 0 {
+        return Result::Err("a memory strategy must be a concrete type");
+    }
+    for m in x.members {
+        if let ItemKind::Function(f) = m.kind {
+            let name = f.name.text;
+            if !f.is_static || f.returns.is_none() || f.body.is_none() || f.is_gen {
+                return Result::Err(
+                    "a memory strategy capability must be a static function returning bool",
+                );
+            }
+            let at = -1;
+            for i in 0..CAPABILITIES.len() {
+                if CAPABILITIES[i] == name {
+                    at = i;
+                }
+            }
+            if at < 0 {
+                return Result::Err("unknown memory strategy capability `" + name + "`");
+            }
+            let no_alloc = false;
+            for a in m.attrs {
+                no_alloc = no_alloc || a.name.text == "no_alloc";
+            }
+            let gives_bool = match f.returns {
+                Option::Some(t) => is_type(t, "bool"),
+                Option::None => false,
+            };
+            if !no_alloc || f.type_params.len() > 0 || f.params.params.len() > 0 || !gives_bool {
+                return Result::Err("expected `#[no_alloc] pub static fn " + name + "() -> bool`");
+            }
+            match constant(f) {
+                Option::Some(b) => {
+                    if b {
+                        bits = bits | 1 << at;
+                    }
+                },
+                Option::None => {
+                    return Result::Err(
+                        "memory strategy capability `" + name +
+                        "` must return a compile-time constant",
+                    );
+                },
+            }
+            if has(said, name) {
+                return Result::Err("duplicate memory strategy capability `" + name + "`");
+            }
+            said.push(name);
+        }
+    }
+    for c in CAPABILITIES {
+        if !has(said, c) {
+            return Result::Err("missing memory strategy capability `" + c + "`");
+        }
+    }
+    // Those of `Counting`, `Arena`, `MarkSweep` and `NoFree`.
+    if bits != 15 && bits != 1 && bits != 25 && bits != 0 {
+        return Result::Err(
+            "the runtime cannot implement this combination of memory strategy capabilities",
+        );
+    }
+    return Result::Ok(());
+}
+
+/// The bool that `f` gives, where that is all it does.
+fn constant(Function f) -> Option<bool> {
+    if let Option::Some(b) = f.body {
+        if b.stmts.len() == 1 && b.tail.is_none() {
+            if let StmtKind::Return(Option::Some(e)) = b.stmts[0].kind {
+                if let ExprKind::Bool(x) = e.kind {
+                    return Option::Some(x);
+                }
+            }
+        }
+        if let Option::Some(e) = b.tail {
+            if let ExprKind::Bool(x) = e.kind {
+                return Option::Some(x);
+            }
+        }
+    }
+    return Option::None;
+}
+
+fn has(Vec<string> list, string x) -> bool {
+    for y in list {
+        if x == y {
+            return true;
+        }
+    }
+    return false;
+}

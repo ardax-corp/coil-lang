@@ -6,6 +6,7 @@ use compiler::check::name_of;
 use compiler::hir::Arm;
 use compiler::hir::Bin;
 use compiler::hir::Body;
+use compiler::builtin::FN_KEY;
 use compiler::hir::Kind;
 use compiler::hir::is_local;
 use compiler::hir::Node;
@@ -15,6 +16,7 @@ use compiler::hir::Un;
 use compiler::hir::bin_text;
 use compiler::hir::un_text;
 use compiler::hir::vec_text;
+use compiler::linear::is_linear;
 use compiler::types::Niche;
 use compiler::types::is_rank;
 use compiler::types::Ty;
@@ -26,7 +28,7 @@ use compiler::types::record_fields;
 use compiler::types::parts as type_parts;
 use compiler::types::cases;
 use compiler::types::enum_name;
-use compiler::types::element;
+use compiler::types::turned;
 use compiler::types::has_assoc;
 use compiler::types::has_fn;
 use compiler::types::is_enum;
@@ -338,6 +340,7 @@ impl Printer {
         return match t {
             Ty::Range(e) => "Range { inclusive: false, float: " + is_float(e).show() + " }",
             Ty::RangeInclusive(e) => "Range { inclusive: true, float: " + is_float(e).show() + " }",
+            Ty::Tuple(items) => "Tuple { arity: " + items.len().show() + " }",
             default => "Array",
         };
     }
@@ -409,6 +412,23 @@ impl Printer {
             self.turn(f, n, pad);
             return;
         }
+        if let Kind::Call(_, name, _) = n.kind {
+            if name == FN_KEY {
+                self.lines.push(pad + "block : int");
+                self.lines.push(pad + "  block : unit");
+                self.lines.push(pad + "    builtin Panic { explicit: true } : never");
+                self
+                    .lines
+                    .push(
+                        pad + "      lit " + quoted(
+                            "fn_key() in `" + self.body.name + "` reached without its type arguments (a shared generic body); call it at concrete types",
+                        ) + " : string",
+                    );
+                self.lines.push(pad + "  =>");
+                self.lines.push(pad + "    lit 0 : int");
+                return;
+            }
+        }
         let head = match n.kind {
             Kind::Int(k) => "lit " + k.show(),
             Kind::Float(x) => "lit " + float_text(x),
@@ -456,7 +476,27 @@ impl Printer {
             Kind::Static(name, _) => "global " + name,
             Kind::Call(_, name, args) => {
                 below = args;
-                "call " + name
+                if name == "mem_region_enter" {
+                    "builtin RegionEnter"
+                } else if name == "mem_region_exit" {
+                    "builtin RegionExit"
+                } else {
+                    "call " + name
+                }
+            },
+            Kind::Linear(how, args) => {
+                below = args;
+                if is_linear(how) {
+                    "call " + how
+                } else if args.len() == 1 {
+                    if how == "-" {
+                        "un Neg"
+                    } else {
+                        "un BitNot"
+                    }
+                } else {
+                    "bin overloaded `" + how + "`"
+                }
             },
             Kind::Over(sign, _, args) => {
                 below = args;
@@ -557,7 +597,7 @@ impl Printer {
             },
             Kind::ForIn(p, range, x) => {
                 below = [range, x];
-                "for " + self.pattern(p, element(self.body.exprs[range].ty)) + " in (" +
+                "for " + self.pattern(p, turned(self.body.exprs[range].ty)) + " in (" +
                 self.counted(self.body.exprs[range].ty) + ")"
             },
             Kind::Break => "break",
@@ -608,6 +648,8 @@ impl Printer {
                 below = [x, i];
                 if self.body.exprs[x].ty == Ty::String {
                     "index String"
+                } else if is_tuple(self.body.exprs[x].ty) {
+                    "index Tuple"
                 } else {
                     "index Array"
                 }

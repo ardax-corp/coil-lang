@@ -444,6 +444,11 @@ impl Effects {
             Kind::Opaque(x) => {
                 out = self.sources(f, body, x, wide);
             },
+            Kind::Linear(how, args) => {
+                if how == "matrix" {
+                    out = self.sources(f, body, args[0], wide);
+                }
+            },
             Kind::YieldFrom(x) => {
                 out = self.sources(f, body, x, wide);
             },
@@ -706,6 +711,16 @@ fn item_in(Body body, int at) -> int {
     };
 }
 
+/// Whether the item `at` is an argument of `f(...t)`, which the program does not
+/// name.
+fn is_spread(Body body, int at) -> bool {
+    return match body.exprs[at].kind {
+        Kind::Item(x, _) => body.exprs[x].start == body.exprs[at].start &&
+                            body.exprs[x].end == body.exprs[at].end,
+        default => false,
+    };
+}
+
 fn named(Option<Body> body, int param) -> string {
     return match body {
         Option::Some(b) => b.locals[param].name,
@@ -901,7 +916,8 @@ fn into_readonly(
                     Option::Some(t) => is_sealed_at_top(t),
                     Option::None => false,
                 };
-                if !seals || item_in(body, args[i]) >= 0 {
+                let item = item_in(body, args[i]);
+                if !seals || item >= 0 && !is_spread(body, item) {
                     continue;
                 }
                 let by: Vec<int> = [];
@@ -1116,7 +1132,14 @@ fn into_tuple(Vec<Diagnostic> out, Body body, Node node, int place, string messa
         return;
     }
     let help = "`let c = t[0]; c.x = 9; t = (c, t[1]);`";
+    if is_spread(body, at) {
+        return;
+    }
     if let Kind::Item(x, i) = body.exprs[at].kind {
+        // One that `...t` gives has no place of its own.
+        if body.exprs[at].start == node.start && body.exprs[at].end == node.end {
+            return;
+        }
         if let Kind::Local(l) = body.exprs[x].kind {
             let t = body.locals[l].name;
             help = other_tuple(t, i, items_of(body.exprs[x].ty).len());
@@ -1202,6 +1225,10 @@ fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
                 let written: Vec<int> = [];
                 for a in args {
                     let l = root(body, a);
+                    let item = item_in(body, a);
+                    if has(effect.writes, i) && item >= 0 && is_spread(body, item) {
+                        return Option::Some("an item of `f(...t)` that the function changes");
+                    }
                     if has(effect.writes, i) && l != -1 {
                         for x in to {
                             if x == l {
@@ -1222,11 +1249,6 @@ fn unwritable(Body body, Vec<Effect> all) -> Option<string> {
                 }
             },
             default => {},
-        }
-        for l in to {
-            if l >= 0 && body.locals[l].kind == LocalKind::Const {
-                return Option::Some("a write to a constant");
-            }
         }
     }
     return Option::None;

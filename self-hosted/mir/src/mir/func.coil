@@ -2,6 +2,17 @@
 // `compiler/src/mir/func.rs`.
 use mir::inst::{Inst, Term, Ty};
 
+/// `#[inline]`, `#[inline(always)]`, `#[inline(never)]`, `#[cold]` and `#[hot]`.
+const INLINE: int = 1;
+
+const ALWAYS: int = 2;
+
+const NEVER: int = 4;
+
+const COLD: int = 8;
+
+const HOT: int = 16;
+
 /// The bodies of a program, as an archive keeps them (`mir::read`).
 class Section {
     pub scopes: Vec<InlineScope>,
@@ -121,6 +132,9 @@ class Func {
     pub cleanup: Option<Func>,
     /// The function that returns this one's two words unboxed.
     pub pair_twin: Option<int>,
+    /// What the source says of copying it into who calls it: the bits below. An
+    /// archive does not keep it.
+    pub hints: int,
 }
 
 class Flags {
@@ -177,6 +191,7 @@ impl Func {
             Option::None,
             Option::None,
             Option::None,
+            0,
         );
     }
 

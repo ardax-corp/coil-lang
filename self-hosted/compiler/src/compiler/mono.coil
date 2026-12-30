@@ -11,10 +11,14 @@ use compiler::build::is_literal;
 use compiler::check::Signature;
 use compiler::check::at_name;
 use compiler::check::has_rest;
+use compiler::check::has_text;
 use compiler::check::names_in;
 use compiler::check::short;
+use compiler::cells::cells;
 use compiler::hir::Bin;
 use compiler::hir::Body;
+use compiler::builtin::FN_KEY;
+use compiler::keys::key_of;
 use compiler::hir::is_float_op;
 use compiler::hir::Kind;
 use compiler::hir::Arm;
@@ -23,9 +27,11 @@ use compiler::erase::erase;
 use compiler::hir::Pat;
 use compiler::hir::Un;
 use compiler::traits::Traits;
+use compiler::plain::plain;
 use compiler::power::byte_power;
 use compiler::types::Case;
 use compiler::types::ClassDef;
+use compiler::types::ENDLESS;
 use compiler::types::EnumDef;
 use compiler::types::Field;
 use compiler::types::RIGID;
@@ -34,6 +40,9 @@ use compiler::types::Rank;
 use compiler::types::is_rank;
 use compiler::types::Ty;
 use compiler::types::has_form;
+use compiler::types::args_of;
+use compiler::types::bare_of;
+use compiler::types::is_bare;
 use compiler::types::is_beyond;
 use compiler::types::is_record;
 use compiler::types::is_array;
@@ -297,6 +306,22 @@ fn is_there(Body b, int x) -> bool {
     };
 }
 
+/// The pattern for case `tag` that puts the payloads, of these types, into `locals`.
+fn binds(int tag, Vec<int> locals, Vec<Ty> payload) -> Pat {
+    let parts: Vec<Pat> = [];
+    for i in 0..locals.len() {
+        parts
+            .push(
+                if payload[i] == Ty::Unit {
+                    Pat::Any
+                } else {
+                    Pat::Bind(locals[i])
+                },
+            );
+    }
+    return Pat::Case(tag, parts);
+}
+
 /// Another expression for the place `x`.
 fn again(Body b, int x, Ty t) -> int {
     return add(b, b.exprs[x], t, b.exprs[x].kind);
@@ -398,7 +423,8 @@ impl Mono {
     }
 
     /// `b` for these types, its calls of functions made for theirs.
-    pub fn made(Body b, int from, Vec<Ty> args) -> Body {
+    pub fn made(Body of, int from, Vec<Ty> args) -> Body {
+        let b = plain(of);
         self.own = args;
         for n in b.exprs {
             let named = match n.kind {
@@ -454,6 +480,8 @@ impl Mono {
                     let inclusive = same_head(b.exprs[over].ty, Ty::RangeInclusive(Ty::Int));
                     let ends = add(b, n, b.exprs[over].ty, Kind::Ends(over, inclusive));
                     b.exprs[i].kind = Kind::ForIn(p, ends, x);
+                } else if let Ty::Tuple(items) = b.exprs[over].ty {
+                    b.exprs[i].kind = Kind::ForIn(p, listed(b, n, over, items), x);
                 }
             }
             i += 1;
@@ -568,12 +596,34 @@ impl Mono {
                 continue;
             }
             if let Kind::Call(f, name, words) = n.kind {
+                if name == FN_KEY {
+                    let of: Vec<string> = [];
+                    for t in args {
+                        of.push(ty_text(t));
+                    }
+                    if let Kind::Str(own) = b.exprs[words[0]].kind {
+                        let all = own + "<" + of.join(", ") + ">";
+                        b.exprs[i] = new Node(ty, n.start, n.end, Kind::Int(key_of(all)));
+                    }
+                    i += 1;
+                    continue;
+                }
                 if self.functions[f].native == "format" {
                     for j in 1..words.len() {
                         words[j] = self.text(b, words[j], self.ty(b.exprs[words[j]].ty, args));
                     }
                     b.exprs[i] = new Node(ty, n.start, n.end, Kind::Call(f, name, words));
                 }
+            }
+            if let Kind::Linear(how, words) = n.kind {
+                let types: Vec<Ty> = [];
+                for x in words {
+                    types.push(self.ty(b.exprs[x].ty, args));
+                }
+                let whole = new Node(ty, n.start, n.end, n.kind);
+                b.exprs[i] = new Node(ty, n.start, n.end, cells(b, whole, how, words, types));
+                i += 1;
+                continue;
             }
             if let Kind::CallValue(to, words) = n.kind {
                 if is_rank(b.exprs[to].ty) {
@@ -620,6 +670,18 @@ impl Mono {
                 i += 1;
                 continue;
             }
+            if let Kind::Index(x, at) = n.kind {
+                if let Ty::Tuple(items) = self.ty(b.exprs[x].ty, args) {
+                    b.exprs[i] = new Node(
+                        ty,
+                        n.start,
+                        n.end,
+                        self.picked(b, n, ty, x, Ty::Tuple(items), at),
+                    );
+                    i += 1;
+                    continue;
+                }
+            }
             if ty != n.ty {
                 b.exprs[i] = new Node(ty, n.start, n.end, n.kind);
             }
@@ -627,6 +689,33 @@ impl Mono {
         }
         b.lambdas = Vec::new();
         return b;
+    }
+
+    /// Item `at` of the tuple `x`, whose type is `whole`.
+    fn picked(Body b, Node n, Ty ty, int x, Ty whole, int at) -> Kind {
+        if let Option::Some(i) = number(b, at) {
+            return Kind::Item(x, i);
+        }
+        let t = b.locals.len();
+        b.locals.push(new Local("", whole, LocalKind::Let, Option::None));
+        let of = b.exprs[at].ty;
+        let l = b.locals.len();
+        b.locals.push(new Local("", of, LocalKind::Let, Option::None));
+        let first = add(b, n, Ty::Unit, Kind::Let(t, Option::Some(x)));
+        let next = add(b, n, Ty::Unit, Kind::Let(l, Option::Some(at)));
+        let text = add(b, n, Ty::String, Kind::Str("index out of bounds"));
+        let out = add(b, n, Ty::Never, Kind::Panic(text));
+        let i = items_in(whole) - 1;
+        while i >= 0 {
+            let is = add(b, n, of, Kind::Local(l));
+            let place = add(b, n, of, Kind::Int(i));
+            let test = add(b, n, Ty::Bool, Kind::Bin(Bin::Eq, is, place));
+            let tuple = add(b, n, whole, Kind::Local(t));
+            let item = add(b, n, ty, Kind::Item(tuple, i));
+            out = add(b, n, ty, Kind::If(test, item, Option::Some(out)));
+            i -= 1;
+        }
+        return Kind::Block([first, next], Option::Some(out));
     }
 
     /// Whether the call `k` has not one argument for each parameter, in order.
@@ -719,6 +808,9 @@ impl Mono {
             b.locals.push(new Local("", t, LocalKind::Let, Option::None));
             stmts.push(add(b, n, Ty::Unit, Kind::Let(l, Option::Some(x))));
             let read = add(b, n, t, Kind::Local(l));
+            if let Option::Some(seen) = b.seen.get(x) {
+                b.seen.insert(read, seen);
+            }
             words[k] = match kind {
                 Kind::Named(name, _) => add(b, n, t, Kind::Named(name, read)),
                 Kind::Spread(_) => add(b, n, t, Kind::Spread(read)),
@@ -741,8 +833,29 @@ impl Mono {
                     let t = self.ty(b.exprs[x].ty, args);
                     match t {
                         Ty::Tuple(items) => {
+                            // At the place of the tuple, which tells it from an item
+                            // that the program names.
+                            let seen = b.seen.get(x);
                             for i in 0..items.len() {
-                                all.push(add(b, n, items[i], Kind::Item(again(b, x, t), i)));
+                                let item = add(
+                                    b,
+                                    b.exprs[x],
+                                    items[i],
+                                    Kind::Item(again(b, x, t), i),
+                                );
+                                if let Option::Some(whole) = seen {
+                                    b
+                                        .seen
+                                        .insert(
+                                            item,
+                                            if is_tuple(whole) {
+                                                parts(whole)[i]
+                                            } else {
+                                                whole
+                                            },
+                                        );
+                                }
+                                all.push(item);
                             }
                         },
                         Ty::Array(e, len) => {
@@ -775,7 +888,18 @@ impl Mono {
             slots = more;
             takes = Vec::new();
         } else if rest && slots[fixed] < 0 {
-            slots[fixed] = add(b, n, takes[fixed], Kind::Array(more));
+            slots[fixed] = add(
+                b,
+                n,
+                takes[fixed],
+                if is_tuple(takes[fixed]) {
+                    Kind::Make(0, more)
+                } else if takes[fixed] == Ty::Unit {
+                    Kind::Unit
+                } else {
+                    Kind::Array(more)
+                },
+            );
         }
         let left: Vec<int> = [];
         for i in 0..takes.len() {
@@ -933,13 +1057,18 @@ impl Mono {
                 gives = b.gives ?? b.returns;
             }
         }
-        let single = words(gives, self.out.enums) == 1;
+        let single = !is_tuple(gives) && words(gives, self.out.enums) == 1;
         if let Option::Some(b) = self.out.bodies[f] {
             // Its body is run by the runtime.
             single = single && b.gives.is_none();
         }
         for t in takes {
-            single = single && words(t, self.out.enums) == 1;
+            single = single && !is_tuple(t) && words(t, self.out.enums) == 1;
+        }
+        if let Option::Some(b) = self.out.bodies[f] {
+            // What takes a `()` alone takes nothing as a value.
+            single = single &&
+                     !(b.params == 1 && self.ty(b.locals[0].ty, self.args_of(f)) == Ty::Unit);
         }
         if single {
             return f;
@@ -976,6 +1105,11 @@ impl Mono {
         for t in takes {
             args.push(add(b, of, t, Kind::Local(args.len())));
         }
+        if let Option::Some(own) = self.out.bodies[f] {
+            if own.params == 1 && takes.len() == 0 {
+                args.push(add(b, of, Ty::Unit, Kind::Unit));
+            }
+        }
         let call = add(b, of, gives, Kind::Call(f, name, args));
         b.root = add(b, of, gives, Kind::Block([], Option::Some(call)));
         let at = self.out.bodies.len();
@@ -1007,6 +1141,9 @@ impl Mono {
                 if let Kind::Range(_, _, _) = b.exprs[over].kind {
                     ranges -= 1;
                 }
+                if is_tuple(b.exprs[over].ty) {
+                    return false;
+                }
             }
             if !is_settled(n.ty) {
                 return false;
@@ -1021,6 +1158,14 @@ impl Mono {
                     }
                 },
                 Kind::Fn(_, _) => {
+                    return false;
+                },
+                Kind::Index(x, _) => {
+                    if is_tuple(b.exprs[x].ty) {
+                        return false;
+                    }
+                },
+                Kind::Linear(_, _) => {
                     return false;
                 },
                 Kind::Pack(_) => {
@@ -1072,6 +1217,8 @@ impl Mono {
                 Kind::Str(
                     if names.len() > 0 {
                         "{ " + form + " }"
+                    } else if items.len() == 1 {
+                        "(" + form + ",)"
                     } else {
                         "(" + form + ")"
                     },
@@ -1198,14 +1345,22 @@ impl Mono {
             // What is written out is counted and does not run.
             let written = match b.exprs[words[0]].kind {
                 Kind::Array(_) => is_tuple(ty),
+                Kind::Make(_, _) => is_tuple(ty),
                 Kind::New(_, _) => is_record(ty),
                 default => false,
             };
             if is_array(ty) {
                 return Option::Some(Kind::Len(words[0]));
             }
-            let all = self.items(ty)?;
-            let n = all.len();
+            let n = if ty == Ty::Unit {
+                0
+            } else {
+                items_in(ty)
+            };
+            if n == 0 && ty != Ty::Unit {
+                let all = self.items(ty)?;
+                n = all.len();
+            }
             if written {
                 return Option::Some(Kind::Int(n));
             }
@@ -1548,8 +1703,101 @@ impl Mono {
         if self.instance(self.functions[self.same].of_trait, [of]).is_some() {
             return self.call(b, at, Kind::Call(self.same, "__same", words), [of]);
         }
+        if let Ty::Enum(_, _, _) = ty {
+            return Kind::Call(self.same_enum(at, ty), "__same", words);
+        }
         self.missing = true;
         return Kind::Bin(Bin::Eq, words[0], words[1]);
+    }
+
+    /// The function that is `==` of two values of the enum `ty`: of one case, and
+    /// each payload `==` that of the other.
+    fn same_enum(Node of, Ty ty) -> int {
+        let key = "same " + mark(ty);
+        if let Option::Some(at) = self.known.get(key) {
+            return at;
+        }
+        let at = self.out.bodies.len();
+        // It may call itself.
+        self.known.insert(key, at);
+        self.out.bodies.push(Option::None);
+        self.out.refusals.push(Option::None);
+        self.out.from.push(self.same);
+        self.out.names.insert(at, "__same<" + ty_text(ty) + ">");
+        self.out.types.push(ty_text(ty));
+        let b = new Body(
+            "__same",
+            Option::None,
+            false,
+            2,
+            [
+                new Local("a", ty, LocalKind::Param, Option::None),
+                new Local("b", ty, LocalKind::Param, Option::None),
+            ],
+            Ty::Bool,
+            [],
+            [],
+            0,
+            HashMap::new(),
+            [],
+            0,
+            0,
+            false,
+            [],
+            HashMap::new(),
+            HashMap::new(),
+            self.has_ranges(ty),
+            Option::None,
+        );
+        let arms: Vec<Arm> = [];
+        let all = cases(ty, self.out.enums).unwrap_or(Vec::new());
+        for tag in 0..all.len() {
+            let payload = all[tag].payload;
+            let xs = self.bound(b, payload);
+            let ys = self.bound(b, payload);
+            let same = -1;
+            for i in 0..payload.len() {
+                if payload[i] == Ty::Unit {
+                    continue;
+                }
+                let two: Vec<int> = [
+                    add(b, of, payload[i], Kind::Local(xs[i])),
+                    add(b, of, payload[i], Kind::Local(ys[i])),
+                ];
+                let one = self.call(b, of, Kind::Call(self.eq, "eq", two), [payload[i]]);
+                let part = add(b, of, Ty::Bool, one);
+                same = if same < 0 {
+                    part
+                } else {
+                    add(b, of, Ty::Bool, Kind::And(same, part))
+                };
+            }
+            if same < 0 {
+                same = add(b, of, Ty::Bool, Kind::Bool(true));
+            }
+            let own: Vec<Arm> = [new Arm(binds(tag, ys, payload), same)];
+            if all.len() > 1 {
+                own.push(new Arm(Pat::Any, add(b, of, Ty::Bool, Kind::Bool(false))));
+            }
+            let other = add(b, of, ty, Kind::Local(1));
+            let inner = add(b, of, Ty::Bool, Kind::Match(other, own));
+            arms.push(new Arm(binds(tag, xs, payload), inner));
+        }
+        let first = add(b, of, ty, Kind::Local(0));
+        let whole = add(b, of, Ty::Bool, Kind::Match(first, arms));
+        b.root = add(b, of, Ty::Bool, Kind::Block([], Option::Some(whole)));
+        self.out.bodies[at] = Option::Some(b);
+        return at;
+    }
+
+    /// A local for each of these types.
+    fn bound(Body b, Vec<Ty> types) -> Vec<int> {
+        let out: Vec<int> = [];
+        for t in types {
+            out.push(b.locals.len());
+            b.locals.push(new Local("", t, LocalKind::Pattern, Option::None));
+        }
+        return out;
     }
 
     /// Whether a value of type `t` has something in it with an `Eq` of its own.
@@ -1646,7 +1894,7 @@ impl Mono {
         self.todo.push(at);
         let refusal = self.out.refusals[f];
         if self.is_endless(args) {
-            refusal = Option::Some("types in types without end");
+            refusal = Option::Some(ENDLESS);
         }
         self
             .out
@@ -1679,12 +1927,17 @@ impl Mono {
             };
         }
         let of = parts(t);
-        if of.len() == 0 {
+        if of.len() == 0 || is_bare(t) {
             return t;
         }
         let all: Vec<Ty> = [];
         for x in of {
             all.push(self.ty(x, args));
+        }
+        if let Ty::App(_) = t {
+            // Of a type that is known by now.
+            t = rebuilt(t, all);
+            all = args_of(t);
         }
         return match t {
             Ty::Class(i, _, _) => self.class_for(i, all),
@@ -1704,6 +1957,18 @@ impl Mono {
 
     /// The type `name` of the instance of trait `of` for `t`.
     fn named_by(int of, string name, Ty t) -> Ty {
+        if self.traits.all[of].kind() > 0 {
+            let whole = self.made_of.get(mark(t)).unwrap_or(t);
+            if let Option::Some(head) = bare_of(whole) {
+                if let Option::Some(found) = self.instance(of, [head]) {
+                    if let Option::Some(ty) = self.traits.instances[found[0]].types.get(name) {
+                        return self.ty(ty, args_of(whole));
+                    }
+                }
+            }
+            self.missing = true;
+            return Ty::Unknown;
+        }
         if let Option::Some(found) = self.instance(of, [t]) {
             let (at, own) = found;
             if let Option::Some(ty) = self.traits.instances[at].types.get(name) {
@@ -1755,7 +2020,7 @@ impl Mono {
         }
         self.depths.insert("c" + at.show(), self.depth(args));
         if self.is_endless(args) {
-            self.out.classes[at].refusal = Option::Some("types in types without end");
+            self.out.classes[at].refusal = Option::Some(ENDLESS);
             return Ty::Class(at, name, []);
         }
         let fields: Vec<Field> = [];
@@ -2357,7 +2622,7 @@ impl Mono {
             );
         self.depths.insert("e" + at.show(), self.depth(args));
         if self.is_endless(args) {
-            self.out.enums[at].refusal = Option::Some("types in types without end");
+            self.out.enums[at].refusal = Option::Some(ENDLESS);
             return Ty::Enum(at, name, []);
         }
         let cases: Vec<Case> = [];
@@ -2409,7 +2674,7 @@ impl Mono {
                 all.push(b.locals[i].ty);
             }
             for t in all {
-                if t != Ty::Unit && !passes(t, self.out.enums) {
+                if !passes(t, self.out.enums) {
                     return Option::Some("a function value of these");
                 }
             }
@@ -2569,5 +2834,48 @@ fn mark(Ty t) -> string {
         Ty::Tuple(items) => "Tuple" + marks(items),
         Ty::Fn(_, _) => "Fn" + marks(parts(t)),
         default => ty_text(t),
+    };
+}
+
+/// The items of the tuple `x`, all of one type, as an array.
+fn listed(Body b, Node n, int x, Vec<Ty> items) -> int {
+    let whole = b.exprs[x].ty;
+    let l = b.locals.len();
+    b.locals.push(new Local("", whole, LocalKind::Let, Option::None));
+    let first = add(b, n, Ty::Unit, Kind::Let(l, Option::Some(x)));
+    let all: Vec<int> = [];
+    for i in 0..items.len() {
+        let tuple = add(b, n, whole, Kind::Local(l));
+        all.push(add(b, n, items[i], Kind::Item(tuple, i)));
+    }
+    let ty = Ty::Array(items[0], items.len());
+    let array = add(b, n, ty, Kind::Array(all));
+    return add(b, n, ty, Kind::Block([first], Option::Some(array)));
+}
+
+/// The number that `x` is, made of numbers alone.
+fn number(Body b, int x) -> Option<int> {
+    return match b.exprs[x].kind {
+        Kind::Int(n) => Option::Some(n),
+        Kind::Block(_, tail) => number(b, tail?),
+        Kind::Bin(op, l, r) => {
+            let one = number(b, l)?;
+            let two = number(b, r)?;
+            if op == Bin::IntSub {
+                Option::Some(one - two)
+            } else if op == Bin::IntAdd {
+                Option::Some(one + two)
+            } else {
+                Option::None
+            }
+        },
+        default => Option::None,
+    };
+}
+
+fn items_in(Ty t) -> int {
+    return match t {
+        Ty::Tuple(all) => all.len(),
+        default => 0,
     };
 }

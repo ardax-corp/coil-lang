@@ -32,6 +32,8 @@ gets a path like `a/b`.
 | `compiler::check` | names and types; errors with the codes and words of the Rust compiler |
 | `compiler::traits` | the traits of a program and which impl a type has |
 | `compiler::cover` | which patterns of a `match` are never reached and which values are left |
+| `compiler::order` | in which order functions without a declared result are checked |
+| `compiler::packs` | a function with `... xs` once for each list of types it is called with |
 | `compiler::mono` | a body of its own for each list of types a generic function is used with, and for named functions as values |
 | `compiler::format` | the pieces of the text `string::format` is given |
 | `compiler::constant` | values known when compiling: constants, and whether a loop can end |
@@ -43,13 +45,22 @@ gets a path like `a/b`.
 | `compiler::counts` | who owns each object: the reference counts |
 | `compiler::tidy` | copies, phis of one value and empty blocks removed, numbers in order |
 | `compiler::compile` | all of that |
+| `compiler::contracts` | the clauses that impls have from their traits |
+| `compiler::externs` | what C calls a type, how it lays a struct out, and the C functions of a program |
+| `compiler::strategy` | what `#[memory]` on `main` and the strategy classes say |
+| `compiler::region` | where `#[region]` blocks and `mem::region` begin and end |
+| `compiler::no_alloc` | the functions that say they make no object, checked on their MIR |
+| `compiler::keys` | the number of each function that asks `symbol::fn_key` |
+| `compiler::linear` | matrices: the operators, `dot`, `cross` and `matmul` |
+| `compiler::cells` | what the elements of a matrix are to the lowering |
+| `compiler::preludes` | the modules `arbitrary`, `mem`, `process`, `signal`, `simd` and `ffi_buffers`, as Coil source |
 | `compiler::splice` | puts compiled functions into the MIR another compiler made of the program |
 
 ## What it takes
 
 Functions whose parameters, result and locals are `int`, `float`, `bool`,
 `byte`, `string`, `()`, a class, a `Vec`, a tuple, a range, a function or an enum of those, made of `let`, `const`, assignments,
-arithmetic, joins, comparisons, `.len()` of a string, `.show()`, casts, calls of such functions, `if`, `while`, `for` over a range, a `Vec` and what has an iterator,
+arithmetic, joins, comparisons, `.len()` of a string, `.show()`, casts, calls of such functions, `if`, `while`, `for` over a range, a `Vec`, a tuple and what has an iterator,
 `match`, `if let`, `while let`, `?`, `??`, `break`, `continue`, `return` and `panic`; and of `new`
 with its arguments in order or by name, fields read and written, and methods and static functions of a class or an enum.
 
@@ -88,14 +99,18 @@ An enum is one of the program's or an `Option` or `Result`. Its form follows fro
 An enum object never changes. What a pattern binds is borrowed from it where it is only looked
 at, and has its own count otherwise. Payloads may have names, and an enum may hold itself.
 `==` and `!=` compare what two enums hold, `x == E::Plain` only looks at the case. Guards,
-`A | B` patterns and `()` among several payloads are still refused. `tools/compare.py --why` counts what the corpus needs next.
+`A | B` patterns are still refused. `tools/compare.py --why` counts what the corpus needs next.
 
 A tuple is the words of its items, at most 16: each a register of its own as a local, a
 parameter and a result, so making one and taking it apart costs nothing. A tuple of two
 numbers, or of 3 to 16 numbers and single objects at any depth, also is its words as a field
 and as an element of a `Vec`. Other tuples there, and all as a payload of an enum, are one
-object that never changes, as the Rust compiler has them. `==` compares item by item. Tuples of
-one item, with `()` in them or in an order (`a < b`) are refused.
+object that never changes, as the Rust compiler has them. `==` compares item by item. Tuples with
+`()` in them are such objects everywhere, and one with more than 16 words is refused. `t[i]` with a computed
+`i` takes a tuple whose items all have one type, as `for x in t` does.
+
+`()` has no word as a local, a parameter or a result; as a field, an element or a payload it is an
+object without words, as the Rust compiler has it (`fn(()) -> T` and `fn() -> T` are one type).
 
 A class has fields of those types, `pub` or not. An object is a heap object of a
 word a field, and after those the tag of each field whose enum takes two words and the further
@@ -113,13 +128,14 @@ what it reads of it (`Effect.touches`), with the reason.
 
 A name can borrow too: `let c = mut place;`, `for mut x in v` and `use (mut x)` of a function
 value. The object keeps its names, but it is pinned: the next second name it gets is a copy.
-Classes with attributes other than `derive` and the hints
-or with a default value of a field are left out, with the functions that name them.
+Classes with a default value of a field are left out, with the functions that name them.
 
 A class or an enum with a `drop` runs it when its last name ends, at the end of the block that
 has it; the runtime finds it through the table of classes (`Compiled.classes`), where the enums
 come after the classes. An object like that is kept to the end of its block, not to its last use
-(`Op::KeepAlive`).
+(`Op::KeepAlive`), and so is a generator, which is closed there.
+
+`compiler::plain` writes out casts between byte arrays before functions are made of the tree.
 
 A record `{ a: int, b: string }` is a class with that name, made where its type is first seen: its
 fields stand in the order of their names, it has no methods, and nothing copies it. Reading a
@@ -159,7 +175,15 @@ they are, and a call finds their types from its arguments and from what is expec
 `compiler::mono` then makes a body for each list of types that is used, and a class or an enum
 of its own for each list of types, so everything after it only sees types it knows.
 A class of an `int` and one of a `string` have nothing in common but their name. A type parameter that only the result tells and nothing expects
-and types that grow without end are left out.
+is left out, and so are types that grow without end (`fn f<T>(T x) { f((x, 1)); }`): they need one body
+for all types, which gets the size of `T` and its impls when it runs, and `mono` has none.
+
+A function without a declared result is checked before those that call it (`compiler::order`), so the callers know
+what it gives; where generic ones call each other in a circle, one has to declare it. `Option`, `Result`,
+`Sender`, `Thread` and the like without their arguments are of the types that the program uses them with.
+An `F: * -> *` stands for a type without its arguments: `F<A>` is `Ty::App` until a call tells `F`, and
+`Option` alone is `Option<_>` with `Ty::Slot`. An instance's `type Ref<T> = …;` has its own parameters
+behind those of the impl.
 
 A trait has functions, some with a body that an impl may leave out. `x.area()`, `Area::area(x)`,
 `T::make(n)` and an operator are calls of one where the type of `x` has an impl or is a type
@@ -168,6 +192,10 @@ parameter bound by it. The checker leaves the function of the trait in the typed
 up when the program runs. The traits of the language (`Eq`, `Ord`, `Add` to `Rem`, `Show`, `Length`, `Hash`,
 `Into`, `Default`) are a module of `compiler::builtin`; numbers, strings and bools have them without an impl.
 A trait may ask for fields (`x: int`), which any class or record with those has.
+Impls may be for any type: `()`, tuples, arrays and functions as well. Bounds may stand at functions, impls
+and classes (looked at where one is made with `new`), or behind `where` for traits of more types. A
+`c: * -> Constraint` becomes the trait whose function the body calls first. An operator on a type parameter
+needs its trait. `==` of an enum without an `Eq` goes by its case where something in it has one (`mono.same_case`).
 Traits with constants are left out.
 
 A type `Shape` that names a trait is an object with any value that has an impl of it. The checker says
@@ -252,12 +280,22 @@ Functions may share a name: the arguments, or the function type that is expected
 or a `Vec`, and `T... xs` takes the rest as a `Vec<T>`; they are read in the order written. A call
 that leaves arguments out is a function of those (`mono.partial`), and one with more than the function
 takes calls the result. `int -> int -> int` is one type for a function of two and for one that
-gives a function: the runtime sees which it has. `... xs` of any types is left out.
+gives a function: the runtime sees which it has. A function with `... xs` of any types is
+copied for each list of types that calls give it (`f__va0`, `compiler::packs`), 64 at most, until a round of the checker wants no
+new one.
 What the same call also writes to is no part of what a lambda holds (#3816, #3818) or a method gave (#3817),
 and the pin ends with the call (#3819).
 
 `requires` is a check in front of the body and `ensures` one behind it, where each `return` goes;
-`old(x)` is kept at the start. Those on traits, impls of traits and classes are left out.
+`old(x)` is kept at the start. Those of a trait hold for its impls, those of a class for each object, and
+`invariant` and `decreases` of a loop are checked at each turn.
+
+`extern "lib" { }` declares functions of C, `extern struct` records that C lays out, and `ptr` and `ptr<T>` are
+numbers. The library and the address of a function are statics, made before the program runs, and a call is one
+`extern` instruction (`Program.externs`). `extern fn` is a function that C may call (`Program.exports`). Left out:
+`mut S`, `readonly S`, function pointers as types, `userdata` and `#[owned(free = …)]`. `#[inline]`, `#[cold]` and
+`#[hot]` are in `Func.hints` for the optimizer. A `let` with a `Stream` or a generator keeps it open until its
+block ends. Grants (E0410, E0414) are for the program that uses the compiler to check.
 
 `float32` is held as the `float` of the same value, and what makes a new one rounds it (`RoundF32`). A
 string literal where a `Vec<byte>` or a `[byte; N]` is expected is an array of its bytes.
@@ -303,8 +341,12 @@ behind where the Rust compiler's does not is a difference too.
 MIR text is not compared: the Rust
 compiler folds constants even at `-O 0`. `programs.py` writes random programs of
 objects for it, to find missing copies and wrong counts. `errors.py` compares the errors on the
-`compile_fail` files; after a wrong import this compiler stops at that mistake,
-without the ones that follow from it.
+`compile_fail` files: the code, the message, the place, the label and the help. Those that
+differ on purpose are in `tools/errors_known.txt`, with the reason. After a wrong import this
+compiler stops at that mistake, without the ones that follow from it. With `--warnings` it
+compares the warnings instead, of any files. They are found in `compiler::warn` (what never runs,
+bytes that wrap, constants that may change) and `compiler::lost` (writes to a copy that nothing
+reads), and `#[allow(CODE)]` takes them away.
 
 `tools/bench.py` times both compilers from source to MIR on generated programs.
 With `--objects` those have classes, enums, strings and `Vec`s, and `--cost` adds the peak memory

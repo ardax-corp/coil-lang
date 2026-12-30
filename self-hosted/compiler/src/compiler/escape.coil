@@ -52,6 +52,9 @@ fn escape_mistakes(Checked checked, Instances made) -> Vec<(int, Diagnostic)> {
     for f in stated {
         if let Option::Some(b) = made.bodies[f] {
             for a in checked.states.get(f).unwrap_or(Vec::new()) {
+                if a.name.text != "fresh" && a.name.text != "noescape" && a.name.text != "no_alloc" {
+                    continue;
+                }
                 for d in wrong(b, a, x.all[f]) {
                     out.push((checked.functions[f].module, d));
                 }
@@ -381,6 +384,11 @@ impl Follower {
             },
             Kind::Opaque(x) => {
                 out = self.of(f, b, x);
+            },
+            Kind::Linear(how, args) => {
+                if how == "matrix" {
+                    out = self.of(f, b, args[0]);
+                }
             },
             Kind::Yield(_) => {
                 out = OUTSIDE;

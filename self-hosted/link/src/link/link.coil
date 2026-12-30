@@ -2,6 +2,7 @@
 // and the functions of the runtime that its code calls.
 use collections::map::HashMap;
 use compiler::check::INIT;
+use compiler::externs::Externs;
 use compiler::hir::Kind;
 use compiler::lower::RUNTIME;
 use compiler::program::Program;
@@ -73,17 +74,21 @@ class Linked {
     pub exported: Vec<int>,
     /// What a debugger calls the values of each function.
     pub locals: Vec<Locals>,
+    pub externs: Externs,
 }
 
 /// What runs before `main`: it tells the runtime of the classes, and makes the
 /// statics.
 const SETUP: string = "__module_setup";
 
-/// What the compiler says of a function that is refused for another one.
-const CALLS_REFUSED: string = "a call of a function that is refused";
+/// How the compiler starts to say why a function is refused for another one.
+const CALLS_REFUSED: string = "a call of `";
 
 /// And of a function of the runtime.
 const OF_RUNTIME: string = "a function of the runtime";
+
+/// And of a function that a trait only names.
+const OF_IMPLS: string = "a function that only impls have";
 
 /// The name of the function that runs test `n` alone, with `n` after it, and what it
 /// prints last: that the test passed, or this before the text of its error. `coil test`
@@ -372,6 +377,7 @@ impl Linker {
                 exports,
                 exported,
                 locals,
+                self.parts[last].program.externs,
             ),
         );
     }
@@ -806,7 +812,7 @@ fn refused(Program program, int at) -> string {
         k += 1;
         let why = f.code.err().unwrap_or(CALLS_REFUSED);
         // A call of the runtime is code where it is.
-        if why != CALLS_REFUSED && why != OF_RUNTIME {
+        if !why.starts_with(CALLS_REFUSED) && why != OF_RUNTIME {
             return "`" + f.name + "`: " + why;
         }
         if let Option::Some(tree) = f.tree {
@@ -829,14 +835,18 @@ fn refused(Program program, int at) -> string {
     let more = "";
     for g in program.functions {
         let why = g.code.err().unwrap_or(CALLS_REFUSED);
-        if more == "" && g.module == f.module && why != CALLS_REFUSED && why != OF_RUNTIME {
+        if more == "" &&
+           g.module == f.module &&
+           !why.starts_with(CALLS_REFUSED) &&
+           why != OF_RUNTIME &&
+           why != OF_IMPLS {
             more = " (perhaps " + g.name + ": " + why + ")";
         }
     }
     if more == "" && f.module == 0 && program.skipped.len() > 0 {
         more = " (left out: " + program.skipped[0] + ")";
     }
-    return "`" + f.name + "`: " + CALLS_REFUSED + more;
+    return "`" + f.name + "`: " + f.code.err().unwrap_or("it has no code") + more;
 }
 
 /// The name of test `f`.
@@ -1099,6 +1109,7 @@ impl Linked {
             self.exports,
             locals,
             self.memory,
+            self.externs,
         );
     }
 }

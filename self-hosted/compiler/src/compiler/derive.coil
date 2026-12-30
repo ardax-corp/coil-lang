@@ -386,6 +386,9 @@ impl Shape {
             self.show(self.name + "::")
         } else if name == "Eq" {
             self.eq()
+        } else if name == "Ord" && self.value == "bool" {
+            // The checker tells that there is no order.
+            ""
         } else if name == "Ord" {
             self.order("Lt", "<", "<", "false") + self.order("Le", "<", "<=", "true") +
             self.order("Gt", ">", ">", "false") + self.order("Ge", ">", ">=", "true") +
@@ -551,7 +554,8 @@ impl Shape {
         let rights = self.read(p, b, "b_");
         let i = 0;
         for l in self.read(p, a, "a_") {
-            let one = "(" + l + " == " + rights[i] + ")";
+            // A matrix is equal as its rows are.
+            let one = "(__data(" + l + ") == __data(" + rights[i] + "))";
             out = if i == 0 {
                 one
             } else {

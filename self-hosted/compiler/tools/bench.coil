@@ -47,7 +47,7 @@ fn main() {
 fn need_all(Program program) {
     for f in program.functions {
         if let Result::Err(why) = f.code {
-            if why == "a function of the runtime" {
+            if why == "a function of the runtime" || why == "a function that only impls have" {
                 continue;
             }
             panic f.name + ": " + why;

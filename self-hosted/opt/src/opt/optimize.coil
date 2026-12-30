@@ -24,7 +24,7 @@ use opt::loops::out_of_loops;
 use opt::picks::with_picks;
 use opt::passing::passing;
 use opt::regions::in_regions;
-use opt::reach::by_class;
+use mir::reach::by_class;
 use opt::scan::by_bytes;
 use opt::settle::settle;
 use opt::settle::themselves;
@@ -289,7 +289,9 @@ fn loops(Func f, World world) {
         settle(f, themselves(f));
         settled(f, world);
     }
-    by_class(f);
+    if by_class(f) {
+        settle(f, themselves(f));
+    }
 }
 
 fn settled(Func f, World world) {

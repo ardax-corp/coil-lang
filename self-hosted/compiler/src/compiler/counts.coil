@@ -473,6 +473,7 @@ impl Counter {
                     layout: _,
                     args: _,
                 } => own,
+                Op::Ffi { op: _, operand: _, args: _ } => own,
                 default => NO_ROOT,
             },
         };
@@ -2138,6 +2139,7 @@ fn is_fresh(Op op) -> bool {
             kinds: _,
         } => true,
         Op::Cow { src: _, unique: _, field: _ } => true,
+        Op::Ffi { op: _, operand: _, args: _ } => true,
         default => false,
     };
 }

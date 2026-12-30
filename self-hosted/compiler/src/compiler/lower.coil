@@ -2,6 +2,16 @@
 // passes, without the shortcuts that one takes on the way (a shift for a
 // division by a power of two, one compare for a range test).
 use collections::map::HashMap;
+use compiler::externs::CALLBACK;
+use compiler::externs::EXTERN;
+use compiler::externs::Externs;
+use compiler::externs::PTR;
+use compiler::externs::VARIADIC;
+use compiler::externs::extern_number;
+use compiler::externs::passed;
+use compiler::externs::points_at;
+use compiler::externs::structs_of;
+use compiler::externs::tag_of;
 use compiler::counts::Mixed;
 use compiler::counts::count;
 use compiler::hir::Arm;
@@ -11,8 +21,10 @@ use compiler::hir::Gives;
 use compiler::format::Piece;
 use compiler::format::pieces;
 use compiler::hir::Kind;
+use compiler::check::LocalKind;
 use compiler::hir::literal;
 use compiler::hir::Pat;
+use compiler::hir::is_captured;
 use compiler::hir::is_lent;
 use compiler::hir::is_local;
 use compiler::hir::is_total;
@@ -58,13 +70,18 @@ use compiler::types::parts;
 use compiler::types::Niche;
 use compiler::types::is_enum;
 use compiler::types::is_coroutine;
+use compiler::types::closes;
 use compiler::types::is_pair;
 use compiler::types::niche;
 
-use mir::func::{Layout, Func, Loc, LocOf};
+use mir::reach::by_class;
+use mir::func::Layout;
+use mir::func::Func;
+use mir::func::Loc;
+use mir::func::LocOf;
 use syntax::text::unescape;
 use compiler::types::Known;
-use mir::inst::{AllocKind, BinOp, CastKind, CmpOp, Const, LaneShape, Op, PRODUCT_TAG, PhiArg, Term, Ty, UnaryOp, is_heap_word};
+use mir::inst::{AllocKind, BinOp, CastKind, CmpOp, Const, ExternSig, FfiOp, LaneShape, Op, PRODUCT_TAG, PhiArg, Term, Ty, UnaryOp, is_heap_word};
 
 /// What takes a value of any type last, in one word: an object where it has more.
 static let GIVEN: Vec<string> = [
@@ -79,6 +96,11 @@ static let GIVEN: Vec<string> = [
     "gc_weak",
 ];
 
+/// Whether the function value `body` takes a `()` alone, which is taking nothing.
+fn takes_nothing(Body body) -> bool {
+    return body.by_value && body.params == 1 && body.locals[0].ty == Type::Unit;
+}
+
 /// The function `body` in MIR. `own` is its number and `file` that of the
 /// source file.
 fn lower(Body body, int own, Tables known, int file) -> Func {
@@ -86,34 +108,8 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
         // The static has one word for it.
         body.by_value = true;
     }
+    let l = started(body, own, known, file);
     let lent = lending(body, known.effects);
-    let l = new Lower(
-        body,
-        own,
-        known,
-        Vec::new(),
-        file,
-        Ssa::begin(body.name),
-        Vec::new(),
-        HashMap::new(),
-        HashMap::new(),
-        HashMap::new(),
-        HashMap::new(),
-        HashMap::new(),
-        HashMap::new(),
-        lent.quiet,
-        lent.named,
-        lent.pins,
-        HashMap::new(),
-        -1,
-        Vec::new(),
-        HashMap::new(),
-        Vec::new(),
-        Vec::new(),
-        false,
-        HashMap::new(),
-        Vec::new(),
-    );
     l.ssa.named = body.locals.len();
     let i = 0;
     if body.by_value {
@@ -121,6 +117,10 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
         let given: Vec<(int, Val)> = [];
         for c in body.params..body.params + body.captures {
             given.push((c, l.unpacked(body.locals[c].ty)));
+        }
+        if takes_nothing(body) {
+            given.push((0, Val::Unit));
+            i = body.params;
         }
         while i < body.params {
             given.push((i, l.one_param(body.locals[i].ty)));
@@ -133,6 +133,9 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
     while i < body.params {
         let ty = body.locals[i].ty;
         let words: Vec<int> = [];
+        if ty == Type::Unit {
+            l.ssa.param(Ty::I64);
+        }
         for t in words_of(ty, body.enums) {
             let v = l.ssa.param(t);
             l.ssa.write(slot(i, words.len()), v);
@@ -154,7 +157,9 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
         l.ssa.jump(l.top);
         l.switch(l.top);
     }
-    let out: Vec<Ty> = if body.by_value {
+    let out: Vec<Ty> = if body.returns == Type::Unit {
+        [Ty::I64]
+    } else if body.by_value {
         [stored_word(body.returns, body.enums)]
     } else if body.gives.is_some() {
         // Of a step only what it holds: a test of the generator tells which it is.
@@ -162,6 +167,9 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
     } else {
         words_of(body.returns, body.enums)
     };
+    if out.len() == 0 {
+        out.push(Ty::I64);
+    }
     let ret = body.gives.is_some() &&
               is_heap_word(stored_word(held_by(body.returns, 1, body.enums), body.enums));
     for t in out {
@@ -205,6 +213,89 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
         l.ssa.func.cleanup = Option::Some(l.unwinding());
     }
     return l.done(ret);
+}
+
+fn started(Body body, int own, Tables known, int file) -> Lower {
+    let lent = lending(body, known.effects);
+    return new Lower(
+        body,
+        own,
+        known,
+        Vec::new(),
+        file,
+        Ssa::begin(body.name),
+        Vec::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        lent.quiet,
+        lent.named,
+        lent.pins,
+        HashMap::new(),
+        -1,
+        Vec::new(),
+        HashMap::new(),
+        Vec::new(),
+        Vec::new(),
+        false,
+        HashMap::new(),
+        Vec::new(),
+    );
+}
+
+/// The function that gives the library `name`.
+fn library(Body blank, Tables known, string name) -> Func {
+    let l = started(blank, 0, known, 0);
+    l.ssa.func.ret = Option::Some(Ty::I64);
+    let text = l.ssa.emit(Ty::HeapRef, Op::String { index: known.strings.get(name).unwrap_or(0) });
+    let v = l.asked(FfiOp::Load, 0, [text]);
+    l.ssa.end(Term::Return { lo: Option::Some(v), hi: Option::None, more: [] });
+    return l.done(false);
+}
+
+/// The function that tells the runtime of C function `which` and gives its number, or
+/// its address where that is known.
+fn declared(Body blank, Tables known, int which, bool address) -> Func {
+    let l = started(blank, 0, known, 0);
+    l.ssa.func.ret = Option::Some(Ty::I64);
+    let of = known.externs;
+    let x = of.all[which];
+    let library = l.ssa.emit(Ty::I64, Op::LoadStatic { slot: of.libraries[which] });
+    let v = 0;
+    if address {
+        let id = l.ssa.emit(Ty::I64, Op::LoadStatic { slot: of.first + 2 * which });
+        v = l.asked(FfiOp::Addr, 0, [library, id]);
+    } else {
+        let name = l
+            .ssa
+            .emit(Ty::HeapRef, Op::String { index: known.strings.get(x.symbol).unwrap_or(0) });
+        let tags: Vec<int> = [];
+        let kinds = 0;
+        for p in x.params {
+            kinds |= 1 << 2 * tags.len();
+            tags.push(l.ssa.int(p));
+        }
+        let takes = if tags.len() == 0 {
+            l.ssa.int(0)
+        } else {
+            l
+                .ssa
+                .emit(
+                    Ty::HeapRef,
+                    Op::Alloc { kind: AllocKind::Enum(PRODUCT_TAG), elems: tags, kinds: kinds },
+                )
+        };
+        let operand = x.params.len();
+        if x.variadic {
+            operand |= VARIADIC;
+        }
+        v = l.asked(FfiOp::Declare, operand, [library, name, takes, l.ssa.int(x.gives)]);
+    }
+    l.ssa.end(Term::Return { lo: Option::Some(v), hi: Option::None, more: [] });
+    return l.done(false);
 }
 
 fn among(int x, Vec<int> list) -> bool {
@@ -268,6 +359,7 @@ fn word(Type t, Vec<EnumDef> enums) -> Ty {
         Type::Float32 => Ty::F64,
         Type::Bool => Ty::Bool,
         Type::Tuple(_) => Ty::HeapRef,
+        Type::Unit => Ty::HeapRef,
         default => if is_object(t, enums) {
             Ty::HeapRef
         } else if niche(t, enums) == Niche::One {
@@ -301,9 +393,12 @@ fn stored_word(Type t, Vec<EnumDef> enums) -> Ty {
     };
 }
 
-/// The types of the words of a value that is in no object.
+/// The types of the words of a value that is in no object. `()` has none.
 fn words_of(Type t, Vec<EnumDef> enums) -> Vec<Ty> {
     let out: Vec<Ty> = [];
+    if t == Type::Unit {
+        return out;
+    }
     for x in leaves(t) {
         out.push(word(x, enums));
         if is_pair(x, enums) {
@@ -313,9 +408,11 @@ fn words_of(Type t, Vec<EnumDef> enums) -> Vec<Ty> {
     return out;
 }
 
-/// The same for one in a field or an element.
+/// The same for one in a field or an element, where `()` is an object.
 fn slots_of(Type t, Vec<EnumDef> enums) -> Vec<Ty> {
-    return if is_tuple(t) && !is_flat(t, enums) {
+    return if t == Type::Unit {
+        [Ty::HeapRef]
+    } else if is_tuple(t) && !is_flat(t, enums) {
         [Ty::HeapRef]
     } else {
         words_of(t, enums)
@@ -585,6 +682,7 @@ class Tables {
     /// Whether each is a generator.
     pub gens: Vec<bool>,
     pub later: Later,
+    pub externs: Externs,
 }
 
 class Lower {
@@ -650,24 +748,24 @@ impl Lower {
     /// The function with its counts. `gives`: its result holds an object.
     pub fn done(bool gives) -> Func {
         let blocks = settled(self.ssa);
-        return numbered(
-            count(
-                self.ssa,
-                blocks,
-                self.tags,
-                self.read,
-                self.classes,
-                self.lasting,
-                self.held,
-                self.risky,
-                self.borrowed,
-                self.exposed,
-                self.known.drops,
-                gives,
-                self.unwinds,
-                self.body.gives.is_some() && !self.unwinds,
-            ),
+        let made = count(
+            self.ssa,
+            blocks,
+            self.tags,
+            self.read,
+            self.classes,
+            self.lasting,
+            self.held,
+            self.risky,
+            self.borrowed,
+            self.exposed,
+            self.known.drops,
+            gives,
+            self.unwinds,
+            self.body.gives.is_some() && !self.unwinds,
         );
+        let _ = by_class(made);
+        return numbered(made);
     }
 
     // ----------------------------------------------------------------- defers
@@ -1073,7 +1171,9 @@ impl Lower {
 
     /// The words of `v` in a field or an element of type `ty`.
     fn slots(Val v, Type ty) -> Vec<int> {
-        return if is_tuple(ty) && !is_flat(ty, self.body.enums) {
+        return if ty == Type::Unit {
+            [self.unit()]
+        } else if is_tuple(ty) && !is_flat(ty, self.body.enums) {
             [self.stored(v, ty)]
         } else {
             flat(self.unboxed(v, ty))
@@ -1142,6 +1242,7 @@ impl Lower {
         return match v {
             Val::Word(w) => w,
             Val::Boxed(w) => w,
+            Val::Unit => self.unit(),
             Val::Pair(w, tag) => self.box(w, tag, ty),
             Val::Many(items) => {
                 let of = items_of(ty);
@@ -1153,6 +1254,11 @@ impl Lower {
             },
             default => self.ssa.int(0),
         };
+    }
+
+    /// The one object of all `()`, which is never freed.
+    fn unit() -> int {
+        return self.object(PRODUCT_TAG, Vec::new(), Type::Unit);
     }
 
     /// An object for the payload word `w` and its `tag`.
@@ -1172,7 +1278,14 @@ impl Lower {
             }
             let words: Vec<int> = [];
             for p in c.payload {
-                words.push(self.retyped(w, stored_word(p, self.body.enums)));
+                words
+                    .push(
+                        if p == Type::Unit {
+                            self.unit()
+                        } else {
+                            self.retyped(w, stored_word(p, self.body.enums))
+                        },
+                    );
             }
             let made = self.object(i, words, ty);
             ends.push(new End(self.ssa.current, Val::Word(made)));
@@ -1526,7 +1639,7 @@ impl Lower {
             Kind::CallValue(f, args) => self.call_value(at, f, args, returned),
             Kind::Lambda(f, _, held) => self.function_value(at, f, held),
             Kind::Lend(x) => self.value(x, false),
-            Kind::Retype(x) => self.value(x, false),
+            Kind::Retype(x) => self.same_bits(x, node.ty),
             Kind::Opaque(x) => self.opaque(at, x),
             Kind::Yield(x) => self.yield_(at, x, true),
             Kind::YieldFrom(x) => self.yield_from(at, x),
@@ -1547,6 +1660,7 @@ impl Lower {
             },
             Kind::Fn(f, _) => self.function_value(at, f, Vec::new()),
             Kind::Over(_, _, _) => panic "an operator that `mono` left",
+            Kind::Linear(_, _) => panic "an operator that `mono` left",
             Kind::Range(_, _, _) => panic "a range outside a for",
             Kind::Ends(_, _) => panic "the ends of a range outside a for",
             Kind::Block(stmts, tail) => {
@@ -2476,26 +2590,16 @@ impl Lower {
         let x = self.load(v, i, of, true);
         let next = self.ssa.bin(BinOp::Add, Ty::I64, i, self.ssa.int(1));
         self.host("vec_drain", Ty::I64, [v, i, next]);
-        let w = self.word(ty);
-        let found = self.retyped(self.stored(x, of), w);
-        let hit = if self.is_pair(ty) {
-            Val::Pair(found, self.ssa.int(1))
-        } else {
-            Val::Word(found)
-        };
+        // `Some(())` has no word.
+        let held: Vec<int> = [];
+        if of != Type::Unit {
+            held.push(self.stored(x, of));
+        }
+        let hit = self.cased(ty, 1, held);
         let ends: Vec<End> = [new End(self.ssa.current, hit)];
         self.switch(none);
-        let zero = self.zero(w);
-        ends.push(
-            new End(
-                self.ssa.current,
-                if self.is_pair(ty) {
-                    Val::Pair(zero, self.ssa.int(0))
-                } else {
-                    Val::Word(zero)
-                },
-            ),
-        );
+        let miss = self.cased(ty, 0, Vec::new());
+        ends.push(new End(self.ssa.current, miss));
         return self.join(ends, ty);
     }
 
@@ -2568,6 +2672,14 @@ impl Lower {
                 return v;
             }
             self.opened(l);
+            // A stream or a generator is closed at the end of its block, not where it
+            // was used last.
+            if closes(ty) &&
+               self.body.locals[l].kind == LocalKind::Let &&
+               self.body.locals[l].name != "_" &&
+               !is_captured(self.body, l) {
+                self.open.push(l);
+            }
             return Val::Unit;
         }
         if ty != Type::Unit {
@@ -3064,6 +3176,10 @@ impl Lower {
 
     /// Puts `v`, a `ty`, at the end of the bytes `into` as `spec` has it.
     fn write(int into, string spec, int v, Type ty) {
+        // The exact value of a single.
+        if spec == "f" && ty == Type::Float32 {
+            ty = Type::Float;
+        }
         if spec == "u" {
             self.runtime(PUSH_UINT, Ty::I64, [into, v]);
         } else if spec == "x" || spec == "b" || spec == "p" {
@@ -3087,6 +3203,10 @@ impl Lower {
 
     /// The text of `v` alone as `spec` has it.
     fn written(string spec, int v, Type ty) -> int {
+        // The exact value of a single.
+        if spec == "f" && ty == Type::Float32 {
+            ty = Type::Float;
+        }
         if spec == "s" ||
            spec == "v" ||
            spec == "f" ||
@@ -3173,6 +3293,98 @@ impl Lower {
         return self.payload(v, ty);
     }
 
+    /// A call of C function `which` of the program with `words` for `args`.
+    fn of_c(int at, int which, Vec<int> args, Vec<int> words, Vec<int> held) -> Val {
+        let of = self.known.externs;
+        let x = of.all[which];
+        let from = self.ssa.func.types.len();
+        let all: Vec<int> = [
+            self.ssa.emit(Ty::I64, Op::LoadStatic { slot: of.libraries[which] }),
+            self.ssa.emit(Ty::I64, Op::LoadStatic { slot: of.first + 2 * which }),
+            self.ssa.emit(Ty::I64, Op::LoadStatic { slot: of.first + 2 * which + 1 }),
+        ];
+        let more: Vec<int> = [];
+        for i in 0..args.len() {
+            let v = words[i];
+            if i < x.params.len() && tag_of(x.params[i]) == CALLBACK {
+                if let Kind::Fn(f, _) = self.body.exprs[args[i]].kind {
+                    v = self.ssa.emit(Ty::I64, Op::CodePtr { target: self.known.labels[f] });
+                }
+            }
+            all.push(v);
+            more.push(passed(self.body.exprs[args[i]].ty).unwrap_or(PTR));
+        }
+        let ty = self.body.exprs[at].ty;
+        let to = if ty == Type::Unit || x.owned {
+            Ty::I64
+        } else {
+            self.word(ty)
+        };
+        let named: Vec<int> = [];
+        for p in x.params {
+            named.push(p);
+        }
+        named.push(x.gives);
+        let out = self
+            .ssa
+            .emit(
+                to,
+                Op::ExternCall {
+                    sig: new ExternSig(
+                        x.symbol,
+                        x.params,
+                        x.gives,
+                        if x.variadic {
+                            Option::Some(more)
+                        } else {
+                            Option::None
+                        },
+                        structs_of(named, of.shapes),
+                    ),
+                    args: all,
+                },
+            );
+        if x.owned {
+            out = self.host("ffi_take_c_string", Ty::HeapRef, [out, self.ssa.int(0)]);
+        }
+        self.located(at, from);
+        self.let_go(held);
+        return if ty == Type::Unit {
+            Val::Unit
+        } else {
+            Val::Word(out)
+        };
+    }
+
+    /// `x` as a value of type `to` with the same bits.
+    fn same_bits(int x, Type to) -> Val {
+        let v = self.value(x, false);
+        if to == Type::Float || self.body.exprs[x].ty == Type::Float {
+            if let Val::Word(w) = v {
+                return Val::Word(self.retyped(w, self.word(to)));
+            }
+        }
+        return v;
+    }
+
+    /// What an operation of the runtime on C functions gives, whose errors are panics.
+    pub fn asked(FfiOp op, int operand, Vec<int> args) -> int {
+        let o = self.ssa.emit(Ty::HeapRef, Op::Ffi { op: op, operand: operand, args: args });
+        let ok = self.ssa.block();
+        let bad = self.ssa.block();
+        let v = self.ssa.emit(Ty::I64, Op::MatchPayload { scrutinee: o, index: 0 });
+        self.ssa.test_case(o, 0, [v], ok, bad);
+        self.ssa.seal(ok);
+        self.ssa.seal(bad);
+        self.switch(bad);
+        let e = self.ssa.emit(Ty::HeapRef, Op::MatchPayload { scrutinee: o, index: 0 });
+        let why = self.ssa.emit(Ty::HeapRef, Op::ProductLoad { object: e, slot: 1 });
+        self.ssa.emit(Ty::Bool, Op::Panic { msg: why, explicit: true });
+        self.ssa.end(Term::Unreachable);
+        self.switch(ok);
+        return v;
+    }
+
     /// What the payloads of an enum are, as the runtime is told that makes an
     /// object of it.
     fn payload_kinds(Type ty) -> int {
@@ -3256,8 +3468,8 @@ impl Lower {
                 return Val::Never;
             },
         };
-        // An array of bytes is a `Vec` past the types.
-        if from == to || is_vec(from) {
+        // An array of bytes is a `Vec` past the types, and a pointer of C a number.
+        if from == to || is_vec(from) || points_at(from).is_some() || points_at(to).is_some() {
             return Val::Word(v);
         }
         return Val::Word(
@@ -3335,6 +3547,9 @@ impl Lower {
                 return Val::Never;
             },
         };
+        if self.known.natives[f].starts_with(EXTERN) {
+            return self.of_c(at, extern_number(self.known.natives[f]), args, words, held);
+        }
         if self.known.natives[f] != "" {
             return self.native(at, self.known.natives[f], words);
         }
@@ -3358,6 +3573,9 @@ impl Lower {
         let out: Vec<int> = [];
         for t in words_of(ty, self.body.enums) {
             out.push(self.ssa.value(t));
+        }
+        if out.len() == 0 {
+            out.push(self.ssa.value(Ty::I64));
         }
         self
             .ssa
@@ -3768,6 +3986,15 @@ impl Lower {
         };
         // The function may put another one where it came from.
         self.risky.insert(callee, true);
+        if parts(self.body.exprs[f].ty).len() == 1 {
+            // It takes nothing: there is a `()` at most.
+            for a in args {
+                if self.value(a, false) == Val::Never {
+                    return Val::Never;
+                }
+            }
+            args = Vec::new();
+        }
         let (words, again, held) = match self.arguments(args, by_value(self.body, f, args), true) {
             Option::Some(all) => all,
             Option::None => {
@@ -4117,8 +4344,16 @@ impl Lower {
         }
         self.ssa.seal(join);
         self.switch(join);
-        if !some || ty == Type::Unit {
+        if ty == Type::Unit {
             return Val::Unit;
+        }
+        if !some {
+            return if is_tuple(ty) {
+                // Of nothing but `()`.
+                self.form(ty, Vec::new(), 0, false)
+            } else {
+                Val::Unit
+            };
         }
         let words: Vec<int> = [];
         for list in args {
@@ -4149,7 +4384,7 @@ impl Lower {
             if v == Val::Never {
                 return v;
             }
-            if v != Val::Unit {
+            if v != Val::Unit || of.len() > 1 {
                 words.push(self.stored(v, of[i]));
             }
             i += 1;

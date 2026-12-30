@@ -135,6 +135,9 @@ fn renamed(Op op, Vec<int> to) -> Op {
             layout: layout,
             args: each(args, to),
         },
+        Op::ExternCall { sig, args } => Op::ExternCall { sig: sig, args: each(args, to) },
+        Op::Ffi { op, operand, args } => Op::Ffi { op: op, operand: operand, args: each(args, to) },
+        Op::CodePtr { target: _ } => op,
         Op::Select { ty, cond, yes, no } => Op::Select {
             ty: ty,
             cond: to[cond],

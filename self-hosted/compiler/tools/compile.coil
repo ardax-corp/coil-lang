@@ -11,6 +11,7 @@
 // a new line, OUT_DIR/<n>.types with a line for each of their classes, the kinds of
 // its words, OUT_DIR/<n>.in with their names and OUT_DIR/<n>.bad with what the verifier
 // refuses.
+use compiler::compile::WITHOUT_BODY;
 use compiler::compile::compile_for;
 use compiler::target::machine_of;
 use compiler::print::body_text;
@@ -66,7 +67,7 @@ fn main() {
             match f.code {
                 Result::Ok(_) => (),
                 Result::Err(why) => {
-                    if f.module == 0 && f.tree.is_none() {
+                    if f.module == 0 && f.tree.is_none() && why != WITHOUT_BODY {
                         no.push(f.name + ": " + why);
                     }
                 },

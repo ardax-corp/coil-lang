@@ -2,6 +2,7 @@
 // file (`docs/internals/embedding.md`).
 use compiler::hir::Body;
 use compiler::types::Ty;
+use compiler::types::is_pointer;
 use string::slice_bytes;
 use syntax::ast::ItemKind;
 use syntax::parser::parse;
@@ -75,8 +76,18 @@ fn code_of(Ty t) -> int {
         Ty::Float => 2,
         Ty::Bool => 3,
         Ty::String => 5,
-        // A handle, which the host holds.
-        Ty::Class(_, _, _) => 6,
+        Ty::Handle(name) => if is_pointer(name) {
+            4
+        } else {
+            -1
+        },
+        // A handle, which the host holds. An `extern struct` is a record, which goes by its
+        // value: that is not made here.
+        Ty::Class(_, name, _) => if name.starts_with("{") {
+            -1
+        } else {
+            6
+        },
         default => -1,
     };
 }

@@ -30,6 +30,17 @@ RELEASE = REPO / "target/release"
 GRANTS = ["-A", "--allow-libc", "--allow-memory", "--allow-ffi-exec"]
 # Programs whose output depends on a bug of the Rust compiler.
 KNOWN = {
+    "forall_lambda_capture.coil": "what a lambda holds, which the archive of the other says of its own: a whole program of ours runs",
+    "variadic_cross_user.coil": "the numbers in the names of copies that other modules want",
+    "open_record_structural.coil": "`()` in the text of an assertion, which the other writes as `unit`",
+    "open_record_structural_shared.coil": "`()` in the text of an assertion, which the other writes as `unit`",
+    "extern_typed_ptr.coil": "the order of the names in the text of a record type",
+    "ffi_out.coil": "the order of the names in the text of a record type",
+    "fs_tree_round_trip.coil": "the order of the names in the text of a record type",
+    "process_spawn.coil": "the type of a field with an enum with values, which is its value",
+    "named_spread_args_generic_fn.coil": "`f(...t)` where `f` writes to what `t` has: the other writes to the object that `t` shares with others",
+    "annotated_let_generic_fn.coil": "a generic function that a local with a type holds",
+    "variadic_across_modules.coil": "the numbers in the names of copies that other modules want",
     "record_variant_field_access.coil": "a field of one case of an enum: the other reads it from any case (#3856)",
     "record.coil": "a field of one case of an enum: the other reads it from any case (#3856)",
     "byte_wrap.coil": "`x **= f()` of bytes: the other runs the right side first",
@@ -426,7 +437,8 @@ def main():
             if not got:
                 return i, out
             dis = quiet([RELEASE / "coil", "dissect", "-O", "0", "--hir", "--tests", "--no-build-cache", *GRANTS, *defines(f), *roots(f), f], cwd=REPO)
-            want = functions(dis.stdout.decode(errors="replace"))
+            # The type of a `... xs` that is given nothing has another spelling there.
+            want = functions(re.sub(r": \(\)(?=[,)\n])", ": unit", dis.stdout.decode(errors="replace")))
             for name, text in got.items():
                 # Of functions of one name the one with these parameters.
                 head = text.split("\n", 1)[0]

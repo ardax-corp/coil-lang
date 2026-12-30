@@ -54,6 +54,8 @@ class Call {
     pub given: Vec<Ty>,
     pub start: int,
     pub end: int,
+    /// Whether the function is named as a value, not called.
+    pub is_value: bool,
 }
 
 /// What a function needs of a type parameter.

@@ -1,13 +1,25 @@
 // The modules that the compiler has itself: what they declare, and which
 // function of the runtime each of their functions is. What is not here yet is
 // a name that a function is left out for.
+use compiler::externs::EXTERN;
+use compiler::externs::extern_writes;
 use compiler::model::MACRO;
+use compiler::preludes::ARBITRARY;
+use compiler::preludes::FFI_BUFFERS;
+use compiler::preludes::MEM;
+use compiler::preludes::PROCESS;
+use compiler::preludes::SIGNAL;
+use compiler::preludes::SIMD;
 use compiler::tasks::PRELUDE_TASK;
 use compiler::tasks::PRELUDE_THREAD;
 use compiler::tasks::TASK;
 use compiler::tasks::THREAD;
 use compiler::tasks::THREAD_LOCKS;
 use text::Searchable;
+
+/// The runtime has no such function: `build` and `mono` put the number in place of
+/// the call. In a generic function the call has the name as its argument until then.
+const FN_KEY: string = "symbol_fn_key";
 
 const STRING: string = "enum StringError { InvalidUtf8, NotCharBoundary }
 fn format(string text) -> string {}
@@ -43,6 +55,10 @@ fn write(Stream s, Vec<byte> buf) -> Result<int, IoError> {}
 fn write_from(Stream s, Vec<byte> buf, int offset) -> Result<int, IoError> {}
 fn wait_readable(Stream s) -> Result<(), IoError> {}
 fn wait_writable(Stream s) -> Result<(), IoError> {}
+fn await_readable(Stream s) -> Result<(), IoError> {}
+fn await_writable(Stream s) -> Result<(), IoError> {}
+fn drive() -> int {}
+fn wait_ready() -> int {}
 fn wait_fd(int fd, int timeout_ms) -> Result<(), IoError> {}
 fn wait_handle(int handle, int timeout_ms) -> Result<(), IoError> {}
 fn result_unit_probe(int n) -> Result<(), IoError> {}
@@ -98,6 +114,7 @@ impl Close for Stream {
         return stream_close(s);
     }
 }
+fn stream_fd(Stream s) -> Result<int, IoError> {}
 ";
 
 const FS: string = "use io::IoError;
@@ -109,6 +126,7 @@ fn is_dir(string path) -> Result<bool, IoError> {}
 fn is_file(string path) -> Result<bool, IoError> {}
 fn is_symlink(string path) -> Result<bool, IoError> {}
 fn list_dir(string path) -> Result<Vec<string>, IoError> {}
+fn metadata(string path) -> Result<(), IoError> {}
 fn read_link(string path) -> Result<string, IoError> {}
 fn realpath(string path) -> Result<string, IoError> {}
 fn remove_dir(string path) -> Result<(), IoError> {}
@@ -180,6 +198,7 @@ fn set_auto_collect(bool on) -> bool {}
 ";
 
 const SYMBOL: string = "fn next_id() -> int {}
+fn fn_key() -> int {}
 ";
 
 const NUM: string = "fn sqrt(float x) -> float {}
@@ -188,6 +207,31 @@ fn wrapping_sub(int a, int b) -> int {}
 fn wrapping_mul(int a, int b) -> int {}
 fn wrapping_neg(int a) -> int {}
 fn mul_fits(int a, int b) -> bool {}
+";
+
+/// What `process` is made of.
+const PRELUDE_PROCESS: string = "use io::{IoError, Stream};
+fn process_spawn(string program, Vec<string> argv, Vec<string> envs, Vec<string> removed, string dir, int bits) -> Result<int, IoError> {}
+fn process_take_pipe(int id, int which) -> Option<Stream> {}
+fn process_wait(int id) -> Result<int, IoError> {}
+fn process_try_wait(int id) -> Result<Option<int>, IoError> {}
+fn process_output(int id) -> Result<(int, string, string), IoError> {}
+fn process_kill(int id) -> Result<(), IoError> {}
+fn process_signal(int id, int sig) -> Result<(), IoError> {}
+fn process_pid(int id) -> Result<int, IoError> {}
+fn process_release(int id) -> () {}
+";
+
+/// What `signal` is made of.
+const PRELUDE_SIGNAL: string = "fn signal_on(int sig, int -> int handler) -> int {}
+fn signal_remove(int token) -> () {}
+fn signal_stopping() -> bool {}
+fn signal_number(int which) -> int {}
+fn signal_disposition(int sig, bool ignore) -> int {}
+";
+
+const PRELUDE_FFI: string = "fn f32_bits(float x) -> int {}
+fn f32_from_bits(int bits) -> float {}
 ";
 
 const HASH: string = "fn combine(int acc, int h) -> int {}
@@ -294,6 +338,10 @@ trait Into<S, T> { fn into(S value) -> T {} }
 trait Hash<T> { fn hash(T value) -> int {} }
 trait Default<T> { static fn default() -> T {} }
 fn hash_string(string s) -> int {}
+fn realtime_enter(string name) -> int {}
+fn realtime_exit(int token) -> unit {}
+fn region_enter() -> unit {}
+fn region_exit() -> unit {}
 fn hash_combine(int acc, int h) -> int {}
 fn float_bits(float x) -> int {}
 impl Hash for int { pub fn hash(int x) -> int { return x; } }
@@ -562,21 +610,32 @@ static let MODULES: Vec<Own> = [
     new Own("mem::region", "mem_region_", MEM_REGION),
     new Own("mem::host", "mem_host_", MEM_HOST),
     new Own("mem::os", "mem_os_", MEM_OS),
+    new Own("prelude::process", "", PRELUDE_PROCESS),
+    new Own("prelude::signal", "", PRELUDE_SIGNAL),
+    new Own("prelude::ffi", "ffi_", PRELUDE_FFI),
+    new Own("arbitrary", "", ARBITRARY),
+    new Own("ffi_buffers", "", FFI_BUFFERS),
+    new Own("mem", "", MEM),
+    new Own("process", "", PROCESS),
+    new Own("signal", "", SIGNAL),
+    new Own("simd", "", SIMD),
 ];
 
-/// What the modules above lack so far.
-static let MISSING: Vec<string> = [
-    "io::await_readable",
-    "io::await_writable",
-    "io::drive",
-    "io::wait_ready",
-    "io::fs::metadata",
-
-    "symbol::fn_key",
+/// The modules above that are Coil code like any other.
+static let WHOLE: Vec<string> = [
+    "arbitrary",
+    "ffi_buffers",
+    "mem",
+    "process",
+    "signal",
+    "simd",
+    "task",
+    "thread_locks",
 ];
 
-fn is_missing(string path) -> bool {
-    for m in MISSING {
+/// Whether the module `path` is one of those.
+fn is_whole(string path) -> bool {
+    for m in WHOLE {
         if m == path {
             return true;
         }
@@ -587,6 +646,8 @@ fn is_missing(string path) -> bool {
 /// The functions of `string` and `io` that have another name there.
 static let RENAMED: Vec<(string, string)> = [
     ("slice_bytes", "string_slice_bytes"),
+    ("region_enter", "mem_region_enter"),
+    ("region_exit", "mem_region_exit"),
     ("wait_readable", "await_readable"),
     ("wait_writable", "await_writable"),
     ("wait_fd", "io_wait_fd"),
@@ -687,6 +748,9 @@ static let WRITES: Vec<(string, int)> = [
 
 /// The same for one function.
 fn native_writes(string native) -> int {
+    if native.starts_with(EXTERN) {
+        return extern_writes(native);
+    }
     for x in WRITES {
         if x[0] == native {
             return x[1];
@@ -726,7 +790,6 @@ static let ATTRIBUTES: Vec<string> = [
     "shared",
     "test",
     "view",
-    "Arbitrary",
     "Clone",
     "Default",
     "Eq",

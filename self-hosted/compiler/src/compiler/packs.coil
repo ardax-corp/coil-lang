@@ -1,0 +1,102 @@
+// Functions with a `... xs` of any types: each call with arguments of other types
+// is of a copy of the function, whose `xs` is a tuple of these. What a call passes
+// is known once it is checked, so the program is checked again with the copies
+// that the calls wanted, until none is missing.
+use compiler::load::Modules;
+use text::{Searchable, Text};
+use compiler::types::Ty;
+use syntax::ast::Function;
+use syntax::ast::Impl;
+use syntax::ast::Item;
+use syntax::ast::ItemKind;
+use syntax::parser::parse_at;
+
+/// The copies of functions there can be: one that calls itself with more each time
+/// has no end.
+const MOST_COPIES: int = 64;
+
+const MOST_ROUNDS: int = 32;
+
+/// A copy of the function that starts at `start` of a module, for arguments that
+/// make a tuple `takes`.
+class Copy {
+    pub module: int,
+    pub start: int,
+    /// `name__va0`
+    pub name: string,
+    pub takes: Ty,
+}
+
+/// Whether the last parameter takes any values, each of a type of its own.
+fn takes_any(Function f) -> bool {
+    let all = f.params.params;
+    if all.len() == 0 {
+        return false;
+    }
+    let last = all[all.len() - 1];
+    return last.rest && last.ty.is_none();
+}
+
+/// Puts the copy `c` behind the declarations of its module. False if there is no
+/// such function.
+fn add_copy(Modules program, Copy c) -> bool {
+    let m = program.modules[c.module];
+    for item in m.tree.items {
+        if item.start > c.start || item.end <= c.start {
+            continue;
+        }
+        let text = m.whole.slice(item.start, item.end).unwrap_or("");
+        let parsed = parse_at(text, item.start, program.next_id);
+        program.next_id = parsed.next_id;
+        for made in parsed.tree.items {
+            if let Option::Some(x) = copy_in(made, c) {
+                program.modules[c.module].tree.items.push(x);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn copy_in(Item item, Copy c) -> Option<Item> {
+    return match item.kind {
+        ItemKind::Function(f) => {
+            f.name.text = c.name;
+            item.kind = ItemKind::Function(f);
+            Option::Some(item)
+        },
+        ItemKind::Impl(x) => {
+            let own: Vec<Item> = [];
+            for m in x.members {
+                if m.start == c.start {
+                    if let ItemKind::Function(f) = m.kind {
+                        f.name.text = c.name;
+                        m.kind = ItemKind::Function(f);
+                        own.push(m);
+                    }
+                }
+            }
+            if own.len() == 0 {
+                return Option::None;
+            }
+            x.members = own;
+            item.kind = ItemKind::Impl(x);
+            Option::Some(item)
+        },
+        default => Option::None,
+    };
+}
+
+/// `__va0` of a copy, `__vx0` of one that another module calls.
+fn copy_suffix(Function f) -> string {
+    if !takes_any(f) {
+        return "";
+    }
+    let mark = if f.name.text.contains("__va") {
+        "__va"
+    } else {
+        "__vx"
+    };
+    let parts = f.name.text.split(mark);
+    return mark + parts[parts.len() - 1];
+}

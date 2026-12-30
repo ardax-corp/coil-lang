@@ -48,8 +48,8 @@ shared class Heap {
     pub objects: Vec<Object>,
     /// The places whose object is gone.
     pub free: Vec<int>,
-    /// The cases without payloads, by tag; 0 for one not made yet.
-    pub units: Vec<int>,
+    /// The cases without payloads: the tag and the object of each.
+    pub units: Vec<(int, int)>,
     /// How many objects there are, without those that are there forever.
     pub live: int,
     /// The instances that go once their function has run.
@@ -122,16 +122,16 @@ impl Heap {
 
     /// The case `tag` without payloads. There is one of each.
     pub fn unit(int tag) -> int {
-        while self.units.len() <= tag {
-            self.units.push(0);
+        for (of, v) in self.units {
+            if of == tag {
+                return v;
+            }
         }
-        if self.units[tag] == 0 {
-            let v = self.make(CASE, tag, 0, Vec::new(), "");
-            self.at(v).count = FOREVER;
-            self.live -= 1;
-            self.units[tag] = v;
-        }
-        return self.units[tag];
+        let v = self.make(CASE, tag, 0, Vec::new(), "");
+        self.at(v).count = FOREVER;
+        self.live -= 1;
+        self.units.push((tag, v));
+        return v;
     }
 
     pub fn inc(int word) {

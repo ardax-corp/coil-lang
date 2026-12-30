@@ -1,0 +1,105 @@
+// What a tree says shortly, written out before functions are made of it: casts between
+// byte arrays.
+use compiler::check::Local;
+use compiler::check::LocalKind;
+use compiler::hir::Bin;
+use compiler::hir::Body;
+use compiler::hir::Kind;
+use compiler::hir::Node;
+use compiler::hir::Pat;
+use compiler::hir::VecFn;
+use compiler::types::Ty;
+use compiler::types::is_vec;
+use compiler::types::ty_text;
+
+/// `b` with those written out.
+fn plain(Body b) -> Body {
+    for i in 0..b.exprs.len() {
+        let n = b.exprs[i];
+        let kind = match n.kind {
+            Kind::Cast(x) => if is_vec(n.ty) && is_vec(b.exprs[x].ty) {
+                let w = new Writer(b, n.start, n.end, Vec::new());
+                let made = w.bytes_as(x, n.ty);
+                b = w.body;
+                Option::Some(Kind::Block(w.lets, Option::Some(made)))
+            } else {
+                Option::None
+            },
+            default => Option::None,
+        };
+        if let Option::Some(k) = kind {
+            b.exprs[i].kind = k;
+        }
+    }
+    return b;
+}
+
+/// Writes nodes for the text from `start` to `end`.
+class Writer {
+    pub body: Body,
+    pub start: int,
+    pub end: int,
+    /// The statements that come before what is written.
+    pub lets: Vec<int>,
+}
+
+impl Writer {
+    pub fn add(Ty ty, Kind kind) -> int {
+        self.body.exprs.push(new Node(ty, self.start, self.end, kind));
+        return self.body.exprs.len() - 1;
+    }
+
+    /// Gives `v` a name.
+    fn named(string name, int v) -> int {
+        let ty = self.body.exprs[v].ty;
+        self.body.locals.push(new Local(name, ty, LocalKind::Let, Option::None));
+        let l = self.body.locals.len() - 1;
+        self.lets.push(self.add(Ty::Unit, Kind::Let(l, Option::Some(v))));
+        return l;
+    }
+
+    fn read(int l) -> int {
+        return self.add(self.body.locals[l].ty, Kind::Local(l));
+    }
+
+    /// The byte array `v` as one of type `ty`: a new one in every case. A `Vec` of
+    /// another length than the array has panics.
+    pub fn bytes_as(int v, Ty ty) -> int {
+        let of = self.body.exprs[v].ty;
+        let l = self.named("$from", v);
+        if let Ty::Array(_, n) = ty {
+            if let Ty::Vec(_) = of {
+                let len = self.add(Ty::Int, Kind::Len(self.read(l)));
+                let want = self.add(Ty::Int, Kind::Int(n));
+                let other = self.add(Ty::Bool, Kind::Bin(Bin::Ne, len, want));
+                let shown = self.add(
+                    Ty::String,
+                    Kind::Show(self.add(Ty::Int, Kind::Len(self.read(l)))),
+                );
+                let why = self.text("cannot cast a `" + ty_text(of) + "` of ");
+                why = self.add(Ty::String, Kind::Bin(Bin::StrConcat, why, shown));
+                let to = self.text(" bytes to `" + ty_text(ty) + "`");
+                why = self.add(Ty::String, Kind::Bin(Bin::StrConcat, why, to));
+                let miss = self.add(Ty::Never, Kind::Panic(why));
+                self.lets.push(self.add(Ty::Unit, Kind::If(other, miss, Option::None)));
+            }
+            let words: Vec<int> = [];
+            for k in 0..n {
+                let at = self.add(Ty::Int, Kind::Int(k));
+                words.push(self.add(Ty::Byte, Kind::Index(self.read(l), at)));
+            }
+            return self.add(ty, Kind::Array(words));
+        }
+        let out = self.named("$to", self.add(ty, Kind::Vec(VecFn::New, [])));
+        let from = self.read(l);
+        self.body.locals.push(new Local("$byte", Ty::Byte, LocalKind::Pattern, Option::None));
+        let b = self.body.locals.len() - 1;
+        let push = self.add(Ty::Unit, Kind::Vec(VecFn::Push, [self.read(out), self.read(b)]));
+        self.lets.push(self.add(Ty::Unit, Kind::ForIn(Pat::Bind(b), from, push)));
+        return self.read(out);
+    }
+
+    fn text(string s) -> int {
+        return self.add(Ty::String, Kind::Str(s));
+    }
+}
