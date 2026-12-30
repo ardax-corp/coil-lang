@@ -1,0 +1,145 @@
+// A loop that writes through a path, `a.b[i].c[k] = v`, may look for other
+// owners of the objects on the way once, before its first turn. Another owner
+// of any of them keeps what it had, also where the loop has no turn or stops.
+use tests::assert;
+use task::{scope, Scope};
+
+class Block {
+    pub insts: Vec<int>,
+    pub n: int,
+}
+
+class Func {
+    pub blocks: Vec<Block>,
+    pub last: Block,
+}
+
+fn made() -> Func {
+    return new Func([new Block([1, 2, 3], 0), new Block([4, 5], 0)], new Block([6, 7], 0));
+}
+
+#[inline(never)]
+fn twice(Func f, int b) {
+    let i = 0;
+    while i < f.blocks[b].insts.len() {
+        f.blocks[b].insts[i] *= 2;
+        i += 1;
+    }
+}
+
+#[inline(never)]
+fn both(Func f, int b, int turns) {
+    for i in 0..turns {
+        f.blocks[b].insts[i] += 10;
+        f.last.insts[i] += f.blocks[b].insts[i];
+        f.blocks[b].n += 1;
+    }
+}
+
+#[inline(never)]
+fn grown(Func f, int b, int turns) {
+    for i in 0..turns {
+        f.blocks[b].insts.push(i);
+        f.blocks[b].insts[0] += f.blocks[b].insts.len();
+    }
+}
+
+#[inline(never)]
+fn some(Func f, int b, int turns) {
+    for i in 0..turns {
+        if i % 2 == 1 {
+            f.blocks[b].insts[0] += i;
+        }
+        f.blocks[1].insts[1] += 1;
+    }
+}
+
+/// Shares the block anew in each turn.
+#[inline(never)]
+fn kept(Func f, int b, int turns) -> Vec<Block> {
+    let out: Vec<Block> = [];
+    for i in 0..turns {
+        out.push(f.blocks[b]);
+        f.blocks[b].insts[0] += i + 1;
+    }
+    return out;
+}
+
+fn same(Vec<int> a, Vec<int> b) -> bool {
+    return a == b;
+}
+
+fn past_end() -> int {
+    let f = made();
+    both(f, 9, 1);
+    return 0;
+}
+
+test("another owner of the whole keeps it") {
+    let f = made();
+    let g = f;
+    twice(f, 0);
+    assert!(same(f.blocks[0].insts, [2, 4, 6]) && same(f.blocks[1].insts, [4, 5]));
+    assert!(same(g.blocks[0].insts, [1, 2, 3]));
+}
+
+test("another owner of a part keeps it") {
+    let f = made();
+    let blocks = f.blocks;
+    let list = f.blocks[1].insts;
+    twice(f, 1);
+    assert!(same(f.blocks[1].insts, [8, 10]));
+    assert!(same(blocks[1].insts, [4, 5]) && same(list, [4, 5]));
+    f.blocks[0] = f.blocks[1];
+    f.last = f.blocks[1];
+    twice(f, 0);
+    assert!(same(f.blocks[0].insts, [16, 20]));
+    assert!(same(f.blocks[1].insts, [8, 10]) && same(f.last.insts, [8, 10]));
+}
+
+test("two paths that start with one object") {
+    let f = made();
+    f.last = f.blocks[1];
+    let was = f.last;
+    both(f, 1, 2);
+    assert!(same(f.blocks[1].insts, [14, 15]) && f.blocks[1].n == 2);
+    assert!(same(f.last.insts, [18, 20]) && f.last.n == 0);
+    assert!(same(was.insts, [4, 5]) && was.n == 0);
+}
+
+test("a list that grows on the way") {
+    let f = made();
+    let was = f.blocks[1];
+    grown(f, 1, 2);
+    assert!(same(f.blocks[1].insts, [11, 5, 0, 1]));
+    assert!(same(was.insts, [4, 5]));
+}
+
+test("a write only some turns make") {
+    let f = made();
+    let was = f.blocks;
+    some(f, 0, 4);
+    assert!(same(f.blocks[0].insts, [5, 2, 3]) && same(f.blocks[1].insts, [4, 9]));
+    some(f, 1, 4);
+    assert!(same(f.blocks[1].insts, [8, 13]));
+    assert!(same(was[0].insts, [1, 2, 3]) && same(was[1].insts, [4, 5]));
+}
+
+test("an owner from each turn") {
+    let f = made();
+    let all = kept(f, 0, 3);
+    assert!(f.blocks[0].insts[0] == 7);
+    assert!(all[0].insts[0] == 1 && all[1].insts[0] == 2 && all[2].insts[0] == 4);
+}
+
+test("no turn, and a place that is not there") {
+    let f = made();
+    let g = f;
+    both(f, 9, 0);
+    assert!(same(f.blocks[0].insts, g.blocks[0].insts));
+    let r = scope(fn (Scope s) {
+        s.spawn(fn () => past_end());
+        0
+    });
+    assert!(r.is_err());
+}
