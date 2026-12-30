@@ -18,6 +18,7 @@ use mir::inst::Op;
 use mir::inst::Term;
 use mir::inst::Ty;
 use mir::inst::defines;
+use mir::inst::has_more;
 use mir::inst::is_int;
 use opt::effects::World;
 use opt::host::LEAF;
@@ -515,8 +516,9 @@ fn at_start(Shape shape, int b, Vec<Vec<int>> ends, Vec<bool> ready, int count) 
 
 fn then(Inst i, Vec<int> now, Vec<bool> zero, Vec<int> object) -> Vec<int> {
     // A value of a loop is another one the next time around.
+    let many = has_more(i.op);
     for h in 0..now.len() {
-        if now[h] >= 0 && holds(defines(i), now[h]) {
+        if now[h] >= 0 && (now[h] == i.dest || many && holds(defines(i), now[h])) {
             now[h] = UNKNOWN;
         }
     }

@@ -13,6 +13,7 @@ use mir::inst::PhiArg;
 use mir::inst::Term;
 use mir::inst::Ty;
 use mir::inst::defines;
+use mir::inst::has_more;
 use mir::inst::reads;
 use mir::rename::each;
 use mir::rename::renamed;
@@ -45,23 +46,41 @@ fn actual(Vec<int> to, int v) -> int {
 fn settle(Func f, Vec<int> to) {
     reached_only(f);
     merge_phis(f, to);
+    let same = true;
     for v in 0..to.len() {
         to[v] = actual(to, v);
+        same = same && to[v] == v;
     }
+    if !same {
+        rename(f, to);
+    }
+    join_blocks(f);
+    drop_unused(f, to);
+    number(f, to);
+}
+
+/// Leaves out the instructions of values that are another one, and names that
+/// one in phis and at the ends of blocks. `number` does so for the others.
+fn rename(Func f, Vec<int> to) {
     for b in f.blocks {
         let insts: Vec<Inst> = [];
         for i in b.insts {
-            if to[i.dest] == i.dest {
-                insts.push(new Inst(i.dest, renamed(i.op, to)));
+            if to[i.dest] != i.dest {
+                continue;
             }
+            insts
+                .push(
+                    if is_phi(i) {
+                        new Inst(i.dest, renamed(i.op, to))
+                    } else {
+                        i
+                    },
+                );
         }
         b.insts = insts;
         b.term = Option::Some(renamed_term(b.end(), to));
         f.blocks[b.id] = b;
     }
-    join_blocks(f);
-    drop_unused(f);
-    number(f, to);
 }
 
 /// Numbers the blocks in an order where each comes after those that dominate
@@ -128,12 +147,20 @@ fn reached_only(Func f) {
 fn placed(Inst i, Vec<int> place) -> Inst {
     if let Op::Phi { ty, args } = i.op {
         let out: Vec<PhiArg> = [];
+        let last = -1;
+        let sorted = true;
         for a in args {
-            if place[a.block] >= 0 {
-                out.push(new PhiArg(place[a.block], a.value));
+            let k = place[a.block];
+            if k >= 0 {
+                out.push(new PhiArg(k, a.value));
+                sorted = sorted && k >= last;
+                last = k;
             }
         }
-        return new Inst(i.dest, Op::Phi { ty: ty, args: sort_by(out, fn (PhiArg a) => a.block) });
+        if !sorted {
+            out = sort_by(out, fn (PhiArg a) => a.block);
+        }
+        return new Inst(i.dest, Op::Phi { ty: ty, args: out });
     }
     return i;
 }
@@ -166,10 +193,18 @@ fn placed_term(Term t, Vec<int> place) -> Term {
 /// The locations whose key still has a number in `to`.
 fn moved(Vec<LocOf> locs, Vec<int> to) -> Vec<LocOf> {
     let out: Vec<LocOf> = [];
+    let last = -1;
+    let sorted = true;
     for l in locs {
-        if to[l.key] >= 0 {
-            out.push(new LocOf(to[l.key], l.loc));
+        let k = to[l.key];
+        if k >= 0 {
+            out.push(new LocOf(k, l.loc));
+            sorted = sorted && k >= last;
+            last = k;
         }
+    }
+    if sorted {
+        return out;
     }
     return sort_by(out, fn (LocOf l) => l.key);
 }
@@ -414,8 +449,8 @@ fn move_term_loc(Func f, int from, int to) {
     f.term_locs = out;
 }
 
-/// Drops the instructions nothing needs.
-fn drop_unused(Func f) {
+/// Drops the instructions nothing needs. `to` has what each value is.
+fn drop_unused(Func f, Vec<int> to) {
     let n = f.types.len();
     let block_of = filled(n, -1);
     let place = filled(n, 0);
@@ -438,9 +473,13 @@ fn drop_unused(Func f) {
         }
         let k = 0;
         for i in b.insts {
-            for d in defines(i) {
-                block_of[d] = b.id;
-                place[d] = k;
+            block_of[i.dest] = b.id;
+            place[i.dest] = k;
+            if has_more(i.op) {
+                for d in defines(i) {
+                    block_of[d] = b.id;
+                    place[d] = k;
+                }
             }
             if stays(f, i) {
                 work.push(i.dest);
@@ -464,17 +503,19 @@ fn drop_unused(Func f) {
             work.push(i.dest);
         }
         for r in reads(i.op) {
-            if live[r] == 0 {
-                work.push(r);
+            if live[to[r]] == 0 {
+                work.push(to[r]);
             }
         }
     }
     for b in f.blocks {
         let insts: Vec<Inst> = [];
         for i in b.insts {
-            let used = false;
-            for d in defines(i) {
-                used = used || live[d] != 0;
+            let used = live[i.dest] != 0;
+            if !used && has_more(i.op) {
+                for d in defines(i) {
+                    used = used || live[d] != 0;
+                }
             }
             if used {
                 insts.push(i);
@@ -497,19 +538,39 @@ fn number(Func f, Vec<int> was) {
     }
     for b in f.blocks {
         for i in b.insts {
-            for v in defines(i) {
-                to[v] = types.len();
-                types.push(f.types[v]);
+            to[i.dest] = types.len();
+            types.push(f.types[i.dest]);
+            if has_more(i.op) {
+                let all = defines(i);
+                for k in 1..all.len() {
+                    to[all[k]] = types.len();
+                    types.push(f.types[all[k]]);
+                }
             }
         }
+    }
+    let same = types.len() == f.types.len();
+    if same {
+        for v in 0..to.len() {
+            same = same && to[v] == v && was[v] == v;
+        }
+    }
+    if same {
+        f.debug_slots = binds(f.debug_slots, was, to);
+        f.local_binds = binds(f.local_binds, was, to);
+        return;
+    }
+    let whole: Vec<int> = [];
+    for v in was {
+        whole.push(to[v]);
     }
     for k in 0..f.blocks.len() {
         let insts: Vec<Inst> = [];
         for i in f.blocks[k].insts {
-            insts.push(new Inst(to[i.dest], renamed(i.op, to)));
+            insts.push(new Inst(to[i.dest], renamed(i.op, whole)));
         }
         f.blocks[k].insts = insts;
-        f.blocks[k].term = Option::Some(renamed_term(f.blocks[k].end(), to));
+        f.blocks[k].term = Option::Some(renamed_term(f.blocks[k].end(), whole));
     }
     f.params = each(f.params, to);
     f.types = types;
