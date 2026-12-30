@@ -7,8 +7,10 @@
 // OUT_DIR/<n>.no with why there is none. LIST.last names the file at hand.
 // `--prelude` has the text of the modules of the runtime (`compiler/src/prelude`),
 // and `--opt` makes the program faster.
-use compiler::compile::compile_with;
+// What code that runs while compiling may do is in the file's `// @flags` line.
+use compiler::compile::compile_for;
 use compiler::program::Program;
+use compiler::target::machine_of;
 use env::args;
 use io::file::{read_text, write_bytes};
 use link::link::Linked;
@@ -97,12 +99,13 @@ fn built(
     } else {
         parts.join("/")
     };
-    let program = compile_with(
+    let program = compile_for(
         source,
         fn (string path) use (roots, folder) => match place(roots, folder, path) {
             Option::Some(at) => read_text(at).ok(),
             Option::None => Option::None,
         },
+        machine_of(source),
     );
     if program.functions.len() == 0 {
         return Result::Err(program.errors(file));

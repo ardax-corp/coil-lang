@@ -44,6 +44,13 @@ def check_tables():
         sys.exit("src/link/archive.coil or src/link/runtime.coil is out of date")
 
 
+def defines(file):
+    """What the `// @flags` line of a test gives compile-time code."""
+    line = re.search(r"^// @flags (.*)$", file.read_text(errors="replace"), re.M)
+    words = line[1].split() if line else []
+    return [x for a, b in zip(words, words[1:]) if a == "--define" or a.startswith("--comptime-") for x in (a, b)]
+
+
 def without_frames(errors):
     """The text without the frames of a backtrace: calls and the places in them
     are named in another way."""
@@ -87,8 +94,8 @@ def main():
             made = tmp / f"rust/{i}.ccoil"
             if args.keep and made.exists() and made.stat().st_mtime > max(f.stat().st_mtime, (RELEASE / "coil").stat().st_mtime):
                 return i
-            done = quiet([RELEASE / "coil", "compile", "-O", "0", "--no-build-cache", "--include-tests", *GRANTS,
-                          "--root", stdlib, "--root", REPO / "examples/src", "--root", f.parent, f, "-o", made], cwd=f.parent)
+            done = quiet([RELEASE / "coil", "compile", "-O", "0", "--no-build-cache", "--include-tests", *GRANTS, *defines(f),
+                          "--root", stdlib, "--root", REPO / "examples/src", "--root", f.parent, f, "-o", made], cwd=REPO)
             return i if done and done.returncode == 0 else None
 
         built = [i for i in pool.map(theirs, enumerate(files)) if i is not None]
@@ -101,7 +108,7 @@ def main():
                 wanted = set(left)
                 listing.write_text("".join(f"{f}\n" if i in wanted else "\n" for i, f in enumerate(files)))
                 done = subprocess.run([RELEASE / "coil", "run", "-A", tmp / "build.ccoil", "--", "--root", stdlib, "--root", REPO / "examples/src",
-                                       *(["--opt"] if args.opt else []), "--prelude", REPO / "compiler/src/prelude", listing, tmp / "here"], capture_output=True)
+                                       *(["--opt"] if args.opt else []), "--prelude", REPO / "compiler/src/prelude", listing, tmp / "here"], cwd=REPO, capture_output=True)
                 if done.returncode == 0:
                     break
                 at = files.index(Path(Path(f"{listing}.last").read_text()))
