@@ -50,7 +50,7 @@ use compiler::types::spread_apart;
 use compiler::types::spread_refusals;
 use compiler::types::ty_text;
 use syntax::ast::BinaryOp;
-use text::Joined;
+use text::{Joined, Searchable};
 
 /// How deep types in types go, and how long a type is as text, before the program
 /// is taken for one that makes new ones without end.
@@ -266,6 +266,16 @@ impl Mono {
 
     /// `b` for these types, its calls of functions made for theirs.
     pub fn made(Body b, int from, Vec<Ty> args) -> Body {
+        for n in b.exprs {
+            let named = match n.kind {
+                Kind::Call(f, _, _) => f,
+                Kind::Fn(f, _) => f,
+                default => -1,
+            };
+            if named >= 0 && self.functions[named].type_params.len() == 0 {
+                let _ = self.function(named, Vec::new());
+            }
+        }
         if args.len() == 0 && self.is_done(b) {
             return b;
         }
@@ -874,7 +884,7 @@ impl Mono {
         if name == "map_word_mode" {
             return Kind::Int(self.word_mode(args[0]));
         }
-        if name == "key_index_retain" {
+        if name == "key_index_retain" || !name.starts_with("key_") && !name.starts_with("map_") {
             return k;
         }
         for t in args {
@@ -1165,7 +1175,7 @@ impl Mono {
             if is_loose(f.ty, args, self.out.enums) {
                 self.out.classes[at].apart = true;
             }
-            fields.push(new Field(f.name, self.ty(f.ty, args), f.public, f.borrow));
+            fields.push(new Field(f.name, self.ty(f.ty, args), f.public, f.borrow, f.fixed));
         }
         self.out.classes[at].fields = fields;
         if def.drop >= 0 {

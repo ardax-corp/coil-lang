@@ -65,6 +65,19 @@ use syntax::text::unescape;
 use compiler::constant::Known;
 use mir::inst::{AllocKind, BinOp, CastKind, CmpOp, Const, LaneShape, Op, PRODUCT_TAG, PhiArg, Term, Ty, UnaryOp, is_heap_word};
 
+/// What takes a value of any type last, in one word: an object where it has more.
+static let GIVEN: Vec<string> = [
+    "thread_spawn",
+    "thread_send",
+    "thread_try_send",
+    "thread_mutex",
+    "thread_rwlock",
+    "lock_store",
+    "rw_store",
+    "gc_root",
+    "gc_weak",
+];
+
 /// The function `body` in MIR. `own` is its number and `file` that of the
 /// source file.
 fn lower(Body body, int own, Tables known, int file) -> Func {
@@ -264,6 +277,16 @@ fn word(Type t, Vec<EnumDef> enums) -> Ty {
             Ty::I64
         },
     };
+}
+
+/// Whether `native` takes a value of any type last.
+fn gives_away(string native) -> bool {
+    for x in GIVEN {
+        if x == native {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// The type of the word that holds a payload: a pair is an object there.
@@ -2989,6 +3012,35 @@ impl Lower {
         return self.runtime(FINISH, Ty::HeapRef, [self.string(""), self.ssa.int(0), into]);
     }
 
+    /// A call of what takes a value of any type, each argument one word.
+    fn given_away(int at, string name, Vec<int> args) -> Val {
+        let words: Vec<int> = [];
+        for a in args {
+            let ty = self.body.exprs[a].ty;
+            let v = self.boxed(a);
+            if v == Val::Never {
+                return v;
+            }
+            words
+                .push(
+                    if v == Val::Unit {
+                        self.ssa.int(0)
+                    } else if ty == Type::Float || ty == Type::Float32 {
+                        self.retyped(self.stored(v, ty), Ty::I64)
+                    } else {
+                        self.stored(v, ty)
+                    },
+                );
+        }
+        let last = self.body.exprs[args[args.len() - 1]].ty;
+        if name != "thread_spawn" &&
+           self.known.hosts.contains(name + "_word") &&
+           (last == Type::Unit || last == Type::Bool || is_number(last, self.body.enums)) {
+            name = name + "_word";
+        }
+        return self.native(at, name, words);
+    }
+
     /// A call of the runtime's function `name`. What gives an enum gives it as we
     /// have it, but one whose payload may not be a number, as an object.
     fn native(int at, string name, Vec<int> args) -> Val {
@@ -3186,6 +3238,9 @@ impl Lower {
            !holds(self.tails, self.known.labels[f]) {
             // A deep recursion then runs in one frame.
             self.tails.push(self.known.labels[f]);
+        }
+        if gives_away(self.known.natives[f]) {
+            return self.given_away(at, self.known.natives[f], args);
         }
         let (words, again, held) = match self.arguments(args, self.known.effects[f], false) {
             Option::Some(all) => all,

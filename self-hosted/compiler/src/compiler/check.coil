@@ -6,6 +6,12 @@
 // refused with the reason (`Checked.refusals`) and the others go on.
 use collections::sort;
 use compiler::types::fn_type;
+use compiler::send::Call as Site;
+use compiler::send::Need;
+use compiler::send::Prop;
+use compiler::send::Rule;
+use compiler::send::Use as Crossing;
+use compiler::send::crossings;
 use compiler::types::is_beyond;
 use compiler::types::as_params;
 use compiler::types::is_generic;
@@ -305,6 +311,15 @@ fn literal(Expr e) -> Option<int> {
     };
 }
 
+/// A function that a local has, for the thread it may be sent to.
+class Job {
+    /// What it captures, and the others among that by their number.
+    pub holds: Vec<(string, Ty)>,
+    pub of: Vec<int>,
+    /// Whether the local gets another value somewhere.
+    pub lost: bool,
+}
+
 /// A `fn (…) => …` in a function.
 class Inner {
     /// The function it stands in, and how the lambda is called.
@@ -538,6 +553,14 @@ fn check(Modules program) -> Checked {
         HashMap::new(),
         false,
         true,
+        Vec::new(),
+        HashMap::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        HashMap::new(),
+        Vec::new(),
+        HashMap::new(),
     );
     let i = 0;
     while i < next_id {
@@ -590,6 +613,9 @@ fn check(Modules program) -> Checked {
             refusals[f] = odd;
         }
         f += 1;
+    }
+    for (at, d) in c.crossings() {
+        mistakes[at].push(d);
     }
     let given: HashMap<int, Vec<Ty>> = HashMap::new();
     f = 0;
@@ -766,6 +792,15 @@ fn type_name(Item m) -> string {
         ItemKind::TypeAlias(a) => a.name.text,
         default => "",
     };
+}
+
+fn has_number(Vec<int> all, int one) -> bool {
+    for x in all {
+        if x == one {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn has_text(Vec<string> all, string one) -> bool {
@@ -1029,6 +1064,19 @@ fn gives_value(Stmt s) -> bool {
     };
 }
 
+/// Whether the types of `m` go by their names alone.
+fn goes_by_name(Module m) -> bool {
+    return m.path == "" || m.native && m.path != "task" && m.path != "thread_locks";
+}
+
+/// Whether the body of `f` is empty, as that of a function of the runtime is.
+fn has_no_code(Function f) -> bool {
+    return match f.body {
+        Option::Some(b) => b.stmts.len() == 0 && b.tail.is_none(),
+        Option::None => true,
+    };
+}
+
 fn is_yield(Expr e) -> bool {
     return match peel(e).kind {
         ExprKind::Yield(_) => true,
@@ -1078,11 +1126,21 @@ fn with_own(Vec<string> params, Function f) -> Vec<string> {
 /// Whether each stands for any type.
 fn are_plain(Vec<TypeParam> params) -> bool {
     for p in params {
-        if p.bounds.len() > 0 || p.kind.is_some() {
+        for b in p.bounds {
+            if !is_mark(b.text) {
+                return false;
+            }
+        }
+        if p.kind.is_some() {
             return false;
         }
     }
     return true;
+}
+
+/// Whether it is what a type may have that only `send` knows.
+fn is_mark(string name) -> bool {
+    return name == "Send" || name == "Sync";
 }
 
 fn names_of(Vec<TypeParam> params) -> Vec<string> {
@@ -1320,6 +1378,20 @@ class Checker {
     /// Whether the classes and enums are not all known yet: a `readonly` before
     /// a type is kept as it is written.
     pub early: bool,
+    /// The functions that locals of the one being checked have.
+    pub jobs: Vec<Job>,
+    pub job_of: HashMap<int, int>,
+    /// Those that go to a thread, each with the use there would be of another value.
+    pub sent: Vec<(int, Crossing)>,
+    /// What the program gives to threads, and where it names generic functions.
+    pub uses: Vec<Crossing>,
+    pub sites: Vec<Site>,
+    /// The type parameters of functions that are said to be `Send` or `Sync`, and
+    /// those of the declaration that `bounds_of` looked at last.
+    pub marks: HashMap<int, Vec<Rule>>,
+    pub marked: Vec<Rule>,
+    /// The same of classes.
+    pub class_marks: HashMap<int, Vec<Rule>>,
 }
 
 impl Checker {
@@ -1815,7 +1887,7 @@ impl Checker {
                             Ty::Unknown,
                             refusal,
                             f,
-                            if self.native {
+                            if self.native && has_no_code(f) {
                                 native(path, f.name.text)
                             } else {
                                 ""
@@ -2032,10 +2104,7 @@ impl Checker {
             if let ItemKind::Function(f) = m.kind {
                 self.names.methods.insert(f.name.text, t.name.text);
                 self.traits.method(at, f.name.text, self.functions.len());
-                let empty = match f.body {
-                    Option::Some(b) => b.stmts.len() == 0 && b.tail.is_none(),
-                    Option::None => true,
-                };
+                let empty = has_no_code(f);
                 self
                     .functions
                     .push(
@@ -2088,11 +2157,31 @@ impl Checker {
     fn bounds_of(Vec<TypeParam> params, int from) -> Option<Vec<Bound>> {
         let out: Vec<Bound> = [];
         let i = from;
+        self.marked = Vec::new();
         for p in params {
             if p.kind.is_some() {
                 return Option::None;
             }
             for b in p.bounds {
+                if is_mark(b.text) && !declares(self.names, b.text) {
+                    self
+                        .marked
+                        .push(
+                            new Rule(
+                                i,
+                                if b.text == "Sync" {
+                                    Prop::Sync
+                                } else {
+                                    Prop::Send
+                                },
+                                Need::Bound,
+                                self.module,
+                                b.start,
+                                b.end,
+                            ),
+                        );
+                    continue;
+                }
                 let of = self.trait_named(b.text)?;
                 if self.traits.all[of].refusal.is_some() || self.traits.all[of].params.len() > 1 {
                     return Option::None;
@@ -2102,6 +2191,17 @@ impl Checker {
             i += 1;
         }
         return Option::Some(out);
+    }
+
+    /// Function `at` has the bounds `bounds_of` found that only `send` knows.
+    fn mark(int at) {
+        if self.marked.len() > 0 {
+            let all = self.marks.get(at).unwrap_or(Vec::new());
+            for r in self.marked {
+                all.push(r);
+            }
+            self.marks.insert(at, all);
+        }
     }
 
     /// Checks the constants, each after the ones it is made of, and finds
@@ -2299,7 +2399,7 @@ impl Checker {
                     .enums
                     .push(
                         new EnumDef(
-                            if m.path == "" || m.native {
+                            if goes_by_name(m) {
                                 e.name.text
                             } else {
                                 m.path + "::" + e.name.text
@@ -2352,7 +2452,7 @@ impl Checker {
                     .classes
                     .push(
                         new ClassDef(
-                            if m.path == "" || m.native {
+                            if goes_by_name(m) {
                                 c.name.text
                             } else {
                                 m.path + "::" + c.name.text
@@ -2361,11 +2461,11 @@ impl Checker {
                             Vec::new(),
                             refusal,
                             // A generator's type has parts.
-                            m.native && c.type_params.len() == 0,
+                            goes_by_name(m) && m.native && c.type_params.len() == 0,
                             false,
                             c.kind != ClassKind::Plain,
                             c.kind == ClassKind::View,
-                            c.is_readonly,
+                            c.is_readonly || goes_by_name(m) && m.native,
                             -1,
                             false,
                         ),
@@ -2379,6 +2479,10 @@ impl Checker {
         if self.classes[at].fields.len() > 0 {
             // The second of a name.
             return;
+        }
+        let _ = self.bounds_of(c.type_params, 0);
+        if self.marked.len() > 0 {
+            self.class_marks.insert(at, self.marked);
         }
         self.enter_params(self.classes[at].params);
         let seen: HashMap<string, bool> = HashMap::new();
@@ -2397,7 +2501,11 @@ impl Checker {
             if ty == Ty::Unit && self.classes[at].refusal.is_none() {
                 self.classes[at].refusal = Option::Some("a class with a field of another type");
             }
-            self.classes[at].fields.push(new Field(f.name.text, ty, f.public, f.borrow));
+            let fixed = match f.ty.kind {
+                TypeKind::Readonly(_) => true,
+                default => false,
+            };
+            self.classes[at].fields.push(new Field(f.name.text, ty, f.public, f.borrow, fixed));
         }
         self.enter_params(Vec::new());
     }
@@ -2511,6 +2619,7 @@ impl Checker {
                 if bounds.is_none() {
                     refusal = Option::Some("a bound on a type parameter");
                 }
+                self.mark(self.functions.len());
                 let key = head(of) + "." + f.name.text;
                 if f.name.text == "drop" {
                     if let Ty::Class(at, _, _) = of {
@@ -3530,6 +3639,25 @@ impl Checker {
                 return Option::None;
             }
         }
+        if self.functions[first].native == "thread_spawn" && (args.len() == 0 || args.len() > 2) {
+            self.report(
+                "E0119",
+                if args.len() == 0 {
+                    "spawn expects a function (and optional sendable argument)"
+                } else {
+                    "spawn was called with too many arguments (expected 1 or 2, got " +
+                    args.len().show() + ")"
+                },
+                e.start,
+                e.end,
+                if args.len() == 0 {
+                    Option::Some("call `spawn(work)` or `spawn(work, arg)`")
+                } else {
+                    Option::None
+                },
+            );
+            return Option::None;
+        }
         let fixed: Vec<int> = [];
         let more: Vec<int> = [];
         for at in all {
@@ -3972,6 +4100,7 @@ impl Checker {
         if own.is_none() || f.constraints.len() > 0 {
             refusal = Option::Some("a bound on a type parameter");
         }
+        self.mark(at);
         let bounds: Vec<Bound> = [];
         if sig.of_trait >= 0 {
             bounds.push(new Bound(0, sig.of_trait));
@@ -4311,6 +4440,9 @@ impl Checker {
         self.owed = Vec::new();
         self.yields = Option::None;
         self.replies = false;
+        self.jobs = Vec::new();
+        self.job_of = HashMap::new();
+        self.sent = Vec::new();
     }
 
     pub fn function(int at) {
@@ -4401,6 +4533,7 @@ impl Checker {
             self.refuse("a type of a trait that nothing tells");
         }
         self.have_bounds();
+        self.have_jobs();
         // It called itself before its result was known.
         if is_generic(self.types.resolve(sig.returns)) {
             for f in self.open {
@@ -5171,6 +5304,14 @@ impl Checker {
                     self.alias.insert(self.locals.len(), self.callee_of[e.id]);
                     self.bind(l.pattern.id, name, Ty::Unit, LocalKind::Let);
                     return Ty::Unit;
+                }
+            }
+        }
+        if let PatternKind::Bind(_) = l.pattern.kind {
+            if let Option::Some(e) = l.init {
+                let job = self.job(e);
+                if job >= 0 {
+                    self.job_of.insert(self.locals.len(), job);
                 }
             }
         }
@@ -6296,6 +6437,7 @@ impl Checker {
             self.given.insert(e.id, given);
             self.bounded.push((e, at));
             self.calls.push(e.id);
+            self.sites.push(new Site(self.at, at, given, e.start, e.end));
         }
         self.callee_of[e.id] = at;
         return fn_type(takes, self.types.whole(returns));
@@ -6340,6 +6482,7 @@ impl Checker {
         let scope = self.scope;
         let known = self.known;
         let alias = self.alias;
+        let jobs = self.job_of;
         let narrow = self.narrow;
         let loops = self.loops;
         let before = self.returns;
@@ -6360,6 +6503,7 @@ impl Checker {
         self.scope = Vec::new();
         self.known = HashMap::new();
         self.alias = HashMap::new();
+        self.job_of = HashMap::new();
         self.narrow = HashMap::new();
         self.loops = 0;
         self.returns = returns;
@@ -6385,6 +6529,9 @@ impl Checker {
         for c in f.captures {
             if let Option::Some(at) = alias.get(held[i]) {
                 self.alias.insert(self.locals.len(), at);
+            }
+            if let Option::Some(job) = jobs.get(held[i]) {
+                self.job_of.insert(self.locals.len(), job);
             }
             self.declare_local(
                 c.name.text,
@@ -6412,6 +6559,7 @@ impl Checker {
         self.scope = scope;
         self.known = known;
         self.alias = alias;
+        self.job_of = jobs;
         self.narrow = narrow;
         self.loops = loops;
         self.returns = before;
@@ -6423,6 +6571,240 @@ impl Checker {
         self.lost_to = lost;
         self.block_at = block;
         return fn_type(takes, self.types.whole(gives));
+    }
+
+    // --------------------------------------------------------------- threads
+
+    /// The function that `x` is, where what it captures is known: a number in `jobs`,
+    /// or -1.
+    fn job(Expr x) -> int {
+        let made = new Job(Vec::new(), Vec::new(), false);
+        match peel(x).kind {
+            ExprKind::Name(name) => {
+                match self.job_of.get(self.lookup(name)) {
+                    // The copy may get another value.
+                    Option::Some(of) => {
+                        made.of.push(of);
+                    },
+                    Option::None => {
+                        return -1;
+                    },
+                }
+            },
+            ExprKind::Lambda(f) => {
+                for p in f.params.params {
+                    if p.rest {
+                        return -1;
+                    }
+                }
+                for c in f.captures {
+                    let l = self.lookup(c.name.text);
+                    if c.borrow || l < 0 {
+                        return -1;
+                    }
+                    if let Option::Some(of) = self.job_of.get(l) {
+                        made.of.push(of);
+                    } else {
+                        made.holds.push((c.name.text, self.locals[l].ty));
+                    }
+                }
+            },
+            default => {
+                return -1;
+            },
+        }
+        self.jobs.push(made);
+        return self.jobs.len() - 1;
+    }
+
+    /// Whether something that has job `of` went to a thread.
+    fn is_sent(int of) -> bool {
+        for (job, _) in self.sent {
+            if has_number(self.among(job), of) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// `job`, and all that it captures.
+    fn among(int job) -> Vec<int> {
+        let out: Vec<int> = [];
+        out.push(job);
+        let i = 0;
+        while i < out.len() {
+            for o in self.jobs[out[i]].of {
+                if !has_number(out, o) {
+                    out.push(o);
+                }
+            }
+            i += 1;
+        }
+        return out;
+    }
+
+    /// Whether `x` names a function that has nothing but its code.
+    fn is_bare(Expr x) -> bool {
+        let at = self.callee_of[peel(x).id];
+        return match peel(x).kind {
+            ExprKind::Name(name) => self.lookup(name) < 0,
+            ExprKind::Path(_) => true,
+            default => false,
+        } &&
+               at >= 0 &&
+               self.functions[at].type_params.len() == 0 &&
+               !has_rest(self.functions[at]) &&
+               !self.place_of.contains(at);
+    }
+
+    /// A value of type `ty` that is `x` goes to another thread.
+    fn goes(Expr e, Expr x, Ty ty, Need need) {
+        let u = new Crossing(self.at, need, ty, Prop::Send, e.start, e.end);
+        if self.is_bare(x) {
+            return;
+        }
+        let job = self.job(x);
+        if job >= 0 {
+            self.sent.push((job, u));
+        } else {
+            self.uses.push(u);
+        }
+    }
+
+    /// The call `e` of `native`, `name` there, with values of the types `takes`.
+    fn to_thread(Expr e, string name, string native, Vec<Ty> takes, Vec<Arg> args) {
+        if args.len() == 0 || takes.len() != args.len() {
+            return;
+        }
+        if native == "thread_send" || native == "thread_try_send" {
+            self.goes(e, args[1].value, takes[1], Need::Sent(name));
+        } else if native == "thread_mutex" || native == "thread_rwlock" {
+            let u = new Crossing(self.at, Need::Locked(name), takes[0], Prop::Send, e.start, e.end);
+            self.uses.push(u);
+        } else if native == "gc_weak" {
+            self.uses.push(new Crossing(self.at, Need::Weak, takes[0], Prop::Weak, e.start, e.end));
+        } else if native == "thread_spawn" {
+            self.work(e, args[0].value);
+            if args.len() > 1 {
+                self.goes(e, args[1].value, takes[1], Need::Argument);
+            }
+            if let Ty::Fn(_, gives) = takes[0] {
+                self
+                    .uses
+                    .push(new Crossing(self.at, Need::Result, gives, Prop::Send, e.start, e.end));
+            }
+        }
+    }
+
+    /// `x` is what a thread runs.
+    fn work(Expr e, Expr x) {
+        match peel(x).kind {
+            ExprKind::Name(name) => {
+                if let Option::Some(job) = self.job_of.get(self.lookup(name)) {
+                    // Of a type that no value has: `name` is all there is to say.
+                    self
+                        .sent
+                        .push(
+                            (
+                                job,
+                                new Crossing(
+                                    self.at,
+                                    Need::Capture(name),
+                                    Ty::Unknown,
+                                    Prop::Send,
+                                    e.start,
+                                    e.end,
+                                ),
+                            ),
+                        );
+                }
+            },
+            ExprKind::Lambda(f) => {
+                for c in f.captures {
+                    let l = self.lookup(c.name.text);
+                    if l < 0 {
+                        continue;
+                    }
+                    let u = new Crossing(
+                        self.at,
+                        Need::Capture(c.name.text),
+                        self.locals[l].ty,
+                        Prop::Send,
+                        e.start,
+                        e.end,
+                    );
+                    if let Option::Some(job) = self.job_of.get(l) {
+                        self.sent.push((job, u));
+                    } else {
+                        self.uses.push(u);
+                    }
+                }
+            },
+            default => {},
+        }
+    }
+
+    /// Looks at the functions that go to threads, now that all assignments are known.
+    fn have_jobs() {
+        for (job, u) in self.sent {
+            let lost = false;
+            let held: Vec<(string, Ty)> = [];
+            for one in self.among(job) {
+                lost = lost || self.jobs[one].lost;
+                for h in self.jobs[one].holds {
+                    held.push(h);
+                }
+            }
+            if !lost {
+                for (name, ty) in held {
+                    self
+                        .uses
+                        .push(
+                            new Crossing(self.at, Need::Held(name), ty, Prop::Send, u.start, u.end),
+                        );
+                }
+                continue;
+            }
+            if u.ty != Ty::Unknown {
+                self.uses.push(u);
+                continue;
+            }
+            if let Need::Capture(name) = u.need {
+                self.report(
+                    "E0119",
+                    "cannot verify the captures of worker `" + name + "` after reassignment",
+                    u.start,
+                    u.end,
+                    Option::Some("bind the new closure to a fresh local"),
+                );
+            }
+        }
+    }
+
+    /// What may not go to a thread, in the whole program.
+    pub fn crossings() -> Vec<(int, Diagnostic)> {
+        if self.uses.len() == 0 && self.marks.keys().len() == 0 {
+            return Vec::new();
+        }
+        let uses: Vec<Crossing> = [];
+        for u in self.uses {
+            u.ty = self.types.whole(u.ty);
+            uses.push(u);
+        }
+        let sites: Vec<Site> = [];
+        for s in self.sites {
+            let given: Vec<Ty> = [];
+            for t in s.given {
+                given.push(self.types.whole(t));
+            }
+            s.given = given;
+            sites.push(s);
+        }
+        let modules: Vec<int> = [];
+        for f in self.functions {
+            modules.push(f.module);
+        }
+        return crossings(uses, sites, self.marks, modules, self.classes, self.enums);
     }
 
     fn lambda_body(Expr body) {
@@ -7002,6 +7384,20 @@ impl Checker {
         if let ExprKind::Name(n) = peel(target).kind {
             if self.alias.contains(self.lookup(n)) {
                 return self.refuse("another value for the name of a generic function");
+            }
+            if let Option::Some(job) = self.job_of.get(self.lookup(n)) {
+                if self.is_sent(job) {
+                    self.report(
+                        "E0119",
+                        "cannot reassign `" + n + "` because it is transferred to another thread",
+                        target.start,
+                        target.end,
+                        Option::Some("bind the new closure to a fresh local"),
+                    );
+                    self.sent = Vec::new();
+                } else {
+                    self.jobs[job].lost = true;
+                }
             }
         }
         let place = self.place(target);
@@ -7894,6 +8290,7 @@ impl Checker {
             self.given.insert(e.id, given);
             self.bounded.push((e, at));
             self.calls.push(e.id);
+            self.sites.push(new Site(self.at, at, given, e.start, e.end));
         }
         let i = 0;
         if let Option::Some(own) = of {
@@ -7925,6 +8322,7 @@ impl Checker {
             self.open.push(at);
         }
         self.callee_of[e.id] = at;
+        self.to_thread(e, name, sig.native, takes, args);
         if left.len() > 0 {
             if sig.native != "" || sig.of_trait >= 0 {
                 return self.refuse("a partial application of such a function");
@@ -8346,6 +8744,11 @@ impl Checker {
         }
         let made = self.made(class);
         let own = parts(made);
+        for r in self.class_marks.get(class).unwrap_or(Vec::new()) {
+            self
+                .uses
+                .push(new Crossing(self.at, Need::Bound, own[r.param], r.what, e.start, e.end));
+        }
         if named {
             self.new_named(e, path, class, own, args);
             self.new_rules(e, class, made);
@@ -8989,6 +9392,7 @@ impl Checker {
             named = -1;
         }
         let ty = Ty::Never;
+        let odd = false;
         let before: Vec<Vec<Shape>> = [];
         let total = false;
         let wrong = false;
@@ -9047,7 +9451,9 @@ impl Checker {
                 ty = found;
             } else if !same(found, Ty::Never) {
                 let before = self.types.whole(ty);
-                self.expect(ty, found, a.body.start, a.body.end, "match arm body");
+                if !self.expect(ty, found, a.body.start, a.body.end, "match arm body") {
+                    odd = true;
+                }
                 ty = self.joined(before, found);
             }
         }
@@ -9057,7 +9463,12 @@ impl Checker {
         if !total && !wrong {
             self.missing(e, of, before);
         }
-        return ty;
+        // One mistake is enough about arms of two types.
+        return if odd {
+            Ty::Unknown
+        } else {
+            ty
+        };
     }
 
     /// The tag of the case with named payloads that `p` takes.
