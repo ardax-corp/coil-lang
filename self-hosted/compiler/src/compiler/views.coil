@@ -200,7 +200,7 @@ impl Finder {
         while at < self.body.exprs.len() {
             let node = self.body.exprs[at];
             if !is_view(node.ty, self.body.classes) {
-                if let Option::Some(name) = self.inside(node.ty, 0) {
+                if let Option::Some(name) = self.inside(node.ty) {
                     self.error(
                         "E0151",
                         at,
@@ -295,34 +295,39 @@ impl Finder {
     }
 
     /// The name of a view that a value of type `t` holds.
-    fn inside(Ty t, int depth) -> Option<string> {
-        if depth > 8 {
-            return Option::None;
-        }
-        let parts: Vec<Ty> = [];
-        match t {
-            Ty::Vec(e) => parts.push(e),
-            Ty::Array(e, _) => parts.push(e),
-            Ty::Tuple(items) => {
-                parts = items;
-            },
-            Ty::Enum(_, _, _) => {
-                for c in cases(t, self.body.enums).unwrap_or(Vec::new()) {
-                    for p in c.payload {
-                        parts.push(p);
+    fn inside(Ty t) -> Option<string> {
+        // An enum may hold itself: each type is looked into once.
+        let seen: Vec<Ty> = [t];
+        let known: HashMap<string, bool> = HashMap::new();
+        let at = 0;
+        while at < seen.len() {
+            let parts: Vec<Ty> = [];
+            match seen[at] {
+                Ty::Vec(e) => parts.push(e),
+                Ty::Array(e, _) => parts.push(e),
+                Ty::Tuple(items) => {
+                    parts = items;
+                },
+                Ty::Enum(_, _, _) => {
+                    for c in cases(seen[at], self.body.enums).unwrap_or(Vec::new()) {
+                        for p in c.payload {
+                            parts.push(p);
+                        }
                     }
+                },
+                default => {},
+            }
+            for p in parts {
+                if is_view(p, self.body.classes) {
+                    return Option::Some(short(ty_text(p).split("<")[0]));
                 }
-            },
-            default => {},
-        }
-        for p in parts {
-            if is_view(p, self.body.classes) {
-                return Option::Some(short(ty_text(p).split("<")[0]));
+                let name = ty_text(p);
+                if !known.contains(name) {
+                    known.insert(name, true);
+                    seen.push(p);
+                }
             }
-            let more = self.inside(p, depth + 1);
-            if more.is_some() {
-                return more;
-            }
+            at += 1;
         }
         return Option::None;
     }
