@@ -107,10 +107,7 @@ impl Callees {
 
 /// Whether a copy of `f` does what a call of it does.
 fn copies(Func f, int label) -> bool {
-    if f.tail_targets.len() > 0 ||
-       f.home_base.is_some() ||
-       f.flags.opaque_words ||
-       f.homes.len() > 16 {
+    if f.tail_targets.len() > 0 || f.home_base.is_some() || f.homes.len() > 16 {
         return false;
     }
     if let Option::Some(pad) = f.cleanup {
@@ -277,6 +274,10 @@ fn fits_in(Func f, Func g, Inst call, Option<int> hi, Vec<int> more, Vec<int> ar
         f.homes.len() + g.homes.len() > MOST_HOMES) {
         return false;
     }
+    // Of a body whose words may be anything, new objects say so.
+    if f.flags.opaque_words != g.flags.opaque_words && makes_objects(g) {
+        return false;
+    }
     if args.len() != g.params.len() ||
        hi.is_some() != g.ret_hi.is_some() ||
        more.len() != g.ret_more.len() {
@@ -315,6 +316,28 @@ fn fits_in(Func f, Func g, Inst call, Option<int> hi, Vec<int> more, Vec<int> ar
         }
     }
     return true;
+}
+
+fn makes_objects(Func g) -> bool {
+    for b in g.blocks {
+        for i in b.insts {
+            let yes = match i.op {
+                Op::Alloc { kind: _, elems: _, kinds: _ } => true,
+                Op::AllocAt {
+                    slot: _,
+                    owned: _,
+                    kind: _,
+                    elems: _,
+                    kinds: _,
+                } => true,
+                default => false,
+            };
+            if yes {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 /// Whether a value of type `from` is one of type `to` by a cast at most.

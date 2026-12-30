@@ -5,9 +5,12 @@ use mir::func::Section;
 use mir::inst::Op;
 use opt::effects::World;
 use opt::inline::Callees;
+use opt::homes::quiet_homes;
 use opt::inline::inline;
+use opt::loops::out_of_loops;
 use opt::settle::settle;
 use opt::settle::themselves;
+use opt::thread::thread;
 use opt::values::simplify;
 use text::Searchable;
 
@@ -29,14 +32,37 @@ fn optimize(Section s) {
             }
             callees.offer(label, k, f);
         }
+        loops(f, world);
         s.bodies[k].func = f;
+    }
+}
+
+/// What only makes a copy of the function larger comes last.
+fn loops(Func f, World world) {
+    if quiet_homes(f, world) {
+        settle(f, themselves(f));
+    }
+    let n = 0;
+    while n < 3 && out_of_loops(f, world) {
+        n += 1;
+        settle(f, themselves(f));
+        settled(f, world);
+    }
+    if quiet_homes(f, world) {
+        settle(f, themselves(f));
     }
 }
 
 fn settled(Func f, World world) {
     let n = 0;
-    while n < 4 && simplify(f, world) {
+    while n < 6 {
         n += 1;
+        let more = simplify(f, world);
+        if thread(f) {
+            settle(f, themselves(f));
+        } else if !more {
+            break;
+        }
     }
 }
 

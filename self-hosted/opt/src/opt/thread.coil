@@ -1,0 +1,634 @@
+// A block that tests what the way into it already decides is copied for that
+// way, without the test. So `a && b` in an `if`, and a call that returns
+// `None` in one arm to a `match` on it, go where they end up at once.
+use collections::map::HashMap;
+use mir::func::Block;
+use mir::func::Func;
+use mir::func::LocOf;
+use mir::inst::AllocKind;
+use mir::inst::CastKind;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PRODUCT_TAG;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::UnaryOp;
+use mir::inst::defines;
+use mir::inst::is_int;
+use mir::inst::reads;
+use mir::rename::renamed;
+use mir::rename::renamed_term;
+use opt::settle::is_phi;
+use opt::shape::Shape;
+use opt::shape::filled;
+use opt::shape::preds_of;
+use opt::shape::retargeted;
+
+/// The most instructions that are copied for one way into a block.
+const MOST: int = 10;
+
+/// Sends the ways into blocks whose test they decide past that test. Whether
+/// there was one; the blocks of `f` are then in no order.
+fn thread(Func f) -> bool {
+    let shape = Shape::of(f);
+    if !shape.regular {
+        return false;
+    }
+    let made: Vec<Op> = [];
+    for _ in f.types {
+        made.push(Op::ResumeWord { index: 0 });
+    }
+    for b in f.blocks {
+        for i in b.insts {
+            made[i.dest] = i.op;
+        }
+    }
+    let t = new Threader(f, made, [], 0);
+    let n = f.blocks.len();
+    for b in 1..n {
+        if shape.head[b] != b && tests_little(f.blocks[b]) {
+            t.around(b, shape);
+        }
+    }
+    if t.copies == 0 {
+        return false;
+    }
+    f.blocks = t.f.blocks;
+    f.types = t.f.types;
+    f.value_locs = t.f.value_locs;
+    f.op_locs = t.f.op_locs;
+    f.term_locs = t.f.term_locs;
+    return true;
+}
+
+/// Whether `b` ends in a test after few instructions.
+fn tests_little(Block b) -> bool {
+    match b.end() {
+        Term::Br { cond: _, taken, not_taken } => {
+            if taken == not_taken {
+                return false;
+            }
+        },
+        Term::JumpIfMatch {
+            scrutinee: _,
+            tag: _,
+            payloads: _,
+            taken,
+            not_taken,
+        } => {
+            if taken == not_taken {
+                return false;
+            }
+        },
+        default => {
+            return false;
+        },
+    }
+    if b.insts.len() == 0 || !is_phi(b.insts[0]) {
+        return false;
+    }
+    let n = 0;
+    for i in b.insts {
+        let free = match i.op {
+            Op::Phi { ty: _, args: _ } => true,
+            Op::Const { value: _ } => true,
+            Op::Cast { kind: _, to: _, src: _ } => true,
+            default => false,
+        };
+        if !free {
+            n += 1;
+        }
+    }
+    return n <= MOST;
+}
+
+/// What an operand is on one way in.
+enum Word {
+    Other,
+    Number(int),
+    /// An object that is this case.
+    Case(int),
+}
+
+class Threader {
+    pub f: Func,
+    made: Vec<Op>,
+    /// Where each copied value has another definition: its block and the
+    /// value there.
+    others: Vec<PhiArg>,
+    pub copies: int,
+}
+
+impl Threader {
+    /// Copies block `b` for each way in that decides its test.
+    pub fn around(int b, Shape shape) {
+        let ways: Vec<int> = [];
+        let to: Vec<int> = [];
+        for p in preds_of(self.f.blocks)[b] {
+            // A copy on the way back to the head of a loop would give it a
+            // second head.
+            if p >= shape.preds.len() || holds(ways, p) || shape.inside(p, b) {
+                continue;
+            }
+            let twice = 0;
+            for t in self.f.blocks[p].targets() {
+                if t == b {
+                    twice += 1;
+                }
+            }
+            if twice != 1 {
+                continue;
+            }
+            let goes = self.decided(b, p);
+            if goes >= 0 {
+                ways.push(p);
+                to.push(goes);
+            }
+        }
+        if ways.len() == 0 {
+            return;
+        }
+        // The values of `b` that others read, and what each is after a copy.
+        let copies: Vec<int> = [];
+        let maps: Vec<HashMap<int, int>> = [];
+        for k in 0..ways.len() {
+            let map: HashMap<int, int> = HashMap::new();
+            copies.push(self.copy(b, ways[k], to[k], map));
+            maps.push(map);
+            self.copies += 1;
+        }
+        for i in self.f.blocks[b].insts {
+            for v in defines(i) {
+                let defs: HashMap<int, int> = HashMap::new();
+                defs.insert(b, v);
+                for k in 0..copies.len() {
+                    defs.insert(copies[k], maps[k].get(v).unwrap_or(v));
+                }
+                repair(self.f, v, defs, b);
+            }
+        }
+    }
+
+    /// Where `b` goes when control comes from `p`, or -1.
+    fn decided(int b, int p) -> int {
+        let known: HashMap<int, Word> = HashMap::new();
+        for i in self.f.blocks[b].insts {
+            match i.op {
+                Op::Phi { ty: _, args } => {
+                    for a in args {
+                        if a.block == p {
+                            known.insert(i.dest, self.word(a.value, known, 0));
+                        }
+                    }
+                },
+                default => {
+                    known.insert(i.dest, self.result(i.op, known));
+                },
+            }
+        }
+        match self.f.blocks[b].end() {
+            Term::Br { cond, taken, not_taken } => {
+                if let Word::Number(x) = self.word(cond, known, 0) {
+                    return if x != 0 {
+                        taken
+                    } else {
+                        not_taken
+                    };
+                }
+            },
+            Term::JumpIfMatch {
+                scrutinee,
+                tag,
+                payloads: _,
+                taken,
+                not_taken,
+            } => {
+                if let Word::Case(x) = self.word(scrutinee, known, 0) {
+                    return if x == tag {
+                        taken
+                    } else {
+                        not_taken
+                    };
+                }
+            },
+            default => {},
+        }
+        return -1;
+    }
+
+    fn word(int v, HashMap<int, Word> known, int deep) -> Word {
+        if let Option::Some(w) = known.get(v) {
+            return w;
+        }
+        if deep > 4 || v >= self.made.len() {
+            return Word::Other;
+        }
+        return match self.made[v] {
+            Op::Const { value } => match value {
+                Const::I64(x) => Word::Number(x),
+                Const::Bool(x) => Word::Number(
+                    if x {
+                        1
+                    } else {
+                        0
+                    },
+                ),
+                Const::F64(_) => Word::Other,
+            },
+            Op::Alloc { kind, elems: _, kinds: _ } => case_of(kind),
+            Op::AllocAt {
+                slot: _,
+                owned: _,
+                kind,
+                elems: _,
+                kinds: _,
+            } => case_of(kind),
+            Op::Cast { kind, to: _, src } => if kind == CastKind::Word {
+                self.word(src, known, deep + 1)
+            } else {
+                Word::Other
+            },
+            default => Word::Other,
+        };
+    }
+
+    /// What `op` in the block gives, with `known` of the values before it.
+    fn result(Op op, HashMap<int, Word> known) -> Word {
+        return match op {
+            Op::Const { value } => match value {
+                Const::I64(x) => Word::Number(x),
+                Const::Bool(x) => Word::Number(
+                    if x {
+                        1
+                    } else {
+                        0
+                    },
+                ),
+                Const::F64(_) => Word::Other,
+            },
+            Op::Cast { kind, to: _, src } => if kind == CastKind::Word {
+                self.word(src, known, 0)
+            } else {
+                Word::Other
+            },
+            Op::Unary { op: o, src } => {
+                if o == UnaryOp::Not {
+                    if let Word::Number(x) = self.word(src, known, 0) {
+                        return Word::Number(
+                            if x == 0 {
+                                1
+                            } else {
+                                0
+                            },
+                        );
+                    }
+                }
+                Word::Other
+            },
+            Op::Cmp {
+                op: o,
+                ty,
+                lhs,
+                rhs,
+            } => {
+                if is_int(ty) {
+                    if let Word::Number(x) = self.word(lhs, known, 0) {
+                        if let Word::Number(y) = self.word(rhs, known, 0) {
+                            return compared(o, x, y);
+                        }
+                    }
+                }
+                Word::Other
+            },
+            default => Word::Other,
+        };
+    }
+
+    /// Block `b` once more, for the way in from `p` alone and out to `goes`.
+    /// `map` gets the value of each of its values there.
+    fn copy(int b, int p, int goes, HashMap<int, int> map) -> int {
+        let f = self.f;
+        let at = f.blocks.len();
+        let insts: Vec<Inst> = [];
+        let to: Vec<int> = [];
+        for v in 0..f.types.len() {
+            to.push(v);
+        }
+        for i in f.blocks[b].insts {
+            if let Op::Phi { ty: _, args } = i.op {
+                for a in args {
+                    if a.block == p {
+                        // Phis are set at once, each from the way in.
+                        map.insert(i.dest, a.value);
+                    }
+                }
+            }
+        }
+        for v in map.keys() {
+            to[v] = map.get(v).unwrap_or(v);
+        }
+        for i in f.blocks[b].insts {
+            if is_phi(i) {
+                continue;
+            }
+            let new = new_values(f, i, to, map);
+            let op = renamed(i.op, to);
+            insts.push(new Inst(new, op));
+            while self.made.len() < f.types.len() {
+                self.made.push(Op::ResumeWord { index: 0 });
+            }
+            self.made[new] = op;
+            copy_locs(f, i.dest, new);
+        }
+        // The payloads the test bound are read by those that need them.
+        f.blocks.push(new Block(at, insts, Option::Some(Term::Jump(goes))));
+        f.blocks[p].term = Option::Some(retargeted(f.blocks[p].end(), b, at));
+        // Each phi there takes what it took from `b`, as it is here.
+        for k in 0..f.blocks[goes].insts.len() {
+            let i = f.blocks[goes].insts[k];
+            match i.op {
+                Op::Phi { ty, args } => {
+                    let more: Vec<PhiArg> = [];
+                    for a in args {
+                        if a.block == b {
+                            more.push(new PhiArg(at, to[a.value]));
+                        }
+                    }
+                    for m in more {
+                        args.push(m);
+                    }
+                    f.blocks[goes].insts[k] = new Inst(i.dest, Op::Phi { ty: ty, args: args });
+                },
+                default => {
+                    break;
+                },
+            }
+        }
+        for k in 0..f.blocks[b].insts.len() {
+            let i = f.blocks[b].insts[k];
+            match i.op {
+                Op::Phi { ty, args } => {
+                    let kept: Vec<PhiArg> = [];
+                    for a in args {
+                        if a.block != p {
+                            kept.push(a);
+                        }
+                    }
+                    f.blocks[b].insts[k] = new Inst(i.dest, Op::Phi { ty: ty, args: kept });
+                },
+                default => {
+                    break;
+                },
+            }
+        }
+        self.f = f;
+        return at;
+    }
+}
+
+/// New values for those `i` defines, the first of them.
+fn new_values(Func f, Inst i, Vec<int> to, HashMap<int, int> map) -> int {
+    for d in defines(i) {
+        let v = f.value(f.ty(d));
+        to[d] = v;
+        to.push(v);
+        map.insert(d, v);
+        copy_sets(f, d, v);
+    }
+    return to[i.dest];
+}
+
+fn copy_sets(Func f, int from, int to) {
+    let s = f.sets;
+    if holds(s.pure_calls, from) {
+        s.pure_calls.push(to);
+    }
+    if holds(s.byte_loads, from) {
+        s.byte_loads.push(to);
+    }
+    if holds(s.invariant_loads, from) {
+        s.invariant_loads.push(to);
+    }
+    if holds(s.steady_calls, from) {
+        s.steady_calls.push(to);
+    }
+    if holds(s.region_allocs, from) {
+        s.region_allocs.push(to);
+    }
+    if holds(s.bound_words, from) {
+        s.bound_words.push(to);
+    }
+    f.sets = s;
+}
+
+fn copy_locs(Func f, int from, int to) {
+    f.value_locs = with_copy(f.value_locs, from, to);
+    f.op_locs = with_copy(f.op_locs, from, to);
+}
+
+fn with_copy(Vec<LocOf> locs, int from, int to) -> Vec<LocOf> {
+    for l in locs {
+        if l.key == from {
+            locs.push(new LocOf(to, l.loc));
+            return locs;
+        }
+    }
+    return locs;
+}
+
+fn case_of(AllocKind kind) -> Word {
+    return match kind {
+        AllocKind::Enum(tag) => if tag == PRODUCT_TAG {
+            Word::Other
+        } else {
+            Word::Case(tag)
+        },
+        default => Word::Other,
+    };
+}
+
+fn compared(CmpOp o, int x, int y) -> Word {
+    let yes = match o {
+        CmpOp::Lt => x < y,
+        CmpOp::Le => x <= y,
+        CmpOp::Gt => x > y,
+        CmpOp::Ge => x >= y,
+        CmpOp::Eq => x == y,
+        CmpOp::Ne => x != y,
+        default => {
+            return Word::Other;
+        },
+    };
+    return Word::Number(if yes {
+        1
+    } else {
+        0
+    });
+}
+
+fn holds(Vec<int> list, int x) -> bool {
+    for y in list {
+        if x == y {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The value `v` of block `home` is also defined at the end of other blocks:
+/// `defs` has each block and the value there. Every use outside those reads
+/// the one that reaches it, through new phis where several do.
+fn repair(Func f, int v, HashMap<int, int> defs, int home) {
+    let used = false;
+    for b in f.blocks {
+        if b.id == home {
+            continue;
+        }
+        for i in b.insts {
+            used = used || holds(reads(i.op), v);
+        }
+        used = used || holds(b.end().uses(), v);
+        if used {
+            break;
+        }
+    }
+    // A phi may read it in the block itself, from the way back into it.
+    if !used {
+        return;
+    }
+    let r = new Repair(f, v, preds_of(f.blocks), defs, HashMap::new(), []);
+    for b in 0..f.blocks.len() {
+        let inside = defs.contains(b);
+        let insts: Vec<Inst> = [];
+        let changed = false;
+        for i in f.blocks[b].insts {
+            if !holds(reads(i.op), v) {
+                insts.push(i);
+                continue;
+            }
+            match i.op {
+                Op::Phi { ty, args } => {
+                    let out: Vec<PhiArg> = [];
+                    for a in args {
+                        if a.value == v {
+                            a = new PhiArg(a.block, r.at_end(a.block));
+                        }
+                        out.push(a);
+                    }
+                    insts.push(new Inst(i.dest, Op::Phi { ty: ty, args: out }));
+                    changed = true;
+                },
+                default => {
+                    if inside {
+                        insts.push(i);
+                    } else {
+                        insts.push(new Inst(i.dest, one_renamed(i.op, v, r.at_start(b), f)));
+                        changed = true;
+                    }
+                },
+            }
+        }
+        if changed {
+            f.blocks[b].insts = insts;
+        }
+        if !inside && holds(f.blocks[b].end().uses(), v) {
+            f.blocks[b].term = Option::Some(
+                one_renamed_term(f.blocks[b].end(), v, r.at_start(b), f),
+            );
+        }
+    }
+    f.types = r.f.types;
+    for x in r.phis {
+        let insts: Vec<Inst> = [new Inst(x.value, Op::Phi { ty: f.ty(v), args: r.args_of(x) })];
+        for i in f.blocks[x.block].insts {
+            insts.push(i);
+        }
+        f.blocks[x.block].insts = insts;
+    }
+}
+
+fn one_renamed(Op op, int from, int to, Func f) -> Op {
+    let map: Vec<int> = [];
+    for v in 0..f.types.len() {
+        map.push(v);
+    }
+    map[from] = to;
+    return renamed(op, map);
+}
+
+fn one_renamed_term(Term t, int from, int to, Func f) -> Term {
+    let map: Vec<int> = [];
+    for v in 0..f.types.len() {
+        map.push(v);
+    }
+    map[from] = to;
+    return renamed_term(t, map);
+}
+
+/// Finds which definition of one value reaches a block.
+class Repair {
+    pub f: Func,
+    v: int,
+    preds: Vec<Vec<int>>,
+    defs: HashMap<int, int>,
+    starts: HashMap<int, int>,
+    /// The new phis: a block and the value of its phi.
+    pub phis: Vec<PhiArg>,
+}
+
+impl Repair {
+    pub fn at_end(int b) -> int {
+        if let Option::Some(x) = self.defs.get(b) {
+            return x;
+        }
+        return self.at_start(b);
+    }
+
+    pub fn at_start(int b) -> int {
+        // Up to where there is a choice.
+        let chain: Vec<int> = [];
+        let at = b;
+        let found = -1;
+        while found < 0 {
+            if let Option::Some(x) = self.starts.get(at) {
+                found = x;
+                break;
+            }
+            chain.push(at);
+            let up = self.preds[at];
+            if up.len() == 1 {
+                if let Option::Some(x) = self.defs.get(up[0]) {
+                    found = x;
+                } else {
+                    at = up[0];
+                }
+            } else if up.len() == 0 {
+                // Nothing goes there.
+                found = self.v;
+            } else {
+                found = self.f.value(self.f.ty(self.v));
+                self.starts.insert(at, found);
+                self.phis.push(new PhiArg(at, found));
+                for p in up {
+                    self.at_end(p);
+                }
+            }
+        }
+        for c in chain {
+            self.starts.insert(c, found);
+        }
+        return found;
+    }
+
+    /// The arguments of the new phi `x`.
+    pub fn args_of(PhiArg x) -> Vec<PhiArg> {
+        let out: Vec<PhiArg> = [];
+        for p in self.preds[x.block] {
+            out.push(new PhiArg(p, self.at_end(p)));
+        }
+        return out;
+    }
+}
