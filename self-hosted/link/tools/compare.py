@@ -5,7 +5,8 @@ Builds every .coil program under the given folders (`tests` and `examples` by
 default) with both, runs it, and compares the output and what objects are left
 behind. Nothing of the Rust compiler is in the ones built here. What a program
 needs that the compiler here does not take is counted by reason, most programs
-first; `--opt` optimizes them with `self-hosted/opt`.
+first; `--opt` optimizes them with `self-hosted/opt`. With `--cases`, each test of a
+file whose tests all pass is also run alone, as `coil test` does.
 
 Needs `cargo build --release -p coil` and `cargo build --release -p compiler
 --example mir_section`.
@@ -64,6 +65,7 @@ def main():
     ap.add_argument("--every", type=int, default=1, metavar="N", help="take one file of N")
     ap.add_argument("--show", type=int, default=10, metavar="N", help="print N cases of each kind")
     ap.add_argument("--opt", action="store_true", help="optimize the programs built here")
+    ap.add_argument("--cases", action="store_true", help="also run each test alone")
     ap.add_argument("--keep", type=Path, help="work in this folder, and leave it for the next run with the same files")
     args = ap.parse_args()
     check_tables()
@@ -74,7 +76,7 @@ def main():
     stdlib = args.stdlib.resolve()
     pool = concurrent.futures.ThreadPoolExecutor(os.cpu_count())
     counts, reasons = collections.Counter(), collections.Counter()
-    example = {}
+    example, alone = {}, []
 
     def report(kind, f, why):
         counts[kind] += 1
@@ -108,7 +110,7 @@ def main():
                 wanted = set(left)
                 listing.write_text("".join(f"{f}\n" if i in wanted else "\n" for i, f in enumerate(files)))
                 done = subprocess.run([RELEASE / "coil", "run", "-A", tmp / "build.ccoil", "--", "--root", stdlib, "--root", REPO / "examples/src",
-                                       *(["--opt"] if args.opt else []), "--prelude", REPO / "compiler/src/prelude", listing, tmp / "here"], cwd=REPO, capture_output=True)
+                                       *(["--opt"] if args.opt else []), *(["--cases"] if args.cases else []), "--prelude", REPO / "compiler/src/prelude", listing, tmp / "here"], cwd=REPO, capture_output=True)
                 if done.returncode == 0:
                     break
                 at = files.index(Path(Path(f"{listing}.last").read_text()))
@@ -143,6 +145,13 @@ def main():
                 return i, "other run", b.stdout[-300:].decode(errors="replace") + b.stderr[-600:].decode(errors="replace")
             if without_frames(a.stderr) != without_frames(b.stderr):
                 return i, "other errors", b.stderr[-600:].decode(errors="replace")
+            if args.cases and a.returncode == 0:
+                n = 0
+                while (c := quiet([RELEASE / "coil", "run", *GRANTS, "--test-case", str(n), tmp / f"here/{i}.ccoil"], cwd=f.parent)) is None or b"no test case" not in c.stderr:
+                    if c is None or c.returncode or not c.stdout.endswith(b"\x01coil-test-ok\n"):
+                        return i, "a test fails alone", f"test {n}: " + (c.stdout[-300:] + c.stderr[-600:]).decode(errors="replace") if c else "takes too long"
+                    n += 1
+                alone.append(n)
             return i, "same run", ""
 
         for i, kind, why in pool.map(check, built):
@@ -159,7 +168,9 @@ def main():
         f, why = example[reason]
         print(f"{n:5} {reason}   ({why.split(':')[0]} of {f.relative_to(REPO) if f.is_relative_to(REPO) else f})")
     print(f"{len(files)} files, {len(built)} compile: " + ", ".join(f"{n} {k}" for k, n in counts.most_common()))
-    sys.exit(any(counts[k] for k in ("other run", "wrong", "stopped the compiler")))
+    if args.cases:
+        print(f"{sum(alone)} tests pass alone")
+    sys.exit(any(counts[k] for k in ("other run", "a test fails alone", "wrong", "stopped the compiler")))
 
 
 if __name__ == "__main__":
