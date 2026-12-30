@@ -60,6 +60,7 @@ class Mixed {
 /// `lasting`: the words loaded from tuples, which never change. `held`: those
 /// whose owners are counted already. `risky`: those given to a call that may let
 /// go of what they were loaded from.
+/// `borrowed`: those a borrowing name has.
 /// `gives`: the result holds an object, whose count it takes along.
 fn count(
     Ssa s,
@@ -70,6 +71,7 @@ fn count(
     HashMap<int, bool> lasting,
     HashMap<int, bool> held,
     HashMap<int, bool> risky,
+    HashMap<int, bool> borrowed,
     bool gives,
 ) -> Func {
     let c = new Counter(
@@ -94,7 +96,11 @@ fn count(
         Vec::new(),
         Vec::new(),
         HashMap::new(),
+        HashMap::new(),
     );
+    for v in borrowed.keys() {
+        c.borrowed.insert(s.actual(v), true);
+    }
     for v in risky.keys() {
         c.risky.insert(s.actual(v), true);
     }
@@ -173,6 +179,8 @@ class Counter {
     pub handed: Vec<bool>,
     /// What a call it is given to may let go of, unless it has a count.
     pub risky: HashMap<int, bool>,
+    /// What a borrowing name has: it is no second name.
+    pub borrowed: HashMap<int, bool>,
 }
 
 impl Counter {
@@ -1392,7 +1400,9 @@ impl Counter {
                     }
                     live.remove(v);
                     add(out, turned(self.settle(v)));
-                    if is_load(x.op) {
+                    if self.borrowed.contains(v) {
+                        out.push(self.inc(v));
+                    } else if is_load(x.op) {
                         let more = self.again(v);
                         add(out, turned(more.insts));
                         if more.value != v {

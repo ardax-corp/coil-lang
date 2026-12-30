@@ -134,6 +134,8 @@ enum LocalKind {
     Pattern,
     /// Bound by a `for`.
     Loop,
+    /// Another name for the object of a place, by `let … = mut …` or `for mut …`.
+    Borrow,
 }
 
 class Local {
@@ -301,6 +303,8 @@ class Inner {
 }
 
 /// What `callee_of` has for a call of a value.
+const OPAQUE: int = -5;
+
 const VALUE: int = -2;
 
 /// What the checker found. The tables are indexed by node id; -1 where a node
@@ -4481,9 +4485,15 @@ impl Checker {
             },
             Option::None => Ty::Unknown,
         };
+        let lent = false;
         let ty = match l.init {
             Option::Some(e) => {
-                let found = self.expr(e, want);
+                let of = borrowed(e);
+                let found = self.expr(of ?? e, want);
+                if of.is_some() {
+                    self.node_types[e.id] = found;
+                    lent = true;
+                }
                 if l.ty.is_some() {
                     self.coerce(want, found, e, s.start, s.end, "let binding");
                     want
@@ -4511,7 +4521,16 @@ impl Checker {
             }
         }
         match l.pattern.kind {
-            PatternKind::Bind(name) => self.bind(l.pattern.id, name, ty, LocalKind::Let),
+            PatternKind::Bind(name) => self.bind(
+                l.pattern.id,
+                name,
+                ty,
+                if lent {
+                    LocalKind::Borrow
+                } else {
+                    LocalKind::Let
+                },
+            ),
             PatternKind::Wildcard => self.bind(l.pattern.id, "_", ty, LocalKind::Let),
             default => self.apart(l.pattern, ty, LocalKind::Let),
         }
@@ -4725,18 +4744,32 @@ impl Checker {
         if f.contracts.len() > 0 {
             self.refuse("contracts");
         }
-        if f.borrow {
-            return self.refuse("a for that borrows");
-        }
         let item = match peel(f.iter).kind {
             ExprKind::Range(lo, hi, inclusive) => self.range(f.iter, lo, hi, inclusive),
             default => self.each_of(f.iter, f.pattern.id),
         };
+        if f.borrow && self.given.contains(f.pattern.id) {
+            self.refuse("a for that borrows from an iterator");
+        }
         let depth = self.scope.len();
         match f.pattern.kind {
-            PatternKind::Bind(name) => self.bind(f.pattern.id, name, item, LocalKind::Loop),
+            PatternKind::Bind(name) => self.bind(
+                f.pattern.id,
+                name,
+                item,
+                if f.borrow {
+                    LocalKind::Borrow
+                } else {
+                    LocalKind::Loop
+                },
+            ),
             PatternKind::Wildcard => self.bind(f.pattern.id, "_", item, LocalKind::Loop),
-            default => self.apart(f.pattern, item, LocalKind::Loop),
+            default => {
+                if f.borrow {
+                    self.refuse("a for that borrows more than one name");
+                }
+                self.apart(f.pattern, item, LocalKind::Loop);
+            },
         }
         self.loops += 1;
         self.block(f.body, Ty::Unknown);
@@ -5292,9 +5325,6 @@ impl Checker {
         }
         let held: Vec<int> = [];
         for c in f.captures {
-            if c.borrow {
-                return self.refuse("a lambda that borrows");
-            }
             let l = self.lookup(c.name.text);
             if l < 0 {
                 if self.is_around(c.name.text) ||
@@ -5355,7 +5385,15 @@ impl Checker {
             if let Option::Some(at) = alias.get(held[i]) {
                 self.alias.insert(self.locals.len(), at);
             }
-            self.declare_local(c.name.text, locals[held[i]].ty, LocalKind::Let);
+            self.declare_local(
+                c.name.text,
+                locals[held[i]].ty,
+                if c.borrow {
+                    LocalKind::Borrow
+                } else {
+                    LocalKind::Let
+                },
+            );
             i += 1;
         }
         self.lambda_body(f.body);
@@ -6290,6 +6328,9 @@ impl Checker {
                 if let Option::Some(c) = self.bare_case(name) {
                     return self.construct(e, c[0], c[1], args, want);
                 }
+                if name == "black_box" && !self.names.others.contains("*") {
+                    return self.opaque(e, args, want);
+                }
                 if self.foreign(name) {
                     return self.refuse("a name from elsewhere: `" + name + "`");
                 }
@@ -6839,11 +6880,31 @@ impl Checker {
         };
     }
 
+    /// `black_box(x)`.
+    fn opaque(Expr e, Vec<Arg> args, Ty want) -> Ty {
+        if args.len() != 1 {
+            return self.report(
+                "E0204",
+                "black_box expects 1 argument, got " + args.len().show(),
+                e.start,
+                e.end,
+                Option::Some("use `black_box(x)` with the one value to hide from the optimizer"),
+            );
+        }
+        if args[0].name.is_some() || args[0].spread {
+            return self.refuse("a named argument");
+        }
+        self.callee_of[e.id] = OPAQUE;
+        return self.expr(args[0].value, want);
+    }
+
     /// `Vec::new()` and `Vec::with_capacity(n)`.
     fn new_vec(Expr e, string name, Vec<Arg> args) -> Ty {
         let takes: Vec<Ty> = [];
         if name == "with_capacity" {
             takes.push(Ty::Int);
+        } else if name == "from" {
+            return self.vec_from(e, args);
         } else if name != "new" {
             return self.refuse("a path: `" + self.said(e.start, e.end) + "`");
         }
@@ -6851,6 +6912,52 @@ impl Checker {
             return Ty::Vec(self.types.fresh());
         }
         return Ty::Unknown;
+    }
+
+    /// `Vec::from(array)`: a `Vec` of its elements.
+    fn vec_from(Expr e, Vec<Arg> args) -> Ty {
+        if args.len() > 0 {
+            if args[0].name.is_some() || args[0].spread {
+                return self.refuse("a named argument");
+            }
+        }
+        if args.len() > 1 {
+            return self.report(
+                "E0119",
+                "Function `Vec::from` was called with too many arguments (it accepts 1, but argument #2 was given)",
+                e.start,
+                e.end,
+                Option::Some("check the function signature or the number of arguments"),
+            );
+        }
+        let ty = if args.len() == 0 {
+            Ty::Unit
+        } else {
+            self.types.resolve(self.expr(args[0].value, Ty::Unknown))
+        };
+        return match ty {
+            Ty::Array(of, _) => Ty::Vec(of),
+            Ty::Unknown => ty,
+            default => if is_open(ty) {
+                self.refuse("Vec::from of what is not known yet")
+            } else {
+                self.report(
+                    "E0102",
+                    "Type mismatch: expected `[a]`, found `" + ty_text(ty) + "`",
+                    if args.len() == 0 {
+                        e.start
+                    } else {
+                        args[0].start
+                    },
+                    if args.len() == 0 {
+                        e.end
+                    } else {
+                        args[0].end
+                    },
+                    Option::Some("while checking `function argument`"),
+                )
+            },
+        };
     }
 
     /// Checks the arguments of the built-in function `name` against `takes`,

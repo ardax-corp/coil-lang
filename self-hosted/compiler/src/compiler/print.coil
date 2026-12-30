@@ -477,6 +477,14 @@ impl Printer {
                 below = [x];
                 "named " + name
             },
+            Kind::Opaque(x) => {
+                below = [x];
+                "call black_box"
+            },
+            Kind::Lend(x) => {
+                below = [x];
+                "lend"
+            },
             Kind::Spread(x) => {
                 self.lines.push(pad + "spread");
                 self.node(x, pad + "  ");

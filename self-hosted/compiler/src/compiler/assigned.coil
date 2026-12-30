@@ -104,6 +104,7 @@ impl Walk {
             Kind::Spread(x) => self.expr(x),
             Kind::Len(x) => self.expr(x),
             Kind::Show(x) => self.expr(x),
+            Kind::Opaque(x) => self.expr(x),
             Kind::Range(a, b, _) => {
                 self.expr(a);
                 self.expr(b);

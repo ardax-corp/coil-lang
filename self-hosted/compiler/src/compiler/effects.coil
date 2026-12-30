@@ -485,6 +485,11 @@ impl Finder {
                     self.note(n, READ, "reads static `" + name + "`");
                 }
             },
+            Kind::Opaque(_) => {
+                let bits = of_host("black_box");
+                self.now.bits = self.now.bits | bits;
+                self.tell(n, bits, "calls `black_box`", -1, "black_box");
+            },
             Kind::Vec(g, args) => {
                 if vec_writes(g) {
                     self.change(

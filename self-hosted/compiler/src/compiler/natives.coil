@@ -48,6 +48,7 @@ static let SERVICES: Vec<string> = [
     "map_remove",
     "map_compact",
     "map_clear",
+    "black_box",
     // `compiler::outside` does those from here on.
     "open",
     "close",
@@ -145,8 +146,10 @@ const S_MAP_REMOVE: int = 39;
 
 const S_MAP_COMPACT: int = 40;
 
+const S_BLACK_BOX: int = 42;
+
 /// The first that `compiler::outside` does.
-const S_OUTSIDE: int = 42;
+const S_OUTSIDE: int = 43;
 
 /// What a function of the runtime gives.
 shared class Answer {
@@ -167,6 +170,8 @@ fn serve(int which, Vec<int> args, Heap heap, Answer out) {
         plain(which, args, heap, out)
     } else if which < S_MAP_TABLE {
         in_vec(which, args, heap, out)
+    } else if which == S_BLACK_BOX {
+        args[0]
     } else {
         in_map(which, args, heap)
     };

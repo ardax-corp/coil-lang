@@ -4,6 +4,7 @@ use compiler::heap::ARRAY;
 use compiler::heap::CASE;
 use compiler::heap::Heap;
 use compiler::heap::INSTANCE;
+use compiler::natives::S_OUTSIDE;
 use compiler::natives::Answer;
 use env::{EnvError, cwd, var};
 use io::IoError;
@@ -175,29 +176,29 @@ fn folder(string path) -> string {
 }
 
 /// Those of `compiler::natives::SERVICES` that `reach` does.
-const O_OPEN: int = 42;
+const O_OPEN: int = S_OUTSIDE;
 
-const O_CLOSE: int = 43;
+const O_CLOSE: int = S_OUTSIDE + 1;
 
-const O_READ: int = 44;
+const O_READ: int = S_OUTSIDE + 2;
 
-const O_WRITE: int = 45;
+const O_WRITE: int = S_OUTSIDE + 3;
 
-const O_WRITE_FROM: int = 46;
+const O_WRITE_FROM: int = S_OUTSIDE + 4;
 
-const O_WAIT_READ: int = 47;
+const O_WAIT_READ: int = S_OUTSIDE + 5;
 
-const O_WAIT_WRITE: int = 48;
+const O_WAIT_WRITE: int = S_OUTSIDE + 6;
 
-const O_VAR: int = 49;
+const O_VAR: int = S_OUTSIDE + 7;
 
-const O_EXISTS: int = 50;
+const O_EXISTS: int = S_OUTSIDE + 8;
 
-const O_IS_FILE: int = 51;
+const O_IS_FILE: int = S_OUTSIDE + 9;
 
-const O_IS_DIR: int = 52;
+const O_IS_DIR: int = S_OUTSIDE + 10;
 
-const O_LIST: int = 53;
+const O_LIST: int = S_OUTSIDE + 11;
 
 impl Outside {
     fn check(string doing, string path) -> string {
