@@ -1,0 +1,92 @@
+// Runs the tests of files in `compiler::run`.
+//
+// walk [--why] [--root DIR]... FILE...: says of each test that does not pass why, and
+// how many did; `--why` of each that is not compiled as well. A test that needs something from outside the program is counted alone.
+use compiler::compile::compile_with;
+use compiler::run::machine;
+use env::args;
+use io::file::read_text;
+use io::sync::println;
+use text::{Joined, Searchable};
+
+fn main() {
+    let argv = args().unwrap_or(Vec::new());
+    let roots: Vec<string> = [];
+    let files: Vec<string> = [];
+    let why_not = false;
+    let i = 1;
+    while i < argv.len() {
+        if argv[i] == "--root" {
+            roots.push(argv[i + 1]);
+            i += 2;
+        } else if argv[i] == "--why" {
+            why_not = true;
+            i += 1;
+        } else {
+            files.push(argv[i]);
+            i += 1;
+        }
+    }
+    let good = 0;
+    let bad = 0;
+    let outside = 0;
+    let not_yet = 0;
+    for file in files {
+        let program = compile_with(
+            read_text(file).unwrap_or(""),
+            fn (string path) use (roots) => find(roots, path),
+        );
+        if program.functions.len() == 0 {
+            println(program.errors(file));
+        }
+        let f = 0;
+        for x in program.functions {
+            let name = x.name;
+            if x.module == 0 &&
+               !name.contains("<") &&
+               (name.starts_with("__zs_test_") || name == "main") {
+                if let Result::Err(why) = x.code {
+                    not_yet += 1;
+                    if why_not {
+                        println(file + ": " + name + ": not yet: " + why);
+                    }
+                } else {
+                    let m = machine(program, 100000000);
+                    let why = match m.call(f, Vec::new()) {
+                        Result::Ok(_) => {
+                            m.close();
+                            if m.heap.live == 0 {
+                                ""
+                            } else {
+                                m.heap.live.show() + " objects are left"
+                            }
+                        },
+                        Result::Err(e) => e,
+                    };
+                    if why == "" {
+                        good += 1;
+                    } else if why.starts_with("needs ") {
+                        outside += 1;
+                    } else {
+                        bad += 1;
+                        println(file + ": " + name + ": " + why);
+                    }
+                }
+            }
+            f += 1;
+        }
+    }
+    println(
+        good.show() + " pass, " + bad.show() + " do not, " + outside.show() + " need more, " +
+        not_yet.show() + " are not compiled",
+    );
+}
+
+fn find(Vec<string> roots, string path) -> Option<string> {
+    for r in roots {
+        if let Result::Ok(text) = read_text(r + "/" + path + ".coil") {
+            return Option::Some(text);
+        }
+    }
+    return Option::None;
+}

@@ -1,0 +1,391 @@
+// What functions state of the objects they are given: `#[noescape(p)]`, that
+// nothing holds `p` when the call is over, and `#[fresh]`, that the result is made
+// of new objects alone.
+use compiler::check::Checked;
+use compiler::hir::Body;
+use compiler::hir::Kind;
+use compiler::hir::Pat;
+use compiler::hir::VecFn;
+use compiler::mono::Instances;
+use compiler::types::Ty;
+use compiler::types::is_plain_number;
+use compiler::types::is_shared;
+use compiler::writes::has;
+use syntax::ast::AttrValue;
+use syntax::ast::Attribute;
+use syntax::diagnostic::Diagnostic;
+
+/// Stands for all that is no parameter and not new, behind the bits of the
+/// parameters.
+const OUTSIDE: int = 1 << 60;
+
+/// Bit `i` of each is for parameter `i`.
+class Reach {
+    /// What stands in a static or in another parameter when it is over.
+    pub kept: int,
+    /// What the result may be or hold.
+    pub given: int,
+}
+
+class Follower {
+    pub bodies: Vec<Option<Body>>,
+    pub all: Vec<Reach>,
+    /// What each local of a function may be or hold.
+    pub locals: Vec<Vec<int>>,
+    pub changed: bool,
+}
+
+/// The mistakes in what functions state, with the module of each.
+fn escape_mistakes(Checked checked, Instances made) -> Vec<(int, Diagnostic)> {
+    let out: Vec<(int, Diagnostic)> = [];
+    if checked.states.len() == 0 {
+        return out;
+    }
+    let stated: Vec<int> = [];
+    for f in checked.states.keys() {
+        if made.bodies[f].is_some() {
+            stated.push(f);
+        }
+    }
+    let x = new Follower(made.bodies, [], [], true);
+    x.solve(stated);
+    for f in stated {
+        if let Option::Some(b) = made.bodies[f] {
+            for a in checked.states.get(f).unwrap_or(Vec::new()) {
+                for d in wrong(b, a, x.all[f]) {
+                    out.push((checked.functions[f].module, d));
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// What is wrong with the attribute `a` of the function `b`.
+fn wrong(Body b, Attribute a, Reach r) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = [];
+    if a.name.text == "fresh" {
+        if r.given != 0 {
+            let d = Diagnostic::error(
+                "E0139",
+                "`" + b.name + "` states `#[fresh]`, but its result may reach an object it did not allocate, or one something else also reaches",
+                a.start,
+                a.end,
+            );
+            d.help = Option::Some(
+                "a fresh result holds only objects the call made and nothing else keeps; remove the attribute or return a new object",
+            );
+            out.push(d);
+        }
+        return out;
+    }
+    for x in a.args {
+        let name = match x.value {
+            AttrValue::Name(n) => n,
+            default => "",
+        };
+        let at = -1;
+        for i in 0..b.params {
+            if b.locals[i].name == name {
+                at = i;
+            }
+        }
+        if at < 0 {
+            out.push(
+                Diagnostic::error(
+                    "E0139",
+                    "`#[noescape(" + name + ")]` names no parameter of `" + b.name + "`",
+                    a.start,
+                    a.end,
+                ),
+            );
+            continue;
+        }
+        let what = if has(r.kept, at) {
+            "may keep"
+        } else if has(r.given, at) {
+            "may hand back in its result"
+        } else {
+            ""
+        };
+        if what == "" {
+            continue;
+        }
+        let d = Diagnostic::error(
+            "E0139",
+            "`" + b.name + "` states `#[noescape(" + name + ")]`, but it " + what + " `" + name +
+            "`",
+            a.start,
+            a.end,
+        );
+        d.help = Option::Some(
+            "a call keeps a parameter when it stores it outside objects it made, captures it, or passes it where a callee keeps it; remove the attribute or the escape",
+        );
+        out.push(d);
+    }
+    return out;
+}
+
+/// Whether a value of type `t` is or holds an object.
+fn holds(Ty t) -> bool {
+    return match t {
+        Ty::Unit => false,
+        Ty::Never => false,
+        Ty::Tuple(items) => {
+            let any = false;
+            for x in items {
+                any = any || holds(x);
+            }
+            any
+        },
+        default => !is_plain_number(t),
+    };
+}
+
+impl Follower {
+    pub fn solve(Vec<int> from) {
+        let none: Vec<int> = [];
+        let seen: Vec<bool> = [];
+        for b in self.bodies {
+            self.all.push(new Reach(0, 0));
+            self.locals.push(none);
+            seen.push(false);
+        }
+        let list: Vec<int> = [];
+        for f in from {
+            seen[f] = true;
+            list.push(f);
+        }
+        let i = 0;
+        while i < list.len() {
+            if let Option::Some(b) = self.bodies[list[i]] {
+                let of: Vec<int> = [];
+                for l in b.locals {
+                    of.push(
+                        if of.len() < b.params && of.len() < 60 && holds(l.ty) {
+                            1 << of.len()
+                        } else {
+                            0
+                        },
+                    );
+                }
+                self.locals[list[i]] = of;
+                for n in b.exprs {
+                    if let Kind::Call(f, _, _) = n.kind {
+                        if !seen[f] {
+                            seen[f] = true;
+                            list.push(f);
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        while self.changed {
+            self.changed = false;
+            for f in list {
+                if let Option::Some(b) = self.bodies[f] {
+                    self.look(f, b);
+                }
+            }
+        }
+    }
+
+    fn look(int f, Body b) {
+        let kept = self.all[f].kept;
+        let given = self.all[f].given | self.of(f, b, b.root);
+        for n in b.exprs {
+            match n.kind {
+                Kind::Let(l, init) => {
+                    if let Option::Some(x) = init {
+                        self.join(f, l, self.of(f, b, x));
+                    }
+                },
+                Kind::Assign(place, value, _) => {
+                    kept = kept | self.store(f, b, place, self.of(f, b, value));
+                },
+                Kind::Vec(g, args) => {
+                    if g == VecFn::Push || g == VecFn::Insert {
+                        kept = kept | self.into(f, b, args[0], self.of(f, b, args[args.len() - 1]));
+                    }
+                },
+                Kind::Call(g, _, args) => {
+                    for i in 0..args.len() {
+                        if has(self.all[g].kept, i) {
+                            kept = kept | self.of(f, b, args[i]);
+                        }
+                    }
+                },
+                Kind::CallValue(_, args) => {
+                    for a in args {
+                        kept = kept | self.of(f, b, a);
+                    }
+                },
+                Kind::Lambda(_, _, held) => {
+                    for a in held {
+                        kept = kept | self.of(f, b, a);
+                    }
+                },
+                Kind::Match(x, arms) => {
+                    for a in arms {
+                        self.pattern(f, b, a.pat, self.of(f, b, x));
+                    }
+                },
+                Kind::Apart(p, x) => self.pattern(f, b, p, self.of(f, b, x)),
+                Kind::ForIn(p, x, _) => self.pattern(f, b, p, self.of(f, b, x)),
+                Kind::Return(v) => {
+                    if let Option::Some(x) = v {
+                        given = given | self.of(f, b, x);
+                    }
+                },
+                default => {},
+            }
+        }
+        kept = kept & ~OUTSIDE;
+        if kept != self.all[f].kept || given != self.all[f].given {
+            self.all[f] = new Reach(kept, given);
+            self.changed = true;
+        }
+    }
+
+    /// `held` is put at `place`: what of it stays when the call is over.
+    fn store(int f, Body b, int place, int held) -> int {
+        if held == 0 {
+            return 0;
+        }
+        return match b.exprs[place].kind {
+            Kind::Local(l) => {
+                self.join(f, l, held);
+                0
+            },
+            Kind::Static(_, _) => held,
+            Kind::Field(x, _) => if is_shared(b.exprs[x].ty, b.classes) {
+                held
+            } else {
+                self.into(f, b, x, held)
+            },
+            Kind::Index(x, _) => self.into(f, b, x, held),
+            default => held,
+        };
+    }
+
+    /// The same for a part of what is at `x`.
+    fn into(int f, Body b, int x, int held) -> int {
+        if let Kind::Local(l) = b.exprs[x].kind {
+            if l < b.params {
+                self.join(f, l, held);
+                return held;
+            }
+        }
+        return self.store(f, b, x, held);
+    }
+
+    fn pattern(int f, Body b, Pat p, int held) {
+        match p {
+            Pat::Bind(l) => {
+                if holds(b.locals[l].ty) {
+                    self.join(f, l, held);
+                }
+            },
+            Pat::Case(_, items) => {
+                for x in items {
+                    self.pattern(f, b, x, held);
+                }
+            },
+            default => {},
+        }
+    }
+
+    fn join(int f, int l, int held) {
+        if (self.locals[f][l] | held) != self.locals[f][l] {
+            self.locals[f][l] = self.locals[f][l] | held;
+            self.changed = true;
+        }
+    }
+
+    /// The parameters that the value of `at` may be or hold.
+    fn of(int f, Body b, int at) -> int {
+        let n = b.exprs[at];
+        if !holds(n.ty) {
+            return 0;
+        }
+        let out = 0;
+        match n.kind {
+            Kind::Local(l) => {
+                out = self.locals[f][l];
+            },
+            Kind::Static(_, _) => {
+                out = OUTSIDE;
+            },
+            Kind::Field(x, _) => {
+                out = self.of(f, b, x);
+            },
+            Kind::Part(x, _, _) => {
+                out = self.of(f, b, x);
+            },
+            Kind::Index(x, _) => {
+                out = self.of(f, b, x);
+            },
+            Kind::Item(x, _) => {
+                out = self.of(f, b, x);
+            },
+            Kind::Assign(_, x, _) => {
+                out = self.of(f, b, x);
+            },
+            Kind::Block(_, tail) => {
+                if let Option::Some(x) = tail {
+                    out = self.of(f, b, x);
+                }
+            },
+            Kind::If(_, then, other) => {
+                out = self.of(f, b, then);
+                if let Option::Some(x) = other {
+                    out = out | self.of(f, b, x);
+                }
+            },
+            Kind::Match(_, arms) => {
+                for a in arms {
+                    out = out | self.of(f, b, a.body);
+                }
+            },
+            Kind::Make(_, args) => {
+                out = self.any(f, b, args);
+            },
+            Kind::New(args, _) => {
+                out = self.any(f, b, args);
+            },
+            Kind::Array(args) => {
+                out = self.any(f, b, args);
+            },
+            Kind::Lambda(_, _, held) => {
+                out = self.any(f, b, held);
+            },
+            Kind::Vec(g, args) => {
+                if g == VecFn::Pop || g == VecFn::Remove {
+                    out = self.of(f, b, args[0]);
+                }
+            },
+            Kind::CallValue(_, args) => {
+                out = OUTSIDE | self.any(f, b, args);
+            },
+            Kind::Call(g, _, args) => {
+                out = self.all[g].given & OUTSIDE;
+                for i in 0..args.len() {
+                    if has(self.all[g].given, i) {
+                        out = out | self.of(f, b, args[i]);
+                    }
+                }
+            },
+            default => {},
+        }
+        return out;
+    }
+
+    fn any(int f, Body b, Vec<int> list) -> int {
+        let out = 0;
+        for x in list {
+            out = out | self.of(f, b, x);
+        }
+        return out;
+    }
+}

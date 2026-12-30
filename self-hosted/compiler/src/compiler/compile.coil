@@ -10,9 +10,17 @@ use compiler::constant::Known;
 use compiler::hir::Body;
 use compiler::hir::literal;
 use compiler::mono::instances;
-use compiler::load::load;
+use compiler::load::Module;
+use compiler::load::Modules;
+use compiler::load::read;
+use compiler::expand::Macros;
+use compiler::expand::expand;
+use compiler::expand::no_macros;
+use compiler::stage::settle;
 use compiler::lower::OUTSIDE;
 use compiler::derive::in_file;
+use compiler::effects::effect_mistakes;
+use compiler::escape::escape_mistakes;
 use compiler::lower::Tables;
 use compiler::lower::lower;
 use compiler::lower::slots_of;
@@ -25,122 +33,16 @@ use compiler::writes::into_tuples;
 use compiler::views::has_views;
 use compiler::views::view_mistakes;
 use compiler::writes::unwritable;
-use compiler::print::body_text;
-use mir::func::Func;
-use mir::text::func_text;
+use compiler::program::Compiled;
+use compiler::program::Found;
+use compiler::program::Made;
+use compiler::program::Program;
+use compiler::program::Static;
 use syntax::ast::BindingKind;
 use syntax::diagnostic::Diagnostic;
 use syntax::diagnostic::Severity;
-use syntax::diagnostic::render;
 use syntax::text::unescape;
-use text::{Joined, Searchable};
 use compiler::hir::Kind;
-
-class Compiled {
-    /// With its module's path: `a::b::f`.
-    pub name: string,
-    /// Its module's place in the program; 0 for the program's file.
-    pub module: int,
-    /// The types a generic function is made for: `int, Vec<string>`.
-    pub types: string,
-    /// Its typed tree as it is written, but for one made for types.
-    pub tree: Option<Body>,
-    /// The function, or why the compiler does not take it yet.
-    pub code: Result<Code, string>,
-}
-
-class Code {
-    /// Without type parameters.
-    pub hir: Body,
-    pub mir: Func,
-}
-
-/// The mistakes in a module.
-class Found {
-    /// `a::b`, and `""` for the program's file.
-    pub module: string,
-    pub source: string,
-    pub diagnostics: Vec<Diagnostic>,
-}
-
-class Program {
-    pub functions: Vec<Compiled>,
-    /// The string literals. `Op::String` names one by its place here.
-    pub strings: Vec<string>,
-    /// What the words of each class's object are (`compiler::lower::word_kinds`).
-    /// `AllocKind::Object` names one by its place here.
-    pub classes: Vec<Vec<int>>,
-    /// What the runtime has to know of each class (`compiler::cycles`).
-    pub flags: Vec<int>,
-    /// The kinds of the declarations of the program's file that were left out.
-    pub skipped: Vec<string>,
-    /// By module, the program's file first.
-    pub found: Vec<Found>,
-    /// What is made before `main` runs, in this order.
-    pub made: Vec<Static>,
-}
-
-/// A `const` or `static let` whose value a function of the program makes.
-class Static {
-    /// The function.
-    pub made_by: int,
-    /// Its first word. `Op::LoadStatic` names one by its number.
-    pub slot: int,
-    pub words: int,
-    pub constant: bool,
-}
-
-impl Program {
-    /// Each function's typed tree and MIR, or why it has none, but for those of
-    /// other modules.
-    pub fn report() -> string {
-        let out: Vec<string> = [];
-        for f in self.functions {
-            if f.module > 0 {
-                continue;
-            }
-            if let Option::Some(tree) = f.tree {
-                out.push(body_text(tree));
-            }
-            if f.types != "" {
-                out.push("// for " + f.types + "\n");
-            }
-            match f.code {
-                Result::Ok(c) => out.push(func_text(c.mir) + "\n"),
-                Result::Err(why) => {
-                    if f.tree.is_none() {
-                        out.push("// " + f.name + ": not yet: " + why + "\n");
-                    }
-                    ();
-                },
-            }
-        }
-        for what in self.skipped {
-            out.push("// not yet: " + what + "\n");
-        }
-        return out.join("");
-    }
-
-    /// The mistakes in the program's file `file`, then those in its modules.
-    pub fn errors(string file) -> string {
-        let out: Vec<string> = [];
-        for f in self.found {
-            out.push(
-                render(
-                    f.diagnostics,
-                    f.source,
-                    if f.module == "" {
-                        file
-                    } else {
-                        f.module.replace_all("::", "/") + ".coil"
-                    },
-                    0,
-                ),
-            );
-        }
-        return out.join("");
-    }
-}
 
 /// Compiles `source` as a program of one file.
 fn compile(string source) -> Program {
@@ -155,11 +57,25 @@ fn alone(string path) -> Option<string> {
 /// `find` gives for a path like `a/b`. A call's target is the called
 /// function's place in `functions`. A program with an error has no functions.
 fn compile_with(string source, string -> Option<string> find) -> Program {
-    let program = load(source, find);
-    let found: Vec<Found> = [];
-    for m in program.modules {
-        found.push(new Found(m.path, m.source, in_file(m.diagnostics, m.derived)));
+    return compile_in(source, find, no_macros());
+}
+
+/// The same for a program that may be one that runs the macros of another. `macros`
+/// is what they know.
+fn compile_in(string source, string -> Option<string> find, Macros macros) -> Program {
+    let loader = read(source, find);
+    let cyclic = loader.cycles();
+    if loader.is_open() && !cyclic && !any_error(mistakes(loader.modules)) {
+        expand(
+            loader,
+            find,
+            fn (string text) use (find, macros) => compile_in(text, find, macros),
+            macros,
+        );
+        loader.cycles();
     }
+    let program = new Modules(loader.modules, loader.next_id);
+    let found = mistakes(program.modules);
     if any_error(found) {
         return new Program(
             Vec::new(),
@@ -177,7 +93,7 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
         for d in list {
             found[m].diagnostics.push(d);
         }
-        found[m].diagnostics = in_file(found[m].diagnostics, program.modules[m].derived);
+        found[m].diagnostics = in_place(found[m].diagnostics, program.modules[m]);
         m += 1;
     }
     if any_error(found) {
@@ -212,7 +128,8 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
     for b in bodies {
         if let Option::Some(body) = b {
             for d in unassigned(body) {
-                found[checked.functions[i].module].diagnostics.push(d);
+                let at = checked.functions[i].module;
+                found[at].diagnostics.push(placed(d, program.modules[at]));
             }
         }
         i += 1;
@@ -252,8 +169,9 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
                     mistakes.push(d);
                 }
             }
-            for d in mistakes {
+            for x in mistakes {
                 let m = checked.functions[made.from[i]].module;
+                let d = placed(x, program.modules[m]);
                 // Each function made of a generic one has its mistakes.
                 if !is_told(found[m].diagnostics, d) {
                     found[m].diagnostics.push(d);
@@ -261,6 +179,16 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
             }
         }
         i += 1;
+    }
+    let told = effect_mistakes(checked, trees, made, natives);
+    for x in escape_mistakes(checked, made) {
+        told.push(x);
+    }
+    for (m, x) in told {
+        let d = placed(x, program.modules[m]);
+        if !is_told(found[m].diagnostics, d) {
+            found[m].diagnostics.push(d);
+        }
     }
     if any_error(found) {
         return new Program(
@@ -345,7 +273,7 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
                     Option::None
                 },
                 match bodies[i] {
-                    Option::Some(b) => Result::Ok(new Code(b, lower(b, i, tables, f.module))),
+                    Option::Some(b) => Result::Ok(new Made(b, lower(b, i, tables, f.module))),
                     Option::None => Result::Err(why[i].unwrap_or("a function of the runtime")),
                 },
             ),
@@ -365,6 +293,31 @@ fn compile_with(string source, string -> Option<string> find) -> Program {
     }
     let flags = class_flags(made.classes, made.enums);
     return new Program(out, strings, classes, flags, checked.skipped, found, statics);
+}
+
+/// What is wrong with the modules so far.
+fn mistakes(Vec<Module> modules) -> Vec<Found> {
+    let found: Vec<Found> = [];
+    for m in modules {
+        found.push(new Found(m.path, m.source, in_place(m.diagnostics, m)));
+    }
+    return found;
+}
+
+/// `list` with each at a place of the module's file.
+fn in_place(Vec<Diagnostic> list, Module m) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = [];
+    for d in in_file(list, m.derived) {
+        out.push(placed(d, m));
+    }
+    return out;
+}
+
+fn placed(Diagnostic d, Module m) -> Diagnostic {
+    if m.stage.parts.len() > 0 {
+        settle(d, m.whole, m.stage.parts);
+    }
+    return d;
 }
 
 fn is_told(Vec<Diagnostic> list, Diagnostic d) -> bool {

@@ -38,6 +38,7 @@ fn is_scalar(Ty t) -> bool {
     return match t {
         Ty::Int => true,
         Ty::Float => true,
+        Ty::Float32 => true,
         Ty::Bool => true,
         Ty::Byte => true,
         Ty::Unit => true,

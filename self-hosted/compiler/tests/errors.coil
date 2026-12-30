@@ -142,9 +142,9 @@ test("enums that cannot be") {
 test("no mistake is found in what the compiler does not know") {
     let program = compile(
         "
-use io::thing;
-fn a() -> int { return thing(1); }
-fn b(thing s) -> int { return s; }
+use gc::weak;
+fn a() -> int { return weak(1); }
+fn b(weak s) -> int { return s; }
 fn c() { panic a(); }
 fn d() -> int { return c(); }",
     );
@@ -172,13 +172,15 @@ test("strings where something else goes") {
 
 test("imports that find nothing or a name twice") {
     assert!(errors("use other::thing;") == "E0900 Module not found: `use other::thing`");
-    assert!(errors("use io::thing;") == "");
+    assert!(errors("use gc::weak;") == "");
+    assert!(errors("use io::thing;") == "E0900 Module not found: `use io::thing`");
     assert!(
         errors("use io::f; fn f() {}") ==
         "E0133 `f` is both imported (as `io::f`) and declared in this module",
     );
     assert!(
-        errors("use io::{f, g as f};") == "E0133 `f` is imported twice: as `io::f` and as `io::g`",
+        errors("use gc::{weak, get as weak};") ==
+        "E0133 `weak` is imported twice: as `gc::weak` and as `gc::get`",
     );
     assert!(errors("use io::*;") == "E0124 wildcard import `use io::*` is not allowed");
 }
@@ -613,4 +615,151 @@ test("calls") {
 test("functions of one name") {
     let k = "fn k(int a) {} fn k(float a) {} ";
     assert!(errors(k + "fn g() { k(true); }") == "E0120 No overload of `k` accepts 1 argument");
+}
+
+test("numbers of type `float32`") {
+    let f = "fn f(float32 a, float b) -> float32 { return ";
+    assert!(errors(f + "a * 2.5 + 1 as float32; }") == "");
+    assert!(errors(f + "b as float32; }") == "");
+    assert!(errors(f + "a + b; }") == "E0102 Type mismatch: expected `float32`, found `float`");
+    assert!(errors(f + "b; }") == "E0102 Type mismatch: expected `float32`, found `float`");
+}
+
+test("strings that stand for bytes") {
+    assert!(errors("fn f() { let v: Vec<byte> = \"ab\"; let a: [byte; 2] = \"ab\"; }") == "");
+    assert!(
+        errors("fn f() { let a: [byte; 3] = \"ab\"; }") ==
+        "E0102 string literal has 2 bytes, but expected `[byte; 3]`",
+    );
+    assert!(
+        errors("fn f(int n) { let a = n as [byte; 2]; }") == "E0102 cannot cast `int` to `[byte; 2]`: only a byte array or a string converts to a byte array",
+    );
+}
+
+test("casts") {
+    let f = "class C { pub n: int, } fn f(int i, float x, Vec<int> v, C c) { let a = ";
+    assert!(errors(f + "x as bool; }") == "E0102 cannot cast `float` to `bool`");
+    assert!(
+        errors(f + "c as int; }") == "E0102 cannot cast `C` to `int`: only `int`, `float`, `byte` and `bool` values convert with `as`",
+    );
+    assert!(
+        errors(f + "i as Vec<int>; }") == "E0102 cannot cast `int` to `Vec<int>`: `Vec<int>` is not a cast target (`int`, `float`, `byte`, `bool` or a byte array `[byte; N]`)",
+    );
+}
+
+test("attributes in the wrong place") {
+    assert!(errors("#[nothing] fn f() {}") == "E0119 Unknown attribute `nothing`");
+    assert!(
+        errors(
+            "use macro::{Code, FnDecl}; #[some] fn f() {} attr some(FnDecl f) -> Code { return quote items {}; }",
+        ) == "E0119 `some` is a attribute macro declared in this module; a module cannot use its own macros",
+    );
+    assert!(errors("#[repr(C)] fn f() {}") == "E0119 Attribute `repr` is not valid on function");
+    assert!(
+        errors("#[lang(\"a\")] class C { pub n: int, }") ==
+        "E0119 Attribute `lang` is not valid on class",
+    );
+    assert!(errors("#[memory(Arena)] fn main() {}") == "");
+    assert!(
+        errors("#[memory(Arena)] fn f() {}") == "E0416 `#[allocator(...)]` or `#[memory(...)]` on a function chooses the program's memory strategy: it goes on the entry module's `fn main`",
+    );
+}
+
+test("built-in names used the wrong way") {
+    assert!(
+        errors("fn f() { let x = sin(1.0); }") == "E0101 there is no built-in `sin`; the float functions moved from `prelude::math` to coil-stdlib's `math` module",
+    );
+    assert!(
+        errors("fn drop(int x) {}") ==
+        "E0126 fn drop(self) is only allowed as an inherent class method",
+    );
+    assert!(
+        errors("fn f(int n) -> string { return show(n); }") ==
+        "E0153 `show` is a method of trait `Show`, not a function",
+    );
+    assert!(
+        errors("trait T {} impl T { pub fn a() {} }") ==
+        "E0119 `T` is a trait; trait instances are written `impl Trait for Type`",
+    );
+}
+
+test("a function that does more than it says") {
+    let n = "static let N: int = 0; fn leaf() -> int { N = N + 1; return N; } ";
+    assert!(
+        errors(
+            n + "fn middle() -> int { return leaf(); } pure fn top() -> int { return middle(); }",
+        ) == "E0413 `top` is declared `pure` but needs read, mutate: top → middle → leaf needs mutate: it writes static `N`",
+    );
+    assert!(errors(n + "fn f() -> int uses {read, mutate} { return leaf(); }") == "");
+    assert!(
+        errors(n + "fn f() -> int uses {read} { return leaf(); }") == "E0413 `f` is declared `uses {read}` but needs mutate: f → leaf needs mutate: it writes static `N`",
+    );
+    let apply = n + "pure fn apply(int -> int f, int x) -> int { return f(x); } ";
+    assert!(
+        errors(apply + "pure fn f(int k) -> int { return apply(fn (int x) use (k) => x + k, 1); }") ==
+        "",
+    );
+    assert!(
+        errors(apply + "pure fn f() -> int { return apply(fn (int x) => x + leaf(), 1); }") == "E0413 `f` is declared `pure` but needs read, mutate: f → a lambda → leaf needs mutate: it writes static `N`",
+    );
+    assert!(
+        errors("pure fn add<T: Num>(T a, T b) -> T { return a + b; }") == "E0413 `add` is declared `pure` but needs unknown: add needs unknown: it uses a trait operator `+`",
+    );
+    assert!(
+        errors(
+            n + "trait A<T> { pure fn a(T x) -> int {} } impl A for int { fn a(int x) -> int { return leaf(); } }",
+        ) == "E0413 `A for int::a` implements `A::a`, declared `pure` but needs read, mutate: A for int::a → leaf needs mutate: it writes static `N`",
+    );
+    assert!(
+        errors("use io::open; fn f() -> bool uses {read} { return open(\"a\", \"w\").is_ok(); }") ==
+        "E0413 `f` is declared `uses {read}` but needs write: f → open needs write",
+    );
+}
+
+test("a function that changes only its own objects") {
+    let c = "class C { pub n: int, } impl C { pub fn up() { self.n = self.n + 1; } pub fn me() -> C { return self; } } class H { pub c: C, } ";
+    assert!(
+        errors(c + "pure fn f(C c) { c.up(); }") == "E0413 `f` is declared `pure` but needs mutate: f → C::up needs mutate: it writes field `n` of a shared object",
+    );
+    // A value has a second name until one is written to, so none of these changes
+    // what the caller has.
+    assert!(
+        errors(c + "pure fn f() -> C { let a = new C(0); let b = a.me(); a.up(); return b; }") == "",
+    );
+    assert!(
+        errors(c + "pure fn f(C c) -> int { let h = new H(c); h.c.up(); return h.c.n; }") == "",
+    );
+    assert!(errors(c + "pure fn f(C c) -> C { let d = c; d.up(); return d; }") == "");
+}
+
+test("contracts and constants that do something") {
+    let n = "static let N: int = 0; fn leaf() -> int { N = N + 1; return N; } ";
+    assert!(
+        errors(n + "fn f(int x) requires leaf() > x {}") ==
+        "E0413 a contract clause must not have effects, but it calls `leaf` (read, mutate)",
+    );
+    assert!(
+        errors(n + "const K: int = leaf();") == "E0134 const `K` is computed while compiling, but its initializer uses {read, mutate}: calls `leaf` (read, mutate)",
+    );
+    assert!(errors(n + "static let K: int = leaf();") == "");
+    assert!(errors("use io::stdout; const OUT: Stream = stdout();") == "");
+}
+
+test("what is stated of objects") {
+    assert!(
+        errors("#[fresh] fn f(string a) -> string { return a; }") == "E0139 `f` states `#[fresh]`, but its result may reach an object it did not allocate, or one something else also reaches",
+    );
+    assert!(errors("#[fresh] #[noescape(a)] fn f(string a) -> string { return a + \"b\"; }") == "");
+    assert!(
+        errors("#[noescape(a)] fn f(string a) -> Vec<string> { return [a]; }") ==
+        "E0139 `f` states `#[noescape(a)]`, but it may hand back in its result `a`",
+    );
+    assert!(
+        errors("#[noescape(a)] fn f(Vec<string> v, string a) { v.push(a); }") ==
+        "E0139 `f` states `#[noescape(a)]`, but it may keep `a`",
+    );
+    assert!(
+        errors("#[noescape(b)] fn f(int a) {}") ==
+        "E0139 `#[noescape(b)]` names no parameter of `f`",
+    );
 }

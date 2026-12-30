@@ -2,6 +2,7 @@
 // `#[inline]`, `#[inline(always)]`, `#[inline(never)]`, `#[cold]` and `#[hot]`,
 // and `#[doc(hidden)]`.
 use syntax::ast::{AttrValue, Attribute};
+use text::Searchable;
 
 /// What is wrong with the attributes of an item.
 class Misuse {
@@ -13,11 +14,16 @@ class Misuse {
 /// Whether nothing else has to know of `attrs`.
 fn only_hints(Vec<Attribute> attrs) -> bool {
     for a in attrs {
-        if !is_hint(a) && a.name.text != "doc" && a.name.text != "allow" {
+        if !is_hint(a) && !is_stated(a) && a.name.text != "doc" && a.name.text != "allow" {
             return false;
         }
     }
     return true;
+}
+
+/// Whether it states what a function does with the objects it is given.
+fn is_stated(Attribute a) -> bool {
+    return a.name.text == "fresh" || a.name.text == "noescape";
 }
 
 fn is_hint(Attribute a) -> bool {
@@ -26,7 +32,7 @@ fn is_hint(Attribute a) -> bool {
 
 /// The mistakes in the hints of an item. `what` it is, as in "a class", is ""
 /// for a function.
-fn misuses(Vec<Attribute> attrs, string what) -> Vec<Misuse> {
+fn misuses(Vec<Attribute> attrs, string what, bool is_main) -> Vec<Misuse> {
     let out: Vec<Misuse> = [];
     let never: Option<string> = Option::None;
     let cold: Option<string> = Option::None;
@@ -39,6 +45,9 @@ fn misuses(Vec<Attribute> attrs, string what) -> Vec<Misuse> {
         }
         if name == "test" {
             out.push(plain("`#[test]` is not supported; use `test(\"desc\") { … }`"));
+        }
+        for m in misplaced(a, what, is_main) {
+            out.push(m);
         }
         if !is_hint(a) {
             continue;
@@ -77,6 +86,55 @@ fn misuses(Vec<Attribute> attrs, string what) -> Vec<Misuse> {
         }
     }
     return out;
+}
+
+/// What is wrong with the place or the arguments of `a`, on an item that is
+/// `what`. `is_main`: it is a `fn main`.
+fn misplaced(Attribute a, string what, bool is_main) -> Vec<Misuse> {
+    let name = a.name.text;
+    let one = argument(a) != "";
+    let on = if what == "" {
+        "function"
+    } else {
+        what.split(" ")[1]
+    };
+    if (name == "noescape" || name == "fresh") && what != "" ||
+       (name == "lang" || name == "repr") && on != "enum" {
+        return [plain("Attribute `" + name + "` is not valid on " + on)];
+    }
+    if name == "memory_strategy" && (on != "class" || !one) {
+        return [
+            new Misuse(
+                "E0416",
+                "`#[memory_strategy(Name)]` registers one name on a class",
+                Option::None,
+            ),
+        ];
+    }
+    if (name == "memory" || name == "allocator") && on == "function" && !is_main {
+        return [
+            new Misuse(
+                "E0416",
+                "`#[allocator(...)]` or `#[memory(...)]` on a function chooses the program's memory strategy: it goes on the entry module's `fn main`",
+                Option::None,
+            ),
+        ];
+    }
+    if name == "memory" && !one {
+        return [plain("`#[memory(Strategy)]` names one memory strategy")];
+    }
+    if name == "realtime" || name == "no_alloc" {
+        if what != "" {
+            return [plain("`#[" + name + "]` applies to a function or method, not " + what)];
+        }
+        if a.args.len() > 0 {
+            return [plain("`#[" + name + "]` takes no arguments")];
+        }
+    }
+    if name == "derive" && on != "class" && on != "enum" {
+        return [plain("`#[derive]` applies to a class or enum, not a " + on)];
+    }
+    return [];
 }
 
 fn plain(string message) -> Misuse {

@@ -14,6 +14,7 @@ use compiler::check::at_name;
 use compiler::check::names_in;
 use compiler::check::some;
 use compiler::constant::peel;
+use compiler::constant::rounded;
 use compiler::check::Local;
 use compiler::check::LocalKind;
 use compiler::hir::Arm;
@@ -27,12 +28,14 @@ use compiler::hir::Turn;
 use compiler::hir::Un;
 use compiler::hir::VecFn;
 use compiler::hir::below;
+use compiler::hir::is_float_op;
 use compiler::hir::is_total;
 use compiler::hir::un_text;
 use compiler::hir::vec_method;
 use compiler::types::Ty;
 use compiler::types::cases;
 use compiler::types::is_enum;
+use compiler::types::is_float;
 use compiler::types::is_param;
 use compiler::types::is_tuple;
 use compiler::types::is_vec;
@@ -61,6 +64,7 @@ use syntax::ast::Stmt;
 use syntax::ast::StmtKind;
 use syntax::ast::UnaryOp;
 use syntax::dump::binary;
+use string::to_bytes;
 use syntax::text::unescape;
 use text::{Searchable, Text};
 
@@ -568,7 +572,7 @@ impl Builder {
     /// `if !test { panic "contract violated: …"; }`
     fn failing(Contract c, int test, string keyword, string who) -> int {
         let not = self.add(Ty::Bool, c.start, c.end, Kind::Un(Un::Not, test));
-        let text = self.checked.sources[self.module].slice(c.expr.start, c.expr.end).unwrap_or("");
+        let text = self.checked.text(self.module, c.expr.start, c.expr.end);
         let note = match c.message {
             Option::Some(m) => " (\"" + m + "\")",
             Option::None => "",
@@ -933,7 +937,7 @@ impl Builder {
                 ty,
                 e.start,
                 e.end,
-                Kind::Float(parse_float(text.replace_all("_", "")).unwrap_or(0.0)),
+                Kind::Float(rounded(parse_float(text.replace_all("_", "")).unwrap_or(0.0), ty)),
             ),
             ExprKind::Bool(v) => self.add(ty, e.start, e.end, Kind::Bool(v)),
             ExprKind::Tuple(items) => {
@@ -979,16 +983,24 @@ impl Builder {
             ExprKind::Binary(op, l, r) => self.binary(e, op, l, r, ty),
             ExprKind::Assign(target, op, value) => self.assign(e, target, op, value, ty),
             ExprKind::Adjust(a) => self.adjust(e, a, ty),
-            ExprKind::Str(s) => self.add(
-                ty,
-                e.start,
-                e.end,
-                if ty == Ty::Byte {
-                    Kind::Int(unescape(s)[0] as int)
-                } else {
-                    Kind::Str(s)
-                },
-            ),
+            ExprKind::Str(s) => if is_vec(ty) {
+                let words: Vec<int> = [];
+                for b in to_bytes(unescape(s)) {
+                    words.push(self.add(Ty::Byte, e.start, e.end, Kind::Int(b as int)));
+                }
+                self.add(ty, e.start, e.end, Kind::Array(words))
+            } else {
+                self.add(
+                    ty,
+                    e.start,
+                    e.end,
+                    if ty == Ty::Byte {
+                        Kind::Int(unescape(s)[0] as int)
+                    } else {
+                        Kind::Str(s)
+                    },
+                )
+            },
             ExprKind::Call(f, args) => self.calls(e, f, args, ty),
             ExprKind::Field(x, _) => {
                 let v = self.expr(x);
@@ -1131,7 +1143,7 @@ impl Builder {
             self.expr(args[1].value)
         } else {
             let a = args[0].value;
-            let text = self.checked.sources[self.module].slice(a.start, a.end).unwrap_or("");
+            let text = self.checked.text(self.module, a.start, a.end);
             self.add(
                 Ty::String,
                 e.start,
@@ -1614,9 +1626,18 @@ impl Builder {
         return self.add(ty, e.start, e.end, Kind::Match(a, arms));
     }
 
-    /// `+ - * <<` and negation of a `byte` keep the low 8 bits.
+    /// `+ - * <<` and negation of a `byte` keep the low 8 bits. A result that is
+    /// a `float32` is computed as a `float` and rounded.
     fn wrapped(int at) -> int {
         let node = self.body.exprs[at];
+        if node.ty == Ty::Float32 {
+            if let Kind::Bin(op, _, _) = node.kind {
+                if is_float_op(op) {
+                    self.body.exprs[at].ty = Ty::Float;
+                    return self.add(Ty::Float32, node.start, node.end, Kind::Cast(at));
+                }
+            }
+        }
         if node.ty != Ty::Byte {
             return at;
         }
@@ -1664,7 +1685,7 @@ impl Builder {
             ty,
             e.start,
             e.end,
-            if ty == Ty::Float {
+            if is_float(ty) {
                 Kind::Float(1.0)
             } else {
                 Kind::Int(1)
@@ -1678,7 +1699,7 @@ impl Builder {
             },
             ty,
         );
-        let sum = self.add(ty, e.start, e.end, Kind::Bin(op, old, one));
+        let sum = self.wrapped(self.add(ty, e.start, e.end, Kind::Bin(op, old, one)));
         let place = self.target(a.target, ty);
         let id = self.add(
             ty,
@@ -1911,7 +1932,7 @@ fn tag_of(Pat p) -> int {
 
 /// The operator on operands of type `ty`.
 fn resolved(BinaryOp op, Ty ty) -> Bin {
-    let float = ty == Ty::Float;
+    let float = is_float(ty);
     return match op {
         BinaryOp::Add => if ty == Ty::String {
             Bin::StrConcat

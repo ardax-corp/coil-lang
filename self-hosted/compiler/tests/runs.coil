@@ -1,7 +1,7 @@
 // What compiled functions compute, by walking their MIR.
 use text::Searchable;
 use string::from_bytes;
-use compiler::compile::Program;
+use compiler::program::Program;
 use compiler::compile::compile;
 use compiler::compile::compile_with;
 use compiler::lower::RUNTIME;
@@ -318,7 +318,9 @@ fn module(string path) -> Option<string> {
         return Option::Some("use shapes::SIDES; const UNIT: int = SIDES * 2;");
     }
     if path == "tests" {
-        return Option::Some("macro assert(Expr c) -> Code { return quote stmts {}; }");
+        return Option::Some(
+            "use macro::{Code, Expr}; macro assert(Expr c) -> Code { return quote stmts {}; }",
+        );
     }
     return Option::None;
 }
@@ -2425,4 +2427,21 @@ fn calls(int n) -> string {
     assert!(text(source, "chosen", [1]) == "iifvr1");
     assert!(text(source, "named", [3]) == "3");
     assert!(text(source, "calls", [3]) == "[912, 12, 12, 52, 12, 34, 123, 0, 61, 345, 12, 34, 4]");
+}
+
+test("strings that stand for bytes") {
+    let source = "
+class C { pub b: Vec<byte>, pub f: [byte; 2], }
+fn size(Vec<byte> v) -> int { return v.len() * 10 + v[0] as int; }
+fn give() -> Vec<byte> { return \"xy\\n\"; }
+fn f(int n) -> string {
+    let v: Vec<byte> = \"ab\";
+    let a: [byte; 3] = \"abc\";
+    v.push(n as byte);
+    let c = new C(\"hey\", \"AB\");
+    let all: Vec<int> = [v.len(), v[2] as int, a[2] as int, size(\"hello\"), give()[2] as int, c.b.len(), c.f[1] as int,
+        (\"abc\" as [byte; 3]).len()];
+    return all.show();
+}";
+    assert!(text(source, "f", [7]) == "[3, 7, 99, 154, 10, 3, 66, 3]");
 }

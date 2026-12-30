@@ -1,0 +1,1028 @@
+// What a function does beside its result: it reads or writes a file, changes what
+// others see. `pure fn` and `uses {…}` say what it may do; a contract and the
+// value of a `const` may do nothing.
+//
+// A class or `Vec` is a value (`compiler::writes`), so a function that changes an
+// object changes what others see only through a parameter, a static or an object
+// of a `shared class`, and a caller only through what it passed. A call of a
+// function that is a parameter is left to the caller, which knows the function.
+//
+// It looks at functions made for their types, where each call names a function.
+// A generic one that says what it does has to do no more for every type, so that
+// is looked at as it is written: a call of a trait's function does what the trait
+// says, or nobody knows.
+use collections::map::HashMap;
+use compiler::builtin::native_writes;
+use compiler::check::Checked;
+use compiler::check::NO_BODY;
+use compiler::check::Signature;
+use compiler::check::short;
+use compiler::constant::Known;
+use compiler::hir::Body;
+use compiler::hir::Kind;
+use compiler::hir::Node;
+use compiler::hir::VecFn;
+use compiler::hir::below;
+use compiler::hir::literal;
+use compiler::hir::vec_text;
+use compiler::hir::vec_writes;
+use compiler::mono::Instances;
+use compiler::types::ClassDef;
+use compiler::types::Ty;
+use compiler::types::is_borrow;
+use compiler::writes::IN_SHARED;
+use compiler::writes::has;
+use compiler::writes::root;
+use syntax::ast::BindingKind;
+use syntax::ast::Contract;
+use syntax::ast::Effects;
+use syntax::diagnostic::Diagnostic;
+use text::{Joined, Searchable, Text};
+
+const READ: int = 1;
+
+const WRITE: int = 2;
+
+const NET: int = 4;
+
+const ENV: int = 8;
+
+const EXEC: int = 16;
+
+const FFI: int = 32;
+
+const THREAD: int = 64;
+
+const SUSPEND: int = 128;
+
+const MUTATE: int = 256;
+
+/// Of what nobody knows.
+const UNKNOWN: int = 512;
+
+/// How far a function value is followed.
+const DEEPEST: int = 8;
+
+static let NAMES: Vec<string> = [
+    "read", "write", "net", "env", "exec", "ffi", "thread", "suspend", "mutate", "unknown",
+];
+
+/// The functions of the runtime by what they do. What is in none of these does
+/// nothing that is seen.
+static let HOSTS: Vec<(int, string)> = [
+    (
+        1,
+        "stdin read fs_exists fs_is_file fs_is_dir fs_is_symlink fs_metadata fs_read_link fs_list_dir fs_realpath tty_read_timeout time_timestamp time_sleep_ms time_instant_now time_elapsed_nanos time_elapsed_millis clock_wall_nanos clock_mono_nanos clock_sleep_ms black_box io_capture_begin io_capture_end tty_is_tty tty_size tty_enter_raw tty_leave_raw tty_is_raw tty_resized tty_enable_vt symbol_next_id process_pid signal_stopping signal_number signal_disposition entropy_bytes",
+    ),
+    (
+        2,
+        "stdout stderr write close fs_create_dir fs_create_dir_all fs_remove_file fs_remove_dir fs_remove_dir_all fs_rename fs_copy fs_symlink write_from",
+    ),
+    (3, "open"),
+    (
+        4,
+        "tcp_connect tcp_connect_timeout tcp_listen tcp_accept tcp_peer_addr tcp_local_addr tcp_set_nodelay tcp_shutdown udp_bind udp_connect udp_send_to udp_recv_from udp_local_port",
+    ),
+    (8, "env_args env_var env_set_var env_remove_var env_cwd env_set_cwd"),
+    (
+        16,
+        "env_exit env_exec process_spawn process_wait process_try_wait process_output process_kill process_signal",
+    ),
+    (
+        64,
+        "thread_spawn thread_join thread_detach thread_channel thread_send thread_recv thread_try_send thread_try_recv thread_close thread_mutex thread_with_lock thread_lock thread_try_lock thread_unlock thread_rwlock thread_with_read thread_with_write thread_try_read thread_try_write thread_spawn_shared",
+    ),
+    (
+        128,
+        "await_readable await_writable drive wait_ready task_scope_open task_scope_close task_spawn task_join task_sleep task_yield task_cancel io_wait_fd io_wait_handle",
+    ),
+];
+
+/// A `const` may be one of these: it is opened when the program starts.
+static let OPENS: Vec<string> = ["stdin", "stdout", "stderr"];
+
+/// What the function `native` of the runtime does.
+fn of_host(string native) -> int {
+    for row in HOSTS {
+        for name in row[1].split(" ") {
+            if name == native {
+                return row[0];
+            }
+        }
+    }
+    return 0;
+}
+
+fn names_of(int bits) -> string {
+    let out: Vec<string> = [];
+    let i = 0;
+    for n in NAMES {
+        if (bits >> i) & 1 == 1 {
+            out.push(n);
+        }
+        i += 1;
+    }
+    return out.join(", ");
+}
+
+/// Why a function does something, at one place of its text.
+class Cause {
+    pub start: int,
+    /// `calls `f``
+    pub what: string,
+    pub bits: int,
+    /// The function that is called, or -1, and what it is called in a chain.
+    pub body: int,
+    pub name: string,
+    /// Whether it changes a parameter, which only some callers have to know.
+    pub through: bool,
+    /// Whether what it calls changes only what is this function's own.
+    pub inside: bool,
+}
+
+/// What the call of a function value does.
+class Cost {
+    pub bits: int,
+    /// The parameters of the function it is in that it calls.
+    pub latent: int,
+    pub body: int,
+    pub name: string,
+}
+
+/// What a function does, as far as it is known.
+class Sum {
+    pub bits: int,
+    /// The parameters whose object it changes, and those it calls.
+    pub writes: int,
+    pub latent: int,
+    /// What it does by functions of traits, for each of its type parameters.
+    pub open: Vec<int>,
+}
+
+class Finder {
+    pub bodies: Vec<Option<Body>>,
+    pub natives: Vec<string>,
+    /// Which constants are statics that change.
+    pub changing: Vec<bool>,
+    /// The names of those that nothing changes: a value stands for them.
+    pub named: HashMap<string, bool>,
+    pub functions: Vec<Signature>,
+    pub sums: Vec<Sum>,
+    /// The values that each local of a function is given, -1 for one that is not
+    /// known, and the locals that are given one as a whole after the first.
+    pub given: Vec<Vec<Vec<int>>>,
+    pub whole: Vec<Vec<bool>>,
+    /// What `explain` finds.
+    pub causes: Vec<Cause>,
+    pub telling: bool,
+    pub now: Sum,
+}
+
+/// The mistakes with what functions say they do, with the module of each.
+fn effect_mistakes(
+    Checked checked,
+    Vec<Option<Body>> trees,
+    Instances made,
+    Vec<string> natives,
+) -> Vec<(int, Diagnostic)> {
+    let out: Vec<(int, Diagnostic)> = [];
+    let promised: HashMap<int, int> = HashMap::new();
+    for x in checked.traits.instances {
+        for name in x.methods.keys() {
+            let of = checked.traits.all[x.of].methods.get(name).unwrap_or(-1);
+            if of >= 0 && checked.functions[of].decl.effects.is_some() {
+                promised.insert(x.methods.get(name).unwrap_or(-1), of);
+            }
+        }
+    }
+    let one: Vec<int> = [];
+    let any: Vec<int> = [];
+    for i in 0..made.bodies.len() {
+        let at = made.from[i];
+        let sig = checked.functions[at];
+        if sig.native != "" || made.names.contains(i) || checked.is_spare(at) {
+            continue;
+        }
+        let says = sig.decl.effects.is_some() || promised.contains(at);
+        if sig.type_params.len() > 0 {
+            if i == at && says && trees[at].is_some() {
+                any.push(at);
+            }
+        } else if says ||
+                  sig.decl.contracts.len() > 0 ||
+                  checked.kept(sig).len() > 0 ||
+                  is_const(checked, sig) {
+            one.push(i);
+        }
+    }
+    if one.len() == 0 && any.len() == 0 {
+        return out;
+    }
+    let changing: Vec<bool> = [];
+    let named: HashMap<string, bool> = HashMap::new();
+    for c in checked.constants {
+        if c.made_by < 0 && c.decl.kind == BindingKind::StaticLet {
+            named.insert(short(c.name), true);
+        }
+        changing
+            .push(
+                match c.decl.kind {
+                    BindingKind::StaticLet => true,
+                    default => false,
+                },
+            );
+    }
+    if one.len() > 0 {
+        let f = new Finder(
+            made.bodies,
+            natives,
+            changing,
+            named,
+            checked.functions,
+            [],
+            [],
+            [],
+            [],
+            false,
+            nothing(),
+        );
+        f.solve(one);
+        for i in one {
+            let at = made.from[i];
+            f.report(checked, i, at, promised.get(at).unwrap_or(-1), out);
+        }
+    }
+    if any.len() > 0 {
+        let f = new Finder(
+            trees,
+            natives,
+            changing,
+            named,
+            checked.functions,
+            [],
+            [],
+            [],
+            [],
+            false,
+            nothing(),
+        );
+        f.solve(any);
+        for i in any {
+            f.report(checked, i, i, promised.get(i).unwrap_or(-1), out);
+        }
+    }
+    return out;
+}
+
+/// Whether the function makes the value of a `const`.
+fn is_const(Checked checked, Signature sig) -> bool {
+    return sig.makes >= 0 &&
+           match checked.constants[sig.makes].decl.kind {
+        BindingKind::StaticLet => false,
+        default => true,
+    };
+}
+
+fn nothing() -> Sum {
+    return new Sum(0, 0, 0, []);
+}
+
+fn is_same(Sum a, Sum b) -> bool {
+    if a.bits != b.bits ||
+       a.writes != b.writes ||
+       a.latent != b.latent ||
+       a.open.len() != b.open.len() {
+        return false;
+    }
+    for i in 0..a.open.len() {
+        if a.open[i] != b.open[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+impl Finder {
+    /// Finds out about `from` and all that they call.
+    pub fn solve(Vec<int> from) {
+        let none: Vec<Vec<int>> = [];
+        let never: Vec<bool> = [];
+        let seen: Vec<bool> = [];
+        for b in self.bodies {
+            self.sums.push(nothing());
+            self.given.push(none);
+            self.whole.push(never);
+            seen.push(false);
+        }
+        let all: Vec<int> = [];
+        for i in from {
+            seen[i] = true;
+            all.push(i);
+        }
+        let i = 0;
+        while i < all.len() {
+            if let Option::Some(b) = self.bodies[all[i]] {
+                self.locals(all[i], b);
+                for n in b.exprs {
+                    let f = match n.kind {
+                        Kind::Call(f, _, _) => f,
+                        Kind::Over(_, f, _) => f,
+                        Kind::Lambda(f, _, _) => if b.lambdas.len() > 0 {
+                            -1
+                        } else {
+                            f
+                        },
+                        Kind::Fn(f, _) => f,
+                        default => -1,
+                    };
+                    if f >= 0 && !seen[f] {
+                        seen[f] = true;
+                        all.push(f);
+                    }
+                }
+            }
+            i += 1;
+        }
+        let again = true;
+        while again {
+            again = false;
+            // What is called mostly stands behind.
+            i = all.len();
+            while i > 0 {
+                i -= 1;
+                let f = all[i];
+                if let Option::Some(b) = self.bodies[f] {
+                    let s = self.look(f, b);
+                    if !is_same(s, self.sums[f]) {
+                        self.sums[f] = s;
+                        again = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the locals of function `f` are given.
+    fn locals(int f, Body b) {
+        let given: Vec<Vec<int>> = [];
+        let whole: Vec<bool> = [];
+        for _ in b.locals {
+            let none: Vec<int> = [];
+            given.push(none);
+            whole.push(false);
+        }
+        for n in b.exprs {
+            match n.kind {
+                Kind::Let(l, init) => given[l].push(init.unwrap_or(-1)),
+                Kind::Assign(place, value, _) => {
+                    if let Kind::Local(l) = b.exprs[place].kind {
+                        given[l].push(value);
+                        whole[l] = true;
+                    }
+                },
+                default => {},
+            }
+        }
+        self.given[f] = given;
+        self.whole[f] = whole;
+    }
+
+    fn look(int f, Body b) -> Sum {
+        let open: Vec<int> = [];
+        for _ in 0..b.generic {
+            open.push(0);
+        }
+        self.now = new Sum(0, 0, 0, open);
+        self.expr(f, b, b.root);
+        return self.now;
+    }
+
+    /// Why function `f` does what it does, in the order of its text.
+    pub fn explain(int f) -> Vec<Cause> {
+        self.causes = [];
+        if let Option::Some(b) = self.bodies[f] {
+            self.telling = true;
+            self.look(f, b);
+            self.telling = false;
+        }
+        return self.causes;
+    }
+
+    /// All that function `f` does itself.
+    pub fn seen(int f) -> int {
+        let s = self.sums[f];
+        let bits = s.bits;
+        if s.writes != 0 {
+            bits = bits | MUTATE;
+        }
+        for x in s.open {
+            bits = bits | x;
+        }
+        return bits;
+    }
+
+    fn note(Node n, int bits, string what) {
+        self.now.bits = self.now.bits | bits;
+        self.tell(n, bits, what, -1, "");
+    }
+
+    fn tell(Node n, int bits, string what, int body, string name) {
+        if self.telling && bits != 0 {
+            self.causes.push(new Cause(n.start, what, bits, body, name, false, false));
+        }
+    }
+
+    /// The last cause is a change of a parameter, or what is called changes one
+    /// that is given what is this function's own.
+    fn mark(bool through, bool inside) {
+        if self.telling && self.causes.len() > 0 {
+            let i = self.causes.len() - 1;
+            self.causes[i].through = through;
+            self.causes[i].inside = inside;
+        }
+    }
+
+    fn expr(int f, Body b, int at) {
+        let n = b.exprs[at];
+        match n.kind {
+            Kind::Assign(place, value, _) => {
+                match b.exprs[place].kind {
+                    Kind::Local(l) => {
+                        if l >= b.params && l < b.params + b.captures {
+                            self.note(n, MUTATE, "writes captured `" + b.locals[l].name + "`");
+                        }
+                    },
+                    Kind::Static(name, _) => self.note(n, MUTATE, "writes static `" + name + "`"),
+                    Kind::Field(x, i) => {
+                        self.change(
+                            f,
+                            b,
+                            n,
+                            place,
+                            "writes field `" + field(b.exprs[x].ty, i, b.classes) +
+                            "` of a shared object",
+                        );
+                        self.expr(f, b, place);
+                    },
+                    default => {
+                        self.change(f, b, n, place, "writes an element of a shared array");
+                        self.expr(f, b, place);
+                    },
+                }
+                self.expr(f, b, value);
+                return;
+            },
+            Kind::Static(name, i) => {
+                if self.changing[i] {
+                    self.note(n, READ, "reads static `" + name + "`");
+                }
+            },
+            Kind::Global(name, _) => {
+                if self.named.contains(short(name)) {
+                    self.note(n, READ, "reads static `" + name + "`");
+                }
+            },
+            Kind::Vec(g, args) => {
+                if vec_writes(g) {
+                    self.change(
+                        f,
+                        b,
+                        n,
+                        args[0],
+                        "calls `" + vec_text(g) + "()` on a shared `Vec`",
+                    );
+                }
+            },
+            Kind::New(args, at) => {
+                let i = 0;
+                for a in args {
+                    if is_borrow(n.ty, at[i], b.classes) {
+                        self.change(f, b, n, a, "borrows a shared object in a view");
+                    }
+                    i += 1;
+                }
+            },
+            Kind::Call(g, name, args) => self.call(f, b, at, g, name, args),
+            Kind::Over(sign, g, args) => {
+                if self.functions[g].of_trait >= 0 {
+                    self.of_trait(b, at, g, "uses a trait operator `" + sign + "`", sign);
+                } else {
+                    self.call(f, b, at, g, sign, args);
+                }
+            },
+            Kind::CallValue(x, args) => {
+                let c = self.value(f, b, x, 0);
+                let name = match b.exprs[x].kind {
+                    Kind::Local(l) => b.locals[l].name,
+                    default => "",
+                };
+                self.now.latent = self.now.latent | c.latent;
+                self.now.bits = self.now.bits | c.bits;
+                if c.bits & UNKNOWN != 0 {
+                    self.tell(n, c.bits, "calls a function value it cannot resolve", -1, "");
+                } else {
+                    self.tell(n, c.bits, "calls `" + name + "`", c.body, "a function value");
+                }
+            },
+            default => {},
+        }
+        for x in below(n.kind) {
+            self.expr(f, b, x);
+        }
+    }
+
+    /// The object at `place` is changed.
+    fn change(int f, Body b, Node n, int place, string what) {
+        let l = root(b, place);
+        if l < -1 {
+            self.note(
+                n,
+                MUTATE,
+                if l == IN_SHARED {
+                    what
+                } else {
+                    "writes static `" + static_at(b, place) + "`"
+                },
+            );
+        } else if l >= 0 && l < b.params && !self.whole[f][l] {
+            self.now.writes = self.now.writes | 1 << l;
+            self.tell(n, MUTATE, what, -1, "");
+            self.mark(true, false);
+        }
+    }
+
+    fn call(int f, Body b, int at, int g, string name, Vec<int> args) {
+        let n = b.exprs[at];
+        let shown = if name[0] == "."[0] {
+            name + "()"
+        } else {
+            name
+        };
+        let native = self.natives[g];
+        let what = "calls `" + shown + "`";
+        if self.functions.len() > g && self.functions[g].of_trait >= 0 && b.given.contains(at) {
+            self.of_trait(b, at, g, "calls `" + shown + "`", shown);
+            return;
+        }
+        if native == NO_BODY {
+            return;
+        }
+        if native != "" {
+            let bits = of_host(native);
+            if native == "open" && args.len() > 1 {
+                bits = of_mode(b, args[1]);
+            }
+            let writes = native_writes(native);
+            for i in 0..args.len() {
+                if has(writes, i) {
+                    self.change(f, b, n, args[i], what);
+                }
+                self.passed(f, b, args[i]);
+            }
+            self.now.bits = self.now.bits | bits;
+            self.tell(n, bits, what, -1, shown);
+            return;
+        }
+        let s = self.sums[g];
+        let bits = s.bits;
+        for i in 0..s.open.len() {
+            let given = b.given.get(at).unwrap_or(Vec::new());
+            if s.open[i] != 0 && i < given.len() {
+                if let Ty::Param(j, _) = given[i] {
+                    self.now.open[j] = self.now.open[j] | s.open[i];
+                    bits = bits | s.open[i];
+                }
+            }
+        }
+        self.now.bits = self.now.bits | s.bits;
+        let callee = match self.bodies[g] {
+            Option::Some(c) => c.name,
+            Option::None => shown,
+        };
+        let change = 0;
+        for i in 0..args.len() {
+            if has(s.writes, i) {
+                let l = root(b, args[i]);
+                if l < -1 {
+                    self.now.bits = self.now.bits | MUTATE;
+                    change = MUTATE;
+                } else if l >= 0 && l < b.params && !self.whole[f][l] {
+                    self.now.writes = self.now.writes | 1 << l;
+                    change = MUTATE;
+                }
+            }
+        }
+        if bits | change != 0 {
+            self.tell(n, bits | change, what, g, callee);
+            self.mark(false, change == 0);
+        }
+        for i in 0..args.len() {
+            if has(s.latent, i) {
+                self.passed(f, b, args[i]);
+            }
+        }
+    }
+
+    /// `x` is given to what calls it, if it is a function.
+    fn passed(int f, Body b, int x) {
+        match b.exprs[x].ty {
+            Ty::Fn(_, _) => {},
+            default => {
+                return;
+            },
+        }
+        let c = self.value(f, b, x, 0);
+        self.now.latent = self.now.latent | c.latent;
+        self.now.bits = self.now.bits | c.bits;
+        let name = match b.exprs[x].kind {
+            Kind::Local(l) => b.locals[l].name,
+            Kind::Fn(_, name) => name,
+            default => "",
+        };
+        self.tell(
+            b.exprs[x],
+            c.bits,
+            if name == "" {
+                "passes a function that is not pure"
+            } else {
+                "passes `" + name + "`, a function that is not pure"
+            },
+            c.body,
+            c.name,
+        );
+    }
+
+    /// The call at `at` of the function `g` of a trait: it does what the trait
+    /// says of it. Of a type that is known the function is another one.
+    fn of_trait(Body b, int at, int g, string what, string name) {
+        let given = b.given.get(at).unwrap_or(Vec::new());
+        if given.len() == 0 {
+            return;
+        }
+        if let Ty::Param(i, _) = given[0] {
+            let bits = match self.functions[g].decl.effects {
+                Option::Some(e) => allowed(e),
+                Option::None => UNKNOWN,
+            };
+            self.now.open[i] = self.now.open[i] | bits;
+            self.tell(
+                b.exprs[at],
+                bits,
+                if bits == UNKNOWN && name[0] == "."[0] {
+                    what + ", which may do anything"
+                } else {
+                    what
+                },
+                -1,
+                if bits == UNKNOWN {
+                    ""
+                } else {
+                    name
+                },
+            );
+        }
+    }
+
+    /// What a call of the value of `x` does.
+    fn value(int f, Body b, int x, int depth) -> Cost {
+        let unknown = new Cost(UNKNOWN, 0, -1, "");
+        if x < 0 || depth > DEEPEST {
+            return unknown;
+        }
+        return match b.exprs[x].kind {
+            Kind::Local(l) => {
+                let given = self.given[f][l];
+                if given.len() == 0 {
+                    if l < b.params + b.captures && l < 60 {
+                        return new Cost(0, 1 << l, -1, "");
+                    }
+                    return unknown;
+                }
+                let of = if l < b.params + b.captures && l < 60 {
+                    new Cost(0, 1 << l, -1, "")
+                } else {
+                    new Cost(0, 0, -1, "")
+                };
+                for v in given {
+                    of = either(of, self.value(f, b, v, depth + 1));
+                }
+                of
+            },
+            Kind::Fn(g, name) => {
+                let none: Vec<int> = [];
+                self.called(f, b, g, none, depth, name)
+            },
+            Kind::Lambda(g, _, held) => if b.lambdas.len() > 0 {
+                // One that is not a function of its own yet.
+                new Cost(0, 0, -1, "a lambda")
+            } else {
+                self.called(f, b, g, held, depth, "a lambda")
+            },
+            Kind::Block(_, tail) => self.value(f, b, tail.unwrap_or(-1), depth + 1),
+            Kind::If(_, then, other) => either(
+                self.value(f, b, then, depth + 1),
+                self.value(f, b, other.unwrap_or(-1), depth + 1),
+            ),
+            Kind::Match(_, arms) => {
+                let of = new Cost(0, 0, -1, "");
+                for a in arms {
+                    of = either(of, self.value(f, b, a.body, depth + 1));
+                }
+                of
+            },
+            Kind::Panic(_) => new Cost(0, 0, -1, ""),
+            Kind::Return(_) => new Cost(0, 0, -1, ""),
+            default => unknown,
+        };
+    }
+
+    /// What a call of function `g`, which holds these values, does.
+    fn called(int f, Body b, int g, Vec<int> held, int depth, string name) -> Cost {
+        if self.natives[g] != "" {
+            return new Cost(of_host(self.natives[g]), 0, -1, name);
+        }
+        let s = self.sums[g];
+        let of = new Cost(s.bits, 0, g, name);
+        if let Option::Some(inner) = self.bodies[g] {
+            for i in 0..held.len() {
+                if has(s.latent, inner.params + i) {
+                    let c = self.value(f, b, held[i], depth + 1);
+                    of.bits = of.bits | c.bits;
+                    of.latent = of.latent | c.latent;
+                }
+            }
+        }
+        return of;
+    }
+
+    /// How function `f` comes to do `missing`: `f → g → open needs read`.
+    fn chain(int f, int missing) -> string {
+        let at = f;
+        let names: Vec<string> = [self.name_of(f)];
+        let seen: Vec<int> = [f];
+        let inside = false;
+        while true {
+            let found: Option<Cause> = Option::None;
+            for c in self.explain(at) {
+                if found.is_none() && c.bits & missing != 0 && !(inside && c.through) {
+                    found = Option::Some(c);
+                }
+            }
+            match found {
+                Option::None => {
+                    return names.join(" → ") + " needs " + names_of(missing);
+                },
+                Option::Some(c) => {
+                    let need = " needs " + names_of(c.bits & missing);
+                    if c.name == "" {
+                        return names.join(" → ") + need + ": it " + c.what;
+                    }
+                    names.push(c.name);
+                    for s in seen {
+                        if s == c.body {
+                            return names.join(" → ") + need;
+                        }
+                    }
+                    if c.body < 0 {
+                        return names.join(" → ") + need;
+                    }
+                    at = c.body;
+                    inside = c.inside;
+                    seen.push(at);
+                },
+            }
+        }
+        return "";
+    }
+
+    fn name_of(int f) -> string {
+        return match self.bodies[f] {
+            Option::Some(b) => b.name,
+            Option::None => "",
+        };
+    }
+
+    /// The mistakes of function `at`, whose body is `i`. It is the function `of`
+    /// of a trait, unless that is -1.
+    pub fn report(Checked checked, int i, int at, int of, Vec<(int, Diagnostic)> out) {
+        let sig = checked.functions[at];
+        let source = checked.sources[sig.module];
+        self.in_contracts(checked, i, sig, out);
+        if let Option::Some(e) = sig.decl.effects {
+            let d = self.breaks(
+                i,
+                e,
+                "`" + self.name_of(i) + "` is declared `" + text_of(e, source) + "`",
+                e.start,
+                e.end,
+            );
+            if let Option::Some(x) = d {
+                out.push((sig.module, x));
+            }
+        }
+        if of >= 0 {
+            let promise = checked.functions[of];
+            if let Option::Some(e) = promise.decl.effects {
+                let name = self.name_of(i);
+                let d = self.breaks(
+                    i,
+                    e,
+                    "`" + name + "` implements `" + name.split(" for ")[0] + "::" +
+                    short(promise.name) + "`, declared `" +
+                    text_of(e, checked.sources[promise.module]) + "`",
+                    line_start(source, sig.decl.name.start),
+                    match sig.decl.body {
+                        Option::Some(b) => b.end,
+                        Option::None => sig.decl.name.end,
+                    },
+                );
+                if let Option::Some(x) = d {
+                    out.push((sig.module, x));
+                }
+            }
+        }
+        if is_const(checked, sig) {
+            self.in_const(checked, i, sig, out);
+        }
+    }
+
+    fn breaks(int i, Effects says, string head, int start, int end) -> Option<Diagnostic> {
+        let bits = self.seen(i);
+        let may = allowed(says);
+        let missing = bits & ~may;
+        if missing == 0 {
+            return Option::None;
+        }
+        let d = Diagnostic::error(
+            "E0413",
+            head + " but needs " + names_of(missing) + ": " + self.chain(i, missing),
+            start,
+            end,
+        );
+        d.help = Option::Some(
+            if missing == UNKNOWN {
+                "a declaration needs every call resolved: call through a trait method that declares its effects"
+            } else {
+                "declare `uses {" + names_of((may | bits) & ~UNKNOWN) + "}`"
+            },
+        );
+        return Option::Some(d);
+    }
+
+    /// What the clauses of a contract do.
+    fn in_contracts(Checked checked, int i, Signature sig, Vec<(int, Diagnostic)> out) {
+        let clauses: Vec<Contract> = sig.decl.contracts;
+        for c in checked.kept(sig) {
+            clauses.push(c);
+        }
+        if clauses.len() == 0 {
+            return;
+        }
+        let causes = self.explain(i);
+        for c in clauses {
+            for x in causes {
+                if x.start >= c.start && x.start < c.end {
+                    let d = Diagnostic::error(
+                        "E0413",
+                        "a contract clause must not have effects, but it " + x.what + " (" +
+                        names_of(x.bits) + ")",
+                        c.start,
+                        c.end,
+                    );
+                    d.help = Option::Some("check with pure functions; contracts only read values");
+                    out.push((sig.module, d));
+                    break;
+                }
+            }
+        }
+    }
+
+    /// What the value of a `const` does as it is made. What nobody knows is left
+    /// to when it is.
+    fn in_const(Checked checked, int i, Signature sig, Vec<(int, Diagnostic)> out) {
+        let bits = self.seen(i) & ~UNKNOWN;
+        if bits == 0 {
+            return;
+        }
+        let parts: Vec<string> = [];
+        let only = true;
+        let state = false;
+        for c in self.explain(i) {
+            let opens = false;
+            for name in OPENS {
+                opens = opens || c.body < 0 && name == c.name;
+            }
+            only = only && opens;
+            let text = c.what + " (" + names_of(c.bits) + ")";
+            let known = false;
+            for p in parts {
+                known = known || p == text;
+            }
+            if !known {
+                parts.push(text);
+            }
+        }
+        if only {
+            return;
+        }
+        let c = checked.constants[sig.makes];
+        let d = Diagnostic::error(
+            "E0134",
+            "const `" + short(c.name) + "` is computed while compiling, but its initializer uses {" +
+            names_of(bits) + "}: " + parts.join("; "),
+            c.decl.init.start,
+            c.decl.init.end,
+        );
+        d.help = Option::Some(
+            "a `const` cannot read or change the program's state; use `static let` to compute it when the program starts",
+        );
+        out.push((sig.module, d));
+    }
+}
+
+fn either(Cost a, Cost b) -> Cost {
+    return new Cost(
+        a.bits | b.bits,
+        a.latent | b.latent,
+        if a.body < 0 || a.bits == 0 {
+            b.body
+        } else {
+            a.body
+        },
+        if a.name == "" || a.bits == 0 {
+            b.name
+        } else {
+            a.name
+        },
+    );
+}
+
+/// What a file opened with the mode at `x` is for.
+fn of_mode(Body b, int x) -> int {
+    let mode = match b.exprs[x].kind {
+        Kind::Str(_) => literal(b, x),
+        Kind::Global(_, v) => match v {
+            Known::Str(s) => s,
+            default => "",
+        },
+        default => "",
+    };
+    return if mode == "" || mode.contains("+") {
+        READ | WRITE
+    } else if mode.starts_with("r") {
+        READ
+    } else {
+        WRITE
+    };
+}
+
+/// What `e` lets a function do.
+fn allowed(Effects e) -> int {
+    let bits = 0;
+    for u in e.uses {
+        for i in 0..NAMES.len() {
+            if NAMES[i] == u.text {
+                bits = bits | 1 << i;
+            }
+        }
+    }
+    return bits;
+}
+
+fn text_of(Effects e, string source) -> string {
+    return if e.is_pure {
+        "pure"
+    } else {
+        source.slice(e.start, e.end).unwrap_or("").trim()
+    };
+}
+
+fn field(Ty t, int i, Vec<ClassDef> classes) -> string {
+    return match t {
+        Ty::Class(c, _, _) => classes[c].fields[i].name,
+        default => "",
+    };
+}
+
+/// The name of the static that `at` is a part of.
+fn static_at(Body b, int at) -> string {
+    return match b.exprs[at].kind {
+        Kind::Static(name, _) => name,
+        Kind::Field(x, _) => static_at(b, x),
+        Kind::Index(x, _) => static_at(b, x),
+        default => "",
+    };
+}
+
+/// Where the text of the line of `at` begins.
+fn line_start(string source, int at) -> int {
+    let i = at;
+    let out = at;
+    while i > 0 && source[i - 1] != "\n"[0] {
+        i -= 1;
+        if source[i] != " "[0] && source[i] != "\t"[0] {
+            out = i;
+        }
+    }
+    return out;
+}

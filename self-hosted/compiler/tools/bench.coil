@@ -6,7 +6,7 @@
 // of instructions and memory.
 use clock::mono_nanos;
 use compiler::check::check;
-use compiler::compile::Program;
+use compiler::program::Program;
 use compiler::compile::compile;
 use env::args;
 use io::file::read_text;

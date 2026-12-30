@@ -110,7 +110,7 @@ fn value(Expr e, HashMap<int, Known> known, Vec<int> local_of, Vec<Ty> types) ->
         ExprKind::Int(v) => Option::Some(Known::Int(v)),
         ExprKind::Byte(v) => Option::Some(Known::Int(v)),
         ExprKind::Float(text) => match parse_float(text.replace_all("_", "")) {
-            Result::Ok(v) => Option::Some(Known::Float(v)),
+            Result::Ok(v) => Option::Some(Known::Float(rounded(v, ty))),
             Result::Err(_) => Option::None,
         },
         ExprKind::Str(raw) => {
@@ -135,9 +135,57 @@ fn value(Expr e, HashMap<int, Known> known, Vec<int> local_of, Vec<Ty> types) ->
                 // It wraps.
                 return Option::None;
             }
+            if ty == Ty::Float32 {
+                return match computed(op, a, b)? {
+                    Known::Float(v) => Option::Some(Known::Float(rounded(v, ty))),
+                    default => Option::None,
+                };
+            }
             computed(op, a, b)
         },
         default => Option::None,
+    };
+}
+
+/// The value of `e`, if it is made of literals alone, before the program is
+/// checked.
+fn fold(Expr e) -> Option<Known> {
+    return match e.kind {
+        ExprKind::Group(x) => fold(x),
+        ExprKind::Bool(v) => Option::Some(Known::Bool(v)),
+        ExprKind::Int(v) => Option::Some(Known::Int(v)),
+        ExprKind::Byte(v) => Option::Some(Known::Int(v)),
+        ExprKind::Str(raw) => Option::Some(Known::Str(unescape(raw))),
+        ExprKind::Float(text) => match parse_float(text.replace_all("_", "")) {
+            Result::Ok(v) => Option::Some(Known::Float(v)),
+            Result::Err(_) => Option::None,
+        },
+        ExprKind::Unary(op, x) => negated(op, fold(x)?),
+        ExprKind::Binary(op, l, r) => {
+            let a = fold(l)?;
+            let b = fold(r)?;
+            if let Known::Int(x) = a {
+                if let Known::Int(y) = b {
+                    if y > 0 && op == BinaryOp::Div {
+                        return Option::Some(Known::Int(x / y));
+                    }
+                    if y > 0 && op == BinaryOp::Mod {
+                        return Option::Some(Known::Int(x % y));
+                    }
+                }
+            }
+            computed(op, a, b)
+        },
+        default => Option::None,
+    };
+}
+
+/// `v` as a value of type `ty`.
+fn rounded(float v, Ty ty) -> float {
+    return if ty == Ty::Float32 {
+        v as float32 as float
+    } else {
+        v
     };
 }
 

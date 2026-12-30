@@ -1,0 +1,280 @@
+// The text of a module while macros write parts of it.
+//
+// What a macro writes goes behind the text of the file, so what the program says
+// itself keeps its place. Only the tokens go where they belong: the parser reads
+// them in their order.
+use syntax::diagnostic::Diagnostic;
+use syntax::lexer::lex;
+use syntax::token::Comment;
+use syntax::token::Tok;
+use syntax::token::Tokens;
+use syntax::token::span;
+use text::{Joined, Searchable, Text};
+
+/// Text that stands in for something in the module.
+class Part {
+    /// Where it is in the whole text.
+    pub at: int,
+    pub end: int,
+    /// What it stands in for: the call of a macro, or what an attribute is on.
+    pub from: int,
+    pub to: int,
+    /// What wrote it, as in "macro `x!`"; "" for the compiler.
+    pub by: string,
+    /// The module of the macro, by number, or -1.
+    pub provider: int,
+    /// What it repeats of the text before it.
+    pub copies: Vec<Copy>,
+}
+
+/// `at..end` is the text that stands at `from`.
+class Copy {
+    pub at: int,
+    pub end: int,
+    pub from: int,
+}
+
+/// A change to the tokens. It begins at the token that starts at `at`, or, when
+/// `after` is set, behind the one that ends there. The tokens from there on go, up
+/// to the one that starts at `to` or, when `through` is set, with the one that ends
+/// there; `to` is -1 when none goes. `text` comes in their place.
+class Edit {
+    pub at: int,
+    pub after: bool,
+    pub to: int,
+    pub through: bool,
+    pub text: string,
+    /// `at` and `end` are not known yet, nor is `Copy.at`, which counts from the
+    /// start of `text`.
+    pub part: Part,
+}
+
+/// The tokens from `start` to `end` become `text`.
+fn replace(int start, int end, string text, Part part) -> Edit {
+    return new Edit(start, false, end, true, text, part);
+}
+
+/// `text` comes behind the token that ends at `end`.
+fn insert(int end, string text, Part part) -> Edit {
+    return new Edit(end, true, -1, false, text, part);
+}
+
+class Stage {
+    pub whole: string,
+    pub tokens: Tokens,
+    pub comments: Vec<Comment>,
+    pub parts: Vec<Part>,
+}
+
+impl Stage {
+    /// Makes the changes, which are in the order of the tokens.
+    pub fn edit(Vec<Edit> edits) {
+        let kinds: Vec<Tok> = [];
+        let spans: Vec<int> = [];
+        let old = self.tokens;
+        let added: Vec<string> = [self.whole];
+        let length = self.whole.len();
+        let i = 0;
+        let n = 0;
+        let last = -1;
+        while i < old.len() {
+            if n < edits.len() &&
+               edits[n].at == (if edits[n].after {
+                last
+            } else {
+                old.start(i)
+            }) {
+                let e = edits[n];
+                n += 1;
+                let made = lex(e.text).tokens;
+                for k in 0..made.len() - 1 {
+                    kinds.push(made.kinds[k]);
+                    spans.push(span(made.start(k) + length, made.end(k) + length));
+                }
+                if e.text != "" {
+                    let part = e.part;
+                    part.at = length;
+                    part.end = length + e.text.len();
+                    for mut c in part.copies {
+                        c.at += length;
+                        c.end += length;
+                    }
+                    self.parts.push(part);
+                    added.push(e.text + "\n");
+                    length += e.text.len() + 1;
+                }
+                if e.to >= 0 {
+                    while old.kinds[i] != Tok::Eof &&
+                          (e.through && old.end(i) != e.to || !e.through && old.start(i) != e.to) {
+                        i += 1;
+                    }
+                    if e.through && old.kinds[i] != Tok::Eof {
+                        last = old.end(i);
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            kinds.push(old.kinds[i]);
+            spans.push(old.spans[i]);
+            last = old.end(i);
+            i += 1;
+        }
+        self.whole = added.join("");
+        self.tokens = new Tokens(kinds, spans);
+    }
+}
+
+/// The part of `parts` that has position `at`, by number, or -1.
+fn part_of(Vec<Part> parts, int at) -> int {
+    let low = 0;
+    let high = parts.len();
+    while low < high {
+        let mid = (low + high) / 2;
+        if parts[mid].at <= at {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    return if low > 0 && at <= parts[low - 1].end {
+        low - 1
+    } else {
+        -1
+    };
+}
+
+/// What stands between two positions, as the program says it.
+fn text_between(string whole, Vec<Part> parts, int start, int end) -> string {
+    let a = start;
+    let b = end;
+    while true {
+        let (x, y) = together(parts, a, b);
+        a = x;
+        b = y;
+        // All that a macro wrote is the call of the macro.
+        let p = part_of(parts, a);
+        if p < 0 ||
+           parts[p].by == "" ||
+           whole.slice(parts[p].at, a).unwrap_or("").trim() != "" ||
+           whole.slice(b, parts[p].end).unwrap_or("").trim() != "" {
+            break;
+        }
+        a = parts[p].from;
+        b = parts[p].to;
+    }
+    return whole.slice(a, b).unwrap_or("");
+}
+
+/// The place that holds both positions: where one is in what a macro wrote and the
+/// other is not, the call stands for it.
+fn together(Vec<Part> parts, int start, int end) -> (int, int) {
+    let a = start;
+    let b = end;
+    while true {
+        let p = part_of(parts, a);
+        let q = part_of(parts, b);
+        if p == q {
+            break;
+        }
+        if p > q {
+            a = parts[p].from;
+        } else {
+            b = parts[q].to;
+        }
+    }
+    return (a, b);
+}
+
+/// Moves what is said about text of a macro to where the program has it, or to
+/// the call.
+fn settle(Diagnostic d, string whole, Vec<Part> parts) {
+    let told = false;
+    while true {
+        let (start, end) = together(parts, d.start, d.end);
+        d.start = start;
+        d.end = if end < start {
+            start
+        } else {
+            end
+        };
+        let p = part_of(parts, d.start);
+        if p < 0 {
+            break;
+        }
+        let part = parts[p];
+        let copied = false;
+        for c in part.copies {
+            if !copied && d.start >= c.at && d.end <= c.end {
+                d.start += c.from - c.at;
+                d.end += c.from - c.at;
+                copied = true;
+            }
+        }
+        if copied {
+            continue;
+        }
+        if part.by != "" && !told {
+            told = true;
+            let line = line_at(whole, part, d.start);
+            let more = "in code generated by " + part.by + ": `" + line + "`";
+            d.help = Option::Some(
+                match d.help {
+                    Option::Some(h) => h + "\n" + more,
+                    Option::None => more,
+                },
+            );
+        }
+        d.start = part.from;
+        d.end = part.to;
+        d.related = Vec::new();
+    }
+}
+
+/// The line of `part` that has `at`.
+fn line_at(string whole, Part part, int at) -> string {
+    let a = at;
+    while a > part.at && whole[a - 1] as int != 10 {
+        a -= 1;
+    }
+    let b = at;
+    while b < part.end && whole[b] as int != 10 {
+        b += 1;
+    }
+    return whole.slice(a, b).unwrap_or("").trim();
+}
+
+/// Where `out` repeats one of `pieces`, a text and where it stands. The longest
+/// come first; no two overlap.
+fn copies(string out, Vec<(string, int)> pieces) -> Vec<Copy> {
+    let found: Vec<Copy> = [];
+    let left = pieces;
+    while left.len() > 0 {
+        let best = 0;
+        for i in 0..left.len() {
+            if left[i][0].len() > left[best][0].len() {
+                best = i;
+            }
+        }
+        let (text, from) = left[best];
+        left.remove(best);
+        if text.trim() == "" {
+            continue;
+        }
+        let at = 0;
+        for piece in out.split(text) {
+            // `at` is where the text before this piece ends.
+            if at > 0 {
+                let free = true;
+                for c in found {
+                    free = free && (at <= c.at || at - text.len() >= c.end);
+                }
+                if free {
+                    found.push(new Copy(at - text.len(), at, from));
+                }
+            }
+            at += piece.len() + text.len();
+        }
+    }
+    return found;
+}

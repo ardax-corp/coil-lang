@@ -5,6 +5,8 @@ use text::{Joined, Searchable};
 enum Ty {
     Int,
     Float,
+    /// Held as the `float` of the same value.
+    Float32,
     Bool,
     Byte,
     String,
@@ -50,6 +52,7 @@ fn ty_text(Ty t) -> string {
     return match t {
         Ty::Int => "int",
         Ty::Float => "float",
+        Ty::Float32 => "float32",
         Ty::Bool => "bool",
         Ty::Byte => "byte",
         Ty::String => "string",
@@ -433,8 +436,12 @@ fn is_flat(Ty t, Vec<EnumDef> enums) -> bool {
     };
 }
 
+fn is_float(Ty t) -> bool {
+    return t == Ty::Float || t == Ty::Float32;
+}
+
 fn is_plain_number(Ty t) -> bool {
-    return t == Ty::Int || t == Ty::Float || t == Ty::Bool || t == Ty::Byte;
+    return t == Ty::Int || is_float(t) || t == Ty::Bool || t == Ty::Byte;
 }
 
 /// Whether a value is a pointer to an object. An enum is one unless it is a
@@ -563,6 +570,11 @@ fn is_beyond(Ty t, Vec<EnumDef> enums) -> bool {
         at += 1;
         match of {
             Ty::Float => {
+                if inside {
+                    return true;
+                }
+            },
+            Ty::Float32 => {
                 if inside {
                     return true;
                 }

@@ -19,6 +19,11 @@ gets a path like `a/b`.
 |--------|------|
 | `compiler::load` | the program's file and the modules it names, parsed |
 | `compiler::builtin` | the modules the compiler answers itself (`string`, `io`), as Coil declarations |
+| `compiler::macros` | the macros a file declares, as functions of `macro` |
+| `compiler::expand` | what macros write, put where they are called; it runs them |
+| `compiler::stage` | the tokens of a file while macros write parts of it, and where each part belongs |
+| `compiler::describe` | declarations and expressions as the text a macro gets |
+| `compiler::run` | runs compiled functions inside the compiler, with `compiler::code`, `compiler::heap` and `compiler::natives` |
 | `compiler::derive` | the impls that `derive` asks for and the text every type has, as Coil source |
 | `compiler::check` | names and types; errors with the codes and words of the Rust compiler |
 | `compiler::traits` | the traits of a program and which impl a type has |
@@ -117,6 +122,16 @@ up when the program runs. The traits of the language (`Eq`, `Ord`, `Add` to `Rem
 `Into`, `Default`) are a module of `compiler::builtin`; numbers, strings and bools have them without an impl.
 Traits with constants or types in them are left out.
 
+A macro is an ordinary function once `compiler::macros` has written its `quote` as joins of
+text (`__macro_x`, `__derive_X`, `__attr_x`). `compiler::expand` compiles the module that declares it as a program of its own and
+runs it in `compiler::run`, which knows the whole runtime a macro may use: objects, counts, and the functions of
+`string` and `HashMap`; what asks for anything outside fails there. What it gives is read as tokens
+that go where the call was, while its text goes behind the text of the file. So positions of what the
+file says itself never change, and a mistake in what a macro wrote is told at its call (`compiler::stage.settle`)
+with the line it wrote. A name a macro binds with `let` ends in `__m`, and names of its module are written with their path.
+Calls in what was written are taken in the next round, 16 at most. A macro whose function the compiler does
+not take yet refuses the functions that call it. `assert!` is made by the checker, without a macro.
+
 `compiler::derive` writes the impls of `derive` as Coil, and the loader parses them after the
 file they belong to. An error in one is told at the type, and only where the file has no error
 of its own. A class or an enum without type parameters has a text without asking, as in the Rust compiler.
@@ -173,6 +188,16 @@ and the pin ends with the call (#3819).
 
 `requires` is a check in front of the body and `ensures` one behind it, where each `return` goes;
 `old(x)` is kept at the start. Those on traits, impls of traits and classes are left out.
+
+`float32` is held as the `float` of the same value, and what makes a new one rounds it (`RoundF32`). A
+string literal where a `Vec<byte>` or a `[byte; N]` is expected is an array of its bytes.
+
+What `pure fn` and `uses {…}` say is checked by `compiler::effects`, on functions made for their types, so that a
+call of a trait's function has the effects of the impl it runs. A generic function that says what it
+does is looked at as it is written: a function of a trait does what the trait says. A write counts where somebody
+else sees it: through a parameter, a static or a shared object. As classes and `Vec`s are values, a write to a
+second name of an object is none, where the Rust compiler still takes it for one. Contracts and the values of
+constants may do nothing. `compiler::escape` checks `#[fresh]` and `#[noescape]`.
 
 `HashMap` is the one of the standard library, compiled as any other class. What it asks the runtime, how the keys of a
 type compare (`key_index::eq_mode`) and whether a value is one word, is a number here once the type is known.

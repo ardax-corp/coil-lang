@@ -3,29 +3,45 @@ use collections::map::HashMap;
 use compiler::builtin::PRELUDE_TRAITS;
 use compiler::builtin::declarations;
 use compiler::builtin::home;
+use compiler::builtin::is_attribute;
 use compiler::derive::Derived;
 use compiler::derive::derived;
+use compiler::macros::Macro;
+use compiler::macros::lowered;
+use compiler::stage::Edit;
+use compiler::stage::Stage;
 use syntax::ast::Expr;
 use syntax::ast::ExprKind;
 use syntax::ast::File;
 use syntax::ast::ItemKind;
 use syntax::diagnostic::Diagnostic;
 use syntax::parser::parse_at;
-use text::{Joined, Searchable};
+use syntax::parser::parse_tokens;
+use syntax::token::Tok;
+use syntax::token::Tokens;
+use syntax::token::is_word;
+use text::{Joined, Searchable, Text};
 use syntax::walk::{Node, children, roots};
 
 class Module {
     /// `a::b`, and `""` for the program's file.
     pub path: string,
     pub source: string,
-    /// The source, then what `derive` wrote.
+    /// The source, then what macros and `derive` wrote.
     pub whole: string,
+    /// Where the text of `derive` begins, or 0 in a native module.
+    pub end: int,
     pub derived: Vec<Derived>,
     pub tree: File,
     pub imports: Vec<Import>,
     pub diagnostics: Vec<Diagnostic>,
     /// Whether it is one of the compiler, whose functions the runtime has.
     pub native: bool,
+    pub macros: Vec<Macro>,
+    /// Its text while macros write it.
+    pub stage: Stage,
+    /// Whether its macros are not done.
+    pub open: bool,
 }
 
 /// A name a `use` brings in.
@@ -89,7 +105,7 @@ fn is_builtin(string name) -> bool {
     return false;
 }
 
-class Program {
+class Modules {
     /// The program's file is the first.
     pub modules: Vec<Module>,
     /// One past the last node id: no two files share one.
@@ -105,72 +121,15 @@ const DONE: int = 2;
 
 /// Reads `source` and what it needs. `find` gives the text of the module at a
 /// path like `a/b`, if there is one.
-fn load(string source, string -> Option<string> find) -> Program {
-    let l = new Loader(Vec::new(), 0, HashMap::new());
+fn read(string source, string -> Option<string> find) -> Loader {
+    let l = new Loader(Vec::new(), 0, HashMap::new(), 0);
     l.add("", source, false);
-    let i = 0;
-    while i < l.modules.len() {
-        for item in l.modules[i].tree.items {
-            if let ItemKind::Use(u) = item.kind {
-                for n in u.names {
-                    let path: Vec<string> = [];
-                    for p in u.prefix {
-                        path.push(p.text);
-                    }
-                    for p in n.path.segments {
-                        path.push(p.text);
-                    }
-                    let name = n.path.leaf().text;
-                    if let Option::Some(r) = n.rename {
-                        name = r.text;
-                    }
-                    // `a::b::c` is `c` of the file `a/b/c`, else of `a/b`.
-                    let item_name = path[path.len() - 1];
-                    let whole = path.join("::");
-                    let own = is_builtin(path[0]);
-                    let at = l.module(path, find);
-                    if at < 0 {
-                        path.pop();
-                        if path.len() == 1 {
-                            path = [home(path[0], item_name)];
-                        }
-                        // The compiler's own module `simd` comes before `simd.coil`.
-                        if !own || path.len() != 1 || declarations(path[0]).is_some() {
-                            at = l.module(path, find);
-                        }
-                    }
-                    l.modules[i]
-                        .imports
-                        .push(
-                            new Import(
-                                name,
-                                at,
-                                item_name,
-                                item.public,
-                                whole,
-                                own,
-                                item.start,
-                                item.end,
-                            ),
-                        );
-                }
-            }
-        }
-        i += 1;
-        if i == l.modules.len() && l.known.get("io").unwrap_or(-1) >= 0 {
-            // The methods of a `Stream`.
-            l.module(["stream_io"], find);
-        }
-    }
+    l.link_new(find);
     // `string::format` is known without a `use`.
     l.module(["string"], find);
     l.module(PRELUDE_TRAITS.split("::"), find);
-    let state: Vec<int> = [];
-    for m in l.modules {
-        state.push(FRESH);
-    }
-    find_cycles(l.modules, 0, state, []);
-    return new Program(l.modules, l.next_id);
+    l.link_new(find);
+    return l;
 }
 
 /// Reports each import in `modules[at]` and below it that leads back to a
@@ -239,41 +198,184 @@ class Loader {
     pub next_id: int,
     /// The number of each module by path, -1 for one that is not there.
     pub known: HashMap<string, int>,
+    /// How many of the modules have their imports.
+    pub linked: int,
 }
 
 impl Loader {
     pub fn add(string path, string source, bool native) -> int {
         let parsed = parse_at(source, 0, self.next_id);
         self.next_id = parsed.next_id;
-        let whole = source + "\n";
-        let more = derived(parsed.tree.items, source, whole.len(), native);
+        let (has_macros, uses) = marks(parsed.tokens, source);
+        let m = new Module(
+            path,
+            source,
+            source + "\n",
+            source.len(),
+            Vec::new(),
+            parsed.tree,
+            Vec::new(),
+            parsed.diagnostics,
+            native,
+            Vec::new(),
+            new Stage(
+                source + "\n",
+                if has_macros || uses {
+                    parsed.tokens
+                } else {
+                    new Tokens(Vec::new(), Vec::new())
+                },
+                parsed.comments,
+                Vec::new(),
+            ),
+            uses,
+        );
+        self.modules.push(m);
+        let at = self.modules.len() - 1;
+        self.known.insert(path, at);
+        if has_macros {
+            self.lower(at);
+        }
+        if !uses {
+            self.close(at);
+        }
+        return at;
+    }
+
+    /// Makes the macros and templates of module `at` what they are.
+    fn lower(int at) {
+        let m = self.modules[at];
+        if m.diagnostics.len() > 0 {
+            return;
+        }
+        let done = lowered(m.tree, m.stage.tokens, m.stage.whole, m.path);
+        for x in done.macros {
+            self.modules[at].macros.push(x);
+        }
+        for d in done.diagnostics {
+            self.modules[at].diagnostics.push(d);
+        }
+        if done.edits.len() > 0 {
+            self.edit(at, done.edits);
+        }
+    }
+
+    fn edit(int at, Vec<Edit> edits) {
+        let stage = self.modules[at].stage;
+        stage.edit(edits);
+        self.modules[at].stage = stage;
+        let m = self.modules[at];
+        let parsed = parse_tokens(
+            m.stage.whole,
+            m.stage.tokens,
+            m.stage.comments,
+            m.source.len() + 1,
+            self.next_id,
+        );
+        self.next_id = parsed.next_id;
+        self.modules[at].tree = parsed.tree;
+        for d in parsed.diagnostics {
+            self.modules[at].diagnostics.push(d);
+        }
+    }
+
+    /// Changes the text of module `at`.
+    pub fn change(int at, Vec<Edit> edits) {
+        self.edit(at, edits);
+        let (has_macros, _) = marks(self.modules[at].stage.tokens, self.modules[at].stage.whole);
+        if has_macros {
+            self.lower(at);
+        }
+    }
+
+    /// Adds what `derive` writes to module `at`, whose macros are done.
+    pub fn close(int at) {
+        let m = self.modules[at];
+        let whole = m.stage.whole;
+        let end = whole.len();
+        let more = derived(m.tree.items, whole, end, m.native);
         if more.text != "" {
-            let behind = parse_at(more.text, whole.len(), self.next_id);
+            let behind = parse_at(more.text, end, self.next_id);
             self.next_id = behind.next_id;
             whole += more.text;
             for item in behind.tree.items {
-                parsed.tree.items.push(item);
+                self.modules[at].tree.items.push(item);
             }
             for d in behind.diagnostics {
-                parsed.diagnostics.push(d);
+                self.modules[at].diagnostics.push(d);
             }
         }
-        self
-            .modules
-            .push(
-                new Module(
-                    path,
-                    source,
-                    whole,
-                    more.parts,
-                    parsed.tree,
-                    Vec::new(),
-                    parsed.diagnostics,
-                    native,
-                ),
-            );
-        self.known.insert(path, self.modules.len() - 1);
-        return self.modules.len() - 1;
+        self.modules[at].whole = whole;
+        self.modules[at].end = if m.native {
+            0
+        } else {
+            end
+        };
+        self.modules[at].derived = more.parts;
+        self.modules[at].open = false;
+    }
+
+    /// Finds the imports of the modules that have none yet, and those they name.
+    pub fn link_new(string -> Option<string> find) {
+        while self.linked < self.modules.len() {
+            self.link(self.linked, find);
+            self.linked += 1;
+            if self.linked == self.modules.len() && self.known.get("io").unwrap_or(-1) >= 0 {
+                // The methods of a `Stream`.
+                self.module(["stream_io"], find);
+            }
+        }
+    }
+
+    /// Finds the imports of module `i`.
+    pub fn link(int i, string -> Option<string> find) {
+        self.modules[i].imports = Vec::new();
+        for item in self.modules[i].tree.items {
+            if let ItemKind::Use(u) = item.kind {
+                for n in u.names {
+                    let path: Vec<string> = [];
+                    for p in u.prefix {
+                        path.push(p.text);
+                    }
+                    for p in n.path.segments {
+                        path.push(p.text);
+                    }
+                    let name = n.path.leaf().text;
+                    if let Option::Some(r) = n.rename {
+                        name = r.text;
+                    }
+                    // `a::b::c` is `c` of the file `a/b/c`, else of `a/b`.
+                    let item_name = path[path.len() - 1];
+                    let whole = path.join("::");
+                    let own = is_builtin(path[0]);
+                    let at = self.module(path, find);
+                    if at < 0 {
+                        path.pop();
+                        if path.len() == 1 {
+                            path = [home(path[0], item_name)];
+                        }
+                        // The compiler's own module `simd` comes before `simd.coil`.
+                        if !own || path.len() != 1 || declarations(path[0]).is_some() {
+                            at = self.module(path, find);
+                        }
+                    }
+                    self.modules[i]
+                        .imports
+                        .push(
+                            new Import(
+                                name,
+                                at,
+                                item_name,
+                                item.public,
+                                whole,
+                                own,
+                                item.start,
+                                item.end,
+                            ),
+                        );
+                }
+            }
+        }
     }
 
     pub fn module(Vec<string> path, string -> Option<string> find) -> int {
@@ -285,7 +387,7 @@ impl Loader {
             return at;
         }
         if let Option::Some(text) = declarations(name) {
-            return self.add(name, text, true);
+            return self.add(name, text, name != "macro");
         }
         if let Option::Some(text) = find(path.join("/")) {
             return self.add(name, text, false);
@@ -293,6 +395,65 @@ impl Loader {
         self.known.insert(name, -1);
         return -1;
     }
+
+    /// Whether a macro may write some of the program.
+    pub fn is_open() -> bool {
+        for m in self.modules {
+            if m.open {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Reports the modules that import each other. Whether there are any.
+    pub fn cycles() -> bool {
+        let state: Vec<int> = [];
+        let before = 0;
+        for m in self.modules {
+            state.push(FRESH);
+            before += m.diagnostics.len();
+        }
+        find_cycles(self.modules, 0, state, []);
+        for m in self.modules {
+            before -= m.diagnostics.len();
+        }
+        return before < 0;
+    }
+}
+
+/// Whether tokens declare macros or have templates, and whether they may use a
+/// macro other than `assert!`.
+fn marks(Tokens tokens, string source) -> (bool, bool) {
+    let macros = false;
+    let uses = false;
+    let n = tokens.kinds.len();
+    for i in 0..n {
+        let k = tokens.kinds[i];
+        if k == Tok::Quote || k == Tok::Macro || k == Tok::Derive || k == Tok::Attr {
+            macros = true;
+        }
+        if uses || i == 0 || i + 1 >= n {
+            continue;
+        }
+        if k == Tok::Bang && tokens.kinds[i + 1] == Tok::LParen && is_word(tokens.kinds[i - 1]) {
+            uses = tokens.end(i - 1) == tokens.start(i) &&
+                   tokens.end(i) == tokens.start(i + 1) &&
+                   source.slice(tokens.start(i - 1), tokens.end(i - 1)).unwrap_or("") != "assert";
+        } else if k == Tok::Hash && i + 2 < n && tokens.kinds[i + 1] == Tok::LBracket {
+            let name = source.slice(tokens.start(i + 2), tokens.end(i + 2)).unwrap_or("");
+            uses = !is_attribute(name) && name != "mut";
+            let j = i + 3;
+            while name == "derive" && j < n && tokens.kinds[j] != Tok::RBracket {
+                if is_word(tokens.kinds[j]) {
+                    let of = source.slice(tokens.start(j), tokens.end(j)).unwrap_or("");
+                    uses = uses || !is_attribute(of);
+                }
+                j += 1;
+            }
+        }
+    }
+    return (macros, uses);
 }
 
 /// The names that an assignment, `++` or `--` anywhere in the program writes

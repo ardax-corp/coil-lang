@@ -1,0 +1,124 @@
+// What macros write, and what is said of them.
+use compiler::compile::compile_with;
+use compiler::program::Program;
+use compiler::run::machine;
+use tests::assert;
+use text::{Joined, Searchable, Text};
+
+const KIT: string = "
+use macro::{Attr, Code, Expr, FnDecl, TypeDecl, ident, join, lit, lit_int, raw};
+fn helper(int n) -> int { return n * 100; }
+macro twice(Expr e) -> Code { return quote expr { ${e} + ${e} }; }
+macro four(Expr e) -> Code { return quote expr { twice!(twice!(${e})) }; }
+macro sum(Vec<Expr> xs) -> Code {
+    let parts: Vec<Code> = [];
+    for x in xs { parts.push(raw(x.src())); }
+    return quote expr { $(parts)+* };
+}
+macro big(Expr e) -> Code { return quote expr { helper(${e}) }; }
+macro size(Expr e) -> Code { return lit(e.kind() + \":\" + e.str()); }
+macro swap(Expr a, Expr b) -> Code { return quote stmts { let tmp = ${a}; ${a} = ${b}; ${b} = tmp; }; }
+macro stop(Expr e) -> Code { panic \"no \" + e.str(); }
+macro wrong(Expr e) -> Code { return raw(e.src() + \" +\"); }
+macro bad(Expr e) -> Code { return quote expr { !${lit(e.str())} }; }
+derive Fields(TypeDecl t) -> Code attrs(name) {
+    let n = 0;
+    for f in t.fields() { n += f.attr_str(\"name\", \"as\", f.name.str()).len(); }
+    return quote items { impl ${t.name} { pub fn fields() -> int { return ${lit_int(n)}; } } };
+}
+attr plus(FnDecl f, int by) -> Code {
+    let inner = ident(f.name.str() + \"__inner\");
+    return quote items {
+        ${raw(f.with_name(inner.str()))}
+        fn ${raw(f.signature(f.name.str()))} { return ${inner}(${raw(f.arg_names())}) + ${lit_int(by)}; }
+    };
+}
+";
+
+fn module(string path) -> Option<string> {
+    return if path == "kit" {
+        Option::Some(KIT)
+    } else {
+        Option::None
+    };
+}
+
+/// What `f` of `source` gives.
+fn value(string source) -> int {
+    let program = compile_with(source, module);
+    let i = 0;
+    while program.functions[i].name != "f" {
+        i += 1;
+    }
+    let m = machine(program, 100000);
+    let out = m.call(i, Vec::new());
+    if let Result::Err(why) = out {
+        panic why;
+    }
+    m.close();
+    if m.heap.live != 0 {
+        panic "objects are left";
+    }
+    return out.unwrap_or(Vec::new())[0];
+}
+
+/// `line: CODE message` of each error of `source`.
+fn errors(string source) -> string {
+    let program: Program = compile_with(source, module);
+    let out: Vec<string> = [];
+    for d in program.found[0].diagnostics {
+        out.push(source.slice(d.start, d.end).unwrap_or("?") + ": " + d.code + " " + d.message);
+    }
+    return out.join("\n");
+}
+
+test("a macro in the place of a value or of statements") {
+    assert!(value("use kit::twice; fn f() -> int { return twice!(3 + 1) * 2; }") == 16);
+    assert!(value("use kit::four; fn f() -> int { return four!(5); }") == 20);
+    assert!(value("use kit::sum; fn f() -> int { return sum!(1, 2 * 5, 3); }") == 14);
+    assert!(value("use kit::big; fn f() -> int { return big!(2); }") == 200);
+    assert!(value("use kit::size; fn f() -> int { return size!(1 + 2).len(); }") > 6);
+    assert!(
+        value(
+            "use kit::swap; fn f() -> int { let tmp = 1; let b = 2; swap!(tmp, b); return tmp * 10 + b; }",
+        ) == 21,
+    );
+}
+
+test("derives and attributes that macros write") {
+    assert!(
+        value(
+            "use kit::Fields; #[derive(Fields, Eq)] class C { #[name(as = \"xyz\")] pub a: int, pub bc: int, }
+fn f() -> int { return new C(1, 2).fields(); }",
+        ) == 5,
+    );
+    assert!(
+        value(
+            "use kit::plus; #[plus(10)] #[plus(by = 5)] fn g(int n) -> int { return n * 2; } fn f() -> int { return g(4); }",
+        ) == 23,
+    );
+}
+
+test("a macro that does not work") {
+    assert!(
+        errors("use kit::stop; fn f() -> int { return stop!(a); }") ==
+        "stop!(a): E0119 macro `stop` failed: no a",
+    );
+    assert!(
+        errors("use kit::wrong; fn f() -> int { return wrong!(1); }")
+            .starts_with("wrong!(1): E0119 macro `wrong!` produced code that does not parse"),
+    );
+    assert!(
+        errors("fn f() -> int { return none!(1); }") == "none!(1): E0119 unknown macro `none!`",
+    );
+}
+
+test("a mistake in what a macro wrote is told at the call") {
+    assert!(
+        errors("use kit::bad; fn f() -> bool { return bad!(1); }").starts_with("bad!(1): E0119 "),
+    );
+    assert!(
+        errors("use kit::twice; fn f() -> int { return twice!(true); }")
+            .starts_with("twice!(true): "),
+    );
+}

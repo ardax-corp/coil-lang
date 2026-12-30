@@ -1,0 +1,279 @@
+// The objects of a program that runs in the compiler (`compiler::run`).
+//
+// A word is a number, or it says itself that it names an object: a macro's
+// program is small and runs once, so each word can be asked instead of being
+// told apart by what the compiler knows of it. That also finds a count that is
+// wrong, which the machine's code would not.
+
+/// What an object is.
+const TEXT: int = 0;
+
+const ARRAY: int = 1;
+
+const INSTANCE: int = 2;
+
+const CASE: int = 3;
+
+const FUNCTION: int = 4;
+
+/// The top 16 bits of a word that names an object. No float the program makes has
+/// them, nor does a hash (`compiler::natives`).
+const MARK: int = 0x7ffa;
+
+const FIRST_WORD: int = 0x7ffa000000000000;
+
+/// The count of a literal, which the program never lets go of.
+const FOREVER: int = 0x10000000000;
+
+/// The count of a place that has no object.
+const GONE: int = -1;
+
+shared class Object {
+    pub kind: int,
+    /// The number of a case or of a function.
+    pub tag: int,
+    /// The words of an array's element.
+    pub width: int,
+    pub count: int,
+    /// It may have a second name, whose value a write must not change.
+    pub shared_: bool,
+    /// What a name writes to in place: another name of it gets a copy.
+    pub pinned: bool,
+    pub words: Vec<int>,
+    pub text: string,
+}
+
+shared class Heap {
+    pub objects: Vec<Object>,
+    /// The places whose object is gone.
+    pub free: Vec<int>,
+    /// The cases without payloads, by tag; 0 for one not made yet.
+    pub units: Vec<int>,
+    /// How many objects there are, without those that are there forever.
+    pub live: int,
+    /// Set when a count is wrong.
+    pub broken: bool,
+}
+
+fn new_heap() -> Heap {
+    return new Heap(Vec::new(), Vec::new(), Vec::new(), 0, false);
+}
+
+fn is_object(int word) -> bool {
+    return word >> 48 == MARK;
+}
+
+impl Heap {
+    /// The object that `word` names, whatever its low bit is.
+    pub fn at(int word) -> Object {
+        return self.objects[(word & 0xffffffffffff) >> 1];
+    }
+
+    fn make(int kind, int tag, int width, Vec<int> words, string text) -> int {
+        self.live += 1;
+        let i = 0;
+        if self.free.len() > 0 {
+            i = self.free[self.free.len() - 1];
+            self.free.pop();
+            let o = self.objects[i];
+            o.kind = kind;
+            o.tag = tag;
+            o.width = width;
+            o.count = 0;
+            o.shared_ = false;
+            o.pinned = false;
+            o.words = words;
+            o.text = text;
+        } else {
+            i = self.objects.len();
+            self.objects.push(new Object(kind, tag, width, 0, false, false, words, text));
+        }
+        return FIRST_WORD + i * 2;
+    }
+
+    /// A string nobody has a count of yet.
+    pub fn text(string s) -> int {
+        return self.make(TEXT, 0, 0, Vec::new(), s);
+    }
+
+    /// A string that stays.
+    pub fn literal(string s) -> int {
+        let v = self.text(s);
+        self.at(v).count = FOREVER;
+        self.live -= 1;
+        return v;
+    }
+
+    /// An object that has a count of each of `words` from here on.
+    pub fn object(int kind, int tag, int width, Vec<int> words) -> int {
+        for w in words {
+            self.inc(w);
+        }
+        return self.make(kind, tag, width, words, "");
+    }
+
+    /// An object that takes over the counts of `words`.
+    pub fn taking(int kind, int tag, int width, Vec<int> words) -> int {
+        return self.make(kind, tag, width, words, "");
+    }
+
+    /// The case `tag` without payloads. There is one of each.
+    pub fn unit(int tag) -> int {
+        while self.units.len() <= tag {
+            self.units.push(0);
+        }
+        if self.units[tag] == 0 {
+            let v = self.make(CASE, tag, 0, Vec::new(), "");
+            self.at(v).count = FOREVER;
+            self.live -= 1;
+            self.units[tag] = v;
+        }
+        return self.units[tag];
+    }
+
+    pub fn inc(int word) {
+        if word >> 48 == MARK {
+            let o = self.at(word);
+            if o.count < 0 {
+                self.broken = true;
+            }
+            o.count += 1;
+        }
+    }
+
+    pub fn dec(int word) {
+        if word >> 48 != MARK {
+            return;
+        }
+        let o = self.at(word);
+        o.count -= 1;
+        if o.count <= 0 {
+            self.release(word);
+        }
+    }
+
+    /// Lets go of what `word` names, whose last count is gone, and of what only it
+    /// has.
+    fn release(int word) {
+        let work: Vec<int> = [word];
+        while work.len() > 0 {
+            let w = work[work.len() - 1];
+            work.pop();
+            let o = self.at(w);
+            if o.count < 0 {
+                self.broken = true;
+                return;
+            }
+            for x in o.words {
+                if x >> 48 == MARK {
+                    let child = self.at(x);
+                    child.count -= 1;
+                    if child.count <= 0 {
+                        work.push(x);
+                    }
+                }
+            }
+            o.count = GONE;
+            o.words = Vec::new();
+            o.text = "";
+            self.live -= 1;
+            self.free.push((w & 0xffffffffffff) >> 1);
+        }
+    }
+
+    /// The object for another name to have.
+    pub fn share(int word) -> int {
+        if word >> 48 != MARK {
+            return word;
+        }
+        let o = self.at(word);
+        if o.pinned {
+            return self.copy(word);
+        }
+        o.shared_ = true;
+        return word;
+    }
+
+    /// The object, or a copy where another owner would see a write to it.
+    pub fn alone(int word) -> int {
+        if word >> 48 != MARK {
+            return word;
+        }
+        let o = self.at(word);
+        if !o.shared_ || o.count <= 1 {
+            return word;
+        }
+        return self.copy(word);
+    }
+
+    fn copy(int word) -> int {
+        let o = self.at(word);
+        let words: Vec<int> = [];
+        for w in o.words {
+            words.push(self.share(w));
+        }
+        let out = self.object(o.kind, o.tag, o.width, words);
+        if o.kind == TEXT {
+            self.at(out).text = o.text;
+        }
+        return out | word & 1;
+    }
+
+    /// Word `i` of `object`, which gets a copy where it has another owner.
+    pub fn own_part(int object, int i) -> int {
+        let o = self.at(object);
+        let old = o.words[i];
+        let new_ = self.alone(old);
+        if new_ != old {
+            self.inc(new_);
+            o.words[i] = new_;
+            self.dec(old);
+        }
+        return new_;
+    }
+
+    /// Pins the object or not, and says whether it was.
+    pub fn pin(int word, bool on) -> bool {
+        if word >> 48 != MARK {
+            return false;
+        }
+        let o = self.at(word);
+        let was = o.pinned;
+        o.pinned = on;
+        return was;
+    }
+
+    /// Whether two words are the same number, or name equal strings or enums.
+    pub fn equal(int a, int b) -> bool {
+        if a == b || a >> 48 != MARK || b >> 48 != MARK {
+            return a == b;
+        }
+        let x = self.at(a);
+        let y = self.at(b);
+        if x.kind != y.kind ||
+           x.tag != y.tag ||
+           x.text != y.text ||
+           x.words.len() != y.words.len() ||
+           a & 1 != b & 1 {
+            return false;
+        }
+        let i = 0;
+        for w in x.words {
+            if !self.equal(w, y.words[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    /// How many elements an array or bytes a string has.
+    pub fn len(int word) -> int {
+        let o = self.at(word);
+        return if o.kind == TEXT {
+            o.text.len()
+        } else {
+            o.words.len() / o.width
+        };
+    }
+}

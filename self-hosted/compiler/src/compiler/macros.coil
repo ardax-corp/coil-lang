@@ -1,0 +1,473 @@
+// Macros as the functions they are: `macro m(Expr e) -> Code` becomes
+// `fn __macro_m(Expr e) -> Code`, and `quote expr { a + ${e} }` becomes
+// `new Code("a + " + (e).src() + "")`.
+//
+// A name that a template binds with `let` or `for` gets `__m` behind it, so it
+// never meets one of the program the macro writes into. A name of the module's own
+// declarations gets its path before it: what a macro writes does not depend on what
+// the module that uses it imports.
+use collections::map::HashMap;
+use compiler::describe::type_text;
+use compiler::stage::Edit;
+use compiler::stage::Part;
+use compiler::stage::replace;
+use syntax::ast::BindingKind;
+use syntax::ast::ExprKind;
+use syntax::ast::File;
+use syntax::ast::Item;
+use syntax::ast::ItemKind;
+use syntax::ast::MacroDecl;
+use syntax::ast::MacroKind;
+use syntax::ast::QuotePart;
+use syntax::diagnostic::Diagnostic;
+use syntax::lexer::lex;
+use syntax::token::Tok;
+use syntax::token::Tokens;
+use syntax::token::is_word;
+use syntax::walk::Node;
+use syntax::walk::children;
+use text::{Joined, Searchable, Text};
+
+/// A macro of a module.
+class Macro {
+    pub kind: MacroKind,
+    pub name: string,
+    /// Its function.
+    pub function: string,
+    /// The attributes that a derive reads on fields and cases.
+    pub helpers: Vec<string>,
+    /// The types of the parameters, as they are written.
+    pub takes: Vec<string>,
+    pub names: Vec<string>,
+}
+
+impl Macro {
+    /// How many arguments it takes at least, and whether it takes more.
+    pub fn arity() -> (int, bool) {
+        let n = self.takes.len();
+        return if n > 0 && self.takes[n - 1].ends_with("Vec<Expr>") ||
+                  n > 0 && self.takes[n - 1] == "Vec<macro::Expr>" {
+            (n - 1, true)
+        } else {
+            (n, false)
+        };
+    }
+
+    pub fn accepts(int count) -> bool {
+        let (n, more) = self.arity();
+        return count == n || more && count > n;
+    }
+
+    pub fn arity_text() -> string {
+        let (n, more) = self.arity();
+        return if more {
+            "at least " + n.show()
+        } else {
+            n.show()
+        };
+    }
+}
+
+/// What is left to do for a module with macros or templates.
+class Lowered {
+    pub macros: Vec<Macro>,
+    pub edits: Vec<Edit>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// The changes that make the macros of `file`, the module `path`, functions.
+fn lowered(File file, Tokens tokens, string source, string path) -> Lowered {
+    let out = new Lowered(Vec::new(), Vec::new(), Vec::new());
+    let own: HashMap<string, bool> = HashMap::new();
+    if path != "" {
+        for item in file.items {
+            if let Option::Some(name) = declared(item) {
+                own.insert(name, true);
+            }
+        }
+    }
+    let uses = false;
+    let i = 0;
+    for item in file.items {
+        while tokens.start(i) < item.start {
+            i += 1;
+        }
+        let is_macro = false;
+        if let ItemKind::Macro(m) = item.kind {
+            is_macro = true;
+            let name = out.declare(item, m, source);
+            // The word before the name.
+            let k = i;
+            while tokens.start(k) < m.name.start {
+                k += 1;
+            }
+            let part = site(item.start, item.end);
+            out.edits.push(replace(tokens.start(k - 1), m.name.end, "fn " + name, part));
+        }
+        let t = new Templates(source, own, path, HashMap::new(), out.edits, false);
+        let last = i;
+        let quotes = false;
+        while tokens.kinds[last] != Tok::Eof && tokens.start(last) < item.end {
+            quotes = quotes || tokens.kinds[last] == Tok::Quote;
+            last += 1;
+        }
+        if quotes {
+            t.bound(Node::Item(item));
+        }
+        if let ItemKind::Macro(m) = item.kind {
+            // `attrs(a, b)` is no part of a function.
+            let end = match m.returns {
+                Option::Some(r) => r.end,
+                Option::None => m.params.end,
+            };
+            if m.helpers.len() > 0 {
+                t
+                    .edits
+                    .push(new Edit(end, true, m.body.start, false, "", site(item.start, item.end)));
+            }
+        }
+        if quotes {
+            t.rewrite(Node::Item(item));
+        }
+        uses = uses || is_macro || t.used;
+        out.edits = t.edits;
+    }
+    if uses && path != "macro" && file.items.len() > 0 {
+        let first = file.items[0].start;
+        let all: Vec<Edit> = [
+            new Edit(
+                first,
+                false,
+                -1,
+                false,
+                "use macro::{Code as __coil_Code, join as __coil_join};",
+                site(first, first),
+            ),
+        ];
+        for e in out.edits {
+            all.push(e);
+        }
+        out.edits = all;
+    }
+    return out;
+}
+
+fn site(int start, int end) -> Part {
+    return new Part(0, 0, start, end, "", -1, Vec::new());
+}
+
+/// The name that a template writes with its path.
+fn declared(Item item) -> Option<string> {
+    return match item.kind {
+        ItemKind::Class(x) => Option::Some(x.name.text),
+        ItemKind::Enum(x) => Option::Some(x.name.text),
+        ItemKind::Trait(x) => Option::Some(x.name.text),
+        ItemKind::TypeAlias(x) => Option::Some(x.name.text),
+        ItemKind::Function(x) => Option::Some(x.name.text),
+        ItemKind::Binding(x) => match x.kind {
+            BindingKind::Const => Option::None,
+            default => Option::Some(x.name.text),
+        },
+        default => Option::None,
+    };
+}
+
+impl Lowered {
+    fn wrong(Item item, string message, string help) {
+        let d = Diagnostic::error("E0119", message, item.start, item.end);
+        if help != "" {
+            d.help = Option::Some(help);
+        }
+        self.diagnostics.push(d);
+    }
+
+    /// Adds the macro and gives the name of its function.
+    pub fn declare(Item item, MacroDecl m, string source) -> string {
+        let name = m.name.text;
+        let made = new Macro(m.kind, name, "", Vec::new(), Vec::new(), Vec::new());
+        for h in m.helpers {
+            made.helpers.push(h.text);
+        }
+        let rest = false;
+        for p in m.params.params {
+            made
+                .takes
+                .push(
+                    match p.ty {
+                        Option::Some(t) => type_text(t, source),
+                        Option::None => "",
+                    },
+                );
+            made
+                .names
+                .push(
+                    match p.name {
+                        Option::Some(n) => n.text,
+                        Option::None => "",
+                    },
+                );
+            rest = rest || p.rest && made.takes.len() > 1;
+        }
+        let first = if made.takes.len() > 0 {
+            made.takes[0]
+        } else {
+            ""
+        };
+        let what = match m.kind {
+            MacroKind::Derive => {
+                made.function = "__derive_" + name;
+                if made.takes.len() != 1 || !is_model(first, "TypeDecl") {
+                    self.wrong(
+                        item,
+                        "derive `" + name + "` must take exactly one `TypeDecl` parameter",
+                        "",
+                    );
+                }
+                "derive"
+            },
+            MacroKind::Attribute => {
+                made.function = "__attr_" + name;
+                if !is_model(first, "FnDecl") && !is_model(first, "TypeDecl") {
+                    self.wrong(
+                        item,
+                        "attribute macro `" + name +
+                        "` must take a `FnDecl` or `TypeDecl` as its first parameter",
+                        "runtime `target(...args)` decorators were replaced by attribute macros: `attr name(FnDecl f, …) -> Code { … }` returns the code that replaces the item",
+                    );
+                } else if rest {
+                    self.wrong(
+                        item,
+                        "attribute macro `" + name + "` cannot take a rest parameter",
+                        "",
+                    );
+                }
+                "attribute macro"
+            },
+            MacroKind::Function => {
+                self.function(item, m, made);
+                "macro"
+            },
+        };
+        if m.returns.is_none() {
+            self.wrong(item, what + " `" + name + "` must return `Code`", "");
+        }
+        self.macros.push(made);
+        return made.function;
+    }
+
+    fn function(Item item, MacroDecl m, Macro made) {
+        let name = m.name.text;
+        let n = made.takes.len();
+        for i in 0..n {
+            let ty = made.takes[i];
+            if m.params.params[i].rest ||
+               !is_model(ty, "Expr") &&
+               !(i == n - 1 && (ty == "Vec<Expr>" || ty == "Vec<macro::Expr>")) {
+                self.wrong(
+                    item,
+                    "macro `" + name + "` parameter `" + made.names[i] + "` must be an `Expr`",
+                    "each argument of `name!(…)` arrives as an `Expr`; a last `Vec<Expr>` parameter takes the rest",
+                );
+            }
+        }
+        let count = 0;
+        for x in self.macros {
+            if x.kind == MacroKind::Function && x.name == name {
+                count += 1;
+                let (a, more) = x.arity();
+                let (b, also) = made.arity();
+                if x.accepts(b) || made.accepts(a) || more && also {
+                    let which = if more && also {
+                        (if a > b {
+                            a
+                        } else {
+                            b
+                        })
+                            .show() + " or more"
+                    } else if more {
+                        b.show()
+                    } else {
+                        a.show()
+                    };
+                    let d = Diagnostic::error(
+                        "E0121",
+                        "macro `" + name + "` is declared twice for " + which +
+                        " argument(s): overloads must take different numbers of arguments",
+                        item.start,
+                        item.end,
+                    );
+                    d.help = Option::Some(
+                        "choose distinct arities, or give the fixed overload fewer parameters than the rest overload's fixed prefix",
+                    );
+                    self.diagnostics.push(d);
+                    break;
+                }
+            }
+        }
+        made.function = "__macro_" + name + if count > 0 {
+            "__" + count.show()
+        } else {
+            ""
+        };
+    }
+}
+
+fn is_model(string ty, string name) -> bool {
+    return ty == name || ty == "macro::" + name;
+}
+
+/// Turns the templates of one declaration into strings.
+class Templates {
+    pub source: string,
+    /// The module's own names.
+    pub own: HashMap<string, bool>,
+    pub path: string,
+    /// The names that a template binds.
+    pub binds: HashMap<string, bool>,
+    pub edits: Vec<Edit>,
+    /// Whether there is a template.
+    pub used: bool,
+}
+
+impl Templates {
+    /// Collects the names behind `let` and `for` in the templates below `n`.
+    pub fn bound(Node n) {
+        if let Node::Expr(e) = n {
+            if let ExprKind::Quote(_, parts) = e.kind {
+                let text = "";
+                for p in parts {
+                    text += match p {
+                        QuotePart::Text(s) => s,
+                        default => " $ ",
+                    };
+                }
+                let tokens = lex(text).tokens;
+                for i in 1..tokens.len() {
+                    let before = tokens.kinds[i - 1];
+                    if (before == Tok::Let || before == Tok::For) && is_word(tokens.kinds[i]) {
+                        let name = text.slice(tokens.start(i), tokens.end(i)).unwrap_or("");
+                        self.binds.insert(name, true);
+                    }
+                }
+            }
+        }
+        for c in children(n) {
+            self.bound(c);
+        }
+    }
+
+    pub fn rewrite(Node n) {
+        if let Node::Expr(e) = n {
+            if let ExprKind::Quote(_, parts) = e.kind {
+                self.used = true;
+                self.quote(e.start, e.end, parts);
+                return;
+            }
+        }
+        for c in children(n) {
+            self.rewrite(c);
+        }
+    }
+
+    fn quote(int start, int end, Vec<QuotePart> parts) {
+        let text = "new __coil_Code(";
+        // Where the change begins that comes next.
+        let at = start;
+        let after = false;
+        let open = false;
+        for p in parts {
+            match p {
+                QuotePart::Text(s) => {
+                    text += (if open {
+                        " + "
+                    } else {
+                        ""
+                    }) + quoted(self.named(s));
+                    open = true;
+                },
+                QuotePart::Splice(e) => {
+                    text += (if open {
+                        " + ("
+                    } else {
+                        "\"\" + ("
+                    });
+                    self.edits.push(new Edit(at, after, e.start, false, text, site(start, end)));
+                    self.rewrite(Node::Expr(e));
+                    at = e.end;
+                    after = true;
+                    text = ").src()";
+                    open = true;
+                },
+                QuotePart::Repeat(e, sep) => {
+                    text += (if open {
+                        " + __coil_join("
+                    } else {
+                        "\"\" + __coil_join("
+                    });
+                    self.edits.push(new Edit(at, after, e.start, false, text, site(start, end)));
+                    self.rewrite(Node::Expr(e));
+                    at = e.end;
+                    after = true;
+                    text = ", " + quoted(sep) + ")";
+                    open = true;
+                },
+            }
+        }
+        if !open {
+            text += "\"\"";
+        }
+        self.edits.push(new Edit(at, after, end, true, text + ")", site(start, end)));
+    }
+
+    /// `text` with its own names bound to the macro and the module's with their path.
+    fn named(string text) -> string {
+        let tokens = lex(text).tokens;
+        let out: Vec<string> = [];
+        let from = 0;
+        for i in 0..tokens.len() - 1 {
+            if !is_word(tokens.kinds[i]) ||
+               i > 0 && (tokens.kinds[i - 1] == Tok::Dot || tokens.kinds[i - 1] == Tok::ColonColon) {
+                continue;
+            }
+            let start = tokens.start(i);
+            let end = tokens.end(i);
+            let name = text.slice(start, end).unwrap_or("");
+            if self.binds.contains(name) {
+                out.push(text.slice(from, end).unwrap_or("") + "__m");
+                from = end;
+            } else if self.own.contains(name) {
+                out.push(text.slice(from, start).unwrap_or("") + self.path + "::" + name);
+                from = end;
+            }
+        }
+        out.push(text.slice(from, text.len()).unwrap_or(""));
+        return out.join("");
+    }
+}
+
+/// A string literal of `text`.
+fn quoted(string text) -> string {
+    let out: Vec<string> = [];
+    let from = 0;
+    for i in 0..text.len() {
+        let c = text[i] as int;
+        let code = if c == 34 {
+            "\\\""
+        } else if c == 92 {
+            "\\\\"
+        } else if c == 10 {
+            "\\n"
+        } else if c == 13 {
+            "\\r"
+        } else if c == 9 {
+            "\\t"
+        } else {
+            ""
+        };
+        if code != "" {
+            out.push(text.slice(from, i).unwrap_or("") + code);
+            from = i + 1;
+        }
+    }
+    return "\"" + out.join("") + text.slice(from, text.len()).unwrap_or("") + "\"";
+}
