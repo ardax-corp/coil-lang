@@ -1,0 +1,40 @@
+use armature::ir::{Width, Binary};
+use native::code::Code;
+use native::tables::done;
+use native::jit::loaded;
+use native::jit::open_libraries;
+use native::jit::page_size;
+use native::machine::Machine;
+use native::out::Module;
+use tests::assert;
+use text::Searchable;
+
+/// An image whose `main` calls the C function `name` on its first argument and gives the
+/// result less 5.
+fn calls(string name) -> Result<Module, string> {
+    let m = Module::image(Machine::here()?)?;
+    let c = Code::new([Width::I32, Width::I64]);
+    let n = c.call(name, [c.load(1, 0)]);
+    c.ret(c.with(Binary::Sub, n, 5));
+    let _ = m.declare(name, [Width::I64], Width::I64).ok() ?? panic "no declare";
+    done("main", m.graph("main", c.finish(Width::I64)?))?;
+    return Result::Ok(m);
+}
+
+test("a program runs from memory and calls C") {
+    let program = loaded((calls("strlen")?).plan(page_size())?)?;
+    assert!(program.run(["seven"])?);
+    assert!(!program.run(["seventh"])?);
+}
+
+test("a function nothing has") {
+    let why = match loaded((calls("no_such_function")?).plan(page_size())?) {
+        Result::Ok(_) => "",
+        Result::Err(e) => e,
+    };
+    assert!(why.contains("no_such_function"));
+}
+
+test("a library that is not there") {
+    assert!(open_libraries(["libno_such.so"]).is_err());
+}

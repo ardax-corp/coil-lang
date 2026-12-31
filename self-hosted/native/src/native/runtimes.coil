@@ -1,12 +1,18 @@
 // The runtime for each program: made once for each memory strategy, and kept in a folder,
 // if one is given, with its machine code (`native::kept`).
-use io::file::{read_bytes, write_bytes};
+use armature::image::Plan;
+use io::file::read_bytes;
+use io::file::write_bytes;
+use io::fs::create_dir_all;
 use link::link::Linked;
 use link::memory::Memory;
 use mir::func::Section;
 use mir::read::read_section;
 use mir::write::write_section;
 use native::kept::Kept;
+use native::kept::written;
+use native::machine::Machine;
+use native::program::program_image;
 use native::program::program_object;
 use native::program::runtime_flags;
 use native::program::runtime_text;
@@ -16,6 +22,7 @@ use text::{Joined, Searchable, Text};
 
 /// The runtimes made so far, by the constants that hold in each.
 shared class Runtimes {
+    machine: Machine,
     source: string,
     /// The folder they are kept in, "" for none.
     kept: string,
@@ -25,20 +32,34 @@ shared class Runtimes {
 
 impl Runtimes {
     /// `source` is that of `rt.coil`.
-    pub static fn new(string source, string kept) -> Runtimes {
-        return new Runtimes(source, kept, [], []);
+    pub static fn new(Machine machine, string source, string kept) -> Runtimes {
+        if kept != "" {
+            // A folder that cannot be made keeps nothing.
+            let _ = create_dir_all(kept);
+        }
+        return new Runtimes(machine, source, kept, [], []);
     }
 
     /// The object of `l`, with the runtime for its memory.
     pub fn object(Linked l, bool opt) -> Result<Vec<byte>, string> {
-        let runtime = self.of(l.memory)?;
+        return program_object(self.machine, l, self.of(l.memory)?, opt, self.keeper(l, opt)?);
+    }
+
+    /// The same as an image for pages of so many bytes.
+    pub fn image(Linked l, bool opt, int page) -> Result<Plan, string> {
+        return program_image(self.machine, page, l, self.of(l.memory)?, opt, self.keeper(l, opt)?);
+    }
+
+    /// What gives the code kept for programs like `l`.
+    fn keeper(Linked l, bool opt) -> Result<string -> Kept, string> {
         let named = "";
         // What a strategy of the program does may be in the code of the runtime.
         if self.kept != "" && l.memory.hooks.len() == 0 && l.memory.name.starts_with("mem::") {
             named = format(
-                "%s/rt-%i-%s%s",
+                "%s/rt-%i-%s-%s%s",
                 self.kept,
                 sum(runtime_text(l.memory, self.source)?),
+                self.machine.name(),
                 l.memory.name.replace_all(":", ""),
                 if opt {
                     "-opt"
@@ -47,10 +68,7 @@ impl Runtimes {
                 },
             );
         }
-        return program_object(
-            l,
-            runtime,
-            opt,
+        return Result::Ok(
             fn (string how) use (named) => if named == "" {
                 Kept::nowhere()
             } else {
@@ -76,15 +94,21 @@ impl Runtimes {
     fn fetched(Memory memory, string key) -> Result<Section, string> {
         let text = runtime_text(memory, self.source)?;
         if self.kept == "" {
-            return runtime_section(text);
+            return runtime_section(text, self.machine.facts);
         }
-        let path = format("%s/rt-%i%s.mir", self.kept, sum(text), key.replace_all(" ", "-"));
+        let path = format(
+            "%s/rt-%i-%s%s.mir",
+            self.kept,
+            sum(text),
+            self.machine.name(),
+            key.replace_all(" ", "-"),
+        );
         if let Result::Ok(bytes) = read_bytes(path) {
             return read_section(bytes);
         }
-        let s = runtime_section(text)?;
+        let s = runtime_section(text, self.machine.facts)?;
         // Without a folder to write to it is made each time.
-        let _ = write_bytes(path, write_section(s));
+        written(path, write_section(s));
         return Result::Ok(s);
     }
 }

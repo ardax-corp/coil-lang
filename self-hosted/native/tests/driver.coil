@@ -1,4 +1,4 @@
-use native::driver::asked;
+use native::driver::{asked, linker};
 use tests::assert;
 use text::Searchable;
 
@@ -9,12 +9,21 @@ fn why(Vec<string> argv) -> string {
     };
 }
 
-test("what needs the JIT says that there is none") {
-    for name in ["run", "test", "debug", "mutate"] {
-        assert!(why([name, "a.coil"]).contains("needs the JIT"));
+test("a command that is not there says so") {
+    for name in ["test", "debug", "mutate"] {
+        assert!(why([name, "a.coil"]).contains("no `coil " + name + "` yet"));
     }
-    assert!(why(["package", "--jit", "a.coil"]).contains("needs the JIT"));
     assert!(why(["compile", "a.coil"]).contains("no `coil compile`"));
+}
+
+test("run takes a file, flags and what the program gets") {
+    let p = asked(["run", "--root", "src", "a.coil", "--", "--root", "--", "b.coil"])?;
+    assert!(p.run);
+    assert!(p.file == "a.coil");
+    assert!(p.args.len() == 3);
+    assert!(p.args[1] == "--");
+    assert!(why(["run", "a.coil", "b.coil"]).contains("two files"));
+    assert!(why(["run", "--", "a.coil"]).contains("needs a file"));
 }
 
 test("package takes a file, flags and the name of the program") {
@@ -26,4 +35,20 @@ test("package takes a file, flags and the name of the program") {
     assert!(q.out == "x");
     assert!(why(["package"]).contains("needs a file"));
     assert!(why(["package", "a.coil", "-o"]).contains("needs a value"));
+}
+
+test("each machine has its own C compiler") {
+    let (cc, _) = linker("x86_64", "linux", true, "")?;
+    assert!(cc == "cc");
+    let (cc, _) = linker("aarch64", "linux", false, "")?;
+    assert!(cc == "aarch64-linux-gnu-gcc");
+    let (cc, libraries) = linker("x86_64", "windows", false, "")?;
+    assert!(cc == "x86_64-w64-mingw32-gcc" && libraries[0] == "-lws2_32");
+    let (cc, _) = linker("aarch64", "macos", false, "mine")?;
+    assert!(cc == "mine");
+    let none = match linker("aarch64", "macos", false, "") {
+        Result::Ok(_) => "",
+        Result::Err(why) => why,
+    };
+    assert!(none.contains("set CC"));
 }

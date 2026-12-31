@@ -2,7 +2,7 @@
 // that `native::plain` makes code of.
 use compiler::compile::compile_for;
 use compiler::grants::anything;
-use compiler::target::this_target;
+use compiler::target::Target;
 use link::link::Piece;
 use link::link::link;
 use link::memory::Memory;
@@ -79,12 +79,12 @@ static let FROM_C: Vec<string> = [
     "em_free",
 ];
 
-/// Its functions, each by its name with `coil_rt::` before it. `source` is what
+/// Its functions for `machine`, each by its name with `coil_rt::` before it. `source` is what
 /// `runtime_source` gives.
-fn runtime_section(string source) -> Result<Section, string> {
-    let machine = this_target();
-    machine.may = anything();
-    let program = compile_for(source, fn (string path) => Option::None, machine);
+fn runtime_section(string source, Target machine) -> Result<Section, string> {
+    let trusted = machine;
+    trusted.may = anything();
+    let program = compile_for(source, fn (string path) => Option::None, trusted);
     if program.functions.len() == 0 {
         raise program.errors("<coil>/coil_rt.coil");
     }

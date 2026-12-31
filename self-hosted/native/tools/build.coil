@@ -5,6 +5,7 @@
 //
 // `--runtime DIR` before them keeps the runtime made of `rt.coil` in DIR for later programs,
 // and reads it there. Who makes a new builder empties DIR.
+// `--target TRIPLE` makes them for another machine (`compiler::target` has the names).
 //
 // The flags are those of `link/tools/build.coil`. The second takes many files: for the n-th
 // one of LIST, it writes OUT_DIR/<n>.o, or OUT_DIR/<n>.no with why there is none. LIST.last
@@ -12,6 +13,7 @@
 use env::args;
 use io::file::write_bytes;
 use link::build::{Builder, load};
+use native::machine::Machine;
 use native::runtimes::Runtimes;
 use string::{format, to_bytes};
 use text::{Joined, Searchable, Text};
@@ -38,7 +40,7 @@ fn run(Vec<string> argv) -> Result<unit, string> {
             prelude = argv[i + 1];
         }
     }
-    let runtimes = Runtimes::new(load(prelude + "/rt.coil")?, kept);
+    let runtimes = Runtimes::new(Machine::asked(argv)?, load(prelude + "/rt.coil")?, kept);
     let made = Builder::of(argv);
     if list.ends_with(".coil") {
         return save(out, object(made, runtimes, list)?);

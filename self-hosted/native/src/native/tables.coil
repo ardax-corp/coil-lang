@@ -2,7 +2,7 @@
 // texts of a panic, and the memory the runtime starts with. `coil-native/src/lib.rs`
 // says of each what reads it; `start.coil` has the code that goes with it.
 use armature::data::Pointer;
-use armature::elf::Module;
+use native::out::Module;
 use armature::ir::Error;
 use collections::map::HashMap;
 use link::archive::Row;

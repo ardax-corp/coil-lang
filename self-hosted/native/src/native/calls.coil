@@ -1,6 +1,6 @@
-// Calls of C functions, on x86-64 Linux: where each word of the arguments and of the
-// result goes, the code of a call, what C calls (a callback, an `extern fn`), and the
-// tables the runtime reads of all this.
+// Calls of C functions: the code of a call, what C calls (a callback, an `extern fn`), and
+// the tables the runtime reads of all this. And where each word of the arguments and of the
+// result goes on x86-64 Linux and macOS; `conventions.coil` has that of the others.
 //
 // Armature passes words and floats, each in the next register of its kind and then on
 // the stack. It has no struct on the stack and no function with `...`, so `plan` says
@@ -8,7 +8,7 @@
 // something is on the stack, zeros fill the registers for words that are left, and the
 // words behind them are on the stack in their order.
 use armature::data::Pointer;
-use armature::elf::Module;
+use native::out::Module;
 use armature::graph::Graph;
 use armature::ir::Binary;
 use armature::ir::Conversion;
@@ -24,7 +24,19 @@ use mir::inst::CStruct;
 use mir::inst::ExternSig;
 use mir::inst::FfiOp;
 use mir::inst::Op;
-use native::code::{Code, said};
+use native::code::Code;
+use native::code::said;
+use native::conventions::CValue;
+use native::conventions::FLOATS_AT;
+use native::conventions::RESULT_AT;
+use native::conventions::Move;
+use native::conventions::Moves;
+use native::conventions::RESULT;
+use native::conventions::ADDRESS;
+use native::conventions::moves_of;
+use native::conventions::number_size;
+use native::machine::Machine;
+use native::stubs::C_CALL;
 use string::to_bytes;
 use text::{Searchable, Text};
 
@@ -460,6 +472,7 @@ trait Caller<T> {
 
 /// What the calls of C functions of one program share, and what they turn out to need.
 shared class Outside {
+    pub machine: Machine,
     /// Whether C may call the program while it runs: every call is made for that.
     pub calls_back: bool,
     /// Whether the program looks up C functions.
@@ -478,7 +491,7 @@ class Callback {
 }
 
 impl Outside {
-    pub static fn of(Linked l) -> Outside {
+    pub static fn of(Linked l, Machine machine) -> Outside {
         let back = false;
         let looks = false;
         for b in l.section.bodies {
@@ -501,7 +514,7 @@ impl Outside {
                 }
             }
         }
-        return new Outside(back, looks, Vec::new(), Vec::new(), Vec::new());
+        return new Outside(machine, back, looks, Vec::new(), Vec::new(), Vec::new());
     }
 
     /// The function that calls one with `...` when `stack` words are on the stack: the
@@ -569,6 +582,68 @@ fn extern_call<T: Caller>(
         CRet::Struct { id: _, size, floats: _ } => c.push(Node::StackSlot(eights(size))),
         default => -1,
     };
+    let r = 0;
+    let ret = how.ret;
+    if outside.machine.is_system_v() {
+        r = c_node(x, outside, system_v(x, outside, how, given, buffer, args[2]));
+    } else {
+        let to = x.word_of(args[2]);
+        if let CRet::Struct { id, size, floats: _ } = ret {
+            // It is in the buffer in any case.
+            ret = CRet::Struct { id: id, size: size, floats: Vec::new() };
+        }
+        let moves = moves_of(
+            outside.machine,
+            c_values(sig, how)?,
+            if how.variadic {
+                sig.params.len()
+            } else {
+                -1
+            },
+            c_result(sig, how.ret)?,
+        );
+        if moves.plain {
+            r = c_node(x, outside, Node::Call(to, plain_values(given), width_of(how.ret)));
+        } else {
+            let block = block_of(c, moves, given, buffer);
+            let all: Vec<int> = [to, block, c.int(moves.stack)];
+            let _ = c_node(x, outside, Node::Direct(C_CALL, all, Width::I64));
+            r = from_block(c, moves, how.ret, block, buffer);
+        }
+    }
+    let out = taken(x, ret, r, buffer);
+    // The result may be in a copy of an argument: it was read first.
+    if lends(how) {
+        let _ = c.call("coil_native_ffi_done", [x.ctx()]);
+    }
+    return Result::Ok(out);
+}
+
+/// The call itself, and what is around it where C may call the program.
+fn c_node<T: Caller>(T x, Outside outside, Node call) -> int {
+    let c = x.code();
+    if !outside.calls_back {
+        return c.push(call);
+    }
+    x.calling();
+    let saved = c.call("coil_native_cb_enter", [x.ctx()]);
+    let r = c.push(call);
+    let _ = c.call("coil_native_cb_leave", [x.ctx(), saved]);
+    x.called();
+    x.check();
+    return r;
+}
+
+/// The call of the function that value `address` has, on x86-64 Linux and macOS.
+fn system_v<T: Caller>(
+    T x,
+    Outside outside,
+    CCall how,
+    Vec<Given> given,
+    int buffer,
+    int address,
+) -> Node {
+    let c = x.code();
     let passed: Vec<int> = [];
     for w in how.words {
         passed
@@ -580,7 +655,7 @@ fn extern_call<T: Caller>(
                 },
             );
     }
-    let to = x.word_of(args[2]);
+    let to = x.word_of(address);
     if how.stack.len() > 0 || how.variadic {
         while passed.len() < WORD_REGISTERS {
             passed.push(c.int(0));
@@ -596,23 +671,144 @@ fn extern_call<T: Caller>(
         passed.push(to);
         to = c.push(Node::Address(outside.way(how.stack.len())));
     }
-    let r = 0;
-    if outside.calls_back {
-        x.calling();
-        let saved = c.call("coil_native_cb_enter", [x.ctx()]);
-        r = c.push(Node::Call(to, passed, width_of(how.ret)));
-        let _ = c.call("coil_native_cb_leave", [x.ctx(), saved]);
-        x.called();
-        x.check();
-    } else {
-        r = c.push(Node::Call(to, passed, width_of(how.ret)));
-    }
-    let out = taken(x, how.ret, r, buffer);
-    // The result may be in a copy of an argument: it was read first.
-    if lends(how) {
-        let _ = c.call("coil_native_ffi_done", [x.ctx()]);
+    return Node::Call(to, passed, width_of(how.ret));
+}
+
+/// The arguments as `conventions.coil` wants them.
+fn c_values(ExternSig sig, CCall how) -> Result<Vec<CValue>, string> {
+    let out: Vec<CValue> = [];
+    for i in 0..how.args.len() {
+        let tag = if let Option::Some(all) = sig.variadic {
+            tag_of(all[i])
+        } else {
+            tag_of(sig.params[i])
+        };
+        out.push(
+            match how.args[i] {
+                CArg::Float => CValue::Float(8),
+                CArg::Single => CValue::Float(4),
+                CArg::Struct { id, size: _, lends: _ } => CValue::Struct(layout(id, sig)?),
+                default => CValue::Word(number_size(tag)),
+            },
+        );
     }
     return Result::Ok(out);
+}
+
+fn c_result(ExternSig sig, CRet ret) -> Result<Option<CValue>, string> {
+    return Result::Ok(
+        match ret {
+            CRet::Void => Option::None,
+            CRet::Float => Option::Some(CValue::Float(8)),
+            CRet::Single => Option::Some(CValue::Float(4)),
+            CRet::Struct { id, size: _, floats: _ } => Option::Some(
+                CValue::Struct(layout(id, sig)?),
+            ),
+            default => Option::Some(CValue::Word(8)),
+        },
+    );
+}
+
+/// The arguments of a call that Armature makes itself.
+fn plain_values(Vec<Given> given) -> Vec<int> {
+    let out: Vec<int> = [];
+    for g in given {
+        out.push(
+            match g {
+                Given::Word(v) => v,
+                Given::Float(v) => v,
+                Given::Single(v) => v,
+                Given::At(at) => at,
+            },
+        );
+    }
+    return out;
+}
+
+/// The block that `coil_native_c_call` reads.
+fn block_of(Code c, Moves moves, Vec<Given> given, int buffer) -> int {
+    let block = c.push(Node::StackSlot(moves.registers + moves.stack));
+    for w in moves.args {
+        let v = if w.arg == RESULT {
+            buffer
+        } else {
+            match given[w.arg] {
+                Given::At(at) => if w.at == ADDRESS {
+                    at
+                } else {
+                    part_in(c, at, w.at, w.size)
+                },
+                default => word_in(c, given[w.arg], 0),
+            }
+        };
+        if moves.boxed && w.size == 4 && w.to >= FLOATS_AT && w.to < RESULT_AT {
+            c.store(block, w.to, c.with(Binary::Or, v, -1 << 32));
+        } else if w.to < moves.registers || w.size == 8 {
+            c.store(block, w.to, v);
+        } else {
+            store_part(c, block, w.to, w.size, v);
+        }
+    }
+    return block;
+}
+
+/// `size` bytes at `off` of `at` as a word. What is behind them is of the same buffer.
+fn part_in(Code c, int at, int off, int size) -> int {
+    return if size == 1 {
+        c.load8(at, off)
+    } else if size == 2 {
+        c.load16(at, off)
+    } else if size == 4 {
+        c.load32(at, off)
+    } else {
+        c.load(at, off)
+    };
+}
+
+/// Puts the low `size` bytes of `v` at `to` of `block` and nothing behind them.
+fn store_part(Code c, int block, int to, int size, int v) {
+    let done = 0;
+    for part in [4, 2, 1] {
+        if size - done >= part {
+            let low = if done == 0 {
+                v
+            } else {
+                c.with(Binary::ShrU, v, 8 * done)
+            };
+            if part == 4 {
+                c.store32(block, to + done, low);
+            } else if part == 2 {
+                c.store16(block, to + done, low);
+            } else {
+                c.store8(block, to + done, low);
+            }
+            done += part;
+        }
+    }
+}
+
+/// The result of a call by `block`, as `taken` wants it. A struct goes to `buffer`.
+fn from_block(Code c, Moves moves, CRet ret, int block, int buffer) -> int {
+    return match ret {
+        CRet::Void => 0,
+        CRet::Float => c.push(Node::LoadAt(Width::F64, block, moves.ret[0].to)),
+        CRet::Single => c.push(Node::LoadAt(Width::F32, block, moves.ret[0].to)),
+        CRet::Struct { id: _, size: _, floats: _ } => {
+            for w in moves.ret {
+                store_part_or_word(c, buffer, w, c.load(block, w.to));
+            }
+            0
+        },
+        default => c.load(block, 0),
+    };
+}
+
+fn store_part_or_word(Code c, int buffer, Move w, int v) {
+    if w.size == 8 {
+        c.store(buffer, w.at, v);
+    } else {
+        store_part(c, buffer, w.at, w.size, v);
+    }
 }
 
 /// What the code has of an argument: its word, its float, or where its bytes are.
@@ -707,7 +903,14 @@ fn prepared<T: Caller>(T x, Outside outside, CCall how, Vec<int> values) -> Vec<
         out.push(
             match how.args[i] {
                 CArg::Word => Given::Word(x.word_of(v)),
-                CArg::Int(bits, signed) => Given::Word(narrow(c, x.word_of(v), bits, signed)),
+                CArg::Int(bits, signed) => Given::Word(
+                    narrow(
+                        c,
+                        x.word_of(v),
+                        bits,
+                        signed || bits == 32 && outside.machine.is_riscv(),
+                    ),
+                ),
                 CArg::Float => Given::Float(x.float_of(v)),
                 CArg::Single => Given::Single(
                     c.push(Node::Convert(Conversion::Demote, x.float_of(v))),
@@ -1215,6 +1418,20 @@ fn is_linked(string stem, Vec<string> libraries) -> bool {
     return false;
 }
 
+/// Whether a `bool` comes after eight other words.
+fn bool_on_stack(CTypes t) -> bool {
+    let words = 0;
+    for tag in t.params {
+        if tag == BOOL && words >= 8 {
+            return true;
+        }
+        if tag != FLOAT && tag != FLOAT32 {
+            words += 1;
+        }
+    }
+    return false;
+}
+
 /// Puts the C function of each `extern fn`, and the table `coil_aot_exports` with the
 /// count and the name and the address of each, which the runtime always wants. Goes
 /// behind all other code, so that a name in use is seen.
@@ -1231,6 +1448,9 @@ fn put_exports(Module m, Linked l) -> Result<unit, string> {
             }
         }
         if let Option::Some(t) = export_types(x.sig) {
+            if m.machine.packs_stack() && bool_on_stack(t) {
+                raise "`extern fn " + x.symbol + "` takes a `bool` behind the registers, which macOS on ARM passes in one byte";
+            }
             // It is not new when some code calls it.
             if !m.declare(x.symbol, widths_of(t), c_width(t.ret)).unwrap_or(false) {
                 raise taken;

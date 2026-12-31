@@ -1,7 +1,7 @@
 // The functions of the program's memory strategy (`compiler/src/prelude/mem_*.coil` and
 // `mem/slab.coil`): each is code of its own, and the names the program and the runtime
 // call them by are defined with it.
-use armature::elf::Module;
+use native::out::Module;
 use armature::graph::Graph;
 use armature::ir::Width;
 use link::link::Linked;

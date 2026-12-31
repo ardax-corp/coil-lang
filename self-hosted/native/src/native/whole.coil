@@ -1,5 +1,5 @@
 // What the code of each function asks of the program it is in.
-use armature::elf::Module;
+use native::out::Module;
 use armature::graph::Graph;
 use collections::map::HashMap;
 use link::link::Linked;
@@ -10,6 +10,7 @@ use mir::host::HOSTS;
 use mir::host::host_id;
 use mir::inst::Op;
 use native::calls::Outside;
+use native::machine::Machine;
 use native::names::ENTERS;
 use native::names::DIRECT;
 use native::names::FAMILY_OF;
@@ -64,7 +65,7 @@ shared class Whole {
 }
 
 impl Whole {
-    pub static fn new(Linked l) -> Whole {
+    pub static fn new(Linked l, Machine machine) -> Whole {
         let is_drop: Vec<bool> = [];
         let drops = false;
         for b in l.section.bodies {
@@ -83,7 +84,7 @@ impl Whole {
             may.insert(name, true);
         }
         let facts = facts_of(l);
-        let outside = Outside::of(l);
+        let outside = Outside::of(l, machine);
         // C may call back on a thread of its own.
         facts.threads = facts.threads || outside.calls_back;
         let straight: HashMap<string, (string, int)> = HashMap::new();

@@ -4,7 +4,7 @@ use io::file::write_bytes;
 use io::fs::remove_file;
 use native::kept::Kept;
 use string::{format, to_bytes};
-use clock::mono_nanos;
+use clock::wall_nanos;
 use tests::assert;
 
 fn code() -> Artifact {
@@ -18,16 +18,15 @@ fn code() -> Artifact {
 }
 
 test("kept code comes back as it was") {
-    let path = format("/tmp/coil-kept-%i", mono_nanos());
+    let path = format("/tmp/coil-kept-%i", wall_nanos());
     let k = Kept::at(path);
     assert!(k.code("f").is_none());
     k.put("f", code());
     k.put("g", new Artifact(to_bytes("g"), []));
-    // The code for another machine is not kept.
     k.put("h", new Artifact(to_bytes("h"), [new Relocation(0, RelocKind::ArmCall26, "x", 0)]));
     k.save();
     let again = Kept::at(path);
-    assert!(again.code("h").is_none());
+    assert!((again.code("h") ?? panic "h is gone").relocations[0].kind == RelocKind::ArmCall26);
     assert!(again.code("g").is_some());
     if let Option::Some(f) = again.code("f") {
         assert!(f.bytes == to_bytes("some bytes"));

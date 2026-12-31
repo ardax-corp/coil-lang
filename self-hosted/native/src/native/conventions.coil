@@ -1,0 +1,438 @@
+// Where the arguments and the result of a C function go on every machine but x86-64 Linux
+// and macOS, whose way is in `calls.coil`: the rules of `common/src/c_abi.rs`, and those of
+// 64-bit RISC-V.
+//
+// A call of plain numbers that all fit in registers is one that Armature makes itself. For
+// any other the arguments go to a block of memory, and `coil_native_c_call` (`stubs.coil`)
+// takes the registers from there, copies what is behind them to the stack and puts the
+// registers of the result back.
+use armature::targets::PlatformAbi;
+use mir::inst::{CField, CStruct};
+use native::machine::Machine;
+
+/// Where the registers for floats are in the block, and that for the address of a result on
+/// aarch64. Those for words are at its start.
+const FLOATS_AT: int = 64;
+
+const RESULT_AT: int = 128;
+
+/// The bytes of all registers: here the words for the stack begin.
+const REGISTERS: int = 144;
+
+const REGISTERS_WIN: int = 32;
+
+/// In place of an argument: the address where C is to write the result.
+const RESULT: int = -1;
+
+/// In place of where a part of an argument is: the address of all of it.
+const ADDRESS: int = -1;
+
+/// `size` bytes at `at` of argument `arg`, and where they are in the block.
+class Move {
+    pub arg: int,
+    pub at: int,
+    pub size: int,
+    pub to: int,
+}
+
+/// What a C function takes or gives: a number of `size` bytes, or a struct.
+enum CValue {
+    Word(int),
+    Float(int),
+    Struct(CStruct),
+}
+
+/// How a call passes everything.
+class Moves {
+    pub args: Vec<Move>,
+    /// The parts of the result, from the block. With none for a struct C writes it itself.
+    pub ret: Vec<Move>,
+    /// How many bytes are behind the registers, a multiple of 16, and where they begin.
+    pub stack: int,
+    pub registers: int,
+    /// Whether Armature can make the call.
+    pub plain: bool,
+    /// Whether a float of 32 bits has ones above it in its register, as on RISC-V.
+    pub boxed: bool,
+}
+
+/// How a function for `machine` gets `args`, of which those from `named` on are for its
+/// `...`, and gives `ret`. `named` is -1 for one without `...`.
+fn moves_of(Machine machine, Vec<CValue> args, int named, Option<CValue> ret) -> Moves {
+    let p = new Passing(
+        machine.spec.abi,
+        0,
+        0,
+        0,
+        [],
+        if machine.is_windows() {
+            REGISTERS_WIN
+        } else {
+            REGISTERS
+        },
+        named < 0,
+    );
+    let gives: Vec<Move> = [];
+    if let Option::Some(r) = ret {
+        gives = p.result(r);
+    }
+    for i in 0..args.len() {
+        let more = named >= 0 && i >= named;
+        match args[i] {
+            CValue::Word(size) => p.number(i, size, false, more),
+            CValue::Float(size) => p.number(i, size, true, more),
+            CValue::Struct(s) => {
+                p.plain = false;
+                p.structure(i, s, more);
+            },
+        }
+    }
+    return new Moves(
+        p.moves,
+        gives,
+        (p.stack + 15) / 16 * 16,
+        p.registers,
+        p.plain && p.stack == 0,
+        p.riscv(),
+    );
+}
+
+shared class Passing {
+    abi: PlatformAbi,
+    /// How many registers are taken, and how many bytes of the stack.
+    words: int,
+    floats: int,
+    pub stack: int,
+    pub moves: Vec<Move>,
+    pub registers: int,
+    pub plain: bool,
+}
+
+impl Passing {
+    fn windows() -> bool {
+        return self.abi == PlatformAbi::WindowsX64;
+    }
+
+    pub fn riscv() -> bool {
+        return self.abi == PlatformAbi::LinuxLp64d;
+    }
+
+    fn apple() -> bool {
+        return self.abi == PlatformAbi::AppleArm64;
+    }
+
+    fn put(int arg, int at, int size, int to) {
+        self.moves.push(new Move(arg, at, size, to));
+    }
+
+    fn put_stack(int arg, int size, int width, int align) {
+        let at = (self.stack + align - 1) / align * align;
+        self.stack = at + width;
+        for k in 0..(size + 7) / 8 {
+            let left = size - 8 * k;
+            let part = if left < 8 {
+                left
+            } else {
+                8
+            };
+            self.put(arg, 8 * k, part, self.registers + at + 8 * k);
+        }
+    }
+
+    /// The next register for words, -1 when there is none.
+    fn next_word() -> int {
+        let most = if self.windows() {
+            4
+        } else {
+            8
+        };
+        if self.words == most {
+            return -1;
+        }
+        self.words += 1;
+        return 8 * self.words - 8;
+    }
+
+    /// One word of an argument in a register or on the stack.
+    fn word(int arg, int at, int size) {
+        let to = self.next_word();
+        if to < 0 {
+            to = self.registers + self.stack;
+            self.stack += 8;
+        }
+        self.put(arg, at, size, to);
+    }
+
+    pub fn number(int arg, int size, bool float, bool more) {
+        if self.apple() && more {
+            self.put_stack(arg, 8, 8, 8);
+            return;
+        }
+        // One place for either kind on Windows, and floats of `...` like words on RISC-V.
+        if float && !self.windows() && !(self.riscv() && more) {
+            if self.floats < 8 {
+                self.put(arg, 0, size, FLOATS_AT + 8 * self.floats);
+                self.floats += 1;
+                return;
+            }
+            if !self.riscv() {
+                self.on_stack(arg, size);
+                return;
+            }
+            self.plain = false;
+        }
+        let to = self.next_word();
+        if to < 0 {
+            self.on_stack(arg, size);
+        } else {
+            self.put(arg, 0, size, to);
+        }
+    }
+
+    /// A number for which there is no register. Apple gives it no more bytes than it has.
+    fn on_stack(int arg, int size) {
+        let width = if self.apple() {
+            size
+        } else {
+            8
+        };
+        self.put_stack(arg, width, width, width);
+    }
+
+    pub fn structure(int arg, CStruct s, bool more) {
+        if self.windows() {
+            self.word(
+                arg,
+                if fits_word(s.size) {
+                    0
+                } else {
+                    ADDRESS
+                },
+                fitting(s.size),
+            );
+        } else if self.riscv() {
+            self.structure_riscv(arg, s, more);
+        } else {
+            self.structure_arm(arg, s, self.apple() && more);
+        }
+    }
+
+    fn structure_arm(int arg, CStruct s, bool more) {
+        let same = floats_alike(s);
+        if more {
+            if s.size > 16 && same == 0 {
+                self.put(arg, ADDRESS, 8, self.registers + self.stack);
+                self.stack += 8;
+            } else {
+                self.put_stack(arg, s.size, eights(s.size), 8);
+            }
+            return;
+        }
+        if same > 0 {
+            let n = s.fields.len();
+            if self.floats + n <= 8 {
+                for k in 0..n {
+                    self.put(arg, same * k, same, FLOATS_AT + 8 * (self.floats + k));
+                }
+                self.floats += n;
+                return;
+            }
+            // No register for floats is used after one struct that does not fit.
+            self.floats = 8;
+            let (width, align) = if self.apple() {
+                (s.size, same)
+            } else {
+                (eights(s.size), 8)
+            };
+            self.put_stack(arg, s.size, width, align);
+            return;
+        }
+        if s.size > 16 {
+            self.word(arg, ADDRESS, 8);
+            return;
+        }
+        let n = (s.size + 7) / 8;
+        if self.words + n <= 8 {
+            for k in 0..n {
+                self.word(arg, 8 * k, part_of(s.size, k));
+            }
+            return;
+        }
+        self.words = 8;
+        self.put_stack(arg, s.size, eights(s.size), 8);
+    }
+
+    fn structure_riscv(int arg, CStruct s, bool more) {
+        if s.size > 16 {
+            self.word(arg, ADDRESS, 8);
+            return;
+        }
+        let floats = floats_among(s);
+        if !more &&
+           floats > 0 &&
+           self.floats + floats <= 8 &&
+           self.words + s.fields.len() - floats <= 8 {
+            for f in s.fields {
+                if is_float(f) {
+                    self.put(arg, f.offset, size_of(f), FLOATS_AT + 8 * self.floats);
+                    self.floats += 1;
+                } else {
+                    self.word(arg, f.offset, size_of(f));
+                }
+            }
+            return;
+        }
+        // Half of it may be in the last register.
+        for k in 0..(s.size + 7) / 8 {
+            self.word(arg, 8 * k, part_of(s.size, k));
+        }
+    }
+
+    /// Where the parts of the result are, after the call. It may take the first register.
+    pub fn result(CValue r) -> Vec<Move> {
+        let floats_at = if self.windows() {
+            8
+        } else {
+            FLOATS_AT
+        };
+        let s = match r {
+            CValue::Word(size) => {
+                return [new Move(0, 0, size, 0)];
+            },
+            CValue::Float(size) => {
+                return [new Move(0, 0, size, floats_at)];
+            },
+            CValue::Struct(s) => s,
+        };
+        self.plain = false;
+        let out: Vec<Move> = [];
+        if self.windows() {
+            if fits_word(s.size) {
+                out.push(new Move(0, 0, s.size, 0));
+                return out;
+            }
+        } else if self.riscv() && s.size <= 16 && floats_among(s) > 0 {
+            let words = 0;
+            let floats = 0;
+            for f in s.fields {
+                if is_float(f) {
+                    out.push(new Move(0, f.offset, size_of(f), FLOATS_AT + 8 * floats));
+                    floats += 1;
+                } else {
+                    out.push(new Move(0, f.offset, size_of(f), 8 * words));
+                    words += 1;
+                }
+            }
+            return out;
+        } else if !self.riscv() && floats_alike(s) > 0 {
+            let size = floats_alike(s);
+            for k in 0..s.fields.len() {
+                out.push(new Move(0, size * k, size, FLOATS_AT + 8 * k));
+            }
+            return out;
+        } else if s.size <= 16 {
+            for k in 0..(s.size + 7) / 8 {
+                out.push(new Move(0, 8 * k, part_of(s.size, k), 8 * k));
+            }
+            return out;
+        }
+        if self.windows() || self.riscv() {
+            self.word(RESULT, 0, 8);
+        } else {
+            self.put(RESULT, 0, 8, RESULT_AT);
+        }
+        return out;
+    }
+}
+
+fn eights(int size) -> int {
+    return (size + 7) / 8 * 8;
+}
+
+/// How many bytes the `k`-th word of a struct has.
+fn part_of(int size, int k) -> int {
+    return if size - 8 * k < 8 {
+        size - 8 * k
+    } else {
+        8
+    };
+}
+
+/// Whether Windows passes a struct of this size like a number.
+fn fits_word(int size) -> bool {
+    return size == 1 || size == 2 || size == 4 || size == 8;
+}
+
+fn fitting(int size) -> int {
+    return if fits_word(size) {
+        size
+    } else {
+        8
+    };
+}
+
+// The tags of the C types of floats, and of the numbers with fewer bytes than eight
+// (`common::ffi::tag`).
+const FLOAT: int = 1;
+
+const BOOL: int = 4;
+
+const INT8: int = 5;
+
+const UINT64: int = 11;
+
+const FLOAT32: int = 17;
+
+fn is_float(CField f) -> bool {
+    return f.tag & 31 == FLOAT || f.tag & 31 == FLOAT32;
+}
+
+/// The size of a number or a pointer with this tag.
+fn number_size(int tag) -> int {
+    if tag >= INT8 && tag < UINT64 {
+        return 1 << (tag - INT8) % 3;
+    }
+    return if tag == BOOL {
+        1
+    } else if tag == FLOAT32 {
+        4
+    } else {
+        8
+    };
+}
+
+fn size_of(CField f) -> int {
+    return number_size(f.tag & 31);
+}
+
+/// The size of the fields of a struct of up to four floats of one size and nothing else,
+/// or 0.
+fn floats_alike(CStruct s) -> int {
+    let size = size_of(s.fields[0]);
+    for f in s.fields {
+        if !is_float(f) || size_of(f) != size {
+            return 0;
+        }
+    }
+    return if s.fields.len() <= 4 && s.size == size * s.fields.len() {
+        size
+    } else {
+        0
+    };
+}
+
+/// How many floats a struct of one or two fields has, 0 for one with more: RISC-V has the
+/// fields of such a one in registers of their kind.
+fn floats_among(CStruct s) -> int {
+    let n = 0;
+    for f in s.fields {
+        if is_float(f) {
+            n += 1;
+        }
+    }
+    return if s.fields.len() <= 2 {
+        n
+    } else {
+        0
+    };
+}

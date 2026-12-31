@@ -3,6 +3,7 @@
 use compiler::compile::compile_for;
 use compiler::program::Program;
 use compiler::target::machine_of;
+use compiler::target::target_of;
 use io::file::read_text;
 use link::exports::exported;
 use link::link::Linked;
@@ -55,6 +56,7 @@ impl Builder {
         let made = runtime(
             fn (string path) use (prelude) => read_text(prelude + "/" + path).ok(),
             memory,
+            target_of(self.flags)?,
         )?;
         self.runtimes[at] = Option::Some(made);
         return Result::Ok(made);
