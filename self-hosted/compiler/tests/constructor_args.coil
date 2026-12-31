@@ -1,0 +1,83 @@
+// @flags --allow-read --allow-write --allow-env --allow-net
+// Types without their arguments given to the types that instances of a trait have.
+use text::Joined;
+use compiler::compile::compile;
+use compiler::run::machine;
+use tests::assert;
+
+/// What `f() -> int` of `source` gives, or why it cannot be told.
+fn result(string source) -> string {
+    let program = compile(source);
+    let out: Vec<string> = [];
+    for d in program.found[0].diagnostics {
+        out.push(d.code + " " + d.message);
+    }
+    for f in program.functions {
+        if f.module == 0 && f.name == "f" {
+            if let Result::Err(why) = f.code {
+                out.push(why);
+            }
+        }
+    }
+    if out.len() > 0 {
+        return out.join("\n");
+    }
+    let m = machine(program, 100000);
+    for i in 0..program.functions.len() {
+        if program.functions[i].module == 0 && program.functions[i].name == "f" {
+            return match m.call(i, Vec::new()) {
+                Result::Ok(words) => words[0].show(),
+                Result::Err(why) => why,
+            };
+        }
+    }
+    return "no f";
+}
+
+const POINTER: string = "trait Pointer<P: * -> *> {
+    type Ref<F: * -> *>;
+    fn good(P<int> ptr) -> Ref<P> {}
+}
+impl Pointer for Vec {
+    type Ref<F: * -> *> = F<int>;
+    fn good(Vec<int> ptr) -> Vec<int> { return ptr; }
+}
+";
+
+test("a type parameter without its arguments") {
+    let got = result(
+        POINTER + "fn first<P: * -> *, Pointer>(P<int> p) -> P::Ref<P> { return Pointer::good(p); }
+             fn f() -> int { let v: Vec<int> = [3, 4]; let w = first(v); return w[1]; }",
+    );
+    assert!(got == "4", got);
+}
+
+test("a type without its arguments") {
+    let got = result(
+        "trait Make<P: * -> *> {
+             type Ref<F: * -> *>;
+             fn good(P<int> ptr) -> Ref<Option> {}
+         }
+         impl Make for Vec {
+             type Ref<F: * -> *> = F<int>;
+             fn good(Vec<int> ptr) -> Option<int> { return Option::Some(ptr[0]); }
+         }
+         fn first<P: * -> *, Make>(P<int> p) -> P::Ref<Option> { return Make::good(p); }
+         fn f() -> int { let v: Vec<int> = [3, 4]; return first(v).unwrap_or(0); }",
+    );
+    assert!(got == "3", got);
+}
+
+test("one of another kind") {
+    let got = result(
+        "trait Pointer<P: * -> *> {
+             type Ref<F: * -> *>;
+             fn bad(P<int> ptr) -> Ref<int> {}
+         }
+         fn f() -> int { return 1; }",
+    );
+    assert!(
+        got == "E0119 Type argument 1 to associated type `Ref` has kind `*`, expected `* -> *`",
+        got,
+    );
+}

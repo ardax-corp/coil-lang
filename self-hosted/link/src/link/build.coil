@@ -89,17 +89,37 @@ impl Builder {
         );
     }
 
+    /// The folders that modules are looked for in.
+    pub fn places() -> Vec<string> {
+        return self.roots;
+    }
+
+    /// The text of the module at `path` for the program `file`.
+    pub fn text_at(string file, string path) -> Option<string> {
+        return match place(self.roots, folder_of(file), path) {
+            Option::Some(at) => read_text(at).ok(),
+            Option::None => Option::None,
+        };
+    }
+
+    /// Makes the runtime of programs whose memory is counted, so that a copy of this
+    /// process has it.
+    pub fn prepare() -> Result<unit, string> {
+        let nothing = fn (string path) => Option::None;
+        let chosen = choose("", "", machine_of(self.flags, "").may, nothing)?;
+        let _ = self.runtime(chosen.memory)?;
+        return Result::Ok(());
+    }
+
     /// The whole program of `file`.
     pub fn linked(string file) -> Result<Linked, string> {
-        let source = load(file)?;
+        return self.linked_text(file, load(file)?);
+    }
+
+    /// The whole program of a file with this text.
+    pub fn linked_text(string file, string source) -> Result<Linked, string> {
         let machine = machine_of(self.flags, source);
-        let parts = file.split("/");
-        parts.pop();
-        let folder = if parts.len() == 0 {
-            "."
-        } else {
-            parts.join("/")
-        };
+        let folder = folder_of(file);
         let roots = self.roots;
         let find = fn (string path) use (roots, folder) => match place(roots, folder, path) {
             Option::Some(at) => read_text(at).ok(),
@@ -162,6 +182,16 @@ impl Builder {
         }
         return Result::Ok(l);
     }
+}
+
+fn folder_of(string file) -> string {
+    let parts = file.split("/");
+    parts.pop();
+    return if parts.len() == 0 {
+        "."
+    } else {
+        parts.join("/")
+    };
 }
 
 /// Where the text of each module of `program` is.

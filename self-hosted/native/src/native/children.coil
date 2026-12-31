@@ -1,0 +1,75 @@
+// Copies of this process that do one thing each and end. What a copy does to its memory, or
+// a crash, stays in it.
+use mem::raw::{load32, store32, store8};
+use native::jit::text_for_c;
+
+extern "c" {
+    fn fork() -> int32;
+    fn waitpid(int32 id, int status, int32 how) -> int32;
+    fn exit(int32 code);
+    fn alarm(int32 seconds) -> int32;
+    fn open(int path, int32 how, int32 rights) -> int32;
+    fn dup2(int32 file, int32 to) -> int32;
+    fn close(int32 file) -> int32;
+    fn malloc(int n) -> int;
+}
+
+/// `O_WRONLY | O_CREAT | O_TRUNC`, the same on Linux for every processor.
+const TO_WRITE: int = 0x241;
+
+const RIGHTS: int = 0x180;
+
+const TIME_IS_UP: int = 14;
+
+/// How a copy ended: with a status, or by a signal.
+class Ended {
+    pub id: int,
+    pub status: int,
+    pub signal: int,
+}
+
+impl Ended {
+    /// Whether the time it had was over.
+    pub fn late() -> bool {
+        return self.signal == TIME_IS_UP;
+    }
+}
+
+fn onto(int file, int to) {
+    if file >= 0 {
+        let _ = dup2(file, to);
+        let _ = close(file);
+    }
+}
+
+/// Starts a copy that runs `body` and ends with what it gives, and gives its number. It
+/// reads nothing, and what it prints goes to the files `out` and `err`. After `seconds`, if
+/// not 0, it is ended.
+fn started(string out, string err, int seconds, () -> int body) -> Result<int, string> {
+    let id = fork() as int;
+    if id < 0 {
+        raise "the system starts no more processes";
+    }
+    if id == 0 {
+        onto(open(text_for_c("/dev/null"), 0, 0) as int, 0);
+        onto(open(text_for_c(out), TO_WRITE, RIGHTS) as int, 1);
+        onto(open(text_for_c(err), TO_WRITE, RIGHTS) as int, 2);
+        if seconds > 0 {
+            let _ = alarm(seconds);
+        }
+        exit(body());
+    }
+    return Result::Ok(id);
+}
+
+/// Waits for the copy `id`, or for any with -1.
+fn ended(int id) -> Result<Ended, string> {
+    let word = malloc(8);
+    store32(word, 0);
+    let who = waitpid(id, word, 0) as int;
+    if who < 0 {
+        raise "a process is gone";
+    }
+    let how = load32(word);
+    return Result::Ok(new Ended(who, how >> 8 & 255, how & 127));
+}
