@@ -10,7 +10,7 @@ fn why(Vec<string> argv) -> string {
 }
 
 test("a command that is not there says so") {
-    for name in ["test", "debug", "mutate"] {
+    for name in ["debug", "mutate"] {
         assert!(why([name, "a.coil"]).contains("no `coil " + name + "` yet"));
     }
     assert!(why(["compile", "a.coil"]).contains("no `coil compile`"));
@@ -51,4 +51,13 @@ test("each machine has its own C compiler") {
         Result::Err(why) => why,
     };
     assert!(none.contains("set CC"));
+}
+
+test("test takes files, folders and flags") {
+    let p = asked(["test", "--seed", "3", "tests", "a.coil", "-j", "2", "--json"])?;
+    assert!(p.test);
+    assert!(p.paths.len() == 2);
+    assert!(p.paths[1] == "a.coil");
+    let q = asked(["test"])?;
+    assert!(q.paths.len() == 0);
 }

@@ -19,6 +19,8 @@ class Trait {
     pub types: Vec<string>,
     /// How many types each of these takes: 1 for `type Ref<T>;`
     pub takes: Vec<int>,
+    /// How many types each of the types it takes takes: 1 for `type Ref<F: * -> *>;`
+    pub kinds: Vec<Vec<int>>,
     /// The traits a type with this one has too.
     pub above: Vec<int>,
     /// Whether it is one every program has.

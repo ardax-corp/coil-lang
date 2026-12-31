@@ -1,0 +1,239 @@
+// The examples in the `///` lines of a file, which `coil test` runs as programs of their
+// own. ```` ``` ```` or ```` ```coil ```` begins one; `ignore`, `no_run`, `should_panic` and
+// `compile_fail` behind it say what is to become of it.
+use syntax::ast::Item;
+use syntax::ast::ItemKind;
+use syntax::ast::TypeKind;
+use syntax::parser::parse;
+use string::slice_bytes;
+use text::{Joined, Searchable, Text};
+
+/// What is to become of an example.
+enum Mode {
+    Run,
+    /// It only has to compile.
+    NoRun,
+    ShouldPanic,
+    CompileFail,
+    Ignore,
+}
+
+class Example {
+    /// What it is an example of: `f`, `Class::method`.
+    pub of: string,
+    /// The line of the file that begins it, from 1.
+    pub line: int,
+    pub mode: Mode,
+    pub program: string,
+}
+
+/// What the words behind the three marks say, or none where the text is no Coil.
+fn mode_of(string words) -> Option<Mode> {
+    let mode = Mode::Run;
+    for word in words.replace_all(",", " ").replace_all("\t", " ").split(" ") {
+        if mode == Mode::Ignore &&
+           (word == "no_run" || word == "should_panic" || word == "compile_fail") {
+            continue;
+        }
+        if word == "ignore" {
+            mode = Mode::Ignore;
+        } else if word == "no_run" {
+            mode = Mode::NoRun;
+        } else if word == "compile_fail" {
+            mode = Mode::CompileFail;
+        } else if word == "should_panic" {
+            if mode == Mode::Run {
+                mode = Mode::ShouldPanic;
+            }
+        } else if word != "" && word != "coil" {
+            return Option::None;
+        }
+    }
+    return Option::Some(mode);
+}
+
+/// A line of an example without the `#` that hides it from who reads the docs.
+fn shown(string line) -> string {
+    let rest = line.trim_start();
+    if rest != "#" && !rest.starts_with("# ") {
+        return line;
+    }
+    let space = slice_bytes(line, 0, line.len() - rest.len()).unwrap_or("");
+    return space + slice_bytes(rest, min(2, rest.len()), rest.len()).unwrap_or("");
+}
+
+fn min(int a, int b) -> int {
+    return if a < b {
+        a
+    } else {
+        b
+    };
+}
+
+/// Whether the line begins a `main`.
+fn is_main(string line) -> bool {
+    let t = line.trim_start();
+    if t.starts_with("pub ") {
+        t = slice_bytes(t, 4, t.len()).unwrap_or("").trim_start();
+    }
+    if !t.starts_with("fn ") {
+        return false;
+    }
+    t = slice_bytes(t, 3, t.len()).unwrap_or("").trim_start();
+    if !t.starts_with("main") {
+        return false;
+    }
+    t = slice_bytes(t, 4, t.len()).unwrap_or("").trim_start();
+    return t.starts_with("(") || t.starts_with("<");
+}
+
+/// The program of these lines: what they use comes first, and the rest is `main` where
+/// they have none.
+fn program_of(Vec<string> lines) -> string {
+    for x in lines {
+        if is_main(x) {
+            return lines.join("\n") + "\n";
+        }
+    }
+    let uses = "";
+    let body = "";
+    let open = false;
+    for x in lines {
+        let t = x.trim_start();
+        if open || t.starts_with("use ") || t.starts_with("pub use ") {
+            open = !t.trim_end().ends_with(";");
+            uses += t + "\n";
+        } else if t.trim_end() == "" {
+            body += "\n";
+        } else {
+            body += "    " + x + "\n";
+        }
+    }
+    return uses + "fn main() {\n" + body + "}\n";
+}
+
+/// What reads the examples of a file.
+shared class Search {
+    pub lines: Vec<string>,
+    /// Where each line begins.
+    pub starts: Vec<int>,
+    pub found: Vec<Example>,
+}
+
+impl Search {
+    /// The examples in `docs`, the first line of which is at `start` or after it.
+    fn look(string of, Vec<string> docs, int start) {
+        if docs.len() == 0 {
+            return;
+        }
+        let line = 0;
+        while line + 1 < self.starts.len() && self.starts[line + 1] <= start {
+            line += 1;
+        }
+        let mode: Option<Mode> = Option::None;
+        let open = false;
+        let began = 0;
+        let own: Vec<string> = [];
+        for text in docs {
+            while line < self.lines.len() && !self.lines[line].trim_start().starts_with("///") {
+                line += 1;
+            }
+            line += 1;
+            let t = text.trim_start();
+            if t.starts_with("```") {
+                if open {
+                    self.close(of, mode, began, own);
+                } else {
+                    mode = mode_of(slice_bytes(t, 3, t.len()).unwrap_or(""));
+                    began = line;
+                    own = [];
+                }
+                open = !open;
+            } else if open {
+                own.push(shown(text));
+            }
+        }
+        if open {
+            self.close(of, mode, began, own);
+        }
+    }
+
+    fn close(string of, Option<Mode> mode, int line, Vec<string> own) {
+        if let Option::Some(m) = mode {
+            self.found.push(new Example(of, line, m, program_of(own)));
+        }
+    }
+
+    pub fn items(Vec<Item> items, string before) {
+        for item in items {
+            let name = "";
+            match item.kind {
+                ItemKind::Function(f) => {
+                    name = f.name.text;
+                },
+                ItemKind::TypeAlias(a) => {
+                    name = a.name.text;
+                },
+                ItemKind::Macro(m) => {
+                    name = m.name.text;
+                },
+                ItemKind::Class(c) => {
+                    name = c.name.text;
+                },
+                ItemKind::Enum(e) => {
+                    name = e.name.text;
+                },
+                ItemKind::Trait(t) => {
+                    name = t.name.text;
+                },
+                default => {},
+            }
+            if name != "" {
+                self.look(before + name, item.docs, item.start);
+            }
+            let below = before + name + "::";
+            match item.kind {
+                ItemKind::Class(c) => {
+                    for f in c.fields {
+                        self.look(below + f.name.text, f.docs, f.start);
+                    }
+                },
+                ItemKind::Enum(e) => {
+                    for v in e.variants {
+                        self.look(below + v.name.text, v.docs, v.start);
+                    }
+                },
+                ItemKind::Trait(t) => self.items(t.members, below),
+                ItemKind::Impl(x) => {
+                    let own = match x.target.kind {
+                        TypeKind::Named(path, _) => path.text(),
+                        default => "",
+                    };
+                    self.items(x.members, before + own + "::");
+                },
+                default => {},
+            }
+        }
+    }
+}
+
+/// The examples in the docs of `source`, as they stand, or its first mistake.
+fn examples_of(string source) -> Result<Vec<Example>, string> {
+    if !source.contains("```") {
+        return Result::Ok([]);
+    }
+    let read = parse(source);
+    for d in read.diagnostics {
+        raise d.message;
+    }
+    let lines = source.split("\n");
+    let starts: Vec<int> = [];
+    let at = 0;
+    for x in lines {
+        starts.push(at);
+        at += x.len() + 1;
+    }
+    let s = new Search(lines, starts, []);
+    s.items(read.tree.items, "");
+    return Result::Ok(s.found);
+}

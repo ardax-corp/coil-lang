@@ -148,6 +148,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
             Vec::new(),
             no_externs(),
             Vec::new(),
+            Vec::new(),
         );
     }
     let options = choose(program.modules, program.may);
@@ -177,6 +178,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
             grants,
             Vec::new(),
             no_externs(),
+            Vec::new(),
             Vec::new(),
         );
     }
@@ -220,6 +222,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
             grants,
             Vec::new(),
             no_externs(),
+            Vec::new(),
             Vec::new(),
         );
     }
@@ -355,7 +358,8 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
     for m in program.modules {
         granted.push(for_module(grants, m.path).len() > 0);
     }
-    let told = effect_mistakes(checked, trees, made, natives, granted);
+    let calm: Vec<string> = [];
+    let told = effect_mistakes(checked, trees, made, natives, granted, calm);
     for x in escape_mistakes(checked, made) {
         told.push(x);
     }
@@ -387,6 +391,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
             grants,
             Vec::new(),
             no_externs(),
+            Vec::new(),
             Vec::new(),
         );
     }
@@ -650,6 +655,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
             Vec::new(),
             no_externs(),
             Vec::new(),
+            Vec::new(),
         );
     }
     let classes: Vec<Vec<int>> = [];
@@ -683,6 +689,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
         options,
         externs,
         checked.exports,
+        calm,
     );
     // What runs a macro makes the constants it reads.
     if macros.open.len() == 0 {

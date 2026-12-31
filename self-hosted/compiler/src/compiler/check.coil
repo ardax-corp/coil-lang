@@ -1416,10 +1416,10 @@ fn is_type_name(Item m) -> bool {
     };
 }
 
-/// Whether each stands for any type.
+/// Whether each stands for any type, or any that takes a number of others.
 fn plain_params(Vec<TypeParam> all) -> bool {
     for p in all {
-        if p.kind.is_some() || p.bounds.len() > 0 {
+        if arity(p.kind) < 0 || p.bounds.len() > 0 {
             return false;
         }
     }
@@ -3437,6 +3437,7 @@ impl Checker {
         let params = names_of(t.type_params);
         let types: Vec<string> = [];
         let type_takes: Vec<int> = [];
+        let type_kinds: Vec<Vec<int>> = [];
         let kinds: Vec<int> = [];
         for p in t.type_params {
             kinds.push(arity(p.kind));
@@ -3467,6 +3468,11 @@ impl Checker {
                 types.push(type_name(m));
                 if let ItemKind::TypeAlias(a) = m.kind {
                     type_takes.push(a.type_params.len());
+                    let each: Vec<int> = [];
+                    for p in a.type_params {
+                        each.push(arity(p.kind));
+                    }
+                    type_kinds.push(each);
                 }
             } else {
                 if let ItemKind::TypeAlias(a) = m.kind {
@@ -3494,6 +3500,7 @@ impl Checker {
                     Vec::new(),
                     types,
                     type_takes,
+                    type_kinds,
                     Vec::new(),
                     self.native,
                     refusal,
@@ -4870,11 +4877,17 @@ impl Checker {
                         // Its own parameters are behind those of the impl.
                         let all = as_params(with_names(params, names_of(a.type_params)));
                         let before = self.params;
+                        let took = self.arities;
                         for i in params.len()..all.len() {
-                            self.params.insert(a.type_params[i - params.len()].name.text, all[i]);
+                            let p = a.type_params[i - params.len()];
+                            self.params.insert(p.name.text, all[i]);
+                            if arity(p.kind) > 0 {
+                                self.arities.insert(p.name.text, arity(p.kind));
+                            }
                         }
                         let ty = self.any_type(t);
                         self.params = before;
+                        self.arities = took;
                         if ty.is_some() {
                             out.insert(a.name.text, ty.unwrap_or(Ty::Unknown));
                         }
@@ -7377,7 +7390,12 @@ impl Checker {
                     return Option::Some(pointer(of?));
                 }
                 let of: Vec<Ty> = [];
+                let kinds = self.kinds_of(path);
                 for a in args {
+                    if of.len() < kinds.len() && kinds[of.len()] > 0 {
+                        of.push(self.constructor(a, kinds[of.len()], path, of.len() + 1, t)?);
+                        continue;
+                    }
                     if let TypeKind::Named(p, none) = a.kind {
                         let n = self.arities.get(p.text()).unwrap_or(0);
                         if n > 0 && none.len() == 0 && self.arities.contains(path.text()) {
@@ -7468,6 +7486,78 @@ impl Checker {
             },
             default => Option::None,
         };
+    }
+
+    /// How many types each type argument of `path` takes, where it names a type that
+    /// instances of a trait have. Empty for others.
+    fn kinds_of(Path path) -> Vec<int> {
+        let n = path.segments.len();
+        let named = if n == 1 {
+            self.params.get(path.text())
+        } else if n == 2 && self.params.contains(path.segments[0].text) {
+            self.projection(
+                path.segments[0].text,
+                path.segments[1].text,
+                path.segments[0].start,
+                path.segments[1].end,
+            )
+        } else {
+            Option::None
+        };
+        if let Option::Some(own) = named {
+            if let Ty::Assoc(at, name, _) = own {
+                let t = self.traits.all[at];
+                for i in 0..t.types.len() {
+                    if t.types[i] == name {
+                        return t.kinds[i];
+                    }
+                }
+            }
+        }
+        return [];
+    }
+
+    /// The type argument `a` of `path`, argument `k` of `t`, which is to take `n` types: a
+    /// name without its own.
+    fn constructor(Type a, int n, Path path, int k, Type t) -> Option<Ty> {
+        let found = 0;
+        if let TypeKind::Named(own, none) = a.kind {
+            if none.len() == 0 {
+                let name = own.text();
+                let slots: Vec<Ty> = [];
+                for _ in 0..n {
+                    slots.push(Ty::Slot);
+                }
+                let there = if self.params.contains(name) {
+                    found = self.arities.get(name).unwrap_or(0);
+                    self.params.get(name)
+                } else {
+                    let takes = self.count_of(name);
+                    if takes < 0 {
+                        // Nothing has the name, which this tells.
+                        return self.any_type(a);
+                    }
+                    found = takes;
+                    if takes == n {
+                        self.named_type(name, slots)
+                    } else {
+                        Option::None
+                    }
+                };
+                if found == n {
+                    return there;
+                }
+            }
+        }
+        self.report(
+            "E0119",
+            "Type argument " + k.show() + " to associated type `" + path.text() + "` has kind `" +
+            kind_text(found) + "`, expected `" + kind_text(n) + "`",
+            t.start,
+            t.end,
+            Option::None,
+        );
+        return Option::None;
     }
 
     /// The type `name<of>` that the instance of trait `at` for `own` has.

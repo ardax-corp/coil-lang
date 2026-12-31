@@ -1,0 +1,1196 @@
+// `coil test`: compiles files of tests and runs each test from memory. Each file is the
+// work of a copy of this process, and each test one of a copy of that, so a crash ends one
+// test, and what the runtime's code takes to make or read is spent once.
+use clock::{mono_nanos, wall_nanos};
+use env::var;
+use io::file::read_bytes;
+use io::file::write_bytes;
+use io::fs::create_dir_all;
+use io::fs::exists;
+use io::fs::is_dir;
+use io::fs::list_dir;
+use io::fs::remove_dir_all;
+use io::sync::eprintln;
+use io::sync::println;
+use link::build::Builder;
+use link::build::load;
+use link::link::Linked;
+use native::children::Ended;
+use native::children::ended;
+use native::children::started;
+use native::contracts::CONTRACT;
+use native::contracts::contract_tests;
+use native::contracts::has_contracts;
+use native::examples::Example;
+use native::examples::Mode;
+use native::examples::examples_of;
+use native::headers::codes;
+use native::headers::for_cell;
+use native::headers::has_issue;
+use native::headers::has_needs;
+use native::headers::old_spelling;
+use native::headers::told;
+use native::headers::unescaped;
+use native::jit::Loaded;
+use native::jit::loaded;
+use native::jit::open_libraries;
+use native::jit::page_size;
+use native::kept::int_at;
+use native::kept::put_int;
+use native::kept::put_text;
+use native::kept::text_at;
+use native::order::Numbers;
+use native::order::hex;
+use native::order::number_of;
+use native::order::seed_in;
+use native::runtimes::Runtimes;
+use string::{format, from_bytes, slice_bytes, to_bytes};
+use text::{Joined, Searchable, Text};
+
+/// What a test prints last when it passes, and before the text of its error.
+const PASSED: string = "\x01coil-test-ok\n";
+
+const FAILED: string = "\x01coil-test-err:";
+
+/// How the tests run.
+class Suite {
+    pub make: Builder,
+    pub runtimes: Runtimes,
+    pub libraries: Vec<string>,
+    /// The files and folders that were named.
+    pub paths: Vec<string>,
+    pub jobs: int,
+    /// The order's seed, or none for that of the names.
+    pub seed: Option<int>,
+    /// How long a test may take, 0 for as long as it likes.
+    pub seconds: int,
+    pub cells: Vec<string>,
+    pub fail_fast: bool,
+    pub show_output: bool,
+    pub verbose: bool,
+    pub json: bool,
+    /// How often each function with a contract is called for a try.
+    pub tries: int,
+    /// Whether the files' own tests run, and the examples in their docs.
+    pub tests: bool,
+    pub docs: bool,
+}
+
+/// How a test ended.
+class Case {
+    pub name: string,
+    pub ok: bool,
+    pub late: bool,
+    pub why: string,
+    pub out: Vec<byte>,
+    pub err: Vec<byte>,
+}
+
+/// What is known of a file once its tests ran.
+class Told {
+    /// Whether the file is right as a whole, where that is not for its tests to say.
+    pub decided: bool,
+    pub ok: bool,
+    pub why: string,
+    /// What the compiler said.
+    pub said: string,
+    pub cases: Vec<Case>,
+    pub skipped: bool,
+    pub known: string,
+    /// The files of the project that it uses, with contracts or examples of their own.
+    pub uses: Vec<string>,
+}
+
+fn nothing_told() -> Told {
+    return new Told(false, true, "", "", [], false, "", []);
+}
+
+fn as_a_whole(bool ok, string why, string said) -> Told {
+    return new Told(true, ok, why, said, [], false, "", []);
+}
+
+/// The bytes as text, with `?` for what is none.
+fn text_of(Vec<byte> bytes) -> string {
+    if let Result::Ok(text) = from_bytes(bytes) {
+        return text;
+    }
+    let out: Vec<byte> = [];
+    for b in bytes {
+        out.push(
+            if (b as int) < 128 {
+                b
+            } else {
+                63 as byte
+            },
+        );
+    }
+    return from_bytes(out).unwrap_or("");
+}
+
+impl Told {
+    pub fn packed() -> Vec<byte> {
+        let out: Vec<byte> = [];
+        for flag in [self.decided, self.ok, self.skipped] {
+            put_int(out, flag as int);
+        }
+        for text in [self.why, self.said, self.known, self.uses.join("\n")] {
+            put_text(out, to_bytes(text));
+        }
+        put_int(out, self.cases.len());
+        for c in self.cases {
+            put_int(out, c.ok as int);
+            put_int(out, c.late as int);
+            put_text(out, to_bytes(c.name));
+            put_text(out, to_bytes(c.why));
+            put_text(out, c.out);
+            put_text(out, c.err);
+        }
+        return out;
+    }
+}
+
+/// Reads what `packed` wrote.
+shared class Reader {
+    pub bytes: Vec<byte>,
+    pub at: int,
+}
+
+impl Reader {
+    pub fn flag() -> bool {
+        self.at += 8;
+        return int_at(self.bytes, self.at - 8) == 1;
+    }
+
+    pub fn part() -> Vec<byte> {
+        let out = text_at(self.bytes, self.at).unwrap_or(Vec::new());
+        self.at += 8 + out.len();
+        return out;
+    }
+
+    pub fn text() -> string {
+        return text_of(self.part());
+    }
+
+    pub fn told() -> Told {
+        let out = new Told(self.flag(), self.flag(), "", "", [], self.flag(), "", []);
+        out.why = self.text();
+        out.said = self.text();
+        out.known = self.text();
+        for f in self.text().split("\n") {
+            if f != "" {
+                out.uses.push(f);
+            }
+        }
+        let n = int_at(self.bytes, self.at);
+        self.at += 8;
+        for _ in 0..n {
+            let ok = self.flag();
+            let late = self.flag();
+            out.cases.push(new Case(self.text(), ok, late, self.text(), self.part(), self.part()));
+        }
+        return out;
+    }
+}
+
+fn has(Vec<string> all, string name) -> bool {
+    for x in all {
+        if x == name {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether files below a folder of this name are ones the compiler has to refuse.
+fn to_be_refused(string path) -> bool {
+    for part in path.split("/") {
+        if part == "compile_fail" {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Puts the files of tests in `path` in `out`, and below it where it is a folder.
+fn gather(string path, Vec<string> out) -> Result<unit, string> {
+    let names = match list_dir(path) {
+        Result::Ok(names) => names,
+        Result::Err(_) => {
+            raise "unable to read `" + path + "`";
+        },
+    };
+    for name in names {
+        let at = if path.ends_with("/") {
+            path + name
+        } else {
+            path + "/" + name
+        };
+        if is_dir(at).unwrap_or(false) {
+            gather(at, out)?;
+        } else if name.ends_with(".coil") {
+            out.push(at);
+        }
+    }
+    return Result::Ok(());
+}
+
+/// Whether the path `a` goes before `b`: part by part.
+fn before(string a, string b) -> bool {
+    let x = a.split("/");
+    let y = b.split("/");
+    for i in 0..x.len() {
+        if i == y.len() {
+            return false;
+        }
+        if x[i] != y[i] {
+            return x[i] < y[i];
+        }
+    }
+    return x.len() < y.len();
+}
+
+fn sorted(Vec<string> names) -> Vec<string> {
+    if names.len() < 2 {
+        return names;
+    }
+    let half = names.len() / 2;
+    let a: Vec<string> = [];
+    let b: Vec<string> = [];
+    for i in 0..names.len() {
+        if i < half {
+            a.push(names[i]);
+        } else {
+            b.push(names[i]);
+        }
+    }
+    let x = sorted(a);
+    let y = sorted(b);
+    let out: Vec<string> = [];
+    let i = 0;
+    let k = 0;
+    while i < x.len() || k < y.len() {
+        if k == y.len() || i < x.len() && !before(y[k], x[i]) {
+            out.push(x[i]);
+            i += 1;
+        } else {
+            out.push(y[k]);
+            k += 1;
+        }
+    }
+    return out;
+}
+
+/// `bytes` from `from` to `to`.
+fn cut(Vec<byte> bytes, int from, int to) -> Vec<byte> {
+    let out: Vec<byte> = [];
+    for i in from..to {
+        out.push(bytes[i]);
+    }
+    return out;
+}
+
+/// Where `what` is last in `bytes`, or -1.
+fn last(Vec<byte> bytes, string what) -> int {
+    let mark = to_bytes(what);
+    let i = bytes.len() - mark.len();
+    while i >= 0 {
+        let same = true;
+        for k in 0..mark.len() {
+            if bytes[i + k] != mark[k] {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return i;
+        }
+        i -= 1;
+    }
+    return -1;
+}
+
+/// What the end of a test and what it printed say of it. `alone`: it is a `main`, which
+/// says nothing of itself.
+fn judged(string name, bool alone, Ended how, Vec<byte> out, Vec<byte> err) -> Case {
+    let why = "";
+    let said = alone;
+    let failed = last(out, FAILED);
+    let passed = last(out, PASSED);
+    if failed >= 0 {
+        why = text_of(cut(out, failed + FAILED.len(), out.len()));
+        out = cut(out, 0, failed);
+        said = false;
+    } else if passed >= 0 && passed == out.len() - PASSED.len() {
+        out = cut(out, 0, passed);
+        said = true;
+    } else if how.late() {
+        why = "";
+    } else if how.signal != 0 {
+        why = format("the case crashed (signal %i)", how.signal);
+    } else if (!alone || how.status != 0) && (how.status != 1 || err.len() == 0) {
+        why = format("called `env::exit(%i)`", how.status);
+    }
+    // `COIL_RC_LEAKS=1` tells what a program left in its memory.
+    if how.status == 0 && why == "" && var("COIL_RC_LEAKS").unwrap_or("") == "1" {
+        for line in text_of(err).lines() {
+            if line.starts_with("coil rc-leaks: ") {
+                why = line;
+                said = false;
+            }
+        }
+    }
+    return new Case(name, said && how.signal == 0 && how.status == 0, how.late(), why, out, err);
+}
+
+impl Suite {
+    /// What the arguments ask for, `paths` among them.
+    pub static fn of(
+        Vec<string> argv,
+        Vec<string> paths,
+        Vec<string> libraries,
+        Builder make,
+        Runtimes runtimes,
+    ) -> Result<Suite, string> {
+        let s = new Suite(
+            make,
+            runtimes,
+            libraries,
+            if paths.len() == 0 {
+                ["tests"]
+            } else {
+                paths
+            },
+            4,
+            Option::Some(wall_nanos()),
+            600,
+            [],
+            false,
+            false,
+            false,
+            false,
+            100,
+            true,
+            true,
+        );
+        for i in 0..argv.len() {
+            let a = argv[i];
+            let next = if i + 1 < argv.len() {
+                argv[i + 1]
+            } else {
+                ""
+            };
+            if a == "--no-shuffle" {
+                s.seed = Option::None;
+            } else if a == "--seed" {
+                s.seed = Option::Some(seed_in(next)?);
+            } else if a == "-j" || a == "--jobs" {
+                s.jobs = seed_in(next)?;
+            } else if a == "--wall-timeout" {
+                s.seconds = seed_in(next)?;
+            } else if a == "--cell" {
+                s.cells = next.split(",");
+            } else if a == "--contract-runs" {
+                s.tries = seed_in(next)?;
+            } else if a == "--no-doc-tests" {
+                s.docs = false;
+            } else if a == "--doc-tests-only" {
+                s.tests = false;
+            } else if a == "--fail-fast" {
+                s.fail_fast = true;
+            } else if a == "--show-output" {
+                s.show_output = true;
+            } else if a == "-v" || a == "--verbose" {
+                s.verbose = true;
+            } else if a == "--json" {
+                s.json = true;
+            }
+        }
+        if s.jobs < 1 {
+            s.jobs = 1;
+        }
+        return Result::Ok(s);
+    }
+
+    /// The files to run.
+    pub fn files() -> Result<Vec<string>, string> {
+        let found: Vec<string> = [];
+        for path in self.paths {
+            if is_dir(path).unwrap_or(false) {
+                let n = found.len();
+                gather(path, found)?;
+                if found.len() == n {
+                    raise "no `.coil` test files found under `" + path + "`";
+                }
+            } else if !exists(path).unwrap_or(false) {
+                raise "test path `" + path + "` not found";
+            } else if !path.ends_with(".coil") {
+                raise "test path `" + path + "` is neither a directory nor a `.coil` file";
+            } else {
+                found.push(path);
+            }
+        }
+        let out: Vec<string> = [];
+        for f in sorted(found) {
+            if out.len() == 0 || out[out.len() - 1] != f {
+                out.push(f);
+            }
+        }
+        return Result::Ok(
+            match self.seed {
+                Option::Some(seed) => {
+                    let mixed: Vec<string> = [];
+                    for i in Numbers::new(seed).order(out.len()) {
+                        mixed.push(out[i]);
+                    }
+                    mixed
+                },
+                Option::None => out,
+            },
+        );
+    }
+
+    /// The path of `file` below the folder that was named for it.
+    pub fn below(string file) -> string {
+        let most = "";
+        for path in self.paths {
+            let root = if path.ends_with("/") {
+                path
+            } else if path.ends_with(".coil") {
+                let parts = path.split("/");
+                parts.pop();
+                parts.join("/") + "/"
+            } else {
+                path + "/"
+            };
+            if file.starts_with(root) && root.len() > most.len() {
+                most = root;
+            }
+        }
+        return slice_bytes(file, most.len(), file.len()).unwrap_or(file);
+    }
+
+    /// Runs a test in a copy of this process: number `n`, or `main` with -1.
+    pub fn case(Loaded program, string file, string name, int n, string at) -> Case {
+        let run = fn () use (program, file, n) {
+            if n >= 0 {
+                if let Result::Err(why) = program.choose(n) {
+                    panic why;
+                }
+            }
+            return match program.run([file]) {
+                Result::Ok(ok) => 1 - (ok as int),
+                Result::Err(why) => panic why,
+            };
+        };
+        let how = match started(at + ".out", at + ".err", self.seconds, run) {
+            Result::Ok(id) => ended(id),
+            Result::Err(why) => Result::Err(why),
+        };
+        return match how {
+            Result::Ok(how) => judged(
+                name,
+                n < 0,
+                how,
+                read_bytes(at + ".out").unwrap_or(Vec::new()),
+                read_bytes(at + ".err").unwrap_or(Vec::new()),
+            ),
+            Result::Err(why) => new Case(name, false, false, why, [], []),
+        };
+    }
+
+    /// Compiles `file` and runs its tests. `at` is what the names of its files in the
+    /// folder of this run begin with.
+    pub fn told(string file, string at) -> Told {
+        let source = match load(file) {
+            Result::Ok(source) => source,
+            Result::Err(why) => {
+                return as_a_whole(false, why, "");
+            },
+        };
+        if let Option::Some(why) = old_spelling(source) {
+            return as_a_whole(false, why, "");
+        }
+        match has_needs(source) {
+            Result::Ok(here) => {
+                if !here {
+                    return nothing_told();
+                }
+            },
+            Result::Err(why) => {
+                return as_a_whole(false, why, "");
+            },
+        }
+        for cell in self.cells {
+            if let Option::Some(why) = for_cell(source, "skip", cell) {
+                if why == "" {
+                    return as_a_whole(false, "`// @skip " + cell + "` gives no reason", "");
+                }
+                let out = nothing_told();
+                out.skipped = true;
+                return out;
+            }
+        }
+        if to_be_refused(file) {
+            if !self.tests {
+                return nothing_told();
+            }
+            return match self.make.linked_text(file, source) {
+                Result::Ok(_) => as_a_whole(false, "expected compile failure", ""),
+                Result::Err(said) => refused(source, said),
+            };
+        }
+        let out = nothing_told();
+        if self.tests {
+            let make = self.make;
+            let find = fn (string path) use (make, file) => make.text_at(file, path);
+            let more = contract_tests(source, find, self.tries);
+            let made = self.make.linked_text(file, source + more);
+            if made.is_err() && more != "" {
+                // A macro may have changed the functions: the file's own tests still run.
+                made = self.make.linked_text(file, source);
+            }
+            out = match made {
+                Result::Ok(l) => self.ran(l, source, file, at),
+                Result::Err(said) => as_a_whole(false, "", said),
+            };
+        }
+        if self.docs {
+            self.try_examples(source, file, at, out);
+        }
+        for cell in self.cells {
+            if let Option::Some(why) = for_cell(source, "xfail", cell) {
+                return out.expected(cell, why);
+            }
+        }
+        return out;
+    }
+
+    /// The program in memory.
+    fn ready(Linked l) -> Result<Loaded, string> {
+        return loaded(self.runtimes.image(l, self.make.faster, page_size())?);
+    }
+
+    /// Whether `file` is not below what was named: one of the project that a test uses, of
+    /// which only the contracts and the examples are tried.
+    fn is_used(string file) -> bool {
+        for path in self.paths {
+            let root = path;
+            if path.ends_with(".coil") {
+                let parts = path.split("/");
+                parts.pop();
+                root = parts.join("/");
+            }
+            if !root.ends_with("/") {
+                root = root + "/";
+            }
+            if file.starts_with(root) || root == "/" {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Runs the tests of a program from memory.
+    pub fn ran(Linked l, string source, string file, string at) -> Told {
+        let out = nothing_told();
+        let used = self.is_used(file);
+        if used && l.titles.len() == 0 {
+            return out;
+        }
+        let program = match self.ready(l) {
+            Result::Ok(program) => program,
+            Result::Err(why) => {
+                return as_a_whole(false, why, "");
+            },
+        };
+        if !used {
+            for i in 0..l.files.len() {
+                let f = l.files[i];
+                if f == file || f.starts_with("/") || f.starts_with("../") || f.starts_with("<") {
+                    continue;
+                }
+                let known = f.starts_with(".deps/") || f.contains("/.deps/") || !self.is_used(f);
+                if !known && (has_contracts(l.sources[i]) || l.sources[i].contains("```")) {
+                    out.uses.push(f);
+                }
+            }
+            if l.titles.len() == 0 {
+                out.cases.push(self.case(program, file, file, -1, at));
+            }
+        }
+        let order: Vec<int> = match self.seed {
+            Option::Some(seed) => Numbers::new(seed ^ number_of(self.below(file)))
+                .order(l.titles.len()),
+            Option::None => Numbers::in_order(l.titles.len()),
+        };
+        for n in order {
+            let name = l.titles[n];
+            if name.starts_with(CONTRACT) {
+                // What does more than read is not called with whatever values.
+                let calm = false;
+                for f in l.calm {
+                    calm = calm || CONTRACT + f == name;
+                }
+                if !calm {
+                    continue;
+                }
+            } else if used {
+                continue;
+            }
+            out.cases.push(self.case(program, file, name, n, at));
+        }
+        if used {
+            return out;
+        }
+        for text in told(source, "output") {
+            let want = unescaped(text);
+            let c = out.cases[0];
+            if c.ok && out.cases.len() > 1 {
+                c.ok = false;
+                c.why = "`// @output` needs a file whose only case is `fn main()`";
+            } else if c.ok && c.out != to_bytes(want) {
+                c.ok = false;
+                c.why = "printed " + quoted(text_of(c.out)) + ", `// @output` expects " +
+                        quoted(want);
+            }
+            out.cases[0] = c;
+            break;
+        }
+        return out;
+    }
+
+    /// What a module is called whose file is `file`: its path below the longest of the
+    /// roots that has it.
+    fn module_of(string file) -> string {
+        let below = self.below(file);
+        for root in self.make.places() {
+            let start = if root.ends_with("/") {
+                root
+            } else {
+                root + "/"
+            };
+            if file.starts_with(start) && file.len() - start.len() < below.len() {
+                below = slice_bytes(file, start.len(), file.len()).unwrap_or(file);
+            }
+        }
+        if below == file && file.contains("/") {
+            let parts = file.split("/");
+            below = parts[parts.len() - 1];
+        }
+        return slice_bytes(below, 0, below.len() - 5).unwrap_or(below).replace_all("/", "::");
+    }
+
+    /// Runs the examples in the docs of `file`.
+    fn try_examples(string source, string file, string at, Told out) {
+        let found = match examples_of(source) {
+            Result::Ok(found) => found,
+            Result::Err(why) => {
+                if !self.tests {
+                    out
+                        .cases
+                        .push(
+                            new Case(
+                                "doc: " + file,
+                                false,
+                                false,
+                                "cannot read its doc examples: " + why,
+                                [],
+                                [],
+                            ),
+                        );
+                }
+                return;
+            },
+        };
+        let module = self.module_of(file);
+        for e in found {
+            if e.mode != Mode::Ignore {
+                let name = format("doc: %s::%s (%s:%i)", module, e.of, file, e.line);
+                out.cases.push(self.example(e, name, file, at));
+            }
+        }
+    }
+
+    fn example(Example e, string name, string file, string at) -> Case {
+        let own = slice_bytes(file, 0, file.len() - 5).unwrap_or(file) + "__doc_" + e.line.show() +
+                  ".coil";
+        let no = fn (string why, string said) use (name) => new Case(
+            name,
+            false,
+            false,
+            why,
+            [],
+            to_bytes(said),
+        );
+        let program = match self.make.linked_text(own, e.program) {
+            Result::Ok(l) => {
+                if e.mode == Mode::CompileFail {
+                    return no("`compile_fail` example compiled", "");
+                }
+                if e.mode == Mode::NoRun {
+                    return new Case(name, true, false, "", [], []);
+                }
+                if l.main.is_none() {
+                    return no("example has no `main` to run", "");
+                }
+                self.ready(l)
+            },
+            Result::Err(said) => {
+                return if e.mode == Mode::CompileFail {
+                    new Case(name, true, false, "", [], [])
+                } else {
+                    no("example does not compile", said)
+                };
+            },
+        };
+        return match program {
+            Result::Ok(p) => {
+                let c = self.case(p, own, name, -1, at);
+                if e.mode == Mode::ShouldPanic {
+                    if c.ok {
+                        c.ok = false;
+                        c.why = "example did not panic (`should_panic`)";
+                    } else if c.why == "" && !c.late {
+                        c.ok = true;
+                    }
+                }
+                c
+            },
+            Result::Err(why) => no(why, ""),
+        };
+    }
+
+    /// Runs all, tells of them, and gives whether all is right.
+    pub fn run() -> Result<bool, string> {
+        let since = mono_nanos();
+        let files = self.files()?;
+        open_libraries(self.libraries)?;
+        self.make.prepare()?;
+        let report = new Report(self, 0, 0, 0, 0, []);
+        report.begin(files.len());
+        let folder = format("%s/coil-test-%i", var("TMPDIR").unwrap_or("/tmp"), wall_nanos());
+        if create_dir_all(folder).is_err() {
+            raise "cannot make the folder " + folder;
+        }
+        // The copies at work, and the file of each.
+        let ids: Vec<int> = [];
+        let theirs: Vec<int> = [];
+        let done: Vec<Option<Told>> = [];
+        for _ in files {
+            done.push(Option::None);
+        }
+        let more: Vec<string> = [];
+        let next = 0;
+        let shown = 0;
+        while shown < files.len() {
+            while ids.len() < self.jobs && next < files.len() {
+                let at = format("%s/%i", folder, next);
+                let file = files[next];
+                let suite = self;
+                let work = fn () use (suite, file, at) {
+                    let _ = write_bytes(at + ".told", suite.told(file, at + ".case").packed());
+                    return 0;
+                };
+                ids.push(started(at + ".out", at + ".err", 0, work)?);
+                theirs.push(next);
+                next += 1;
+            }
+            let how = ended(-1)?;
+            for k in 0..ids.len() {
+                if ids[k] == how.id {
+                    done[theirs[k]] = Option::Some(
+                        what_it_told(format("%s/%i", folder, theirs[k]), how),
+                    );
+                    let _ = ids.remove(k);
+                    let _ = theirs.remove(k);
+                    break;
+                }
+            }
+            while shown < files.len() {
+                if let Option::Some(told) = done[shown] {
+                    report.file(files[shown], told);
+                    for f in told.uses {
+                        if !has(more, f) {
+                            more.push(f);
+                        }
+                    }
+                    done[shown] = Option::Some(nothing_told());
+                    shown += 1;
+                    if self.fail_fast && report.failed > 0 {
+                        // Those at work still end, and are not told of.
+                        for id in ids {
+                            let _ = ended(id);
+                        }
+                        shown = files.len();
+                    }
+                } else {
+                    break;
+                }
+            }
+            if shown == files.len() && more.len() > 0 && !(self.fail_fast && report.failed > 0) {
+                // The files that the tests use come last.
+                for f in sorted(more) {
+                    files.push(f);
+                    done.push(Option::None);
+                }
+                more = [];
+            }
+        }
+        let _ = remove_dir_all(folder);
+        report.end((mono_nanos() - since) / 10000000);
+        return Result::Ok(report.failed == 0);
+    }
+}
+
+/// What the copy that ended wrote, or what became of it.
+fn what_it_told(string at, Ended how) -> Told {
+    if how.signal == 0 && how.status == 0 {
+        if let Result::Ok(bytes) = read_bytes(at + ".told") {
+            return new Reader(bytes, 0).told();
+        }
+    }
+    let said = text_of(read_bytes(at + ".err").unwrap_or(Vec::new()));
+    return as_a_whole(
+        false,
+        if how.signal != 0 {
+            format("compiler crashed, signal %i", how.signal)
+        } else {
+            "compiler panicked"
+        },
+        said,
+    );
+}
+
+/// A file that the compiler was to refuse, and did.
+fn refused(string source, string said) -> Told {
+    let wanted: Vec<string> = [];
+    for line in told(source, "expected") {
+        for c in codes(line) {
+            wanted.push(c);
+        }
+    }
+    if wanted.len() == 0 {
+        return as_a_whole(
+            false,
+            "no expected error code: start the file with `// @expected E…`",
+            "",
+        );
+    }
+    let got = codes(said);
+    for a in got {
+        for b in wanted {
+            if a == b {
+                return as_a_whole(true, "", "");
+            }
+        }
+    }
+    return as_a_whole(
+        false,
+        "expected " + wanted.join(" or ") + ", compiler reported " + if got.len() == 0 {
+            "none"
+        } else {
+            got.join(", ")
+        },
+        "",
+    );
+}
+
+impl Told {
+    pub fn failed() -> int {
+        let n = 0;
+        if self.decided && !self.ok {
+            n += 1;
+        }
+        for c in self.cases {
+            if !c.ok {
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    /// The same for a file that has to fail in the configuration `cell`.
+    pub fn expected(string cell, string why) -> Told {
+        if !has_issue(why) {
+            self.decided = true;
+            self.ok = false;
+            self.why = "`// @xfail " + cell + "` names no issue: write `// @xfail " + cell +
+                       " #<issue> <why>`";
+        } else if self.failed() > 0 {
+            self.known = why;
+        } else {
+            self.decided = true;
+            self.ok = false;
+            self.why = "passes, but `// @xfail " + cell + " " + why +
+                       "` lists it as a known failure: remove that line";
+        }
+        return self;
+    }
+}
+
+/// `text` as JSON has it.
+fn quoted(string text) -> string {
+    let out: Vec<byte> = to_bytes("\"");
+    for b in to_bytes(text) {
+        let c = b as int;
+        if c == 34 || c == 92 {
+            out.push(92 as byte);
+            out.push(b);
+        } else if c == 10 {
+            out.push(92 as byte);
+            out.push(110 as byte);
+        } else if c < 32 {
+            for x in to_bytes("\\u00") {
+                out.push(x);
+            }
+            let digits = to_bytes("0123456789abcdef");
+            out.push(digits[c >> 4]);
+            out.push(digits[c & 15]);
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(34 as byte);
+    return from_bytes(out).unwrap_or("\"\"");
+}
+
+fn or_null(string text) -> string {
+    return if text == "" {
+        "null"
+    } else {
+        quoted(text)
+    };
+}
+
+/// `s` for more than one.
+fn many(int n) -> string {
+    return if n == 1 {
+        ""
+    } else {
+        "s"
+    };
+}
+
+/// Tells of the files as they come, and counts.
+shared class Report {
+    pub suite: Suite,
+    pub passed: int,
+    pub failed: int,
+    pub known: int,
+    pub skipped: int,
+    /// What to say of each failure at the end.
+    pub failures: Vec<string>,
+}
+
+/// What a test printed, under the names of the streams.
+fn printed(Case c) -> string {
+    let out = "";
+    if c.out.len() > 0 {
+        out += "\nstdout:\n" + text_of(c.out).trim_end();
+    }
+    if c.err.len() > 0 {
+        out += "\nstderr:\n" + text_of(c.err).trim_end();
+    }
+    return out;
+}
+
+impl Report {
+    pub fn begin(int n) {
+        let s = self.suite;
+        if s.json {
+            let seed = match s.seed {
+                Option::Some(seed) => quoted(hex(seed)),
+                Option::None => "null",
+            };
+            let _ = println(
+                format(
+                    "{\"event\":\"start\",\"files\":%i,\"seed\":%s,\"jobs\":%i}",
+                    n,
+                    seed,
+                    s.jobs,
+                ),
+            );
+            return;
+        }
+        let order = match s.seed {
+            Option::Some(seed) => "seed " + hex(seed),
+            Option::None => "sorted order",
+        };
+        let _ = eprintln(
+            format("running %i file%s (%s, %i job%s)", n, many(n), order, s.jobs, many(s.jobs)),
+        );
+    }
+
+    pub fn file(string file, Told told) {
+        let s = self.suite;
+        let failed = told.failed();
+        let passed = told.cases.len() - failed;
+        if told.decided {
+            passed += 1;
+        }
+        let blocks: Vec<string> = [];
+        if told.decided && !told.ok {
+            blocks
+                .push(
+                    "---- " + file + " ----\nfailed: " + if told.why == "" {
+                        "does not compile"
+                    } else {
+                        told.why
+                    },
+                );
+        }
+        let events: Vec<string> = [];
+        for c in told.cases {
+            let title = "---- " + if c.name == file {
+                file
+            } else {
+                file + ": " + c.name
+            };
+            let why = if c.late {
+                "timed out"
+            } else {
+                c.why
+            };
+            if !c.ok {
+                blocks
+                    .push(
+                        title + " ----" + if why == "" {
+                            ""
+                        } else {
+                            "\nfailed: " + why
+                        } + printed(c),
+                    );
+            } else if s.show_output && !s.json && c.out.len() + c.err.len() > 0 {
+                let _ = eprintln(title + " (output) ----" + printed(c));
+            }
+            if s.json {
+                let show = !c.ok || s.show_output;
+                let out = if show {
+                    text_of(c.out)
+                } else {
+                    ""
+                };
+                let err = if show {
+                    text_of(c.err)
+                } else {
+                    ""
+                };
+                events
+                    .push(
+                        format(
+                            "{\"name\":%s,\"ok\":%s,\"timed_out\":%s,\"reason\":%s,\"output\":%s,\"stdout\":%s,\"stderr\":%s}",
+                            quoted(c.name),
+                            c.ok.show(),
+                            c.late.show(),
+                            or_null(c.why),
+                            or_null(out + err),
+                            or_null(out),
+                            or_null(err),
+                        ),
+                    );
+            }
+        }
+        if told.skipped {
+            self.skipped += 1;
+        }
+        if told.known != "" {
+            // It has to fail here.
+            self.known += 1;
+            failed = 0;
+            blocks = [];
+        }
+        if blocks.len() > 0 && told.said != "" {
+            blocks[0] = blocks[0] + "\ncompiler diagnostics:\n" + told.said.trim_end();
+        }
+        self.passed += passed;
+        self.failed += failed;
+        for b in blocks {
+            self.failures.push(b);
+        }
+        if s.json {
+            let _ = println(
+                format(
+                    "{\"event\":\"file\",\"file\":%s,\"ok\":%s,\"passed\":%i,\"failed\":%i,\"message\":%s,\"xfail\":%s,\"diagnostics\":%s,\"cases\":[%s]}",
+                    quoted(file),
+                    (failed == 0).show(),
+                    passed,
+                    failed,
+                    or_null(told.why),
+                    or_null(told.known),
+                    or_null(told.said),
+                    events.join(","),
+                ),
+            );
+        } else if failed > 0 {
+            let _ = eprintln("FAILED " + file);
+        } else if s.verbose || s.show_output {
+            let _ = eprintln(
+                if told.known != "" {
+                    "xfail " + file + " (" + told.known + ")"
+                } else {
+                    "ok   " + file
+                },
+            );
+        }
+    }
+
+    /// `took` is in hundredths of a second.
+    pub fn end(int took) {
+        let total = self.passed + self.failed;
+        if self.suite.json {
+            let _ = println(
+                format(
+                    "{\"event\":\"summary\",\"ok\":%s,\"passed\":%i,\"failed\":%i,\"total\":%i,\"known_failures\":%i,\"skipped\":%i}",
+                    (self.failed == 0).show(),
+                    self.passed,
+                    self.failed,
+                    total,
+                    self.known,
+                    self.skipped,
+                ),
+            );
+            return;
+        }
+        if self.failures.len() > 0 {
+            let _ = eprintln("\nfailures:");
+            for b in self.failures {
+                let _ = eprintln("\n" + b);
+            }
+            let _ = eprintln("\nfailed:");
+            for b in self.failures {
+                let title = b.split("\n")[0];
+                let _ = eprintln("    " + slice_bytes(title, 5, title.len() - 5).unwrap_or(title));
+            }
+        }
+        let more = if self.known > 0 {
+            format(" %i known failure%s (`// @xfail`);", self.known, many(self.known))
+        } else {
+            ""
+        };
+        if self.skipped > 0 {
+            more += format(" %i skipped (`// @skip`);", self.skipped);
+        }
+        let _ = eprintln(
+            format(
+                "\ntest result: %s. %i passed; %i failed; %i total;%s finished in %i.%i%is",
+                if self.failed == 0 {
+                    "ok"
+                } else {
+                    "FAILED"
+                },
+                self.passed,
+                self.failed,
+                total,
+                more,
+                took / 100,
+                took / 10 % 10,
+                took % 10,
+            ),
+        );
+        if self.failed > 0 {
+            if let Option::Some(seed) = self.suite.seed {
+                let _ = eprintln("rerun in this order with `--seed " + hex(seed) + "`");
+            }
+        }
+    }
+}

@@ -184,13 +184,16 @@ class Finder {
     pub now: Sum,
 }
 
-/// The mistakes with what functions say they do, with the module of each.
+/// The mistakes with what functions say they do, with the module of each. `calm` gets the
+/// names of those with a contract that may be called for a try: they do no more than read
+/// and change what they are given.
 fn effect_mistakes(
     Checked checked,
     Vec<Option<Body>> trees,
     Instances made,
     Vec<string> natives,
     Vec<bool> granted,
+    Vec<string> calm,
 ) -> Vec<(int, Diagnostic)> {
     let out: Vec<(int, Diagnostic)> = [];
     let promised: HashMap<int, int> = HashMap::new();
@@ -259,6 +262,9 @@ fn effect_mistakes(
         f.solve(one);
         for i in one {
             let at = made.from[i];
+            if checked.functions[at].decl.contracts.len() > 0 && f.is_calm(i) {
+                calm.push(checked.key(at));
+            }
             f.report(checked, i, at, promised.get(at).unwrap_or(-1), granted, out);
         }
     }
@@ -971,6 +977,11 @@ impl Finder {
         if is_const(checked, sig) {
             self.in_const(checked, i, sig, granted[sig.module], out);
         }
+    }
+
+    /// Whether function `i` only reads, or changes what it is given.
+    pub fn is_calm(int i) -> bool {
+        return self.seen(i) & ~(READ | MUTATE) == 0 && self.sums[i].latent == 0;
     }
 
     fn breaks(int i, Effects says, string head, int start, int end) -> Option<Diagnostic> {

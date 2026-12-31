@@ -6,7 +6,12 @@
 //
 //     coil run [FLAGS] --prelude DIR [--root DIR]... [--opt] [--link LIBRARY]... FILE.coil [-- ARGS]
 //
-// runs it from memory. `--prelude` has the text of the runtime's modules
+// runs it from memory, and
+//
+//     coil test [FLAGS] --prelude DIR [--root DIR]... [--opt] [PATH]...
+//
+// runs tests, with the flags of `coil test` for their order and what is told
+// (`native::suite`). `--prelude` has the text of the runtime's modules
 // (`compiler/src/prelude`), and `--link` names an object or a library for `cc`. With
 // `--target TRIPLE` `package` makes a program for another machine, which the C compiler that
 // CC names links, or else the usual one for that machine. `--runtime DIR`
@@ -23,6 +28,7 @@ use native::jit::open_libraries;
 use native::jit::page_size;
 use native::machine::Machine;
 use native::runtimes::Runtimes;
+use native::suite::Suite;
 use process::{ProcessError, exec};
 use text::Searchable;
 
@@ -58,8 +64,9 @@ fn run(Vec<string> argv) -> Result<unit, string> {
     let machine = Machine::asked(argv)?;
     let own = Machine::here()?;
     let here = machine.name() == own.name();
-    if what.run && !here {
-        raise "`coil run` runs a program on this machine: `coil package --target` makes one for " +
+    if (what.run || what.test) && !here {
+        raise "`coil " + argv[0] +
+              "` runs programs on this machine: `coil package --target` makes one for " +
               machine.name();
     }
     let (cc, libraries) = linker(
@@ -68,6 +75,18 @@ fn run(Vec<string> argv) -> Result<unit, string> {
         here,
         var("CC").unwrap_or(""),
     )?;
+    if what.test {
+        // Each file has flags of its own in its header.
+        argv.push("--file-flags");
+        argv.push("--cases");
+        let runtimes = Runtimes::new(machine, load(prelude + "/rt.coil")?, kept);
+        let suite = Suite::of(argv, what.paths, what.linked, Builder::of(argv), runtimes)?;
+        exit(if suite.run()? {
+            0
+        } else {
+            1
+        });
+    }
     let make = Builder::of(argv);
     let l = make.linked(what.file)?;
     let runtimes = Runtimes::new(machine, load(prelude + "/rt.coil")?, kept);

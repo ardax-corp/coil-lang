@@ -66,6 +66,11 @@ class Linked {
     pub main: Option<int>,
     /// The functions that run one test each.
     pub cases: Vec<int>,
+    /// The names of those tests.
+    pub titles: Vec<string>,
+    /// The functions of the program's file that may be called for a try, as
+    /// `Program.calm` has them.
+    pub calm: Vec<string>,
     pub memory: Memory,
     /// The numbers of the types with a `drop`.
     pub dropped: Vec<int>,
@@ -372,6 +377,8 @@ impl Linker {
                     Option::Some(self.places[main])
                 },
                 starts,
+                titles,
+                self.parts[last].program.calm,
                 self.memory,
                 dropped,
                 exports,

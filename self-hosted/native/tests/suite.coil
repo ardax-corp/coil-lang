@@ -1,0 +1,129 @@
+use native::contracts::contract_tests;
+use native::examples::Mode;
+use native::examples::examples_of;
+use native::headers::codes;
+use native::headers::for_cell;
+use native::headers::has_issue;
+use native::headers::has_needs;
+use native::headers::old_spelling;
+use native::headers::told;
+use native::headers::unescaped;
+use native::order::Numbers;
+use native::order::hex;
+use native::order::number_of;
+use native::order::seed_in;
+use tests::assert;
+use text::Searchable;
+
+test("what the header says") {
+    let source = "// A test.\n// @Output: a\\n\\e\\\\\n//@expected E0209, not XE0210 — why\n// @xfail cell #12 why\n// @skip other\nfn main() {}\n// @output no\n";
+    assert!(told(source, "output").len() == 1);
+    assert!(unescaped(told(source, "output")[0]) == "a\n\x1b\\");
+    let c = codes(told(source, "expected")[0]);
+    assert!(c.len() == 1);
+    assert!(c[0] == "E0209");
+    assert!(for_cell(source, "xfail", "cell") == Option::Some("#12 why"));
+    assert!(for_cell(source, "skip", "other") == Option::Some(""));
+    assert!(for_cell(source, "skip", "cell").is_none());
+    assert!(has_issue("a #1"));
+    assert!(!has_issue("a # 1"));
+}
+
+test("what a file needs, and the old spelling") {
+    assert!(has_needs("// @needs unix sockets\n")?);
+    assert!(!has_needs("// @needs wasm\n")?);
+    assert!(has_needs("// @needs wings\n").is_err());
+    assert!(old_spelling("// Output: 3\n").is_some());
+    assert!(old_spelling("// The output: 3\n").is_none());
+}
+
+test("a seed gives the order that the other runner has") {
+    // The first numbers of splitmix64 for 0.
+    let n = Numbers::new(0);
+    assert!(hex(n.next()) == "0xe220a8397b1dcdaf");
+    assert!(hex(n.next()) == "0x6e789e6aa1b965f4");
+    assert!(Numbers::new(3).order(50).len() == 50);
+    // FNV-1a of "a".
+    assert!(hex(number_of("a")) == "0xaf63dc4c8601ec8c");
+    assert!(hex(seed_in("0xd7705d3e20e2f2ba")?) == "0xd7705d3e20e2f2ba");
+    assert!(seed_in("42")? == 42);
+    assert!(seed_in("4x").is_err());
+}
+
+test("which functions with a contract get a test") {
+    let source = "use shapes::Dot;
+#[derive(Arbitrary, Show)]
+class Span { pub lo: int }
+class Plain { pub v: int }
+fn half(int x) -> int requires x > 1 ensures result < x { return x / 2; }
+fn wide(Span s, Vec<int> all, string t) -> int ensures result >= 0 { return 0; }
+fn dot(Dot d) requires true {}
+fn plain(Plain p) -> int ensures result > 0 { return 1; }
+fn any<T>(T x) -> int ensures result > 0 { return 1; }
+fn free(int x) -> int { return x; }
+impl Plain {
+    pub static fn make(int v) -> Plain requires v > 0 { return new Plain(v); }
+    static fn own(int v) -> Plain requires v > 0 { return new Plain(v); }
+    pub fn method(int v) -> int requires v > 0 { return v; }
+}
+";
+    let find = fn (string path) => if path == "shapes" {
+        Option::Some("class Dot { pub x: int }\nimpl Arbitrary for Dot {}\n")
+    } else {
+        Option::None
+    };
+    let made = contract_tests(source, find, 7);
+    for name in ["half", "wide", "dot", "Plain::make"] {
+        assert!(made.contains("test(\"contract: " + name + "\")"), name);
+    }
+    for name in ["plain", "any", "free", "Plain::own", "Plain::method"] {
+        assert!(!made.contains("test(\"contract: " + name + "\")"), name);
+    }
+    assert!(made.contains("if !(x > 1) {"));
+    assert!(made.contains("__prop_ran < 7 &&"));
+    assert!(made.contains("(s).show()"));
+    assert!(made.contains("__prop_show_vec(all)"));
+    assert!(contract_tests(source, find, 0) == "");
+    assert!(contract_tests(source + "fn main() {}", find, 7) == "");
+}
+
+test("the examples in the docs") {
+    let found = examples_of(
+        "// ``` not docs
+/// One.
+///
+/// ```
+/// use a::b;
+/// # let hidden = 1;
+/// f(hidden);
+/// ```
+/// ```text
+/// no
+/// ```
+fn f() {}
+
+class C {
+    /// ```no_run
+    /// fn main() {}
+    /// ```
+    pub v: int,
+}
+
+impl C {
+    /// ```coil,should_panic
+    /// g();
+    pub fn g() {}
+}
+",
+    )?;
+    assert!(found.len() == 3);
+    assert!(found[0].of == "f");
+    assert!(found[0].line == 4);
+    assert!(found[0].program == "use a::b;\nfn main() {\n    let hidden = 1;\n    f(hidden);\n}\n");
+    assert!(found[1].of == "C::v");
+    assert!(found[1].line == 15);
+    assert!(found[1].mode == Mode::NoRun);
+    assert!(found[1].program == "fn main() {}\n");
+    assert!(found[2].of == "C::g");
+    assert!(found[2].mode == Mode::ShouldPanic);
+}

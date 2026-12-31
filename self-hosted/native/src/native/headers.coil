@@ -1,0 +1,180 @@
+// What the comments a file of tests begins with say: `// @output 3`, `// @expected E0209`,
+// `// @xfail CELL #ISSUE WHY`. The case of a name does not matter, nor a colon after it.
+use string::{from_bytes, to_bytes};
+use text::{Searchable, Text};
+
+/// The names there are.
+static let NAMES: Vec<string> = [
+    "output", "expected", "flags", "memory", "needs", "spills", "xfail", "skip",
+];
+
+/// The comments before the first line of code, without their `//`.
+fn comments(string source) -> Vec<string> {
+    let out: Vec<string> = [];
+    for line in source.lines() {
+        if !line.starts_with("//") {
+            break;
+        }
+        out.push(after(line, 2));
+    }
+    return out;
+}
+
+fn after(string text, int n) -> string {
+    return string::slice_bytes(text, n, text.len()).unwrap_or("");
+}
+
+/// Whether the byte may be in the name of a directive.
+fn in_name(int c) -> bool {
+    return c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c == 45;
+}
+
+/// What each `// @name` line says, in order.
+fn told(string source, string name) -> Vec<string> {
+    let out: Vec<string> = [];
+    for line in comments(source) {
+        let text = line.trim_start();
+        if !text.starts_with("@") {
+            continue;
+        }
+        let bytes = to_bytes(text);
+        let end = 1;
+        while end < bytes.len() && in_name(bytes[end] as int) {
+            end += 1;
+        }
+        if string::slice_bytes(text, 1, end).unwrap_or("").to_lower() != name {
+            continue;
+        }
+        let value = after(text, end);
+        if value.starts_with(":") {
+            value = after(value, 1);
+        }
+        out.push(
+            if value.starts_with(" ") {
+                after(value, 1)
+            } else {
+                value
+            },
+        );
+    }
+    return out;
+}
+
+/// A line that spells a directive the old way, `// Output:`, and so says nothing.
+fn old_spelling(string source) -> Option<string> {
+    for line in comments(source) {
+        let text = line.trim_start().to_lower();
+        for name in NAMES {
+            if text.starts_with(name + ":") {
+                return Option::Some(
+                    "`//" + line + "`: header directives are spelled `// @" + name + "` now",
+                );
+            }
+        }
+    }
+    return Option::None;
+}
+
+/// `text` with its `\\n`, `\\t`, `\\e` and `\\\\` as what they stand for.
+fn unescaped(string text) -> string {
+    let out: Vec<byte> = [];
+    let bytes = to_bytes(text);
+    let i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        i += 1;
+        if (c as int) == 92 && i < bytes.len() {
+            c = match bytes[i] as int {
+                110 => 10 as byte,
+                116 => 9 as byte,
+                101 => 27 as byte,
+                default => bytes[i],
+            };
+            i += 1;
+        }
+        out.push(c);
+    }
+    return from_bytes(out).unwrap_or("");
+}
+
+/// Each `E` with four digits in `text`, once in a row.
+fn codes(string text) -> Vec<string> {
+    let out: Vec<string> = [];
+    let bytes = to_bytes(text);
+    let letter = fn (int i) use (bytes) => i >= 0 &&
+                                           i < bytes.len() &&
+                                           in_name(bytes[i] as int) &&
+                                           (bytes[i] as int) != 95 &&
+                                           (bytes[i] as int) != 45;
+    for i in 0..bytes.len() - 4 {
+        if (bytes[i] as int) != 69 || letter(i - 1) || letter(i + 5) {
+            continue;
+        }
+        let digits = true;
+        for k in 1..5 {
+            let c = bytes[i + k] as int;
+            digits = digits && c >= 48 && c <= 57;
+        }
+        if digits {
+            let code = string::slice_bytes(text, i, i + 5).unwrap_or("");
+            if out.len() == 0 || out[out.len() - 1] != code {
+                out.push(code);
+            }
+        }
+    }
+    return out;
+}
+
+/// The words of a line `NAME WHY` for the configuration `cell`: its WHY.
+fn for_cell(string source, string name, string cell) -> Option<string> {
+    for line in told(source, name) {
+        let text = line.trim();
+        if text == cell {
+            return Option::Some("");
+        }
+        if text.starts_with(cell + " ") {
+            return Option::Some(after(text, cell.len()).trim());
+        }
+    }
+    return Option::None;
+}
+
+/// Whether there is a `#` with a number in `text`.
+fn has_issue(string text) -> bool {
+    let bytes = to_bytes(text);
+    for i in 0..bytes.len() - 1 {
+        let c = bytes[i + 1] as int;
+        if (bytes[i] as int) == 35 && c >= 48 && c <= 57 {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether a run here has what the file needs. An error names what nobody knows.
+fn has_needs(string source) -> Result<bool, string> {
+    for line in told(source, "needs") {
+        for name in line.split(" ") {
+            if name == "wasm" {
+                return Result::Ok(false);
+            }
+            let known = name == "";
+            for x in [
+                "sockets",
+                "symlinks",
+                "ffi",
+                "processes",
+                "threads",
+                "unix",
+                "deep-stack",
+                "word64",
+            ] {
+                known = known || x == name;
+            }
+            if !known {
+                raise "unknown `// @needs` feature `" + name + "`";
+            }
+        }
+    }
+    return Result::Ok(true);
+}

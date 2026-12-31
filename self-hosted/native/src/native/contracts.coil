@@ -1,0 +1,310 @@
+// The tests that `coil test` makes of the contracts in a file: each calls a function with
+// values made up for it, those its `requires` allow, and fails when the function panics, as
+// it does where an `ensures` is not so.
+use syntax::ast::AttrValue;
+use syntax::ast::ContractKind;
+use syntax::ast::Function;
+use syntax::ast::Ident;
+use syntax::ast::Item;
+use syntax::ast::ItemKind;
+use syntax::ast::Type;
+use syntax::ast::TypeKind;
+use syntax::parser::parse;
+use string::{slice_bytes, to_bytes};
+use text::{Joined, Searchable, Text};
+
+/// What the names of the tests begin with.
+const CONTRACT: string = "contract: ";
+
+/// What the tests need of the module `arbitrary`.
+const NEEDS: string = "use arbitrary::{Gen as __PropGen, any as __prop_any, run_case as __prop_run, quote as __prop_quote, show_vec as __prop_show_vec, show_option as __prop_show_option};\n";
+
+static let PLAIN: Vec<string> = ["int", "byte", "bool", "float", "string"];
+
+/// The types that values can be made up for, and those that have a text.
+class Kinds {
+    pub made: Vec<string>,
+    pub shown: Vec<string>,
+}
+
+fn has(Vec<string> all, string name) -> bool {
+    for x in all {
+        if x == name {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether `source` may have a contract to test.
+fn has_contracts(string source) -> bool {
+    return source.contains("requires ") || source.contains("ensures ");
+}
+
+/// Adds what the declarations of a file say of its types.
+fn learn(Vec<Item> items, Kinds kinds) {
+    for item in items {
+        let name = match item.kind {
+            ItemKind::Class(c) => c.name.text,
+            ItemKind::Enum(e) => e.name.text,
+            default => "",
+        };
+        for a in item.attrs {
+            if name == "" || a.name.text != "derive" {
+                continue;
+            }
+            for x in a.args {
+                if let AttrValue::Name(of) = x.value {
+                    if of == "Arbitrary" {
+                        kinds.made.push(name);
+                    } else if of == "Show" {
+                        kinds.shown.push(name);
+                    }
+                }
+            }
+        }
+        if let ItemKind::Impl(x) = item.kind {
+            if let Option::Some(of) = x.of {
+                if let TypeKind::Named(path, _) = x.target.kind {
+                    if of.leaf().text == "Arbitrary" {
+                        kinds.made.push(path.leaf().text);
+                    } else if of.leaf().text == "Show" {
+                        kinds.shown.push(path.leaf().text);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The same for `source` and the modules it uses, which `find` has by their paths.
+fn learn_all(string source, string -> Option<string> find, Kinds kinds, Vec<string> seen) {
+    if !source.contains("Arbitrary") && !source.contains("Show") && !source.contains("use ") {
+        return;
+    }
+    let items = parse(source).tree.items;
+    learn(items, kinds);
+    for item in items {
+        if let ItemKind::Use(u) = item.kind {
+            let names: Vec<string> = [];
+            for x in u.prefix {
+                names.push(x.text);
+            }
+            let paths: Vec<string> = [names.join("/")];
+            for n in u.names {
+                paths
+                    .push(
+                        (if names.len() == 0 {
+                            ""
+                        } else {
+                            names.join("/") + "/"
+                        }) + n.path.text().replace_all("::", "/"),
+                    );
+            }
+            for path in paths {
+                if path == "" || has(seen, path) {
+                    continue;
+                }
+                seen.push(path);
+                if let Option::Some(text) = find(path) {
+                    learn_all(text, find, kinds, seen);
+                }
+            }
+        }
+    }
+}
+
+impl Kinds {
+    /// Whether a value of type `t` can be made up.
+    pub fn makes(Type t) -> bool {
+        if let TypeKind::Named(path, args) = t.kind {
+            let name = path.text();
+            if args.len() == 0 {
+                return has(PLAIN, name) || has(self.made, name);
+            }
+            for a in args {
+                if !self.makes(a) {
+                    return false;
+                }
+            }
+            return name == "Vec" || name == "Option" || has(self.made, name);
+        }
+        return false;
+    }
+
+    /// Whether `show` gives its text.
+    fn is_shown(Type t) -> bool {
+        if let TypeKind::Named(path, args) = t.kind {
+            return args.len() == 0 && (has(PLAIN, path.text()) || has(self.shown, path.text()));
+        }
+        return false;
+    }
+
+    /// Code for the text of the local `name` of type `t`, or "" where it has none.
+    pub fn text(Type t, string name) -> string {
+        if let TypeKind::Named(path, args) = t.kind {
+            if path.text() == "string" {
+                return "__prop_quote(" + name + ")";
+            }
+            if self.is_shown(t) {
+                return "(" + name + ").show()";
+            }
+            if args.len() == 1 && self.is_shown(args[0]) {
+                if let TypeKind::Named(of, _) = args[0].kind {
+                    if of.text() == "string" {
+                        return "";
+                    }
+                }
+                if path.text() == "Vec" {
+                    return "__prop_show_vec(" + name + ")";
+                }
+                if path.text() == "Option" {
+                    return "__prop_show_option(" + name + ")";
+                }
+            }
+        }
+        return "";
+    }
+}
+
+/// The number that the values for a test come from: the same in every run.
+fn seed_of(string name) -> int {
+    let h = 2166136261;
+    for b in to_bytes(name) {
+        h = ((h ^ (b as int)) * 16777619) & 4294967295;
+    }
+    h = h & 2147483647;
+    return if h == 0 {
+        1
+    } else {
+        h
+    };
+}
+
+/// The test of `f`, which is called as `path`, or "" where there is none.
+fn test_of(Function f, string path, string source, Kinds kinds, int runs) -> string {
+    let needs: Vec<string> = [];
+    let any = false;
+    for c in f.contracts {
+        match c.kind {
+            ContractKind::Requires => {
+                any = true;
+                needs.push(slice_bytes(source, c.expr.start, c.expr.end).unwrap_or(""));
+            },
+            ContractKind::Ensures => {
+                any = true;
+            },
+            default => {},
+        }
+    }
+    if !any || f.is_gen || f.type_params.len() > 0 || f.body.is_none() {
+        return "";
+    }
+    if f.name.text.starts_with("__") {
+        return "";
+    }
+    let names: Vec<string> = [];
+    let shown: Vec<string> = [];
+    let body = "";
+    for p in f.params.params {
+        let t = match p.ty {
+            Option::Some(t) => t,
+            Option::None => {
+                return "";
+            },
+        };
+        if p.rest || p.name.is_none() || !kinds.makes(t) {
+            return "";
+        }
+        let name = p.name.map(fn (Ident n) => n.text).unwrap_or("");
+        let ty = slice_bytes(source, t.start, t.end).unwrap_or("");
+        names.push(name);
+        body += "        let " + name + ": " + ty + " = __prop_any(__prop_g);\n";
+        let text = kinds.text(t, name);
+        shown
+            .push(
+                if text == "" {
+                    "\"" + name + " = <" + ty + ">\""
+                } else {
+                    "\"" + name + " = \" + " + text
+                },
+            );
+    }
+    for x in needs {
+        body += "        if !(" + x + ") {\n            continue;\n        }\n";
+    }
+    let title = CONTRACT + path;
+    if names.len() == 0 {
+        runs = 1;
+        shown.push("\"\"");
+    }
+    let capture = if names.len() == 0 {
+        ""
+    } else {
+        " use (" + names.join(", ") + ")"
+    };
+    return "test(\"" + title + "\") {
+    let __prop_g = __PropGen::new(" + seed_of(title).show() + ");
+    let __prop_ran = 0;
+    let __prop_tries = 0;
+    while __prop_ran < " + runs.show() + " && __prop_tries < " + (runs * 10).show() + " {
+        __prop_g.resize(__prop_ran + (__prop_tries - __prop_ran) / 10);
+        __prop_tries += 1;
+" + body + "        __prop_ran += 1;
+        let __prop_failed = __prop_run(fn ()" + capture + " {
+            let _ = " + path + "(" + names.join(", ") + ");
+        });
+        match __prop_failed {
+            Option::Some(prop_message__) => {
+                raise \"" + path + "(\" + " + shown.join(" + \", \" + ") + " + \"): \" + prop_message__;
+            },
+            Option::None => {},
+        }
+    }
+}
+";
+}
+
+/// The tests of the contracts of `source`, to be put behind it, or "" for none: those of
+/// functions and of functions of a type that everyone may call without an object.
+fn contract_tests(string source, string -> Option<string> find, int runs) -> string {
+    if runs == 0 || !has_contracts(source) {
+        return "";
+    }
+    let items = parse(source).tree.items;
+    for item in items {
+        if let ItemKind::Function(f) = item.kind {
+            if f.name.text == "main" {
+                return "";
+            }
+        }
+    }
+    let kinds = new Kinds([], []);
+    learn_all(source, find, kinds, []);
+    let out = "";
+    for item in items {
+        match item.kind {
+            ItemKind::Function(f) => {
+                out += test_of(f, f.name.text, source, kinds, runs);
+            },
+            ItemKind::Impl(x) => {
+                if x.of.is_none() && x.type_params.len() == 0 {
+                    let of = slice_bytes(source, x.target.start, x.target.end).unwrap_or("");
+                    for m in x.members {
+                        if let ItemKind::Function(f) = m.kind {
+                            if m.public && f.is_static {
+                                out += test_of(f, of + "::" + f.name.text, source, kinds, runs);
+                            }
+                        }
+                    }
+                }
+            },
+            default => {},
+        }
+    }
+    return if out == "" {
+        ""
+    } else {
+        "\n" + NEEDS + out
+    };
+}

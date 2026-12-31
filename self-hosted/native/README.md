@@ -3,7 +3,8 @@
 Makes a machine code object of a program that [`link`](../link) made, with
 [Armature](https://github.com/ardax-corp/armature) as the backend: no Cranelift and nothing of the
 Rust compiler is in it. `tools/coil.coil` is the command: `package` makes a program, `run` runs it
-from memory; `test`, `debug` and `mutate` stop with an error that says they are not there yet.
+from memory, and `test` runs files of tests so; `debug` and `mutate` stop with an error that says
+they are not there yet.
 
 - `native::program` makes the object: the program's functions, then those of the runtime they
   need, and the data. The runtime is `compiler/src/prelude/rt.coil`, as for the other engines,
@@ -26,6 +27,10 @@ from memory; `test`, `debug` and `mutate` stop with an error that says they are 
 - `native::out` is what they all write to: an object file, or an image of a program for memory.
 - `native::jit` puts an image in memory and runs it, on x86-64 Linux. It needs no code but the C
   library's, and no compiler or linker on the machine that runs it.
+- `native::suite` is `coil test`, `native::children` the copies of the process it works in,
+  `native::headers` what the first lines of a file ask for, `native::order` the order of the
+  tests. `native::contracts` writes tests of the contracts, `native::examples` finds the examples
+  in docs.
 - `native::driver` reads the command line of `tools/coil.coil`.
 
 To make a program, with Armature beside this repository:
@@ -53,6 +58,17 @@ both, and compares what they print and how they end. With `--jit COIL` it takes 
 command above, in place of the objects. The memory strategies are
 `--memory gc|arena|none`.
 
+## Tests
+
+`./coil test` takes the flags above and those of today's `coil test`: `--seed`, `--no-shuffle`,
+`-j`, `--wall-timeout`, `--cell`, `--contract-runs`, `--no-doc-tests`, `--doc-tests-only`,
+`--fail-fast`, `--show-output` and `--json`, whose output and order are the same for the same seed.
+The process makes the runtime once. A copy of it (`fork`) compiles each file, and a copy of that
+runs each test, so a crash ends one test and nothing is compiled or read twice.
+
+It does not have `--coverage`, `// @spills`, the warnings of files that pass, and contract tests of
+a function that an attribute macro wrote.
+
 ## Other machines
 
 `--target TRIPLE` of both tools makes a program for another machine, on any that runs them:
@@ -72,7 +88,7 @@ qemu, whose `posix_spawn` does not say that there is no such program.
 
 What is missing:
 
-- `coil test`, `debug` and `mutate` from memory, and `run` on other machines than x86-64 Linux.
+- `coil debug` and `mutate` from memory, and `run` and `test` on other machines than x86-64 Linux.
 - Debug information; a backtrace has the functions and lines, as the runtime keeps them.
 - `coil test --coverage` and what else needs probes.
 - A generator always has a stack of its own.

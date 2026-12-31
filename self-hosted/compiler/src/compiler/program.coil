@@ -59,6 +59,9 @@ class Program {
     pub options: Vec<int>,
     pub externs: Externs,
     pub exports: Vec<Export>,
+    /// The functions with a contract that do no more than read and change what they are
+    /// given.
+    pub calm: Vec<string>,
 }
 
 /// A `const` or `static let` whose value a function of the program makes.
