@@ -1,0 +1,181 @@
+// @flags --allow-read --allow-write --allow-env
+// What functions compute whose type parameters grow with each call, and what else the
+// declarations of a program may say, run by the compiler.
+use text::Joined;
+use compiler::compile::compile;
+use compiler::run::machine;
+use tests::assert;
+
+/// What `f() -> int` of `source` gives, or why it cannot be told.
+fn result(string source) -> string {
+    let program = compile(source);
+    let out: Vec<string> = [];
+    for d in program.found[0].diagnostics {
+        out.push(d.code + " " + d.message);
+    }
+    for f in program.functions {
+        if f.module == 0 && f.name == "f" {
+            if let Result::Err(why) = f.code {
+                out.push(why);
+            }
+        }
+    }
+    if out.len() > 0 {
+        return out.join("\n");
+    }
+    let m = machine(program, 10000000);
+    for i in 0..program.functions.len() {
+        if program.functions[i].module == 0 && program.functions[i].name == "f" {
+            return match m.call(i, Vec::new()) {
+                Result::Ok(words) => words[0].show(),
+                Result::Err(why) => why,
+            };
+        }
+    }
+    return "no f";
+}
+
+test("types that grow in a Vec, an Option and a tuple") {
+    assert!(
+        result(
+            "fn long<T>(int n, Vec<T> x) -> int { if n == 0 { return x.len(); } return x.len() + long(n - 1, [x, x]); } fn f() -> int { return long(30, [1, 2, 3]); }",
+        ) == "63",
+    );
+    assert!(
+        result(
+            "fn long<T>(int n, Option<T> x) -> int { if n == 0 { return if x.is_some() { 7 } else { 1 }; } return long(n - 1, Option::Some(x)); } fn f() -> int { return long(40, Option::Some(3)); }",
+        ) == "7",
+    );
+    assert!(
+        result(
+            "fn go<T>(int n, (T, Vec<T>) x) -> int { if n == 0 { return x[1].len(); } return go(n - 1, (x[1], [x[1], x[1]])) + 1; } fn f() -> int { return go(20, (1, [1])); }",
+        ) == "22",
+    );
+    assert!(
+        result(
+            "fn deep<T>(Vec<T> x) -> int { if false { return deep([x]); } return 1; } fn f() -> int { return deep([5]); }",
+        ) == "1",
+    );
+}
+
+test("types that grow in functions of them") {
+    assert!(
+        result(
+            "fn long<T>(int n, () -> T x) -> int { if n == 0 { return 7; } return long(n - 1, fn () use (x) => Option::Some(x())); } fn f() -> int { return long(40, fn () => 3); }",
+        ) == "7",
+    );
+    assert!(
+        result(
+            "fn mk<T>(int n, int -> T -> T f, T s) -> T { if n == 0 { return f(3, s); } let g = fn (int k, Option<T> a) use (f) => match a { Option::Some(x) => Option::Some(f(k, x)), default => a }; return match mk(n - 1, g, Option::Some(s)) { Option::Some(x) => x, default => s }; } fn f() -> int { return mk(24, fn (int a, int b) => a * b, 7); }",
+        ) == "21",
+    );
+}
+
+test("types that grow in enums and classes, which may have themselves in them") {
+    assert!(
+        result(
+            "enum Tree<T> { Leaf(T), Node(Tree<T>, Tree<T>) } fn sum<T>(Tree<T> t) -> int { return match t { Tree::Leaf(_) => 1, Tree::Node(a, b) => sum(a) + sum(b) }; } fn go<T>(int n, Tree<T> t) -> int { if n == 0 { return sum(t); } return go(n - 1, Tree::Node(Tree::Leaf(t), Tree::Leaf(t))) + sum(t); } fn f() -> int { return go(20, Tree::Node(Tree::Leaf(1), Tree::Node(Tree::Leaf(1), Tree::Leaf(2)))); }",
+        ) == "43",
+    );
+    assert!(
+        result(
+            "class L<T> { pub v: T, pub next: Option<L<T>> } fn len<T>(L<T> l) -> int { return 1 + match l.next { Option::Some(x) => len(x), default => 0 }; } fn go<T>(int n, L<T> l) -> int { if n == 0 { return len(l); } return len(l) + go(n - 1, new L(l, Option::Some(new L(l, Option::None)))); } fn f() -> int { return go(22, new L(1, Option::Some(new L(2, Option::None)))); }",
+        ) == "46",
+    );
+}
+
+test("what is given back, and what is written goes back") {
+    assert!(
+        result(
+            "fn deep<T>(int n, Vec<T> x) -> Vec<T> { if n == 0 { return x; } return deep(n - 1, [x, x])[0]; } fn f() -> int { return deep(20, [1, 2])[1]; }",
+        ) == "2",
+    );
+    assert!(
+        result(
+            "fn fill<T>(Vec<T> x, int n) -> int { if n == 0 { return x.len(); } let y: Vec<Vec<T>> = [x]; let k = fill(y, n - 1); x.push(x[0]); return k + x.len() * 10 + y.len() * 100; } fn f() -> int { let v: Vec<int> = [1]; return fill(v, 12) * 10 + v.len(); }",
+        ) == "25412",
+    );
+    assert!(
+        result(
+            "fn go<T>(int n, Vec<T> x) -> int { x.push(x[0]); if n == 0 { return x.len(); } let q: Vec<Vec<Vec<T>>> = [[x], [x, x]]; let i = 0; let k = go(n - 1, q[i + 1]); return k * 10 % 1007 + q[1].len() + q[0].len(); } fn f() -> int { let x: Vec<int> = [1]; return go(12, x) * 10 + x.len(); }",
+        ) == "8852",
+    );
+}
+
+test("deep types that are written out") {
+    assert!(
+        result(
+            "fn f() -> int { let x: Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<Option<int>>>>>>>>>>>>>>>>>>>> = Option::None; return if x.is_none() { 1 } else { 0 }; }",
+        ) == "1",
+    );
+    assert!(
+        result(
+            "class B<T> { pub v: T } fn f() -> int { let x = new B(new B(new B(new B(new B(new B(new B(new B(new B(new B(new B(new B(new B(new B(new B(new B(new B(new B(new B(new B(5)))))))))))))))))))); return x.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v; }",
+        ) == "5",
+    );
+}
+
+test("`...` for functions of one name") {
+    assert!(
+        result(
+            "fn g(int a) -> int { return a; } fn g(int a, string b) -> int { return b.len(); }
+             fn g(string a, int b) -> int { return b; }
+             fn g(int a, int b, int c, int... d) -> int { return 100 + d.len(); }
+             fn f() -> int {
+                 let v = [1, 2, 3];
+                 let w: Vec<int> = [1, 2];
+                 return g(...(1, \"abc\")) + 10 * g(...(\"q\", 9)) + 1000 * g(7, ...v) + 1000000 * g(7, 8, 9, ...w);
+             }",
+        ) == "102101093",
+    );
+}
+
+test("a trait without a type parameter is a mark") {
+    assert!(
+        result(
+            "trait M { } class A { } impl M for A { } fn g<T: M>(T x) -> int { return 5; } fn f() -> int { return g(new A()); }",
+        ) == "5",
+    );
+    // Its functions take no value, so they are not called.
+    assert!(
+        result(
+            "trait M { fn mk() -> string {} } class A { } impl M for A { fn mk() -> string { return \"a\"; } } fn f() -> int { return 6; }",
+        ) == "6",
+    );
+}
+
+test("constants before what they are made of") {
+    assert!(
+        result("const A = B + 1; const B = C + 1; const C = 1; fn f() -> int { return A; }") == "3",
+    );
+}
+
+test("a type that only its trait tells is the one that has the trait") {
+    assert!(
+        result(
+            "trait M<T> { static fn mk() -> T; fn go(T x) -> int; } class A { pub x: int }
+             impl M for A { static fn mk() -> A { return new A(1); } fn go(A x) -> int { return 9 + x.x; } }
+             fn g<T: M>() -> int { return T::mk().go(); }
+             fn h<T: M>(Option<T> a) -> int { return if let Option::Some(x) = a { x.go() } else { 5 }; }
+             fn f() -> int { return g() * 10 + h(Option::None); }",
+        ) == "105",
+    );
+}
+
+test("constants as lengths of arrays") {
+    assert!(
+        result(
+            "const M = 7 / 2; const N = (M << 1) % 4 | 1; const X = \"abc\"; const L = X.len();
+             fn g([int; L] a) -> int { return a[2]; }
+             fn f() -> int { const K = 2; let a: [int; M] = [1, 2, 3]; let b: [int; N] = [4, 5, 6]; let c: [int; K] = [7, 8]; return g(a) * 100 + g(b) * 10 + c[1]; }",
+        ) == "368",
+    );
+}
+
+test("`string` and `target` need no import") {
+    assert!(
+        result(
+            "fn f() -> int { return string::to_bytes(\"abc\").len() + target::pointer_width(); }",
+        ) == "67",
+    );
+}

@@ -1514,7 +1514,6 @@ fn f(int n) -> string {
 test("functions of the built-in modules") {
     let source = "
 use string::{format, to_bytes as bytes};
-use string;
 fn f(int n) -> string { let s = n.show(); return format(\"%i%%, %s-%v %z\", n, s, n + 1, n > 3); }
 fn g(int n) -> string { return format(\"<%s|%v>\", format(\"%i\", n), \"é\") + format(\"100%%\") + format(\"\"); }
 fn same(string s) -> string { return string::format(\"%s\", s); }

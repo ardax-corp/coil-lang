@@ -93,9 +93,20 @@ test("each test gets a function that runs it alone") {
 }
 
 test("a function that is reached and has no code is named") {
-    let source = "fn down<T>(Vec<T> x, int n) -> int { return if n == 0 { 0 } else { down([x], n - 1) }; } fn f() { let _ = down([1], 2); } fn main() { f(); }";
-    assert!(linked(source).is_err());
-    assert!(linked(source.replace_all("{ f(); }", "{ }")).is_ok(), "nothing needs it");
+    let source = "fn g(int n) -> int { return n * 2; } fn f() { let _ = g(2); } fn main() { f(); }";
+    assert!(without_g(source).is_err());
+    assert!(without_g(source.replace_all("{ f(); }", "{ }")).is_ok(), "nothing needs it");
+}
+
+/// The program where `g` was not taken.
+fn without_g(string source) -> Result<Linked, string> {
+    let program = compile(source);
+    for mut f in program.functions {
+        if f.name == "g" {
+            f.code = Result::Err("no code");
+        }
+    }
+    return link([new Piece(program, "", ["a.coil"], false, [])], false, Memory::counting());
 }
 
 test("each place has its line and column") {

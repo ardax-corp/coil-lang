@@ -1,0 +1,213 @@
+// @flags --allow-read --allow-write --allow-env
+// Bodies: loops that borrow, patterns, defer, trait objects, generators and names of
+// other things: what is taken, and what is an error rather than a refusal.
+use compiler::compile::compile_for;
+use compiler::target::machine_of;
+use mir::verify::verify;
+use syntax::diagnostic::Severity;
+use string::slice_bytes;
+use text::Joined;
+
+/// `CODE message @the text it is about` of each error of `source`, or why its functions
+/// have no code.
+fn wrong(string source) -> string {
+    let program = compile_for(
+        source,
+        fn (string path) => Option::None,
+        machine_of(["-A", "--allow-libc"], source),
+    );
+    let out: Vec<string> = [];
+    for d in program.found[0].diagnostics {
+        if d.severity == Severity::Error {
+            out.push(
+                d.code + " " + d.message + " @" + slice_bytes(source, d.start, d.end).unwrap_or("?"),
+            );
+        }
+    }
+    for f in program.functions {
+        if f.module == 0 {
+            match f.code {
+                Result::Ok(c) => {
+                    if let Result::Err(why) = verify(c.mir) {
+                        panic f.name + ": " + why;
+                    }
+                },
+                Result::Err(why) => {
+                    if f.name == "main" {
+                        out.push(why);
+                    }
+                },
+            }
+        }
+    }
+    return out.join("\n");
+}
+
+/// Panics where the errors of `source` are not `want`.
+fn says(string source, string want) {
+    let found = wrong(source);
+    if found != want {
+        panic source + "\n" + found;
+    }
+}
+
+const C: string = "class C { pub n: int } ";
+
+test("a for that borrows") {
+    let v = C + "fn main() { let v = [{a: new C(1), b: {c: new C(2), d: 3}}]; ";
+    says(v + "for mut {a, b: {c: q}} in v { a.n += 1; q.n += 1; } }", "");
+    says(v + "for mut {a: _} in v {} for mut _ in v {} }", "");
+    says(
+        v + "for mut {b: {d}} in v {} }",
+        "E0150 `mut` of a `int` binds a copy: a borrow names an object, and `int` values are copied @v",
+    );
+    let no = "E0107 Cannot borrow a tuple element with `mut`; a tuple cannot be changed in place @";
+    says(C + "fn main() { let t = (new C(1), new C(2)); for mut x in t {} }", no + "t");
+    says(C + "fn main() { let v = [(new C(1), 2)]; for mut (a, _) in v {} }", no + "(a, _)");
+    says(
+        "fn main() { for mut x in 0..3 {} }",
+        "E0150 `mut` of a `int` binds a copy: a borrow names an object, and `int` values are copied @0..3",
+    );
+}
+
+test("a for that borrows from an iterator") {
+    let i = C + "class I { i: int } impl Iterator for I { type Item = C; fn next(I self) -> Option<C> { return Option::None; } } " + "class W { pub v: Vec<C> } impl IntoIterator for W { type Item = C; type IntoIter = Vec<C>; fn into_iter(W self) -> Vec<C> { return self.v; } } ";
+    says(
+        i + "fn main() { for mut x in new I(0) { x.n += 1; } for mut x in new W([]) { x.n += 1; } }",
+        "",
+    );
+    says(
+        i + "fn main() { let it = new I(0); for mut x in it {} }",
+        "E0150 `mut` here borrows nothing: the iterator makes each element @it",
+    );
+}
+
+test("records and nothing taken apart") {
+    says(
+        "fn main() { let {a: _} = {a: 1}; let {a: {b: _}} = {a: {b: 2}}; for {a: _} in [{a: 1}] {} }",
+        "",
+    );
+    says(
+        "fn main() { let v = Option::None; if let Option::Some(r) = v { let {a, b} = r; let n: int = a; let m: int = b; } v = Option::Some({a: 1, b: 2}); }",
+        "",
+    );
+}
+
+test("what a defer and a lambda capture") {
+    says("fn g() {} const K: int = 3; fn main() { defer use (g, K) { g(); let n = K; } }", "");
+    says(
+        C + "fn main() { let v = [new C(1)]; for mut x in v { defer use (mut x) { x.n += 1; } x.n *= 10; } }",
+        "",
+    );
+    says(
+        "gen fn g() { defer { yield 3; } yield 1; } fn main() {}",
+        "E0146 `yield` cannot leave a `defer` body @yield 3",
+    );
+}
+
+const SH: string = "trait Sh<S> { type O; fn area(S self) -> int; fn opt(S self) -> Option<S>; fn same(S self, Vec<S> o) -> bool; static fn mk() -> int; fn own(S self) -> O; } " + "class Q { n: int } impl Sh for Q { type O = int; fn area(Q self) -> int { return self.n; } fn opt(Q self) -> Option<Q> { return Option::None; } fn same(Q self, Vec<Q> o) -> bool { return true; } static fn mk() -> int { return 1; } fn own(Q self) -> int { return 1; } } " +
+                   "fn main() { let s: Sh = new Q(3); let n = s.area(); ";
+
+test("what a trait object cannot do") {
+    let no = ", so it cannot be called on a `Sh` trait object @";
+    says(
+        SH + "let x = s.opt(); }",
+        "E0119 `opt` gives a value with the type in it that the object hides" + no + "s.opt()",
+    );
+    says(
+        SH + "let x = s.same([s]); }",
+        "E0119 `same` takes more of the type that the object hides" + no + "s.same([s])",
+    );
+    says(
+        SH + "let x = s.own(); }",
+        "E0119 `own` gives a value with the type in it that the object hides" + no + "s.own()",
+    );
+}
+
+test("types of a trait") {
+    let t = "trait T<S> { type O; fn m(S self) -> int; static fn mk(int x) -> O; } impl T for int { type O = string; fn m(int self) -> int { return 1; } static fn mk(int x) -> string { return \"k\"; } } ";
+    says(t + "fn main() { let x: string = T::mk(3); }", "");
+    let g = "fn g<A: T>(A x) -> Option<A::O> { return Option::None; } ";
+    says(t + g + "fn main() { let t: T = 3; let y = g(t); }", "E0119 No instance for `T<T>` @g(t)");
+    let u = "impl T for bool { type O = int; fn m(bool self) -> int { return 1; } static fn mk(int x) -> int { return 1; } } ";
+    says(
+        t + u + "fn main() { let x = T::mk(3); }",
+        "E0119 Ambiguous instance for `T<_>`: nothing says which type it is, and `O` is one of its types @T::mk(3)",
+    );
+}
+
+test("types that no value has") {
+    says(
+        "fn f(int8 x) {} fn main() {}",
+        "E0119 `int8` is a type of C, and no value here has it @int8",
+    );
+    says(
+        "fn main() { let x: never = 1; }",
+        "E0119 `never` is the type of what does not end, and no value has it @never",
+    );
+    says(
+        "fn main() { let n = 3; let x: [int; n] = [1]; }",
+        "E0119 `n` cannot be the length of an array: types do not know its value @n",
+    );
+    says("fn main() { const N: int = 2; let x: [int; N] = [1, 2]; }", "");
+    says(
+        "trait T<S> { fn m(S self); } fn main() { let x: T<int> = 3; }",
+        "E0119 Cannot find type constructor `T` @T<int>",
+    );
+}
+
+test("names of what is no value") {
+    says(
+        C + "trait T<S> { fn m(S self); } fn main() { let c = C; let t = T; }",
+        "E0100 Cannot find value `C` in this scope @C\nE0100 Cannot find value `T` in this scope @T",
+    );
+    says(
+        "gen fn g() { yield 1; } fn main() { let h = g(); let a = done(h, h); let b = done; }",
+        "E0204 done expects 1 argument, got 2 @done(h, h)\nE0100 Cannot find value `done` in this scope @done",
+    );
+}
+
+test("an error of main that has no text") {
+    says(
+        "fn main() { raise fn () => 3; }",
+        "E0119 No instance for `Show<unit -> int>`: `main` cannot say which error it ends with @fn () => 3",
+    );
+}
+
+test("the rest of a lambda") {
+    says("fn main() { let f = fn (int... xs) => xs.len(); let n: int = f([1, 2]); }", "");
+}
+
+test("invariants that call functions") {
+    let c = "fn good(int x) -> bool { return x > 0; } class D invariant good(self.x) && self.o.is_some() { x: int, o: Option<int> } impl D { pub fn set(int x) { self.x = x; } } ";
+    says(c + "fn main() { let d = new D(1, Option::Some(2)); d.set(3); }", "");
+    let g = "fn first<T>(Vec<T> v) -> Option<T> { return Option::None; } class G<T> invariant first(self.v).is_none() { v: Vec<T> } impl G<T> { pub fn n() -> int { return 1; } } ";
+    says(g + "fn main() { let n: int = new G([1]).n() + new G([\"a\"]).n(); }", "");
+    says(
+        "static let N: int = 1; fn loud() -> bool { N = 2; return true; } class E invariant loud() { x: int } fn main() { let e = new E(1); }",
+        "E0413 a contract clause must not have effects, but it calls `loud` (mutate) @invariant loud()",
+    );
+    says(
+        "class F invariant nope(self.x) { x: int } fn main() {}",
+        "E0101 Cannot find function `nope` @nope(self.x)",
+    );
+}
+
+test("a negative literal beside a byte") {
+    says(
+        "fn f(byte b) -> bool { return b == -1; } fn main() {}",
+        "E0102 byte literal out of range: `-1` is not in 0..=255 @-1",
+    );
+    says(
+        "fn f(byte b, int n) -> bool { return b == ~1; } fn main() {}",
+        "E0102 Type mismatch: expected `byte`, found `int` @b == ~1",
+    );
+}
+
+test("pointers in a program without a function of C") {
+    says("fn main() { let p = ptr::null() as ptr<bool>; let b: bool = p.is_null(); }", "");
+}
+
+test("two type parameters of one name") {
+    says("fn f<T, T>(T x) -> T { return x; } fn main() { let n: int = f(3); }", "");
+}

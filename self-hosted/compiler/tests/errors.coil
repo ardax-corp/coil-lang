@@ -152,7 +152,12 @@ fn b(Bytes s) -> int { return s; }
 fn c() { panic Bytes(1); }
 fn d() -> int { return c(); }",
     );
-    assert!(program.found[0].diagnostics.len() == 0);
+    // A type of C is no function, and nothing is said of what follows from that.
+    let all = program.found[0].diagnostics;
+    assert!(all.len() == 2);
+    for d in all {
+        assert!(d.message == "Cannot find function `Bytes`");
+    }
     for f in program.functions {
         assert!(f.code.is_err());
     }

@@ -1,0 +1,265 @@
+// @flags --allow-read --allow-write --allow-env
+// What is said of declarations: imports, constants, attributes, traits, classes, enums
+// and types that grow with each call.
+use compiler::compile::{compile, compile_with};
+use syntax::diagnostic::Severity;
+use tests::assert;
+use text::Joined;
+
+/// `CODE message` of each error of `source`, whose module `other` is `other`.
+fn errors_with(string source, string other) -> string {
+    let out: Vec<string> = [];
+    let program = compile_with(
+        source,
+        fn (string path) use (other) => if path == "other" && other != "" {
+            Option::Some(other)
+        } else {
+            Option::None
+        },
+    );
+    for d in program.found[0].diagnostics {
+        if d.severity == Severity::Error {
+            out.push(d.code + " " + d.message);
+        }
+    }
+    return out.join("\n");
+}
+
+fn errors(string source) -> string {
+    return errors_with(source, "");
+}
+
+test("imports of modules of the compiler") {
+    assert!(errors("use env;") == "E0900 Module not found: `use env`");
+    assert!(errors("use mem::raw;") == "E0100 module `mem` has no item `raw`");
+    assert!(errors("use task::{Zzz};") == "E0100 module `task` has no item `Zzz`");
+    assert!(errors("mod nope;") == "E0900 Module not found: `mod nope`");
+}
+
+test("bounds") {
+    assert!(
+        errors("fn f<T>(T x) where Nope<T, string> { }") ==
+        "E0119 Cannot find trait or constraint parameter `Nope`",
+    );
+    assert!(
+        errors("fn f<T: int>(T x) { }") == "E0119 Cannot find trait or constraint parameter `int`",
+    );
+    assert!(
+        errors("trait Conv<A, B> { fn conv(A x) -> B; } fn f<T: Conv>(T x) { }") ==
+        "E0119 trait `Conv` has 2 type parameters, and this bound names 1",
+    );
+    assert!(
+        errors(
+            "trait Conv<A, B> { fn conv(A x) -> B; } fn f<T>(T x) where Conv<T, string, int> { }",
+        ) == "E0119 trait `Conv` has 2 type parameters, and this bound names 3",
+    );
+    assert!(errors("fn f<T: Show + Show>(T x) -> string { return x.show(); }") == "");
+}
+
+test("aliases") {
+    assert!(errors("type P = Nope;") == "E0110 Unknown type `Nope`");
+    assert!(errors("type P = P;") == "E0119 type alias `P` is made of itself");
+    assert!(
+        errors("type A = B; type B = A; fn f(A x) { }") ==
+        "E0119 type alias `A` is made of itself\nE0119 type alias `B` is made of itself",
+    );
+}
+
+test("enums that are numbers and attributes of parts") {
+    assert!(
+        errors("#[repr] enum E { A = 1, B = 2 }") == "E0213 `#[repr(...)]` on enum `E` must be `#[repr(int)]`, `#[repr(float)]`, `#[repr(string)]`, or `#[repr(bool)]`",
+    );
+    assert!(
+        errors("#[repr(int)] enum E { A, B }") ==
+        "E0213 every case of scalar-backed enum `E` needs `= <literal>` (no auto-increment)",
+    );
+    assert!(
+        errors("#[repr(int)] enum E { A(int), B }") ==
+        "E0213 enum `E` cannot mix payload variants with `=` scalar cases",
+    );
+    assert!(
+        errors("#[repr(int)] enum E<T> { A, B }") ==
+        "E0213 scalar-backed enum `E` cannot have type parameters",
+    );
+    assert!(errors("enum E { #[foo] A, B }") == "E0119 Unknown attribute `foo`");
+    assert!(errors("class A { #[foo] pub x: int }") == "E0119 Unknown attribute `foo`");
+    assert!(
+        errors("class A { pub x: int } impl A { #[foo] pub fn f() { } }") ==
+        "E0119 Unknown attribute `foo`",
+    );
+    assert!(errors("trait Q<T> { #[foo] fn q(T x); }") == "E0119 Unknown attribute `foo`");
+}
+
+test("constants made of themselves") {
+    assert!(errors("const N: int = N + 1;") == "E0100 Cannot find value `N` in this scope");
+    assert!(errors("const A = B; const B = A;") == "E0100 Cannot find value `B` in this scope");
+    assert!(
+        errors("const A = f(); fn f() { return A + 1; }") ==
+        "E0119 the type of `A` is not known: it is made of itself",
+    );
+    assert!(errors("static let A: int = A;") == "E0100 Cannot find value `A` in this scope");
+    assert!(errors("const A = B + 1; const B = 1;") == "");
+}
+
+test("static fields and types without a value") {
+    assert!(
+        errors("class A<T> { pub static n: Vec<T> = Vec::new(), pub x: T }") ==
+        "E0119 static field `n` cannot have a type parameter of `A` in its type",
+    );
+    assert!(
+        errors("class A { x: never }") ==
+        "E0119 a field, a payload or a constant cannot have the type `never`",
+    );
+    assert!(
+        errors("enum E { F(never), A(int) }") ==
+        "E0119 a field, a payload or a constant cannot have the type `never`",
+    );
+}
+
+test("traits without a type parameter") {
+    assert!(
+        errors(
+            "trait M { } class A { } impl M for A { } fn f<T: M>(T x) { } fn g() { f(new A()); }",
+        ) == "",
+    );
+    assert!(
+        errors("trait M { } fn f<T: M>(T x) { } fn g() { f(1); }") ==
+        "E0119 No instance for `M<int>`",
+    );
+    assert!(
+        errors("trait M { fn mk() -> int; } fn f() -> int { return M::mk(); }") ==
+        "E0119 No instance for `M<_>`: nothing says which type it is",
+    );
+    assert!(
+        errors(
+            "trait M<T> { fn mk() -> int; } class A { } impl M for A { fn mk() -> int { return 3; } } fn f(A a) -> int { return a.mk(); }",
+        ) == "E0119 Function `mk` was called with too many arguments (it accepts 0, but argument #1 was given)",
+    );
+    assert!(
+        errors(
+            "trait Conv<A, B> { fn conv(A x) -> B; } impl Conv<int, string> { fn conv(int x) -> string { return \"\"; } }",
+        ) == "E0119 `Conv` is a trait; trait instances are written `impl Trait for Type`",
+    );
+}
+
+test("types that a trait names") {
+    assert!(
+        errors(
+            "trait Q<T> { type Out; fn q(T x) -> T::Out; } fn f<T>(T x) -> T::Out { return x.q(); }",
+        ) == "E0119 Cannot project associated type `Out` from `T` (no in-scope trait bound declares it)\nE0119 `.q()` needs a `Q` bound on `T`",
+    );
+    assert!(
+        errors(
+            "trait Q<T> { type Out; fn q(T x) -> T::Out; } fn f<T: Q>(T x) -> T::Out { return x.q(); } fn g() { let a: int = f(\"a\"); }",
+        ) == "E0119 No instance for `Q<string>`",
+    );
+    assert!(
+        errors("trait Q<T> { type Out; fn q(T x) -> T::Out; } class W<T: Q> { pub v: T::Out }") ==
+        "E0119 Cannot project associated type `Out` from `T` (no in-scope trait bound declares it)",
+    );
+}
+
+test("`...` for functions of one name") {
+    assert!(
+        errors(
+            "fn f(int a) -> int { return a; } fn f(int a, int b, int c) -> int { return a; } fn g() -> int { return f(...(1, 2)); }",
+        ) == "E0120 No overload of `f` accepts 2 arguments",
+    );
+    assert!(
+        errors(
+            "fn f(int a) -> int { return a; } fn f(int a, int b) -> int { return a; } fn g(Vec<int> v) -> int { return f(...v); }",
+        ) == "E0119 cannot spread dynamic-length array",
+    );
+    assert!(
+        errors(
+            "fn f(int a) -> int { return a; } fn f(int a, int b) -> int { return a; } fn g() -> int { return f(...5); }",
+        ) == "E0119 cannot spread value of type `int`",
+    );
+}
+
+test("the memory of the program") {
+    assert!(
+        errors("#[allocator] fn main() { }") == "E0416 `#[allocator(Strategy)]` selects a strategy on `fn main` with optional constant arguments",
+    );
+    assert!(
+        errors("#[memory(Arena)] #[memory(Arena)] fn main() { }") ==
+        "E0416 choose the program allocator only once",
+    );
+    assert!(
+        errors("#[allocator(Nope)] fn main() { }") == "E0416 unknown memory strategy `Nope` (expected `Counting` or `NoFree` or `Arena` or `MarkSweep`)",
+    );
+    assert!(
+        errors("#[allocator(Counting, foo = 4)] fn main() { }") ==
+        "E0416 unknown allocator argument `foo` for Counting",
+    );
+    assert!(
+        errors("#[memory] fn main() { }") == "E0119 `#[memory(Strategy)]` names one memory strategy",
+    );
+}
+
+test("types that grow with each call and cannot be one") {
+    assert!(
+        errors(
+            "shared class S<T> { pub v: T } fn go<T>(int n, S<T> s) -> int { if n == 0 { return 1; } return go(n - 1, new S(s)); } fn main() { go(20, new S(1)); }",
+        ) == "E0804 each call of `go` here is for a larger type and there is no end of them: `T` is `S<S<S<S<S<S<S<S<S<S<S<S<S<S<S<int>>>>>>>…`",
+    );
+    assert!(
+        errors(
+            "#[derive(Default)] class W<T> { pub v: T } fn long<T: Default>(int n, T x) -> T { if n == 0 { return T::default(); } let _ = long(n - 1, new W(x)); return x; } fn main() { let _ = long(25, 3); }",
+        ) == "E0804 the type that `default` is called on is known only when the program runs: the type parameters of the function grow with each call",
+    );
+    assert!(
+        errors(
+            "enum P<T> { Zero(T), Succ(P<(T, T)>) } fn size<T>(P<T> p) -> int { return match p { P::Zero(_) => 1, P::Succ(q) => 2 * size(q) }; } fn main() { let p: P<int> = P::Zero(1); let _ = size(p); }",
+        ) == "E0804 each call of `size` here is for a larger type and there is no end of them: `T` is `((((((((((((int, int), (int, int)), ((in…`",
+    );
+    assert!(
+        errors(
+            "trait Q<T> { type Out; fn q(T x) -> T::Out; } impl Q for int { type Out = int; fn q(int x) -> int { return x; } } impl Q for Option<T> { type Out = T; fn q(Option<T> x) -> T { return x.unwrap_or(panic \"none\"); } } fn go<T: Q>(int n, T x) -> int { let y = x.q(); if n == 0 { return 5; } return go(n - 1, Option::Some(x)); } fn main() { go(20, 5); }",
+        ) == "E0804 the type `Out` that `Q` names is known only when the program runs: the type parameters of the function grow with each call",
+    );
+}
+
+test("lengths of arrays that types do not know") {
+    assert!(
+        errors("fn main() { let a: [int; Nope] = [1]; }") ==
+        "E0100 Cannot find value `Nope` in this scope",
+    );
+    assert!(
+        errors("fn k() -> int { return 2; } const N = k(); fn main() { let a: [int; N] = [1, 2]; }") ==
+        "E0119 `N` cannot be the length of an array: types do not know its value",
+    );
+    assert!(
+        errors("static let N = 2; fn f([int; N] a) { }") ==
+        "E0119 `N` cannot be the length of an array: types do not know its value",
+    );
+    assert!(
+        errors("fn f() { let n = 2; let a: [int; n] = [1, 2]; }") ==
+        "E0119 `n` cannot be the length of an array: types do not know its value",
+    );
+    assert!(
+        errors("const N = 1 - 2; fn f() { let a: [int; N] = [1]; }") ==
+        "E0119 the length of an array cannot be -1",
+    );
+}
+
+test("names of modules that are not imported") {
+    assert!(
+        errors("fn f() { let e = io::IoError::NotFound; }") ==
+        "E0202 Cannot find enum, type or trait `io::IoError` in this scope",
+    );
+    assert!(
+        errors("use io::IoError; fn f() { let _ = io::sync::print(\"a\"); }") ==
+        "E0101 Cannot find function `io::sync::print`",
+    );
+    assert!(
+        errors("fn f() { let e: env::Foo = 3; }") ==
+        "E0119 Cannot resolve type projection `env::Foo`",
+    );
+}
+
+test("a constant that reads a static") {
+    assert!(
+        errors("static let N = 3; const X = N + 1; fn f() -> int { return X; }") == "E0134 const `X` is computed while compiling, but its initializer uses {read}: reads static `N` (read)",
+    );
+}

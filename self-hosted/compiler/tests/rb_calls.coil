@@ -1,0 +1,214 @@
+// @flags --allow-read --allow-write --allow-env
+// Calls, functions as values, loops that borrow, trait objects and functions of C: what
+// is taken, and what is an error rather than a refusal.
+use compiler::compile::compile_for;
+use compiler::target::machine_of;
+use mir::verify::verify;
+use syntax::diagnostic::Severity;
+use string::slice_bytes;
+use text::Joined;
+
+/// `CODE message @the text it is about` of each error of `source`, or why its functions
+/// have no code.
+fn wrong(string source) -> string {
+    let program = compile_for(
+        source,
+        fn (string path) => Option::None,
+        machine_of(["-A", "--allow-libc"], source),
+    );
+    let out: Vec<string> = [];
+    for d in program.found[0].diagnostics {
+        if d.severity == Severity::Error {
+            out.push(
+                d.code + " " + d.message + " @" + slice_bytes(source, d.start, d.end).unwrap_or("?"),
+            );
+        }
+    }
+    for f in program.functions {
+        if f.module == 0 {
+            match f.code {
+                Result::Ok(c) => {
+                    if let Result::Err(why) = verify(c.mir) {
+                        panic f.name + ": " + why;
+                    }
+                },
+                Result::Err(why) => {
+                    if f.name == "main" {
+                        out.push(why);
+                    }
+                },
+            }
+        }
+    }
+    return out.join("\n");
+}
+
+/// Panics where the errors of `source` are not `want`.
+fn says(string source, string want) {
+    let found = wrong(source);
+    if found != want {
+        panic source + "\n" + found;
+    }
+}
+
+const MANY: string = "fn sum(int a, int b, int... xs) -> int { return a + b * 10 + xs.len() * 100; } ";
+
+test("a call in part") {
+    says(MANY + "fn main() { let f = sum(1); let n: int = f(2, [1, 2]) + f(2)([1]); }", "");
+    says("fn k<T>(T a, T b) -> T { return b; } fn main() { let n: int = k(1)(2); }", "");
+    says(
+        MANY + "fn main() { let f: int -> int = sum(1); }",
+        "E0102 Type mismatch: expected `int -> int`, found `int -> Vec<int> -> int` @let f: int -> int = sum(1);",
+    );
+}
+
+test("a parameter of the type `()`") {
+    let g = "fn g(() x, int y) -> int { return y; } fn h(() x) -> int { return 4; } fn id<T>(T x) -> T { return x; } ";
+    says(g + "fn main() { let n: int = g()(3) + h() + h(()); let u: unit = id(); }", "");
+    says(
+        g +
+        "fn ap(() -> int f) -> int { return f(); } fn main() { let n = ap(h) + ap(fn () => 6); }",
+        "",
+    );
+    says("fn main() { let f = fn (() x) => 3; let n: int = f() + f(()); }", "");
+}
+
+test("arguments that are spread") {
+    says(
+        "fn add(int a, int b) -> int { return a + b; } fn f<T>(T x) -> int { return add(...x); } fn main() {}",
+        "E0119 cannot spread value of type `T` @...x",
+    );
+    says(
+        "fn mk(int a) -> (int -> int) { return fn (int b) use (a) => a + b; } fn main() { let n = mk(...(1, 2)); }",
+        "E0119 Function `mk` takes 1 argument and gives a function: a named or `...` argument does not go on to that @...(1, 2)",
+    );
+    says(
+        "fn id<T>(T x) -> T { return x; } fn f(forall T. T -> T g) -> int { return g(...(1,)); } fn main() { let n = f(id); }",
+        "",
+    );
+}
+
+test("a function of the runtime or of C as a value") {
+    let abs = "extern \"c\" { fn abs(int x) -> int; } fn ap(int -> int f, int x) -> int { return f(x); } ";
+    says(abs + "fn main() { let f = abs; let n: int = f(-3) + ap(abs, 2); let v = [abs]; }", "");
+    says(
+        "use string::to_bytes; fn main() { let f = to_bytes; let n: int = f(\"abc\").len(); }",
+        "",
+    );
+    says(
+        abs + "type F = extern fn(int) -> int; fn main() { let f: F = abs; }",
+        "E0102 Type mismatch: expected `extern fn(int) -> int`, found `int -> int` @let f: F = abs;",
+    );
+    says(
+        "use string::format; fn main() { let f = format; }",
+        "E0119 `format` can only be called, not used as a value @format",
+    );
+}
+
+test("calls of what is no function, and with names where none are known") {
+    says(
+        "fn main() { let f = 3; f(1); (1)(2); }",
+        "E0119 `f` is not a function: it has type `int` @f(1)\n" +
+        "E0119 this value is not a function: it has type `int` @(1)(2)",
+    );
+    says(
+        "fn f(int -> int g) -> int { return g(x: 1); } fn main() {}",
+        "E0119 Named arguments are not supported on this call to `g` @g(x: 1)",
+    );
+    says(
+        "fn mk(int a) -> string { return \"a\"; } fn main() { let x = mk(1, 2); }",
+        "E0119 Function `mk` was called with too many arguments (it accepts 1, but argument #2 was given) @mk(1, 2)",
+    );
+}
+
+const DLSYM: string = "extern \"c\" { fn dlsym(ptr h, string n) -> ptr; } type F = extern fn(int) -> int; class K { pub f: F } ";
+
+test("pointers to functions of C") {
+    says(
+        DLSYM + "fn main() { let f = dlsym(ptr::null(), \"abs\") as F; let k = new K(f); let n = (k.f)(-5) + k.f(-6) + f(...(-3,)); }",
+        "",
+    );
+    says(
+        DLSYM + "fn main() { let f = dlsym(ptr::null(), \"abs\") as F; let n = f(x: 1); }",
+        "E0119 Named arguments are not supported on this call to `f` @f(x: 1)",
+    );
+}
+
+const CMP: string = "extern \"c\" { fn memcmp(ptr a, ptr b, int n) -> int; fn snprintf(Vec<byte> b, int n, string f, ...) -> int; fn abs(int x) -> int; } fn main() { let v: Vec<byte> = [0]; ";
+
+test("calls of functions of C") {
+    says(CMP + "let n = abs(...(1,)) + memcmp(ptr::null(), ...(ptr::null(), 0)); }", "");
+    says(
+        CMP + "let n = snprintf(v, 1); }",
+        "E0119 Function `snprintf` was called with too few arguments (variadic; expects at least 3, got 2) @snprintf(v, 1)",
+    );
+    says(
+        CMP + "let n = snprintf(v, 1, \"\", ...(1, 2)); }",
+        "E0119 a `...` argument cannot fill the parameters of `snprintf`, a function of C @...(1, 2)",
+    );
+    says(
+        CMP + "let n = snprintf(v, 1, \"\", fn () => 3); }",
+        "E0119 variadic FFI argument #4 has non-marshallable type `unit -> int` @fn () => 3",
+    );
+}
+
+test("types that C has none for") {
+    says(
+        "extern gen fn f(int x) { yield 1; } fn main() {}",
+        "E0119 `extern fn f` cannot be called from C: it is a generator @f",
+    );
+    says("extern \"c\" { fn f(Foo x) -> int; } fn main() {}", "E0110 Unknown type `Foo` @Foo");
+    says(
+        "extern \"c\" { fn f(Option<int> x) -> int; } fn main() {}",
+        "E0119 Unknown FFI argument type @Option<int>",
+    );
+    says(
+        "type F = extern fn(Option<int>) -> int; fn f(F g) {} fn main() {}",
+        "E0403 Expected an FFI type tag @Option<int>",
+    );
+}
+
+test("functions of C of one name") {
+    says(
+        "extern \"c\" { fn abs(int x) -> int; fn abs(int y) -> int; } fn main() {}",
+        "E0121 Duplicate function `abs` with arity 1 and overlapping parameter types @fn abs(int y) -> int;",
+    );
+    says(
+        "extern \"c\" { fn abs(int x) -> int; fn abs(int x, ...) -> int; } fn main() { let n = abs(1) + abs(1, 2); }",
+        "",
+    );
+    says(
+        "fn abs(int x, int y) -> int { return x + y; } extern \"c\" { fn abs(int x) -> int; } fn main() { let n = abs(1) + abs(1, 2); }",
+        "",
+    );
+}
+
+test("the functions of `Vec` as values") {
+    says(
+        "fn main() { let f = Vec::new; let v: Vec<int> = f(); v.push(1); let w = Option::Some(3).map(Vec::with_capacity).unwrap_or(v); w.push(2); let from = Vec::from; let a: Vec<string> = from([\"x\", \"y\"]); let b = Option::Some([1.5]).map(Vec::from); let none = Vec::from; }",
+        "",
+    );
+    says(
+        "fn mk<T>(T x) -> Vec<T> { let f = Vec::new; let v: Vec<T> = f(); v.push(x); return v; } fn main() { let v = mk(\"a\"); let w = mk(1); }",
+        "",
+    );
+    says(
+        "fn main() { let f = Vec::from; let v = f(3); }",
+        "E0102 Type mismatch: expected `[a]`, found `int` @Vec::from",
+    );
+}
+
+test("spreads over all sorts of parameters") {
+    says(
+        MANY + "fn main() { let t = (4, 5, 6, 7); let n: int = sum(...(1, 2, 3)) + sum(...t) + sum(7, ...(8, 9)); }",
+        "",
+    );
+    says(
+        "fn f(int x) -> int { return x; } fn main() { let r = Option::Some(1).map(...[f]); }",
+        "E0119 spread expression is only valid in call argument lists @...[f]",
+    );
+    says(
+        MANY + "fn main() { let v = [sum]; let n = v[0](1, 2, [3], 4); }",
+        "E0119 This value was called with too many arguments (it accepts 3, but argument #4 was given) @v[0](1, 2, [3], 4)",
+    );
+}

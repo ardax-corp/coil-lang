@@ -215,6 +215,16 @@ impl Baker {
         if def.native || def.view || def.refusal.is_some() {
             raise Left::Other("a handle");
         }
+        if def.cells.len() > 0 {
+            // An object of a trait: its first word says which type the value in it has.
+            for c in def.cells {
+                let cell = self.classes[c];
+                if cell.tag == self.heap.at(w).words[0] {
+                    return self.instance(Ty::Class(c, cell.name, []), c, cell.name, w, path, n)?;
+                }
+            }
+            raise Left::Other("a handle");
+        }
         if name.starts_with("HashMap<") {
             // Where its entries are is different in each run.
             raise Left::Other("a `HashMap`");

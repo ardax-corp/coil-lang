@@ -10,7 +10,7 @@ use compiler::builtin::native_writes;
 use compiler::check::LocalKind;
 use compiler::check::global;
 use compiler::hir::Body;
-use compiler::mono::REMADE;
+use compiler::hir::REMADE;
 use compiler::hir::Kind;
 use compiler::hir::Node;
 use compiler::hir::Pat;
@@ -1246,12 +1246,8 @@ fn is_followed(Ty t, Body body) -> bool {
 /// Whether the argument `a` is another object made of what stands somewhere, for a
 /// function whose type parameter grows with each call (`mono`).
 fn is_remade(Body body, int a) -> bool {
-    if let Kind::Block(stmts, _) = body.exprs[a].kind {
-        if stmts.len() == 1 {
-            if let Kind::Let(l, Option::Some(x)) = body.exprs[stmts[0]].kind {
-                return body.locals[l].name == REMADE && root(body, x) != -1;
-            }
-        }
+    if let Kind::Call(_, name, words) = body.exprs[a].kind {
+        return name == REMADE && root(body, words[0]) != -1;
     }
     return false;
 }

@@ -1532,6 +1532,8 @@ impl Counter {
                     let r = self.root(v);
                     let late_of = NOT_KNOWN;
                     let word = v;
+                    // An archive says it of the first 32 payloads.
+                    let takes = takes && (!makes || to.len() < 32);
                     if r >= 0 {
                         if self.owned[r] < 0 || live.contains(self.number[r]) || met.contains(r) {
                             let late = takes && !yields && may_panic(x.op);

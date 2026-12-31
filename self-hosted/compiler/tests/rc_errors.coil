@@ -1,0 +1,229 @@
+// @flags --allow-read --allow-write --allow-env
+// Forms that no program of the corpus has: what is told of the wrong ones, and what
+// the right ones compute.
+use compiler::compile::compile;
+use syntax::diagnostic::Severity;
+use tests::assert;
+use text::{Joined, Searchable};
+
+/// `CODE message` of each error of `source`.
+fn errors(string source) -> string {
+    let out: Vec<string> = [];
+    for d in compile(source).found[0].diagnostics {
+        if d.severity == Severity::Error {
+            out.push(d.code + " " + d.message);
+        }
+    }
+    return out.join("\n");
+}
+
+/// The errors of `body` in a function, after `top`.
+fn inside(string top, string body) -> string {
+    return errors(top + " fn main() { " + body + " }");
+}
+
+/// Whether `body`, after `top`, gives `want` when it is run while compiling.
+fn gives(string top, string body, string want) {
+    let wrong = errors(
+        top + " fn told() -> string { " + body + " } fn same() -> int { let x = told(); if x != \"" +
+        want + "\" { panic x; } return 1; } const OK: int = same();",
+    );
+    if wrong != "" {
+        panic wrong;
+    }
+}
+
+test("operators on what they do not take") {
+    assert!(
+        inside("", "let x = () < ();").starts_with("E0102 cannot compare operands of type `unit`"),
+    );
+    assert!(
+        inside("", "let f = fn (int x) => x; let b = f < f;") ==
+        "E0102 cannot compare operands of type `int -> int` with `<`",
+    );
+    assert!(
+        inside("class C { a: int }", "let x = +new C(1);") ==
+        "E0102 cannot apply unary `+` to a value of type `C`",
+    );
+    assert!(
+        inside("", "let s = \"a\"; s -= \"b\";") ==
+        "E0102 cannot apply `-=` to operands of type `string`",
+    );
+}
+
+test("names that are no values") {
+    let c = "class C { a: int }";
+    assert!(inside(c, "let x = C;") == "E0100 Cannot find value `C` in this scope");
+    assert!(inside(c, "let x = C(1);") == "E0101 Cannot find function `C`");
+    assert!(inside("", "let x = foo::bar();") == "E0101 Cannot find function `foo::bar`");
+    assert!(inside("", "let x = foo::bar;") == "E0100 Cannot find static member `foo::bar`");
+    assert!(
+        inside("", "let x = Foo::bar();") ==
+        "E0202 Cannot find enum, type or trait `Foo` in this scope",
+    );
+    assert!(
+        inside("enum E { A(int) }", "let x = E::A;") ==
+        "E0205 Constructor `E::A` payload shape mismatch (declared as tuple, called as unit)",
+    );
+    assert!(inside("", "let x = new int(3);").ends_with("E0104 Cannot instantiate non-class type"));
+}
+
+test("names of functions of built-in types") {
+    assert!(
+        inside("", "let f = Vec::push;") ==
+        "E0119 `Vec::push` is an instance method; call it on a value (`obj.push(...)`)",
+    );
+    assert!(
+        inside("", "let v: Vec<int> = []; v.push();") ==
+        "E0119 `Vec::push` is called without its `x`",
+    );
+    assert!(
+        inside("", "let v: Vec<int> = []; v.push(y: 1);") ==
+        "E0207 Unknown named argument `y` in call to `Vec::push`",
+    );
+    assert!(
+        inside("", "let v: Vec<int> = []; v.push(...[1]);") ==
+        "E0119 spread expression is only valid in call argument lists",
+    );
+}
+
+test("methods a type does not have") {
+    let d = "class D { x: int }";
+    assert!(inside(d, "let a = new D(1).hash();") == "E0119 No instance for `Hash<D>`");
+    assert!(
+        inside("", "let v: Vec<int> = [1]; let a = v.hash();") ==
+        "E0119 No instance for `Hash<Vec<int>>`",
+    );
+    assert!(
+        inside("", "let v: Vec<int> = [1]; let a = v.sorted();") ==
+        "E0101 Cannot find method `sorted` on class `Vec`",
+    );
+    assert!(
+        inside("", "let o = Option::None; let a = o.unwrap();") ==
+        "E0101 Cannot find method `unwrap` on class `Option`",
+    );
+    assert!(
+        inside("", "let v = Vec::new(); let a = v[0].foo();") ==
+        "E0104 Cannot call method `foo` on non-class type",
+    );
+    assert!(
+        inside("", "let v = Vec::new(); let a = v[0].foo;") ==
+        "E0119 Cannot access field `foo` on non-record type",
+    );
+    assert!(
+        inside("readonly class C { a: fn(int) -> int }", "let c = new C(fn (int x) => x).hash();") ==
+        "E0119 No instance for `Hash<C>`",
+    );
+}
+
+test("casts") {
+    let not = "is not a cast target (`int`, `float`, `byte`, `bool` or a byte array `[byte; N]`)";
+    let only = "only `int`, `float`, `byte` and `bool` values convert with `as`";
+    assert!(
+        inside("enum E { A }", "let e = 1 as E;") == "E0102 cannot cast `int` to `E`: `E` " + not,
+    );
+    assert!(
+        inside("", "let e = [1] as Vec<int>;") ==
+        "E0102 cannot cast `[int; 1]` to `Vec<int>`: `Vec<int>` " + not,
+    );
+    assert!(inside("", "let e = () as int;") == "E0102 cannot cast `unit` to `int`: " + only);
+    assert!(
+        errors("fn f<T>(T x) -> int { return x as int; }") ==
+        "E0102 cannot cast this value to `int`: " + only,
+    );
+    assert!(
+        inside("", "let e = Vec::new() as Vec<byte>;") == "E0102 cannot cast `Vec<a>` to `Vec<byte>`: only a byte array or a string converts to a byte array",
+    );
+}
+
+test("payloads and arrays of another type") {
+    assert!(
+        inside("enum E { A(int, string) }", "let e = E::A(\"a\", \"b\");") ==
+        "E0102 Type mismatch: expected `int`, found `string`",
+    );
+    assert!(
+        inside("enum E { A(Vec<int>) }", "let e = E::A([\"a\"]);") ==
+        "E0102 Type mismatch: expected `Vec<int>`, found `[string; 1]`",
+    );
+}
+
+test("a spread into packed arguments") {
+    let f = "fn f(int a, ... xs) -> int { return a; }";
+    assert!(inside(f, "let x = f(1, ...3);") == "E0119 cannot spread value of type `int`");
+    assert!(
+        inside(f, "let v: Vec<int> = [1]; let x = f(1, ...v);") ==
+        "E0119 cannot spread dynamic-length array",
+    );
+    gives(f, "return (f(...(5,)) + f(4, ...(1, \"a\"))).show();", "9");
+}
+
+test("patterns that match everything or nothing") {
+    assert!(inside("", "if let _ = 3 { }") == "E0216 `_` is not a match catch-all; use `default`");
+    assert!(
+        inside("", "match 3 { Foo::A(x) => {}, default => {} }") ==
+        "E0211 Pattern references unknown constructor `Foo::A`",
+    );
+}
+
+test("constants that need themselves") {
+    assert!(
+        errors("const X: int = Y; const Y: int = X;")
+            .starts_with("E0100 Cannot find value `Y` in this scope"),
+    );
+    assert!(
+        errors("const X: int = f(); fn f() -> int { return X; }")
+            .starts_with("E0134 const `X` could not be computed while compiling: its own value"),
+    );
+    assert!(errors("const X: int = Y + 1; const Y: int = 2;") == "");
+}
+
+test("names for the arguments of `Vec`") {
+    gives(
+        "",
+        "let v: Vec<int> = [1, 2]; v.insert(x: 7, i: 0); v.push(x: 9); let w: Vec<int> = Vec::from(arr: [3]); return v.show() + w.show();",
+        "[7, 1, 2, 9][3]",
+    );
+    gives(
+        "fn s(Vec<int> at, int n) -> int { at.push(n); return n; }",
+        "let v: Vec<int> = [5]; let n = 1; v.insert(x: n + 1, i: n); return v.show();",
+        "[5, 2]",
+    );
+}
+
+test("equal lists by the name of the method") {
+    gives(
+        "",
+        "let v: Vec<int> = [1]; let o = Option::Some(1); return v.eq([1]).show() + v.ne([1]).show() + o.eq(Option::None).show();",
+        "truefalsefalse",
+    );
+}
+
+test("a part of a value without a name is assigned") {
+    gives(
+        "class C { pub a: int, pub v: Vec<int> } fn f(Vec<int> kept) -> C { return new C(1, kept); }",
+        "let v: Vec<int> = [1]; f(v).v[0] = 3; f(v).a = 4; return v.show();",
+        "[1]",
+    );
+}
+
+test("long byte arrays") {
+    gives(
+        "",
+        "let v: Vec<byte> = []; for i in 0..100 { v.push(i as byte); } let a = v as [byte; 100]; a[0] = 7; let w = a as Vec<byte>; w.push(1); return (v[0], a[0], a[99], w.len()).show();",
+        "(0, 7, 99, 101)",
+    );
+}
+
+test("a name of a generic function that takes another") {
+    gives(
+        "fn id<T>(T x) -> T { return x; } fn inc(int x) -> int { return x + 1; }",
+        "let f = id; f = inc; return f(1).show();",
+        "2",
+    );
+}
+
+test("a trait method as a value") {
+    assert!(
+        errors("fn g<T: Show>(T x) { let f = T::show; }") == "E0119 `T::show` is an instance method of trait `Show`; call it on a value (`obj.show(...)`)",
+    );
+}

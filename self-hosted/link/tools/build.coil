@@ -187,7 +187,26 @@ impl Builder {
         }
         let pieces = self.runtime(chosen.memory)?;
         pieces.push(new Piece(program, "", files(program, file, roots, folder), false, exports));
-        let l = link(pieces, self.cases, chosen.memory)?;
+        let l = match link(pieces, self.cases, chosen.memory) {
+            Result::Ok(l) => l,
+            Result::Err(why) => {
+                // What is wrong with a function for C is told at its place, which only
+                // the text with its `extern` says.
+                let own = compile_for(chosen.source, find, machine);
+                let told = if exports.len() > 0 && own.functions.len() == 0 {
+                    own.errors(file)
+                } else {
+                    ""
+                };
+                return Result::Err(
+                    if told == "" {
+                        why
+                    } else {
+                        told
+                    },
+                );
+            },
+        };
         if self.faster {
             optimize_program(l.section, l.roots());
         }

@@ -63,6 +63,7 @@ use compiler::types::record_fields;
 use compiler::types::is_float;
 use compiler::types::is_param;
 use compiler::types::is_range;
+use compiler::types::is_shared;
 use compiler::types::is_tuple;
 use compiler::types::is_vec;
 use compiler::types::parts;
@@ -312,9 +313,37 @@ impl Builder {
                     Kind::Global(spelled(e), c.value.unwrap_or(Known::Int(0))),
                 )
             }
+        } else if self.own_local(e.id) < 0 && spelled(e).starts_with("Vec::") {
+            self.vec_value(e, ty)
         } else {
             self.add(ty, e.start, e.end, Kind::Local(self.local(e.id)))
         };
+    }
+
+    /// `Vec::new` and the like as a value.
+    fn vec_value(Expr e, Ty ty) -> int {
+        let name = spelled(e);
+        let (takes, gives) = match ty {
+            Ty::Fn(takes, gives) => (takes, gives),
+            default => (Vec::new(), ty),
+        };
+        return self.calling_lambda(
+            e,
+            name,
+            ty,
+            takes,
+            gives,
+            fn (Vec<int> words) use (name) => Kind::Vec(
+                if name == "Vec::new" {
+                    VecFn::New
+                } else if name == "Vec::from" {
+                    VecFn::From
+                } else {
+                    VecFn::WithCapacity
+                },
+                words,
+            ),
+        );
     }
 
     fn function_value(Expr e, Ty ty) -> int {
@@ -326,7 +355,82 @@ impl Builder {
             },
             default => spelled(e),
         };
+        if self.checked.functions[at].native != "" {
+            return self.runtime_value(e, at, name, ty);
+        }
         return self.given(e, self.add(ty, e.start, e.end, Kind::Fn(at, name)));
+    }
+
+    /// Function `at` of the runtime or of C as a value: a lambda that calls it, since
+    /// only a call says how its arguments are given.
+    fn runtime_value(Expr e, int at, string name, Ty ty) -> int {
+        let sig = self.checked.functions[at];
+        return self.calling_lambda(
+            e,
+            name,
+            ty,
+            sig.params,
+            sig.returns,
+            fn (Vec<int> words) use (at, name) => Kind::Call(at, name, words),
+        );
+    }
+
+    /// A lambda of type `ty` that takes `takes` and gives what `call` makes of them.
+    fn calling_lambda(
+        Expr e,
+        string name,
+        Ty ty,
+        Vec<Ty> takes,
+        Ty gives,
+        fn(Vec<int>) -> Kind call,
+    ) -> int {
+        let locals: Vec<Local> = [];
+        for t in takes {
+            locals.push(new Local("a" + locals.len().show(), t, LocalKind::Param, Option::None));
+        }
+        let body = new Body(
+            name,
+            Option::None,
+            false,
+            locals.len(),
+            locals,
+            gives,
+            self.body.enums,
+            self.body.classes,
+            self.body.generic,
+            HashMap::new(),
+            Vec::new(),
+            0,
+            0,
+            true,
+            Vec::new(),
+            HashMap::new(),
+            HashMap::new(),
+            false,
+            Option::None,
+        );
+        let inner = new Builder(
+            self.checked,
+            body,
+            self.module,
+            -1,
+            locals.len() - 1,
+            0,
+            Vec::new(),
+            [],
+            Option::None,
+            (0, 0, 0),
+            HashMap::new(),
+            self.key + "::<value@" + e.start.show() + ">",
+            [],
+        );
+        let words: Vec<int> = [];
+        for i in 0..locals.len() {
+            words.push(inner.add(locals[i].ty, e.start, e.end, Kind::Local(i)));
+        }
+        inner.body.root = inner.add(gives, e.start, e.end, call(words));
+        self.body.lambdas.push(inner.body);
+        return self.add(ty, e.start, e.end, Kind::Lambda(self.body.lambdas.len() - 1, name, []));
     }
 
     /// The lambda `e` as a body of its own, and the locals it holds.
@@ -437,6 +541,16 @@ impl Builder {
         return x;
     }
 
+    /// What the call `e` passes: a call without arguments of what takes a `()` passes
+    /// that.
+    fn passed(Expr e, Vec<Arg> args) -> Vec<int> {
+        return if args.len() == 0 && self.checked.units.contains(e.id) {
+            [self.add(Ty::Unit, e.start, e.end, Kind::Unit)]
+        } else {
+            self.arguments(args)
+        };
+    }
+
     /// A call whose arguments are all of one function.
     fn call(Expr e, Expr f, Vec<Arg> args, Ty ty) -> int {
         if self.own_local(e.id) >= 0 {
@@ -476,12 +590,21 @@ impl Builder {
             let of = self.expr(f);
             return self.given(
                 e,
-                self.add(ty, e.start, e.end, Kind::CallValue(of, self.arguments(args))),
+                self.add(ty, e.start, e.end, Kind::CallValue(of, self.passed(e, args))),
             );
+        }
+        let tag = self.checked.case_of[e.id];
+        let at = self.checked.callee_of[e.id];
+        if tag < 0 && at >= 0 && self.calls_pointer(at) {
+            // The address is the first argument.
+            let words: Vec<int> = [self.expr(f)];
+            for x in self.arguments(args) {
+                words.push(x);
+            }
+            return self.given(e, self.add(ty, e.start, e.end, Kind::Call(at, "value", words)));
         }
         if let ExprKind::Field(x, name) = peel(f).kind {
             let v = self.expr(x);
-            let at = self.checked.callee_of[e.id];
             if at >= 0 && !is_param(ty) {
                 if let Kind::Resume(_, _) = self.body.exprs[v].kind {
                     if name.text == "expect_yield" {
@@ -500,7 +623,7 @@ impl Builder {
             }
             if at >= 0 {
                 let words: Vec<int> = [v];
-                for x in self.arguments(args) {
+                for x in self.passed(e, args) {
                     words.push(x);
                 }
                 if name.text == "unwrap_or" &&
@@ -516,6 +639,13 @@ impl Builder {
                 Kind::Len(v)
             } else if is_vec(self.body.exprs[v].ty) {
                 let words: Vec<int> = [v];
+                let named = false;
+                for a in args {
+                    named = named || a.name.is_some();
+                }
+                if named {
+                    return self.vec_named(e, name.text, v, args, ty);
+                }
                 for a in args {
                     words.push(self.expr(a.value));
                 }
@@ -525,17 +655,7 @@ impl Builder {
             };
             return self.add(ty, e.start, e.end, kind);
         }
-        let tag = self.checked.case_of[e.id];
-        let at = self.checked.callee_of[e.id];
-        if tag < 0 && at >= 0 && self.calls_pointer(at) {
-            // The address is the first argument.
-            let words: Vec<int> = [self.expr(f)];
-            for x in self.arguments(args) {
-                words.push(x);
-            }
-            return self.given(e, self.add(ty, e.start, e.end, Kind::Call(at, "value", words)));
-        }
-        let words = self.arguments(args);
+        let words = self.passed(e, args);
         if tag < 0 && at >= 0 {
             let name = match peel(f).kind {
                 ExprKind::Path(p) => self.called(p, at),
@@ -564,7 +684,11 @@ impl Builder {
                     } else {
                         VecFn::WithCapacity
                     },
-                    words,
+                    if words.len() == 1 {
+                        [self.argument(words[0])]
+                    } else {
+                        words
+                    },
                 )
             },
         );
@@ -956,6 +1080,44 @@ impl Builder {
         return (stmts, out);
     }
 
+    /// The call `e` of the method `name` of the `Vec` `v`, whose arguments have names.
+    fn vec_named(Expr e, string name, int v, Vec<Arg> args, Ty ty) -> int {
+        let words: Vec<int> = [v];
+        for x in self.arguments(args) {
+            words.push(x);
+        }
+        let slots: Vec<int> = [0];
+        for i in 1..words.len() {
+            slots
+                .push(
+                    match self.body.exprs[words[i]].kind {
+                        // `insert(i, x)` is the only one of two.
+                        Kind::Named(n, _) => if args.len() == 1 || n == "i" {
+                            1
+                        } else {
+                            2
+                        },
+                        default => i,
+                    },
+                );
+        }
+        let (stmts, all) = self.ahead(e, words, slots, 1);
+        let sorted: Vec<int> = [all[0]];
+        for slot in 1..all.len() {
+            for i in 1..all.len() {
+                if slots[i] == slot {
+                    sorted.push(self.argument(all[i]));
+                }
+            }
+        }
+        let call = self.given(e, self.add(ty, e.start, e.end, Kind::Vec(vec_method(name), sorted)));
+        return if stmts.len() > 0 {
+            self.add(ty, e.start, e.end, Kind::Block(stmts, Option::Some(call)))
+        } else {
+            call
+        };
+    }
+
     /// What tells function `at` from others of its name.
     fn place_text(int at) -> string {
         let f = self.checked.functions[at];
@@ -998,6 +1160,14 @@ impl Builder {
     /// The call `at` with what the type parameters of the function are there.
     fn given(Expr e, int at) -> int {
         if let Option::Some(types) = self.checked.given.get(e.id) {
+            if let Option::Some(x) = self.stands {
+                // An invariant says them with the parameters of its class.
+                let own: Vec<Ty> = [];
+                for t in types {
+                    own.push(with(t, x[1]));
+                }
+                types = own;
+            }
             self.body.given.insert(at, types);
         }
         return at;
@@ -2634,7 +2804,48 @@ impl Builder {
         } else {
             ty
         };
-        return self.add(of, e.start, e.end, Kind::Assign(place, v, Gives::Nothing));
+        let id = self.add(of, e.start, e.end, Kind::Assign(place, v, Gives::Nothing));
+        return self.named_first(e, place, id);
+    }
+
+    /// The assignment `id` to `place`. Where that is a part of a value without a
+    /// name, `f().n = 1`, the value has one here.
+    fn named_first(Expr e, int place, int id) -> int {
+        let r = place;
+        while true {
+            if let Kind::Field(x, _) = self.body.exprs[r].kind {
+                r = x;
+            } else if let Kind::Index(x, _) = self.body.exprs[r].kind {
+                r = x;
+            } else if let Kind::Item(x, _) = self.body.exprs[r].kind {
+                r = x;
+            } else {
+                break;
+            }
+        }
+        let base = self.body.exprs[r];
+        let named = match base.kind {
+            Kind::Call(_, _, _) => false,
+            Kind::Make(_, _) => false,
+            Kind::Array(_) => false,
+            Kind::New(_, _) => false,
+            Kind::Vec(_, _) => false,
+            Kind::Match(_, _) => false,
+            default => true,
+        };
+        if named || r == place || is_shared(base.ty, self.body.classes) {
+            return id;
+        }
+        let from = self.add(base.ty, base.start, base.end, base.kind);
+        let t = self.temp("base", base.ty);
+        let first = self.add(Ty::Unit, base.start, base.end, Kind::Let(t, Option::Some(from)));
+        self.body.exprs[r] = new Node(base.ty, base.start, base.end, Kind::Local(t));
+        return self.add(
+            self.body.exprs[id].ty,
+            e.start,
+            e.end,
+            Kind::Block([first], Option::Some(id)),
+        );
     }
 
     fn adjust(Expr e, Adjust a, Ty ty) -> int {

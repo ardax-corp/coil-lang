@@ -174,16 +174,29 @@ fn choose(
     let items = parse(source).tree.items;
     let name = "";
     let given: Vec<AttrArg> = [];
-    if let Option::Some(a) = mark(items) {
+    // The checker reports what is wrong with an attribute that stays there.
+    let written = new Chosen(builtin(0), source, modules);
+    let all = marks(items);
+    if all.len() > 1 {
+        return Result::Ok(written);
+    }
+    for a in all {
         for x in a.args {
             match x.key {
                 Option::Some(_) => given.push(x),
                 Option::None => {
                     if let AttrValue::Name(n) = x.value {
-                        name = n;
+                        if name == "" {
+                            name = n;
+                            continue;
+                        }
                     }
+                    return Result::Ok(written);
                 },
             }
+        }
+        if name == "" || a.name.text == "memory" && a.args.len() != 1 {
+            return Result::Ok(written);
         }
         source = blank(source, a.start, a.end);
     }
@@ -202,7 +215,12 @@ fn choose(
         if name != "" && flag != "" && plain != code && flag != name {
             return Result::Err(disagrees(name, flag));
         }
-        return Result::Ok(new Chosen(configured(code, given)?, source, modules));
+        return Result::Ok(
+            match configured(code, given) {
+                Result::Ok(memory) => new Chosen(memory, source, modules),
+                Result::Err(_) => written,
+            },
+        );
     }
     let own = imported(items, name);
     for r in registered(source, find) {
@@ -233,29 +251,27 @@ fn choose(
         }
         return Result::Ok(new Chosen(own_strategy(r, given)?, source, modules));
     }
-    return Result::Err(
-        "no memory strategy `" + if name != "" {
-            name
-        } else {
-            flag
-        } + "`",
-    );
+    if name != "" {
+        return Result::Ok(written);
+    }
+    return Result::Err("no memory strategy `" + flag + "`");
 }
 
-/// The attribute of `main` that names a strategy.
-fn mark(Vec<Item> items) -> Option<Attribute> {
+/// The attributes of `main` that name a strategy.
+fn marks(Vec<Item> items) -> Vec<Attribute> {
+    let out: Vec<Attribute> = [];
     for item in items {
         if let ItemKind::Function(f) = item.kind {
             if f.name.text == "main" {
                 for a in item.attrs {
                     if a.name.text == "memory" || a.name.text == "allocator" {
-                        return Option::Some(a);
+                        out.push(a);
                     }
                 }
             }
         }
     }
-    return Option::None;
+    return out;
 }
 
 /// The class that `name` is in a file with these items, `a::b::C`.
