@@ -1,7 +1,9 @@
 // The runtime for each program: made once for each memory strategy, and kept in a folder,
 // if one is given, with its machine code (`native::kept`).
 use armature::image::Plan;
+use conv::parse_int;
 use io::file::read_bytes;
+use io::file::read_text;
 use io::file::write_bytes;
 use io::fs::create_dir_all;
 use link::link::Linked;
@@ -9,6 +11,7 @@ use link::memory::Memory;
 use mir::func::Section;
 use mir::read::read_section;
 use mir::write::write_section;
+use native::crew::Orders;
 use native::kept::Kept;
 use native::kept::written;
 use native::machine::Machine;
@@ -26,28 +29,62 @@ shared class Runtimes {
     source: string,
     /// The folder they are kept in, "" for none.
     kept: string,
+    /// The threads that make code, and the folder for that of programs, "" for none.
+    pub threads: int,
+    folder: string,
     flags: Vec<string>,
     made: Vec<Section>,
 }
 
 impl Runtimes {
-    /// `source` is that of `rt.coil`.
-    pub static fn new(Machine machine, string source, string kept) -> Runtimes {
+    /// Those for programs of `machine`, as the flags `argv` say: `--prelude DIR` has
+    /// `rt.coil`, `--runtime DIR` keeps what is made of it and `--cache DIR` the code of the
+    /// programs. `--jobs N` threads make code, one for each core without it.
+    pub static fn asked(Vec<string> argv, Machine machine) -> Result<Runtimes, string> {
+        let source = read_source(after(argv, "--prelude") + "/rt.coil")?;
+        let kept = after(argv, "--runtime");
         if kept != "" {
             // A folder that cannot be made keeps nothing.
             let _ = create_dir_all(kept);
         }
-        return new Runtimes(machine, source, kept, [], []);
+        let threads = cores();
+        let jobs = after(argv, "--jobs");
+        if jobs != "" {
+            threads = parse_int(jobs).unwrap_or(0);
+            if threads < 1 {
+                raise "`--jobs` needs a number of threads";
+            }
+        }
+        return Result::Ok(
+            new Runtimes(machine, source, kept, threads, after(argv, "--cache"), [], []),
+        );
     }
 
     /// The object of `l`, with the runtime for its memory.
     pub fn object(Linked l, bool opt) -> Result<Vec<byte>, string> {
-        return program_object(self.machine, l, self.of(l.memory)?, opt, self.keeper(l, opt)?);
+        return program_object(
+            self.orders(opt),
+            self.machine,
+            l,
+            self.of(l.memory)?,
+            self.keeper(l, opt)?,
+        );
     }
 
     /// The same as an image for pages of so many bytes.
     pub fn image(Linked l, bool opt, int page) -> Result<Plan, string> {
-        return program_image(self.machine, page, l, self.of(l.memory)?, opt, self.keeper(l, opt)?);
+        return program_image(
+            self.orders(opt),
+            self.machine,
+            page,
+            l,
+            self.of(l.memory)?,
+            self.keeper(l, opt)?,
+        );
+    }
+
+    fn orders(bool opt) -> Orders {
+        return new Orders(self.machine.spec, opt, self.threads, self.folder);
     }
 
     /// What gives the code kept for programs like `l`.
@@ -120,4 +157,41 @@ fn sum(string text) -> int {
         n = (n * 31 + (b as int)) % 1000000007;
     }
     return n;
+}
+
+fn read_source(string path) -> Result<string, string> {
+    return match read_text(path) {
+        Result::Ok(text) => Result::Ok(text),
+        Result::Err(_) => Result::Err("cannot read " + path),
+    };
+}
+
+/// What comes after the last `flag`, or "".
+fn after(Vec<string> argv, string flag) -> string {
+    let out = "";
+    for i in 0..argv.len() - 1 {
+        if argv[i] == flag {
+            out = argv[i + 1];
+        }
+    }
+    return out;
+}
+
+/// How many threads this computer runs at a time, as far as it tells, and 8 at most:
+/// what one thread does first is not enough work for more.
+fn cores() -> int {
+    let n = 1;
+    // Such as "0-3", or "0,2-3" with one of four turned off.
+    let list = read_text("/sys/devices/system/cpu/online").unwrap_or("");
+    for part in list.trim().split(",") {
+        let ends = part.split("-");
+        if let Result::Ok(last) = parse_int(ends[ends.len() - 1]) {
+            n = last + 1;
+        }
+    }
+    return if n > 8 {
+        8
+    } else {
+        n
+    };
 }

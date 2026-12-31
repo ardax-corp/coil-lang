@@ -1,0 +1,328 @@
+// Makes the machine code of many functions on several threads, and keeps it in a folder for
+// later programs. The code goes out in the order the functions came in, so the program is
+// the same whatever the number of threads and whatever the folder has.
+use armature::cache::checksum;
+use armature::cache::restore;
+use armature::cache_codec::encode;
+use armature::cache_files::files;
+use armature::cache_key::key;
+use armature::cache_store::Store;
+use armature::coalesce_params::coalesce_params;
+use armature::compile_sites::Isolated;
+use armature::compile_sites::isolate;
+use armature::compile_unit::compile_isolated;
+use armature::compiled::Body;
+use armature::cse::reuse_graph_values;
+use armature::dead::remove_dead_values;
+use armature::division::reduce_graph_divisions;
+use armature::fold::fold_graph_constants;
+use armature::graph::Graph;
+use armature::graph_forward::forward_graph_loads;
+use armature::ir::Error;
+use armature::jumps::bypass_jumps;
+use armature::loops::reorder;
+use armature::merge::merge_blocks;
+use armature::offsets::fold_graph_offsets;
+use armature::portable::Snapshot;
+use armature::portable::freeze;
+use armature::simplify::propagate_branches;
+use armature::targets::TargetSpec;
+use native::code::said;
+use native::edges::steady;
+use native::shapes::scaled;
+use native::shapes::shaped;
+use thread::{Receiver, Sender, Thread, channel, close, join, recv, send, spawn, try_recv};
+
+/// Names the passes of `tidied` in the keys of the folder. One who changes them, or their
+/// order, gives them another.
+const PASSES: string = "coil native 1";
+
+/// How much work goes to a thread at a time, in operations. Less than that is done without.
+const LOAD: int = 2000;
+
+/// How the code is made.
+class Orders {
+    pub spec: TargetSpec,
+    /// Whether the functions get the passes of the backend.
+    pub opt: bool,
+    /// The threads that make it, this one with them.
+    pub threads: int,
+    /// The folder it is kept in, "" for none.
+    pub folder: string,
+}
+
+/// The same function with less to do.
+fn tidied(Graph g) -> Graph {
+    let passes: Vec<Graph -> Graph> = [
+        fold_graph_constants,
+        fold_graph_offsets,
+        propagate_branches,
+        bypass_jumps,
+        merge_blocks,
+        scaled,
+        reduce_graph_divisions,
+        forward_graph_loads,
+        reuse_graph_values,
+        coalesce_params,
+        remove_dead_values,
+        reorder,
+        steady,
+        shaped,
+    ];
+    for pass in passes {
+        g = pass(g);
+    }
+    return g;
+}
+
+/// The code of one function.
+fn made(Orders how, Option<Store> store, Isolated input) -> Result<Body, Error> {
+    let id = "";
+    if let Option::Some(s) = store {
+        id = key(
+            how.spec,
+            false,
+            if how.opt {
+                PASSES
+            } else {
+                "coil native"
+            },
+            input.graph,
+        );
+        if let Option::Some(record) = s.lookup(id) {
+            if let Option::Some(body) = restore(id, record) {
+                return Result::Ok(body);
+            }
+        }
+    }
+    if how.opt {
+        input.graph = tidied(input.graph);
+    }
+    let body = compile_isolated(how.spec, false, input)?;
+    if let Option::Some(s) = store {
+        let bytes = encode(body);
+        for b in checksum(id, bytes, bytes.len()) {
+            bytes.push(b);
+        }
+        let _ = s.publish(id, bytes);
+    }
+    return Result::Ok(body);
+}
+
+fn store_of(Orders how) -> Option<Store> {
+    return if how.folder == "" {
+        Option::None
+    } else {
+        Option::Some(files(how.folder))
+    };
+}
+
+/// Some functions for one thread, with the place of the first among all.
+class Work {
+    pub at: int,
+    pub graphs: Vec<Snapshot>,
+}
+
+/// Their code.
+class Done {
+    pub at: int,
+    pub bodies: Vec<Result<Body, Error>>,
+}
+
+/// What a thread gets: where work comes from, and where its results go.
+class Post {
+    pub how: Orders,
+    pub from: Receiver<Work>,
+    pub to: Sender<Done>,
+}
+
+fn all_made(Orders how, Option<Store> store, Work work) -> Done {
+    let out: Vec<Result<Body, Error>> = Vec::with_capacity(work.graphs.len());
+    for g in work.graphs {
+        out.push(made(how, store, g.isolated()));
+    }
+    return new Done(work.at, out);
+}
+
+/// What a thread does, until there is no more work.
+fn serve(Post post) -> int {
+    let store = store_of(post.how);
+    while let Result::Ok(work) = recv(post.from) {
+        let _ = send(post.to, all_made(post.how, store, work));
+    }
+    return 0;
+}
+
+/// The threads and what goes to them and back.
+class Threads {
+    pub all: Vec<Thread<int>>,
+    pub work: Sender<Work>,
+    pub left: Receiver<Work>,
+    pub to: Sender<Done>,
+    pub done: Receiver<Done>,
+}
+
+/// `define` takes the code of the function with a symbol.
+shared class Crew {
+    how: Orders,
+    store: Option<Store>,
+    define: fn(string, Body) -> Result<int, Error>,
+    threads: Option<Threads>,
+    /// The functions so far, each with its symbol and its name for people, and the code of
+    /// those that have some.
+    names: Vec<(string, string)>,
+    bodies: Vec<Option<Result<Body, Error>>>,
+    /// How many of them are out.
+    out: int,
+    /// The last ones, which no thread has yet, and how much there is to do for them.
+    graphs: Vec<Snapshot>,
+    load: int,
+    /// How many pieces of work are with the threads.
+    waits: int,
+}
+
+impl Crew {
+    pub static fn new(Orders how, fn(string, Body) -> Result<int, Error> define) -> Crew {
+        return new Crew(how, store_of(how), define, Option::None, [], [], 0, [], 0, 0);
+    }
+
+    /// Makes the code of `g` some time before `finish` is done.
+    pub fn add(string symbol, string name, Graph g) -> Result<unit, string> {
+        self.names.push((symbol, name));
+        if self.how.threads < 2 {
+            self.bodies.push(Option::Some(made(self.how, self.store, isolate(g))));
+            return self.give();
+        }
+        self.bodies.push(Option::None);
+        self.graphs.push(freeze(g));
+        for b in g.blocks {
+            self.load += b.nodes.len() + 1;
+        }
+        if self.load < LOAD {
+            return Result::Ok(());
+        }
+        self.hand_on()?;
+        // This thread helps while the others have enough to do.
+        while self.waits > 2 * self.how.threads {
+            if !self.help() {
+                break;
+            }
+        }
+        return self.give();
+    }
+
+    /// Makes what is left, and waits for all. The threads end.
+    pub fn finish() -> Result<unit, string> {
+        if self.threads.is_none() {
+            // It is little.
+            self.take(all_made(self.how, self.store, self.taken()));
+            return self.give();
+        }
+        self.hand_on()?;
+        while self.help() {}
+        if let Option::Some(t) = self.threads {
+            self.threads = Option::None;
+            let _ = close(t.work);
+            let whole = true;
+            for thread in t.all {
+                whole = join(thread).is_ok() && whole;
+            }
+            while let Result::Ok(done) = try_recv(t.done) {
+                self.take(done);
+            }
+            self.waits = 0;
+            if !whole {
+                raise "a thread that makes code stopped";
+            }
+        }
+        return self.give();
+    }
+
+    /// The functions no thread has yet.
+    fn taken() -> Work {
+        let work = new Work(self.names.len() - self.graphs.len(), self.graphs);
+        self.graphs = [];
+        self.load = 0;
+        return work;
+    }
+
+    fn take(Done done) {
+        for k in 0..done.bodies.len() {
+            self.bodies[done.at + k] = Option::Some(done.bodies[k]);
+        }
+    }
+
+    /// Gives the last functions to the threads, which start with the first work.
+    fn hand_on() -> Result<unit, string> {
+        if self.threads.is_none() {
+            self.threads = Option::Some(started(self.how)?);
+        }
+        if let Option::Some(t) = self.threads {
+            let _ = send(t.work, self.taken());
+            self.waits += 1;
+            while let Result::Ok(done) = try_recv(t.done) {
+                self.take(done);
+                self.waits -= 1;
+            }
+        }
+        return Result::Ok(());
+    }
+
+    /// Does one piece of work that no thread has begun. Whether there was one.
+    fn help() -> bool {
+        if let Option::Some(t) = self.threads {
+            if let Result::Ok(work) = try_recv(t.left) {
+                self.take(all_made(self.how, self.store, work));
+                self.waits -= 1;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Gives out the code that is done, up to the first function without.
+    fn give() -> Result<unit, string> {
+        while self.out < self.names.len() {
+            if let Option::Some(made) = self.bodies[self.out] {
+                let (symbol, name) = self.names[self.out];
+                self.bodies[self.out] = Option::None;
+                self.out += 1;
+                let ok = match made {
+                    Result::Ok(body) => self.define(symbol, body),
+                    Result::Err(why) => Result::Err(why),
+                };
+                if let Result::Err(why) = ok {
+                    raise name + ": " + said(why);
+                }
+            } else {
+                break;
+            }
+        }
+        return Result::Ok(());
+    }
+}
+
+/// As many threads as `how` says with this one. Where the system gives no more, those
+/// there are do: this one is enough.
+fn started(Orders how) -> Result<Threads, string> {
+    let none = "no channel between threads";
+    let (work, left) = match channel() {
+        Result::Ok(ends) => ends,
+        Result::Err(_) => {
+            raise none;
+        },
+    };
+    let (to, done) = match channel() {
+        Result::Ok(ends) => ends,
+        Result::Err(_) => {
+            raise none;
+        },
+    };
+    let all: Vec<Thread<int>> = [];
+    for _ in 1..how.threads {
+        if let Result::Ok(thread) = spawn(serve, new Post(how, left, to)) {
+            all.push(thread);
+        }
+    }
+    return Result::Ok(new Threads(all, work, left, to, done));
+}

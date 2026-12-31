@@ -10,6 +10,7 @@ static let VALUED: Vec<string> = [
     "--root",
     "--prelude",
     "--runtime",
+    "--cache",
     "--memory",
     "--link",
     "--define",

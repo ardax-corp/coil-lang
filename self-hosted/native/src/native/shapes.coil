@@ -1,0 +1,334 @@
+// Puts the operations of a block in the order in which Armature makes one instruction of
+// several. It looks at what stands next to each other: an address of a base and a scaled
+// index right before the load or store that reads it, and the test whether a sum, a
+// difference or a product is all of it at the end of the block. Passes move constants and
+// share values, so this comes last.
+use armature::graph::Block;
+use armature::graph::Exit;
+use armature::graph::Graph;
+use armature::graph::exit_inputs;
+use armature::graph::remap_exit;
+use armature::ir::Binary;
+use armature::ir::Node;
+use armature::ir::Width;
+use armature::ir::fixed_inputs;
+use armature::ir::variable_inputs;
+use armature::passes::remap_node;
+
+/// How often each value of `b` is read in it.
+fn reads_of(Block b) -> Vec<int> {
+    let out: Vec<int> = Vec::with_capacity(b.params.len() + b.nodes.len());
+    for _ in 0..b.params.len() + b.nodes.len() {
+        out.push(0);
+    }
+    for x in b.nodes {
+        let (one, two, three) = fixed_inputs(x);
+        for v in [one, two, three] {
+            if v >= 0 {
+                out[v] += 1;
+            }
+        }
+        if let Option::Some(given) = variable_inputs(x) {
+            let (to, args) = given;
+            if to >= 0 {
+                out[to] += 1;
+            }
+            for v in args {
+                out[v] += 1;
+            }
+        }
+    }
+    for v in exit_inputs(b.exit) {
+        out[v] += 1;
+    }
+    return out;
+}
+
+/// The address that `x` reads or writes at, or -1.
+fn address_of(Node x) -> int {
+    return match x {
+        Node::Load(_, p) => p,
+        Node::LoadAt(_, p, _) => p,
+        Node::LoadNarrow(_, _, _, p) => p,
+        Node::LoadNarrowAt(
+            _,
+            _,
+            _,
+            p,
+            _,
+        ) => p,
+        Node::Store(p, _) => p,
+        Node::StoreAt(p, _, _) => p,
+        Node::StoreNarrow(_, p, _) => p,
+        Node::StoreNarrowAt(_, p, _, _) => p,
+        default => -1,
+    };
+}
+
+fn has(Vec<int> list, int v) -> bool {
+    for x in list {
+        if x == v {
+            return true;
+        }
+    }
+    return false;
+}
+
+shared class Shaper {
+    b: Block,
+    first: int,
+    reads: Vec<int>,
+    /// Behind which operation each goes, or -1: before that one.
+    before: Vec<int>,
+}
+
+impl Shaper {
+    /// The operation that makes `v`, if it is one of this block and read `times` times.
+    fn made(int v, int times) -> Option<Node> {
+        if v < self.first || self.reads[v] != times {
+            return Option::None;
+        }
+        return Option::Some(self.b.nodes[v - self.first]);
+    }
+
+    /// The number that `v` is.
+    fn number(int v) -> Option<int> {
+        if v >= self.first {
+            if let Node::Const(_, n) = self.b.nodes[v - self.first] {
+                return Option::Some(n);
+            }
+        }
+        return Option::None;
+    }
+
+    fn is(int v, Binary op, int a, int b) -> bool {
+        if let Option::Some(Node::Apply(o, x, y)) = self.made(v, 1) {
+            return o == op && x == a && y == b;
+        }
+        return false;
+    }
+
+    /// Brings what makes the address `p` right before operation `at`.
+    fn address(int at, int p) {
+        let sum = p;
+        if let Option::Some(Node::Apply(Binary::Add, a, b)) = self.made(p, 1) {
+            if self.number(b).is_some() {
+                sum = a;
+            }
+        }
+        if let Option::Some(Node::Apply(Binary::Add, a, b)) = self.made(sum, 1) {
+            if self.number(a).is_some() || self.number(b).is_some() {
+                return;
+            }
+            self.before[p] = at;
+            self.before[sum] = at;
+            for v in [b, a] {
+                if let Option::Some(Node::Apply(Binary::Shl, _, by)) = self.made(v, 1) {
+                    let n = self.number(by).unwrap_or(-1);
+                    if a != b && n >= 0 && n <= 3 {
+                        self.before[v] = at;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The operations of the test at the end of the block, the first of them the sum, the
+    /// difference or the product; none where there is no such test.
+    fn test() -> Vec<int> {
+        let none: Vec<int> = [];
+        let cond = match self.b.exit {
+            Exit::Branch(c, _, _) => c,
+            default => -1,
+        };
+        match self.made(cond, 1) {
+            Option::Some(Node::Apply(Binary::LtS, signs, zero)) => {
+                if self.number(zero).unwrap_or(1) != 0 {
+                    return none;
+                }
+                if let Option::Some(Node::Apply(Binary::And, one, other)) = self.made(signs, 1) {
+                    if let Option::Some(Node::Apply(Binary::Xor, _, low)) = self.made(one, 1) {
+                        if low >= self.first {
+                            if let Node::Apply(op, x, y) = self.b.nodes[low - self.first] {
+                                let with = if op == Binary::Add {
+                                    low
+                                } else {
+                                    x
+                                };
+                                if (op == Binary::Add || op == Binary::Sub) &&
+                                   self.is(one, Binary::Xor, x, low) &&
+                                   self.is(other, Binary::Xor, y, with) &&
+                                   self.free(low, [one, other]) {
+                                    return [low, one, other, signs, zero, cond];
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            Option::Some(Node::Apply(Binary::Ne, high, all)) => {
+                if let Option::Some(Node::Apply(Binary::ShrS, low, by)) = self.made(all, 1) {
+                    if low >= self.first && self.number(by).unwrap_or(0) == 63 {
+                        if let Node::Apply(Binary::Mul, x, y) = self.b.nodes[low - self.first] {
+                            if self.is(high, Binary::MulHighS, x, y) && self.free(low, [all]) {
+                                return [low, high, by, all, cond];
+                            }
+                        }
+                    }
+                }
+            },
+            default => {},
+        }
+        return none;
+    }
+
+    /// Whether only the operations `by` of this block read `v`.
+    fn free(int v, Vec<int> by) -> bool {
+        for k in v - self.first..self.b.nodes.len() {
+            if has(by, k + self.first) {
+                continue;
+            }
+            let x = self.b.nodes[k];
+            let (one, two, three) = fixed_inputs(x);
+            if one == v || two == v || three == v {
+                return false;
+            }
+            if let Option::Some(given) = variable_inputs(x) {
+                let (to, args) = given;
+                if to == v || has(args, v) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    pub fn shaped() -> Block {
+        let some = false;
+        for k in 0..self.b.nodes.len() {
+            let p = address_of(self.b.nodes[k]);
+            if p >= self.first {
+                self.address(k + self.first, p);
+                some = some || self.before[p] >= 0;
+            }
+        }
+        let test = self.test();
+        if !some && test.len() == 0 {
+            return self.b;
+        }
+        let made = Block::new(self.b.params);
+        let ids: Vec<int> = [];
+        for i in 0..self.reads.len() {
+            ids.push(
+                if i < self.first {
+                    i
+                } else {
+                    -1
+                },
+            );
+        }
+        // The first operation that still waits for its place.
+        let first = self.first;
+        for v in self.first..self.reads.len() {
+            let number = self.number(v).is_some();
+            if self.before[v] >= 0 || (has(test, v) && !(number && self.reads[v] > 1)) {
+                continue;
+            }
+            if address_of(self.b.nodes[v - self.first]) >= 0 {
+                for w in first..v {
+                    if self.before[w] == v {
+                        ids[w] = made.push(remap_node(self.b.nodes[w - self.first], ids));
+                    }
+                }
+            }
+            ids[v] = made.push(remap_node(self.b.nodes[v - self.first], ids));
+        }
+        for v in test {
+            ids[v] = made.push(remap_node(self.b.nodes[v - self.first], ids));
+        }
+        made.exit = remap_exit(self.b.exit, ids);
+        return made;
+    }
+}
+
+/// The same function with its operations in that order.
+fn shaped(Graph g) -> Graph {
+    let blocks: Vec<Block> = Vec::with_capacity(g.blocks.len());
+    for b in g.blocks {
+        let before: Vec<int> = [];
+        let reads = reads_of(b);
+        for _ in reads {
+            before.push(-1);
+        }
+        blocks.push(new Shaper(b, b.params.len(), reads, before).shaped());
+    }
+    return new Graph(blocks, g.result);
+}
+
+/// Which power of two `n` is, or -1.
+fn power(int n) -> int {
+    for k in 1..63 {
+        if 1 << k == n {
+            return k;
+        }
+    }
+    return -1;
+}
+
+/// The same function with a shift for each product with a power of two, but those whose
+/// high word is wanted as well: it tells whether the product is all of it.
+fn scaled(Graph g) -> Graph {
+    let out = g;
+    for i in 0..g.blocks.len() {
+        let b = g.blocks[i];
+        let first = b.params.len();
+        let shifts = false;
+        let whole: Vec<(int, int)> = [];
+        for x in b.nodes {
+            match x {
+                Node::Apply(Binary::MulHighS, p, q) => whole.push((p, q)),
+                Node::Apply(Binary::Mul, _, by) => {
+                    shifts = shifts || factor(b, first, by) > 0;
+                },
+                default => {},
+            }
+        }
+        if !shifts {
+            continue;
+        }
+        let made = Block::new(b.params);
+        let ids: Vec<int> = [];
+        for k in 0..first {
+            ids.push(k);
+        }
+        for x in b.nodes {
+            if let Node::Apply(Binary::Mul, p, by) = x {
+                let k = factor(b, first, by);
+                let alone = true;
+                for (q, r) in whole {
+                    alone = alone && (q != p || r != by);
+                }
+                if k > 0 && alone {
+                    let count = made.push(Node::Const(Width::I64, k));
+                    ids.push(made.push(Node::Apply(Binary::Shl, ids[p], count)));
+                    continue;
+                }
+            }
+            ids.push(made.push(remap_node(x, ids)));
+        }
+        made.exit = remap_exit(b.exit, ids);
+        out.blocks[i] = made;
+    }
+    return out;
+}
+
+/// Which power of two value `v` of `b` is, or -1.
+fn factor(Block b, int first, int v) -> int {
+    if v >= first {
+        if let Node::Const(Width::I64, n) = b.nodes[v - first] {
+            return power(n);
+        }
+    }
+    return -1;
+}

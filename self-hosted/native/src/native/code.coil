@@ -150,13 +150,7 @@ impl Code {
 
     /// `yes` where `cond` holds, else `no`; words.
     pub fn pick(int cond, int yes, int no) -> int {
-        // All ones or none.
-        let one = self.word(cond);
-        let zero = self.int(0);
-        let mask = self.op(Binary::Sub, zero, one);
-        let differ = self.op(Binary::Xor, yes, no);
-        let kept = self.op(Binary::And, differ, mask);
-        return self.op(Binary::Xor, no, kept);
+        return self.push(Node::Select(cond, yes, no));
     }
 
     pub fn load(int at, int off) -> int {

@@ -1,16 +1,6 @@
 // What a program is made for: the processor, the system and with them the file format and
 // the way C functions are called.
-use armature::Artifact;
-use armature::builtins::arm_graph;
-use armature::builtins::rv_graph;
-use armature::builtins::x86_graph;
-use armature::darwin::arm_graph as apple_graph;
-use armature::graph::Graph;
-use armature::ir::Error;
-use armature::targets::Isa;
-use armature::targets::PlatformAbi;
-use armature::targets::TargetSpec;
-use armature::win64::graph_body;
+use armature::targets::{Isa, PlatformAbi, TargetSpec};
 use compiler::target::{Target, target_of, this_target};
 
 class Machine {
@@ -77,17 +67,5 @@ impl Machine {
 
     pub fn isa() -> Isa {
         return self.spec.isa();
-    }
-
-    /// The machine code of a function, as the modules for this machine make it.
-    pub fn code(Graph g) -> Result<Artifact, Error> {
-        return match self.spec.abi {
-            PlatformAbi::LinuxSystemV => x86_graph(g),
-            PlatformAbi::MacX86_64 => x86_graph(g),
-            PlatformAbi::LinuxAapcs64 => arm_graph(g),
-            PlatformAbi::AppleArm64 => apple_graph(g),
-            PlatformAbi::LinuxLp64d => rv_graph(g),
-            PlatformAbi::WindowsX64 => graph_body(g),
-        };
     }
 }

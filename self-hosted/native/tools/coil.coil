@@ -15,11 +15,13 @@
 // (`compiler/src/prelude`), and `--link` names an object or a library for `cc`. With
 // `--target TRIPLE` `package` makes a program for another machine, which the C compiler that
 // CC names links, or else the usual one for that machine. `--runtime DIR`
-// keeps the runtime's code in a folder, which is for this program and this prelude alone.
+// keeps the runtime's code in a folder, which is for this program and this prelude alone,
+// and `--cache DIR` that of the programs. `--jobs N` threads make code, one for each core
+// without it.
 use env::{args, exit, var};
 use io::file::write_bytes;
 use io::fs::remove_file;
-use link::build::{Builder, load};
+use link::build::Builder;
 use native::driver::Package;
 use native::driver::asked;
 use native::driver::linker;
@@ -51,16 +53,6 @@ fn run(Vec<string> argv) -> Result<unit, string> {
             let _ = argv.pop();
         }
     }
-    let prelude = "";
-    let kept = "";
-    for i in 0..argv.len() - 1 {
-        if argv[i] == "--runtime" {
-            kept = argv[i + 1];
-        }
-        if argv[i] == "--prelude" {
-            prelude = argv[i + 1];
-        }
-    }
     let machine = Machine::asked(argv)?;
     let own = Machine::here()?;
     let here = machine.name() == own.name();
@@ -79,7 +71,9 @@ fn run(Vec<string> argv) -> Result<unit, string> {
         // Each file has flags of its own in its header.
         argv.push("--file-flags");
         argv.push("--cases");
-        let runtimes = Runtimes::new(machine, load(prelude + "/rt.coil")?, kept);
+        // It makes several files at a time, each in a process of its own.
+        let runtimes = Runtimes::asked(argv, machine)?;
+        runtimes.threads = 1;
         let suite = Suite::of(argv, what.paths, what.linked, Builder::of(argv), runtimes)?;
         exit(if suite.run()? {
             0
@@ -89,7 +83,7 @@ fn run(Vec<string> argv) -> Result<unit, string> {
     }
     let make = Builder::of(argv);
     let l = make.linked(what.file)?;
-    let runtimes = Runtimes::new(machine, load(prelude + "/rt.coil")?, kept);
+    let runtimes = Runtimes::asked(argv, machine)?;
     if what.run {
         open_libraries(what.linked)?;
         let program = loaded(runtimes.image(l, make.faster, page_size())?)?;
