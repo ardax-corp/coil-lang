@@ -1,45 +1,74 @@
-// What a command of `coil` does with Armature. A program is made ahead of time: nothing
-// here makes code in memory yet, so what runs a program at once says so.
+// What a command of `coil` does with Armature: `package` makes a program, and `run` runs
+// it from memory.
 
-/// The commands that run code as soon as it is made.
-static let AT_ONCE: Vec<string> = ["run", "test", "debug", "mutate"];
+/// The commands that need more of the JIT than there is.
+static let NOT_YET: Vec<string> = ["test", "debug", "mutate"];
 
-/// The file and the program that `package` was asked for.
+/// The flags that the next argument belongs to.
+static let VALUED: Vec<string> = [
+    "-o",
+    "--root",
+    "--prelude",
+    "--runtime",
+    "--memory",
+    "--link",
+    "--define",
+    "--target",
+    "--allow-dload",
+    "--dload-trusted",
+    "--dload-pin",
+    "--comptime-steps",
+    "--comptime-mem",
+    "--comptime-timeout",
+];
+
+fn has_value(string flag) -> bool {
+    for f in VALUED {
+        if f == flag {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// What was asked for.
 class Package {
+    /// Whether to run it at once.
+    pub run: bool,
     pub file: string,
     pub out: string,
     /// What `cc` gets besides the object: more objects and libraries.
     pub linked: Vec<string>,
+    /// What the program gets, for `run`.
+    pub args: Vec<string>,
 }
 
 /// What the arguments `argv` ask for, or why nothing here can do it.
 fn asked(Vec<string> argv) -> Result<Package, string> {
     if argv.len() == 0 {
-        raise "usage: coil package [FLAGS] FILE.coil [-o PROGRAM]";
+        raise "usage: coil package [FLAGS] FILE.coil [-o PROGRAM], or coil run [FLAGS] FILE.coil [-- ARGS]";
     }
-    for name in AT_ONCE {
+    for name in NOT_YET {
         if argv[0] == name {
-            raise "`coil " + name +
-                  "` needs the JIT, which the Armature backend does not have yet: " +
-                  "make a program with `coil package` and start that";
+            raise "the Armature backend has no `coil " + name + "` yet, only `run` and `package`";
         }
     }
-    if argv[0] != "package" {
-        raise "the Armature backend has no `coil " + argv[0] + "`, only `coil package`";
+    let run = argv[0] == "run";
+    if !run && argv[0] != "package" {
+        raise "the Armature backend has no `coil " + argv[0] + "`, only `run` and `package`";
     }
-    let out = new Package("", "", Vec::new());
+    let out = new Package(run, "", "", Vec::new(), Vec::new());
     let i = 1;
     while i < argv.len() {
         let a = argv[i];
-        if a == "--jit" {
-            raise "`--jit` needs the JIT, which the Armature backend does not have yet";
+        if a == "--" && run {
+            // The rest is for the program alone.
+            for k in i + 1..argv.len() {
+                out.args.push(argv[k]);
+            }
+            break;
         }
-        if a == "-o" ||
-           a == "--root" ||
-           a == "--prelude" ||
-           a == "--memory" ||
-           a == "--link" ||
-           a == "--define" {
+        if has_value(a) {
             if i + 1 == argv.len() {
                 raise "`" + a + "` needs a value";
             }
@@ -61,7 +90,7 @@ fn asked(Vec<string> argv) -> Result<Package, string> {
         i += 1;
     }
     if out.file == "" {
-        raise "`coil package` needs a file";
+        raise "`coil " + argv[0] + "` needs a file";
     }
     if out.out == "" {
         out.out = without_end(out.file);
@@ -83,4 +112,35 @@ fn without_end(string file) -> string {
         to -= 5;
     }
     return string::slice_bytes(file, from, to).unwrap_or(file);
+}
+
+/// The C compiler that links programs for `arch` and `os`, and the libraries they need.
+/// `given` is what the variable CC says, or "", and `here` whether this machine is one.
+fn linker(
+    string arch,
+    string os,
+    bool here,
+    string given,
+) -> Result<(string, Vec<string>), string> {
+    let libraries: Vec<string> = if os == "windows" {
+        ["-lws2_32", "-ladvapi32"]
+    } else if os == "linux" {
+        ["-lm"]
+    } else {
+        []
+    };
+    if given != "" {
+        return Result::Ok((given, libraries));
+    }
+    if here {
+        return Result::Ok(("cc", libraries));
+    }
+    if os == "linux" {
+        return Result::Ok((arch + "-linux-gnu-gcc", libraries));
+    }
+    if os == "windows" {
+        return Result::Ok((arch + "-w64-mingw32-gcc", libraries));
+    }
+    raise "nothing here links programs for " + os + ": set CC to a C compiler for " + arch + " " +
+          os;
 }

@@ -74,6 +74,52 @@ fn this_target() -> Target {
     );
 }
 
+/// The machines `--target` names: the triple, `target::arch()`, `target::os()` and
+/// `target::env()` of each.
+static let TRIPLES: Vec<(string, string, string, string)> = [
+    ("x86_64-unknown-linux-gnu", "x86_64", "linux", "gnu"),
+    ("x86_64-unknown-linux-musl", "x86_64", "linux", "musl"),
+    ("aarch64-unknown-linux-gnu", "aarch64", "linux", "gnu"),
+    ("aarch64-unknown-linux-musl", "aarch64", "linux", "musl"),
+    ("riscv64gc-unknown-linux-gnu", "riscv64", "linux", "gnu"),
+    ("x86_64-apple-darwin", "x86_64", "macos", ""),
+    ("aarch64-apple-darwin", "aarch64", "macos", ""),
+    ("x86_64-pc-windows-gnu", "x86_64", "windows", "gnu"),
+];
+
+/// The machine that `--target` names among `words`, or else this one.
+fn target_of(Vec<string> words) -> Result<Target, string> {
+    let t = this_target();
+    for i in 0..words.len() - 1 {
+        if words[i] != "--target" || words[i + 1] == "host" {
+            continue;
+        }
+        let known = false;
+        let all = "";
+        for (name, arch, os, env) in TRIPLES {
+            all += " " + name;
+            if name == words[i + 1] {
+                known = true;
+                t.arch = arch;
+                t.os = os;
+                t.env = env;
+            }
+        }
+        if !known {
+            raise "no target `" + words[i + 1] + "`, only host" + all;
+        }
+        // All of them have words of 64 bits, the low byte first.
+        t.family = if t.os == "windows" {
+            "windows"
+        } else {
+            "unix"
+        };
+        t.pointer_width = 64;
+        t.endian = "little";
+    }
+    return Result::Ok(t);
+}
+
 /// `NAME` or `NAME=VALUE`.
 fn define(string text) -> (string, string) {
     let parts = text.split("=");
@@ -82,11 +128,11 @@ fn define(string text) -> (string, string) {
     return (name, parts.join("="));
 }
 
-/// This machine with what the flags among `words` say: `--define NAME=VALUE`,
+/// The machine of `target_of` with what the flags among `words` say: `--define NAME=VALUE`,
 /// `--comptime-…` and `--allow-…`, as the Rust compiler takes them. With `--file-flags`
 /// those of the line `// @flags` of `source` count too, as in a test.
 fn machine_of(Vec<string> words, string source) -> Target {
-    let t = this_target();
+    let t = target_of(words).unwrap_or(this_target());
     t.take(words);
     for w in words {
         if w == "--file-flags" {

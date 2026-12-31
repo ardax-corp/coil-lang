@@ -6,6 +6,9 @@ default) twice with the compiler written in Coil: as an archive, which `coil
 run` runs, and as an object, which `cc` links. Runs both and compares what
 they print and how they end. `--opt` optimizes both.
 
+With `--jit COIL`, `tools/coil.coil` as a program, its `run` runs each program
+from memory in place of the object.
+
 Needs `cargo build --release -p coil`, and `--armature DIR` where it is not
 beside this repository.
 """
@@ -64,6 +67,7 @@ def main():
     ap.add_argument("--armature", type=Path, default=REPO.parent / "armature/src")
     ap.add_argument("--build", type=Path, help="`tools/build.coil` as a program; made if not given")
     ap.add_argument("--archives", type=Path, help="`../link/tools/build.coil` as a program; made if not given")
+    ap.add_argument("--jit", type=Path, metavar="COIL", help="run the programs from memory with this one")
     ap.add_argument("--every", type=int, default=1, metavar="N", help="take one file of N")
     ap.add_argument("--from", type=int, default=0, dest="first", metavar="N", help="and begin with the N-th")
     ap.add_argument("--show", type=int, default=10, metavar="N", help="print N cases of each kind")
@@ -83,6 +87,8 @@ def main():
         roots = [x for p in PARTS for x in ("--root", REPO / "self-hosted" / p / "src")]
         tools = {}
         for name, given, source in (("o", args.build, PACKAGE), ("ccoil", args.archives, PACKAGE.parent / "link")):
+            if name == "o" and args.jit:
+                continue
             tools[name] = given or tmp / f"build-{name}"
             if not given and run([COIL, "package", "-A", *roots, "--root", args.armature, "--root", args.stdlib, "-o", tools[name], source / "tools/build.coil"], 600).returncode:
                 sys.exit(f"cannot make {source}/tools/build.coil")
@@ -116,7 +122,7 @@ def main():
             return end, stopped
 
         stopped = {"o": {}, "ccoil": {}}
-        for end in ("ccoil", "o"):
+        for end in ("ccoil",) if args.jit else ("ccoil", "o"):
             for _, s in pool.map(built, [(end, p) for p in range(args.jobs)]):
                 stopped[end].update(s)
 
@@ -125,6 +131,14 @@ def main():
             archive, obj, program = tmp / f"ccoil/{i}.ccoil", tmp / f"o/{i}.o", tmp / f"o/{i}"
             if not archive.exists():
                 return i, "no program", ""
+            if args.jit:
+                program = [args.jit.resolve(), "run", "--runtime", tmp / "o", *GRANTS, "--file-flags", "--root", args.stdlib, "--root", REPO / "examples/src",
+                           *(["--opt"] if args.opt else []), *(["--memory", args.memory] if args.memory else []), "--prelude", REPO / "compiler/src/prelude", f]
+                told = judged(i, f, archive, program)
+                # Its flag names a folder from where the archives are made.
+                if told[1] != "same run" and "--comptime-read" in f.read_text(errors="replace"):
+                    return i, "reads files while compiling", ""
+                return told
             if i in stopped["o"]:
                 return i, "stopped the compiler", stopped["o"][i]
             if not obj.exists():
@@ -133,10 +147,17 @@ def main():
             cc = run(["cc", "-o", program, obj, "-lm"])
             if cc.returncode:
                 return i, "does not link", "\n".join(sorted(set(re.findall(r"undefined reference.*|multiple.*", cc.stderr.decode()))))
-            a = run([COIL, "run", *GRANTS, archive], cwd=f.parent)
-            b = run([program], cwd=f.parent)
+            told = judged(i, f, archive, [program])
             if not args.keep:
                 program.unlink()
+            return told
+
+        def judged(i, f, archive, program):
+            """What the program does against what its archive does."""
+            a = run([COIL, "run", *GRANTS, archive], cwd=f.parent)
+            b = run(program, cwd=f.parent)
+            if args.jit and b"panic: a program without `main`" in b.stderr:
+                return i, "no program", ""
             if "fn drop(" in f.read_text(errors="replace"):
                 for x in (a, b):
                     x.stdout = b"\n".join(sorted(x.stdout.split(b"\n")))

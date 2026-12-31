@@ -1,14 +1,13 @@
 // The object of a whole program: the code of its functions, the functions of the runtime
 // it needs, and their data.
-use armature::Target;
-use armature::builtins::x86_graph;
-use armature::elf::Module;
+use native::out::Module;
 use armature::coalesce_params::coalesce_params;
 use armature::cse::reuse_graph_values;
 use armature::dead::remove_dead_values;
 use armature::division::reduce_graph_divisions;
 use armature::fold::fold_graph_constants;
 use armature::graph::Graph;
+use armature::image::Plan;
 use armature::graph_forward::forward_graph_loads;
 use armature::ir::Node;
 use armature::jumps::bypass_jumps;
@@ -33,6 +32,7 @@ use native::hooks::body_named;
 use native::hooks::count_hook;
 use native::hooks::put_hooks;
 use native::kept::Kept;
+use native::machine::Machine;
 use native::names::CODE_BODIES;
 use native::names::MAIN_BODIES;
 use native::names::THREAD_BODIES;
@@ -40,7 +40,6 @@ use native::plain::Around;
 use native::plain::plain_graph;
 use native::plain::symbol_of;
 use native::runtime::RUNTIME_PATH;
-use native::runtime::runtime_section;
 use native::runtime::runtime_source;
 use native::start::put_start;
 use native::tables::entry_symbol;
@@ -92,21 +91,44 @@ fn runtime_text(Memory memory, string source) -> Result<string, string> {
     return runtime_source(source, runtime_flags(memory));
 }
 
-/// The runtime for programs with this memory.
-fn runtime_for(Memory memory, string source) -> Result<Section, string> {
-    return runtime_section(runtime_text(memory, source)?);
-}
-
-/// The object of `l`, with the functions of `runtime` it uses. `keep` gives the code of the
-/// runtime's functions that was kept for programs that need it as this text says.
+/// The object file of `l`, which `put_program` fills.
 fn program_object(
+    Machine machine,
     Linked l,
     Section runtime,
     bool opt,
     string -> Kept keep,
 ) -> Result<Vec<byte>, string> {
-    let m = Module::new(Target::SystemV64);
-    let w = Whole::new(l);
+    let m = Module::object(machine)?;
+    put_program(m, l, runtime, opt, keep)?;
+    return m.finish();
+}
+
+/// The same as an image for pages of so many bytes.
+fn program_image(
+    Machine machine,
+    int page,
+    Linked l,
+    Section runtime,
+    bool opt,
+    string -> Kept keep,
+) -> Result<Plan, string> {
+    let m = Module::image(machine)?;
+    put_program(m, l, runtime, opt, keep)?;
+    return m.plan(page);
+}
+
+/// Puts the code and the data of `l` in `m`, with the functions of `runtime` it uses.
+/// `keep` gives the code of the runtime's functions that was kept for programs that need
+/// it as this text says.
+fn put_program(
+    Module m,
+    Linked l,
+    Section runtime,
+    bool opt,
+    string -> Kept keep,
+) -> Result<unit, string> {
+    let w = Whole::new(l, m.machine);
     let around = w.around;
     let bodies: HashMap<string, Body> = HashMap::new();
     for b in runtime.bodies {
@@ -205,7 +227,7 @@ fn program_object(
                     if opt {
                         g = tidied(g);
                     }
-                    let made = match x86_graph(g) {
+                    let made = match m.machine.code(g) {
                         Result::Ok(code) => code,
                         Result::Err(why) => {
                             raise b.name + ": " + said(why);
@@ -224,8 +246,7 @@ fn program_object(
         }
     }
     kept.save();
-    put_exports(m, l)?;
-    return Result::Ok(m.finish());
+    return put_exports(m, l);
 }
 
 shared class Parts {

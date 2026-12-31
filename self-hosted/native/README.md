@@ -2,8 +2,8 @@
 
 Makes a machine code object of a program that [`link`](../link) made, with
 [Armature](https://github.com/ardax-corp/armature) as the backend: no Cranelift and nothing of the
-Rust compiler is in it. So far for x86-64 Linux, ahead of time only. There is no JIT yet, so
-`run`, `test` and `debug` of `tools/coil.coil` stop with an error that says so.
+Rust compiler is in it. `tools/coil.coil` is the command: `package` makes a program, `run` runs it
+from memory; `test`, `debug` and `mutate` stop with an error that says they are not there yet.
 
 - `native::program` makes the object: the program's functions, then those of the runtime they
   need, and the data. The runtime is `compiler/src/prelude/rt.coil`, as for the other engines,
@@ -21,6 +21,11 @@ Rust compiler is in it. So far for x86-64 Linux, ahead of time only. There is no
 - `native::calls` has calls of C and by C, `native::start` the start of the program and its
   threads, `native::tables` the data the runtime reads, `native::names` the symbols.
 - `native::runtimes` and `native::kept` keep the optimized runtime and its machine code in a folder.
+- `native::machine` is what the program is made for, `native::stubs` the machine code no graph can
+  say, for each processor, and `native::conventions` how C functions get their arguments.
+- `native::out` is what they all write to: an object file, or an image of a program for memory.
+- `native::jit` puts an image in memory and runs it, on x86-64 Linux. It needs no code but the C
+  library's, and no compiler or linker on the machine that runs it.
 - `native::driver` reads the command line of `tools/coil.coil`.
 
 To make a program, with Armature beside this repository:
@@ -37,13 +42,37 @@ first program makes it, which takes about a second, and each adds the machine co
 use. Empty DIR after a change to the compiler, the optimizer or this package. The
 object is the same with and without it.
 
+The command itself makes and maps code, so it needs two more grants:
+
+    coil package -A --allow-libc --allow-memory (the roots above) -o coil tools/coil.coil
+    ./coil run --root ../../../coil-stdlib/src --prelude ../../compiler/src/prelude --opt \
+        --runtime DIR hello.coil -- its arguments
+
 `tools/compare.py` builds the corpus as archives, which `coil run` runs, and as objects, runs
-both, and compares what they print and how they end. The memory strategies are
+both, and compares what they print and how they end. With `--jit COIL` it takes `COIL run`, the
+command above, in place of the objects. The memory strategies are
 `--memory gc|arena|none`.
+
+## Other machines
+
+`--target TRIPLE` of both tools makes a program for another machine, on any that runs them:
+
+| Target | State |
+|---|---|
+| `x86_64-unknown-linux-gnu`, `-musl` | all of the corpus |
+| `aarch64-unknown-linux-gnu`, `-musl` | as on x86-64, under qemu: every fourth program (gnu), 40 programs (musl) |
+| `x86_64-pc-windows-gnu` | as on x86-64 Linux, under wine: every fourth program |
+| `riscv64gc-unknown-linux-gnu` | as on x86-64, under qemu, one program of 16 tried |
+| `x86_64-apple-darwin`, `aarch64-apple-darwin` | links with lld; no program was run yet |
+
+`tools/cross.py --target TRIPLE` makes the corpus for a target with a link kit
+(`docs/internals/cross-targets.md`) or a C compiler, runs it with qemu or wine, and compares it
+with the same programs for this machine. `tests/host/process_unix.coil` fails now and then under
+qemu, whose `posix_spawn` does not say that there is no such program.
 
 What is missing:
 
-- Other machines and systems, and the JIT.
+- `coil test`, `debug` and `mutate` from memory, and `run` on other machines than x86-64 Linux.
 - Debug information; a backtrace has the functions and lines, as the runtime keeps them.
 - `coil test --coverage` and what else needs probes.
 - A generator always has a stack of its own.

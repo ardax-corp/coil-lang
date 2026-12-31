@@ -1,15 +1,15 @@
 // @flags --allow-read --allow-write --allow-env --allow-exec --allow-net
 // Makes code that calls the functions of `calls.c`, links the two and runs them. The rest
-// looks at where `plan` puts things.
-use armature::elf::Module;
-use armature::ir::Binary;
-use armature::ir::Error;
-use armature::ir::Width;
-use armature::Target;
+// looks at where `plan` puts things. For another machine say COIL_CALLS_TARGET, its C
+// compiler in CC and what runs its programs in COIL_CALLS_RUN.
+use native::machine::Machine;
+use native::out::Module;
+use armature::ir::{Binary, Error, Width};
 use compiler::compile::compile_for;
 use compiler::externs::tagged;
 use compiler::grants::anything;
 use compiler::target::this_target;
+use env::var;
 use io::file::{read_text, write_bytes};
 use link::exports::exported;
 use link::link::Linked;
@@ -31,6 +31,7 @@ use native::calls::put_exports;
 use native::calls::put_ffi_tables;
 use native::code::Code;
 use native::code::said;
+use native::stubs::put_stubs;
 use process::exec;
 use tests::assert;
 use text::Searchable;
@@ -64,6 +65,7 @@ fn structs() -> Vec<CStruct> {
         shape(5, 3, [0, 8, 1, 8, 2, 8]),
         shape(6, 16, [0, INT, 8, INT]),
         shape(7, 24, [0, INT, 8, FLOAT, 16, 7]),
+        shape(8, 32, [0, FLOAT, 8, FLOAT, 16, FLOAT, 24, FLOAT]),
     ];
 }
 
@@ -229,10 +231,17 @@ fn linked(string source) -> Result<Linked, string> {
     return link([new Piece(program, "", ["a.coil"], false, names)], false, Memory::counting());
 }
 
+fn of_env(string name, string other) -> string {
+    return var(name).unwrap_or(other);
+}
+
 fn object() -> Result<Vec<byte>, string> {
-    let m = Module::new(Target::SystemV64);
+    let m = Module::object(Machine::asked(["--target", of_env("COIL_CALLS_TARGET", "host"), ""])?)?;
+    if !m.machine.is_system_v() {
+        put_stubs(m)?;
+    }
     let l = linked(PROGRAM)?;
-    let o = Outside::of(l);
+    let o = Outside::of(l, m.machine);
     assert!(o.looks_up && !o.calls_back);
     let sized: Vec<int> = [5, 6, 7, 8, 9, 10, BOOL, 5, 10];
     let calls: Vec<(string, ExternSig)> = [
@@ -258,6 +267,7 @@ fn object() -> Result<Vec<byte>, string> {
         ("t_small", sig([by_value(5)], by_value(5))),
         ("t_two", sig([by_value(6)], by_value(6))),
         ("t_big", sig([by_value(7), INT], by_value(7))),
+        ("t_quads", sig([by_value(8), by_value(8), by_value(8), FLOAT], by_value(8))),
         (
             "t_places",
             sig(
@@ -298,7 +308,7 @@ fn object() -> Result<Vec<byte>, string> {
     let tables = put_ffi_tables(m, l, o, ["libour.so"])?;
     assert!(tables.structs && tables.linked == 2 && tables.thunks == 1);
     put_exports(m, l)?;
-    return Result::Ok(m.finish());
+    return m.finish();
 }
 
 test("what C gets and gives") {
@@ -310,8 +320,8 @@ test("what C gets and gives") {
         },
     };
     assert!(write_bytes(at + ".o", made).is_ok());
-    let run = "cc -O1 -o " + at + " " + at + ".o tests/calls.c > " + at + ".txt 2>&1 && " + at +
-              " > " + at + ".txt 2>&1";
+    let run = of_env("CC", "cc") + " -O1 -o " + at + " " + at + ".o tests/calls.c > " + at +
+              ".txt 2>&1 && " + of_env("COIL_CALLS_RUN", "") + " " + at + " > " + at + ".txt 2>&1";
     let code = exec("sh", ["-c", run]).unwrap_or(-1);
     assert!(code == 0, read_text(at + ".txt").unwrap_or("no text"));
 }

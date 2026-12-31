@@ -1,9 +1,7 @@
 // The code that starts a program and what is not made from MIR: `main`, the functions
-// that run the program or one of its tests, the switch between stacks, and the few
-// functions of the machine that the runtime calls. `tables.coil` has their data.
-use armature::atomics::Operation;
-use armature::atomics::system_v;
-use armature::elf::Module;
+// that run the program or one of its tests, and the few functions that the runtime calls.
+// `tables.coil` has their data, `stubs.coil` what is machine code.
+use native::out::Module;
 use armature::graph::Graph;
 use armature::ir::Binary;
 use armature::ir::Conversion;
@@ -13,6 +11,7 @@ use link::link::Linked;
 use native::code::Code;
 use native::layout::CTX_BAIL;
 use native::layout::CTX_STACK_LIMIT;
+use native::stubs::put_stubs;
 use native::tables::Data;
 use native::tables::Facts;
 use native::tables::done;
@@ -41,54 +40,9 @@ const MIX: int = -7046029254386353131;
 
 const COMBINE: int = 0x517cc1b727220a95;
 
-/// `coil_rt_save(to)`: the stack pointer, then rbx, rbp and r12 to r15.
-static let SAVE: Vec<int> = [
-    0x48, 0x89, 0x27, 0x48, 0x89, 0x5f, 0x08, 0x48, 0x89, 0x6f, 0x10, 0x4c, 0x89, 0x67, 0x18, 0x4c, 0x89, 0x6f, 0x20, 0x4c, 0x89, 0x77,
-    0x28, 0x4c, 0x89, 0x7f, 0x30, 0xc3,
-];
-
-/// `coil_rt_fiber_start(record, top, code, ctx, words)`: calls `code(ctx, words)` on the
-/// stack that ends at `top`. The record gets the stack pointer to come back to, and at
-/// 16 what the code gave and then a 1.
-static let FIBER_START: Vec<int> = [
-    0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x89, 0x27, 0x48, 0x89, 0xf4, 0x57, 0x48, 0x83, 0xec, 0x08, 0x31, 0xed,
-    0x48, 0x89, 0xcf, 0x4c, 0x89, 0xc6, 0xff, 0xd2, 0x48, 0x83, 0xc4, 0x08, 0x5f, 0x48, 0x89, 0x47, 0x10, 0x48, 0xc7, 0x47, 0x18, 0x01,
-    0x00, 0x00, 0x00, 0x48, 0x8b, 0x27, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0x5d, 0xc3,
-];
-
-/// `coil_rt_fiber_switch(from, to)`: goes on where the stack pointer `to` was left, and
-/// leaves its own at `from`.
-static let FIBER_SWITCH: Vec<int> = [
-    0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x89, 0x27, 0x48, 0x89, 0xf4, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41,
-    0x5c, 0x5b, 0x5d, 0xc3,
-];
-
-/// Calls of C functions with a variable count of arguments: the function's address goes
-/// from r9, xmm7 or r15 to r11, and `mov al, 8` says that vector registers are in use.
-static let VA_CALL: Vec<int> = [0x4d, 0x89, 0xcb, 0xb0, 0x08, 0x41, 0xff, 0xe3];
-
-static let VA_CALL_F: Vec<int> = [0x66, 0x49, 0x0f, 0x7e, 0xfb, 0xb0, 0x08, 0x41, 0xff, 0xe3];
-
-static let VA_CALL_P: Vec<int> = [0x4d, 0x89, 0xfb, 0xb0, 0x08, 0x41, 0xff, 0xe3];
-
-/// `ud2`, for what a program without coverage never calls.
-static let TRAP: Vec<int> = [0x0f, 0x0b];
-
 /// Puts the code that starts the program into `m`.
 fn put_start(Module m, Linked l, Facts facts) -> Result<unit, string> {
-    for (name, code) in [
-        ("coil_rt_save", SAVE),
-        ("coil_rt_fiber_start", FIBER_START),
-        ("coil_rt_fiber_switch", FIBER_SWITCH),
-        ("coil_native_va_call", VA_CALL),
-        ("coil_native_va_call_f", VA_CALL_F),
-        ("coil_native_va_call_p", VA_CALL_P),
-        ("coil_native_probe", TRAP),
-    ] {
-        done(name, m.define(name, bytes_of(code)))?;
-    }
-    done("coil_atomic_cas", m.define("coil_atomic_cas", system_v(Operation::CompareExchange)))?;
-    done("coil_atomic_add", m.define("coil_atomic_add", system_v(Operation::FetchAdd)))?;
+    put_stubs(m)?;
     put(m, "coil_hash_bytes", hash_graph()?)?;
     put(m, "coil_runtime_new", nothing_graph()?)?;
     let main = l.main.unwrap_or(-1);
@@ -104,14 +58,6 @@ fn put_start(Module m, Linked l, Facts facts) -> Result<unit, string> {
 
 fn put(Module m, string name, Graph g) -> Result<unit, string> {
     return done(name, m.graph(name, g));
-}
-
-fn bytes_of(Vec<int> code) -> Vec<byte> {
-    let out: Vec<byte> = [];
-    for n in code {
-        out.push(n as byte);
-    }
-    return out;
 }
 
 /// A start for each test, the table of them, and the word that names the one `main`

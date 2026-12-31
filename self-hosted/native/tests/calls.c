@@ -14,8 +14,9 @@ typedef struct { int64_t n; float x; } Turned;        /* a word and a float */
 typedef struct { uint8_t a, b, c; } Small;            /* three bytes */
 typedef struct { int64_t a, b; } Two;                 /* two words */
 typedef struct { int64_t a; double b; int32_t c; } Big; /* on the stack */
+typedef struct { double a, b, c, d; } Quad;           /* the same, or four floats */
 
-static const int64_t sizes[] = {8, 16, 12, 16, 16, 3, 16, 24};
+static const int64_t sizes[] = {8, 16, 12, 16, 16, 3, 16, 24, 32};
 
 /* The runtime. A word is what C gets, or where the bytes of a struct are. */
 static int64_t ctx[80];
@@ -34,7 +35,7 @@ int64_t coil_native_ffi_struct_in(int64_t *c, int64_t id, void *word, void *buf)
     return 1;
 }
 int64_t coil_native_ffi_struct_out(int64_t *c, int64_t id, void *buf) {
-    void *p = malloc(32);
+    void *p = malloc(40);
     memcpy(p, buf, sizes[id]);
     return (int64_t)p;
 }
@@ -99,6 +100,9 @@ Two c_two(Two a) { return (Two){a.b, a.a}; }
 Big c_big(Big a, int64_t k) { return (Big){a.a + k, a.b * k, a.c - k}; }
 /* A struct on the stack with registers left behind it, one of two words that no longer
    fits, and a word that does. */
+Quad c_quads(Quad a, Quad b, Quad c, double d) {
+    return (Quad){a.a + b.b, b.c * d, c.a - c.d, a.d + c.c};
+}
 int64_t c_places(int64_t a, Big b, int64_t c, double d, Big e, int64_t f, int64_t g, int64_t h, Two i, int64_t j, Two k, int64_t l, Doubles m) {
     return a + 2 * (b.a + (int64_t)b.b + b.c) + 3 * c + 4 * (int64_t)d + 5 * (e.a + (int64_t)e.b + e.c) + 6 * f + 7 * g + 8 * h
         + 9 * (i.a + 2 * i.b) + 10 * j + 11 * (k.a + 2 * k.b) + 12 * l + 13 * (int64_t)(m.x + 2 * m.y);
@@ -132,6 +136,7 @@ int64_t t_text(C, void *, int64_t, int64_t), t_shared(C, void *, int64_t, int64_
 int64_t t_ints(C, void *, void *, int64_t), t_doubles(C, void *, void *, double), t_three(C, void *, void *, double);
 int64_t t_mixed(C, void *, void *, int64_t), t_turned(C, void *, void *, double), t_small(C, void *, void *), t_two(C, void *, void *);
 int64_t t_big(C, void *, void *, int64_t);
+int64_t t_quads(C, void *, void *, void *, void *, double);
 int64_t t_places(C, void *, int64_t, void *, int64_t, double, void *, int64_t, int64_t, int64_t, void *, int64_t, void *, int64_t, void *);
 int64_t t_rest_few(C, void *, const char *, double, int64_t);
 int64_t t_rest_words(C, void *, const char *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double);
@@ -205,6 +210,9 @@ int main(void) {
     Big *rg = (void *)t_big(ctx, c_big, &g, 2);
     same("big", rg->a * 100 + rg->b * 10 + rg->c, 351);
     Two k = {5, 6};
+    Quad q1 = {1, 2, 3, 4}, q2 = {5, 6, 7, 8}, q3 = {9, 10, 11, 12};
+    Quad *rq = (void *)t_quads(ctx, c_quads, &q1, &q2, &q3, 2);
+    same("quads", rq->a * 1000 + rq->b * 100 + rq->c * 10 + rq->d, 8385);
     same("places", t_places(ctx, c_places, 1, &g, 3, 4, &h, 6, 7, 8, &w, 10, &k, 12, &b), c_places(1, g, 3, 4, h, 6, 7, 8, w, 10, k, 12, b));
 
     same("rest", t_rest_few(ctx, c_rest, "di", 1.5, 7), 1550);

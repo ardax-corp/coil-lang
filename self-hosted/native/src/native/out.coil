@@ -1,0 +1,105 @@
+// Where the code and the data of a program go: an object file for the linker of some
+// system, or an image that this process runs itself. All of them take the same calls.
+use armature::Artifact;
+use armature::data::Pointer;
+use armature::graph::Graph;
+use armature::image::Module as Image;
+use armature::image::Plan;
+use armature::image::image_writer;
+use armature::ir::Error;
+use armature::ir::Width;
+use armature::targets::ObjectWriter;
+use armature::targets::Session;
+use collections::map::HashMap;
+use native::code::said;
+use native::machine::Machine;
+
+shared class Module {
+    pub machine: Machine,
+    to: ObjectWriter,
+    image: Option<Session<Image>>,
+}
+
+impl Module {
+    /// An object file.
+    pub static fn object(Machine machine) -> Result<Module, string> {
+        return Result::Ok(new Module(machine, machine.spec.open_object(false)?, Option::None));
+    }
+
+    /// An image for the memory of a process.
+    pub static fn image(Machine machine) -> Result<Module, string> {
+        let cpu = match machine.spec.linux_abi() {
+            Option::Some(cpu) => cpu,
+            Option::None => {
+                raise "no JIT for " + machine.facts.os;
+            },
+        };
+        let s = new Session(Image::new(cpu));
+        return Result::Ok(
+            new Module(machine, image_writer(s, 4096, 0, HashMap::new()), Option::Some(s)),
+        );
+    }
+
+    pub fn graph(string name, Graph g) -> Result<int, Error> {
+        return self.to.code.graph(name, g);
+    }
+
+    pub fn declare(string name, Vec<Width> params, Width result) -> Result<bool, Error> {
+        return self.to.code.declare(name, params, result);
+    }
+
+    pub fn define(string name, Vec<byte> body) -> Result<int, Error> {
+        return self.to.define(name, body);
+    }
+
+    pub fn define_artifact(string name, Artifact body) -> Result<int, Error> {
+        return self.to.define_artifact(name, body);
+    }
+
+    pub fn data(string name, Vec<byte> bytes, int align, bool writable) -> Result<int, Error> {
+        return self.to.data(name, bytes, align, writable);
+    }
+
+    pub fn data_with_pointers(
+        string name,
+        Vec<byte> bytes,
+        int align,
+        Vec<Pointer> pointers,
+    ) -> Result<int, Error> {
+        return self.to.data_with_pointers(name, bytes, align, pointers);
+    }
+
+    pub fn zeroed(string name, int size, int align) -> Result<int, Error> {
+        return self.to.zeroed(name, size, align);
+    }
+
+    /// Where function `id` names what, an error past the last one.
+    pub fn symbol_sites(int id) -> Result<Vec<(int, string)>, string> {
+        if let Option::Some(s) = self.image {
+            return s.writer.symbol_sites(id);
+        }
+        return match self.to.code.lines {
+            Option::Some(lines) => lines.symbol_sites(id),
+            Option::None => Result::Err("an object without places"),
+        };
+    }
+
+    /// The bytes of the object file.
+    pub fn finish() -> Result<Vec<byte>, string> {
+        return match self.to.code.finish() {
+            Result::Ok(bytes) => Result::Ok(bytes),
+            Result::Err(why) => Result::Err("the object: " + said(why)),
+        };
+    }
+
+    /// The image, for pages of so many bytes.
+    pub fn plan(int page) -> Result<Plan, string> {
+        if let Option::Some(s) = self.image {
+            return match s.writer.plan(page) {
+                Result::Ok(p) => Result::Ok(p),
+                Result::Err(why) => Result::Err("the image: " + said(why)),
+            };
+        }
+        raise "an object is no image";
+    }
+}

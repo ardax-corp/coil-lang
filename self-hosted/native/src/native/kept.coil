@@ -2,7 +2,7 @@
 // folder. A file has the functions that some program used so far, so each program adds
 // what is new in it. The folder belongs to one build of the compiler and one runtime.
 use armature::{Artifact, RelocKind, Relocation};
-use clock::mono_nanos;
+use clock::wall_nanos;
 use collections::map::HashMap;
 use io::file::read_bytes;
 use io::file::write_bytes;
@@ -11,6 +11,15 @@ use string::{format, from_bytes, to_bytes};
 
 /// What a file begins with.
 const MARK: string = "coil code 2\n";
+
+/// Writes the file at `path`, which others that read it see whole or not at all. One that
+/// cannot be written is made again some time.
+fn written(string path, Vec<byte> bytes) {
+    let part = format("%s.%i", path, wall_nanos());
+    if let Result::Ok(_) = write_bytes(part, bytes) {
+        let _ = rename(part, path);
+    }
+}
 
 shared class Kept {
     /// The file, or "" when nothing is kept.
@@ -69,10 +78,7 @@ impl Kept {
             self.old.push(b);
         }
         self.more = Vec::new();
-        let part = format("%s.%i", self.path, mono_nanos());
-        if let Result::Ok(_) = write_bytes(part, self.old) {
-            let _ = rename(part, self.path);
-        }
+        written(self.path, self.old);
     }
 }
 
@@ -81,6 +87,10 @@ fn number(RelocKind kind) -> int {
         RelocKind::X86Call32 => 0,
         RelocKind::X86Got32 => 1,
         RelocKind::X86Address32 => 2,
+        RelocKind::ArmCall26 => 3,
+        RelocKind::ArmGotPair => 4,
+        RelocKind::RvCallPair => 5,
+        RelocKind::RvGotPair => 6,
         default => -1,
     };
 }
@@ -172,6 +182,10 @@ fn decoded(Vec<byte> bytes, int at) -> Option<Artifact> {
         RelocKind::X86Call32,
         RelocKind::X86Got32,
         RelocKind::X86Address32,
+        RelocKind::ArmCall26,
+        RelocKind::ArmGotPair,
+        RelocKind::RvCallPair,
+        RelocKind::RvGotPair,
     ];
     let code = text_at(bytes, at)?;
     let next = at + 8 + code.len();
