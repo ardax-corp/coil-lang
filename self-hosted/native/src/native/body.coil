@@ -23,6 +23,8 @@ use native::calls::extern_call;
 use native::calls::ffi_op;
 use native::code::Code;
 use native::frame::Frame;
+use native::homes::Due;
+use native::homes::Held;
 use native::layout::CTX_BAIL;
 use native::layout::CTX_CALLS;
 use native::layout::CTX_GC_DUE;
@@ -44,12 +46,18 @@ use native::ranges::Ranges;
 use native::whole::Whole;
 use native::whole::body_name;
 use native::whole::counted_homes;
+use native::whole::makes_objects;
 use native::whole::may_release;
 use native::whole::pad_name;
+use native::cold::COLD;
 use native::names::BARE;
+use native::names::VIEW;
+use native::names::VIEW_LOAD;
+use native::names::VIEW_STORE;
 use native::names::WITH_HOW;
 use native::whole::waits_with_release;
 use opt::shape::holds;
+use string::format;
 
 /// Why a function stops (`common/src/rt_layout.rs`, `TRAP_*`).
 const TRAP_HELPER: int = 0;
@@ -82,7 +90,7 @@ const SHAPED: int = 0x100;
 const FRAME: int = 3000;
 
 /// How many words and floats are kept in registers from one operation to another.
-const WORDS: int = 3;
+const WORDS: int = 4;
 
 const FLOATS: int = 8;
 
@@ -105,6 +113,17 @@ const KIND_INSTANCE: int = 2;
 const KIND_ARRAY: int = 6;
 
 const KIND_ENUM: int = 3;
+
+/// In an array: how it keeps its elements, and for each way where they are and how many.
+const ARRAY_KEEPS: int = 8;
+
+const KEEPS_WORDS: int = 0;
+
+const KEEPS_BYTES: int = 1;
+
+const ELEMENTS_AT: int = 16;
+
+const ELEMENTS_LEN: int = 24;
 
 /// `string_byte_at` and `map_put`.
 const BYTE_AT: int = 139;
@@ -132,6 +151,23 @@ class Way {
     pub label: int,
     pub code: int,
     pub site: int,
+    /// The homes it writes first.
+    pub due: Vec<Due>,
+}
+
+/// An element whose array something looked at before (`native::views`), for all cases but
+/// the one of a word that is there: where the code for it starts and where it goes on, the
+/// value that is the array, and the index, what is known of the array and the number to
+/// store, -1 for a load.
+class Other {
+    pub label: int,
+    pub end: int,
+    pub array: int,
+    pub at: int,
+    pub from: int,
+    pub len: int,
+    pub value: int,
+    pub bail: int,
 }
 
 /// The code of body `index` of the program, `f`; with `pad`, of what it does as a panic
@@ -171,7 +207,9 @@ fn body_graph(Whole w, int index, Func f, bool pad) -> Result<Graph, string> {
         -1,
         c.label(),
         [],
+        [],
         HashMap::new(),
+        [],
         Option::None,
         -1,
         0,
@@ -214,8 +252,11 @@ shared class Maker {
     /// Where a panic goes, and the ways there.
     out: int,
     ways: Vec<Way>,
-    /// The way for each code and site.
-    known: HashMap<int, int>,
+    others: Vec<Other>,
+    /// The way for each code and site, and what else it says.
+    known: HashMap<string, int>,
+    /// What the homes hold here (`native::homes`), nothing where they are always written.
+    held: Vec<Held>,
     /// Where the operation at hand is in the source, and the site of that.
     at: Option<Loc>,
     site: int,
@@ -291,6 +332,9 @@ impl Maker {
             self.record = at;
             at += 16;
         }
+        if !self.pad && !self.waits_inside() {
+            m.hold();
+        }
         let places = m.spread(WORDS, FLOATS);
         let bytes = at + 8 * places;
         if bytes > FRAME {
@@ -302,6 +346,7 @@ impl Maker {
         }
         if own > 0 {
             self.homes = self.base;
+            m.homes_at = self.homes;
         }
         if places > 0 {
             m.spill(self.base, at);
@@ -310,13 +355,21 @@ impl Maker {
         let heads = m.heads();
         for b in m.order {
             m.enter(b);
+            self.homes_of(b);
             if heads[b] {
-                self.head();
+                self.head(self.may_owe(b));
             }
             self.block(b)?;
         }
+        for x in self.others {
+            self.long_way(x);
+        }
         for x in self.ways {
+            if !c.wanted[x.label] {
+                continue;
+            }
             c.at(x.label);
+            m.write(x.due);
             let code = c.int(x.code);
             let site = c.int(x.site);
             c.jump(self.out, [code, site]);
@@ -332,6 +385,39 @@ impl Maker {
             Result::Ok(g) => Result::Ok(g),
             Result::Err(why) => Result::Err(f.name + ": " + why),
         };
+    }
+
+    /// Whether something else may look at the homes while the function waits in the middle.
+    fn waits_inside() -> bool {
+        for b in self.m.order {
+            for x in self.m.f.blocks[b].insts {
+                if let Op::Yield {
+                    value: _,
+                    from: _,
+                    receive: _,
+                    missing: _,
+                } = x.op {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// What the homes hold as block `b` starts, which writes what may not wait in it.
+    fn homes_of(int b) {
+        if let Option::Some(h) = self.m.held {
+            if h.used() {
+                self.held = h.at[b];
+                for k in 0..self.held.len() {
+                    let x = self.held[k];
+                    if h.starts(x, b) {
+                        self.m.write([new Due(k, x.is)]);
+                        self.held[k] = new Held(x.is, x.is);
+                    }
+                }
+            }
+        }
     }
 
     /// The address `off` bytes into the memory of the function. It is made anew where it is
@@ -403,17 +489,43 @@ impl Maker {
 
     /// What a loop does each time around: it looks whether a collection is due, or another
     /// thread waits for this one, and whether it has to stop.
-    fn head() {
+    fn head(bool owes) {
         let c = self.m.c;
         self.at = Option::None;
         self.site = -1;
-        if self.collects || self.w.around.shares {
+        if self.collects && owes || self.w.around.shares {
             self.poll();
         }
         if self.w.stops {
             let here = c.push(Node::StackSlot(8));
             self.stop_if(c.op(Binary::LtU, here, c.load(0, CTX_STACK_LIMIT)), TRAP_STACK);
         }
+    }
+
+    /// Whether something in the loop with head `b` may leave a collection due. The blocks of
+    /// a loop are behind its head, up to the last one that goes there.
+    fn may_owe(int b) -> bool {
+        let m = self.m;
+        let first = -1;
+        let last = -1;
+        for i in 0..m.order.len() {
+            if m.order[i] == b {
+                first = i;
+            }
+            for to in m.f.blocks[m.order[i]].targets() {
+                if to == b {
+                    last = i;
+                }
+            }
+        }
+        for i in first..last + 1 {
+            for x in m.f.blocks[m.order[i]].insts {
+                if makes_objects(x.op) || may_release(x.op) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /// Whether the function makes a call that may come back to code of the program.
@@ -474,10 +586,14 @@ impl Maker {
             } => more.len(),
             Op::HostInvoke {
                 hi: _,
-                id: _,
+                id,
                 layout: _,
                 args,
-            } => args.len(),
+            } => if id < VIEW {
+                args.len()
+            } else {
+                0
+            },
             Op::CallIndirect {
                 callee: _,
                 args,
@@ -720,13 +836,21 @@ impl Maker {
     /// The label that leaves with `code` from here.
     fn way(int code) -> int {
         let site = self.here();
-        let key = site * 16 + code;
+        let key = format("%i %i", site, code);
+        let due: Vec<Due> = [];
+        for h in 0..self.held.len() {
+            let x = self.held[h];
+            if x.is >= 0 && x.has != x.is {
+                due.push(new Due(h, x.is));
+                key = format("%s %i %i", key, h, x.is);
+            }
+        }
         if let Option::Some(label) = self.known.get(key) {
             return label;
         }
         let label = self.m.c.label();
         self.known.insert(key, label);
-        self.ways.push(new Way(label, code, site));
+        self.ways.push(new Way(label, code, site, due));
         return label;
     }
 
@@ -976,9 +1100,28 @@ impl Maker {
                 c.store(c.load(0, CTX_STATICS), 8 * slot, m.word(value));
                 m.fix(x.dest, 0);
             },
-            Op::HomeLoad { home } => self.put(x.dest, c.load(self.homes, 8 * home)),
+            Op::HomeLoad { home } => {
+                if self.held.len() > 0 {
+                    let x = self.held[home];
+                    if x.is >= 0 && x.has != x.is {
+                        m.write([new Due(home, x.is)]);
+                        self.held[home] = new Held(x.is, x.is);
+                    }
+                }
+                self.put(x.dest, c.load(self.homes, 8 * home));
+            },
             Op::HomeStore { home, value } => {
-                c.store(self.homes, 8 * home, m.word(value));
+                let write = true;
+                if self.held.len() > 0 {
+                    if let Option::Some(h) = m.held {
+                        let (then, now) = h.after(self.held[home], h.word(value), self.block_now);
+                        self.held[home] = then;
+                        write = now;
+                    }
+                }
+                if write {
+                    c.store(self.homes, 8 * home, m.word(value));
+                }
                 m.fix(x.dest, 0);
             },
             Op::CodePtr { target } => {
@@ -1522,6 +1665,14 @@ impl Maker {
             m.fix(dest, 0);
             return Result::Ok(());
         }
+        if id == VIEW {
+            self.look(dest, hi.unwrap_or(-1), args[0]);
+            return Result::Ok(());
+        }
+        if id >= VIEW_LOAD {
+            self.element(dest, args);
+            return Result::Ok(());
+        }
         if self.w.in_place[id] {
             let words: Vec<int> = [];
             for v in args {
@@ -1573,6 +1724,131 @@ impl Maker {
             self.put(v, c.load(0, CTX_RET_HI));
         }
         return Result::Ok(());
+    }
+
+    /// Values `ptr` and `len` are where the elements of array `v` are and how many there are,
+    /// less than 0 for bytes, or 0 for an array of another kind.
+    fn look(int ptr, int len, int v) {
+        let m = self.m;
+        let c = m.c;
+        let array = m.word(v);
+        let there = c.label();
+        let bytes = c.label();
+        let words = c.label();
+        let end = c.label();
+        let zero = c.int(0);
+        c.branch_with(c.with(Binary::Ne, array, 0), there, Vec::new(), end, [zero, zero]);
+        m.at(there);
+        // The byte of the kind and the one that says how the elements are kept.
+        let kind = c.load8(array, 0);
+        let tag = c.load8(array, ARRAY_KEEPS);
+        let is = c.with(Binary::Eq, kind, KIND_ARRAY);
+        let next = c.label();
+        let none = c.int(0);
+        c.branch_with(is, next, Vec::new(), end, [none, none]);
+        m.at(next);
+        c.branch(c.with(Binary::Eq, tag, KEEPS_WORDS), words, bytes);
+        m.at(words);
+        c.jump(end, [c.load(array, ELEMENTS_AT), c.load(array, ELEMENTS_LEN)]);
+        m.at(bytes);
+        let packed = c.label();
+        let no = c.int(0);
+        c.branch_with(c.with(Binary::Eq, tag, KEEPS_BYTES), packed, Vec::new(), end, [no, no]);
+        m.at(packed);
+        let many = c.load(array, ELEMENTS_LEN);
+        c.jump(end, [c.load(array, ELEMENTS_AT), c.op(Binary::Sub, c.int(0), many)]);
+        let first = c.start(end, [Width::I64, Width::I64]);
+        m.block += 1;
+        m.set(ptr, first);
+        m.set(len, first + 1);
+    }
+
+    /// Value `dest` is an element of an array something looked at: `args` are the array, the
+    /// index, what is known of the array, and for a store the number.
+    fn element(int dest, Vec<int> args) {
+        let m = self.m;
+        let c = m.c;
+        let at = m.word(args[1]);
+        let from = m.word(args[2]);
+        let len = m.word(args[3]);
+        let value = if args.len() > 4 {
+            m.word(args[4])
+        } else {
+            -1
+        };
+        let other = c.label();
+        let end = c.label();
+        let (up, _) = self.ranges.signs(args[1], self.block_now);
+        if !up {
+            let next = c.label();
+            c.branch(c.with(Binary::LtS, at, 0), other, next);
+            m.at(next);
+        }
+        let fits = c.label();
+        c.branch(c.op(Binary::LtS, at, len), fits, other);
+        m.at(fits);
+        let place = c.op(Binary::Add, from, c.with(Binary::Mul, at, 8));
+        self
+            .others
+            .push(new Other(other, end, args[0], at, from, len, value, self.way(TRAP_HELPER)));
+        if value < 0 {
+            c.jump(end, [c.load(place, 0)]);
+            self.put(dest, self.join(end));
+            return;
+        }
+        c.store(place, 0, value);
+        c.jump(end, Vec::new());
+        m.at(end);
+        self.same(dest, args[4]);
+    }
+
+    /// The long way of an element, behind all other code: a byte, or what the runtime does.
+    fn long_way(Other x) {
+        let m = self.m;
+        let c = m.c;
+        m.at(x.label);
+        c.run(COLD, Vec::new());
+        let bytes = c.label();
+        let next = c.label();
+        let slow = c.label();
+        // With its sign gone, an index below 0 is not less.
+        c.branch(c.op(Binary::LtU, x.at, c.op(Binary::Sub, c.int(0), x.len)), bytes, slow);
+        m.at(bytes);
+        // The count of another kind of array is 0, and that of words is less than 0 now.
+        c.branch(c.with(Binary::LtS, x.len, 0), next, slow);
+        m.at(next);
+        let place = c.op(Binary::Add, x.from, x.at);
+        if x.value < 0 {
+            c.jump(x.end, [c.load8(place, 0)]);
+        } else {
+            let small = c.label();
+            c.branch(c.with(Binary::LtU, x.value, 256), small, slow);
+            m.at(small);
+            c.store8(place, 0, x.value);
+            c.jump(x.end, Vec::new());
+        }
+        m.at(slow);
+        let given: Vec<int> = [0, m.word(x.array), x.at];
+        if x.value >= 0 {
+            given.push(x.value);
+        }
+        let r = c.call(
+            OWN + if x.value < 0 {
+                "fast_index"
+            } else {
+                "fast_store_number"
+            },
+            given,
+        );
+        let fine = c.label();
+        c.branch(c.with(Binary::Ne, c.load(0, CTX_BAIL), 0), x.bail, fine);
+        m.at(fine);
+        let out: Vec<int> = if x.value < 0 {
+            [r]
+        } else {
+            []
+        };
+        c.jump(x.end, out);
     }
 
     /// Calls the function with entry `target`.

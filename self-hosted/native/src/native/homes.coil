@@ -1,0 +1,282 @@
+// Which words of the frame that a panic finds have to be written, and when. A word (a home)
+// holds an object while the function owns it, so that a clean-up lets go of it. Most
+// functions end without a panic, so a loop does not write its homes: the code knows at each
+// place what each one is to hold, and a way out with a panic writes what is not there yet.
+//
+// At each place, a home is to hold `is`, and its memory holds `has`. Both are a value of the
+// function, a number, or -1 for what is not known; where `is` is not known, the memory is
+// right.
+use mir::func::Func;
+use mir::inst::Op;
+use mir::inst::defines;
+use collections::map::HashMap;
+
+/// The most homes of a function that is looked at.
+const MOST: int = 40;
+
+/// What a home is to hold, and what it holds. A value `v` is `2 * v`, and the `k`-th number
+/// is `2 * k + 1`.
+class Held {
+    pub is: int,
+    pub has: int,
+}
+
+/// A write that is due on the way from one block to another.
+class Due {
+    pub home: int,
+    pub word: int,
+}
+
+shared class Homes {
+    f: Func,
+    /// What each home holds as each block starts; none for a function whose homes are
+    /// always written.
+    pub at: Vec<Vec<Held>>,
+    /// Whether the writes of a block wait.
+    pub waits: Vec<bool>,
+    numbers: Vec<int>,
+    /// What each value a home gets is.
+    words: Vec<int>,
+    /// The writes on each way between blocks, by `from * blocks + to`.
+    due: HashMap<int, Vec<Due>>,
+}
+
+impl Homes {
+    /// Of the blocks `order` of `f`, a block behind those that dominate it, where the
+    /// writes of `waits` may wait. `fixed` are the values that are a number, which is in
+    /// `ints`.
+    pub static fn of(
+        Func f,
+        Vec<int> order,
+        Vec<bool> waits,
+        Vec<bool> fixed,
+        Vec<int> ints,
+    ) -> Homes {
+        let n = f.homes.len();
+        let h = new Homes(f, [], [], [0], [], HashMap::new());
+        if n == 0 || n > MOST {
+            return h;
+        }
+        h.waits = waits;
+        if h.some(order) {
+            h.find(order, fixed, ints);
+        }
+        return h;
+    }
+
+    pub fn used() -> bool {
+        return self.at.len() > 0;
+    }
+
+    /// Whether a block that waits writes a home.
+    fn some(Vec<int> order) -> bool {
+        for b in order {
+            if self.waits[b] {
+                for x in self.f.blocks[b].insts {
+                    if let Op::HomeStore { home: _, value: _ } = x.op {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /// What value `v` is here.
+    pub fn word(int v) -> int {
+        return self.words[v];
+    }
+
+    /// The word for the number `n`.
+    fn word_of(int n) -> int {
+        for k in 0..self.numbers.len() {
+            if self.numbers[k] == n {
+                return 2 * k + 1;
+            }
+        }
+        self.numbers.push(n);
+        return 2 * self.numbers.len() - 1;
+    }
+
+    /// The number the word `w` is.
+    pub fn number(int w) -> int {
+        return self.numbers[w / 2];
+    }
+
+    /// What a home holds after a write of `w` in block `b`, and whether that goes to memory now.
+    pub fn after(Held old, int w, int b) -> (Held, bool) {
+        if old.is == w || self.waits[b] {
+            return (new Held(w, old.has), false);
+        }
+        return (new Held(w, w), old.has != w);
+    }
+
+    /// Whether what `old` is to hold waits, though block `b` does not let it: it is written
+    /// first.
+    pub fn starts(Held old, int b) -> bool {
+        return !self.waits[b] && old.is >= 0 && old.has != old.is;
+    }
+
+    fn find(Vec<int> order, Vec<bool> fixed, Vec<int> ints) {
+        let n = self.f.homes.len();
+        let count = self.f.blocks.len();
+        // The block each value is made in, and the blocks that lead to each.
+        let made: Vec<int> = [];
+        for v in 0..self.f.types.len() {
+            made.push(-1);
+            self.words.push(2 * v);
+        }
+        let preds: Vec<Vec<int>> = [];
+        let place: Vec<int> = [];
+        let state: Vec<Vec<Held>> = [];
+        let out: Vec<Vec<Held>> = [];
+        for _ in 0..count {
+            preds.push(Vec::new());
+            place.push(-1);
+            state.push(Vec::new());
+            out.push(Vec::new());
+        }
+        for i in 0..order.len() {
+            place[order[i]] = i;
+        }
+        for b in order {
+            for x in self.f.blocks[b].insts {
+                for v in defines(x) {
+                    made[v] = b;
+                }
+                if let Op::HomeStore { home: _, value } = x.op {
+                    if fixed[value] {
+                        self.words[value] = self.word_of(ints[value]);
+                    }
+                }
+            }
+            for to in self.f.blocks[b].targets() {
+                preds[to].push(b);
+            }
+        }
+        let zeros: Vec<Held> = [];
+        for _ in 0..n {
+            zeros.push(new Held(1, 1));
+        }
+        let again = true;
+        while again {
+            again = false;
+            for b in order {
+                let now: Vec<Held> = if b == self.f.entry {
+                    zeros
+                } else {
+                    []
+                };
+                for p in preds[b] {
+                    if out[p].len() == 0 {
+                        continue;
+                    }
+                    if now.len() == 0 {
+                        now = out[p];
+                        continue;
+                    }
+                    for h in 0..n {
+                        let one = now[h];
+                        let other = out[p][h];
+                        now[h] = if one.is < 0 || one.is != other.is {
+                            new Held(-1, -1)
+                        } else {
+                            new Held(
+                                one.is,
+                                if one.has == other.has {
+                                    one.has
+                                } else {
+                                    -1
+                                },
+                            )
+                        };
+                    }
+                }
+                // What a value made from here on was the last time around, nothing says.
+                for h in 0..n {
+                    let x = now[h];
+                    if self.is_later(x.is, made, place, b) {
+                        x = new Held(-1, -1);
+                    } else if self.is_later(x.has, made, place, b) {
+                        x = new Held(x.is, -1);
+                    }
+                    now[h] = x;
+                }
+                if state[b].len() > 0 {
+                    // It only gets less.
+                    let same = true;
+                    for h in 0..n {
+                        same = same && state[b][h].is == now[h].is && state[b][h].has == now[h].has;
+                    }
+                    if same {
+                        continue;
+                    }
+                }
+                again = true;
+                state[b] = now;
+                for h in 0..n {
+                    if self.starts(now[h], b) {
+                        now[h] = new Held(now[h].is, now[h].is);
+                    }
+                }
+                for x in self.f.blocks[b].insts {
+                    if let Op::HomeStore { home, value } = x.op {
+                        let (then, _) = self.after(now[home], self.word(value), b);
+                        now[home] = then;
+                    } else if let Op::HomeLoad { home } = x.op {
+                        if now[home].is >= 0 {
+                            now[home] = new Held(now[home].is, now[home].is);
+                        }
+                    }
+                }
+                out[b] = now;
+            }
+        }
+        for b in order {
+            for p in preds[b] {
+                let list: Vec<Due> = [];
+                for h in 0..n {
+                    let x = out[p][h];
+                    if state[b][h].is < 0 && x.is >= 0 && x.has != x.is {
+                        list.push(new Due(h, x.is));
+                    }
+                }
+                if list.len() > 0 {
+                    self.due.insert(p * count + b, list);
+                }
+            }
+        }
+        self.at = state;
+    }
+
+    /// Whether word `w` is a value that is made in block `b` or behind it.
+    fn is_later(int w, Vec<int> made, Vec<int> place, int b) -> bool {
+        return w >= 0 && w % 2 == 0 && made[w / 2] >= 0 && place[made[w / 2]] >= place[b];
+    }
+
+    /// The writes on the way from block `from` to `to`.
+    pub fn between(int from, int to) -> Vec<Due> {
+        return self.due.get(from * self.f.blocks.len() + to).unwrap_or(Vec::new());
+    }
+
+    /// The values that a panic in each block may still have to write.
+    pub fn kept(int b) -> Vec<int> {
+        let out: Vec<int> = [];
+        if self.at.len() == 0 || self.at[b].len() == 0 {
+            return out;
+        }
+        for x in self.at[b] {
+            if x.is >= 0 && x.is % 2 == 0 && x.has != x.is {
+                out.push(x.is / 2);
+            }
+        }
+        if self.waits[b] {
+            for x in self.f.blocks[b].insts {
+                if let Op::HomeStore { home: _, value } = x.op {
+                    out.push(value);
+                }
+            }
+        }
+        return out;
+    }
+}

@@ -1,0 +1,396 @@
+// Looks at an array once before a loop that reads or writes its elements, not each time.
+// What an element needs of its array is where the elements are and how many there are. A
+// loop that changes no length and keeps no array another way leaves both as they are, so
+// they are read before it: a `View`, two words more. For an array of bytes the count is
+// less than 0, and for anything else it is 0, so that every element of it goes the long way.
+use collections::map::HashMap;
+use mir::func::Block;
+use mir::func::Func;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::defines;
+use mir::inst::is_int;
+use native::names::{VIEW, VIEW_LOAD, VIEW_STORE};
+use opt::effects::LENGTHS;
+use opt::effects::SHRINKS;
+use opt::effects::World;
+use opt::optimize::may_change;
+use opt::shape::Shape;
+use opt::shape::retargeted;
+
+/// The most blocks of a function that is looked at, and the most views of one loop.
+const LARGE: int = 4000;
+
+const MOST: int = 4;
+
+/// An element that something in a loop reads or writes: the loop with head `head` has
+/// nothing that moves the elements of `array`.
+class Use {
+    pub block: int,
+    pub place: int,
+    pub head: int,
+    pub array: int,
+}
+
+/// `f` with its loops looking at their arrays before them. It is as `opt::settle` left it.
+fn viewed(Func f, World world) -> Func {
+    if f.blocks.len() < 3 || f.blocks.len() > LARGE || !may_change(f) || !settled(f) {
+        return f;
+    }
+    let shape = Shape::of(f);
+    if !shape.regular {
+        return f;
+    }
+    let l = new Lookout(f, world, shape, [], [], [], []);
+    l.prepare();
+    let uses = l.uses();
+    if uses.len() == 0 {
+        return f;
+    }
+    let types = f.types;
+    let blocks = f.blocks;
+    // The loop and the array of each view, and its words.
+    let views: Vec<(int, int, int, int)> = [];
+    // Where those of each loop go.
+    let places: HashMap<int, int> = HashMap::new();
+    for u in uses {
+        let ptr = -1;
+        let len = -1;
+        let many = 0;
+        for (head, array, p, n) in views {
+            if head == u.head {
+                many += 1;
+                if array == u.array {
+                    ptr = p;
+                    len = n;
+                }
+            }
+        }
+        if ptr < 0 {
+            if many == MOST {
+                continue;
+            }
+            let before = -1;
+            for p in shape.preds[u.head] {
+                if p < u.head {
+                    before = if before < 0 {
+                        p
+                    } else {
+                        -2
+                    };
+                }
+            }
+            if before < 0 {
+                continue;
+            }
+            ptr = types.len();
+            len = ptr + 1;
+            types.push(Ty::I64);
+            types.push(Ty::I64);
+            views.push((u.head, u.array, ptr, len));
+            if let Option::Some(b) = places.get(u.head) {
+                before = b;
+            } else if blocks[before].targets().len() != 1 {
+                let made = blocks.len();
+                blocks = between(blocks, before, u.head, made);
+                before = made;
+            }
+            places.insert(u.head, before);
+            let op = Op::HostInvoke { hi: Option::Some(len), id: VIEW, layout: 0, args: [u.array] };
+            blocks[before].insts.push(new Inst(ptr, op));
+        }
+        let x = blocks[u.block].insts[u.place];
+        let op = match x.op {
+            Op::Index { array, index, unchecked: _ } => Op::HostInvoke {
+                hi: Option::None,
+                id: VIEW_LOAD,
+                layout: 0,
+                args: [array, index, ptr, len],
+            },
+            Op::StoreIndex {
+                array,
+                index,
+                value,
+                unchecked: _,
+                scalar: _,
+                owned: _,
+            } => Op::HostInvoke {
+                hi: Option::None,
+                id: VIEW_STORE,
+                layout: 0,
+                args: [array, index, ptr, len, value],
+            },
+            default => x.op,
+        };
+        blocks[u.block].insts[u.place] = new Inst(x.dest, op);
+    }
+    if views.len() == 0 {
+        return f;
+    }
+    let out = f;
+    out.types = types;
+    out.blocks = blocks;
+    return out;
+}
+
+/// `blocks` with one more, number `made`, on the way from block `from` to `to`.
+fn between(Vec<Block> blocks, int from, int to, int made) -> Vec<Block> {
+    blocks.push(new Block(made, [], Option::Some(Term::Jump(to))));
+    blocks[from].term = Option::Some(retargeted(blocks[from].end(), to, made));
+    let insts: Vec<Inst> = [];
+    for x in blocks[to].insts {
+        if let Op::Phi { ty, args } = x.op {
+            let all: Vec<PhiArg> = [];
+            for a in args {
+                all.push(
+                    if a.block == from {
+                        new PhiArg(made, a.value)
+                    } else {
+                        a
+                    },
+                );
+            }
+            insts.push(new Inst(x.dest, Op::Phi { ty: ty, args: all }));
+        } else {
+            insts.push(x);
+        }
+    }
+    blocks[to].insts = insts;
+    return blocks;
+}
+
+/// Whether every block but the first has one before it that goes there.
+fn settled(Func f) -> bool {
+    let there: Vec<bool> = [];
+    for _ in f.blocks {
+        there.push(false);
+    }
+    if f.entry != 0 {
+        return false;
+    }
+    there[0] = true;
+    for b in 0..f.blocks.len() {
+        if !there[b] {
+            return false;
+        }
+        for to in f.blocks[b].targets() {
+            there[to] = true;
+        }
+    }
+    return true;
+}
+
+shared class Lookout {
+    f: Func,
+    world: World,
+    shape: Shape,
+    /// The block and the operation that make each value; -1 for a parameter.
+    block: Vec<int>,
+    place: Vec<int>,
+    /// Of the loop with each head: whether it leaves alone what a view says, and the arrays
+    /// something is pushed on in it.
+    calm: Vec<bool>,
+    pushed: Vec<Vec<int>>,
+}
+
+impl Lookout {
+    pub fn prepare() {
+        for _ in self.f.types {
+            self.block.push(-1);
+            self.place.push(-1);
+        }
+        for b in 0..self.f.blocks.len() {
+            self.calm.push(true);
+            self.pushed.push(Vec::new());
+            for i in 0..self.f.blocks[b].insts.len() {
+                for v in defines(self.f.blocks[b].insts[i]) {
+                    self.block[v] = b;
+                    self.place[v] = i;
+                }
+            }
+        }
+        for b in 0..self.f.blocks.len() {
+            let head = self.shape.head[b];
+            if head < 0 {
+                continue;
+            }
+            let calm = true;
+            let pushed: Vec<int> = [];
+            for x in self.f.blocks[b].insts {
+                match x.op {
+                    Op::ArrayPush { array, value: _, owned: _ } => {
+                        if self.world.quiet {
+                            pushed.push(array);
+                        } else {
+                            calm = false;
+                        }
+                    },
+                    default => {
+                        calm = calm && self.leaves(x.op);
+                    },
+                }
+            }
+            while head >= 0 {
+                self.calm[head] = self.calm[head] && calm;
+                for v in pushed {
+                    self.pushed[head].push(v);
+                }
+                head = self.shape.outer[head];
+            }
+        }
+    }
+
+    /// Whether `op` moves the elements of no array, and keeps none another way.
+    fn leaves(Op op) -> bool {
+        return match op {
+            Op::LaneStore {
+                array: _,
+                index: _,
+                lo: _,
+                hi: _,
+                more: _,
+                shape: _,
+            } => false,
+            Op::LanesToWords { array: _, shape: _ } => false,
+            default => self.world.changed_by(op) & (LENGTHS | SHRINKS) == 0,
+        };
+    }
+
+    fn maker(int v) -> Option<Op> {
+        return if self.block[v] < 0 {
+            Option::None
+        } else {
+            Option::Some(self.f.blocks[self.block[v]].insts[self.place[v]].op)
+        };
+    }
+
+    /// The elements that a view helps, those of an outer loop with the ones of inner loops.
+    pub fn uses() -> Vec<Use> {
+        let out: Vec<Use> = [];
+        for b in 0..self.f.blocks.len() {
+            if self.shape.head[b] < 0 {
+                continue;
+            }
+            for i in 0..self.f.blocks[b].insts.len() {
+                let x = self.f.blocks[b].insts[i];
+                let array = match x.op {
+                    Op::Index { array, index: _, unchecked: _ } => array,
+                    Op::StoreIndex {
+                        array,
+                        index: _,
+                        value,
+                        unchecked: _,
+                        scalar,
+                        owned,
+                    } => if owned.is_none() && numeric(self.f.ty(value), scalar) {
+                        array
+                    } else {
+                        -1
+                    },
+                    default => -1,
+                };
+                if array < 0 || self.f.ty(array) != Ty::HeapRef {
+                    continue;
+                }
+                let found = -1;
+                let head = self.shape.head[b];
+                while head >= 0 && self.calm[head] {
+                    if self.block[array] >= 0 && self.shape.inside(self.block[array], head) {
+                        break;
+                    }
+                    let own = true;
+                    for p in self.pushed[head] {
+                        own = own && self.apart(array, p);
+                    }
+                    if !own {
+                        break;
+                    }
+                    found = head;
+                    head = self.shape.outer[head];
+                }
+                if found >= 0 && (self.object(array, 0) || self.was_read(array, found)) {
+                    out.push(new Use(b, i, found, array));
+                }
+            }
+        }
+        return out;
+    }
+
+    /// Whether arrays `a` and `b` are never the same one: one is made here, and the other is
+    /// made elsewhere here or came in.
+    fn apart(int a, int b) -> bool {
+        if a == b {
+            return false;
+        }
+        let one = self.made(a);
+        let other = self.made(b);
+        return one && other || one && self.block[b] < 0 || other && self.block[a] < 0;
+    }
+
+    fn made(int v) -> bool {
+        return match self.maker(v) {
+            Option::Some(Op::Alloc { kind: _, elems: _, kinds: _ }) => true,
+            default => false,
+        };
+    }
+
+    /// Whether value `v` is an object, or none, wherever it is made. A word that the source
+    /// takes for one behind a test may have been cast before that.
+    fn object(int v, int deep) -> bool {
+        if deep > 4 {
+            return false;
+        }
+        return match self.maker(v) {
+            Option::None => true,
+            Option::Some(op) => match op {
+                Op::Cast { kind: _, to: _, src } => !is_int(self.f.ty(src)) &&
+                                                    self.object(src, deep + 1),
+                Op::MatchPayload { scrutinee: _, index: _ } => false,
+                Op::Phi { ty: _, args } => {
+                    let all = true;
+                    for a in args {
+                        all = all && self.object(a.value, deep + 1);
+                    }
+                    all
+                },
+                Op::Select {
+                    ty: _,
+                    cond: _,
+                    yes,
+                    no,
+                } => self.object(yes, deep + 1) && self.object(no, deep + 1),
+                default => true,
+            },
+        };
+    }
+
+    /// Whether something on every way to the loop with head `h` looks into `v`.
+    fn was_read(int v, int h) -> bool {
+        let b = self.shape.parent[h];
+        while b >= 0 {
+            for x in self.f.blocks[b].insts {
+                let of = match x.op {
+                    Op::ArrayLen { array } => array,
+                    Op::Index { array, index: _, unchecked: _ } => array,
+                    default => -1,
+                };
+                if of == v {
+                    return true;
+                }
+            }
+            b = self.shape.parent[b];
+        }
+        return false;
+    }
+}
+
+/// Whether a value of type `ty` stored where numbers are, for `scalar`, is no object.
+fn numeric(Ty ty, bool scalar) -> bool {
+    return ty != Ty::HeapRef &&
+           ty != Ty::NicheOpt &&
+           ty != Ty::NicheRes &&
+           (scalar || ty == Ty::F64 || ty == Ty::Bool);
+}

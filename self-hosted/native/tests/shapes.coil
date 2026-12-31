@@ -1,0 +1,142 @@
+// The passes of `native` over graphs: `straight` and `cold_last`.
+use armature::graph::Block;
+use armature::graph::Edge;
+use armature::graph::Exit;
+use armature::graph::Graph;
+use armature::graph::verify_graph;
+use armature::ir::Binary;
+use armature::ir::Conversion;
+use armature::ir::Node;
+use armature::ir::Width;
+use tests::assert;
+use native::cold::cold_last;
+use native::cold::seldom;
+use native::edges::sorted;
+use native::turns::straight;
+
+/// How many blocks `straight` and `cold_last` leave, and where the call is.
+fn call_at(Graph g) -> int {
+    for i in 0..g.blocks.len() {
+        for x in g.blocks[i].nodes {
+            if let Node::Direct(_, _, _) = x {
+                return i;
+            }
+        }
+    }
+    return -1;
+}
+
+fn long_way() -> Graph {
+    let w = Width::I64;
+    let start = Block::new([w]);
+    start.nodes.push(Node::Const(w, 5));
+    start.nodes.push(Node::Apply(Binary::LtS, 0, 1));
+    start.exit = Exit::Branch(2, new Edge(1, [0]), new Edge(2, [0]));
+    let slow = Block::new([w]);
+    slow.nodes.push(Node::Direct("coil_rt::fast_index", [0], w));
+    slow.exit = Exit::Jump(new Edge(2, [1]));
+    let end = Block::new([w]);
+    end.exit = Exit::Return(0);
+    return new Graph([start, slow, end], w);
+}
+
+test("what seldom runs is behind the rest") {
+    let g = cold_last(long_way());
+    assert!(g.blocks.len() == 3);
+    assert!(call_at(g) == 2);
+    assert!(verify_graph(g).is_ok());
+}
+
+test("one way of a test is not seldom") {
+    // Both ways ask the runtime: the second stays.
+    let w = Width::I64;
+    let start = long_way().blocks[0];
+    let slow = long_way().blocks[1];
+    slow.exit = Exit::Jump(new Edge(3, [1]));
+    let end = long_way().blocks[2];
+    let g = new Graph([start, slow, slow, end], w);
+    assert!(!seldom(g)[0]);
+    assert!(seldom(g)[1]);
+    assert!(!seldom(g)[2]);
+    assert!(!seldom(g)[3]);
+    assert!(verify_graph(cold_last(g)).is_ok());
+}
+
+test("a way that knows the answer goes past the test") {
+    // Block 1 tests the word that block 0 made of its own test.
+    let w = Width::I64;
+    let start = Block::new([w]);
+    start.nodes.push(Node::Const(w, 5));
+    start.nodes.push(Node::Apply(Binary::LtS, 0, 1));
+    start.nodes.push(Node::Convert(Conversion::ZeroExtend, 2));
+    start.exit = Exit::Jump(new Edge(1, [0, 3]));
+    let test = Block::new([w, w]);
+    test.nodes.push(Node::Const(w, 0));
+    test.nodes.push(Node::Apply(Binary::Ne, 1, 2));
+    test.exit = Exit::Branch(3, new Edge(2, [0]), new Edge(3, [0]));
+    let end = Block::new([w]);
+    end.exit = Exit::Return(0);
+    let other = Block::new([w]);
+    other.nodes.push(Node::Const(w, 7));
+    other.exit = Exit::Return(1);
+    let g = straight(new Graph([start, test, end, other], w));
+    assert!(verify_graph(g).is_ok());
+    if let Exit::Branch(on, yes, no) = g.blocks[0].exit {
+        assert!(on == 2);
+        assert!(yes.target == 2);
+        assert!(no.target == 3);
+    } else {
+        assert!(false);
+    }
+}
+
+test("a test of two answers is two tests") {
+    for both in [true, false] {
+        let w = Width::I64;
+        let start = Block::new([w]);
+        start.nodes.push(Node::Const(w, 5));
+        start.nodes.push(Node::Apply(Binary::LtS, 0, 1));
+        start.nodes.push(Node::Apply(Binary::Ne, 0, 1));
+        start
+            .nodes
+            .push(
+                Node::Apply(
+                    if both {
+                        Binary::And
+                    } else {
+                        Binary::Or
+                    },
+                    2,
+                    3,
+                ),
+            );
+        start.exit = Exit::Branch(4, new Edge(1, [0]), new Edge(2, [0]));
+        let end = Block::new([w]);
+        end.exit = Exit::Return(0);
+        let g = straight(new Graph([start, end, end], w));
+        assert!(verify_graph(g).is_ok());
+        assert!(g.blocks.len() == 4);
+        if let Exit::Branch(_, yes, no) = g.blocks[0].exit {
+            // The first answer settles it one way, and the other way asks for the second.
+            assert!(
+                if both {
+                    yes.target == 3 && no.target == 2
+                } else {
+                    yes.target == 1 && no.target == 3
+                },
+            );
+        } else {
+            assert!(false);
+        }
+    }
+}
+
+test("values stay in their registers") {
+    let w = Width::I64;
+    let f = Width::F64;
+    // Registers 0, 1 and 2 are the first ones for numbers, 1000 the first for floats.
+    assert!(sorted([2, 0, 1], [w, w, w], [0, 1, 2, 6], [1000]).show() == [1, 2, 0].show());
+    // The value in 6 fills the place of the one that is gone, and no other moves.
+    assert!(sorted([6, 0, 2], [w, w, w], [0, 1, 2, 6], [1000]).show() == [1, 0, 2].show());
+    assert!(sorted([1000, 1], [f, w], [0, 1, 2, 6], [1000, 1001]).show() == [1, 0].show());
+}

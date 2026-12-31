@@ -29,6 +29,8 @@ shared class Code {
     next: int,
     /// Where the block of each label is, -1 where it has none yet.
     places: Vec<int>,
+    /// Whether some block goes to each label.
+    pub wanted: Vec<bool>,
     /// Whether the block at hand still takes nodes.
     pub open: bool,
     /// The constants this block has.
@@ -44,6 +46,7 @@ impl Code {
             Vec::new(),
             params.len(),
             Vec::new(),
+            Vec::new(),
             true,
             HashMap::new(),
         );
@@ -51,6 +54,7 @@ impl Code {
 
     pub fn label() -> int {
         self.places.push(-1);
+        self.wanted.push(false);
         return self.places.len() - 1;
     }
 
@@ -81,6 +85,16 @@ impl Code {
     pub fn end(Exit exit) {
         if !self.open {
             return;
+        }
+        match exit {
+            Exit::Jump(e) => {
+                self.wanted[e.target] = true;
+            },
+            Exit::Branch(_, yes, no) => {
+                self.wanted[yes.target] = true;
+                self.wanted[no.target] = true;
+            },
+            default => {},
         }
         self.blocks.push(new Block(self.params, self.nodes, exit));
         self.nodes = [];

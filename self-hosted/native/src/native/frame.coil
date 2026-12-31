@@ -27,7 +27,10 @@ use mir::inst::UnaryOp;
 use mir::inst::defines;
 use mir::inst::reads;
 use native::code::Code;
+use native::homes::Due;
+use native::homes::Homes;
 use native::names::LAYOUT_VALUES;
+use native::names::VIEW;
 use prelude::num::{wrapping_add, wrapping_mul, wrapping_sub};
 
 /// Where a value is that has no place in memory yet, but gets one.
@@ -91,6 +94,9 @@ shared class Frame {
     seen: Vec<int>,
     /// How many of Armature's blocks were started.
     pub block: int,
+    /// What the homes hold, and the address of the first.
+    pub held: Option<Homes>,
+    pub homes_at: int,
 }
 
 impl Frame {
@@ -165,6 +171,40 @@ impl Frame {
             0,
             filled(n, -1),
             0,
+            Option::None,
+            -1,
+        );
+    }
+
+    /// Whether each block is in a loop. The blocks of one are behind its head, up to the last
+    /// that goes there, and maybe some more.
+    pub fn looped() -> Vec<bool> {
+        let out: Vec<bool> = filled(self.f.blocks.len(), false);
+        let place: Vec<int> = filled(self.f.blocks.len(), -1);
+        for i in 0..self.order.len() {
+            place[self.order[i]] = i;
+        }
+        // Up to where the loops go that start so far.
+        let last = -1;
+        let ends: Vec<int> = filled(self.order.len(), -1);
+        for i in 0..self.order.len() {
+            for next in self.f.blocks[self.order[i]].targets() {
+                if place[next] >= 0 && place[next] <= i {
+                    ends[place[next]] = larger(ends[place[next]], i);
+                }
+            }
+        }
+        for i in 0..self.order.len() {
+            last = larger(last, ends[i]);
+            out[self.order[i]] = i <= last;
+        }
+        return out;
+    }
+
+    /// Finds where the writes of homes may wait, those in loops.
+    pub fn hold() {
+        self.held = Option::Some(
+            Homes::of(self.f, self.order, self.looped(), self.fixed, self.ints),
         );
     }
 
@@ -231,9 +271,14 @@ impl Frame {
                     from[x.dest] = starts[b];
                     to[x.dest] = larger(to[x.dest], starts[b]);
                 } else {
+                    // The array of an element that something looked at before is only read
+                    // on the long way.
+                    let looked = in_view(x.op);
                     for v in reads(x.op) {
                         to[v] = larger(to[v], k);
-                        worth[v] += deep[b];
+                        if v != looked {
+                            worth[v] += deep[b];
+                        }
                     }
                     for v in defines(x) {
                         from[v] = k;
@@ -245,6 +290,13 @@ impl Frame {
             for v in self.f.blocks[b].end().uses() {
                 to[v] = larger(to[v], k);
                 worth[v] += deep[b];
+            }
+        }
+        if let Option::Some(h) = self.held {
+            for b in self.order {
+                for v in h.kept(b) {
+                    to[v] = larger(to[v], ends[b]);
+                }
             }
         }
         // What a loop reads lives to its end.
@@ -501,8 +553,50 @@ impl Frame {
         return -1;
     }
 
+    /// The writes of homes that are due from block `from` to `to`.
+    fn due(int from, int to) -> Vec<Due> {
+        return match self.held {
+            Option::Some(h) => h.between(from, to),
+            Option::None => Vec::new(),
+        };
+    }
+
+    /// Writes the homes of `list`, in a block that is only reached with these to be written.
+    pub fn write(Vec<Due> list) {
+        if let Option::Some(h) = self.held {
+            for x in list {
+                let word = if x.word % 2 == 1 {
+                    self.c.int(h.number(x.word))
+                } else {
+                    self.late(x.word / 2)
+                };
+                self.c.store(self.homes_at, 8 * x.home, word);
+            }
+        }
+    }
+
+    /// The word value `v` is, in code behind all other.
+    fn late(int v) -> int {
+        if self.fixed[v] {
+            return self.c.int(self.ints[v]);
+        }
+        let id = if self.homes[v] >= 0 {
+            self.c.push(Node::LoadAt(self.width(v), self.stack, self.shift + 8 * self.homes[v]))
+        } else {
+            self.ids[v]
+        };
+        return if self.f.ty(v) == Ty::F64 {
+            self.c.bits(id)
+        } else {
+            id
+        };
+    }
+
     /// Whether the way from block `from` to `to` moves something in memory.
     fn moves(int from, int to) -> bool {
+        if self.due(from, to).len() > 0 {
+            return true;
+        }
         for p in self.phis[to] {
             let v = self.taken(p, from);
             if self.homes[p.dest] >= 0 || !self.fixed[v] && !self.near(v) {
@@ -514,6 +608,7 @@ impl Frame {
 
     /// What the `Phi`s of block `to` take from block `from`; those in memory get it here.
     pub fn given(int from, int to) -> Vec<int> {
+        self.write(self.due(from, to));
         let out: Vec<int> = [];
         let put: Vec<(int, int)> = [];
         for p in self.phis[to] {
@@ -775,6 +870,23 @@ impl Frame {
             },
         }
     }
+}
+
+/// The array of an element of a view, or -1.
+fn in_view(Op op) -> int {
+    return match op {
+        Op::HostInvoke {
+            hi: _,
+            id,
+            layout: _,
+            args,
+        } => if id > VIEW {
+            args[0]
+        } else {
+            -1
+        },
+        default => -1,
+    };
 }
 
 fn comparison(CmpOp op) -> Binary {

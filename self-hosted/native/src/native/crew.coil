@@ -28,14 +28,16 @@ use armature::portable::freeze;
 use armature::simplify::propagate_branches;
 use armature::targets::TargetSpec;
 use native::code::said;
+use native::cold::cold_last;
 use native::edges::steady;
 use native::shapes::scaled;
 use native::shapes::shaped;
+use native::turns::straight;
 use thread::{Receiver, Sender, Thread, channel, close, join, recv, send, spawn, try_recv};
 
 /// Names the passes of `tidied` in the keys of the folder. One who changes them, or their
 /// order, gives them another.
-const PASSES: string = "coil native 1";
+const PASSES: string = "coil native 3";
 
 /// How much work goes to a thread at a time, in operations. Less than that is done without.
 const LOAD: int = 2000;
@@ -58,6 +60,7 @@ fn tidied(Graph g) -> Graph {
         fold_graph_offsets,
         propagate_branches,
         bypass_jumps,
+        straight,
         merge_blocks,
         scaled,
         reduce_graph_divisions,
@@ -66,8 +69,9 @@ fn tidied(Graph g) -> Graph {
         coalesce_params,
         remove_dead_values,
         reorder,
-        steady,
+        cold_last,
         shaped,
+        steady,
     ];
     for pass in passes {
         g = pass(g);

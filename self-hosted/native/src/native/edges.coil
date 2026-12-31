@@ -5,13 +5,25 @@
 // block that jumps to it has their values, with parameters nothing reads in between.
 use armature::branches::LocalAllocator;
 use armature::branches::Locations;
+use armature::branches::roots;
+use armature::fp::ScalarPlan;
+use armature::fp::scalar_plan;
 use armature::graph::Block;
 use armature::graph::Edge;
 use armature::graph::Exit;
 use armature::graph::Graph;
 use armature::graph::remap_exit;
+use armature::ir::Error;
+use armature::ir::Function;
 use armature::ir::Width;
+use armature::ir::floating;
+use armature::ir::infer_into;
+use armature::machine::Machine;
 use armature::passes::remap_node;
+use armature::registers::MAX_ARGUMENTS;
+use armature::scalar_graph::needs_scalar_abi;
+use armature::stack::FIRST_SLOT;
+use armature::x64::float_target;
 use armature::x64::machine;
 
 /// The edges of `exit`.
@@ -151,16 +163,9 @@ fn reordered(Graph g, int to, Vec<int> order, Vec<int> before) {
     g.blocks[to] = made;
 }
 
-/// The same function, whose values stay where they are more often.
-fn steady(Graph g) -> Graph {
+/// The blocks that go to each.
+fn comers(Graph g) -> Vec<Vec<int>> {
     let n = g.blocks.len();
-    if n < 3 {
-        return g;
-    }
-    let target = machine();
-    let list = target.abi.args;
-    let source = new LocalAllocator(target);
-    // The blocks that go to each.
     let before: Vec<Vec<int>> = [];
     for _ in 0..n {
         let none: Vec<int> = [];
@@ -174,6 +179,175 @@ fn steady(Graph g) -> Graph {
             }
         }
     }
+    return before;
+}
+
+/// What is added to the number of a register for floats.
+const FLOATS: int = 1000;
+
+/// Where values are by `plan`: the number of a register or of a place in the frame, for a
+/// float with `FLOATS` more.
+fn placed_by(ScalarPlan plan, Vec<Width> widths) -> Vec<int> {
+    let out: Vec<int> = Vec::with_capacity(widths.len());
+    for w in widths {
+        let id = out.len();
+        out.push(
+            if floating(w) {
+                FLOATS + plan.regs[id]
+            } else {
+                plan.gp[id]
+            },
+        );
+    }
+    return out;
+}
+
+/// The parameters whose values are in `at` in the order that moves few of them, where the
+/// n-th parameter of a kind gets the n-th register of `ints` or `floats`: one that is in a
+/// register that is given out stays, and the others get what is left.
+fn sorted(Vec<int> at, Vec<Width> widths, Vec<int> ints, Vec<int> floats) -> Vec<int> {
+    let out: Vec<int> = Vec::with_capacity(at.len());
+    for kind in [false, true] {
+        let list = if kind {
+            floats
+        } else {
+            ints
+        };
+        let mine: Vec<int> = [];
+        for i in 0..at.len() {
+            if floating(widths[i]) == kind {
+                mine.push(i);
+            }
+        }
+        let first = out.len();
+        for _ in mine {
+            out.push(-1);
+        }
+        let rest: Vec<int> = [];
+        for i in mine {
+            let there = false;
+            for p in 0..mine.len() {
+                if !there && p < list.len() && list[p] == at[i] && out[first + p] < 0 {
+                    out[first + p] = i;
+                    there = true;
+                }
+            }
+            if !there {
+                rest.push(i);
+            }
+        }
+        let next = 0;
+        for p in first..out.len() {
+            if out[p] < 0 {
+                out[p] = rest[next];
+                next += 1;
+            }
+        }
+    }
+    return out;
+}
+
+/// `steady` for a function with floats or with room of its own in the frame. Armature gives
+/// each block of it the registers from the first up, whatever the block before it did.
+fn steady_mixed(Graph g, Machine target) -> Result<Graph, Error> {
+    let floats = float_target(target);
+    let ints: Vec<int> = [];
+    let wide: Vec<int> = [];
+    for r in 0..FIRST_SLOT {
+        if (target.abi.available & ~target.abi.reserved() & (1 << r)) != 0 {
+            ints.push(r);
+        }
+        if (floats.available & (1 << r)) != 0 {
+            wide.push(FLOATS + r);
+        }
+    }
+    for i in 0..MAX_ARGUMENTS {
+        ints.push(FIRST_SLOT + i);
+        wide.push(FLOATS + FIRST_SLOT + i);
+    }
+    let before = comers(g);
+    let sig = floats.abi.classify(g.blocks[0].params, g.result)?;
+    let rows: Vec<Vec<int>> = Vec::with_capacity(g.blocks.len());
+    for i in 0..g.blocks.len() {
+        if i > 0 && g.blocks[i].params.len() > 1 {
+            let near = -1;
+            for p in before[i] {
+                if p < i {
+                    near = p;
+                }
+            }
+            if near >= 0 {
+                let at: Vec<int> = [];
+                for e in edges_of(g.blocks[near].exit) {
+                    if e.target == i && at.len() == 0 {
+                        for v in e.args {
+                            at.push(rows[near][v]);
+                        }
+                    }
+                }
+                reordered(g, i, sorted(at, g.blocks[i].params, ints, wide), before[i]);
+            }
+        }
+        let b = g.blocks[i];
+        let widths = infer_into(Vec::new(), b.params, b.nodes)?;
+        let f = new Function(
+            b.params,
+            g.result,
+            b.nodes,
+            if let Exit::Return(id) = b.exit {
+                id
+            } else {
+                -1
+            },
+        );
+        let given = if i == 0 {
+            sig.args
+        } else {
+            Vec::new()
+        };
+        rows.push(
+            placed_by(
+                scalar_plan(target, floats, f, widths, given, roots(target, b, true))?,
+                widths,
+            ),
+        );
+    }
+    return Result::Ok(g);
+}
+
+/// Whether Armature takes the way for functions that are not all plain numbers.
+fn mixed(Graph g) -> bool {
+    if needs_scalar_abi(g) {
+        return true;
+    }
+    for b in g.blocks {
+        if let Result::Ok(widths) = infer_into(Vec::new(), b.params, b.nodes) {
+            for w in widths {
+                if floating(w) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/// The same function, whose values stay where they are more often.
+fn steady(Graph g) -> Graph {
+    let n = g.blocks.len();
+    if n < 3 {
+        return g;
+    }
+    let target = machine();
+    if mixed(g) {
+        return match steady_mixed(g, target) {
+            Result::Ok(made) => made,
+            Result::Err(_) => g,
+        };
+    }
+    let list = target.abi.args;
+    let source = new LocalAllocator(target);
+    let before = comers(g);
     let regs: Vec<Vec<int>> = [];
     for i in 0..n {
         let incoming: Vec<int> = Vec::new();

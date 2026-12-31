@@ -441,6 +441,7 @@ fn loop_graph(
             -1,
             0,
             -1,
+            0,
         );
         l.make(v, body)?;
         return Result::Ok(Option::Some(c.finish(Width::I64)?));
@@ -534,21 +535,21 @@ fn takes_expr(VecExpr e) -> bool {
     };
 }
 
-/// How many operations `e` has.
-fn size(VecExpr e) -> int {
+/// How many operations `e` has, where a sum or product of words counts as `by`.
+fn size(VecExpr e, int by) -> int {
     return match e {
         VecExpr::Splat { v: _, ty: _ } => 0,
         VecExpr::Index => 0,
         VecExpr::Load { array: _, off: _, ty: _ } => 1,
-        VecExpr::Bin { kind, lhs, rhs } => size(lhs) + size(rhs) + if kind <= IMUL {
-            4
+        VecExpr::Bin { kind, lhs, rhs } => size(lhs, by) + size(rhs, by) + if kind <= IMUL {
+            by
         } else {
             1
         },
-        VecExpr::Unary { kind: _, src } => size(src) + 1,
-        VecExpr::Select { mask, yes, no } => size(mask) + size(yes) + size(no) + 5,
-        VecExpr::Fma { ty, a, b, c } => size(a) + size(b) + size(c) + if ty == TY_INT {
-            8
+        VecExpr::Unary { kind: _, src } => size(src, by) + 1,
+        VecExpr::Select { mask, yes, no } => size(mask, by) + size(yes, by) + size(no, by) + 5,
+        VecExpr::Fma { ty, a, b, c } => size(a, by) + size(b, by) + size(c, by) + if ty == TY_INT {
+            2 * by
         } else {
             2
         },
@@ -768,6 +769,9 @@ shared class Loop {
     /// own; and all of them together with the bias, -1 for none yet.
     pub bound: int,
     bits: int,
+    /// The same for the index and the words that are the same for every element, which the
+    /// loop looked at before the first round; 0 where it did not.
+    pub reach: int,
 }
 
 impl Loop {
@@ -788,6 +792,15 @@ impl Loop {
             next = c.label();
             self.layout = l;
             self.guard(next)?;
+            let near = self.best_reach();
+            if near > 0 {
+                let far = c.label();
+                self.need(self.is_near(near), far);
+                self.reach = near;
+                self.rounds();
+                self.reach = 0;
+                c.at(far);
+            }
             self.rounds();
         }
         c.at(next);
@@ -1180,7 +1193,14 @@ impl Loop {
         let c = self.c;
         let work = 0;
         for e in values_of(self.kind) {
-            work += size(e);
+            work += size(
+                e,
+                if self.reach > 0 && !self.wraps() {
+                    1
+                } else {
+                    4
+                },
+            );
         }
         let vector = self.vector();
         let sums = self.vector_fold();
@@ -1234,7 +1254,17 @@ impl Loop {
         let given = c.start(last, widths);
         let same = from_on(given, widths.len());
         c.branch_with(c.op(Binary::LtS, given, c.load(self.cold, 16)), one, same, end, same);
-        self.singly(one, again, last);
+        // Behind rounds of many, the end is worth no register.
+        self.singly(
+            one,
+            again,
+            last,
+            if many > 1 {
+                -1
+            } else {
+                end
+            },
+        );
         given = c.start(end, widths);
         let out: Vec<int> = [given];
         if self.folds() {
@@ -1706,8 +1736,9 @@ impl Loop {
     }
 
     /// One element at a time in block `one`, and on to `last`, or to `again` where many may
-    /// go again. One that panics is the runtime's.
-    fn singly(int one, int again, int last) {
+    /// go again. One that panics is the runtime's. `end` is behind the last element, or -1 to go
+    /// by `last` always.
+    fn singly(int one, int again, int last, int end) {
         let c = self.c;
         let widths = self.widths(false);
         let given = c.start(one, widths);
@@ -1751,6 +1782,10 @@ impl Loop {
         }
         if again != last {
             c.jump(again, on);
+            return;
+        }
+        if trouble < 0 && end >= 0 {
+            c.branch_with(c.op(Binary::LtS, on[0], TO), one, on, end, on);
             return;
         }
         c.jump(last, on);
@@ -2134,7 +2169,7 @@ impl Loop {
     }
 
     /// `e` of the element at hand: a float where `gives_float`, else a word.
-    fn value(VecExpr e) -> int {
+    pub fn value(VecExpr e) -> int {
         let c = self.c;
         if let VecExpr::Splat { v, ty } = e {
             if ty == TY_FLOAT {
@@ -2172,6 +2207,9 @@ impl Loop {
             } => if ty == TY_FLOAT {
                 let product = c.push(Node::Float(FloatOp::Mul, self.float(a), self.float(b)));
                 c.push(Node::Float(FloatOp::Add, product, self.float(added)))
+            } else if most(e, self).is_some() {
+                let product = c.op(Binary::Mul, self.word(a), self.word(b));
+                c.op(Binary::Add, product, self.word(added))
             } else {
                 let product = self.times(self.word(a), self.word(b));
                 self.add(product, self.word(added), self.number(added))
@@ -2206,6 +2244,47 @@ impl Loop {
             }
         }
         return 0;
+    }
+
+    /// How near to 0, in bits, the index and the words from outside have to be so that the
+    /// steps need no look of their own, 0 where that does not spare it.
+    fn best_reach() -> int {
+        if !self.wraps() {
+            return 0;
+        }
+        let bounded = self.best_bound() > 0;
+        let found = 0;
+        for n in [40, 30, 22, 16] {
+            self.reach = n;
+            self.bound = 0;
+            if !self.wraps() || !bounded && self.best_bound() > 0 {
+                found = n;
+                break;
+            }
+        }
+        self.reach = 0;
+        self.bound = 0;
+        return found;
+    }
+
+    /// The condition that the index and the words from outside are no farther from 0 than
+    /// two to the `bits`.
+    fn is_near(int bits) -> int {
+        let c = self.c;
+        let words: Vec<int> = [FROM, TO];
+        for e in values_of(self.kind) {
+            words_of(e, words, self);
+        }
+        let all = -1;
+        for w in words {
+            let high = c.with(Binary::Add, w, 1 << bits);
+            all = if all < 0 {
+                high
+            } else {
+                c.op(Binary::Or, all, high)
+            };
+        }
+        return c.with(Binary::Eq, c.with(Binary::ShrU, all, bits + 1), 0);
     }
 
     fn wraps() -> bool {
@@ -2359,7 +2438,7 @@ fn may_wrap(VecExpr e, Loop l) -> bool {
         VecExpr::Select { mask, yes, no } => may_wrap(mask, l) ||
                                              may_wrap(yes, l) ||
                                              may_wrap(no, l),
-        VecExpr::Fma { ty, a, b, c } => ty == TY_INT ||
+        VecExpr::Fma { ty, a, b, c } => ty == TY_INT && most(e, l).is_none() ||
                                         may_wrap(a, l) ||
                                         may_wrap(b, l) ||
                                         may_wrap(c, l),
@@ -2385,10 +2464,18 @@ fn most(VecExpr e, Loop l) -> Option<int> {
             }
             1 << l.bound
         },
-        VecExpr::Splat { v, ty } => if ty == TY_INT {
-            l.known(v)?
-        } else {
+        VecExpr::Splat { v, ty } => if ty != TY_INT {
             1 << 60
+        } else if l.reach > 0 && l.known(v).is_none() {
+            1 << l.reach
+        } else {
+            l.known(v)?
+        },
+        VecExpr::Index => {
+            if l.reach == 0 {
+                return Option::None;
+            }
+            1 << l.reach
         },
         VecExpr::Bin { kind, lhs, rhs } => {
             if kind == IAND {
@@ -2402,17 +2489,23 @@ fn most(VecExpr e, Loop l) -> Option<int> {
                 return small(n);
             }
             let a = most(lhs, l)?;
+            if kind == IDIV {
+                return Option::Some(a);
+            }
             let b = most(rhs, l)?;
             if kind == IMUL {
-                if a > 0 && b > (1 << 50) / a {
-                    return Option::None;
-                }
-                a * b
+                product_of(a, b)?
             } else if kind == IADD || kind == ISUB {
                 a + b
             } else {
                 return Option::None;
             }
+        },
+        VecExpr::Fma { ty, a, b, c } => {
+            if ty != TY_INT {
+                return Option::None;
+            }
+            product_of(most(a, l)?, most(b, l)?)? + most(c, l)?
         },
         VecExpr::Select { mask: _, yes, no } => {
             let a = most(yes, l)?;
@@ -2432,6 +2525,50 @@ fn most(VecExpr e, Loop l) -> Option<int> {
     } else {
         r
     });
+}
+
+/// `a * b`, where that is small.
+fn product_of(int a, int b) -> Option<int> {
+    return if a > 0 && b > (1 << 50) / a {
+        Option::None
+    } else {
+        Option::Some(a * b)
+    };
+}
+
+/// Adds the words of `e` that are the same for every element and that no constant says.
+fn words_of(VecExpr e, Vec<int> out, Loop l) {
+    match e {
+        VecExpr::Splat { v, ty } => {
+            if ty == TY_INT && l.known(v).is_none() {
+                let w = l.value(e);
+                if !has(out, w) {
+                    out.push(w);
+                }
+            }
+        },
+        VecExpr::Bin { kind: _, lhs, rhs } => {
+            words_of(lhs, out, l);
+            words_of(rhs, out, l);
+        },
+        VecExpr::Unary { kind: _, src } => words_of(src, out, l),
+        VecExpr::Select { mask, yes, no } => {
+            words_of(mask, out, l);
+            words_of(yes, out, l);
+            words_of(no, out, l);
+        },
+        VecExpr::Fma {
+            ty: _,
+            a,
+            b,
+            c,
+        } => {
+            words_of(a, out, l);
+            words_of(b, out, l);
+            words_of(c, out, l);
+        },
+        default => {},
+    }
 }
 
 fn small(int n) -> Option<int> {

@@ -98,6 +98,15 @@ static let FAMILIES: Vec<(string, string)> = [
     ("coil_native_host_thread", "coil_rt::host_thread"),
 ];
 
+/// What `native::views` puts in place of the elements of an array it looked at before a
+/// loop, as natives no program has: the look, which gives where the elements are and how
+/// many there are, less than 0 for bytes; an element; and a store of a number.
+const VIEW: int = 100000;
+
+const VIEW_LOAD: int = 100001;
+
+const VIEW_STORE: int = 100002;
+
 /// Nothing, the context, or the context and how the result is laid out.
 const BARE: int = 0;
 

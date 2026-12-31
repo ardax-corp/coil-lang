@@ -1,0 +1,222 @@
+// Loops over arrays that a compiler may look at once, before the loop: of words, of bytes
+// and of objects, ones that grow meanwhile or have two names, and an index past the end.
+// What a panic in a loop leaves must be dropped, each once and in order.
+use tests::assert;
+use task::{scope, Scope, TaskError};
+
+fn outcome(unit -> int body) -> string {
+    let r: Result<int, TaskError> = scope(fn (Scope s) use (body) {
+        let _ = s.spawn(body);
+        0
+    });
+    return match r {
+        Result::Ok(_) => "ok",
+        Result::Err(TaskError::Panicked(m)) => m,
+        Result::Err(_) => "other",
+    };
+}
+
+#[inline(never)]
+fn weigh(Vec<int> v, int from, int to, int step) -> int {
+    let s = 0;
+    let i = from;
+    while i < to {
+        s = s * 3 + v[i];
+        i += step;
+    }
+    return s;
+}
+
+#[inline(never)]
+fn fill(int n, int base) -> Vec<int> {
+    let v: Vec<int> = [];
+    for i in 0..n {
+        v.push(base + i);
+    }
+    return v;
+}
+
+test("words and bytes in the same loop") {
+    // 1 * 3 + 2, and so on.
+    assert!(weigh(fill(4, 1), 0, 4, 1) == ((1 * 3 + 2) * 3 + 3) * 3 + 4);
+    assert!(weigh(fill(4, 100000), 0, 4, 2) == 100000 * 3 + 100002);
+    assert!(weigh([], 0, 0, 1) == 0);
+    assert!(weigh([], 5, 3, 1) == 0);
+}
+
+test("an index past either end is a panic") {
+    for base in [0, 1000000] {
+        let v = fill(5, base);
+        assert!(outcome(fn () use (v) {
+            weigh(v, 0, 6, 1)
+        }) != "ok");
+        assert!(outcome(fn () use (v) {
+            weigh(v, -1, 3, 1)
+        }) != "ok");
+        assert!(
+            outcome(fn () use (v) {
+                weigh(v, 1 << 61, (1 << 61) + 1, 1)
+            }) != "ok",
+        );
+        assert!(outcome(fn () use (v) {
+            weigh(v, 0, 5, 1)
+        }) == "ok");
+    }
+    assert!(outcome(fn () {
+        weigh([], 0, 1, 1)
+    }) != "ok");
+}
+
+#[inline(never)]
+fn doubled(Vec<int> v, int rounds) -> Vec<int> {
+    for _ in 0..rounds {
+        for i in 0..v.len() {
+            v[i] = v[i] * 2 + 1;
+        }
+    }
+    return v;
+}
+
+test("small numbers that become large ones") {
+    let v = doubled(fill(4, 0), 12);
+    assert!(v[0] == 4095);
+    assert!(v[3] == 3 * 4096 + 4095);
+    let bytes = doubled(fill(4, 0), 3);
+    assert!(bytes[3] == 31);
+}
+
+#[inline(never)]
+fn grown(Vec<int> v, int upto) -> int {
+    // The array grows, and may move, while the loop reads it.
+    let i = 0;
+    let s = 0;
+    while i < v.len() {
+        s += v[i];
+        if v.len() < upto {
+            v.push(v[i] * 7 % 1001);
+        }
+        i += 1;
+    }
+    return s;
+}
+
+test("an array that grows in its loop") {
+    let want: Vec<int> = [5];
+    let s = 5;
+    for i in 1..500 {
+        want.push(want[i - 1] * 7 % 1001);
+        s += want[i];
+    }
+    assert!(grown([5], 500) == s);
+}
+
+#[inline(never)]
+fn copied(Vec<int> from, int n) -> Vec<int> {
+    // One is read, the other grows.
+    let out: Vec<int> = [];
+    for i in 0..n {
+        out.push(from[i % from.len()] + i);
+    }
+    return out;
+}
+
+test("one is read while another grows") {
+    let v = copied([10, 20, 30], 300);
+    assert!(v.len() == 300);
+    assert!(v[299] == 30 + 299);
+    assert!(v[1] == 21);
+}
+
+#[inline(never)]
+fn both(Vec<int> a, Vec<int> b) -> int {
+    let s = 0;
+    for i in 0..a.len() {
+        a[i] = b[i] + 1;
+        s += b[i] + a[i] - b[i] - 1;
+    }
+    return s;
+}
+
+test("a copy is not written to") {
+    let a = fill(6, 300);
+    let b = a;
+    assert!(both(a, b) == 300 * 6 + 15);
+    assert!(b[5] == 305);
+    assert!(a[5] == 306);
+    // Both names are one array: each element is read after it is written.
+    assert!(both(b, b) == 300 * 6 + 15);
+    assert!(b[5] == 306);
+}
+
+#[inline(never)]
+fn rows(Vec<Vec<int>> grid) -> int {
+    let s = 0;
+    for y in 0..grid.len() {
+        for x in 0..grid[y].len() {
+            grid[y][x] = grid[y][x] + y;
+            s += grid[y][x];
+        }
+    }
+    return s;
+}
+
+test("rows of a grid, of any kind") {
+    let empty: Vec<int> = [];
+    let grid: Vec<Vec<int>> = [fill(2, 1), empty, fill(2, 70000), fill(1, 4)];
+    assert!(rows(grid) == 3 + 70002 + 70003 + 7);
+}
+
+static let SAID: Vec<string> = [];
+
+class Noisy {
+    pub name: string,
+}
+
+impl Noisy {
+    pub fn drop() {
+        SAID.push(self.name);
+    }
+}
+
+#[inline(never)]
+fn holding(Vec<int> v, int upto) -> int {
+    let first = new Noisy("first");
+    let s = 0;
+    for i in 0..upto {
+        let inner = new Noisy("inner " + i.show());
+        s += v[i] + inner.name.len();
+        let later = new Noisy("later " + i.show());
+        s += v[i] / (2 - i) + later.name.len();
+    }
+    return s + first.name.len();
+}
+
+test("a panic in a loop drops what is there, once") {
+    assert!(outcome(fn () {
+        holding([1, 2, 3], 2)
+    }) == "ok");
+    let all: Vec<string> = ["inner 0", "later 0", "inner 1", "later 1", "first"];
+    assert!(SAID == all);
+    SAID = [];
+    // The third round divides by 0.
+    assert!(outcome(fn () {
+        holding([1, 2, 3], 3)
+    }) != "ok");
+    let got = SAID;
+    SAID = [];
+    assert!(got.len() == 7);
+    for name in ["later 2", "inner 2", "first"] {
+        let n = 0;
+        for said in got {
+            if said == name {
+                n += 1;
+            }
+        }
+        assert!(n == 1);
+    }
+    // The second round is past the end, before the second object of it.
+    assert!(outcome(fn () {
+        holding([1], 2)
+    }) != "ok");
+    assert!(SAID.len() == 4);
+}

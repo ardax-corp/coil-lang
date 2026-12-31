@@ -1,0 +1,177 @@
+// Puts the code that seldom runs behind all other. A function goes to the runtime where its
+// short way of an operation does not do, and leaves with a panic: such a block among the
+// others costs a jump around it, and the values of the block behind it would come in the
+// registers they have there.
+use armature::dead::remove_dead_values;
+use armature::graph::Block;
+use armature::graph::Edge;
+use armature::graph::Exit;
+use armature::graph::Graph;
+use armature::ir::Node;
+use armature::ir::Width;
+
+/// What the runtime is asked where a short way does not do (`native::fast`), and what a way
+/// out calls.
+static let LONG_WAYS: Vec<string> = [
+    "coil_native_index",
+    "coil_native_store_index",
+    "coil_native_set_field",
+    "coil_native_len",
+    "coil_native_rc",
+    "coil_native_cow",
+    "coil_native_cow_field",
+    "coil_native_cow_index",
+    "coil_native_array_push",
+    "coil_native_offer_slot",
+    "coil_native_alloc",
+    "coil_native_collect",
+    "coil_native_unwind",
+    "coil_native_panic",
+    "coil_native_str_eq",
+    "coil_rt::fast_index",
+    "coil_rt::fast_store_number",
+];
+
+/// What a block calls that is to be behind the rest, whatever else it does. Nothing has this
+/// name: `cold_last` takes the calls out.
+const COLD: string = "coil_seldom";
+
+/// Whether `b` asks for one of these.
+fn is_long(Block b) -> bool {
+    for x in b.nodes {
+        if let Node::Direct(name, _, _) = x {
+            for n in LONG_WAYS {
+                if n == name || name == COLD {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn targets(Block b) -> Vec<int> {
+    return match b.exit {
+        Exit::Jump(e) => [e.target],
+        Exit::Branch(_, yes, no) => [yes.target, no.target],
+        default => Vec::new(),
+    };
+}
+
+/// Which blocks of `g`, each behind those that dominate it, seldom run.
+fn seldom(Graph g) -> Vec<bool> {
+    let n = g.blocks.len();
+    let cold: Vec<bool> = [];
+    let before: Vec<Vec<int>> = [];
+    for _ in 0..n {
+        cold.push(false);
+        before.push(Vec::new());
+    }
+    for i in 0..n {
+        for to in targets(g.blocks[i]) {
+            before[to].push(i);
+        }
+    }
+    let some = false;
+    for i in 1..n {
+        if !is_long(g.blocks[i]) {
+            continue;
+        }
+        // Something else has to go another way: what every way goes through is not seldom.
+        let at = i;
+        while before[at].len() == 1 && targets(g.blocks[before[at][0]]).len() == 1 {
+            at = before[at][0];
+        }
+        if at == 0 || before[at].len() == 0 {
+            continue;
+        }
+        // One of the two ways of a test is not seldom.
+        let forks = true;
+        for p in before[at] {
+            let to = targets(g.blocks[p]);
+            forks = forks && to.len() == 2 && (cold[p] || !cold[to[0]] && !cold[to[1]]);
+        }
+        if forks {
+            while at != i {
+                cold[at] = true;
+                at = targets(g.blocks[at])[0];
+            }
+            cold[i] = true;
+            some = true;
+        }
+    }
+    if !some {
+        return cold;
+    }
+    // So does what only they lead to.
+    for i in 1..n {
+        let all = before[i].len() > 0 && before[i][0] < i;
+        for p in before[i] {
+            all = all && (cold[p] || p > i);
+        }
+        cold[i] = cold[i] || all;
+    }
+    return cold;
+}
+
+fn moved(Edge e, Vec<int> place) -> Edge {
+    return new Edge(place[e.target], e.args);
+}
+
+/// The same function without calls of `COLD`.
+fn unmarked(Graph g) -> Graph {
+    let some = false;
+    for i in 0..g.blocks.len() {
+        for j in 0..g.blocks[i].nodes.len() {
+            if let Node::Direct(name, _, _) = g.blocks[i].nodes[j] {
+                if name == COLD {
+                    g.blocks[i].nodes[j] = Node::Const(Width::I64, 0);
+                    some = true;
+                }
+            }
+        }
+    }
+    return if some {
+        remove_dead_values(g)
+    } else {
+        g
+    };
+}
+
+/// The same function with those last.
+fn cold_last(Graph g) -> Graph {
+    let cold = seldom(g);
+    g = unmarked(g);
+    let order: Vec<int> = [];
+    for i in 0..cold.len() {
+        if !cold[i] {
+            order.push(i);
+        }
+    }
+    if order.len() == cold.len() {
+        return g;
+    }
+    for i in 0..cold.len() {
+        if cold[i] {
+            order.push(i);
+        }
+    }
+    let place: Vec<int> = [];
+    for _ in order {
+        place.push(0);
+    }
+    for k in 0..order.len() {
+        place[order[k]] = k;
+    }
+    let blocks: Vec<Block> = Vec::with_capacity(order.len());
+    for i in order {
+        let b = g.blocks[i];
+        b.exit = match b.exit {
+            Exit::Jump(e) => Exit::Jump(moved(e, place)),
+            Exit::Branch(c, yes, no) => Exit::Branch(c, moved(yes, place), moved(no, place)),
+            default => b.exit,
+        };
+        blocks.push(b);
+    }
+    return new Graph(blocks, g.result);
+}

@@ -18,8 +18,13 @@ they are not there yet.
   and the memory strategy are, and puts such a function in place where it is called.
 - `native::hooks` has the functions of the program's memory strategy.
 - `native::loops` and `native::vectors` make loops on vectors and searches in bytes.
-- `native::edges` keeps values in their registers between blocks, and `native::shapes` puts
-  operations in the order in which Armature makes one instruction of several.
+- `native::views` has a loop look at its arrays once, before it: where their elements are and
+  how many. `native::homes` lets a loop keep to itself which objects it holds, and writes it down
+  for the clean-up only on the way out with a panic.
+- `native::turns` leaves out tests whose answer is known on the way there, and `native::cold` puts
+  what seldom runs behind the rest. `native::edges` keeps values in their registers between
+  blocks, and `native::shapes` puts operations in the order in which Armature makes one
+  instruction of several.
 - `native::crew` runs the passes and makes the machine code on several threads, and keeps it.
 - `native::calls` has calls of C and by C, `native::start` the start of the program and its
   threads, `native::tables` the data the runtime reads, `native::names` the symbols.

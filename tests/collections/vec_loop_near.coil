@@ -1,0 +1,125 @@
+// A loop whose index and outside numbers are near 0 needs no overflow check of its
+// steps; one where they are not still gives the same numbers, and panics where a step
+// is too large. The bounds are at 2 to the 16, 22, 30 and 40.
+use tests::assert;
+use task::{scope, Scope, TaskError};
+
+// Run `body` as a child task: its panic message, or "ok".
+fn outcome(unit -> int body) -> string {
+    let r: Result<int, TaskError> = scope(fn (Scope s) use (body) {
+        let _ = s.spawn(body);
+        0
+    });
+    return match r {
+        Result::Ok(_) => "ok",
+        Result::Err(TaskError::Panicked(m)) => m,
+        Result::Err(_) => "other",
+    };
+}
+
+#[inline(never)]
+fn triangles(Vec<float> v, int i, int from) -> float {
+    let s = 0.0;
+    for j in from..v.len() {
+        let ij = i + j;
+        s = s + (((ij * (ij + 1)) / 2 + i + 1) as float) * v[j];
+    }
+    return s;
+}
+
+#[inline(never)]
+fn squares(Vec<int> v, int k, int n) {
+    for j in 0..v.len() {
+        v[j] = j * j * k + n - j;
+    }
+}
+
+#[inline(never)]
+fn quotients(Vec<int> v, int k) -> int {
+    let s = 0;
+    for j in 0..v.len() {
+        s = s + (j + k) / (v[j] - 3);
+    }
+    return s;
+}
+
+fn triangle(int i, int j) -> float {
+    let ij = i + j;
+    return (ij * (ij + 1) / 2 + i + 1) as float;
+}
+
+fn far_and_near() -> Vec<int> {
+    let out: Vec<int> = [0, 5, -3, 3000000000, -3000000000];
+    for bits in [16, 22, 30] {
+        for d in [-2, -1, 0, 1] {
+            out.push((1 << bits) + d);
+            out.push(d - (1 << bits));
+        }
+    }
+    return out;
+}
+
+test("a sum of what the index gives") {
+    let ones: Vec<float> = [];
+    for _ in 0..11 {
+        ones.push(1.0);
+    }
+    for i in far_and_near() {
+        for from in [0, 4, 11] {
+            let s = 0.0;
+            for j in from..11 {
+                s = s + triangle(i, j);
+            }
+            assert!(triangles(ones, i, from) == s);
+        }
+    }
+}
+
+test("elements from the index") {
+    for k in far_and_near() {
+        for len in [0, 1, 3, 4, 9] {
+            let v: Vec<int> = [];
+            for _ in 0..len {
+                v.push(1);
+            }
+            squares(v, k, 0 - k);
+            for j in 0..len {
+                let sq = j * j;
+                assert!(v[j] == sq * k - k - j);
+            }
+        }
+    }
+}
+
+test("the sum in a term is too large") {
+    let far = fn () {
+        let _ = triangles([1.0, 1.0, 1.0], 4000000000, 0);
+        return 0;
+    };
+    assert!(outcome(far) == "integer overflow");
+}
+
+test("the product in an element is too large") {
+    let far = fn () {
+        squares([0, 0, 0, 0, 0, 0, 0, 0, 0], 1 << 58, 3);
+        return 0;
+    };
+    assert!(outcome(far) == "integer overflow");
+}
+
+test("a division by 0 with all numbers near") {
+    let none = fn () {
+        let v: Vec<int> = [];
+        for j in 0..40 {
+            v.push(
+                if j == 17 {
+                    3
+                } else {
+                    4
+                },
+            );
+        }
+        return quotients(v, 9);
+    };
+    assert!(outcome(none) == "division by zero");
+}
