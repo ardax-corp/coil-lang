@@ -1,0 +1,398 @@
+// Fewer tests on what is known already. The short ways of the runtime (`native::fast`) end
+// in a word that says yes or no, and what comes next tests it: `straight` sends each way
+// that knows the word right to where the test would go. A test of two answers at once,
+// `a != 2 && b != 6` as numbers, becomes one test behind the other.
+use armature::graph::Block;
+use armature::graph::Edge;
+use armature::graph::Exit;
+use armature::graph::Graph;
+use armature::ir::Binary;
+use armature::ir::Conversion;
+use armature::ir::Node;
+use armature::ir::Width;
+use armature::ir::infer_into;
+use armature::passes::remap_node;
+
+/// How many blocks with tests one way goes past, and how many operations such a block has.
+const FAR: int = 6;
+
+const SMALL: int = 6;
+
+/// What is known of a word: a number, 1 where a condition of the block holds and else 0, the
+/// other way around, or nothing.
+enum Word {
+    Is(int),
+    Says(int),
+    Denies(int),
+    Any,
+}
+
+/// The number that value `v` of `b` is, or 1 or 0 by a condition of `b`.
+fn known(Block b, int v) -> Word {
+    let first = b.params.len();
+    if v < first {
+        return Word::Any;
+    }
+    return match b.nodes[v - first] {
+        Node::Const(_, n) => Word::Is(n),
+        Node::Convert(Conversion::ZeroExtend, c) => if is_test(b, c) {
+            Word::Says(c)
+        } else {
+            Word::Any
+        },
+        Node::Apply(op, _, _) => if compares(op) {
+            Word::Says(v)
+        } else {
+            Word::Any
+        },
+        default => Word::Any,
+    };
+}
+
+fn compares(Binary op) -> bool {
+    return match op {
+        Binary::Eq => true,
+        Binary::Ne => true,
+        Binary::LtS => true,
+        Binary::LeS => true,
+        Binary::GtS => true,
+        Binary::GeS => true,
+        Binary::LtU => true,
+        Binary::LeU => true,
+        Binary::GtU => true,
+        Binary::GeU => true,
+        default => false,
+    };
+}
+
+fn is_test(Block b, int v) -> bool {
+    let first = b.params.len();
+    if v >= first {
+        if let Node::Apply(op, _, _) = b.nodes[v - first] {
+            return compares(op);
+        }
+    }
+    return false;
+}
+
+/// What a test for equality of two words gives, where it says something.
+fn equal(Word a, Word b, bool same) -> Word {
+    return match a {
+        Word::Is(m) => match b {
+            Word::Is(n) => Word::Is(
+                if (m == n) == same {
+                    1
+                } else {
+                    0
+                },
+            ),
+            Word::Any => Word::Any,
+            default => equal(b, a, same),
+        },
+        Word::Says(c) => match b {
+            Word::Is(n) => if n != 0 && n != 1 {
+                Word::Any
+            } else if (n == 1) == same {
+                Word::Says(c)
+            } else {
+                Word::Denies(c)
+            },
+            default => Word::Any,
+        },
+        Word::Denies(c) => match b {
+            Word::Is(n) => if n != 0 && n != 1 {
+                Word::Any
+            } else if (n == 1) == same {
+                Word::Denies(c)
+            } else {
+                Word::Says(c)
+            },
+            default => Word::Any,
+        },
+        Word::Any => Word::Any,
+    };
+}
+
+/// Where a way goes in the end: on by one edge, or by condition `on` by two.
+class Way {
+    pub on: int,
+    pub yes: Edge,
+    pub no: Edge,
+}
+
+shared class Turner {
+    pub g: Graph,
+}
+
+impl Turner {
+    /// Where the way `e` out of block `p` goes that takes the tests it knows the answers of.
+    /// It may add numbers to `p`. None where it is `e` itself.
+    fn past(int p, Edge e, bool alone) -> Option<Way> {
+        let b = self.g.blocks[e.target];
+        if e.target == p || e.target == 0 || b.nodes.len() > SMALL {
+            return Option::None;
+        }
+        let (cond, yes, no) = match b.exit {
+            Exit::Branch(c, yes, no) => (c, yes, no),
+            default => {
+                return Option::None;
+            },
+        };
+        let from = self.g.blocks[p];
+        let words: Vec<Word> = [];
+        for v in e.args {
+            words.push(known(from, v));
+        }
+        for x in b.nodes {
+            words
+                .push(
+                    match x {
+                        Node::Const(_, n) => Word::Is(n),
+                        Node::Convert(Conversion::ZeroExtend, v) => words[v],
+                        Node::Apply(Binary::Eq, x, y) => equal(words[x], words[y], true),
+                        Node::Apply(Binary::Ne, x, y) => equal(words[x], words[y], false),
+                        default => {
+                            return Option::None;
+                        },
+                    },
+                );
+        }
+        let on = -1;
+        match words[cond] {
+            Word::Is(n) => {
+                if n != 0 {
+                    no = yes;
+                } else {
+                    yes = no;
+                }
+            },
+            Word::Says(c) => {
+                on = c;
+            },
+            Word::Denies(c) => {
+                on = c;
+                let turned = yes;
+                yes = no;
+                no = turned;
+            },
+            Word::Any => {
+                return Option::None;
+            },
+        }
+        if on >= 0 && (!alone || yes.target == no.target) {
+            return Option::None;
+        }
+        // What the ways on take is what came in, or a number.
+        for one in [yes, no] {
+            for v in one.args {
+                if v >= b.params.len() {
+                    if let Node::Const(_, _) = b.nodes[v - b.params.len()] {} else {
+                        return Option::None;
+                    }
+                }
+            }
+        }
+        let to = self.carried(p, b, e, yes);
+        return Option::Some(
+            new Way(
+                on,
+                to,
+                if on >= 0 {
+                    self.carried(p, b, e, no)
+                } else {
+                    to
+                },
+            ),
+        );
+    }
+
+    /// Edge `on` of `b` for one who comes there from `p` by `e`.
+    fn carried(int p, Block b, Edge e, Edge on) -> Edge {
+        let args: Vec<int> = Vec::with_capacity(on.args.len());
+        for v in on.args {
+            args.push(
+                if v < b.params.len() {
+                    e.args[v]
+                } else {
+                    self.g.blocks[p].push(b.nodes[v - b.params.len()])
+                },
+            );
+        }
+        return new Edge(on.target, args);
+    }
+
+    pub fn turn(int p) {
+        for _ in 0..FAR {
+            match self.g.blocks[p].exit {
+                Exit::Jump(e) => match self.past(p, e, true) {
+                    Option::Some(w) => {
+                        self.g.blocks[p].exit = if w.on < 0 {
+                            Exit::Jump(w.yes)
+                        } else {
+                            Exit::Branch(w.on, w.yes, w.no)
+                        };
+                    },
+                    Option::None => {
+                        return;
+                    },
+                },
+                Exit::Branch(c, yes, no) => {
+                    let some = false;
+                    if let Option::Some(w) = self.past(p, yes, false) {
+                        if w.yes.target != no.target {
+                            yes = w.yes;
+                            some = true;
+                        }
+                    }
+                    if let Option::Some(w) = self.past(p, no, false) {
+                        if w.yes.target != yes.target {
+                            no = w.yes;
+                            some = true;
+                        }
+                    }
+                    if !some {
+                        return;
+                    }
+                    self.g.blocks[p].exit = Exit::Branch(c, yes, no);
+                },
+                default => {
+                    return;
+                },
+            }
+        }
+    }
+
+    /// The test at the end of block `p` as two, where it is one of two answers: the second
+    /// gets a block of its own.
+    pub fn split(int p) -> bool {
+        let b = self.g.blocks[p];
+        let first = b.params.len();
+        let (cond, yes, no) = match b.exit {
+            Exit::Branch(c, yes, no) => (c, yes, no),
+            default => {
+                return false;
+            },
+        };
+        if cond < first {
+            return false;
+        }
+        let word = cond;
+        if let Node::Apply(op, x, zero) = b.nodes[cond - first] {
+            if op == Binary::Ne || op == Binary::Eq {
+                if let Word::Is(0) = known(b, zero) {
+                    word = x;
+                    if op == Binary::Eq {
+                        let turned = yes;
+                        yes = no;
+                        no = turned;
+                    }
+                }
+            }
+        }
+        if word < first {
+            return false;
+        }
+        let (both, x, y) = match b.nodes[word - first] {
+            Node::Apply(Binary::And, x, y) => (true, x, y),
+            Node::Apply(Binary::Or, x, y) => (false, x, y),
+            default => {
+                return false;
+            },
+        };
+        let one = test_of(b, x);
+        let other = test_of(b, y);
+        if one < 0 || other < 0 || one == other || yes.target == no.target {
+            return false;
+        }
+        let widths = match infer_into(Vec::new(), b.params, b.nodes) {
+            Result::Ok(w) => w,
+            Result::Err(_) => {
+                return false;
+            },
+        };
+        // The block of the second test takes all that it and the ways on read.
+        let taken: Vec<int> = [];
+        let ids: Vec<int> = [];
+        for _ in widths {
+            ids.push(-1);
+        }
+        let test = b.nodes[other - first];
+        let numbers: Vec<int> = [];
+        let reads: Vec<int> = [];
+        if let Node::Apply(_, p, q) = test {
+            for v in [p, q] {
+                if v >= first {
+                    if let Node::Const(_, _) = b.nodes[v - first] {
+                        numbers.push(v);
+                        continue;
+                    }
+                }
+                reads.push(v);
+            }
+        }
+        for v in yes.args {
+            reads.push(v);
+        }
+        for v in no.args {
+            reads.push(v);
+        }
+        let params: Vec<Width> = [];
+        for v in reads {
+            if ids[v] < 0 {
+                ids[v] = params.len();
+                params.push(widths[v]);
+                taken.push(v);
+            }
+        }
+        let made = Block::new(params);
+        for v in numbers {
+            if ids[v] < 0 {
+                ids[v] = made.push(b.nodes[v - first]);
+            }
+        }
+        let c = made.push(remap_node(test, ids));
+        made.exit = Exit::Branch(c, renamed(yes, ids), renamed(no, ids));
+        let next = new Edge(self.g.blocks.len(), taken);
+        self.g.blocks.push(made);
+        self.g.blocks[p].exit = if both {
+            Exit::Branch(one, next, no)
+        } else {
+            Exit::Branch(one, yes, next)
+        };
+        return true;
+    }
+}
+
+/// The condition of `b` that value `v` is the word of, or that it is itself, or -1.
+fn test_of(Block b, int v) -> int {
+    return match known(b, v) {
+        Word::Says(c) => c,
+        default => -1,
+    };
+}
+
+fn renamed(Edge e, Vec<int> ids) -> Edge {
+    let args: Vec<int> = Vec::with_capacity(e.args.len());
+    for v in e.args {
+        args.push(ids[v]);
+    }
+    return new Edge(e.target, args);
+}
+
+/// The same function without the tests a way knows the answer of. Blocks may be left that
+/// nothing goes to.
+fn straight(Graph g) -> Graph {
+    let t = new Turner(g);
+    let p = 0;
+    while p < t.g.blocks.len() {
+        t.turn(p);
+        p += 1;
+    }
+    p = 0;
+    while p < t.g.blocks.len() {
+        // The next part of it is in a new block.
+        let _ = t.split(p);
+        p += 1;
+    }
+    return t.g;
+}

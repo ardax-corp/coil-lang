@@ -50,33 +50,105 @@ fn fast_byte_at(int ctx, int s, int at) -> int {
     return load8(wrapping_add(text_bytes(s), at));
 }
 
-// `map_find` with what the table and the keys say read once.
+// `map_find` with what the table and the keys say read once. Few values live at a time in
+// each part, so that they are in registers.
 #[no_alloc]
 fn fast_map_find(int ctx, int t, int keys, int h, int k, int mode) -> int {
-    let cap = map_cap(t);
-    let kw = words_of(keys);
-    if cap == 0 || kw == 0 {
-        return -1;
+    let ix = fast_cells(t);
+    if ix == 0 || words_of(keys) == 0 {
+        return map_find(ctx, t, keys, h, k, mode);
     }
-    let ix = load64(wrapping_add(t, LAYOUT_ARRAY_PTR_AT));
+    if mode == 1 {
+        return fast_find_number(
+            wrapping_add(ix, 32),
+            map_tag(h, load64(wrapping_add(ix, 24))) << 32,
+            keys,
+            k,
+        );
+    }
+    return fast_find_key(
+        wrapping_add(ix, 32),
+        map_tag(h, load64(wrapping_add(ix, 24))),
+        load64(ix),
+        keys,
+        k,
+        mode,
+        ctx,
+    );
+}
+
+// The words of the table `t`, or 0 where it is none.
+#[no_alloc]
+#[inline(never)]
+fn fast_cells(int t) -> int {
+    let ix = words_of(t);
+    if ix == 0 {
+        return 0;
+    }
+    let len = load64(wrapping_add(t, LAYOUT_ARRAY_LEN_AT));
+    if len < MAP_HEADER {
+        return 0;
+    }
+    // A mask has all its bits from the lowest up, and there are as many cells.
+    let mask = load64(ix);
+    if mask < 0 {
+        return 0;
+    }
+    if mask & wrapping_add(mask, 1) != 0 {
+        return 0;
+    }
+    if len <= wrapping_add(mask, MAP_HEADER) {
+        return 0;
+    }
+    return ix;
+}
+
+// Which of `keys` is the word `k`, by the cells at `cells`, or -1. `tag` is in the upper
+// half, as in a cell. It calls nothing, and reads again what it seldom needs.
+#[no_alloc]
+#[inline(never)]
+fn fast_find_number(int cells, int tag, int keys, int k) -> int {
+    let i = ((tag >> 32) & 4294967295) & load64(wrapping_sub(cells, 32));
+    while true {
+        let c = load64(wrapping_add(cells, i << 3));
+        if c == 0 {
+            return -1;
+        }
+        c = c ^ tag;
+        if c >> 32 == 0 {
+            // One that was removed has all bits here, so more than there are keys.
+            if c <= load64(wrapping_add(keys, LAYOUT_ARRAY_LEN_AT)) {
+                c = wrapping_sub(c, 1);
+                if load64(wrapping_add(load64(wrapping_add(keys, LAYOUT_ARRAY_PTR_AT)), c << 3)) == k {
+                    return c;
+                }
+            }
+        }
+        i = wrapping_add(i, 1) & load64(wrapping_sub(cells, 32));
+        if i == ((tag >> 32) & 4294967295) & load64(wrapping_sub(cells, 32)) {
+            return -1;
+        }
+    }
+    return -1;
+}
+
+// The same for a key that is an object.
+#[no_alloc]
+#[inline(never)]
+fn fast_find_key(int cells, int tag, int mask, int keys, int k, int mode, int ctx) -> int {
+    let kw = words_of(keys);
     let nk = load64(wrapping_add(keys, LAYOUT_ARRAY_LEN_AT));
-    let mask = wrapping_sub(cap, 1);
-    let tag = map_tag(h, load64(wrapping_add(ix, 24)));
     let i = tag & mask;
-    let n = cap;
-    while n > 0 {
-        let c = load64(wrapping_add(wrapping_add(ix, 32), i << 3));
+    let n = mask;
+    while n >= 0 {
+        let c = load64(wrapping_add(cells, i << 3));
         if c == 0 {
             return -1;
         }
         if ((c >> 32) & 4294967295) == tag {
-            // One that was removed has all bits here, so more than there are keys.
             let s = wrapping_sub(c & 4294967295, 1);
-            if s < nk {
-                let have = load64(wrapping_add(kw, s << 3));
-                if have == k && mode != 0 || mode > 1 && same_key(ctx, mode, have, k) {
-                    return s;
-                }
+            if s < nk && same_key(ctx, mode, load64(wrapping_add(kw, s << 3)), k) {
+                return s;
             }
         }
         i = wrapping_add(i, 1) & mask;

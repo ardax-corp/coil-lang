@@ -36,10 +36,12 @@ use native::runtime::runtime_source;
 use native::start::put_start;
 use native::tables::entry_symbol;
 use native::tables::put_tables;
+use native::views::viewed;
 use native::whole::Whole;
 use native::whole::body_name;
 use native::whole::made_name;
 use native::whole::pad_name;
+use opt::effects::World;
 use string::{format, slice_bytes};
 use text::Searchable;
 
@@ -143,6 +145,11 @@ fn put_program(
     around.born = born_bits(l);
     let own = w.around;
     w.around = around;
+    let world = if how.opt {
+        Option::Some(World::of(l.section))
+    } else {
+        Option::None
+    };
     let crew = Crew::new(
         how,
         fn (string symbol, Code code) use (m) => m.define_compiled(symbol, code),
@@ -153,6 +160,9 @@ fn put_program(
             continue;
         }
         let f = l.section.bodies[i].func;
+        if let Option::Some(known) = world {
+            f = viewed(f, known);
+        }
         crew.add(body_name(i), f.name, body_graph(w, i, f, false)?)?;
         if let Option::Some(pad) = f.cleanup {
             crew.add(pad_name(i), f.name, body_graph(w, i, pad, true)?)?;
