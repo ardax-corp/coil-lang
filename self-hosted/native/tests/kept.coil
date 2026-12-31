@@ -1,0 +1,52 @@
+use armature::{Artifact, RelocKind, Relocation};
+use io::file::read_bytes;
+use io::file::write_bytes;
+use io::fs::remove_file;
+use native::kept::Kept;
+use string::{format, to_bytes};
+use clock::mono_nanos;
+use tests::assert;
+
+fn code() -> Artifact {
+    return new Artifact(
+        to_bytes("some bytes"),
+        [
+            new Relocation(1, RelocKind::X86Call32, "coil_rt::x", -4),
+            new Relocation(5, RelocKind::X86Address32, "data", 1 << 40),
+        ],
+    );
+}
+
+test("kept code comes back as it was") {
+    let path = format("/tmp/coil-kept-%i", mono_nanos());
+    let k = Kept::at(path);
+    assert!(k.code("f").is_none());
+    k.put("f", code());
+    k.put("g", new Artifact(to_bytes("g"), []));
+    // The code for another machine is not kept.
+    k.put("h", new Artifact(to_bytes("h"), [new Relocation(0, RelocKind::ArmCall26, "x", 0)]));
+    k.save();
+    let again = Kept::at(path);
+    assert!(again.code("h").is_none());
+    assert!(again.code("g").is_some());
+    if let Option::Some(f) = again.code("f") {
+        assert!(f.bytes == to_bytes("some bytes"));
+        assert!(f.relocations.len() == 2);
+        assert!(f.relocations[0].addend == -4);
+        assert!(f.relocations[0].kind == RelocKind::X86Call32);
+        assert!(f.relocations[1].symbol == "data");
+        assert!(f.relocations[1].addend == 1 << 40);
+    } else {
+        panic "f is gone";
+    }
+    // Half a file has nothing.
+    let bytes: Vec<byte> = read_bytes(path).unwrap_or(Vec::new());
+    let half: Vec<byte> = [];
+    for i in 0..bytes.len() - 9 {
+        half.push(bytes[i]);
+    }
+    let _ = write_bytes(path, half);
+    assert!(Kept::at(path).code("g").is_none());
+    let _ = remove_file(path);
+    assert!(Kept::nowhere().code("f").is_none());
+}

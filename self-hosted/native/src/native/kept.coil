@@ -1,0 +1,199 @@
+// The machine code of the runtime's functions, which is the same in most programs, in a
+// folder. A file has the functions that some program used so far, so each program adds
+// what is new in it. The folder belongs to one build of the compiler and one runtime.
+use armature::{Artifact, RelocKind, Relocation};
+use clock::mono_nanos;
+use collections::map::HashMap;
+use io::file::read_bytes;
+use io::file::write_bytes;
+use io::fs::rename;
+use string::{format, from_bytes, to_bytes};
+
+/// What a file begins with.
+const MARK: string = "coil code 2\n";
+
+shared class Kept {
+    /// The file, or "" when nothing is kept.
+    path: string,
+    /// What it has: the entries after `MARK`, and where the code of each is.
+    old: Vec<byte>,
+    places: HashMap<string, int>,
+    /// What is new, as it will be there.
+    more: Vec<byte>,
+}
+
+impl Kept {
+    /// Keeps nothing.
+    pub static fn nowhere() -> Kept {
+        return new Kept("", Vec::new(), HashMap::new(), Vec::new());
+    }
+
+    /// What the file at `path` has. One that is not there or not whole has nothing.
+    pub static fn at(string path) -> Kept {
+        if let Result::Ok(bytes) = read_bytes(path) {
+            if let Option::Some(places) = places_in(bytes) {
+                return new Kept(path, bytes, places, Vec::new());
+            }
+        }
+        return new Kept(path, to_bytes(MARK), HashMap::new(), Vec::new());
+    }
+
+    pub fn code(string symbol) -> Option<Artifact> {
+        return match self.places.get(symbol) {
+            Option::Some(at) => decoded(self.old, at),
+            Option::None => Option::None,
+        };
+    }
+
+    pub fn put(string symbol, Artifact code) {
+        if self.path == "" {
+            return;
+        }
+        for r in code.relocations {
+            if number(r.kind) < 0 {
+                return;
+            }
+        }
+        let body = encoded(code);
+        put_text(self.more, to_bytes(symbol));
+        put_text(self.more, body);
+    }
+
+    /// Writes the file if there is more now. Another program may do the same, so the file
+    /// is whole when it gets its name; what one of the two adds is made again some time.
+    pub fn save() {
+        if self.more.len() == 0 {
+            return;
+        }
+        for b in self.more {
+            self.old.push(b);
+        }
+        self.more = Vec::new();
+        let part = format("%s.%i", self.path, mono_nanos());
+        if let Result::Ok(_) = write_bytes(part, self.old) {
+            let _ = rename(part, self.path);
+        }
+    }
+}
+
+fn number(RelocKind kind) -> int {
+    return match kind {
+        RelocKind::X86Call32 => 0,
+        RelocKind::X86Got32 => 1,
+        RelocKind::X86Address32 => 2,
+        default => -1,
+    };
+}
+
+fn put_int(Vec<byte> out, int n) {
+    for k in 0..8 {
+        out.push((n >> 8 * k & 255) as byte);
+    }
+}
+
+fn put_text(Vec<byte> out, Vec<byte> text) {
+    put_int(out, text.len());
+    for b in text {
+        out.push(b);
+    }
+}
+
+fn encoded(Artifact code) -> Vec<byte> {
+    let out: Vec<byte> = [];
+    put_text(out, code.bytes);
+    put_int(out, code.relocations.len());
+    for r in code.relocations {
+        put_int(out, r.offset);
+        put_int(out, number(r.kind));
+        put_int(out, r.addend);
+        put_text(out, to_bytes(r.symbol));
+    }
+    return out;
+}
+
+/// The number at `at`, or -1 past the end.
+fn int_at(Vec<byte> bytes, int at) -> int {
+    if at < 0 || at + 8 > bytes.len() {
+        return -1;
+    }
+    let n = 0;
+    for k in 0..8 {
+        n = n | (bytes[at + k] as int) << 8 * k;
+    }
+    return n;
+}
+
+/// The text at `at`, or none past the end.
+fn text_at(Vec<byte> bytes, int at) -> Option<Vec<byte>> {
+    let n = int_at(bytes, at);
+    if n < 0 || n > bytes.len() - at - 8 {
+        return Option::None;
+    }
+    let out: Vec<byte> = [];
+    for k in at + 8..at + 8 + n {
+        out.push(bytes[k]);
+    }
+    return Option::Some(out);
+}
+
+/// Where the code of each function is, if `bytes` is a whole file.
+fn places_in(Vec<byte> bytes) -> Option<HashMap<string, int>> {
+    let out: HashMap<string, int> = HashMap::new();
+    let mark = to_bytes(MARK);
+    if bytes.len() < mark.len() {
+        return Option::None;
+    }
+    for k in 0..mark.len() {
+        if bytes[k] != mark[k] {
+            return Option::None;
+        }
+    }
+    let at = mark.len();
+    while at < bytes.len() {
+        let name: Vec<byte> = match text_at(bytes, at) {
+            Option::Some(name) => name,
+            Option::None => {
+                return Option::None;
+            },
+        };
+        at += 8 + name.len();
+        let n = int_at(bytes, at);
+        if n < 0 || n > bytes.len() - at - 8 {
+            return Option::None;
+        }
+        out.insert(from_bytes(name).unwrap_or(""), at + 8);
+        at += 8 + n;
+    }
+    return Option::Some(out);
+}
+
+fn decoded(Vec<byte> bytes, int at) -> Option<Artifact> {
+    let kinds: Vec<RelocKind> = [
+        RelocKind::X86Call32,
+        RelocKind::X86Got32,
+        RelocKind::X86Address32,
+    ];
+    let code = text_at(bytes, at)?;
+    let next = at + 8 + code.len();
+    let relocations: Vec<Relocation> = [];
+    let count = int_at(bytes, next);
+    next += 8;
+    for _ in 0..count {
+        let kind = int_at(bytes, next + 8);
+        let to = text_at(bytes, next + 24)?;
+        if kind < 0 || kind >= kinds.len() {
+            return Option::None;
+        }
+        relocations
+            .push(
+                new Relocation(
+                    int_at(bytes, next),
+                    kinds[kind],
+                    from_bytes(to).unwrap_or(""),
+                    int_at(bytes, next + 16),
+                ),
+            );
+        next += 32 + to.len();
+    }
+    return Option::Some(new Artifact(code, relocations));
+}

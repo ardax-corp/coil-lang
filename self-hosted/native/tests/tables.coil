@@ -1,0 +1,49 @@
+use collections::map::HashMap;
+use link::archive::Row;
+use native::tables::{Data, class_plan, class_plans, cold_part_of, kinds_row, put_string, source_name, told_name};
+use tests::assert;
+
+test("the names a backtrace shows") {
+    assert!(source_name("nth$mono$84$0") == "nth");
+    assert!(source_name("m::Ring::strict$inst$Loc") == "m::Ring::strict");
+    assert!((cold_part_of("f$cold3") ?? "") == "f");
+    assert!((cold_part_of("f$cold1$cold2") ?? "") == "f$cold1");
+    assert!(cold_part_of("f$cold").is_none());
+    assert!(cold_part_of("f$coldest").is_none());
+    let there: HashMap<string, bool> = HashMap::new();
+    there.insert("f", true);
+    there.insert("f$words", true);
+    assert!(told_name("f$words$own", there) == "f");
+    assert!(told_name("g$words", there) == "g$words");
+}
+
+test("which classes a release frees in place") {
+    let (plain, wide) = class_plan(new Row(1, [1, 2]));
+    assert!(plain == 9);
+    assert!(wide == 0);
+    let (none, five) = class_plan(new Row(2, [1, 1, 1, 1, 2]));
+    assert!(none == 0);
+    assert!(five == 0x50255);
+    let (unknown, _) = class_plan(new Row(3, [0]));
+    assert!(unknown == 0);
+    assert!(kinds_row(0x8001) == 3);
+    let (all, _) = class_plans([new Row(1, [1, 2]), new Row(0x8000, [1])]);
+    assert!(all.len() == 3);
+    assert!(all[1] == 1);
+    assert!(all[2] == 9);
+}
+
+test("a string is in its object up to 30 bytes") {
+    let out = Data::new();
+    let long: Vec<byte> = [];
+    put_string(out, long, "abc");
+    assert!(out.bytes.len() == 48);
+    assert!(out.bytes[9] as int == 3);
+    assert!(out.bytes[10] as int == 97);
+    assert!(long.len() == 0);
+    put_string(out, long, "0123456789012345678901234567890");
+    assert!(out.bytes.len() == 96);
+    assert!(out.bytes[48 + 8] as int == 1);
+    assert!(out.bytes[48 + 32] as int == 31);
+    assert!(long.len() == 31);
+}

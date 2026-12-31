@@ -219,6 +219,32 @@ fn find_cycles(Vec<Module> modules, int at, Vec<int> state, Vec<int> path) {
     state[at] = DONE;
 }
 
+/// The numbers of the modules, each behind those it imports, in the order of the imports.
+fn imported_first(Vec<Module> modules) -> Vec<int> {
+    let out: Vec<int> = [];
+    let seen: Vec<bool> = [];
+    for _ in modules {
+        seen.push(false);
+    }
+    for at in 0..modules.len() {
+        behind_imports(modules, at, seen, out);
+    }
+    return out;
+}
+
+fn behind_imports(Vec<Module> modules, int at, Vec<bool> seen, Vec<int> out) {
+    if seen[at] {
+        return;
+    }
+    seen[at] = true;
+    for x in modules[at].imports {
+        if x.module >= 0 {
+            behind_imports(modules, x.module, seen, out);
+        }
+    }
+    out.push(at);
+}
+
 /// The mistake of the cycle that starts at `first` and is the rest of `path`.
 fn cycle(Vec<Module> modules, Vec<int> path, int first) -> Diagnostic {
     let i = 0;

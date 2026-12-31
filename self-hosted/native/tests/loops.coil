@@ -1,0 +1,33 @@
+use armature::ir::{Kernel, Shape, Step, FloatOp};
+use mir::inst::{VecExpr, VecKind, VecStore};
+use native::loops::{Vector, takes, vector_graph};
+use tests::assert;
+
+fn load(int array, int ty) -> VecExpr {
+    return VecExpr::Load { array: array, off: 1, ty: ty };
+}
+
+fn reduce(int fold, int ty) -> VecKind {
+    return VecKind::Reduce { init: 9, ty: ty, fold: fold, term: load(5, ty), stores: [] };
+}
+
+test("which loops go in place") {
+    assert!(takes(reduce(0, 1)));
+    assert!(takes(reduce(0, 3)));
+    // No fold has this number.
+    assert!(!takes(reduce(99, 1)));
+    assert!(takes(VecKind::Store([new VecStore(5, 1, 1, load(6, 1))])));
+}
+
+test("a store on vectors is a function that takes each address once") {
+    let k = Kernel::new(Shape::F64x2, 3);
+    let product = k.push(Step::Float(FloatOp::Mul, 1, 2));
+    k.output = k.push(Step::Float(FloatOp::Add, 0, product));
+    let v = new Vector(k, [load(5, 3), VecExpr::Splat { v: 7, ty: 3 }, load(6, 3)]);
+    let g = vector_graph(v, "5,1");
+    let at_store = vector_graph(v, "6,1");
+    // Where to store, two places to read, the numbers and the bytes.
+    assert!(g.blocks[0].params.len() == at_store.blocks[0].params.len());
+    let elsewhere = vector_graph(v, "8,1");
+    assert!(elsewhere.blocks[0].params.len() == g.blocks[0].params.len() + 1);
+}

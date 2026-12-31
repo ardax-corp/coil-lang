@@ -1,0 +1,29 @@
+use native::driver::asked;
+use tests::assert;
+use text::Searchable;
+
+fn why(Vec<string> argv) -> string {
+    return match asked(argv) {
+        Result::Ok(_) => "",
+        Result::Err(e) => e,
+    };
+}
+
+test("what needs the JIT says that there is none") {
+    for name in ["run", "test", "debug", "mutate"] {
+        assert!(why([name, "a.coil"]).contains("needs the JIT"));
+    }
+    assert!(why(["package", "--jit", "a.coil"]).contains("needs the JIT"));
+    assert!(why(["compile", "a.coil"]).contains("no `coil compile`"));
+}
+
+test("package takes a file, flags and the name of the program") {
+    let p = asked(["package", "--root", "src", "-A", "dir/a.coil", "--link", "b.o"])?;
+    assert!(p.file == "dir/a.coil");
+    assert!(p.out == "a");
+    assert!(p.linked.len() == 1);
+    let q = asked(["package", "a.coil", "-o", "x"])?;
+    assert!(q.out == "x");
+    assert!(why(["package"]).contains("needs a file"));
+    assert!(why(["package", "a.coil", "-o"]).contains("needs a value"));
+}

@@ -1,0 +1,226 @@
+// Fewer moves between blocks. Armature gives registers out block by block: the n-th
+// parameter of a block comes in the n-th register of its list, unless the block before it
+// runs into it, which keeps the registers. A value that lives through many blocks would so
+// go from register to register. `steady` orders the parameters of each block by where a
+// block that jumps to it has their values, with parameters nothing reads in between.
+use armature::branches::LocalAllocator;
+use armature::branches::Locations;
+use armature::graph::Block;
+use armature::graph::Edge;
+use armature::graph::Exit;
+use armature::graph::Graph;
+use armature::graph::remap_exit;
+use armature::ir::Width;
+use armature::passes::remap_node;
+use armature::x64::machine;
+
+/// The edges of `exit`.
+fn edges_of(Exit exit) -> Vec<Edge> {
+    return match exit {
+        Exit::Jump(e) => [e],
+        Exit::Branch(_, yes, no) => [yes, no],
+        default => Vec::new(),
+    };
+}
+
+/// `e` with its arguments in `order` where it goes to block `to`.
+fn ordered(Edge e, int to, Vec<int> order) -> Edge {
+    if e.target != to {
+        return e;
+    }
+    let args: Vec<int> = Vec::with_capacity(order.len());
+    for from in order {
+        args.push(e.args[from]);
+    }
+    return new Edge(to, args);
+}
+
+/// Which old parameter goes to each place: where the value of parameter `i` is in register
+/// `at[i]`, its place is that of the register in `list`. A place none has gets `-1 - i` for
+/// a parameter `i` of any width that is to be there again, unread.
+fn placed(Vec<int> at, Vec<int> list) -> Vec<int> {
+    let out: Vec<int> = [];
+    let rest: Vec<int> = [];
+    for _ in list {
+        out.push(-1);
+    }
+    let last = -1;
+    for i in 0..at.len() {
+        let to = -1;
+        for p in 0..list.len() {
+            if list[p] == at[i] && out[p] < 0 {
+                to = p;
+            }
+        }
+        if to < 0 {
+            rest.push(i);
+        } else {
+            out[to] = i;
+            if to > last {
+                last = to;
+            }
+        }
+    }
+    let next = 0;
+    let made: Vec<int> = [];
+    for p in 0..list.len() {
+        if out[p] < 0 && next < rest.len() {
+            out[p] = rest[next];
+            next += 1;
+        } else if out[p] < 0 && p > last {
+            break;
+        }
+        made.push(out[p]);
+    }
+    while next < rest.len() {
+        made.push(rest[next]);
+        next += 1;
+    }
+    return made;
+}
+
+/// The parameters of a block whose registers stay: those whose value is in one of `list`
+/// first, or one that is not would get the register of one that comes after.
+fn kept(Vec<int> at, Vec<int> list) -> Vec<int> {
+    let out: Vec<int> = [];
+    let rest: Vec<int> = [];
+    for i in 0..at.len() {
+        let there = false;
+        for reg in list {
+            there = there || reg == at[i];
+        }
+        if there {
+            out.push(i);
+        } else {
+            rest.push(i);
+        }
+    }
+    for i in rest {
+        out.push(i);
+    }
+    return out;
+}
+
+/// `g` with the parameters of block `to` in `order`: old places, -1 for one nothing reads.
+fn reordered(Graph g, int to, Vec<int> order, Vec<int> before) {
+    let b = g.blocks[to];
+    let n = b.params.len();
+    let same = order.len() == n;
+    for i in 0..order.len() {
+        same = same && order[i] == i;
+    }
+    if same {
+        return;
+    }
+    let from: Vec<int> = [];
+    let ids: Vec<int> = [];
+    for _ in 0..n {
+        ids.push(0);
+    }
+    for i in 0..order.len() {
+        if order[i] >= 0 {
+            ids[order[i]] = i;
+            from.push(order[i]);
+        } else {
+            from.push(0);
+        }
+    }
+    for i in 0..b.nodes.len() {
+        ids.push(order.len() + i);
+    }
+    for p in before {
+        g.blocks[p].exit = match g.blocks[p].exit {
+            Exit::Jump(e) => Exit::Jump(ordered(e, to, from)),
+            Exit::Branch(on, yes, no) => Exit::Branch(
+                on,
+                ordered(yes, to, from),
+                ordered(no, to, from),
+            ),
+            default => g.blocks[p].exit,
+        };
+    }
+    let widths: Vec<Width> = [];
+    for i in from {
+        widths.push(b.params[i]);
+    }
+    let made = Block::new(widths);
+    for x in b.nodes {
+        made.nodes.push(remap_node(x, ids));
+    }
+    made.exit = remap_exit(g.blocks[to].exit, ids);
+    g.blocks[to] = made;
+}
+
+/// The same function, whose values stay where they are more often.
+fn steady(Graph g) -> Graph {
+    let n = g.blocks.len();
+    if n < 3 {
+        return g;
+    }
+    let target = machine();
+    let list = target.abi.args;
+    let source = new LocalAllocator(target);
+    // The blocks that go to each.
+    let before: Vec<Vec<int>> = [];
+    for _ in 0..n {
+        let none: Vec<int> = [];
+        before.push(none);
+    }
+    for i in 0..n {
+        for e in edges_of(g.blocks[i].exit) {
+            let k = before[e.target].len();
+            if k == 0 || before[e.target][k - 1] != i {
+                before[e.target].push(i);
+            }
+        }
+    }
+    let regs: Vec<Vec<int>> = [];
+    for i in 0..n {
+        let incoming: Vec<int> = Vec::new();
+        let previous: Vec<int> = Vec::new();
+        if i > 0 && g.blocks[i].params.len() > 0 {
+            let near = -1;
+            for p in before[i] {
+                if p < i {
+                    near = p;
+                }
+            }
+            if near >= 0 {
+                previous = regs[near];
+                for e in edges_of(g.blocks[near].exit) {
+                    if e.target == i {
+                        incoming = e.args;
+                        break;
+                    }
+                }
+                let at: Vec<int> = [];
+                for v in incoming {
+                    at.push(previous[v]);
+                }
+                if near != i - 1 {
+                    reordered(g, i, placed(at, list), before[i]);
+                    incoming = Vec::new();
+                    previous = Vec::new();
+                } else {
+                    let order = kept(at, list);
+                    reordered(g, i, order, before[i]);
+                    let given: Vec<int> = [];
+                    for from in order {
+                        given.push(incoming[from]);
+                    }
+                    incoming = given;
+                }
+            }
+        }
+        match source.at(i, g.blocks[i], incoming, previous) {
+            Result::Ok(made) => {
+                let (given, _, _) = made;
+                regs.push(given);
+            },
+            Result::Err(_) => {
+                return g;
+            },
+        }
+    }
+    return g;
+}

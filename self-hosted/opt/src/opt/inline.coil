@@ -5,6 +5,8 @@
 use collections::map::HashMap;
 use mir::func::COLD;
 use mir::func::NEVER;
+use mir::func::ALWAYS;
+use mir::func::INLINE;
 use mir::func::Block;
 use mir::func::Func;
 use mir::func::InlineScope;
@@ -58,6 +60,8 @@ class Callee {
     pub body: int,
     pub cost: int,
     pub calls: int,
+    /// `#[inline]`
+    pub asked: bool,
 }
 
 /// What is known of each function by its label.
@@ -75,7 +79,7 @@ impl Callees {
         let c = new Callees(HashMap::new(), HashMap::new());
         for b in s.bodies {
             if let Option::Some(label) = b.entry {
-                c.of.insert(label, new Callee(-1, 0, 0));
+                c.of.insert(label, new Callee(-1, 0, 0, b.func.hints & (INLINE | ALWAYS) != 0));
                 if b.name.starts_with("__coil_par_") {
                     c.loops.insert(label, true);
                 }
@@ -255,7 +259,7 @@ fn inline(Func f, int own, Section s, Callees callees) -> bool {
             if let Op::Call { hi, more, target, args } = f.blocks[b].insts[k].op {
                 if target != own {
                     if let Option::Some(c) = callees.of.get(target) {
-                        let limit = if c.calls <= 1 {
+                        let limit = if c.calls <= 1 || c.asked {
                             ONLY_CALL
                         } else if loops {
                             SMALL_IN_LOOP

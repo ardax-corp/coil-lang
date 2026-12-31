@@ -1,0 +1,165 @@
+// The functions of the program's memory strategy (`compiler/src/prelude/mem_*.coil` and
+// `mem/slab.coil`): each is code of its own, and the names the program and the runtime
+// call them by are defined with it.
+use armature::elf::Module;
+use armature::graph::Graph;
+use armature::ir::Width;
+use link::link::Linked;
+use mir::func::Func;
+use native::code::Code;
+use native::code::said;
+use native::names::SLAB_HOOKS;
+use native::names::SLAB_SYMBOLS;
+use native::plain::Around;
+use native::plain::plain_graph;
+use native::tables::done;
+
+/// The modules with the functions for counts and new objects, the one to take first.
+static let MODULES: Vec<string> = ["mem_gc", "mem_arena", "mem_rc"];
+
+const GEN_YOUNG: int = 1;
+
+const TRACED: int = 1;
+
+/// Those functions, and how many words each takes after the context.
+static let COUNTS: Vec<(string, int)> = [
+    ("retain", 1),
+    ("release", 1),
+    ("alloc", 4),
+    ("last", 1),
+    ("tree", 1),
+];
+
+/// Puts the functions of the strategy into `m`: `coil_hook_retain`, `_release`, `_alloc`,
+/// `_last` and `_tree`, each `(ctx, words…) -> word`, `coil_hook_region_alloc` in a
+/// program that has it, and the `coil_strategy_…` that the runtime calls. `better` makes
+/// less code of a function.
+fn put_hooks(Module m, Linked l, Around around, Graph -> Graph better) -> Result<unit, string> {
+    for (name, words) in COUNTS {
+        let f = match count_hook(l, name) {
+            Option::Some(f) => f,
+            Option::None => {
+                raise "the program has no `" + name + "` of its memory strategy";
+            },
+        };
+        if f.params.len() != words {
+            raise f.name + ": other parameters than native code gives";
+        }
+        put(m, "coil_hook_" + name, f, around, better)?;
+    }
+    if let Option::Some(f) = body_named(l, "mem_region::alloc") {
+        put(m, "coil_hook_region_alloc", f, around, better)?;
+    }
+    // The last owner of an object goes, and that of a small enum. Neither gives a word.
+    shim(m, "coil_rc_last", 2, "coil_hook_last", Vec::new(), false)?;
+    shim(m, "coil_rc_tree", 2, "coil_hook_tree", Vec::new(), false)?;
+    // The runtime itself counts the bytes and knows the type.
+    shim(m, "coil_strategy_alloc", 3, "coil_hook_alloc", [0, -1], true)?;
+    for (name, words, gives) in [("stack", 1, true), ("free_stack", 2, false)] {
+        if let Option::Some(f) = body_named(l, "mem_rc::" + name) {
+            put(m, "coil_hook_" + name, f, around, better)?;
+            let symbol = "coil_strategy_" + name;
+            // Each takes three words, whatever it reads.
+            shim_of(m, symbol, 3, "coil_hook_" + name, words + 1, Vec::new(), gives)?;
+        }
+    }
+    for k in 0..SLAB_HOOKS.len() {
+        if let Option::Some(f) = body_named(l, SLAB_HOOKS[k]) {
+            if f.params.len() == 2 {
+                put(m, SLAB_SYMBOLS[k], f, around, better)?;
+            }
+        }
+    }
+    return Result::Ok(());
+}
+
+/// What the header of a new object of `l` has beside its kind: it is young, and where
+/// nothing counts its owners it has the count that stays.
+fn born_bits(Linked l) -> int {
+    let young = GEN_YOUNG << 16;
+    if body_named(l, "mem_gc::retain").is_some() {
+        return young | TRACED << 24 | -1 << 32;
+    }
+    return if body_named(l, "mem_arena::retain").is_some() {
+        young | -1 << 32
+    } else {
+        young
+    };
+}
+
+/// The function `name` of the first module that is in the program.
+fn count_hook(Linked l, string name) -> Option<Func> {
+    for module in MODULES {
+        if let Option::Some(f) = body_named(l, module + "::" + name) {
+            return Option::Some(f);
+        }
+    }
+    return Option::None;
+}
+
+fn body_named(Linked l, string name) -> Option<Func> {
+    for b in l.section.bodies {
+        if b.name == name {
+            return Option::Some(b.func);
+        }
+    }
+    return Option::None;
+}
+
+fn put(
+    Module m,
+    string symbol,
+    Func f,
+    Around around,
+    Graph -> Graph better,
+) -> Result<unit, string> {
+    let g = better(plain_graph(f, true, around)?);
+    return match m.graph(symbol, g) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(why) => Result::Err(f.name + ": " + said(why)),
+    };
+}
+
+/// `name`, which takes `n` words and calls `of` with them and the numbers `more`. It gives
+/// what that one gives, or 0.
+fn shim(
+    Module m,
+    string name,
+    int n,
+    string of,
+    Vec<int> more,
+    bool gives,
+) -> Result<unit, string> {
+    return shim_of(m, name, n, of, n, more, gives);
+}
+
+/// The same with only the first `kept` of its words.
+fn shim_of(
+    Module m,
+    string name,
+    int n,
+    string of,
+    int kept,
+    Vec<int> more,
+    bool gives,
+) -> Result<unit, string> {
+    let widths: Vec<Width> = [];
+    for _ in 0..n {
+        widths.push(Width::I64);
+    }
+    let c = Code::new(widths);
+    let args: Vec<int> = [];
+    for i in 0..kept {
+        args.push(i);
+    }
+    for k in more {
+        args.push(c.int(k));
+    }
+    let out = c.call(of, args);
+    c.ret(if gives {
+        out
+    } else {
+        c.int(0)
+    });
+    return done(name, m.graph(name, c.finish(Width::I64)?));
+}

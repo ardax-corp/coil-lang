@@ -1,0 +1,2 @@
+use io::sync::print;
+fn main() { let _ = print("hello\n"); }

@@ -1,0 +1,555 @@
+// The short ways of what programs do most, which the backend puts in place where they
+// are called instead of a call (`plain::splice`). Each does the plain case itself and
+// calls the function of the runtime for any other. They belong to the module of the
+// runtime (`rt.coil`), so that its names hold here.
+
+/// Their text. What it calls by a C name is a function of the runtime, or, for
+/// `coil_hook_…`, one of the program's memory strategy, which goes in place as well.
+const FAST: string = "
+use mem::raw::shares;
+use mem::counting::counters;
+
+extern \"c\" {
+    fn coil_hook_retain(int ctx, int word);
+    fn coil_hook_release(int ctx, int word);
+    fn coil_hook_alloc(int ctx, int class, int slot, int size, int type_id) -> int;
+    fn coil_hook_region_alloc(int ctx, int class, int slot, int size, int type_id) -> int;
+    fn coil_born(int kind) -> int;
+    fn coil_native_alloc(int ctx, int kind, int words, int n, int extra) -> int;
+    fn coil_native_index(int ctx, int addr, int at) -> int;
+    fn coil_native_store_index(int ctx, int addr, int at, int value) -> int;
+    fn coil_native_set_field(int ctx, int addr, int index, int value) -> int;
+    fn coil_native_len(int addr) -> int;
+    fn coil_native_rc(int ctx, int word, int how) -> int;
+    fn coil_native_cow(int ctx, int word, int unique) -> int;
+    fn coil_native_cow_field(int ctx, int word, int field) -> int;
+    fn coil_native_cow_index(int ctx, int addr, int at) -> int;
+    fn coil_native_array_push(int ctx, int addr, int value) -> int;
+    fn coil_native_rc_reuse(int ctx, int word, int moved) -> int;
+    fn coil_native_offer_slot(int ctx, int slot) -> int;
+}
+
+// Whether `word`, which may be anything, names an object of this heap as far as its
+// bits say.
+#[no_alloc]
+fn fast_named(int ctx, int word) -> bool {
+    if word & 6 != 0 {
+        return false;
+    }
+    let h = load64(wrapping_add(ctx, LAYOUT_CTX_HEAP));
+    return h != 0 && word >= load64(wrapping_add(h, LAYOUT_HEAP_SLAB_LO)) &&
+           (shares() || word < load64(wrapping_add(h, LAYOUT_HEAP_SLAB_HI)));
+}
+
+// Byte `at` of string `s`, or -1.
+#[no_alloc]
+fn fast_byte_at(int ctx, int s, int at) -> int {
+    if at < 0 || at >= text_len(s) {
+        return -1;
+    }
+    return load8(wrapping_add(text_bytes(s), at));
+}
+
+// `map_find` with what the table and the keys say read once.
+#[no_alloc]
+fn fast_map_find(int ctx, int t, int keys, int h, int k, int mode) -> int {
+    let cap = map_cap(t);
+    let kw = words_of(keys);
+    if cap == 0 || kw == 0 {
+        return -1;
+    }
+    let ix = load64(wrapping_add(t, LAYOUT_ARRAY_PTR_AT));
+    let nk = load64(wrapping_add(keys, LAYOUT_ARRAY_LEN_AT));
+    let mask = wrapping_sub(cap, 1);
+    let tag = map_tag(h, load64(wrapping_add(ix, 24)));
+    let i = tag & mask;
+    let n = cap;
+    while n > 0 {
+        let c = load64(wrapping_add(wrapping_add(ix, 32), i << 3));
+        if c == 0 {
+            return -1;
+        }
+        if ((c >> 32) & 4294967295) == tag {
+            // One that was removed has all bits here, so more than there are keys.
+            let s = wrapping_sub(c & 4294967295, 1);
+            if s < nk {
+                let have = load64(wrapping_add(kw, s << 3));
+                if have == k && mode != 0 || mode > 1 && same_key(ctx, mode, have, k) {
+                    return s;
+                }
+            }
+        }
+        i = wrapping_add(i, 1) & mask;
+        n = wrapping_sub(n, 1);
+    }
+    return -1;
+}
+
+#[no_alloc]
+fn fast_index(int ctx, int addr, int at) -> int {
+    if addr != 0 && load8(addr) == KIND_ARRAY {
+        let tag = load8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT));
+        if tag == LAYOUT_ARRAY_WORDS_TAG {
+            if at >= 0 && at < load64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT)) {
+                return load64(
+                    wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(at, 8)),
+                );
+            }
+        } else if tag == LAYOUT_ARRAY_BYTES_TAG {
+            if at >= 0 && at < load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_LEN_AT)) {
+                return load8(
+                    wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_PTR_AT)), at),
+                );
+            }
+        }
+    }
+    return coil_native_index(ctx, addr, at);
+}
+
+// A store of a word that is no object where there was none.
+#[no_alloc]
+fn fast_store_number(int ctx, int addr, int at, int value) -> int {
+    if addr != 0 && load8(addr) == KIND_ARRAY {
+        let tag = load8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT));
+        if tag == LAYOUT_ARRAY_WORDS_TAG {
+            if at >= 0 && at < load64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT)) {
+                store64(
+                    wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(at, 8)),
+                    value,
+                );
+                return 0;
+            }
+        } else if tag == LAYOUT_ARRAY_BYTES_TAG && value >= 0 && value < 256 {
+            if at >= 0 && at < load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_LEN_AT)) {
+                store8(
+                    wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_PTR_AT)), at),
+                    value,
+                );
+                return 0;
+            }
+        }
+    }
+    return coil_native_store_index(ctx, addr, at, value);
+}
+
+// A store of a word that may be anything.
+#[no_alloc]
+fn fast_store_any(int ctx, int addr, int at, int value) -> int {
+    if !fast_named(ctx, value) && addr != 0 && load8(addr) == KIND_ARRAY &&
+       at >= 0 && at < load64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT)) {
+        let tag = load8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT));
+        if tag == LAYOUT_ARRAY_WORDS_TAG {
+            let to = wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(at, 8));
+            if !fast_named(ctx, load64(to)) {
+                store64(to, value);
+                return 0;
+            }
+        }
+    }
+    return coil_native_store_index(ctx, addr, at, value);
+}
+
+// Object `word`, or none, has an owner inside another object for one outside: it may be in
+// a cycle nothing names now, which a collection looks for.
+#[inline(always)]
+#[no_alloc]
+fn fast_moved(int word) {
+    let o = word & -2;
+    if cyclic() && o != 0 && load32(wrapping_add(o, LAYOUT_HEADER_COUNT)) != LAYOUT_COUNT_IMMORTAL {
+        cy_mark(o);
+    }
+}
+
+// A store of an object, or of none. With `moved` the caller gives its own count of it.
+#[no_alloc]
+fn fast_store_object(int ctx, int addr, int at, int value, int moved) -> int {
+    if addr != 0 && load8(addr) == KIND_ARRAY &&
+       load8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT)) == LAYOUT_ARRAY_WORDS_TAG &&
+       at >= 0 && at < load64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT)) {
+        let to = wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(at, 8));
+        let old = load64(to);
+        store64(to, value);
+        store8(wrapping_add(addr, LAYOUT_ARRAY_REFS_AT), 1);
+        if moved == 0 {
+            coil_hook_retain(ctx, value);
+        } else {
+            fast_moved(value);
+        }
+        coil_hook_release(ctx, old);
+        return 0;
+    }
+    let _ = coil_native_store_index(ctx, addr, at, value);
+    if moved != 0 {
+        let _ = coil_native_rc(ctx, value, 1);
+    }
+    return 0;
+}
+
+#[no_alloc]
+fn fast_field_any(int ctx, int addr, int slot, int value) -> int {
+    let at = fast_place(addr, slot);
+    if at == 0 || fast_named(ctx, value) || fast_named(ctx, load64(at)) {
+        return coil_native_set_field(ctx, addr, slot, value);
+    }
+    store64(at, value);
+    return 0;
+}
+
+// Slot `slot` of an instance, a tuple or a value of an enum.
+#[no_alloc]
+fn fast_slot(int addr, int slot) -> int {
+    if load8(wrapping_add(addr, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_INLINE_TAG {
+        return load64(wrapping_add(addr, wrapping_add(LAYOUT_STORE_SLOTS_AT, wrapping_mul(slot, 8))));
+    }
+    return load64(
+        wrapping_add(load64(wrapping_add(addr, LAYOUT_STORE_SPILL_PTR_AT)), wrapping_mul(slot, 8)),
+    );
+}
+
+// Where slot `slot` of instance `addr` is, or 0.
+#[no_alloc]
+fn fast_place(int addr, int slot) -> int {
+    if addr == 0 || addr & 7 != 0 || load8(addr) != KIND_INSTANCE {
+        return 0;
+    }
+    if load8(wrapping_add(addr, LAYOUT_STORE_TAG_AT)) == LAYOUT_STORE_INLINE_TAG {
+        return wrapping_add(addr, wrapping_add(LAYOUT_STORE_SLOTS_AT, wrapping_mul(slot, 8)));
+    }
+    return wrapping_add(load64(wrapping_add(addr, LAYOUT_STORE_SPILL_PTR_AT)), wrapping_mul(slot, 8));
+}
+
+#[no_alloc]
+fn fast_field_number(int ctx, int addr, int slot, int value) -> int {
+    let at = fast_place(addr, slot);
+    if at == 0 {
+        return coil_native_set_field(ctx, addr, slot, value);
+    }
+    store64(at, value);
+    return 0;
+}
+
+#[no_alloc]
+fn fast_field_object(int ctx, int addr, int slot, int value, int moved) -> int {
+    let at = fast_place(addr, slot);
+    if at == 0 {
+        let _ = coil_native_set_field(ctx, addr, slot, value);
+        if moved != 0 {
+            let _ = coil_native_rc(ctx, value, 1);
+        }
+        return 0;
+    }
+    let old = load64(at);
+    store64(at, value);
+    if moved == 0 {
+        coil_hook_retain(ctx, value);
+    } else {
+        fast_moved(value);
+    }
+    coil_hook_release(ctx, old);
+    return 0;
+}
+
+#[no_alloc]
+fn fast_len(int addr) -> int {
+    if addr != 0 {
+        let kind = load8(addr);
+        if kind == KIND_ARRAY {
+            let tag = load8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT));
+            if tag == LAYOUT_ARRAY_WORDS_TAG {
+                return load64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT));
+            }
+            if tag == LAYOUT_ARRAY_BYTES_TAG {
+                return load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_LEN_AT));
+            }
+        } else if kind == KIND_STRING &&
+                  load8(wrapping_add(addr, LAYOUT_STRING_TAG_AT)) == LAYOUT_STRING_INLINE_TAG {
+            return load8(wrapping_add(addr, LAYOUT_STRING_INLINE_LEN_AT));
+        }
+    }
+    return coil_native_len(addr);
+}
+
+// A count of a word that may be anything.
+#[no_alloc]
+fn fast_count(int ctx, int word, int how) -> int {
+    if fast_named(ctx, word) {
+        return coil_native_rc(ctx, word, how);
+    }
+    return 0;
+}
+
+// What a write to object `word` goes to: it, or a copy where others name it too.
+#[no_alloc]
+fn fast_cow(int ctx, int word) -> int {
+    if fast_named(ctx, word) {
+        let o = word & -2;
+        let kind = load8(o);
+        if (kind == KIND_INSTANCE || kind == KIND_ARRAY) &&
+           load8(wrapping_add(o, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_SHARED != 0 {
+            return coil_native_cow(ctx, word, 1);
+        }
+    }
+    return word;
+}
+
+// Object `word` gets another name.
+#[no_alloc]
+fn fast_share(int ctx, int word) -> int {
+    let o = word & -2;
+    if o == 0 {
+        return word;
+    }
+    let kind = load8(o);
+    if kind != KIND_INSTANCE && kind != KIND_ARRAY {
+        return word;
+    }
+    let at = wrapping_add(o, LAYOUT_HEADER_FLAGS);
+    let flags = load8(at);
+    if flags & LAYOUT_FLAG_PINNED != 0 {
+        return coil_native_cow(ctx, word, 0);
+    }
+    store8(at, flags | LAYOUT_FLAG_SHARED);
+    return word;
+}
+
+// The same as `fast_cow` for what a field of `addr` holds: a class or an array, or 0.
+#[no_alloc]
+fn fast_cow_field(int ctx, int addr, int slot) -> int {
+    let at = fast_place(addr, slot);
+    if at != 0 {
+        let word = load64(at);
+        if word == 0 || word & 6 != 0 ||
+           load8(wrapping_add(word & -2, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_SHARED == 0 {
+            return addr;
+        }
+    }
+    return coil_native_cow_field(ctx, addr, slot);
+}
+
+#[no_alloc]
+fn fast_cow_index(int ctx, int addr, int at) -> int {
+    if addr != 0 && load8(addr) == KIND_ARRAY &&
+       load8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT)) == LAYOUT_ARRAY_WORDS_TAG &&
+       at >= 0 && at < load64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT)) {
+        let word = load64(
+            wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT)), wrapping_mul(at, 8)),
+        );
+        if word == 0 || word & 6 != 0 ||
+           load8(wrapping_add(word & -2, LAYOUT_HEADER_FLAGS)) & LAYOUT_FLAG_SHARED == 0 {
+            return word;
+        }
+    }
+    return coil_native_cow_index(ctx, addr, at);
+}
+
+// `kind`: 0 for a number, 1 for an object, 2 for one whose count the caller
+// gives, 3 for what may be anything.
+#[no_alloc]
+fn fast_push(int ctx, int addr, int value, int kind) -> int {
+    if addr != 0 && load8(addr) == KIND_ARRAY && (kind != 3 || !fast_named(ctx, value)) {
+        let tag = load8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT));
+        if tag == LAYOUT_ARRAY_WORDS_TAG {
+            let used = load64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT));
+            if used < load64(wrapping_add(addr, LAYOUT_ARRAY_CAP_AT)) {
+                store64(
+                    wrapping_add(
+                        load64(wrapping_add(addr, LAYOUT_ARRAY_PTR_AT)),
+                        wrapping_mul(used, 8),
+                    ),
+                    value,
+                );
+                store64(wrapping_add(addr, LAYOUT_ARRAY_LEN_AT), wrapping_add(used, 1));
+                if kind == 1 || kind == 2 {
+                    store8(wrapping_add(addr, LAYOUT_ARRAY_REFS_AT), 1);
+                }
+                if kind == 1 {
+                    coil_hook_retain(ctx, value);
+                } else if kind == 2 {
+                    fast_moved(value);
+                }
+                return addr;
+            }
+        } else if (kind == 0 || kind == 3) && tag == LAYOUT_ARRAY_BYTES_TAG && value >= 0 && value < 256 {
+            let used = load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_LEN_AT));
+            if used < load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_CAP_AT)) {
+                store8(
+                    wrapping_add(load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_PTR_AT)), used),
+                    value,
+                );
+                store64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_LEN_AT), wrapping_add(used, 1));
+                return addr;
+            }
+        }
+    }
+    let r = coil_native_array_push(ctx, addr, value);
+    if kind == 2 {
+        let _ = coil_native_rc(ctx, value, 1);
+    }
+    return r;
+}
+
+#[no_alloc]
+fn fast_same_text(int ctx, int a, int b) -> int {
+    if a == b {
+        return 1;
+    }
+    if a == 0 || b == 0 || (a | b) & 7 != 0 || load8(a) != KIND_STRING || load8(b) != KIND_STRING {
+        return 2;
+    }
+    let n = string_len(a);
+    if n != string_len(b) {
+        return 0;
+    }
+    if memcmp(string_bytes(a), string_bytes(b), n) & 4294967295 == 0 {
+        return 1;
+    }
+    return 0;
+}
+
+// Whether object type `id`, -1 for none, has a `drop`, which the runtime has to know of.
+#[inline(always)]
+#[no_alloc]
+fn fast_drops(int counts, int id) -> bool {
+    if id < 0 || load64(wrapping_add(counts, LAYOUT_COUNTS_FIN_LEN)) <= id >> 6 {
+        return false;
+    }
+    let bits = load64(
+        wrapping_add(load64(wrapping_add(counts, LAYOUT_COUNTS_FIN_WORDS)), id >> 6 << 3),
+    );
+    return bits & (1 << (id & 63)) != 0;
+}
+
+// A new object with room for `n` words, at most 4, inside. `id` is the type of an instance,
+// whose words are 0, or the tag of an enum, whose words the caller puts there. `slot` is one
+// that is free for it, or 0. It has no owner yet.
+#[no_alloc]
+fn fast_object(int ctx, int slot, int kind, int id, int n, int kinds) -> int {
+    let type_id = id;
+    let code = 3;
+    if kind == KIND_ENUM {
+        type_id = -1;
+        code = 2;
+    }
+    let o = slot;
+    if o != 0 {
+        let counts = counters();
+        if load64(wrapping_add(counts, LAYOUT_COUNTS_GATE)) == 0 || fast_drops(counts, type_id) {
+            let _ = coil_native_offer_slot(ctx, slot);
+            return coil_native_alloc(ctx, code, 0, n, id | kinds << 32);
+        }
+    } else {
+        o = coil_hook_alloc(ctx, LAYOUT_INSTANCE_CLASS, 56, LAYOUT_INSTANCE_SIZE, type_id);
+        if o == 0 {
+            return coil_native_alloc(ctx, code, 0, n, id | kinds << 32);
+        }
+    }
+    store64(o, coil_born(0) | kind);
+    fast_inside(o, kind, id, n, kinds);
+    return o;
+}
+
+#[inline(always)]
+#[no_alloc]
+fn fast_inside(int o, int kind, int id, int n, int kinds) {
+    store64(wrapping_add(o, 8), id);
+    store64(
+        wrapping_add(o, LAYOUT_STORE_TAG_AT),
+        LAYOUT_STORE_INLINE_TAG | n << 8 | kinds << 32,
+    );
+    if kind == KIND_INSTANCE {
+        store64(wrapping_add(o, 24), 0);
+        store64(wrapping_add(o, 32), 0);
+        store64(wrapping_add(o, 40), 0);
+        store64(wrapping_add(o, 48), 0);
+    }
+}
+
+// The same for one of an open region, which lives until that ends whoever names it.
+#[no_alloc]
+fn fast_region_object(int ctx, int kind, int id, int n, int kinds) -> int {
+    let type_id = id;
+    let code = 3;
+    if kind == KIND_ENUM {
+        type_id = -1;
+        code = 2;
+    }
+    let o = coil_hook_region_alloc(ctx, LAYOUT_INSTANCE_CLASS, 56, LAYOUT_INSTANCE_SIZE, type_id);
+    if o == 0 {
+        return coil_native_alloc(ctx, code, 0, n, id | kinds << 32);
+    }
+    store64(o, kind | LAYOUT_GEN_YOUNG << 16 | -1 << 32);
+    fast_inside(o, kind, id, n, kinds);
+    if kind == KIND_INSTANCE {
+        store64(wrapping_add(counters(), LAYOUT_COUNTS_REGION_DIRTY), 1);
+    }
+    return o;
+}
+
+// An enum of a region holds `word`: the end of the region has work where that is an object
+// that something counts, or with `any` where it may be one.
+#[no_alloc]
+fn fast_region_holds(int ctx, int word, int any) -> int {
+    let o = word & -2;
+    if any != 0 || o != 0 && load32(wrapping_add(o, LAYOUT_HEADER_COUNT)) != LAYOUT_COUNT_IMMORTAL {
+        store64(wrapping_add(counters(), LAYOUT_COUNTS_REGION_DIRTY), 1);
+    }
+    return 0;
+}
+
+// The variant with tag `tag` of an enum, which has no words: one for all.
+#[no_alloc]
+fn fast_unit(int ctx, int tag) -> int {
+    let rt = load64(wrapping_add(ctx, LAYOUT_CTX_RT));
+    if tag >= 0 && tag < 256 && rt != 0 {
+        let o = load64(wrapping_add(rt, wrapping_add(RT_UNITS, wrapping_mul(tag, 8))));
+        if o != 0 {
+            return o;
+        }
+    }
+    return coil_native_alloc(ctx, 2, 0, 0, tag);
+}
+
+// Where the bytes of a string or of a packed array begin, or 0, and how many there are.
+#[no_alloc]
+fn fast_bytes(int addr) -> int {
+    if addr == 0 {
+        return 0;
+    }
+    let kind = load8(addr);
+    if kind == KIND_ARRAY && load8(wrapping_add(addr, LAYOUT_ARRAY_DATA_AT)) == LAYOUT_ARRAY_BYTES_TAG {
+        return load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_PTR_AT));
+    }
+    if kind != KIND_STRING {
+        return 0;
+    }
+    let tag = load8(wrapping_add(addr, LAYOUT_STRING_TAG_AT));
+    if tag == LAYOUT_STRING_INLINE_TAG {
+        return wrapping_add(addr, LAYOUT_STRING_INLINE_BYTES_AT);
+    }
+    if tag == LAYOUT_STRING_OWNED_TAG {
+        return load64(wrapping_add(addr, LAYOUT_STRING_OWNED_PTR_AT));
+    }
+    return wrapping_add(
+        load64(wrapping_add(addr, LAYOUT_STRING_BUF_AT)),
+        wrapping_add(
+            LAYOUT_STRING_SHARED_BYTES_AT,
+            load64(wrapping_add(addr, LAYOUT_STRING_SHARED_START_AT)),
+        ),
+    );
+}
+
+#[no_alloc]
+fn fast_bytes_len(int addr) -> int {
+    if load8(addr) == KIND_ARRAY {
+        return load64(wrapping_add(addr, LAYOUT_ARRAY_BYTES_LEN_AT));
+    }
+    let tag = load8(wrapping_add(addr, LAYOUT_STRING_TAG_AT));
+    if tag == LAYOUT_STRING_INLINE_TAG {
+        return load8(wrapping_add(addr, LAYOUT_STRING_INLINE_LEN_AT));
+    }
+    if tag == LAYOUT_STRING_OWNED_TAG {
+        return load64(wrapping_add(addr, LAYOUT_STRING_OWNED_LEN_AT));
+    }
+    return load32(wrapping_add(addr, LAYOUT_STRING_SHARED_LEN_AT));
+}
+";

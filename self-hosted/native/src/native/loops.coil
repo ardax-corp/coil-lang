@@ -1,0 +1,2786 @@
+// The loops over lanes (`VecLoop`, `ByteScan`) as functions of their own, which have all
+// the registers for the loop. A `VecLoop` is tried on each way its arrays may be kept, some
+// elements at a time and then one at a time. What an element would panic at, and arrays of
+// another kind, go to the runtime (`coil_native_vector`) from the element reached on.
+use armature::graph::Graph;
+use armature::ir::Binary;
+use armature::vector::Kernel;
+use armature::vector::Shape;
+use armature::vector::Step;
+use armature::ir::Conversion;
+use armature::ir::Extension;
+use armature::ir::FloatCmp;
+use armature::ir::FloatOp;
+use armature::ir::Node;
+use armature::ir::Unary;
+use armature::ir::Width;
+use collections::map::HashMap;
+use mir::func::Func;
+use mir::inst::CmpOp;
+use mir::inst::Inst;
+use mir::inst::LaneExpr;
+use mir::inst::LaneVal;
+use mir::inst::Op;
+use mir::inst::ScanStream;
+use mir::inst::VecExpr;
+use mir::inst::VecKind;
+use mir::inst::VecStore;
+use mir::inst::reads;
+use native::code::Code;
+use native::frame::Frame;
+use native::layout::CTX_BAIL;
+use native::plain::Arg;
+use native::plain::Around;
+use native::plain::splice;
+use native::vectors::VectorOp;
+use native::vectors::named;
+use native::whole::Whole;
+use prelude::num::wrapping_mul;
+
+/// The kinds of a `Bin` and of a `Unary` (`common/src/lane.rs`).
+const IADD: int = 0;
+
+const ISUB: int = 1;
+
+const IMUL: int = 2;
+
+const IDIV: int = 3;
+
+const IAND: int = 5;
+
+const IOR: int = 6;
+
+const IXOR: int = 7;
+
+const FADD: int = 10;
+
+const FDIV: int = 13;
+
+const INEG: int = 36;
+
+const FNEG: int = 37;
+
+const I2F: int = 38;
+
+const F2I: int = 39;
+
+const ICMP: int = 64;
+
+const FCMP: int = 72;
+
+const ROUND32: int = 81;
+
+/// How a `Reduce` folds.
+const FOLD_ADD: int = 0;
+
+const FOLD_MUL: int = 1;
+
+const FOLD_AND: int = 2;
+
+const FOLD_OR: int = 3;
+
+const FOLD_XOR: int = 4;
+
+const FOLD_ADD32: int = 5;
+
+const FOLD_MUL32: int = 6;
+
+const FOLD_TAKE: int = 8;
+
+const TY_INT: int = 1;
+
+const TY_FLOAT: int = 3;
+
+/// How an array keeps its elements (`common/src/rt_layout.rs`, `ARRAY_*_TAG`).
+const WORDS: int = 0;
+
+const BYTES: int = 1;
+
+const SINGLES: int = 3;
+
+/// Bytes that are only read, also those of a string.
+const TEXT: int = 100;
+
+/// What stands for the array of a push, which is no value the loop reads.
+const PUSHED: int = -2;
+
+const KIND_ARRAY: int = 6;
+
+const ARRAY_TAG: int = 8;
+
+const ARRAY_PTR: int = 16;
+
+const ARRAY_LEN: int = 24;
+
+const ARRAY_CAP: int = 32;
+
+const LEAST: int = 1 << 63;
+
+/// How many elements a round of a loop takes, and the most operations of one element
+/// for that.
+const ROUND: int = 4;
+
+const SMALL: int = 24;
+
+/// A term of a sum with fewer bits than this needs no check of its own.
+const TERM: int = 30;
+
+/// The bytes of the cold words of a loop, and how many vectors of one number may be
+/// behind them.
+const COLD: int = 32;
+
+const MOST_WIDE: int = 6;
+
+/// The bytes a round on vectors stores, and how many places it may read from.
+const WIDE: int = 64;
+
+const MOST_READS: int = 3;
+
+/// Where behind the shared numbers a fold on vectors keeps itself, the bits its terms had,
+/// and what it adds to a term so that a small one is not negative.
+const FOLD_AT: int = 96;
+
+const BITS_AT: int = 112;
+
+const BIAS_AT: int = 128;
+
+/// The terms of a sum on vectors are smaller than two to this, and as many at a time as
+/// cannot wrap.
+const FAR: int = 42;
+
+const CHUNK: int = 262144;
+
+/// The parameters of the function of a loop: the words of the runtime's frame, the first
+/// element, and the one behind the last.
+const ROOM: int = 1;
+
+const FROM: int = 2;
+
+const TO: int = 3;
+
+/// An array a loop reads or writes, from element `off` for the index 0.
+class Ref {
+    pub array: int,
+    pub off: int,
+    pub ty: int,
+    pub stored: bool,
+}
+
+/// A store on vectors: the operation, and what each of its inputs reads.
+class Vector {
+    pub kernel: Kernel,
+    pub leaves: Vec<VecExpr>,
+}
+
+fn wide_of(Vec<VecExpr> leaves) -> int {
+    let n = 0;
+    for e in leaves {
+        if let VecExpr::Splat { v: _, ty: _ } = e {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+fn fold_op(int fold) -> Binary {
+    return if fold == FOLD_ADD {
+        Binary::Add
+    } else if fold == FOLD_AND {
+        Binary::And
+    } else if fold == FOLD_OR {
+        Binary::Or
+    } else {
+        Binary::Xor
+    };
+}
+
+/// What folds `copies` vectors of `term` into its first input, or where `bits` the bits of
+/// each and the bias, the second. The numbers of all elements come next, then what each copy
+/// reads.
+fn fold_kernel(Loop l, Vector v, VecExpr term, Binary op, int copies, bool bits) -> Kernel {
+    let wide = wide_of(v.leaves);
+    let first = if bits {
+        2
+    } else {
+        1
+    };
+    let loads = v.leaves.len() - wide;
+    let k = Kernel::new(Shape::I64x2, first + wide + loads * copies);
+    let acc = 0;
+    for n in 0..copies {
+        let at: Vec<int> = [];
+        let shared = first;
+        let own = first + wide + loads * n;
+        for e in v.leaves {
+            if let VecExpr::Splat { v: _, ty: _ } = e {
+                at.push(shared);
+                shared += 1;
+            } else {
+                at.push(own);
+                own += 1;
+            }
+        }
+        let t = l.steps(k, v.leaves, at, term);
+        if bits {
+            t = k.push(Step::Apply(Binary::Add, t, 1));
+        }
+        acc = k.push(Step::Apply(op, acc, t));
+    }
+    k.output = acc;
+    return k;
+}
+
+/// The function of a fold on vectors: it takes the numbers all elements share, with the fold
+/// behind them, where to read from, and how many bytes.
+fn fold_graph(Loop l, Vector v, int fold, VecExpr term) -> Graph {
+    let wide = wide_of(v.leaves);
+    let loads = v.leaves.len() - wide;
+    let copies = if 4 * loads + wide <= 11 {
+        4
+    } else if 2 * loads + wide <= 11 {
+        2
+    } else {
+        1
+    };
+    let params: Vec<Width> = [Width::I64, Width::I64];
+    for k in 0..loads {
+        params.push(Width::I64);
+    }
+    let c = Code::new(params);
+    let shared: Vec<int> = [];
+    for k in 0..wide {
+        shared.push(c.with(Binary::Add, 0, 16 * k));
+    }
+    let acc = c.with(Binary::Add, 0, FOLD_AT);
+    let bits = c.with(Binary::Add, 0, BITS_AT);
+    let bias = c.with(Binary::Add, 0, BIAS_AT);
+    let kernel = fold_kernel(l, v, term, fold_op(fold), copies, false);
+    let check = fold_kernel(l, v, term, Binary::Or, copies, true);
+    let round = c.label();
+    let end = c.label();
+    c.jump(round, [c.int(0)]);
+    let i = c.start(round, [Width::I64]);
+    let now: Vec<int> = [];
+    for k in 0..loads {
+        now.push(c.op(Binary::Add, 1 + k, i));
+    }
+    let off = 0;
+    while off < WIDE {
+        let reads: Vec<int> = [];
+        for s in shared {
+            reads.push(s);
+        }
+        for n in 0..copies {
+            for at in now {
+                reads.push(c.with(Binary::Add, at, off));
+            }
+            off += 16;
+        }
+        let args: Vec<int> = [acc, acc];
+        let looks: Vec<int> = [bits, bits, bias];
+        for r in reads {
+            args.push(r);
+            looks.push(r);
+        }
+        let _ = c.push(Node::Vector(kernel, args));
+        if fold == FOLD_ADD {
+            let _ = c.push(Node::Vector(check, looks));
+        }
+    }
+    let next = c.with(Binary::Add, i, WIDE);
+    c.branch_with(c.op(Binary::LtS, next, 1 + loads), round, [next], end, Vec::new());
+    c.at(end);
+    c.ret(c.int(0));
+    return match c.finish(Width::I64) {
+        Result::Ok(g) => g,
+        Result::Err(why) => panic why,
+    };
+}
+
+/// The function that does `v` over and over: it takes where to store, where to read from,
+/// the numbers all elements share, and how many bytes to store. Armature leaves the
+/// registers of vectors to a function only where it has no floats, so it is not a part of the
+/// loop. `target` is the place it stores to.
+fn vector_graph(Vector v, string target) -> Graph {
+    let params: Vec<Width> = [Width::I64];
+    let bases: Vec<int> = [];
+    let wide: Vec<int> = [];
+    for e in v.leaves {
+        if let VecExpr::Load { array, off, ty: _ } = e {
+            if place(array, off) == target {
+                bases.push(0);
+            } else {
+                bases.push(params.len());
+                params.push(Width::I64);
+            }
+        } else {
+            bases.push(-1);
+        }
+    }
+    let shared = params.len();
+    params.push(Width::I64);
+    params.push(Width::I64);
+    let c = Code::new(params);
+    for b in bases {
+        if b < 0 {
+            wide.push(c.with(Binary::Add, shared, 16 * wide.len()));
+        }
+    }
+    let round = c.label();
+    let end = c.label();
+    c.jump(round, [c.int(0)]);
+    let i = c.start(round, [Width::I64]);
+    let now: Vec<int> = [];
+    for k in 0..shared {
+        now.push(c.op(Binary::Add, k, i));
+    }
+    let off = 0;
+    while off < WIDE {
+        let args: Vec<int> = [c.with(Binary::Add, now[0], off)];
+        let k = 0;
+        for b in bases {
+            if b < 0 {
+                args.push(wide[k]);
+                k += 1;
+            } else {
+                args.push(
+                    if b == 0 {
+                        args[0]
+                    } else {
+                        c.with(Binary::Add, now[b], off)
+                    },
+                );
+            }
+        }
+        let _ = c.push(Node::Vector(v.kernel, args));
+        off += 16;
+    }
+    let next = c.with(Binary::Add, i, WIDE);
+    c.branch_with(c.op(Binary::LtS, next, shared + 1), round, [next], end, Vec::new());
+    c.at(end);
+    c.ret(c.int(0));
+    return match c.finish(Width::I64) {
+        Result::Ok(g) => g,
+        Result::Err(why) => panic why,
+    };
+}
+
+/// One way the arrays may be kept.
+class Layout {
+    pub kinds: HashMap<int, int>,
+    /// Whether each float a value of the function gives is one a `float32` can be.
+    pub singles: bool,
+}
+
+/// What the function gives the loop: numbers the code says, and words of the frame.
+class Given {
+    pub numbers: HashMap<int, int>,
+    pub slots: HashMap<int, int>,
+}
+
+/// The function of loop `x` for the call of the runtime `v`, whose body is at `body`. It
+/// takes the context, the frame, and the first element and the end, and gives where the
+/// loop stopped. None for a loop that is all the runtime's.
+fn loop_graph(
+    Frame m,
+    Inst x,
+    VectorOp v,
+    string body,
+    Whole whole,
+) -> Result<Option<Graph>, string> {
+    if let Op::VecLoop {
+        pos,
+        stop: _,
+        from: _,
+        to: _,
+        kind,
+    } = x.op {
+        if !takes(kind) {
+            return Result::Ok(Option::None);
+        }
+        if let Option::Some(p) = pos {
+            if is_read(m.f, p) {
+                return Result::Ok(Option::None);
+            }
+        }
+        let given = new Given(HashMap::new(), HashMap::new());
+        let k = 2;
+        for i in v.inputs {
+            given.slots.insert(i, k);
+            if let Option::Some(n) = m.number(i) {
+                given.numbers.insert(i, n);
+            }
+            k += 1;
+        }
+        let start: Option<int> = Option::None;
+        if let Option::Some(i) = v.start {
+            start = m.number(i);
+        }
+        let c = Code::new([Width::I64, Width::I64, Width::I64, Width::I64]);
+        let l = new Loop(
+            c,
+            whole,
+            whole.around,
+            given,
+            kind,
+            refs_of(kind),
+            start,
+            c.push(Node::StackSlot(COLD + BIAS_AT + 16)),
+            c.label(),
+            c.label(),
+            new Layout(HashMap::new(), false),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            -1,
+            -1,
+            -1,
+            0,
+            -1,
+            -1,
+            0,
+            -1,
+        );
+        l.make(v, body)?;
+        return Result::Ok(Option::Some(c.finish(Width::I64)?));
+    }
+    return Result::Ok(Option::None);
+}
+
+/// Whether something in `f` reads value `v`.
+fn is_read(Func f, int v) -> bool {
+    for b in f.blocks {
+        for x in b.insts {
+            for r in reads(x.op) {
+                if r == v {
+                    return true;
+                }
+            }
+            if let Op::Phi { ty: _, args } = x.op {
+                for a in args {
+                    if a.value == v {
+                        return true;
+                    }
+                }
+            }
+        }
+        for r in b.end().uses() {
+            if r == v {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn is_number(int ty) -> bool {
+    return ty == TY_INT || ty == TY_FLOAT;
+}
+
+/// Whether the code for `kind` can go in place.
+fn takes(VecKind kind) -> bool {
+    return match kind {
+        VecKind::Reduce {
+            init: _,
+            ty,
+            fold,
+            term,
+            stores,
+        } => {
+            let known = if fold >= FOLD_TAKE {
+                fold < FOLD_TAKE + 6
+            } else if ty == TY_FLOAT {
+                fold == FOLD_ADD || fold == FOLD_MUL || fold == FOLD_ADD32 || fold == FOLD_MUL32
+            } else {
+                fold >= FOLD_ADD && fold <= FOLD_XOR
+            };
+            known && is_number(ty) && takes_expr(term) && takes_stores(stores)
+        },
+        VecKind::Store(stores) => takes_stores(stores),
+        VecKind::Push { out: _, ty, value } => is_number(ty) && takes_expr(value),
+    };
+}
+
+fn takes_stores(Vec<VecStore> stores) -> bool {
+    for s in stores {
+        if !is_number(s.ty) || !takes_expr(s.value) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn takes_expr(VecExpr e) -> bool {
+    return match e {
+        VecExpr::Splat { v: _, ty } => is_number(ty),
+        VecExpr::Index => true,
+        VecExpr::Load { array: _, off: _, ty } => is_number(ty),
+        VecExpr::Bin { kind, lhs, rhs } => {
+            let known = kind >= IADD && kind <= IDIV ||
+                        kind >= IAND && kind <= IXOR ||
+                        kind >= FADD && kind <= FDIV ||
+                        kind >= ICMP && kind < ICMP + 6 ||
+                        kind >= FCMP && kind < FCMP + 6;
+            known && takes_expr(lhs) && takes_expr(rhs)
+        },
+        VecExpr::Unary { kind, src } => (kind >= INEG && kind <= F2I || kind == ROUND32) &&
+                                        takes_expr(src),
+        VecExpr::Select { mask, yes, no } => takes_expr(mask) && takes_expr(yes) && takes_expr(no),
+        VecExpr::Fma { ty, a, b, c } => is_number(ty) &&
+                                        takes_expr(a) &&
+                                        takes_expr(b) &&
+                                        takes_expr(c),
+    };
+}
+
+/// How many operations `e` has.
+fn size(VecExpr e) -> int {
+    return match e {
+        VecExpr::Splat { v: _, ty: _ } => 0,
+        VecExpr::Index => 0,
+        VecExpr::Load { array: _, off: _, ty: _ } => 1,
+        VecExpr::Bin { kind, lhs, rhs } => size(lhs) + size(rhs) + if kind <= IMUL {
+            4
+        } else {
+            1
+        },
+        VecExpr::Unary { kind: _, src } => size(src) + 1,
+        VecExpr::Select { mask, yes, no } => size(mask) + size(yes) + size(no) + 5,
+        VecExpr::Fma { ty, a, b, c } => size(a) + size(b) + size(c) + if ty == TY_INT {
+            8
+        } else {
+            2
+        },
+    };
+}
+
+fn values_of(VecKind kind) -> Vec<VecExpr> {
+    let out: Vec<VecExpr> = [];
+    match kind {
+        VecKind::Reduce {
+            init: _,
+            ty: _,
+            fold: _,
+            term,
+            stores,
+        } => {
+            for s in stores {
+                out.push(s.value);
+            }
+            out.push(term);
+        },
+        VecKind::Store(stores) => {
+            for s in stores {
+                out.push(s.value);
+            }
+        },
+        VecKind::Push { out: _, ty: _, value } => out.push(value),
+    }
+    return out;
+}
+
+fn stores_of(VecKind kind) -> Vec<VecStore> {
+    return match kind {
+        VecKind::Reduce {
+            init: _,
+            ty: _,
+            fold: _,
+            term: _,
+            stores,
+        } => stores,
+        VecKind::Store(stores) => stores,
+        VecKind::Push { out: _, ty: _, value: _ } => Vec::new(),
+    };
+}
+
+fn refs_of(VecKind kind) -> Vec<Ref> {
+    let out: Vec<Ref> = [];
+    for s in stores_of(kind) {
+        add_ref(out, new Ref(s.array, s.off, s.ty, true));
+    }
+    for e in values_of(kind) {
+        loads_of(e, out);
+    }
+    return out;
+}
+
+fn add_ref(Vec<Ref> out, Ref r) {
+    for o in out {
+        if o.array == r.array && o.off == r.off && o.ty == r.ty {
+            return;
+        }
+    }
+    out.push(r);
+}
+
+fn loads_of(VecExpr e, Vec<Ref> out) {
+    match e {
+        VecExpr::Splat { v: _, ty: _ } => {},
+        VecExpr::Index => {},
+        VecExpr::Load { array, off, ty } => add_ref(out, new Ref(array, off, ty, false)),
+        VecExpr::Bin { kind: _, lhs, rhs } => {
+            loads_of(lhs, out);
+            loads_of(rhs, out);
+        },
+        VecExpr::Unary { kind: _, src } => loads_of(src, out),
+        VecExpr::Select { mask, yes, no } => {
+            loads_of(mask, out);
+            loads_of(yes, out);
+            loads_of(no, out);
+        },
+        VecExpr::Fma {
+            ty: _,
+            a,
+            b,
+            c,
+        } => {
+            loads_of(a, out);
+            loads_of(b, out);
+            loads_of(c, out);
+        },
+    }
+}
+
+/// Every `Splat` of `e` whose value is a float.
+fn floats_of(VecExpr e, Vec<int> out) {
+    match e {
+        VecExpr::Splat { v, ty } => {
+            if ty == TY_FLOAT {
+                out.push(v);
+            }
+        },
+        VecExpr::Index => {},
+        VecExpr::Load { array: _, off: _, ty: _ } => {},
+        VecExpr::Bin { kind: _, lhs, rhs } => {
+            floats_of(lhs, out);
+            floats_of(rhs, out);
+        },
+        VecExpr::Unary { kind: _, src } => floats_of(src, out),
+        VecExpr::Select { mask, yes, no } => {
+            floats_of(mask, out);
+            floats_of(yes, out);
+            floats_of(no, out);
+        },
+        VecExpr::Fma {
+            ty: _,
+            a,
+            b,
+            c,
+        } => {
+            floats_of(a, out);
+            floats_of(b, out);
+            floats_of(c, out);
+        },
+    }
+}
+
+/// Whether the code of `e` gives a float, not a word.
+fn gives_float(VecExpr e) -> bool {
+    return match e {
+        VecExpr::Splat { v: _, ty } => ty == TY_FLOAT,
+        VecExpr::Index => false,
+        VecExpr::Load { array: _, off: _, ty } => ty == TY_FLOAT,
+        VecExpr::Bin { kind, lhs: _, rhs: _ } => kind >= FADD && kind <= FDIV,
+        VecExpr::Unary { kind, src: _ } => kind == FNEG || kind == I2F || kind == ROUND32,
+        VecExpr::Select { mask: _, yes: _, no: _ } => false,
+        VecExpr::Fma {
+            ty,
+            a: _,
+            b: _,
+            c: _,
+        } => ty == TY_FLOAT,
+    };
+}
+
+fn float_op(int kind) -> FloatOp {
+    return if kind == FADD {
+        FloatOp::Add
+    } else if kind == FADD + 1 {
+        FloatOp::Sub
+    } else if kind == FADD + 2 {
+        FloatOp::Mul
+    } else {
+        FloatOp::Div
+    };
+}
+
+static let WORD_ORDERS: Vec<Binary> = [
+    Binary::LtS,
+    Binary::LeS,
+    Binary::GtS,
+    Binary::GeS,
+    Binary::Eq,
+    Binary::Ne,
+];
+
+static let FLOAT_ORDERS: Vec<FloatCmp> = [
+    FloatCmp::Lt,
+    FloatCmp::Le,
+    FloatCmp::Gt,
+    FloatCmp::Ge,
+    FloatCmp::Eq,
+    FloatCmp::Ne,
+];
+
+/// Where element `off` of `array` on is, as a key.
+fn place(int array, int off) -> string {
+    return array.show() + "," + off.show();
+}
+
+shared class Loop {
+    c: Code,
+    /// Takes the functions the loop calls.
+    whole: Whole,
+    around: Around,
+    given: Given,
+    kind: VecKind,
+    refs: Vec<Ref>,
+    /// The number the fold starts with, where the code says it.
+    init: Option<int>,
+    /// The address of what only the ends of the loop need: the context, the frame, and
+    /// the end.
+    cold: int,
+    /// The labels of the end, and of the call of the runtime for the rest.
+    end: int,
+    leave: int,
+    layout: Layout,
+    /// The address of the element of index 0 of each place, and of the first element of
+    /// the round at hand.
+    bases: HashMap<string, int>,
+    now: HashMap<string, int>,
+    /// The values that are the same for every element.
+    splats: HashMap<string, int>,
+    /// What was computed of the element at hand.
+    memo: HashMap<string, int>,
+    /// The array of a push.
+    into: int,
+    /// The last index a round may start with.
+    limit: int,
+    /// The index of the first element of the round, and the element at hand after it.
+    p: int,
+    k: int,
+    /// Words that say whether an element of the round panics: one is negative then, or the
+    /// other one is not 0. -1 for none.
+    signs: int,
+    faults: int,
+    /// The bits a word of an array is taken to have at most, 0 where each step looks at its
+    /// own; and all of them together with the bias, -1 for none yet.
+    pub bound: int,
+    bits: int,
+}
+
+impl Loop {
+    pub fn make(VectorOp v, string body) -> Result<unit, string> {
+        let c = self.c;
+        c.store(self.cold, 0, 0);
+        c.store(self.cold, 8, ROOM);
+        c.store(self.cold, 16, TO);
+        let next = c.label();
+        let rest = c.label();
+        let some = c.label();
+        // Near the least number the end of the rounds could wrap.
+        c.branch(c.with(Binary::GtS, TO, LEAST + 64), some, rest);
+        c.at(some);
+        c.branch(c.with(Binary::GeS, c.op(Binary::Sub, TO, FROM), 0), next, rest);
+        for l in self.layouts() {
+            c.at(next);
+            next = c.label();
+            self.layout = l;
+            self.guard(next)?;
+            self.rounds();
+        }
+        c.at(next);
+        c.jump(rest, Vec::new());
+        c.at(rest);
+        let start: Vec<int> = [FROM];
+        for a in self.first() {
+            start.push(self.wide(a));
+        }
+        c.jump(self.leave, start);
+        let at = c.start(self.leave, self.widths(true));
+        let room = c.load(self.cold, 8);
+        if self.folds() {
+            c.store(room, 0, at + 1);
+        }
+        c.ret(
+            c.call(
+                "coil_native_vector",
+                [
+                    c.load(self.cold, 0),
+                    c.int(v.kind),
+                    c.int(v.flags),
+                    c.push(Node::Address(body)),
+                    c.int(v.body.len()),
+                    room,
+                    c.int(v.inputs.len() + 2),
+                    at,
+                    c.load(self.cold, 16),
+                ],
+            ),
+        );
+        let acc = c.start(self.end, self.widths(true)) + 1;
+        if self.folds() {
+            c.store(c.load(self.cold, 8), 0, acc);
+        }
+        c.ret(c.load(self.cold, 16));
+        return Result::Ok(());
+    }
+
+    /// The number value `v` is, where the code says it.
+    pub fn known(int v) -> Option<int> {
+        return self.given.numbers.get(v);
+    }
+
+    /// Value `v` as a word, before the loop.
+    fn input(int v) -> int {
+        return match self.known(v) {
+            Option::Some(n) => self.c.int(n),
+            Option::None => self.c.load(ROOM, 8 * self.given.slots.get(v).unwrap_or(0)),
+        };
+    }
+
+    /// Value `v` as a float, before the loop.
+    fn float_input(int v) -> int {
+        return match self.known(v) {
+            Option::Some(n) => self.c.float(self.c.int(n)),
+            Option::None => self
+                .c
+                .push(Node::LoadAt(Width::F64, ROOM, 8 * self.given.slots.get(v).unwrap_or(0))),
+        };
+    }
+
+    fn folds() -> bool {
+        return match self.kind {
+            VecKind::Reduce {
+                init: _,
+                ty: _,
+                fold: _,
+                term: _,
+                stores: _,
+            } => true,
+            default => false,
+        };
+    }
+
+    /// Whether the fold is of floats.
+    fn of_floats() -> bool {
+        return match self.kind {
+            VecKind::Reduce {
+                init: _,
+                ty,
+                fold: _,
+                term: _,
+                stores: _,
+            } => ty == TY_FLOAT,
+            default => false,
+        };
+    }
+
+    /// What goes from one round to the next: the index and what is folded so far. For the
+    /// way out with `out`.
+    fn widths(bool out) -> Vec<Width> {
+        let w: Vec<Width> = [Width::I64];
+        if self.folds() {
+            w.push(
+                if !self.of_floats() {
+                    Width::I64
+                } else if self.narrow_fold() && !out {
+                    Width::F32
+                } else {
+                    Width::F64
+                },
+            );
+        }
+        return w;
+    }
+
+    /// The value the fold starts with, as the rounds take it.
+    fn first() -> Vec<int> {
+        let c = self.c;
+        let out: Vec<int> = [];
+        if self.folds() {
+            if !self.of_floats() {
+                out.push(c.load(ROOM, 0));
+            } else {
+                let f = c.push(Node::LoadAt(Width::F64, ROOM, 0));
+                if self.narrow_fold() {
+                    f = c.push(Node::Convert(Conversion::Demote, f));
+                }
+                out.push(f);
+            }
+        }
+        return out;
+    }
+
+    /// `acc` as the way out takes it.
+    fn wide(int acc) -> int {
+        return if self.of_floats() && self.narrow_fold() {
+            self.c.push(Node::Convert(Conversion::Promote, acc))
+        } else {
+            acc
+        };
+    }
+
+    /// The ways to try, in this order: all in words, the `int`s in bytes, those that are
+    /// only read in bytes, the `float`s as singles.
+    fn layouts() -> Vec<Layout> {
+        let words: HashMap<int, int> = HashMap::new();
+        let ints: Vec<int> = [];
+        let floats: Vec<int> = [];
+        let written: Vec<int> = [];
+        for r in self.refs {
+            words.insert(r.array, WORDS);
+            if r.ty == TY_INT {
+                ints.push(r.array);
+            } else {
+                floats.push(r.array);
+            }
+            if r.stored {
+                written.push(r.array);
+            }
+        }
+        let pushed = -1;
+        let pushed_ty = 0;
+        if let VecKind::Push { out: _, ty, value: _ } = self.kind {
+            pushed = PUSHED;
+            pushed_ty = ty;
+        }
+        let out: Vec<Layout> = [new Layout(words, false)];
+        if ints.len() > 0 || pushed_ty == TY_INT {
+            let bytes = words;
+            let reads: Vec<int> = [];
+            for a in ints {
+                if has(written, a) {
+                    bytes.insert(a, BYTES);
+                } else {
+                    bytes.insert(a, TEXT);
+                    reads.push(a);
+                }
+            }
+            let mixed = words;
+            for a in reads {
+                mixed.insert(a, TEXT);
+            }
+            if pushed_ty == TY_INT {
+                bytes.insert(pushed, BYTES);
+            }
+            out.push(new Layout(bytes, false));
+            if reads.len() > 0 && (pushed_ty == TY_INT || reads.len() < ints.len()) {
+                out.push(new Layout(mixed, false));
+            }
+        }
+        let singles = words;
+        let some = false;
+        for a in floats {
+            if !has(ints, a) {
+                singles.insert(a, SINGLES);
+                some = true;
+            }
+        }
+        if pushed_ty == TY_FLOAT {
+            singles.insert(pushed, SINGLES);
+            some = true;
+        }
+        if some {
+            if self.unsure().len() > 0 || self.folds32() && self.init.is_none() {
+                out.push(new Layout(singles, true));
+            }
+            out.push(new Layout(singles, false));
+        }
+        return out;
+    }
+
+    /// The floats the function gives the loop that no constant says.
+    fn unsure() -> Vec<int> {
+        let all: Vec<int> = [];
+        for e in values_of(self.kind) {
+            floats_of(e, all);
+        }
+        let out: Vec<int> = [];
+        for v in all {
+            if self.known(v).is_none() && !has(out, v) {
+                out.push(v);
+            }
+        }
+        return out;
+    }
+
+    fn folds32() -> bool {
+        return match self.kind {
+            VecKind::Reduce {
+                init: _,
+                ty: _,
+                fold,
+                term: _,
+                stores: _,
+            } => fold == FOLD_ADD32 || fold == FOLD_MUL32,
+            default => false,
+        };
+    }
+
+    pub fn kept(int array) -> int {
+        return self.layout.kinds.get(array).unwrap_or(WORDS);
+    }
+
+    /// Goes to `other` where `cond` does not hold.
+    fn need(int cond, int other) {
+        let next = self.c.label();
+        self.c.branch(cond, next, other);
+        self.c.at(next);
+    }
+
+    /// Whether array `addr` keeps its elements as `tag` says.
+    fn is_kept(int addr, int tag, int other) {
+        let c = self.c;
+        self.need(c.with(Binary::Ne, addr, 0), other);
+        // The kind is the first byte, the tag byte 8.
+        self.need(c.with(Binary::Eq, c.load8(addr, 0), KIND_ARRAY), other);
+        self.need(c.with(Binary::Eq, c.load8(addr, ARRAY_TAG), tag), other);
+    }
+
+    /// Goes to `other` where an array is not kept as the layout says, or an element of the
+    /// loop is not in it. Works out what is the same in all rounds.
+    fn guard(int other) -> Result<unit, string> {
+        let c = self.c;
+        self.bases = HashMap::new();
+        self.splats = HashMap::new();
+        let count = c.op(Binary::Sub, TO, FROM);
+        let ptrs: HashMap<int, int> = HashMap::new();
+        let lens: HashMap<int, int> = HashMap::new();
+        for r in self.refs {
+            if ptrs.get(r.array).is_none() {
+                let addr = self.input(r.array);
+                let tag = self.kept(r.array);
+                if tag == TEXT {
+                    let ptr = splice(c, "fast_bytes", [Arg::Of(addr)], self.around, -1)?;
+                    self.need(c.with(Binary::Ne, ptr, 0), other);
+                    let len = splice(c, "fast_bytes_len", [Arg::Of(addr)], self.around, -1)?;
+                    ptrs.insert(r.array, ptr);
+                    lens.insert(r.array, len);
+                } else {
+                    self.is_kept(addr, tag, other);
+                    ptrs.insert(r.array, c.load(addr, ARRAY_PTR));
+                    lens.insert(r.array, c.load(addr, ARRAY_LEN));
+                }
+            }
+        }
+        for r in self.refs {
+            let len = lens.get(r.array).unwrap_or(0);
+            let off = self.known(r.off);
+            let first = if off == Option::Some(0) {
+                FROM
+            } else {
+                c.op(Binary::Add, FROM, self.input(r.off))
+            };
+            self.need(c.op(Binary::LeU, first, len), other);
+            self.need(c.op(Binary::LeU, count, c.op(Binary::Sub, len, first)), other);
+        }
+        if let VecKind::Push { out: _, ty: _, value: _ } = self.kind {
+            self.into = c.load(ROOM, 0);
+            self.is_kept(self.into, self.kept(PUSHED), other);
+        }
+        if self.layout.singles {
+            for v in self.unsure() {
+                self.is_single(self.float_input(v), other);
+            }
+            if self.folds32() && self.init.is_none() {
+                self.is_single(c.push(Node::LoadAt(Width::F64, ROOM, 0)), other);
+            }
+        }
+        for r in self.refs {
+            let base = ptrs.get(r.array).unwrap_or(0);
+            let off = self.known(r.off);
+            if off != Option::Some(0) {
+                base = c.op(Binary::Add, base, self.bytes_of(self.input(r.off), r.array));
+            }
+            self.bases.insert(place(r.array, r.off), base);
+        }
+        for e in values_of(self.kind) {
+            self.fixed(e);
+        }
+        return Result::Ok(());
+    }
+
+    /// Goes to `other` where `f` is no float that a `float32` can be.
+    fn is_single(int f, int other) {
+        let c = self.c;
+        let low = c.push(Node::Convert(Conversion::Demote, f));
+        let back = c.push(Node::Convert(Conversion::Promote, low));
+        self.need(c.op(Binary::Eq, c.bits(back), c.bits(f)), other);
+    }
+
+    /// The bytes that `n` elements of `array` take.
+    fn bytes_of(int n, int array) -> int {
+        let by = self.shift(array);
+        return if by == 0 {
+            n
+        } else {
+            self.c.with(Binary::Shl, n, by)
+        };
+    }
+
+    fn shift(int array) -> int {
+        let kept = self.kept(array);
+        return if kept == WORDS {
+            3
+        } else if kept == SINGLES {
+            2
+        } else {
+            0
+        };
+    }
+
+    /// Makes the values of `e` that are the same in all rounds.
+    fn fixed(VecExpr e) {
+        match e {
+            VecExpr::Splat { v, ty } => {
+                if ty == TY_FLOAT {
+                    let f = self.float_input(v);
+                    self.splats.insert("f" + v.show(), f);
+                    if self.is_narrow(e) {
+                        self
+                            .splats
+                            .insert(
+                                "s" + v.show(),
+                                self.c.push(Node::Convert(Conversion::Demote, f)),
+                            );
+                    }
+                } else if self.known(v).is_none() {
+                    self.splats.insert("w" + v.show(), self.input(v));
+                }
+            },
+            VecExpr::Index => {},
+            VecExpr::Load { array: _, off: _, ty: _ } => {},
+            VecExpr::Bin { kind: _, lhs, rhs } => {
+                self.fixed(lhs);
+                self.fixed(rhs);
+            },
+            VecExpr::Unary { kind: _, src } => self.fixed(src),
+            VecExpr::Select { mask, yes, no } => {
+                self.fixed(mask);
+                self.fixed(yes);
+                self.fixed(no);
+            },
+            VecExpr::Fma {
+                ty: _,
+                a,
+                b,
+                c,
+            } => {
+                self.fixed(a);
+                self.fixed(b);
+                self.fixed(c);
+            },
+        }
+    }
+
+    /// The loop on the layout at hand: rounds of `ROUND` elements, then one at a time.
+    fn rounds() {
+        let c = self.c;
+        let work = 0;
+        for e in values_of(self.kind) {
+            work += size(e);
+        }
+        let vector = self.vector();
+        let sums = self.vector_fold();
+        let many = if vector.is_some() {
+            WIDE >> self.shift(stores_of(self.kind)[0].array)
+        } else if sums.is_some() {
+            WIDE >> 3
+        } else if work <= SMALL {
+            ROUND
+        } else {
+            1
+        };
+        let start: Vec<int> = [FROM];
+        for a in self.first() {
+            start.push(a);
+        }
+        let last = c.label();
+        let one = c.label();
+        let end = c.label();
+        let again = last;
+        if let Option::Some(v) = vector {
+            self.spread(v);
+        }
+        if let Option::Some(v) = sums {
+            self.spread(v);
+            for k in 0..2 {
+                c.store(self.cold, COLD + BIAS_AT + 8 * k, c.int(1 << FAR));
+            }
+        }
+        if many > 1 {
+            let big = c.label();
+            self.limit = c.with(Binary::Sub, TO, many);
+            if self.into >= 0 {
+                again = c.label();
+                c.jump(again, start);
+                self.push_rounds(again, many, one, last);
+            } else {
+                c.branch_with(c.op(Binary::LeS, FROM, self.limit), big, start, last, start);
+                if let Option::Some(v) = vector {
+                    self.vector_rounds(v, big, many, last);
+                } else if let Option::Some(v) = sums {
+                    self.fold_rounds(v, big, many, last);
+                } else {
+                    self.big_rounds(big, many, one, last);
+                }
+            }
+        } else {
+            c.jump(last, start);
+        }
+        let widths = self.widths(false);
+        let given = c.start(last, widths);
+        let same = from_on(given, widths.len());
+        c.branch_with(c.op(Binary::LtS, given, c.load(self.cold, 16)), one, same, end, same);
+        self.singly(one, again, last);
+        given = c.start(end, widths);
+        let out: Vec<int> = [given];
+        if self.folds() {
+            out.push(self.wide(given + 1));
+        }
+        c.jump(self.end, out);
+    }
+
+    /// The addresses of the elements at `self.p`.
+    fn places() {
+        self.now = HashMap::new();
+        for r in self.refs {
+            let key = place(r.array, r.off);
+            if self.now.get(key).is_none() {
+                let base = self.bases.get(key).unwrap_or(0);
+                self.now.insert(key, self.c.op(Binary::Add, base, self.bytes_of(self.p, r.array)));
+            }
+        }
+    }
+
+    /// Starts a round of the index `p`.
+    fn begin(int p) {
+        self.p = p;
+        self.k = 0;
+        self.memo = HashMap::new();
+        self.signs = -1;
+        self.faults = -1;
+        self.bits = -1;
+        self.places();
+    }
+
+    /// Goes to element `k` of the round.
+    fn element(int k) {
+        self.k = k;
+        self.memo = HashMap::new();
+    }
+
+    /// The word that is negative where an element of the round panics, -1 for none.
+    fn trouble() -> int {
+        let c = self.c;
+        if self.bits >= 0 {
+            self.not_zero(c.with(Binary::ShrU, self.bits, self.bound + 1));
+        }
+        if self.faults < 0 {
+            return self.signs;
+        }
+        let other = c.op(Binary::Sub, c.int(0), self.faults);
+        let sign = c.op(Binary::Or, self.faults, other);
+        return if self.signs < 0 {
+            sign
+        } else {
+            c.op(Binary::Or, sign, self.signs)
+        };
+    }
+
+    /// The one store of the loop as an operation on vectors, where nothing in it can panic.
+    fn vector() -> Option<Vector> {
+        let stores = stores_of(self.kind);
+        if self.folds() || stores.len() != 1 {
+            return Option::None;
+        }
+        let s = stores[0];
+        let kept = self.kept(s.array);
+        let shape = if kept == SINGLES {
+            Shape::F32x4
+        } else if kept == WORDS {
+            if s.ty == TY_FLOAT {
+                Shape::F64x2
+            } else {
+                Shape::I64x2
+            }
+        } else {
+            return Option::None;
+        };
+        if s.ty == TY_FLOAT && !gives_float(s.value) {
+            return Option::None;
+        }
+        let v = new Vector(Kernel::new(shape, 1), Vec::new());
+        let leaves: Vec<VecExpr> = [];
+        if !self.parts(v, leaves, s.value) {
+            return Option::None;
+        }
+        v.leaves = leaves;
+        v.kernel = Kernel::new(shape, leaves.len());
+        v.kernel.output = self.steps(v.kernel, leaves, from_on(0, leaves.len()), s.value);
+        let wide = 0;
+        let reads: Vec<string> = [];
+        for e in leaves {
+            if let VecExpr::Load { array, off, ty: _ } = e {
+                let key = place(array, off);
+                if key != place(s.array, s.off) {
+                    reads.push(key);
+                }
+            } else {
+                wide += 1;
+            }
+        }
+        // A number for all elements needs no vector operation.
+        if wide > MOST_WIDE ||
+           wide == leaves.len() ||
+           reads.len() > MOST_READS ||
+           leaves.len() + v.kernel.steps.len() > 14 {
+            return Option::None;
+        }
+        return Option::Some(v);
+    }
+
+    /// The term of a fold of words on vectors, where all it can panic for is the fold.
+    fn vector_fold() -> Option<Vector> {
+        if let VecKind::Reduce {
+            init: _,
+            ty,
+            fold,
+            term,
+            stores,
+        } = self.kind {
+            let known = fold == FOLD_ADD || fold >= FOLD_AND && fold <= FOLD_XOR;
+            if ty != TY_INT || !known || stores.len() > 0 {
+                return Option::None;
+            }
+            let v = new Vector(Kernel::new(Shape::I64x2, 1), Vec::new());
+            let leaves: Vec<VecExpr> = [];
+            if !self.parts(v, leaves, term) {
+                return Option::None;
+            }
+            v.leaves = leaves;
+            let wide = wide_of(leaves);
+            let loads = leaves.len() - wide;
+            if wide > MOST_WIDE || loads == 0 || loads > MOST_READS {
+                return Option::None;
+            }
+            return Option::Some(v);
+        }
+        return Option::None;
+    }
+
+    /// The fold on vectors, a call for some of the elements from block `big`, which goes on
+    /// as long as there are `many` more. Where it may wrap, `last` does all from there.
+    fn fold_rounds(Vector v, int big, int many, int last) {
+        if let VecKind::Reduce {
+            init: _,
+            ty: _,
+            fold,
+            term,
+            stores: _,
+        } = self.kind {
+            let c = self.c;
+            let given = c.start(big, [Width::I64, Width::I64]);
+            self.begin(given);
+            let area = c.with(Binary::Add, self.cold, COLD);
+            let args: Vec<int> = [area];
+            for e in v.leaves {
+                if let VecExpr::Load { array, off, ty: _ } = e {
+                    args.push(self.now.get(place(array, off)).unwrap_or(0));
+                }
+            }
+            let zero = c.int(0);
+            let from = if fold == FOLD_AND {
+                c.int(-1)
+            } else {
+                zero
+            };
+            for k in 0..2 {
+                c.store(area, FOLD_AT + 8 * k, from);
+                c.store(area, BITS_AT + 8 * k, zero);
+            }
+            let left = c.op(Binary::Sub, TO, given);
+            let some = c.pick(c.with(Binary::LtS, left, CHUNK), left, c.int(CHUNK));
+            let count = c.with(Binary::And, some, 0 - many);
+            args.push(c.with(Binary::Shl, count, 3));
+            let _ = c.call(self.whole.made(fold_graph(self, v, fold, term)), args);
+            let next = c.op(Binary::Add, given, count);
+            let op = fold_op(fold);
+            let acc = c.op(op, given + 1, c.load(area, FOLD_AT));
+            acc = c.op(op, acc, c.load(area, FOLD_AT + 8));
+            if fold == FOLD_ADD {
+                let bits = c.op(Binary::Or, c.load(area, BITS_AT), c.load(area, BITS_AT + 8));
+                self.not_zero(c.with(Binary::ShrU, bits, FAR + 1));
+                self.near_ends(given + 1);
+                let go = c.label();
+                c.branch_with(
+                    c.with(Binary::LtS, self.trouble(), 0),
+                    last,
+                    [given, given + 1],
+                    go,
+                    Vec::new(),
+                );
+                c.at(go);
+            }
+            c.branch_with(c.op(Binary::LeS, next, self.limit), big, [next, acc], last, [next, acc]);
+        }
+    }
+
+    /// Collects what `e` reads. Says whether it can be done on the vectors of `v`.
+    fn parts(Vector v, Vec<VecExpr> leaves, VecExpr e) -> bool {
+        let shape = v.kernel.shape;
+        let leaf = match e {
+            VecExpr::Splat { v: x, ty } => if shape == Shape::I64x2 {
+                ty == TY_INT
+            } else if shape == Shape::F64x2 {
+                ty == TY_FLOAT
+            } else {
+                self.is_narrow(e)
+            },
+            VecExpr::Load { array, off: _, ty } => if shape == Shape::F32x4 {
+                self.kept(array) == SINGLES
+            } else {
+                self.kept(array) == WORDS && (ty == TY_FLOAT) == (shape == Shape::F64x2)
+            },
+            default => false,
+        };
+        if leaf {
+            for x in leaves {
+                if named(x) == named(e) {
+                    return true;
+                }
+            }
+            leaves.push(e);
+            return true;
+        }
+        return match e {
+            VecExpr::Bin { kind, lhs, rhs } => (if shape == Shape::I64x2 {
+                kind >= IAND && kind <= IXOR
+            } else {
+                shape == Shape::F64x2 && kind >= FADD && kind <= FDIV
+            }) &&
+                                               self.parts(v, leaves, lhs) &&
+                                               self.parts(v, leaves, rhs),
+            VecExpr::Fma { ty, a, b, c } => ty == TY_FLOAT &&
+                                            shape == Shape::F64x2 &&
+                                            self.parts(v, leaves, a) &&
+                                            self.parts(v, leaves, b) &&
+                                            self.parts(v, leaves, c),
+            VecExpr::Unary { kind, src } => kind == ROUND32 &&
+                                            shape == Shape::F32x4 &&
+                                            self.rounds_once(v, leaves, src),
+            default => false,
+        };
+    }
+
+    /// Whether `e` rounded is one operation on singles.
+    fn rounds_once(Vector v, Vec<VecExpr> leaves, VecExpr e) -> bool {
+        return match e {
+            VecExpr::Bin { kind, lhs, rhs } => kind >= FADD &&
+                                               kind <= FDIV &&
+                                               self.parts(v, leaves, lhs) &&
+                                               self.parts(v, leaves, rhs),
+            default => self.parts(v, leaves, e),
+        };
+    }
+
+    /// The step of `k` that gives `e`, where what it reads are the inputs `at`.
+    pub fn steps(Kernel k, Vec<VecExpr> leaves, Vec<int> at, VecExpr e) -> int {
+        for i in 0..leaves.len() {
+            if named(leaves[i]) == named(e) {
+                return at[i];
+            }
+        }
+        return match e {
+            VecExpr::Bin { kind, lhs, rhs } => {
+                let a = self.steps(k, leaves, at, lhs);
+                let b = self.steps(k, leaves, at, rhs);
+                k.push(
+                    if kind == IAND {
+                        Step::Apply(Binary::And, a, b)
+                    } else if kind == IOR {
+                        Step::Apply(Binary::Or, a, b)
+                    } else if kind == IXOR {
+                        Step::Apply(Binary::Xor, a, b)
+                    } else {
+                        Step::Float(float_op(kind), a, b)
+                    },
+                )
+            },
+            VecExpr::Fma {
+                ty: _,
+                a,
+                b,
+                c,
+            } => {
+                let x = self.steps(k, leaves, at, a);
+                let y = self.steps(k, leaves, at, b);
+                let product = k.push(Step::Float(FloatOp::Mul, x, y));
+                k.push(Step::Float(FloatOp::Add, product, self.steps(k, leaves, at, c)))
+            },
+            VecExpr::Unary { kind: _, src } => self.steps(k, leaves, at, src),
+            default => 0,
+        };
+    }
+
+    /// Puts the numbers that `v` reads, each as often as a vector holds it, behind the cold
+    /// words.
+    fn spread(Vector v) {
+        let c = self.c;
+        let at = COLD;
+        for e in v.leaves {
+            if let VecExpr::Splat { v: _, ty: _ } = e {
+                if v.kernel.shape == Shape::F32x4 {
+                    let low = self.narrow(e);
+                    for k in 0..4 {
+                        c.store(self.cold, at + 4 * k, low);
+                    }
+                } else {
+                    let n = self.value(e);
+                    c.store(self.cold, at, n);
+                    c.store(self.cold, at + 8, n);
+                }
+                at += 16;
+            }
+        }
+    }
+
+    /// The rounds of `many` elements on vectors, a call from block `big`, then on to
+    /// `last`. Where the store is just behind something the loop reads, each element may
+    /// need the one before, and `last` does all.
+    fn vector_rounds(Vector v, int big, int many, int last) {
+        let c = self.c;
+        let given = c.start(big, [Width::I64]);
+        self.begin(given);
+        let s = stores_of(self.kind)[0];
+        let to = self.now.get(place(s.array, s.off)).unwrap_or(0);
+        let args: Vec<int> = [to];
+        let near = c.int(0);
+        for e in v.leaves {
+            if let VecExpr::Load { array, off, ty: _ } = e {
+                let key = place(array, off);
+                if key != place(s.array, s.off) {
+                    let at = self.now.get(key).unwrap_or(0);
+                    args.push(at);
+                    let behind = c.with(Binary::Sub, c.op(Binary::Sub, to, at), 1);
+                    near = c.op(Binary::Or, near, c.word(c.op(Binary::LtU, behind, c.int(15))));
+                }
+            }
+        }
+        args.push(c.with(Binary::Add, self.cold, COLD));
+        let count = c.with(Binary::And, c.op(Binary::Sub, TO, given), 0 - many);
+        args.push(c.with(Binary::Shl, count, self.shift(s.array)));
+        let next = c.op(Binary::Add, given, count);
+        let go = c.label();
+        c.branch_with(c.op(Binary::Ne, near, c.int(0)), last, [given], go, Vec::new());
+        c.at(go);
+        let _ = c.call(self.whole.made(vector_graph(v, place(s.array, s.off))), args);
+        c.jump(last, [next]);
+    }
+
+    /// Rounds of `many` elements in block `big`, then on to `last`. A round with an element
+    /// that panics goes to `one` as it began.
+    fn big_rounds(int big, int many, int one, int last) {
+        let c = self.c;
+        self.bound = self.best_bound();
+        let given = c.start(big, self.widths(false));
+        let old = from_on(given, self.widths(false).len());
+        self.begin(given);
+        let next: Vec<int> = [];
+        let stores = stores_of(self.kind);
+        let all: Vec<Vec<int>> = [];
+        for k in 0..many {
+            self.element(k);
+            all.push(self.values(stores));
+        }
+        if let VecKind::Reduce {
+            init: _,
+            ty: _,
+            fold,
+            term,
+            stores: _,
+        } = self.kind {
+            next.push(self.fold_all(fold, given + 1, term, many));
+        }
+        let trouble = self.trouble();
+        if stores.len() > 0 {
+            if trouble >= 0 {
+                // The same places in the next block for what both have.
+                let go = c.label();
+                let more = old;
+                for v in next {
+                    more.push(v);
+                }
+                c.branch_with(c.with(Binary::LtS, trouble, 0), one, old, go, more);
+                let widths = self.widths(false);
+                for i in 0..next.len() {
+                    widths.push(widths[1]);
+                }
+                let first = c.start(go, widths);
+                self.p = first;
+                if next.len() > 0 {
+                    next = [first + 2];
+                }
+                self.places();
+            }
+            for k in 0..many {
+                self.k = k;
+                self.stores(stores, all[k]);
+            }
+        }
+        self.bound = 0;
+        let on: Vec<int> = [c.with(Binary::Add, self.p, many)];
+        for v in next {
+            on.push(v);
+        }
+        if trouble < 0 || stores.len() > 0 {
+            c.branch_with(c.op(Binary::LeS, on[0], self.limit), big, on, last, on);
+            return;
+        }
+        // One test for both: the sign of what is left, and of the trouble.
+        let left = c.op(Binary::Sub, self.limit, on[0]);
+        let stop = c.label();
+        c.branch_with(
+            c.with(Binary::GeS, c.op(Binary::Or, left, trouble), 0),
+            big,
+            on,
+            stop,
+            Vec::new(),
+        );
+        c.at(stop);
+        c.branch_with(c.with(Binary::LtS, trouble, 0), one, old, last, on);
+    }
+
+    /// The same for a push. `enter` looks whether there is room for a round; the length is
+    /// written behind the last round only, as nothing looks at what is past it.
+    fn push_rounds(int enter, int many, int one, int last) {
+        let c = self.c;
+        let size = self.kept(PUSHED);
+        let value = values_of(self.kind)[0];
+        let p = c.start(enter, [Width::I64]);
+        let used = c.load(self.into, ARRAY_LEN);
+        let ptr = c.load(self.into, ARRAY_PTR);
+        let most = c.with(Binary::Sub, c.load(self.into, ARRAY_CAP), many);
+        let fits = c.op(
+            Binary::Or,
+            c.op(Binary::Sub, self.limit, p),
+            c.op(Binary::Sub, most, used),
+        );
+        let big = c.label();
+        c.branch_with(c.with(Binary::GeS, fits, 0), big, [p, used], last, [p]);
+        p = c.start(big, [Width::I64, Width::I64]);
+        used = p + 1;
+        self.begin(p);
+        let at = c.op(Binary::Add, ptr, self.bytes_of(used, PUSHED));
+        for k in 0..many {
+            self.element(k);
+            self.put(size, at, k, self.value_for(size, value));
+        }
+        let trouble = self.trouble();
+        let next = c.with(Binary::Add, p, many);
+        let filled = c.with(Binary::Add, used, many);
+        let left = c.op(
+            Binary::Or,
+            c.op(Binary::Sub, self.limit, next),
+            c.op(Binary::Sub, most, filled),
+        );
+        if trouble >= 0 {
+            left = c.op(Binary::Or, left, trouble);
+        }
+        let stop = c.label();
+        c.branch_with(c.with(Binary::GeS, left, 0), big, [next, filled], stop, Vec::new());
+        c.at(stop);
+        if trouble >= 0 {
+            let bad = c.label();
+            let good = c.label();
+            c.branch(c.with(Binary::LtS, trouble, 0), bad, good);
+            c.at(bad);
+            c.store(self.into, ARRAY_LEN, used);
+            c.jump(one, [p]);
+            c.at(good);
+        }
+        c.store(self.into, ARRAY_LEN, filled);
+        c.jump(last, [next]);
+    }
+
+    /// One element at a time in block `one`, and on to `last`, or to `again` where many may
+    /// go again. One that panics is the runtime's.
+    fn singly(int one, int again, int last) {
+        let c = self.c;
+        let widths = self.widths(false);
+        let given = c.start(one, widths);
+        self.begin(given);
+        let stores = stores_of(self.kind);
+        let values = self.values(stores);
+        let next: Vec<int> = [];
+        if let VecKind::Reduce {
+            init: _,
+            ty: _,
+            fold,
+            term,
+            stores: _,
+        } = self.kind {
+            next.push(self.fold(fold, given + 1, term));
+        }
+        let pushed = -1;
+        if self.into >= 0 {
+            pushed = self.value_for(self.kept(PUSHED), values_of(self.kind)[0]);
+        }
+        let trouble = self.trouble();
+        if trouble >= 0 {
+            let good = c.label();
+            let bad = c.label();
+            c.branch(c.with(Binary::LtS, trouble, 0), bad, good);
+            c.at(bad);
+            let out: Vec<int> = [given];
+            if self.folds() {
+                out.push(self.wide(given + 1));
+            }
+            c.jump(self.leave, out);
+            c.at(good);
+        }
+        self.stores(stores, values);
+        if self.into >= 0 {
+            self.push(pushed);
+        }
+        let on: Vec<int> = [c.with(Binary::Add, given, 1)];
+        for v in next {
+            on.push(v);
+        }
+        if again != last {
+            c.jump(again, on);
+            return;
+        }
+        c.jump(last, on);
+    }
+
+    /// Appends `v`, a value as the array keeps it.
+    fn push(int v) {
+        let c = self.c;
+        let kept = self.kept(PUSHED);
+        let used = c.load(self.into, ARRAY_LEN);
+        let ready = c.label();
+        let full = c.label();
+        let on = c.label();
+        c.branch(c.op(Binary::LtS, used, c.load(self.into, ARRAY_CAP)), ready, full);
+        c.at(full);
+        let word = if kept == SINGLES {
+            c.bits(c.push(Node::Convert(Conversion::Promote, v)))
+        } else if gives_float(values_of(self.kind)[0]) {
+            c.bits(v)
+        } else {
+            v
+        };
+        let ctx = c.load(self.cold, 0);
+        let _ = c.call("coil_native_array_push", [ctx, self.into, word]);
+        let bail = c.label();
+        c.branch(c.with(Binary::Ne, c.load(ctx, CTX_BAIL), 0), bail, on);
+        c.at(bail);
+        c.ret(c.int(0));
+        c.at(ready);
+        let end = c.op(Binary::Add, c.load(self.into, ARRAY_PTR), self.bytes_of(used, PUSHED));
+        self.put(kept, end, 0, v);
+        c.store(self.into, ARRAY_LEN, c.with(Binary::Add, used, 1));
+        c.jump(on, Vec::new());
+        c.at(on);
+    }
+
+    /// The element at hand panics where `word` is negative.
+    fn negative(int word) {
+        self.signs = if self.signs < 0 {
+            word
+        } else {
+            self.c.op(Binary::Or, self.signs, word)
+        };
+    }
+
+    /// The element at hand panics where `word` is not 0.
+    fn not_zero(int word) {
+        self.faults = if self.faults < 0 {
+            word
+        } else {
+            self.c.op(Binary::Or, self.faults, word)
+        };
+    }
+
+    /// The element at hand panics where `cond` holds.
+    fn stop_if(int cond) {
+        self.not_zero(self.c.word(cond));
+    }
+
+    fn values(Vec<VecStore> stores) -> Vec<int> {
+        let out: Vec<int> = [];
+        for s in stores {
+            out.push(self.value_for(self.kept(s.array), s.value));
+        }
+        return out;
+    }
+
+    fn stores(Vec<VecStore> stores, Vec<int> values) {
+        for i in 0..stores.len() {
+            let s = stores[i];
+            let at = self.now.get(place(s.array, s.off)).unwrap_or(0);
+            self.put(self.kept(s.array), at, self.k, values[i]);
+        }
+    }
+
+    /// Stores `v` as element `k` from `at` on.
+    fn put(int kept, int at, int k, int v) {
+        if kept == WORDS {
+            self.c.store(at, 8 * k, v);
+        } else if kept == SINGLES {
+            self.c.store(at, 4 * k, v);
+        } else {
+            self.c.store8(at, k, v);
+        }
+    }
+
+    /// The value of `e` as an array that is `kept` so holds it. Leaves where it cannot.
+    fn value_for(int kept, VecExpr e) -> int {
+        let c = self.c;
+        if kept == WORDS {
+            return self.value(e);
+        }
+        if kept == SINGLES {
+            if self.is_narrow(e) {
+                return self.narrow(e);
+            }
+            let f = self.float(e);
+            let low = c.push(Node::Convert(Conversion::Demote, f));
+            let back = c.push(Node::Convert(Conversion::Promote, low));
+            self.not_zero(c.op(Binary::Xor, c.bits(back), c.bits(f)));
+            return low;
+        }
+        let v = self.word(e);
+        if !self.is_byte(e) {
+            self.not_zero(c.with(Binary::And, v, -256));
+        }
+        return v;
+    }
+
+    pub fn is_byte(VecExpr e) -> bool {
+        return match e {
+            VecExpr::Load { array, off: _, ty: _ } => self.kept(array) == TEXT ||
+                                                      self.kept(array) == BYTES,
+            VecExpr::Splat { v, ty } => ty == TY_INT && byte_of(self.known(v)),
+            VecExpr::Bin { kind, lhs, rhs } => if kind == IAND {
+                self.is_byte(lhs) || self.is_byte(rhs)
+            } else {
+                (kind == IOR || kind == IXOR) && self.is_byte(lhs) && self.is_byte(rhs) ||
+                kind >= ICMP
+            },
+            VecExpr::Select { mask: _, yes, no } => self.is_byte(yes) && self.is_byte(no),
+            default => false,
+        };
+    }
+
+    /// Whether `e` is known to be a float that a `float32` can be, and not by a check.
+    fn is_narrow(VecExpr e) -> bool {
+        return match e {
+            VecExpr::Splat { v, ty } => ty == TY_FLOAT &&
+                                        (match self.known(v) {
+                Option::Some(n) => is_single(n),
+                Option::None => self.layout.singles,
+            }),
+            VecExpr::Load { array, off: _, ty: _ } => self.kept(array) == SINGLES,
+            VecExpr::Unary { kind, src } => kind == ROUND32 || kind == FNEG && self.is_narrow(src),
+            default => false,
+        };
+    }
+
+    /// The same value with the width of a single.
+    fn narrow(VecExpr e) -> int {
+        let c = self.c;
+        let key = "n" + named(e);
+        if let Option::Some(v) = self.memo.get(key) {
+            return v;
+        }
+        let r = match e {
+            VecExpr::Splat { v, ty: _ } => {
+                return self.splats.get("s" + v.show()).unwrap_or(0);
+            },
+            VecExpr::Load { array, off, ty: _ } => {
+                let at = self.now.get(place(array, off)).unwrap_or(0);
+                c.push(Node::LoadAt(Width::F32, at, 4 * self.k))
+            },
+            VecExpr::Unary { kind, src } => {
+                if kind == FNEG {
+                    c.push(Node::Unary(Unary::FloatNeg, self.narrow(src)))
+                } else {
+                    self.rounded(src)
+                }
+            },
+            default => c.push(Node::Convert(Conversion::Demote, self.float(e))),
+        };
+        self.memo.insert(key, r);
+        return r;
+    }
+
+    /// `e` rounded to a single. An operation on two singles rounded once is the same as one
+    /// on doubles rounded again.
+    fn rounded(VecExpr e) -> int {
+        if let VecExpr::Bin { kind, lhs, rhs } = e {
+            if kind >= FADD && kind <= FDIV && self.is_narrow(lhs) && self.is_narrow(rhs) {
+                return self.c.push(Node::Float(float_op(kind), self.narrow(lhs), self.narrow(rhs)));
+            }
+        }
+        if self.is_narrow(e) {
+            return self.narrow(e);
+        }
+        return self.c.push(Node::Convert(Conversion::Demote, self.float(e)));
+    }
+
+    /// Whether the fold itself goes on in singles.
+    fn narrow_fold() -> bool {
+        return match self.kind {
+            VecKind::Reduce {
+                init: _,
+                ty: _,
+                fold,
+                term,
+                stores: _,
+            } => {
+                let start = match self.init {
+                    Option::Some(n) => is_single(n),
+                    Option::None => self.layout.singles,
+                };
+                start && (fold == FOLD_ADD32 || fold == FOLD_MUL32) && self.is_narrow(term)
+            },
+            default => false,
+        };
+    }
+
+    /// Folds `many` elements into `acc`.
+    fn fold_all(int fold, int acc, VecExpr e, int many) -> int {
+        let c = self.c;
+        if self.of_floats() || fold != FOLD_ADD {
+            for k in 0..many {
+                self.element(k);
+                acc = self.fold(fold, acc, e);
+            }
+            return acc;
+        }
+        // The terms together, which cannot wrap where each is small.
+        let small = most(e, self).is_some();
+        let sum = -1;
+        let any = -1;
+        for k in 0..many {
+            self.element(k);
+            let v = self.word(e);
+            if !small {
+                let high = c.with(Binary::Add, v, 1 << TERM);
+                any = if any < 0 {
+                    high
+                } else {
+                    c.op(Binary::Or, any, high)
+                };
+            }
+            sum = if sum < 0 {
+                v
+            } else {
+                c.op(Binary::Add, sum, v)
+            };
+        }
+        if !small {
+            self.not_zero(c.with(Binary::ShrU, any, TERM + 1));
+        }
+        // Far from both ends of the numbers no part of the sum wraps.
+        self.near_ends(acc);
+        return c.op(Binary::Add, acc, sum);
+    }
+
+    /// Leaves where the top two bits of `n` differ.
+    fn near_ends(int n) {
+        let c = self.c;
+        self.negative(c.op(Binary::Xor, n, c.with(Binary::Shl, n, 1)));
+    }
+
+    fn fold(int fold, int acc, VecExpr e) -> int {
+        let c = self.c;
+        if self.of_floats() {
+            if self.narrow_fold() {
+                return c.push(
+                    Node::Float(
+                        if fold == FOLD_ADD32 {
+                            FloatOp::Add
+                        } else {
+                            FloatOp::Mul
+                        },
+                        acc,
+                        self.narrow(e),
+                    ),
+                );
+            }
+            let v = self.float(e);
+            if fold >= FOLD_TAKE {
+                return c.float(
+                    c.pick(c.floats(FLOAT_ORDERS[fold - FOLD_TAKE], v, acc), c.bits(v), c.bits(acc)),
+                );
+            }
+            let sum = c.push(
+                Node::Float(
+                    if fold == FOLD_ADD || fold == FOLD_ADD32 {
+                        FloatOp::Add
+                    } else {
+                        FloatOp::Mul
+                    },
+                    acc,
+                    v,
+                ),
+            );
+            if fold == FOLD_ADD32 || fold == FOLD_MUL32 {
+                let low = c.push(Node::Convert(Conversion::Demote, sum));
+                return c.push(Node::Convert(Conversion::Promote, low));
+            }
+            return sum;
+        }
+        let v = self.word(e);
+        if fold >= FOLD_TAKE {
+            return c.pick(c.op(WORD_ORDERS[fold - FOLD_TAKE], v, acc), v, acc);
+        }
+        if fold == FOLD_ADD {
+            return self.add(acc, v, Option::None);
+        }
+        if fold == FOLD_MUL {
+            return self.times(acc, v);
+        }
+        return c.op(
+            if fold == FOLD_AND {
+                Binary::And
+            } else if fold == FOLD_OR {
+                Binary::Or
+            } else {
+                Binary::Xor
+            },
+            acc,
+            v,
+        );
+    }
+
+    /// `a + b`, which is `n` where that is known. Leaves where it is not all of it.
+    fn add(int a, int b, Option<int> n) -> int {
+        let c = self.c;
+        let r = c.op(Binary::Add, a, b);
+        if let Option::Some(n) = n {
+            self.stop_if(
+                c.op(
+                    if n >= 0 {
+                        Binary::LtS
+                    } else {
+                        Binary::GtS
+                    },
+                    r,
+                    a,
+                ),
+            );
+            return r;
+        }
+        let one = c.op(Binary::Xor, a, r);
+        let other = c.op(Binary::Xor, b, r);
+        self.negative(c.op(Binary::And, one, other));
+        return r;
+    }
+
+    fn times(int a, int b) -> int {
+        let r = self.c.op(Binary::Mul, a, b);
+        let high = self.c.op(Binary::MulHighS, a, b);
+        self.not_zero(self.c.op(Binary::Xor, high, self.c.with(Binary::ShrS, r, 63)));
+        return r;
+    }
+
+    /// The number `e` is, where the code says it.
+    pub fn number(VecExpr e) -> Option<int> {
+        return match e {
+            VecExpr::Splat { v, ty } => if ty == TY_INT {
+                self.known(v)
+            } else {
+                Option::None
+            },
+            default => Option::None,
+        };
+    }
+
+    fn word(VecExpr e) -> int {
+        let v = self.value(e);
+        return if gives_float(e) {
+            self.c.bits(v)
+        } else {
+            v
+        };
+    }
+
+    fn float(VecExpr e) -> int {
+        let v = self.value(e);
+        return if gives_float(e) {
+            v
+        } else {
+            self.c.float(v)
+        };
+    }
+
+    /// The condition that `e` is not 0.
+    fn cond(VecExpr e) -> int {
+        if let VecExpr::Bin { kind, lhs, rhs } = e {
+            if kind >= FCMP {
+                return self.c.floats(FLOAT_ORDERS[kind - FCMP], self.float(lhs), self.float(rhs));
+            }
+            if kind >= ICMP {
+                return self.c.op(WORD_ORDERS[kind - ICMP], self.word(lhs), self.word(rhs));
+            }
+        }
+        return self.c.with(Binary::Ne, self.word(e), 0);
+    }
+
+    /// `e` of the element at hand: a float where `gives_float`, else a word.
+    fn value(VecExpr e) -> int {
+        let c = self.c;
+        if let VecExpr::Splat { v, ty } = e {
+            if ty == TY_FLOAT {
+                return self.splats.get("f" + v.show()).unwrap_or(0);
+            }
+            return match self.known(v) {
+                Option::Some(n) => c.int(n),
+                Option::None => self.splats.get("w" + v.show()).unwrap_or(0),
+            };
+        }
+        let key = named(e);
+        if let Option::Some(v) = self.memo.get(key) {
+            return v;
+        }
+        let r = match e {
+            VecExpr::Splat { v: _, ty: _ } => 0,
+            VecExpr::Index => if self.k == 0 {
+                self.p
+            } else {
+                c.with(Binary::Add, self.p, self.k)
+            },
+            VecExpr::Load { array, off, ty } => self.load(array, off, ty),
+            VecExpr::Bin { kind, lhs, rhs } => self.binary(e, kind, lhs, rhs),
+            VecExpr::Unary { kind, src } => self.unary(e, kind, src),
+            VecExpr::Select { mask, yes, no } => {
+                let a = self.word(yes);
+                let b = self.word(no);
+                c.pick(self.cond(mask), a, b)
+            },
+            VecExpr::Fma {
+                ty,
+                a,
+                b,
+                c: added,
+            } => if ty == TY_FLOAT {
+                let product = c.push(Node::Float(FloatOp::Mul, self.float(a), self.float(b)));
+                c.push(Node::Float(FloatOp::Add, product, self.float(added)))
+            } else {
+                let product = self.times(self.word(a), self.word(b));
+                self.add(product, self.word(added), self.number(added))
+            },
+        };
+        self.memo.insert(key, r);
+        return r;
+    }
+
+    /// `v`, a word of an array, which leaves where it is past the bound.
+    fn bounded(int v) -> int {
+        if self.bound > 0 {
+            let high = self.c.with(Binary::Add, v, 1 << self.bound);
+            self.bits = if self.bits < 0 {
+                high
+            } else {
+                self.c.op(Binary::Or, self.bits, high)
+            };
+        }
+        return v;
+    }
+
+    /// A bound for the words of the arrays that spares all steps their own look, 0 for none.
+    fn best_bound() -> int {
+        if !self.wraps() {
+            return 0;
+        }
+        for n in [TERM, 25] {
+            self.bound = n;
+            if !self.wraps() {
+                return n;
+            }
+        }
+        return 0;
+    }
+
+    fn wraps() -> bool {
+        for e in values_of(self.kind) {
+            if may_wrap(e, self) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn load(int array, int off, int ty) -> int {
+        let c = self.c;
+        let at = self.now.get(place(array, off)).unwrap_or(0);
+        let kept = self.kept(array);
+        if kept == WORDS {
+            return if ty == TY_FLOAT {
+                c.push(Node::LoadAt(Width::F64, at, 8 * self.k))
+            } else {
+                self.bounded(c.load(at, 8 * self.k))
+            };
+        }
+        if kept == SINGLES {
+            let low = c.push(Node::LoadAt(Width::F32, at, 4 * self.k));
+            return c.push(Node::Convert(Conversion::Promote, low));
+        }
+        return c.load8(at, self.k);
+    }
+
+    fn binary(VecExpr e, int kind, VecExpr lhs, VecExpr rhs) -> int {
+        let c = self.c;
+        if kind >= ICMP {
+            return c.word(self.cond(e));
+        }
+        if kind >= FADD {
+            return c.push(Node::Float(float_op(kind), self.float(lhs), self.float(rhs)));
+        }
+        let a = self.word(lhs);
+        let b = self.word(rhs);
+        let n = self.number(rhs);
+        if kind <= IMUL && most(e, self).is_some() {
+            // It cannot be too large.
+            return c.op(
+                if kind == IADD {
+                    Binary::Add
+                } else if kind == ISUB {
+                    Binary::Sub
+                } else {
+                    Binary::Mul
+                },
+                a,
+                b,
+            );
+        }
+        if kind == IADD {
+            if n.is_none() && self.number(lhs).is_some() {
+                return self.add(b, a, self.number(lhs));
+            }
+            return self.add(a, b, n);
+        }
+        if kind == ISUB {
+            let r = c.op(Binary::Sub, a, b);
+            if let Option::Some(n) = n {
+                self.stop_if(
+                    c.op(
+                        if n >= 0 {
+                            Binary::GtS
+                        } else {
+                            Binary::LtS
+                        },
+                        r,
+                        a,
+                    ),
+                );
+                return r;
+            }
+            let one = c.op(Binary::Xor, a, r);
+            let other = c.op(Binary::Xor, a, b);
+            self.negative(c.op(Binary::And, one, other));
+            return r;
+        }
+        if kind == IMUL {
+            return self.times(a, b);
+        }
+        if kind == IDIV {
+            if n.unwrap_or(0) == 0 {
+                self.stop_if(c.with(Binary::Eq, b, 0));
+            }
+            if n.unwrap_or(-1) == -1 {
+                let all = c.with(Binary::Eq, b, -1);
+                self.stop_if(c.op(Binary::And, all, c.with(Binary::Eq, a, LEAST)));
+            }
+            return c.op(Binary::DivS, a, b);
+        }
+        return c.op(
+            if kind == IAND {
+                Binary::And
+            } else if kind == IOR {
+                Binary::Or
+            } else {
+                Binary::Xor
+            },
+            a,
+            b,
+        );
+    }
+
+    fn unary(VecExpr e, int kind, VecExpr src) -> int {
+        let c = self.c;
+        if kind == INEG {
+            let v = self.word(src);
+            self.stop_if(c.with(Binary::Eq, v, LEAST));
+            return c.op(Binary::Sub, c.int(0), v);
+        }
+        if kind == FNEG {
+            return c.push(Node::Unary(Unary::FloatNeg, self.float(src)));
+        }
+        if kind == I2F {
+            return c.push(Node::Convert(Conversion::ToF64(Extension::Signed), self.word(src)));
+        }
+        if kind == F2I {
+            return c.push(
+                Node::Convert(Conversion::SaturateI64(Extension::Signed), self.float(src)),
+            );
+        }
+        return c.push(Node::Convert(Conversion::Promote, self.narrow(e)));
+    }
+}
+
+fn byte_of(Option<int> n) -> bool {
+    return match n {
+        Option::Some(n) => n >= 0 && n <= 255,
+        Option::None => false,
+    };
+}
+
+/// Whether the float with the bits `n` is one a `float32` can be: a number with few enough
+/// digits, or 0.
+fn is_single(int n) -> bool {
+    let power = n >> 52 & 0x7ff;
+    return n << 1 == 0 || n & 0x1fffffff == 0 && power >= 1023 - 126 && power <= 1023 + 127;
+}
+
+/// Whether a sum or product in `e` may be too large for a word.
+fn may_wrap(VecExpr e, Loop l) -> bool {
+    return match e {
+        VecExpr::Bin { kind, lhs, rhs } => kind <= IMUL && most(e, l).is_none() ||
+                                           may_wrap(lhs, l) ||
+                                           may_wrap(rhs, l),
+        VecExpr::Unary { kind: _, src } => may_wrap(src, l),
+        VecExpr::Select { mask, yes, no } => may_wrap(mask, l) ||
+                                             may_wrap(yes, l) ||
+                                             may_wrap(no, l),
+        VecExpr::Fma { ty, a, b, c } => ty == TY_INT ||
+                                        may_wrap(a, l) ||
+                                        may_wrap(b, l) ||
+                                        may_wrap(c, l),
+        default => false,
+    };
+}
+
+/// The most the number `e` gives can be away from 0, where that is known and small.
+fn most(VecExpr e, Loop l) -> Option<int> {
+    if l.is_byte(e) {
+        return Option::Some(
+            if one_or_none(e) {
+                1
+            } else {
+                255
+            },
+        );
+    }
+    let r = match e {
+        VecExpr::Load { array, off: _, ty } => {
+            if ty != TY_INT || l.bound == 0 || l.kept(array) != WORDS {
+                return Option::None;
+            }
+            1 << l.bound
+        },
+        VecExpr::Splat { v, ty } => if ty == TY_INT {
+            l.known(v)?
+        } else {
+            1 << 60
+        },
+        VecExpr::Bin { kind, lhs, rhs } => {
+            if kind == IAND {
+                let n = match l.number(rhs) {
+                    Option::Some(n) => n,
+                    Option::None => l.number(lhs)?,
+                };
+                if n < 0 {
+                    return Option::None;
+                }
+                return small(n);
+            }
+            let a = most(lhs, l)?;
+            let b = most(rhs, l)?;
+            if kind == IMUL {
+                if a > 0 && b > (1 << 50) / a {
+                    return Option::None;
+                }
+                a * b
+            } else if kind == IADD || kind == ISUB {
+                a + b
+            } else {
+                return Option::None;
+            }
+        },
+        VecExpr::Select { mask: _, yes, no } => {
+            let a = most(yes, l)?;
+            let b = most(no, l)?;
+            if a > b {
+                a
+            } else {
+                b
+            }
+        },
+        default => {
+            return Option::None;
+        },
+    };
+    return small(if r < 0 && r != LEAST {
+        -r
+    } else {
+        r
+    });
+}
+
+fn small(int n) -> Option<int> {
+    return if n >= 0 && n < 1 << 50 {
+        Option::Some(n)
+    } else {
+        Option::None
+    };
+}
+
+fn one_or_none(VecExpr e) -> bool {
+    return match e {
+        VecExpr::Bin { kind, lhs: _, rhs: _ } => kind >= ICMP,
+        default => false,
+    };
+}
+
+/// `n` numbers from `first` on.
+fn from_on(int first, int n) -> Vec<int> {
+    let out: Vec<int> = [];
+    for i in 0..n {
+        out.push(first + i);
+    }
+    return out;
+}
+
+fn has(Vec<int> list, int v) -> bool {
+    for x in list {
+        if x == v {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The function of `ByteScan` `x`, and the values it takes. It gives the first position in
+/// range where the test holds, or one before that, from which the loop behind it goes on.
+/// None where that is the start.
+class ScanCode {
+    pub graph: Graph,
+    pub args: Vec<int>,
+}
+
+fn scan_graph(Frame m, Inst x, Around around) -> Result<Option<ScanCode>, string> {
+    if let Op::ByteScan {
+        from,
+        bound,
+        inclusive,
+        backward,
+        streams,
+        scalars,
+        expr,
+    } = x.op {
+        if backward || streams.len() == 0 {
+            return Result::Ok(Option::None);
+        }
+        let args: Vec<int> = [from, bound];
+        let at: HashMap<int, int> = HashMap::new();
+        let numbers: HashMap<int, int> = HashMap::new();
+        let all: Vec<int> = [];
+        for s in streams {
+            all.push(s.array);
+            all.push(s.index);
+        }
+        for v in scalars {
+            all.push(v);
+        }
+        for v in all {
+            if let Option::Some(n) = m.number(v) {
+                numbers.insert(v, n);
+            } else if at.get(v).is_none() {
+                at.insert(v, args.len());
+                args.push(v);
+            }
+        }
+        for v in scalars {
+            if let Option::Some(n) = numbers.get(v) {
+                if n < 0 || n > 255 {
+                    return Result::Ok(Option::None);
+                }
+            }
+        }
+        let widths: Vec<Width> = [];
+        for _ in args {
+            widths.push(Width::I64);
+        }
+        let c = Code::new(widths);
+        let s = new Scan(
+            c,
+            around,
+            new Given(numbers, at),
+            scalars,
+            c.label(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            0,
+            0,
+        );
+        s.make(inclusive, streams, expr)?;
+        return Result::Ok(Option::Some(new ScanCode(c.finish(Width::I64)?, args)));
+    }
+    return Result::Ok(Option::None);
+}
+
+/// The low seven bits of each byte of a word, the high one, and the lowest.
+const LOWS: int = 0x7f7f7f7f7f7f7f7f;
+
+const HIGHS: int = LOWS ^ -1;
+
+const ONES: int = 0x0101010101010101;
+
+/// A scan tests eight bytes at a time in one word: the high bit of each byte of the
+/// result says whether it holds there.
+shared class Scan {
+    c: Code,
+    around: Around,
+    /// The numbers the code says, and the parameter each other value is.
+    given: Given,
+    scalars: Vec<int>,
+    done: int,
+    /// The address of the byte of position 0 of each stream.
+    bases: Vec<int>,
+    /// Each scalar in every byte of a word, -1 for one that the code says.
+    wide: Vec<int>,
+    /// The bytes at hand of each stream.
+    bytes: Vec<int>,
+    lows: int,
+    highs: int,
+}
+
+impl Scan {
+    /// Gives the start where `cond` does not hold.
+    fn need(int cond) {
+        let next = self.c.label();
+        self.c.branch_with(cond, next, Vec::new(), self.done, [0]);
+        self.c.at(next);
+    }
+
+    fn known(int v) -> Option<int> {
+        return self.given.numbers.get(v);
+    }
+
+    fn input(int v) -> int {
+        return match self.known(v) {
+            Option::Some(n) => self.c.int(n),
+            Option::None => self.given.slots.get(v).unwrap_or(0),
+        };
+    }
+
+    pub fn make(bool inclusive, Vec<ScanStream> streams, LaneExpr e) -> Result<unit, string> {
+        let c = self.c;
+        // The start is parameter 0, the limit 1.
+        let count = c.op(Binary::Sub, 1, 0);
+        if inclusive {
+            count = c.with(Binary::Add, count, 1);
+        }
+        self.need(c.with(Binary::GtS, count, 0));
+        for v in self.scalars {
+            if self.known(v).is_none() {
+                self.need(c.with(Binary::LeU, self.input(v), 255));
+            }
+        }
+        for s in streams {
+            let addr = self.input(s.array);
+            let ptr = splice(c, "fast_bytes", [Arg::Of(addr)], self.around, -1)?;
+            self.need(c.with(Binary::Ne, ptr, 0));
+            let len = splice(c, "fast_bytes_len", [Arg::Of(addr)], self.around, -1)?;
+            let first = 0;
+            if self.known(s.index) != Option::Some(0) {
+                let off = self.input(s.index);
+                first = c.op(Binary::Add, 0, off);
+                ptr = c.op(Binary::Add, ptr, off);
+            }
+            self.bases.push(ptr);
+            // No more than the stream has.
+            self.need(c.op(Binary::LtU, first, len));
+            let left = c.op(Binary::Sub, len, first);
+            let next = c.label();
+            c.branch_with(c.op(Binary::LtS, left, count), next, [left], next, [count]);
+            count = c.start(next, [Width::I64]);
+        }
+        let end = c.op(Binary::Add, 0, count);
+        let words = c.label();
+        let byte = c.label();
+        let hit = c.label();
+        let last = c.with(Binary::Sub, end, 8);
+        c.branch_with(c.with(Binary::GeS, count, 8), words, Vec::new(), byte, [0]);
+        // Eight at a time, and at the end the last eight again.
+        c.at(words);
+        for v in self.scalars {
+            self
+                .wide
+                .push(
+                    if self.known(v).is_some() {
+                        -1
+                    } else {
+                        c.with(Binary::Mul, self.input(v), ONES)
+                    },
+                );
+        }
+        self.lows = c.int(LOWS);
+        self.highs = c.int(HIGHS);
+        let eight = c.label();
+        c.jump(eight, [0]);
+        let p = c.start(eight, [Width::I64]);
+        self.bytes = [];
+        for b in self.bases {
+            self.bytes.push(c.load(c.op(Binary::Add, b, p), 0));
+        }
+        let mask = c.op(Binary::And, self.mask(e), self.highs);
+        let none = c.label();
+        c.branch_with(c.with(Binary::Ne, mask, 0), hit, [p, mask], none, [p]);
+        p = c.start(none, [Width::I64]);
+        let next = c.with(Binary::Add, p, 8);
+        let over = c.label();
+        c.branch_with(c.op(Binary::LeS, next, last), eight, [next], over, [next]);
+        next = c.start(over, [Width::I64]);
+        c.branch_with(c.op(Binary::LtS, next, end), eight, [last], self.done, [end]);
+        let at = c.start(hit, [Width::I64, Width::I64]);
+        let bit = c.push(Node::Unary(Unary::Ctz, at + 1));
+        c.jump(self.done, [c.op(Binary::Add, at, c.with(Binary::ShrU, bit, 3))]);
+        // Fewer than eight: one at a time.
+        p = c.start(byte, [Width::I64]);
+        self.bytes = [];
+        for b in self.bases {
+            self.bytes.push(c.load8(c.op(Binary::Add, b, p), 0));
+        }
+        let on = c.label();
+        c.branch_with(self.holds(e), self.done, [p], on, [p]);
+        p = c.start(on, [Width::I64]);
+        next = c.with(Binary::Add, p, 1);
+        c.branch_with(c.op(Binary::LtS, next, end), byte, [next], self.done, [end]);
+        c.ret(c.start(self.done, [Width::I64]));
+        return Result::Ok(());
+    }
+
+    /// The condition that `e` holds of the bytes at hand, one of each stream.
+    fn holds(LaneExpr e) -> int {
+        if let LaneExpr::Cmp(op, a, b) = e {
+            return self.c.op(order_of(op), self.byte(a), self.byte(b));
+        }
+        return self.c.with(Binary::Ne, self.said(e), 0);
+    }
+
+    /// The same as 1 or 0.
+    fn said(LaneExpr e) -> int {
+        let c = self.c;
+        return match e {
+            LaneExpr::Const(b) => c.int(
+                if b {
+                    1
+                } else {
+                    0
+                },
+            ),
+            LaneExpr::Cmp(_, _, _) => c.word(self.holds(e)),
+            LaneExpr::And(a, b) => c.op(Binary::And, self.said(a), self.said(b)),
+            LaneExpr::Or(a, b) => c.op(Binary::Or, self.said(a), self.said(b)),
+            LaneExpr::Not(a) => c.with(Binary::Xor, self.said(a), 1),
+        };
+    }
+
+    fn byte(LaneVal v) -> int {
+        return match v {
+            LaneVal::Stream(k) => self.bytes[k],
+            LaneVal::Scalar(k) => self.input(self.scalars[k]),
+        };
+    }
+
+    /// Where `e` holds of eight bytes; the bits but the high one of each say nothing.
+    fn mask(LaneExpr e) -> int {
+        let c = self.c;
+        return match e {
+            LaneExpr::Const(b) => c.int(
+                if b {
+                    -1
+                } else {
+                    0
+                },
+            ),
+            LaneExpr::And(a, b) => c.op(Binary::And, self.mask(a), self.mask(b)),
+            LaneExpr::Or(a, b) => c.op(Binary::Or, self.mask(a), self.mask(b)),
+            LaneExpr::Not(a) => c.with(Binary::Xor, self.mask(a), -1),
+            LaneExpr::Cmp(op, a, b) => {
+                let at: int = op;
+                let how = if at >= 6 {
+                    at - 6
+                } else {
+                    at
+                };
+                // Lt, Le, Gt, Ge, Eq, Ne.
+                if how == 5 {
+                    self.differ(a, b)
+                } else if how == 4 {
+                    c.with(Binary::Xor, self.differ(a, b), -1)
+                } else if how == 3 {
+                    self.least(a, b)
+                } else if how == 1 {
+                    self.least(b, a)
+                } else if how == 0 {
+                    c.with(Binary::Xor, self.least(a, b), -1)
+                } else {
+                    c.with(Binary::Xor, self.least(b, a), -1)
+                }
+            },
+        };
+    }
+
+    fn all(LaneVal v) -> int {
+        return match v {
+            LaneVal::Stream(k) => self.bytes[k],
+            LaneVal::Scalar(k) => match self.known(self.scalars[k]) {
+                Option::Some(n) => self.c.int(wrapping_mul(n, ONES)),
+                Option::None => self.wide[k],
+            },
+        };
+    }
+
+    fn differ(LaneVal a, LaneVal b) -> int {
+        let c = self.c;
+        let x = c.op(Binary::Xor, self.all(a), self.all(b));
+        // The sum reaches the high bit where one of the low seven is set.
+        let low = c.op(Binary::Add, c.op(Binary::And, x, self.lows), self.lows);
+        return c.op(Binary::Or, low, x);
+    }
+
+    /// Where `a` is not below `b`.
+    fn least(LaneVal a, LaneVal b) -> int {
+        let c = self.c;
+        let x = self.all(a);
+        let y = self.all(b);
+        // The high bit stays where the low seven of `a` are enough.
+        let low = c.op(
+            Binary::Sub,
+            c.op(Binary::Or, x, self.highs),
+            c.op(Binary::And, y, self.lows),
+        );
+        let more = c.op(Binary::And, x, c.with(Binary::Xor, y, -1));
+        let same = c.with(Binary::Xor, c.op(Binary::Xor, x, y), -1);
+        return c.op(Binary::Or, more, c.op(Binary::And, same, low));
+    }
+}
+
+fn order_of(CmpOp op) -> Binary {
+    let at: int = op;
+    return WORD_ORDERS[if at >= 6 {
+        at - 6
+    } else {
+        at
+    }];
+}

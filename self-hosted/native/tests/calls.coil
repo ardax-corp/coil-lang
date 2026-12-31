@@ -1,0 +1,360 @@
+// @flags --allow-read --allow-write --allow-env --allow-exec --allow-net
+// Makes code that calls the functions of `calls.c`, links the two and runs them. The rest
+// looks at where `plan` puts things.
+use armature::elf::Module;
+use armature::ir::Binary;
+use armature::ir::Error;
+use armature::ir::Width;
+use armature::Target;
+use compiler::compile::compile_for;
+use compiler::externs::tagged;
+use compiler::grants::anything;
+use compiler::target::this_target;
+use io::file::{read_text, write_bytes};
+use link::exports::exported;
+use link::link::Linked;
+use link::link::Piece;
+use link::link::link;
+use link::memory::Memory;
+use mir::inst::{CField, CStruct, ExternSig};
+use native::calls::CTypes;
+use native::calls::CWord;
+use native::calls::Caller;
+use native::calls::Outside;
+use native::calls::callback_types;
+use native::calls::entry_graph;
+use native::calls::extern_call;
+use native::calls::library_stem;
+use native::calls::plan;
+use native::calls::planned;
+use native::calls::put_exports;
+use native::calls::put_ffi_tables;
+use native::code::Code;
+use native::code::said;
+use process::exec;
+use tests::assert;
+use text::Searchable;
+
+const INT: int = 0;
+
+const FLOAT: int = 1;
+
+const STRING: int = 2;
+
+const VOID: int = 3;
+
+const BOOL: int = 4;
+
+const PTR: int = 12;
+
+const CALLBACK: int = 13;
+
+const STRUCT: int = 14;
+
+const FLOAT32: int = 17;
+
+/// The structs of `calls.c`: the size, and the offset and the tag of each field.
+fn structs() -> Vec<CStruct> {
+    return [
+        shape(0, 8, [0, 7, 4, 7]),
+        shape(1, 16, [0, FLOAT, 8, FLOAT]),
+        shape(2, 12, [0, FLOAT32, 4, FLOAT32, 8, FLOAT32]),
+        shape(3, 16, [0, FLOAT, 8, 7]),
+        shape(4, 16, [0, INT, 8, FLOAT32]),
+        shape(5, 3, [0, 8, 1, 8, 2, 8]),
+        shape(6, 16, [0, INT, 8, INT]),
+        shape(7, 24, [0, INT, 8, FLOAT, 16, 7]),
+    ];
+}
+
+fn shape(int id, int size, Vec<int> all) -> CStruct {
+    let fields: Vec<CField> = [];
+    for i in 0..all.len() / 2 {
+        fields.push(new CField(all[2 * i], all[2 * i + 1]));
+    }
+    return new CStruct(id, size, 8, fields);
+}
+
+fn by_value(int id) -> int {
+    return tagged(STRUCT, id);
+}
+
+fn sig(Vec<int> params, int ret) -> ExternSig {
+    return new ExternSig("f", params, ret, Option::None, structs());
+}
+
+/// With a text and then `rest` for its `...`.
+fn open(Vec<int> rest) -> ExternSig {
+    let all: Vec<int> = [STRING];
+    for t in rest {
+        all.push(t);
+    }
+    return new ExternSig("f", [STRING], INT, Option::Some(all), structs());
+}
+
+/// A function of the program written by hand: value 2 is the address of what it calls,
+/// the arguments are behind that. Its own parameters are the context and those.
+shared class Hand {
+    c: Code,
+    /// Whether each value is a float.
+    floats: Vec<bool>,
+}
+
+impl Caller for Hand {
+    pub fn code(Hand x) -> Code {
+        return x.c;
+    }
+
+    pub fn ctx(Hand x) -> int {
+        return 0;
+    }
+
+    pub fn word_of(Hand x, int value) -> int {
+        return if x.floats[value] {
+            x.c.bits(value - 1)
+        } else {
+            value - 1
+        };
+    }
+
+    pub fn float_of(Hand x, int value) -> int {
+        return if x.floats[value] {
+            value - 1
+        } else {
+            x.c.float(value - 1)
+        };
+    }
+
+    pub fn check(Hand x) {
+        let c = x.c;
+        let bad = c.label();
+        let good = c.label();
+        c.branch(c.with(Binary::Ne, c.load(0, 0), 0), bad, good);
+        c.at(bad);
+        c.ret(c.int(-99));
+        c.at(good);
+    }
+
+    /// The first argument is body 5, where there are callbacks.
+    pub fn body_of(Hand x, int value) -> Option<int> {
+        return if value == 3 {
+            Option::Some(5)
+        } else {
+            Option::None
+        };
+    }
+
+    pub fn calling(Hand x) {}
+
+    pub fn called(Hand x) {}
+}
+
+/// Puts function `name` in `m`, which passes its arguments on as `sig` says.
+fn put_call(Module m, Outside outside, string name, ExternSig sig) -> Result<unit, string> {
+    let widths: Vec<Width> = [Width::I64, Width::I64];
+    let floats: Vec<bool> = [false, false, false];
+    let args: Vec<int> = [0, 1, 2];
+    for tag in sig.variadic ?? sig.params {
+        let float = tag == FLOAT || tag == FLOAT32;
+        widths
+            .push(
+                if float {
+                    Width::F64
+                } else {
+                    Width::I64
+                },
+            );
+        args.push(floats.len());
+        floats.push(float);
+    }
+    let c = Code::new(widths);
+    let r = extern_call(new Hand(c, floats), outside, sig, args)?;
+    c.ret(r);
+    let g = c.finish(Width::I64)?;
+    return put(m.graph(name, g));
+}
+
+fn put(Result<int, Error> r) -> Result<unit, string> {
+    return match r {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(why) => Result::Err(said(why)),
+    };
+}
+
+/// `n` of the same.
+fn times(int n, int tag) -> Vec<int> {
+    let out: Vec<int> = [];
+    for _ in 0..n {
+        out.push(tag);
+    }
+    return out;
+}
+
+fn joined(Vec<int> a, Vec<int> b) -> Vec<int> {
+    let out: Vec<int> = [];
+    for x in a {
+        out.push(x);
+    }
+    for x in b {
+        out.push(x);
+    }
+    return out;
+}
+
+const PROGRAM: string = "extern struct Q { y: int32, name: string, x: float };
+extern \"c\" { fn strlen(string s) -> int; }
+extern \"/a/libour.so.2\" { fn c_void(int x); }
+extern \"gone\" { fn nothing(Q q); }
+extern fn scale(int a, float b, bool c) -> float { return b; }
+extern fn quiet(string s) { }
+fn more(int x) -> int { return x + 1; }
+fn both(int x, int y) -> int { return x + y; }
+fn main() {
+    let f = more;
+    let g = both;
+    let q: Q = { y: 1, name: \"a\", x: 1.5 };
+    c_void(strlen(\"a\") + f(1) + g(1, 2));
+    nothing(q);
+}";
+
+fn linked(string source) -> Result<Linked, string> {
+    let machine = this_target();
+    machine.may = anything();
+    machine.may.libraries = ["our", "gone"];
+    let (plain, names) = exported(source);
+    let program = compile_for(plain, fn (string path) => Option::None, machine);
+    if program.functions.len() == 0 {
+        raise program.errors("a.coil");
+    }
+    return link([new Piece(program, "", ["a.coil"], false, names)], false, Memory::counting());
+}
+
+fn object() -> Result<Vec<byte>, string> {
+    let m = Module::new(Target::SystemV64);
+    let l = linked(PROGRAM)?;
+    let o = Outside::of(l);
+    assert!(o.looks_up && !o.calls_back);
+    let sized: Vec<int> = [5, 6, 7, 8, 9, 10, BOOL, 5, 10];
+    let calls: Vec<(string, ExternSig)> = [
+        ("t_words", sig(times(8, INT), INT)),
+        ("t_floats", sig(joined(times(9, FLOAT), [FLOAT32]), FLOAT)),
+        ("t_singles", sig([FLOAT32, INT, FLOAT32], FLOAT32)),
+        ("t_sized", sig(sized, INT)),
+        ("t_int8", sig([INT], 5)),
+        ("t_int16", sig([INT], 6)),
+        ("t_int32", sig([INT], 7)),
+        ("t_uint8", sig([INT], 8)),
+        ("t_uint16", sig([INT], 9)),
+        ("t_uint32", sig([INT], 10)),
+        ("t_bool", sig([INT], BOOL)),
+        ("t_void", sig([INT], VOID)),
+        ("t_text", sig([STRING, INT], STRING)),
+        ("t_shared", sig([16, 15], INT)),
+        ("t_ints", sig([by_value(0), 7], by_value(0))),
+        ("t_doubles", sig([by_value(1), FLOAT], by_value(1))),
+        ("t_three", sig([by_value(2), FLOAT32], by_value(2))),
+        ("t_mixed", sig([by_value(3), INT], by_value(3))),
+        ("t_turned", sig([by_value(4), FLOAT], by_value(4))),
+        ("t_small", sig([by_value(5)], by_value(5))),
+        ("t_two", sig([by_value(6)], by_value(6))),
+        ("t_big", sig([by_value(7), INT], by_value(7))),
+        (
+            "t_places",
+            sig(
+                [
+                    INT,
+                    by_value(7),
+                    INT,
+                    FLOAT,
+                    by_value(7),
+                    INT,
+                    INT,
+                    INT,
+                    by_value(6),
+                    INT,
+                    by_value(6),
+                    INT,
+                    by_value(1),
+                ],
+                INT,
+            ),
+        ),
+        ("t_rest_few", open([FLOAT, INT])),
+        ("t_rest_words", open(joined(times(6, INT), [FLOAT]))),
+        (
+            "t_rest_all",
+            open(joined(joined(times(6, INT), times(9, FLOAT)), [by_value(7), by_value(1)])),
+        ),
+    ];
+    for (name, sig) in calls {
+        put_call(m, o, name, sig)?;
+    }
+    o.calls_back = true;
+    put_call(m, o, "t_each", sig([CALLBACK, CALLBACK, INT], INT))?;
+    let types = new CTypes([FLOAT, BOOL, FLOAT32, PTR], FLOAT32);
+    let _ = put(m.graph("t_callback", entry_graph(types, "coil_native_callback", 9, 9)?))?;
+    // `fn(int) -> int`, for the one function of that kind that is a value.
+    o.open = [7];
+    let tables = put_ffi_tables(m, l, o, ["libour.so"])?;
+    assert!(tables.structs && tables.linked == 2 && tables.thunks == 1);
+    put_exports(m, l)?;
+    return Result::Ok(m.finish());
+}
+
+test("what C gets and gives") {
+    let at = "/tmp/coil_native_calls";
+    let made = match object() {
+        Result::Ok(bytes) => bytes,
+        Result::Err(why) => {
+            panic why;
+        },
+    };
+    assert!(write_bytes(at + ".o", made).is_ok());
+    let run = "cc -O1 -o " + at + " " + at + ".o tests/calls.c > " + at + ".txt 2>&1 && " + at +
+              " > " + at + ".txt 2>&1";
+    let code = exec("sh", ["-c", run]).unwrap_or(-1);
+    assert!(code == 0, read_text(at + ".txt").unwrap_or("no text"));
+}
+
+/// Which argument and which byte of it each place has.
+fn places(Vec<CWord> all) -> string {
+    let out = "";
+    for w in all {
+        out = out + " " + w.arg.show() + "." + w.at.show();
+    }
+    return out;
+}
+
+test("a struct that does not fit leaves its registers to what follows") {
+    let how = plan(sig([INT, INT, INT, INT, INT, by_value(6), INT, by_value(7)], by_value(6)))?;
+    assert!(places(how.words) == " 0.0 1.0 2.0 3.0 4.0 6.0", places(how.words));
+    assert!(places(how.stack) == " 5.0 5.8 7.0 7.8 7.16", places(how.stack));
+    let how = plan(sig([by_value(4), by_value(3)], by_value(7)))?;
+    assert!(places(how.words) == " -1.0 0.0 1.8", places(how.words));
+    assert!(places(how.floats) == " 0.8 1.0", places(how.floats));
+}
+
+test("what cannot be called") {
+    let packed = new ExternSig("f", [by_value(0)], INT, Option::None, [shape(0, 5, [0, 8, 1, 7])]);
+    assert!(planned(packed).err().unwrap_or("").contains("packed"));
+    let empty = new ExternSig("f", [by_value(0)], INT, Option::None, [shape(0, 0, [])]);
+    assert!(planned(empty).err().unwrap_or("").contains("empty"));
+    let large = new ExternSig("f", [by_value(0)], INT, Option::None, [shape(0, 4096, [0, INT])]);
+    assert!(plan(large).is_none());
+    assert!(plan(sig([18], INT)).is_none());
+}
+
+test("the signature of a callback") {
+    let small = callback_types(1 + 1 + 5 * (1 + 6 * 2))?;
+    assert!(small.ret == INT && small.params.len() == 2 && small.params[1] == FLOAT);
+    // The other form, with a `float32` and the userdata: `encode_callback_sig`.
+    let code = 5 + 6 * (6 + 8 * 7);
+    let wide = callback_types(65537 + code + code / 65535)?;
+    assert!(wide.ret == FLOAT32 && wide.params[0] == FLOAT32 && wide.params[1] == 19);
+    assert!(callback_types(65536 * 2).is_none());
+}
+
+test("the name of a library") {
+    assert!(library_stem("/a/libfoo.so.1.2") == "foo");
+    assert!(library_stem("libfoo.dylib") == "foo" && library_stem("c") == "c");
+}

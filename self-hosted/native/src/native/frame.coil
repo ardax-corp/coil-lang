@@ -1,0 +1,1094 @@
+// What the code of every function has in common: its blocks in an order where a value
+// comes before what reads it, where each value is, and the operations on numbers.
+use armature::graph::Edge;
+use armature::graph::Exit;
+use armature::graph::Graph;
+use armature::ir::Binary;
+use armature::ir::Conversion;
+use armature::ir::Extension;
+use armature::ir::FloatCmp;
+use armature::ir::FloatOp;
+use armature::ir::Node;
+use armature::ir::Unary;
+use armature::ir::Width;
+use collections::sort_by;
+use mir::func::Func;
+use mir::host::host_id;
+use mir::inst::BinOp;
+use mir::inst::CastKind;
+use mir::inst::CmpOp;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::UnaryOp;
+use mir::inst::defines;
+use mir::inst::reads;
+use native::code::Code;
+use native::names::LAYOUT_VALUES;
+use prelude::num::{wrapping_add, wrapping_mul, wrapping_sub};
+
+/// Where a value is that has no place in memory yet, but gets one.
+const IN_MEMORY: int = -2;
+
+static let WRAPPING_ADD: int = host_id("num_wrapping_add");
+
+static let WRAPPING_SUB: int = host_id("num_wrapping_sub");
+
+static let WRAPPING_MUL: int = host_id("num_wrapping_mul");
+
+static let WRAPPING_NEG: int = host_id("num_wrapping_neg");
+
+static let MUL_FITS: int = host_id("num_mul_fits");
+
+static let SQRT: int = host_id("num_sqrt");
+
+static let SHARES: int = host_id("mem_shares");
+
+static let CYCLIC: int = host_id("mem_cyclic");
+
+static let LAYOUT_OF: int = host_id("mem_layout");
+
+/// What each value of a function is, where that is known before it runs.
+class Known {
+    pub has: Vec<bool>,
+    pub is: Vec<int>,
+}
+
+/// A `Phi`: the value it makes and what it takes from each block.
+class Phi {
+    pub dest: int,
+    pub args: Vec<PhiArg>,
+}
+
+shared class Frame {
+    pub f: Func,
+    pub c: Code,
+    /// The label of each block, -1 for one nothing goes to.
+    pub labels: Vec<int>,
+    pub order: Vec<int>,
+    /// Those of each block.
+    pub phis: Vec<Vec<Phi>>,
+    /// The number of each value in the code, -1 where it has none.
+    ids: Vec<int>,
+    /// The number of the condition a value is, -1 for no comparison.
+    conds: Vec<int>,
+    /// Whether a value is the number in `ints`.
+    fixed: Vec<bool>,
+    ints: Vec<int>,
+    /// Whether something reads a value but a branch or a `Not`.
+    worded: Vec<bool>,
+    /// The way a branch on a value goes where the code says it: 1, 0, or -1.
+    known: Vec<int>,
+    /// Where a value is on the stack, in words, -1 for one that is not; and the
+    /// address of the first, some bytes after `stack`.
+    homes: Vec<int>,
+    stack: int,
+    shift: int,
+    /// The block each value on the stack was last read or made in.
+    seen: Vec<int>,
+    /// How many of Armature's blocks were started.
+    pub block: int,
+}
+
+impl Frame {
+    pub static fn new(Func f, Code c) -> Frame {
+        return Frame::of(f, c, constants(f));
+    }
+
+    /// The same with what is known of its values.
+    pub static fn of(Func f, Code c, Known numbers) -> Frame {
+        let n = f.types.len();
+        let known = truths(numbers);
+        let order = ordered(f, known);
+        let labels: Vec<int> = [];
+        let phis: Vec<Vec<Phi>> = [];
+        for _ in f.blocks {
+            labels.push(-1);
+            phis.push(Vec::new());
+        }
+        let worded: Vec<bool> = filled(n, false);
+        for b in order {
+            labels[b] = c.label();
+            let own: Vec<Phi> = [];
+            for x in f.blocks[b].insts {
+                match x.op {
+                    Op::Phi { ty: _, args } => {
+                        if !numbers.has[x.dest] {
+                            own.push(new Phi(x.dest, args));
+                        }
+                    },
+                    Op::Unary { op: _, src: _ } => {},
+                    default => {
+                        for v in reads(x.op) {
+                            worded[v] = true;
+                        }
+                    },
+                }
+                if let Op::Unary { op, src } = x.op {
+                    if op != UnaryOp::Not {
+                        worded[src] = true;
+                    }
+                }
+            }
+            for p in own {
+                for a in p.args {
+                    worded[a.value] = true;
+                }
+            }
+            match f.blocks[b].end() {
+                Term::Br { cond: _, taken: _, not_taken: _ } => {},
+                default => {
+                    for v in f.blocks[b].end().uses() {
+                        worded[v] = true;
+                    }
+                },
+            }
+            phis[b] = own;
+        }
+        return new Frame(
+            f,
+            c,
+            labels,
+            order,
+            phis,
+            filled(n, -1),
+            filled(n, -1),
+            numbers.has,
+            numbers.is,
+            worded,
+            known,
+            filled(n, -1),
+            -1,
+            0,
+            filled(n, -1),
+            0,
+        );
+    }
+
+    /// Whether a loop starts with each block.
+    pub fn heads() -> Vec<bool> {
+        let out: Vec<bool> = filled(self.f.blocks.len(), false);
+        let seen: Vec<bool> = filled(self.f.blocks.len(), false);
+        for b in self.order {
+            seen[b] = true;
+            for next in self.f.blocks[b].targets() {
+                out[next] = out[next] || seen[next];
+            }
+        }
+        return out;
+    }
+
+    /// Gives values a place in memory until no more than `words` words and `floats`
+    /// floats are to be kept in registers at any place: those read least for how long they
+    /// live. Says how many places there are.
+    pub fn spread(int words, int floats) -> int {
+        let n = self.f.types.len();
+        let count = self.f.blocks.len();
+        // Where each value is made and read last, with everything in one line, and how much
+        // it is worth: a read in a loop counts for ten.
+        let from: Vec<int> = filled(n, -1);
+        let to: Vec<int> = filled(n, -1);
+        let worth: Vec<int> = filled(n, 0);
+        let starts: Vec<int> = filled(count, -1);
+        let ends: Vec<int> = filled(count, -1);
+        let at = 0;
+        for b in self.order {
+            starts[b] = at;
+            at += self.f.blocks[b].insts.len() + 1;
+            ends[b] = at;
+        }
+        let deep: Vec<int> = filled(count, 1);
+        for b in self.order {
+            for next in self.f.blocks[b].targets() {
+                if starts[next] >= 0 && starts[next] <= starts[b] {
+                    for x in self.order {
+                        if starts[x] >= starts[next] && starts[x] <= starts[b] && deep[x] < 1000 {
+                            deep[x] *= 10;
+                        }
+                    }
+                }
+            }
+        }
+        for p in self.f.params {
+            from[p] = 0;
+        }
+        for b in self.order {
+            let k = starts[b];
+            for x in self.f.blocks[b].insts {
+                if let Op::Phi { ty: _, args } = x.op {
+                    if !self.fixed[x.dest] {
+                        for a in args {
+                            if ends[a.block] >= 0 {
+                                to[a.value] = larger(to[a.value], ends[a.block]);
+                                worth[a.value] += deep[a.block];
+                                worth[x.dest] += deep[a.block];
+                            }
+                        }
+                    }
+                    from[x.dest] = starts[b];
+                    to[x.dest] = larger(to[x.dest], starts[b]);
+                } else {
+                    for v in reads(x.op) {
+                        to[v] = larger(to[v], k);
+                        worth[v] += deep[b];
+                    }
+                    for v in defines(x) {
+                        from[v] = k;
+                        worth[v] += deep[b];
+                    }
+                }
+                k += 1;
+            }
+            for v in self.f.blocks[b].end().uses() {
+                to[v] = larger(to[v], k);
+                worth[v] += deep[b];
+            }
+        }
+        // What a loop reads lives to its end.
+        for b in self.order {
+            for next in self.f.blocks[b].targets() {
+                if starts[next] >= 0 && starts[next] <= starts[b] {
+                    for v in 0..n {
+                        if from[v] >= 0 && from[v] < starts[next] && to[v] >= starts[next] {
+                            to[v] = larger(to[v], ends[b]);
+                        }
+                    }
+                }
+            }
+        }
+        let all: Vec<int> = [];
+        for v in 0..n {
+            if from[v] >= 0 && to[v] > from[v] + 1 && !self.fixed[v] {
+                all.push(v);
+            }
+        }
+        all = sort_by(all, fn (int v) use (from) => from[v]);
+        let live: Vec<int> = [];
+        let live_floats: Vec<int> = [];
+        for v in all {
+            if self.f.ty(v) == Ty::F64 {
+                live_floats = self.kept(live_floats, v, floats, from, to, worth);
+            } else {
+                live = self.kept(live, v, words, from, to, worth);
+            }
+        }
+        // Two that never live at once share a place.
+        let free: Vec<int> = [];
+        for v in all {
+            if self.homes[v] == IN_MEMORY {
+                let place = -1;
+                for k in 0..free.len() {
+                    if free[k] < from[v] {
+                        place = k;
+                        break;
+                    }
+                }
+                if place < 0 {
+                    place = free.len();
+                    free.push(0);
+                }
+                free[place] = to[v];
+                self.homes[v] = place;
+            }
+        }
+        return free.len();
+    }
+
+    /// `live` and `v`, without what is over by then and, for more than `most`, without the
+    /// one worth least, which goes to memory.
+    fn kept(
+        Vec<int> live,
+        int v,
+        int most,
+        Vec<int> from,
+        Vec<int> to,
+        Vec<int> worth,
+    ) -> Vec<int> {
+        let out: Vec<int> = [];
+        for x in live {
+            if to[x] > from[v] {
+                out.push(x);
+            }
+        }
+        out.push(v);
+        if out.len() <= most {
+            return out;
+        }
+        let least = 0;
+        for k in 1..out.len() {
+            let a = out[k];
+            let b = out[least];
+            if worth[a] * (to[b] - from[b]) < worth[b] * (to[a] - from[a]) {
+                least = k;
+            }
+        }
+        self.homes[out[least]] = IN_MEMORY;
+        out[least] = out[out.len() - 1];
+        out.pop();
+        return out;
+    }
+
+    /// The places are `shift` bytes after `at`. Goes before the first block.
+    pub fn spill(int at, int shift) {
+        self.stack = at;
+        self.shift = shift;
+    }
+
+    /// Goes on in another block of a function with values in memory: what is in registers
+    /// does not get there, so that a long block does not need too many.
+    pub fn cut() {
+        if self.stack >= 0 {
+            let next = self.c.label();
+            self.c.jump(next, Vec::new());
+            self.at(next);
+        }
+    }
+
+    /// Starts the code of block `b`. Its `Phi`s are what it takes.
+    pub fn enter(int b) {
+        let widths: Vec<Width> = [];
+        for p in self.phis[b] {
+            if self.homes[p.dest] < 0 {
+                widths.push(self.width(p.dest));
+            }
+        }
+        let first = self.c.start(self.labels[b], widths);
+        self.block += 1;
+        for p in self.phis[b] {
+            if self.homes[p.dest] < 0 {
+                self.set(p.dest, first);
+                first += 1;
+            }
+        }
+    }
+
+    /// Starts a block of its own in the middle of one.
+    pub fn at(int label) {
+        self.c.at(label);
+        self.block += 1;
+    }
+
+    pub fn width(int v) -> Width {
+        return if self.f.ty(v) == Ty::F64 {
+            Width::F64
+        } else {
+            Width::I64
+        };
+    }
+
+    /// Value `v` is `id` from here.
+    pub fn set(int v, int id) {
+        self.ids[v] = id;
+        self.conds[v] = -1;
+        if self.homes[v] >= 0 {
+            self.c.store(self.stack, self.shift + 8 * self.homes[v], id);
+            self.seen[v] = self.block;
+        }
+    }
+
+    /// Value `v` is the number `n`.
+    pub fn fix(int v, int n) {
+        self.fixed[v] = true;
+        self.ints[v] = n;
+    }
+
+    /// The number `v` is, where the code says it.
+    pub fn number(int v) -> Option<int> {
+        return if self.fixed[v] {
+            Option::Some(self.ints[v])
+        } else {
+            Option::None
+        };
+    }
+
+    /// Value `v` is a condition.
+    pub fn flag(int v, int cond) {
+        if self.worded[v] || self.homes[v] >= 0 {
+            self.set(v, self.c.word(cond));
+        }
+        self.conds[v] = cond;
+        self.seen[v] = self.block;
+    }
+
+    /// Value `v`: a word, or a float for one of that type.
+    pub fn get(int v) -> int {
+        if self.fixed[v] {
+            let n = self.c.int(self.ints[v]);
+            return if self.f.ty(v) == Ty::F64 {
+                self.c.float(n)
+            } else {
+                n
+            };
+        }
+        if !self.near(v) {
+            self.ids[v] = self
+                .c
+                .push(Node::LoadAt(self.width(v), self.stack, self.shift + 8 * self.homes[v]));
+            self.seen[v] = self.block;
+            self.conds[v] = -1;
+        }
+        return self.ids[v];
+    }
+
+    /// Value `v` as a word, the bits of a float.
+    pub fn word(int v) -> int {
+        if self.fixed[v] {
+            return self.c.int(self.ints[v]);
+        }
+        let id = self.get(v);
+        return if self.f.ty(v) == Ty::F64 {
+            self.c.bits(id)
+        } else {
+            id
+        };
+    }
+
+    /// Value `v` as a float.
+    pub fn float(int v) -> int {
+        let id = self.get(v);
+        return if self.f.ty(v) == Ty::F64 {
+            id
+        } else {
+            self.c.float(id)
+        };
+    }
+
+    /// Value `v`, for one of the type of `like`.
+    pub fn as_of(int v, int like) -> int {
+        return if self.f.ty(like) == Ty::F64 {
+            self.float(v)
+        } else {
+            self.word(v)
+        };
+    }
+
+    /// Value `v` is what the word `id` says.
+    pub fn set_word(int v, int id) {
+        self.set(
+            v,
+            if self.f.ty(v) == Ty::F64 {
+                self.c.float(id)
+            } else {
+                id
+            },
+        );
+    }
+
+    /// The condition that `v` is not 0.
+    pub fn cond(int v) -> int {
+        if self.conds[v] >= 0 && self.near(v) {
+            return self.conds[v];
+        }
+        let id = self.word(v);
+        return self.c.with(Binary::Ne, id, 0);
+    }
+
+    /// Whether value `v` is in a register here.
+    fn near(int v) -> bool {
+        return self.homes[v] < 0 || self.seen[v] == self.block;
+    }
+
+    /// What `p` takes from block `from`.
+    fn taken(Phi p, int from) -> int {
+        for a in p.args {
+            if a.block == from {
+                return a.value;
+            }
+        }
+        return -1;
+    }
+
+    /// Whether the way from block `from` to `to` moves something in memory.
+    fn moves(int from, int to) -> bool {
+        for p in self.phis[to] {
+            let v = self.taken(p, from);
+            if self.homes[p.dest] >= 0 || !self.fixed[v] && !self.near(v) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// What the `Phi`s of block `to` take from block `from`; those in memory get it here.
+    pub fn given(int from, int to) -> Vec<int> {
+        let out: Vec<int> = [];
+        let put: Vec<(int, int)> = [];
+        for p in self.phis[to] {
+            let v = self.taken(p, from);
+            let home = self.homes[p.dest];
+            if home < 0 {
+                out.push(self.as_of(v, p.dest));
+            } else if self.fixed[v] || self.homes[v] != home {
+                put.push((home, self.as_of(v, p.dest)));
+            }
+        }
+        for (home, id) in put {
+            self.c.store(self.stack, self.shift + 8 * home, id);
+        }
+        return out;
+    }
+
+    pub fn jump(int from, int to) {
+        let given = self.given(from, to);
+        self.c.jump(self.labels[to], given);
+    }
+
+    /// Goes by value `cond` of block `from`.
+    pub fn branch(int from, int cond, int taken, int not_taken) {
+        if self.known[cond] >= 0 {
+            self.jump(
+                from,
+                if self.known[cond] == 1 {
+                    taken
+                } else {
+                    not_taken
+                },
+            );
+            return;
+        }
+        let id = self.cond(cond);
+        let first = self.moves(from, taken);
+        let second = self.moves(from, not_taken);
+        let yes = if first {
+            self.c.label()
+        } else {
+            self.labels[taken]
+        };
+        let no = if second {
+            self.c.label()
+        } else {
+            self.labels[not_taken]
+        };
+        let with: Vec<int> = if first {
+            []
+        } else {
+            self.given(from, taken)
+        };
+        let other: Vec<int> = if second {
+            []
+        } else {
+            self.given(from, not_taken)
+        };
+        self.c.branch_with(id, yes, with, no, other);
+        if first {
+            self.at(yes);
+            self.jump(from, taken);
+        }
+        if second {
+            self.at(no);
+            self.jump(from, not_taken);
+        }
+    }
+
+    /// The code of an operation that reads nothing but its values and stops nowhere.
+    /// Says whether it is one.
+    pub fn plain(Inst x) -> bool {
+        if self.fixed[x.dest] {
+            return true;
+        }
+        match x.op {
+            Op::Const { value } => {
+                self.fix(
+                    x.dest,
+                    match value {
+                        Const::I64(n) => n,
+                        Const::F64(n) => n,
+                        Const::Bool(b) => if b {
+                            1
+                        } else {
+                            0
+                        },
+                    },
+                );
+            },
+            Op::Bin { op, ty, lhs, rhs } => {
+                if ty == Ty::F64 {
+                    return self.of_floats(x.dest, op, lhs, rhs);
+                }
+                let by = match op {
+                    BinOp::BitAnd => Binary::And,
+                    BinOp::BitOr => Binary::Or,
+                    BinOp::Xor => Binary::Xor,
+                    default => {
+                        return false;
+                    },
+                };
+                self.set(x.dest, self.c.op(by, self.word(lhs), self.word(rhs)));
+            },
+            Op::Cmp { op, ty, lhs, rhs } => {
+                if ty == Ty::F64 {
+                    let id = self.c.floats(relation(op), self.float(lhs), self.float(rhs));
+                    self.flag(x.dest, id);
+                } else {
+                    self.flag(x.dest, self.c.op(comparison(op), self.word(lhs), self.word(rhs)));
+                }
+            },
+            Op::Unary { op, src } => {
+                let float = self.f.ty(src) == Ty::F64;
+                if op == UnaryOp::Neg {
+                    if !float {
+                        if let Option::Some(n) = self.number(src) {
+                            if n != -n {
+                                self.fix(x.dest, -n);
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    self.set(x.dest, self.c.push(Node::Unary(Unary::FloatNeg, self.get(src))));
+                    return true;
+                }
+                if let Option::Some(n) = self.number(src) {
+                    self.fix(
+                        x.dest,
+                        if n == 0 {
+                            1
+                        } else {
+                            0
+                        },
+                    );
+                } else {
+                    let id = if self.conds[src] >= 0 && self.near(src) {
+                        let zero = self.c.push(Node::Const(Width::I32, 0));
+                        self.c.op(Binary::Eq, self.conds[src], zero)
+                    } else {
+                        let word = self.word(src);
+                        self.c.with(Binary::Eq, word, 0)
+                    };
+                    self.flag(x.dest, id);
+                }
+            },
+            Op::Cast { kind, to: _, src } => self.cast(x.dest, kind, src),
+            Op::Select {
+                ty: _,
+                cond,
+                yes,
+                no,
+            } => {
+                if let Option::Some(n) = self.number(cond) {
+                    let from = if n != 0 {
+                        yes
+                    } else {
+                        no
+                    };
+                    if let Option::Some(k) = self.number(from) {
+                        self.fix(x.dest, k);
+                    } else {
+                        self.set(x.dest, self.as_of(from, x.dest));
+                    }
+                    return true;
+                }
+                let id = self.c.pick(self.cond(cond), self.word(yes), self.word(no));
+                self.set_word(x.dest, id);
+            },
+            Op::Phi { ty: _, args: _ } => {},
+            Op::Probe { id: _ } => {},
+            Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args,
+            } => {
+                if id == WRAPPING_ADD {
+                    self.set(
+                        x.dest,
+                        self.c.op(Binary::Add, self.word(args[0]), self.word(args[1])),
+                    );
+                } else if id == WRAPPING_SUB {
+                    self.set(
+                        x.dest,
+                        self.c.op(Binary::Sub, self.word(args[0]), self.word(args[1])),
+                    );
+                } else if id == WRAPPING_MUL {
+                    self.set(
+                        x.dest,
+                        self.c.op(Binary::Mul, self.word(args[0]), self.word(args[1])),
+                    );
+                } else if id == WRAPPING_NEG {
+                    let zero = self.c.int(0);
+                    self.set(x.dest, self.c.op(Binary::Sub, zero, self.word(args[0])));
+                } else if id == MUL_FITS {
+                    let a = self.word(args[0]);
+                    let b = self.word(args[1]);
+                    let low = self.c.op(Binary::Mul, a, b);
+                    self.flag(x.dest, self.fits(a, b, low));
+                } else if id == SQRT {
+                    self.set(x.dest, self.c.push(Node::Unary(Unary::Sqrt, self.float(args[0]))));
+                } else {
+                    return false;
+                }
+            },
+            default => {
+                return false;
+            },
+        }
+        return true;
+    }
+
+    /// Whether `low`, the product of `a` and `b`, is all of it.
+    pub fn fits(int a, int b, int low) -> int {
+        let high = self.c.op(Binary::MulHighS, a, b);
+        return self.c.op(Binary::Eq, high, self.c.with(Binary::ShrS, low, 63));
+    }
+
+    fn of_floats(int dest, BinOp op, int lhs, int rhs) -> bool {
+        let by = match op {
+            BinOp::Add => FloatOp::Add,
+            BinOp::Sub => FloatOp::Sub,
+            BinOp::Mul => FloatOp::Mul,
+            BinOp::Div => FloatOp::Div,
+            default => {
+                return false;
+            },
+        };
+        self.set(dest, self.c.push(Node::Float(by, self.float(lhs), self.float(rhs))));
+        return true;
+    }
+
+    fn cast(int dest, CastKind kind, int src) {
+        match kind {
+            CastKind::IntToFloat => self.set(
+                dest,
+                self.c.push(Node::Convert(Conversion::ToF64(Extension::Signed), self.word(src))),
+            ),
+            CastKind::FloatToInt => self.set(
+                dest,
+                self
+                    .c
+                    .push(
+                        Node::Convert(Conversion::SaturateI64(Extension::Signed), self.float(src)),
+                    ),
+            ),
+            CastKind::RoundF32 => {
+                let low = self.c.push(Node::Convert(Conversion::Demote, self.float(src)));
+                self.set(dest, self.c.push(Node::Convert(Conversion::Promote, low)));
+            },
+            CastKind::Word => {
+                if let Option::Some(n) = self.number(src) {
+                    self.fix(dest, n);
+                } else {
+                    self.set(dest, self.as_of(src, dest));
+                }
+            },
+        }
+    }
+}
+
+fn comparison(CmpOp op) -> Binary {
+    return match op {
+        CmpOp::Lt => Binary::LtS,
+        CmpOp::Le => Binary::LeS,
+        CmpOp::Gt => Binary::GtS,
+        CmpOp::Ge => Binary::GeS,
+        CmpOp::Eq => Binary::Eq,
+        CmpOp::Ne => Binary::Ne,
+        CmpOp::ULt => Binary::LtU,
+        CmpOp::ULe => Binary::LeU,
+        CmpOp::UGt => Binary::GtU,
+        CmpOp::UGe => Binary::GeU,
+    };
+}
+
+fn relation(CmpOp op) -> FloatCmp {
+    return match op {
+        CmpOp::Lt => FloatCmp::Lt,
+        CmpOp::Le => FloatCmp::Le,
+        CmpOp::Gt => FloatCmp::Gt,
+        CmpOp::Ge => FloatCmp::Ge,
+        CmpOp::Eq => FloatCmp::Eq,
+        default => FloatCmp::Ne,
+    };
+}
+
+fn filled<T>(int n, T with) -> Vec<T> {
+    let out: Vec<T> = [];
+    for _ in 0..n {
+        out.push(with);
+    }
+    return out;
+}
+
+/// The way a branch on each value goes: 1, 0, or -1 where that is not known.
+fn truths(Known k) -> Vec<int> {
+    let out: Vec<int> = [];
+    for i in 0..k.has.len() {
+        out.push(
+            if !k.has[i] {
+                -1
+            } else if k.is[i] != 0 {
+                1
+            } else {
+                0
+            },
+        );
+    }
+    return out;
+}
+
+/// The constants of `f`, and what a `Not` makes of them.
+fn constants(Func f) -> Known {
+    let n = f.types.len();
+    let k = new Known(filled(n, false), filled(n, 0));
+    for b in f.blocks {
+        for x in b.insts {
+            if let Op::Const { value } = x.op {
+                k.has[x.dest] = true;
+                k.is[x.dest] = match value {
+                    Const::I64(n) => n,
+                    Const::F64(n) => n,
+                    Const::Bool(yes) => one(yes),
+                };
+            }
+        }
+    }
+    for b in f.blocks {
+        for x in b.insts {
+            if let Op::Unary { op, src } = x.op {
+                if op == UnaryOp::Not && k.has[src] {
+                    k.has[x.dest] = true;
+                    k.is[x.dest] = one(k.is[src] == 0);
+                }
+            }
+        }
+    }
+    return k;
+}
+
+/// Works out all that follows from what `k` says already of the values of `f`, a small
+/// function: what is computed of numbers only, and the ways of its branches.
+fn follow(Func f, Known k, bool shares, bool cycles) -> Known {
+    let again = true;
+    while again {
+        again = false;
+        let ways = truths(k);
+        let from: Vec<bool> = filled(f.blocks.len(), false);
+        let order = ordered(f, ways);
+        for b in order {
+            from[b] = true;
+        }
+        for b in order {
+            for x in f.blocks[b].insts {
+                if k.has[x.dest] {
+                    continue;
+                }
+                let n = match x.op {
+                    Op::Phi { ty: _, args } => merged(f, k, from, b, args),
+                    default => computed(x.op, k, shares, cycles),
+                };
+                if let Option::Some(n) = n {
+                    k.has[x.dest] = true;
+                    k.is[x.dest] = n;
+                    again = true;
+                }
+            }
+        }
+    }
+    return k;
+}
+
+/// The one number a `Phi` of block `b` takes from every block that gets there.
+fn merged(Func f, Known k, Vec<bool> from, int b, Vec<PhiArg> args) -> Option<int> {
+    let out: Option<int> = Option::None;
+    for a in args {
+        if !from[a.block] || !leads(f, k, a.block, b) {
+            continue;
+        }
+        if !k.has[a.value] || out.is_some() && out != Option::Some(k.is[a.value]) {
+            return Option::None;
+        }
+        out = Option::Some(k.is[a.value]);
+    }
+    return out;
+}
+
+/// Whether block `a` may go to `b`.
+fn leads(Func f, Known k, int a, int b) -> bool {
+    if let Term::Br { cond, taken, not_taken } = f.blocks[a].end() {
+        if k.has[cond] {
+            return b == if k.is[cond] != 0 {
+                taken
+            } else {
+                not_taken
+            };
+        }
+    }
+    return true;
+}
+
+/// What `op` gives, where it works on known numbers only.
+fn computed(Op op, Known k, bool shares, bool cycles) -> Option<int> {
+    match op {
+        Op::Cast { kind, to: _, src } => {
+            if kind == CastKind::Word && k.has[src] {
+                return Option::Some(k.is[src]);
+            }
+        },
+        Op::Unary { op, src } => {
+            if op == UnaryOp::Not && k.has[src] {
+                return Option::Some(one(k.is[src] == 0));
+            }
+        },
+        Op::Cmp { op, ty, lhs, rhs } => {
+            if ty != Ty::F64 && k.has[lhs] && k.has[rhs] {
+                return Option::Some(one(compares(op, k.is[lhs], k.is[rhs])));
+            }
+        },
+        Op::Bin { op, ty, lhs, rhs } => {
+            if ty != Ty::F64 && k.has[lhs] && k.has[rhs] {
+                let a = k.is[lhs];
+                let b = k.is[rhs];
+                match op {
+                    BinOp::BitAnd => {
+                        return Option::Some(a & b);
+                    },
+                    BinOp::BitOr => {
+                        return Option::Some(a | b);
+                    },
+                    BinOp::Xor => {
+                        return Option::Some(a ^ b);
+                    },
+                    BinOp::Shl => {
+                        return Option::Some(a << (b & 63));
+                    },
+                    BinOp::Shr => {
+                        return Option::Some(a >> (b & 63));
+                    },
+                    default => {},
+                }
+            }
+        },
+        Op::HostInvoke {
+            hi: _,
+            id,
+            layout: _,
+            args,
+        } => {
+            if id == SHARES {
+                return Option::Some(one(shares));
+            }
+            if id == CYCLIC {
+                return Option::Some(one(cycles));
+            }
+            for v in args {
+                if !k.has[v] {
+                    return Option::None;
+                }
+            }
+            if id == LAYOUT_OF {
+                let i = k.is[args[0]];
+                return Option::Some(
+                    if i < 0 || i >= LAYOUT_VALUES.len() {
+                        -1
+                    } else {
+                        LAYOUT_VALUES[i]
+                    },
+                );
+            }
+            if id == WRAPPING_ADD {
+                return Option::Some(wrapping_add(k.is[args[0]], k.is[args[1]]));
+            }
+            if id == WRAPPING_SUB {
+                return Option::Some(wrapping_sub(k.is[args[0]], k.is[args[1]]));
+            }
+            if id == WRAPPING_MUL {
+                return Option::Some(wrapping_mul(k.is[args[0]], k.is[args[1]]));
+            }
+        },
+        default => {},
+    }
+    return Option::None;
+}
+
+fn compares(CmpOp op, int a, int b) -> bool {
+    // With its sign turned a number compares as one without a sign does.
+    let least = 1 << 63;
+    return match op {
+        CmpOp::Lt => a < b,
+        CmpOp::Le => a <= b,
+        CmpOp::Gt => a > b,
+        CmpOp::Ge => a >= b,
+        CmpOp::Eq => a == b,
+        CmpOp::Ne => a != b,
+        CmpOp::ULt => (a ^ least) < (b ^ least),
+        CmpOp::ULe => (a ^ least) <= (b ^ least),
+        CmpOp::UGt => (a ^ least) > (b ^ least),
+        CmpOp::UGe => (a ^ least) >= (b ^ least),
+    };
+}
+
+fn one(bool b) -> int {
+    return if b {
+        1
+    } else {
+        0
+    };
+}
+
+/// The blocks something goes to, each before those only it leads to.
+fn ordered(Func f, Vec<int> known) -> Vec<int> {
+    let done: Vec<int> = [];
+    let seen: Vec<bool> = filled(f.blocks.len(), false);
+    // A block and how many of its ways are taken.
+    let work: Vec<int> = [f.entry];
+    let ways: Vec<int> = [0];
+    seen[f.entry] = true;
+    while work.len() > 0 {
+        let top = work.len() - 1;
+        let to: Vec<int> = if stops(f.blocks[work[top]].insts) >= 0 {
+            Vec::new()
+        } else {
+            match f.blocks[work[top]].end() {
+                Term::Br { cond, taken, not_taken } => if known[cond] == 1 {
+                    [taken]
+                } else if known[cond] == 0 {
+                    [not_taken]
+                } else {
+                    [taken, not_taken]
+                },
+                default => f.blocks[work[top]].targets(),
+            }
+        };
+
+        if ways[top] < to.len() {
+            // The last first, so that the first comes right behind.
+            let next = to[to.len() - 1 - ways[top]];
+            ways[top] = ways[top] + 1;
+            if !seen[next] {
+                seen[next] = true;
+                work.push(next);
+                ways.push(0);
+            }
+            continue;
+        }
+        done.push(work[top]);
+        work.pop();
+        ways.pop();
+    }
+    let out: Vec<int> = [];
+    while done.len() > 0 {
+        out.push(done.pop() ?? 0);
+    }
+    return out;
+}
+
+/// Where a panic of the source is among the operations of a block, -1 for none: nothing
+/// comes behind it.
+fn stops(Vec<Inst> insts) -> int {
+    for i in 0..insts.len() {
+        if let Op::Panic { msg: _, explicit: _ } = insts[i].op {
+            return i;
+        }
+    }
+    return -1;
+}
+
+fn larger(int a, int b) -> int {
+    return if a > b {
+        a
+    } else {
+        b
+    };
+}

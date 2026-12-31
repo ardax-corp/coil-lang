@@ -1,0 +1,99 @@
+// The runtime for each program: made once for each memory strategy, and kept in a folder,
+// if one is given, with its machine code (`native::kept`).
+use io::file::{read_bytes, write_bytes};
+use link::link::Linked;
+use link::memory::Memory;
+use mir::func::Section;
+use mir::read::read_section;
+use mir::write::write_section;
+use native::kept::Kept;
+use native::program::program_object;
+use native::program::runtime_flags;
+use native::program::runtime_text;
+use native::runtime::runtime_section;
+use string::{format, to_bytes};
+use text::{Joined, Searchable, Text};
+
+/// The runtimes made so far, by the constants that hold in each.
+shared class Runtimes {
+    source: string,
+    /// The folder they are kept in, "" for none.
+    kept: string,
+    flags: Vec<string>,
+    made: Vec<Section>,
+}
+
+impl Runtimes {
+    /// `source` is that of `rt.coil`.
+    pub static fn new(string source, string kept) -> Runtimes {
+        return new Runtimes(source, kept, [], []);
+    }
+
+    /// The object of `l`, with the runtime for its memory.
+    pub fn object(Linked l, bool opt) -> Result<Vec<byte>, string> {
+        let runtime = self.of(l.memory)?;
+        let named = "";
+        // What a strategy of the program does may be in the code of the runtime.
+        if self.kept != "" && l.memory.hooks.len() == 0 && l.memory.name.starts_with("mem::") {
+            named = format(
+                "%s/rt-%i-%s%s",
+                self.kept,
+                sum(runtime_text(l.memory, self.source)?),
+                l.memory.name.replace_all(":", ""),
+                if opt {
+                    "-opt"
+                } else {
+                    ""
+                },
+            );
+        }
+        return program_object(
+            l,
+            runtime,
+            opt,
+            fn (string how) use (named) => if named == "" {
+                Kept::nowhere()
+            } else {
+                Kept::at(named + "-" + how + ".code")
+            },
+        );
+    }
+
+    fn of(Memory memory) -> Result<Section, string> {
+        let key = runtime_flags(memory).join(" ");
+        for i in 0..self.flags.len() {
+            if self.flags[i] == key {
+                return Result::Ok(self.made[i]);
+            }
+        }
+        let s = self.fetched(memory, key)?;
+        self.flags.push(key);
+        self.made.push(s);
+        return Result::Ok(s);
+    }
+
+    /// The runtime from the folder, or made and put there.
+    fn fetched(Memory memory, string key) -> Result<Section, string> {
+        let text = runtime_text(memory, self.source)?;
+        if self.kept == "" {
+            return runtime_section(text);
+        }
+        let path = format("%s/rt-%i%s.mir", self.kept, sum(text), key.replace_all(" ", "-"));
+        if let Result::Ok(bytes) = read_bytes(path) {
+            return read_section(bytes);
+        }
+        let s = runtime_section(text)?;
+        // Without a folder to write to it is made each time.
+        let _ = write_bytes(path, write_section(s));
+        return Result::Ok(s);
+    }
+}
+
+/// A number for a text.
+fn sum(string text) -> int {
+    let n = 7;
+    for b in to_bytes(text) {
+        n = (n * 31 + (b as int)) % 1000000007;
+    }
+    return n;
+}

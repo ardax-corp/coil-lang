@@ -1,0 +1,444 @@
+// What the code of each function asks of the program it is in.
+use armature::elf::Module;
+use armature::graph::Graph;
+use collections::map::HashMap;
+use link::link::Linked;
+use link::memory::Strategy;
+use mir::func::Func;
+use mir::func::Loc;
+use mir::host::HOSTS;
+use mir::host::host_id;
+use mir::inst::Op;
+use native::calls::Outside;
+use native::names::ENTERS;
+use native::names::DIRECT;
+use native::names::FAMILY_OF;
+use native::plain::Around;
+use native::plain::Pieces;
+use native::plain::is_memory;
+use native::tables::Data;
+use native::tables::Facts;
+use native::tables::Site;
+use native::tables::calls_host;
+use native::tables::facts_of;
+use native::tables::label_places;
+use opt::host::{LEAF, MAKES, PURE, host_effects};
+use text::{Searchable, Text};
+
+static let SIGNAL_ON: int = host_id("signal_on");
+
+static let SPAWN_SHARED: int = host_id("thread_spawn_shared");
+
+shared class Whole {
+    linked: Linked,
+    /// The number of the body with each label.
+    places: HashMap<int, int>,
+    /// Whether some type has a `drop`.
+    pub drops: bool,
+    /// Whether body `i` is one, and whether a call of it may come back to the program
+    /// through the runtime.
+    pub is_drop: Vec<bool>,
+    pub reach: Vec<bool>,
+    /// Whether a call of it may make objects, after which a collection may be due.
+    pub makes: Vec<bool>,
+    /// Whether something may ask a thread to stop while it runs a loop: a signal, or the
+    /// end of a job that is not needed any more.
+    pub stops: bool,
+    /// What its calls of C functions share.
+    pub outside: Outside,
+    sites: Vec<Site>,
+    numbers: HashMap<string, int>,
+    /// The words of loops over lanes, which the runtime reads.
+    loops: Vec<Vec<int>>,
+    /// The functions made for one place of a function.
+    pub graphs: Vec<Graph>,
+    /// The function that answers each host native, and whether it may come back.
+    families: Vec<string>,
+    entering: Vec<bool>,
+    /// Whether each is code in place.
+    pub in_place: Vec<bool>,
+    /// The function that does each native, or "", and what it takes first.
+    pub direct: Vec<(string, int)>,
+    pub around: Around,
+    pub facts: Facts,
+}
+
+impl Whole {
+    pub static fn new(Linked l) -> Whole {
+        let is_drop: Vec<bool> = [];
+        let drops = false;
+        for b in l.section.bodies {
+            let yes = b.name.ends_with("::drop") && b.func.params.len() == 1;
+            is_drop.push(yes);
+            drops = drops || yes;
+        }
+        let family: HashMap<string, string> = HashMap::new();
+        for (name, symbol) in FAMILY_OF {
+            family.insert(name, symbol);
+        }
+        let families: Vec<string> = [];
+        let entering: Vec<bool> = [];
+        let may: HashMap<string, bool> = HashMap::new();
+        for name in ENTERS {
+            may.insert(name, true);
+        }
+        let facts = facts_of(l);
+        let outside = Outside::of(l);
+        // C may call back on a thread of its own.
+        facts.threads = facts.threads || outside.calls_back;
+        let straight: HashMap<string, (string, int)> = HashMap::new();
+        for (name, body, first) in DIRECT {
+            straight.insert(name, (body, first));
+        }
+        let direct: Vec<(string, int)> = [];
+        for h in HOSTS {
+            direct.push(straight.get(h).unwrap_or(("", 0)));
+        }
+        let in_place: Vec<bool> = [];
+        for i in 0..HOSTS.len() {
+            in_place.push(is_memory(i));
+        }
+        for h in HOSTS {
+            families.push(family.get(h).unwrap_or("coil_native_host"));
+            entering.push(may.get(h).is_some());
+        }
+        let w = new Whole(
+            l,
+            label_places(l.section),
+            drops,
+            is_drop,
+            Vec::new(),
+            Vec::new(),
+            calls_host(l.section, SIGNAL_ON) || calls_host(l.section, SPAWN_SHARED),
+            outside,
+            [],
+            HashMap::new(),
+            [],
+            [],
+            families,
+            entering,
+            in_place,
+            direct,
+            new Around(
+                HashMap::new(),
+                facts.threads,
+                facts.cycles && facts.born == 0,
+                if l.memory.strategy == Strategy::MarkSweep {
+                    "gc_"
+                } else if l.memory.has("alloc_bytes") {
+                    "em_"
+                } else {
+                    ""
+                },
+                HashMap::new(),
+                0,
+                new Pieces(HashMap::new()),
+            ),
+            facts,
+        );
+        w.settle();
+        return w;
+    }
+
+    /// Finds which functions may come back, and which may make objects.
+    fn settle() {
+        let callers: Vec<Vec<int>> = [];
+        let reach: Vec<bool> = [];
+        let makes: Vec<bool> = [];
+        for _ in self.linked.section.bodies {
+            callers.push(Vec::new());
+        }
+        let i = 0;
+        for b in self.linked.section.bodies {
+            let back = false;
+            let made = false;
+            for block in b.func.blocks {
+                for x in block.insts {
+                    if let Op::Call {
+                        hi: _,
+                        more: _,
+                        target,
+                        args: _,
+                    } = x.op {
+                        callers[self.of(target)].push(i);
+                    } else {
+                        back = back || self.reaches(x.op);
+                        made = made || makes_objects(x.op);
+                    }
+                }
+            }
+            reach.push(back);
+            makes.push(made);
+            i += 1;
+        }
+        self.reach = spread(reach, callers);
+        self.makes = spread(makes, callers);
+    }
+
+    /// The number of the body with entry `label`, -1 for none.
+    pub fn of(int label) -> int {
+        return self.places.get(label).unwrap_or(-1);
+    }
+
+    pub fn func(int i) -> Func {
+        return self.linked.section.bodies[i].func;
+    }
+
+    /// The function that answers host native `id`.
+    pub fn family(int id) -> string {
+        return self.families[id];
+    }
+
+    pub fn enters(int id) -> bool {
+        return self.entering[id];
+    }
+
+    /// Whether an operation, not a call by name, may run code of the program, switch to
+    /// another task or collect.
+    pub fn reaches(Op op) -> bool {
+        return match op {
+            Op::CallIndirect {
+                callee: _,
+                args: _,
+                dicts: _,
+                pair: _,
+            } => true,
+            Op::Ffi { op: _, operand: _, args: _ } => true,
+            Op::ExternCall { sig: _, args: _ } => true,
+            Op::ResumeCoro { handle: _, send: _ } => true,
+            Op::Yield {
+                value: _,
+                from: _,
+                receive: _,
+                missing: _,
+            } => true,
+            Op::FreeEarly { value: _, deep: _ } => self.drops,
+            Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args: _,
+            } => self.enters(id) || self.drops && (may_release(op) || makes_objects(op)),
+            default => self.drops && (may_release(op) || makes_objects(op)),
+        };
+    }
+
+    /// The number of the place `loc` in body `body`, for a report.
+    pub fn site(int body, Option<Loc> loc) -> int {
+        let key = body.show();
+        if let Option::Some(l) = loc {
+            key = key + " " + l.file.show() + " " + l.start.show() + " " + l.end.show() + " " +
+                  l.scope.show();
+        }
+        if let Option::Some(n) = self.numbers.get(key) {
+            return n;
+        }
+        let n = self.sites.len();
+        self.sites.push(new Site(body, loc));
+        self.numbers.insert(key, n);
+        return n;
+    }
+
+    /// The symbol of `body`, words of a loop over lanes.
+    pub fn lanes(Vec<int> body) -> string {
+        self.loops.push(body);
+        return "coil_lanes_" + (self.loops.len() - 1).show();
+    }
+
+    /// The symbol of `g`, a function that only the code at hand calls.
+    pub fn made(Graph g) -> string {
+        self.graphs.push(g);
+        return made_name(self.graphs.len() - 1);
+    }
+
+    /// Puts what the code asked for into `m`. Gives what the tables of the runtime need to
+    /// know.
+    pub fn finish(Module m) -> Result<Facts, string> {
+        let k = 0;
+        for body in self.loops {
+            let d = Data::new();
+            for n in body {
+                d.word(n);
+            }
+            d.define(m, "coil_lanes_" + k.show(), 8)?;
+            k += 1;
+        }
+        let facts = self.facts;
+        facts.sites = self.sites;
+        return Result::Ok(facts);
+    }
+}
+
+/// The name of the `k`-th function that code asked for.
+fn made_name(int k) -> string {
+    return "coil_loop_" + k.show();
+}
+
+/// `of` with everything that calls one of those it holds for.
+fn spread(Vec<bool> of, Vec<Vec<int>> callers) -> Vec<bool> {
+    let work: Vec<int> = [];
+    for i in 0..of.len() {
+        if of[i] {
+            work.push(i);
+        }
+    }
+    while let Option::Some(at) = work.pop() {
+        for k in callers[at] {
+            if !of[k] {
+                of[k] = true;
+                work.push(k);
+            }
+        }
+    }
+    return of;
+}
+
+/// Whether an operation, not a call by name, may make an object.
+fn makes_objects(Op op) -> bool {
+    return match op {
+        Op::Const { value: _ } => false,
+        Op::Bin {
+            op: _,
+            ty: _,
+            lhs: _,
+            rhs: _,
+        } => false,
+        Op::Cmp {
+            op: _,
+            ty: _,
+            lhs: _,
+            rhs: _,
+        } => false,
+        Op::Unary { op: _, src: _ } => false,
+        Op::Cast { kind: _, to: _, src: _ } => false,
+        Op::Phi { ty: _, args: _ } => false,
+        Op::Select {
+            ty: _,
+            cond: _,
+            yes: _,
+            no: _,
+        } => false,
+        Op::Index { array: _, index: _, unchecked: _ } => false,
+        Op::ArrayLen { array: _ } => false,
+        Op::LaneIndex {
+            hi: _,
+            more: _,
+            array: _,
+            index: _,
+            shape: _,
+        } => false,
+        Op::ProductLoad { object: _, slot: _ } => false,
+        Op::MatchPayload { scrutinee: _, index: _ } => false,
+        Op::String { index: _ } => false,
+        Op::StrEq {
+            lhs: _,
+            rhs: _,
+            ne: _,
+            strings: _,
+        } => false,
+        Op::CowPin { src: _ } => false,
+        Op::CowUnpin { src: _, saved: _ } => false,
+        Op::RcInc { src: _, guard: _ } => false,
+        Op::RcDec { src: _, guard: _ } => false,
+        Op::RcReuse { src: _, moved: _ } => false,
+        Op::ClearWord { value: _ } => false,
+        Op::KeepAlive { value: _ } => false,
+        Op::LoadStatic { slot: _ } => false,
+        Op::StoreStatic { slot: _, value: _ } => false,
+        Op::HomeLoad { home: _ } => false,
+        Op::HomeStore { home: _, value: _ } => false,
+        Op::CodePtr { target: _ } => false,
+        Op::Probe { id: _ } => false,
+        Op::HostInvoke {
+            hi: _,
+            id,
+            layout: _,
+            args: _,
+        } => host_effects(id) & (PURE | LEAF) == 0 || host_effects(id) & MAKES != 0,
+        default => true,
+    };
+}
+
+fn body_name(int i) -> string {
+    return "coil_aot_" + i.show();
+}
+
+fn pad_name(int i) -> string {
+    return "coil_aot_" + i.show() + "_pad";
+}
+
+/// Whether an operation may take the last count of an object, so that a `drop` is due.
+fn may_release(Op op) -> bool {
+    return match op {
+        Op::RcDec { src: _, guard: _ } => true,
+        Op::RcReuse { src: _, moved: _ } => true,
+        Op::StoreIndex {
+            array: _,
+            index: _,
+            value: _,
+            unchecked: _,
+            scalar,
+            owned: _,
+        } => !scalar,
+        Op::HeapFieldStore {
+            object: _,
+            value: _,
+            index: _,
+            scalar,
+            owned: _,
+        } => !scalar,
+        Op::HostInvoke {
+            hi: _,
+            id,
+            layout: _,
+            args: _,
+        } => host_effects(id) & (PURE | LEAF) == 0,
+        default => false,
+    };
+}
+
+/// Whether an operation only sets counts right behind another one: a `drop` that is due
+/// waits until it is done.
+fn waits_with_release(Op op) -> bool {
+    return match op {
+        Op::RcInc { src: _, guard: _ } => true,
+        Op::RcDec { src: _, guard: _ } => true,
+        Op::RcReuse { src: _, moved: _ } => true,
+        Op::AllocAt {
+            slot: _,
+            owned: _,
+            kind: _,
+            elems: _,
+            kinds: _,
+        } => true,
+        Op::HomeStore { home: _, value: _ } => true,
+        Op::ClearWord { value: _ } => true,
+        Op::KeepAlive { value: _ } => true,
+        Op::Const { value: _ } => true,
+        Op::Cast { kind: _, to: _, src: _ } => true,
+        default => false,
+    };
+}
+
+/// The homes of `f` that hold a counted object, as bits, where they fit.
+fn counted_homes(Func f) -> Option<int> {
+    let mask = 0;
+    if let Option::Some(pad) = f.cleanup {
+        let loaded: HashMap<int, int> = HashMap::new();
+        for b in pad.blocks {
+            for x in b.insts {
+                if let Op::HomeLoad { home } = x.op {
+                    loaded.insert(x.dest, home);
+                } else if let Op::RcDec { src, guard: _ } = x.op {
+                    if let Option::Some(h) = loaded.get(src) {
+                        if h >= 64 {
+                            return Option::None;
+                        }
+                        mask = mask | 1 << h;
+                    }
+                }
+            }
+        }
+    }
+    return Option::Some(mask);
+}

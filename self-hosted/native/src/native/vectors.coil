@@ -1,0 +1,613 @@
+// The word sequences of a `VecLoop` and a `ByteScan`, as the runtime's lane code
+// (`coil_native_vector`) reads them.
+use collections::map::HashMap;
+use mir::inst::{CmpOp, Inst, LaneExpr, LaneVal, Op, ScanStream, VecExpr, VecKind, VecStore, reads};
+
+// What a word does (`LaneOp` in `common/src/lane.rs`).
+const VLOAD: int = 0;
+
+const VSTORE: int = 1;
+
+const VBIN: int = 2;
+
+const VFMA: int = 3;
+
+const VREDUCE: int = 4;
+
+// The kinds of a `VBIN`.
+const IADD64: int = 0;
+
+const SPLAT_I64: int = 32;
+
+const SPLAT_F64: int = 33;
+
+const IOTA_I64: int = 34;
+
+const M_AND: int = 40;
+
+const M_OR: int = 41;
+
+const M_NOT: int = 43;
+
+/// With a comparison's number: of the lanes of two registers, and of one with a word of
+/// the frame.
+const B_CMP: int = 48;
+
+const BS_CMP: int = 56;
+
+const SELECT: int = 80;
+
+const CMP_EQ: int = 4;
+
+const CMP_NE: int = 5;
+
+const TY_F64: int = 3;
+
+const TY_U8: int = 8;
+
+/// In the type of a `VSTORE`: it appends.
+const STORE_PUSH: int = 0x80;
+
+/// How many vector registers there are.
+const NREGS: int = 8;
+
+/// The most words of a scan, and of a loop.
+const SCAN_MAX_BODY: int = 63;
+
+const LOOP_LEN: int = 0x7f;
+
+const SCAN_INCLUSIVE: int = 0x80;
+
+const SCAN_BACKWARD: int = 0x40;
+
+const LOOP_POS: int = 0x80;
+
+const VECTOR_SCAN: int = 0;
+
+const VECTOR_LOOP: int = 1;
+
+const VECTOR_LOOP_STOP: int = 2;
+
+/// The words of the frame before the inputs.
+const RESULT: int = 0;
+
+const POSITION: int = 1;
+
+/// The most words of a frame: an operand is a byte.
+const MOST_SLOTS: int = 255;
+
+/// A vector instruction as the runtime runs it, over a frame of words that the code
+/// fills: the first is the loop's result (a start value goes in first), the second its
+/// position, and `inputs[i]` is word `2 + i`.
+class VectorOp {
+    pub inputs: Vec<int>,
+    /// The start value of a `Reduce` or a `Push`.
+    pub start: Option<int>,
+    /// The body, each word an operation with its operands in the high half.
+    pub body: Vec<int>,
+    /// The length of the body with `SCAN_INCLUSIVE`, `SCAN_BACKWARD` or `LOOP_POS`.
+    pub flags: int,
+    /// `VECTOR_SCAN`, or `VECTOR_LOOP` with `VECTOR_LOOP_STOP` for a loop that stops at
+    /// a lane that would trap and gives that lane.
+    pub kind: int,
+}
+
+/// `x` for the runtime. None for another instruction, or a body it cannot hold.
+fn vector_op(Inst x) -> Option<VectorOp> {
+    return match x.op {
+        Op::ByteScan {
+            from: _,
+            bound: _,
+            inclusive,
+            backward,
+            streams,
+            scalars,
+            expr,
+        } => {
+            let f = framed(x.op)?;
+            let body = byte_scan_body(expr, streams, scalars, f)?;
+            let flags = body.len();
+            if inclusive {
+                flags |= SCAN_INCLUSIVE;
+            }
+            if backward {
+                flags |= SCAN_BACKWARD;
+            }
+            Option::Some(new VectorOp(f.inputs, Option::None, body, flags, VECTOR_SCAN))
+        },
+        Op::VecLoop {
+            pos,
+            stop,
+            from: _,
+            to: _,
+            kind,
+        } => {
+            let f = framed(x.op)?;
+            let at = if pos.is_some() {
+                POSITION
+            } else {
+                RESULT
+            };
+            let body = vec_loop_body(kind, f, at)?;
+            let start: Option<int> = match kind {
+                VecKind::Reduce {
+                    init,
+                    ty: _,
+                    fold: _,
+                    term: _,
+                    stores: _,
+                } => Option::Some(init),
+                VecKind::Push { out, ty: _, value: _ } => Option::Some(out),
+                VecKind::Store(_) => Option::None,
+            };
+            let flags = body.len();
+            if pos.is_some() {
+                flags |= LOOP_POS;
+            }
+            let how = VECTOR_LOOP;
+            if stop.is_some() {
+                how |= VECTOR_LOOP_STOP;
+            }
+            Option::Some(new VectorOp(f.inputs, start, body, flags, how))
+        },
+        default => Option::None,
+    };
+}
+
+/// What an instruction reads, each once, and the word of the frame each is in.
+class Slots {
+    pub inputs: Vec<int>,
+    pub of: HashMap<int, int>,
+}
+
+impl Slots {
+    pub fn slot(int v) -> int {
+        return self.of.get(v).unwrap_or(0);
+    }
+}
+
+fn framed(Op op) -> Option<Slots> {
+    let inputs: Vec<int> = [];
+    let of: HashMap<int, int> = HashMap::new();
+    for v in reads(op) {
+        if !of.contains(v) {
+            of.insert(v, inputs.len() + 2);
+            inputs.push(v);
+        }
+    }
+    if inputs.len() + 2 > MOST_SLOTS {
+        return Option::None;
+    }
+    return Option::Some(new Slots(inputs, of));
+}
+
+fn lane_word(int op, int kind, int dest, int a, int b) -> int {
+    return op | (kind << 24 | dest << 16 | a << 8 | b) << 32;
+}
+
+/// The body of a loop. Each node of an expression goes to a vector register; the result
+/// goes to the first word of the frame. Word `at` has the position.
+fn vec_loop_body(VecKind kind, Slots slots, int at) -> Option<Vec<int>> {
+    let x = new Lanes(Vec::new(), 0, slots, at, HashMap::new(), HashMap::new(), Vec::new());
+    match kind {
+        // The stores come first, as in the loop over single elements.
+        VecKind::Reduce {
+            init: _,
+            ty,
+            fold,
+            term,
+            stores,
+        } => {
+            x.stores(stores)?;
+            let v = x.value(term)?;
+            x.word(VREDUCE, ty, RESULT, v, fold);
+        },
+        VecKind::Store(stores) => {
+            x.stores(stores)?;
+        },
+        // The array is in the first word.
+        VecKind::Push { out: _, ty, value } => {
+            let v = x.value(value)?;
+            x.word(VSTORE, ty | STORE_PUSH, v, RESULT, 0);
+        },
+    }
+    return if x.out.len() <= LOOP_LEN {
+        Option::Some(x.out)
+    } else {
+        Option::None
+    };
+}
+
+shared class Lanes {
+    pub out: Vec<int>,
+    /// The first register that was never used.
+    next: int,
+    slots: Slots,
+    at: int,
+    /// The register of each node made, how many are still to read it, and the registers
+    /// that are free again. A node is known by its text.
+    memo: HashMap<string, int>,
+    uses: HashMap<string, int>,
+    free: Vec<int>,
+}
+
+impl Lanes {
+    pub fn stores(Vec<VecStore> stores) -> Option<int> {
+        for s in stores {
+            let v = self.value(s.value)?;
+            self.word(VSTORE, s.ty, v, self.slots.slot(s.array), self.slots.slot(s.off));
+        }
+        return Option::Some(stores.len());
+    }
+
+    /// The register with `e`: each distinct node made once, or, where that needs more
+    /// registers than there are, each as often as it is read.
+    pub fn value(VecExpr e) -> Option<int> {
+        let from = self.out.len();
+        self.next = 0;
+        self.memo = HashMap::new();
+        self.uses = HashMap::new();
+        self.free = [];
+        self.count(e, false);
+        if let Option::Some(r) = self.once(e, true) {
+            return Option::Some(r);
+        }
+        while self.out.len() > from {
+            let _ = self.out.pop();
+        }
+        self.next = 0;
+        return self.tree(e);
+    }
+
+    pub fn word(int op, int kind, int dest, int a, int b) {
+        self.out.push(lane_word(op, kind, dest, a, b));
+    }
+
+    /// How many nodes read each one. One that is `owned` is written over by its reader
+    /// and made again for each.
+    fn count(VecExpr e, bool owned) {
+        if !owned {
+            let name = named(e);
+            let n = self.uses.get(name).unwrap_or(0) + 1;
+            self.uses.insert(name, n);
+            if n > 1 {
+                return;
+            }
+        }
+        match e {
+            VecExpr::Splat { v: _, ty: _ } => {},
+            VecExpr::Index => {},
+            VecExpr::Load { array: _, off: _, ty: _ } => {},
+            VecExpr::Bin { kind: _, lhs, rhs } => {
+                self.count(lhs, false);
+                self.count(rhs, false);
+            },
+            VecExpr::Unary { kind: _, src } => self.count(src, false),
+            VecExpr::Select { mask, yes, no } => {
+                self.count(mask, true);
+                self.count(yes, false);
+                self.count(no, false);
+            },
+            VecExpr::Fma {
+                ty: _,
+                a,
+                b,
+                c,
+            } => {
+                self.count(c, true);
+                self.count(a, false);
+                self.count(b, false);
+            },
+        }
+    }
+
+    /// A register that was not used yet.
+    fn fresh() -> Option<int> {
+        if self.next >= NREGS {
+            return Option::None;
+        }
+        self.next += 1;
+        return Option::Some(self.next - 1);
+    }
+
+    fn take() -> Option<int> {
+        if self.free.len() > 0 {
+            return self.free.pop();
+        }
+        return self.fresh();
+    }
+
+    /// One reader of `e` is done: behind the last its register is free.
+    fn release(VecExpr e) {
+        let name = named(e);
+        if let Option::Some(n) = self.uses.get(name) {
+            self.uses.insert(name, n - 1);
+            if n == 1 {
+                if let Option::Some(r) = self.memo.get(name) {
+                    self.memo.remove(name);
+                    self.free.push(r);
+                }
+            }
+        }
+    }
+
+    fn splat(int r, int v, int ty) {
+        let kind = if ty == TY_F64 {
+            SPLAT_F64
+        } else {
+            SPLAT_I64
+        };
+        self.word(VBIN, kind, r, self.slots.slot(v), 0);
+    }
+
+    /// The position plus the number of each lane.
+    fn index(int r, int p) {
+        self.word(VBIN, IOTA_I64, r, 0, 0);
+        self.word(VBIN, SPLAT_I64, p, self.at, 0);
+        self.word(VBIN, IADD64, r, r, p);
+    }
+
+    fn load(int r, int array, int off, int ty) {
+        self.word(VLOAD, ty, r, self.slots.slot(array), self.slots.slot(off));
+    }
+
+    /// `e`, from its register where it was made before. With `keep` others may read it.
+    fn once(VecExpr e, bool keep) -> Option<int> {
+        let name = named(e);
+        if keep {
+            if let Option::Some(r) = self.memo.get(name) {
+                return Option::Some(r);
+            }
+        }
+        let r = -1;
+        match e {
+            VecExpr::Splat { v, ty } => {
+                r = self.take()?;
+                self.splat(r, v, ty);
+            },
+            VecExpr::Index => {
+                r = self.take()?;
+                let p = self.take()?;
+                self.index(r, p);
+                self.free.push(p);
+            },
+            VecExpr::Load { array, off, ty } => {
+                r = self.take()?;
+                self.load(r, array, off, ty);
+            },
+            VecExpr::Bin { kind, lhs, rhs } => {
+                let a = self.once(lhs, true)?;
+                let b = self.once(rhs, true)?;
+                self.release(lhs);
+                self.release(rhs);
+                r = self.take()?;
+                self.word(VBIN, kind, r, a, b);
+            },
+            VecExpr::Unary { kind, src } => {
+                let a = self.once(src, true)?;
+                self.release(src);
+                r = self.take()?;
+                self.word(VBIN, kind, r, a, 0);
+            },
+            VecExpr::Select { mask, yes, no } => {
+                r = self.once(mask, false)?;
+                let a = self.once(yes, true)?;
+                let b = self.once(no, true)?;
+                self.word(VBIN, SELECT, r, a, b);
+                self.release(yes);
+                self.release(no);
+            },
+            VecExpr::Fma { ty, a, b, c } => {
+                r = self.once(c, false)?;
+                let p = self.once(a, true)?;
+                let q = self.once(b, true)?;
+                self.word(VFMA, ty, r, p, q);
+                self.release(a);
+                self.release(b);
+            },
+        }
+        if keep {
+            self.memo.insert(name, r);
+        }
+        return Option::Some(r);
+    }
+
+    /// `e` in the next register, and only that one used behind it.
+    fn tree(VecExpr e) -> Option<int> {
+        let base = self.next;
+        match e {
+            VecExpr::Splat { v, ty } => {
+                let r = self.fresh()?;
+                self.splat(r, v, ty);
+            },
+            VecExpr::Index => {
+                let r = self.fresh()?;
+                let p = self.fresh()?;
+                self.index(r, p);
+            },
+            VecExpr::Load { array, off, ty } => {
+                let r = self.fresh()?;
+                self.load(r, array, off, ty);
+            },
+            VecExpr::Bin { kind, lhs, rhs } => {
+                let a = self.tree(lhs)?;
+                let b = self.tree(rhs)?;
+                self.word(VBIN, kind, a, a, b);
+            },
+            VecExpr::Unary { kind, src } => {
+                let a = self.tree(src)?;
+                self.word(VBIN, kind, a, a, 0);
+            },
+            // It picks into the register with the mask.
+            VecExpr::Select { mask, yes, no } => {
+                let m = self.tree(mask)?;
+                let a = self.tree(yes)?;
+                let b = self.tree(no)?;
+                self.word(VBIN, SELECT, m, a, b);
+            },
+            // It adds into the register with `c`.
+            VecExpr::Fma { ty, a, b, c } => {
+                let r = self.tree(c)?;
+                let p = self.tree(a)?;
+                let q = self.tree(b)?;
+                self.word(VFMA, ty, r, p, q);
+            },
+        }
+        self.next = base + 1;
+        return Option::Some(base);
+    }
+}
+
+/// A text that only equal expressions share.
+fn named(VecExpr e) -> string {
+    return match e {
+        VecExpr::Splat { v, ty } => "s" + v.show() + "," + ty.show(),
+        VecExpr::Index => "i",
+        VecExpr::Load { array, off, ty } => "l" + array.show() + "," + off.show() + "," + ty.show(),
+        VecExpr::Bin { kind, lhs, rhs } => "b" + kind.show() + "(" + named(lhs) + " " + named(rhs) +
+                                           ")",
+        VecExpr::Unary { kind, src } => "u" + kind.show() + "(" + named(src) + ")",
+        VecExpr::Select { mask, yes, no } => "c(" + named(mask) + " " + named(yes) + " " + named(no) +
+                                             ")",
+        VecExpr::Fma { ty, a, b, c } => "f" + ty.show() + "(" + named(a) + " " + named(b) + " " +
+                                        named(c) + ")",
+    };
+}
+
+/// The body of a scan: each stream loaded once, into the last registers, then the
+/// operations on bytes. The result is in the first register.
+fn byte_scan_body(
+    LaneExpr e,
+    Vec<ScanStream> streams,
+    Vec<int> scalars,
+    Slots slots,
+) -> Option<Vec<int>> {
+    let x = new Bytes(Vec::new(), 0, NREGS - streams.len(), scalars, slots);
+    if x.top < 0 {
+        return Option::None;
+    }
+    for i in 0..streams.len() {
+        let s = streams[i];
+        x
+            .out
+            .push(lane_word(VLOAD, TY_U8, NREGS - 1 - i, slots.slot(s.array), slots.slot(s.index)));
+    }
+    let _ = x.eval(e)?;
+    return if x.out.len() <= SCAN_MAX_BODY {
+        Option::Some(x.out)
+    } else {
+        Option::None
+    };
+}
+
+shared class Bytes {
+    pub out: Vec<int>,
+    next: int,
+    /// The lowest register of a stream: the nodes stay below it.
+    pub top: int,
+    scalars: Vec<int>,
+    slots: Slots,
+}
+
+impl Bytes {
+    fn fresh() -> Option<int> {
+        if self.next >= self.top {
+            return Option::None;
+        }
+        self.next += 1;
+        return Option::Some(self.next - 1);
+    }
+
+    fn word(int kind, int dest, int a, int b) {
+        self.out.push(lane_word(VBIN, kind, dest, a, b));
+    }
+
+    fn stream(int s) -> Option<int> {
+        let r = NREGS - 1 - s;
+        return if r >= self.top {
+            Option::Some(r)
+        } else {
+            Option::None
+        };
+    }
+
+    /// `e` in the next register, and only that one used behind it.
+    pub fn eval(LaneExpr e) -> Option<int> {
+        let base = self.next;
+        match e {
+            // A lane compared with itself.
+            LaneExpr::Const(b) => {
+                let r = self.fresh()?;
+                let x = self.stream(0)?;
+                let how = if b {
+                    CMP_EQ
+                } else {
+                    CMP_NE
+                };
+                self.word(B_CMP + how, r, x, x);
+            },
+            LaneExpr::Cmp(op, lhs, rhs) => {
+                self.compare(op, lhs, rhs)?;
+            },
+            LaneExpr::And(a, b) => {
+                let x = self.eval(a)?;
+                let y = self.eval(b)?;
+                self.word(M_AND, x, x, y);
+            },
+            LaneExpr::Or(a, b) => {
+                let x = self.eval(a)?;
+                let y = self.eval(b)?;
+                self.word(M_OR, x, x, y);
+            },
+            LaneExpr::Not(a) => {
+                let x = self.eval(a)?;
+                self.word(M_NOT, x, x, x);
+            },
+        }
+        self.next = base + 1;
+        return Option::Some(base);
+    }
+
+    fn compare(CmpOp op, LaneVal lhs, LaneVal rhs) -> Option<int> {
+        // The numbers of the signed ones are the runtime's; it has no others.
+        let how: int = op;
+        if how > CMP_NE {
+            return Option::None;
+        }
+        return match lhs {
+            LaneVal::Stream(a) => {
+                let r = self.fresh()?;
+                let x = self.stream(a)?;
+                match rhs {
+                    LaneVal::Stream(b) => self.word(B_CMP + how, r, x, self.stream(b)?),
+                    LaneVal::Scalar(k) => {
+                        if k >= self.scalars.len() {
+                            return Option::None;
+                        }
+                        self.word(BS_CMP + how, r, self.slots.slot(self.scalars[k]), x);
+                    },
+                }
+                Option::Some(r)
+            },
+            LaneVal::Scalar(_) => match rhs {
+                LaneVal::Stream(_) => self.compare(swapped(op), rhs, lhs),
+                LaneVal::Scalar(_) => Option::None,
+            },
+        };
+    }
+}
+
+/// The comparison that holds of `b` and `a` where `op` does of `a` and `b`.
+fn swapped(CmpOp op) -> CmpOp {
+    return match op {
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+        CmpOp::ULt => CmpOp::UGt,
+        CmpOp::ULe => CmpOp::UGe,
+        CmpOp::UGt => CmpOp::ULt,
+        CmpOp::UGe => CmpOp::ULe,
+        default => op,
+    };
+}

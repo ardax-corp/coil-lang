@@ -2381,6 +2381,9 @@ impl Lower {
         for t in slots_of(ty, self.body.enums) {
             words.push(self.ssa.value(t));
         }
+        if ty == Type::Byte {
+            self.ssa.func.sets.byte_loads.push(words[0]);
+        }
         self
             .ssa
             .put(
