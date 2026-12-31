@@ -1,0 +1,128 @@
+use mir::inst::{CmpOp, Inst, LaneExpr, LaneVal, Op, ScanStream, VecExpr, VecKind, VecStore};
+use native::vectors::{VectorOp, vector_op};
+use tests::assert;
+
+fn listed(Vec<int> vs) -> string {
+    let out = "";
+    for v in vs {
+        out = out + " " + v.show();
+    }
+    return out;
+}
+
+/// The words as `op:kind,dest,a,b`, with a space before each.
+fn told(Vec<int> body) -> string {
+    let out = "";
+    for w in body {
+        let x = w >> 32;
+        out = out + " " + (w & 255).show() + ":" + (x >> 24 & 255).show() + "," +
+              (x >> 16 & 255).show() + "," + (x >> 8 & 255).show() + "," + (x & 255).show();
+    }
+    return out;
+}
+
+/// A loop from value 1 to value 2.
+fn over(Option<int> pos, Option<int> stop, VecKind kind) -> Inst {
+    return new Inst(0, Op::VecLoop { pos: pos, stop: stop, from: 1, to: 2, kind: kind });
+}
+
+fn load(int array) -> VecExpr {
+    return VecExpr::Load { array: array, off: 1, ty: 1 };
+}
+
+fn add(VecExpr a, VecExpr b) -> VecExpr {
+    return VecExpr::Bin { kind: 0, lhs: a, rhs: b };
+}
+
+fn sum(VecExpr term) -> VecKind {
+    return VecKind::Reduce { init: 9, ty: 1, fold: 0, term: term, stores: [] };
+}
+
+fn scan(bool inclusive, bool backward, Vec<ScanStream> streams, LaneExpr e) -> Inst {
+    return new Inst(
+        0,
+        Op::ByteScan {
+            from: 1,
+            bound: 2,
+            inclusive: inclusive,
+            backward: backward,
+            streams: streams,
+            scalars: [30, 31],
+            expr: e,
+        },
+    );
+}
+
+test("a sum reads a shared load once") {
+    let x = vector_op(over(Option::None, Option::None, sum(add(load(5), load(5)))))?;
+    assert!(listed(x.inputs) == " 1 2 9 5");
+    assert!(x.start == Option::Some(9));
+    assert!(x.kind == 1);
+    assert!(x.flags == 3);
+    assert!(told(x.body) == " 0:1,0,5,2 2:0,0,0,0 4:1,0,0,0", told(x.body));
+}
+
+test("the index of a loop that stops") {
+    let value = add(VecExpr::Index, VecExpr::Splat { v: 7, ty: 3 });
+    let kind = VecKind::Store([new VecStore(5, 1, 1, value)]);
+    let x = vector_op(over(Option::Some(20), Option::Some(21), kind))?;
+    assert!(listed(x.inputs) == " 1 2 5 7");
+    assert!(x.start == Option::None);
+    assert!(x.kind == 3);
+    assert!(x.flags == (0x80 | 6));
+    assert!(
+        told(x.body) == " 2:34,0,0,0 2:32,1,1,0 2:0,0,0,1 2:33,1,5,0 2:0,1,0,1 1:1,1,4,2",
+        told(x.body),
+    );
+}
+
+test("a pick and a product go into a register of their own") {
+    let mask = VecExpr::Bin { kind: 64, lhs: load(5), rhs: load(6) };
+    let e = VecExpr::Select {
+        mask: mask,
+        yes: load(5),
+        no: VecExpr::Fma { ty: 3, a: load(5), b: load(6), c: load(6) },
+    };
+    let x = vector_op(over(Option::None, Option::None, VecKind::Push { out: 4, ty: 1, value: e }))?;
+    assert!(x.start == Option::Some(4));
+    assert!(
+        told(x.body) == " 0:1,0,5,2 0:1,1,6,2 2:64,2,0,1 0:1,3,6,2 3:3,3,0,1 2:80,2,0,3 1:129,2,0,0",
+        told(x.body),
+    );
+}
+
+test("a tree that needs too many registers") {
+    let e = load(10);
+    for i in 11..19 {
+        e = add(load(i), e);
+    }
+    assert!(vector_op(over(Option::None, Option::None, sum(e))).is_none());
+}
+
+test("a scan with two streams") {
+    let e = LaneExpr::Or(
+        LaneExpr::Not(LaneExpr::Cmp(CmpOp::Lt, LaneVal::Scalar(1), LaneVal::Stream(0))),
+        LaneExpr::And(
+            LaneExpr::Const(true),
+            LaneExpr::Cmp(CmpOp::Ne, LaneVal::Stream(0), LaneVal::Stream(1)),
+        ),
+    );
+    let x = vector_op(scan(true, true, [new ScanStream(10, 11), new ScanStream(12, 11)], e))?;
+    assert!(listed(x.inputs) == " 1 2 10 11 12 30 31");
+    assert!(x.kind == 0);
+    assert!(x.flags == (0xc0 | 8));
+    assert!(
+        told(x.body) ==
+        " 0:8,7,4,5 0:8,6,6,5 2:58,0,8,7 2:43,0,0,0 2:52,1,7,7 2:53,2,7,6 2:40,1,1,2 2:41,0,0,1",
+        told(x.body),
+    );
+}
+
+test("what a scan cannot do") {
+    let one: Vec<ScanStream> = [new ScanStream(10, 11)];
+    let unsigned = LaneExpr::Cmp(CmpOp::ULt, LaneVal::Stream(0), LaneVal::Scalar(0));
+    assert!(vector_op(scan(false, false, one, unsigned)).is_none());
+    let scalars = LaneExpr::Cmp(CmpOp::Eq, LaneVal::Scalar(0), LaneVal::Scalar(1));
+    assert!(vector_op(scan(false, false, one, scalars)).is_none());
+    assert!(vector_op(new Inst(0, Op::ArrayLen { array: 1 })).is_none());
+}

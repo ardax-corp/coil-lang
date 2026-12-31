@@ -378,6 +378,11 @@ fn callees_first(Section s) -> Vec<int> {
     return out;
 }
 
+/// Whether function `id` of the runtime changes a count, or the region objects are made in.
+fn counts_by_hand(int id) -> bool {
+    return id == 283 || id == 284 || id >= 288 && id <= 290 || id == 296 || id == 297;
+}
+
 /// Whether passes may change `f`: not the hooks of the memory strategy, what
 /// a debugger or a coverage run looks at, and a generator.
 fn may_change(Func f) -> bool {
@@ -396,7 +401,7 @@ fn may_change(Func f) -> bool {
                     id,
                     layout: _,
                     args: _,
-                } => id >= 270 && id < 300,
+                } => counts_by_hand(id),
                 default => false,
             };
             if fixed {

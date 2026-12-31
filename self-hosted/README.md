@@ -10,3 +10,5 @@ The parts of the toolchain that are written in Coil, on the branch
 - [`opt`](opt): makes MIR faster.
 - [`link`](link): makes programs that run, with nothing of the Rust compiler in
   them.
+- [`native`](native): makes machine code of them with Armature, without
+  Cranelift.

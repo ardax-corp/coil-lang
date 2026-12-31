@@ -1,0 +1,1167 @@
+// The data in the object of a program: its strings, the table of its functions, the
+// texts of a panic, and the memory the runtime starts with. `coil-native/src/lib.rs`
+// says of each what reads it; `start.coil` has the code that goes with it.
+use armature::data::Pointer;
+use armature::elf::Module;
+use armature::ir::Error;
+use collections::map::HashMap;
+use link::archive::Row;
+use link::link::Linked;
+use link::memory::Strategy;
+use mir::func::Func;
+use mir::func::InlineScope;
+use mir::func::Loc;
+use mir::func::Section;
+use mir::host::HOSTS;
+use mir::host::host_id;
+use mir::inst::Const;
+use mir::inst::Op;
+use mir::inst::reads;
+use native::calls::FfiTables;
+use native::code::said;
+use native::layout::CTX_ALLOC_BUMPS;
+use native::layout::CTX_ALLOC_COUNTS;
+use native::layout::CTX_BYTES;
+use native::layout::CTX_HEAP;
+use native::layout::CTX_RT;
+use native::layout::CTX_STATICS;
+use native::layout::CTX_STATICS_LEN;
+use native::layout::CTX_STRINGS_LEN;
+use native::layout::CTX_STRING_CACHE;
+use native::layout::CTX_TRACE;
+use native::names::FAMILY_OF;
+use native::names::TEXTS;
+use native::names::TRAPS;
+use string::{format, slice_bytes, to_bytes};
+use text::{Joined, Searchable, Text};
+
+/// The bytes of a record, and of the sites a trace keeps.
+const ENTRY_BYTES: int = 24;
+
+const TRACE_SITES: int = 256;
+
+/// In the state of the runtime (`coil-runtime/src/layout.rs`, `RT_*` in `rt.coil`).
+const RT_ENTRIES: int = 88;
+
+const RT_ENTRIES_LEN: int = 96;
+
+const RT_REPORT: int = 152;
+
+const RT_CLASSES: int = 2304;
+
+const RT_TASK_MAIN: int = 2632;
+
+const RT_TEXTS: int = 2680;
+
+const RT_THREAD_FREE: int = 2728;
+
+const RT_THREAD_MAIN: int = 2736;
+
+const RT_BLOCKING: int = 3008;
+
+const RT_CYCLES: int = 3112;
+
+const RT_OPTIONS: int = 3136;
+
+const RT_STRUCTS: int = 3208;
+
+const RT_LINKED: int = 3216;
+
+const RT_THUNKS: int = 3248;
+
+const RT_BORN: int = 3312;
+
+const RT_BYTES: int = 3520;
+
+/// How many size classes there may be, and the slots of those there are.
+const MAX_CLASSES: int = 64;
+
+static let CLASS_SLOTS: Vec<int> = [56, 48, 120, 64, 32, 64, 96, 128, 256];
+
+const COUNTS_BYTES: int = 56;
+
+const BUMP_BYTES: int = 40;
+
+/// The bytes of the runtime's one global.
+const GLOBAL_BYTES: int = 1096;
+
+/// In the heap: the tables of plain and wide classes, and their length.
+const HEAP_PLAIN: int = 35048;
+
+const HEAP_PLAIN_LEN: int = 35056;
+
+const HEAP_WIDE: int = 35064;
+
+const HEAP_BYTES: int = 35672;
+
+/// A string object, and the longest text that is in the object itself.
+const STRING_BYTES: int = 48;
+
+const STRING_INLINE_MAX: int = 30;
+
+/// What a class whose type has this number and the ones after it is: a record.
+const RECORD_BASE: int = 0x8000;
+
+const RECORD_END: int = 0xff00;
+
+/// The flag of a type whose objects can make a cycle (`CYCLIC_TYPE_FLAG`).
+const CYCLIC: int = 65536;
+
+/// The code of the panic that a program asks for (`TRAP_EXPLICIT`).
+const EXPLICIT: int = 9;
+
+/// Stands for the name of the function a loop is in.
+const CALLER: string = "\x01";
+
+static let REGISTER: int = host_id("gc_register_finalizer");
+
+static let REALTIME: int = host_id("realtime_enter");
+
+/// The host natives that a `#[realtime]` function should not call
+/// (`common::host_may_block`).
+static let BLOCKING: Vec<string> = [
+    "stdin",
+    "stdout",
+    "stderr",
+    "open",
+    "close",
+    "read",
+    "write",
+    "await_readable",
+    "await_writable",
+    "drive",
+    "tcp_connect",
+    "tcp_connect_timeout",
+    "tcp_listen",
+    "tcp_accept",
+    "tcp_peer_addr",
+    "tcp_local_addr",
+    "tcp_set_nodelay",
+    "tcp_shutdown",
+    "udp_bind",
+    "udp_connect",
+    "udp_send_to",
+    "udp_recv_from",
+    "udp_local_port",
+    "fs_exists",
+    "fs_is_file",
+    "fs_is_dir",
+    "fs_is_symlink",
+    "fs_metadata",
+    "fs_create_dir",
+    "fs_create_dir_all",
+    "fs_remove_file",
+    "fs_remove_dir",
+    "fs_remove_dir_all",
+    "fs_rename",
+    "fs_copy",
+    "fs_read_link",
+    "fs_symlink",
+    "fs_list_dir",
+    "fs_realpath",
+    "env_exit",
+    "env_exec",
+    "thread_spawn",
+    "thread_join",
+    "thread_detach",
+    "thread_channel",
+    "thread_send",
+    "thread_recv",
+    "thread_try_send",
+    "thread_try_recv",
+    "thread_close",
+    "thread_mutex",
+    "thread_with_lock",
+    "thread_lock",
+    "thread_try_lock",
+    "thread_unlock",
+    "thread_rwlock",
+    "thread_with_read",
+    "thread_with_write",
+    "thread_try_read",
+    "thread_try_write",
+    "wait_ready",
+    "write_from",
+    "gc_root",
+    "gc_unroot",
+    "gc_get",
+    "gc_weak",
+    "gc_upgrade",
+    "gc_heap_bytes",
+    "gc_collect",
+    "gc_register_finalizer",
+    "stream_attach",
+    "stream_park",
+    "clock_sleep_ms",
+    "thread_spawn_shared",
+    "stream_fd",
+    "task_scope_open",
+    "task_scope_close",
+    "task_scope_error",
+    "task_spawn",
+    "task_join",
+    "task_error",
+    "task_sleep",
+    "task_yield",
+    "task_cancel",
+    "task_shield_enter",
+    "task_shield_exit",
+    "task_cond_new",
+    "task_cond_wait",
+    "task_cond_notify",
+    "tty_read_timeout",
+    "gc_region_enter",
+    "gc_region_exit",
+    "process_spawn",
+    "process_wait",
+    "process_try_wait",
+    "process_output",
+    "process_kill",
+    "process_signal",
+    "coro_close",
+    "lock_acquire",
+    "lock_release",
+    "lock_load",
+    "lock_store",
+    "rw_acquire_read",
+    "rw_acquire_write",
+    "rw_try_read",
+    "rw_try_write",
+    "rw_release_read",
+    "rw_release_write",
+    "rw_load",
+    "rw_store",
+    "startup_restore",
+    "thread_par_room",
+    "thread_freeze",
+    "gc_set_auto_collect",
+    "signal_on",
+    "thread_send_word",
+    "thread_try_send_word",
+    "thread_mutex_word",
+    "thread_rwlock_word",
+    "lock_store_word",
+    "rw_store_word",
+    "io_wait_fd",
+    "io_wait_handle",
+    "task_next_frame",
+    "coro_refuse",
+];
+
+const COLD: int = 1;
+
+const WORKER: int = 2;
+
+const FORK: int = 4;
+
+/// A place a panic can name: the body and where in it.
+class Site {
+    pub body: int,
+    pub loc: Option<Loc>,
+}
+
+/// What the code of the program told of it.
+class Facts {
+    pub sites: Vec<Site>,
+    /// One for each body, in the order of `section.bodies`.
+    pub entries: Vec<Entry>,
+    /// Whether it needs the threads of the runtime, and whether its types can make a cycle
+    /// of objects.
+    pub threads: bool,
+    pub cycles: bool,
+    /// The types with a `drop`. The runtime makes their objects: each has a number of the
+    /// thread it is from.
+    pub dropped: HashMap<int, bool>,
+    /// How an object starts: 0 counted, 1 with the count that never changes, 2 the same
+    /// and found by the collector (`Plan::born_count`, `born_traced`).
+    pub born: int,
+    /// The tables for the calls of C functions.
+    pub ffi: FfiTables,
+}
+
+/// A record of the table of functions (`common::rt_layout::entry`).
+class Entry {
+    /// The number of the body, or -1: nothing can name it, so it has no record.
+    pub id: int,
+    /// How many parameters it has, and how many of the first ones it reads.
+    pub params: int,
+    pub reads: int,
+    pub ret_words: int,
+    /// Whether it may switch tasks. Nothing reads it.
+    pub suspends: bool,
+    /// 0, or 1 for a generator with a stack of its own.
+    pub generator: int,
+    pub cleanup: bool,
+    /// One more than the number of the body that gives its two words, or 0.
+    pub twin: int,
+    /// The symbol of the code: `code(ctx, words) -> word`.
+    pub code: string,
+}
+
+/// The symbol of the entry of body `i`.
+fn entry_symbol(int i) -> string {
+    return "coil_aot_" + i.show() + "_entry";
+}
+
+/// The place in `section.bodies` of the function with each label.
+fn label_places(Section s) -> HashMap<int, int> {
+    let out: HashMap<int, int> = HashMap::new();
+    for i in 0..s.bodies.len() {
+        if let Option::Some(label) = s.bodies[i].entry {
+            out.insert(label, i);
+        }
+    }
+    return out;
+}
+
+/// What the table says of body `i`. `places` is `label_places` of the section.
+fn entry_of_body(Linked l, int i, HashMap<int, int> places) -> Entry {
+    let b = l.section.bodies[i];
+    let f = b.func;
+    let twin = 0;
+    if let Option::Some(label) = f.pair_twin {
+        if let Option::Some(at) = places.get(label) {
+            let other = l.section.bodies[at];
+            let two = other.func.ret_hi.is_some() && other.func.ret_more.len() == 0;
+            if two && other.func.params.len() == f.params.len() {
+                twin = other.id.unwrap_or(-1) + 1;
+            }
+        }
+    }
+    return new Entry(
+        b.id.unwrap_or(-1),
+        f.params.len(),
+        params_read(f),
+        if f.ret_hi.is_some() {
+            2
+        } else {
+            1
+        },
+        true,
+        if is_generator(f) {
+            1
+        } else {
+            0
+        },
+        f.cleanup.is_some(),
+        twin,
+        entry_symbol(i),
+    );
+}
+
+/// `entry_of_body` of each.
+fn entries_of(Linked l) -> Vec<Entry> {
+    let places = label_places(l.section);
+    let out: Vec<Entry> = [];
+    for i in 0..l.section.bodies.len() {
+        out.push(entry_of_body(l, i, places));
+    }
+    return out;
+}
+
+/// All that the program itself says: what is left for the code is `sites`.
+fn facts_of(Linked l) -> Facts {
+    return new Facts(
+        [],
+        entries_of(l),
+        needs_threads(l.section),
+        may_cycle(l.section),
+        dropped_types(l.section),
+        match l.memory.strategy {
+            Strategy::Arena => 1,
+            Strategy::MarkSweep => 2,
+            default => 0,
+        },
+        new FfiTables(false, 0, 0),
+    );
+}
+
+/// How many of the first parameters of `f` something reads.
+fn params_read(Func f) -> int {
+    let used: HashMap<int, bool> = HashMap::new();
+    for b in f.blocks {
+        for x in b.insts {
+            for v in reads(x.op) {
+                used.insert(v, true);
+            }
+        }
+        for v in b.end().uses() {
+            used.insert(v, true);
+        }
+    }
+    let n = f.params.len();
+    while n > 0 && !used.contains(f.params[n - 1]) {
+        n -= 1;
+    }
+    return n;
+}
+
+fn is_generator(Func f) -> bool {
+    for b in f.blocks {
+        for x in b.insts {
+            if let Op::Yield {
+                value: _,
+                from: _,
+                receive: _,
+                missing: _,
+            } = x.op {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Whether some function calls native `id`.
+fn calls_host(Section s, int id) -> bool {
+    return hosts_called(s).contains(id);
+}
+
+fn hosts_called(Section s) -> HashMap<int, bool> {
+    let out: HashMap<int, bool> = HashMap::new();
+    for b in s.bodies {
+        for block in b.func.blocks {
+            for x in block.insts {
+                if let Op::HostInvoke {
+                    hi: _,
+                    id,
+                    layout: _,
+                    args: _,
+                } = x.op {
+                    out.insert(id, true);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// Whether it calls a native that starts threads, or one that a signal's thread answers.
+fn needs_threads(Section s) -> bool {
+    let called = hosts_called(s);
+    for (name, family) in FAMILY_OF {
+        if family == "coil_native_host_thread" || family == "coil_native_host_signal" {
+            if called.contains(host_id(name)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Whether it has a type that can close a cycle, or one it does not say it of.
+fn may_cycle(Section s) -> bool {
+    for b in s.bodies {
+        for block in b.func.blocks {
+            for x in block.insts {
+                if let Op::HostInvoke {
+                    hi: _,
+                    id,
+                    layout: _,
+                    args,
+                } = x.op {
+                    if id == REGISTER && args.len() > 0 {
+                        let word = number_of(b.func, args[0]).unwrap_or(CYCLIC);
+                        if word & CYCLIC != 0 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/// The types `s` tells the runtime a `drop` of; -1 stands for one it does not name.
+fn dropped_types(Section s) -> HashMap<int, bool> {
+    let out: HashMap<int, bool> = HashMap::new();
+    for b in s.bodies {
+        for block in b.func.blocks {
+            for x in block.insts {
+                if let Op::HostInvoke {
+                    hi: _,
+                    id,
+                    layout: _,
+                    args,
+                } = x.op {
+                    if id == REGISTER &&
+                       args.len() > 1 &&
+                       number_of(b.func, args[1]).unwrap_or(1) != 0 {
+                        let word = number_of(b.func, args[0]).unwrap_or(-1);
+                        out.insert(
+                            if word < 0 {
+                                -1
+                            } else {
+                                word & 32767
+                            },
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// The number value `v` always is.
+fn number_of(Func f, int v) -> Option<int> {
+    for b in f.blocks {
+        for x in b.insts {
+            if x.dest == v {
+                if let Op::Const { value } = x.op {
+                    if let Const::I64(n) = value {
+                        return Option::Some(n);
+                    }
+                }
+                return Option::None;
+            }
+        }
+    }
+    return Option::None;
+}
+
+/// Bytes with addresses among them, in the order they come.
+shared class Data {
+    pub bytes: Vec<byte>,
+    pointers: Vec<Pointer>,
+}
+
+impl Data {
+    pub static fn new() -> Data {
+        return new Data(Vec::new(), Vec::new());
+    }
+
+    pub static fn zeros(int n) -> Data {
+        let d = Data::new();
+        d.zero_to(n);
+        return d;
+    }
+
+    /// Zeros up to byte `n`.
+    pub fn zero_to(int n) {
+        while self.bytes.len() < n {
+            self.bytes.push(0 as byte);
+        }
+    }
+
+    /// Puts the low `width` bytes of `n` at the end.
+    pub fn put(int n, int width) {
+        for k in 0..width {
+            self.bytes.push(((n >> (8 * k)) & 255) as byte);
+        }
+    }
+
+    pub fn word(int n) {
+        self.put(n, 8);
+    }
+
+    /// Puts an address at the end.
+    pub fn address(string symbol, int addend) {
+        self.pointers.push(new Pointer(self.bytes.len(), symbol, addend));
+        self.put(0, 8);
+    }
+
+    /// Writes `n` over the `width` bytes at `at`.
+    pub fn set(int at, int n, int width) {
+        for k in 0..width {
+            self.bytes[at + k] = ((n >> (8 * k)) & 255) as byte;
+        }
+    }
+
+    /// Writes an address at `at`, which is behind the ones there are.
+    pub fn point(int at, string symbol, int addend) {
+        self.pointers.push(new Pointer(at, symbol, addend));
+    }
+
+    /// Puts it in the object, where the program may write to it.
+    pub fn define(Module m, string name, int alignment) -> Result<unit, string> {
+        done(name, m.data_with_pointers(name, self.bytes, alignment, self.pointers))?;
+        return Result::Ok(());
+    }
+}
+
+/// `made`, with the name of what it is of in an error.
+fn done(string name, Result<int, Error> made) -> Result<unit, string> {
+    return match made {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(why) => Result::Err(name + ": " + said(why)),
+    };
+}
+
+/// Texts for C under one symbol, each once.
+shared class Texts {
+    symbol: string,
+    bytes: Vec<byte>,
+    places: HashMap<string, int>,
+}
+
+impl Texts {
+    pub static fn named(string symbol) -> Texts {
+        return new Texts(symbol, Vec::new(), HashMap::new());
+    }
+
+    /// Puts the address of `text` behind what `table` has.
+    pub fn point(Data table, string text) {
+        let at = self.bytes.len();
+        if let Option::Some(old) = self.places.get(text) {
+            at = old;
+        } else {
+            self.places.insert(text, at);
+            for b in to_bytes(text) {
+                self.bytes.push(b);
+            }
+            self.bytes.push(0 as byte);
+        }
+        table.address(self.symbol, at);
+    }
+
+    pub fn define(Module m) -> Result<unit, string> {
+        // Not even an empty symbol may have no bytes.
+        self.bytes.push(0 as byte);
+        return done(self.symbol, m.data(self.symbol, self.bytes, 1, false));
+    }
+}
+
+/// Puts all of the program's data into `m`.
+fn put_tables(Module m, Linked l, Facts facts) -> Result<unit, string> {
+    put_strings(m, l.strings)?;
+    put_entries(m, facts.entries)?;
+    put_texts(m)?;
+    put_report(m, l, facts.sites)?;
+    put_heap(m, l.classes)?;
+    let realtime = calls_host(l.section, REALTIME);
+    if realtime {
+        put_blocking(m)?;
+    }
+    put_state(m, l, facts, realtime)?;
+    put_context(m, l)?;
+    let trace = Data::zeros(8 + 4 * TRACE_SITES);
+    trace.set(4, TRACE_SITES, 4);
+    trace.define(m, "coil_rt_trace", 16)?;
+    for (name, size) in [
+        ("coil_rt_statics", 8 * at_least_one(l.globals.len())),
+        ("coil_rt_counts", COUNTS_BYTES),
+        ("coil_rt_bumps", MAX_CLASSES * BUMP_BYTES),
+        ("coil_rt_global", GLOBAL_BYTES),
+    ] {
+        done(name, m.zeroed(name, size, 16))?;
+    }
+    return Result::Ok(());
+}
+
+fn at_least_one(int n) -> int {
+    return if n == 0 {
+        1
+    } else {
+        n
+    };
+}
+
+/// The string objects, and the table of them (`static_string_image`). String `i` is at
+/// `coil_rt_string_objects + 48 * i`.
+fn put_strings(Module m, Vec<string> strings) -> Result<unit, string> {
+    let objects = Data::new();
+    let table = Data::new();
+    let long: Vec<byte> = [];
+    for text in strings {
+        table.address("coil_rt_string_objects", objects.bytes.len());
+        put_string(objects, long, text);
+    }
+    if strings.len() == 0 {
+        objects.zero_to(STRING_BYTES);
+        table.word(0);
+    }
+    long.push(0 as byte);
+    done("coil_rt_string_bytes", m.data("coil_rt_string_bytes", long, 1, false))?;
+    objects.define(m, "coil_rt_string_objects", 16)?;
+    return table.define(m, "coil_rt_strings", 8);
+}
+
+/// Puts the object of `text` behind `out`, and its bytes behind `long` where they do not
+/// fit into it. It is shared and never counted, and its hash is not known yet.
+fn put_string(Data out, Vec<byte> long, string text) {
+    let end = out.bytes.len() + STRING_BYTES;
+    let bytes = to_bytes(text);
+    // Its kind, `FLAG_SHARED`, and the count that never changes.
+    out.word(0xffffffff << 32 | 4 << 8 | 1);
+    if bytes.len() <= STRING_INLINE_MAX {
+        out.put(0, 1);
+        out.put(bytes.len(), 1);
+        for b in bytes {
+            out.bytes.push(b);
+        }
+    } else {
+        out.word(1);
+        out.address("coil_rt_string_bytes", long.len());
+        out.word(bytes.len());
+        out.word(bytes.len());
+        for b in bytes {
+            long.push(b);
+        }
+    }
+    out.zero_to(end);
+}
+
+/// How many records the table of functions has.
+fn count_entries(Vec<Entry> entries) -> int {
+    let n = 0;
+    for e in entries {
+        if e.id >= 0 {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+fn put_entries(Module m, Vec<Entry> entries) -> Result<unit, string> {
+    let d = Data::new();
+    for e in entries {
+        if e.id < 0 {
+            continue;
+        }
+        d.put(e.id, 4);
+        d.put(e.params, 2);
+        d.put(e.reads, 2);
+        d.put(e.ret_words, 1);
+        d.put(bit(e.suspends), 1);
+        d.put(e.generator, 1);
+        d.put(bit(e.cleanup), 1);
+        d.put(e.twin, 4);
+        d.address(e.code, 0);
+    }
+    d.zero_to(ENTRY_BYTES);
+    return d.define(m, "coil_aot_entries", 8);
+}
+
+fn bit(bool yes) -> int {
+    return if yes {
+        1
+    } else {
+        0
+    };
+}
+
+/// The texts of the runtime itself.
+fn put_texts(Module m) -> Result<unit, string> {
+    let texts = Texts::named("coil_rt_text_bytes");
+    let table = Data::new();
+    for (_, text) in TEXTS {
+        texts.point(table, text);
+    }
+    texts.define(m)?;
+    return table.define(m, "coil_rt_texts", 8);
+}
+
+/// The names of the natives that may block, by their numbers.
+fn put_blocking(Module m) -> Result<unit, string> {
+    let blocks: HashMap<string, bool> = HashMap::new();
+    for name in BLOCKING {
+        blocks.insert(name, true);
+    }
+    let texts = Texts::named("coil_rt_blocking_bytes");
+    let table = Data::new();
+    for name in HOSTS {
+        if blocks.contains(name) {
+            texts.point(table, name);
+        } else {
+            table.word(0);
+        }
+    }
+    texts.define(m)?;
+    return table.define(m, "coil_rt_blocking", 8);
+}
+
+/// The memory the functions of the strategy read: zero but for what the release of an
+/// object does by its class.
+fn put_heap(Module m, Vec<Row> classes) -> Result<unit, string> {
+    let heap = Data::zeros(HEAP_BYTES);
+    let (plain, wide) = class_plans(classes);
+    if plain.len() > 0 {
+        let table = Data::new();
+        for list in [plain, wide] {
+            for n in list {
+                table.put(n, 4);
+            }
+        }
+        table.define(m, "coil_rt_classes", 8)?;
+        heap.point(HEAP_PLAIN, "coil_rt_classes", 0);
+        heap.set(HEAP_PLAIN_LEN, plain.len(), 8);
+        heap.point(HEAP_WIDE, "coil_rt_classes", 4 * plain.len());
+    }
+    return heap.define(m, "coil_rt_heap", 16);
+}
+
+/// The tables of plain and wide classes, by `kinds_row`.
+fn class_plans(Vec<Row> classes) -> (Vec<int>, Vec<int>) {
+    let n = 0;
+    for c in classes {
+        if kinds_row(c.type_id) >= n {
+            n = kinds_row(c.type_id) + 1;
+        }
+    }
+    let plain: Vec<int> = [];
+    let wide: Vec<int> = [];
+    for _ in 0..n {
+        plain.push(0);
+        wide.push(0);
+    }
+    for c in classes {
+        let (p, w) = class_plan(c);
+        plain[kinds_row(c.type_id)] = p;
+        wide[kinds_row(c.type_id)] = w;
+    }
+    return (plain, wide);
+}
+
+/// Where a type is in the tables: classes on even places, records on odd ones.
+fn kinds_row(int type_id) -> int {
+    if type_id >= RECORD_BASE && type_id < RECORD_END {
+        return (type_id - RECORD_BASE) * 2 + 1;
+    }
+    return type_id * 2;
+}
+
+/// The kinds of the fields of an object that a release frees in place: of a plain one, or
+/// of a wide one with their count; 0 where the runtime frees it.
+fn class_plan(Row c) -> (int, int) {
+    let n = c.kinds.len();
+    if n == 0 || c.type_id == 0 || n > 8 {
+        return (0, 0);
+    }
+    let packed = 0;
+    for i in 0..n {
+        // A number, a pointer or bytes.
+        if c.kinds[i] < 1 || c.kinds[i] > 3 {
+            return (0, 0);
+        }
+        packed = packed | c.kinds[i] << (2 * i);
+    }
+    if n <= 4 {
+        return (packed, 0);
+    }
+    return (0, packed | n << 16);
+}
+
+/// The runtime's state. The tables that calls of C functions read (`RT_STRUCTS`,
+/// `RT_LINKED`, `RT_THUNKS`) go in here too, by the order of their places. There is no
+/// pool of constants: a program made here computes its statics when it starts.
+fn put_state(Module m, Linked l, Facts facts, bool realtime) -> Result<unit, string> {
+    let d = Data::zeros(RT_BYTES);
+    d.point(RT_ENTRIES, "coil_aot_entries", 0);
+    d.set(RT_ENTRIES_LEN, count_entries(facts.entries), 8);
+    d.point(RT_REPORT, "coil_rt_report_texts", 0);
+    for i in 0..CLASS_SLOTS.len() {
+        d.set(RT_CLASSES + 4 * i, CLASS_SLOTS[i], 4);
+    }
+    d.point(RT_TASK_MAIN, "coil_rt::task_main", 0);
+    d.point(RT_TEXTS, "coil_rt_texts", 0);
+    if facts.threads {
+        d.point(RT_THREAD_FREE, "coil_rt::thread_free", 0);
+        d.point(RT_THREAD_MAIN, "coil_rt::thread_main", 0);
+    }
+    if realtime {
+        d.point(RT_BLOCKING, "coil_rt_blocking", 0);
+    }
+    if facts.born == 2 {
+        d.point(RT_CYCLES, "coil_rt::trace", 0);
+    } else if facts.cycles {
+        d.point(RT_CYCLES, "coil_rt::cycles", 0);
+    }
+    if facts.ffi.structs {
+        d.point(RT_STRUCTS, "coil_rt_structs", 0);
+    }
+    if facts.ffi.linked > 0 {
+        d.point(RT_LINKED, "coil_rt_linked", 0);
+        d.set(RT_LINKED + 8, facts.ffi.linked, 8);
+    }
+    if facts.ffi.thunks > 0 {
+        d.point(RT_THUNKS, "coil_rt_thunks", 0);
+        d.set(RT_THUNKS + 8, facts.ffi.thunks, 8);
+    }
+    let most = 1 << 62;
+    for i in 0..l.memory.options.len() {
+        let n = l.memory.options[i];
+        // More than there are addresses is no limit.
+        if n < 0 || n > most {
+            n = most;
+        }
+        d.set(RT_OPTIONS + 8 * i, n, 8);
+    }
+    d.set(RT_BORN, facts.born, 8);
+    return d.define(m, "coil_rt_state", 16);
+}
+
+/// The context `main` runs the program with.
+fn put_context(Module m, Linked l) -> Result<unit, string> {
+    let d = Data::zeros(CTX_BYTES);
+    d.point(CTX_HEAP, "coil_rt_heap", 0);
+    d.point(CTX_STRING_CACHE, "coil_rt_strings", 0);
+    d.set(CTX_STRINGS_LEN, l.strings.len(), 8);
+    d.point(CTX_STATICS, "coil_rt_statics", 0);
+    d.set(CTX_STATICS_LEN, l.globals.len(), 8);
+    d.point(CTX_TRACE, "coil_rt_trace", 0);
+    d.point(CTX_ALLOC_COUNTS, "coil_rt_counts", 0);
+    d.point(CTX_ALLOC_BUMPS, "coil_rt_bumps", 0);
+    d.point(CTX_RT, "coil_rt_state", 0);
+    return d.define(m, "coil_rt_ctx", 16);
+}
+
+/// The table a panic is told by (`report` in `rt.coil`): its fixed texts, what each code
+/// says, and for each site its place, its lines and what its frame is.
+fn put_report(Module m, Linked l, Vec<Site> sites) -> Result<unit, string> {
+    let texts = Texts::named("coil_rt_report_bytes");
+    let table = Data::new();
+    for piece in ["panic: ", " at ", "\n", "  ... repeated ", " more times", "COIL_BACKTRACE"] {
+        texts.point(table, piece);
+    }
+    // Each digit is a text of its own.
+    table.address("coil_rt_digits", 0);
+    let digits = Data::new();
+    for k in 0..10 {
+        digits.put(48 + k, 2);
+    }
+    done("coil_rt_digits", m.data("coil_rt_digits", digits.bytes, 1, false))?;
+    table.word(EXPLICIT);
+    table.word(TRAPS.len());
+    for says in TRAPS {
+        point_or_zero(texts, table, says);
+    }
+    table.word(sites.len());
+    let teller = Teller::of(l);
+    let told: Vec<Told> = [];
+    for s in sites {
+        told.push(teller.told(s));
+    }
+    for t in told {
+        point_or_zero(texts, table, t.place);
+    }
+    for t in told {
+        point_or_zero(texts, table, t.lines);
+    }
+    for t in told {
+        table.word(t.kind);
+    }
+    texts.define(m)?;
+    return table.define(m, "coil_rt_report_texts", 8);
+}
+
+fn point_or_zero(Texts texts, Data table, string text) {
+    if text == "" {
+        table.word(0);
+    } else {
+        texts.point(table, text);
+    }
+}
+
+/// What a panic says of a site (`common/src/site_report.rs`), "" for nothing.
+class Told {
+    pub place: string,
+    /// `  in name at place`, with a newline after each.
+    pub lines: string,
+    /// 1: a part cut out of the function its lines name, whose own frame comes next. 2: the
+    /// body of a loop that runs on threads. 4: the function such a call runs.
+    pub kind: int,
+}
+
+/// Tells of the sites of one program.
+shared class Teller {
+    files: Vec<string>,
+    sources: Vec<string>,
+    scopes: Vec<InlineScope>,
+    /// The name each body has in a backtrace.
+    names: Vec<string>,
+    /// Where each line of a file starts, once one asks.
+    starts: HashMap<int, Vec<int>>,
+}
+
+impl Teller {
+    pub static fn of(Linked l) -> Teller {
+        let there: HashMap<string, bool> = HashMap::new();
+        for b in l.section.bodies {
+            there.insert(b.name, true);
+        }
+        let names: Vec<string> = [];
+        for b in l.section.bodies {
+            names.push(told_name(b.name, there));
+        }
+        return new Teller(l.files, l.sources, l.section.scopes, names, HashMap::new());
+    }
+
+    pub fn told(Site s) -> Told {
+        let name = self.names[s.body];
+        // The functions that run one test, which are none of the program's.
+        if name.starts_with("__coil_case_") {
+            return new Told("", "", 0);
+        }
+        let place = match s.loc {
+            Option::Some(at) => self.place(at),
+            Option::None => "",
+        };
+        let loc = if place == "" {
+            Option::None
+        } else {
+            s.loc
+        };
+        if numbered(name, "__coil_par_loop_fork_") {
+            return new Told(place, "", 0);
+        }
+        if numbered(name, "__coil_par_loop_") {
+            return new Told(place, self.lines(CALLER, loc), WORKER);
+        }
+        let kind = 0;
+        if name.starts_with("__coil_par_") && name != "__coil_par_" {
+            name = after(name, "__coil_par_".len());
+            kind = FORK;
+            if loc.is_none() {
+                return new Told(place, "", kind);
+            }
+        }
+        if cold_part_of(name).is_some() {
+            kind = kind | COLD;
+        }
+        return new Told(place, self.lines(name, loc), kind);
+    }
+
+    /// The frames at `loc` in function `name`, the innermost first: one for each function
+    /// that was copied in there, then its own.
+    fn lines(string name, Option<Loc> loc) -> string {
+        let own = source_name(cold_part_of(name).unwrap_or(name));
+        let out: Vec<string> = [];
+        // The start of the last line, up to its place.
+        let last = "";
+        for (of, at) in self.frames(own, loc) {
+            let place = match at {
+                Option::Some(l) => self.place(l),
+                Option::None => "",
+            };
+            if place != "" {
+                last = of;
+                out.push("  in " + of + " at " + place + "\n");
+            } else if last == "" || last != of {
+                // Else it only calls what the frame inside it shows.
+                last = "";
+                out.push("  in " + of + "\n");
+            }
+        }
+        return out.join("");
+    }
+
+    fn frames(string own, Option<Loc> loc) -> Vec<(string, Option<Loc>)> {
+        let out: Vec<(string, Option<Loc>)> = [];
+        let last: Option<Loc> = Option::None;
+        if let Option::Some(at) = loc {
+            while at.scope > 0 && at.scope <= self.scopes.len() && out.len() <= self.scopes.len() {
+                let s = self.scopes[at.scope - 1];
+                let where_in: Option<Loc> = if s.at_call {
+                    Option::None
+                } else {
+                    Option::Some(at)
+                };
+                out.push((source_name(s.callee), where_in));
+                at = s.call;
+            }
+            last = Option::Some(at);
+        }
+        out.push((own, last));
+        return out;
+    }
+
+    /// `path:line:column`, with 0 for both where the text of the file is not known, or ""
+    /// where there is no file.
+    fn place(Loc l) -> string {
+        if l.file < 0 || l.file >= self.files.len() {
+            return "";
+        }
+        let path = self.files[l.file];
+        if l.file >= self.sources.len() || l.start > self.sources[l.file].len() {
+            return path + ":0:0";
+        }
+        let starts = self.lines_of(l.file);
+        // The last line that starts there or before.
+        let lo = 0;
+        let hi = starts.len();
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if starts[mid] <= l.start {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let column = 0;
+        let source = self.sources[l.file];
+        for i in starts[lo]..l.start {
+            // Not the first byte of a character.
+            if source[i] as int & 192 != 128 {
+                column += 1;
+            }
+        }
+        return format("%s:%i:%i", path, lo + 1, column);
+    }
+
+    fn lines_of(int file) -> Vec<int> {
+        if let Option::Some(known) = self.starts.get(file) {
+            return known;
+        }
+        let out: Vec<int> = [0];
+        let source = self.sources[file];
+        for i in 0..source.len() {
+            if source[i] as int == 10 {
+                out.push(i + 1);
+            }
+        }
+        self.starts.insert(file, out);
+        return out;
+    }
+}
+
+/// The function whose sites a twin of it has (`common::site_body_id`).
+fn told_name(string name, HashMap<string, bool> there) -> string {
+    for end in ["$own", "$words"] {
+        if name.ends_with(end) {
+            let base = slice_bytes(name, 0, name.len() - end.len()).unwrap_or(name);
+            if there.contains(base) {
+                name = base;
+            }
+        }
+    }
+    return name;
+}
+
+/// The name in the source of a function made for some types (`common::source_fn_name`).
+fn source_name(string name) -> string {
+    return name.split("$mono$")[0].split("$inst$")[0];
+}
+
+/// The function that `name` was cut out of, `f$cold3` of `f`.
+fn cold_part_of(string name) -> Option<string> {
+    let parts = name.split("$cold");
+    if parts.len() < 2 {
+        return Option::None;
+    }
+    let last = parts[parts.len() - 1];
+    if !is_number(last) {
+        return Option::None;
+    }
+    return slice_bytes(name, 0, name.len() - last.len() - "$cold".len()).ok();
+}
+
+/// Whether `name` is `start` and a number.
+fn numbered(string name, string start) -> bool {
+    return name.starts_with(start) && is_number(after(name, start.len()));
+}
+
+fn after(string name, int n) -> string {
+    return slice_bytes(name, n, name.len()).unwrap_or("");
+}
+
+fn is_number(string s) -> bool {
+    for i in 0..s.len() {
+        if s[i] as int < 48 || s[i] as int > 57 {
+            return false;
+        }
+    }
+    return s.len() > 0;
+}

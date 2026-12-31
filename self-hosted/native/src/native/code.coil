@@ -1,0 +1,358 @@
+// Builds one function for Armature, block by block. A block is named by a label before
+// it has a place, so code can go to one that comes later. A value is numbered in the
+// order values are made, and any block its own dominates may read it.
+use armature::graph::Block;
+use armature::graph::Edge;
+use armature::graph::Exit;
+use armature::graph::Graph;
+use armature::graph::remap_exit;
+use armature::ir::Binary;
+use armature::ir::Conversion;
+use armature::ir::Error;
+use armature::ir::Extension;
+use armature::ir::FloatCmp;
+use armature::ir::Narrow;
+use armature::ir::Node;
+use armature::ir::Width;
+use armature::passes::remap_node;
+use armature::ssa::Procedure;
+use armature::ssa::scheduled_graph;
+use collections::map::HashMap;
+use string::format;
+
+shared class Code {
+    blocks: Vec<Block>,
+    /// The block at hand: what it takes and what it does.
+    params: Vec<Width>,
+    nodes: Vec<Node>,
+    /// The number of the next value.
+    next: int,
+    /// Where the block of each label is, -1 where it has none yet.
+    places: Vec<int>,
+    /// Whether the block at hand still takes nodes.
+    pub open: bool,
+    /// The constants this block has.
+    ints: HashMap<int, int>,
+}
+
+impl Code {
+    /// A function that takes `params`, whose values are 0 and on. Its first block is open.
+    pub static fn new(Vec<Width> params) -> Code {
+        return new Code(
+            Vec::new(),
+            params,
+            Vec::new(),
+            params.len(),
+            Vec::new(),
+            true,
+            HashMap::new(),
+        );
+    }
+
+    pub fn label() -> int {
+        self.places.push(-1);
+        return self.places.len() - 1;
+    }
+
+    /// Starts the block of `label`. Gives the first of the values it takes.
+    pub fn start(int label, Vec<Width> params) -> int {
+        self.places[label] = self.blocks.len();
+        self.params = params;
+        self.nodes = [];
+        self.open = true;
+        self.ints = HashMap::new();
+        let first = self.next;
+        self.next = first + params.len();
+        return first;
+    }
+
+    /// Starts the block of `label`, which takes nothing.
+    pub fn at(int label) {
+        let _ = self.start(label, Vec::new());
+    }
+
+    pub fn push(Node node) -> int {
+        let id = self.next;
+        self.nodes.push(node);
+        self.next = id + 1;
+        return id;
+    }
+
+    pub fn end(Exit exit) {
+        if !self.open {
+            return;
+        }
+        self.blocks.push(new Block(self.params, self.nodes, exit));
+        self.nodes = [];
+        self.open = false;
+    }
+
+    pub fn jump(int label, Vec<int> args) {
+        self.end(Exit::Jump(new Edge(label, args)));
+    }
+
+    /// Goes to `yes` where `cond`, a result of a comparison, holds.
+    pub fn branch(int cond, int yes, int no) {
+        self.end(Exit::Branch(cond, new Edge(yes, Vec::new()), new Edge(no, Vec::new())));
+    }
+
+    pub fn branch_with(int cond, int yes, Vec<int> given, int no, Vec<int> other) {
+        if yes == no {
+            // Both ways of one branch may not go to one block with other values.
+            let between = self.label();
+            self.end(Exit::Branch(cond, new Edge(yes, given), new Edge(between, Vec::new())));
+            self.at(between);
+            self.jump(no, other);
+            return;
+        }
+        self.end(Exit::Branch(cond, new Edge(yes, given), new Edge(no, other)));
+    }
+
+    pub fn ret(int value) {
+        self.end(Exit::Return(value));
+    }
+
+    /// Ends a block nothing gets to the end of.
+    pub fn stop() {
+        let zero = self.int(0);
+        self.end(Exit::Trap(zero, zero));
+    }
+
+    pub fn int(int n) -> int {
+        if let Option::Some(v) = self.ints.get(n) {
+            return v;
+        }
+        let v = self.push(Node::Const(Width::I64, n));
+        self.ints.insert(n, v);
+        return v;
+    }
+
+    pub fn op(Binary op, int a, int b) -> int {
+        return self.push(Node::Apply(op, a, b));
+    }
+
+    /// `op` of `a` and the number `n`.
+    pub fn with(Binary op, int a, int n) -> int {
+        let b = self.int(n);
+        return self.push(Node::Apply(op, a, b));
+    }
+
+    /// The condition that floats `a` and `b` compare so.
+    pub fn floats(FloatCmp op, int a, int b) -> int {
+        let v = self.push(Node::CompareFloat(op, a, b));
+        return self.push(Node::Convert(Conversion::BoolToI32, v));
+    }
+
+    /// The word of a condition: 1 or 0.
+    pub fn word(int cond) -> int {
+        return self.push(Node::Convert(Conversion::ZeroExtend, cond));
+    }
+
+    /// `yes` where `cond` holds, else `no`; words.
+    pub fn pick(int cond, int yes, int no) -> int {
+        // All ones or none.
+        let one = self.word(cond);
+        let zero = self.int(0);
+        let mask = self.op(Binary::Sub, zero, one);
+        let differ = self.op(Binary::Xor, yes, no);
+        let kept = self.op(Binary::And, differ, mask);
+        return self.op(Binary::Xor, no, kept);
+    }
+
+    pub fn load(int at, int off) -> int {
+        return self.push(Node::LoadAt(Width::I64, at, off));
+    }
+
+    pub fn store(int at, int off, int value) {
+        let _ = self.push(Node::StoreAt(at, off, value));
+    }
+
+    pub fn load8(int at, int off) -> int {
+        return self.push(
+            Node::LoadNarrowAt(Narrow::Byte, Extension::Unsigned, Width::I64, at, off),
+        );
+    }
+
+    pub fn load16(int at, int off) -> int {
+        return self.push(
+            Node::LoadNarrowAt(Narrow::Half, Extension::Unsigned, Width::I64, at, off),
+        );
+    }
+
+    pub fn load32(int at, int off) -> int {
+        let v = self.push(Node::LoadAt(Width::I32, at, off));
+        return self.push(Node::Convert(Conversion::ZeroExtend, v));
+    }
+
+    pub fn store8(int at, int off, int value) {
+        let _ = self.push(Node::StoreNarrowAt(Narrow::Byte, at, off, value));
+    }
+
+    pub fn store16(int at, int off, int value) {
+        let _ = self.push(Node::StoreNarrowAt(Narrow::Half, at, off, value));
+    }
+
+    pub fn store32(int at, int off, int value) {
+        let v = self.push(Node::Convert(Conversion::Truncate, value));
+        let _ = self.push(Node::StoreAt(at, off, v));
+    }
+
+    /// Calls `name` on words; it gives one.
+    pub fn call(string name, Vec<int> args) -> int {
+        return self.push(Node::Direct(name, args, Width::I64));
+    }
+
+    /// Calls `name`, which gives nothing.
+    pub fn run(string name, Vec<int> args) {
+        let _ = self.push(Node::Direct(name, args, Width::Void));
+    }
+
+    /// The float of a word's bits, and the bits of a float.
+    pub fn float(int word) -> int {
+        return self.push(Node::Convert(Conversion::Bitcast, word));
+    }
+
+    pub fn bits(int float) -> int {
+        return self.push(Node::Convert(Conversion::Bitcast, float));
+    }
+
+    /// What was made so far, to be put into other code: it gives value `result`, which is
+    /// of the block at hand, and leaves by label `out`.
+    pub fn piece(int result, int out) -> Piece {
+        let blocks: Vec<Block> = [];
+        for b in self.blocks {
+            blocks.push(b);
+        }
+        blocks.push(new Block(self.params, self.nodes, Exit::Unset));
+        return new Piece(blocks, self.places, self.next, result, out);
+    }
+
+    /// Goes on with the code of `p` on `args`; it leaves by label `out`. Gives its value.
+    pub fn stamp(Piece p, Vec<int> args, int out) -> int {
+        let ids: Vec<int> = Vec::with_capacity(p.values);
+        for a in args {
+            ids.push(a);
+        }
+        let labels: Vec<int> = [];
+        for _ in p.blocks {
+            labels.push(-1);
+        }
+        for k in 0..p.blocks.len() {
+            let b = p.blocks[k];
+            if k > 0 {
+                if labels[k] < 0 {
+                    labels[k] = self.label();
+                }
+                let first = self.start(labels[k], b.params);
+                for i in 0..b.params.len() {
+                    ids.push(first + i);
+                }
+            }
+            for x in b.nodes {
+                ids.push(
+                    match x {
+                        Node::Const(w, n) => if w == Width::I64 {
+                            self.int(n)
+                        } else {
+                            self.push(x)
+                        },
+                        default => self.push(remap_node(x, ids)),
+                    },
+                );
+            }
+            match remap_exit(b.exit, ids) {
+                Exit::Unset => {},
+                Exit::Jump(e) => self.end(Exit::Jump(self.outside(p, e, labels, out))),
+                Exit::Branch(c, yes, no) => {
+                    let first = self.outside(p, yes, labels, out);
+                    self.end(Exit::Branch(c, first, self.outside(p, no, labels, out)));
+                },
+                default => self.end(remap_exit(b.exit, ids)),
+            }
+        }
+        return ids[p.result];
+    }
+
+    /// Edge `e` of `p` with the label of its block here.
+    fn outside(Piece p, Edge e, Vec<int> labels, int out) -> Edge {
+        if e.target == p.out {
+            return new Edge(out, e.args);
+        }
+        let at = p.places[e.target];
+        if labels[at] < 0 {
+            labels[at] = self.label();
+        }
+        return new Edge(labels[at], e.args);
+    }
+
+    /// The function, for the backend.
+    pub fn finish(Width result) -> Result<Graph, string> {
+        let blocks: Vec<Block> = [];
+        for b in self.blocks {
+            let exit = match b.exit {
+                Exit::Jump(e) => Exit::Jump(self.placed(e)?),
+                Exit::Branch(c, yes, no) => Exit::Branch(c, self.placed(yes)?, self.placed(no)?),
+                default => b.exit,
+            };
+            blocks.push(new Block(b.params, b.nodes, exit));
+        }
+        return match scheduled_graph(new Procedure(blocks, result)) {
+            Result::Ok(g) => Result::Ok(g),
+            Result::Err(why) => Result::Err(said(why)),
+        };
+    }
+
+    fn placed(Edge e) -> Result<Edge, string> {
+        let to = self.places[e.target];
+        if to < 0 {
+            raise "a block that nothing made";
+        }
+        return Result::Ok(new Edge(to, e.args));
+    }
+}
+
+/// Code to put into other code more than once (`Code::piece`).
+class Piece {
+    pub blocks: Vec<Block>,
+    /// Where the block of each label is.
+    pub places: Vec<int>,
+    /// How many values it has with those it takes.
+    pub values: int,
+    pub result: int,
+    pub out: int,
+}
+
+/// What the backend says is wrong.
+fn said(Error why) -> string {
+    return match why {
+        Error::SignatureMismatch(name) => "another signature of " + name,
+        Error::CallArity(id, want, got) => format("call %i takes %i, not %i", id, want, got),
+        Error::CallWidth(id, arg, _, _) => format("argument %i of call %i", arg, id),
+        Error::MissingExit(b) => format("block %i has no end", b),
+        Error::InvalidTarget(b, to) => format("block %i goes to %i", b, to),
+        Error::EdgeArity(b, to) => format("the edge from %i to %i", b, to),
+        Error::EdgeWidth(b, to, arg) => format("value %i of the edge from %i to %i", arg, b, to),
+        Error::InvalidLocal(b, v) => format("value %i in block %i", v, b),
+        Error::InvalidValue(b, v) => format("no value %i in block %i", v, b),
+        Error::NotDominating(b, v) => format("value %i is not made on each way to block %i", v, b),
+        Error::InvalidCondition(b) => format("the condition of block %i", b),
+        Error::JumpRange(n) => format("a jump over %i", n),
+        Error::InvalidOperand(id, v) => format("operand %i of %i", v, id),
+        Error::MixedWidths(id) => format("the operands of %i", id),
+        Error::InvalidAddress(id) => format("the address of %i", id),
+        Error::InvalidOffset(id, n) => format("the offset %i of %i", n, id),
+        Error::InvalidSlot(id, n) => format("slot %i of %i bytes", id, n),
+        Error::InvalidConversion(id) => format("the conversion %i", id),
+        Error::InvalidBoolean(id) => format("the condition %i", id),
+        Error::InvalidFloat(id) => format("the float %i", id),
+        Error::WrongResult => "another result than it says",
+        Error::TooManyParameters(n) => format("%i values between blocks", n),
+        Error::TooManyArguments(n) => format("%i arguments", n),
+        Error::RegisterPressure(n) => format("too few registers for %i", n),
+        Error::FrameLimit(n) => format("a frame of %i bytes", n),
+        Error::Unsupported(what) => "no " + what,
+        Error::BadSymbol => "a bad symbol",
+        Error::DuplicateSymbol => "a symbol twice",
+        default => "something the backend refuses",
+    };
+}

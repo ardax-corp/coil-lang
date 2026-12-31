@@ -1,0 +1,544 @@
+// What is known of the size of the integers of a function, so that an operation that cannot
+// overflow is not checked. A value has bounds from how it is made, everywhere, and from the
+// comparisons that every way to a block goes through, in that block.
+use mir::func::Func;
+use mir::inst::Inst;
+use mir::inst::BinOp;
+use mir::inst::CmpOp;
+use mir::inst::Op;
+use mir::inst::PhiArg;
+use mir::inst::Term;
+use native::frame::Frame;
+
+/// A bound this far out says nothing. The sum of two within it is a 64-bit integer.
+const FAR = 2305843009213693952;
+
+/// No array and no string has as many elements.
+const LONGEST = 281474976710656;
+
+/// How many blocks up the tree of dominators are looked at.
+const UP = 24;
+
+/// Bounds of a value, both included. `below` and `above`: it is not the largest integer, and
+/// not the smallest.
+class Bounds {
+    pub low: int,
+    pub high: int,
+    pub below: bool,
+    pub above: bool,
+}
+
+/// The range with these bounds.
+fn within(int low, int high) -> Bounds {
+    return new Bounds(
+        most(-FAR, least(low, FAR)),
+        least(FAR, most(high, -FAR)),
+        high < FAR,
+        low > -FAR,
+    );
+}
+
+fn anything() -> Bounds {
+    return new Bounds(-FAR, FAR, false, false);
+}
+
+impl Bounds {
+    /// Whether the lower bound says something, and the upper one.
+    pub fn floor() -> bool {
+        return self.low > -FAR;
+    }
+
+    pub fn roof() -> bool {
+        return self.high < FAR;
+    }
+}
+
+shared class Ranges {
+    f: Func,
+    of: Vec<Bounds>,
+    /// The operation that makes each value, as block and place, -1 for none.
+    block: Vec<int>,
+    place: Vec<int>,
+    /// The nearest block every way to each goes through, -1 for the entry.
+    parent: Vec<int>,
+    /// The block before each that has one alone, or -1.
+    only: Vec<int>,
+}
+
+/// The nearest dominator of each block, and the one block before it where there is one.
+fn parents(Frame m) -> (Vec<int>, Vec<int>) {
+    let f = m.f;
+    let n = f.blocks.len();
+    let at: Vec<int> = [];
+    let preds: Vec<Vec<int>> = [];
+    let parent: Vec<int> = [];
+    let only: Vec<int> = [];
+    for _ in 0..n {
+        at.push(-1);
+        parent.push(-1);
+        only.push(-1);
+        let none: Vec<int> = [];
+        preds.push(none);
+    }
+    for i in 0..m.order.len() {
+        at[m.order[i]] = i;
+    }
+    for b in m.order {
+        for next in f.blocks[b].targets() {
+            preds[next].push(b);
+        }
+    }
+    let again = true;
+    while again {
+        again = false;
+        for b in m.order {
+            if at[b] == 0 {
+                continue;
+            }
+            let found = -1;
+            for p in preds[b] {
+                if at[p] != 0 && parent[p] < 0 {
+                    continue;
+                }
+                if found < 0 {
+                    found = p;
+                    continue;
+                }
+                let x = p;
+                while x != found {
+                    if at[x] > at[found] {
+                        x = parent[x];
+                    } else {
+                        found = parent[found];
+                    }
+                }
+            }
+            if found != parent[b] {
+                parent[b] = found;
+                again = true;
+            }
+        }
+    }
+    for b in m.order {
+        if preds[b].len() == 1 && at[b] != 0 {
+            only[b] = preds[b][0];
+        }
+    }
+    return (parent, only);
+}
+
+impl Ranges {
+    pub static fn new(Frame m) -> Ranges {
+        let f = m.f;
+        let (parent, only) = parents(m);
+        let of: Vec<Bounds> = [];
+        let block: Vec<int> = [];
+        let place: Vec<int> = [];
+        for v in 0..f.types.len() {
+            of.push(
+                match m.number(v) {
+                    Option::Some(n) => within(n, n),
+                    default => anything(),
+                },
+            );
+            block.push(-1);
+            place.push(-1);
+        }
+        let r = new Ranges(f, of, block, place, parent, only);
+        for b in m.order {
+            for i in 0..f.blocks[b].insts.len() {
+                let to = f.blocks[b].insts[i].dest;
+                r.block[to] = b;
+                r.place[to] = i;
+            }
+        }
+        for b in m.order {
+            for x in f.blocks[b].insts {
+                if m.number(x.dest).is_none() {
+                    r.of[x.dest] = r.made(x, b);
+                }
+            }
+        }
+        return r;
+    }
+
+    fn maker(int v) -> Option<Op> {
+        if self.block[v] < 0 {
+            return Option::None;
+        }
+        return Option::Some(self.f.blocks[self.block[v]].insts[self.place[v]].op);
+    }
+
+    /// The bounds of what `x`, in block `b`, gives where it gives something.
+    fn made(Inst x, int b) -> Bounds {
+        match x.op {
+            Op::ArrayLen { array: _ } => {
+                return within(0, LONGEST);
+            },
+            Op::Phi { ty: _, args } => {
+                return self.merged(x.dest, args);
+            },
+            Op::Select {
+                ty: _,
+                cond: _,
+                yes,
+                no,
+            } => {
+                let one = self.at(yes, b);
+                let other = self.at(no, b);
+                return within(least(one.low, other.low), most(one.high, other.high));
+            },
+            Op::Bin {
+                op,
+                ty: _,
+                lhs,
+                rhs,
+            } => {
+                return result(op, self.at(lhs, b), self.at(rhs, b));
+            },
+            default => {},
+        }
+        return anything();
+    }
+
+    /// A value that only grows, or only shrinks, from what it starts with stays on that side.
+    fn merged(int dest, Vec<PhiArg> args) -> Bounds {
+        let low = FAR;
+        let high = -FAR;
+        for a in args {
+            if a.value == dest {
+                continue;
+            }
+            if self.block[a.value] >= 0 && self.block[a.value] >= 0 {
+                if let Option::Some(
+                    Op::Bin {
+                        op,
+                        ty: _,
+                        lhs,
+                        rhs,
+                    },
+                ) = self.maker(a.value) {
+                    let step = self.of[rhs];
+                    if lhs == dest && (op == BinOp::Add || op == BinOp::Sub) {
+                        let grows = if op == BinOp::Add {
+                            step.low >= 0
+                        } else {
+                            step.high <= 0
+                        };
+                        let shrinks = if op == BinOp::Add {
+                            step.high <= 0
+                        } else {
+                            step.low >= 0
+                        };
+                        if grows || shrinks {
+                            if !grows {
+                                low = -FAR;
+                            }
+                            if !shrinks {
+                                high = FAR;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            let one = self.at(a.value, a.block);
+            low = least(low, one.low);
+            high = most(high, one.high);
+        }
+        return if low > high {
+            anything()
+        } else {
+            within(low, high)
+        };
+    }
+
+    /// The bounds of value `v` in block `b`.
+    pub fn at(int v, int b) -> Bounds {
+        let r = self.of[v];
+        if r.floor() && r.roof() {
+            return r;
+        }
+        let steps = 0;
+        while b >= 0 && steps < UP {
+            let p = self.only[b];
+            if p >= 0 {
+                if let Term::Br { cond, taken, not_taken } = self.f.blocks[p].end() {
+                    if taken != not_taken {
+                        r = self.told(r, v, cond, taken == b);
+                    }
+                }
+            }
+            b = self.parent[b];
+            steps += 1;
+        }
+        return r;
+    }
+
+    /// `r` with what condition `cond`, which is `holds`, says of `v`.
+    fn told(Bounds r, int v, int cond, bool holds) -> Bounds {
+        if let Option::Some(
+            Op::Cmp {
+                op,
+                ty: _,
+                lhs,
+                rhs,
+            },
+        ) = self.maker(cond) {
+            if (lhs == v) == (rhs == v) {
+                return r;
+            }
+            let how = if lhs == v {
+                op
+            } else {
+                turned(op)
+            };
+            let than = self.of[if lhs == v {
+                rhs
+            } else {
+                lhs
+            }];
+            if !holds {
+                how = against(how);
+            }
+            let low = r.low;
+            let high = r.high;
+            let below = r.below;
+            let above = r.above;
+            match how {
+                CmpOp::Lt => {
+                    high = least(high, than.high - 1);
+                    below = true;
+                },
+                CmpOp::Le => {
+                    high = least(high, than.high);
+                    below = below || than.below;
+                },
+                CmpOp::Gt => {
+                    low = most(low, than.low + 1);
+                    above = true;
+                },
+                CmpOp::Ge => {
+                    low = most(low, than.low);
+                    above = above || than.above;
+                },
+                CmpOp::Eq => {
+                    high = least(high, than.high);
+                    low = most(low, than.low);
+                },
+                default => {},
+            }
+            // A bound that said nothing says nothing one closer.
+            if !than.roof() && high == FAR - 1 {
+                high = FAR;
+            }
+            if !than.floor() && low == 1 - FAR {
+                low = -FAR;
+            }
+            if low > high {
+                // Nothing gets here.
+                return r;
+            }
+            return new Bounds(low, high, below || high < FAR, above || low > -FAR);
+        }
+        return r;
+    }
+
+    /// Whether the result of `op` of `a` and `b`, in block `at`, is a 64-bit integer.
+    pub fn fits(BinOp op, int a, int b, int at) -> bool {
+        return holds(op, self.at(a, at), self.at(b, at));
+    }
+
+    /// Whether `v` is never negative, or never positive.
+    pub fn signs(int v, int at) -> (bool, bool) {
+        let r = self.at(v, at);
+        return (r.low >= 0, r.high <= 0);
+    }
+}
+
+fn least(int a, int b) -> int {
+    return if a < b {
+        a
+    } else {
+        b
+    };
+}
+
+fn most(int a, int b) -> int {
+    return if a > b {
+        a
+    } else {
+        b
+    };
+}
+
+/// The comparison with its sides changed, and the one that holds where `op` does not.
+fn turned(CmpOp op) -> CmpOp {
+    return match op {
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+        CmpOp::Eq => CmpOp::Eq,
+        default => CmpOp::Ne,
+    };
+}
+
+fn against(CmpOp op) -> CmpOp {
+    return match op {
+        CmpOp::Lt => CmpOp::Ge,
+        CmpOp::Le => CmpOp::Gt,
+        CmpOp::Gt => CmpOp::Le,
+        CmpOp::Ge => CmpOp::Lt,
+        CmpOp::Ne => CmpOp::Eq,
+        default => CmpOp::Ne,
+    };
+}
+
+/// How far from zero it can be.
+fn size(Bounds r) -> int {
+    return most(r.high, -r.low);
+}
+
+fn holds(BinOp op, Bounds a, Bounds b) -> bool {
+    match op {
+        BinOp::Add => {
+            let up = a.roof() && b.roof() ||
+                     a.high <= 0 ||
+                     b.high <= 0 ||
+                     a.below && b.high <= 1 ||
+                     b.below && a.high <= 1;
+            let down = a.floor() && b.floor() ||
+                       a.low >= 0 ||
+                       b.low >= 0 ||
+                       a.above && b.low >= -1 ||
+                       b.above && a.low >= -1;
+            return up && down;
+        },
+        BinOp::Sub => {
+            let up = a.roof() && b.floor() || a.high < 0 || b.low >= 0 || a.below && b.low >= -1;
+            let down = a.floor() && b.roof() || a.low >= 0 || b.high <= 0 || a.above && b.high <= 1;
+            return up && down;
+        },
+        BinOp::Mul => {
+            if !(a.floor() && a.roof() && b.floor() && b.roof()) {
+                return false;
+            }
+            let one = size(a);
+            let other = size(b);
+            return one == 0 || other <= FAR / one;
+        },
+        default => {
+            return false;
+        },
+    }
+}
+
+/// The bounds of `op` of values with these, where it gives a result.
+fn result(BinOp op, Bounds a, Bounds b) -> Bounds {
+    match op {
+        BinOp::BitAnd => {
+            if a.low >= 0 && b.low >= 0 {
+                return within(0, least(a.high, b.high));
+            }
+            if a.low >= 0 {
+                return within(0, a.high);
+            }
+            if b.low >= 0 {
+                return within(0, b.high);
+            }
+        },
+        BinOp::Rem => {
+            // It has the sign of the first, and is smaller than the second.
+            let top = least(size(b) - 1, size(a));
+            if size(b) > 0 && size(b) < FAR {
+                return within(
+                    if a.low >= 0 {
+                        0
+                    } else {
+                        -top
+                    },
+                    if a.high <= 0 {
+                        0
+                    } else {
+                        top
+                    },
+                );
+            }
+            if a.low >= 0 {
+                return within(0, a.high);
+            }
+        },
+        BinOp::Shr => {
+            if a.low >= 0 {
+                let n = if b.low >= 0 && b.low <= 63 {
+                    b.low
+                } else {
+                    0
+                };
+                return if n > 1 {
+                    // Of any integer, a shift by two leaves less than `FAR`.
+                    within(
+                        0,
+                        if a.roof() {
+                            a.high >> n
+                        } else {
+                            FAR >> (n - 2)
+                        },
+                    )
+                } else {
+                    within(0, a.high)
+                };
+            }
+        },
+        BinOp::Add => {
+            if a.floor() || a.roof() {
+                return within(
+                    if a.floor() && b.floor() {
+                        a.low + b.low
+                    } else {
+                        -FAR
+                    },
+                    if a.roof() && b.roof() {
+                        a.high + b.high
+                    } else {
+                        FAR
+                    },
+                );
+            }
+        },
+        BinOp::Sub => {
+            return within(
+                if a.floor() && b.roof() {
+                    a.low - b.high
+                } else {
+                    -FAR
+                },
+                if a.roof() && b.floor() {
+                    a.high - b.low
+                } else {
+                    FAR
+                },
+            );
+        },
+        BinOp::Mul => {
+            if holds(op, a, b) {
+                if a.low >= 0 && b.low >= 0 {
+                    return within(a.low * b.low, a.high * b.high);
+                }
+                let all = size(a) * size(b);
+                return within(-all, all);
+            }
+            if a.low >= 0 && b.low >= 0 {
+                return within(0, FAR);
+            }
+        },
+        BinOp::Div => {
+            if a.low >= 0 && b.low >= 1 {
+                return within(0, a.high);
+            }
+        },
+        default => {},
+    }
+    return anything();
+}

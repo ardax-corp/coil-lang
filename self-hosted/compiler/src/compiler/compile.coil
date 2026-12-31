@@ -29,6 +29,7 @@ use compiler::hir::literal;
 use compiler::mono::instances;
 use compiler::load::Module;
 use compiler::load::Modules;
+use compiler::load::imported_first;
 use compiler::load::read;
 use compiler::expand::Macros;
 use compiler::expand::expand;
@@ -421,12 +422,18 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
         statics.push(new Static(made.from.len() + k, k, 1, false));
         labels.push(labels.len());
     }
+    // One may read those of the modules its own imports.
+    let of_modules: Vec<Vec<Static>> = [];
+    for _ in program.modules {
+        let none: Vec<Static> = [];
+        of_modules.push(none);
+    }
     for c in checked.constants {
         slots.push(next);
         makers.push(c.made_by);
         if c.made_by >= 0 && checked.refusals[c.made_by].is_none() {
             let words = slots_of(c.ty, checked.enums).len();
-            statics
+            of_modules[c.module]
                 .push(
                     new Static(
                         c.made_by,
@@ -439,6 +446,11 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
                     ),
                 );
             next += words;
+        }
+    }
+    for m in imported_first(program.modules) {
+        for x in of_modules[m] {
+            statics.push(x);
         }
     }
     let called: Vec<string> = [];

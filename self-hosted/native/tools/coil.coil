@@ -1,0 +1,60 @@
+// `coil` with nothing of the Rust compiler in it, as far as it goes:
+//
+//     coil package [FLAGS] --prelude DIR [--root DIR]... [--opt] [--link FILE]... FILE.coil [-o PROGRAM]
+//
+// makes a program with Armature and `cc`. The commands that run code as they make it (`run`,
+// `test`, `debug`) say that there is no JIT. `--prelude` has the text of the runtime's modules
+// (`compiler/src/prelude`), and `--link` names an object or a library for `cc`. `--runtime DIR`
+// keeps the runtime's code in a folder, which is for this program and this prelude alone.
+use env::args;
+use io::file::write_bytes;
+use io::fs::remove_file;
+use link::build::{Builder, load};
+use native::driver::Package;
+use native::driver::asked;
+use native::runtimes::Runtimes;
+use process::{ProcessError, exec};
+
+fn main() {
+    let argv = args().unwrap_or(Vec::new());
+    if argv.len() > 0 {
+        // The first is the program itself.
+        let _ = argv.remove(0);
+    }
+    if let Result::Err(why) = run(argv) {
+        panic why;
+    }
+}
+
+fn run(Vec<string> argv) -> Result<unit, string> {
+    let what = asked(argv)?;
+    let prelude = "";
+    let kept = "";
+    for i in 0..argv.len() - 1 {
+        if argv[i] == "--runtime" {
+            kept = argv[i + 1];
+        }
+        if argv[i] == "--prelude" {
+            prelude = argv[i + 1];
+        }
+    }
+    let make = Builder::of(argv);
+    let l = make.linked(what.file)?;
+    let code = Runtimes::new(load(prelude + "/rt.coil")?, kept).object(l, make.faster)?;
+    let object = what.out + ".o";
+    if write_bytes(object, code).is_err() {
+        raise "cannot write " + object;
+    }
+    let line: Vec<string> = ["-o", what.out, object];
+    for x in what.linked {
+        line.push(x);
+    }
+    line.push("-lm");
+    let status = exec("cc", line);
+    let _ = remove_file(object);
+    return match status {
+        Result::Ok(0) => Result::Ok(()),
+        Result::Ok(n) => Result::Err("`cc` ended with " + n.show()),
+        Result::Err(_) => Result::Err("cannot run `cc`, which links the program"),
+    };
+}

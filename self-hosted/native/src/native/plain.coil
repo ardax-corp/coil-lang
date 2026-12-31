@@ -1,0 +1,771 @@
+// The code of a function that has no frame of the program's: one of the runtime
+// written in Coil, or one of a memory strategy, which works on words and memory and
+// calls C functions.
+use armature::graph::Graph;
+use armature::ir::Binary;
+use armature::ir::Conversion;
+use armature::ir::Extension;
+use armature::ir::FloatCmp;
+use armature::ir::FloatOp;
+use armature::ir::Node;
+use armature::ir::Unary;
+use armature::ir::Width;
+use collections::map::HashMap;
+use mir::func::Func;
+use mir::host::HOSTS;
+use mir::host::host_id;
+use mir::inst::BinOp;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::Term;
+use mir::inst::UnaryOp;
+use native::code::Code;
+use native::code::Piece;
+use native::frame::Frame;
+use native::frame::Known;
+use native::frame::constants;
+use native::frame::follow;
+use native::layout::CTX_BAIL;
+use native::layout::CTX_ALLOC_BUMPS;
+use native::layout::CTX_ALLOC_COUNTS;
+use native::layout::CTX_HEAP;
+use native::names::LAYOUT_VALUES;
+use native::names::SLAB_HOOKS;
+use native::names::SLAB_SYMBOLS;
+use native::runtime::CODE_OF;
+use native::runtime::FROM_C;
+use native::runtime::RUNTIME_PATH;
+use string::slice_bytes;
+use text::{Searchable, Text};
+
+/// The functions the backend itself has for the atomic operations.
+const CAS: string = "coil_atomic_cas";
+
+const FETCH_ADD: string = "coil_atomic_add";
+
+const HASH: string = "coil_hash_bytes";
+
+static let LOAD8: int = host_id("mem_load8");
+
+static let LOAD16: int = host_id("mem_load16");
+
+static let LOAD32: int = host_id("mem_load32");
+
+static let LOAD64: int = host_id("mem_load64");
+
+static let STORE8: int = host_id("mem_store8");
+
+static let STORE16: int = host_id("mem_store16");
+
+static let STORE32: int = host_id("mem_store32");
+
+static let STORE64: int = host_id("mem_store64");
+
+static let CAS64: int = host_id("mem_cas64");
+
+static let FETCH_ADD64: int = host_id("mem_fetch_add64");
+
+static let HEAP: int = host_id("mem_heap");
+
+static let SHARES: int = host_id("mem_shares");
+
+static let CYCLIC: int = host_id("mem_cyclic");
+
+static let COUNT_SHARED: int = host_id("mem_count_shared");
+
+static let RELEASE_LAST: int = host_id("mem_release_last");
+
+static let RELEASE_WORD: int = host_id("mem_release_word");
+
+static let RELEASE_TREE: int = host_id("mem_release_tree");
+
+static let COUNTERS: int = host_id("mem_counters");
+
+static let BUMPS: int = host_id("mem_bumps");
+
+static let LAYOUT_OF: int = host_id("mem_layout");
+
+static let REGION_REFILL: int = host_id("mem_region_refill");
+
+static let OS_MAP: int = host_id("mem_os_map");
+
+static let OS_PAGE_SIZE: int = host_id("mem_os_page_size");
+
+static let COPY: int = host_id("mem_copy");
+
+static let HOST_AVAILABLE: int = host_id("mem_host_available");
+
+static let HOST_RESIZE: int = host_id("mem_host_resize");
+
+static let HOST_FREE: int = host_id("mem_host_free");
+
+/// What the functions of one program or of the runtime know of it.
+class Around {
+    /// The name in the object of the function with each label.
+    pub symbols: HashMap<int, string>,
+    /// Whether the program starts threads of its own, and whether its types can make a
+    /// cycle of objects.
+    pub shares: bool,
+    pub cycles: bool,
+    /// What stands for `malloc` and its like in the runtime: `gc_` where a collector looks
+    /// at the runtime's blocks, `em_` where the strategy hands the bytes out, or "".
+    pub blocks: string,
+    /// The functions that go in place where something calls them, by name: those of
+    /// `native::fast`, and `coil_hook_…` of the memory strategy.
+    pub fast: HashMap<string, Func>,
+    /// What the header of a new object has beside its kind.
+    pub born: int,
+    /// The code of those for the numbers it was wanted for.
+    pub pieces: Pieces,
+}
+
+shared class Pieces {
+    pub all: HashMap<string, Piece>,
+}
+
+/// A word a function takes: a value of the code, or a number.
+enum Arg {
+    Of(int),
+    Is(int),
+}
+
+/// The functions of the runtime that `native::fast` calls and that may end in a panic.
+static let MAY_STOP: Vec<string> = [
+    "coil_native_index",
+    "coil_native_store_index",
+    "coil_native_set_field",
+    "coil_native_cow",
+    "coil_native_cow_field",
+    "coil_native_cow_index",
+    "coil_native_array_push",
+];
+
+impl Around {
+    /// The function that stands for `malloc` or its like.
+    pub fn blocks_name(string symbol) -> string {
+        return if self.blocks == "" {
+            symbol
+        } else {
+            RUNTIME_PATH + self.blocks + symbol
+        };
+    }
+}
+
+/// Whether native `id` is one of the memory module that is code in place.
+fn is_memory(int id) -> bool {
+    for x in [
+        LOAD8,
+        LOAD16,
+        LOAD32,
+        LOAD64,
+        STORE8,
+        STORE16,
+        STORE32,
+        STORE64,
+        LAYOUT_OF,
+        CAS64,
+        FETCH_ADD64,
+        SHARES,
+        CYCLIC,
+        HEAP,
+        COUNTERS,
+        BUMPS,
+        COUNT_SHARED,
+        RELEASE_LAST,
+        RELEASE_TREE,
+        RELEASE_WORD,
+    ] {
+        if x == id {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The code of `f`. With `hooked` it is one of a memory strategy: the context comes
+/// before its parameters.
+fn plain_graph(Func f, bool hooked, Around around) -> Result<Graph, string> {
+    let widths: Vec<Width> = [];
+    if hooked {
+        widths.push(Width::I64);
+    }
+    for _ in f.params {
+        widths.push(Width::I64);
+    }
+    let c = Code::new(widths);
+    let p = new Plain(Frame::new(f, c), hooked, around, -1, -1);
+    return p.graph();
+}
+
+/// Puts the code of function `name` of `around.fast` right here, on `args`. Gives what it
+/// gives. Where a function it calls ends in a panic, the code goes to label `bail`.
+fn splice(Code c, string name, Vec<Arg> args, Around around, int bail) -> Result<int, string> {
+    // Most are wanted many times, with the same numbers.
+    let key = name;
+    // The context is value 0 of every function.
+    let given: Vec<int> = [0];
+    for a in args {
+        match a {
+            Arg::Of(id) => if id == 0 {
+                key = key + " c";
+            } else {
+                key = key + " _";
+                given.push(id);
+            },
+            Arg::Is(n) => {
+                key = key + " " + n.show();
+            },
+        }
+    }
+    if bail < 0 {
+        key = key + " -";
+    }
+    let piece = match around.pieces.all.get(key) {
+        Option::Some(p) => p,
+        Option::None => {
+            let p = piece_of(name, args, around, bail >= 0)?;
+            around.pieces.all.insert(key, p);
+            p
+        },
+    };
+    return Result::Ok(c.stamp(piece, given, bail));
+}
+
+/// The code of function `name` on `args`, of which only the numbers count.
+fn piece_of(string name, Vec<Arg> args, Around around, bool stops) -> Result<Piece, string> {
+    let widths: Vec<Width> = [Width::I64];
+    let own: Vec<Arg> = [];
+    for a in args {
+        match a {
+            Arg::Is(_) => own.push(a),
+            Arg::Of(id) => if id == 0 {
+                own.push(a);
+            } else {
+                own.push(Arg::Of(widths.len()));
+                widths.push(Width::I64);
+            },
+        }
+    }
+    let c = Code::new(widths);
+    let out = c.label();
+    let result = put_in(
+        c,
+        name,
+        own,
+        around,
+        if stops {
+            out
+        } else {
+            -1
+        },
+    )?;
+    return Result::Ok(c.piece(result, out));
+}
+
+/// Goes on in `c` with the code of function `name` on `args`.
+fn put_in(Code c, string name, Vec<Arg> args, Around around, int bail) -> Result<int, string> {
+    let f = match around.fast.get(name) {
+        Option::Some(f) => f,
+        Option::None => {
+            raise "no function " + name + " to put in place";
+        },
+    };
+    let known = constants(f);
+    for k in 0..args.len() {
+        if let Arg::Is(n) = args[k] {
+            known.has[f.params[k]] = true;
+            known.is[f.params[k]] = n;
+        }
+    }
+    let m = Frame::of(f, c, follow(f, known, around.shares, around.cycles));
+    for k in 0..args.len() {
+        if let Arg::Of(id) = args[k] {
+            m.set_word(f.params[k], id);
+        }
+    }
+    let p = new Plain(m, true, around, -1, bail);
+    if m.order.len() == 1 {
+        p.block(m.order[0])?;
+        return Result::Ok(
+            match f.blocks[m.order[0]].end() {
+                Term::Return { lo, hi: _, more: _ } => match lo {
+                    Option::Some(v) => m.word(v),
+                    Option::None => c.int(0),
+                },
+                default => {
+                    raise name + ": no end";
+                },
+            },
+        );
+    }
+    p.join = c.label();
+    for k in 0..m.order.len() {
+        // The first goes on in the block at hand.
+        if k > 0 {
+            m.enter(m.order[k]);
+        }
+        p.block(m.order[k])?;
+        p.end(m.order[k])?;
+    }
+    return Result::Ok(c.start(p.join, [Width::I64]));
+}
+
+shared class Plain {
+    m: Frame,
+    hooked: bool,
+    around: Around,
+    /// Where it returns to, a label, and where a panic goes; -1 for a function of its own.
+    pub join: int,
+    bail: int,
+}
+
+impl Plain {
+    pub fn graph() -> Result<Graph, string> {
+        let m = self.m;
+        let next = if self.hooked {
+            1
+        } else {
+            0
+        };
+        for v in m.f.params {
+            m.set_word(v, next);
+            next += 1;
+        }
+        m.c.jump(m.labels[m.f.entry], Vec::new());
+        for b in m.order {
+            m.enter(b);
+            self.block(b)?;
+            self.end(b)?;
+        }
+        return m
+            .c
+            .finish(
+                if m.f.ret_hi.is_some() {
+                    Width::I64Pair
+                } else {
+                    Width::I64
+                },
+            );
+    }
+
+    /// What block `b` does, but for its end.
+    pub fn block(int b) -> Result<unit, string> {
+        for x in self.m.f.blocks[b].insts {
+            if !self.m.plain(x) {
+                self.op(x)?;
+            }
+        }
+        return Result::Ok(());
+    }
+
+    pub fn end(int b) -> Result<unit, string> {
+        let m = self.m;
+        match m.f.blocks[b].end() {
+            Term::Jump(to) => m.jump(b, to),
+            Term::Br { cond, taken, not_taken } => m.branch(b, cond, taken, not_taken),
+            Term::Return { lo, hi, more: _ } => {
+                let first = match lo {
+                    Option::Some(v) => m.word(v),
+                    Option::None => m.c.int(0),
+                };
+                if let Option::Some(second) = hi {
+                    first = m.c.push(Node::Words(first, m.word(second)));
+                }
+                if self.join >= 0 {
+                    m.c.jump(self.join, [first]);
+                } else {
+                    m.c.ret(first);
+                }
+            },
+            Term::Unreachable => m.c.stop(),
+            default => {
+                raise m.f.name + ": a match";
+            },
+        }
+        return Result::Ok(());
+    }
+
+    /// Function `symbol` on the values from `first` of `args`, in place.
+    fn inside(string symbol, Vec<int> args, int first) -> Result<int, string> {
+        let given: Vec<Arg> = [];
+        for k in first..args.len() {
+            given
+                .push(
+                    match self.m.number(args[k]) {
+                        Option::Some(n) => Arg::Is(n),
+                        Option::None => Arg::Of(self.m.word(args[k])),
+                    },
+                );
+        }
+        return splice(self.m.c, symbol, given, self.around, self.bail);
+    }
+
+    fn op(Inst x) -> Result<unit, string> {
+        let m = self.m;
+        let c = m.c;
+        match x.op {
+            Op::Bin {
+                op,
+                ty: _,
+                lhs,
+                rhs,
+            } => {
+                let by = match op {
+                    BinOp::Shl => Binary::Shl,
+                    BinOp::Shr => Binary::ShrS,
+                    default => {
+                        raise m.f.name + ": an operation that may stop";
+                    },
+                };
+                m.set(x.dest, c.op(by, m.word(lhs), m.word(rhs)));
+            },
+            Op::HostInvoke {
+                hi: _,
+                id,
+                layout: _,
+                args,
+            } => {
+                let a: Vec<int> = [];
+                for v in args {
+                    a.push(m.word(v));
+                }
+                m.set_word(x.dest, self.host(id, a, args)?);
+            },
+            Op::Call {
+                hi,
+                more: _,
+                target,
+                args,
+            } => {
+                let a: Vec<int> = [];
+                for v in args {
+                    a.push(m.word(v));
+                }
+                let name = match self.around.symbols.get(target) {
+                    Option::Some(name) => name,
+                    Option::None => {
+                        raise m.f.name + ": a call of a function of another part";
+                    },
+                };
+                if self.join >= 0 && name.starts_with(RUNTIME_PATH + "fast_") {
+                    let of = slice_bytes(name, RUNTIME_PATH.len(), name.len()).unwrap_or("");
+                    m.set_word(x.dest, self.inside(of, args, 0)?);
+                    return Result::Ok(());
+                }
+                if let Option::Some(second) = hi {
+                    let both = c.push(Node::Direct(name, a, Width::I64Pair));
+                    m.set_word(x.dest, c.push(Node::Word(both, 0)));
+                    m.set_word(second, c.push(Node::Word(both, 1)));
+                    return Result::Ok(());
+                }
+                m.set_word(x.dest, c.call(name, a));
+            },
+            Op::ExternCall { sig, args } => {
+                if sig.symbol.starts_with("coil_hook_") {
+                    // The context goes without saying.
+                    m.set_word(x.dest, self.inside(sig.symbol, args, 4)?);
+                    return Result::Ok(());
+                }
+                if sig.symbol == "coil_born" {
+                    m.set(x.dest, c.int(self.around.born | m.number(args[3]).unwrap_or(0)));
+                    return Result::Ok(());
+                }
+                let a: Vec<int> = [];
+                for k in 3..args.len() {
+                    a.push(m.word(args[k]));
+                }
+                m.set_word(x.dest, self.outside(self.block_call(sig.symbol), a));
+                if self.bail >= 0 && may_stop(sig.symbol) {
+                    let next = c.label();
+                    c.branch(c.with(Binary::Ne, c.load(0, CTX_BAIL), 0), self.bail, next);
+                    m.at(next);
+                }
+            },
+            // The library of a C function, which nothing here asks for.
+            Op::LoadStatic { slot: _ } => m.fix(x.dest, 0),
+            default => {
+                raise m.f.name + ": an operation the runtime may not have";
+            },
+        }
+        return Result::Ok(());
+    }
+
+    /// What the function calls for the C function `symbol`.
+    fn block_call(string symbol) -> string {
+        let at = self.around.blocks;
+        if at == "" ||
+           symbol != "malloc" && symbol != "calloc" && symbol != "realloc" && symbol != "free" {
+            return symbol;
+        }
+        // The blocks of `mem::host` are the program's.
+        for own in FROM_C {
+            if self.m.f.name.starts_with(RUNTIME_PATH + own) {
+                return symbol;
+            }
+        }
+        return self.around.blocks_name(symbol);
+    }
+
+    /// Native `id` of the memory module on the words `a`, the values `of`.
+    pub fn host(int id, Vec<int> a, Vec<int> of) -> Result<int, string> {
+        let m = self.m;
+        let c = m.c;
+        if id == LOAD64 {
+            return Result::Ok(c.load(a[0], 0));
+        }
+        if id == STORE64 {
+            c.store(a[0], 0, a[1]);
+            return Result::Ok(c.int(0));
+        }
+        if id == LOAD8 {
+            return Result::Ok(c.load8(a[0], 0));
+        }
+        if id == LOAD16 {
+            return Result::Ok(c.load16(a[0], 0));
+        }
+        if id == LOAD32 {
+            return Result::Ok(c.load32(a[0], 0));
+        }
+        if id == STORE8 {
+            c.store8(a[0], 0, a[1]);
+            return Result::Ok(c.int(0));
+        }
+        if id == STORE16 {
+            c.store16(a[0], 0, a[1]);
+            return Result::Ok(c.int(0));
+        }
+        if id == STORE32 {
+            c.store32(a[0], 0, a[1]);
+            return Result::Ok(c.int(0));
+        }
+        if id == LAYOUT_OF {
+            if let Option::Some(k) = m.number(of[0]) {
+                return Result::Ok(
+                    c.int(
+                        if k < 0 || k >= LAYOUT_VALUES.len() {
+                            -1
+                        } else {
+                            LAYOUT_VALUES[k]
+                        },
+                    ),
+                );
+            }
+            if self.hooked {
+                return Result::Ok(c.call(RUNTIME_PATH + "layout_value", a));
+            }
+            raise m.f.name + ": `layout` of what is no constant";
+        }
+        if id == CAS64 {
+            return Result::Ok(c.call(CAS, a));
+        }
+        if id == FETCH_ADD64 {
+            return Result::Ok(c.call(FETCH_ADD, a));
+        }
+        if id == SHARES {
+            return Result::Ok(
+                c.int(
+                    if self.around.shares {
+                        1
+                    } else {
+                        0
+                    },
+                ),
+            );
+        }
+        if id == CYCLIC {
+            return Result::Ok(
+                c.int(
+                    if self.around.cycles {
+                        1
+                    } else {
+                        0
+                    },
+                ),
+            );
+        }
+        // One of `native::fast` has the context first too.
+        if !self.hooked && !m.f.name.starts_with(RUNTIME_PATH + "fast_") {
+            raise m.f.name + ": the native " + HOSTS[id];
+        }
+        if id == HEAP {
+            return Result::Ok(c.load(0, CTX_HEAP));
+        }
+        if id == COUNTERS {
+            return Result::Ok(c.load(0, CTX_ALLOC_COUNTS));
+        }
+        if id == BUMPS {
+            return Result::Ok(c.load(0, CTX_ALLOC_BUMPS));
+        }
+        if id == COUNT_SHARED {
+            let _ = c.call("coil_native_rc", [0, a[0], a[1]]);
+            return Result::Ok(c.int(0));
+        }
+        if id == RELEASE_LAST {
+            return Result::Ok(c.call("coil_rc_last", [0, a[0]]));
+        }
+        if id == RELEASE_TREE {
+            return Result::Ok(c.call("coil_rc_tree", [0, a[0]]));
+        }
+        if id == RELEASE_WORD {
+            // 3 for the last owner of a known object, 1 for one of any word.
+            let how = c.with(Binary::Or, c.with(Binary::Shl, a[1], 1), 1);
+            let _ = c.call("coil_native_rc", [0, a[0], how]);
+            return Result::Ok(c.int(0));
+        }
+        let pages = id >= OS_MAP && id <= OS_PAGE_SIZE;
+        if pages || id == COPY || (id >= HOST_AVAILABLE && id <= HOST_FREE) {
+            let slab = m.f.name.starts_with("mem::slab::");
+            if slab || m.f.name.ends_with("stack") {
+                // It knows no context, only the runtime's `st_service`, which a stack's gets
+                // as such and a slab's in a record, with the stock it is for behind it.
+                let given: Vec<int> = [c.int(id)];
+                for v in a {
+                    given.push(v);
+                }
+                while given.len() < 4 {
+                    given.push(c.int(0));
+                }
+                let service = 0;
+                if slab {
+                    if id != COPY && id != HOST_RESIZE {
+                        given[3] = c.load(0, 8);
+                    }
+                    service = c.load(0, 0);
+                }
+                return Result::Ok(c.push(Node::Call(service, given, Width::I64)));
+            }
+        }
+        if id == REGION_REFILL || pages {
+            let slot = c.push(Node::StackSlot(8 * a.len() + 8));
+            for k in 0..a.len() {
+                c.store(slot, 8 * k, a[k]);
+            }
+            return Result::Ok(
+                c.call("coil_native_host_mem", [0, c.int(id), c.int(0), slot, c.int(a.len())]),
+            );
+        }
+        raise m.f.name + ": the native " + HOSTS[id];
+    }
+
+    /// The C function `name` on `a`: one that C has, or what the runtime calls by such
+    /// a name.
+    fn outside(string name, Vec<int> a) -> int {
+        let c = self.m.c;
+        if !name.starts_with("coil_") {
+            return c.call(name, a);
+        }
+        if name.starts_with(CODE_OF) {
+            let of = slice_bytes(name, CODE_OF.len(), name.len()).unwrap_or("");
+            return c.push(Node::Address(symbol_of(RUNTIME_PATH + of)));
+        }
+        if name.starts_with("coil_rt_call") {
+            let args: Vec<int> = [];
+            for k in 1..a.len() {
+                args.push(a[k]);
+            }
+            return c.push(Node::Call(a[0], args, Width::I64));
+        }
+        if name == "coil_rt_global" {
+            return c.push(Node::Address(name));
+        }
+        if name == "coil_rt_environ" {
+            return c.push(Node::Address("environ"));
+        }
+        if name == "coil_rt_exports" {
+            return c.push(Node::Address("coil_aot_exports"));
+        }
+        if name == "coil_rt_messages" {
+            return c.push(Node::Address("coil_rt_texts"));
+        }
+        if name == "coil_rt_hash_bytes" {
+            return c.call(HASH, a);
+        }
+        for (n, op) in [
+            ("coil_rt_sdiv", Binary::DivS),
+            ("coil_rt_srem", Binary::RemS),
+            ("coil_rt_udiv", Binary::DivU),
+            ("coil_rt_urem", Binary::RemU),
+            ("coil_rt_umulh", Binary::MulHighU),
+        ] {
+            if n == name {
+                return c.op(op, a[0], a[1]);
+            }
+        }
+        for (n, op) in [
+            ("coil_rt_fadd", FloatOp::Add),
+            ("coil_rt_fsub", FloatOp::Sub),
+            ("coil_rt_fmul", FloatOp::Mul),
+            ("coil_rt_fdiv", FloatOp::Div),
+        ] {
+            if n == name {
+                return c.bits(c.push(Node::Float(op, c.float(a[0]), c.float(a[1]))));
+            }
+        }
+        if name == "coil_rt_fneg" {
+            return c.bits(c.push(Node::Unary(Unary::FloatNeg, c.float(a[0]))));
+        }
+        if name == "coil_rt_fcmp" {
+            let x = c.float(a[0]);
+            let y = c.float(a[1]);
+            let less = c.word(c.floats(FloatCmp::Lt, x, y));
+            let more = c.word(c.floats(FloatCmp::Gt, x, y));
+            let none = c.word(c.floats(FloatCmp::Unordered, x, y));
+            let order = c.op(Binary::Sub, more, less);
+            return c.op(Binary::Add, order, c.op(Binary::Add, none, none));
+        }
+        if name == "coil_rt_i2f" {
+            return c.bits(c.push(Node::Convert(Conversion::ToF64(Extension::Signed), a[0])));
+        }
+        if name == "coil_rt_f2i" {
+            return c.push(Node::Convert(Conversion::SaturateI64(Extension::Signed), c.float(a[0])));
+        }
+        if name == "coil_rt_round32" {
+            let low = c.push(Node::Convert(Conversion::Demote, c.float(a[0])));
+            return c.bits(c.push(Node::Convert(Conversion::Promote, low)));
+        }
+        if name == "coil_rt_widen32" {
+            let half = c.push(Node::Convert(Conversion::Truncate, a[0]));
+            let low = c.push(Node::Convert(Conversion::Bitcast, half));
+            return c.bits(c.push(Node::Convert(Conversion::Promote, low)));
+        }
+        if name == "coil_rt_narrow32" {
+            let low = c.push(Node::Convert(Conversion::Demote, c.float(a[0])));
+            let half = c.push(Node::Convert(Conversion::Bitcast, low));
+            return c.push(Node::Convert(Conversion::ZeroExtend, half));
+        }
+        if name == "coil_rt_fmod" || name == "coil_rt_pow" {
+            let of = slice_bytes(name, "coil_rt_".len(), name.len()).unwrap_or("");
+            return c.bits(c.push(Node::Direct(of, [c.float(a[0]), c.float(a[1])], Width::F64)));
+        }
+        return c.call(name, a);
+    }
+}
+
+/// The name in the object of function `name` of the program.
+fn symbol_of(string name) -> string {
+    for (symbol, body) in native::names::ENTRIES {
+        if body == name {
+            return symbol;
+        }
+    }
+    for (symbol, body) in native::names::CALLBACKS {
+        if body == name {
+            return symbol;
+        }
+    }
+    for (symbol, body) in native::names::FAMILIES {
+        if body == name {
+            return symbol;
+        }
+    }
+    return name;
+}
+
+fn may_stop(string symbol) -> bool {
+    for x in MAY_STOP {
+        if x == symbol {
+            return true;
+        }
+    }
+    return false;
+}

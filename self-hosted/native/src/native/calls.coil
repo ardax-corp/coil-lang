@@ -1,0 +1,1272 @@
+// Calls of C functions, on x86-64 Linux: where each word of the arguments and of the
+// result goes, the code of a call, what C calls (a callback, an `extern fn`), and the
+// tables the runtime reads of all this.
+//
+// Armature passes words and floats, each in the next register of its kind and then on
+// the stack. It has no struct on the stack and no function with `...`, so `plan` says
+// which word goes where: the registers for words, those for floats, and the stack. When
+// something is on the stack, zeros fill the registers for words that are left, and the
+// words behind them are on the stack in their order.
+use armature::data::Pointer;
+use armature::elf::Module;
+use armature::graph::Graph;
+use armature::ir::Binary;
+use armature::ir::Conversion;
+use armature::ir::Error;
+use armature::ir::Node;
+use armature::ir::Width;
+use collections::map::HashMap;
+use compiler::externs::{External, Shaped};
+use link::link::Linked;
+use mir::func::Func;
+use mir::inst::AllocKind;
+use mir::inst::CStruct;
+use mir::inst::ExternSig;
+use mir::inst::FfiOp;
+use mir::inst::Op;
+use native::code::{Code, said};
+use string::to_bytes;
+use text::{Searchable, Text};
+
+// The tags of the C types (`common::ffi::tag`).
+const INT: int = 0;
+
+const FLOAT: int = 1;
+
+const STRING: int = 2;
+
+const VOID: int = 3;
+
+const BOOL: int = 4;
+
+const INT8: int = 5;
+
+const UINT64: int = 11;
+
+const PTR: int = 12;
+
+const CALLBACK: int = 13;
+
+const STRUCT: int = 14;
+
+const BYTES: int = 15;
+
+const CONST_BYTES: int = 16;
+
+const FLOAT32: int = 17;
+
+const USERDATA: int = 19;
+
+const FLOATS32: int = 20;
+
+const STRUCTS: int = 21;
+
+const STRUCT_REF: int = 22;
+
+const STRUCT_MUT: int = 23;
+
+const CONST_STRUCTS: int = 24;
+
+const INTS: int = 25;
+
+const STRINGS: int = 26;
+
+// What `coil_native_ffi_arg` is asked for (`FFI_ARG_*` in `common/src/rt_layout.rs`).
+const ARG_CSTR: int = 0;
+
+const ARG_CONST_BYTES: int = 1;
+
+const ARG_BYTES: int = 2;
+
+const ARG_PTR: int = 3;
+
+const ARG_FLOATS32: int = 4;
+
+const ARG_STRUCTS: int = 5;
+
+const ARG_INTS: int = 6;
+
+const ARG_STRINGS: int = 7;
+
+/// C gets a copy: something else may change what the pointer is to.
+const ARG_SHARED: int = 256;
+
+const ARG_CONST: int = 512;
+
+const ARG_ONE: int = 1024;
+
+/// How many registers for words and for floats the arguments have.
+const WORD_REGISTERS: int = 6;
+
+const FLOAT_REGISTERS: int = 8;
+
+/// The most arguments Armature takes.
+const MOST: int = 256;
+
+/// The body number of the callbacks that call the closure C gives back.
+const CLOSURE: int = 0xffffffff;
+
+/// The names of the functions that are made for the calls.
+const WAY: string = "coil_native_va_call_";
+
+const THUNK: string = "coil_cb_thunk_";
+
+/// The names of C's own library, which every program is linked with.
+static let OF_C: Vec<string> = ["c", "system", "system.b", "ucrtbase", "msvcrt"];
+
+/// What an argument is to C.
+enum CArg {
+    Word,
+    /// An integer of so many bits, signed or not, in a whole word.
+    Int(int, bool),
+    Float,
+    Single,
+    /// The pointer that `coil_native_ffi_arg` gives for this kind.
+    Pointer(int),
+    /// The bytes of struct `id`, and how many. `lends`: a field is a pointer that is
+    /// made for the call.
+    Struct { id: int, size: int, lends: bool },
+    /// A pointer to a function with this signature.
+    Callback(int),
+}
+
+/// What the result is.
+enum CRet {
+    Void,
+    Word,
+    Int(int, bool),
+    /// A byte that is not 0.
+    Bool,
+    Float,
+    Single,
+    Text,
+    /// Struct `id` and its size. Each entry of `floats` is a register, and whether it is
+    /// one for floats; with none C writes the struct where the first argument says.
+    Struct { id: int, size: int, floats: Vec<bool> },
+}
+
+/// A word that a call passes: argument `arg`, or the word at byte `at` of it when it is
+/// a struct. With `arg` -1 it is the address of the result.
+class CWord {
+    pub arg: int,
+    pub at: int,
+}
+
+/// How a call passes everything.
+class CCall {
+    pub args: Vec<CArg>,
+    pub ret: CRet,
+    /// The registers for words, for floats, and the stack.
+    pub words: Vec<CWord>,
+    pub floats: Vec<CWord>,
+    pub stack: Vec<CWord>,
+    pub variadic: bool,
+}
+
+/// How to call a function with this signature. None when it cannot be; `planned` says
+/// why.
+fn plan(ExternSig sig) -> Option<CCall> {
+    return planned(sig).ok();
+}
+
+fn planned(ExternSig sig) -> Result<CCall, string> {
+    let ret = result_of(sig)?;
+    let p = new Places(Vec::new(), Vec::new(), Vec::new());
+    if let CRet::Struct { id: _, size: _, floats } = ret {
+        if floats.len() == 0 {
+            p.words.push(new CWord(-1, 0));
+        }
+    }
+    let args: Vec<CArg> = [];
+    for tag in sig.params {
+        args.push(argument(tag, sig)?);
+    }
+    if let Option::Some(all) = sig.variadic {
+        // The tags are of all arguments, those with a type of their own first.
+        for i in sig.params.len()..all.len() {
+            args.push(promoted(argument(all[i], sig)?, all[i]));
+        }
+    }
+    for i in 0..args.len() {
+        match args[i] {
+            CArg::Float => p.float(new CWord(i, 0)),
+            CArg::Single => p.float(new CWord(i, 0)),
+            CArg::Struct { id, size: _, lends: _ } => p.structure(i, layout(id, sig)?),
+            default => p.word(new CWord(i, 0)),
+        }
+    }
+    let c = new CCall(args, ret, p.words, p.floats, p.stack, sig.variadic.is_some());
+    // The address of a function with `...` is one more.
+    if WORD_REGISTERS + p.floats.len() + p.stack.len() + 1 > MOST {
+        raise "more than " + MOST.show() + " words of arguments";
+    }
+    return Result::Ok(c);
+}
+
+/// The places taken so far.
+shared class Places {
+    pub words: Vec<CWord>,
+    pub floats: Vec<CWord>,
+    pub stack: Vec<CWord>,
+}
+
+impl Places {
+    pub fn word(CWord w) {
+        if self.words.len() < WORD_REGISTERS {
+            self.words.push(w);
+        } else {
+            self.stack.push(w);
+        }
+    }
+
+    pub fn float(CWord w) {
+        if self.floats.len() < FLOAT_REGISTERS {
+            self.floats.push(w);
+        } else {
+            self.stack.push(w);
+        }
+    }
+
+    /// All of a struct goes in registers, or nothing of it.
+    pub fn structure(int arg, CStruct s) {
+        let kinds = eightbytes(s);
+        let wide = 0;
+        for float in kinds {
+            if float {
+                wide += 1;
+            }
+        }
+        if kinds.len() == 0 ||
+           self.words.len() + kinds.len() - wide > WORD_REGISTERS ||
+           self.floats.len() + wide > FLOAT_REGISTERS {
+            for k in 0..(s.size + 7) / 8 {
+                self.stack.push(new CWord(arg, 8 * k));
+            }
+            return;
+        }
+        for k in 0..kinds.len() {
+            if kinds[k] {
+                self.float(new CWord(arg, 8 * k));
+            } else {
+                self.word(new CWord(arg, 8 * k));
+            }
+        }
+    }
+}
+
+/// For each eight bytes of a struct whether they are floats only. None for one that goes
+/// through memory.
+fn eightbytes(CStruct s) -> Vec<bool> {
+    let out: Vec<bool> = [];
+    if s.size > 16 {
+        return out;
+    }
+    for k in 0..(s.size + 7) / 8 {
+        let any = false;
+        let floats = true;
+        for f in s.fields {
+            if f.offset >= 8 * k && f.offset < 8 * k + 8 {
+                any = true;
+                let tag = tag_of(f.tag);
+                floats = floats && (tag == FLOAT || tag == FLOAT32);
+            }
+        }
+        out.push(any && floats);
+    }
+    return out;
+}
+
+/// The layout of struct `id`, or why C cannot take one by its value.
+fn layout(int id, ExternSig sig) -> Result<CStruct, string> {
+    for s in sig.structs {
+        if s.id != id {
+            continue;
+        }
+        if s.size == 0 || s.fields.len() == 0 {
+            raise "an empty struct by its value";
+        }
+        for f in s.fields {
+            let size = field_size(tag_of(f.tag));
+            if size == 0 {
+                raise "a field of a struct with no C type";
+            }
+            if f.offset % size != 0 {
+                raise "a packed struct by its value";
+            }
+        }
+        return Result::Ok(s);
+    }
+    raise "a struct without a layout";
+}
+
+fn result_of(ExternSig sig) -> Result<CRet, string> {
+    let tag = tag_of(sig.ret);
+    if is_sized(tag) {
+        return Result::Ok(CRet::Int(bits_of(tag), is_signed(tag)));
+    }
+    if tag == STRUCT {
+        let s = layout(aux_of(sig.ret), sig)?;
+        return Result::Ok(CRet::Struct { id: s.id, size: s.size, floats: eightbytes(s) });
+    }
+    return match tag {
+        VOID => Result::Ok(CRet::Void),
+        INT => Result::Ok(CRet::Word),
+        UINT64 => Result::Ok(CRet::Word),
+        PTR => Result::Ok(CRet::Word),
+        FLOAT => Result::Ok(CRet::Float),
+        FLOAT32 => Result::Ok(CRet::Single),
+        BOOL => Result::Ok(CRet::Bool),
+        STRING => Result::Ok(CRet::Text),
+        default => Result::Err("a result of C type " + tag.show()),
+    };
+}
+
+fn argument(int word, ExternSig sig) -> Result<CArg, string> {
+    let tag = tag_of(word);
+    let aux = aux_of(word);
+    if is_sized(tag) {
+        return Result::Ok(CArg::Int(bits_of(tag), is_signed(tag)));
+    }
+    if tag == STRUCT {
+        let s = layout(aux, sig)?;
+        let lends = false;
+        for f in s.fields {
+            let of = tag_of(f.tag);
+            lends = lends || !(of <= FLOAT || of >= BOOL && of <= UINT64 || of == FLOAT32);
+        }
+        return Result::Ok(CArg::Struct { id: s.id, size: s.size, lends: lends });
+    }
+    if tag == STRUCTS || tag == CONST_STRUCTS || tag == STRUCT_REF || tag == STRUCT_MUT {
+        if aux > 0xffff {
+            raise "too many `extern struct`s";
+        }
+        return Result::Ok(CArg::Pointer(structs_kind(tag, aux, sig)?));
+    }
+    if tag == INTS && aux > 0xffff {
+        raise "an array of another C type";
+    }
+    return match tag {
+        INT => Result::Ok(CArg::Word),
+        UINT64 => Result::Ok(CArg::Word),
+        // 0 or 1, of which C reads the low byte.
+        BOOL => Result::Ok(CArg::Word),
+        FLOAT => Result::Ok(CArg::Float),
+        FLOAT32 => Result::Ok(CArg::Single),
+        STRING => Result::Ok(CArg::Pointer(ARG_CSTR)),
+        CONST_BYTES => Result::Ok(CArg::Pointer(ARG_CONST_BYTES)),
+        BYTES => Result::Ok(CArg::Pointer(ARG_BYTES)),
+        FLOATS32 => Result::Ok(CArg::Pointer(ARG_FLOATS32)),
+        STRINGS => Result::Ok(CArg::Pointer(ARG_STRINGS)),
+        INTS => Result::Ok(CArg::Pointer(ARG_INTS | aux << 16)),
+        PTR => Result::Ok(CArg::Pointer(ARG_PTR)),
+        CALLBACK => Result::Ok(CArg::Callback(aux)),
+        default => Result::Err("an argument of C type " + tag.show()),
+    };
+}
+
+/// The kind of a pointer to one struct or to many.
+fn structs_kind(int tag, int id, ExternSig sig) -> Result<int, string> {
+    for s in sig.structs {
+        if s.id == id {
+            let kind = ARG_STRUCTS | id << 16 | s.size << 32;
+            if tag == STRUCT_REF || tag == CONST_STRUCTS {
+                kind |= ARG_CONST;
+            }
+            if tag == STRUCT_REF || tag == STRUCT_MUT {
+                kind |= ARG_ONE;
+            }
+            return Result::Ok(kind);
+        }
+    }
+    raise "a struct without a layout";
+}
+
+/// What C makes of an argument of its `...`: a `double` of a `float`.
+fn promoted(CArg a, int word) -> CArg {
+    return if tag_of(word) == FLOAT32 {
+        CArg::Float
+    } else {
+        a
+    };
+}
+
+fn tag_of(int word) -> int {
+    return word & 31;
+}
+
+fn aux_of(int word) -> int {
+    return if word < 32 {
+        0
+    } else {
+        word >> 16 | (word >> 5 & 2047) << 16
+    };
+}
+
+/// Whether it is an integer that says its size and is smaller than a word.
+fn is_sized(int tag) -> bool {
+    return tag >= INT8 && tag < UINT64;
+}
+
+/// `int8`, `int16` and `int32`, then the three without a sign.
+fn bits_of(int tag) -> int {
+    return 8 << (tag - INT8) % 3;
+}
+
+fn is_signed(int tag) -> bool {
+    return tag < INT8 + 3;
+}
+
+/// The size of a field, 0 for what is none.
+fn field_size(int tag) -> int {
+    if is_sized(tag) {
+        return bits_of(tag) / 8;
+    }
+    return match tag {
+        BOOL => 1,
+        FLOAT32 => 4,
+        VOID => 0,
+        STRUCT => 0,
+        BYTES => 0,
+        USERDATA => 0,
+        STRUCTS => 0,
+        STRUCT_MUT => 0,
+        default => if tag > STRINGS || tag == 18 {
+            0
+        } else {
+            8
+        },
+    };
+}
+
+/// What a call needs of the function it is in. A value is a number of MIR; what these
+/// give is a number of the `Code`.
+trait Caller<T> {
+    fn code(T x) -> Code {}
+    /// The context.
+    fn ctx(T x) -> int {}
+    /// A value as a word, the bits of a float, and as a float.
+    fn word_of(T x, int value) -> int {}
+    fn float_of(T x, int value) -> int {}
+    /// Leaves the function when the context says so (`CTX_BAIL`).
+    fn check(T x) {}
+    /// The number of the body whose address a value is, where a `CodePtr` made it.
+    fn body_of(T x, int value) -> Option<int> {}
+    /// Before and after a call in which code of the program may run: what the function
+    /// does around any call of its own (its record for a trace, what it has read of
+    /// arrays). `called` comes before the `check`.
+    fn calling(T x) {}
+    fn called(T x) {}
+}
+
+/// What the calls of C functions of one program share, and what they turn out to need.
+shared class Outside {
+    /// Whether C may call the program while it runs: every call is made for that.
+    pub calls_back: bool,
+    /// Whether the program looks up C functions.
+    pub looks_up: bool,
+    /// How many words are on the stack in the calls of functions with `...`.
+    pub ways: Vec<int>,
+    /// The body and the signature of each callback.
+    pub callbacks: Vec<Callback>,
+    /// The signatures of those whose function is only known when it runs.
+    pub open: Vec<int>,
+}
+
+class Callback {
+    pub body: int,
+    pub aux: int,
+}
+
+impl Outside {
+    pub static fn of(Linked l) -> Outside {
+        let back = false;
+        let looks = false;
+        for b in l.section.bodies {
+            for block in b.func.blocks {
+                for x in block.insts {
+                    match x.op {
+                        Op::Ffi { op: _, operand: _, args: _ } => {
+                            looks = true;
+                        },
+                        Op::ExternCall { sig, args: _ } => {
+                            // The runtime calls no one back.
+                            if !b.name.starts_with("coil_rt::") {
+                                for p in sig.params {
+                                    back = back || tag_of(p) == CALLBACK;
+                                }
+                            }
+                        },
+                        default => {},
+                    }
+                }
+            }
+        }
+        return new Outside(back, looks, Vec::new(), Vec::new(), Vec::new());
+    }
+
+    /// The function that calls one with `...` when `stack` words are on the stack: the
+    /// address of that comes behind them.
+    pub fn way(int stack) -> string {
+        let there = false;
+        for n in self.ways {
+            there = there || n == stack;
+        }
+        if !there {
+            self.ways.push(stack);
+        }
+        return WAY + stack.show();
+    }
+
+    /// The C function that calls body `body` as signature `aux` says.
+    pub fn callback(int body, int aux) -> string {
+        let there = false;
+        for k in self.callbacks {
+            there = there || k.body == body && k.aux == aux;
+        }
+        if !there {
+            self.callbacks.push(new Callback(body, aux));
+        }
+        return THUNK + body.show() + "_" + aux.show();
+    }
+
+    /// Says that a callback of signature `aux` is looked up when it runs.
+    pub fn opened(int aux) {
+        for x in self.open {
+            if x == aux {
+                return;
+            }
+        }
+        self.open.push(aux);
+    }
+}
+
+/// The code of a call `sig` on `args`: the library, the number and the address of the
+/// function and then what C gets. Gives the word of the result, the bits of a float, 0
+/// for none.
+fn extern_call<T: Caller>(
+    T x,
+    Outside outside,
+    ExternSig sig,
+    Vec<int> args,
+) -> Result<int, string> {
+    let how = match planned(sig) {
+        Result::Ok(how) => how,
+        Result::Err(why) => {
+            raise "a call of the C function `" + sig.symbol + "` with " + why;
+        },
+    };
+    let c = x.code();
+    let values: Vec<int> = [];
+    for i in 3..args.len() {
+        values.push(args[i]);
+    }
+    if values.len() != how.args.len() {
+        raise "a call of the C function `" + sig.symbol + "` with " + values.len().show() +
+              " arguments for " + how.args.len().show();
+    }
+    let given: Vec<Given> = prepared(x, outside, how, values);
+    let buffer = match how.ret {
+        CRet::Struct { id: _, size, floats: _ } => c.push(Node::StackSlot(eights(size))),
+        default => -1,
+    };
+    let passed: Vec<int> = [];
+    for w in how.words {
+        passed
+            .push(
+                if w.arg < 0 {
+                    buffer
+                } else {
+                    word_in(c, given[w.arg], w.at)
+                },
+            );
+    }
+    let to = x.word_of(args[2]);
+    if how.stack.len() > 0 || how.variadic {
+        while passed.len() < WORD_REGISTERS {
+            passed.push(c.int(0));
+        }
+    }
+    for w in how.floats {
+        passed.push(float_in(c, given[w.arg], w.at));
+    }
+    for w in how.stack {
+        passed.push(word_in(c, given[w.arg], w.at));
+    }
+    if how.variadic {
+        passed.push(to);
+        to = c.push(Node::Address(outside.way(how.stack.len())));
+    }
+    let r = 0;
+    if outside.calls_back {
+        x.calling();
+        let saved = c.call("coil_native_cb_enter", [x.ctx()]);
+        r = c.push(Node::Call(to, passed, width_of(how.ret)));
+        let _ = c.call("coil_native_cb_leave", [x.ctx(), saved]);
+        x.called();
+        x.check();
+    } else {
+        r = c.push(Node::Call(to, passed, width_of(how.ret)));
+    }
+    let out = taken(x, how.ret, r, buffer);
+    // The result may be in a copy of an argument: it was read first.
+    if lends(how) {
+        let _ = c.call("coil_native_ffi_done", [x.ctx()]);
+    }
+    return Result::Ok(out);
+}
+
+/// What the code has of an argument: its word, its float, or where its bytes are.
+enum Given {
+    Word(int),
+    Float(int),
+    Single(int),
+    At(int),
+}
+
+/// The word at byte `at` of an argument.
+fn word_in(Code c, Given g, int at) -> int {
+    return match g {
+        Given::Word(v) => v,
+        Given::Float(v) => c.bits(v),
+        Given::Single(v) => {
+            let half = c.push(Node::Convert(Conversion::Bitcast, v));
+            c.push(Node::Convert(Conversion::ZeroExtend, half))
+        },
+        Given::At(slot) => c.load(slot, at),
+    };
+}
+
+/// The same for a register of floats.
+fn float_in(Code c, Given g, int at) -> int {
+    return match g {
+        Given::Word(v) => c.float(v),
+        Given::Float(v) => v,
+        Given::Single(v) => v,
+        Given::At(slot) => c.push(Node::LoadAt(Width::F64, slot, at)),
+    };
+}
+
+/// Makes the arguments. One that cannot be passed ends the function in a panic.
+fn prepared<T: Caller>(T x, Outside outside, CCall how, Vec<int> values) -> Vec<Given> {
+    let c = x.code();
+    let out: Vec<Given> = [];
+    let asked = false;
+    // The runtime makes the pointers first, then the structs, then the callbacks.
+    let pointers = 0;
+    for a in how.args {
+        if let CArg::Pointer(_) = a {
+            pointers += 1;
+        }
+    }
+    let slot = if pointers > 0 {
+        c.push(Node::StackSlot(8 * pointers))
+    } else {
+        -1
+    };
+    let k = 0;
+    for i in 0..how.args.len() {
+        if let CArg::Pointer(kind) = how.args[i] {
+            let v = x.word_of(values[i]);
+            let place = c.with(Binary::Add, slot, 8 * k);
+            let kinds = shared_kind(x, outside, kind, values, i);
+            let _ = c.call("coil_native_ffi_arg", [x.ctx(), kinds, v, place]);
+            k += 1;
+            asked = true;
+        }
+    }
+    let buffers: Vec<int> = [];
+    for i in 0..how.args.len() {
+        let at = -1;
+        if let CArg::Struct { id, size, lends: _ } = how.args[i] {
+            at = c.push(Node::StackSlot(eights(size)));
+            let v = x.word_of(values[i]);
+            let _ = c.call("coil_native_ffi_struct_in", [x.ctx(), c.int(id), v, at]);
+            asked = true;
+        }
+        buffers.push(at);
+    }
+    let functions: Vec<int> = [];
+    for i in 0..how.args.len() {
+        let f = -1;
+        if let CArg::Callback(aux) = how.args[i] {
+            if callback_body(aux, x.body_of(values[i])).is_none() {
+                outside.opened(aux);
+                let v = x.word_of(values[i]);
+                f = c.call("coil_native_cb_fn", [x.ctx(), v, c.int(aux)]);
+                asked = true;
+            }
+        }
+        functions.push(f);
+    }
+    if asked {
+        x.check();
+    }
+    k = 0;
+    for i in 0..how.args.len() {
+        let v = values[i];
+        out.push(
+            match how.args[i] {
+                CArg::Word => Given::Word(x.word_of(v)),
+                CArg::Int(bits, signed) => Given::Word(narrow(c, x.word_of(v), bits, signed)),
+                CArg::Float => Given::Float(x.float_of(v)),
+                CArg::Single => Given::Single(
+                    c.push(Node::Convert(Conversion::Demote, x.float_of(v))),
+                ),
+                CArg::Pointer(_) => {
+                    k += 1;
+                    Given::Word(c.load(slot, 8 * k - 8))
+                },
+                CArg::Struct { id: _, size: _, lends: _ } => Given::At(buffers[i]),
+                CArg::Callback(aux) => match callback_body(aux, x.body_of(v)) {
+                    Option::Some(body) => Given::Word(
+                        c.push(Node::Address(outside.callback(body, aux))),
+                    ),
+                    Option::None => Given::Word(functions[i]),
+                },
+            },
+        );
+    }
+    return out;
+}
+
+/// The kind of pointer argument `i`, as code: C gets a copy of what it must not see
+/// change, or see twice.
+fn shared_kind<T: Caller>(T x, Outside outside, int kind, Vec<int> values, int i) -> int {
+    let c = x.code();
+    if outside.calls_back {
+        return c.int(
+            if kind == ARG_CSTR {
+                kind
+            } else {
+                kind | ARG_SHARED
+            },
+        );
+    }
+    let out = c.int(kind);
+    if kind != ARG_CONST_BYTES && kind != ARG_BYTES && kind != ARG_FLOATS32 {
+        return out;
+    }
+    let v = x.word_of(values[i]);
+    for j in 0..values.len() {
+        if j == i {
+            continue;
+        }
+        let same = c.word(c.op(Binary::Eq, v, x.word_of(values[j])));
+        out = c.op(Binary::Or, out, c.with(Binary::Shl, same, 8));
+    }
+    return out;
+}
+
+/// The body that a callback of signature `aux` calls, where that is known: the closure
+/// that C gives back is any.
+fn callback_body(int aux, Option<int> body) -> Option<int> {
+    if let Option::Some(s) = callback_types(aux) {
+        for tag in s.params {
+            if tag == USERDATA {
+                return Option::Some(CLOSURE);
+            }
+        }
+    }
+    return body;
+}
+
+/// Whether the runtime made something for the time of the call.
+fn lends(CCall how) -> bool {
+    let out = false;
+    for a in how.args {
+        match a {
+            CArg::Pointer(_) => {
+                out = true;
+            },
+            CArg::Struct { id: _, size: _, lends } => {
+                out = out || lends;
+            },
+            default => {},
+        }
+    }
+    return out;
+}
+
+fn width_of(CRet ret) -> Width {
+    return match ret {
+        CRet::Void => Width::Void,
+        CRet::Float => Width::F64,
+        CRet::Single => Width::F32,
+        CRet::Struct { id: _, size: _, floats } => if floats.len() == 0 {
+            Width::Void
+        } else if floats.len() == 1 {
+            if floats[0] {
+                Width::F64
+            } else {
+                Width::I64
+            }
+        } else if floats[0] {
+            if floats[1] {
+                Width::F64Pair
+            } else {
+                Width::F64I64
+            }
+        } else if floats[1] {
+            Width::I64F64
+        } else {
+            Width::I64Pair
+        },
+        default => Width::I64,
+    };
+}
+
+/// The word of the result `r`, which is in `buffer` when C wrote it there.
+fn taken<T: Caller>(T x, CRet ret, int r, int buffer) -> int {
+    let c = x.code();
+    return match ret {
+        CRet::Void => c.int(0),
+        CRet::Word => r,
+        CRet::Int(bits, signed) => narrow(c, r, bits, signed),
+        CRet::Bool => c.word(c.with(Binary::Ne, c.with(Binary::And, r, 255), 0)),
+        CRet::Float => c.bits(r),
+        CRet::Single => c.bits(c.push(Node::Convert(Conversion::Promote, r))),
+        CRet::Text => {
+            let text = c.call("coil_native_ffi_str", [x.ctx(), r]);
+            x.check();
+            text
+        },
+        CRet::Struct { id, size: _, floats } => {
+            if floats.len() == 1 {
+                c.store(buffer, 0, r);
+            }
+            if floats.len() == 2 {
+                c.store(buffer, 0, c.push(Node::Word(r, 0)));
+                c.store(buffer, 8, c.push(Node::Word(r, 1)));
+            }
+            let record = c.call("coil_native_ffi_struct_out", [x.ctx(), c.int(id), buffer]);
+            x.check();
+            record
+        },
+    };
+}
+
+/// The low `bits` of a word as a number.
+fn narrow(Code c, int v, int bits, bool signed) -> int {
+    if bits == 32 {
+        let half = c.push(Node::Convert(Conversion::Truncate, v));
+        return c.push(
+            Node::Convert(
+                if signed {
+                    Conversion::SignExtend
+                } else {
+                    Conversion::ZeroExtend
+                },
+                half,
+            ),
+        );
+    }
+    if signed {
+        return c.with(Binary::ShrS, c.with(Binary::Shl, v, 64 - bits), 64 - bits);
+    }
+    return c.with(Binary::And, v, (1 << bits) - 1);
+}
+
+fn eights(int size) -> int {
+    return (size + 7) / 8 * 8;
+}
+
+/// The code of an operation on libraries: `coil_native_ffi` on the words `args`. Gives
+/// its `Result`.
+fn ffi_op<T: Caller>(T x, FfiOp op, int operand, Vec<int> args) -> int {
+    let c = x.code();
+    let slot = c.push(Node::StackSlot(8 * args.len() + 8));
+    for i in 0..args.len() {
+        c.store(slot, 8 * i, x.word_of(args[i]));
+    }
+    // The runtime has another one at 3.
+    let code = match op {
+        FfiOp::Load => 0,
+        FfiOp::Declare => 1,
+        FfiOp::Invoke => 2,
+        FfiOp::Addr => 4,
+    };
+    x.calling();
+    let r = c.call(
+        "coil_native_ffi",
+        [x.ctx(), c.int(code), c.int(operand), slot, c.int(args.len())],
+    );
+    x.called();
+    x.check();
+    return r;
+}
+
+/// What a C function that calls the program takes and gives, as tags.
+class CTypes {
+    pub params: Vec<int>,
+    pub ret: int,
+}
+
+/// The types of callback signature `aux` (`decode_callback_sig` in `common/src/ffi.rs`).
+fn callback_types(int aux) -> Option<CTypes> {
+    if aux == 0 {
+        return Option::Some(new CTypes([INT], INT));
+    }
+    let takes: Vec<int> = [INT, FLOAT, BOOL, PTR, STRING, FLOAT32, USERDATA];
+    let gives: Vec<int> = [VOID, INT, FLOAT, BOOL, PTR, FLOAT32];
+    let narrow = aux < 65536;
+    let code = aux - 1;
+    let base = 6;
+    let results = 5;
+    let most = 5;
+    if !narrow {
+        if aux & 65535 == 0 {
+            return Option::None;
+        }
+        code = aux - 65537;
+        code -= code / 65536;
+        base = 8;
+        results = 6;
+        most = 8;
+    }
+    let ret = gives[code % results];
+    let digits = code / results;
+    let params: Vec<int> = [];
+    while digits != 0 {
+        let d = digits % base;
+        if d == 0 || params.len() == most {
+            return Option::None;
+        }
+        params.push(takes[d - 1]);
+        digits /= base;
+    }
+    return Option::Some(new CTypes(params, ret));
+}
+
+/// The types of an `extern fn` (`ExportSig` in `common/src/ffi.rs`).
+fn export_types(int sig) -> Option<CTypes> {
+    // Nothing, `int`, `float`, `bool`, a pointer, a string and a handle.
+    let tags: Vec<int> = [VOID, INT, FLOAT, BOOL, PTR, PTR, PTR];
+    let params: Vec<int> = [];
+    for i in 0..(sig >> 3 & 31) {
+        let code = sig >> 8 + 3 * i & 7;
+        if code == 0 || code >= tags.len() {
+            return Option::None;
+        }
+        params.push(tags[code]);
+    }
+    if sig & 7 >= tags.len() {
+        return Option::None;
+    }
+    return Option::Some(new CTypes(params, tags[sig & 7]));
+}
+
+fn c_width(int tag) -> Width {
+    return match tag {
+        FLOAT => Width::F64,
+        FLOAT32 => Width::F32,
+        VOID => Width::Void,
+        default => Width::I64,
+    };
+}
+
+fn widths_of(CTypes t) -> Vec<Width> {
+    let out: Vec<Width> = [];
+    for tag in t.params {
+        out.push(c_width(tag));
+    }
+    return out;
+}
+
+/// The code of a C function of types `t` that calls `to` on the number `body`, the word
+/// `sig`, its arguments as words and their count.
+fn entry_graph(CTypes t, string to, int body, int sig) -> Result<Graph, string> {
+    let c = Code::new(widths_of(t));
+    let slot = c.push(Node::StackSlot(8 * t.params.len() + 8));
+    for i in 0..t.params.len() {
+        let w = match t.params[i] {
+            FLOAT => c.bits(i),
+            FLOAT32 => c.bits(c.push(Node::Convert(Conversion::Promote, i))),
+            BOOL => c.word(c.with(Binary::Ne, c.with(Binary::And, i, 255), 0)),
+            default => i,
+        };
+        c.store(slot, 8 * i, w);
+    }
+    let r = c.call(to, [c.int(body), c.int(sig), slot, c.int(t.params.len())]);
+    c.ret(
+        match t.ret {
+            FLOAT => c.float(r),
+            FLOAT32 => c.push(Node::Convert(Conversion::Demote, c.float(r))),
+            default => r,
+        },
+    );
+    return c.finish(c_width(t.ret));
+}
+
+/// What the start of the program tells the runtime of C: whether there is a table
+/// `coil_rt_structs` (`RT_STRUCTS`), and how many rows `coil_rt_linked` (`RT_LINKED`) and
+/// `coil_rt_thunks` (`RT_THUNKS`) have; there is none with 0.
+class FfiTables {
+    pub structs: bool,
+    pub linked: int,
+    pub thunks: int,
+}
+
+/// Puts what the calls of a program need into its object, behind the code of all its
+/// functions. `libraries` are the names of those it is linked with besides C's own.
+fn put_ffi_tables(
+    Module m,
+    Linked l,
+    Outside outside,
+    Vec<string> libraries,
+) -> Result<FfiTables, string> {
+    for stack in outside.ways {
+        let _ = put(m.define(WAY + stack.show(), variadic_way(stack)))?;
+    }
+    let rows = open_callbacks(l, outside);
+    for k in outside.callbacks {
+        if let Option::Some(t) = callback_types(k.aux) {
+            let g = entry_graph(t, "coil_native_callback", k.body, k.aux)?;
+            let _ = put(m.graph(outside.callback(k.body, k.aux), g))?;
+        } else {
+            raise "a callback of signature " + k.aux.show();
+        }
+    }
+    if rows.len() > 0 {
+        let words: Vec<int> = [];
+        let to: Vec<Pointer> = [];
+        for k in rows {
+            words.push(k.body);
+            words.push(k.aux);
+            to.push(new Pointer(8 * words.len(), outside.callback(k.body, k.aux), 0));
+            words.push(0);
+        }
+        let _ = put(m.data_with_pointers("coil_rt_thunks", bytes_of(words), 8, to))?;
+    }
+    let shapes = l.externs.shapes;
+    if shapes.len() > 0 {
+        put_structs(m, shapes)?;
+    }
+    let linked = if outside.looks_up {
+        put_linked(m, l.externs.all, libraries)?
+    } else {
+        0
+    };
+    return Result::Ok(new FfiTables(shapes.len() > 0, linked, rows.len()));
+}
+
+/// The code that goes on in the function whose address is behind `stack` words on the
+/// stack, and says that all registers for floats may be in use, as `...` wants.
+fn variadic_way(int stack) -> Vec<byte> {
+    let at = 8 + 8 * stack;
+    // mov r11, [rsp + at]; mov al, 8; jmp r11
+    let code: Vec<int> = [0x4c, 0x8b, 0x9c, 0x24, at & 255, at >> 8 & 255, 0, 0, 0xb0, 0x08, 0x41, 0xff, 0xe3];
+    let out: Vec<byte> = [];
+    for b in code {
+        out.push(b as byte);
+    }
+    return out;
+}
+
+/// The callbacks that are looked up when the program runs: each function it uses as a
+/// value, for each signature it fits.
+fn open_callbacks(Linked l, Outside outside) -> Vec<Callback> {
+    let out: Vec<Callback> = [];
+    if outside.open.len() == 0 {
+        return out;
+    }
+    let used: HashMap<int, bool> = HashMap::new();
+    for b in l.section.bodies {
+        for block in b.func.blocks {
+            for x in block.insts {
+                match x.op {
+                    Op::CodePtr { target } => {
+                        used.insert(target, true);
+                    },
+                    Op::Alloc { kind, elems: _, kinds: _ } => match kind {
+                        AllocKind::Fn(target, _, _) => {
+                            used.insert(target, true);
+                        },
+                        AllocKind::PolyFn(target) => {
+                            used.insert(target, true);
+                        },
+                        default => {},
+                    },
+                    default => {},
+                }
+            }
+        }
+    }
+    for i in 0..l.section.bodies.len() {
+        let b = l.section.bodies[i];
+        if !used.contains(b.entry ?? -1) {
+            continue;
+        }
+        for aux in outside.open {
+            if let Option::Some(t) = callback_types(aux) {
+                // A function that takes nothing takes a unit.
+                let n = if t.params.len() == 0 {
+                    1
+                } else {
+                    t.params.len()
+                };
+                if b.func.params.len() == n {
+                    let _ = outside.callback(i, aux);
+                    out.push(new Callback(i, aux));
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// The table of the layouts: for each struct its size, its count of fields, and of each
+/// field the tag, what more the tag needs, the offset and its place in a record, whose
+/// fields are in the order of their names.
+fn put_structs(Module m, Vec<Shaped> shapes) -> Result<unit, string> {
+    let table: Vec<int> = [];
+    let to: Vec<Pointer> = [];
+    for i in 0..shapes.len() {
+        let s = shapes[i];
+        let row: Vec<int> = [s.size, s.names.len()];
+        for k in 0..s.names.len() {
+            let place = 0;
+            for n in s.names {
+                if n < s.names[k] {
+                    place += 1;
+                }
+            }
+            row.push(tag_of(s.tags[k]));
+            row.push(aux_of(s.tags[k]));
+            row.push(s.offsets[k]);
+            row.push(place);
+        }
+        let name = "coil_rt_struct_" + i.show();
+        let _ = put(m.data(name, bytes_of(row), 8, false))?;
+        to.push(new Pointer(8 * i, name, 0));
+        table.push(0);
+    }
+    let _ = put(m.data_with_pointers("coil_rt_structs", bytes_of(table), 8, to))?;
+    return Result::Ok(());
+}
+
+/// The table of the C functions: the library, the name and the address of each. Gives
+/// how many there are.
+fn put_linked(Module m, Vec<External> all, Vec<string> libraries) -> Result<int, string> {
+    let table: Vec<int> = [];
+    let to: Vec<Pointer> = [];
+    let texts: HashMap<string, string> = HashMap::new();
+    for x in all {
+        let library = library_stem(x.library);
+        // A program has the address of what it only knows by a pointer. The runtime says
+        // of a library that is not here that it is not linked.
+        if x.pointer != "" || !is_linked(library, libraries) {
+            continue;
+        }
+        let row = 8 * table.len();
+        for text in [library, x.symbol] {
+            if !texts.contains(text) {
+                let name = "coil_rt_linked_" + texts.len().show();
+                let bytes = to_bytes(text);
+                bytes.push(0 as byte);
+                let _ = put(m.data(name, bytes, 1, false))?;
+                texts.insert(text, name);
+            }
+        }
+        to.push(new Pointer(row, texts.get(library).unwrap_or(""), 0));
+        to.push(new Pointer(row + 8, texts.get(x.symbol).unwrap_or(""), 0));
+        to.push(new Pointer(row + 16, x.symbol, 0));
+        for _ in 0..3 {
+            table.push(0);
+        }
+    }
+    if table.len() > 0 {
+        let _ = put(m.data_with_pointers("coil_rt_linked", bytes_of(table), 8, to))?;
+    }
+    return Result::Ok(table.len() / 3);
+}
+
+/// `foo` for `/a/libfoo.so.1`, as `dload_request_stem` in `common/src/host.rs`.
+fn library_stem(string name) -> string {
+    let parts = name.split("/");
+    let stem = parts[parts.len() - 1];
+    if stem.contains(".so.") {
+        stem = stem.split(".so.")[0];
+    } else {
+        for end in [".so", ".dylib", ".dll"] {
+            if stem.ends_with(end) {
+                stem = stem.slice(0, stem.len() - end.len()).unwrap_or(stem);
+                break;
+            }
+        }
+    }
+    return if stem.starts_with("lib") && stem.len() > 3 {
+        stem.slice(3, stem.len()).unwrap_or(stem)
+    } else {
+        stem
+    };
+}
+
+fn is_linked(string stem, Vec<string> libraries) -> bool {
+    for name in OF_C {
+        if name == stem.to_lower() {
+            return true;
+        }
+    }
+    for name in libraries {
+        if library_stem(name) == stem {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Puts the C function of each `extern fn`, and the table `coil_aot_exports` with the
+/// count and the name and the address of each, which the runtime always wants. Goes
+/// behind all other code, so that a name in use is seen.
+fn put_exports(Module m, Linked l) -> Result<unit, string> {
+    let table: Vec<int> = [l.exports.len()];
+    let to: Vec<Pointer> = [];
+    for i in 0..l.exports.len() {
+        let x = l.exports[i];
+        let taken = "`extern fn " + x.symbol +
+                    "` has the name of a C function the program or its runtime calls: rename it";
+        for e in l.externs.all {
+            if e.pointer == "" && e.symbol == x.symbol {
+                raise taken;
+            }
+        }
+        if let Option::Some(t) = export_types(x.sig) {
+            // It is not new when some code calls it.
+            if !m.declare(x.symbol, widths_of(t), c_width(t.ret)).unwrap_or(false) {
+                raise taken;
+            }
+            let g = entry_graph(t, "coil_native_export", l.exported[i], x.sig)?;
+            let _ = put(m.graph(x.symbol, g))?;
+        } else {
+            raise "`extern fn " + x.symbol + "` takes or gives a struct";
+        }
+        let name = "coil_aot_export_name_" + i.show();
+        let bytes = to_bytes(x.symbol);
+        bytes.push(0 as byte);
+        let _ = put(m.data(name, bytes, 1, false))?;
+        to.push(new Pointer(8 + 16 * i, name, 0));
+        to.push(new Pointer(16 + 16 * i, x.symbol, 0));
+        table.push(0);
+        table.push(0);
+    }
+    let _ = put(m.data_with_pointers("coil_aot_exports", bytes_of(table), 8, to))?;
+    return Result::Ok(());
+}
+
+/// `r`, with what the backend says as a text.
+fn put(Result<int, Error> r) -> Result<int, string> {
+    return match r {
+        Result::Ok(n) => Result::Ok(n),
+        Result::Err(why) => Result::Err(said(why)),
+    };
+}
+
+fn bytes_of(Vec<int> words) -> Vec<byte> {
+    let out: Vec<byte> = [];
+    for w in words {
+        for k in 0..8 {
+            out.push((w >> 8 * k & 255) as byte);
+        }
+    }
+    return out;
+}

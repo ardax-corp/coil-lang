@@ -4,8 +4,10 @@ use text::Searchable;
 use string::from_bytes;
 use compiler::program::Program;
 use compiler::compile::compile;
+use compiler::compile::compile_for;
 use compiler::compile::compile_with;
 use compiler::lower::RUNTIME;
+use compiler::target::this_target;
 use mir::func::Block;
 use mir::func::Func;
 use mir::host::host_name;
@@ -2962,4 +2964,24 @@ fn f(int n) -> string {
 fn dot(int n) -> int { return wide(Shape::Dot); }";
     let got = text(source, "f", [5]);
     assert!(got == "5b5-1o", got);
+}
+
+test("the statics of a module are made before those of the modules that import it") {
+    let p = compile_for(
+        "use a::one; static let T: Vec<int> = [one()]; fn main() { let _ = T[0]; }",
+        fn (string path) => if path == "a" {
+            Option::Some("static let ONES: Vec<int> = [1]; fn one() -> int { return ONES[0]; }")
+        } else {
+            Option::None
+        },
+        this_target(),
+    );
+    let order = "";
+    let names: Vec<string> = [];
+    for x in p.made {
+        names.push(p.functions[x.made_by].name);
+        order += p.functions[x.made_by].name + " ";
+    }
+    need(order.contains("ONES") && order.contains("T "), order);
+    need(names[0].contains("ONES"), order);
 }

@@ -577,6 +577,13 @@ fn numbered(Func f) -> Func {
     f.value_locs = locs;
     f.local_binds = bound(f.local_binds, to);
     f.params = each(f.params, to);
+    let bytes: Vec<int> = [];
+    for v in f.sets.byte_loads {
+        if to[v] >= 0 {
+            bytes.push(to[v]);
+        }
+    }
+    f.sets.byte_loads = sort_by(bytes, fn (int v) => v);
     f.types = types;
     f.blocks = blocks;
     return f;

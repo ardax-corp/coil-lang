@@ -1,0 +1,45 @@
+// Where things are in the memory native code and the runtime share
+// (`common/src/rt_layout.rs`).
+
+/// In the context.
+const CTX_BAIL: int = 0;
+
+const CTX_STACK_LIMIT: int = 8;
+
+const CTX_HEAP: int = 16;
+
+const CTX_RET_HI: int = 32;
+
+const CTX_STRING_CACHE: int = 48;
+
+const CTX_STRINGS_LEN: int = 56;
+
+const CTX_HAS_FINALIZERS: int = 64;
+
+const CTX_STATICS: int = 72;
+
+const CTX_STATICS_LEN: int = 80;
+
+const CTX_TRAP: int = 88;
+
+const CTX_TRACE: int = 96;
+
+const CTX_GC_DUE: int = 232;
+
+const CTX_CALLS: int = 256;
+
+const CTX_ALLOC_COUNTS: int = 264;
+
+const CTX_ALLOC_BUMPS: int = 272;
+
+const CTX_GEN_HOMES: int = 384;
+
+const CTX_GEN_MASK: int = 392;
+
+const CTX_HASH_SEED: int = 416;
+
+const CTX_RT: int = 424;
+
+const CTX_YIELD_MORE: int = 432;
+
+const CTX_BYTES: int = 552;

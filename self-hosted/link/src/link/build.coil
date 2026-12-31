@@ -1,0 +1,206 @@
+// Makes the whole program of a file: reads its modules, compiles them, links them with the
+// runtime's, and makes it faster where that is asked for.
+use compiler::compile::compile_for;
+use compiler::program::Program;
+use compiler::target::machine_of;
+use io::file::read_text;
+use link::exports::exported;
+use link::link::Linked;
+use link::link::Piece;
+use link::link::link;
+use link::memory::Memory;
+use link::memory::choose;
+use link::runtime::runtime;
+use mir::verify::verify;
+use opt::optimize::optimize_program;
+use text::{Joined, Searchable, Text};
+
+/// The text of a file.
+fn load(string path) -> Result<string, string> {
+    return match read_text(path) {
+        Result::Ok(text) => Result::Ok(text),
+        Result::Err(_) => Result::Err("cannot read " + path),
+    };
+}
+
+/// The strategy the `// @memory` line of a file of tests names, or "".
+fn named(string source) -> string {
+    for line in source.split("\n") {
+        if line.starts_with("// @memory ") {
+            return line.split(" ")[2];
+        }
+    }
+    return "";
+}
+
+/// How programs are made, and the parts of the runtime for each strategy that one had.
+class Builder {
+    prelude: string,
+    roots: Vec<string>,
+    pub faster: bool,
+    cases: bool,
+    memory: string,
+    /// Those with what its programs may do among them.
+    flags: Vec<string>,
+    runtimes: Vec<Option<Vec<Piece>>>,
+}
+
+impl Builder {
+    fn runtime(Memory memory) -> Result<Vec<Piece>, string> {
+        let at: int = memory.strategy;
+        if let Option::Some(made) = self.runtimes[at] {
+            return Result::Ok(made);
+        }
+        let prelude = self.prelude;
+        let made = runtime(
+            fn (string path) use (prelude) => read_text(prelude + "/" + path).ok(),
+            memory,
+        )?;
+        self.runtimes[at] = Option::Some(made);
+        return Result::Ok(made);
+    }
+
+    /// How a tool with these arguments makes programs.
+    pub static fn of(Vec<string> argv) -> Builder {
+        let roots: Vec<string> = [];
+        let prelude = "";
+        let memory = "";
+        for i in 0..argv.len() - 1 {
+            if argv[i] == "--root" {
+                roots.push(argv[i + 1]);
+            }
+            if argv[i] == "--prelude" {
+                prelude = argv[i + 1];
+            }
+            if argv[i] == "--memory" {
+                memory = argv[i + 1];
+            }
+        }
+        return new Builder(
+            prelude,
+            roots,
+            has(argv, "--opt"),
+            has(argv, "--cases"),
+            memory,
+            argv,
+            [Option::None, Option::None, Option::None, Option::None],
+        );
+    }
+
+    /// The whole program of `file`.
+    pub fn linked(string file) -> Result<Linked, string> {
+        let source = load(file)?;
+        let machine = machine_of(self.flags, source);
+        let parts = file.split("/");
+        parts.pop();
+        let folder = if parts.len() == 0 {
+            "."
+        } else {
+            parts.join("/")
+        };
+        let roots = self.roots;
+        let find = fn (string path) use (roots, folder) => match place(roots, folder, path) {
+            Option::Some(at) => read_text(at).ok(),
+            Option::None => Option::None,
+        };
+        let flag = named(source);
+        let chosen = choose(
+            source,
+            if flag != "" {
+                flag
+            } else {
+                self.memory
+            },
+            machine.may,
+            find,
+        )?;
+        let changed = chosen.modules;
+        let (plain, exports) = exported(chosen.source);
+        let program = compile_for(
+            plain,
+            fn (string path) use (find, changed) => match changed.get(path) {
+                Option::Some(text) => Option::Some(text),
+                Option::None => find(path),
+            },
+            machine,
+        );
+        if program.functions.len() == 0 {
+            return Result::Err(program.errors(file));
+        }
+        let pieces = self.runtime(chosen.memory)?;
+        pieces.push(new Piece(program, "", files(program, file, roots, folder), false, exports));
+        let l = match link(pieces, self.cases, chosen.memory) {
+            Result::Ok(l) => l,
+            Result::Err(why) => {
+                // What is wrong with a function for C is told at its place, which only
+                // the text with its `extern` says.
+                let own = compile_for(chosen.source, find, machine);
+                let told = if exports.len() > 0 && own.functions.len() == 0 {
+                    own.errors(file)
+                } else {
+                    ""
+                };
+                return Result::Err(
+                    if told == "" {
+                        why
+                    } else {
+                        told
+                    },
+                );
+            },
+        };
+        if self.faster {
+            optimize_program(l.section, l.roots());
+        }
+        l.settle();
+        for b in l.section.bodies {
+            if let Result::Err(why) = verify(b.func) {
+                return Result::Err("bad MIR: " + b.name + ": " + why);
+            }
+        }
+        return Result::Ok(l);
+    }
+}
+
+/// Where the text of each module of `program` is.
+fn files(Program program, string file, Vec<string> roots, string folder) -> Vec<string> {
+    let out: Vec<string> = [];
+    for m in program.found {
+        out.push(
+            if m.module == "" {
+                file
+            } else {
+                let path = m.module.replace_all("::", "/");
+                place(roots, folder, path).unwrap_or("<coil>/" + path + ".coil")
+            },
+        );
+    }
+    return out;
+}
+
+/// The file of the module at `path`, beside the program's file or under the
+/// first of `roots` that has it.
+fn place(Vec<string> roots, string folder, string path) -> Option<string> {
+    for r in roots {
+        if is_file(r + "/" + path + ".coil") {
+            return Option::Some(r + "/" + path + ".coil");
+        }
+    }
+    if is_file(folder + "/" + path + ".coil") {
+        return Option::Some(folder + "/" + path + ".coil");
+    }
+    return Option::None;
+}
+
+fn is_file(string path) -> bool {
+    return read_text(path).is_ok();
+}
+
+fn has(Vec<string> argv, string flag) -> bool {
+    for a in argv {
+        if a == flag {
+            return true;
+        }
+    }
+    return false;
+}

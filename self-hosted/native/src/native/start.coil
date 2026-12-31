@@ -1,0 +1,277 @@
+// The code that starts a program and what is not made from MIR: `main`, the functions
+// that run the program or one of its tests, the switch between stacks, and the few
+// functions of the machine that the runtime calls. `tables.coil` has their data.
+use armature::atomics::Operation;
+use armature::atomics::system_v;
+use armature::elf::Module;
+use armature::graph::Graph;
+use armature::ir::Binary;
+use armature::ir::Conversion;
+use armature::ir::Node;
+use armature::ir::Width;
+use link::link::Linked;
+use native::code::Code;
+use native::layout::CTX_BAIL;
+use native::layout::CTX_STACK_LIMIT;
+use native::tables::Data;
+use native::tables::Facts;
+use native::tables::done;
+use native::tables::entry_symbol;
+use native::tables::label_places;
+
+/// The function that runs the program, an entry like those of its bodies.
+const START: string = "coil_aot_start";
+
+/// In the state of the runtime: the stack `init` made for the program, or 0, and the
+/// limit of the stack at hand.
+const RT_MAIN_STACK: int = 2920;
+
+const RT_REAL: int = 3168;
+
+/// The bytes of that stack, and what is left free at its low end.
+const DEEP_STACK: int = 268435456;
+
+const STACK_ROOM: int = 131072;
+
+/// What the program may use of the stack of `main` where it has no other.
+const OWN_STACK: int = 7340032;
+
+/// `common::hash_seed`.
+const MIX: int = -7046029254386353131;
+
+const COMBINE: int = 0x517cc1b727220a95;
+
+/// `coil_rt_save(to)`: the stack pointer, then rbx, rbp and r12 to r15.
+static let SAVE: Vec<int> = [
+    0x48, 0x89, 0x27, 0x48, 0x89, 0x5f, 0x08, 0x48, 0x89, 0x6f, 0x10, 0x4c, 0x89, 0x67, 0x18, 0x4c, 0x89, 0x6f, 0x20, 0x4c, 0x89, 0x77,
+    0x28, 0x4c, 0x89, 0x7f, 0x30, 0xc3,
+];
+
+/// `coil_rt_fiber_start(record, top, code, ctx, words)`: calls `code(ctx, words)` on the
+/// stack that ends at `top`. The record gets the stack pointer to come back to, and at
+/// 16 what the code gave and then a 1.
+static let FIBER_START: Vec<int> = [
+    0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x89, 0x27, 0x48, 0x89, 0xf4, 0x57, 0x48, 0x83, 0xec, 0x08, 0x31, 0xed,
+    0x48, 0x89, 0xcf, 0x4c, 0x89, 0xc6, 0xff, 0xd2, 0x48, 0x83, 0xc4, 0x08, 0x5f, 0x48, 0x89, 0x47, 0x10, 0x48, 0xc7, 0x47, 0x18, 0x01,
+    0x00, 0x00, 0x00, 0x48, 0x8b, 0x27, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0x5d, 0xc3,
+];
+
+/// `coil_rt_fiber_switch(from, to)`: goes on where the stack pointer `to` was left, and
+/// leaves its own at `from`.
+static let FIBER_SWITCH: Vec<int> = [
+    0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x89, 0x27, 0x48, 0x89, 0xf4, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41,
+    0x5c, 0x5b, 0x5d, 0xc3,
+];
+
+/// Calls of C functions with a variable count of arguments: the function's address goes
+/// from r9, xmm7 or r15 to r11, and `mov al, 8` says that vector registers are in use.
+static let VA_CALL: Vec<int> = [0x4d, 0x89, 0xcb, 0xb0, 0x08, 0x41, 0xff, 0xe3];
+
+static let VA_CALL_F: Vec<int> = [0x66, 0x49, 0x0f, 0x7e, 0xfb, 0xb0, 0x08, 0x41, 0xff, 0xe3];
+
+static let VA_CALL_P: Vec<int> = [0x4d, 0x89, 0xfb, 0xb0, 0x08, 0x41, 0xff, 0xe3];
+
+/// `ud2`, for what a program without coverage never calls.
+static let TRAP: Vec<int> = [0x0f, 0x0b];
+
+/// Puts the code that starts the program into `m`.
+fn put_start(Module m, Linked l, Facts facts) -> Result<unit, string> {
+    for (name, code) in [
+        ("coil_rt_save", SAVE),
+        ("coil_rt_fiber_start", FIBER_START),
+        ("coil_rt_fiber_switch", FIBER_SWITCH),
+        ("coil_native_va_call", VA_CALL),
+        ("coil_native_va_call_f", VA_CALL_F),
+        ("coil_native_va_call_p", VA_CALL_P),
+        ("coil_native_probe", TRAP),
+    ] {
+        done(name, m.define(name, bytes_of(code)))?;
+    }
+    done("coil_atomic_cas", m.define("coil_atomic_cas", system_v(Operation::CompareExchange)))?;
+    done("coil_atomic_add", m.define("coil_atomic_add", system_v(Operation::FetchAdd)))?;
+    put(m, "coil_hash_bytes", hash_graph()?)?;
+    put(m, "coil_runtime_new", nothing_graph()?)?;
+    let main = l.main.unwrap_or(-1);
+    if main < 0 {
+        raise "a program without `main`";
+    }
+    put(m, START, start_graph(l, main)?)?;
+    if l.cases.len() > 0 {
+        put_cases(m, l)?;
+    }
+    return put(m, "main", main_graph(facts.threads, l.cases.len() > 0)?);
+}
+
+fn put(Module m, string name, Graph g) -> Result<unit, string> {
+    return done(name, m.graph(name, g));
+}
+
+fn bytes_of(Vec<int> code) -> Vec<byte> {
+    let out: Vec<byte> = [];
+    for n in code {
+        out.push(n as byte);
+    }
+    return out;
+}
+
+/// A start for each test, the table of them, and the word that names the one `main`
+/// calls: the program's own until something writes another one there.
+fn put_cases(Module m, Linked l) -> Result<unit, string> {
+    let table = Data::new();
+    for k in 0..l.cases.len() {
+        let name = "coil_aot_start_" + k.show();
+        put(m, name, start_graph(l, l.cases[k])?)?;
+        table.address(name, 0);
+    }
+    table.define(m, "coil_test_starts", 8)?;
+    let chosen = Data::new();
+    chosen.address(START, 0);
+    return chosen.define(m, "coil_test_start", 8);
+}
+
+/// Runs what goes before `main`, then the function with label `last`. One that stops with
+/// a panic is the last.
+fn start_graph(Linked l, int last) -> Result<Graph, string> {
+    let places = label_places(l.section);
+    let c = Code::new([Width::I64, Width::I64]);
+    let out = c.label();
+    let calls = l.startup;
+    calls.push(last);
+    for label in calls {
+        let at = places.get(label).unwrap_or(-1);
+        if at < 0 {
+            raise "a start with a function that is not there";
+        }
+        let _ = c.call(entry_symbol(at), [0, 1]);
+        let more = c.label();
+        c.branch(c.with(Binary::Ne, c.load(0, CTX_BAIL), 0), out, more);
+        c.at(more);
+    }
+    c.jump(out, Vec::new());
+    c.at(out);
+    c.ret(c.int(0));
+    return c.finish(Width::I64);
+}
+
+/// `main(argc, argv)`: sets the runtime up, runs the program on a deep stack where there
+/// is one, tells of its panic and frees what is left. Gives 1 after a panic.
+fn main_graph(bool threads, bool cases) -> Result<Graph, string> {
+    let c = Code::new([Width::I32, Width::I64]);
+    let ctx = c.push(Node::Address("coil_rt_ctx"));
+    let argc = c.push(Node::Convert(Conversion::SignExtend, 0));
+    let ready = c.call("coil_rt::init", [ctx, argc, 1]);
+    let go = c.label();
+    let fail = c.label();
+    c.branch(c.with(Binary::Ne, ready, 0), go, fail);
+    c.at(fail);
+    c.ret(status(c, c.int(1)));
+    c.at(go);
+    // What the start of the other stack writes to. It is also where this one is now.
+    let record = c.push(Node::StackSlot(32));
+    let limit = c.with(Binary::Sub, record, OWN_STACK);
+    c.store(ctx, CTX_STACK_LIMIT, limit);
+    let rt = c.push(Node::Address("coil_rt_state"));
+    let base = c.load(rt, RT_MAIN_STACK);
+    let code = if cases {
+        c.load(c.push(Node::Address("coil_test_start")), 0)
+    } else {
+        c.push(Node::Address(START))
+    };
+    let own = c.label();
+    let deep = c.label();
+    let ran = c.label();
+    c.branch(c.with(Binary::Ne, base, 0), deep, own);
+    c.at(own);
+    let _ = c.push(Node::Call(code, [ctx, c.int(0)], Width::I64));
+    c.jump(ran, Vec::new());
+    c.at(deep);
+    c.store(ctx, CTX_STACK_LIMIT, c.with(Binary::Add, base, STACK_ROOM));
+    let top = c.with(Binary::Add, base, DEEP_STACK);
+    let _ = c.call("coil_rt_fiber_start", [record, top, code, ctx, c.int(0)]);
+    c.jump(ran, Vec::new());
+    c.at(ran);
+    c.store(ctx, CTX_STACK_LIMIT, limit);
+    c.store(rt, RT_REAL, limit);
+    let stopped = c.with(Binary::Ne, c.load(ctx, CTX_BAIL), 0);
+    let failed = c.word(stopped);
+    let tell = c.label();
+    let told = c.label();
+    c.branch(stopped, tell, told);
+    c.at(tell);
+    // The report, and the `defer`s the panic passed.
+    let texts = c.push(Node::Address("coil_rt_report_texts"));
+    let _ = c.call("coil_rt::finish", [ctx, texts]);
+    c.jump(told, Vec::new());
+    c.at(told);
+    let _ = c.call("coil_rt::shutdown", [ctx]);
+    if threads {
+        // Those the program did not wait for run to their end.
+        let _ = c.call("coil_rt::thread_exit", [ctx]);
+    }
+    c.ret(status(c, failed));
+    return c.finish(Width::I32);
+}
+
+fn status(Code c, int word) -> int {
+    return c.push(Node::Convert(Conversion::Truncate, word));
+}
+
+/// A function that gives 0. The runtime names `coil_runtime_new`, which only a library
+/// for a host without a runtime of its own has.
+fn nothing_graph() -> Result<Graph, string> {
+    let c = Code::new(Vec::new());
+    c.ret(c.int(0));
+    return c.finish(Width::I64);
+}
+
+/// `coil_hash_bytes(bytes, n, seed)` (`common::hash_seed::hash_bytes`).
+fn hash_graph() -> Result<Graph, string> {
+    let c = Code::new([Width::I64, Width::I64, Width::I64]);
+    let key = c.with(Binary::Xor, c.with(Binary::RotL, 2, 32), COMBINE);
+    let first = c.op(Binary::Xor, c.with(Binary::Xor, 2, MIX), 1);
+    let head = c.label();
+    let body = c.label();
+    let tail = c.label();
+    c.jump(head, [c.int(0), first]);
+    // Each word before the last one.
+    let i = c.start(head, [Width::I64, Width::I64]);
+    let a = i + 1;
+    let next = c.with(Binary::Add, i, 8);
+    c.branch(c.op(Binary::LtU, next, 1), body, tail);
+    c.at(body);
+    let word = c.load(c.op(Binary::Add, 0, i), 0);
+    c.jump(head, [next, folded(c, c.op(Binary::Xor, a, word), key)]);
+    // The last word: 8 bytes that end the text, 4 to 7 of them, 1 to 3, or none.
+    c.at(tail);
+    let long = c.label();
+    let below8 = c.label();
+    let mid = c.label();
+    let below4 = c.label();
+    let short = c.label();
+    let done = c.label();
+    let end = c.op(Binary::Add, 0, 1);
+    c.branch(c.with(Binary::GeU, 1, 8), long, below8);
+    c.at(long);
+    c.jump(done, [c.load(end, -8)]);
+    c.at(below8);
+    c.branch(c.with(Binary::GeU, 1, 4), mid, below4);
+    c.at(mid);
+    let high = c.with(Binary::Shl, c.load32(end, -4), 32);
+    c.jump(done, [c.op(Binary::Or, c.load32(0, 0), high)]);
+    c.at(below4);
+    c.branch_with(c.with(Binary::Ne, 1, 0), short, Vec::new(), done, [c.int(0)]);
+    c.at(short);
+    let half = c.op(Binary::Add, 0, c.with(Binary::ShrU, 1, 1));
+    let second = c.with(Binary::Shl, c.load8(half, 0), 8);
+    let third = c.with(Binary::Shl, c.load8(end, -1), 16);
+    c.jump(done, [c.op(Binary::Or, c.op(Binary::Or, c.load8(0, 0), second), third)]);
+    let last = c.start(done, [Width::I64]);
+    let h = folded(c, c.op(Binary::Xor, a, last), key);
+    c.ret(c.with(Binary::And, h, 0xffffffff));
+    return c.finish(Width::I64);
+}
+
+/// The two halves of a product, as one word.
+fn folded(Code c, int x, int k) -> int {
+    return c.op(Binary::Xor, c.op(Binary::Mul, x, k), c.op(Binary::MulHighU, x, k));
+}

@@ -90,6 +90,16 @@ impl Memory {
         };
     }
 
+    /// Whether the program has its own hook with this name.
+    pub fn has(string name) -> bool {
+        for (of, _) in self.hooks {
+            if of.ends_with("::" + name) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// The function of the program that is there for `hook` of the runtime.
     pub fn replaced(string hook) -> Option<string> {
         for (of, by) in self.hooks {

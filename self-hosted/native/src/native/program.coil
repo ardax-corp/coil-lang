@@ -1,0 +1,290 @@
+// The object of a whole program: the code of its functions, the functions of the runtime
+// it needs, and their data.
+use armature::Target;
+use armature::builtins::x86_graph;
+use armature::elf::Module;
+use armature::coalesce_params::coalesce_params;
+use armature::cse::reuse_graph_values;
+use armature::dead::remove_dead_values;
+use armature::division::reduce_graph_divisions;
+use armature::fold::fold_graph_constants;
+use armature::graph::Graph;
+use armature::graph_forward::forward_graph_loads;
+use armature::ir::Node;
+use armature::jumps::bypass_jumps;
+use armature::loops::reorder;
+use armature::merge::merge_blocks;
+use armature::offsets::fold_graph_offsets;
+use armature::simplify::propagate_branches;
+use collections::map::HashMap;
+use link::link::Linked;
+use link::memory::Memory;
+use link::memory::Strategy;
+use mir::func::{Body, Section};
+use native::body::body_graph;
+use native::body::entry_graph;
+use native::calls::put_exports;
+use native::calls::put_ffi_tables;
+use native::code::said;
+use native::edges::steady;
+use native::hooks::COUNTS;
+use native::hooks::born_bits;
+use native::hooks::body_named;
+use native::hooks::count_hook;
+use native::hooks::put_hooks;
+use native::kept::Kept;
+use native::names::CODE_BODIES;
+use native::names::MAIN_BODIES;
+use native::names::THREAD_BODIES;
+use native::plain::Around;
+use native::plain::plain_graph;
+use native::plain::symbol_of;
+use native::runtime::RUNTIME_PATH;
+use native::runtime::runtime_section;
+use native::runtime::runtime_source;
+use native::start::put_start;
+use native::tables::entry_symbol;
+use native::tables::put_tables;
+use native::whole::Whole;
+use native::whole::body_name;
+use native::whole::made_name;
+use native::whole::pad_name;
+use string::{format, slice_bytes};
+use text::Searchable;
+
+/// The hooks of a memory strategy, and the constant of the runtime that turns the call of
+/// each on (`compiler::macros::RT_HOOKS`).
+static let FLAGS: Vec<(string, string)> = [
+    ("alloc", "HOOK_ALLOC"),
+    ("take_young", "HOOK_TAKE"),
+    ("free_young", "HOOK_GIVE"),
+    ("refill", "HOOK_REFILL"),
+    ("alloc_bytes", "HOOK_BYTES"),
+    ("stack", "HOOK_STACK"),
+    ("cycle_keep", "HOOK_KEEP"),
+    ("cycle_walk", "HOOK_WALK"),
+];
+
+/// The constants of the runtime that hold for a program with this memory.
+fn runtime_flags(Memory memory) -> Vec<string> {
+    let out: Vec<string> = [];
+    let own = false;
+    for (hook, flag) in FLAGS {
+        if memory.has(hook) {
+            out.push(flag);
+            own = own || hook == "alloc" || hook == "take_young" || hook == "free_young";
+        }
+    }
+    if memory.strategy == Strategy::NoFree {
+        out.push("KEEPS_ALL");
+    }
+    if memory.strategy == Strategy::NoFree || memory.strategy == Strategy::Arena {
+        out.push("NO_COLLECT");
+        if !own {
+            out.push("JOB_HEAPS");
+        }
+    }
+    return out;
+}
+
+/// The text of the runtime for programs with this memory. `source` is that of `rt.coil`.
+fn runtime_text(Memory memory, string source) -> Result<string, string> {
+    return runtime_source(source, runtime_flags(memory));
+}
+
+/// The runtime for programs with this memory.
+fn runtime_for(Memory memory, string source) -> Result<Section, string> {
+    return runtime_section(runtime_text(memory, source)?);
+}
+
+/// The object of `l`, with the functions of `runtime` it uses. `keep` gives the code of the
+/// runtime's functions that was kept for programs that need it as this text says.
+fn program_object(
+    Linked l,
+    Section runtime,
+    bool opt,
+    string -> Kept keep,
+) -> Result<Vec<byte>, string> {
+    let m = Module::new(Target::SystemV64);
+    let w = Whole::new(l);
+    let around = w.around;
+    let bodies: HashMap<string, Body> = HashMap::new();
+    for b in runtime.bodies {
+        let symbol = symbol_of(b.name);
+        around.symbols.insert(b.entry.unwrap_or(-1), symbol);
+        bodies.insert(symbol, b);
+        if b.name.starts_with(RUNTIME_PATH + "fast_") {
+            let name = slice_bytes(b.name, RUNTIME_PATH.len(), b.name.len()).unwrap_or("");
+            around.fast.insert(name, b.func);
+        }
+    }
+    for (name, _) in COUNTS {
+        if let Option::Some(f) = count_hook(l, name) {
+            around.fast.insert("coil_hook_" + name, f);
+        }
+    }
+    if let Option::Some(f) = body_named(l, "mem_region::alloc") {
+        around.fast.insert("coil_hook_region_alloc", f);
+    }
+    around.born = born_bits(l);
+    let own = w.around;
+    w.around = around;
+    let parts = new Parts(opt, HashMap::new(), Vec::new());
+    for i in 0..l.section.bodies.len() {
+        if l.section.bodies[i].entry.is_none() {
+            // One of the memory strategy, whose code is made apart.
+            continue;
+        }
+        let f = l.section.bodies[i].func;
+        parts.add(m, body_name(i), f.name, body_graph(w, i, f, false)?)?;
+        if let Option::Some(pad) = f.cleanup {
+            parts.add(m, pad_name(i), f.name, body_graph(w, i, pad, true)?)?;
+        }
+        parts.add(m, entry_symbol(i), f.name, entry_graph(w, i)?)?;
+    }
+    for k in 0..w.graphs.len() {
+        parts.add(m, made_name(k), made_name(k), w.graphs[k])?;
+    }
+    let facts = w.finish(m)?;
+    put_hooks(
+        m,
+        l,
+        own,
+        fn (Graph g) use (opt) => if opt {
+            tidied(g)
+        } else {
+            g
+        },
+    )?;
+    facts.ffi = put_ffi_tables(m, l, w.outside, Vec::new())?;
+    put_tables(m, l, facts)?;
+    put_start(m, l, facts)?;
+    let id = 0;
+    while let Result::Ok(sites) = m.symbol_sites(id) {
+        for (_, to) in sites {
+            parts.want(to);
+        }
+        id += 1;
+    }
+    for list in [MAIN_BODIES, CODE_BODIES] {
+        for name in list {
+            parts.want(symbol_of(name));
+        }
+    }
+    if l.exports.len() > 0 {
+        parts.want("coil_native_export");
+    }
+    if facts.threads {
+        for name in THREAD_BODIES {
+            parts.want(symbol_of(name));
+        }
+    }
+    let kept = keep(
+        format(
+            "%i%i%s%i",
+            if around.shares {
+                1
+            } else {
+                0
+            },
+            if around.cycles {
+                1
+            } else {
+                0
+            },
+            around.blocks,
+            around.born,
+        ),
+    );
+    while let Option::Some(symbol) = parts.wanted.pop() {
+        if let Option::Some(b) = bodies.get(symbol) {
+            let code = match kept.code(symbol) {
+                Option::Some(code) => code,
+                Option::None => {
+                    let g = plain_graph(b.func, false, around)?;
+                    if opt {
+                        g = tidied(g);
+                    }
+                    let made = match x86_graph(g) {
+                        Result::Ok(code) => code,
+                        Result::Err(why) => {
+                            raise b.name + ": " + said(why);
+                        },
+                    };
+                    kept.put(symbol, made);
+                    made
+                },
+            };
+            for r in code.relocations {
+                parts.want(r.symbol);
+            }
+            if let Result::Err(why) = m.define_artifact(symbol, code) {
+                raise b.name + ": " + said(why);
+            }
+        }
+    }
+    kept.save();
+    put_exports(m, l)?;
+    return Result::Ok(m.finish());
+}
+
+shared class Parts {
+    /// Whether the functions get the passes of the backend.
+    opt: bool,
+    /// The symbols something named so far, and those to look at.
+    seen: HashMap<string, bool>,
+    pub wanted: Vec<string>,
+}
+
+impl Parts {
+    pub fn want(string symbol) {
+        if !self.seen.contains(symbol) {
+            self.seen.insert(symbol, true);
+            self.wanted.push(symbol);
+        }
+    }
+
+    /// Puts function `name` in, and wants what it names.
+    pub fn add(Module m, string symbol, string name, Graph made) -> Result<unit, string> {
+        let g = if self.opt {
+            tidied(made)
+        } else {
+            made
+        };
+        for b in g.blocks {
+            for n in b.nodes {
+                match n {
+                    Node::Direct(to, _, _) => self.want(to),
+                    Node::Address(to) => self.want(to),
+                    default => {},
+                }
+            }
+        }
+        return match m.graph(symbol, g) {
+            Result::Ok(_) => Result::Ok(()),
+            Result::Err(why) => Result::Err(name + ": " + said(why)),
+        };
+    }
+}
+
+/// The same function with less to do.
+fn tidied(Graph g) -> Graph {
+    let passes: Vec<Graph -> Graph> = [
+        fold_graph_constants,
+        fold_graph_offsets,
+        propagate_branches,
+        bypass_jumps,
+        merge_blocks,
+        reduce_graph_divisions,
+        forward_graph_loads,
+        reuse_graph_values,
+        coalesce_params,
+        remove_dead_values,
+        reorder,
+        steady,
+    ];
+    for pass in passes {
+        g = pass(g);
+    }
+    return g;
+}

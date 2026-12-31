@@ -1,0 +1,157 @@
+// The runtime written in Coil (`compiler/src/prelude/rt.coil`) as functions of MIR
+// that `native::plain` makes code of.
+use compiler::compile::compile_for;
+use compiler::grants::anything;
+use compiler::target::this_target;
+use link::link::Piece;
+use link::link::link;
+use link::memory::Memory;
+use link::runtime::numbered;
+use mir::func::{NEVER, Section};
+use native::fast::FAST;
+use native::names::CALLBACKS;
+use native::names::CODE_BODIES;
+use native::names::ENTRIES;
+use native::names::DIRECT;
+use native::names::FAMILIES;
+use native::names::LAYOUT_VALUES;
+use native::names::MAIN_BODIES;
+use native::names::TEXTS;
+use native::names::THREAD_BODIES;
+use opt::optimize::optimize_program;
+use string::slice_bytes;
+use text::{Joined, Searchable};
+
+/// The module its functions are of, as other parts name them.
+const RUNTIME_PATH: string = "coil_rt::";
+
+/// What the runtime calls the address of one of its functions by.
+const CODE_OF: string = "coil_rt_code_";
+
+/// `source` with the numbers of its texts and of the layout in place of their names, and
+/// each of `flags` (its constants that are `false`) on.
+fn runtime_source(string source, Vec<string> flags) -> Result<string, string> {
+    let parts = numbered(source + FAST).split("MSG_");
+    let out: Vec<string> = [parts[0]];
+    for k in 1..parts.len() {
+        let best = -1;
+        for i in 0..TEXTS.len() {
+            let name = TEXTS[i][0];
+            if parts[k].starts_with(name) && (best < 0 || name.len() > TEXTS[best][0].len()) {
+                best = i;
+            }
+        }
+        // A comment may name none.
+        out.push(
+            if best < 0 {
+                "MSG_" + parts[k]
+            } else {
+                best.show() +
+                slice_bytes(parts[k], TEXTS[best][0].len(), parts[k].len()).unwrap_or("")
+            },
+        );
+    }
+    // `layout` takes a constant. A number only the program knows goes through this.
+    out.push("\n#[no_alloc]\nfn layout_value(int i) -> int {\n");
+    for k in 0..LAYOUT_VALUES.len() {
+        out.push("    if i == " + k.show() + " { return layout(" + k.show() + "); }\n");
+    }
+    out.push("    return -1;\n}\n");
+    let text = out.join("");
+    for flag in flags {
+        let off = "const " + flag + " = false;";
+        if !text.contains(off) {
+            raise "the runtime has no `" + flag + "`";
+        }
+        text = text.replace_all(off, "const " + flag + " = true;");
+    }
+    return Result::Ok(text);
+}
+
+/// The functions whose `malloc` and the like are the C library's in every program begin with
+/// these.
+static let FROM_C: Vec<string> = [
+    "clib_",
+    "host_alloc_",
+    "em_malloc",
+    "em_calloc",
+    "em_realloc",
+    "em_free",
+];
+
+/// Its functions, each by its name with `coil_rt::` before it. `source` is what
+/// `runtime_source` gives.
+fn runtime_section(string source) -> Result<Section, string> {
+    let machine = this_target();
+    machine.may = anything();
+    let program = compile_for(source, fn (string path) => Option::None, machine);
+    if program.functions.len() == 0 {
+        raise program.errors("<coil>/coil_rt.coil");
+    }
+    let l = link(
+        [new Piece(program, "", ["<coil>/coil_rt.coil"], false, called(source))],
+        false,
+        Memory::counting(),
+    )?;
+    // What takes its bytes of the C library is told by its name (`plain::Around`).
+    for k in 0..l.section.bodies.len() {
+        for own in FROM_C {
+            if l.section.bodies[k].name.starts_with(own) {
+                l.section.bodies[k].func.hints = l.section.bodies[k].func.hints | NEVER;
+            }
+        }
+    }
+    optimize_program(l.section, l.roots());
+    let k = 0;
+    while k < l.section.bodies.len() {
+        let name = RUNTIME_PATH + l.section.bodies[k].name;
+        l.section.bodies[k].name = name;
+        l.section.bodies[k].func.name = name;
+        k += 1;
+    }
+    return Result::Ok(l.section);
+}
+
+/// The names of those that something calls from outside, or by their address.
+fn called(string source) -> Vec<string> {
+    let out: Vec<string> = [];
+    for list in [ENTRIES, CALLBACKS, FAMILIES] {
+        for (_, body) in list {
+            add(out, body);
+        }
+    }
+    for list in [MAIN_BODIES, THREAD_BODIES, CODE_BODIES] {
+        for body in list {
+            add(out, body);
+        }
+    }
+    for (_, body, _) in DIRECT {
+        add(out, body);
+    }
+    add(out, RUNTIME_PATH + "layout_value");
+    let own = FAST.split("\nfn fast_");
+    for k in 1..own.len() {
+        add(out, RUNTIME_PATH + "fast_" + own[k].split("(")[0]);
+    }
+    for at in ["gc_", "em_"] {
+        for name in ["malloc", "calloc", "realloc", "free"] {
+            add(out, RUNTIME_PATH + at + name);
+        }
+    }
+    let parts = source.split(CODE_OF);
+    for k in 1..parts.len() {
+        add(out, RUNTIME_PATH + parts[k].split("(")[0]);
+    }
+    return out;
+}
+
+/// Puts `body` without its module into `out`, once.
+fn add(Vec<string> out, string body) {
+    let name = slice_bytes(body, RUNTIME_PATH.len(), body.len()).unwrap_or("");
+    for x in out {
+        if x == name {
+            return;
+        }
+    }
+    out.push(name);
+}
