@@ -80,12 +80,12 @@ test("a program is counted where nothing else is said") {
 }
 
 test("main names a strategy, and what it says of the heap") {
-    let source = "#[memory(Arena, capacity = 4096)]\nfn main() { }";
+    let source = "#[allocator(Arena, capacity = 4096)]\nfn main() { }";
     let c = chosen(source, "")?;
     assert!(c.memory.strategy == Strategy::Arena && c.memory.options[0] == 4096);
     assert!(c.memory.module() == "mem_arena");
     // All else is where it was.
-    assert!(!c.source.contains("memory") && c.source.len() == source.len());
+    assert!(!c.source.contains("allocator") && c.source.len() == source.len());
     assert!(c.source.ends_with("\nfn main() { }"));
 }
 
@@ -98,8 +98,15 @@ test("the command line names one where main does not") {
 }
 
 test("what a strategy does not take is an error") {
-    assert!(why("#[memory(Arena, growth_factor = 2)] fn main() { }", "").contains("growth_factor"));
-    assert!(why("#[memory(MarkSweep, growth_factor = 1)] fn main() { }", "").contains(">= 2"));
+    // The attribute stays where it is, and the checker reports it.
+    for s in [
+        "#[memory(Arena, capacity = 4096)] fn main() { }",
+        "#[allocator(Arena, growth_factor = 2)] fn main() { }",
+        "#[allocator(MarkSweep, growth_factor = 1)] fn main() { }",
+    ] {
+        let c = chosen(s, "")?;
+        assert!(c.source == s && compile(s).found[0].diagnostics.len() > 0);
+    }
 }
 
 test("a strategy of the program brings functions for the runtime's") {
@@ -146,7 +153,7 @@ test("the optimizer's program has no counts either") {
 }
 
 test("the archive says the strategy") {
-    let l = linked("#[memory(MarkSweep, gc_threshold = 77)] fn main() { }")?;
+    let l = linked("#[allocator(MarkSweep, gc_threshold = 77)] fn main() { }")?;
     l.settle();
     let out = l.archive(write_section(l.section)).bytes();
     // From the end: the name and three lists, then the four options.

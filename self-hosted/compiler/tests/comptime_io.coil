@@ -1,0 +1,111 @@
+// @flags --allow-read --allow-write --allow-env --allow-net
+// What code that runs while compiling does with files and other machines.
+use text::{Joined, Searchable};
+use compiler::compile::compile_for;
+use compiler::target::machine_of;
+use io::net::tcp::{listen, local_addr};
+use tests::assert;
+
+/// `CODE message` of what is wrong with `source`, compiled with `flags`.
+fn errors(string source, Vec<string> flags) -> string {
+    let out: Vec<string> = [];
+    for d in compile_for(source, fn (string path) => Option::None, machine_of(flags, source)).found[0]
+        .diagnostics {
+        out.push(d.code + " " + d.message + d.help.map_or("", fn (string s) => "|" + s));
+    }
+    return out.join("\n");
+}
+
+const FILES: string = "
+use io::IoError;
+use io::fs::{copy, create_dir, create_dir_all, exists, is_symlink, list_dir, metadata, read_link, remove_dir, remove_dir_all, remove_file, rename, symlink};
+use io::{open, close};
+fn all() -> Result<string, IoError> {
+    create_dir_all(\"/tmp/coil_comptime_io/a/b\")?;
+    close(open(\"/tmp/coil_comptime_io/a/x\", \"w\")?)?;
+    copy(\"/tmp/coil_comptime_io/a/x\", \"/tmp/coil_comptime_io/a/y\")?;
+    rename(\"/tmp/coil_comptime_io/a/y\", \"/tmp/coil_comptime_io/a/z\")?;
+    symlink(\"x\", \"/tmp/coil_comptime_io/a/l\")?;
+    let m = metadata(\"/tmp/coil_comptime_io/a/x\")?;
+    if m.size != 0 || !m.is_file || m.is_dir || m.modified_unix < 1700000000 { panic \"metadata\"; }
+    if !is_symlink(\"/tmp/coil_comptime_io/a/l\")? { panic \"symlink\"; }
+    if read_link(\"/tmp/coil_comptime_io/a/l\")? != \"x\" { panic \"link\"; }
+    let names = list_dir(\"/tmp/coil_comptime_io/a\")?;
+    if names.len() != 4 { panic \"names\"; }
+    match create_dir(\"/tmp/coil_comptime_io/a\") {
+        Result::Err(IoError::AlreadyExists) => {},
+        default => { panic \"made twice\"; },
+    }
+    remove_file(\"/tmp/coil_comptime_io/a/z\")?;
+    remove_dir(\"/tmp/coil_comptime_io/a/b\")?;
+    remove_dir_all(\"/tmp/coil_comptime_io\")?;
+    if exists(\"/tmp/coil_comptime_io\")? { panic \"still there\"; }
+    return Result::Ok(\"done\");
+}
+const DONE = match all() { Result::Ok(s) => s, Result::Err(_) => panic \"an error\" };
+fn main() { let _ = DONE; }
+";
+
+test("files are changed where that is allowed") {
+    let read: Vec<string> = ["--comptime-read", "/tmp"];
+    let both: Vec<string> = ["--comptime-read", "/tmp", "--comptime-write", "/tmp"];
+    assert!(errors(FILES, both) == "");
+    assert!(
+        errors(FILES, read)
+            .contains(
+                "writing `/tmp/coil_comptime_io/a/b` while compiling needs `--comptime-write ",
+            ),
+    );
+    assert!(errors(FILES, []).ends_with("grants it: pass `--comptime-read PATH`"));
+}
+
+test("a connection is made where that is allowed") {
+    let there = listen("127.0.0.1", 0);
+    let port = match there {
+        Result::Ok(s) => match local_addr(s) {
+            Result::Ok(a) => a[1],
+            Result::Err(_) => 0,
+        },
+        Result::Err(_) => 0,
+    };
+    let source = "
+use io::close;
+use io::net::tcp::{connect, peer_addr, set_nodelay};
+fn port() -> int {
+    let s = match connect(\"127.0.0.1\", " + port.show() + ") { Result::Ok(s) => s, Result::Err(_) => panic \"no connection\" };
+    let _ = set_nodelay(s, true);
+    defer use (s) { let _ = close(s); }
+    return match peer_addr(s) { Result::Ok(a) => a[1], Result::Err(_) => 0 };
+}
+const PORT = port();
+fn main() { let _ = PORT; }
+";
+    assert!(errors(source, ["--comptime-net", "127.0.0.1"]) == "");
+    assert!(errors(source, ["--comptime-net", "127.0.0.1:" + port.show()]) == "");
+    assert!(
+        errors(source, ["--comptime-net", "localhost"])
+            .contains("needs `--comptime-net 127.0.0.1:" + port.show() + "`"),
+    );
+    assert!(errors(source, []).contains("pass `--comptime-net HOST:PORT`"));
+    // It listened until here.
+    assert!(there.is_ok());
+}
+
+test("code that reaches outside for too long stops") {
+    let source = "
+use io::fs::exists;
+fn wait() -> int {
+    let n = 0;
+    while exists(\"/tmp\").is_ok() { n += 1; }
+    return n;
+}
+const N = wait();
+fn main() { let _ = N; }
+";
+    assert!(
+        errors(source, ["--comptime-read", "/tmp", "--comptime-timeout", "1"])
+            .contains(
+                "it ran out of time: an evaluation may take 1 s (`--comptime-timeout SECS` raises it)",
+            ),
+    );
+}

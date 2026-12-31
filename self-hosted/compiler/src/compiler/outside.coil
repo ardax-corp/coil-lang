@@ -9,22 +9,43 @@ use compiler::natives::Answer;
 use env::{EnvError, cwd, var};
 use io::IoError;
 use io::Stream;
+use io::await_readable;
+use io::await_writable;
 use io::close;
 use io::open;
 use io::read;
 use io::write_from;
+use io::fs::copy;
+use io::fs::create_dir;
+use io::fs::create_dir_all;
 use io::fs::exists;
 use io::fs::is_dir;
 use io::fs::is_file;
+use io::fs::is_symlink;
 use io::fs::list_dir;
+use io::fs::metadata;
+use io::fs::read_link;
 use io::fs::realpath;
-use text::{Joined, Searchable};
+use io::fs::remove_dir;
+use io::fs::remove_dir_all;
+use io::fs::remove_file;
+use io::fs::rename;
+use io::fs::symlink;
+use io::net::tcp::connect_timeout;
+use io::net::tcp::local_addr;
+use io::net::tcp::peer_addr;
+use io::net::tcp::set_nodelay;
+use io::net::tcp::shutdown;
+use task::timeout;
+use clock::mono_nanos;
+use mir::inst::PRODUCT_TAG;
+use text::{Joined, Searchable, Text};
 
 /// `--comptime-read gen=api/`: the modules `gen` and `gen::…` may read what is in `api`.
 class Grant {
     /// `""` for every module.
     pub module: string,
-    /// `read`, `write` or `env`.
+    /// `read`, `write`, `env` or `net`.
     pub kind: string,
     pub what: string,
 }
@@ -32,7 +53,7 @@ class Grant {
 /// The grant of the flag `--comptime-<kind>` with the value `text`, unless there is no
 /// such flag.
 fn grant(string flag, string text) -> Option<Grant> {
-    for kind in ["read", "write", "env"] {
+    for kind in ["read", "write", "env", "net"] {
         if flag == "--comptime-" + kind {
             let parts = text.split("=");
             if parts.len() > 1 && is_path(parts[0]) {
@@ -70,16 +91,32 @@ shared class Outside {
     pub reads: Vec<string>,
     pub writes: Vec<string>,
     pub names: Vec<string>,
+    /// `HOST` or `HOST:PORT`.
+    pub hosts: Vec<string>,
     pub streams: Vec<Option<Stream>>,
+    /// Which of `streams` are connections.
+    pub far: Vec<bool>,
+    /// How long it may take, and when that is over.
+    pub seconds: int,
+    pub ends: int,
 }
 
-fn allowed(Vec<Grant> grants, string module) -> Outside {
-    let out = new Outside(Vec::new(), Vec::new(), Vec::new(), Vec::new());
+/// How many seconds one run may take (`--comptime-timeout 300`), and one wait for
+/// another machine.
+const SECONDS: int = 300;
+
+const ONE_WAIT: int = 30;
+
+fn allowed(Vec<Grant> grants, string module, int seconds) -> Outside {
+    let out = new Outside([], [], [], [], [], [], seconds, 0);
+    out.starts();
     for g in for_module(grants, module) {
         if g.kind == "read" {
             out.reads.push(whole(g.what));
         } else if g.kind == "write" {
             out.writes.push(whole(g.what));
+        } else if g.kind == "net" {
+            out.hosts.push(g.what);
         } else {
             out.names.push(g.what);
         }
@@ -200,7 +237,70 @@ const O_IS_DIR: int = S_OUTSIDE + 10;
 
 const O_LIST: int = S_OUTSIDE + 11;
 
+const O_IS_SYMLINK: int = S_OUTSIDE + 12;
+
+const O_METADATA: int = S_OUTSIDE + 13;
+
+const O_READ_LINK: int = S_OUTSIDE + 14;
+
+const O_REALPATH: int = S_OUTSIDE + 15;
+
+const O_CREATE: int = S_OUTSIDE + 16;
+
+const O_CREATE_ALL: int = S_OUTSIDE + 17;
+
+const O_REMOVE: int = S_OUTSIDE + 18;
+
+const O_REMOVE_DIR: int = S_OUTSIDE + 19;
+
+const O_REMOVE_ALL: int = S_OUTSIDE + 20;
+
+const O_RENAME: int = S_OUTSIDE + 21;
+
+const O_SYMLINK: int = S_OUTSIDE + 22;
+
+const O_COPY: int = S_OUTSIDE + 23;
+
+const O_CONNECT: int = S_OUTSIDE + 24;
+
+const O_CONNECT_WITHIN: int = S_OUTSIDE + 25;
+
+const O_PEER: int = S_OUTSIDE + 26;
+
+const O_LOCAL: int = S_OUTSIDE + 27;
+
+const O_NODELAY: int = S_OUTSIDE + 28;
+
+const O_SHUTDOWN: int = S_OUTSIDE + 29;
+
 impl Outside {
+    /// Another run begins.
+    pub fn starts() {
+        self.ends = mono_nanos() + self.seconds * 1000000000;
+    }
+
+    /// Why it is over, `""` when it is not.
+    fn late() -> string {
+        if mono_nanos() < self.ends {
+            return "";
+        }
+        return "it ran out of time: an evaluation may take " + self.seconds.show() +
+               " s (`--comptime-timeout SECS` raises it)";
+    }
+
+    /// How many milliseconds one wait may take now: a little more than what is left, so
+    /// that one cut short is late.
+    fn wait() -> int {
+        let left = (self.ends - mono_nanos()) / 1000000 + 100;
+        return if left < 1 {
+            1
+        } else if left > ONE_WAIT * 1000 {
+            ONE_WAIT * 1000
+        } else {
+            left
+        };
+    }
+
     fn check(string doing, string path) -> string {
         let read = doing == "read";
         let roots = if read {
@@ -222,6 +322,10 @@ impl Outside {
     pub fn reach(int which, Vec<int> args, Heap heap, Answer out) {
         out.word = 0;
         out.tag = 0;
+        out.panic_ = self.late();
+        if out.panic_ != "" {
+            return;
+        }
         if which == O_VAR {
             let name = heap.at(args[0]).text;
             let may = false;
@@ -252,6 +356,12 @@ impl Outside {
         }
         let done = if which == O_OPEN {
             self.open_(heap.at(args[0]).text, heap.at(args[1]).text, heap, out)
+        } else if which == O_CONNECT || which == O_CONNECT_WITHIN {
+            self.connect_(which, args, heap, out)
+        } else if which >= O_PEER {
+            self.connection(which, args, heap)
+        } else if which >= O_CREATE {
+            self.change(which, args, heap, out)
         } else if which >= O_EXISTS {
             self.ask(which, heap.at(args[0]).text, heap, out)
         } else {
@@ -266,6 +376,117 @@ impl Outside {
                 out.word = heap.unit(number(e));
             },
         }
+        if out.panic_ == "" {
+            out.panic_ = self.late();
+        }
+    }
+
+    /// Changes files, or gives why it may not in `out`.
+    fn change(int which, Vec<int> args, Heap heap, Answer out) -> Result<int, IoError> {
+        let one = heap.at(args[0]).text;
+        let two = if args.len() > 1 {
+            heap.at(args[1]).text
+        } else {
+            ""
+        };
+        if which == O_COPY {
+            out.panic_ = self.check("read", one);
+        } else if which != O_SYMLINK {
+            out.panic_ = self.check("write", one);
+        }
+        // What a link names is not looked at before something reads through it.
+        if out.panic_ == "" && args.len() > 1 {
+            out.panic_ = self.check("write", two);
+        }
+        if out.panic_ != "" {
+            return Result::Ok(0);
+        }
+        if which == O_CREATE {
+            create_dir(one)?;
+        } else if which == O_CREATE_ALL {
+            create_dir_all(one)?;
+        } else if which == O_REMOVE {
+            remove_file(one)?;
+        } else if which == O_REMOVE_DIR {
+            remove_dir(one)?;
+        } else if which == O_REMOVE_ALL {
+            remove_dir_all(one)?;
+        } else if which == O_RENAME {
+            rename(one, two)?;
+        } else if which == O_SYMLINK {
+            symlink(one, two)?;
+        } else {
+            copy(one, two)?;
+        }
+        return Result::Ok(0);
+    }
+
+    fn opened(Stream s, bool far, Heap heap) -> int {
+        self.streams.push(Option::Some(s));
+        self.far.push(far);
+        return heap.object(INSTANCE, 0, 1, [self.streams.len() - 1]);
+    }
+
+    fn connect_(int which, Vec<int> args, Heap heap, Answer out) -> Result<int, IoError> {
+        let host = heap.at(args[0]).text;
+        let at = host + ":" + args[1].show();
+        let may = false;
+        for h in self.hosts {
+            may = may || h.to_lower() == host.to_lower() || h.to_lower() == at.to_lower();
+        }
+        if !may {
+            out.panic_ = "connecting to `" + at + "` while compiling needs `--comptime-net " + at +
+                         "`";
+            return Result::Ok(0);
+        }
+        let most = self.wait();
+        if which == O_CONNECT_WITHIN && args[2] > 0 && args[2] < most {
+            most = args[2];
+        }
+        return Result::Ok(self.opened(connect_timeout(host, args[1], most)?, true, heap));
+    }
+
+    /// Does something with a connection.
+    fn connection(int which, Vec<int> args, Heap heap) -> Result<int, IoError> {
+        let s = match self.streams[heap.at(args[0]).words[0]] {
+            Option::Some(s) => s,
+            Option::None => {
+                return Result::Err(IoError::AlreadyClosed);
+            },
+        };
+        if which == O_NODELAY {
+            set_nodelay(s, args[1] != 0)?;
+            return Result::Ok(0);
+        }
+        if which == O_SHUTDOWN {
+            shutdown(s, args[1])?;
+            return Result::Ok(0);
+        }
+        let (host, port) = if which == O_PEER {
+            peer_addr(s)?
+        } else {
+            local_addr(s)?
+        };
+        return Result::Ok(heap.object(CASE, PRODUCT_TAG, 0, [heap.text(host), port]));
+    }
+
+    /// Waits until a connection has something to read, or room to write.
+    fn waited(Stream s, bool read) -> Result<int, IoError> {
+        let done = timeout(
+            self.wait(),
+            fn () use (s, read) => if read {
+                await_readable(s)
+            } else {
+                await_writable(s)
+            },
+        );
+        return match done {
+            Result::Ok(r) => match r {
+                Result::Ok(_) => Result::Ok(0),
+                Result::Err(e) => Result::Err(e),
+            },
+            Result::Err(_) => Result::Err(IoError::TimedOut),
+        };
     }
 
     fn open_(string path, string mode, Heap heap, Answer out) -> Result<int, IoError> {
@@ -279,8 +500,7 @@ impl Outside {
             return Result::Ok(0);
         }
         let s = open(path, mode)?;
-        self.streams.push(Option::Some(s));
-        return Result::Ok(heap.object(INSTANCE, 0, 1, [self.streams.len() - 1]));
+        return Result::Ok(self.opened(s, false, heap));
     }
 
     fn ask(int which, string path, Heap heap, Answer out) -> Result<int, IoError> {
@@ -295,7 +515,32 @@ impl Outside {
             }
             return Result::Ok(heap.object(ARRAY, 0, 1, names));
         }
-        let yes = if which == O_EXISTS {
+        if which == O_READ_LINK {
+            return Result::Ok(heap.text(read_link(path)?));
+        }
+        if which == O_REALPATH {
+            return Result::Ok(heap.text(realpath(path)?));
+        }
+        if which == O_METADATA {
+            let m = metadata(path)?;
+            return Result::Ok(
+                heap.object(
+                    CASE,
+                    PRODUCT_TAG,
+                    0,
+                    [
+                        m.is_dir as int,
+                        m.is_file as int,
+                        m.is_symlink as int,
+                        m.modified_unix,
+                        m.size,
+                    ],
+                ),
+            );
+        }
+        let yes = if which == O_IS_SYMLINK {
+            is_symlink(path)?
+        } else if which == O_EXISTS {
             exists(path)?
         } else if which == O_IS_FILE {
             is_file(path)?
@@ -320,7 +565,11 @@ impl Outside {
         }
         if which == O_WAIT_READ || which == O_WAIT_WRITE {
             // A file is always ready.
-            return Result::Ok(0);
+            return if self.far[at] {
+                self.waited(s, which == O_WAIT_READ)
+            } else {
+                Result::Ok(0)
+            };
         }
         let buf: Vec<byte> = [];
         let words = heap.at(args[1]);
@@ -361,6 +610,7 @@ impl Outside {
             }
         }
         self.streams = Vec::new();
+        self.far = Vec::new();
     }
 }
 

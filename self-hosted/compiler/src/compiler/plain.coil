@@ -12,6 +12,9 @@ use compiler::types::Ty;
 use compiler::types::is_vec;
 use compiler::types::ty_text;
 
+/// The longest array whose elements a cast writes out.
+const WRITTEN: int = 64;
+
 /// `b` with those written out.
 fn plain(Body b) -> Body {
     for i in 0..b.exprs.len() {
@@ -83,6 +86,9 @@ impl Writer {
                 let miss = self.add(Ty::Never, Kind::Panic(why));
                 self.lets.push(self.add(Ty::Unit, Kind::If(other, miss, Option::None)));
             }
+            if n > WRITTEN {
+                return self.add(ty, Kind::Cast(self.bytes_of(l)));
+            }
             let words: Vec<int> = [];
             for k in 0..n {
                 let at = self.add(Ty::Int, Kind::Int(k));
@@ -90,7 +96,12 @@ impl Writer {
             }
             return self.add(ty, Kind::Array(words));
         }
-        let out = self.named("$to", self.add(ty, Kind::Vec(VecFn::New, [])));
+        return self.bytes_of(l);
+    }
+
+    /// A new `Vec` of the bytes in `l`.
+    fn bytes_of(int l) -> int {
+        let out = self.named("$to", self.add(Ty::Vec(Ty::Byte), Kind::Vec(VecFn::New, [])));
         let from = self.read(l);
         self.body.locals.push(new Local("$byte", Ty::Byte, LocalKind::Pattern, Option::None));
         let b = self.body.locals.len() - 1;

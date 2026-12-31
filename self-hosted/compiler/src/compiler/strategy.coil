@@ -52,6 +52,17 @@ fn choice(Vec<Attribute> attrs) -> Option<Attribute> {
     return Option::None;
 }
 
+/// How many attributes choose it.
+fn chosen(Vec<Attribute> attrs) -> int {
+    let n = 0;
+    for a in attrs {
+        if a.name.text == "memory" || a.name.text == "allocator" {
+            n += 1;
+        }
+    }
+    return n;
+}
+
 /// The strategy that `a` names, or "".
 fn named(Attribute a) -> string {
     if a.args.len() == 0 || a.args[0].key.is_some() {
@@ -107,6 +118,13 @@ fn choose(Vec<Module> modules, Permits may) -> Vec<int> {
                     let name = named(a);
                     if i > 0 {
                         why = "`#[allocator(...)]` or `#[memory(...)]` chooses the program's memory strategy, so only the entry module's `fn main` may carry it";
+                    } else if chosen(item.attrs) > 1 {
+                        why = "choose the program allocator only once";
+                    } else if name == "" {
+                        // The checker looks at `#[memory]`.
+                        if a.name.text == "allocator" {
+                            why = "`#[allocator(Strategy)]` selects a strategy on `fn main` with optional constant arguments";
+                        }
                     } else if !is_own(name) {
                         if !has(types, name) {
                             why = unknown(name);

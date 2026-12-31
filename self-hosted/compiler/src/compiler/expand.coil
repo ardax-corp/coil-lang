@@ -1102,7 +1102,7 @@ fn provider_of(Program program, string path, Target target) -> Provider {
 /// The machine that runs the macros or a block of module `path`.
 fn maker(Program program, string path, Target target) -> Machine {
     let m = machine_for(program, target);
-    m.outside = Option::Some(allowed(program.grants, path));
+    m.outside = Option::Some(allowed(program.grants, path, target.seconds));
     return m;
 }
 
@@ -1117,6 +1117,9 @@ fn run_text(Machine m, string name, string input) -> Outcome {
     }
     m.steps = m.limit;
     m.heap.starts();
+    if let Option::Some(o) = m.outside {
+        o.starts();
+    }
     m.place = (-1, 0);
     let word = m.heap.text(input);
     m.heap.inc(word);

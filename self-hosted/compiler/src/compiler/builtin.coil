@@ -658,6 +658,35 @@ fn is_whole(string path) -> bool {
     return false;
 }
 
+/// What a program may bring in that no declaration above has.
+static let WITHOUT: Vec<(string, string)> = [
+    ("prelude", "IntoIterator Iterator Option Result black_box fn_key"),
+    ("prelude::ops", "GeneratorStep"),
+    ("prelude::math", "Matrix cross diff dot intersect matmul matrix"),
+    (
+        "ffi::types",
+        "Int Float String Void Bool Int8 Int16 Int32 UInt8 UInt16 UInt32 UInt64 Ptr Callback Struct Bytes ConstBytes Float32 Float32Buf",
+    ),
+    (
+        "derive",
+        "Default Eq Hash Ord Send Sensitive Show data default_value_for eq_fields format_int hash_chain ord_chain ord_impl pattern payload_names payload_value show_format",
+    ),
+];
+
+/// Whether `use path::item` is one of these.
+fn is_without(string path, string item) -> bool {
+    for x in WITHOUT {
+        if x[0] == path {
+            for name in x[1].split(" ") {
+                if name == item {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 /// The functions of `string` and `io` that have another name there.
 static let RENAMED: Vec<(string, string)> = [
     ("slice_bytes", "string_slice_bytes"),

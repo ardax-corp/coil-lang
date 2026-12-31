@@ -219,6 +219,7 @@ fn effect_mistakes(
                   sig.decl.contracts.len() > 0 ||
                   checked.kept(sig).len() > 0 ||
                   checked.loop_clauses.contains(at) ||
+                  rules_in(checked, sig, made.bodies[i]).len() > 0 ||
                   is_const(checked, sig) {
             one.push(i);
         }
@@ -280,6 +281,32 @@ fn effect_mistakes(
         f.solve(any);
         for i in any {
             f.report(checked, i, i, promised.get(i).unwrap_or(-1), granted, out);
+        }
+    }
+    return out;
+}
+
+/// The invariants of the classes that `body` makes objects of, which it checks: those of
+/// its own file.
+fn rules_in(Checked checked, Signature sig, Option<Body> body) -> Vec<Contract> {
+    let out: Vec<Contract> = [];
+    if checked.rules.len() == 0 || body.is_none() || checked.kept(sig).len() > 0 {
+        return out;
+    }
+    for class in checked.rules.keys() {
+        if let Option::Some(r) = checked.rules.get(class) {
+            for c in r.clauses {
+                let is_here = false;
+                if let Option::Some(b) = body {
+                    for n in b.exprs {
+                        is_here = is_here ||
+                                  n.start >= c.start && n.end <= c.end && n.end > n.start;
+                    }
+                }
+                if r.module == sig.module && is_here {
+                    out.push(c);
+                }
+            }
         }
     }
     return out;
@@ -978,6 +1005,9 @@ impl Finder {
         for c in checked.loop_clauses.get(at).unwrap_or(Vec::new()) {
             clauses.push(c);
         }
+        for c in rules_in(checked, sig, self.bodies[i]) {
+            clauses.push(c);
+        }
         if clauses.len() == 0 {
             return;
         }
@@ -1066,13 +1096,17 @@ fn grants_for(Vec<string> causes, int bits) -> Option<string> {
         }
     }
     let flags: Vec<string> = [];
-    if bits & READ != 0 {
+    // Reading a socket is a read and a write.
+    if bits & NET != 0 {} else if bits & READ != 0 {
         flags.push("`--comptime-read PATH`");
     } else if bits & WRITE != 0 {
         flags.push("`--comptime-write PATH`");
     }
     if bits & ENV != 0 {
         flags.push("`--comptime-env NAME`");
+    }
+    if bits & NET != 0 {
+        flags.push("`--comptime-net HOST:PORT`");
     }
     return if flags.len() == 0 {
         Option::None

@@ -162,9 +162,9 @@ test("what may be read") {
     assert!(one.map_or("", fn (Grant g) => g.module + "|" + g.what) == "gen::api|tests");
     assert!(two.map_or("", fn (Grant g) => g.module + "|" + g.what) == "A|B");
     if let Option::Some(g) = one {
-        assert!(allowed([g], "gen::api::x").reads.len() == 1);
-        assert!(allowed([g], "gen").reads.len() == 0);
-        let roots = allowed([g], "gen::api").reads;
+        assert!(allowed([g], "gen::api::x", 300).reads.len() == 1);
+        assert!(allowed([g], "gen", 300).reads.len() == 0);
+        let roots = allowed([g], "gen::api", 300).reads;
         assert!(is_under("tests/a/none.txt", roots));
         assert!(!is_under("tests/../src", roots));
         assert!(!is_under("tests/none/../../src/none", roots));

@@ -179,8 +179,10 @@ of its own for each list of types, so everything after it only sees types it kno
 A class of an `int` and one of a `string` have nothing in common but their name. A type parameter that only the result tells and nothing expects
 is left out. Types that grow without end (`fn f<T>(T x) { f((x, 1)); }`) end in an object with any value: where a
 function has called itself with ever deeper types a few times, `T` is a class like that of the objects of a trait, with
-a tag for each type there is (`mono.call_of`). That is so for parameters of type `T` or of a class with `T` in fields,
-and for results of type `T`. With a `Vec<T>` or a function of `T` the call is refused, as is a write to such a class.
+a tag for each type there is (`mono.call_of`). Where `T` is a part of a parameter's type (`Vec<T>`, `(T, int)`, a class, an enum,
+`A -> T`), the argument is made over into one with such objects by a function made for the two types (`mono.change`), and what
+the call gives, or has written to the argument, is made over the other way. An object of a `shared class` or of one with a `drop` stays the
+one it is, so a call that needs that for it is E0804, as is one of `T::default()`, which has no value with a tag.
 
 A function without a declared result is checked before those that call it (`compiler::order`), so the callers know
 what it gives. Generic ones may call each other in a circle: what one gives is told to the others when its body is
@@ -230,10 +232,10 @@ error at the constant that names the line it happened at. The value then stands 
 writes it as a typed tree of its parts, which goes to MIR as any other. Not so for a `HashMap`, whose places differ in each run, for a large value and for one
 that has something only a running program can have: the program makes those as it starts. A `comptime` expression whose value has a
 function is an error, as is one that read a file and cannot stay.
-Reading or writing a file and reading the environment there needs `--comptime-read`, `--comptime-write` or `--comptime-env` for the
-module (`Target.grants`); each path is looked at without its links as the code asks for it.
-Such code stops with an error after `--comptime-steps N` jumps and calls, or once its live objects
-take more than `--comptime-mem MIB` (1024).
+Files, the environment and connections need `--comptime-read`, `--comptime-write`, `--comptime-env` or
+`--comptime-net` for the module (`Target.grants`); each path is looked at without its links as the code asks for it.
+Such code stops with an error after `--comptime-steps N` jumps and calls, once its live objects
+take more than `--comptime-mem MIB` (1024), or where it reaches outside after `--comptime-timeout SECS` (300).
 
 `compiler::derive` writes the impls of `derive` as Coil, and the loader parses them after the
 file they belong to. An error in one is told at the type, and only where the file has no error

@@ -74,6 +74,10 @@ class Node {
     pub kind: Kind,
 }
 
+/// The name of a function that makes another object of a value, for a function whose type
+/// parameter grows with each call (`mono`), and of the local that has one.
+const REMADE: string = "%as";
+
 enum Kind {
     Int(int),
     Float(float),

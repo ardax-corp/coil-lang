@@ -282,7 +282,7 @@ fn without_unread(Func f, Vec<int> kept) -> bool {
 fn only_numbers(Func f, Vec<int> words, int kinds) -> bool {
     for k in 0..words.len() {
         let t = f.ty(words[k]);
-        if kinds != 0 && (kinds >> 2 * k) & 3 != 1 {
+        if kinds != 0 && (k >= 16 || (kinds >> 2 * k) & 3 != 1) {
             return false;
         }
         if t != Ty::I64 && t != Ty::F64 && t != Ty::Bool {

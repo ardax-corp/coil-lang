@@ -61,6 +61,7 @@ use compiler::natives::SERVICES;
 use compiler::natives::serve;
 use compiler::outside::Grant;
 use compiler::outside::Outside;
+use compiler::outside::SECONDS;
 use compiler::outside::allowed;
 use compiler::target::Target;
 use syntax::diagnostic::{LineMap, line_column};
@@ -73,6 +74,8 @@ shared class Machine {
     /// The words of the statics, and which of `program.made` have theirs.
     pub globals: Vec<int>,
     made: Vec<bool>,
+    /// The statics that are being computed, each for the one before.
+    busy: Vec<int>,
     /// How many more jumps back and calls it may do.
     pub steps: int,
     /// How many it may do for one call of `call`.
@@ -84,6 +87,8 @@ shared class Machine {
     pub outside: Option<Outside>,
     /// What the constants of each module may do.
     pub grants: Vec<Grant>,
+    /// How long one run of it may take where that reaches outside.
+    pub seconds: int,
     /// Which of `program.made` did something with those as they got their value.
     pub reached: Vec<bool>,
     reaches: bool,
@@ -107,11 +112,13 @@ fn machine(Program program, int steps) -> Machine {
         new_code(),
         statics,
         made,
+        [],
         steps,
         steps,
         (-1, 0),
         Option::None,
         program.grants,
+        SECONDS,
         made,
         false,
     );
@@ -121,6 +128,7 @@ fn machine(Program program, int steps) -> Machine {
 fn machine_for(Program program, Target target) -> Machine {
     let m = machine(program, target.steps);
     m.heap.most = target.memory;
+    m.seconds = target.seconds;
     return m;
 }
 
@@ -164,6 +172,11 @@ impl Machine {
     /// Gives static `i` of `program.made` its value, unless it has it.
     pub fn make(int i) -> Result<(), string> {
         if self.made[i] {
+            for x in self.busy {
+                if x == i && self.program.made[i].constant {
+                    return Result::Err("its own value is needed for it");
+                }
+            }
             return Result::Ok(());
         }
         self.made[i] = true;
@@ -171,11 +184,15 @@ impl Machine {
         let before = self.outside;
         if s.constant {
             let module = self.program.functions[s.made_by].module;
-            self.outside = Option::Some(allowed(self.grants, self.program.found[module].module));
+            self.outside = Option::Some(
+                allowed(self.grants, self.program.found[module].module, self.seconds),
+            );
         }
         let reaches = self.reaches;
         self.reaches = false;
+        self.busy.push(i);
         let words = self.call(s.made_by, Vec::new())?;
+        self.busy.pop();
         self.reached[i] = self.reaches;
         self.reaches = self.reaches || reaches;
         if s.constant {

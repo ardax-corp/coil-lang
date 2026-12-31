@@ -228,6 +228,17 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
         found[m].diagnostics.push(placed(x, program.modules[m]));
     }
     let made = instances(checked, bodies);
+    for (f, start, end, text) in made.grown {
+        let m = checked.functions[f].module;
+        let d = Diagnostic::error("E0804", text, start, end);
+        d.help = Option::Some(
+            "the compiler makes a function for each type: give the recursive call a value of the same type",
+        );
+        d = placed(d, program.modules[m]);
+        if !is_told(found[m].diagnostics, d) {
+            found[m].diagnostics.push(d);
+        }
+    }
     bodies = made.bodies;
     i = labels.len();
     while i < bodies.len() {

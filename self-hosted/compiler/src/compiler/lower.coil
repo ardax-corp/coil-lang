@@ -1339,11 +1339,15 @@ impl Lower {
             .emit(Ty::HeapRef, Op::Alloc { kind: kind, elems: words, kinds: self.kinds_of(words) });
     }
 
-    /// Two bits for each word: whether it is an object.
+    /// Two bits for each of the first 16 words: whether it is an object. The runtime looks
+    /// at the others itself.
     fn kinds_of(Vec<int> words) -> int {
         let kinds = 0;
         let i = 0;
         for w in words {
+            if i == 16 {
+                break;
+            }
             kinds = kinds | (if is_heap_word(self.ssa.ty(w)) {
                 2
             } else {
@@ -3092,6 +3096,14 @@ impl Lower {
         };
         let from = self.ssa.func.types.len();
         let ty = self.ssa.ty(x);
+        if of != Type::String && ty == Ty::HeapRef && (op == Bin::Eq || op == Bin::Ne) {
+            // A function or a handle is only itself.
+            let same = self
+                .ssa
+                .emit(Ty::Bool, Op::StrEq { lhs: x, rhs: y, ne: op == Bin::Ne, strings: false });
+            self.located(at, from);
+            return Val::Word(same);
+        }
         let out = match op {
             Bin::Eq => self.compare(CmpOp::Eq, x, y),
             Bin::Ne => self.compare(CmpOp::Ne, x, y),

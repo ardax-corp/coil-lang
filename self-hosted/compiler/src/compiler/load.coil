@@ -70,14 +70,14 @@ class Import {
     /// Where the `use` is.
     pub start: int,
     pub end: int,
+    /// Whether the program has a file of that path which is never read.
+    pub hidden: bool,
 }
 
 /// The modules the compiler itself has.
 static let BUILTIN: Vec<string> = [
     "arbitrary",
     "clock",
-    "coil_rt",
-    "core",
     "derive",
     "entropy",
     "env",
@@ -88,10 +88,6 @@ static let BUILTIN: Vec<string> = [
     "key_index",
     "macro",
     "mem",
-    "mem_arena",
-    "mem_gc",
-    "mem_rc",
-    "mem_region",
     "prelude",
     "process",
     "signal",
@@ -103,8 +99,54 @@ static let BUILTIN: Vec<string> = [
     "task",
     "thread",
     "thread_locks",
-    "types",
 ];
+
+/// Those of them that take the place of a file of the program with their path. The others
+/// only come before it: `env::args` is the compiler's where `env.coil` has the rest.
+static let CLOSED: Vec<string> = [
+    "arbitrary",
+    "derive",
+    "ffi_buffers",
+    "macro",
+    "mem",
+    "process",
+    "signal",
+    "simd",
+    "stream_io",
+    "target",
+    "task",
+    "thread_locks",
+];
+
+/// Whether no file of the program is read for the module `name` of the compiler.
+fn is_closed(string name) -> bool {
+    for m in CLOSED {
+        if m == name {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether `m` declares `name`.
+fn has_item(Module m, string name) -> bool {
+    for item in m.tree.items {
+        let own = match item.kind {
+            ItemKind::Function(f) => f.name.text,
+            ItemKind::Class(c) => c.name.text,
+            ItemKind::Enum(e) => e.name.text,
+            ItemKind::Trait(t) => t.name.text,
+            ItemKind::TypeAlias(a) => a.name.text,
+            ItemKind::Binding(b) => b.name.text,
+            ItemKind::Macro(m) => m.name.text,
+            default => "",
+        };
+        if own == name {
+            return true;
+        }
+    }
+    return false;
+}
 
 fn is_builtin(string name) -> bool {
     for m in BUILTIN {
@@ -388,7 +430,9 @@ impl Loader {
         for item in self.modules[i].tree.items {
             if let ItemKind::Mod(name) = item.kind {
                 // Its items have their names with its path only.
-                self.module([name.text], find);
+                if self.module([name.text], find) >= 0 && is_builtin(name.text) {
+                    self.beside(name.text, find);
+                }
             }
             if let ItemKind::Use(u) = item.kind {
                 for n in u.names {
@@ -420,6 +464,22 @@ impl Loader {
                             at = self.module(path, find);
                         }
                     }
+                    let hidden = false;
+                    if own && !self.modules[i].native && !self.has(at, item_name) {
+                        if path.len() > 0 && is_closed(path[0]) {
+                            hidden = path.len() == 1 && find(path[0]).is_some();
+                        } else {
+                            // What the compiler's module does not have, the file may.
+                            let beside = self.beside(whole, find);
+                            if beside < 0 && path.len() > 0 && whole != path.join("::") {
+                                beside = self.beside(path.join("::"), find);
+                            }
+                            if beside >= 0 {
+                                at = beside;
+                                own = false;
+                            }
+                        }
+                    }
                     self.modules[i]
                         .imports
                         .push(
@@ -432,6 +492,7 @@ impl Loader {
                                 own,
                                 item.start,
                                 item.end,
+                                hidden,
                             ),
                         );
                 }
@@ -454,6 +515,31 @@ impl Loader {
             return self.add(name, text, false);
         }
         self.known.insert(name, -1);
+        return -1;
+    }
+
+    /// Whether module `at` declares `item`.
+    fn has(int at, string item) -> bool {
+        return at >= 0 && has_item(self.modules[at], item);
+    }
+
+    /// The program's file of the path `name`, which a module of the compiler has too.
+    fn beside(string name, string -> Option<string> find) -> int {
+        let key = name + ".coil";
+        if let Option::Some(at) = self.known.get(key) {
+            return at;
+        }
+        self.known.insert(key, -1);
+        let at = self.known.get(name).unwrap_or(-1);
+        if at >= 0 && !self.modules[at].native {
+            return at;
+        }
+        if let Option::Some(text) = find(name.split("::").join("/")) {
+            let made = self.add(name, text, false);
+            self.known.insert(name, at);
+            self.known.insert(key, made);
+            return made;
+        }
         return -1;
     }
 

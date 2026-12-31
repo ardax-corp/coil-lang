@@ -27,6 +27,7 @@ use syntax::text::unescape;
 use syntax::walk::Node;
 use syntax::walk::children;
 use syntax::walk::roots;
+use compiler::outside::SECONDS;
 use target;
 use text::{Joined, Searchable};
 
@@ -46,6 +47,8 @@ class Target {
     pub steps: int,
     /// How many bytes its objects may take.
     pub memory: int,
+    /// How many seconds each may take, where it reads files or the like.
+    pub seconds: int,
     /// What the program may do when it runs.
     pub may: Permits,
 }
@@ -66,6 +69,7 @@ fn this_target() -> Target {
         Vec::new(),
         STEPS,
         MOST_BYTES,
+        SECONDS,
         nothing(),
     );
 }
@@ -106,6 +110,8 @@ impl Target {
                 self.steps = parse_int(words[i + 1]).unwrap_or(STEPS);
             } else if words[i] == "--comptime-mem" {
                 self.memory = parse_int(words[i + 1]).unwrap_or(1024) * 1048576;
+            } else if words[i] == "--comptime-timeout" {
+                self.seconds = parse_int(words[i + 1]).unwrap_or(SECONDS);
             } else if let Option::Some(g) = grant(words[i], words[i + 1]) {
                 self.grants.push(g);
             }

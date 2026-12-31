@@ -84,12 +84,10 @@ test("a function that calls itself with ever larger types") {
             "fn last<T>(T x, int n) -> T { if n == 0 { return x; } let (y, _) = last((x, n), n - 1); return y; } fn main() { let n = last(1, 40) + 1; }",
         ) == "",
     );
-    // No list of any values is made of one of these.
     assert!(
         wrong(
             "fn all<T>(Vec<T> v, int n) -> int { if n == 0 { return v.len(); } return all([(v[0], n)], n - 1); } fn main() { let n = all([1], 40); }",
-        )
-            .contains("types in types without end"),
+        ) == "",
     );
 }
 
