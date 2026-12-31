@@ -1,6 +1,7 @@
 // Where the code and the data of a program go: an object file for the linker of some
 // system, or an image that this process runs itself. All of them take the same calls.
 use armature::Artifact;
+use armature::compiled::Body;
 use armature::data::Pointer;
 use armature::graph::Graph;
 use armature::image::Module as Image;
@@ -17,13 +18,15 @@ use native::machine::Machine;
 shared class Module {
     pub machine: Machine,
     to: ObjectWriter,
+    compiled: fn(string, Body) -> Result<int, Error>,
     image: Option<Session<Image>>,
 }
 
 impl Module {
     /// An object file.
     pub static fn object(Machine machine) -> Result<Module, string> {
-        return Result::Ok(new Module(machine, machine.spec.open_object(false)?, Option::None));
+        let w = machine.spec.open_compiled(false)?;
+        return Result::Ok(new Module(machine, w.object, w.define_compiled, Option::None));
     }
 
     /// An image for the memory of a process.
@@ -36,12 +39,22 @@ impl Module {
         };
         let s = new Session(Image::new(cpu));
         return Result::Ok(
-            new Module(machine, image_writer(s, 4096, 0, HashMap::new()), Option::Some(s)),
+            new Module(
+                machine,
+                image_writer(s, 4096, 0, HashMap::new()),
+                fn (string name, Body body) use (s) => s.writer.define_compiled(name, body),
+                Option::Some(s),
+            ),
         );
     }
 
     pub fn graph(string name, Graph g) -> Result<int, Error> {
         return self.to.code.graph(name, g);
+    }
+
+    /// The code of a function that `native::crew` made.
+    pub fn define_compiled(string name, Body body) -> Result<int, Error> {
+        return self.compiled(name, body);
     }
 
     pub fn declare(string name, Vec<Width> params, Width result) -> Result<bool, Error> {

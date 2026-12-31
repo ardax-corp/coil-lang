@@ -18,7 +18,9 @@ they are not there yet.
   and the memory strategy are, and puts such a function in place where it is called.
 - `native::hooks` has the functions of the program's memory strategy.
 - `native::loops` and `native::vectors` make loops on vectors and searches in bytes.
-- `native::edges` keeps values in their registers between blocks.
+- `native::edges` keeps values in their registers between blocks, and `native::shapes` puts
+  operations in the order in which Armature makes one instruction of several.
+- `native::crew` runs the passes and makes the machine code on several threads, and keeps it.
 - `native::calls` has calls of C and by C, `native::start` the start of the program and its
   threads, `native::tables` the data the runtime reads, `native::names` the symbols.
 - `native::runtimes` and `native::kept` keep the optimized runtime and its machine code in a folder.
@@ -33,7 +35,7 @@ they are not there yet.
   in docs.
 - `native::driver` reads the command line of `tools/coil.coil`.
 
-To make a program, with Armature beside this repository:
+To make a program, with Armature (b146253) beside this repository:
 
     coil package -A --root src --root ../link/src --root ../opt/src --root ../compiler/src \
         --root ../syntax/src --root ../mir/src --root ../../../armature/src \
@@ -46,6 +48,13 @@ The flags are those of `link/tools/build.coil`. `--runtime DIR` keeps the runtim
 first program makes it, which takes about a second, and each adds the machine code of what it is the first to
 use. Empty DIR after a change to the compiler, the optimizer or this package. The
 object is the same with and without it.
+
+`--jobs N` threads make the code of the program's functions, one for each core without the flag;
+the compiler up to MIR and the optimizer run on one. `--cache DIR` keeps that code in DIR, by
+Armature's own cache, for the next time a function is the same. The object is the same with
+any number of threads and with and without the folder. Change `PASSES` of `native::crew` with
+its passes, and Armature's version changes with Armature. A function names others by their
+place in the program, so one more function at the front makes most of them new.
 
 The command itself makes and maps code, so it needs two more grants:
 
@@ -61,7 +70,7 @@ command above, in place of the objects. The memory strategies are
 ## Tests
 
 `./coil test` takes the flags above and those of today's `coil test`: `--seed`, `--no-shuffle`,
-`-j`, `--wall-timeout`, `--cell`, `--contract-runs`, `--no-doc-tests`, `--doc-tests-only`,
+`-j` (files at a time, each on one thread), `--wall-timeout`, `--cell`, `--contract-runs`, `--no-doc-tests`, `--doc-tests-only`,
 `--fail-fast`, `--show-output` and `--json`, whose output and order are the same for the same seed.
 The process makes the runtime once. A copy of it (`fork`) compiles each file, and a copy of that
 runs each test, so a crash ends one test and nothing is compiled or read twice.

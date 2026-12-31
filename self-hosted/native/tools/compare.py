@@ -111,7 +111,7 @@ def main():
                 listing = tmp / f"list-{end}-{part}"
                 wanted = set(left)
                 listing.write_text("".join(f"{f}\n" if i in wanted else "\n" for i, f in enumerate(files)))
-                done = subprocess.run([tools[end], *GRANTS, "--file-flags", "--root", args.stdlib, "--root", REPO / "examples/src",
+                done = subprocess.run([tools[end], *(["--jobs", "1"] if end == "o" else []), *GRANTS, "--file-flags", "--root", args.stdlib, "--root", REPO / "examples/src",
                                        *(["--opt"] if args.opt else []), *(["--memory", args.memory] if args.memory else []),
                                        "--prelude", REPO / "compiler/src/prelude", listing, out], cwd=REPO, capture_output=True)
                 if done.returncode == 0:
@@ -132,7 +132,7 @@ def main():
             if not archive.exists():
                 return i, "no program", ""
             if args.jit:
-                program = [args.jit.resolve(), "run", "--runtime", tmp / "o", *GRANTS, "--file-flags", "--root", args.stdlib, "--root", REPO / "examples/src",
+                program = [args.jit.resolve(), "run", "--runtime", tmp / "o", "--jobs", "1", *GRANTS, "--file-flags", "--root", args.stdlib, "--root", REPO / "examples/src",
                            *(["--opt"] if args.opt else []), *(["--memory", args.memory] if args.memory else []), "--prelude", REPO / "compiler/src/prelude", f]
                 told = judged(i, f, archive, program)
                 # Its flag names a folder from where the archives are made.

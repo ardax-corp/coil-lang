@@ -122,7 +122,7 @@ def main():
         def made(f, target, out):
             """Builds the object, and says why where there is none."""
             out.unlink(missing_ok=True)
-            done = run([build, *GRANTS, "--file-flags", "--target", target, "--runtime", tmp / "rt", "--root", args.stdlib,
+            done = run([build, *GRANTS, "--file-flags", "--target", target, "--runtime", tmp / "rt", "--jobs", "1", "--root", args.stdlib,
                         "--root", args.repo / "examples/src", *(["--opt"] if args.opt else []),
                         "--prelude", args.repo / "compiler/src/prelude", f, out], 100)
             return "" if out.exists() else done.stderr.decode(errors="replace")[-400:] or f"ends {done.returncode}"

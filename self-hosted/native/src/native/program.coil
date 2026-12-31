@@ -1,20 +1,9 @@
 // The object of a whole program: the code of its functions, the functions of the runtime
 // it needs, and their data.
-use native::out::Module;
-use armature::coalesce_params::coalesce_params;
-use armature::cse::reuse_graph_values;
-use armature::dead::remove_dead_values;
-use armature::division::reduce_graph_divisions;
-use armature::fold::fold_graph_constants;
+use armature::Artifact;
+use armature::compiled::Body as Code;
 use armature::graph::Graph;
 use armature::image::Plan;
-use armature::graph_forward::forward_graph_loads;
-use armature::ir::Node;
-use armature::jumps::bypass_jumps;
-use armature::loops::reorder;
-use armature::merge::merge_blocks;
-use armature::offsets::fold_graph_offsets;
-use armature::simplify::propagate_branches;
 use collections::map::HashMap;
 use link::link::Linked;
 use link::memory::Memory;
@@ -25,7 +14,9 @@ use native::body::entry_graph;
 use native::calls::put_exports;
 use native::calls::put_ffi_tables;
 use native::code::said;
-use native::edges::steady;
+use native::crew::Crew;
+use native::crew::Orders;
+use native::crew::tidied;
 use native::hooks::COUNTS;
 use native::hooks::born_bits;
 use native::hooks::body_named;
@@ -36,6 +27,7 @@ use native::machine::Machine;
 use native::names::CODE_BODIES;
 use native::names::MAIN_BODIES;
 use native::names::THREAD_BODIES;
+use native::out::Module;
 use native::plain::Around;
 use native::plain::plain_graph;
 use native::plain::symbol_of;
@@ -93,28 +85,28 @@ fn runtime_text(Memory memory, string source) -> Result<string, string> {
 
 /// The object file of `l`, which `put_program` fills.
 fn program_object(
+    Orders how,
     Machine machine,
     Linked l,
     Section runtime,
-    bool opt,
     string -> Kept keep,
 ) -> Result<Vec<byte>, string> {
     let m = Module::object(machine)?;
-    put_program(m, l, runtime, opt, keep)?;
+    put_program(how, m, l, runtime, keep)?;
     return m.finish();
 }
 
 /// The same as an image for pages of so many bytes.
 fn program_image(
+    Orders how,
     Machine machine,
     int page,
     Linked l,
     Section runtime,
-    bool opt,
     string -> Kept keep,
 ) -> Result<Plan, string> {
     let m = Module::image(machine)?;
-    put_program(m, l, runtime, opt, keep)?;
+    put_program(how, m, l, runtime, keep)?;
     return m.plan(page);
 }
 
@@ -122,10 +114,10 @@ fn program_image(
 /// `keep` gives the code of the runtime's functions that was kept for programs that need
 /// it as this text says.
 fn put_program(
+    Orders how,
     Module m,
     Linked l,
     Section runtime,
-    bool opt,
     string -> Kept keep,
 ) -> Result<unit, string> {
     let w = Whole::new(l, m.machine);
@@ -151,28 +143,32 @@ fn put_program(
     around.born = born_bits(l);
     let own = w.around;
     w.around = around;
-    let parts = new Parts(opt, HashMap::new(), Vec::new());
+    let crew = Crew::new(
+        how,
+        fn (string symbol, Code code) use (m) => m.define_compiled(symbol, code),
+    );
     for i in 0..l.section.bodies.len() {
         if l.section.bodies[i].entry.is_none() {
             // One of the memory strategy, whose code is made apart.
             continue;
         }
         let f = l.section.bodies[i].func;
-        parts.add(m, body_name(i), f.name, body_graph(w, i, f, false)?)?;
+        crew.add(body_name(i), f.name, body_graph(w, i, f, false)?)?;
         if let Option::Some(pad) = f.cleanup {
-            parts.add(m, pad_name(i), f.name, body_graph(w, i, pad, true)?)?;
+            crew.add(pad_name(i), f.name, body_graph(w, i, pad, true)?)?;
         }
-        parts.add(m, entry_symbol(i), f.name, entry_graph(w, i)?)?;
+        crew.add(entry_symbol(i), f.name, entry_graph(w, i)?)?;
     }
     for k in 0..w.graphs.len() {
-        parts.add(m, made_name(k), made_name(k), w.graphs[k])?;
+        crew.add(made_name(k), made_name(k), w.graphs[k])?;
     }
+    crew.finish()?;
     let facts = w.finish(m)?;
     put_hooks(
         m,
         l,
         own,
-        fn (Graph g) use (opt) => if opt {
+        fn (Graph g) use (how) => if how.opt {
             tidied(g)
         } else {
             g
@@ -181,6 +177,7 @@ fn put_program(
     facts.ffi = put_ffi_tables(m, l, w.outside, Vec::new())?;
     put_tables(m, l, facts)?;
     put_start(m, l, facts)?;
+    let parts = new Parts(HashMap::new(), Vec::new());
     let id = 0;
     while let Result::Ok(sites) = m.symbol_sites(id) {
         for (_, to) in sites {
@@ -218,30 +215,40 @@ fn put_program(
             around.born,
         ),
     );
-    while let Option::Some(symbol) = parts.wanted.pop() {
-        if let Option::Some(b) = bodies.get(symbol) {
-            let code = match kept.code(symbol) {
-                Option::Some(code) => code,
-                Option::None => {
-                    let g = plain_graph(b.func, false, around)?;
-                    if opt {
-                        g = tidied(g);
-                    }
-                    let made = match m.machine.code(g) {
-                        Result::Ok(code) => code,
-                        Result::Err(why) => {
-                            raise b.name + ": " + said(why);
-                        },
-                    };
-                    kept.put(symbol, made);
-                    made
-                },
-            };
-            for r in code.relocations {
-                parts.want(r.symbol);
+    let found = new Found(HashMap::new());
+    crew = Crew::new(
+        how,
+        fn (string symbol, Code code) use (found, kept) {
+            kept.put(symbol, code.artifact());
+            found.codes.insert(symbol, code.artifact());
+            return Result::Ok(0);
+        },
+    );
+    // What the functions of one round name are those of the next.
+    while parts.wanted.len() > 0 {
+        let round = parts.wanted;
+        parts.wanted = [];
+        for symbol in round {
+            if let Option::Some(b) = bodies.get(symbol) {
+                match kept.code(symbol) {
+                    Option::Some(code) => {
+                        found.codes.insert(symbol, code);
+                    },
+                    Option::None => {
+                        crew.add(symbol, b.name, plain_graph(b.func, false, around)?)?;
+                    },
+                }
             }
-            if let Result::Err(why) = m.define_artifact(symbol, code) {
-                raise b.name + ": " + said(why);
+        }
+        crew.finish()?;
+        for symbol in round {
+            if let Option::Some(code) = found.codes.get(symbol) {
+                for r in code.relocations {
+                    parts.want(r.symbol);
+                }
+                if let Result::Err(why) = m.define_artifact(symbol, code) {
+                    raise symbol + ": " + said(why);
+                }
             }
         }
     }
@@ -249,10 +256,8 @@ fn put_program(
     return put_exports(m, l);
 }
 
+/// The symbols something named so far, and those to look at.
 shared class Parts {
-    /// Whether the functions get the passes of the backend.
-    opt: bool,
-    /// The symbols something named so far, and those to look at.
     seen: HashMap<string, bool>,
     pub wanted: Vec<string>,
 }
@@ -264,48 +269,9 @@ impl Parts {
             self.wanted.push(symbol);
         }
     }
-
-    /// Puts function `name` in, and wants what it names.
-    pub fn add(Module m, string symbol, string name, Graph made) -> Result<unit, string> {
-        let g = if self.opt {
-            tidied(made)
-        } else {
-            made
-        };
-        for b in g.blocks {
-            for n in b.nodes {
-                match n {
-                    Node::Direct(to, _, _) => self.want(to),
-                    Node::Address(to) => self.want(to),
-                    default => {},
-                }
-            }
-        }
-        return match m.graph(symbol, g) {
-            Result::Ok(_) => Result::Ok(()),
-            Result::Err(why) => Result::Err(name + ": " + said(why)),
-        };
-    }
 }
 
-/// The same function with less to do.
-fn tidied(Graph g) -> Graph {
-    let passes: Vec<Graph -> Graph> = [
-        fold_graph_constants,
-        fold_graph_offsets,
-        propagate_branches,
-        bypass_jumps,
-        merge_blocks,
-        reduce_graph_divisions,
-        forward_graph_loads,
-        reuse_graph_values,
-        coalesce_params,
-        remove_dead_values,
-        reorder,
-        steady,
-    ];
-    for pass in passes {
-        g = pass(g);
-    }
-    return g;
+/// The code of the runtime's functions for one program.
+shared class Found {
+    pub codes: HashMap<string, Artifact>,
 }

@@ -1,0 +1,151 @@
+// The threads that make code, and the folder it is kept in.
+use armature::compiled::Body;
+use armature::graph::Graph;
+use armature::ir::Binary;
+use armature::ir::Node;
+use armature::ir::Width;
+use armature::targets::PlatformAbi;
+use armature::targets::TargetSpec;
+use clock::wall_nanos;
+use io::fs::{list_dir, remove_dir_all};
+use native::code::Code;
+use native::crew::Crew;
+use native::crew::Orders;
+use native::shapes::scaled;
+use native::shapes::shaped;
+use string::format;
+use tests::assert;
+
+fn whole(Code c) -> Graph {
+    return match c.finish(Width::I64) {
+        Result::Ok(g) => g,
+        Result::Err(why) => panic why,
+    };
+}
+
+fn files_in(string folder) -> int {
+    return match list_dir(folder) {
+        Result::Ok(names) => names.len(),
+        Result::Err(_) => 0,
+    };
+}
+
+/// A function with `n` additions of its argument.
+fn sums(int n) -> Graph {
+    let c = Code::new([Width::I64]);
+    let v = 0;
+    for k in 0..n {
+        v = c.op(Binary::Xor, c.with(Binary::Add, v, k * 1000), 0);
+    }
+    c.ret(v);
+    return whole(c);
+}
+
+fn fine(Result<unit, string> r) {
+    if let Result::Err(why) = r {
+        panic why;
+    }
+}
+
+shared class Out {
+    pub names: string,
+    pub bytes: Vec<byte>,
+}
+
+/// What comes out for many functions, some of them large, on so many threads.
+fn code_of(int threads, string folder) -> Out {
+    let out = new Out("", []);
+    let how = new Orders(new TargetSpec(PlatformAbi::LinuxSystemV, false), true, threads, folder);
+    let crew = Crew::new(
+        how,
+        fn (string name, Body b) use (out) {
+            out.names = out.names + name + " ";
+            for x in b.artifact().bytes {
+                out.bytes.push(x);
+            }
+            return Result::Ok(0);
+        },
+    );
+    for k in 0..60 {
+        fine(crew.add(format("f%i", k), "f", sums(k * 37 % 50 * 20 + 1)));
+    }
+    fine(crew.finish());
+    // It can go on after that.
+    fine(crew.add("last", "last", sums(3)));
+    fine(crew.finish());
+    return out;
+}
+
+test("the code is the same on one thread and on many") {
+    let one = code_of(1, "");
+    assert!(one.names.len() > 0);
+    for threads in [2, 5] {
+        let many = code_of(threads, "");
+        assert!(many.names == one.names);
+        assert!(many.bytes == one.bytes);
+    }
+}
+
+test("the code is the same out of the folder") {
+    let folder = format("/tmp/coil-crew-%i", wall_nanos());
+    let first = code_of(1, folder);
+    let files = files_in(folder);
+    // Those of the same size share one.
+    assert!(files > 40);
+    for threads in [1, 3] {
+        let again = code_of(threads, folder);
+        assert!(again.names == first.names);
+        assert!(again.bytes == first.bytes);
+    }
+    assert!(files_in(folder) == files);
+    let _ = remove_dir_all(folder);
+}
+
+fn count(Graph g, Binary op) -> int {
+    let n = 0;
+    for x in g.blocks[0].nodes {
+        if let Node::Apply(o, _, _) = x {
+            if o == op {
+                n += 1;
+            }
+        }
+    }
+    return n;
+}
+
+test("a product with a power of two is a shift") {
+    let c = Code::new([Width::I64]);
+    let a = c.with(Binary::Mul, 0, 8);
+    let b = c.with(Binary::Mul, a, 24);
+    c.ret(b);
+    let g = scaled(whole(c));
+    assert!(count(g, Binary::Shl) == 1);
+    assert!(count(g, Binary::Mul) == 1);
+}
+
+test("a product whose high word is wanted stays") {
+    let c = Code::new([Width::I64]);
+    let eight = c.int(8);
+    let low = c.op(Binary::Mul, 0, eight);
+    let high = c.op(Binary::MulHighS, 0, eight);
+    c.ret(c.op(Binary::Xor, low, high));
+    let g = scaled(whole(c));
+    assert!(count(g, Binary::Mul) == 1);
+}
+
+test("an address stands right before its load") {
+    let c = Code::new([Width::I64, Width::I64]);
+    let at = c.op(Binary::Add, 0, c.with(Binary::Shl, 1, 3));
+    let other = c.with(Binary::Add, 1, 5);
+    let v = c.load(at, 0);
+    c.ret(c.op(Binary::Xor, v, other));
+    let b = shaped(whole(c)).blocks[0];
+    for k in 0..b.nodes.len() {
+        if let Node::LoadAt(_, p, _) = b.nodes[k] {
+            assert!(p == k + 1);
+        }
+        if let Node::Load(_, p) = b.nodes[k] {
+            assert!(p == k + 1);
+        }
+    }
+}
