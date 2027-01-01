@@ -25,6 +25,8 @@ it also changes the version that each of the two has for this.
 Armature and coil-stdlib come from GitHub, at the revisions below, into
 `.deps/self-hosted`. `--armature DIR` and `--stdlib DIR` take other checkouts.
 
+`--out DIR` puts the result in DIR, which has to be new, empty or from here.
+
 For x86-64 Linux. Needs git, curl and a C compiler, which links.
 """
 
@@ -37,6 +39,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from pathlib import Path
 
@@ -53,6 +56,9 @@ STDLIB = "0181c4aae53defaa0413aa197f5f6ce87e059b40"
 
 EDGE = "https://github.com/ardax-corp/coil-lang/releases/download/edge"
 TOOLKIT = "coil-x86_64-unknown-linux-gnu.tar.gz"
+
+# The file that says a folder is one that this script makes.
+MARK = ".made-by-bootstrap"
 
 
 def say(text):
@@ -131,6 +137,55 @@ def try_out(coil, work, stdlib):
         sys.exit(f"the new compiler makes a program that says {said}")
 
 
+class Differ(Exception):
+    """Two compilers that should be the same are not."""
+
+
+def claim(out):
+    """Makes the folder `out`, where files are replaced, or ends here if it has those of others."""
+    mark = out / MARK
+    if mark.is_file():
+        return
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        sys.exit(f"{out} was not made by this script and is not empty: name another folder with --out")
+    out.mkdir(parents=True, exist_ok=True)
+    mark.write_text("self-hosted/bootstrap.py replaces what is in this folder.\n")
+
+
+def build(seed, work, out, roots, stdlib, args):
+    """Makes the compiler in `work`, and puts it in `out` once it runs."""
+    # Beside each compiler that is made here, as they are in the end.
+    shutil.copytree(PRELUDE, work / "prelude")
+
+    def make(by, name):
+        flags = [] if is_rust(by) else ["--opt", "--prelude", work / "prelude"]
+        if args.cache and flags:
+            flags += ["--cache", out / "cache"]
+        before = time.time()
+        made = work / name
+        run(by, "package", *GRANTS, *flags, *(x for root in roots for x in ("--root", root)),
+            HERE / "native/tools/coil.coil", "-o", made, cwd=REPO)
+        say(f"{name}, by {by.relative_to(REPO) if by.is_relative_to(REPO) else by}: {time.time() - before:.0f} s")
+        return made
+
+    coil = make(seed, "first")
+    # That of another backend is there to make one of Armature's.
+    if args.check or is_rust(seed):
+        coil = make(coil, "second")
+    if args.check:
+        if not filecmp.cmp(coil, make(coil, "third"), shallow=False):
+            raise Differ("the second compiler makes another program of its own source, the third")
+        say("it makes itself, byte for byte")
+    try_out(coil, work, stdlib)
+
+    for name in ("prelude", "runtime"):
+        if (out / name).exists():
+            shutil.rmtree(out / name)
+    (work / "prelude").rename(out / "prelude")
+    (out / "runtime").mkdir()
+    os.replace(coil, out / "coil")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--seed", type=Path, metavar="COIL", help="the compiler to begin with")
@@ -155,39 +210,16 @@ def main():
 
     last = out / "coil"
     seed = args.seed or (last if last.exists() and not args.fresh else toolkit())
-    work = out / "work"
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
-    # Beside each compiler that is made here, as they are in the end.
-    shutil.copytree(PRELUDE, work / "prelude")
-
-    def make(by, name):
-        flags = [] if is_rust(by) else ["--opt", "--prelude", work / "prelude"]
-        if args.cache and flags:
-            flags += ["--cache", out / "cache"]
-        before = time.time()
-        made = work / name
-        run(by, "package", *GRANTS, *flags, *(x for root in roots for x in ("--root", root)),
-            HERE / "native/tools/coil.coil", "-o", made, cwd=REPO)
-        say(f"{name}, by {by.relative_to(REPO) if by.is_relative_to(REPO) else by}: {time.time() - before:.0f} s")
-        return made
-
-    coil = make(seed.resolve(), "first")
-    # That of another backend is there to make one of Armature's.
-    if args.check or is_rust(seed):
-        coil = make(coil, "second")
-    if args.check:
-        third = make(coil, "third")
-        if not filecmp.cmp(coil, third, shallow=False):
-            sys.exit(f"{coil} makes another program of its own source: {third}")
-        say("it makes itself, byte for byte")
-    try_out(coil, work, stdlib)
-
-    for name in ("prelude", "runtime"):
-        shutil.rmtree(out / name, ignore_errors=True)
-    (work / "prelude").rename(out / "prelude")
-    (out / "runtime").mkdir()
-    os.replace(coil, last)
+    claim(out)
+    # A folder of its own, which goes whatever happens. Beside the result, to be renamed into it.
+    work = Path(tempfile.mkdtemp(prefix="work-", dir=out))
+    try:
+        build(seed.resolve(), work, out, roots, stdlib, args)
+    except Differ as e:
+        sys.exit(f"{e}: both are in {work}")
+    except BaseException:
+        shutil.rmtree(work)
+        raise
     shutil.rmtree(work)
     say(f"made {last}")
 

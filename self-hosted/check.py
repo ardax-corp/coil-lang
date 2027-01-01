@@ -72,6 +72,9 @@ def corpus(coil, stdlib, paths):
     run.wait()
     if summary is None:
         sys.exit(f"the tests ended with {run.returncode} and no result")
+    # It ends with 1 when a case fails. Anything else is the runner's own end, also after the summary.
+    if run.returncode != (0 if summary["ok"] else 1):
+        sys.exit(f"the tests ended with {run.returncode} after a result of {summary['failed']} failures")
     where = KNOWN.relative_to(REPO)
     # One whose file is gone is never run again.
     fixed = sorted(n for n in listed - failed if n.split(" :: ")[0] in files or not (REPO / n.split(" :: ")[0]).exists())
