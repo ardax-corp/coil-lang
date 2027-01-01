@@ -1,0 +1,545 @@
+// `coil debug --dap`: a debugger for an editor, which speaks the Debug Adapter Protocol over
+// the standard input and output, as `coil-debug` has it in `dap/mod.rs`
+// (`docs/internals/debugger.md`).
+use conv::parse_int;
+use io::sync::eprintln;
+use native::json::Json;
+use native::json::read_json;
+use native::session::Frame;
+use native::session::Session;
+use native::watch::Reason;
+use native::watch::Task;
+use native::wires::Capture;
+use native::wires::Wire;
+use io::fs::exists;
+use string::{from_bytes, to_bytes};
+use text::{Joined, Searchable, Text};
+
+/// The thread that stops: the running task.
+const THREAD: int = 1;
+
+/// Another task `t` is thread 1000 + `t`, and frame `k` of it a number that no frame of the
+/// running one has.
+const TASKS: int = 1000;
+
+const SAVED: int = 16777216;
+
+const LOCALS: int = 1000;
+
+/// The flag for what each field of `launch` allows.
+static let ALLOWS: Vec<(string, string)> = [
+    ("allowExit", "--allow-exit"),
+    ("allowExec", "--allow-exec"),
+    ("allowFfiExec", "--allow-ffi-exec"),
+    ("allowLibc", "--allow-libc"),
+    ("allowRead", "--allow-read"),
+    ("allowWrite", "--allow-write"),
+    ("allowNet", "--allow-net"),
+    ("allowEnv", "--allow-env"),
+    ("allowAll", "--allow-all"),
+];
+
+shared class Server {
+    /// Makes the program in a file, with some flags more than the command got.
+    open: fn(string, Vec<string>) -> Result<Session, string>,
+    /// The number of the next message.
+    seq: int,
+    session: Option<Session>,
+    stop_on_entry: bool,
+    exited: bool,
+    /// It stands at a panic. To go on from there ends it.
+    panicked: bool,
+    out: Capture,
+    err: Option<Capture>,
+}
+
+/// Answers an editor until it ends or hangs up.
+fn serve(fn(string, Vec<string>) -> Result<Session, string> open) -> Result<unit, string> {
+    let s = new Server(open, 1, Option::None, false, false, false, Capture::of(1)?, Option::None);
+    let told = Wire::of(0);
+    while let Option::Some(m) = message(told)? {
+        if m.get("type").text() == Option::Some("request") && !s.answer(m) {
+            break;
+        }
+    }
+    return Result::Ok(());
+}
+
+/// The next message, or nothing at the end.
+fn message(Wire told) -> Result<Option<Json>, string> {
+    let n = -1;
+    while true {
+        let line: Vec<byte> = [];
+        while true {
+            let b = told.read(1);
+            if b.len() == 0 {
+                if n < 0 && line.len() == 0 {
+                    return Result::Ok(Option::None);
+                }
+                raise "a message of the editor ends too early";
+            }
+            if b[0] == 10 as byte {
+                break;
+            }
+            if b[0] != 13 as byte {
+                line.push(b[0]);
+            }
+        }
+        if line.len() == 0 {
+            break;
+        }
+        let parts = from_bytes(line).unwrap_or("").split(":");
+        if parts.len() == 2 && parts[0].trim() == "Content-Length" {
+            n = parse_int(parts[1].trim()).unwrap_or(-1);
+            if n < 0 {
+                raise "invalid Content-Length";
+            }
+        }
+    }
+    if n < 0 {
+        return Result::Ok(Option::None);
+    }
+    let text = told.read(n);
+    if text.len() < n {
+        raise "a message of the editor ends too early";
+    }
+    return Result::Ok(Option::Some(read_json(text)?));
+}
+
+fn nothing() -> Json {
+    return Json::Record(Vec::new());
+}
+
+fn number(Json x, string name, int or) -> int {
+    return x.get(name).number().unwrap_or(or);
+}
+
+impl Server {
+    fn send(string kind, Vec<(string, Json)> more) {
+        let all: Vec<(string, Json)> = [
+            ("seq", Json::Number(self.seq)),
+            ("type", Json::Text(kind)),
+        ];
+        self.seq += 1;
+        for x in more {
+            all.push(x);
+        }
+        let text = to_bytes(Json::Record(all).write());
+        let head = to_bytes("Content-Length: " + text.len().show() + "\r\n\r\n");
+        for b in text {
+            head.push(b);
+        }
+        let _ = self.out.before.write(head);
+    }
+
+    fn event(string name, Json body) {
+        let all: Vec<(string, Json)> = [("event", Json::Text(name))];
+        if body != Json::Null {
+            all.push(("body", body));
+        }
+        self.send("event", all);
+    }
+
+    fn reply(Json to, Json body) {
+        self.send(
+            "response",
+            [
+                ("command", to.get("command")),
+                ("request_seq", to.get("seq")),
+                ("success", Json::Bool(true)),
+                ("body", body),
+            ],
+        );
+    }
+
+    fn refuse(Json to, string why) {
+        self.send(
+            "response",
+            [
+                ("command", to.get("command")),
+                ("request_seq", to.get("seq")),
+                ("success", Json::Bool(false)),
+                ("message", Json::Text(why)),
+            ],
+        );
+    }
+
+    /// Answers the request `m`. Gives whether to go on.
+    pub fn answer(Json m) -> bool {
+        let command = m.get("command").text().unwrap_or("");
+        let given = m.get("arguments");
+        if command == "initialize" {
+            self.reply(
+                m,
+                Json::Record(
+                    [
+                        ("supportsConfigurationDoneRequest", Json::Bool(true)),
+                        ("supportsFunctionBreakpoints", Json::Bool(true)),
+                        ("supportsStepBack", Json::Bool(false)),
+                        ("supportsRestartRequest", Json::Bool(false)),
+                        ("supportsSetVariable", Json::Bool(false)),
+                        ("supportsConditionalBreakpoints", Json::Bool(false)),
+                        ("supportsEvaluateForHovers", Json::Bool(false)),
+                    ],
+                ),
+            );
+            self.event("initialized", Json::Null);
+        } else if command == "launch" {
+            match self.launch(given) {
+                Result::Ok(_) => self.reply(m, nothing()),
+                Result::Err(why) => self.refuse(m, why),
+            }
+        } else if command == "disconnect" || command == "terminate" {
+            self.reply(m, nothing());
+            return false;
+        } else if let Option::Some(s) = self.session {
+            self.ask(s, m, command, given);
+        } else if command == "threads" {
+            self.reply(m, Json::Record([("threads", Json::List([thread(THREAD, "main")]))]));
+        } else if command == "setBreakpoints" {
+            self.reply(m, Json::Record([("breakpoints", Json::List(Vec::new()))]));
+        } else if command == "stackTrace" {
+            self.reply(m, stack(Vec::new()));
+        } else if known(command) {
+            self.refuse(m, "not launched");
+        } else {
+            self.reply(m, nothing());
+        }
+        return true;
+    }
+
+    fn launch(Json given) -> Result<unit, string> {
+        let file = given.get("program").text() ?? "";
+        if file == "" {
+            raise "launch requires program";
+        }
+        if let Option::Some(folder) = given.get("cwd").text() {
+            if !file.starts_with("/") && exists(folder + "/" + file).unwrap_or(false) {
+                file = folder + "/" + file;
+            }
+        }
+        let flags: Vec<string> = [];
+        for (name, flag) in ALLOWS {
+            if given.get(name).is_true() {
+                flags.push(flag);
+            }
+        }
+        for x in given.get("allowDload").list() {
+            flags.push("--allow-dload");
+            flags.push(x.text().unwrap_or(""));
+        }
+        if let Option::Some(memory) = given.get("memory").text() {
+            flags.push("--memory");
+            flags.push(memory);
+        }
+        let open = self.open;
+        self.session = match open(file, flags) {
+            Result::Ok(s) => Option::Some(s),
+            Result::Err(why) => {
+                // What is wrong in which line, for the editor's log.
+                let _ = eprintln(why);
+                raise "compile failed";
+            },
+        };
+        self.err = Option::Some(Capture::of(2)?);
+        self.stop_on_entry = given.get("stopOnEntry").is_true();
+        return Result::Ok(());
+    }
+
+    /// A request about the program of `s`.
+    fn ask(Session s, Json m, string command, Json given) {
+        if command == "setBreakpoints" {
+            let source = given.get("source").get("path").text().unwrap_or("");
+            let lines: Vec<int> = [];
+            for b in given.get("breakpoints").list() {
+                lines.push(number(b, "line", 0));
+            }
+            let out: Vec<Json> = [];
+            let set = s.break_at_lines(source, lines);
+            for k in 0..lines.len() {
+                out.push(
+                    Json::Record(
+                        [
+                            ("verified", Json::Bool(set[k] >= 0)),
+                            ("line", Json::Number(lines[k])),
+                            (
+                                "id",
+                                Json::Number(
+                                    if set[k] < 0 {
+                                        0
+                                    } else {
+                                        set[k]
+                                    },
+                                ),
+                            ),
+                        ],
+                    ),
+                );
+            }
+            self.reply(m, Json::Record([("breakpoints", Json::List(out))]));
+        } else if command == "setFunctionBreakpoints" {
+            let names: Vec<string> = [];
+            for b in given.get("breakpoints").list() {
+                names.push(b.get("name").text().unwrap_or(""));
+            }
+            match s.break_at_functions(names) {
+                Result::Ok(ids) => {
+                    let out: Vec<Json> = [];
+                    for id in ids {
+                        out.push(
+                            Json::Record([("verified", Json::Bool(true)), ("id", Json::Number(id))]),
+                        );
+                    }
+                    self.reply(m, Json::Record([("breakpoints", Json::List(out))]));
+                },
+                Result::Err(why) => self.refuse(m, why),
+            }
+        } else if command == "configurationDone" {
+            self.reply(m, nothing());
+            if self.stop_on_entry {
+                self.tell(s.start_at_entry(), "entry");
+            } else {
+                self.tell(s.start(), "");
+            }
+        } else if command == "threads" {
+            let out: Vec<Json> = [];
+            for t in s.tasks() {
+                out.push(thread(thread_of(t), t.name() + " [" + t.state() + "]"));
+            }
+            if out.len() == 0 {
+                out.push(thread(THREAD, "main"));
+            }
+            self.reply(m, Json::Record([("threads", Json::List(out))]));
+        } else if command == "stackTrace" {
+            self.reply(m, stack(frames_of(s, number(given, "threadId", THREAD))));
+        } else if command == "scopes" {
+            self.scopes(s, m, number(given, "frameId", 0));
+        } else if command == "variables" {
+            let frame = number(given, "variablesReference", 0) - LOCALS;
+            match s.locals_of(frame) {
+                Result::Ok(all) => {
+                    let out: Vec<Json> = [];
+                    for x in all {
+                        out.push(
+                            Json::Record(
+                                [
+                                    ("name", Json::Text(x.name)),
+                                    ("value", Json::Text(x.value)),
+                                    ("variablesReference", Json::Number(0)),
+                                ],
+                            ),
+                        );
+                    }
+                    self.reply(m, Json::Record([("variables", Json::List(out))]));
+                },
+                Result::Err(why) => self.refuse(m, why),
+            }
+        } else if command == "continue" {
+            let why = s.resume();
+            self.went(m, Json::Record([("allThreadsContinued", Json::Bool(true))]), why);
+        } else if command == "next" {
+            let why = s.step_line(true);
+            self.went(m, nothing(), why);
+        } else if command == "stepIn" {
+            let why = s.step_line(false);
+            self.went(m, nothing(), why);
+        } else if command == "stepOut" {
+            let why = s.step_out();
+            self.went(m, nothing(), why);
+        } else {
+            self.reply(m, nothing());
+        }
+    }
+
+    fn scopes(Session s, Json m, int frame) {
+        if frame >= SAVED {
+            // One of a task that waits.
+            self.reply(m, Json::Record([("scopes", Json::List(Vec::new()))]));
+            return;
+        }
+        if let Result::Err(why) = s.locals_of(frame) {
+            self.refuse(m, why);
+            return;
+        }
+        let locals = Json::Record(
+            [
+                ("name", Json::Text("Locals")),
+                ("variablesReference", Json::Number(LOCALS + frame)),
+                ("expensive", Json::Bool(false)),
+            ],
+        );
+        self.reply(m, Json::Record([("scopes", Json::List([locals]))]));
+    }
+
+    /// What a request to go on came to: the answer is `body`, unless it could not go on.
+    fn went(Json m, Json body, Result<Reason, string> why) {
+        match why {
+            Result::Ok(r) => {
+                self.reply(m, body);
+                self.tell(r, "");
+            },
+            Result::Err(told) => if self.panicked && !self.exited {
+                self.reply(m, body);
+                self.ended(1);
+            } else {
+                self.refuse(m, told);
+            },
+        }
+    }
+
+    fn ended(int status) {
+        self.exited = true;
+        self.event("exited", Json::Record([("exitCode", Json::Number(status))]));
+        self.event("terminated", Json::Null);
+    }
+
+    /// Tells what the program printed.
+    fn printed() {
+        self.output("stdout", self.out.take());
+        if let Option::Some(err) = self.err {
+            self.output("stderr", err.take());
+        }
+    }
+
+    fn output(string which, Vec<byte> bytes) {
+        if bytes.len() == 0 {
+            return;
+        }
+        let text = match from_bytes(bytes) {
+            Result::Ok(text) => text,
+            Result::Err(_) => {
+                // No text: what of it is ASCII.
+                let out: Vec<byte> = [];
+                for b in bytes {
+                    out.push(
+                        if b as int < 128 {
+                            b
+                        } else {
+                            63 as byte
+                        },
+                    );
+                }
+                from_bytes(out).unwrap_or("")
+            },
+        };
+        self.event(
+            "output",
+            Json::Record([("category", Json::Text(which)), ("output", Json::Text(text))]),
+        );
+    }
+
+    /// Tells that the program stopped or ended, for the reason `named` if there is one.
+    fn tell(Reason why, string named) {
+        self.printed();
+        if why == Reason::Halt {
+            if !self.exited {
+                self.ended(0);
+            }
+            return;
+        }
+        if why == Reason::Panic {
+            if !self.exited && !self.panicked {
+                self.panicked = true;
+                self.output("stderr", to_bytes("Program panicked.\n"));
+                self.stopped(
+                    "exception",
+                    [("description", Json::Text("Program panicked")), ("text", Json::Text("panic"))],
+                );
+            }
+            return;
+        }
+        let reason = match why {
+            Reason::Breakpoint(_) => "breakpoint",
+            default => "step",
+        };
+        self.stopped(
+            if named != "" {
+                named
+            } else {
+                reason
+            },
+            Vec::new(),
+        );
+    }
+
+    fn stopped(string reason, Vec<(string, Json)> more) {
+        let all: Vec<(string, Json)> = [("reason", Json::Text(reason))];
+        for x in more {
+            all.push(x);
+        }
+        all.push(("threadId", Json::Number(THREAD)));
+        all.push(("allThreadsStopped", Json::Bool(true)));
+        self.event("stopped", Json::Record(all));
+    }
+}
+
+fn known(string command) -> bool {
+    for x in [
+        "setFunctionBreakpoints",
+        "scopes",
+        "variables",
+        "continue",
+        "next",
+        "stepIn",
+        "stepOut",
+        "configurationDone",
+    ] {
+        if x == command {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn thread(int id, string name) -> Json {
+    return Json::Record([("id", Json::Number(id)), ("name", Json::Text(name))]);
+}
+
+fn thread_of(Task t) -> int {
+    return if t.runs() {
+        THREAD
+    } else {
+        TASKS + t.id
+    };
+}
+
+/// The frames of a thread and their numbers, the innermost first.
+fn frames_of(Session s, int thread) -> Vec<(int, Frame)> {
+    let of = s.frames();
+    let first = 0;
+    for t in s.tasks() {
+        if thread_of(t) == thread && !t.runs() {
+            of = s.frames_of(t);
+            first = SAVED + t.id * 4096;
+        }
+    }
+    let out: Vec<(int, Frame)> = [];
+    for k in 0..of.len() {
+        out.push((first + of.len() - 1 - k, of[k]));
+    }
+    return out;
+}
+
+fn stack(Vec<(int, Frame)> frames) -> Json {
+    let out: Vec<Json> = [];
+    for (id, f) in frames {
+        let (line, column, source) = match f.place {
+            Option::Some(at) => (at.line, at.column, Json::Record([("path", Json::Text(at.path))])),
+            Option::None => (0, 0, Json::Null),
+        };
+        out.push(
+            Json::Record(
+                [
+                    ("id", Json::Number(id)),
+                    ("name", Json::Text(f.name)),
+                    ("line", Json::Number(line)),
+                    ("column", Json::Number(column)),
+                    ("source", source),
+                ],
+            ),
+        );
+    }
+    return Json::Record(
+        [("stackFrames", Json::List(out)), ("totalFrames", Json::Number(frames.len()))],
+    );
+}

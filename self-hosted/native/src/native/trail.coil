@@ -36,11 +36,14 @@ shared class Trail {
     fresh: bool,
     /// Where code comes from that is to go to a label later.
     later: HashMap<int, int>,
+    /// For a debugger that stops the program (`native::stops`): the number of the first
+    /// operation of each block, and else nothing.
+    pub stops: Vec<int>,
 }
 
 impl Trail {
     pub static fn new() -> Trail {
-        return new Trail([], -1, [], [], [], 0, HashMap::new(), -1, false, HashMap::new());
+        return new Trail([], -1, [], [], [], 0, HashMap::new(), -1, false, HashMap::new(), []);
     }
 
     /// One for a function whose locals have these names and values.

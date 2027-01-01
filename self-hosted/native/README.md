@@ -3,8 +3,8 @@
 Makes a machine code object of a program that [`link`](../link) made, with
 [Armature](https://github.com/ardax-corp/armature) as the backend: no Cranelift and nothing of the
 Rust compiler is in it. `tools/coil.coil` is the command: `package` makes a program, `run` runs it
-from memory, `test` runs files of tests so, and `mutate` tests the tests; `debug` stops with an
-error that says it is not there yet.
+from memory, `debug` runs it so under a debugger, `test` runs files of tests so, and `mutate` tests
+the tests.
 
 - `native::program` makes the object: the program's functions, then those of the runtime they
   need, and the data. The runtime is `compiler/src/prelude/rt.coil`, as for the other engines,
@@ -39,6 +39,11 @@ error that says it is not there yet.
   the machine code and says where each place starts in it.
 - `native::jit` puts an image in memory and runs it, on x86-64 Linux. It needs no code but the C
   library's, and no compiler or linker on the machine that runs it.
+- `native::stops` lets a debugger stop a program: what the program calls before each operation, and
+  the record each frame has of where it is and what its locals are. `native::watch` runs such a
+  program in this process up to the next place to stop, `native::look` writes values as text,
+  `native::session` has the breakpoints and what can be asked. `native::debugger` is the command
+  `coil debug`, `native::repl` what somebody types to it, and `native::dap` what an editor says.
 - `native::suite` is `coil test`, `native::children` the copies of the process it works in,
   `native::headers` what the first lines of a file ask for, `native::order` the order of the
   tests. `native::contracts` writes tests of the contracts, `native::examples` finds the examples
@@ -96,6 +101,26 @@ everything else as the word that it is. A value that takes more than one word is
     ./coil package --prelude ../../compiler/src/prelude --strip-symbols none hello.coil -o hello
     gdb -ex 'break hello.coil:3' -ex run -ex bt -ex 'info locals' hello
 
+## `coil debug`
+
+    ./coil debug --prelude ../../compiler/src/prelude hello.coil
+    ./coil debug --prelude ../../compiler/src/prelude -x commands.txt --batch hello.coil
+
+runs the program from memory under a debugger, with the commands and the output of today's
+(`docs/internals/debugger.md`): `break` with conditions, `step`, `next`, `finish`, `stepi`, `bt`,
+`info locals|registers|memory`, `print a.b[1]`, `list`, `disassemble`. It is not optimized, and
+each operation first asks whether to stop, so it takes more time than `coil run`. The debugger and
+the program take turns on one thread, each with a stack of its own. Other threads that the program
+starts run on and do not stop.
+
+With `--dap` and no file it is for an editor: it speaks the Debug Adapter Protocol over the standard
+input and output, with the requests that today's answers.
+
+It tells a few things otherwise than today's: a local is there from the line that makes it, a
+value of more words is whole (`two = (1, 2.5)`), the cases of an enum in a field have their names,
+and generic functions have locals. An object that the program let go of after its last use shows as
+the number of its old address, as it does there.
+
 ## Tests
 
 `./coil test` takes the flags above and those of today's `coil test`: `--seed`, `--no-shuffle`,
@@ -144,7 +169,7 @@ qemu, whose `posix_spawn` does not say that there is no such program.
 
 What is missing:
 
-- `coil debug` from memory, and `run`, `test` and `mutate` on other machines than x86-64 Linux.
+- `coil run`, `test`, `mutate` and `debug` on other machines than x86-64 Linux.
 - Debug information for Windows and macOS, and types of classes and enums in it.
 - A generator always has a stack of its own.
 - `#[memory(MarkSweep)]` does not collect in one test of pressure (`tests/mem/marksweep_collect.coil`).

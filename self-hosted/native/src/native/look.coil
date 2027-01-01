@@ -1,0 +1,605 @@
+// The values of a program that stands still, as text for a debugger: what `coil-debug` has
+// in `render.rs`. A value is some words, which its type says what to do with, as
+// `compiler::lower` laid them out.
+use compiler::natives::bits_of;
+use compiler::natives::float_of;
+use compiler::print::float_text;
+use compiler::print::quoted;
+use compiler::lower::slots_of;
+use compiler::lower::words_of;
+use compiler::types::Case;
+use compiler::types::ClassDef;
+use compiler::types::EnumDef;
+use compiler::types::Niche;
+use compiler::types::Ty;
+use compiler::types::cases;
+use compiler::types::is_object;
+use compiler::types::is_pair;
+use compiler::types::is_tuple;
+use compiler::types::niche;
+use compiler::types::plain_type;
+use compiler::types::tails;
+use compiler::types::ty_text;
+use compiler::types::with;
+use mir::inst::PRODUCT_TAG;
+use mem::raw::{load32, load64, load8};
+use native::layout::CTX_STRINGS_LEN;
+use native::layout::CTX_STRING_CACHE;
+use native::stops::OBJECT;
+use native::watch::Watch;
+use string::from_bytes;
+use text::{Joined, Searchable, Text};
+
+/// How deep objects in objects are told, and how many elements.
+const DEEP: int = 3;
+
+const MANY: int = 16;
+
+/// An object of the heap.
+enum Thing {
+    Str(string),
+    /// The fields of an instance, in its words.
+    Instance(Vec<int>),
+    /// The elements, each so many words.
+    Rows(Vec<Vec<int>>),
+    Tuple(Vec<int>),
+    Case(int, Vec<int>),
+    /// Something else of the runtime's.
+    Other(string),
+}
+
+/// A step of `a.b[1]`.
+enum Step {
+    Field(string),
+    Index(int),
+}
+
+/// Where objects have what (`common/src/rt_layout.rs`), by the kind in their first byte.
+const STRING: int = 1;
+
+const INSTANCE: int = 2;
+
+const ENUM: int = 3;
+
+const ARRAY: int = 6;
+
+/// The name of a kind.
+fn kind_name(int kind) -> string {
+    return match kind {
+        1 => "string",
+        2 => "instance",
+        3 => "enum",
+        4 => "library",
+        6 => "array",
+        7 => "coroutine",
+        9 => "root",
+        10 => "weak",
+        12 => "fn",
+        13 => "stream",
+        14 => "thread",
+        15 => "sender",
+        16 => "receiver",
+        17 => "mutex",
+        18 => "rwlock",
+        default => "object",
+    };
+}
+
+fn words_at(int at, int n) -> Vec<int> {
+    let out: Vec<int> = [];
+    for k in 0..n {
+        out.push(load64(at + 8 * k));
+    }
+    return out;
+}
+
+fn string_at(int o) -> string {
+    let how = load8(o + 8);
+    let (at, n) = if how == 0 {
+        (o + 10, load8(o + 9))
+    } else if how == 1 {
+        (load64(o + 16), load64(o + 32))
+    } else {
+        // A part of another one.
+        (load64(o + 16) + 24 + load64(o + 24), load32(o + 32))
+    };
+    let out: Vec<byte> = [];
+    for k in 0..n {
+        out.push(load8(at + k) as byte);
+    }
+    return from_bytes(out).unwrap_or("<invalid string>");
+}
+
+/// The words of an instance or of a case.
+fn inside_of(int o) -> Vec<int> {
+    return if load8(o + 16) == 0 {
+        words_at(o + 24, load8(o + 17))
+    } else {
+        words_at(load64(o + 24), load64(o + 32))
+    };
+}
+
+fn array_at(int o) -> Vec<Vec<int>> {
+    let out: Vec<Vec<int>> = [];
+    let how = load8(o + 8);
+    let at = load64(o + 16);
+    let n = load64(o + 24);
+    if how == 2 {
+        let wide = load8(o + 57);
+        if wide < 1 {
+            wide = 1;
+        }
+        for k in 0..n / wide {
+            out.push(words_at(at + 8 * wide * k, wide));
+        }
+        return out;
+    }
+    for k in 0..n {
+        let row: Vec<int> = if how == 1 {
+            [load8(at + k)]
+        } else if how == 3 {
+            [widened(load32(at + 4 * k))]
+        } else {
+            [load64(at + 8 * k)]
+        };
+        out.push(row);
+    }
+    return out;
+}
+
+/// The bits of a `float32` as those of a `float`.
+fn widened(int bits) -> int {
+    let sign = (bits >> 31 & 1) << 63;
+    let power = bits >> 23 & 255;
+    let rest = bits & 0x7fffff;
+    if power == 0 {
+        // So many times the least one, 2 to the power of -149.
+        return bits_of(rest as float * float_of(874 << 52)) | sign;
+    }
+    let high = if power == 255 {
+        2047
+    } else {
+        power + 896
+    };
+    return sign | high << 52 | rest << 29;
+}
+
+/// What looks at the values of functions whose types name these enums and classes.
+class Look {
+    pub watch: Watch,
+    pub enums: Vec<EnumDef>,
+    pub classes: Vec<ClassDef>,
+}
+
+impl Look {
+    /// The object that the word `w` names, perhaps with a mark in its lowest bit.
+    pub fn thing(int w) -> Option<Thing> {
+        let ctx = self.watch.context;
+        if ctx == 0 {
+            return Option::None;
+        }
+        let o = self.watch.ask(OBJECT, [ctx, w & -2]).unwrap_or(0);
+        if o == 0 {
+            // The strings of the source are in the program's data, not in its heap.
+            let all = load64(ctx + CTX_STRING_CACHE);
+            for k in 0..load64(ctx + CTX_STRINGS_LEN) {
+                let s = load64(all + 8 * k);
+                if s != 0 && s == w & -2 {
+                    o = s;
+                }
+            }
+            if o == 0 {
+                return Option::None;
+            }
+        }
+        let kind = load8(o);
+        return Option::Some(
+            match kind {
+                STRING => Thing::Str(string_at(o)),
+                INSTANCE => Thing::Instance(inside_of(o)),
+                ENUM => if load32(o + 8) == PRODUCT_TAG & 0xffffffff {
+                    Thing::Tuple(inside_of(o))
+                } else {
+                    Thing::Case(load32(o + 8), inside_of(o))
+                },
+                ARRAY => Thing::Rows(array_at(o)),
+                default => Thing::Other(kind_name(kind)),
+            },
+        );
+    }
+
+    /// The value of type `ty` that is in `words`, as a local has it.
+    pub fn value(Vec<int> words, Ty ty, int deep) -> string {
+        let t = plain_type(ty);
+        if t == Ty::Unit {
+            return "()";
+        }
+        if let Ty::Tuple(items) = t {
+            if words.len() == 1 && words_of(t, self.enums).len() != 1 {
+                return self.boxed(words[0], t, deep);
+            }
+            let out: Vec<string> = [];
+            let at = 0;
+            for x in items {
+                let n = words_of(x, self.enums).len();
+                out.push(self.value(part(words, at, n), x, deep + 1));
+                at += n;
+            }
+            return "(" + out.join(", ") + ")";
+        }
+        if words.len() == 0 {
+            return "<not set>";
+        }
+        let w = words[0];
+        return match t {
+            Ty::Int => w.show(),
+            Ty::Float => float_text(float_of(w)),
+            Ty::Float32 => float_text(float_of(w)),
+            Ty::Bool => (w & 255 != 0).show(),
+            Ty::Byte => (w & 255).show(),
+            Ty::String => match self.thing(w) {
+                Option::Some(Thing::Str(s)) => quoted(s),
+                default => "<invalid string>",
+            },
+            Ty::Vec(e) => self.list(w, e, deep),
+            Ty::Array(e, _) => self.list(w, e, deep),
+            Ty::Class(_, name, args) => self.instance(w, name, self.fields(t, args), deep),
+            default => self.choice(words, t, deep),
+        };
+    }
+
+    /// One in the one word it has in a case, a tuple or a field: a value of two words or a
+    /// tuple is an object there.
+    fn boxed(int w, Ty ty, int deep) -> string {
+        let t = plain_type(ty);
+        if t == Ty::Unit {
+            return "()";
+        }
+        if let Ty::Tuple(items) = t {
+            return match self.thing(w) {
+                Option::Some(Thing::Tuple(all)) => {
+                    let out: Vec<string> = [];
+                    for k in 0..all.len() {
+                        out.push(
+                            if k < items.len() {
+                                self.boxed(all[k], items[k], deep + 1)
+                            } else {
+                                self.untyped(all[k], deep + 1)
+                            },
+                        );
+                    }
+                    "(" + out.join(", ") + ")"
+                },
+                default => self.untyped(w, deep),
+            };
+        }
+        if is_pair(t, self.enums) {
+            return self.in_object(w, t, deep);
+        }
+        return self.value([w], t, deep);
+    }
+
+    /// The name, the type and the words of each field of the class `t`.
+    fn fields(Ty t, Vec<Ty> args) -> Vec<(string, Ty, Vec<int>)> {
+        let out: Vec<(string, Ty, Vec<int>)> = [];
+        if let Ty::Class(i, _, _) = t {
+            if i >= 0 && i < self.classes.len() {
+                let c = self.classes[i];
+                let more = tails(c, self.enums);
+                for k in 0..c.fields.len() {
+                    let f = c.fields[k];
+                    let at: Vec<int> = [k];
+                    for x in more[k] {
+                        at.push(x);
+                    }
+                    out.push(
+                        (
+                            f.name,
+                            if args.len() > 0 {
+                                with(f.ty, args)
+                            } else {
+                                f.ty
+                            },
+                            at,
+                        ),
+                    );
+                }
+            }
+        }
+        return out;
+    }
+
+    fn instance(int w, string name, Vec<(string, Ty, Vec<int>)> fields, int deep) -> string {
+        if w == 0 {
+            return "null";
+        }
+        return match self.thing(w) {
+            Option::Some(Thing::Instance(all)) => {
+                if deep >= DEEP {
+                    return name + " { … }";
+                }
+                let out: Vec<string> = [];
+                for (field, ty, at) in fields {
+                    out.push(field + ": " + self.field(all, ty, at, deep + 1));
+                }
+                name + " { " + out.join(", ") + " }"
+            },
+            default => self.untyped(w, deep),
+        };
+    }
+
+    /// The field whose words are at the places `at` of an object with the words `all`.
+    fn field(Vec<int> all, Ty ty, Vec<int> at, int deep) -> string {
+        let words: Vec<int> = [];
+        for k in at {
+            if k >= all.len() {
+                return "<not set>";
+            }
+            words.push(all[k]);
+        }
+        return self.stored(words, ty, deep);
+    }
+
+    /// A value in the words of a field or an element.
+    fn stored(Vec<int> words, Ty ty, int deep) -> string {
+        let t = plain_type(ty);
+        if t == Ty::Unit {
+            return "()";
+        }
+        if words.len() != slots_of(t, self.enums).len() {
+            return self.untyped(words[0], deep);
+        }
+        return if words.len() == 1 {
+            self.boxed(words[0], t, deep)
+        } else {
+            self.value(words, t, deep)
+        };
+    }
+
+    fn list(int w, Ty of, int deep) -> string {
+        return match self.thing(w) {
+            Option::Some(Thing::Rows(rows)) => {
+                if deep >= DEEP {
+                    return "[…]";
+                }
+                let out: Vec<string> = [];
+                for row in rows {
+                    if out.len() == MANY {
+                        out.push("… " + (rows.len() - MANY).show() + " more");
+                        break;
+                    }
+                    out.push(self.stored(row, of, deep + 1));
+                }
+                "[" + out.join(", ") + "]"
+            },
+            default => self.untyped(w, deep),
+        };
+    }
+
+    /// A value of an enum.
+    fn choice(Vec<int> words, Ty t, int deep) -> string {
+        let w = words[0];
+        let all = match cases(t, self.enums) {
+            Option::Some(all) => all,
+            Option::None => {
+                return self.untyped(w, deep);
+            },
+        };
+        if words.len() == 2 {
+            return self.case_of(t, all, words[1], [w], deep);
+        }
+        return match niche(t, self.enums) {
+            Niche::One => if w == 0 {
+                self.case_of(t, all, 0, Vec::new(), deep)
+            } else {
+                self.case_of(t, all, 1, [w], deep)
+            },
+            Niche::Both => self.case_of(t, all, w & 1, [w & -2], deep),
+            default => if is_object(t, self.enums) {
+                self.in_object(w, t, deep)
+            } else {
+                // One that stands for numbers.
+                ty_text(t) + "(" + w.show() + ")"
+            },
+        };
+    }
+
+    fn in_object(int w, Ty t, int deep) -> string {
+        return match self.thing(w) {
+            Option::Some(Thing::Case(tag, inside)) => self.case_of(
+                t,
+                cases(t, self.enums).unwrap_or(Vec::new()),
+                tag,
+                inside,
+                deep,
+            ),
+            default => self.untyped(w, deep),
+        };
+    }
+
+    /// Case `tag` of the enum `t` with `inside` as its payload, one word for each part.
+    fn case_of(Ty t, Vec<Case> all, int tag, Vec<int> inside, int deep) -> string {
+        let name = enum_text(t);
+        if tag < 0 || tag >= all.len() {
+            return name + "::#" + tag.show();
+        }
+        let c = all[tag];
+        if c.payload.len() == 0 || inside.len() == 0 && c.payload[0] == Ty::Unit {
+            return name + "::" + c.name;
+        }
+        let out: Vec<string> = [];
+        for k in 0..c.payload.len() {
+            out.push(
+                if c.payload[k] == Ty::Unit {
+                    "()"
+                } else if k < inside.len() {
+                    self.boxed(inside[k], c.payload[k], deep + 1)
+                } else {
+                    "<not set>"
+                },
+            );
+        }
+        return name + "::" + c.name + "(" + out.join(", ") + ")";
+    }
+
+    /// `w` for somebody who asks for a word by its number: a text, or a number.
+    pub fn word(int w) -> string {
+        return match self.thing(w) {
+            Option::Some(Thing::Str(s)) => s,
+            default => w.show(),
+        };
+    }
+
+    /// A word of a type that nothing tells more of: the object there, or a number.
+    pub fn untyped(int w, int deep) -> string {
+        return match self.thing(w) {
+            Option::Some(Thing::Str(s)) => quoted(s),
+            Option::Some(Thing::Rows(rows)) => {
+                let all: Vec<int> = [];
+                for row in rows {
+                    for x in row {
+                        all.push(x);
+                    }
+                }
+                self.some("[", "]", all, deep)
+            },
+            Option::Some(Thing::Tuple(all)) => self.some("(", ")", all, deep),
+            Option::Some(Thing::Case(tag, all)) => "<variant " + tag.show() + ">" + if all.len() ==
+                                                                                       0 {
+                ""
+            } else {
+                self.some("(", ")", all, deep)
+            },
+            Option::Some(Thing::Instance(all)) => self.some("{ ", " }", all, deep),
+            Option::Some(Thing::Other(kind)) => "<" + kind + ">",
+            Option::None => w.show(),
+        };
+    }
+
+    fn some(string open, string close, Vec<int> all, int deep) -> string {
+        if deep >= DEEP {
+            return open + "…" + close;
+        }
+        let out: Vec<string> = [];
+        for w in all {
+            if out.len() == MANY {
+                out.push("… " + (all.len() - MANY).show() + " more");
+                break;
+            }
+            out.push(self.untyped(w, deep + 1));
+        }
+        return open + out.join(", ") + close;
+    }
+
+    /// The value at the end of `steps` from the one of type `ty` in `words`.
+    pub fn follow(Vec<int> words, Ty ty, Vec<Step> steps) -> Result<string, string> {
+        // Whether it is as a case or a tuple has it, in one word.
+        let in_one = false;
+        for s in steps {
+            let t = plain_type(ty);
+            let thing = self.thing(words[0]);
+            match s {
+                Step::Field(name) => {
+                    let args: Vec<Ty> = match t {
+                        Ty::Class(_, _, args) => args,
+                        default => [],
+                    };
+                    let found = false;
+                    for (field, of, at) in self.fields(t, args) {
+                        if field != name {
+                            continue;
+                        }
+                        if let Option::Some(Thing::Instance(all)) = thing {
+                            words = [];
+                            for k in at {
+                                words.push(all[k]);
+                            }
+                            ty = of;
+                            in_one = words.len() == 1;
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        if let Ty::Class(_, class, _) = t {
+                            raise "`" + class + "` has no field `" + name + "`";
+                        }
+                        raise "cannot take the field `" + name + "` of a value of type " +
+                              ty_text(t);
+                    }
+                },
+                Step::Index(i) => {
+                    if let Option::Some(of) = element(t) {
+                        if let Option::Some(Thing::Rows(rows)) = thing {
+                            if i >= rows.len() {
+                                raise "index " + i.show() + " out of bounds (len " +
+                                      rows.len().show() + ")";
+                            }
+                            words = rows[i];
+                            ty = of;
+                            in_one = words.len() == 1;
+                            continue;
+                        }
+                    }
+                    if let Ty::Tuple(items) = t {
+                        if i >= items.len() {
+                            raise "tuple has no element " + i.show();
+                        }
+                        if in_one || words.len() == 1 && words_of(t, self.enums).len() != 1 {
+                            if let Option::Some(Thing::Tuple(all)) = thing {
+                                words = [all[i]];
+                                ty = items[i];
+                                in_one = true;
+                                continue;
+                            }
+                        }
+                        let at = 0;
+                        for k in 0..i {
+                            at += words_of(items[k], self.enums).len();
+                        }
+                        words = part(words, at, words_of(items[i], self.enums).len());
+                        ty = items[i];
+                        in_one = false;
+                        continue;
+                    }
+                    raise "cannot take an element of a value of type " + ty_text(t);
+                },
+            }
+        }
+        return Result::Ok(
+            if in_one {
+                self.boxed(words[0], ty, 0)
+            } else {
+                self.value(words, ty, 0)
+            },
+        );
+    }
+}
+
+/// What the elements of a `Vec` or an array are.
+fn element(Ty t) -> Option<Ty> {
+    return match t {
+        Ty::Vec(e) => Option::Some(e),
+        Ty::Array(e, _) => Option::Some(e),
+        default => Option::None,
+    };
+}
+
+/// `Option`, or the name of an enum of the program.
+fn enum_text(Ty t) -> string {
+    return match t {
+        Ty::Option(_) => "Option",
+        Ty::Result(_, _) => "Result",
+        Ty::Enum(_, name, _) => name,
+        default => ty_text(t),
+    };
+}
+
+fn part(Vec<int> words, int from, int n) -> Vec<int> {
+    let out: Vec<int> = [];
+    for k in from..from + n {
+        if k < words.len() {
+            out.push(words[k]);
+        }
+    }
+    return out;
+}

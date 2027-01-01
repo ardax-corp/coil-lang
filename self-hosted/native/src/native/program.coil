@@ -42,6 +42,9 @@ use native::plain::symbol_of;
 use native::runtime::RUNTIME_PATH;
 use native::runtime::runtime_source;
 use native::start::put_start;
+use native::stops::ASKED;
+use native::stops::Stops;
+use native::stops::put_stops;
 use native::tables::entry_symbol;
 use native::tables::facts_of;
 use native::tables::put_tables;
@@ -104,7 +107,7 @@ fn program_object(
     string -> Kept keep,
 ) -> Result<Vec<byte>, string> {
     let m = Module::object(machine)?;
-    put_program(how, m, l, runtime, keep, Option::None)?;
+    put_program(how, m, l, runtime, keep, Option::None, Option::None)?;
     return m.finish();
 }
 
@@ -128,7 +131,15 @@ fn program_debugged(
     let m = Module::debugged(machine, fn (string symbol) use (debug) => debug.name(symbol))?;
     how.debug = true;
     how.folder = kept;
-    put_program(how, m, l, runtime, fn (string _) => Kept::nowhere(), Option::Some(debug))?;
+    put_program(
+        how,
+        m,
+        l,
+        runtime,
+        fn (string _) => Kept::nowhere(),
+        Option::Some(debug),
+        Option::None,
+    )?;
     return m.finish_told(debug.lines, debug.scopes, debug.sites);
 }
 
@@ -142,7 +153,22 @@ fn program_image(
     string -> Kept keep,
 ) -> Result<Plan, string> {
     let m = Module::image(machine)?;
-    put_program(how, m, l, runtime, keep, Option::None)?;
+    put_program(how, m, l, runtime, keep, Option::None, Option::None)?;
+    return m.plan(page);
+}
+
+/// The same that a debugger can stop, which has these `stops`.
+fn program_watched(
+    Orders how,
+    Machine machine,
+    int page,
+    Linked l,
+    Section runtime,
+    string -> Kept keep,
+    Stops stops,
+) -> Result<Plan, string> {
+    let m = Module::image(machine)?;
+    put_program(how, m, l, runtime, keep, Option::None, Option::Some(stops))?;
     return m.plan(page);
 }
 
@@ -156,6 +182,7 @@ fn put_program(
     Section runtime,
     string -> Kept keep,
     Option<Debug> debug,
+    Option<Stops> stops,
 ) -> Result<unit, string> {
     let facts = facts_of(l);
     let outside = Outside::of(l, m.machine);
@@ -231,9 +258,10 @@ fn put_program(
         if let Option::Some(known) = world {
             f = viewed(f, known);
         }
-        match debug {
-            Option::Some(d) => put_debugged(crew, w, i, f, d, how.opt, needs)?,
-            Option::None => crew.add_body(new Job(i, f))?,
+        if debug.is_some() || stops.is_some() {
+            put_told(crew, w, i, f, debug, stops, how.opt, needs)?;
+        } else {
+            crew.add_body(new Job(i, f))?;
         }
     }
     crew.finish()?;
@@ -262,6 +290,12 @@ fn put_program(
     }
     for list in [MAIN_BODIES, CODE_BODIES] {
         for name in list {
+            parts.want(symbol_of(name));
+        }
+    }
+    if stops.is_some() {
+        put_stops(m)?;
+        for name in ASKED {
             parts.want(symbol_of(name));
         }
     }
@@ -368,14 +402,15 @@ impl Found {
     }
 }
 
-/// Hands on the code of body `i`, `f`, with the places of its operations. These are noted as
-/// the code is made, so this thread does it.
-fn put_debugged(
+/// Hands on the code of body `i`, `f`, with the places of its operations or the stops of a
+/// debugger. These are noted as the code is made, so this thread does it.
+fn put_told(
     Crew crew,
     Whole w,
     int i,
     Func f,
-    Debug d,
+    Option<Debug> debug,
+    Option<Stops> stops,
     bool opt,
     Gathered all,
 ) -> Result<unit, string> {
@@ -387,8 +422,16 @@ fn put_debugged(
         parts.push((pad_name(i), pad, true));
     }
     for (symbol, part, pad) in parts {
-        let t = d.trail(i, pad, opt);
-        w.trail = Option::Some(t);
+        if let Option::Some(d) = debug {
+            w.trail = Option::Some(d.trail(i, pad, opt));
+        } else if let Option::Some(s) = stops {
+            w.trail = if pad {
+                Option::None
+            } else {
+                s.trail(i)
+            };
+        }
+        let trail = w.trail;
         let (c, width) = body_code(w, i, part, pad)?;
         w.trail = Option::None;
         c.numbered(base);
@@ -398,14 +441,24 @@ fn put_debugged(
                 raise f.name + ": " + why;
             },
         };
-        d.expect(symbol, t);
-        crew.add_marked(symbol, f.name, g, t.rows)?;
+        let rows: Vec<Vec<int>> = [];
+        if let Option::Some(d) = debug {
+            if let Option::Some(t) = trail {
+                d.expect(symbol, t);
+                rows = t.rows;
+            }
+        }
+        crew.add_marked(symbol, f.name, g, rows)?;
     }
     crew.add(entry_symbol(i), f.name, entry_graph(w, i)?)?;
     let of = w.needs();
     for k in 0..w.graphs.len() {
         let (symbol, g) = w.graphs[k];
-        crew.add_marked(symbol, symbol, g, d.whole(symbol, g, w.origins[k]))?;
+        let rows: Vec<Vec<int>> = [];
+        if let Option::Some(d) = debug {
+            rows = d.whole(symbol, g, w.origins[k]);
+        }
+        crew.add_marked(symbol, symbol, g, rows)?;
     }
     all.add(i, of);
     return Result::Ok(());

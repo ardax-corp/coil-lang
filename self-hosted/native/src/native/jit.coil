@@ -109,8 +109,43 @@ fn loaded(Plan plan) -> Result<Loaded, string> {
     return Result::Ok(new Loaded(base, plan.size, plan));
 }
 
+/// The end of `n` bytes of memory for a stack.
+fn stack_of(int n) -> Result<int, string> {
+    let at = mmap(0, n, READ | WRITE, PRIVATE_ANONYMOUS, -1, 0);
+    if at <= 0 {
+        raise "no memory for a stack";
+    }
+    return Result::Ok(at + n);
+}
+
+/// The texts as C has the arguments of `main`.
+fn words_for_c(Vec<string> argv) -> int {
+    let words = malloc(8 * (argv.len() + 1));
+    for i in 0..argv.len() {
+        store64(words + 8 * i, text_for_c(argv[i]));
+    }
+    store64(words + 8 * argv.len(), 0);
+    return words;
+}
+
+/// Zeros, which stay until the process ends.
+fn zeros_for_c(int n) -> int {
+    let at = malloc(n);
+    for i in 0..n {
+        store8(at + i, 0);
+    }
+    return at;
+}
+
+/// Calls the code at `code` on two words. Gives whether the result is another than 0.
+fn call_at(int code, int a, int b) -> bool {
+    // `bsearch` calls what it gets on its first argument and an element. It finds its one
+    // element, at `b`, when that gives 0.
+    return bsearch(a, b, 1, 8, code) == 0;
+}
+
 impl Loaded {
-    fn at(string symbol) -> Result<int, string> {
+    pub fn at(string symbol) -> Result<int, string> {
         return match self.plan.offset(symbol) {
             Result::Ok(offset) => Result::Ok(self.base + offset),
             Result::Err(_) => Result::Err("the image has no `" + symbol + "`"),
@@ -133,11 +168,7 @@ impl Loaded {
     /// whether it ended well.
     pub fn run(Vec<string> argv) -> Result<bool, string> {
         let main = self.at("main")?;
-        let words = malloc(8 * (argv.len() + 1));
-        for i in 0..argv.len() {
-            store64(words + 8 * i, text_for_c(argv[i]));
-        }
-        store64(words + 8 * argv.len(), 0);
+        let words = words_for_c(argv);
         // `bsearch` calls what it gets on its first argument and an element: here on the
         // count of the arguments and on where they are, as C calls `main`. It finds its
         // one element when that gives 0.

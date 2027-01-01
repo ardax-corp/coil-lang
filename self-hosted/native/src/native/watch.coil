@@ -1,0 +1,533 @@
+// The debugger's half of `native::stops`: runs a program in this process up to the next
+// place to stop, and knows which functions are running there. What `coil-debug` has in
+// `debugger.rs` and `control.rs`.
+//
+// The program stands still while this code runs: it has another stack, and the hook it
+// calls comes back here. That one keeps the list of the frames on the stack that runs; here
+// is the one of each stack. A task and a generator have stacks of their own.
+use collections::map::HashMap;
+use text::Text;
+use mem::raw::{load64, load8, store64, store8};
+use native::jit::Loaded;
+use native::jit::call_at;
+use native::jit::stack_of;
+use native::jit::words_for_c;
+use native::jit::zeros_for_c;
+use native::layout::CTX_TRAP;
+use native::plain::symbol_of;
+use native::stops::AT_OPERATION;
+use native::stops::BREAKS;
+use native::stops::CALL;
+use native::stops::CONTEXT;
+use native::stops::COUNT;
+use native::stops::ENDED;
+use native::stops::EVENT;
+use native::stops::FLOOR;
+use native::stops::GENERATOR;
+use native::stops::GO;
+use native::stops::LAST;
+use native::stops::LEAVES;
+use native::stops::NOT_SET;
+use native::stops::PILE;
+use native::stops::PILE_COUNT;
+use native::stops::PILE_RECORDS;
+use native::stops::PILE_ROOM;
+use native::stops::PLACE;
+use native::stops::RECORD;
+use native::stops::RESUMER;
+use native::stops::SHARED;
+use native::stops::Stops;
+use native::stops::TASK;
+use native::stops::TASKS;
+use native::stops::UNTIL;
+use native::stops::WORDS;
+
+/// The bytes of the stack that the program starts on.
+const STACK: int = 67108864;
+
+/// The word the runtime's record of a start has for what `main` gave.
+const STATUS: int = 16;
+
+/// Traps (`common/src/rt_layout.rs`): the function that was called says why, and a task or
+/// generator that only ends.
+const TRAP_HELPER: int = 0;
+
+const TRAP_CLOSE: int = 11;
+
+/// Why the program stopped.
+enum Reason {
+    Breakpoint(int),
+    Step,
+    Next,
+    Finish,
+    /// It ended.
+    Halt,
+    Panic,
+}
+
+/// Where else than at a breakpoint to stop.
+enum Mode {
+    Nowhere,
+    /// Before the next operation.
+    Operation,
+    /// At another line than this one.
+    Line(int),
+    /// At another line than this one, in a function with so many around it or fewer.
+    Over(int, int),
+    /// Where no more than so many functions run.
+    Depth(int),
+}
+
+/// A task of the program that has not ended.
+class Task {
+    pub id: int,
+    /// What it does and what it waits for (`TS_*` and `TB_*` in `rt.coil`), with what that
+    /// needs, and the generator it is in.
+    does: int,
+    waits: int,
+    on: int,
+    pub generator: int,
+}
+
+impl Task {
+    pub fn runs() -> bool {
+        return self.does == 1;
+    }
+
+    /// The first one is the program's own.
+    pub fn name() -> string {
+        return if self.id == 0 {
+            "main"
+        } else {
+            "task " + self.id.show()
+        };
+    }
+
+    pub fn state() -> string {
+        return match self.does {
+            0 => "ready",
+            1 => "running",
+            6 => "ending",
+            default => match self.waits {
+                1 => "blocked (IO)",
+                2 => "blocked (join task " + self.on.show() + ")",
+                3 => "blocked (end of scope)",
+                4 => "blocked (sleep)",
+                5 => "blocked (cancelling)",
+                6 => "blocked (channel)",
+                7 => "blocked (thread)",
+                default => "blocked",
+            },
+        };
+    }
+}
+
+shared class Watch {
+    pub stops: Stops,
+    /// The file and the line of each operation as one number, -1 for none.
+    lines: Vec<int>,
+    /// A byte for each operation, 1 where a breakpoint is.
+    breaks: int,
+    pub mode: Mode,
+    /// The program of this run, and where in it things are.
+    program: Option<Loaded>,
+    shares: int,
+    /// Memory for the arguments of a call of its functions, and for what they write.
+    block: int,
+    out: int,
+    /// The records of each stack, the outermost first: of generator `g` at `g`, and of task
+    /// `t` at -1 - t.
+    frames: HashMap<int, Pile>,
+    /// The stack that runs, and how many frames are on those it was resumed from.
+    current: int,
+    below: int,
+    /// The context at a stop, or 0.
+    pub context: int,
+    /// The code of the panic it stopped at.
+    pub trap: int,
+}
+
+/// The words of a task (`DEBUG_TASK_WORDS`), and how many tasks are told at most.
+const TASK_WORDS: int = 5;
+
+const MOST_TASKS: int = 256;
+
+/// The most words that a function of the runtime writes here.
+const OUT: int = 1280;
+
+/// Room for so many frames at first.
+const ROOM: int = 64;
+
+impl Watch {
+    pub static fn of(Stops stops, Vec<int> lines) -> Watch {
+        return new Watch(
+            stops,
+            lines,
+            zeros_for_c(lines.len() + 1),
+            Mode::Nowhere,
+            Option::None,
+            0,
+            zeros_for_c(48),
+            zeros_for_c(8 * OUT),
+            HashMap::new(),
+            0,
+            0,
+            0,
+            0,
+        );
+    }
+
+    /// Breakpoints at these operations and no others.
+    pub fn break_at(Vec<int> places) {
+        for i in 0..self.lines.len() {
+            store8(self.breaks + i, 0);
+        }
+        for p in places {
+            store8(self.breaks + p, 1);
+        }
+    }
+
+    /// Starts `program`, which nothing ran yet, and goes up to the first stop. One that is
+    /// still stopped stays as it is until the process ends: nothing can unwind it.
+    pub fn start(Loaded program, Vec<string> argv) -> Result<Reason, string> {
+        self.program = Option::Some(program);
+        self.shares = program.at(SHARED)?;
+        self.frames = HashMap::new();
+        self.current = 0;
+        self.below = 0;
+        // No stack has this number.
+        store64(self.shares + TASK, -1);
+        store64(self.shares + PILE, self.pile(0).at);
+        store64(self.shares + COUNT, argv.len());
+        store64(self.shares + WORDS, words_for_c(argv));
+        store64(self.shares + BREAKS, self.breaks);
+        return self.go(stack_of(STACK)?);
+    }
+
+    /// Goes on up to the next stop.
+    pub fn resume() -> Result<Reason, string> {
+        return self.go(0);
+    }
+
+    fn go(int top) -> Result<Reason, string> {
+        let program = self.program ?? panic "no program";
+        let code = program.at(GO)?;
+        self.context = 0;
+        while true {
+            let until = match self.mode {
+                Mode::Nowhere => -1,
+                Mode::Depth(most) => most - self.below,
+                Mode::Over(_, most) => most - self.below,
+                default => FLOOR,
+            };
+            store64(self.shares + UNTIL, until);
+            let _ = call_at(code, self.shares, top);
+            top = 0;
+            if load64(self.shares + ENDED) == 1 {
+                return Result::Ok(
+                    if load64(self.shares + STATUS) == 0 {
+                        Reason::Halt
+                    } else {
+                        Reason::Panic
+                    },
+                );
+            }
+            let ctx = load64(self.shares + CONTEXT);
+            let frame = load64(self.shares + RECORD);
+            let event = load64(self.shares + EVENT);
+            if event == LEAVES {
+                self.left(frame);
+                continue;
+            }
+            let op = load64(frame);
+            let depth = self.at_frame(ctx, frame, op)?;
+            if event != AT_OPERATION {
+                if self.panics(ctx, event - 1) {
+                    self.context = ctx;
+                    return Result::Ok(Reason::Panic);
+                }
+                continue;
+            }
+            if let Option::Some(why) = self.decide(op, depth) {
+                self.context = ctx;
+                return Result::Ok(why);
+            }
+        }
+    }
+
+    /// Whether to stop before operation `op` with `depth` functions running.
+    pub fn decide(int op, int depth) -> Option<Reason> {
+        if self.mode == Mode::Operation {
+            self.mode = Mode::Nowhere;
+            return Option::Some(Reason::Step);
+        }
+        if let Mode::Depth(most) = self.mode {
+            if depth <= most {
+                self.mode = Mode::Nowhere;
+                return Option::Some(Reason::Finish);
+            }
+        }
+        if load8(self.breaks + op) != 0 {
+            return Option::Some(Reason::Breakpoint(op));
+        }
+        let line = self.lines[op];
+        if let Mode::Line(from) = self.mode {
+            if line >= 0 && line != from {
+                self.mode = Mode::Nowhere;
+                return Option::Some(Reason::Step);
+            }
+        }
+        if let Mode::Over(from, most) = self.mode {
+            if depth < most || depth == most && line >= 0 && line != from {
+                self.mode = Mode::Nowhere;
+                return Option::Some(Reason::Next);
+            }
+        }
+        return Option::None;
+    }
+
+    /// Whether the way out with trap `code` is a panic. A task that is cancelled and a
+    /// generator nothing wants any more leave the same way.
+    fn panics(int ctx, int code) -> bool {
+        self.trap = if code == TRAP_HELPER {
+            load64(ctx + CTX_TRAP)
+        } else {
+            code
+        };
+        return self.trap != TRAP_CLOSE;
+    }
+
+    /// What the function `name` of the runtime gives for these arguments, four at most.
+    pub fn ask(string name, Vec<int> args) -> Result<int, string> {
+        let program = self.program ?? panic "no program";
+        store64(self.block, program.at(symbol_of(name))?);
+        for k in 0..args.len() {
+            store64(self.block + 16 + 8 * k, args[k]);
+        }
+        let _ = call_at(program.at(CALL)?, self.block, self.block);
+        return Result::Ok(load64(self.block + 8));
+    }
+
+    /// The same for one that writes words. Gives the first `n` of them.
+    pub fn ask_words(string name, int ctx, Vec<int> more, int n) -> Result<Vec<int>, string> {
+        for k in 0..n {
+            store64(self.out + 8 * k, 0);
+        }
+        let args: Vec<int> = [ctx, self.out];
+        for x in more {
+            args.push(x);
+        }
+        let _ = self.ask(name, args)?;
+        let out: Vec<int> = [];
+        for k in 0..n {
+            out.push(load64(self.out + 8 * k));
+        }
+        return Result::Ok(out);
+    }
+
+    /// The stacks at hand, the outermost first: the task's, and those of the generators that
+    /// resumed each other.
+    fn stacks(int ctx) -> Result<Vec<int>, string> {
+        let place = self.ask_words(PLACE, ctx, Vec::new(), 3)?;
+        return self.stacks_of(place[0], place[2]);
+    }
+
+    /// Those of task `task`, which is in generator `g` or in none.
+    fn stacks_of(int task, int g) -> Result<Vec<int>, string> {
+        let out: Vec<int> = [];
+        while g != 0 {
+            out.insert(0, g);
+            g = self.ask(RESUMER, [g])?;
+        }
+        out.insert(0, -1 - task);
+        return Result::Ok(out);
+    }
+
+    fn pile(int stack) -> Pile {
+        if let Option::Some(all) = self.frames.get(stack) {
+            return all;
+        }
+        let out = Pile::of(ROOM);
+        self.frames.insert(stack, out);
+        return out;
+    }
+
+    fn count(int stack) -> int {
+        return self.pile(stack).len();
+    }
+
+    /// The frame with this record runs operation `op`. Gives how many functions run.
+    fn at_frame(int ctx, int frame, int op) -> Result<int, string> {
+        if frame != load64(self.shares + LAST) {
+            let stacks = self.stacks(ctx)?;
+            let top = stacks[stacks.len() - 1];
+            if top != self.current {
+                self.below = 0;
+                for k in 0..stacks.len() - 1 {
+                    self.below += self.count(stacks[k]);
+                }
+                self.current = top;
+                let place = self.ask_words(PLACE, ctx, Vec::new(), 3)?;
+                store64(self.shares + TASK, place[0]);
+                store64(self.shares + GENERATOR, place[2]);
+            }
+            let f = self.stops.function_of(op);
+            let pile = self.pile(top);
+            pile.run(frame, self.stops.functions[f].generator);
+            store64(self.shares + PILE, pile.at);
+            store64(self.shares + LAST, frame);
+        }
+        return Result::Ok(self.below + self.count(self.current));
+    }
+
+    /// The frame with this record ends.
+    fn left(int frame) {
+        self.pile(self.current).leave(frame);
+        store64(self.shares + LAST, 0);
+    }
+
+    /// The records of the functions that run at a stop, the outermost first.
+    pub fn records() -> Vec<int> {
+        return if self.context == 0 {
+            Vec::new()
+        } else {
+            self.records_on(self.stacks(self.context).unwrap_or(Vec::new()))
+        };
+    }
+
+    /// The tasks at a stop, by their numbers, or none if there is but the program's own.
+    pub fn tasks() -> Vec<Task> {
+        let out: Vec<Task> = [];
+        if self.context == 0 {
+            return out;
+        }
+        let n = self.ask(TASKS, [self.context, self.out, MOST_TASKS]).unwrap_or(0);
+        for k in 0..n {
+            if n < 2 || k >= MOST_TASKS {
+                break;
+            }
+            let at = self.out + 8 * TASK_WORDS * k;
+            let t = new Task(
+                load64(at),
+                load64(at + 8),
+                load64(at + 16),
+                load64(at + 24),
+                load64(at + 32),
+            );
+            let to = out.len();
+            while to > 0 && out[to - 1].id > t.id {
+                to -= 1;
+            }
+            out.insert(to, t);
+        }
+        return out;
+    }
+
+    /// The records of the functions that a task is in, the outermost first.
+    pub fn records_of(Task t) -> Vec<int> {
+        return self.records_on(self.stacks_of(t.id, t.generator).unwrap_or(Vec::new()));
+    }
+
+    fn records_on(Vec<int> stacks) -> Vec<int> {
+        let out: Vec<int> = [];
+        for s in stacks {
+            let pile = self.pile(s);
+            for k in 0..pile.len() {
+                out.push(pile.record(k));
+            }
+        }
+        return out;
+    }
+
+    /// The operation that the frame with this record is at.
+    pub fn op_of(int frame) -> int {
+        return load64(frame);
+    }
+
+    /// Words `from` to `to` of the locals in the record `frame`, or nothing if one of them
+    /// has no value yet.
+    pub fn locals(int frame, int from, int to) -> Option<Vec<int>> {
+        let out: Vec<int> = [];
+        for k in from..to {
+            let w = load64(frame + 8 * (k + 1));
+            if w == NOT_SET {
+                return Option::None;
+            }
+            out.push(w);
+        }
+        return Option::Some(out);
+    }
+}
+
+/// The frames on one stack: a list as `native::stops` keeps it.
+shared class Pile {
+    pub at: int,
+}
+
+impl Pile {
+    pub static fn of(int room) -> Pile {
+        let out = new Pile(zeros_for_c(PILE_RECORDS + 8 * room));
+        store64(out.at + PILE_ROOM, room);
+        store64(out.at + PILE_RECORDS - 8, FLOOR);
+        return out;
+    }
+
+    pub fn len() -> int {
+        return load64(self.at + PILE_COUNT);
+    }
+
+    /// The record of frame `k`, the outermost first.
+    pub fn record(int k) -> int {
+        return load64(self.at + PILE_RECORDS + 8 * k);
+    }
+
+    /// The frame with record `frame` runs on the stack. The first one of a generator has the
+    /// whole stack, which another one had before.
+    pub fn run(int frame, bool generator) {
+        let n = self.len();
+        if generator {
+            let there = false;
+            for k in 0..n {
+                there = there || self.record(k) == frame;
+            }
+            n = 0;
+            if there {
+                store64(self.at + PILE_RECORDS, frame);
+                n = 1;
+            }
+        }
+        while n > 0 && self.record(n - 1) < frame {
+            n -= 1;
+        }
+        if n == 0 || self.record(n - 1) != frame {
+            if n == load64(self.at + PILE_ROOM) {
+                self.grow();
+            }
+            store64(self.at + PILE_RECORDS + 8 * n, frame);
+            n += 1;
+        }
+        store64(self.at + PILE_COUNT, n);
+    }
+
+    /// The old list stays until the process ends.
+    fn grow() {
+        let n = load64(self.at + PILE_ROOM);
+        let more = Pile::of(2 * n);
+        for k in 0..n {
+            store64(more.at + PILE_RECORDS + 8 * k, self.record(k));
+        }
+        self.at = more.at;
+    }
+
+    pub fn leave(int frame) {
+        let n = 0;
+        for k in 0..self.len() {
+            let f = self.record(k);
+            if f != frame {
+                store64(self.at + PILE_RECORDS + 8 * n, f);
+                n += 1;
+            }
+        }
+        store64(self.at + PILE_COUNT, n);
+    }
+}

@@ -1,0 +1,990 @@
+// One program under a debugger: its breakpoints, where it stands, and what its locals are.
+// What `coil-debug` has in `session.rs`. `native::repl` is for a person at a terminal.
+use conv::parse_int;
+use env::cwd;
+use io::sync::eprintln;
+use link::link::Linked;
+use link::locals::Named;
+use mir::func::Loc;
+use mir::text::func_text;
+use native::jit::Loaded;
+use native::look::Look;
+use native::look::Step;
+use native::look::string_at;
+use native::stops::MESSAGE;
+use native::stops::OBJECTS;
+use native::stops::Stopped;
+use native::stops::Stops;
+use native::tables::Teller;
+use native::watch::Mode;
+use native::watch::Reason;
+use native::watch::Task;
+use native::watch::Watch;
+use string::format;
+use text::{Joined, Searchable, Text};
+
+/// `if NAME OP NUMBER` at a breakpoint.
+class Condition {
+    pub of: string,
+    /// A place in `SIGNS`.
+    sign: int,
+    value: int,
+    pub text: string,
+}
+
+static let SIGNS: Vec<string> = ["==", "!=", "<=", ">=", "<", ">"];
+
+impl Condition {
+    pub static fn read(string text) -> Result<Condition, string> {
+        text = text.trim();
+        for k in 0..SIGNS.len() {
+            let parts = text.split(SIGNS[k]);
+            if parts.len() < 2 {
+                continue;
+            }
+            let of = parts[0].trim();
+            let _ = parts.remove(0);
+            let rest = parts.join(SIGNS[k]).trim();
+            let value = if rest == "true" {
+                Option::Some(1)
+            } else if rest == "false" {
+                Option::Some(0)
+            } else {
+                parse_int(rest).ok()
+            };
+            if let Option::Some(n) = value {
+                if of != "" {
+                    return Result::Ok(new Condition(of, k, n, text));
+                }
+            }
+            break;
+        }
+        raise "unsupported condition `" + text + "` (use: <name|$N> <op> <int|true|false>)";
+    }
+
+    pub fn holds(int x) -> bool {
+        return match self.sign {
+            0 => x == self.value,
+            1 => x != self.value,
+            2 => x <= self.value,
+            3 => x >= self.value,
+            4 => x < self.value,
+            default => x > self.value,
+        };
+    }
+}
+
+class Breakpoint {
+    pub id: int,
+    pub op: int,
+    pub label: string,
+    pub condition: Option<Condition>,
+    /// The file whose breakpoints an editor sets all at once, or "".
+    pub source: string,
+}
+
+/// A local at a stop.
+class Seen {
+    pub name: string,
+    /// Its number, if it is one word.
+    pub slot: Option<int>,
+    pub value: string,
+}
+
+/// A function that runs.
+class Frame {
+    pub name: string,
+    pub op: int,
+    pub place: Option<Spot>,
+}
+
+/// A place in the source: the line from 1, and how many characters are before it there.
+class Spot {
+    pub path: string,
+    pub line: int,
+    pub column: int,
+}
+
+/// What `info memory` tells.
+class Heap {
+    pub counted: int,
+    pub traced: int,
+    pub immortal: int,
+    pub collections: int,
+    pub regions: int,
+    /// The kinds of objects, how many and how many bytes, the most bytes first.
+    pub kinds: Vec<(string, int, int)>,
+}
+
+/// So many kinds of objects the runtime counts (`DEBUG_KINDS`).
+const KINDS: int = 32;
+
+/// Lines of files as one number each.
+const FILE: int = 4294967296;
+
+/// Traps (`common/src/rt_layout.rs`).
+static let TRAPS: Vec<string> = [
+    "",
+    "integer overflow",
+    "division by zero",
+    "negative exponent",
+    "shift count out of range",
+    "index out of bounds",
+    "stack overflow: recursion exceeds the stack limit",
+    "",
+    "native code reached an operation it does not model",
+    "",
+];
+
+shared class Session {
+    /// The program's file.
+    pub entry: string,
+    linked: Linked,
+    stops: Stops,
+    teller: Teller,
+    watch: Watch,
+    /// Makes the code for one run.
+    make: () -> Result<Loaded, string>,
+    /// The one of the next run, if it is there.
+    ready: Option<Loaded>,
+    /// The file and the line of each operation as one number, or -1.
+    lines: Vec<int>,
+    pub breakpoints: Vec<Breakpoint>,
+    next: int,
+    started: bool,
+    /// It stands at a panic: its frames are there, but it cannot go on.
+    pub panicked: bool,
+    /// The frame that is looked at, from the innermost.
+    looked: int,
+}
+
+impl Session {
+    /// One of the program `l` in the file `entry`, whose code `make` gives.
+    pub static fn of(
+        string entry,
+        Linked l,
+        Stops stops,
+        () -> Result<Loaded, string> make,
+    ) -> Result<Session, string> {
+        let teller = Teller::of(l);
+        let lines: Vec<int> = [];
+        for place in stops.places {
+            lines
+                .push(
+                    match place {
+                        Option::Some(at) => if at.file < l.sources.len() &&
+                                               at.start <= l.sources[at.file].len() {
+                            let (line, _) = teller.spot(at);
+                            at.file * FILE + line
+                        } else {
+                            -1
+                        },
+                        Option::None => -1,
+                    },
+                );
+        }
+        let ready = make()?;
+        return Result::Ok(
+            new Session(
+                entry,
+                l,
+                stops,
+                teller,
+                Watch::of(stops, lines),
+                make,
+                Option::Some(ready),
+                lines,
+                [],
+                1,
+                false,
+                false,
+                0,
+            ),
+        );
+    }
+
+    /// Whether frames can be looked at.
+    pub fn stands() -> bool {
+        return self.started || self.panicked;
+    }
+
+    /// Sets a breakpoint at a function, a line of the program's file or `FILE:LINE`.
+    pub fn break_at(string arg, Option<Condition> condition) -> Result<Breakpoint, string> {
+        let (op, what) = self.target(arg)?;
+        let label = what + " (pc " + op.show() + ")" + match condition {
+            Option::Some(c) => " if " + c.text,
+            Option::None => "",
+        };
+        return Result::Ok(self.added(op, label, condition, ""));
+    }
+
+    fn added(int op, string label, Option<Condition> condition, string source) -> Breakpoint {
+        let out = new Breakpoint(self.next, op, label, condition, source);
+        self.next += 1;
+        self.breakpoints.push(out);
+        return out;
+    }
+
+    /// Breakpoints at these lines of `source` and at no others of it. Gives the operation of
+    /// each, or -1.
+    pub fn break_at_lines(string source, Vec<int> lines) -> Vec<int> {
+        let rest: Vec<Breakpoint> = [];
+        for b in self.breakpoints {
+            if b.source == "" || absolute(b.source) != absolute(source) {
+                rest.push(b);
+            }
+        }
+        self.breakpoints = rest;
+        let out: Vec<int> = [];
+        for line in lines {
+            let op = self.at_line(source, line);
+            if op >= 0 {
+                let label = source + ":" + line.show() + " (pc " + op.show() + ")";
+                let _ = self.added(op, label, Option::None, source);
+            }
+            out.push(op);
+        }
+        return out;
+    }
+
+    /// Breakpoints at these functions and at no others. Gives their numbers.
+    pub fn break_at_functions(Vec<string> names) -> Result<Vec<int>, string> {
+        let rest: Vec<Breakpoint> = [];
+        for b in self.breakpoints {
+            if b.source != "" {
+                rest.push(b);
+            }
+        }
+        self.breakpoints = rest;
+        let out: Vec<int> = [];
+        for name in names {
+            out.push((self.break_at(name, Option::None)?).id);
+        }
+        return Result::Ok(out);
+    }
+
+    /// The first operation at a line of the file that `file` names, or -1.
+    fn at_line(string file, int line) -> int {
+        let of = self.file_of(file);
+        let found = -1;
+        for op in 0..self.lines.len() {
+            if of >= 0 && self.lines[op] == of * FILE + line {
+                // What goes into a `while` loop is at its line too, but comes once only.
+                let once = self.stops.jumps[op];
+                if found < 0 || !once {
+                    found = op;
+                }
+                if !once {
+                    break;
+                }
+            }
+        }
+        return found;
+    }
+
+    fn target(string arg) -> Result<(int, string), string> {
+        let parts = arg.split(":");
+        let last = parts[parts.len() - 1];
+        let file = "";
+        let line = -1;
+        if digits(last) {
+            if parts.len() > 1 {
+                file = arg.slice(0, arg.len() - last.len() - 1).unwrap_or("");
+            }
+            if parts.len() == 1 || file != "" {
+                line = parse_int(last).unwrap_or(-1);
+                if line < 0 {
+                    raise "invalid line number";
+                }
+            }
+        }
+        if line >= 0 {
+            if file == "" {
+                file = self.entry;
+            }
+            let found = self.at_line(file, line);
+            if found < 0 {
+                raise "no code locations for `" + arg + "`";
+            }
+            return Result::Ok((found, file + ":" + line.show()));
+        }
+        for f in self.stops.functions {
+            if matches(f.name, arg) {
+                return Result::Ok((f.first, f.name));
+            }
+        }
+        raise "no function matching `" + arg + "`";
+    }
+
+    /// The number of the file that is meant by `name`, which may be its last part alone, or
+    /// that of the program's file.
+    fn file_of(string name) -> int {
+        let files = self.linked.files;
+        let there: Vec<int> = [];
+        let last = -1;
+        for l in self.lines {
+            if l >= 0 && l / FILE != last {
+                last = l / FILE;
+                let new_one = true;
+                for f in there {
+                    if f == last {
+                        new_one = false;
+                    }
+                }
+                if new_one {
+                    there.push(last);
+                }
+            }
+        }
+        for f in there {
+            if files[f] == name || absolute(files[f]) == absolute(name) {
+                return f;
+            }
+        }
+        for f in there {
+            if files[f].ends_with("/" + name) {
+                return f;
+            }
+        }
+        for f in there {
+            if files[f].ends_with(name) {
+                return f;
+            }
+        }
+        return if name == self.entry {
+            -1
+        } else {
+            self.file_of(self.entry)
+        };
+    }
+
+    pub fn clear_breakpoints() {
+        self.breakpoints = [];
+    }
+
+    pub fn delete_breakpoint(int id) -> Result<unit, string> {
+        for k in 0..self.breakpoints.len() {
+            if self.breakpoints[k].id == id {
+                let _ = self.breakpoints.remove(k);
+                return Result::Ok(());
+            }
+        }
+        raise "no breakpoint " + id.show();
+    }
+
+    /// The breakpoint at operation `op`.
+    pub fn breakpoint_at(int op) -> Option<Breakpoint> {
+        for b in self.breakpoints {
+            if b.op == op {
+                return Option::Some(b);
+            }
+        }
+        return Option::None;
+    }
+
+    /// Starts the program, also again. What does not start has ended.
+    pub fn start() -> Reason {
+        return self.start_in(Mode::Nowhere);
+    }
+
+    /// The same, up to its first operation.
+    pub fn start_at_entry() -> Reason {
+        return self.start_in(Mode::Operation);
+    }
+
+    fn start_in(Mode mode) -> Reason {
+        self.started = true;
+        self.panicked = false;
+        self.watch.mode = mode;
+        self.set_breaks();
+        return match self.begin() {
+            Result::Ok(why) => self.ended(self.past(why)),
+            Result::Err(why) => {
+                let _ = eprintln("error: " + why);
+                self.ended(Reason::Halt)
+            },
+        };
+    }
+
+    fn begin() -> Result<Reason, string> {
+        let program = match self.ready {
+            Option::Some(p) => p,
+            Option::None => self.make()?,
+        };
+        self.ready = Option::None;
+        return self.watch.start(program, [self.entry]);
+    }
+
+    fn set_breaks() {
+        let all: Vec<int> = [];
+        for b in self.breakpoints {
+            all.push(b.op);
+        }
+        self.watch.break_at(all);
+    }
+
+    /// Goes on until the next stop that `mode` asks for.
+    fn go(Mode mode) -> Result<Reason, string> {
+        if !self.started {
+            raise "not started";
+        }
+        self.watch.mode = mode;
+        self.set_breaks();
+        let why = self.watch.resume()?;
+        return Result::Ok(self.ended(self.past(why)));
+    }
+
+    pub fn resume() -> Result<Reason, string> {
+        return self.go(Mode::Nowhere);
+    }
+
+    pub fn step_operation() -> Result<Reason, string> {
+        return self.go(Mode::Operation);
+    }
+
+    /// To the next line, in a function that is called or, with `over`, not.
+    pub fn step_line(bool over) -> Result<Reason, string> {
+        if !self.started {
+            raise "not started";
+        }
+        let at = self.lines[self.op()];
+        return self.go(
+            if at < 0 {
+                Mode::Operation
+            } else if over {
+                Mode::Over(at, self.depth())
+            } else {
+                Mode::Line(at)
+            },
+        );
+    }
+
+    pub fn step_out() -> Result<Reason, string> {
+        if !self.started {
+            raise "not started";
+        }
+        let depth = self.depth();
+        if depth == 0 {
+            raise "no frame to finish";
+        }
+        return self.go(Mode::Depth(depth - 1));
+    }
+
+    /// Goes on past breakpoints with a condition that does not hold.
+    fn past(Reason why) -> Reason {
+        while true {
+            if let Reason::Breakpoint(op) = why {
+                if !self.fails_at(op) {
+                    return why;
+                }
+                self.watch.mode = Mode::Nowhere;
+                match self.watch.resume() {
+                    Result::Ok(next) => {
+                        why = next;
+                    },
+                    Result::Err(told) => {
+                        let _ = eprintln("error: " + told);
+                        return Reason::Halt;
+                    },
+                }
+            } else {
+                return why;
+            }
+        }
+    }
+
+    /// Whether there is a condition at `op` that does not hold now. One that says nothing
+    /// stops: then there is somebody to look.
+    fn fails_at(int op) -> bool {
+        if let Option::Some(b) = self.breakpoint_at(op) {
+            if let Option::Some(c) = b.condition {
+                let words = if c.of.starts_with("$") {
+                    match parse_int(c.of.slice(1, c.of.len()).unwrap_or("")) {
+                        Result::Ok(n) => self.numbered(n),
+                        Result::Err(_) => Option::None,
+                    }
+                } else {
+                    match self.nearly(c.of) {
+                        Option::Some(x) => self.words_of(x),
+                        Option::None => Option::None,
+                    }
+                };
+                if let Option::Some(all) = words {
+                    return !c.holds(all[0]);
+                }
+            }
+        }
+        return false;
+    }
+
+    fn ended(Reason why) -> Reason {
+        if why == Reason::Halt || why == Reason::Panic {
+            self.started = false;
+            self.panicked = why == Reason::Panic;
+        }
+        if why == Reason::Panic && self.watch.context != 0 {
+            let _ = eprintln(
+                "panic: " + self.message() + match self.near(self.op()) {
+                    Option::Some(at) => format(" at %s:%i:%i", at.path, at.line, at.column),
+                    Option::None => "",
+                },
+            );
+        }
+        return why;
+    }
+
+    fn message() -> string {
+        let code = self.watch.trap;
+        if code != 7 && code != 9 {
+            return if code > 0 && code < TRAPS.len() {
+                TRAPS[code]
+            } else {
+                TRAPS[8]
+            };
+        }
+        let text = self.watch.ask(MESSAGE, [self.watch.context]).unwrap_or(0);
+        return if text == 0 {
+            ""
+        } else {
+            string_at(text)
+        };
+    }
+
+    /// How many functions run.
+    pub fn depth() -> int {
+        return self.watch.records().len();
+    }
+
+    /// The operation the program is at, or 0.
+    pub fn op() -> int {
+        let at = self.base();
+        return if at == 0 {
+            0
+        } else {
+            self.watch.op_of(at)
+        };
+    }
+
+    /// The address of the innermost frame's record, or 0.
+    pub fn base() -> int {
+        let all = self.watch.records();
+        return if all.len() <= self.looked {
+            0
+        } else {
+            all[all.len() - 1 - self.looked]
+        };
+    }
+
+    fn function() -> Stopped {
+        return self.stops.functions[self.stops.function_of(self.op())];
+    }
+
+    /// The function the program is in.
+    pub fn name() -> string {
+        return self.function().name;
+    }
+
+    /// Where the operation `op` is from.
+    pub fn place(int op) -> Option<Spot> {
+        if self.lines[op] < 0 {
+            return Option::None;
+        }
+        let at = self.stops.places[op]?;
+        let (line, column) = self.teller.spot(at);
+        return Option::Some(new Spot(self.linked.files[at.file], line, column));
+    }
+
+    /// The same, or else the place of the next operation in the function that has one, or of
+    /// the last one before.
+    pub fn near(int op) -> Option<Spot> {
+        let f = self.stops.function_of(op);
+        for k in op..self.stops.end_of(f) {
+            if self.lines[k] >= 0 {
+                return self.place(k);
+            }
+        }
+        let k = op;
+        while k > self.stops.functions[f].first {
+            k -= 1;
+            if self.lines[k] >= 0 {
+                return self.place(k);
+            }
+        }
+        return Option::None;
+    }
+
+    /// The functions that run, the innermost first.
+    pub fn frames() -> Vec<Frame> {
+        return self.frames_at(self.watch.records());
+    }
+
+    pub fn tasks() -> Vec<Task> {
+        return self.watch.tasks();
+    }
+
+    /// Those that `task` is in.
+    pub fn frames_of(Task task) -> Vec<Frame> {
+        return self.frames_at(self.watch.records_of(task));
+    }
+
+    fn frames_at(Vec<int> all) -> Vec<Frame> {
+        let out: Vec<Frame> = [];
+        for k in 0..all.len() {
+            let op = self.watch.op_of(all[all.len() - 1 - k]);
+            let f = self.stops.functions[self.stops.function_of(op)];
+            out.push(new Frame(f.name, op, self.near(op)));
+        }
+        return out;
+    }
+
+    /// The place that says which locals there are: that of the last operation up to `op`
+    /// that has one, or of the next.
+    fn scope_at(int op) -> Option<Loc> {
+        let f = self.stops.function_of(op);
+        let k = op;
+        while k >= self.stops.functions[f].first {
+            if let Option::Some(at) = self.stops.places[k] {
+                return Option::Some(at);
+            }
+            k -= 1;
+        }
+        for next in op..self.stops.end_of(f) {
+            if let Option::Some(at) = self.stops.places[next] {
+                return Option::Some(at);
+            }
+        }
+        return Option::None;
+    }
+
+    /// The locals there are, by where they start, and the innermost one of each name.
+    fn there() -> Vec<Named> {
+        let out: Vec<Named> = [];
+        if self.depth() == 0 {
+            return out;
+        }
+        if let Option::Some(all) = self.function().locals {
+            if let Option::Some(at) = self.scope_at(self.op()) {
+                for x in all.names {
+                    if at.file != all.file || at.start < x.start || at.start >= x.end {
+                        continue;
+                    }
+                    let hidden = false;
+                    let k = 0;
+                    while k < out.len() {
+                        if out[k].name == x.name {
+                            if out[k].start > x.start {
+                                hidden = true;
+                            } else {
+                                let _ = out.remove(k);
+                                continue;
+                            }
+                        }
+                        k += 1;
+                    }
+                    if hidden {
+                        continue;
+                    }
+                    let to = 0;
+                    while to < out.len() &&
+                          (out[to].start < x.start ||
+                           out[to].start == x.start && out[to].name < x.name) {
+                        to += 1;
+                    }
+                    out.insert(to, x);
+                }
+            }
+        }
+        return out;
+    }
+
+    /// The words of local `x` of the innermost function, if it has a value.
+    fn words_of(Named x) -> Option<Vec<int>> {
+        let at = 0;
+        let all = self.function().locals?;
+        for y in all.names {
+            if y.local == x.local {
+                return self.watch.locals(self.base(), at, at + x.words);
+            }
+            at += y.words;
+        }
+        return Option::None;
+    }
+
+    /// The word of the local with this number.
+    fn numbered(int n) -> Option<Vec<int>> {
+        let all = self.function().locals?;
+        for x in all.names {
+            if x.local == n {
+                return self.words_of(x);
+            }
+        }
+        return Option::None;
+    }
+
+    /// The local with this name, or with one like it.
+    fn nearly(string name) -> Option<Named> {
+        let all = self.there();
+        for x in all {
+            if x.name == name {
+                return Option::Some(x);
+            }
+        }
+        let like: Vec<Named> = [];
+        for x in all {
+            if x.name.to_lower() == name.to_lower() {
+                return Option::Some(x);
+            }
+            if x.name.to_lower().contains(name.to_lower()) {
+                like.push(x);
+            }
+        }
+        return if like.len() == 1 {
+            Option::Some(like[0])
+        } else {
+            Option::None
+        };
+    }
+
+    fn look() -> Look {
+        return match self.function().locals {
+            Option::Some(all) => new Look(self.watch, all.enums, all.classes),
+            Option::None => new Look(self.watch, Vec::new(), Vec::new()),
+        };
+    }
+
+    fn seen(Named x, string name, Vec<Step> steps) -> Result<Seen, string> {
+        let value = match self.words_of(x) {
+            Option::Some(words) => self.look().follow(words, x.ty, steps)?,
+            Option::None => "<not set>",
+        };
+        return Result::Ok(
+            new Seen(
+                name,
+                if x.words == 1 {
+                    Option::Some(x.local)
+                } else {
+                    Option::None
+                },
+                value,
+            ),
+        );
+    }
+
+    pub fn locals() -> Result<Vec<Seen>, string> {
+        let out: Vec<Seen> = [];
+        for x in self.there() {
+            out.push(self.seen(x, x.name, Vec::new())?);
+        }
+        return Result::Ok(out);
+    }
+
+    /// The locals of frame `k`, from the outermost.
+    pub fn locals_of(int k) -> Result<Vec<Seen>, string> {
+        let depth = self.depth();
+        if depth == 0 {
+            raise "no active frame";
+        }
+        if k < 0 || k >= depth {
+            raise "frame " + k.show() + " out of range";
+        }
+        self.looked = depth - 1 - k;
+        let out = self.locals();
+        self.looked = 0;
+        return out;
+    }
+
+    /// What `a`, `a.b[1]` or `$2` is.
+    pub fn read(string text) -> Result<Seen, string> {
+        if self.depth() == 0 {
+            raise "no active frame";
+        }
+        if text.starts_with("$") {
+            let n = match parse_int(text.slice(1, text.len()).unwrap_or("")) {
+                Result::Ok(n) => n,
+                Result::Err(_) => {
+                    raise "invalid slot `" + text + "` (usage: $N)";
+                },
+            };
+            return match self.numbered(n) {
+                Option::Some(words) => Result::Ok(
+                    new Seen(text, Option::Some(n), self.look().word(words[0])),
+                ),
+                Option::None => Result::Err("slot $" + n.show() + " out of range"),
+            };
+        }
+        let (base, steps) = path(text)?;
+        let found: Option<Named> = Option::None;
+        for x in self.there() {
+            if x.name == base || found.is_none() && x.name.to_lower() == base.to_lower() {
+                found = Option::Some(x);
+            }
+        }
+        return match found {
+            Option::Some(x) => self.seen(x, text, steps),
+            Option::None => Result::Err(
+                "no local `" + base + "` in current frame (try `info locals` or `print $N`)",
+            ),
+        };
+    }
+
+    /// The lines around the place at hand, and that place.
+    pub fn source() -> Result<(Spot, Vec<string>), string> {
+        if !self.started {
+            raise "not started";
+        }
+        if let Option::Some(at) = self.near(self.op()) {
+            for k in 0..self.linked.files.len() {
+                if self.linked.files[k] == at.path && k < self.linked.sources.len() {
+                    return Result::Ok((at, self.linked.sources[k].split("\n")));
+                }
+            }
+        }
+        raise "no source location near current PC (debug_locs sparse; try `disas` / `bt`)";
+    }
+
+    /// The functions that `pattern` is for: their names, their first operations and what
+    /// they do.
+    pub fn code(string pattern) -> Result<Vec<(string, int, string)>, string> {
+        let out: Vec<(string, int, string)> = [];
+        for f in self.stops.functions {
+            if matches(f.name, pattern) {
+                out.push((f.name, f.first, func_text(self.linked.section.bodies[f.body].func)));
+            }
+        }
+        if out.len() == 0 {
+            raise "no function matching `" + pattern + "`";
+        }
+        return Result::Ok(out);
+    }
+
+    pub fn heap() -> Result<Heap, string> {
+        if !self.stands() {
+            raise "The program is not being run.";
+        }
+        if self.watch.context == 0 {
+            raise "no heap at this stop";
+        }
+        let all = self.watch.ask_words(OBJECTS, self.watch.context, [KINDS], 5 + 2 * KINDS)?;
+        let kinds: Vec<(string, int, int)> = [];
+        for k in 0..KINDS {
+            let n = all[5 + 2 * k];
+            if n == 0 {
+                continue;
+            }
+            let name = native::look::kind_name(k);
+            let bytes = all[6 + 2 * k];
+            let to = 0;
+            while to < kinds.len() {
+                let (other, _, more) = kinds[to];
+                if bytes > more || bytes == more && name < other {
+                    break;
+                }
+                to += 1;
+            }
+            kinds.insert(to, (name, n, bytes));
+        }
+        return Result::Ok(new Heap(all[0], all[1], all[2], all[3], all[4], kinds));
+    }
+
+    /// How the program's memory is managed.
+    pub fn strategy() -> string {
+        let m = self.linked.memory;
+        let k: int = m.strategy;
+        let name = link::memory::TYPES[k];
+        return if m.name == "mem::" + name {
+            name + " (--memory " + link::memory::FLAGS[k] + ")"
+        } else {
+            m.name + " (policy " + name + ")"
+        };
+    }
+}
+
+/// Whether the function `name` is meant by `pattern`.
+fn matches(string name, string pattern) -> bool {
+    return name.to_lower().contains(pattern.to_lower());
+}
+
+fn digits(string text) -> bool {
+    for c in text.chars() {
+        if c < "0" || c > "9" {
+            return false;
+        }
+    }
+    return text != "";
+}
+
+/// `path` from the root of the file system.
+fn absolute(string path) -> string {
+    let all = if path.starts_with("/") {
+        path
+    } else {
+        cwd().unwrap_or("") + "/" + path
+    };
+    let out: Vec<string> = [];
+    for part in all.split("/") {
+        if part == ".." {
+            let _ = out.pop();
+        } else if part != "" && part != "." {
+            out.push(part);
+        }
+    }
+    return "/" + out.join("/");
+}
+
+/// `a.b[1]` as the name of a local and the steps from there.
+fn path(string text) -> Result<(string, Vec<Step>), string> {
+    let wrong = "bad expression `" + text + "`";
+    let parts = text.chars();
+    let steps: Vec<Step> = [];
+    let at = 0;
+    let end = name_end(parts, 0);
+    let base = piece(parts, 0, end);
+    if base == "" {
+        raise wrong;
+    }
+    at = end;
+    while at < parts.len() {
+        if parts[at] == "." {
+            end = name_end(parts, at + 1);
+            if end == at + 1 {
+                raise wrong;
+            }
+            steps.push(Step::Field(piece(parts, at + 1, end)));
+            at = end;
+        } else if parts[at] == "[" {
+            end = at + 1;
+            while end < parts.len() && parts[end] != "]" {
+                end += 1;
+            }
+            if end == parts.len() {
+                raise "missing `]` in `" + text + "`";
+            }
+            let n = parse_int(piece(parts, at + 1, end).trim()).unwrap_or(-1);
+            if n < 0 {
+                raise "index must be a non-negative integer in `" + text + "`";
+            }
+            steps.push(Step::Index(n));
+            at = end + 1;
+        } else {
+            raise wrong;
+        }
+    }
+    return Result::Ok((base, steps));
+}
+
+/// Where the name ends that starts at `from`.
+fn name_end(Vec<string> parts, int from) -> int {
+    let to = from;
+    while to < parts.len() && parts[to] != "." && parts[to] != "[" {
+        to += 1;
+    }
+    return to;
+}
+
+fn piece(Vec<string> parts, int from, int to) -> string {
+    let out: Vec<string> = [];
+    for k in from..to {
+        out.push(parts[k]);
+    }
+    return out.join("");
+}

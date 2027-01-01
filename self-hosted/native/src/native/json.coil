@@ -1,5 +1,310 @@
-// The JSON that tools read of `coil test` and `coil mutate`: an object for each line.
+// JSON: the lines that tools read of `coil test` and `coil mutate`, and as far as they need it
+// the messages of the Debug Adapter Protocol.
 use string::{from_bytes, to_bytes};
+use text::{Joined, Text, from_codepoints};
+
+enum Json {
+    Null,
+    Bool(bool),
+    /// Without what comes after a point.
+    Number(int),
+    Text(string),
+    List(Vec<Json>),
+    Record(Vec<(string, Json)>),
+}
+
+impl Json {
+    /// The value with this name in a record, or `Null`.
+    pub fn get(string name) -> Json {
+        if let Json::Record(all) = self {
+            for (key, value) in all {
+                if key == name {
+                    return value;
+                }
+            }
+        }
+        return Json::Null;
+    }
+
+    pub fn text() -> Option<string> {
+        return match self {
+            Json::Text(s) => Option::Some(s),
+            default => Option::None,
+        };
+    }
+
+    pub fn number() -> Option<int> {
+        return match self {
+            Json::Number(n) => Option::Some(n),
+            default => Option::None,
+        };
+    }
+
+    pub fn list() -> Vec<Json> {
+        return match self {
+            Json::List(all) => all,
+            default => Vec::new(),
+        };
+    }
+
+    pub fn is_true() -> bool {
+        return match self {
+            Json::Bool(b) => b,
+            default => false,
+        };
+    }
+
+    pub fn write() -> string {
+        return match self {
+            Json::Null => "null",
+            Json::Bool(b) => b.show(),
+            Json::Number(n) => n.show(),
+            Json::Text(s) => quoted(s),
+            Json::List(all) => {
+                let out: Vec<string> = [];
+                for x in all {
+                    out.push(x.write());
+                }
+                "[" + out.join(",") + "]"
+            },
+            Json::Record(all) => {
+                let out: Vec<string> = [];
+                for (key, value) in all {
+                    out.push(quoted(key) + ":" + value.write());
+                }
+                "{" + out.join(",") + "}"
+            },
+        };
+    }
+}
+
+/// What `text` says.
+fn read_json(Vec<byte> text) -> Result<Json, string> {
+    let r = new Reader(text, 0);
+    let out = r.value(0)?;
+    if r.next() >= 0 {
+        raise r.wrong();
+    }
+    return Result::Ok(out);
+}
+
+shared class Reader {
+    text: Vec<byte>,
+    at: int,
+}
+
+/// Lists in lists go so deep at most.
+const DEEPEST: int = 200;
+
+impl Reader {
+    pub fn wrong() -> string {
+        return "no JSON at byte " + self.at.show();
+    }
+
+    /// The next byte that is no space, or -1 at the end.
+    pub fn next() -> int {
+        while self.at < self.text.len() {
+            let c = self.text[self.at] as int;
+            if c != 32 && c != 9 && c != 10 && c != 13 {
+                return c;
+            }
+            self.at += 1;
+        }
+        return -1;
+    }
+
+    fn take(int c) -> Result<unit, string> {
+        if self.next() != c {
+            raise self.wrong();
+        }
+        self.at += 1;
+        return Result::Ok(());
+    }
+
+    fn word(string word) -> Result<unit, string> {
+        for b in to_bytes(word) {
+            if self.at >= self.text.len() || self.text[self.at] != b {
+                raise self.wrong();
+            }
+            self.at += 1;
+        }
+        return Result::Ok(());
+    }
+
+    pub fn value(int deep) -> Result<Json, string> {
+        if deep > DEEPEST {
+            raise self.wrong();
+        }
+        let c = self.next();
+        // {
+        if c == 123 {
+            self.at += 1;
+            let all: Vec<(string, Json)> = [];
+            if self.next() == 125 {
+                self.at += 1;
+                return Result::Ok(Json::Record(all));
+            }
+            while true {
+                let key = self.string()?;
+                self.take(58)?;
+                all.push((key, self.value(deep + 1)?));
+                if self.next() != 44 {
+                    break;
+                }
+                self.at += 1;
+            }
+            self.take(125)?;
+            return Result::Ok(Json::Record(all));
+        }
+        // [
+        if c == 91 {
+            self.at += 1;
+            let all: Vec<Json> = [];
+            if self.next() == 93 {
+                self.at += 1;
+                return Result::Ok(Json::List(all));
+            }
+            while true {
+                all.push(self.value(deep + 1)?);
+                if self.next() != 44 {
+                    break;
+                }
+                self.at += 1;
+            }
+            self.take(93)?;
+            return Result::Ok(Json::List(all));
+        }
+        if c == 34 {
+            return Result::Ok(Json::Text(self.string()?));
+        }
+        if c == 116 {
+            self.word("true")?;
+            return Result::Ok(Json::Bool(true));
+        }
+        if c == 102 {
+            self.word("false")?;
+            return Result::Ok(Json::Bool(false));
+        }
+        if c == 110 {
+            self.word("null")?;
+            return Result::Ok(Json::Null);
+        }
+        return self.number();
+    }
+
+    fn number() -> Result<Json, string> {
+        let minus = self.next() == 45;
+        if minus {
+            self.at += 1;
+        }
+        let n = 0;
+        let digits = 0;
+        let whole = true;
+        while self.at < self.text.len() {
+            let c = self.text[self.at] as int;
+            if c >= 48 && c <= 57 {
+                digits += 1;
+                if whole {
+                    if digits > 18 {
+                        raise self.wrong();
+                    }
+                    n = n * 10 + c - 48;
+                }
+            } else if c == 46 || c == 101 || c == 69 || c == 43 || c == 45 {
+                whole = false;
+            } else {
+                break;
+            }
+            self.at += 1;
+        }
+        if digits == 0 {
+            raise self.wrong();
+        }
+        return Result::Ok(
+            Json::Number(
+                if minus {
+                    -n
+                } else {
+                    n
+                },
+            ),
+        );
+    }
+
+    fn string() -> Result<string, string> {
+        self.take(34)?;
+        let out: Vec<byte> = [];
+        while self.at < self.text.len() {
+            let c = self.text[self.at] as int;
+            self.at += 1;
+            if c == 34 {
+                return match from_bytes(out) {
+                    Result::Ok(s) => Result::Ok(s),
+                    Result::Err(_) => Result::Err(self.wrong()),
+                };
+            }
+            if c != 92 {
+                out.push(c as byte);
+                continue;
+            }
+            if self.at == self.text.len() {
+                break;
+            }
+            let e = self.text[self.at] as int;
+            self.at += 1;
+            if e == 117 {
+                let n = self.code()?;
+                // Two of them make one character beyond the first 65536.
+                if n >= 0xd800 && n < 0xdc00 {
+                    self.word("\\u")?;
+                    n = 0x10000 + ((n - 0xd800) << 10) + (self.code()? & 0x3ff);
+                }
+                if n >= 0xd800 && n < 0xe000 {
+                    n = 0xfffd;
+                }
+                for b in to_bytes(from_codepoints([n])) {
+                    out.push(b);
+                }
+                continue;
+            }
+            out.push(
+                match e {
+                    98 => 8,
+                    102 => 12,
+                    110 => 10,
+                    114 => 13,
+                    116 => 9,
+                    default => e,
+                } as byte,
+            );
+        }
+        raise self.wrong();
+    }
+
+    /// Four hexadecimal digits.
+    fn code() -> Result<int, string> {
+        let n = 0;
+        for _ in 0..4 {
+            if self.at == self.text.len() {
+                raise self.wrong();
+            }
+            let c = self.text[self.at] as int;
+            let digit = if c >= 48 && c <= 57 {
+                c - 48
+            } else if (c | 32) >= 97 && (c | 32) <= 102 {
+                (c | 32) - 87
+            } else {
+                -1
+            };
+            if digit < 0 {
+                raise self.wrong();
+            }
+            n = n * 16 + digit;
+            self.at += 1;
+        }
+        return Result::Ok(n);
+    }
+}
 
 /// `text` as JSON has it.
 fn quoted(string text) -> string {

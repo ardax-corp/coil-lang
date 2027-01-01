@@ -1,0 +1,53 @@
+// The command `coil debug`: a program of this machine made with a place for each operation
+// and run from memory under a debugger, with the commands of `native::repl` or for an
+// editor (`native::dap`).
+use link::build::Builder;
+use native::dap::serve;
+use native::driver::Package;
+use native::jit::loaded;
+use native::jit::open_libraries;
+use native::jit::page_size;
+use native::machine::Machine;
+use native::repl::debug;
+use native::runtimes::Runtimes;
+use native::session::Session;
+use native::stops::Stops;
+
+/// Does what `argv` asks for, as `what` has it. Gives the status to end with.
+fn debug_command(Vec<string> argv, Package what) -> Result<int, string> {
+    open_libraries(what.linked)?;
+    if what.dap {
+        serve(fn (string file, Vec<string> more) use (argv) {
+            let flags = argv;
+            for x in more {
+                flags.push(x);
+            }
+            return session(file, flags);
+        })?;
+        return Result::Ok(0);
+    }
+    return debug(session(what.file, argv)?, what.script, what.batch);
+}
+
+/// The program in `file`, made with the flags `argv`.
+fn session(string file, Vec<string> argv) -> Result<Session, string> {
+    let machine = Machine::asked(argv)?;
+    if machine.name() != (Machine::here()?).name() {
+        raise "`coil debug` runs programs on this machine, not on " + machine.name();
+    }
+    // Then the compiler tells the place of each operation.
+    argv.push("--strip-symbols");
+    argv.push("none");
+    let make = Builder::of(argv);
+    // Each operation is to be what the source says.
+    make.faster = false;
+    let l = make.linked(file)?;
+    let runtimes = Runtimes::asked(argv, machine)?;
+    let stops = Stops::of(l);
+    return Session::of(
+        file,
+        l,
+        stops,
+        fn () use (runtimes, l, stops) => loaded(runtimes.watched(l, page_size(), stops)?),
+    );
+}

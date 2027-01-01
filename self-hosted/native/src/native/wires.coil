@@ -1,0 +1,110 @@
+// The files that this process reads and writes by their numbers: what an editor says, and
+// what a program that runs here prints.
+use mem::raw::{load8, store8};
+use native::jit::{text_for_c, zeros_for_c};
+
+extern "c" {
+    fn mkstemp(int path) -> int32;
+    fn unlink(int path) -> int32;
+    fn dup(int32 file) -> int32;
+    fn dup2(int32 file, int32 to) -> int32;
+    fn pread(int32 file, int to, int n, int from) -> int;
+    fn read(int32 file, int to, int n) -> int;
+    fn write(int32 file, int from, int n) -> int;
+}
+
+/// So many bytes at a time.
+const PART: int = 4096;
+
+/// File `file` of this process, by its number.
+shared class Wire {
+    file: int,
+    /// Where a part lies on its way.
+    room: int,
+}
+
+impl Wire {
+    pub static fn of(int file) -> Wire {
+        return new Wire(file, zeros_for_c(PART));
+    }
+
+    /// The next `n` bytes, or fewer at the end.
+    pub fn read(int n) -> Vec<byte> {
+        let out: Vec<byte> = [];
+        while out.len() < n {
+            let left = n - out.len();
+            let got = read(
+                self.file,
+                self.room,
+                if left < PART {
+                    left
+                } else {
+                    PART
+                },
+            );
+            if got <= 0 {
+                break;
+            }
+            for k in 0..got {
+                out.push(load8(self.room + k) as byte);
+            }
+        }
+        return out;
+    }
+
+    /// Writes all of `bytes`, and gives whether that went well.
+    pub fn write(Vec<byte> bytes) -> bool {
+        let at = 0;
+        while at < bytes.len() {
+            let n = 0;
+            while n < PART && at + n < bytes.len() {
+                store8(self.room + n, bytes[at + n] as int);
+                n += 1;
+            }
+            let put = write(self.file, self.room, n);
+            if put <= 0 {
+                return false;
+            }
+            at += put;
+        }
+        return true;
+    }
+}
+
+/// What goes to file `number` of this process, 1 or 2, kept in a file without a name.
+shared class Capture {
+    kept: int,
+    at: int,
+    room: int,
+    /// Where it went before.
+    pub before: Wire,
+}
+
+impl Capture {
+    pub static fn of(int number) -> Result<Capture, string> {
+        let path = text_for_c("/tmp/coil-debug-XXXXXX");
+        let kept = mkstemp(path) as int;
+        if kept < 0 {
+            raise "no file in /tmp for what the program prints";
+        }
+        let _ = unlink(path);
+        let before = Wire::of(dup(number) as int);
+        let _ = dup2(kept, number);
+        return Result::Ok(new Capture(kept, 0, zeros_for_c(PART), before));
+    }
+
+    /// What was written since the last time.
+    pub fn take() -> Vec<byte> {
+        let out: Vec<byte> = [];
+        while true {
+            let got = pread(self.kept, self.room, PART, self.at);
+            if got <= 0 {
+                return out;
+            }
+            for k in 0..got {
+                out.push(load8(self.room + k) as byte);
+            }
+            self.at += got;
+        }
+    }
+}

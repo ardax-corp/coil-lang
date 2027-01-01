@@ -44,6 +44,10 @@ use native::plain::Plain;
 use native::plain::splice;
 use native::vectors::vector_op;
 use native::ranges::Ranges;
+use native::stops::AT_OPERATION;
+use native::stops::HOOK;
+use native::stops::LEAVES;
+use native::stops::NOT_SET;
 use native::whole::Whole;
 use native::whole::result_width;
 use native::whole::body_name;
@@ -233,6 +237,7 @@ fn body_code(Whole w, int index, Func f, bool pad) -> Result<(Code, Width), stri
         -1,
         Ranges::new(m),
         0,
+        -1,
     );
     b.write()?;
     return Result::Ok((c, result_width(f)));
@@ -277,6 +282,8 @@ shared class Maker {
     ranges: Ranges,
     /// The block it is at.
     block_now: int,
+    /// The address of the record that a debugger has of the frame (`native::stops`), or -1.
+    note: int,
 }
 
 impl Caller for Maker {
@@ -354,6 +361,7 @@ impl Maker {
             m.spill(self.base, at);
         }
         self.clear_locals();
+        self.begin_stops();
         self.start();
         let heads = m.heads();
         for b in m.order {
@@ -386,6 +394,9 @@ impl Maker {
         let first = c.start(self.out, [Width::I64, Width::I64]);
         if let Option::Some(t) = c.trail {
             t.close();
+        }
+        if self.note >= 0 {
+            self.tell(c.with(Binary::Add, first, 1));
         }
         let _ = c.call("coil_native_unwind", [0, first, first + 1]);
         if f.cleanup.is_some() && self.homes >= 0 {
@@ -449,6 +460,9 @@ impl Maker {
 
     /// Lets go of that memory, before the function returns.
     fn done() {
+        if self.note >= 0 {
+            self.tell(self.m.c.int(LEAVES));
+        }
         if self.block_at >= 0 {
             let _ = self.m.c.call(self.w.around.blocks_name("free"), [self.block_at]);
         }
@@ -526,7 +540,7 @@ impl Maker {
                 }
             }
             let bytes = 8 * t.words;
-            if bytes > 0 && bytes <= LOCALS {
+            if t.stops.len() == 0 && bytes > 0 && bytes <= LOCALS {
                 t.at = at;
                 return at + bytes;
             }
@@ -557,7 +571,43 @@ impl Maker {
                     self.m.c.store(self.base, t.at + 8 * k, self.m.word(v));
                 }
             }
+            if self.note >= 0 {
+                for k in t.slots_of(v) {
+                    self.m.c.store(self.note, 8 * (k + 1), self.m.word(v));
+                }
+            }
         }
+    }
+
+    /// The record for a debugger, if one is to stop the program: where the function is, and
+    /// the words of its locals, which have no value yet.
+    fn begin_stops() {
+        if let Option::Some(t) = self.m.c.trail {
+            if t.stops.len() == 0 {
+                return;
+            }
+            let c = self.m.c;
+            self.note = c.push(Node::StackSlot(8 * (t.words + 1)));
+            c.store(self.note, 0, c.int(t.stops[self.m.f.entry]));
+            for k in 0..t.words {
+                c.store(self.note, 8 * (k + 1), c.int(NOT_SET));
+            }
+        }
+    }
+
+    /// A debugger may stop before operation `k` of block `b`.
+    fn ask(int b, int k) {
+        if self.note >= 0 {
+            if let Option::Some(t) = self.m.c.trail {
+                let c = self.m.c;
+                c.store(self.note, 0, c.int(t.stops[b] + k));
+                self.tell(c.int(AT_OPERATION));
+            }
+        }
+    }
+
+    fn tell(int event) {
+        let _ = self.m.c.call(HOOK, [0, self.note, event]);
     }
 
     /// What a loop does each time around: it looks whether a collection is due, or another
@@ -740,6 +790,9 @@ impl Maker {
                 owed = false;
                 self.poll();
             }
+            if let Op::Phi { ty: _, args: _ } = x.op {} else {
+                self.ask(b, many - 1);
+            }
             if !m.plain(x) {
                 self.op(x)?;
             }
@@ -760,6 +813,7 @@ impl Maker {
         if owed {
             self.poll();
         }
+        self.ask(b, many);
         self.end(b, f.blocks[b].end());
         return Result::Ok(());
     }

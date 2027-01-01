@@ -1,0 +1,415 @@
+// A program that a debugger can stop (`docs/internals/debugger.md`): native code's half of
+// `coil debug`, as `coil-native/src/stops.rs` is for the Rust compiler.
+//
+// Before each operation of the program's own functions it calls `HOOK`, and also where a
+// panic leaves a function and where the function ends. That keeps the list of the frames of
+// the stack that runs: a stack grows down, so a frame that runs has ended each one of its
+// stack that is below it. Each frame has a record on its
+// stack: the number of the operation it is at, then the words of its locals. Operations
+// are numbered over the whole program, which is not optimized for this.
+//
+// The debugger is the code that started the program, on the same thread (`native::watch`).
+// The program has a stack of its own, and the hook goes back to the debugger's, which looks
+// at what stands still and goes on with the program when it wants to.
+use armature::graph::Graph;
+use armature::ir::Binary;
+use armature::ir::Conversion;
+use armature::ir::Node;
+use armature::ir::Width;
+use collections::map::HashMap;
+use link::link::Linked;
+use link::locals::Locals;
+use mir::func::Func;
+use mir::func::Loc;
+use mir::func::LocOf;
+use mir::inst::Op;
+use mir::inst::Term;
+use native::code::Code;
+use native::out::Module;
+use native::plain::symbol_of;
+use native::tables::Data;
+use native::tables::done;
+use native::trail::Trail;
+use text::Searchable;
+
+/// What the program calls with the context, the record of a frame and what happens there:
+/// one of these two, or a panic, 1 and its code.
+const HOOK: string = "coil_debug_hook";
+
+const AT_OPERATION: int = 0;
+
+/// What comes next on the stack may lie over the record.
+const LEAVES: int = -1;
+
+/// The word of a local without a value: one that no program computes.
+const NOT_SET: int = -2322091807305727;
+
+/// What the two share, and where in it things are. First what `coil_rt_fiber_start` keeps
+/// of the debugger: where its stack is, what `main` gave at 16 and then a 1.
+const SHARED: string = "coil_debug_shared";
+
+const WATCHER: int = 0;
+
+const ENDED: int = 24;
+
+/// Where the stack of the program is, and what its hook got.
+const PROGRAM: int = 32;
+
+const CONTEXT: int = 40;
+
+const RECORD: int = 48;
+
+const EVENT: int = 56;
+
+/// The arguments of `main`.
+const COUNT: int = 64;
+
+const WORDS: int = 72;
+
+/// The debugger wants to know of an operation if it has a mark in the table `BREAKS`, or if
+/// no more than `UNTIL` functions run on its stack.
+const BREAKS: int = 80;
+
+const UNTIL: int = 88;
+
+/// The stack that runs, as the function `PLACE` tells it at `TOLD`: the number of the task,
+/// and the generator. And the list of its frames.
+const TASK: int = 96;
+
+const GENERATOR: int = 104;
+
+const PILE: int = 112;
+
+/// The frame of the last operation.
+const LAST: int = 120;
+
+const TOLD: int = 128;
+
+const SHARED_BYTES: int = 152;
+
+/// A list of frames: how many there are, how many it has room for, `FLOOR`, and their
+/// records, the outermost first.
+const PILE_COUNT: int = 0;
+
+const PILE_ROOM: int = 8;
+
+const PILE_RECORDS: int = 24;
+
+/// It is above each record, and none.
+const FLOOR: int = 9223372036854775807;
+
+/// `coil_debug_go(shared, top)`: starts the program on the stack that ends at `top`, or
+/// goes on with it where that is 0. Comes back where the debugger is to look.
+const GO: string = "coil_debug_go";
+
+/// `coil_debug_call(block, _)`: calls the function at 0 of the block with the four words
+/// from 16 on, and puts what it gives at 8.
+const CALL: string = "coil_debug_call";
+
+const MAIN: string = "coil_debug_main";
+
+/// The functions of the runtime that say what the program is doing: which stack runs, what
+/// resumed a generator, the tasks, the object at an address, the message of a panic, and how
+/// many objects there are.
+const PLACE: string = "coil_rt::dbg_place";
+
+const RESUMER: string = "coil_rt::dbg_resumer";
+
+const OBJECT: string = "coil_rt::object_of";
+
+const MESSAGE: string = "coil_rt::message_of";
+
+const OBJECTS: string = "coil_rt::dbg_objects";
+
+const TASKS: string = "coil_rt::dbg_tasks";
+
+static let ASKED: Vec<string> = [PLACE, RESUMER, TASKS, OBJECT, MESSAGE, OBJECTS];
+
+/// A function that stops.
+class Stopped {
+    pub name: string,
+    /// Its place among the functions of the program.
+    pub body: int,
+    /// The number of its first operation, and those of each block's first.
+    pub first: int,
+    pub blocks: Vec<int>,
+    /// What its locals are called, the words of one after the other in its record.
+    pub locals: Option<Locals>,
+    /// Whether it is a generator, whose stack another one may get later.
+    pub generator: bool,
+}
+
+/// The operations of a program.
+shared class Stops {
+    /// The functions, by their numbers.
+    pub functions: Vec<Stopped>,
+    /// The place of each operation.
+    pub places: Vec<Option<Loc>>,
+    /// Whether it only goes on with another block.
+    pub jumps: Vec<bool>,
+    linked: Linked,
+    at: HashMap<int, int>,
+}
+
+/// The most words of locals in a record.
+const MOST: int = 120;
+
+impl Stops {
+    /// Numbers them: those of each block, then its end.
+    pub static fn of(Linked l) -> Stops {
+        let locals: HashMap<string, int> = HashMap::new();
+        for i in 0..l.locals.len() {
+            locals.insert(l.locals[i].function, i);
+        }
+        let out = new Stops([], [], [], l, HashMap::new());
+        for i in 0..l.section.bodies.len() {
+            let b = l.section.bodies[i];
+            if b.entry.is_none() || b.name.starts_with("coil_rt::") {
+                continue;
+            }
+            let first = out.places.len();
+            let blocks: Vec<int> = [];
+            let places = of_keys([b.func.value_locs, b.func.op_locs]);
+            let ends = of_keys([b.func.term_locs]);
+            for k in 0..b.func.blocks.len() {
+                blocks.push(out.places.len());
+                for x in b.func.blocks[k].insts {
+                    out.places.push(places.get(x.dest));
+                    out.jumps.push(false);
+                }
+                out
+                    .jumps
+                    .push(
+                        match b.func.blocks[k].term {
+                            Option::Some(Term::Jump(_)) => true,
+                            default => false,
+                        },
+                    );
+                out.places.push(ends.get(k));
+            }
+            let known = match locals.get(b.name) {
+                Option::Some(k) => kept(l.locals[k]),
+                Option::None => Option::None,
+            };
+            out.at.insert(i, out.functions.len());
+            out.functions.push(new Stopped(b.name, i, first, blocks, known, yields(b.func)));
+        }
+        return out;
+    }
+
+    /// What `native::body` needs to know to let body `i` stop, if it does.
+    pub fn trail(int i) -> Option<Trail> {
+        let at = self.at.get(i)?;
+        let f = self.functions[at];
+        let t = match f.locals {
+            Option::Some(l) => Trail::named(l.names, self.linked.section.bodies[i].func.local_binds),
+            Option::None => Trail::new(),
+        };
+        t.stops = f.blocks;
+        return Option::Some(t);
+    }
+
+    /// The function that operation `n` is in, by its place in `functions`.
+    pub fn function_of(int n) -> int {
+        let lo = 0;
+        let hi = self.functions.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.functions[mid].first <= n {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo - 1;
+    }
+
+    /// Behind the last operation of the function at place `k`.
+    pub fn end_of(int k) -> int {
+        return if k + 1 < self.functions.len() {
+            self.functions[k + 1].first
+        } else {
+            self.places.len()
+        };
+    }
+}
+
+/// `l` without the locals that the record has no room for.
+fn kept(Locals l) -> Option<Locals> {
+    let names = l.names;
+    l.names = [];
+    let words = 0;
+    for x in names {
+        if words + x.words > MOST {
+            break;
+        }
+        words += x.words;
+        l.names.push(x);
+    }
+    return Option::Some(l);
+}
+
+/// The places in `lists` by their keys. A later one goes over an earlier one.
+fn of_keys(Vec<Vec<LocOf>> lists) -> HashMap<int, Loc> {
+    let out: HashMap<int, Loc> = HashMap::new();
+    for list in lists {
+        for l in list {
+            out.insert(l.key, l.loc);
+        }
+    }
+    return out;
+}
+
+fn yields(Func f) -> bool {
+    for b in f.blocks {
+        for x in b.insts {
+            if let Op::Yield {
+                value: _,
+                from: _,
+                receive: _,
+                missing: _,
+            } = x.op {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Puts the code that goes between the program and the debugger into `m`.
+fn put_stops(Module m) -> Result<unit, string> {
+    Data::zeros(SHARED_BYTES).define(m, SHARED, 8)?;
+    done(HOOK, m.graph(HOOK, hook_graph()?))?;
+    done(GO, m.graph(GO, go_graph()?))?;
+    done(CALL, m.graph(CALL, call_graph()?))?;
+    done(MAIN, m.graph(MAIN, main_graph()?))?;
+    return Result::Ok(());
+}
+
+/// The context, the record, and what happens. It keeps the list of frames of the stack that
+/// runs, and only what it does not know how to do or what may be a stop is for the debugger:
+/// going there and back takes long.
+fn hook_graph() -> Result<Graph, string> {
+    let c = Code::new([Width::I64, Width::I64, Width::I64]);
+    let shared = c.push(Node::Address(SHARED));
+    let own = c.label();
+    let ask = c.label();
+    let out = c.label();
+    // Another thread has another context, and runs on.
+    c.branch(c.op(Binary::Eq, 0, c.push(Node::Address("coil_rt_ctx"))), own, out);
+    c.at(own);
+    let pile = c.load(shared, PILE);
+    let runs = c.label();
+    let other = c.label();
+    c.branch(c.with(Binary::Eq, 2, AT_OPERATION), runs, other);
+
+    c.at(other);
+    let ends = c.label();
+    c.branch(c.with(Binary::Eq, 2, LEAVES), ends, ask);
+    c.at(ends);
+    let n = c.load(pile, PILE_COUNT);
+    let last = c.label();
+    c.branch(c.op(Binary::Eq, top_of(c, pile, n), 1), last, ask);
+    c.at(last);
+    c.store(pile, PILE_COUNT, c.with(Binary::Sub, n, 1));
+    c.store(shared, LAST, c.int(0));
+    c.jump(out, Vec::new());
+
+    c.at(runs);
+    let moved = c.label();
+    let known = c.label();
+    c.branch(c.op(Binary::Eq, 1, c.load(shared, LAST)), known, moved);
+    c.at(moved);
+    let _ = c.call(symbol_of(PLACE), [0, c.with(Binary::Add, shared, TOLD)]);
+    let task = c.op(Binary::Xor, c.load(shared, TOLD), c.load(shared, TASK));
+    let generator = c.op(Binary::Xor, c.load(shared, TOLD + 16), c.load(shared, GENERATOR));
+    let look = c.label();
+    c.branch(c.with(Binary::Eq, c.op(Binary::Or, task, generator), 0), look, ask);
+    // The frames below this one have ended.
+    c.at(look);
+    let many = c.load(pile, PILE_COUNT);
+    let top = top_of(c, pile, many);
+    let drop = c.label();
+    let kept = c.label();
+    c.branch(c.op(Binary::LtS, top, 1), drop, kept);
+    c.at(drop);
+    c.store(pile, PILE_COUNT, c.with(Binary::Sub, many, 1));
+    c.jump(look, Vec::new());
+    c.at(kept);
+    let there = c.label();
+    let more = c.label();
+    c.branch(c.op(Binary::Eq, top, 1), there, more);
+    c.at(more);
+    let room = c.label();
+    c.branch(c.op(Binary::LtS, many, c.load(pile, PILE_ROOM)), room, ask);
+    c.at(room);
+    c.store(c.op(Binary::Add, pile, c.with(Binary::Mul, many, 8)), PILE_RECORDS, 1);
+    c.store(pile, PILE_COUNT, c.with(Binary::Add, many, 1));
+    c.jump(there, Vec::new());
+    c.at(there);
+    c.store(shared, LAST, 1);
+    c.jump(known, Vec::new());
+
+    c.at(known);
+    let quiet = c.label();
+    c.branch(c.op(Binary::LtS, c.load(shared, UNTIL), c.load(pile, PILE_COUNT)), quiet, ask);
+    c.at(quiet);
+    let mark = c.load8(c.op(Binary::Add, c.load(shared, BREAKS), c.load(1, 0)), 0);
+    c.branch(c.with(Binary::Eq, mark, 0), out, ask);
+
+    c.at(ask);
+    c.store(shared, CONTEXT, 0);
+    c.store(shared, RECORD, 1);
+    c.store(shared, EVENT, 2);
+    let _ = c.call(
+        "coil_rt_fiber_switch",
+        [c.with(Binary::Add, shared, PROGRAM), c.load(shared, WATCHER)],
+    );
+    c.jump(out, Vec::new());
+    c.at(out);
+    c.ret(c.int(0));
+    return c.finish(Width::I64);
+}
+
+/// The record of the innermost of the `n` frames in `pile`, or `FLOOR`.
+fn top_of(Code c, int pile, int n) -> int {
+    return c.load(c.op(Binary::Add, pile, c.with(Binary::Mul, n, 8)), PILE_RECORDS - 8);
+}
+
+fn go_graph() -> Result<Graph, string> {
+    let c = Code::new([Width::I64, Width::I64]);
+    let first = c.label();
+    let again = c.label();
+    let out = c.label();
+    c.branch(c.with(Binary::Ne, 1, 0), first, again);
+    c.at(first);
+    let main = c.push(Node::Address(MAIN));
+    let _ = c.call("coil_rt_fiber_start", [0, 1, main, c.load(0, COUNT), c.load(0, WORDS)]);
+    c.jump(out, Vec::new());
+    c.at(again);
+    let _ = c.call("coil_rt_fiber_switch", [0, c.load(0, PROGRAM)]);
+    c.jump(out, Vec::new());
+    c.at(out);
+    c.ret(c.int(0));
+    return c.finish(Width::I64);
+}
+
+fn main_graph() -> Result<Graph, string> {
+    let c = Code::new([Width::I64, Width::I64]);
+    let count = c.push(Node::Convert(Conversion::Truncate, 0));
+    let status = c.push(Node::Direct("main", [count, 1], Width::I32));
+    c.ret(c.push(Node::Convert(Conversion::SignExtend, status)));
+    return c.finish(Width::I64);
+}
+
+fn call_graph() -> Result<Graph, string> {
+    let c = Code::new([Width::I64, Width::I64]);
+    let args: Vec<int> = [];
+    for k in 0..4 {
+        args.push(c.load(0, 16 + 8 * k));
+    }
+    let given = c.push(Node::Call(c.load(0, 0), args, Width::I64));
+    c.store(0, 8, given);
+    c.ret(c.int(0));
+    return c.finish(Width::I64);
+}

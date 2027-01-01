@@ -1,0 +1,346 @@
+// The commands of `coil debug`, as `coil-debug` has them in `repl.rs`
+// (`docs/internals/debugger.md`).
+use io::file::read_text;
+use io::stderr;
+use io::stdin;
+use io::sync::eprintln;
+use io::sync::println;
+use io::sync::read_line;
+use native::session::Condition;
+use native::session::Seen;
+use native::session::Session;
+use native::session::Spot;
+use native::watch::Reason;
+use conv::parse_int;
+use string::{format, to_bytes};
+use text::{Joined, Searchable, Text};
+
+static let HELP: Vec<string> = [
+    "Commands:",
+    "  break / b <fn|file:line|line> [if <name|$N> <op> <value>]",
+    "                                 Set a (conditional) breakpoint",
+    "  delete / d [n]                 Delete breakpoint(s)",
+    "  info break | info registers    Status",
+    "  run / r                        Start or restart",
+    "  continue / c                   Resume",
+    "  stepi / si                     Step one MIR instruction",
+    "  step / s                       Step to next source line (into)",
+    "  next / n                       Step over (same/outer depth)",
+    "  finish / fin                   Run until frame returns",
+    "  print / p <name|$N>           Print local by name or slot",
+    "  info locals                   List named locals in current frame",
+    "  bt / backtrace                 Call stack",
+    "  list / l                       Source around stop",
+    "  disassemble / disas [fn]       MIR of a function",
+    "  help / h                       This help",
+    "  quit / q                       Exit",
+];
+
+/// Does what the lines of the file `script` say ("" for none), then, without `batch`, what
+/// somebody types. With `batch` and no file the lines come from the standard input. Gives
+/// the status to end with.
+fn debug(Session s, string script, bool batch) -> Result<int, string> {
+    let lines: Vec<string> = [];
+    if script != "" {
+        lines = match read_text(script) {
+            Result::Ok(text) => text.lines().to_vec(),
+            Result::Err(_) => {
+                raise "failed to read script `" + script + "`";
+            },
+        };
+    } else if batch {
+        while let Result::Ok(Option::Some(line)) = read_line(stdin()) {
+            lines.push(line);
+        }
+    }
+    // A command that fails is told, and the next ones are done all the same, as `bt` after
+    // a panic.
+    let failed = false;
+    for line in lines {
+        match command(s, line) {
+            Result::Ok(more) => {
+                if !more {
+                    return Result::Ok(status(failed || s.panicked));
+                }
+            },
+            Result::Err(why) => {
+                let _ = eprintln("debug: " + why);
+                failed = true;
+            },
+        }
+    }
+    if batch {
+        return Result::Ok(status(failed || s.panicked));
+    }
+    while true {
+        let _ = stderr().write(to_bytes("(coil) "));
+        let more = match read_line(stdin()) {
+            Result::Ok(Option::Some(line)) => match command(s, line) {
+                Result::Ok(more) => more,
+                Result::Err(why) => {
+                    let _ = eprintln("debug: " + why);
+                    true
+                },
+            },
+            default => false,
+        };
+        if !more {
+            break;
+        }
+    }
+    return Result::Ok(status(s.panicked));
+}
+
+fn status(bool wrong) -> int {
+    return if wrong {
+        1
+    } else {
+        0
+    };
+}
+
+fn say(string line) {
+    let _ = println(line);
+}
+
+/// Does one line. Gives whether to go on.
+fn command(Session s, string line) -> Result<bool, string> {
+    line = line.trim();
+    if line == "" || line.starts_with("#") {
+        return Result::Ok(true);
+    }
+    let words: Vec<string> = [];
+    for w in line.replace_all("\t", " ").split(" ") {
+        if w != "" {
+            words.push(w);
+        }
+    }
+    let name = words.remove(0) ?? "";
+    if is(name, "help", "h") {
+        say(HELP.join("\n"));
+    } else if is(name, "quit", "q") {
+        return Result::Ok(false);
+    } else if is(name, "break", "b") {
+        set_break(s, words)?;
+    } else if is(name, "delete", "d") {
+        delete(s, words)?;
+    } else if name == "info" {
+        info(
+            s,
+            if words.len() > 0 {
+                words[0]
+            } else {
+                ""
+            },
+        )?;
+    } else if is(name, "run", "r") {
+        tell(s, s.start());
+    } else if is(name, "continue", "c") {
+        tell(s, s.resume()?);
+    } else if is(name, "stepi", "si") {
+        tell(s, s.step_operation()?);
+    } else if is(name, "step", "s") {
+        tell(s, s.step_line(false)?);
+    } else if is(name, "next", "n") {
+        tell(s, s.step_line(true)?);
+    } else if is(name, "finish", "fin") {
+        tell(s, s.step_out()?);
+    } else if is(name, "print", "p") {
+        if words.len() == 0 {
+            raise "usage: print <name|$N>";
+        }
+        say(told(s.read(words[0])?));
+    } else if is(name, "backtrace", "bt") {
+        frames(s);
+    } else if is(name, "list", "l") {
+        list(s)?;
+    } else if is(name, "disassemble", "disas") || name == "dis" {
+        let of = if words.len() > 0 {
+            words[0]
+        } else {
+            s.name()
+        };
+        for (of, first, text) in s.code(of)? {
+            say(";; fn " + of + " (op " + first.show() + ")");
+            say(text);
+        }
+    } else {
+        raise "unknown command `" + name + "` (try `help`)";
+    }
+    return Result::Ok(true);
+}
+
+fn is(string name, string long, string short) -> bool {
+    return name == long || name == short;
+}
+
+fn delete(Session s, Vec<string> words) -> Result<unit, string> {
+    if words.len() == 0 {
+        s.clear_breakpoints();
+        say("Deleted all breakpoints.");
+        return Result::Ok(());
+    }
+    let id = parse_int(words[0]).unwrap_or(-1);
+    if id < 0 {
+        raise "invalid breakpoint id `" + words[0] + "`";
+    }
+    s.delete_breakpoint(id)?;
+    say("Deleted breakpoint " + id.show() + ".");
+    return Result::Ok(());
+}
+
+fn frames(Session s) {
+    let all = s.frames();
+    if all.len() == 0 {
+        say("No stack.");
+    }
+    for k in 0..all.len() {
+        let f = all[k];
+        say(
+            "#" + k.show().pad_right(2, " ") + " " + f.name + " pc=" + f.op.show() +
+            at_place(f.place),
+        );
+    }
+}
+
+fn at_place(Option<Spot> place) -> string {
+    return match place {
+        Option::Some(at) => " at " + at.path + ":" + at.line.show(),
+        Option::None => "",
+    };
+}
+
+fn set_break(Session s, Vec<string> words) -> Result<unit, string> {
+    if words.len() == 0 {
+        raise "usage: break <fn|file:line|line> [if <name> <op> <value>]";
+    }
+    let arg = words.remove(0) ?? "";
+    let condition: Option<Condition> = Option::None;
+    if words.len() > 0 {
+        let first = words.remove(0) ?? "";
+        if first != "if" {
+            raise "unexpected `" + first + "` (did you mean `if`?)";
+        }
+        condition = Option::Some(Condition::read(words.join(" "))?);
+    }
+    let made = s.break_at(arg, condition)?;
+    say("Breakpoint " + made.id.show() + " at " + made.label);
+    return Result::Ok(());
+}
+
+fn info(Session s, string what) -> Result<unit, string> {
+    if is(what, "breakpoints", "break") {
+        if s.breakpoints.len() == 0 {
+            say("No breakpoints.");
+            return Result::Ok(());
+        }
+        say("Num  Pc    What");
+        for b in s.breakpoints {
+            say(
+                b.id.show().pad_right(4, " ") + " " + b.op.show().pad_right(5, " ") + " " + b.label,
+            );
+        }
+    } else if is(what, "registers", "reg") {
+        say("ip=" + s.op().show() + "  sp=" + s.base().show() + "  depth=" + s.depth().show());
+    } else if what == "locals" {
+        if !s.stands() {
+            raise "not started; use `run` first";
+        }
+        if s.depth() == 0 {
+            raise "no active frame";
+        }
+        let all = s.locals()?;
+        if all.len() == 0 {
+            say("No named locals for " + s.name() + ".");
+            return Result::Ok(());
+        }
+        say("Locals of " + s.name() + ":");
+        for x in all {
+            say("  " + told(x));
+        }
+    } else if is(what, "memory", "mem") {
+        memory(s)?;
+    } else {
+        raise "usage: info break | info registers | info locals | info memory";
+    }
+    return Result::Ok(());
+}
+
+fn memory(Session s) -> Result<unit, string> {
+    let h = s.heap()?;
+    let objects = 0;
+    let bytes = 0;
+    for (_, n, size) in h.kinds {
+        objects += n;
+        bytes += size;
+    }
+    say("strategy     " + s.strategy());
+    say(format("live         %i objects, %i bytes", objects, bytes));
+    say(format("freed by     count %i, tracing %i, never %i", h.counted, h.traced, h.immortal));
+    for (kind, n, size) in h.kinds {
+        let many = n.show().pad_left(8, " ") + " objects ";
+        say("  " + kind.pad_right(10, " ") + " " + many + size.show().pad_left(10, " ") + " bytes");
+    }
+    say("collections  " + h.collections.show());
+    say("regions      " + h.regions.show() + " open");
+    return Result::Ok(());
+}
+
+fn told(Seen x) -> string {
+    return x.name + match x.slot {
+        Option::Some(n) => if x.name.starts_with("$") {
+            ""
+        } else {
+            " ($" + n.show() + ")"
+        },
+        Option::None => "",
+    } + " = " + x.value;
+}
+
+fn list(Session s) -> Result<unit, string> {
+    let (at, lines) = s.source()?;
+    say(at.path + ":" + at.line.show());
+    let last = lines.len();
+    if lines[last - 1] == "" {
+        // What is behind the last end of a line is none.
+        last -= 1;
+    }
+    for n in at.line - 5..at.line + 6 {
+        if n < 1 || n > last {
+            continue;
+        }
+        let mark = if n == at.line {
+            ">"
+        } else {
+            " "
+        };
+        say(mark + n.show().pad_left(4, " ") + "  " + lines[n - 1]);
+    }
+    return Result::Ok(());
+}
+
+/// Says why the program stopped, and where.
+fn tell(Session s, Reason why) {
+    let what = match why {
+        Reason::Breakpoint(op) => {
+            let id = match s.breakpoint_at(op) {
+                Option::Some(b) => b.id,
+                Option::None => 0,
+            };
+            "Breakpoint " + id.show()
+        },
+        Reason::Step => "Step",
+        Reason::Next => "Next",
+        Reason::Finish => "Finish",
+        Reason::Halt => {
+            say("Program exited normally.");
+            return;
+        },
+        Reason::Panic => {
+            say("\nProgram panicked; frames kept for `bt`, `print` and `info locals`.");
+            return;
+        },
+    };
+    let op = s.op();
+    say(what + ", " + s.name() + at_place(s.place(op)) + " (pc " + op.show() + ")");
+}
