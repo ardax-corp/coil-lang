@@ -27,6 +27,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - run: python3 self-hosted/test_scripts.py
       - name: Make it, and let it make itself
         run: self-hosted/bootstrap.py --check
       # An archive keeps the file modes, which an artifact drops.
