@@ -27,6 +27,9 @@ use armature::portable::Snapshot;
 use armature::portable::freeze;
 use armature::simplify::propagate_branches;
 use armature::targets::TargetSpec;
+use native::bodies::Begun;
+use native::bodies::Job;
+use native::bodies::begun;
 use native::code::said;
 use native::cold::cold_last;
 use native::cold::cold_order;
@@ -38,6 +41,9 @@ use native::places::followed;
 use native::shapes::scaled;
 use native::shapes::shaped;
 use native::turns::straight;
+use native::whole::Needs;
+use native::whole::Program;
+use native::whole::Whole;
 use thread::{Receiver, Sender, Thread, channel, close, join, recv, send, spawn, try_recv};
 
 /// Names the passes of `tidied` in the keys of the folder. One who changes them, or their
@@ -46,6 +52,9 @@ const PASSES: string = "coil native 3";
 
 /// How much work goes to a thread at a time, in operations. Less than that is done without.
 const LOAD: int = 2000;
+
+/// About how many operations of a graph one of MIR becomes.
+const NODES: int = 4;
 
 /// How the code is made.
 class Orders {
@@ -145,25 +154,68 @@ fn store_of(Orders how) -> Option<Store> {
     };
 }
 
-/// Some functions for one thread, with the place of the first among all.
-class Work {
-    pub at: int,
-    pub graphs: Vec<Snapshot>,
-    /// The places of their operations, or nothing for each.
-    pub rows: Vec<Vec<Vec<int>>>,
+/// One thing to do: a function whose graph is there, with the places of its operations or
+/// nothing, or a body of the program with all that belongs to it.
+enum Item {
+    Graph(string, Snapshot, Vec<Vec<int>>),
+    Body(Job),
 }
 
-/// Their code.
+/// The code that one item comes to, each function with its symbol, and of a body its number
+/// and what it needs.
+class Ready {
+    pub codes: Vec<(string, Marked)>,
+    pub needs: Option<(int, Needs)>,
+}
+
+/// How many sites the functions before some have.
+enum Before {
+    Known(int),
+    /// Who makes those says it.
+    Told(Receiver<int>),
+}
+
+/// Some items for one thread, with the place of the first among all.
+class Work {
+    pub at: int,
+    pub items: Vec<Item>,
+    pub before: Before,
+    /// Who asks for the number of sites up to here.
+    pub after: Option<Sender<int>>,
+}
+
+/// Their code, or why one has none.
 class Done {
     pub at: int,
-    pub bodies: Vec<Result<Marked, Error>>,
+    pub made: Vec<Result<Ready, string>>,
 }
 
 /// What a thread gets: where work comes from, and where its results go.
 class Post {
     pub how: Orders,
+    pub program: Option<Program>,
     pub from: Receiver<Work>,
     pub to: Sender<Done>,
+}
+
+/// Says to who makes the next functions how many sites there are up to them, or that nobody
+/// will say it, should the thread stop.
+class Word {
+    pub to: Option<Sender<int>>,
+}
+
+impl Word {
+    pub fn say(int n) {
+        if let Option::Some(to) = self.to {
+            let _ = send(to, n);
+        }
+    }
+
+    pub fn drop() {
+        if let Option::Some(to) = self.to {
+            let _ = close(to);
+        }
+    }
 }
 
 fn one_made(
@@ -178,19 +230,91 @@ fn one_made(
     return Result::Ok(new Marked(made(how, store, input)?, [], -1));
 }
 
-fn all_made(Orders how, Option<Store> store, Work work) -> Done {
-    let out: Vec<Result<Marked, Error>> = Vec::with_capacity(work.graphs.len());
-    for i in 0..work.graphs.len() {
-        out.push(one_made(how, store, work.graphs[i].isolated(), work.rows[i]));
+/// Makes the code of `work`. No thread waits for one that begins later, so some thread is
+/// always at work.
+fn all_made(Orders how, Option<Store> store, Option<Whole> whole, Work work) -> Done {
+    let word = new Word(work.after);
+    let some: Vec<Option<Result<Begun, string>>> = [];
+    let sites = 0;
+    for x in work.items {
+        some.push(
+            match x {
+                Item::Body(job) => {
+                    let w = whole ?? panic "a body of no program";
+                    let b = begun(w, job);
+                    if let Result::Ok(b) = b {
+                        sites += b.needs.sites.len();
+                    }
+                    Option::Some(b)
+                },
+                Item::Graph(_, _, _) => Option::None,
+            },
+        );
+    }
+    let before = match work.before {
+        Before::Known(n) => Result::Ok(n),
+        Before::Told(from) => match recv(from) {
+            Result::Ok(n) => Result::Ok(n),
+            Result::Err(_) => Result::Err("a thread that makes code stopped"),
+        },
+    };
+    if let Result::Ok(n) = before {
+        word.say(n + sites);
+    }
+    let out: Vec<Result<Ready, string>> = Vec::with_capacity(work.items.len());
+    for k in 0..work.items.len() {
+        out.push(
+            match work.items[k] {
+                Item::Graph(symbol, g, rows) => graph_made(how, store, symbol, g, rows),
+                Item::Body(job) => match some[k] {
+                    Option::Some(b) => body_made(how, store, job.index, b, before),
+                    Option::None => Result::Err("a body that was not begun"),
+                },
+            },
+        );
+        if let Option::Some(Result::Ok(b)) = some[k] {
+            if let Result::Ok(n) = before {
+                before = Result::Ok(n + b.needs.sites.len());
+            }
+        }
+        some[k] = Option::None;
     }
     return new Done(work.at, out);
+}
+
+fn graph_made(
+    Orders how,
+    Option<Store> store,
+    string symbol,
+    Snapshot g,
+    Vec<Vec<int>> rows,
+) -> Result<Ready, string> {
+    let code = one_made(how, store, g.isolated(), rows).map_err(said)?;
+    return Result::Ok(new Ready([(symbol, code)], Option::None));
+}
+
+/// The code of body `index`, the first of whose sites has number `before`.
+fn body_made(
+    Orders how,
+    Option<Store> store,
+    int index,
+    Result<Begun, string> b,
+    Result<int, string> before,
+) -> Result<Ready, string> {
+    let b = b?;
+    let codes: Vec<(string, Marked)> = [];
+    for (symbol, g) in b.graphs(before?)? {
+        codes.push((symbol, one_made(how, store, isolate(g), []).map_err(said)?));
+    }
+    return Result::Ok(new Ready(codes, Option::Some((index, b.needs))));
 }
 
 /// What a thread does, until there is no more work.
 fn serve(Post post) -> int {
     let store = store_of(post.how);
+    let whole = post.program.map(Whole::seen);
     while let Result::Ok(work) = recv(post.from) {
-        let _ = send(post.to, all_made(post.how, store, work));
+        let _ = send(post.to, all_made(post.how, store, whole, work));
     }
     return 0;
 }
@@ -212,16 +336,22 @@ shared class Crew {
     /// Takes the number `define` gave, the symbol and the code of a function whose places
     /// were given.
     pub told: Option<fn(int, string, Marked) -> unit>,
+    /// The program whose bodies come in, and who takes the number of each and what it needs.
+    pub program: Option<Program>,
+    pub asked: Option<fn(int, Needs) -> unit>,
+    whole: Option<Whole>,
+    /// How many sites the bodies that went out have.
+    sites: int,
+    /// Who makes the last items that a thread has says how many sites there are.
+    last: Option<Receiver<int>>,
     threads: Option<Threads>,
-    /// The functions so far, each with its symbol and its name for people, and the code of
-    /// those that have some.
-    names: Vec<(string, string)>,
-    bodies: Vec<Option<Result<Marked, Error>>>,
+    /// What came in so far, each with its name for people, and the code of what has some.
+    names: Vec<string>,
+    made: Vec<Option<Result<Ready, string>>>,
     /// How many of them are out.
     out: int,
     /// The last ones, which no thread has yet, and how much there is to do for them.
-    graphs: Vec<Snapshot>,
-    rows: Vec<Vec<Vec<int>>>,
+    items: Vec<Item>,
     load: int,
     /// How many pieces of work are with the threads.
     waits: int,
@@ -235,10 +365,14 @@ impl Crew {
             define,
             Option::None,
             Option::None,
+            Option::None,
+            Option::None,
+            0,
+            Option::None,
+            Option::None,
             [],
             [],
             0,
-            [],
             [],
             0,
             0,
@@ -257,16 +391,30 @@ impl Crew {
         Graph g,
         Vec<Vec<int>> rows,
     ) -> Result<unit, string> {
-        self.names.push((symbol, name));
-        if self.how.threads < 2 {
-            self.bodies.push(Option::Some(one_made(self.how, self.store, isolate(g), rows)));
-            return self.give();
-        }
-        self.bodies.push(Option::None);
-        self.graphs.push(freeze(g));
-        self.rows.push(rows);
+        let load = 0;
         for b in g.blocks {
-            self.load += b.nodes.len() + 1;
+            load += b.nodes.len() + 1;
+        }
+        return self.put(name, Item::Graph(symbol, freeze(g), rows), load);
+    }
+
+    /// The same for a body of `program`, from MIR on.
+    pub fn add_body(Job job) -> Result<unit, string> {
+        let load = 0;
+        for b in job.func.blocks {
+            load += NODES * (b.insts.len() + 1);
+        }
+        return self.put(job.func.name, Item::Body(job), load);
+    }
+
+    fn put(string name, Item item, int load) -> Result<unit, string> {
+        self.names.push(name);
+        self.made.push(Option::None);
+        self.items.push(item);
+        self.load += load;
+        if self.how.threads < 2 {
+            self.take(self.done_here(self.taken(Before::Known(self.sites), Option::None)));
+            return self.give();
         }
         if self.load < LOAD {
             return Result::Ok(());
@@ -281,17 +429,26 @@ impl Crew {
         return self.give();
     }
 
+    /// The code of `work`, by this thread.
+    fn done_here(Work work) -> Done {
+        if self.whole.is_none() {
+            self.whole = self.program.map(Whole::seen);
+        }
+        return all_made(self.how, self.store, self.whole, work);
+    }
+
     /// Makes what is left, and waits for all. The threads end.
     pub fn finish() -> Result<unit, string> {
         if self.threads.is_none() {
             // It is little.
-            self.take(all_made(self.how, self.store, self.taken()));
+            self.take(self.done_here(self.taken(Before::Known(self.sites), Option::None)));
             return self.give();
         }
         self.hand_on()?;
         while self.help() {}
         if let Option::Some(t) = self.threads {
             self.threads = Option::None;
+            self.last = Option::None;
             let _ = close(t.work);
             let whole = true;
             for thread in t.all {
@@ -308,28 +465,33 @@ impl Crew {
         return self.give();
     }
 
-    /// The functions no thread has yet.
-    fn taken() -> Work {
-        let work = new Work(self.names.len() - self.graphs.len(), self.graphs, self.rows);
-        self.graphs = [];
-        self.rows = [];
+    /// The items no thread has yet.
+    fn taken(Before before, Option<Sender<int>> after) -> Work {
+        let work = new Work(self.names.len() - self.items.len(), self.items, before, after);
+        self.items = [];
         self.load = 0;
         return work;
     }
 
     fn take(Done done) {
-        for k in 0..done.bodies.len() {
-            self.bodies[done.at + k] = Option::Some(done.bodies[k]);
+        for k in 0..done.made.len() {
+            self.made[done.at + k] = Option::Some(done.made[k]);
         }
     }
 
-    /// Gives the last functions to the threads, which start with the first work.
+    /// Gives the last items to the threads, which start with the first work.
     fn hand_on() -> Result<unit, string> {
         if self.threads.is_none() {
-            self.threads = Option::Some(started(self.how)?);
+            self.threads = Option::Some(started(self.how, self.program)?);
         }
         if let Option::Some(t) = self.threads {
-            let _ = send(t.work, self.taken());
+            let (after, next) = ends()?;
+            let before = match self.last {
+                Option::Some(from) => Before::Told(from),
+                Option::None => Before::Known(self.sites),
+            };
+            self.last = Option::Some(next);
+            let _ = send(t.work, self.taken(before, Option::Some(after)));
             self.waits += 1;
             while let Result::Ok(done) = try_recv(t.done) {
                 self.take(done);
@@ -343,7 +505,7 @@ impl Crew {
     fn help() -> bool {
         if let Option::Some(t) = self.threads {
             if let Result::Ok(work) = try_recv(t.left) {
-                self.take(all_made(self.how, self.store, work));
+                self.take(self.done_here(work));
                 self.waits -= 1;
                 return true;
             }
@@ -361,19 +523,30 @@ impl Crew {
         return Result::Ok(id);
     }
 
-    /// Gives out the code that is done, up to the first function without.
+    /// Gives out the code that is done, up to the first item without.
     fn give() -> Result<unit, string> {
         while self.out < self.names.len() {
-            if let Option::Some(made) = self.bodies[self.out] {
-                let (symbol, name) = self.names[self.out];
-                self.bodies[self.out] = Option::None;
+            if let Option::Some(made) = self.made[self.out] {
+                let name = self.names[self.out];
+                self.made[self.out] = Option::None;
                 self.out += 1;
-                let ok = match made {
-                    Result::Ok(code) => self.defined(symbol, code),
-                    Result::Err(why) => Result::Err(why),
+                let ready = match made {
+                    Result::Ok(ready) => ready,
+                    Result::Err(why) => {
+                        raise name + ": " + why;
+                    },
                 };
-                if let Result::Err(why) = ok {
-                    raise name + ": " + said(why);
+                for (symbol, code) in ready.codes {
+                    if let Result::Err(why) = self.defined(symbol, code) {
+                        raise name + ": " + said(why);
+                    }
+                }
+                if let Option::Some(both) = ready.needs {
+                    let (index, needs) = both;
+                    self.sites += needs.sites.len();
+                    if let Option::Some(ask) = self.asked {
+                        ask(index, needs);
+                    }
                 }
             } else {
                 break;
@@ -383,25 +556,22 @@ impl Crew {
     }
 }
 
+/// Both ends of a channel.
+fn ends<T>() -> Result<(Sender<T>, Receiver<T>), string> {
+    return match channel() {
+        Result::Ok(both) => Result::Ok(both),
+        Result::Err(_) => Result::Err("no channel between threads"),
+    };
+}
+
 /// As many threads as `how` says with this one. Where the system gives no more, those
 /// there are do: this one is enough.
-fn started(Orders how) -> Result<Threads, string> {
-    let none = "no channel between threads";
-    let (work, left) = match channel() {
-        Result::Ok(ends) => ends,
-        Result::Err(_) => {
-            raise none;
-        },
-    };
-    let (to, done) = match channel() {
-        Result::Ok(ends) => ends,
-        Result::Err(_) => {
-            raise none;
-        },
-    };
+fn started(Orders how, Option<Program> program) -> Result<Threads, string> {
+    let (work, left) = ends()?;
+    let (to, done) = ends()?;
     let all: Vec<Thread<int>> = [];
     for _ in 1..how.threads {
-        if let Result::Ok(thread) = spawn(serve, new Post(how, left, to)) {
+        if let Result::Ok(thread) = spawn(serve, new Post(how, program, left, to)) {
             all.push(thread);
         }
     }

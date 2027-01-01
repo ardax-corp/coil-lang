@@ -225,13 +225,19 @@ impl Builder {
         }
         l.settle();
         l.warnings = program.errors(file);
-        for b in l.section.bodies {
-            if let Result::Err(why) = verify(b.func) {
-                return Result::Err("bad MIR: " + b.name + ": " + why);
-            }
-        }
         return Result::Ok(l);
     }
+}
+
+/// Looks for a mistake of this compiler in the functions of `l`. Who makes native code does
+/// that with each function (`native::bodies`).
+fn verified(Linked l) -> Result<unit, string> {
+    for b in l.section.bodies {
+        if let Result::Err(why) = verify(b.func) {
+            return Result::Err("bad MIR: " + b.name + ": " + why);
+        }
+    }
+    return Result::Ok(());
 }
 
 fn folder_of(string file) -> string {

@@ -1,0 +1,121 @@
+// The functions of a program from MIR to graphs, some at a time: the work of one thread. The
+// sites of a function have numbers of their own at first. Which ones they get in the program
+// depends on how many the functions before it have, which is known when those are begun too.
+use armature::graph::Graph;
+use armature::ir::Width;
+use mir::func::Func;
+use mir::func::Loc;
+use mir::verify::verify_any_order;
+use native::body::body_code;
+use native::body::entry_graph;
+use native::calls::Outside;
+use native::code::Code;
+use native::machine::Machine;
+use native::out::Module;
+use native::tables::Data;
+use native::tables::Site;
+use native::tables::entry_symbol;
+use native::whole::Needs;
+use native::whole::Whole;
+use native::whole::body_name;
+use native::whole::pad_name;
+
+/// Body `index` of the program, whose code is to be made.
+class Job {
+    pub index: int,
+    pub func: Func,
+}
+
+/// A body before its sites have their numbers.
+class Begun {
+    /// Its code and that of its cleanup, each with its symbol and its result.
+    codes: Vec<(string, Code, Width)>,
+    /// The other functions it needs.
+    rest: Vec<(string, Graph)>,
+    pub needs: Needs,
+}
+
+fn begun(Whole w, Job job) -> Result<Begun, string> {
+    let i = job.index;
+    let f = job.func;
+    checked(f)?;
+    w.begin(i);
+    let (c, width) = body_code(w, i, f, false)?;
+    let codes: Vec<(string, Code, Width)> = [(body_name(i), c, width)];
+    if let Option::Some(pad) = f.cleanup {
+        let (c, width) = body_code(w, i, pad, true)?;
+        codes.push((pad_name(i), c, width));
+    }
+    let rest: Vec<(string, Graph)> = [(entry_symbol(i), entry_graph(w, i)?)];
+    for x in w.graphs {
+        rest.push(x);
+    }
+    return Result::Ok(new Begun(codes, rest, w.needs()));
+}
+
+/// Looks for a mistake of the compiler in `f`. `viewed` puts blocks at the end.
+fn checked(Func f) -> Result<unit, string> {
+    return match verify_any_order(f) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(why) => Result::Err("bad MIR: " + why),
+    };
+}
+
+impl Begun {
+    /// Its functions, where the number of its first site is `base`.
+    pub fn graphs(int base) -> Result<Vec<(string, Graph)>, string> {
+        let out: Vec<(string, Graph)> = [];
+        for (symbol, c, width) in self.codes {
+            c.numbered(base);
+            out.push((symbol, c.finish(width)?));
+        }
+        for x in self.rest {
+            out.push(x);
+        }
+        return Result::Ok(out);
+    }
+}
+
+/// What the functions of a program need, as one after the other is done.
+shared class Gathered {
+    pub sites: Vec<Site>,
+    lanes: Vec<(string, Vec<int>)>,
+    pub outside: Outside,
+}
+
+impl Gathered {
+    pub static fn new(Outside outside) -> Gathered {
+        return new Gathered([], [], outside);
+    }
+
+    /// Adds what body `index` needs.
+    pub fn add(int index, Needs n) {
+        for loc in n.sites {
+            self.sites.push(new Site(index, loc));
+        }
+        for x in n.lanes {
+            self.lanes.push(x);
+        }
+        for stack in n.ways {
+            let _ = self.outside.way(stack);
+        }
+        for k in n.callbacks {
+            let _ = self.outside.callback(k.body, k.aux);
+        }
+        for aux in n.open {
+            self.outside.opened(aux);
+        }
+    }
+
+    /// Puts the words of loops over lanes in `m`.
+    pub fn put(Module m) -> Result<unit, string> {
+        for (symbol, body) in self.lanes {
+            let d = Data::new();
+            for n in body {
+                d.word(n);
+            }
+            d.define(m, symbol, 8)?;
+        }
+        return Result::Ok(());
+    }
+}

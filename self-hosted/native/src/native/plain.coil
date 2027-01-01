@@ -100,7 +100,7 @@ static let HOST_RESIZE: int = host_id("mem_host_resize");
 static let HOST_FREE: int = host_id("mem_host_free");
 
 /// What the functions of one program or of the runtime know of it.
-class Around {
+class Kit {
     /// The name in the object of the function with each label.
     pub symbols: HashMap<int, string>,
     /// Whether the program starts threads of its own, and whether its types can make a
@@ -115,7 +115,17 @@ class Around {
     pub fast: HashMap<string, Func>,
     /// What the header of a new object has beside its kind.
     pub born: int,
-    /// The code of those for the numbers it was wanted for.
+}
+
+/// The same for one thread that makes code.
+class Around {
+    pub symbols: HashMap<int, string>,
+    pub shares: bool,
+    pub cycles: bool,
+    pub blocks: string,
+    pub fast: HashMap<string, Func>,
+    pub born: int,
+    /// The code of the functions of `fast` for the numbers it was wanted for.
     pub pieces: Pieces,
 }
 
@@ -141,6 +151,18 @@ static let MAY_STOP: Vec<string> = [
 ];
 
 impl Around {
+    pub static fn of(Kit k) -> Around {
+        return new Around(
+            k.symbols,
+            k.shares,
+            k.cycles,
+            k.blocks,
+            k.fast,
+            k.born,
+            new Pieces(HashMap::new()),
+        );
+    }
+
     /// The function that stands for `malloc` or its like.
     pub fn blocks_name(string symbol) -> string {
         return if self.blocks == "" {

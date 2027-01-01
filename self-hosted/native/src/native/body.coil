@@ -45,6 +45,7 @@ use native::plain::splice;
 use native::vectors::vector_op;
 use native::ranges::Ranges;
 use native::whole::Whole;
+use native::whole::result_width;
 use native::whole::body_name;
 use native::whole::counted_homes;
 use native::whole::makes_objects;
@@ -181,7 +182,8 @@ class Other {
 
 /// The code of body `index` of the program, `f`; with `pad`, of what it does as a panic
 /// passes it, which finds the words the frame kept through its second parameter.
-fn body_graph(Whole w, int index, Func f, bool pad) -> Result<Graph, string> {
+/// Gives the code, which is done but for the numbers of its sites, and how it gives a result.
+fn body_code(Whole w, int index, Func f, bool pad) -> Result<(Code, Width), string> {
     if f.refusal.is_some() {
         raise f.name + ": the compiler gives it no native code";
     }
@@ -232,19 +234,8 @@ fn body_graph(Whole w, int index, Func f, bool pad) -> Result<Graph, string> {
         Ranges::new(m),
         0,
     );
-    return b.graph();
-}
-
-/// How a function gives its result.
-fn result_width(Func f) -> Width {
-    if f.ret_hi.is_some() {
-        return Width::I64Pair;
-    }
-    return if f.ret == Option::Some(Ty::F64) {
-        Width::F64
-    } else {
-        Width::I64
-    };
+    b.write()?;
+    return Result::Ok((c, result_width(f)));
 }
 
 shared class Maker {
@@ -323,7 +314,7 @@ impl Caller for Maker {
 }
 
 impl Maker {
-    pub fn graph() -> Result<Graph, string> {
+    pub fn write() -> Result<unit, string> {
         let m = self.m;
         let c = m.c;
         let f = m.f;
@@ -389,7 +380,7 @@ impl Maker {
             }
             m.write(x.due);
             let code = c.int(x.code);
-            let site = c.int(x.site);
+            let site = self.numbered(x.site);
             c.jump(self.out, [code, site]);
         }
         let first = c.start(self.out, [Width::I64, Width::I64]);
@@ -402,9 +393,15 @@ impl Maker {
             let _ = c.call("coil_native_defer", [0, pad, self.homes, c.int(f.homes.len())]);
         }
         self.give(c.int(0), c.int(0));
-        return match c.finish(result_width(f)) {
-            Result::Ok(g) => Result::Ok(g),
-            Result::Err(why) => Result::Err(f.name + ": " + why),
+        return Result::Ok(());
+    }
+
+    /// The value of a site's number.
+    fn numbered(int site) -> int {
+        return if site == NO_SITE {
+            self.m.c.int(site)
+        } else {
+            self.m.c.site(site)
         };
     }
 
@@ -913,7 +910,7 @@ impl Maker {
 
     fn here() -> int {
         if self.site < 0 {
-            self.site = self.w.site(self.index, self.at);
+            self.site = self.w.site(self.at);
         }
         return self.site;
     }
@@ -1052,7 +1049,7 @@ impl Maker {
         let c = self.m.c;
         let before = c.load(0, CTX_CALLS);
         c.store(self.spot(self.record), 0, before);
-        c.store(self.spot(self.record), 8, c.int(self.here()));
+        c.store(self.spot(self.record), 8, self.numbered(self.here()));
         c.store(0, CTX_CALLS, self.spot(self.record));
         return before;
     }
@@ -1991,23 +1988,23 @@ impl Maker {
         let m = self.m;
         let c = m.c;
         let to = self.w.of(target);
-        let f = self.w.func(to);
+        let to_params = self.w.callee(to).params;
         if self.w.is_drop[to] {
             self.drop_of(dest, to, target, args[0]);
             return Result::Ok(());
         }
         let given: Vec<int> = [];
         let k = 0;
-        for p in f.params {
+        for ty in to_params {
             given
                 .push(
                     if k >= args.len() {
-                        if f.ty(p) == Ty::F64 {
+                        if ty == Ty::F64 {
                             c.float(c.int(0))
                         } else {
                             c.int(0)
                         }
-                    } else if f.ty(p) == Ty::F64 {
+                    } else if ty == Ty::F64 {
                         m.float(args[k])
                     } else {
                         m.word(args[k])
@@ -2023,12 +2020,12 @@ impl Maker {
     fn direct(int dest, Option<int> hi, Vec<int> more, int to, Vec<int> given) {
         let m = self.m;
         let c = m.c;
-        let f = self.w.func(to);
+        let f = self.w.callee(to);
         let all: Vec<int> = [0];
         for v in given {
             all.push(v);
         }
-        if f.ret_more.len() > 0 {
+        if f.more {
             all.push(self.spot(self.room));
         }
         let far = self.w.reach[to];
@@ -2037,7 +2034,7 @@ impl Maker {
         } else {
             -1
         };
-        let width = result_width(f);
+        let width = f.width;
         let r = c.push(Node::Direct(body_name(to), all, width));
         if far {
             self.unsay(before);
@@ -2170,7 +2167,7 @@ impl Maker {
         let region = slot.is_none() && holds(m.f.sets.region_allocs, dest);
         let (what, id, n, packed) = match kind {
             AllocKind::Object(type_id, fields) => {
-                let dropped = self.w.facts.dropped;
+                let dropped = self.w.dropped;
                 if dropped.contains(type_id) || dropped.contains(-1) {
                     return Result::Ok(false);
                 }
@@ -2512,9 +2509,9 @@ impl Maker {
 /// The code the runtime calls body `index` by: the context and the address of the words
 /// of its parameters.
 fn entry_graph(Whole w, int index) -> Result<Graph, string> {
-    let f = w.func(index);
+    let f = w.callee(index);
     let c = Code::new([Width::I64, Width::I64]);
-    if f.ret_more.len() > 0 {
+    if f.more {
         // Only a call that names it gets all its words.
         let _ = c.call("coil_native_unwind", [0, c.int(TRAP_HELPER), c.int(NO_SITE)]);
         c.ret(c.int(0));
@@ -2522,9 +2519,8 @@ fn entry_graph(Whole w, int index) -> Result<Graph, string> {
     }
     let args: Vec<int> = [0];
     let k = 0;
-    for p in f.params {
+    for ty in f.params {
         let word = c.load(1, 8 * k);
-        let ty = f.ty(p);
         args.push(
             if ty == Ty::F64 {
                 c.float(word)
@@ -2536,7 +2532,7 @@ fn entry_graph(Whole w, int index) -> Result<Graph, string> {
         );
         k += 1;
     }
-    let width = result_width(f);
+    let width = f.width;
     let r = c.push(Node::Direct(body_name(index), args, width));
     if width == Width::I64Pair {
         c.store(0, CTX_RET_HI, c.push(Node::Word(r, 1)));
