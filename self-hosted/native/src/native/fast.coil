@@ -50,21 +50,12 @@ fn fast_byte_at(int ctx, int s, int at) -> int {
     return load8(wrapping_add(text_bytes(s), at));
 }
 
-// `map_find` with what the table and the keys say read once. Few values live at a time in
-// each part, so that they are in registers.
+// `map_find` with what the table and the keys say read once.
 #[no_alloc]
 fn fast_map_find(int ctx, int t, int keys, int h, int k, int mode) -> int {
     let ix = fast_cells(t);
-    if ix == 0 || words_of(keys) == 0 {
+    if ix == 0 || fast_words(keys) == 0 {
         return map_find(ctx, t, keys, h, k, mode);
-    }
-    if mode == 1 {
-        return fast_find_number(
-            wrapping_add(ix, 32),
-            map_tag(h, load64(wrapping_add(ix, 24))) << 32,
-            keys,
-            k,
-        );
     }
     return fast_find_key(
         wrapping_add(ix, 32),
@@ -77,40 +68,232 @@ fn fast_map_find(int ctx, int t, int keys, int h, int k, int mode) -> int {
     );
 }
 
-// The words of the table `t`, or 0 where it is none.
+// The same for a key that is a number, which `body.coil` calls where the call says so.
+#[no_alloc]
+fn fast_map_find_number(int ctx, int t, int keys, int h, int k) -> int {
+    let ix = fast_cells(t);
+    if ix == 0 || fast_words(keys) == 0 {
+        return map_find(ctx, t, keys, h, k, 1);
+    }
+    return fast_find_number(ix, fast_tag(ix, h), keys, k);
+}
+
+// `map_upsert` for a key that is a number.
+#[no_alloc]
+fn fast_map_upsert_number(int ctx, int t, int keys, int h, int k) -> int {
+    let ix = fast_cells(t);
+    if ix == 0 || t == keys || fast_words(keys) == 0 {
+        return map_upsert(ctx, t, keys, h, k, 1);
+    }
+    let found = fast_find_number(ix, fast_tag(ix, h), keys, k);
+    if found >= 0 {
+        return found;
+    }
+    return wrapping_sub(-1, map_add_slot(t, wrapping_add(load64(fast_words(t)), 1), h));
+}
+
+// `map_put` of a map that nothing else has and that has room; `how` is how keys are compared
+// and, times 4, whether a value that is there gives way. Nothing is changed before all
+// is known to be plain.
+#[no_alloc]
+fn fast_map_put(int ctx, int m, int h, int k, int v, int how) -> int {
+    let at = fast_map_fields(m);
+    if at != 0 {
+        let t = load64(at);
+        let keys = load64(wrapping_add(at, 8));
+        let ix = fast_table(t, load64(wrapping_add(t, LAYOUT_ARRAY_PTR_AT)));
+        if ix != 0 && fast_own_words(keys) && fast_own_words(load64(wrapping_add(at, 16))) {
+            let tag = fast_tag(ix, h);
+            let found = if how & 3 == 1 {
+                fast_find_number(ix, tag, keys, k)
+            } else {
+                fast_find_key(
+                    wrapping_add(ix, 32),
+                    (tag >> 32) & 4294967295,
+                    load64(ix),
+                    keys,
+                    k,
+                    how & 3,
+                    ctx,
+                )
+            };
+            let values = load64(wrapping_add(at, 16));
+            if found >= 0 {
+                if how & 4 == 0 {
+                    return found;
+                }
+                if found < load64(wrapping_add(values, LAYOUT_ARRAY_LEN_AT)) {
+                    fast_map_set(ctx, values, found, v);
+                    return found;
+                }
+            } else {
+                let slot = fast_map_add(t, keys, values, tag);
+                if slot >= 0 {
+                    fast_map_append(ctx, keys, k);
+                    fast_map_append(ctx, values, v);
+                    return wrapping_sub(-1, slot);
+                }
+            }
+        }
+    }
+    return map_put(ctx, m, h, k, v, how & 3, how >> 2);
+}
+
+// Where the table, the keys and the values of map `m` are named, if it is as maps are and
+// has the table for itself, else 0.
+#[inline(always)]
+#[no_alloc]
+fn fast_map_fields(int m) -> int {
+    if m == 0 || m & 7 != 0 || load8(m) != KIND_INSTANCE ||
+       load8(wrapping_add(m, LAYOUT_STORE_TAG_AT)) != LAYOUT_STORE_INLINE_TAG ||
+       load8(wrapping_add(m, LAYOUT_STORE_LEN_AT)) < 3 {
+        return 0;
+    }
+    let at = wrapping_add(m, LAYOUT_STORE_SLOTS_AT);
+    if !fast_own_words(load64(at)) {
+        return 0;
+    }
+    return at;
+}
+
+// Whether `o` is an array of words that has one name.
+#[inline(always)]
+#[no_alloc]
+fn fast_own_words(int o) -> bool {
+    // The kind and the flags are beside each other.
+    return o != 0 && load16(o) & (255 | (LAYOUT_FLAG_SHARED << 8)) == KIND_ARRAY &&
+           load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT)) == LAYOUT_ARRAY_WORDS_TAG;
+}
+
+// Element `at` of the array `o` of words becomes `v`.
 #[no_alloc]
 #[inline(never)]
+fn fast_map_set(int ctx, int o, int at, int v) {
+    let place = wrapping_add(load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT)), at << 3);
+    let old = load64(place);
+    store64(place, v);
+    if may_own(o) {
+        if fast_named(ctx, v) {
+            rc(ctx, v, 0);
+        }
+        if fast_named(ctx, old) {
+            rc(ctx, old, 1);
+        }
+    }
+}
+
+// `v` goes behind the words of the array `o`, which has room.
+#[inline(always)]
+#[no_alloc]
+fn fast_map_append(int ctx, int o, int v) {
+    let n = load64(wrapping_add(o, LAYOUT_ARRAY_LEN_AT));
+    store64(wrapping_add(load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT)), n << 3), v);
+    store64(wrapping_add(o, LAYOUT_ARRAY_LEN_AT), wrapping_add(n, 1));
+    store8(wrapping_add(o, LAYOUT_ARRAY_REFS_AT), 1);
+    if load8(wrapping_add(o, LAYOUT_ARRAY_ELEM_KIND_AT)) != WORD_SCALAR && fast_named(ctx, v) {
+        rc(ctx, v, 0);
+    }
+}
+
+// Whether the array `o` of `n` words has room for one more.
+#[inline(always)]
+#[no_alloc]
+fn fast_map_room(int o, int n) -> bool {
+    return load64(wrapping_add(o, LAYOUT_ARRAY_LEN_AT)) == n &&
+           n < load64(wrapping_add(o, LAYOUT_ARRAY_CAP_AT));
+}
+
+// `map_add_slot` where the table, the keys and the values have room, or -1 and nothing done.
+#[no_alloc]
+#[inline(never)]
+fn fast_map_add(int t, int keys, int values, int tag) -> int {
+    let ix = load64(wrapping_add(t, LAYOUT_ARRAY_PTR_AT));
+    let n = load64(wrapping_add(t, LAYOUT_ARRAY_LEN_AT));
+    let slot = wrapping_sub(n, wrapping_add(load64(ix), wrapping_add(MAP_HEADER, 1)));
+    let used = load64(wrapping_add(ix, 8));
+    if used < 0 || wrapping_add(used, 1) << MAP_LOAD_SHIFT > wrapping_add(load64(ix), 1) {
+        return -1;
+    }
+    if !fast_map_room(keys, slot) || !fast_map_room(values, slot) ||
+       n >= load64(wrapping_add(t, LAYOUT_ARRAY_CAP_AT)) {
+        return -1;
+    }
+    // At most half of the cells are taken, so there is one that is not.
+    let i = ((tag >> 32) & 4294967295) & load64(ix);
+    let c = load64(wrapping_add(wrapping_add(ix, i << 3), 32));
+    while c != 0 && c & MAP_TOMB_CELL != MAP_TOMB_CELL {
+        i = wrapping_add(i, 1) & load64(ix);
+        c = load64(wrapping_add(wrapping_add(ix, i << 3), 32));
+    }
+    store64(wrapping_add(wrapping_add(ix, i << 3), 32), tag | wrapping_add(slot, 1));
+    if c == 0 {
+        store64(wrapping_add(ix, 8), wrapping_add(used, 1));
+    }
+    store64(wrapping_add(ix, 16), wrapping_add(load64(wrapping_add(ix, 16)), 1));
+    store64(wrapping_add(ix, n << 3), i);
+    store64(wrapping_add(t, LAYOUT_ARRAY_LEN_AT), wrapping_add(n, 1));
+    return slot;
+}
+
+// `map_tag` of hash `h` in the table with the words `ix`, in the upper half, as in a cell.
+#[inline(always)]
+#[no_alloc]
+fn fast_tag(int ix, int h) -> int {
+    let seed = load64(wrapping_add(ix, 24));
+    h = h ^ seed;
+    h = wrapping_mul(h, MIX_K) ^ coil_rt_umulh(h, MIX_K);
+    h = h ^ (seed << 32) ^ ((seed >> 32) & 4294967295);
+    h = wrapping_mul(h, COMBINE_K) ^ coil_rt_umulh(h, COMBINE_K);
+    return (h >> 32) << 32;
+}
+
+// The words of the table `t`, or 0 where it is none.
+#[inline(always)]
+#[no_alloc]
 fn fast_cells(int t) -> int {
-    let ix = words_of(t);
+    let ix = fast_words(t);
     if ix == 0 {
         return 0;
     }
+    return fast_table(t, ix);
+}
+
+// `ix`, the words of the array `t`, if they are a table's, else 0.
+#[inline(always)]
+#[no_alloc]
+fn fast_table(int t, int ix) -> int {
     let len = load64(wrapping_add(t, LAYOUT_ARRAY_LEN_AT));
     if len < MAP_HEADER {
         return 0;
     }
     // A mask has all its bits from the lowest up, and there are as many cells.
     let mask = load64(ix);
-    if mask < 0 {
-        return 0;
-    }
-    if mask & wrapping_add(mask, 1) != 0 {
-        return 0;
-    }
-    if len <= wrapping_add(mask, MAP_HEADER) {
+    if mask < 0 || mask & wrapping_add(mask, 1) != 0 || len <= wrapping_add(mask, MAP_HEADER) {
         return 0;
     }
     return ix;
 }
 
-// Which of `keys` is the word `k`, by the cells at `cells`, or -1. `tag` is in the upper
-// half, as in a cell. It calls nothing, and reads again what it seldom needs.
+// `words_of`, in place.
+#[inline(always)]
+#[no_alloc]
+fn fast_words(int o) -> int {
+    if o == 0 ||
+       load8(o) != KIND_ARRAY ||
+       load8(wrapping_add(o, LAYOUT_ARRAY_DATA_AT)) != LAYOUT_ARRAY_WORDS_TAG {
+        return 0;
+    }
+    return load64(wrapping_add(o, LAYOUT_ARRAY_PTR_AT));
+}
+
+// Which of `keys` is the word `k`, by the table with the words `ix`, or -1. `tag` is in the
+// upper half, as in a cell. It calls nothing, and reads again what it seldom needs.
 #[no_alloc]
 #[inline(never)]
-fn fast_find_number(int cells, int tag, int keys, int k) -> int {
-    let i = ((tag >> 32) & 4294967295) & load64(wrapping_sub(cells, 32));
+fn fast_find_number(int ix, int tag, int keys, int k) -> int {
+    let i = ((tag >> 32) & 4294967295) & load64(ix);
     while true {
-        let c = load64(wrapping_add(cells, i << 3));
+        let c = load64(wrapping_add(wrapping_add(ix, i << 3), 32));
         if c == 0 {
             return -1;
         }
@@ -124,8 +307,8 @@ fn fast_find_number(int cells, int tag, int keys, int k) -> int {
                 }
             }
         }
-        i = wrapping_add(i, 1) & load64(wrapping_sub(cells, 32));
-        if i == ((tag >> 32) & 4294967295) & load64(wrapping_sub(cells, 32)) {
+        i = wrapping_add(i, 1) & load64(ix);
+        if i == ((tag >> 32) & 4294967295) & load64(ix) {
             return -1;
         }
     }

@@ -193,7 +193,9 @@ fn plain_graph(Func f, bool hooked, Around around) -> Result<Graph, string> {
         widths.push(Width::I64);
     }
     let c = Code::new(widths);
-    let p = new Plain(Frame::new(f, c), hooked, around, -1, -1);
+    // What it computes of numbers only is a number wherever it is read, and in no register.
+    let known = follow(f, constants(f), around.shares, around.cycles);
+    let p = new Plain(Frame::of(f, c, known), hooked, around, -1, -1);
     return p.graph();
 }
 
