@@ -3,8 +3,8 @@
 Makes a machine code object of a program that [`link`](../link) made, with
 [Armature](https://github.com/ardax-corp/armature) as the backend: no Cranelift and nothing of the
 Rust compiler is in it. `tools/coil.coil` is the command: `package` makes a program, `run` runs it
-from memory, and `test` runs files of tests so; `debug` and `mutate` stop with an error that says
-they are not there yet.
+from memory, `test` runs files of tests so, and `mutate` tests the tests; `debug` stops with an
+error that says it is not there yet.
 
 - `native::program` makes the object: the program's functions, then those of the runtime they
   need, and the data. The runtime is `compiler/src/prelude/rt.coil`, as for the other engines,
@@ -38,6 +38,9 @@ they are not there yet.
   `native::headers` what the first lines of a file ask for, `native::order` the order of the
   tests. `native::contracts` writes tests of the contracts, `native::examples` finds the examples
   in docs.
+- `native::coverage` adds up which lines the tests ran, from the probes that `link::probes` puts
+  in a program and that count in memory all copies of the process share (`native::counters`).
+- `native::mutate` is `coil mutate`, and `native::sites` finds what it changes in a source.
 - `native::driver` reads the command line of `tools/coil.coil`.
 
 To make a program, with Armature (e7a4cab) beside this repository:
@@ -80,8 +83,26 @@ command above, in place of the objects. The memory strategies are
 The process makes the runtime once. A copy of it (`fork`) compiles each file, and a copy of that
 runs each test, so a crash ends one test and nothing is compiled or read twice.
 
-It does not have `--coverage`, `// @spills`, the warnings of files that pass, and contract tests of
-a function that an attribute macro wrote.
+`--coverage` says which lines of the project (the files below the current folder, but for
+`.deps/`) the tests ran, and writes `target/coverage/lcov.info`; `--coverage-out FILE` writes
+another file, and `--coverage-per-test FILE` the lines of each test as JSON. Each block of a
+function gets one probe for each line it runs something of, before the optimizer, which then
+leaves the function as it is: the count is of the source, not of what became of it, and such a
+program is slower. Without the flag a program has no probes and is the same as before. The lines
+of a function that nothing calls count as not run; those of a generic one that nothing uses, which
+is not compiled, are where its statements begin (`native::unmade`). Threads count without a lock, so a line that several run at
+once may show fewer times than it ran, but never none.
+
+`./coil mutate [PATH]` runs the tests once with the lines counted, then changes the sources in one
+place at a time (`<` to `<=`, `+` to `-`, a condition to its opposite, a number to another) and
+runs, for each change, the tests that pass its line until one fails. What no test notices is
+listed, and the score is the share that some test did. Each change is compiled in a copy of the
+process, which has the runtime already, and nothing on the disk changes. It takes `--files GLOB`,
+`--operators LIST`, `--timeout-factor N`, `--wall-timeout SECONDS`, `--min-score PERCENT`,
+`--contract-runs`, `--json`, `--seed`, `-j` and `-v`. A line, or the whole function when it is
+the line where that begins or the one above, stays as it is with `// coil:no-mutate`.
+
+It does not have `// @spills`, and contract tests of a function that an attribute macro wrote.
 
 ## Other machines
 
@@ -102,8 +123,7 @@ qemu, whose `posix_spawn` does not say that there is no such program.
 
 What is missing:
 
-- `coil debug` and `mutate` from memory, and `run` and `test` on other machines than x86-64 Linux.
+- `coil debug` from memory, and `run`, `test` and `mutate` on other machines than x86-64 Linux.
 - Debug information; a backtrace has the functions and lines, as the runtime keeps them.
-- `coil test --coverage` and what else needs probes.
 - A generator always has a stack of its own.
 - `#[memory(MarkSweep)]` does not collect in one test of pressure (`tests/mem/marksweep_collect.coil`).

@@ -1,0 +1,119 @@
+// Links small programs with probes and looks at where these are.
+use collections::sort;
+use compiler::compile::compile;
+use compiler::compile::compile_for;
+use compiler::target::this_target;
+use link::link::Linked;
+use link::link::Piece;
+use link::link::link;
+use link::link::link_counted;
+use link::memory::Memory;
+use link::probes::Line;
+use link::probes::is_test;
+use link::probes::line_at;
+use link::probes::line_starts;
+use mir::inst::Op;
+use mir::verify::verify;
+use opt::optimize::optimize_program;
+use tests::assert;
+
+/// The program `source`, whose lines are counted.
+fn counted(string source) -> Result<Linked, string> {
+    let machine = this_target();
+    machine.ends = true;
+    let program = compile_for(source, fn (string _) => Option::None, machine);
+    let part = new Piece(program, "", ["a.coil"], false, []);
+    return link_counted([part], true, Memory::counting(), fn (string path) => path == "a.coil");
+}
+
+fn numbers(Vec<Line> lines) -> string {
+    let all: Vec<int> = [];
+    for x in lines {
+        if !has(all, x.line) {
+            all.push(x.line);
+        }
+    }
+    let out = "";
+    for n in sort(all) {
+        out += n.show() + " ";
+    }
+    return out;
+}
+
+fn has(Vec<int> all, int n) -> bool {
+    for x in all {
+        if x == n {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// How many probes the bodies have, which are right.
+fn probes(Linked l) -> int {
+    let n = 0;
+    for b in l.section.bodies {
+        if let Result::Err(why) = verify(b.func) {
+            panic why;
+        }
+        for block in b.func.blocks {
+            for x in block.insts {
+                if let Op::Probe { id: _ } = x.op {
+                    n += 1;
+                }
+            }
+        }
+    }
+    return n;
+}
+
+static let SOURCE: string = "fn sign(int x) -> int {
+    if x < 0 {
+        return 0 - 1;
+    }
+    while x > 100 {
+        x = x - 1;
+        if x == 200 {
+            break;
+        }
+    }
+    return x;
+}
+fn never(int x) -> int {
+    return x * 2;
+}
+test(\"one\") {
+    let _ = sign(5);
+}
+";
+
+test("each line that runs something has a probe, and a function nobody calls is idle") {
+    let l = counted(SOURCE)?;
+    assert!(probes(l) == l.probes.len());
+    assert!(numbers(l.probes) == "2 3 5 6 7 8 11 ", numbers(l.probes));
+    assert!(numbers(l.idle) == "14 ", numbers(l.idle));
+}
+
+test("a program that is made faster keeps its probes") {
+    let l = counted(SOURCE)?;
+    optimize_program(l.section, l.roots());
+    assert!(probes(l) == l.probes.len());
+}
+
+test("without a count there are none") {
+    let l = link([new Piece(compile(SOURCE), "", ["a.coil"], false, [])], true, Memory::counting())?;
+    assert!(probes(l) == 0 && l.probes.len() == 0 && l.idle.len() == 0);
+}
+
+test("the line of a byte") {
+    let starts = line_starts("ab\n\nc");
+    assert!(line_at(starts, 0) == 1);
+    assert!(line_at(starts, 2) == 1);
+    assert!(line_at(starts, 3) == 2);
+    assert!(line_at(starts, 4) == 3);
+}
+
+test("a lambda in a test is not the test") {
+    assert!(is_test("__zs_test_0") && is_test("__zs_test_12"));
+    assert!(!is_test("__zs_test_0$lambda1") && !is_test("main"));
+}

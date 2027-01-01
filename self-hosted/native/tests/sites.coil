@@ -1,0 +1,128 @@
+use native::mutate::is_named;
+use native::sites::KINDS;
+use native::sites::Site;
+use native::sites::cut;
+use native::sites::kinds_in;
+use native::sites::sites_of;
+use tests::assert;
+use text::{Joined, Searchable, Text};
+
+/// The changes of `source`, each as its line and what is there then.
+fn changes(string source, string kinds) -> Result<Vec<string>, string> {
+    let out: Vec<string> = [];
+    for s in sites_of(source, kinds_in(kinds)?)? {
+        out.push(s.line.show() + " " + s.applied(source).split("\n")[s.line - 1].trim());
+    }
+    return Result::Ok(out);
+}
+
+fn told(string source, Site s) -> string {
+    return s.line.show() + " " + s.scope.show() + " " + cut(source, s.start, s.end) + " " + s.to;
+}
+
+test("an operator changes where it is written") {
+    let got = changes(
+        "fn f(int a, int b) -> bool {\n    return (a + 1) * b <= 10 && a != b;\n}\n",
+        "",
+    )?;
+    let want: Vec<string> = [
+        "2 return (a - 1) * b <= 10 && a != b;",
+        "2 return (a + 0) * b <= 10 && a != b;",
+        "2 return (a + 1) / b <= 10 && a != b;",
+        "2 return (a + 1) * b < 10 && a != b;",
+        "2 return (a + 1) * b <= 11 && a != b;",
+        "2 return (a + 1) * b <= 10 || a != b;",
+        "2 return (a + 1) * b <= 10 && a == b;",
+    ];
+    assert!(got.join("\n") == want.join("\n"), got.join("\n"));
+}
+
+test("conditions and literals") {
+    let got = changes(
+        "fn g(int n) -> bool {\n    let ok = true;\n    while n > 0 {\n        n = n - 2;\n    }\n    if ok {\n        return false;\n    }\n    return ok;\n}\n",
+        "cond, bool",
+    )?;
+    let want: Vec<string> = [
+        "2 let ok = false;",
+        "3 while !(n > 0) {",
+        "6 if !(ok) {",
+        "7 return true;",
+    ];
+    assert!(got.join("\n") == want.join("\n"), got.join("\n"));
+}
+
+test("a change has the line of its operator and that of its function") {
+    let source = "fn h(int a) -> int {\n    return a\n        - 3;\n}\n";
+    let got = sites_of(source, kinds_in("arith")?)?;
+    assert!(got.len() == 1);
+    assert!(told(source, got[0]) == "3 1 - +");
+}
+
+test("tests and what says coil:no-mutate stay") {
+    let source = "fn keep(int a) -> int { return a + 1; }
+fn quiet(int a) -> int { return a + 1; } // coil:no-mutate
+// coil:no-mutate
+fn skip(int a) -> int {
+    return a + 1;
+}
+#[test]
+fn t() -> Result<(), string> { if !(keep(1) == 2) { raise \"assertion failed\"; } }
+test(\"x\") { if !(1 + 1 == 2) { raise \"assertion failed\"; } }
+";
+    let got = sites_of(source, kinds_in("")?)?;
+    assert!(got.len() == 2);
+    assert!(got[0].line == 1 && got[1].line == 1);
+}
+
+test("places are bytes, also behind letters of more than one") {
+    let source = "fn s() -> bool { let t = \"é→\"; return 1 < 2; }\n";
+    let got = changes(source, "boundary")?;
+    assert!(got.len() == 1);
+    assert!(got[0].contains("return 1 <= 2;"));
+}
+
+test("outside a function a line stands for itself, and the greatest number stays") {
+    let source = "fn f() -> int {\n    return 1;\n}\nstatic let n: int = 2 + 9223372036854775807;\n";
+    let got: Vec<string> = [];
+    for s in sites_of(source, kinds_in("")?)? {
+        got.push(told(source, s));
+    }
+    assert!(got.join("|") == "2 1 1 0|4 4 2 3|4 4 + -", got.join("|"));
+}
+
+test("a contract stays") {
+    let source = "fn f(int x) -> int\n    requires x >= 0\n    ensures result > x\n{\n    return x + 1;\n}\n";
+    let got = sites_of(source, kinds_in("")?)?;
+    assert!(got.len() == 2);
+    assert!(got[0].line == 5 && got[1].line == 5);
+}
+
+test("the kinds by their names") {
+    let all = kinds_in("")?;
+    assert!(all.len() == KINDS.len());
+    let two = kinds_in("int,arith")?;
+    assert!(two.len() == 2);
+    assert!(kinds_in("nope").is_err());
+}
+
+test("a file that cannot be read has no places") {
+    let all = kinds_in("")?;
+    assert!(sites_of("fn f( {", all).is_err());
+}
+
+test("patterns of paths") {
+    assert!(is_named("src/*.coil", "src/a.coil"));
+    assert!(!is_named("src/*.coil", "src/b/a.coil"));
+    assert!(is_named("src/**/*.coil", "src/b/c/a.coil"));
+    assert!(is_named("src/**/*.coil", "src/a.coil"));
+    assert!(is_named("**", "src/a.coil"));
+    assert!(is_named("src/?.coil", "src/a.coil"));
+    assert!(!is_named("src?a.coil", "src/a.coil"));
+    assert!(!is_named("src/a", "src/a.coil"));
+}
+
+test("what runs while compiling stays") {
+    let source = "macro twice(Expr x) -> Code {\n    let n = 1 + 1;\n    return quote expr { ${x} };\n}\ncomptime {\n    let n = 1 + 1;\n}\n";
+    let got = sites_of(source, kinds_in("")?)?;
+    assert!(got.len() == 0);
+}

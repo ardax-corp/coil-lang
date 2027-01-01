@@ -31,10 +31,20 @@ use native::headers::has_needs;
 use native::headers::old_spelling;
 use native::headers::told;
 use native::headers::unescaped;
+use native::coverage::Coverage;
+use native::coverage::Hit;
+use native::coverage::Project;
+use native::coverage::Ran;
+use native::coverage::Wanted;
+use native::coverage::Watch;
+use native::coverage::put_file;
+use native::coverage::wanted;
 use native::jit::Loaded;
 use native::jit::loaded;
 use native::jit::open_libraries;
 use native::jit::page_size;
+use native::json::or_null;
+use native::json::quoted;
 use native::kept::int_at;
 use native::kept::put_int;
 use native::kept::put_text;
@@ -74,6 +84,11 @@ class Suite {
     /// Whether the files' own tests run, and the examples in their docs.
     pub tests: bool,
     pub docs: bool,
+    /// Whether the lines that the tests run are counted, and what is written of it.
+    pub coverage: bool,
+    pub wanted: Option<Wanted>,
+    /// Tells nothing.
+    pub silent: bool,
 }
 
 /// How a test ended.
@@ -84,6 +99,14 @@ class Case {
     pub why: string,
     pub out: Vec<byte>,
     pub err: Vec<byte>,
+    /// How long it took, and the lines it ran where they were counted.
+    pub nanos: int,
+    pub hits: Option<Vec<Hit>>,
+}
+
+/// A test that is `ok`, or not for this reason, without having run.
+fn unrun(string name, bool ok, string why, string said) -> Case {
+    return new Case(name, ok, false, why, [], to_bytes(said), 0, Option::None);
 }
 
 /// What is known of a file once its tests ran.
@@ -99,14 +122,16 @@ class Told {
     pub known: string,
     /// The files of the project that it uses, with contracts or examples of their own.
     pub uses: Vec<string>,
+    /// The lines of its program that count.
+    pub ran: Ran,
 }
 
 fn nothing_told() -> Told {
-    return new Told(false, true, "", "", [], false, "", []);
+    return as_a_whole(true, "", "").by_cases();
 }
 
 fn as_a_whole(bool ok, string why, string said) -> Told {
-    return new Told(true, ok, why, said, [], false, "", []);
+    return new Told(true, ok, why, said, [], false, "", [], new Ran([], []));
 }
 
 /// The bytes as text, with `?` for what is none.
@@ -127,7 +152,22 @@ fn text_of(Vec<byte> bytes) -> string {
     return from_bytes(out).unwrap_or("");
 }
 
+fn put_hits(Vec<byte> out, Vec<Hit> hits) {
+    put_int(out, hits.len());
+    for x in hits {
+        put_int(out, x.file);
+        put_int(out, x.line);
+        put_int(out, x.times);
+    }
+}
+
 impl Told {
+    /// The same for a file whose tests say whether it is right.
+    pub fn by_cases() -> Told {
+        self.decided = false;
+        return self;
+    }
+
     pub fn packed() -> Vec<byte> {
         let out: Vec<byte> = [];
         for flag in [self.decided, self.ok, self.skipped] {
@@ -144,7 +184,12 @@ impl Told {
             put_text(out, to_bytes(c.why));
             put_text(out, c.out);
             put_text(out, c.err);
+            put_int(out, c.nanos);
+            put_int(out, c.hits.is_some() as int);
+            put_hits(out, c.hits.unwrap_or(Vec::new()));
         }
+        put_text(out, to_bytes(self.ran.files.join("\n")));
+        put_hits(out, self.ran.lines);
         return out;
     }
 }
@@ -156,9 +201,31 @@ shared class Reader {
 }
 
 impl Reader {
-    pub fn flag() -> bool {
+    pub fn number() -> int {
         self.at += 8;
-        return int_at(self.bytes, self.at - 8) == 1;
+        return int_at(self.bytes, self.at - 8);
+    }
+
+    pub fn flag() -> bool {
+        return self.number() == 1;
+    }
+
+    pub fn hits() -> Vec<Hit> {
+        let out: Vec<Hit> = [];
+        for _ in 0..self.number() {
+            out.push(new Hit(self.number(), self.number(), self.number()));
+        }
+        return out;
+    }
+
+    /// The names in a text with one on each line.
+    pub fn names() -> Vec<string> {
+        let text = self.text();
+        return if text == "" {
+            []
+        } else {
+            text.split("\n")
+        };
     }
 
     pub fn part() -> Vec<byte> {
@@ -172,22 +239,35 @@ impl Reader {
     }
 
     pub fn told() -> Told {
-        let out = new Told(self.flag(), self.flag(), "", "", [], self.flag(), "", []);
+        let out = nothing_told();
+        out.decided = self.flag();
+        out.ok = self.flag();
+        out.skipped = self.flag();
         out.why = self.text();
         out.said = self.text();
         out.known = self.text();
-        for f in self.text().split("\n") {
-            if f != "" {
-                out.uses.push(f);
-            }
-        }
-        let n = int_at(self.bytes, self.at);
-        self.at += 8;
-        for _ in 0..n {
+        out.uses = self.names();
+        for _ in 0..self.number() {
             let ok = self.flag();
             let late = self.flag();
-            out.cases.push(new Case(self.text(), ok, late, self.text(), self.part(), self.part()));
+            let c = new Case(
+                self.text(),
+                ok,
+                late,
+                self.text(),
+                self.part(),
+                self.part(),
+                self.number(),
+                Option::None,
+            );
+            let counted = self.flag();
+            let hits = self.hits();
+            if counted {
+                c.hits = Option::Some(hits);
+            }
+            out.cases.push(c);
         }
+        out.ran = new Ran(self.names(), self.hits());
         return out;
     }
 }
@@ -339,7 +419,16 @@ fn judged(string name, bool alone, Ended how, Vec<byte> out, Vec<byte> err) -> C
             }
         }
     }
-    return new Case(name, said && how.signal == 0 && how.status == 0, how.late(), why, out, err);
+    return new Case(
+        name,
+        said && how.signal == 0 && how.status == 0,
+        how.late(),
+        why,
+        out,
+        err,
+        0,
+        Option::None,
+    );
 }
 
 impl Suite {
@@ -371,7 +460,13 @@ impl Suite {
             100,
             true,
             true,
+            false,
+            wanted(argv),
+            false,
         );
+        if s.wanted.is_some() {
+            s.count_lines();
+        }
         for i in 0..argv.len() {
             let a = argv[i];
             let next = if i + 1 < argv.len() {
@@ -409,6 +504,13 @@ impl Suite {
             s.jobs = 1;
         }
         return Result::Ok(s);
+    }
+
+    /// Has the programs count the lines of the project that they run.
+    pub fn count_lines() {
+        let project = Project::here();
+        self.coverage = true;
+        self.make.count(fn (string path) use (project) => project.name_of(path) != "");
     }
 
     /// The files to run.
@@ -469,8 +571,9 @@ impl Suite {
         return slice_bytes(file, most.len(), file.len()).unwrap_or(file);
     }
 
-    /// Runs a test in a copy of this process: number `n`, or `main` with -1.
-    pub fn case(Loaded program, string file, string name, int n, string at) -> Case {
+    /// Runs a test in a copy of this process, for as many milliseconds at most if not 0:
+    /// number `n`, or `main` with -1.
+    pub fn case(Loaded program, string file, string name, int n, string at, int millis) -> Case {
         let run = fn () use (program, file, n) {
             if n >= 0 {
                 if let Result::Err(why) = program.choose(n) {
@@ -482,11 +585,12 @@ impl Suite {
                 Result::Err(why) => panic why,
             };
         };
-        let how = match started(at + ".out", at + ".err", self.seconds, run) {
+        let since = mono_nanos();
+        let how = match started(at + ".out", at + ".err", millis, run) {
             Result::Ok(id) => ended(id),
             Result::Err(why) => Result::Err(why),
         };
-        return match how {
+        let out = match how {
             Result::Ok(how) => judged(
                 name,
                 n < 0,
@@ -494,8 +598,23 @@ impl Suite {
                 read_bytes(at + ".out").unwrap_or(Vec::new()),
                 read_bytes(at + ".err").unwrap_or(Vec::new()),
             ),
-            Result::Err(why) => new Case(name, false, false, why, [], []),
+            Result::Err(why) => unrun(name, false, why, ""),
         };
+        out.nanos = mono_nanos() - since;
+        return out;
+    }
+
+    /// The program of `file` with this text, and with tests of its contracts.
+    pub fn made(string file, string source) -> Result<Linked, string> {
+        let make = self.make;
+        let find = fn (string path) use (make, file) => make.text_at(file, path);
+        let more = contract_tests(source, find, self.tries);
+        let made = self.make.linked_text(file, source + more);
+        if made.is_err() && more != "" {
+            // A macro may have changed the functions: the file's own tests still run.
+            return self.make.linked_text(file, source);
+        }
+        return made;
     }
 
     /// Compiles `file` and runs its tests. `at` is what the names of its files in the
@@ -541,16 +660,12 @@ impl Suite {
         }
         let out = nothing_told();
         if self.tests {
-            let make = self.make;
-            let find = fn (string path) use (make, file) => make.text_at(file, path);
-            let more = contract_tests(source, find, self.tries);
-            let made = self.make.linked_text(file, source + more);
-            if made.is_err() && more != "" {
-                // A macro may have changed the functions: the file's own tests still run.
-                made = self.make.linked_text(file, source);
-            }
-            out = match made {
-                Result::Ok(l) => self.ran(l, source, file, at),
+            out = match self.made(file, source) {
+                Result::Ok(l) => {
+                    let told = self.ran(l, source, file, at);
+                    told.said = l.warnings;
+                    told
+                },
                 Result::Err(said) => as_a_whole(false, "", said),
             };
         }
@@ -566,13 +681,13 @@ impl Suite {
     }
 
     /// The program in memory.
-    fn ready(Linked l) -> Result<Loaded, string> {
+    pub fn ready(Linked l) -> Result<Loaded, string> {
         return loaded(self.runtimes.image(l, self.make.faster, page_size())?);
     }
 
     /// Whether `file` is not below what was named: one of the project that a test uses, of
     /// which only the contracts and the examples are tried.
-    fn is_used(string file) -> bool {
+    pub fn is_used(string file) -> bool {
         for path in self.paths {
             let root = path;
             if path.ends_with(".coil") {
@@ -603,6 +718,26 @@ impl Suite {
                 return as_a_whole(false, why, "");
             },
         };
+        let watch: Option<Watch> = Option::None;
+        if self.coverage {
+            match Watch::over(l, program, file, source) {
+                Result::Ok(w) => {
+                    out.ran = w.ran;
+                    watch = Option::Some(w);
+                },
+                Result::Err(why) => {
+                    return as_a_whole(false, why, "");
+                },
+            }
+        }
+        let suite = self;
+        let run = fn (string name, int n) use (suite, program, file, at, watch) {
+            let c = suite.case(program, file, name, n, at, 1000 * suite.seconds);
+            if let Option::Some(w) = watch {
+                c.hits = Option::Some(w.hits());
+            }
+            return c;
+        };
         if !used {
             for i in 0..l.files.len() {
                 let f = l.files[i];
@@ -610,12 +745,13 @@ impl Suite {
                     continue;
                 }
                 let known = f.starts_with(".deps/") || f.contains("/.deps/") || !self.is_used(f);
-                if !known && (has_contracts(l.sources[i]) || l.sources[i].contains("```")) {
+                if !known &&
+                   (has_contracts(l.sources[i]) || self.docs && l.sources[i].contains("```")) {
                     out.uses.push(f);
                 }
             }
             if l.titles.len() == 0 {
-                out.cases.push(self.case(program, file, file, -1, at));
+                out.cases.push(run(file, -1));
             }
         }
         let order: Vec<int> = match self.seed {
@@ -625,19 +761,10 @@ impl Suite {
         };
         for n in order {
             let name = l.titles[n];
-            if name.starts_with(CONTRACT) {
-                // What does more than read is not called with whatever values.
-                let calm = false;
-                for f in l.calm {
-                    calm = calm || CONTRACT + f == name;
-                }
-                if !calm {
-                    continue;
-                }
-            } else if used {
+            if !is_run(l, name, used) {
                 continue;
             }
-            out.cases.push(self.case(program, file, name, n, at));
+            out.cases.push(run(name, n));
         }
         if used {
             return out;
@@ -689,14 +816,7 @@ impl Suite {
                     out
                         .cases
                         .push(
-                            new Case(
-                                "doc: " + file,
-                                false,
-                                false,
-                                "cannot read its doc examples: " + why,
-                                [],
-                                [],
-                            ),
+                            unrun("doc: " + file, false, "cannot read its doc examples: " + why, ""),
                         );
                 }
                 return;
@@ -714,21 +834,17 @@ impl Suite {
     fn example(Example e, string name, string file, string at) -> Case {
         let own = slice_bytes(file, 0, file.len() - 5).unwrap_or(file) + "__doc_" + e.line.show() +
                   ".coil";
-        let no = fn (string why, string said) use (name) => new Case(
-            name,
-            false,
-            false,
-            why,
-            [],
-            to_bytes(said),
-        );
-        let program = match self.make.linked_text(own, e.program) {
+        let no = fn (string why, string said) use (name) => unrun(name, false, why, said);
+        // The lines that an example runs are not told of.
+        let make = self.make;
+        make.count_nothing();
+        let program = match make.linked_text(own, e.program) {
             Result::Ok(l) => {
                 if e.mode == Mode::CompileFail {
                     return no("`compile_fail` example compiled", "");
                 }
                 if e.mode == Mode::NoRun {
-                    return new Case(name, true, false, "", [], []);
+                    return unrun(name, true, "", "");
                 }
                 if l.main.is_none() {
                     return no("example has no `main` to run", "");
@@ -737,7 +853,7 @@ impl Suite {
             },
             Result::Err(said) => {
                 return if e.mode == Mode::CompileFail {
-                    new Case(name, true, false, "", [], [])
+                    unrun(name, true, "", "")
                 } else {
                     no("example does not compile", said)
                 };
@@ -745,7 +861,7 @@ impl Suite {
         };
         return match program {
             Result::Ok(p) => {
-                let c = self.case(p, own, name, -1, at);
+                let c = self.case(p, own, name, -1, at, 1000 * self.seconds);
                 if e.mode == Mode::ShouldPanic {
                     if c.ok {
                         c.ok = false;
@@ -763,10 +879,17 @@ impl Suite {
     /// Runs all, tells of them, and gives whether all is right.
     pub fn run() -> Result<bool, string> {
         let since = mono_nanos();
+        let report = self.all()?;
+        report.end((mono_nanos() - since) / 10000000);
+        return Result::Ok(report.failed == 0);
+    }
+
+    /// Runs all and tells of each file.
+    pub fn all() -> Result<Report, string> {
         let files = self.files()?;
         open_libraries(self.libraries)?;
         self.make.prepare()?;
-        let report = new Report(self, 0, 0, 0, 0, []);
+        let report = new Report(self, 0, 0, 0, 0, 0, [], Coverage::new(Project::here()));
         report.begin(files.len());
         let folder = format("%s/coil-test-%i", var("TMPDIR").unwrap_or("/tmp"), wall_nanos());
         if create_dir_all(folder).is_err() {
@@ -837,9 +960,23 @@ impl Suite {
             }
         }
         let _ = remove_dir_all(folder);
-        report.end((mono_nanos() - since) / 10000000);
-        return Result::Ok(report.failed == 0);
+        report.coverage.settle();
+        return Result::Ok(report);
     }
+}
+
+/// Whether test `name` of `l` is run. Of a file that is `used` only its contracts are
+/// tried, and what does more than read is not called with whatever values.
+fn is_run(Linked l, string name, bool used) -> bool {
+    if !name.starts_with(CONTRACT) {
+        return !used;
+    }
+    for f in l.calm {
+        if CONTRACT + f == name {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// What the copy that ended wrote, or what became of it.
@@ -928,40 +1065,6 @@ impl Told {
     }
 }
 
-/// `text` as JSON has it.
-fn quoted(string text) -> string {
-    let out: Vec<byte> = to_bytes("\"");
-    for b in to_bytes(text) {
-        let c = b as int;
-        if c == 34 || c == 92 {
-            out.push(92 as byte);
-            out.push(b);
-        } else if c == 10 {
-            out.push(92 as byte);
-            out.push(110 as byte);
-        } else if c < 32 {
-            for x in to_bytes("\\u00") {
-                out.push(x);
-            }
-            let digits = to_bytes("0123456789abcdef");
-            out.push(digits[c >> 4]);
-            out.push(digits[c & 15]);
-        } else {
-            out.push(b);
-        }
-    }
-    out.push(34 as byte);
-    return from_bytes(out).unwrap_or("\"\"");
-}
-
-fn or_null(string text) -> string {
-    return if text == "" {
-        "null"
-    } else {
-        quoted(text)
-    };
-}
-
 /// `s` for more than one.
 fn many(int n) -> string {
     return if n == 1 {
@@ -978,8 +1081,11 @@ shared class Report {
     pub failed: int,
     pub known: int,
     pub skipped: int,
+    /// How many files passed whose warnings were not shown.
+    pub quiet: int,
     /// What to say of each failure at the end.
     pub failures: Vec<string>,
+    pub coverage: Coverage,
 }
 
 /// What a test printed, under the names of the streams.
@@ -997,6 +1103,9 @@ fn printed(Case c) -> string {
 impl Report {
     pub fn begin(int n) {
         let s = self.suite;
+        if s.silent {
+            return;
+        }
         if s.json {
             let seed = match s.seed {
                 Option::Some(seed) => quoted(hex(seed)),
@@ -1023,6 +1132,14 @@ impl Report {
 
     pub fn file(string file, Told told) {
         let s = self.suite;
+        if s.coverage {
+            self.coverage.program(told.ran);
+            for c in told.cases {
+                if let Option::Some(hits) = c.hits {
+                    self.coverage.test(told.ran, file, c.name, c.nanos, hits);
+                }
+            }
+        }
         let failed = told.failed();
         let passed = told.cases.len() - failed;
         if told.decided {
@@ -1107,6 +1224,9 @@ impl Report {
         for b in blocks {
             self.failures.push(b);
         }
+        if s.silent {
+            return;
+        }
         if s.json {
             let _ = println(
                 format(
@@ -1131,66 +1251,126 @@ impl Report {
                     "ok   " + file
                 },
             );
+            if told.said != "" && told.known == "" {
+                let _ = eprintln(
+                    "---- " + file + " (compiler diagnostics) ----\n" + told.said.trim_end(),
+                );
+            }
+        } else if told.said != "" && told.known == "" {
+            self.quiet += 1;
         }
+    }
+
+    /// The failures and what they printed.
+    pub fn tell_failures() {
+        if self.failures.len() == 0 {
+            return;
+        }
+        let _ = eprintln("\nfailures:");
+        for b in self.failures {
+            let _ = eprintln("\n" + b);
+        }
+        let _ = eprintln("\nfailed:");
+        for b in self.failures {
+            let title = b.split("\n")[0];
+            let _ = eprintln("    " + slice_bytes(title, 5, title.len() - 5).unwrap_or(title));
+        }
+    }
+
+    /// Something that went wrong beside the tests.
+    fn trouble(string why) {
+        let _ = if self.suite.json {
+            println("{\"event\":\"error\",\"message\":" + quoted(why) + "}")
+        } else {
+            eprintln(why)
+        };
+    }
+
+    /// Writes what `asked` names, and gives what the last event says of it.
+    fn tell_lines(Wanted asked) -> string {
+        let c = self.coverage;
+        if !self.suite.json {
+            let _ = eprintln("\n" + c.summary().trim_end());
+        }
+        let written = asked.lcov;
+        if let Result::Err(why) = put_file(asked.lcov, c.lcov()) {
+            written = "";
+            self.trouble(why);
+        } else if !self.suite.json {
+            let _ = eprintln("coverage: lcov written to " + asked.lcov);
+        }
+        if asked.tests != "" {
+            if let Result::Err(why) = put_file(asked.tests, c.by_test()) {
+                self.trouble(why);
+            }
+        }
+        return c.event(written);
     }
 
     /// `took` is in hundredths of a second.
     pub fn end(int took) {
         let total = self.passed + self.failed;
+        if !self.suite.json {
+            self.tell_failures();
+            if self.quiet > 0 {
+                let _ = eprintln(
+                    format(
+                        "\n%i passing file%s had compiler warnings (`--verbose` shows them)",
+                        self.quiet,
+                        many(self.quiet),
+                    ),
+                );
+            }
+            let more = if self.known > 0 {
+                format(" %i known failure%s (`// @xfail`);", self.known, many(self.known))
+            } else {
+                ""
+            };
+            if self.skipped > 0 {
+                more += format(" %i skipped (`// @skip`);", self.skipped);
+            }
+            let _ = eprintln(
+                format(
+                    "\ntest result: %s. %i passed; %i failed; %i total;%s finished in %i.%i%is",
+                    if self.failed == 0 {
+                        "ok"
+                    } else {
+                        "FAILED"
+                    },
+                    self.passed,
+                    self.failed,
+                    total,
+                    more,
+                    took / 100,
+                    took / 10 % 10,
+                    took % 10,
+                ),
+            );
+        }
+        let lines = match self.suite.wanted {
+            Option::Some(asked) => self.tell_lines(asked),
+            Option::None => "null",
+        };
+        let seed = match self.suite.seed {
+            Option::Some(seed) => hex(seed),
+            Option::None => "",
+        };
         if self.suite.json {
             let _ = println(
                 format(
-                    "{\"event\":\"summary\",\"ok\":%s,\"passed\":%i,\"failed\":%i,\"total\":%i,\"known_failures\":%i,\"skipped\":%i}",
+                    "{\"event\":\"summary\",\"ok\":%s,\"passed\":%i,\"failed\":%i,\"total\":%i,\"known_failures\":%i,\"skipped\":%i,\"seed\":%s,\"coverage\":%s}",
                     (self.failed == 0).show(),
                     self.passed,
                     self.failed,
                     total,
                     self.known,
                     self.skipped,
+                    or_null(seed),
+                    lines,
                 ),
             );
-            return;
-        }
-        if self.failures.len() > 0 {
-            let _ = eprintln("\nfailures:");
-            for b in self.failures {
-                let _ = eprintln("\n" + b);
-            }
-            let _ = eprintln("\nfailed:");
-            for b in self.failures {
-                let title = b.split("\n")[0];
-                let _ = eprintln("    " + slice_bytes(title, 5, title.len() - 5).unwrap_or(title));
-            }
-        }
-        let more = if self.known > 0 {
-            format(" %i known failure%s (`// @xfail`);", self.known, many(self.known))
-        } else {
-            ""
-        };
-        if self.skipped > 0 {
-            more += format(" %i skipped (`// @skip`);", self.skipped);
-        }
-        let _ = eprintln(
-            format(
-                "\ntest result: %s. %i passed; %i failed; %i total;%s finished in %i.%i%is",
-                if self.failed == 0 {
-                    "ok"
-                } else {
-                    "FAILED"
-                },
-                self.passed,
-                self.failed,
-                total,
-                more,
-                took / 100,
-                took / 10 % 10,
-                took % 10,
-            ),
-        );
-        if self.failed > 0 {
-            if let Option::Some(seed) = self.suite.seed {
-                let _ = eprintln("rerun in this order with `--seed " + hex(seed) + "`");
-            }
+        } else if self.failed > 0 && seed != "" {
+            let _ = eprintln("rerun in this order with `--seed " + seed + "`");
         }
     }
 }

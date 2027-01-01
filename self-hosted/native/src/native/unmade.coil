@@ -1,0 +1,138 @@
+// What a program says nothing of when lines are counted: a generic function that nothing
+// uses is not compiled, so its lines are read from the source, and the code of a macro runs
+// while compiling, so it has none that could count.
+use collections::map::HashMap;
+use link::probes::{line_at, line_starts};
+use syntax::ast::Expr;
+use syntax::ast::ExprKind;
+use syntax::ast::ItemKind;
+use syntax::ast::StmtKind;
+use syntax::parser::parse;
+use syntax::walk::Node;
+use syntax::walk::children;
+use syntax::walk::place;
+use syntax::walk::roots;
+
+/// How often each of the lines of `source` ran: `lines` with those of the functions that no
+/// program has, as not run, and without those of macros.
+fn with_unmade(string source, HashMap<int, int> lines) -> HashMap<int, int> {
+    let read = parse(source);
+    if read.diagnostics.len() > 0 {
+        return lines;
+    }
+    let r = new Reader(line_starts(source), lines);
+    let outside: Vec<int> = [];
+    for n in roots(read.tree) {
+        r.node(n, outside);
+    }
+    return r.lines;
+}
+
+shared class Reader {
+    starts: Vec<int>,
+    /// How often each line ran.
+    pub lines: HashMap<int, int>,
+}
+
+impl Reader {
+    /// Goes through `n`, and puts the lines where its statements begin in `found`.
+    pub fn node(Node n, Vec<int> found) {
+        let (_, start, end) = place(n);
+        match n {
+            Node::Type(_) => {
+                return;
+            },
+            Node::Pattern(_) => {
+                return;
+            },
+            Node::Item(x) => {
+                match x.kind {
+                    ItemKind::Function(f) => {
+                        if let Option::Some(body) = f.body {
+                            self.function(Node::Block(body));
+                        }
+                        return;
+                    },
+                    ItemKind::Macro(_) => {
+                        self.nothing_runs(start, end);
+                        return;
+                    },
+                    ItemKind::Comptime(_) => {
+                        self.nothing_runs(start, end);
+                        return;
+                    },
+                    // What was not chosen is in no program.
+                    ItemKind::ComptimeIf(_) => {
+                        return;
+                    },
+                    ItemKind::Test(_, _) => {
+                        return;
+                    },
+                    default => {},
+                }
+            },
+            Node::Stmt(x) => {
+                let runs = match x.kind {
+                    StmtKind::ComptimeIf(_) => {
+                        return;
+                    },
+                    StmtKind::Let(l) => match l.init {
+                        Option::Some(init) => !is_name(init),
+                        Option::None => false,
+                    },
+                    StmtKind::Expr(e) => !is_name(e),
+                    StmtKind::Item(_) => false,
+                    StmtKind::Block(_) => false,
+                    StmtKind::Region(_) => false,
+                    StmtKind::Error => false,
+                    default => true,
+                };
+                if runs {
+                    found.push(line_at(self.starts, start));
+                }
+            },
+            Node::Block(b) => {
+                if let Option::Some(e) = b.tail {
+                    if !is_name(e) {
+                        found.push(line_at(self.starts, e.start));
+                    }
+                }
+            },
+            default => {},
+        }
+        for c in children(n) {
+            self.node(c, found);
+        }
+    }
+
+    /// Counts the lines of a function none of which a program has.
+    fn function(Node body) {
+        let own: Vec<int> = [];
+        self.node(body, own);
+        for line in own {
+            if self.lines.contains(line) {
+                return;
+            }
+        }
+        for line in own {
+            self.lines.insert(line, 0);
+        }
+    }
+
+    fn nothing_runs(int start, int end) {
+        for line in line_at(self.starts, start)..line_at(self.starts, end) + 1 {
+            if self.lines.get(line) == Option::Some(0) {
+                self.lines.remove(line);
+            }
+        }
+    }
+}
+
+/// Whether `e` only names something, which may take no code.
+fn is_name(Expr e) -> bool {
+    return match e.kind {
+        ExprKind::Name(_) => true,
+        ExprKind::Path(_) => true,
+        default => false,
+    };
+}

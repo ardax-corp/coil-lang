@@ -36,7 +36,11 @@ fn settled(Ssa s) -> Vec<Block> {
         };
         blocks.push(new Block(b.id, insts, Option::Some(renamed_term(term, s.same_as))));
     }
-    thread_jumps(blocks);
+    let kept: Vec<int> = [];
+    for l in s.func.term_locs {
+        kept.push(l.key);
+    }
+    thread_jumps(blocks, kept);
     return blocks;
 }
 
@@ -316,15 +320,15 @@ fn renamed_term(Term t, Vec<int> to) -> Term {
 }
 
 /// A jump to a block that only jumps on goes to the end of the chain, unless
-/// a phi there needs the edge.
-fn thread_jumps(Vec<Block> blocks) {
+/// a phi there needs the edge. The blocks in `kept` stay.
+fn thread_jumps(Vec<Block> blocks, Vec<int> kept) {
     let again = true;
     while again {
         again = false;
         let b = 1;
         while b < blocks.len() {
             let to = only_jump(blocks[b]);
-            if to >= 0 && to != b {
+            if to >= 0 && to != b && !holds(kept, b) {
                 again = skip(blocks, b, to) || again;
             }
             b += 1;
@@ -575,6 +579,13 @@ fn numbered(Func f) -> Func {
     }
     locs = sort_by(locs, fn (LocOf l) => l.key);
     f.value_locs = locs;
+    let ends: Vec<LocOf> = [];
+    for l in f.term_locs {
+        if block_of[l.key] >= 0 {
+            ends.push(new LocOf(block_of[l.key], l.loc));
+        }
+    }
+    f.term_locs = sort_by(ends, fn (LocOf l) => l.key);
     f.local_binds = bound(f.local_binds, to);
     f.params = each(f.params, to);
     let bytes: Vec<int> = [];

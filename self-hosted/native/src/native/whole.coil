@@ -425,6 +425,7 @@ fn waits_with_release(Op op) -> bool {
         Op::HomeStore { home: _, value: _ } => true,
         Op::ClearWord { value: _ } => true,
         Op::KeepAlive { value: _ } => true,
+        Op::Probe { id: _ } => true,
         Op::Const { value: _ } => true,
         Op::Cast { kind: _, to: _, src: _ } => true,
         default => false,

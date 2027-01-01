@@ -27,6 +27,7 @@ use mir::inst::UnaryOp;
 use mir::inst::defines;
 use mir::inst::reads;
 use native::code::Code;
+use native::counters::count_one;
 use native::homes::Due;
 use native::homes::Homes;
 use native::names::LAYOUT_VALUES;
@@ -780,7 +781,7 @@ impl Frame {
                 self.set_word(x.dest, id);
             },
             Op::Phi { ty: _, args: _ } => {},
-            Op::Probe { id: _ } => {},
+            Op::Probe { id } => count_one(self.c, id),
             Op::HostInvoke {
                 hi: _,
                 id,

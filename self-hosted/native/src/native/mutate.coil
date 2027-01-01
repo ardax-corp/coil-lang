@@ -1,0 +1,651 @@
+// `coil mutate`: changes the sources of a project in one small place at a time
+// (`native::sites`) and looks whether some test notices. The tests run once with the lines
+// they pass counted. Then a copy of this process compiles each change, and runs the tests
+// that pass its line until one of them fails.
+use clock::{mono_nanos, wall_nanos};
+use conv::parse_float;
+use env::var;
+use io::file::read_bytes;
+use io::file::read_text;
+use io::file::write_bytes;
+use io::fs::create_dir_all;
+use io::fs::realpath;
+use io::fs::remove_dir_all;
+use io::sync::eprintln;
+use io::sync::println;
+use link::build::load;
+use native::children::Ended;
+use native::children::ended;
+use native::children::started;
+use native::coverage::Counted;
+use native::coverage::Coverage;
+use native::coverage::percent;
+use native::json::or_null;
+use native::json::quoted;
+use native::order::seed_in;
+use native::sites::KINDS;
+use native::sites::Site;
+use native::sites::cut;
+use native::sites::kinds_in;
+use native::sites::sites_of;
+use native::suite::Suite;
+use native::suite::is_run;
+use native::suite::many;
+use string::{format, from_bytes, to_bytes};
+use text::{Joined, Searchable, Text};
+
+/// The flags of `coil test` that `coil mutate` has not.
+static let ONLY_TESTS: Vec<string> = [
+    "--fail-fast",
+    "--show-output",
+    "--coverage",
+    "--coverage-out",
+    "--coverage-per-test",
+    "--no-doc-tests",
+    "--doc-tests-only",
+    "--cell",
+];
+
+/// What a test may take besides its share, in milliseconds: most are so short that a
+/// multiple of their time is not much on a busy machine.
+const SLACK: int = 2000;
+
+/// How much longer than its time a change is waited for, for a compiler that hangs. It ends
+/// its tests itself.
+const GRACE: int = 10000;
+
+/// What became of a change, as people and tools read it.
+const KILLED: string = "killed";
+
+const TIMED_OUT: string = "timeout";
+
+const SURVIVED: string = "survived";
+
+const UNVIABLE: string = "unviable";
+
+const NO_COVERAGE: string = "no coverage";
+
+/// What is asked for besides what `coil test` has.
+class Options {
+    /// The sources to change, as patterns of paths; all of the project without.
+    pub files: Vec<string>,
+    pub kinds: Vec<int>,
+    /// How many times its time before a test may take.
+    pub factor: int,
+    /// The seconds for each change.
+    pub seconds: int,
+    /// The least score, as it was given, or "".
+    pub least: string,
+}
+
+/// What the flags ask for.
+fn options_of(Vec<string> argv) -> Result<Options, string> {
+    let out = new Options([], kinds_in("")?, 10, 60, "");
+    for i in 0..argv.len() {
+        let a = argv[i];
+        let next = if i + 1 < argv.len() {
+            argv[i + 1]
+        } else {
+            ""
+        };
+        for flag in ONLY_TESTS {
+            if a == flag {
+                raise "`coil mutate` has no `" + a + "`";
+            }
+        }
+        if a == "--files" {
+            out.files.push(next);
+        } else if a == "--operators" {
+            out.kinds = kinds_in(
+                if next == "" {
+                    ","
+                } else {
+                    next
+                },
+            )?;
+        } else if a == "--timeout-factor" {
+            out.factor = seed_in(next)?;
+            if out.factor < 1 {
+                raise "invalid --timeout-factor `" + next + "` (expected at least 1)";
+            }
+        } else if a == "--wall-timeout" {
+            out.seconds = seed_in(next)?;
+            if out.seconds < 1 {
+                raise "invalid --wall-timeout `" + next + "` (expected seconds >= 1)";
+            }
+        } else if a == "--min-score" {
+            let least = parse_float(next).unwrap_or(-1.0);
+            if !(least >= 0.0 && least <= 100.0) {
+                raise "invalid --min-score `" + next + "` (expected 0..=100)";
+            }
+            out.least = least.show();
+            if out.least.ends_with(".0") {
+                out.least = cut(out.least, 0, out.least.len() - 2);
+            }
+        }
+    }
+    return Result::Ok(out);
+}
+
+/// Whether `path` is one that `pattern` names: `*` is any part of a name, `**` of a path,
+/// and `?` one byte of a name.
+fn is_named(string pattern, string path) -> bool {
+    return named_from(to_bytes(pattern), 0, to_bytes(path), 0);
+}
+
+fn named_from(Vec<byte> p, int i, Vec<byte> s, int k) -> bool {
+    if i == p.len() {
+        return k == s.len();
+    }
+    let c = p[i] as int;
+    if c == 42 {
+        let any = i + 1 < p.len() && p[i + 1] as int == 42;
+        i += 1;
+        if any {
+            i += 1;
+            if i < p.len() && p[i] as int == 47 {
+                i += 1;
+            }
+        }
+        while true {
+            if named_from(p, i, s, k) {
+                return true;
+            }
+            if k == s.len() || !any && s[k] as int == 47 {
+                return false;
+            }
+            k += 1;
+        }
+    }
+    if k == s.len() || c == 63 && s[k] as int == 47 || c != 63 && p[i] != s[k] {
+        return false;
+    }
+    return named_from(p, i + 1, s, k + 1);
+}
+
+/// A source file to change.
+class Source {
+    /// Its path below the project's folder.
+    pub name: string,
+    /// How programs name it.
+    pub known: Vec<string>,
+    pub text: string,
+}
+
+/// A test that is to notice a change, and how many milliseconds it may take.
+class Watcher {
+    pub file: string,
+    pub name: string,
+    pub millis: int,
+}
+
+/// A change, and the tests that run its line.
+class Plan {
+    pub source: int,
+    pub site: Site,
+    pub watchers: Vec<Watcher>,
+}
+
+/// What became of a change, and the test that says so, or "".
+class Verdict {
+    pub status: string,
+    pub by: string,
+}
+
+/// Tells of the changes as they come, and counts.
+shared class Tally {
+    suite: Suite,
+    counts: Vec<int>,
+    /// The lines of those that no test noticed.
+    survived: Vec<string>,
+}
+
+static let STATES: Vec<string> = [KILLED, TIMED_OUT, SURVIVED, UNVIABLE, NO_COVERAGE];
+
+impl Tally {
+    pub static fn new(Suite suite) -> Tally {
+        return new Tally(suite, [0, 0, 0, 0, 0], []);
+    }
+
+    fn count(string status) -> int {
+        for k in 0..STATES.len() {
+            if STATES[k] == status {
+                return self.counts[k];
+            }
+        }
+        return 0;
+    }
+
+    pub fn tell(Source source, Site site, Verdict v) {
+        for k in 0..STATES.len() {
+            if STATES[k] == v.status {
+                self.counts[k] += 1;
+            }
+        }
+        let from = cut(source.text, site.start, site.end);
+        if self.suite.json {
+            let _ = println(
+                format(
+                    "{\"event\":\"mutant\",\"file\":%s,\"line\":%i,\"operator\":\"%s\",\"from\":%s,\"to\":%s,\"status\":\"%s\",\"killed_by\":%s}",
+                    quoted(source.name),
+                    site.line,
+                    KINDS[site.kind],
+                    quoted(from),
+                    quoted(site.to),
+                    v.status.replace_all(" ", "_"),
+                    or_null(v.by),
+                ),
+            );
+            return;
+        }
+        let line = format(
+            "%s %s:%i  `%s` → `%s`  [%s]%s",
+            v.status.pad_right(11, " "),
+            source.name,
+            site.line,
+            from,
+            site.to,
+            KINDS[site.kind],
+            if v.by == "" {
+                ""
+            } else {
+                "  (" + v.by + ")"
+            },
+        );
+        if v.status == SURVIVED {
+            self.survived.push(line);
+        }
+        if v.status == SURVIVED || self.suite.verbose {
+            let _ = eprintln(line);
+        }
+    }
+
+    /// The changes that count: those that ran, and of these the ones a test noticed.
+    fn scored() -> (int, int) {
+        let noticed = self.count(KILLED) + self.count(TIMED_OUT);
+        return (noticed, noticed + self.count(SURVIVED));
+    }
+
+    /// Tells of all, and gives whether the score is not below `least`, where that is not "".
+    pub fn end(string least) -> bool {
+        let (noticed, all) = self.scored();
+        let right = all == 0 ||
+                    least == "" ||
+                    noticed as float * 100.0 / (all as float) >= parse_float(least).unwrap_or(0.0);
+        if self.suite.json {
+            let _ = println(
+                format(
+                    "{\"event\":\"summary\",\"ok\":%s,\"score\":%s,\"min_score\":%s,\"killed\":%i,\"timed_out\":%i,\"survived\":%i,\"unviable\":%i,\"no_coverage\":%i}",
+                    right.show(),
+                    if all == 0 {
+                        "null"
+                    } else {
+                        hundredths(noticed, all)
+                    },
+                    if least == "" {
+                        "null"
+                    } else {
+                        least
+                    },
+                    self.count(KILLED),
+                    self.count(TIMED_OUT),
+                    self.count(SURVIVED),
+                    self.count(UNVIABLE),
+                    self.count(NO_COVERAGE),
+                ),
+            );
+            return right;
+        }
+        if self.survived.len() > 0 {
+            // No test noticed these: each is something that no test asks.
+            let _ = eprintln("\nsurvived (no test fails with these edits):");
+            for line in self.survived {
+                let _ = eprintln("    " + line);
+            }
+        }
+        let _ = eprintln(
+            format(
+                "\nmutation score: %s (%i killed, %i timed out, %i survived; %i unviable, %i without coverage)",
+                percent(noticed, all),
+                self.count(KILLED),
+                self.count(TIMED_OUT),
+                self.count(SURVIVED),
+                self.count(UNVIABLE),
+                self.count(NO_COVERAGE),
+            ),
+        );
+        if !right {
+            let _ = eprintln(
+                "mutation score " + percent(noticed, all) + " is below --min-score " + least,
+            );
+        }
+        return right;
+    }
+}
+
+/// `part` of `all` in percent with two digits behind the point.
+fn hundredths(int part, int all) -> string {
+    let n = (20000 * part + all) / (2 * all);
+    return (n / 100).show() + "." + (n % 100).show().pad_left(2, "0");
+}
+
+/// The folder of tests that `path` names, as the system has it.
+fn root_of(string path) -> string {
+    if path.ends_with(".coil") {
+        let parts = path.split("/");
+        let _ = parts.pop();
+        path = if parts.len() == 0 {
+            "."
+        } else {
+            parts.join("/")
+        };
+    }
+    let real = realpath(path).unwrap_or(path);
+    return if real.ends_with("/") {
+        real
+    } else {
+        real + "/"
+    };
+}
+
+/// The sources to change, by their places in `c.files`: those that `patterns` name, or
+/// without any all that are not below a folder of tests.
+fn chosen(Coverage c, Vec<string> patterns, Vec<string> tests) -> Vec<int> {
+    let out: Vec<int> = [];
+    for at in c.order() {
+        let name = c.files[at].name;
+        let yes = patterns.len() == 0;
+        if yes {
+            let real = realpath(c.files[at].known[0]).unwrap_or("");
+            for path in tests {
+                yes = yes && !real.starts_with(root_of(path));
+            }
+        }
+        for p in patterns {
+            yes = yes || is_named(p, name);
+        }
+        if yes {
+            out.push(at);
+        }
+    }
+    return out;
+}
+
+/// The tests that run what `site` of file `at` changes: those of the nearest line at or
+/// above it that has code, in the same function.
+fn watchers_of(Coverage c, int at, Site site, int factor) -> Vec<Watcher> {
+    let f: Counted = c.files[at];
+    let line = site.line;
+    while line >= site.scope && !f.lines.contains(line) {
+        line -= 1;
+    }
+    let out: Vec<Watcher> = [];
+    if line < site.scope {
+        return out;
+    }
+    for t in c.tests {
+        for (file, lines) in t.lines {
+            if file != at {
+                continue;
+            }
+            for x in lines {
+                if x == line {
+                    out.push(new Watcher(t.file, t.name, t.nanos / 1000000 * factor + SLACK));
+                }
+            }
+        }
+    }
+    return out;
+}
+
+/// Runs all, tells of it, and gives whether the score is high enough. `suite` has the tests
+/// and `counting` is the same with the lines counted.
+fn mutate(Suite suite, Suite counting, Options how) -> Result<bool, string> {
+    counting.docs = false;
+    counting.silent = suite.json;
+    if suite.json {
+        let _ = println("{\"event\":\"baseline\"}");
+    } else {
+        let _ = eprintln("mutate: baseline run");
+    }
+    let report = counting.all()?;
+    if report.failed > 0 {
+        if !suite.json {
+            report.tell_failures();
+        }
+        raise format(
+            "baseline has %i failing test%s; mutants need a green suite",
+            report.failed,
+            many(report.failed),
+        );
+    }
+    let c = report.coverage;
+    let sources: Vec<Source> = [];
+    let plans: Vec<Plan> = [];
+    let covered = 0;
+    for at in chosen(c, how.files, suite.paths) {
+        let f = c.files[at];
+        let text = match read_text(f.known[0]) {
+            Result::Ok(text) => text,
+            Result::Err(_) => {
+                raise "cannot read `" + f.name + "`";
+            },
+        };
+        match sites_of(text, how.kinds) {
+            Result::Ok(sites) => {
+                for site in sites {
+                    let watchers = watchers_of(c, at, site, how.factor);
+                    if watchers.len() > 0 {
+                        covered += 1;
+                    }
+                    plans.push(new Plan(sources.len(), site, watchers));
+                }
+                sources.push(new Source(f.name, f.known, text));
+            },
+            Result::Err(why) => {
+                let _ = eprintln("mutate: skipping `" + f.name + "` (does not parse: " + why + ")");
+            },
+        }
+    }
+    if suite.json {
+        let _ = println(
+            format(
+                "{\"event\":\"plan\",\"mutants\":%i,\"files\":%i,\"covered\":%i,\"jobs\":%i}",
+                plans.len(),
+                sources.len(),
+                covered,
+                suite.jobs,
+            ),
+        );
+    } else {
+        let _ = eprintln(
+            format(
+                "\nmutate: %i mutant%s in %i file%s (%i covered, %i job%s)",
+                plans.len(),
+                many(plans.len()),
+                sources.len(),
+                many(sources.len()),
+                covered,
+                suite.jobs,
+                many(suite.jobs),
+            ),
+        );
+    }
+    let tally = Tally::new(suite);
+    run_all(suite, sources, plans, how.seconds, tally)?;
+    return Result::Ok(tally.end(how.least));
+}
+
+/// Tries the changes, as many at a time as the suite has jobs, and tells of them in order.
+fn run_all(
+    Suite suite,
+    Vec<Source> sources,
+    Vec<Plan> plans,
+    int seconds,
+    Tally tally,
+) -> Result<unit, string> {
+    let folder = format("%s/coil-mutate-%i", var("TMPDIR").unwrap_or("/tmp"), wall_nanos());
+    if create_dir_all(folder).is_err() {
+        raise "cannot make the folder " + folder;
+    }
+    let done: Vec<Option<Verdict>> = [];
+    for p in plans {
+        done.push(
+            if p.watchers.len() == 0 {
+                Option::Some(new Verdict(NO_COVERAGE, ""))
+            } else {
+                Option::None
+            },
+        );
+    }
+    // The copies at work, and the change of each.
+    let ids: Vec<int> = [];
+    let theirs: Vec<int> = [];
+    let next = 0;
+    let shown = 0;
+    while shown < plans.len() {
+        while ids.len() < suite.jobs && next < plans.len() {
+            if done[next].is_none() {
+                let plan = plans[next];
+                let source = sources[plan.source];
+                let at = format("%s/%i", folder, next);
+                let work = fn () use (suite, source, plan, seconds, at) {
+                    let v = tried(suite, source, plan, seconds, at + ".case");
+                    let _ = write_bytes(at + ".told", to_bytes(v.status + "\n" + v.by));
+                    return 0;
+                };
+                ids.push(started(at + ".out", at + ".err", 1000 * seconds + GRACE, work)?);
+                theirs.push(next);
+            }
+            next += 1;
+        }
+        while shown < plans.len() {
+            if let Option::Some(v) = done[shown] {
+                tally.tell(sources[plans[shown].source], plans[shown].site, v);
+                shown += 1;
+            } else {
+                break;
+            }
+        }
+        if ids.len() == 0 {
+            continue;
+        }
+        let how = ended(-1)?;
+        for k in 0..ids.len() {
+            if ids[k] == how.id {
+                let n = theirs[k];
+                let at = format("%s/%i", folder, n);
+                done[n] = Option::Some(verdict(at, how, plans[n], seconds));
+                let _ = ids.remove(k);
+                let _ = theirs.remove(k);
+                break;
+            }
+        }
+    }
+    let _ = remove_dir_all(folder);
+    return Result::Ok(());
+}
+
+/// What the copy that tried a change wrote. One that ended before it wrote something failed
+/// its tests.
+fn verdict(string at, Ended how, Plan plan, int seconds) -> Verdict {
+    if let Result::Ok(bytes) = read_bytes(at + ".told") {
+        let (status, by) = from_bytes(bytes).unwrap_or("").split_once("\n").unwrap_or(("", ""));
+        if status != "" {
+            return new Verdict(status, by);
+        }
+    }
+    if how.late() {
+        return new Verdict(TIMED_OUT, format("wall clock (%is)", seconds));
+    }
+    let first = plan.watchers[0];
+    return new Verdict(
+        KILLED,
+        first.file + ": " + first.name + if how.signal != 0 {
+            ", worker crashed"
+        } else {
+            format(", worker exited with %i", how.status)
+        },
+    );
+}
+
+/// Compiles the files of the tests that run the change, and runs those until one fails.
+fn tried(Suite suite, Source source, Plan plan, int seconds, string at) -> Verdict {
+    let until = mono_nanos() / 1000000 + 1000 * seconds;
+    let text = plan.site.applied(source.text);
+    suite.make.changed = Option::Some((source.known, text));
+    let files: Vec<string> = [];
+    for w in plan.watchers {
+        if files.len() == 0 || files[files.len() - 1] != w.file {
+            files.push(w.file);
+        }
+    }
+    for file in files {
+        let own = suite.make.text_of(file).unwrap_or("");
+        let l = match suite.made(file, own) {
+            Result::Ok(l) => l,
+            Result::Err(_) => {
+                return new Verdict(UNVIABLE, "");
+            },
+        };
+        let program = match suite.ready(l) {
+            Result::Ok(program) => program,
+            Result::Err(_) => {
+                return new Verdict(UNVIABLE, "");
+            },
+        };
+        // The contracts of a function that does more now than it did are not tried any more.
+        let used = suite.is_used(file);
+        let any = !used;
+        for n in 0..l.titles.len() {
+            any = any || is_run(l, l.titles[n], used);
+        }
+        if !any {
+            return new Verdict(UNVIABLE, "");
+        }
+        for w in plan.watchers {
+            if w.file != file {
+                continue;
+            }
+            for n in -1..l.titles.len() {
+                let same = if n < 0 {
+                    l.titles.len() == 0 && w.name == file
+                } else {
+                    l.titles[n] == w.name && is_run(l, w.name, used)
+                };
+                if !same {
+                    continue;
+                }
+                let left = until - mono_nanos() / 1000000;
+                let by = file + ": " + w.name;
+                if left < 1 {
+                    return new Verdict(TIMED_OUT, by);
+                }
+                let c = suite
+                    .case(
+                        program,
+                        file,
+                        w.name,
+                        n,
+                        at,
+                        if w.millis < left {
+                            w.millis
+                        } else {
+                            left
+                        },
+                    );
+                if !c.ok {
+                    return new Verdict(
+                        if c.late {
+                            TIMED_OUT
+                        } else {
+                            KILLED
+                        },
+                        by,
+                    );
+                }
+            }
+        }
+    }
+    return new Verdict(SURVIVED, "");
+}

@@ -51,6 +51,9 @@ class Target {
     pub seconds: int,
     /// What the program may do when it runs.
     pub may: Permits,
+    /// Whether a function also says where its blocks end and where what cannot go wrong is,
+    /// which a count of the lines that run needs (`link::probes`).
+    pub ends: bool,
 }
 
 /// So many end in a few seconds.
@@ -71,6 +74,7 @@ fn this_target() -> Target {
         MOST_BYTES,
         SECONDS,
         nothing(),
+        false,
     );
 }
 
@@ -149,6 +153,9 @@ fn machine_of(Vec<string> words, string source) -> Target {
 impl Target {
     pub fn take(Vec<string> words) {
         self.may.take(words);
+        for w in words {
+            self.ends = self.ends || w == "--coverage";
+        }
         for i in 0..words.len() - 1 {
             if words[i] == "--define" {
                 self.defines.push(define(words[i + 1]));

@@ -11,24 +11,33 @@
 //     coil test [FLAGS] --prelude DIR [--root DIR]... [--opt] [PATH]...
 //
 // runs tests, with the flags of `coil test` for their order and what is told
-// (`native::suite`). `--prelude` has the text of the runtime's modules
-// (`compiler/src/prelude`), and `--link` names an object or a library for `cc`. With
-// `--target TRIPLE` `package` makes a program for another machine, which the C compiler that
-// CC names links, or else the usual one for that machine. `--runtime DIR`
-// keeps the runtime's code in a folder, which is for this program and this prelude alone,
-// and `--cache DIR` that of the programs. `--jobs N` threads make code, one for each core
-// without it.
+// (`native::suite`), and
+//
+//     coil mutate [FLAGS] --prelude DIR [--root DIR]... [--opt] [PATH]
+//
+// changes the sources in one place at a time and runs the tests (`native::mutate`).
+// `--prelude` has the text of the runtime's modules (`compiler/src/prelude`), and `--link`
+// names an object or a library for `cc`. With `--target TRIPLE` `package` makes a program for
+// another machine, which the C compiler that CC names links, or else the usual one for that
+// machine. `--runtime DIR` keeps the runtime's code in a folder, which is for this program and
+// this prelude alone, and `--cache DIR` that of the programs. `--jobs N` threads make code,
+// one for each core without it.
 use env::{args, exit, var};
 use io::file::write_bytes;
 use io::fs::remove_file;
+use io::sync::println;
 use link::build::Builder;
 use native::driver::Package;
+use native::driver::apart;
 use native::driver::asked;
 use native::driver::linker;
 use native::jit::loaded;
 use native::jit::open_libraries;
 use native::jit::page_size;
+use native::json::quoted;
 use native::machine::Machine;
+use native::mutate::mutate;
+use native::mutate::options_of;
 use native::runtimes::Runtimes;
 use native::suite::Suite;
 use process::{ProcessError, exec};
@@ -40,7 +49,16 @@ fn main() {
         // The first is the program itself.
         let _ = argv.remove(0);
     }
+    argv = apart(argv);
     if let Result::Err(why) = run(argv) {
+        if argv.len() > 0 && (argv[0] == "test" || argv[0] == "mutate") {
+            for a in argv {
+                if a == "--json" {
+                    let _ = println("{\"event\":\"error\",\"message\":" + quoted(why) + "}");
+                    exit(1);
+                }
+            }
+        }
         panic why;
     }
 }
@@ -75,6 +93,25 @@ fn run(Vec<string> argv) -> Result<unit, string> {
         let runtimes = Runtimes::asked(argv, machine)?;
         runtimes.threads = 1;
         let suite = Suite::of(argv, what.paths, what.linked, Builder::of(argv), runtimes)?;
+        if what.mutate {
+            let how = options_of(argv)?;
+            let counting = Suite::of(argv, what.paths, what.linked, Builder::of(argv), runtimes)?;
+            counting.count_lines();
+            counting.seconds = 0;
+            let right = match mutate(suite, counting, how) {
+                Result::Ok(right) => right,
+                Result::Err(why) => {
+                    raise "coil mutate: " + why;
+                },
+            };
+            exit(
+                if right {
+                    0
+                } else {
+                    1
+                },
+            );
+        }
         exit(if suite.run()? {
             0
         } else {
