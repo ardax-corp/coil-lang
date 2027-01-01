@@ -307,6 +307,8 @@ above a `fn` header) skips it.";
 fn run_command() -> Command {
     let c = Command::new("run", "Compile a file and run it");
     c.flags = making();
+    // For `native/tools/compare.py`, which runs the files of the tests.
+    c.flags.push(switch("file-flags", "", "Take the flags in the header of the file").unseen());
     c.runs = true;
     return entry(c, "The `.coil` file, which has `main`");
 }
