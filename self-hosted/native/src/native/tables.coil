@@ -1078,6 +1078,13 @@ impl Teller {
         if l.file >= self.sources.len() || l.start > self.sources[l.file].len() {
             return path + ":0:0";
         }
+        let (line, column) = self.spot(l);
+        return format("%s:%i:%i", path, line, column);
+    }
+
+    /// The line where `l` starts, from 1, and how many characters are before it there. The
+    /// text of its file is known.
+    pub fn spot(Loc l) -> (int, int) {
         let starts = self.lines_of(l.file);
         // The last line that starts there or before.
         let lo = 0;
@@ -1098,7 +1105,7 @@ impl Teller {
                 column += 1;
             }
         }
-        return format("%s:%i:%i", path, lo + 1, column);
+        return (lo + 1, column);
     }
 
     fn lines_of(int file) -> Vec<int> {

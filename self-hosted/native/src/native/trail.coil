@@ -1,0 +1,191 @@
+// Where in the source each operation of a function comes from, as `native::code` puts them
+// down. Armature's operations have no room for that, so it is a list next to the blocks:
+// for each of them one number for each operation and one for its end. A number is the
+// position of a place in `places`, or -1 where nothing is known.
+use armature::graph::Block;
+use armature::graph::Edge;
+use armature::graph::Exit;
+use armature::graph::Graph;
+use armature::ir::Binary;
+use armature::ir::Error;
+use armature::ir::Node;
+use armature::ir::Width;
+use armature::ssa::Procedure;
+use armature::ssa::scheduled_graph;
+use collections::map::HashMap;
+use link::locals::{Named, WORD};
+use mir::func::{Bind, Loc};
+
+shared class Trail {
+    /// The places the function has.
+    pub places: Vec<Loc>,
+    /// The one of the next operation.
+    now: int,
+    row: Vec<int>,
+    /// The rows of the blocks so far.
+    pub rows: Vec<Vec<int>>,
+    /// The names of the function's locals, and how many words of its frame they have, one
+    /// after the other.
+    pub names: Vec<Named>,
+    pub words: int,
+    /// Which of those each value of the function is.
+    slots: HashMap<int, Vec<int>>,
+    /// Where those words are from the first memory the function asks its frame for, or -1.
+    pub at: int,
+    /// Whether the next place is another one even if it is the same.
+    fresh: bool,
+    /// Where code comes from that is to go to a label later.
+    later: HashMap<int, int>,
+}
+
+impl Trail {
+    pub static fn new() -> Trail {
+        return new Trail([], -1, [], [], [], 0, HashMap::new(), -1, false, HashMap::new());
+    }
+
+    /// One for a function whose locals have these names and values.
+    pub static fn named(Vec<Named> names, Vec<Bind> binds) -> Trail {
+        let out = Trail::new();
+        let at: HashMap<int, int> = HashMap::new();
+        for x in names {
+            for k in 0..x.words {
+                at.insert(x.local + k * WORD, out.words + k);
+            }
+            out.words += x.words;
+            out.names.push(x);
+        }
+        for b in binds {
+            if let Option::Some(slot) = at.get(b.local) {
+                let all = out.slots.get(b.value).unwrap_or(Vec::new());
+                if all.len() == 0 || all[all.len() - 1] != slot {
+                    all.push(slot);
+                    out.slots.insert(b.value, all);
+                }
+            }
+        }
+        return out;
+    }
+
+    /// The words of the frame that say what value `v` is.
+    pub fn slots_of(int v) -> Vec<int> {
+        return self.slots.get(v).unwrap_or(Vec::new());
+    }
+
+    /// The operations from here on are at `loc`. One without a place is part of what was
+    /// before it.
+    pub fn move_to(Option<Loc> loc) {
+        if let Option::Some(at) = loc {
+            if self.now >= 0 && !self.fresh && same(self.places[self.now], at) {
+                return;
+            }
+            self.fresh = false;
+            self.now = self.places.len();
+            self.places.push(at);
+        }
+    }
+
+    /// What the function does before its own code ends here. A debugger looks for a second
+    /// place to stop in a function after that, which is the same one again unless the
+    /// operations from here on have their own.
+    pub fn opened() {
+        self.fresh = true;
+        self.move_to(self.here());
+    }
+
+    /// The place at hand.
+    pub fn here() -> Option<Loc> {
+        return if self.now < 0 {
+            Option::None
+        } else {
+            Option::Some(self.places[self.now])
+        };
+    }
+
+    /// The code of `label` is for what is at hand, wherever it goes.
+    pub fn note(int label) {
+        self.later.insert(label, self.now);
+    }
+
+    /// The code of `label` comes now.
+    pub fn back_to(int label) {
+        self.now = self.later.get(label).unwrap_or(-1);
+    }
+
+    /// Goes back to the first place, for what the function does at its end.
+    pub fn close() {
+        self.now = if self.places.len() > 0 {
+            0
+        } else {
+            -1
+        };
+    }
+
+    /// A block starts.
+    pub fn begin() {
+        self.row = [];
+    }
+
+    pub fn node() {
+        self.row.push(self.now);
+    }
+
+    pub fn end() {
+        self.node();
+        self.rows.push(self.row);
+        self.row = [];
+    }
+
+    /// Brings the rows of `blocks` in the order that `scheduled_graph` gives them.
+    pub fn settle(Vec<Block> blocks) -> Result<unit, Error> {
+        if blocks.len() == 1 {
+            return Result::Ok(());
+        }
+        let marked: Vec<Block> = Vec::with_capacity(blocks.len());
+        for k in 0..blocks.len() {
+            let id = 2 * k;
+            let exit = match blocks[k].exit {
+                Exit::Jump(e) => Exit::Jump(bare(e)),
+                Exit::Branch(_, yes, no) => Exit::Branch(id + 1, bare(yes), bare(no)),
+                default => Exit::Return(id),
+            };
+            marked
+                .push(
+                    new Block(
+                        [],
+                        [Node::Const(Width::I64, k), Node::Apply(Binary::Eq, id, id)],
+                        exit,
+                    ),
+                );
+        }
+        let rows: Vec<Vec<int>> = [];
+        let g = scheduled_graph(new Procedure(marked, Width::I64))?;
+        for b in g.blocks {
+            if let Node::Const(_, k) = b.nodes[0] {
+                rows.push(self.rows[k]);
+            }
+        }
+        self.rows = rows;
+        return Result::Ok(());
+    }
+}
+
+fn same(Loc a, Loc b) -> bool {
+    return a.file == b.file && a.start == b.start && a.end == b.end && a.scope == b.scope;
+}
+
+fn bare(Edge e) -> Edge {
+    return new Edge(e.target, []);
+}
+
+/// Whether `rows` has a number for each operation and each end of `g`.
+fn fits(Graph g, Vec<Vec<int>> rows) -> bool {
+    if rows.len() != g.blocks.len() {
+        return false;
+    }
+    for i in 0..rows.len() {
+        if rows[i].len() != g.blocks[i].nodes.len() + 1 {
+            return false;
+        }
+    }
+    return true;
+}

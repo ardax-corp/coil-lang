@@ -29,7 +29,12 @@ use armature::simplify::propagate_branches;
 use armature::targets::TargetSpec;
 use native::code::said;
 use native::cold::cold_last;
+use native::cold::cold_order;
 use native::edges::steady;
+use native::marked::Marked;
+use native::marked::marked;
+use native::places::Moves;
+use native::places::followed;
 use native::shapes::scaled;
 use native::shapes::shaped;
 use native::turns::straight;
@@ -51,32 +56,51 @@ class Orders {
     pub threads: int,
     /// The folder it is kept in, "" for none.
     pub folder: string,
+    /// Whether the code comes with how to unwind it, and that of a function whose places
+    /// are given with those.
+    pub debug: bool,
+}
+
+/// The passes that leave a function less to do, each with what it does to operations.
+fn passes() -> Vec<(Graph -> Graph, Moves)> {
+    return [
+        (fold_graph_constants, Moves::Still),
+        (fold_graph_offsets, Moves::Still),
+        (propagate_branches, Moves::Still),
+        (bypass_jumps, Moves::Blocks),
+        (straight, Moves::Adds),
+        (merge_blocks, Moves::Blocks),
+        (scaled, Moves::Scales),
+        (reduce_graph_divisions, Moves::Divides),
+        (forward_graph_loads, Moves::Drops),
+        (reuse_graph_values, Moves::Drops),
+        (coalesce_params, Moves::Still),
+        (remove_dead_values, Moves::Drops),
+        (reorder, Moves::Blocks),
+        (cold_last, Moves::DropsAndBlocks(cold_order)),
+        (shaped, Moves::Turns),
+        (steady, Moves::Still),
+    ];
 }
 
 /// The same function with less to do.
 fn tidied(Graph g) -> Graph {
-    let passes: Vec<Graph -> Graph> = [
-        fold_graph_constants,
-        fold_graph_offsets,
-        propagate_branches,
-        bypass_jumps,
-        straight,
-        merge_blocks,
-        scaled,
-        reduce_graph_divisions,
-        forward_graph_loads,
-        reuse_graph_values,
-        coalesce_params,
-        remove_dead_values,
-        reorder,
-        cold_last,
-        shaped,
-        steady,
-    ];
-    for pass in passes {
+    for (pass, _) in passes() {
         g = pass(g);
     }
     return g;
+}
+
+/// The code of one function whose operations are at the places `rows`.
+fn made_marked(Orders how, Isolated input, Vec<Vec<int>> rows) -> Result<Marked, Error> {
+    if how.opt {
+        for (pass, moves) in passes() {
+            let (g, moved) = followed(input.graph, rows, pass, moves);
+            input.graph = g;
+            rows = moved;
+        }
+    }
+    return marked(how.spec, input, rows);
 }
 
 /// The code of one function.
@@ -85,7 +109,7 @@ fn made(Orders how, Option<Store> store, Isolated input) -> Result<Body, Error> 
     if let Option::Some(s) = store {
         id = key(
             how.spec,
-            false,
+            how.debug,
             if how.opt {
                 PASSES
             } else {
@@ -102,7 +126,7 @@ fn made(Orders how, Option<Store> store, Isolated input) -> Result<Body, Error> 
     if how.opt {
         input.graph = tidied(input.graph);
     }
-    let body = compile_isolated(how.spec, false, input)?;
+    let body = compile_isolated(how.spec, how.debug, input)?;
     if let Option::Some(s) = store {
         let bytes = encode(body);
         for b in checksum(id, bytes, bytes.len()) {
@@ -125,12 +149,14 @@ fn store_of(Orders how) -> Option<Store> {
 class Work {
     pub at: int,
     pub graphs: Vec<Snapshot>,
+    /// The places of their operations, or nothing for each.
+    pub rows: Vec<Vec<Vec<int>>>,
 }
 
 /// Their code.
 class Done {
     pub at: int,
-    pub bodies: Vec<Result<Body, Error>>,
+    pub bodies: Vec<Result<Marked, Error>>,
 }
 
 /// What a thread gets: where work comes from, and where its results go.
@@ -140,10 +166,22 @@ class Post {
     pub to: Sender<Done>,
 }
 
+fn one_made(
+    Orders how,
+    Option<Store> store,
+    Isolated input,
+    Vec<Vec<int>> rows,
+) -> Result<Marked, Error> {
+    if rows.len() > 0 {
+        return made_marked(how, input, rows);
+    }
+    return Result::Ok(new Marked(made(how, store, input)?, [], -1));
+}
+
 fn all_made(Orders how, Option<Store> store, Work work) -> Done {
-    let out: Vec<Result<Body, Error>> = Vec::with_capacity(work.graphs.len());
-    for g in work.graphs {
-        out.push(made(how, store, g.isolated()));
+    let out: Vec<Result<Marked, Error>> = Vec::with_capacity(work.graphs.len());
+    for i in 0..work.graphs.len() {
+        out.push(one_made(how, store, work.graphs[i].isolated(), work.rows[i]));
     }
     return new Done(work.at, out);
 }
@@ -171,15 +209,19 @@ shared class Crew {
     how: Orders,
     store: Option<Store>,
     define: fn(string, Body) -> Result<int, Error>,
+    /// Takes the number `define` gave, the symbol and the code of a function whose places
+    /// were given.
+    pub told: Option<fn(int, string, Marked) -> unit>,
     threads: Option<Threads>,
     /// The functions so far, each with its symbol and its name for people, and the code of
     /// those that have some.
     names: Vec<(string, string)>,
-    bodies: Vec<Option<Result<Body, Error>>>,
+    bodies: Vec<Option<Result<Marked, Error>>>,
     /// How many of them are out.
     out: int,
     /// The last ones, which no thread has yet, and how much there is to do for them.
     graphs: Vec<Snapshot>,
+    rows: Vec<Vec<Vec<int>>>,
     load: int,
     /// How many pieces of work are with the threads.
     waits: int,
@@ -187,18 +229,42 @@ shared class Crew {
 
 impl Crew {
     pub static fn new(Orders how, fn(string, Body) -> Result<int, Error> define) -> Crew {
-        return new Crew(how, store_of(how), define, Option::None, [], [], 0, [], 0, 0);
+        return new Crew(
+            how,
+            store_of(how),
+            define,
+            Option::None,
+            Option::None,
+            [],
+            [],
+            0,
+            [],
+            [],
+            0,
+            0,
+        );
     }
 
     /// Makes the code of `g` some time before `finish` is done.
     pub fn add(string symbol, string name, Graph g) -> Result<unit, string> {
+        return self.add_marked(symbol, name, g, Vec::new());
+    }
+
+    /// The same for a function whose operations are at the places `rows` (`native::trail`).
+    pub fn add_marked(
+        string symbol,
+        string name,
+        Graph g,
+        Vec<Vec<int>> rows,
+    ) -> Result<unit, string> {
         self.names.push((symbol, name));
         if self.how.threads < 2 {
-            self.bodies.push(Option::Some(made(self.how, self.store, isolate(g))));
+            self.bodies.push(Option::Some(one_made(self.how, self.store, isolate(g), rows)));
             return self.give();
         }
         self.bodies.push(Option::None);
         self.graphs.push(freeze(g));
+        self.rows.push(rows);
         for b in g.blocks {
             self.load += b.nodes.len() + 1;
         }
@@ -244,8 +310,9 @@ impl Crew {
 
     /// The functions no thread has yet.
     fn taken() -> Work {
-        let work = new Work(self.names.len() - self.graphs.len(), self.graphs);
+        let work = new Work(self.names.len() - self.graphs.len(), self.graphs, self.rows);
         self.graphs = [];
+        self.rows = [];
         self.load = 0;
         return work;
     }
@@ -284,6 +351,16 @@ impl Crew {
         return false;
     }
 
+    fn defined(string symbol, Marked code) -> Result<int, Error> {
+        let id = self.define(symbol, code.body)?;
+        if let Option::Some(tell) = self.told {
+            if code.marks.len() > 0 {
+                tell(id, symbol, code);
+            }
+        }
+        return Result::Ok(id);
+    }
+
     /// Gives out the code that is done, up to the first function without.
     fn give() -> Result<unit, string> {
         while self.out < self.names.len() {
@@ -292,7 +369,7 @@ impl Crew {
                 self.bodies[self.out] = Option::None;
                 self.out += 1;
                 let ok = match made {
-                    Result::Ok(body) => self.define(symbol, body),
+                    Result::Ok(code) => self.defined(symbol, code),
                     Result::Err(why) => Result::Err(why),
                 };
                 if let Result::Err(why) = ok {

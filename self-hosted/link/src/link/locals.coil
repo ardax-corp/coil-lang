@@ -5,9 +5,8 @@ use compiler::hir::Kind;
 use compiler::hir::Pat;
 use compiler::hir::below;
 use compiler::lower::words_of;
-use compiler::types::Ty;
-use compiler::types::plain_type;
-use compiler::types::ty_text;
+use collections::map::HashMap;
+use compiler::types::{ClassDef, EnumDef, Ty, plain_type, ty_text};
 use mir::func::Bind;
 use text::Searchable;
 
@@ -17,6 +16,9 @@ class Named {
     /// The number `Func.local_binds` has for it.
     pub local: int,
     pub type_text: string,
+    pub ty: Ty,
+    /// How many words it is. Word `k` of it has the number `local + k * WORD` there.
+    pub words: int,
     /// How its word is read.
     pub kind: int,
     pub param: bool,
@@ -30,10 +32,16 @@ class Locals {
     pub function: string,
     pub names: Vec<Named>,
     pub file: int,
+    /// The enums and classes that their types name by number.
+    pub enums: Vec<EnumDef>,
+    pub classes: Vec<ClassDef>,
 }
 
-/// The locals of `f` that are one word and have a value in `binds`, and those of
-/// `binds` that are of them.
+/// From one word of a local to the next one (`compiler::lower::slot`).
+const WORD: int = 65536;
+
+/// The locals of `f` that have a value in `binds` for each of their words, and those of
+/// `binds` that are of them. Only with `Target.marks` is one of more words among them.
 fn named(Body f, Vec<Bind> binds) -> (Vec<Named>, Vec<Bind>) {
     let names: Vec<Named> = [];
     let left: Vec<Bind> = [];
@@ -52,26 +60,43 @@ fn named(Body f, Vec<Bind> binds) -> (Vec<Named>, Vec<Bind>) {
     }
     places.expr(f.root, all.end);
     let last = -1;
-    // They are sorted by local.
+    // Which of them have a value for the last word.
+    let whole: HashMap<int, bool> = HashMap::new();
     for b in binds {
+        whole.insert(b.local, true);
+    }
+    let kept: HashMap<int, bool> = HashMap::new();
+    // They are sorted by local, the first words before the others.
+    for b in binds {
+        if b.local >= WORD {
+            if kept.contains(b.local % WORD) {
+                left.push(b);
+            }
+            continue;
+        }
         let x = f.locals[b.local];
         let (start, end) = places.of[b.local];
         if b.local != last {
             last = b.local;
+            let n = words_of(x.ty, f.enums).len();
             if x.name == "" ||
                x.name == "_" ||
                x.name.starts_with("$") ||
                start == end ||
                x.ty == Ty::Unit ||
-               words_of(x.ty, f.enums).len() != 1 {
+               n == 0 ||
+               !whole.contains(b.local + (n - 1) * WORD) {
                 continue;
             }
+            kept.insert(b.local, true);
             names
                 .push(
                     new Named(
                         x.name,
                         b.local,
                         ty_text(x.ty),
+                        x.ty,
+                        n,
                         kind_of(plain_type(x.ty)),
                         b.local < f.params,
                         start,
@@ -79,7 +104,7 @@ fn named(Body f, Vec<Bind> binds) -> (Vec<Named>, Vec<Bind>) {
                     ),
                 );
         }
-        if names.len() > 0 && names[names.len() - 1].local == b.local {
+        if kept.contains(b.local) {
             left.push(b);
         }
     }

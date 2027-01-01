@@ -16,6 +16,7 @@ use mir::inst::Inst;
 use mir::inst::LaneShape;
 use mir::inst::Op;
 use mir::inst::Term;
+use mir::inst::defines;
 use mir::inst::Ty;
 use mir::inst::UnaryOp;
 use native::calls::Caller;
@@ -88,6 +89,9 @@ const SHAPED: int = 0x100;
 
 /// The most bytes that a function asks of its frame, which has 4080 at most.
 const FRAME: int = 3000;
+
+/// The most bytes for the words of locals, which a debugger reads.
+const LOCALS: int = 800;
 
 /// How many words and floats are kept in registers from one operation to another.
 const WORDS: int = 4;
@@ -200,6 +204,7 @@ fn body_graph(Whole w, int index, Func f, bool pad) -> Result<Graph, string> {
         }
     }
     let c = Code::new(widths);
+    c.trail = w.trail;
     let m = Frame::new(f, c);
     let b = new Maker(
         m,
@@ -337,6 +342,7 @@ impl Maker {
             self.record = at;
             at += 16;
         }
+        at = self.begin_trail(at);
         if !self.pad && !self.waits_inside() {
             m.hold();
         }
@@ -356,6 +362,7 @@ impl Maker {
         if places > 0 {
             m.spill(self.base, at);
         }
+        self.clear_locals();
         self.start();
         let heads = m.heads();
         for b in m.order {
@@ -367,6 +374,9 @@ impl Maker {
             self.block(b)?;
         }
         for x in self.others {
+            if let Option::Some(t) = c.trail {
+                t.back_to(x.label);
+            }
             self.long_way(x);
         }
         for x in self.ways {
@@ -374,12 +384,18 @@ impl Maker {
                 continue;
             }
             c.at(x.label);
+            if let Option::Some(t) = c.trail {
+                t.back_to(x.label);
+            }
             m.write(x.due);
             let code = c.int(x.code);
             let site = c.int(x.site);
             c.jump(self.out, [code, site]);
         }
         let first = c.start(self.out, [Width::I64, Width::I64]);
+        if let Option::Some(t) = c.trail {
+            t.close();
+        }
         let _ = c.call("coil_native_unwind", [0, first, first + 1]);
         if f.cleanup.is_some() && self.homes >= 0 {
             let pad = c.push(Node::Address(pad_name(self.index)));
@@ -470,6 +486,7 @@ impl Maker {
             let next = 1;
             for p in f.params {
                 m.set(p, next);
+                self.keep_local(p);
                 next += 1;
             }
             if f.ret_more.len() > 0 {
@@ -490,6 +507,60 @@ impl Maker {
             self.poll();
         }
         c.jump(m.labels[f.entry], Vec::new());
+        if let Option::Some(t) = c.trail {
+            t.opened();
+        }
+    }
+
+    /// Starts to note where the code comes from, if that is wanted. The locals get words of
+    /// the frame `at` bytes in, unless they are too many. Gives where the next ones are.
+    fn begin_trail(int at) -> int {
+        if let Option::Some(t) = self.m.c.trail {
+            let f = self.m.f;
+            // Without a place for its start it starts where its first operation is.
+            for b in self.m.order {
+                for x in f.blocks[b].insts {
+                    if t.here().is_none() {
+                        t.move_to(self.loc_of(x.dest));
+                    }
+                }
+                if t.here().is_none() {
+                    t.move_to(find(f.term_locs, b));
+                }
+            }
+            let bytes = 8 * t.words;
+            if bytes > 0 && bytes <= LOCALS {
+                t.at = at;
+                return at + bytes;
+            }
+        }
+        return at;
+    }
+
+    /// No local has a value yet. Those of a function whose memory is not in its frame are
+    /// not told.
+    fn clear_locals() {
+        if let Option::Some(t) = self.m.c.trail {
+            if self.block_at >= 0 {
+                t.at = -1;
+            }
+            if t.at >= 0 {
+                for k in 0..t.words {
+                    self.m.c.store(self.base, t.at + 8 * k, self.m.c.int(0));
+                }
+            }
+        }
+    }
+
+    /// Writes value `v` where a debugger looks for the locals that are it.
+    fn keep_local(int v) {
+        if let Option::Some(t) = self.m.c.trail {
+            if t.at >= 0 {
+                for k in t.slots_of(v) {
+                    self.m.c.store(self.base, t.at + 8 * k, self.m.word(v));
+                }
+            }
+        }
     }
 
     /// What a loop does each time around: it looks whether a collection is due, or another
@@ -675,6 +746,11 @@ impl Maker {
             if !m.plain(x) {
                 self.op(x)?;
             }
+            if m.c.trail.is_some() {
+                for v in defines(x) {
+                    self.keep_local(v);
+                }
+            }
             if let Op::Panic { msg: _, explicit: _ } = x.op {
                 return Result::Ok(());
             }
@@ -786,6 +862,7 @@ impl Maker {
                         c.load(slots, 8 * k)
                     },
                 );
+                self.keep_local(p);
                 k += 1;
             }
         }
@@ -829,6 +906,9 @@ impl Maker {
     fn place(Option<Loc> loc) {
         self.at = loc;
         self.site = -1;
+        if let Option::Some(t) = self.m.c.trail {
+            t.move_to(loc);
+        }
     }
 
     fn here() -> int {
@@ -854,6 +934,9 @@ impl Maker {
             return label;
         }
         let label = self.m.c.label();
+        if let Option::Some(t) = self.m.c.trail {
+            t.note(label);
+        }
         self.known.insert(key, label);
         self.ways.push(new Way(label, code, site, due));
         return label;
@@ -1834,6 +1917,9 @@ impl Maker {
         self
             .others
             .push(new Other(other, end, args[0], at, from, len, value, self.way(TRAP_HELPER)));
+        if let Option::Some(t) = c.trail {
+            t.note(other);
+        }
         if value < 0 {
             c.jump(end, [c.load(place, 0)]);
             self.put(dest, self.join(end));

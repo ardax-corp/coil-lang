@@ -341,7 +341,16 @@ impl Linker {
                         };
                         func.local_binds = binds;
                         if known.len() > 0 {
-                            locals.push(new Locals(name, known, files.len() + f.module));
+                            locals
+                                .push(
+                                    new Locals(
+                                        name,
+                                        known,
+                                        files.len() + f.module,
+                                        code.hir.enums,
+                                        code.hir.classes,
+                                    ),
+                                );
                         }
                         bodies[place] = if hook.is_some() {
                             // Nothing names it by a number.

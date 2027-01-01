@@ -1,0 +1,166 @@
+// Makes the machine code of a function together with the source place of each instruction,
+// where the first words of its frame are, and how to unwind it.
+//
+// `armature::inline_debug` is for this, but takes only functions with one number as their
+// result and no calls that give two, and none with lanes. So this goes one step further
+// down: it does what `armature::elf_unwind` does for a function with frame rules, with
+// markers that make no instruction.
+use armature::Code;
+use armature::compile_sites::Isolated;
+use armature::compiled::Body;
+use armature::compiled::Platform;
+use armature::compiled::Unwind;
+use armature::elf_unwind::Profile;
+use armature::elf_unwind::prepare_frame;
+use armature::elf_unwind::rv_profile;
+use armature::elf_unwind::scalar;
+use armature::elf_unwind::with_profile;
+use armature::fp::Markers;
+use armature::fp::SOURCE_ONLY;
+use armature::graph::Graph;
+use armature::graph::verify_graph;
+use armature::ir::Error;
+use armature::rv64::Rv64;
+use armature::scalar_graph::GraphMarkers;
+use armature::scalar_graph::emit_mapped_mode;
+use armature::scalar_graph::legalize_classified;
+use armature::signatures::Signatures;
+use armature::targets::TargetSpec;
+use native::places::{matched, fitted};
+
+/// The code of a function.
+class Marked {
+    pub body: Body,
+    /// From which byte on it is for which place, in the order of the bytes.
+    pub marks: Vec<(int, int)>,
+    /// How far below the frame pointer the first memory is that it asked its frame for, or
+    /// -1.
+    pub below: int,
+}
+
+/// What the emission says of the frame.
+shared class Seen {
+    pub total: int,
+    pub slot: int,
+}
+
+/// The code of `input`, whose operations and ends are at the places `rows`.
+fn marked(TargetSpec spec, Isolated input, Vec<Vec<int>> rows) -> Result<Marked, Error> {
+    let cpu = match spec.linux_abi() {
+        Option::Some(cpu) => cpu,
+        Option::None => {
+            raise Error::Unsupported("debug information for this system");
+        },
+    };
+    let g = input.graph;
+    let empty = Signatures::new();
+    let calls = Signatures::new();
+    for b in g.blocks {
+        let _ = empty.calls(calls, b.params, b.nodes)?;
+    }
+    let (_, frames, p) = if spec.riscv_v {
+        rv_profile(Rv64::with_v())
+    } else {
+        with_profile(cpu)
+    };
+    let (m, saves) = prepare_frame(p, p.machine());
+    let t = scalar(p, m);
+    let seen = new Seen(-1, -1);
+    let frame = m.frame;
+    m.frame = fn (Code code, int bytes, bool enter) use (seen, frame) {
+        if enter && seen.total < 0 {
+            seen.total = bytes;
+        }
+        frame(code, bytes, enter);
+    };
+    let address = t.local_address;
+    t.local_address = fn (Code code, int to, int offset) use (seen, address) {
+        if seen.slot < 0 {
+            seen.slot = offset;
+        }
+        address(code, to, offset);
+    };
+    let (low, types, changed) = legalize_classified(
+        g,
+        verify_graph(g)?,
+        t,
+        Option::Some(p.pairs),
+        p.packing,
+    )?;
+    if changed {
+        rows = matched(g, low, rows, false);
+    }
+    rows = fitted(low, rows);
+    let blocks: Vec<Option<Markers>> = Vec::with_capacity(low.blocks.len());
+    for i in 0..low.blocks.len() {
+        blocks.push(Option::Some(bounds_of(low.blocks[i].params.len(), rows[i])));
+    }
+    let offsets: Vec<int> = [];
+    let code = emit_mapped_mode(
+        m,
+        t,
+        low,
+        types,
+        Option::Some(saves),
+        Option::Some(p.unshared),
+        Option::Some(new GraphMarkers(blocks, [])),
+        offsets,
+        false,
+    )?;
+    let marks: Vec<(int, int)> = [];
+    for i in 0..blocks.len() {
+        if let Option::Some(points) = blocks[i] {
+            for k in 0..points.ranges.len() {
+                let (pc, _) = points.ranges[k];
+                let (id, _) = points.bounds[k];
+                let place = rows[i][id - low.blocks[i].params.len()];
+                // Of two at one instruction the later one has code.
+                while marks.len() > 0 && marks[marks.len() - 1][0] >= pc {
+                    let _ = marks.pop();
+                }
+                if place >= 0 && (marks.len() == 0 || marks[marks.len() - 1][1] != place) {
+                    marks.push((pc, place));
+                }
+            }
+        }
+    }
+    if marks.len() > 0 {
+        // What sets up the frame is before all operations.
+        marks[0] = (0, marks[0][1]);
+    }
+    while marks.len() > 0 && marks[marks.len() - 1][0] >= code.bytes.len() {
+        let _ = marks.pop();
+    }
+    return Result::Ok(
+        new Marked(
+            new Body(
+                Platform::Linux(cpu, spec.riscv_v),
+                Unwind::Dwarf(frames.relocation, frames.trace.rules.finish()),
+                code,
+                g.blocks[0].params,
+                g.result,
+                calls,
+                input.calls.sites,
+                input.traps.sites,
+            ),
+            marks,
+            if seen.slot >= 0 && seen.total >= 0 {
+                seen.total - seen.slot
+            } else {
+                -1
+            },
+        ),
+    );
+}
+
+/// A marker before each operation of a block with `params` that is at another place than
+/// the one before it.
+fn bounds_of(int params, Vec<int> row) -> Markers {
+    let bounds: Vec<(int, int)> = [];
+    for k in 0..row.len() {
+        if k == 0 || row[k] != row[k - 1] {
+            bounds.push((params + k, SOURCE_ONLY));
+        }
+    }
+    return new Markers(bounds, fn (Code _) => (), [], []);
+}

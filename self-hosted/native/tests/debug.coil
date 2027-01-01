@@ -1,0 +1,289 @@
+// Places of operations: noted as code is put down, carried through the passes, and told of
+// in the object.
+use armature::compile_sites::isolate;
+use armature::compile_unit::compile;
+use armature::graph::Graph;
+use armature::graph::verify_graph;
+use armature::ir::Binary;
+use armature::ir::Node;
+use armature::ir::Width;
+use compiler::compile::compile_for;
+use compiler::target::this_target;
+use compiler::types::Ty;
+use link::locals::Named;
+use mir::func::{Bind, Loc};
+use native::code::Code;
+use native::crew::passes;
+use native::debug::visible;
+use native::machine::Machine;
+use native::marked::marked;
+use native::out::Module;
+use native::places::followed;
+use native::trail::Trail;
+use native::trail::fits;
+use armature::dwarf::Line;
+use armature::ir::Error;
+use string::{format, slice_bytes};
+use tests::assert;
+use conv::parse_int;
+use text::{Joined, Text};
+
+fn whole(Code c, Width w) -> Graph {
+    return match c.finish(w) {
+        Result::Ok(g) => g,
+        Result::Err(why) => panic why,
+    };
+}
+
+fn at(int k) -> Option<Loc> {
+    return Option::Some(new Loc(0, k, k, 0));
+}
+
+/// Goes to place `k` and calls `f<k>` there.
+fn told(Code c, Trail t, int k, int arg) -> int {
+    t.move_to(at(k));
+    return c.call(format("f%i", k), [arg]);
+}
+
+/// Code with what each pass looks for: numbers to fold, divisions and products by numbers,
+/// equal values, loads of what was stored, blocks that only go on, one nothing goes to, a
+/// loop and a way that seldom runs.
+fn sample(Trail t) -> Graph {
+    let c = Code::new([Width::I64, Width::I64]);
+    c.trail = Option::Some(t);
+    let slot = c.push(Node::StackSlot(32));
+    let sum = c.with(Binary::Add, told(c, t, 0, 0), 0);
+    c.store(slot, 8, sum);
+    let head = c.label();
+    let body = c.label();
+    let seldom = c.label();
+    let next = c.label();
+    let last = c.label();
+    let on = c.label();
+    c.jump(on, Vec::new());
+    let lost = c.label();
+    c.at(lost);
+    let _ = told(c, t, 1, c.int(0));
+    c.jump(on, Vec::new());
+    c.at(on);
+    t.move_to(at(2));
+    let start = c.int(0);
+    c.jump(head, [start]);
+    let i = c.start(head, [Width::I64]);
+    t.move_to(at(3));
+    c.branch(c.op(Binary::LtS, i, 1), body, last);
+    c.at(body);
+    let a = told(c, t, 4, c.with(Binary::DivS, i, 8));
+    let b = told(c, t, 5, c.with(Binary::Mul, a, 16));
+    let again = told(c, t, 6, c.with(Binary::Mul, a, 16));
+    let read = told(c, t, 7, c.load(slot, 8));
+    let left = told(c, t, 8, c.with(Binary::RemS, read, 4));
+    let _ = c.with(Binary::Xor, left, 77);
+    let all = c.op(Binary::Add, c.op(Binary::Add, b, again), c.op(Binary::Add, read, left));
+    c.branch(c.with(Binary::Eq, all, 3), seldom, next);
+    c.at(seldom);
+    t.move_to(at(9));
+    c.run("coil_native_collect", [0]);
+    let _ = told(c, t, 10, all);
+    c.jump(next, Vec::new());
+    c.at(next);
+    let one = told(c, t, 11, all);
+    let where_to = c.op(Binary::Add, slot, c.with(Binary::Shl, c.with(Binary::And, i, 1), 3));
+    let there = c.load(where_to, 0);
+    let _ = told(c, t, 12, c.op(Binary::Add, one, there));
+    c.jump(head, [c.with(Binary::Add, i, 1)]);
+    c.at(last);
+    c.ret(told(c, t, 13, i));
+    return whole(c, Width::I64);
+}
+
+/// How many calls of an `f<k>` there are. Each has to be at place `k`.
+fn check(Graph g, Vec<Vec<int>> rows, Vec<Loc> places) -> int {
+    if !fits(g, rows) {
+        panic "other rows than blocks";
+    }
+    let n = 0;
+    for i in 0..g.blocks.len() {
+        for j in 0..g.blocks[i].nodes.len() {
+            if let Node::Direct(name, _, _) = g.blocks[i].nodes[j] {
+                let k = parse_int(slice_bytes(name, 1, name.len()).unwrap_or("")).unwrap_or(-1);
+                if k >= 0 {
+                    let there = places[rows[i][j]].start;
+                    if there != k {
+                        panic format("f%i is at %i", k, there);
+                    }
+                    n += 1;
+                }
+            }
+        }
+    }
+    return n;
+}
+
+test("places are in the order of the blocks") {
+    let t = Trail::new();
+    let g = sample(t);
+    // The one that nothing goes to may stay behind the others.
+    assert!(check(g, t.rows, t.places) >= 10);
+}
+
+test("places go through each pass") {
+    let t = Trail::new();
+    let g = sample(t);
+    let rows = t.rows;
+    let before = check(g, rows, t.places);
+    let number = 0;
+    for (pass, moves) in passes() {
+        number += 1;
+        let (made, moved) = followed(g, rows, pass, moves);
+        g = made;
+        rows = moved;
+        assert!(check(g, rows, t.places) >= 10);
+        assert!(check(g, rows, t.places) <= before);
+        assert!(verify_graph(g).is_ok());
+    }
+}
+
+/// A function that gives two words, as many do, and calls one that does.
+fn pair(Trail t) -> Graph {
+    let c = Code::new([Width::I64]);
+    c.trail = Option::Some(t);
+    let r = c.push(Node::Direct("g", [told(c, t, 1, 0)], Width::I64Pair));
+    t.move_to(at(2));
+    let low = c.push(Node::Word(r, 0));
+    c.ret(c.push(Node::Words(low, c.with(Binary::Add, low, 5))));
+    return whole(c, Width::I64Pair);
+}
+
+test("the code with places is the code without") {
+    for name in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        let machine = Machine::asked(["--target", name])?;
+        for k in 0..2 {
+            let t = Trail::new();
+            let g = if k == 0 {
+                sample(t)
+            } else {
+                pair(t)
+            };
+            let made = match marked(machine.spec, isolate(g), t.rows) {
+                Result::Ok(m) => m,
+                Result::Err(_) => panic "no code",
+            };
+            let plain = match compile(machine.spec, true, g) {
+                Result::Ok(b) => b,
+                Result::Err(_) => panic "no plain code",
+            };
+            assert!(made.body.artifact().bytes.len() >= plain.artifact().bytes.len());
+            assert!(made.body.unwind() != armature::compiled::Unwind::Plain);
+            // They start at the first byte and go up.
+            let last = -1;
+            for (pc, place) in made.marks {
+                assert!(pc > last);
+                assert!(last >= 0 || pc == 0);
+                assert!(place >= 0 && place < t.places.len());
+                last = pc;
+            }
+            assert!(last < made.body.artifact().bytes.len());
+            assert!((made.below >= 0) == (k == 0));
+        }
+    }
+}
+
+test("a second place starts where the function's own code does") {
+    let t = Trail::new();
+    t.move_to(at(4));
+    t.move_to(at(4));
+    assert!(t.places.len() == 1);
+    t.opened();
+    t.move_to(at(4));
+    assert!(t.places.len() == 2);
+    t.note(7);
+    t.move_to(at(9));
+    t.back_to(7);
+    assert!((t.here() ?? panic "nowhere").start == 4);
+}
+
+/// Whether the numbers of `list` are those in `text`.
+fn is(Vec<int> list, string text) -> bool {
+    let said: Vec<string> = [];
+    for n in list {
+        said.push(n.show());
+    }
+    return said.join(" ") == text;
+}
+
+fn local(string name, int number, int start, int end) -> Named {
+    return new Named(name, number, "int", Ty::Int, 1, 0, false, start, end);
+}
+
+test("the locals someone means") {
+    let names: Vec<Named> = [local("x", 0, 0, 100), local("y", 1, 10, 50), local("x", 2, 20, 40)];
+    assert!(is(visible(names, 5), "0"));
+    assert!(is(visible(names, 15), "0 1"));
+    assert!(is(visible(names, 30), "2 1"));
+    assert!(is(visible(names, 45), "0 1"));
+    let t = Trail::named(names, [new Bind(0, 7), new Bind(2, 7), new Bind(2, 9)]);
+    assert!(is(t.slots_of(7), "0 2"));
+    assert!(is(t.slots_of(9), "2"));
+    assert!(t.slots_of(8).len() == 0);
+}
+
+fn has(Vec<byte> bytes, string text) -> bool {
+    let want = string::to_bytes(text);
+    for i in 0..bytes.len() - want.len() {
+        let k = 0;
+        while k < want.len() && bytes[i + k] == want[k] {
+            k += 1;
+        }
+        if k == want.len() {
+            return true;
+        }
+    }
+    return false;
+}
+
+test("an object with names of its own") {
+    let machine = Machine::asked(["--target", "aarch64-unknown-linux-gnu"])?;
+    let name = fn (string symbol) => if symbol == "coil_aot_0" {
+        "coil::two"
+    } else {
+        symbol
+    };
+    let m = Module::debugged(machine, name)?;
+    let t = Trail::new();
+    let id = m.graph("coil_aot_0", pair(t)).ok() ?? panic "no function";
+    let bytes = m.finish_told([new Line(id, 0, "/home/a.coil", 3, 1)], Vec::new(), Vec::new())?;
+    for part in [".debug_line", ".debug_info", ".eh_frame", "coil::two", "/home/a.coil"] {
+        assert!(has(bytes, part));
+    }
+    assert!(!has(bytes, "coil_aot_0"));
+    let windows = Machine::asked(["--target", "x86_64-pc-windows-gnu"])?;
+    assert!(Module::debugged(windows, name).is_err());
+}
+
+test("each operation has the place of its statement") {
+    let source = "fn twice(int n) -> int {\n    let m = 2;\n    return n * m;\n}\n\nfn main() {\n    twice(3);\n}\n";
+    for told in [false, true] {
+        let target = this_target();
+        if told {
+            target.take(["--strip-symbols", "none"]);
+        }
+        let program = compile_for(source, fn (string path) => Option::None, target);
+        let made = program.functions[0].code?;
+        let code = made.mir;
+        // The 2, and the product, which a panic tells of without this.
+        let first = false;
+        let second = false;
+        for l in code.value_locs {
+            first = first || l.loc.start == 29;
+            second = second || l.loc.start == 51;
+        }
+        assert!(code.op_locs.len() == 0);
+        assert!(first == told);
+        assert!(second);
+        assert!((code.term_locs.len() == 1) == told);
+        if told {
+            assert!(code.term_locs[0].loc.start == 44);
+        }
+    }
+}

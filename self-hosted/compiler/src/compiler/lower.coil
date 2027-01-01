@@ -119,6 +119,7 @@ fn lower(Body body, int own, Tables known, int file) -> Func {
     }
     let l = started(body, own, known, file);
     l.ssa.named = body.locals.len();
+    l.ssa.wide = known.marks;
     let i = 0;
     if body.by_value {
         // What the value holds comes first.
@@ -702,6 +703,8 @@ class Tables {
     pub externs: Externs,
     /// Whether the places are kept where each block ends and of what cannot go wrong.
     pub ends: bool,
+    /// Whether each operation is to have the place of its statement.
+    pub marks: bool,
 }
 
 /// Whether `node` is of the source and does something that cannot go wrong, or not all of it,
@@ -1125,6 +1128,14 @@ impl Lower {
     /// Goes on in `block`.
     pub fn switch(int block) {
         self.ssa.current = block;
+    }
+
+    /// What comes now is for statement `at`, if that is to be noted.
+    fn mark(int at) {
+        let n = self.body.exprs[at];
+        if self.known.marks && n.end > n.start {
+            self.ssa.now = Option::Some(new Loc(self.file, n.start, n.end, 0));
+        }
     }
 
     /// The location of values made since the `from`-th is that of node `at`.
@@ -1763,7 +1774,9 @@ impl Lower {
                 let mark = self.open.len();
                 let before = self.waiting.len();
                 let v = Val::Unit;
+                let outer = self.ssa.now;
                 for s in stmts {
+                    self.mark(s);
                     v = match self.body.exprs[s].kind {
                         Kind::Yield(x) => self.yield_(s, x, false),
                         default => self.loose(s, false),
@@ -1774,10 +1787,14 @@ impl Lower {
                 }
                 if v != Val::Never {
                     v = match tail {
-                        Option::Some(t) => self.loose(t, returned),
+                        Option::Some(t) => {
+                            self.mark(t);
+                            self.loose(t, returned)
+                        },
                         Option::None => Val::Unit,
                     };
                 }
+                self.ssa.now = outer;
                 if self.waiting.len() > before {
                     v = self.after_defers(v, before);
                 }

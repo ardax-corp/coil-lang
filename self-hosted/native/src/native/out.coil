@@ -1,8 +1,14 @@
 // Where the code and the data of a program go: an object file for the linker of some
 // system, or an image that this process runs itself. All of them take the same calls.
 use armature::Artifact;
+use armature::Relocation;
+use armature::compile_unit::compile;
 use armature::compiled::Body;
 use armature::data::Pointer;
+use armature::dwarf::InlineSite;
+use armature::dwarf::Line;
+use armature::dwarf::Scope;
+use armature::elf::Module as Elf;
 use armature::graph::Graph;
 use armature::image::Module as Image;
 use armature::image::Plan;
@@ -11,6 +17,7 @@ use armature::ir::Error;
 use armature::ir::Width;
 use armature::targets::ObjectWriter;
 use armature::targets::Session;
+use armature::targets::elf_object;
 use collections::map::HashMap;
 use native::code::said;
 use native::machine::Machine;
@@ -20,13 +27,48 @@ shared class Module {
     to: ObjectWriter,
     compiled: fn(string, Body) -> Result<int, Error>,
     image: Option<Session<Image>>,
+    /// An object with debug information.
+    told: Option<Told>,
+}
+
+/// Such an object, and what it calls the function or the data with each symbol.
+class Told {
+    pub to: Session<Elf>,
+    pub name: fn(string) -> string,
 }
 
 impl Module {
     /// An object file.
     pub static fn object(Machine machine) -> Result<Module, string> {
         let w = machine.spec.open_compiled(false)?;
-        return Result::Ok(new Module(machine, w.object, w.define_compiled, Option::None));
+        return Result::Ok(
+            new Module(machine, w.object, w.define_compiled, Option::None, Option::None),
+        );
+    }
+
+    /// An object file that says how to unwind its functions, for `finish_told`. It has the
+    /// names that `name` gives for the symbols.
+    pub static fn debugged(Machine machine, string -> string name) -> Result<Module, string> {
+        let elf = if machine.spec.riscv_v {
+            Elf::rvv_unwind()
+        } else {
+            match machine.spec.linux_abi() {
+                Option::Some(cpu) => Elf::unwind(cpu),
+                Option::None => {
+                    raise "no debug information for " + machine.facts.os;
+                },
+            }
+        };
+        let s = new Session(elf);
+        return Result::Ok(
+            new Module(
+                machine,
+                elf_object(s),
+                fn (string name, Body body) use (s) => s.writer.define_compiled(name, body),
+                Option::None,
+                Option::Some(new Told(s, name)),
+            ),
+        );
     }
 
     /// An image for the memory of a process.
@@ -44,29 +86,56 @@ impl Module {
                 image_writer(s, 4096, 0, HashMap::new()),
                 fn (string name, Body body) use (s) => s.writer.define_compiled(name, body),
                 Option::Some(s),
+                Option::None,
             ),
         );
     }
 
+    /// What the object calls `symbol`. The code is made with the numbers of functions.
+    fn name(string symbol) -> string {
+        return match self.told {
+            Option::Some(t) => t.name(symbol),
+            Option::None => symbol,
+        };
+    }
+
     pub fn graph(string name, Graph g) -> Result<int, Error> {
+        if self.told.is_some() {
+            return self.define_compiled(name, compile(self.machine.spec, true, g)?);
+        }
         return self.to.code.graph(name, g);
     }
 
     /// The code of a function that `native::crew` made.
     pub fn define_compiled(string name, Body body) -> Result<int, Error> {
-        return self.compiled(name, body);
+        if let Option::Some(t) = self.told {
+            let named = t.name;
+            body = body.rebind(fn (string symbol, bool _) use (named) => named(symbol))?;
+        }
+        return self.compiled(self.name(name), body);
     }
 
     pub fn declare(string name, Vec<Width> params, Width result) -> Result<bool, Error> {
-        return self.to.code.declare(name, params, result);
+        return self.to.code.declare(self.name(name), params, result);
     }
 
     pub fn define(string name, Vec<byte> body) -> Result<int, Error> {
-        return self.to.define(name, body);
+        return self.define_artifact(name, new Artifact(body, Vec::new()));
     }
 
     pub fn define_artifact(string name, Artifact body) -> Result<int, Error> {
-        return self.to.define_artifact(name, body);
+        if self.told.is_some() {
+            for i in 0..body.relocations.len() {
+                let r = body.relocations[i];
+                body.relocations[i] = new Relocation(
+                    r.offset,
+                    r.kind,
+                    self.name(r.symbol),
+                    r.addend,
+                );
+            }
+        }
+        return self.to.define_artifact(self.name(name), body);
     }
 
     pub fn data(string name, Vec<byte> bytes, int align, bool writable) -> Result<int, Error> {
@@ -79,6 +148,12 @@ impl Module {
         int align,
         Vec<Pointer> pointers,
     ) -> Result<int, Error> {
+        if self.told.is_some() {
+            for i in 0..pointers.len() {
+                let p = pointers[i];
+                pointers[i] = new Pointer(p.offset, self.name(p.symbol), p.addend);
+            }
+        }
         return self.to.data_with_pointers(name, bytes, align, pointers);
     }
 
@@ -90,6 +165,9 @@ impl Module {
     pub fn symbol_sites(int id) -> Result<Vec<(int, string)>, string> {
         if let Option::Some(s) = self.image {
             return s.writer.symbol_sites(id);
+        }
+        if let Option::Some(t) = self.told {
+            return t.to.writer.symbol_sites(id);
         }
         return match self.to.code.lines {
             Option::Some(lines) => lines.symbol_sites(id),
@@ -103,6 +181,21 @@ impl Module {
             Result::Ok(bytes) => Result::Ok(bytes),
             Result::Err(why) => Result::Err("the object: " + said(why)),
         };
+    }
+
+    /// The bytes of an object with debug information: the places of its code, the locals and
+    /// the functions copied into others.
+    pub fn finish_told(
+        Vec<Line> lines,
+        Vec<Scope> scopes,
+        Vec<InlineSite> sites,
+    ) -> Result<Vec<byte>, string> {
+        if let Option::Some(t) = self.told {
+            if lines.len() > 0 {
+                return t.to.writer.finish_debug_inline(lines, scopes, sites);
+            }
+        }
+        return self.finish();
     }
 
     /// The image, for pages of so many bytes.

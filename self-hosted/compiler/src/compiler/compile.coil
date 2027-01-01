@@ -562,6 +562,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
         later,
         externs,
         macros.target.ends,
+        macros.target.marks,
     );
     let out: Vec<Compiled> = [];
     i = 0;

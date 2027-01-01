@@ -138,23 +138,30 @@ fn unmarked(Graph g) -> Graph {
     };
 }
 
+/// The blocks of `g` in the order `cold_last` gives them.
+fn cold_order(Graph g) -> Vec<int> {
+    let cold = seldom(g);
+    let order: Vec<int> = [];
+    for last in [false, true] {
+        for i in 0..cold.len() {
+            if cold[i] == last {
+                order.push(i);
+            }
+        }
+    }
+    return order;
+}
+
 /// The same function with those last.
 fn cold_last(Graph g) -> Graph {
-    let cold = seldom(g);
+    let order = cold_order(g);
     g = unmarked(g);
-    let order: Vec<int> = [];
-    for i in 0..cold.len() {
-        if !cold[i] {
-            order.push(i);
-        }
+    let same = true;
+    for i in 0..order.len() {
+        same = same && order[i] == i;
     }
-    if order.len() == cold.len() {
+    if same {
         return g;
-    }
-    for i in 0..cold.len() {
-        if cold[i] {
-            order.push(i);
-        }
     }
     let place: Vec<int> = [];
     for _ in order {

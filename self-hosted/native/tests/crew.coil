@@ -55,7 +55,13 @@ shared class Out {
 /// What comes out for many functions, some of them large, on so many threads.
 fn code_of(int threads, string folder) -> Out {
     let out = new Out("", []);
-    let how = new Orders(new TargetSpec(PlatformAbi::LinuxSystemV, false), true, threads, folder);
+    let how = new Orders(
+        new TargetSpec(PlatformAbi::LinuxSystemV, false),
+        true,
+        threads,
+        folder,
+        false,
+    );
     let crew = Crew::new(
         how,
         fn (string name, Body b) use (out) {

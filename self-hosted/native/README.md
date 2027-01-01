@@ -32,6 +32,10 @@ error that says it is not there yet.
 - `native::machine` is what the program is made for, `native::stubs` the machine code no graph can
   say, for each processor, and `native::conventions` how C functions get their arguments.
 - `native::out` is what they all write to: an object file, or an image of a program for memory.
+- `native::debug` tells Armature's DWARF writer what the code came from. `native::trail` keeps
+  the place in the source of each operation while `native::code` writes a graph, `native::places`
+  carries the places through the passes, which know nothing of them, and `native::marked` makes
+  the machine code and says where each place starts in it.
 - `native::jit` puts an image in memory and runs it, on x86-64 Linux. It needs no code but the C
   library's, and no compiler or linker on the machine that runs it.
 - `native::suite` is `coil test`, `native::children` the copies of the process it works in,
@@ -74,6 +78,21 @@ The command itself makes and maps code, so it needs two more grants:
 both, and compares what they print and how they end. With `--jit COIL` it takes `COIL run`, the
 command above, in place of the objects. The memory strategies are
 `--memory gc|arena|none`.
+
+## Debug information
+
+`--strip-symbols none` puts debug information (DWARF) in the object of a program for Linux, as
+`coil package` of the Rust compiler does; without it there is none, and the code is the same as
+ever. gdb, `addr2line` and `objdump -l` then know the functions, files and lines, functions that
+the optimizer put in place show as frames of their own, and the tables for the unwinder let a
+debugger go up the stack. The runtime's functions have their names and nothing else.
+
+gdb can print the locals of a program made without `--opt`: numbers and `bool` as they are, and
+everything else as the word that it is. A value that takes more than one word is not there. With
+`--opt` there are none.
+
+    ./coil package --prelude ../../compiler/src/prelude --strip-symbols none hello.coil -o hello
+    gdb -ex 'break hello.coil:3' -ex run -ex bt -ex 'info locals' hello
 
 ## Tests
 
@@ -124,6 +143,6 @@ qemu, whose `posix_spawn` does not say that there is no such program.
 What is missing:
 
 - `coil debug` from memory, and `run`, `test` and `mutate` on other machines than x86-64 Linux.
-- Debug information; a backtrace has the functions and lines, as the runtime keeps them.
+- Debug information for Windows and macOS, and types of classes and enums in it.
 - A generator always has a stack of its own.
 - `#[memory(MarkSweep)]` does not collect in one test of pressure (`tests/mem/marksweep_collect.coil`).

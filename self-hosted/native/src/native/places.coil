@@ -1,0 +1,366 @@
+// Carries the places of operations (`native::trail`) through the passes on a graph. A pass
+// knows nothing of them, so what it did is found from what it was given and what it gave:
+// each way of changing a graph (`Moves`) has one way to find it. Where an operation cannot
+// be told it gets the place of the one before it.
+use armature::division::literal_divisor;
+use armature::division::lower;
+use armature::graph::Block;
+use armature::graph::Exit;
+use armature::graph::Graph;
+use armature::graph::exit_inputs;
+use armature::ir::Binary;
+use armature::ir::Node;
+use armature::ir::Width;
+use armature::ir::fixed_inputs;
+use armature::ir::is_division;
+use armature::ir::variable_inputs;
+use armature::passes::remap_node;
+use native::trail::fits;
+
+/// How far to look for what became of an operation.
+const FAR: int = 200;
+
+/// What a pass does to the operations of a graph.
+enum Moves {
+    /// All stay where they are.
+    Still,
+    /// It joins, drops and orders whole blocks.
+    Blocks,
+    /// It puts operations at the ends of blocks, and blocks at the end of the function.
+    Adds,
+    /// It takes some away.
+    Drops,
+    /// It takes some away in blocks that it then orders.
+    DropsAndBlocks(fn(Graph) -> Vec<int>),
+    /// It puts those of a block in another order.
+    Turns,
+    /// It makes two of some products.
+    Scales,
+    /// It makes several of some divisions.
+    Divides,
+}
+
+/// What `pass` makes of `g`, and the rows of that from `rows`, those of `g`.
+fn followed(
+    Graph g,
+    Vec<Vec<int>> rows,
+    Graph -> Graph pass,
+    Moves moves,
+) -> (Graph, Vec<Vec<int>>) {
+    // A pass may write to the graph that it is given.
+    let made = pass(copied(g));
+    let out = match moves {
+        Moves::Still => rows,
+        Moves::Blocks => read_back(pass(drawn(g, rows))),
+        Moves::Adds => added(g, made, rows),
+        Moves::DropsAndBlocks(order) => {
+            let ordered: Vec<Vec<int>> = [];
+            let from: Vec<Block> = [];
+            for i in order(g) {
+                from.push(g.blocks[i]);
+                ordered.push(rows[i]);
+            }
+            matched(new Graph(from, g.result), made, ordered, false)
+        },
+        Moves::Drops => matched(g, made, rows, false),
+        Moves::Turns => matched(g, made, rows, true),
+        Moves::Scales => grown(g, made, rows, scaled_size),
+        Moves::Divides => grown(g, made, rows, divided_size),
+    };
+    return (made, fitted(made, out));
+}
+
+fn copied(Graph g) -> Graph {
+    let blocks: Vec<Block> = Vec::with_capacity(g.blocks.len());
+    for b in g.blocks {
+        blocks.push(new Block(b.params, b.nodes, b.exit));
+    }
+    return new Graph(blocks, g.result);
+}
+
+/// `rows` with a number for each operation of `g`, whatever they are.
+fn fitted(Graph g, Vec<Vec<int>> rows) -> Vec<Vec<int>> {
+    if fits(g, rows) {
+        return rows;
+    }
+    let out: Vec<Vec<int>> = Vec::with_capacity(g.blocks.len());
+    for i in 0..g.blocks.len() {
+        let old: Vec<int> = if i < rows.len() {
+            rows[i]
+        } else {
+            []
+        };
+        let row: Vec<int> = Vec::with_capacity(g.blocks[i].nodes.len() + 1);
+        let last = -1;
+        for k in 0..g.blocks[i].nodes.len() + 1 {
+            if k < old.len() {
+                last = old[k];
+            }
+            row.push(last);
+        }
+        out.push(row);
+    }
+    return out;
+}
+
+/// The graph `g` with the place of each operation as a number in its stead, and that of the
+/// end of a block as a condition behind them. A block that only goes on to another says
+/// nothing of its end: a pass may look for blocks without operations.
+fn drawn(Graph g, Vec<Vec<int>> rows) -> Graph {
+    let blocks: Vec<Block> = Vec::with_capacity(g.blocks.len());
+    for i in 0..g.blocks.len() {
+        let b = g.blocks[i];
+        let nodes: Vec<Node> = Vec::with_capacity(b.nodes.len() + 1);
+        for k in 0..b.nodes.len() {
+            nodes.push(Node::Const(Width::I64, rows[i][k]));
+        }
+        let goes_on = match b.exit {
+            Exit::Jump(_) => true,
+            default => false,
+        };
+        if !goes_on || nodes.len() > 0 {
+            nodes.push(Node::Const(Width::Bool, rows[i][b.nodes.len()]));
+        }
+        blocks.push(new Block(b.params, nodes, b.exit));
+    }
+    return new Graph(blocks, g.result);
+}
+
+/// The rows of a graph that `drawn` made and a pass changed.
+fn read_back(Graph g) -> Vec<Vec<int>> {
+    let out: Vec<Vec<int>> = Vec::with_capacity(g.blocks.len());
+    for b in g.blocks {
+        let row: Vec<int> = Vec::with_capacity(b.nodes.len());
+        let end = -1;
+        for x in b.nodes {
+            if let Node::Const(w, place) = x {
+                if w == Width::Bool {
+                    end = place;
+                } else {
+                    row.push(place);
+                }
+            }
+        }
+        row.push(end);
+        out.push(row);
+    }
+    return out;
+}
+
+/// What is new at the end of a block is for its end, and so is a new block for the end of
+/// the one that goes there.
+fn added(Graph g, Graph made, Vec<Vec<int>> rows) -> Vec<Vec<int>> {
+    let from: Vec<int> = [];
+    for _ in made.blocks {
+        from.push(-1);
+    }
+    let out: Vec<Vec<int>> = Vec::with_capacity(made.blocks.len());
+    for i in 0..made.blocks.len() {
+        let b = made.blocks[i];
+        let row: Vec<int> = [];
+        let end = from[i];
+        if i < g.blocks.len() {
+            let n = g.blocks[i].nodes.len();
+            for k in 0..n {
+                row.push(rows[i][k]);
+            }
+            end = rows[i][n];
+        }
+        while row.len() < b.nodes.len() + 1 {
+            row.push(end);
+        }
+        let next: Vec<int> = match b.exit {
+            Exit::Jump(e) => [e.target],
+            Exit::Branch(_, yes, no) => [yes.target, no.target],
+            default => [],
+        };
+        for to in next {
+            if to >= g.blocks.len() && from[to] < 0 {
+                from[to] = end;
+            }
+        }
+        out.push(row);
+    }
+    return out;
+}
+
+/// Finds each operation of `made` in the same block of `g`: the next one that is the same,
+/// or with `anywhere` the first that is not found yet.
+fn matched(Graph g, Graph made, Vec<Vec<int>> rows, bool anywhere) -> Vec<Vec<int>> {
+    let out: Vec<Vec<int>> = Vec::with_capacity(made.blocks.len());
+    for i in 0..made.blocks.len() {
+        out.push(
+            if i >= g.blocks.len() {
+                Vec::new()
+            } else if made.blocks[i].nodes.len() == g.blocks[i].nodes.len() && !anywhere {
+                rows[i]
+            } else {
+                match_block(g.blocks[i], made.blocks[i], rows[i], anywhere)
+            },
+        );
+    }
+    return out;
+}
+
+fn match_block(Block old, Block made, Vec<int> row, bool anywhere) -> Vec<int> {
+    let first = old.params.len();
+    let n = old.nodes.len();
+    // The number in `made` of each value of `old`, -1 where it is not known.
+    let ids: Vec<int> = [];
+    let zeros: Vec<int> = [];
+    for k in 0..first + n {
+        ids.push(
+            if k < first && made.params.len() == first {
+                k
+            } else {
+                -1
+            },
+        );
+        zeros.push(0);
+    }
+    for _ in 0..made.params.len() + made.nodes.len() {
+        zeros.push(0);
+    }
+    let shapes: Vec<Node> = Vec::with_capacity(n);
+    let used: Vec<bool> = [];
+    for x in old.nodes {
+        shapes.push(remap_node(x, zeros));
+        used.push(false);
+    }
+    let out: Vec<int> = Vec::with_capacity(made.nodes.len() + 1);
+    let from = 0;
+    for j in 0..made.nodes.len() {
+        while from < n && used[from] {
+            from += 1;
+        }
+        let x = made.nodes[j];
+        let shape = remap_node(x, zeros);
+        let reads = inputs(x);
+        let k = from;
+        while k < n && k < from + FAR {
+            if !used[k] && shapes[k] == shape && agree(inputs(old.nodes[k]), reads, ids) {
+                break;
+            }
+            k += 1;
+        }
+        if k == n || k == from + FAR {
+            out.push(
+                if from < n {
+                    row[from]
+                } else {
+                    row[n]
+                },
+            );
+            continue;
+        }
+        let was = inputs(old.nodes[k]);
+        for i in 0..was.len() {
+            if was[i] >= 0 {
+                ids[was[i]] = reads[i];
+            }
+        }
+        ids[first + k] = made.params.len() + j;
+        used[k] = true;
+        // A pass may put a number anywhere before what reads it.
+        let number = match x {
+            Node::Const(_, _) => true,
+            default => false,
+        };
+        if !anywhere && !number {
+            from = k + 1;
+        }
+        out.push(row[k]);
+    }
+    out.push(row[n]);
+    return out;
+}
+
+/// What an operation reads, -1 where there is nothing.
+fn inputs(Node x) -> Vec<int> {
+    let (one, two, three) = fixed_inputs(x);
+    let out: Vec<int> = [one, two, three];
+    if let Option::Some(given) = variable_inputs(x) {
+        let (to, args) = given;
+        out.push(to);
+        for v in args {
+            out.push(v);
+        }
+    }
+    return out;
+}
+
+/// Whether `old` may be `made` by what is known of its values.
+fn agree(Vec<int> old, Vec<int> made, Vec<int> ids) -> bool {
+    if old.len() != made.len() {
+        return false;
+    }
+    for i in 0..old.len() {
+        if old[i] < 0 || made[i] < 0 {
+            if old[i] != made[i] {
+                return false;
+            }
+        } else if ids[old[i]] >= 0 && ids[old[i]] != made[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The rows where each operation became as many as `size` says, given its block, the
+/// position of the operation in it, and the operation where its first one would be.
+fn grown(
+    Graph g,
+    Graph made,
+    Vec<Vec<int>> rows,
+    fn(Block, int, Option<Node>) -> int size,
+) -> Vec<Vec<int>> {
+    let out: Vec<Vec<int>> = Vec::with_capacity(rows.len());
+    for i in 0..rows.len() {
+        let b = g.blocks[i];
+        let now = made.blocks[i].nodes;
+        if now.len() == b.nodes.len() {
+            out.push(rows[i]);
+            continue;
+        }
+        let row: Vec<int> = Vec::with_capacity(now.len() + 1);
+        for k in 0..b.nodes.len() {
+            let there = if row.len() < now.len() {
+                Option::Some(now[row.len()])
+            } else {
+                Option::None
+            };
+            for _ in 0..size(b, k, there) {
+                row.push(rows[i][k]);
+            }
+        }
+        row.push(rows[i][b.nodes.len()]);
+        out.push(row);
+    }
+    return out;
+}
+
+/// `native::shapes::scaled` makes a number and a shift of some products.
+fn scaled_size(Block b, int k, Option<Node> now) -> int {
+    if let Node::Apply(Binary::Mul, _, _) = b.nodes[k] {
+        if let Option::Some(Node::Apply(Binary::Mul, _, _)) = now {
+            return 1;
+        }
+        return 2;
+    }
+    return 1;
+}
+
+/// `armature::division` makes some operations, or none, of a division by a number.
+fn divided_size(Block b, int k, Option<Node> now) -> int {
+    if let Node::Apply(op, _, divisor) = b.nodes[k] {
+        if is_division(op) && divisor >= b.params.len() {
+            if let Option::Some(by) = literal_divisor(b.nodes[divisor - b.params.len()], op) {
+                let (w, d) = by;
+                let out = Block::new([w]);
+                let _ = lower(out, op, 0, w, d);
+                return out.nodes.len();
+            }
+        }
+    }
+    return 1;
+}

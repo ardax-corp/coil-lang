@@ -13,6 +13,7 @@ static let VALUED: Vec<string> = [
     "--prelude",
     "--runtime",
     "--cache",
+    "--strip-symbols",
     "--memory",
     "--link",
     "--define",

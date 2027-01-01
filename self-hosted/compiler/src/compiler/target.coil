@@ -54,6 +54,8 @@ class Target {
     /// Whether a function also says where its blocks end and where what cannot go wrong is,
     /// which a count of the lines that run needs (`link::probes`).
     pub ends: bool,
+    /// Whether to note the statement that each operation is for, as debuggers want it.
+    pub marks: bool,
 }
 
 /// So many end in a few seconds.
@@ -74,6 +76,7 @@ fn this_target() -> Target {
         MOST_BYTES,
         SECONDS,
         nothing(),
+        false,
         false,
     );
 }
@@ -159,6 +162,8 @@ impl Target {
         for i in 0..words.len() - 1 {
             if words[i] == "--define" {
                 self.defines.push(define(words[i + 1]));
+            } else if words[i] == "--strip-symbols" {
+                self.marks = words[i + 1] == "none";
             } else if words[i] == "--comptime-steps" {
                 self.steps = parse_int(words[i + 1]).unwrap_or(STEPS);
             } else if words[i] == "--comptime-mem" {

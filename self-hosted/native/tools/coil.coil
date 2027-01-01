@@ -19,7 +19,7 @@
 // `--prelude` has the text of the runtime's modules (`compiler/src/prelude`), and `--link`
 // names an object or a library for `cc`. With `--target TRIPLE` `package` makes a program for
 // another machine, which the C compiler that CC names links, or else the usual one for that
-// machine. `--runtime DIR` keeps the runtime's code in a folder, which is for this program and
+// machine, and `--strip-symbols none` puts debug information in it. `--runtime DIR` keeps the runtime's code in a folder, which is for this program and
 // this prelude alone, and `--cache DIR` that of the programs. `--jobs N` threads make code,
 // one for each core without it.
 use env::{args, exit, var};

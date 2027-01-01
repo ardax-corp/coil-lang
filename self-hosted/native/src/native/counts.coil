@@ -1,0 +1,38 @@
+// The memory in which a program counts what it runs (`native::counters`). A process shares it
+// with its copies, so a test that crashes still counted what it ran.
+use mem::raw::{load64, store64};
+
+/// What `mmap` takes on Linux: `PROT_READ | PROT_WRITE`, `MAP_SHARED | MAP_ANONYMOUS`.
+const TO_USE: int = 3;
+
+const SHARED: int = 0x21;
+
+extern "c" {
+    fn mmap(int at, int n, int32 access, int32 flags, int32 file, int from) -> int;
+}
+
+/// Counts for the probes of one program.
+shared class Counters {
+    pub at: int,
+    many: int,
+}
+
+impl Counters {
+    pub static fn new(int many) -> Result<Counters, string> {
+        let at = mmap(0, 8 * many + 8, TO_USE, SHARED, -1, 0);
+        if at <= 0 {
+            raise "no memory for the counts of a program";
+        }
+        return Result::Ok(new Counters(at, many));
+    }
+
+    /// The counts so far, which start at 0 again.
+    pub fn taken() -> Vec<int> {
+        let out: Vec<int> = Vec::with_capacity(self.many);
+        for i in 0..self.many {
+            out.push(load64(self.at + 8 * i));
+            store64(self.at + 8 * i, 0);
+        }
+        return out;
+    }
+}

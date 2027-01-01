@@ -18,6 +18,7 @@ use armature::passes::remap_node;
 use armature::ssa::Procedure;
 use armature::ssa::scheduled_graph;
 use collections::map::HashMap;
+use native::trail::Trail;
 use string::format;
 
 shared class Code {
@@ -35,6 +36,8 @@ shared class Code {
     pub open: bool,
     /// The constants this block has.
     ints: HashMap<int, int>,
+    /// Where in the source all of it comes from, if one is to know.
+    pub trail: Option<Trail>,
 }
 
 impl Code {
@@ -49,6 +52,7 @@ impl Code {
             Vec::new(),
             true,
             HashMap::new(),
+            Option::None,
         );
     }
 
@@ -65,6 +69,9 @@ impl Code {
         self.nodes = [];
         self.open = true;
         self.ints = HashMap::new();
+        if let Option::Some(t) = self.trail {
+            t.begin();
+        }
         let first = self.next;
         self.next = first + params.len();
         return first;
@@ -78,6 +85,9 @@ impl Code {
     pub fn push(Node node) -> int {
         let id = self.next;
         self.nodes.push(node);
+        if let Option::Some(t) = self.trail {
+            t.node();
+        }
         self.next = id + 1;
         return id;
     }
@@ -97,6 +107,9 @@ impl Code {
             default => {},
         }
         self.blocks.push(new Block(self.params, self.nodes, exit));
+        if let Option::Some(t) = self.trail {
+            t.end();
+        }
         self.nodes = [];
         self.open = false;
     }
@@ -304,10 +317,18 @@ impl Code {
             };
             blocks.push(new Block(b.params, b.nodes, exit));
         }
-        return match scheduled_graph(new Procedure(blocks, result)) {
-            Result::Ok(g) => Result::Ok(g),
-            Result::Err(why) => Result::Err(said(why)),
+        let g = match scheduled_graph(new Procedure(blocks, result)) {
+            Result::Ok(g) => g,
+            Result::Err(why) => {
+                raise said(why);
+            },
         };
+        if let Option::Some(t) = self.trail {
+            if let Result::Err(why) = t.settle(blocks) {
+                raise said(why);
+            }
+        }
+        return Result::Ok(g);
     }
 
     fn placed(Edge e) -> Result<Edge, string> {

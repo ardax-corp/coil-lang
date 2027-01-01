@@ -1,0 +1,353 @@
+// What a debugger is told of a program (`docs/internals/debug-info.md`): the name of each
+// function, the line and column each of its instructions is for, what was copied into it
+// from other functions, and where its locals are. Armature writes it as DWARF.
+use armature::builtins::Native;
+use armature::dwarf::InlineSite;
+use armature::dwarf::Line;
+use armature::dwarf::Location;
+use armature::dwarf::Scalar;
+use armature::dwarf::Scope;
+use armature::dwarf::Variable;
+use armature::graph::Graph;
+use collections::map::HashMap;
+use link::link::Linked;
+use link::locals::Named;
+use mir::func::{InlineScope, Loc};
+use native::marked::Marked;
+use native::tables::Teller;
+use native::tables::entry_symbol;
+use native::tables::source_name;
+use native::trail::Trail;
+use native::whole::body_name;
+use native::whole::pad_name;
+use text::Searchable;
+
+shared class Debug {
+    files: Vec<string>,
+    sources: int,
+    inlined: Vec<InlineScope>,
+    teller: Teller,
+    /// The name of each function of the program for its symbol.
+    names: HashMap<string, string>,
+    /// Where the locals of each function are among those of the program.
+    locals: HashMap<string, int>,
+    linked: Linked,
+    /// The places of the functions that are not made yet, by their symbols.
+    trails: HashMap<string, Trail>,
+    /// The number of the frame pointer, and how far below it the memory of a frame starts.
+    pointer: int,
+    bias: int,
+    pub lines: Vec<Line>,
+    pub scopes: Vec<Scope>,
+    pub sites: Vec<InlineSite>,
+}
+
+impl Debug {
+    /// For a program on `cpu`. The names of its files are from the folder `home`.
+    pub static fn of(Linked l, Native cpu, string home) -> Debug {
+        let files: Vec<string> = [];
+        for f in l.files {
+            files
+                .push(
+                    // Those of the runtime are in angle brackets and nowhere on the disk.
+                    if f.starts_with("/") || f.starts_with("<") || home == "" {
+                        f
+                    } else {
+                        home + "/" + f
+                    },
+                );
+        }
+        let locals: HashMap<string, int> = HashMap::new();
+        for i in 0..l.locals.len() {
+            locals.insert(l.locals[i].function, i);
+        }
+        let (pointer, bias) = match cpu {
+            Native::SystemV64 => (6, 0),
+            Native::Aapcs64 => (29, 0),
+            // It is where the stack was before the call.
+            Native::Lp64d => (8, 16),
+        };
+        return new Debug(
+            files,
+            l.sources.len(),
+            l.section.scopes,
+            Teller::of(l),
+            names_of(l),
+            locals,
+            l,
+            HashMap::new(),
+            pointer,
+            bias,
+            [],
+            [],
+            [],
+        );
+    }
+
+    /// What the object calls the function or the data with `symbol`.
+    pub fn name(string symbol) -> string {
+        return self.names.get(symbol).unwrap_or(symbol);
+    }
+
+    /// Where the operations of body `i` are to be noted. Without the passes of the backend
+    /// its locals are kept in its frame.
+    pub fn trail(int i, bool pad, bool opt) -> Trail {
+        let b = self.linked.section.bodies[i];
+        let t = Trail::new();
+        if let Option::Some(at) = self.locals.get(b.name) {
+            let known = self.linked.locals[at];
+            if !pad && !opt {
+                let names: Vec<Named> = [];
+                for x in known.names {
+                    if x.words == 1 {
+                        names.push(x);
+                    }
+                }
+                t = Trail::named(names, b.func.local_binds);
+            }
+            for x in known.names {
+                if x.param {
+                    // It is known in all of the body.
+                    t.move_to(Option::Some(new Loc(known.file, x.start, x.start, 0)));
+                    break;
+                }
+            }
+        }
+        return t;
+    }
+
+    /// The function with `symbol` has these places. It is told of once it is made.
+    pub fn expect(string symbol, Trail t) {
+        self.trails.insert(symbol, t);
+    }
+
+    /// The places of `g`, a function that is all for `loc`.
+    pub fn whole(string symbol, Graph g, Option<Loc> loc) -> Vec<Vec<int>> {
+        let t = Trail::new();
+        t.move_to(loc);
+        self.expect(symbol, t);
+        let rows: Vec<Vec<int>> = [];
+        if loc.is_some() {
+            for b in g.blocks {
+                let row: Vec<int> = [];
+                for _ in 0..b.nodes.len() + 1 {
+                    row.push(0);
+                }
+                rows.push(row);
+            }
+        }
+        return rows;
+    }
+
+    /// Function `id` of the object has the code `made`.
+    pub fn tell(int id, string symbol, Marked made) {
+        let t = match self.trails.get(symbol) {
+            Option::Some(t) => t,
+            Option::None => {
+                return;
+            },
+        };
+        let _ = self.trails.remove(symbol);
+        let size = made.body.artifact().bytes.len();
+        // Each stretch of code for one place, up to the next.
+        let runs: Vec<(int, int, Loc)> = [];
+        for k in 0..made.marks.len() {
+            let (from, place) = made.marks[k];
+            let to = if k + 1 < made.marks.len() {
+                made.marks[k + 1][0]
+            } else {
+                size
+            };
+            runs.push((from, to, t.places[place]));
+        }
+        let first = self.lines.len();
+        for (from, _, loc) in runs {
+            if let Option::Some(spot) = self.spot(loc) {
+                let (path, line, column) = spot;
+                let n = self.lines.len();
+                // Only the first two may be the same (`Trail.opened`).
+                if n > first + 1 {
+                    let last = self.lines[n - 1];
+                    if last.line == line && last.column == column && last.path == path {
+                        continue;
+                    }
+                }
+                self.lines.push(new Line(id, from, path, line, column));
+            }
+        }
+        if self.lines.len() == first {
+            return;
+        }
+        self.tell_inlined(id, runs);
+        if t.at >= 0 && made.below >= 0 {
+            self.tell_locals(id, runs, t.names, t.at - made.below - self.bias);
+        }
+    }
+
+    /// The file, the line and the column of `loc`, both from 1. Code that only calls what
+    /// was copied has the place of the call.
+    fn spot(Loc loc) -> Option<(string, int, int)> {
+        while loc.scope > 0 && loc.scope <= self.inlined.len() {
+            let s = self.inlined[loc.scope - 1];
+            if !s.at_call {
+                break;
+            }
+            loc = s.call;
+        }
+        if loc.file < 0 || loc.file >= self.files.len() || loc.file >= self.sources {
+            return Option::None;
+        }
+        if loc.start > self.linked.sources[loc.file].len() || self.files[loc.file] == "" {
+            return Option::None;
+        }
+        let (line, column) = self.teller.spot(loc);
+        return Option::Some((self.files[loc.file], line, column + 1));
+    }
+
+    /// The calls whose functions were copied where `loc` is, the outermost first.
+    fn calls(Loc loc) -> Vec<int> {
+        let out: Vec<int> = [];
+        while loc.scope > 0 && loc.scope <= self.inlined.len() && out.len() < 100 {
+            out.insert(0, loc.scope);
+            loc = self.inlined[loc.scope - 1].call;
+        }
+        return out;
+    }
+
+    /// Tells of the functions copied into function `id`: for each stretch of code that comes
+    /// from such a call, what was called and where. Those of an inner call are behind the
+    /// one of the call around.
+    fn tell_inlined(int id, Vec<(int, int, Loc)> runs) {
+        let open: Vec<int> = [];
+        // Where in `sites` each of them is.
+        let at: Vec<int> = [];
+        for (from, to, loc) in runs {
+            let calls = self.calls(loc);
+            let same = 0;
+            while same < open.len() && same < calls.len() && open[same] == calls[same] {
+                same += 1;
+            }
+            while open.len() > same {
+                let _ = open.pop();
+                let _ = at.pop();
+            }
+            for k in at {
+                self.sites[k].end = to;
+            }
+            for k in same..calls.len() {
+                let s = self.inlined[calls[k] - 1];
+                if let Option::Some(spot) = self.spot(s.call) {
+                    let (path, line, column) = spot;
+                    open.push(calls[k]);
+                    at.push(self.sites.len());
+                    self
+                        .sites
+                        .push(
+                            new InlineSite(
+                                id,
+                                from,
+                                to,
+                                decorated(source_name(s.callee)),
+                                path,
+                                line,
+                                column,
+                            ),
+                        );
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Tells where the locals `names` are: in words of the frame, the first `off` bytes from
+    /// its pointer.
+    fn tell_locals(int id, Vec<(int, int, Loc)> runs, Vec<Named> names, int off) {
+        let last: Vec<int> = [];
+        let start = 0;
+        let end = 0;
+        for (from, to, loc) in runs {
+            while loc.scope > 0 && loc.scope <= self.inlined.len() {
+                loc = self.inlined[loc.scope - 1].call;
+            }
+            let now = visible(names, loc.start);
+            if now == last {
+                end = to;
+                continue;
+            }
+            self.tell_scope(id, start, end, names, last, off);
+            last = now;
+            start = from;
+            end = to;
+        }
+        self.tell_scope(id, start, end, names, last, off);
+    }
+
+    fn tell_scope(int id, int start, int end, Vec<Named> names, Vec<int> which, int off) {
+        if which.len() == 0 {
+            return;
+        }
+        let all: Vec<Variable> = [];
+        for k in which {
+            let kind = match names[k].kind {
+                0 => Scalar::I64,
+                1 => Scalar::F64,
+                2 => Scalar::Bool,
+                default => Scalar::U64,
+            };
+            all.push(
+                new Variable(names[k].name, kind, Location::Relative(self.pointer, off + 8 * k)),
+            );
+        }
+        self.scopes.push(new Scope(id, start, end, all));
+    }
+}
+
+/// Which of `names` something at byte `at` of the source means, one for each name: the one
+/// made last.
+fn visible(Vec<Named> names, int at) -> Vec<int> {
+    let out: Vec<int> = [];
+    for k in 0..names.len() {
+        if at < names[k].start || at >= names[k].end {
+            continue;
+        }
+        let there = -1;
+        for i in 0..out.len() {
+            if names[out[i]].name == names[k].name {
+                there = i;
+            }
+        }
+        if there < 0 {
+            out.push(k);
+        } else if names[k].start >= names[out[there]].start {
+            out[there] = k;
+        }
+    }
+    return out;
+}
+
+/// The names of the functions of `l` by their symbols, no two of them the same.
+fn names_of(Linked l) -> HashMap<string, string> {
+    let out: HashMap<string, string> = HashMap::new();
+    let taken: HashMap<string, bool> = HashMap::new();
+    for i in 0..l.section.bodies.len() {
+        let name = decorated(l.section.bodies[i].name);
+        while taken.contains(name) {
+            name = name + "$" + i.show();
+        }
+        taken.insert(name, true);
+        out.insert(body_name(i), name);
+        out.insert(pad_name(i), name + " (cleanup)");
+        out.insert(entry_symbol(i), name + " (entry)");
+    }
+    return out;
+}
+
+/// A name that no function of C has: the linker sees it, and `main` is one of C.
+fn decorated(string name) -> string {
+    return if name.contains("::") {
+        name
+    } else {
+        "coil::" + name
+    };
+}

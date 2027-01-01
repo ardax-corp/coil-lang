@@ -2,6 +2,7 @@
 // if one is given, with its machine code (`native::kept`).
 use armature::image::Plan;
 use conv::parse_int;
+use env::cwd;
 use io::file::read_bytes;
 use io::file::read_text;
 use io::file::write_bytes;
@@ -15,6 +16,7 @@ use native::crew::Orders;
 use native::kept::Kept;
 use native::kept::written;
 use native::machine::Machine;
+use native::program::program_debugged;
 use native::program::program_image;
 use native::program::program_object;
 use native::program::runtime_flags;
@@ -32,6 +34,8 @@ shared class Runtimes {
     /// The threads that make code, and the folder for that of programs, "" for none.
     pub threads: int,
     folder: string,
+    /// Whether the objects have debug information, as `--strip-symbols none` asks.
+    debug: bool,
     flags: Vec<string>,
     made: Vec<Section>,
 }
@@ -56,12 +60,31 @@ impl Runtimes {
             }
         }
         return Result::Ok(
-            new Runtimes(machine, source, kept, threads, after(argv, "--cache"), [], []),
+            new Runtimes(
+                machine,
+                source,
+                kept,
+                threads,
+                after(argv, "--cache"),
+                after(argv, "--strip-symbols") == "none",
+                [],
+                [],
+            ),
         );
     }
 
     /// The object of `l`, with the runtime for its memory.
     pub fn object(Linked l, bool opt) -> Result<Vec<byte>, string> {
+        if self.debug {
+            return program_debugged(
+                self.orders(opt),
+                self.machine,
+                l,
+                self.of(l.memory)?,
+                cwd().unwrap_or(""),
+                self.kept,
+            );
+        }
         return program_object(
             self.orders(opt),
             self.machine,
@@ -84,7 +107,7 @@ impl Runtimes {
     }
 
     fn orders(bool opt) -> Orders {
-        return new Orders(self.machine.spec, opt, self.threads, self.folder);
+        return new Orders(self.machine.spec, opt, self.threads, self.folder, false);
     }
 
     /// What gives the code kept for programs like `l`.
