@@ -14,7 +14,7 @@ they are not there yet.
   others in the frame. `native::ranges` finds the arithmetic that cannot overflow, and
   `native::code` is what they write the graph with.
 - `native::fast` has the short ways of what programs do most (an element, a push, a count, a
-  new object), in Coil. `native::plain` compiles a function on plain numbers, which the runtime
+  new object, a lookup or an insert in a map), in Coil. `native::plain` compiles a function on plain numbers, which the runtime
   and the memory strategy are, and puts such a function in place where it is called.
 - `native::hooks` has the functions of the program's memory strategy.
 - `native::loops` and `native::vectors` make loops on vectors and searches in bytes.
@@ -40,7 +40,7 @@ they are not there yet.
   in docs.
 - `native::driver` reads the command line of `tools/coil.coil`.
 
-To make a program, with Armature (b146253) beside this repository:
+To make a program, with Armature (e7a4cab) beside this repository:
 
     coil package -A --root src --root ../link/src --root ../opt/src --root ../compiler/src \
         --root ../syntax/src --root ../mir/src --root ../../../armature/src \

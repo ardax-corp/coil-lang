@@ -130,6 +130,11 @@ const BYTE_AT: int = 139;
 
 const MAP_PUT: int = 227;
 
+/// `map_find` and `map_upsert`, whose last argument says how keys are compared.
+const MAP_FIND: int = 218;
+
+const MAP_UPSERT: int = 219;
+
 /// The most words an object has inside.
 const INSIDE: int = 4;
 
@@ -1684,6 +1689,44 @@ impl Maker {
         if id == BYTE_AT {
             self.put(dest, self.fast("fast_byte_at", [self.arg(args[0]), self.arg(args[1])])?);
             return Result::Ok(());
+        }
+        if (id == MAP_FIND || id == MAP_UPSERT) && m.number(args[4]).unwrap_or(0) == 1 {
+            let name = if id == MAP_FIND {
+                "coil_rt::fast_map_find_number"
+            } else {
+                "coil_rt::fast_map_upsert_number"
+            };
+            let given: Vec<int> = [0];
+            for k in 0..4 {
+                given.push(m.word(args[k]));
+            }
+            self.put(dest, c.call(name, given));
+            self.leave();
+            return Result::Ok(());
+        }
+        if id == MAP_PUT {
+            // It finds out itself how the value is counted (`args[5]`).
+            let mode = m.number(args[4]).unwrap_or(0);
+            let gives = m.number(args[6]).unwrap_or(-1);
+            if mode > 0 && mode < 4 && gives >= 0 {
+                let given: Vec<int> = [0];
+                for k in 0..4 {
+                    given.push(m.word(args[k]));
+                }
+                given
+                    .push(
+                        c.int(
+                            if gives == 0 {
+                                mode
+                            } else {
+                                mode + 4
+                            },
+                        ),
+                    );
+                self.put(dest, c.call("coil_rt::fast_map_put", given));
+                self.leave();
+                return Result::Ok(());
+            }
         }
         let (own, first) = self.w.direct[id];
         if own != "" {
