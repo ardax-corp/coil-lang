@@ -1,0 +1,116 @@
+# Coil without Rust
+
+What is left to do until the branch `feature/self-hosted` has no Rust in it, and in which order.
+State at 000f7b0, on 2 January 2027.
+
+Done is the heart of it: the compiler, the optimizer and the backend are in Coil, they compile
+themselves (`bootstrap.py`), and the corpus passes on x86-64 Linux. What still needs Rust is what
+stands around them.
+
+## The rule
+
+A part in Rust goes when what users have of it works without it, on each system that a release is
+made for. Until then it stays, unchanged: `main` still ships it. What only served the Rust
+compiler itself goes without a replacement.
+
+## What is there
+
+About 318,000 lines of our own, 53,000 of them tests, and 82,000 of Cranelift in `third_party`.
+
+| In Rust | Lines | In Coil |
+|---|---:|---|
+| `parser`, `compiler`, `comptime` | 217,000 | `syntax`, `compiler`, `opt`, `mir`, `link`. Not there: fork-join of loops (`--auto-par`), `--contracts`, `--fold-calls`, `--cow-report`, `--package` and `--dep`, `compiler::verify`, the facts that the language server asks for |
+| `coil-native`, `coil-runtime`, `coil-host`, `third_party` | 105,000 | `native`, for `package` on all desktop systems and `run` on x86-64 Linux |
+| `coil-wasm`, `coil-wasm-interp` | 13,000 | nothing makes wasm. Code that runs while compiling has `compiler::run` |
+| `src` (`coil`), `coil-args`, `coil-cli`, `reporting`, `common` | 23,000 | `native::driver` has `run`, `package`, `test`, `mutate` and `debug` with some of their flags |
+| `coil-test` | 7,000 | `native::suite`, `native::mutate`, on x86-64 Linux |
+| `coil-debug` | 5,000 | `native::debugger`, on x86-64 Linux |
+| `coil-dissect` | 500 | the text forms are in `mir::text` and `compiler::print`; there is no command |
+| `coil-load`, `coil-embed` | 700 | nothing loads a `.ccoil` |
+| `tests/*.rs` and the tests in the crates | 53,000 | the corpus in `tests/` and the tests of the packages here |
+| spool's `coil-fmt`, `coil-doc`, `coil-lsp`, `coil-verify` | 20,000 | nothing. They are built on the crates `parser` and `compiler` of this repository |
+
+spool and wire are in Coil. They only run `coil`, so they need its command line to stay as it is.
+
+## The parts
+
+Each is a row of pull requests into `feature/self-hosted`. A to C come one after the other, the
+others can go beside them.
+
+### A. The command line, on x86-64 Linux
+
+`coil` takes what today's takes and answers the same.
+
+1. A table of the commands and their flags, which parsing, `--help`, `completions` and the
+   errors for a wrong flag come from. `coil FILE`, `--version`, and `fmt`, `doc`, `lsp`, `verify`
+   and `wire`, which run the programs of those names.
+2. The profiles (`--release`, `--profile`, `-g`, `--contracts`). A program is optimized without
+   asking, as today. Roots: `src` without a flag, `--package`, `--dep`.
+3. What a tool reads: `--log-json`, `--log-lsp`, `--deny-warnings`, `test --json` with warnings,
+   `builtin-docs`.
+4. `dissect`.
+
+Done when spool's tests pass with this `coil`, and `spool build`, `run`, `test` and `check` work
+in a project with dependencies.
+
+### B. `package`
+
+`--emit obj|lib|shared`, `--link-static`, `--link-arg`, `--ffi-native`, `--check-native`,
+`natives`, `--target-cpu`, `--strip-symbols`, the link kits with lld and `targets`, and the cache.
+Android and iOS are kits and a few rules of their own.
+
+Done when what `tests/package_cli.rs` and `tests/cross_target_cli.rs` check passes.
+
+### C. Archives and hosts that load them
+
+`compile`, `run X.ccoil`, and the library that loads a module into a host (`coil-load`), which
+spool's `kind = "module"` and wire's `coil.ccoil` need. An archive gets a format of our own:
+today's is that of a Rust library. `--no-aot`, a package without a linker, becomes an executable
+that `native` writes itself, or goes.
+
+### D. Other systems
+
+`run`, `test`, `mutate` and `debug` on ARM Linux, macOS and Windows (#3914, #3929), then debug
+information there (#3928). `bootstrap.py` has to work on each of them, as a release is built there.
+
+### E. WebAssembly
+
+`package --target wasm32-wasip1`, `-threads` and `wasm32-unknown-emscripten`, from the same MIR,
+then `coil` itself as `coil.wasm`, which the playground of the website runs. The engine that runs
+wasm inside the compiler (`--engine wasm`) goes: the compiler has its own machine for code that
+runs while compiling, and a second answer to compare with comes from `-O0` and, until it is gone,
+from the Rust compiler.
+
+### F. The tools in spool
+
+`coil-fmt` and `coil-doc` on `syntax`, then `coil-lsp` and `coil-verify` on `compiler`. The
+parser has to keep comments for the first two. The corpus is their test: `fmt --check` of every
+file says the same as today's.
+
+### G. What the compiler does not do yet
+
+Fork-join of loops and calls (`--auto-par`), calls with known arguments computed while compiling,
+`--cow-report`, and the programs that run slower than through Cranelift (#3912).
+
+### H. Tests and scripts
+
+What a test in Rust checks and the corpus does not becomes a test in Coil: the command line is
+run with the module `process`. `scripts/` and the CI cells run one compiler and no cargo. The
+fuzzer compares `-O0` with the optimized program.
+
+### I. The end
+
+1. The release and `edge` are built by `bootstrap.py` from the pinned seed (#3927).
+2. The crates, `third_party`, `Cargo.toml` and what in `scripts/` and `.github/` is for them go,
+   in one pull request that only deletes.
+3. `compiler/src/prelude` and `compiler/src/builtin_docs` move out of the crate, and the packages
+   here to the top of the repository.
+4. `AGENTS.md`, `docs/internals`, the skills and the website say what is there then.
+
+## What goes without a replacement
+
+- `--engine wasm` and the cells of CI that compare engines.
+- `-O1`, `-O3`, `-Os` as levels of their own: there is optimized and not.
+- `--opt-stats`, `--clone-budget`, `COIL_HIR_BISECT`, `COIL_MIR_VERIFY` (`native::bodies` always
+  checks) and the unit tests of passes that no longer exist.
+- `coil-embed`, if C finds no use for it.

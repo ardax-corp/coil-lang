@@ -13,6 +13,8 @@ The parts of the toolchain that are written in Coil, on the branch
 - [`native`](native): makes machine code of them with Armature, without
   Cranelift.
 
+What still needs Rust, and in which order that goes, is in [without-rust.md](without-rust.md).
+
 ## Make it
 
     self-hosted/bootstrap.py
