@@ -34,8 +34,11 @@ shared class Code {
     pub wanted: Vec<bool>,
     /// Whether the block at hand still takes nodes.
     pub open: bool,
-    /// The constants this block has.
+    /// The constants this block has, and its numbers of sites.
     ints: HashMap<int, int>,
+    sites: HashMap<int, int>,
+    /// Where those of all blocks are: the block, and the place in it.
+    numbers: Vec<(int, int)>,
     /// Where in the source all of it comes from, if one is to know.
     pub trail: Option<Trail>,
 }
@@ -52,6 +55,8 @@ impl Code {
             Vec::new(),
             true,
             HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
             Option::None,
         );
     }
@@ -69,6 +74,7 @@ impl Code {
         self.nodes = [];
         self.open = true;
         self.ints = HashMap::new();
+        self.sites = HashMap::new();
         if let Option::Some(t) = self.trail {
             t.begin();
         }
@@ -152,6 +158,27 @@ impl Code {
         let v = self.push(Node::Const(Width::I64, n));
         self.ints.insert(n, v);
         return v;
+    }
+
+    /// The number of site `n` of this function, which `numbered` makes one of the program.
+    pub fn site(int n) -> int {
+        if let Option::Some(v) = self.sites.get(n) {
+            return v;
+        }
+        self.numbers.push((self.blocks.len(), self.nodes.len()));
+        let v = self.push(Node::Const(Width::I64, n));
+        self.sites.insert(n, v);
+        return v;
+    }
+
+    /// Counts the sites from `base`, once all blocks are done.
+    pub fn numbered(int base) {
+        for (b, k) in self.numbers {
+            if let Node::Const(_, n) = self.blocks[b].nodes[k] {
+                self.blocks[b].nodes[k] = Node::Const(Width::I64, base + n);
+            }
+        }
+        self.numbers = Vec::new();
     }
 
     pub fn op(Binary op, int a, int b) -> int {

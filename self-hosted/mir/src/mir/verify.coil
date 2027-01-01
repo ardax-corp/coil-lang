@@ -42,8 +42,17 @@ const PARAM: int = -1;
 /// The place after every instruction of a block.
 const LAST: int = 0x7fffffffffffffff;
 
-/// What is wrong with `f`.
+/// What is wrong with `f`. Each value is made in a block before those that read it.
 fn verify(Func f) -> Result<bool, string> {
+    return examined(f, true);
+}
+
+/// The same for a function whose blocks may be in any order.
+fn verify_any_order(Func f) -> Result<bool, string> {
+    return examined(f, false);
+}
+
+fn examined(Func f, bool ordered) -> Result<bool, string> {
     let n = f.blocks.len();
     if n == 0 {
         raise "function has no blocks";
@@ -57,7 +66,7 @@ fn verify(Func f) -> Result<bool, string> {
     if f.ret_more.len() > MAX_MORE {
         raise format("function returns %i words", 2 + f.ret_more.len());
     }
-    let v = new Verifier(f, preds(f), Vec::new(), Vec::new());
+    let v = new Verifier(f, ordered, preds(f), Vec::new(), Vec::new());
     for _ in f.types {
         v.block_of.push(UNDEFINED);
         v.place.push(0);
@@ -95,6 +104,9 @@ fn preds(Func f) -> Vec<Vec<int>> {
 
 class Verifier {
     f: Func,
+    /// Whether the blocks are in such an order that a value is made before it is read. Without
+    /// it only `dominance` sees a value that nothing makes.
+    ordered: bool,
     preds: Vec<Vec<int>>,
     /// Where each value is defined: its block and its place in it.
     pub block_of: Vec<int>,
@@ -169,7 +181,7 @@ impl Verifier {
                 read.clear();
                 add_reads(i.op, read);
                 for v in read {
-                    if v >= f.types.len() || self.block_of[v] == UNDEFINED {
+                    if v >= f.types.len() || self.ordered && self.block_of[v] == UNDEFINED {
                         raise format("v%i uses undefined v%i", i.dest, v);
                     }
                 }
@@ -184,7 +196,7 @@ impl Verifier {
 
     fn term(int id, Term t) -> Result<bool, string> {
         for v in t.uses() {
-            if v >= self.f.types.len() || self.block_of[v] == UNDEFINED {
+            if v >= self.f.types.len() || self.ordered && self.block_of[v] == UNDEFINED {
                 raise format("bb%i terminator uses undefined v%i", id, v);
             }
         }

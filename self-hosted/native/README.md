@@ -25,7 +25,8 @@ error that says it is not there yet.
   what seldom runs behind the rest. `native::edges` keeps values in their registers between
   blocks, and `native::shapes` puts operations in the order in which Armature makes one
   instruction of several.
-- `native::crew` runs the passes and makes the machine code on several threads, and keeps it.
+- `native::bodies` checks a function and turns it into graphs, and `native::crew` does that, the
+  passes and the machine code on several threads, and keeps the code.
 - `native::calls` has calls of C and by C, `native::start` the start of the program and its
   threads, `native::tables` the data the runtime reads, `native::names` the symbols.
 - `native::runtimes` and `native::kept` keep the optimized runtime and its machine code in a folder.
@@ -61,8 +62,9 @@ first program makes it, which takes about a second, and each adds the machine co
 use. Empty DIR after a change to the compiler, the optimizer or this package. The
 object is the same with and without it.
 
-`--jobs N` threads make the code of the program's functions, one for each core without the flag;
-the compiler up to MIR and the optimizer run on one. `--cache DIR` keeps that code in DIR, by
+`--jobs N` threads make the code of the program's functions from their MIR, one for each core
+without the flag; the compiler up to MIR and the optimizer run on one, and with debug information
+the graphs are made on one too. `--cache DIR` keeps that code in DIR, by
 Armature's own cache, for the next time a function is the same. The object is the same with
 any number of threads and with and without the folder. Change `PASSES` of `native::crew` with
 its passes, and Armature's version changes with Armature. A function names others by their

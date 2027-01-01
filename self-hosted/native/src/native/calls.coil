@@ -491,6 +491,10 @@ class Callback {
 }
 
 impl Outside {
+    pub static fn new(Machine machine, bool calls_back, bool looks_up) -> Outside {
+        return new Outside(machine, calls_back, looks_up, Vec::new(), Vec::new(), Vec::new());
+    }
+
     pub static fn of(Linked l, Machine machine) -> Outside {
         let back = false;
         let looks = false;
@@ -514,7 +518,7 @@ impl Outside {
                 }
             }
         }
-        return new Outside(machine, back, looks, Vec::new(), Vec::new(), Vec::new());
+        return Outside::new(machine, back, looks);
     }
 
     /// The function that calls one with `...` when `stack` words are on the stack: the

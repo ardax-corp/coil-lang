@@ -1,14 +1,15 @@
 // What the code of each function asks of the program it is in.
-use native::out::Module;
 use armature::graph::Graph;
+use armature::ir::Width;
 use collections::map::HashMap;
 use link::link::Linked;
-use link::memory::Strategy;
 use mir::func::Func;
 use mir::func::Loc;
 use mir::host::HOSTS;
 use mir::host::host_id;
 use mir::inst::Op;
+use mir::inst::Ty;
+use native::calls::Callback;
 use native::calls::Outside;
 use native::machine::Machine;
 use native::names::ENTERS;
@@ -16,26 +17,34 @@ use native::names::DIRECT;
 use native::names::FAMILY_OF;
 use native::names::VIEW;
 use native::plain::Around;
-use native::plain::Pieces;
+use native::plain::Kit;
 use native::plain::is_memory;
-use native::tables::Data;
 use native::tables::Facts;
-use native::tables::Site;
 use native::tables::calls_host;
-use native::tables::facts_of;
 use native::tables::label_places;
 use native::trail::Trail;
 use opt::host::{LEAF, MAKES, PURE, host_effects};
+use string::format;
 use text::{Searchable, Text};
 
 static let SIGNAL_ON: int = host_id("signal_on");
 
 static let SPAWN_SHARED: int = host_id("thread_spawn_shared");
 
-shared class Whole {
-    linked: Linked,
+/// What a call of a body needs to know of it.
+class Callee {
+    pub params: Vec<Ty>,
+    pub width: Width,
+    /// Whether its result has more than two words.
+    pub more: bool,
+}
+
+/// What the code of each function depends on: the same for all of one program, whatever
+/// thread makes them.
+class Program {
     /// The number of the body with each label.
-    places: HashMap<int, int>,
+    pub places: HashMap<int, int>,
+    pub callees: Vec<Callee>,
     /// Whether some type has a `drop`.
     pub drops: bool,
     /// Whether body `i` is one, and whether a call of it may come back to the program
@@ -47,18 +56,35 @@ shared class Whole {
     /// Whether something may ask a thread to stop while it runs a loop: a signal, or the
     /// end of a job that is not needed any more.
     pub stops: bool,
-    /// What its calls of C functions share.
-    pub outside: Outside,
-    sites: Vec<Site>,
-    numbers: HashMap<string, int>,
+    pub machine: Machine,
+    /// Whether C may call the program while it runs.
+    pub calls_back: bool,
+    /// The types with a `drop`.
+    pub dropped: HashMap<int, bool>,
+    pub kit: Kit,
+}
+
+/// What the code of one function turned out to need.
+class Needs {
     /// The words of loops over lanes, which the runtime reads.
-    loops: Vec<Vec<int>>,
-    /// The functions made for one place of a function.
-    pub graphs: Vec<Graph>,
-    /// With debug information: where the operations of the function at hand come from, and
-    /// the places those functions were made for.
-    pub trail: Option<Trail>,
-    pub origins: Vec<Option<Loc>>,
+    pub lanes: Vec<(string, Vec<int>)>,
+    /// The places of its sites, in the order of their numbers.
+    pub sites: Vec<Option<Loc>>,
+    /// Of C functions, as `Outside` has it.
+    pub ways: Vec<int>,
+    pub callbacks: Vec<Callback>,
+    pub open: Vec<int>,
+}
+
+/// A program as one thread sees it that makes the code of its functions.
+shared class Whole {
+    pub program: Program,
+    pub drops: bool,
+    pub is_drop: Vec<bool>,
+    pub reach: Vec<bool>,
+    pub makes: Vec<bool>,
+    pub stops: bool,
+    pub dropped: HashMap<int, bool>,
     /// The function that answers each host native, and whether it may come back.
     families: Vec<string>,
     entering: Vec<bool>,
@@ -67,18 +93,93 @@ shared class Whole {
     /// The function that does each native, or "", and what it takes first.
     pub direct: Vec<(string, int)>,
     pub around: Around,
-    pub facts: Facts,
+    /// The body at hand: its number, the numbers of its sites, and what it needs so far.
+    index: int,
+    numbers: HashMap<string, int>,
+    pub outside: Outside,
+    lanes_of: Vec<(string, Vec<int>)>,
+    sites: Vec<Option<Loc>>,
+    /// The functions made for one place of it.
+    pub graphs: Vec<(string, Graph)>,
+    /// With debug information: where its operations come from.
+    pub trail: Option<Trail>,
+    /// The places those functions are for.
+    pub origins: Vec<Option<Loc>>,
+}
+
+impl Program {
+    /// The program `l`; `kit` is of the runtime it is made for.
+    pub static fn of(Linked l, Facts facts, Outside outside, Kit kit) -> Program {
+        let is_drop: Vec<bool> = [];
+        let callees: Vec<Callee> = [];
+        let drops = false;
+        for b in l.section.bodies {
+            let f = b.func;
+            let yes = b.name.ends_with("::drop") && f.params.len() == 1;
+            is_drop.push(yes);
+            drops = drops || yes;
+            let params: Vec<Ty> = [];
+            for p in f.params {
+                params.push(f.ty(p));
+            }
+            callees.push(new Callee(params, result_width(f), f.ret_more.len() > 0));
+        }
+        let p = new Program(
+            label_places(l.section),
+            callees,
+            drops,
+            is_drop,
+            Vec::new(),
+            Vec::new(),
+            calls_host(l.section, SIGNAL_ON) || calls_host(l.section, SPAWN_SHARED),
+            outside.machine,
+            outside.calls_back,
+            facts.dropped,
+            kit,
+        );
+        let (reach, makes) = settled(l, Whole::seen(p));
+        p.reach = reach;
+        p.makes = makes;
+        return p;
+    }
+}
+
+/// Which functions may come back, and which may make objects.
+fn settled(Linked l, Whole w) -> (Vec<bool>, Vec<bool>) {
+    let callers: Vec<Vec<int>> = [];
+    let reach: Vec<bool> = [];
+    let makes: Vec<bool> = [];
+    for _ in l.section.bodies {
+        callers.push(Vec::new());
+    }
+    let i = 0;
+    for b in l.section.bodies {
+        let back = false;
+        let made = false;
+        for block in b.func.blocks {
+            for x in block.insts {
+                if let Op::Call {
+                    hi: _,
+                    more: _,
+                    target,
+                    args: _,
+                } = x.op {
+                    callers[w.of(target)].push(i);
+                } else {
+                    back = back || w.reaches(x.op);
+                    made = made || makes_objects(x.op);
+                }
+            }
+        }
+        reach.push(back);
+        makes.push(made);
+        i += 1;
+    }
+    return (spread(reach, callers), spread(makes, callers));
 }
 
 impl Whole {
-    pub static fn new(Linked l, Machine machine) -> Whole {
-        let is_drop: Vec<bool> = [];
-        let drops = false;
-        for b in l.section.bodies {
-            let yes = b.name.ends_with("::drop") && b.func.params.len() == 1;
-            is_drop.push(yes);
-            drops = drops || yes;
-        }
+    pub static fn seen(Program p) -> Whole {
         let family: HashMap<string, string> = HashMap::new();
         for (name, symbol) in FAMILY_OF {
             family.insert(name, symbol);
@@ -89,10 +190,6 @@ impl Whole {
         for name in ENTERS {
             may.insert(name, true);
         }
-        let facts = facts_of(l);
-        let outside = Outside::of(l, machine);
-        // C may call back on a thread of its own.
-        facts.threads = facts.threads || outside.calls_back;
         let straight: HashMap<string, (string, int)> = HashMap::new();
         for (name, body, first) in DIRECT {
             straight.insert(name, (body, first));
@@ -109,88 +206,54 @@ impl Whole {
             families.push(family.get(h).unwrap_or("coil_native_host"));
             entering.push(may.get(h).is_some());
         }
-        let w = new Whole(
-            l,
-            label_places(l.section),
-            drops,
-            is_drop,
-            Vec::new(),
-            Vec::new(),
-            calls_host(l.section, SIGNAL_ON) || calls_host(l.section, SPAWN_SHARED),
-            outside,
-            [],
-            HashMap::new(),
-            [],
-            [],
-            Option::None,
-            [],
+        return new Whole(
+            p,
+            p.drops,
+            p.is_drop,
+            p.reach,
+            p.makes,
+            p.stops,
+            p.dropped,
             families,
             entering,
             in_place,
             direct,
-            new Around(
-                HashMap::new(),
-                facts.threads,
-                facts.cycles && facts.born == 0,
-                if l.memory.strategy == Strategy::MarkSweep {
-                    "gc_"
-                } else if l.memory.has("alloc_bytes") {
-                    "em_"
-                } else {
-                    ""
-                },
-                HashMap::new(),
-                0,
-                new Pieces(HashMap::new()),
-            ),
-            facts,
+            Around::of(p.kit),
+            -1,
+            HashMap::new(),
+            Outside::new(p.machine, p.calls_back, false),
+            [],
+            [],
+            [],
+            Option::None,
+            [],
         );
-        w.settle();
-        return w;
     }
 
-    /// Finds which functions may come back, and which may make objects.
-    fn settle() {
-        let callers: Vec<Vec<int>> = [];
-        let reach: Vec<bool> = [];
-        let makes: Vec<bool> = [];
-        for _ in self.linked.section.bodies {
-            callers.push(Vec::new());
-        }
-        let i = 0;
-        for b in self.linked.section.bodies {
-            let back = false;
-            let made = false;
-            for block in b.func.blocks {
-                for x in block.insts {
-                    if let Op::Call {
-                        hi: _,
-                        more: _,
-                        target,
-                        args: _,
-                    } = x.op {
-                        callers[self.of(target)].push(i);
-                    } else {
-                        back = back || self.reaches(x.op);
-                        made = made || makes_objects(x.op);
-                    }
-                }
-            }
-            reach.push(back);
-            makes.push(made);
-            i += 1;
-        }
-        self.reach = spread(reach, callers);
-        self.makes = spread(makes, callers);
+    /// Turns to body `index`.
+    pub fn begin(int index) {
+        self.index = index;
+        self.numbers = HashMap::new();
+        self.outside = Outside::new(self.program.machine, self.program.calls_back, false);
+        self.lanes_of = Vec::new();
+        self.sites = Vec::new();
+        self.graphs = Vec::new();
+        self.origins = Vec::new();
+    }
+
+    /// What that one needs.
+    pub fn needs() -> Needs {
+        let o = self.outside;
+        return new Needs(self.lanes_of, self.sites, o.ways, o.callbacks, o.open);
     }
 
     /// The number of the body with entry `label`, -1 for none.
     pub fn of(int label) -> int {
-        return self.places.get(label).unwrap_or(-1);
+        return self.program.places.get(label).unwrap_or(-1);
     }
 
-    pub fn func(int i) -> Func {
-        return self.linked.section.bodies[i].func;
+    pub fn callee(int i) -> Callee {
+        return self.program.callees[i];
     }
 
     /// The function that answers host native `id`.
@@ -232,58 +295,53 @@ impl Whole {
         };
     }
 
-    /// The number of the place `loc` in body `body`, for a report.
-    pub fn site(int body, Option<Loc> loc) -> int {
-        let key = body.show();
-        if let Option::Some(l) = loc {
-            key = key + " " + l.file.show() + " " + l.start.show() + " " + l.end.show() + " " +
-                  l.scope.show();
-        }
+    /// The number of the place `loc` among those of the body at hand, for a report.
+    pub fn site(Option<Loc> loc) -> int {
+        let key = loc_key(loc);
         if let Option::Some(n) = self.numbers.get(key) {
             return n;
         }
         let n = self.sites.len();
-        self.sites.push(new Site(body, loc));
+        self.sites.push(loc);
         self.numbers.insert(key, n);
         return n;
     }
 
     /// The symbol of `body`, words of a loop over lanes.
     pub fn lanes(Vec<int> body) -> string {
-        self.loops.push(body);
-        return "coil_lanes_" + (self.loops.len() - 1).show();
+        let name = format("coil_lanes_%i_%i", self.index, self.lanes_of.len());
+        self.lanes_of.push((name, body));
+        return name;
     }
 
     /// The symbol of `g`, a function that only the code at hand calls.
     pub fn made(Graph g) -> string {
-        self.graphs.push(g);
+        let name = format("coil_loop_%i_%i", self.index, self.graphs.len());
+        self.graphs.push((name, g));
         if let Option::Some(t) = self.trail {
             self.origins.push(t.here());
         }
-        return made_name(self.graphs.len() - 1);
-    }
-
-    /// Puts what the code asked for into `m`. Gives what the tables of the runtime need to
-    /// know.
-    pub fn finish(Module m) -> Result<Facts, string> {
-        let k = 0;
-        for body in self.loops {
-            let d = Data::new();
-            for n in body {
-                d.word(n);
-            }
-            d.define(m, "coil_lanes_" + k.show(), 8)?;
-            k += 1;
-        }
-        let facts = self.facts;
-        facts.sites = self.sites;
-        return Result::Ok(facts);
+        return name;
     }
 }
 
-/// The name of the `k`-th function that code asked for.
-fn made_name(int k) -> string {
-    return "coil_loop_" + k.show();
+fn loc_key(Option<Loc> loc) -> string {
+    return match loc {
+        Option::Some(l) => format("%i %i %i %i", l.file, l.start, l.end, l.scope),
+        Option::None => "",
+    };
+}
+
+/// How a function gives its result.
+fn result_width(Func f) -> Width {
+    if f.ret_hi.is_some() {
+        return Width::I64Pair;
+    }
+    return if f.ret == Option::Some(Ty::F64) {
+        Width::F64
+    } else {
+        Width::I64
+    };
 }
 
 /// `of` with everything that calls one of those it holds for.

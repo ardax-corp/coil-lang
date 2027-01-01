@@ -8,6 +8,7 @@ use mir::inst::PhiArg;
 use mir::inst::Term;
 use mir::inst::Ty;
 use mir::verify::verify;
+use mir::verify::verify_any_order;
 use tests::assert;
 
 fn why(Func f) -> string {
@@ -53,6 +54,25 @@ test("a value read where it may not be defined") {
         why(diamond(1)) == "bb3 terminator reads v1 before its def dominates it",
         why(diamond(1)),
     );
+}
+
+/// `fn() { bb0 -> bb2 { v0 = 1 } -> bb1 }`, where bb1 returns `result`.
+fn backwards(int result) -> Func {
+    let f = Func::named("backwards");
+    f.types = [Ty::I64, Ty::I64];
+    f.ret = Option::Some(Ty::I64);
+    f.blocks = [
+        new Block(0, [], Option::Some(Term::Jump(2))),
+        new Block(1, [], returns(result)),
+        new Block(2, [one(0)], Option::Some(Term::Jump(1))),
+    ];
+    return f;
+}
+
+test("blocks in another order than they run") {
+    assert!(why(backwards(0)) == "bb1 terminator uses undefined v0", why(backwards(0)));
+    assert!(verify_any_order(backwards(0)).is_ok());
+    assert!(verify_any_order(backwards(1)).is_err());
 }
 
 test("a phi without one of its predecessors") {

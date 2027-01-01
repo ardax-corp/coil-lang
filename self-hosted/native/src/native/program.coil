@@ -10,8 +10,12 @@ use link::link::Linked;
 use link::memory::Memory;
 use link::memory::Strategy;
 use mir::func::{Body, Func, Section};
-use native::body::body_graph;
+use native::bodies::Gathered;
+use native::bodies::Job;
+use native::bodies::checked;
+use native::body::body_code;
 use native::body::entry_graph;
+use native::calls::Outside;
 use native::calls::put_exports;
 use native::calls::put_ffi_tables;
 use native::code::said;
@@ -32,17 +36,20 @@ use native::names::MAIN_BODIES;
 use native::names::THREAD_BODIES;
 use native::out::Module;
 use native::plain::Around;
+use native::plain::Kit;
 use native::plain::plain_graph;
 use native::plain::symbol_of;
 use native::runtime::RUNTIME_PATH;
 use native::runtime::runtime_source;
 use native::start::put_start;
 use native::tables::entry_symbol;
+use native::tables::facts_of;
 use native::tables::put_tables;
 use native::views::viewed;
+use native::whole::Needs;
+use native::whole::Program;
 use native::whole::Whole;
 use native::whole::body_name;
-use native::whole::made_name;
 use native::whole::pad_name;
 use opt::effects::World;
 use string::{format, slice_bytes};
@@ -150,37 +157,60 @@ fn put_program(
     string -> Kept keep,
     Option<Debug> debug,
 ) -> Result<unit, string> {
-    let w = Whole::new(l, m.machine);
-    let around = w.around;
+    let facts = facts_of(l);
+    let outside = Outside::of(l, m.machine);
+    // C may call back on a thread of its own.
+    facts.threads = facts.threads || outside.calls_back;
+    let kit = new Kit(
+        HashMap::new(),
+        facts.threads,
+        facts.cycles && facts.born == 0,
+        if l.memory.strategy == Strategy::MarkSweep {
+            "gc_"
+        } else if l.memory.has("alloc_bytes") {
+            "em_"
+        } else {
+            ""
+        },
+        HashMap::new(),
+        0,
+    );
+    let own = Around::of(kit);
     let bodies: HashMap<string, Body> = HashMap::new();
     for b in runtime.bodies {
         let symbol = symbol_of(b.name);
-        around.symbols.insert(b.entry.unwrap_or(-1), symbol);
+        kit.symbols.insert(b.entry.unwrap_or(-1), symbol);
         bodies.insert(symbol, b);
         if b.name.starts_with(RUNTIME_PATH + "fast_") {
             let name = slice_bytes(b.name, RUNTIME_PATH.len(), b.name.len()).unwrap_or("");
-            around.fast.insert(name, b.func);
+            kit.fast.insert(name, b.func);
         }
     }
     for (name, _) in COUNTS {
         if let Option::Some(f) = count_hook(l, name) {
-            around.fast.insert("coil_hook_" + name, f);
+            kit.fast.insert("coil_hook_" + name, f);
         }
     }
     if let Option::Some(f) = body_named(l, "mem_region::alloc") {
-        around.fast.insert("coil_hook_region_alloc", f);
+        kit.fast.insert("coil_hook_region_alloc", f);
     }
-    around.born = born_bits(l);
-    let own = w.around;
-    w.around = around;
+    kit.born = born_bits(l);
     let world = if how.opt {
         Option::Some(World::of(l.section))
     } else {
         Option::None
     };
+    let program = Program::of(l, facts, outside, kit);
+    let needs = Gathered::new(outside);
     let crew = Crew::new(
         how,
         fn (string symbol, Code code) use (m) => m.define_compiled(symbol, code),
+    );
+    crew.program = Option::Some(program);
+    crew.asked = Option::Some(
+        fn (int index, Needs of) use (needs) {
+            needs.add(index, of);
+        },
     );
     if let Option::Some(d) = debug {
         crew.told = Option::Some(
@@ -189,30 +219,26 @@ fn put_program(
             },
         );
     }
+    let w = Whole::seen(program);
+    let around = w.around;
     for i in 0..l.section.bodies.len() {
         if l.section.bodies[i].entry.is_none() {
             // One of the memory strategy, whose code is made apart.
+            checked(l.section.bodies[i].func)?;
             continue;
         }
         let f = l.section.bodies[i].func;
         if let Option::Some(known) = world {
             f = viewed(f, known);
         }
-        put_body(crew, w, i, f, false, debug, how.opt)?;
-        if let Option::Some(pad) = f.cleanup {
-            put_body(crew, w, i, pad, true, debug, how.opt)?;
+        match debug {
+            Option::Some(d) => put_debugged(crew, w, i, f, d, how.opt, needs)?,
+            Option::None => crew.add_body(new Job(i, f))?,
         }
-        crew.add(entry_symbol(i), f.name, entry_graph(w, i)?)?;
-    }
-    for k in 0..w.graphs.len() {
-        let rows: Vec<Vec<int>> = [];
-        if let Option::Some(d) = debug {
-            rows = d.whole(made_name(k), w.graphs[k], w.origins[k]);
-        }
-        crew.add_marked(made_name(k), made_name(k), w.graphs[k], rows)?;
     }
     crew.finish()?;
-    let facts = w.finish(m)?;
+    needs.put(m)?;
+    facts.sites = needs.sites;
     put_hooks(
         m,
         l,
@@ -223,7 +249,7 @@ fn put_program(
             g
         },
     )?;
-    facts.ffi = put_ffi_tables(m, l, w.outside, Vec::new())?;
+    facts.ffi = put_ffi_tables(m, l, needs.outside, Vec::new())?;
     put_tables(m, l, facts)?;
     put_start(m, l, facts)?;
     let parts = new Parts(HashMap::new(), Vec::new());
@@ -342,29 +368,45 @@ impl Found {
     }
 }
 
-/// Hands on the code of body `i`, `f`, or with `pad` that of what it does as a panic passes
-/// it.
-fn put_body(
+/// Hands on the code of body `i`, `f`, with the places of its operations. These are noted as
+/// the code is made, so this thread does it.
+fn put_debugged(
     Crew crew,
     Whole w,
     int i,
     Func f,
-    bool pad,
-    Option<Debug> debug,
+    Debug d,
     bool opt,
+    Gathered all,
 ) -> Result<unit, string> {
-    let symbol = if pad {
-        pad_name(i)
-    } else {
-        body_name(i)
-    };
-    if let Option::Some(d) = debug {
+    checked(f).map_err(fn (string why) use (f) => f.name + ": " + why)?;
+    w.begin(i);
+    let base = all.sites.len();
+    let parts: Vec<(string, Func, bool)> = [(body_name(i), f, false)];
+    if let Option::Some(pad) = f.cleanup {
+        parts.push((pad_name(i), pad, true));
+    }
+    for (symbol, part, pad) in parts {
         let t = d.trail(i, pad, opt);
         w.trail = Option::Some(t);
-        let g = body_graph(w, i, f, pad)?;
+        let (c, width) = body_code(w, i, part, pad)?;
         w.trail = Option::None;
+        c.numbered(base);
+        let g = match c.finish(width) {
+            Result::Ok(g) => g,
+            Result::Err(why) => {
+                raise f.name + ": " + why;
+            },
+        };
         d.expect(symbol, t);
-        return crew.add_marked(symbol, f.name, g, t.rows);
+        crew.add_marked(symbol, f.name, g, t.rows)?;
     }
-    return crew.add(symbol, f.name, body_graph(w, i, f, pad)?);
+    crew.add(entry_symbol(i), f.name, entry_graph(w, i)?)?;
+    let of = w.needs();
+    for k in 0..w.graphs.len() {
+        let (symbol, g) = w.graphs[k];
+        crew.add_marked(symbol, symbol, g, d.whole(symbol, g, w.origins[k]))?;
+    }
+    all.add(i, of);
+    return Result::Ok(());
 }

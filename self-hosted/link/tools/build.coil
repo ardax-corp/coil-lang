@@ -15,7 +15,7 @@
 // flags of a file's `// @flags` line too, as for a test.
 use env::args;
 use io::file::write_bytes;
-use link::build::{Builder, load};
+use link::build::{Builder, load, verified};
 use mir::write::write_section;
 use string::{format, to_bytes};
 use text::{Searchable, Text};
@@ -62,5 +62,6 @@ fn save(string path, Vec<byte> bytes) -> Result<unit, string> {
 /// The archive of the program of `file`.
 fn built(Builder make, string file) -> Result<Vec<byte>, string> {
     let l = make.linked(file)?;
+    verified(l)?;
     return Result::Ok(l.archive(write_section(l.section)).bytes());
 }
