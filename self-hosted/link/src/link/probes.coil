@@ -1,0 +1,185 @@
+// Probes for `coil test --coverage`: in every block one for each line of the source that it
+// runs something of. A probe counts how often it was passed. They go in before the program
+// is made faster, and the functions that have some stay as they are then, so a line is told
+// of whatever would have become of its code.
+use collections::map::HashMap;
+use mir::func::Block;
+use mir::func::Func;
+use mir::func::Loc;
+use mir::func::Section;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::Ty;
+use text::Searchable;
+
+/// What a test is called: this and its number.
+const TEST: string = "__zs_test_";
+
+/// A line of a file of the program, from 1 on.
+class Line {
+    pub file: int,
+    pub line: int,
+}
+
+/// Where the lines of a text begin.
+fn line_starts(string text) -> Vec<int> {
+    let out: Vec<int> = [0];
+    for i in 0..text.len() {
+        if text[i] as int == 10 {
+            out.push(i + 1);
+        }
+    }
+    return out;
+}
+
+/// The line of byte `at`, from 1 on, in a text whose lines begin at `starts`.
+fn line_at(Vec<int> starts, int at) -> int {
+    let lo = 0;
+    let hi = starts.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if starts[mid] <= at {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+/// Whether a function of this name is a test, not a lambda in one.
+fn is_test(string name) -> bool {
+    if !name.starts_with(TEST) {
+        return false;
+    }
+    for i in TEST.len()..name.len() {
+        let c = name[i] as int;
+        if c < 48 || c > 57 {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Puts probes in the functions of `s` that are of a file with a text, but for its tests.
+/// Gives the line of each probe, and those of the functions `uncalled`, each once.
+fn add_probes(Section s, Vec<Func> uncalled, Vec<Option<string>> texts) -> (Vec<Line>, Vec<Line>) {
+    let starts: Vec<Option<Vec<int>>> = [];
+    for text in texts {
+        starts.push(text.map(line_starts));
+    }
+    let p = new Prober(texts, starts, []);
+    for k in 0..s.bodies.len() {
+        let b = s.bodies[k];
+        if b.entry.is_some() && !is_test(b.name) {
+            s.bodies[k].func = p.probed(b.func);
+        }
+    }
+    let idle: Vec<Line> = [];
+    let known: HashMap<string, bool> = HashMap::new();
+    for f in uncalled {
+        for list in [f.value_locs, f.op_locs, f.term_locs] {
+            for x in list {
+                if let Option::Some(at) = p.line_of(x.loc) {
+                    let key = at.file.show() + " " + at.line.show();
+                    if !known.contains(key) {
+                        known.insert(key, true);
+                        idle.push(at);
+                    }
+                }
+            }
+        }
+    }
+    return (p.lines, idle);
+}
+
+shared class Prober {
+    texts: Vec<Option<string>>,
+    /// Where the lines of each file begin that counts.
+    starts: Vec<Option<Vec<int>>>,
+    /// The line of each probe so far.
+    pub lines: Vec<Line>,
+}
+
+impl Prober {
+    /// The line of `at`, if its file counts.
+    pub fn line_of(Loc at) -> Option<Line> {
+        if at.file < 0 || at.file >= self.starts.len() {
+            return Option::None;
+        }
+        // What the compiler added is behind the end.
+        if at.start >= self.texts[at.file].unwrap_or("").len() {
+            return Option::None;
+        }
+        return match self.starts[at.file] {
+            Option::Some(starts) => Option::Some(new Line(at.file, line_at(starts, at.start))),
+            Option::None => Option::None,
+        };
+    }
+
+    /// `f` with its probes.
+    pub fn probed(Func f) -> Func {
+        let places: HashMap<int, Loc> = HashMap::new();
+        // Where an operation reports goes before what its value is.
+        for list in [f.op_locs, f.value_locs] {
+            for x in list {
+                if !places.contains(x.key) {
+                    places.insert(x.key, x.loc);
+                }
+            }
+        }
+        let ends: HashMap<int, Loc> = HashMap::new();
+        for x in f.term_locs {
+            ends.insert(x.key, x.loc);
+        }
+        if places.len() + ends.len() == 0 {
+            return f;
+        }
+        let types = f.types;
+        let blocks: Vec<Block> = [];
+        for b in f.blocks {
+            let seen: Vec<Line> = [];
+            let insts: Vec<Inst> = [];
+            for x in b.insts {
+                if takes_probe(x.op) {
+                    self.probe(places.get(x.dest), seen, types, insts);
+                }
+                insts.push(x);
+            }
+            self.probe(ends.get(b.id), seen, types, insts);
+            blocks.push(new Block(b.id, insts, b.term));
+        }
+        f.types = types;
+        f.blocks = blocks;
+        return f;
+    }
+
+    /// Puts one for the line of `at` in `out`, if the block has none yet, which `seen`
+    /// tells.
+    fn probe(Option<Loc> at, Vec<Line> seen, Vec<Ty> types, Vec<Inst> out) {
+        if let Option::Some(loc) = at {
+            if let Option::Some(line) = self.line_of(loc) {
+                for x in seen {
+                    if x.file == line.file && x.line == line.line {
+                        return;
+                    }
+                }
+                seen.push(line);
+                out.push(new Inst(types.len(), Op::Probe { id: self.lines.len() }));
+                types.push(Ty::Bool);
+                self.lines.push(line);
+            }
+        }
+    }
+}
+
+/// Whether a probe may be right before this operation: the first ones of a block are its
+/// phis, a barrier follows its object at once, and the end of a block what it tests.
+fn takes_probe(Op op) -> bool {
+    return match op {
+        Op::Phi { ty: _, args: _ } => false,
+        Op::GcBarrier { object: _ } => false,
+        Op::MatchPayload { scrutinee: _, index: _ } => false,
+        default => true,
+    };
+}

@@ -5,6 +5,7 @@ use armature::image_memory::link_into;
 use collections::map::HashMap;
 use mem::raw::{load64, store64, store8};
 use native::code::said;
+use native::counters::COUNTERS;
 use string::to_bytes;
 
 /// What `mmap` and `mprotect` take, the same on Linux for every processor.
@@ -119,6 +120,12 @@ impl Loaded {
     /// Makes `main` run test `n` alone, of a program that `link` made with its tests.
     pub fn choose(int n) -> Result<unit, string> {
         store64(self.at("coil_test_start")?, load64(self.at("coil_test_starts")? + 8 * n));
+        return Result::Ok(());
+    }
+
+    /// Has the probes of the program count in the memory at `at` (`native::counters`).
+    pub fn count_at(int at) -> Result<unit, string> {
+        store64(self.at(COUNTERS)?, at);
         return Result::Ok(());
     }
 

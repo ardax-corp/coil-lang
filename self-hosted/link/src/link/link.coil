@@ -17,6 +17,8 @@ use link::exports::signature;
 use link::locals::Locals;
 use link::locals::named;
 use link::memory::Memory;
+use link::probes::Line;
+use link::probes::add_probes;
 use link::memory::Strategy;
 use link::nofree::uncounted;
 use mir::func::Body;
@@ -80,6 +82,12 @@ class Linked {
     /// What a debugger calls the values of each function.
     pub locals: Vec<Locals>,
     pub externs: Externs,
+    /// The line of each probe, and those of the functions that nothing calls
+    /// (`link::probes`).
+    pub probes: Vec<Line>,
+    pub idle: Vec<Line>,
+    /// What the compiler warns of.
+    pub warnings: string,
 }
 
 /// What runs before `main`: it tells the runtime of the classes, and makes the
@@ -110,12 +118,42 @@ const CASE_ERR: string = "\x01coil-test-err:";
 /// the runtime among `parts` are those `memory` needs (`link::runtime::runtime`).
 /// `Linked.settle` goes before the archive is written.
 fn link(Vec<Piece> parts, bool cases, Memory memory) -> Result<Linked, string> {
+    return linker(parts, memory).link(cases);
+}
+
+/// The same with probes in the functions of the files that `counted` holds for.
+fn link_counted(
+    Vec<Piece> parts,
+    bool cases,
+    Memory memory,
+    string -> bool counted,
+) -> Result<Linked, string> {
+    let of = linker(parts, memory);
+    let l = of.link(cases)?;
+    let texts: Vec<Option<string>> = [];
+    for i in 0..l.files.len() {
+        texts
+            .push(
+                if counted(l.files[i]) {
+                    Option::Some(l.sources[i])
+                } else {
+                    Option::None
+                },
+            );
+    }
+    let (probes, idle) = add_probes(l.section, of.uncalled(), texts);
+    l.probes = probes;
+    l.idle = idle;
+    return Result::Ok(l);
+}
+
+fn linker(Vec<Piece> parts, Memory memory) -> Linker {
     let l = new Linker(parts, [], [], [], [], HashMap::new(), [], [], [], memory, HashMap::new());
     for p in parts {
         l.firsts.push(l.total());
         l.count.push(p.program.functions.len());
     }
-    return l.link(cases);
+    return l;
 }
 
 class Linker {
@@ -385,8 +423,34 @@ impl Linker {
                 exported,
                 locals,
                 self.parts[last].program.externs,
+                [],
+                [],
+                "",
             ),
         );
+    }
+
+    /// The functions of the program that nothing calls, but for tests, each with what its
+    /// code says of its places.
+    pub fn uncalled() -> Vec<Func> {
+        let last = self.parts.len() - 1;
+        let before = 0;
+        for p in 0..last {
+            before += self.parts[p].files.len();
+        }
+        let out: Vec<Func> = [];
+        let i = 0;
+        for f in self.parts[last].program.functions {
+            if self.places[self.firsts[last] + i] < 0 {
+                if let Result::Ok(code) = f.code {
+                    if code.hir.test.is_none() {
+                        out.push(in_files(code.mir, before));
+                    }
+                }
+            }
+            i += 1;
+        }
+        return out;
     }
 
     /// Takes the functions of the runtime that native code puts in place, or those the
@@ -669,11 +733,7 @@ impl Linker {
             }
             b += 1;
         }
-        let v = 0;
-        while v < f.value_locs.len() {
-            f.value_locs[v].loc.file += files;
-            v += 1;
-        }
+        f = in_files(f, files);
         let pad = f.cleanup;
         f.cleanup = Option::None;
         let out = pointed(f, labels);
@@ -785,6 +845,20 @@ impl Linker {
         s.end(Term::Return { lo: Option::Some(s.int(0)), hi: Option::None, more: [] });
         return s.func;
     }
+}
+
+/// `f` with the places in it named by the files of the whole, of which its own come behind
+/// `files` others.
+fn in_files(Func f, int files) -> Func {
+    let v = 0;
+    while v < f.value_locs.len() {
+        f.value_locs[v].loc.file += files;
+        v += 1;
+    }
+    for k in 0..f.term_locs.len() {
+        f.term_locs[k].loc.file += files;
+    }
+    return f;
 }
 
 fn body(string name, int n, Func f) -> Body {

@@ -1,6 +1,6 @@
-use native::driver::{asked, linker};
+use native::driver::{apart, asked, linker};
 use tests::assert;
-use text::Searchable;
+use text::{Joined, Searchable};
 
 fn why(Vec<string> argv) -> string {
     return match asked(argv) {
@@ -10,9 +10,7 @@ fn why(Vec<string> argv) -> string {
 }
 
 test("a command that is not there says so") {
-    for name in ["debug", "mutate"] {
-        assert!(why([name, "a.coil"]).contains("no `coil " + name + "` yet"));
-    }
+    assert!(why(["debug", "a.coil"]).contains("no `coil debug` yet"));
     assert!(why(["compile", "a.coil"]).contains("no `coil compile`"));
 }
 
@@ -60,4 +58,15 @@ test("test takes files, folders and flags") {
     assert!(p.paths[1] == "a.coil");
     let q = asked(["test"])?;
     assert!(q.paths.len() == 0);
+}
+
+test("mutate takes what test takes, and its own flags") {
+    let p = asked(["mutate", "--files", "src/*.coil", "--min-score", "80", "tests"])?;
+    assert!(p.test && p.mutate);
+    assert!(p.paths.len() == 1 && p.paths[0] == "tests");
+}
+
+test("a flag may have its value behind an equals sign") {
+    let words = apart(["test", "--coverage-out=a=b", "--other=c", "--", "--root=src"]);
+    assert!(words.join(" ") == "test --coverage-out a=b --other=c -- --root=src");
 }

@@ -25,6 +25,7 @@ use compiler::format::pieces;
 use compiler::hir::Kind;
 use compiler::check::LocalKind;
 use compiler::hir::literal;
+use compiler::hir::Node;
 use compiler::hir::Pat;
 use compiler::hir::is_captured;
 use compiler::hir::is_lent;
@@ -699,6 +700,34 @@ class Tables {
     pub gens: Vec<bool>,
     pub later: Later,
     pub externs: Externs,
+    /// Whether the places are kept where each block ends and of what cannot go wrong.
+    pub ends: bool,
+}
+
+/// Whether `node` is of the source and does something that cannot go wrong, or not all of it,
+/// so that nobody asks where the rest is but a count of the lines that run.
+fn is_plain(Node node) -> bool {
+    if node.end <= node.start {
+        return false;
+    }
+    return match node.kind {
+        Kind::Int(_) => true,
+        Kind::Float(_) => true,
+        Kind::Bool(_) => true,
+        Kind::Str(_) => true,
+        Kind::Global(_, _) => true,
+        Kind::Static(_, _) => true,
+        Kind::Field(_, _) => true,
+        Kind::Array(_) => true,
+        Kind::Vec(_, _) => true,
+        Kind::New(_, _) => true,
+        Kind::Make(_, _) => true,
+        Kind::Len(_) => true,
+        Kind::Defer(_, _) => true,
+        Kind::Let(_, _) => true,
+        Kind::Assign(_, _, _) => true,
+        default => false,
+    };
 }
 
 class Lower {
@@ -1106,6 +1135,20 @@ impl Lower {
             self.ssa.func.value_locs.push(new LocOf(v, new Loc(self.file, n.start, n.end, 0)));
             v += 1;
         }
+    }
+
+    /// Block `b` ends with node `at`: a `return` or the like, or what has blocks of its own.
+    fn ended(int b, int at) {
+        let node = self.body.exprs[at];
+        if !self.known.ends || node.end <= node.start || self.ssa.func.blocks[b].term.is_none() {
+            return;
+        }
+        for l in self.ssa.func.term_locs {
+            if l.key == b {
+                return;
+            }
+        }
+        self.ssa.func.term_locs.push(new LocOf(b, new Loc(self.file, node.start, node.end, 0)));
     }
 
     /// Returns `v`.
@@ -1567,7 +1610,16 @@ impl Lower {
 
     /// `value`, but what it is loaded from an object as may still be one.
     fn loose(int at, bool returned) -> Val {
+        let from = self.ssa.func.types.len();
+        let block = self.ssa.current;
         let v = self.plain(at, returned);
+        if self.known.ends {
+            if block != self.ssa.current {
+                self.ended(block, at);
+            } else if is_plain(self.body.exprs[at]) {
+                self.located(at, from);
+            }
+        }
         if self.named.contains(at) {
             if let Val::Word(x) = v {
                 // The runtime makes a copy, as the object is pinned.
@@ -1754,6 +1806,7 @@ impl Lower {
                     self.loops[top].exit = self.ssa.block();
                 }
                 self.leave_loop(self.loops[top], self.loops[top].exit);
+                self.ended(self.ssa.current, at);
                 Val::Never
             },
             Kind::Continue => {
@@ -1762,9 +1815,14 @@ impl Lower {
                     self.loops[top].again = self.ssa.block();
                 }
                 self.leave_loop(self.loops[top], self.loops[top].again);
+                self.ended(self.ssa.current, at);
                 Val::Never
             },
-            Kind::Return(v) => self.return_(v),
+            Kind::Return(v) => {
+                let out = self.return_(v);
+                self.ended(self.ssa.current, at);
+                out
+            },
             Kind::Make(tag, args) => self.make(node.ty, tag, args),
             Kind::Match(x, arms) => self.match_(x, arms, returned, node.ty),
         };

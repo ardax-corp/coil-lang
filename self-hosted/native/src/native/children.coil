@@ -1,13 +1,13 @@
 // Copies of this process that do one thing each and end. What a copy does to its memory, or
 // a crash, stays in it.
-use mem::raw::{load32, store32, store8};
+use mem::raw::{load32, store32, store64};
 use native::jit::text_for_c;
 
 extern "c" {
     fn fork() -> int32;
     fn waitpid(int32 id, int status, int32 how) -> int32;
     fn exit(int32 code);
-    fn alarm(int32 seconds) -> int32;
+    fn setitimer(int32 which, int times, int before) -> int32;
     fn open(int path, int32 how, int32 rights) -> int32;
     fn dup2(int32 file, int32 to) -> int32;
     fn close(int32 file) -> int32;
@@ -20,6 +20,9 @@ const TO_WRITE: int = 0x241;
 const RIGHTS: int = 0x180;
 
 const TIME_IS_UP: int = 14;
+
+/// `ITIMER_REAL`.
+const REAL_TIME: int = 0;
 
 /// How a copy ended: with a status, or by a signal.
 class Ended {
@@ -42,10 +45,21 @@ fn onto(int file, int to) {
     }
 }
 
+/// Has the system end this process after so many milliseconds.
+fn end_after(int millis) {
+    // Not again after the first time, which is given in seconds and microseconds.
+    let times = malloc(32);
+    store64(times, 0);
+    store64(times + 8, 0);
+    store64(times + 16, millis / 1000);
+    store64(times + 24, millis % 1000 * 1000);
+    let _ = setitimer(REAL_TIME, times, 0);
+}
+
 /// Starts a copy that runs `body` and ends with what it gives, and gives its number. It
-/// reads nothing, and what it prints goes to the files `out` and `err`. After `seconds`, if
-/// not 0, it is ended.
-fn started(string out, string err, int seconds, () -> int body) -> Result<int, string> {
+/// reads nothing, and what it prints goes to the files `out` and `err`. After `millis`
+/// milliseconds, if not 0, it is ended.
+fn started(string out, string err, int millis, () -> int body) -> Result<int, string> {
     let id = fork() as int;
     if id < 0 {
         raise "the system starts no more processes";
@@ -54,8 +68,8 @@ fn started(string out, string err, int seconds, () -> int body) -> Result<int, s
         onto(open(text_for_c("/dev/null"), 0, 0) as int, 0);
         onto(open(text_for_c(out), TO_WRITE, RIGHTS) as int, 1);
         onto(open(text_for_c(err), TO_WRITE, RIGHTS) as int, 2);
-        if seconds > 0 {
-            let _ = alarm(seconds);
+        if millis > 0 {
+            end_after(millis);
         }
         exit(body());
     }

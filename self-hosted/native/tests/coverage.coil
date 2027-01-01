@@ -1,0 +1,108 @@
+// @flags --allow-read --allow-write
+use collections::map::HashMap;
+use collections::sort;
+use io::fs::create_dir_all;
+use io::fs::remove_dir_all;
+use io::file::write_bytes;
+use native::coverage::Coverage;
+use native::coverage::Hit;
+use native::coverage::Project;
+use native::coverage::Ran;
+use native::coverage::percent;
+use native::coverage::wanted;
+use native::unmade::with_unmade;
+use string::{format, to_bytes};
+use tests::assert;
+
+/// A project of its own with the files that a program has.
+fn project(string folder) -> Project {
+    for name in ["src", "tests", ".deps/other"] {
+        let _ = create_dir_all(folder + "/" + name);
+    }
+    for name in ["src/b.coil", "src/a.coil", "tests/a.coil", ".deps/other/c.coil"] {
+        let _ = write_bytes(folder + "/" + name, to_bytes("\n"));
+    }
+    return Project::at(folder);
+}
+
+test("the lines of two programs are those of one project") {
+    let folder = "/tmp/coil-coverage-test";
+    let c = Coverage::new(project(folder));
+    let first = new Ran(
+        [folder + "/src/b.coil", folder + "/.deps/other/c.coil", folder + "/src/a.coil"],
+        [new Hit(0, 3, 0), new Hit(0, 2, 0), new Hit(1, 9, 0), new Hit(2, 1, 0)],
+    );
+    c.program(first);
+    c.test(first, "tests/a.coil", "one", 5, [new Hit(0, 3, 4), new Hit(1, 9, 1)]);
+    c.test(first, "tests/a.coil", "two", 5, [new Hit(0, 3, 1)]);
+    // Another program names the file in another way and has more of it.
+    let second = new Ran([folder + "/tests/../src/b.coil"], [new Hit(0, 7, 0)]);
+    c.program(second);
+    let nothing: Vec<Hit> = [];
+    c.test(second, "tests/b.coil", "say \"x\"", 5, nothing);
+    let _ = remove_dir_all(folder);
+    assert!(
+        c.lcov() == "TN:\nSF:src/a.coil\nDA:1,0\nLF:1\nLH:0\nend_of_record\nSF:src/b.coil\nDA:2,0\nDA:3,5\nDA:7,0\nLF:3\nLH:1\nend_of_record\n",
+        c.lcov(),
+    );
+    assert!(
+        c.summary() == "  0.0%      0/1      src/a.coil\n 33.3%      1/3      src/b.coil\n 25.0%      1/4      total\n",
+        c.summary(),
+    );
+    assert!(
+        c.event("") == "{\"hit\":1,\"total\":4,\"lcov\":null,\"files\":[{\"file\":\"src/a.coil\",\"hit\":0,\"total\":1},{\"file\":\"src/b.coil\",\"hit\":1,\"total\":3}]}",
+    );
+    assert!(
+        c.by_test() == "{\"tests\":[{\"file\":\"tests/a.coil\",\"name\":\"one\",\"lines\":{\"src/b.coil\":[3]}},{\"file\":\"tests/a.coil\",\"name\":\"two\",\"lines\":{\"src/b.coil\":[3]}},{\"file\":\"tests/b.coil\",\"name\":\"say \\\"x\\\"\",\"lines\":{}}]}\n",
+        c.by_test(),
+    );
+}
+
+test("shares have one digit behind the point") {
+    assert!(percent(0, 0) == "-");
+    assert!(percent(2, 3) == "66.7%");
+    assert!(percent(1, 400) == "0.2%");
+    assert!(percent(3, 400) == "0.8%");
+    assert!(percent(7, 7) == "100.0%");
+}
+
+test("each flag for a file asks for the count") {
+    assert!(wanted(["a.coil"]).is_none());
+    let plain = wanted(["--coverage"])?;
+    assert!(plain.lcov == "target/coverage/lcov.info" && plain.tests == "");
+    let both = wanted(["--coverage-out", "x", "--coverage-per-test", "y"])?;
+    assert!(both.lcov == "x" && both.tests == "y");
+}
+
+test("a function that no program has counts by its statements, and a macro does not") {
+    let source = "macro m() -> Code {
+    return quote stmts { 1; };
+}
+fn made(int x) -> int {
+    let y = x;
+    return y + 1;
+}
+fn unmade<T: Show>(T x) -> string {
+    let y = x;
+    if true {
+        return y.show();
+    }
+    return
+        \"\";
+}
+fn empty() {}
+test(\"t\") {
+    let _ = made(1);
+}
+";
+    let lines: HashMap<int, int> = HashMap::new();
+    // What the programs said: the macro did not run, and `made` did.
+    lines.insert(2, 0);
+    lines.insert(6, 3);
+    lines = with_unmade(source, lines);
+    let told = "";
+    for n in sort(lines.keys()) {
+        told += format("%i:%i ", n, lines.get(n).unwrap_or(-1));
+    }
+    assert!(told == "6:3 10:0 11:0 13:0 ", told);
+}

@@ -1,0 +1,58 @@
+// How often each probe of a program was passed (`link::probes`). The counts are in memory
+// that a process shares with its copies, so a test that crashes still counted what it ran.
+use armature::ir::{Binary, Node};
+use mem::raw::{load64, store64};
+use native::code::Code;
+use native::out::Module;
+use native::tables::Data;
+
+/// The word of a program that says where its counts are.
+const COUNTERS: string = "coil_test_counters";
+
+/// What `mmap` takes on Linux: `PROT_READ | PROT_WRITE`, `MAP_SHARED | MAP_ANONYMOUS`.
+const TO_USE: int = 3;
+
+const SHARED: int = 0x21;
+
+extern "c" {
+    fn mmap(int at, int n, int32 access, int32 flags, int32 file, int from) -> int;
+}
+
+/// The code of probe `id`. Threads that pass one at the same time may count one for both.
+fn count_one(Code c, int id) {
+    let at = c.load(c.push(Node::Address(COUNTERS)), 0);
+    c.store(at, 8 * id, c.with(Binary::Add, c.load(at, 8 * id), 1));
+}
+
+/// Puts the word in a program that has probes.
+fn put_counters(Module m) -> Result<unit, string> {
+    let word = Data::new();
+    word.word(0);
+    return word.define(m, COUNTERS, 8);
+}
+
+/// Counts for the probes of one program.
+shared class Counters {
+    pub at: int,
+    many: int,
+}
+
+impl Counters {
+    pub static fn new(int many) -> Result<Counters, string> {
+        let at = mmap(0, 8 * many + 8, TO_USE, SHARED, -1, 0);
+        if at <= 0 {
+            raise "no memory for the counts of a program";
+        }
+        return Result::Ok(new Counters(at, many));
+    }
+
+    /// The counts so far, which start at 0 again.
+    pub fn taken() -> Vec<int> {
+        let out: Vec<int> = Vec::with_capacity(self.many);
+        for i in 0..self.many {
+            out.push(load64(self.at + 8 * i));
+            store64(self.at + 8 * i, 0);
+        }
+        return out;
+    }
+}

@@ -21,6 +21,8 @@ takes the archive as one of its own. (`coil package` takes only source.)
 - `link::exports` has the `extern fn`s of the program's file, which a host calls through
   the C ABI, and their signatures (`docs/internals/embedding.md`).
 - `link::locals` has the names of locals for a debugger, and where in the source each is one.
+- `link::probes` puts probes in the functions of some files, which count the lines that run
+  (`link::link_counted`), and lists the lines of the functions that nothing calls.
 - `link::archive` writes the archive, `ArchivedProgram` of `common/src/archive.rs`,
   and `link::bytes` the binary form it is in, that of rkyv 0.8.
 

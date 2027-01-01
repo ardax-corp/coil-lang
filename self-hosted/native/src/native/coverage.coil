@@ -1,0 +1,439 @@
+// Which lines the tests ran: `coil test --coverage`. What the probes of a program counted
+// (`native::counters`) goes from the copy of this process that ran it to the first one, which
+// adds it up over all programs, and writes it for people, for lcov and for each test.
+use collections::map::HashMap;
+use collections::sort;
+use io::file::read_text;
+use io::file::write_bytes;
+use io::fs::create_dir_all;
+use io::fs::realpath;
+use link::link::Linked;
+use link::probes::Line;
+use link::probes::line_starts;
+use native::counters::Counters;
+use native::jit::Loaded;
+use native::json::quoted;
+use native::unmade::with_unmade;
+use string::{format, slice_bytes, to_bytes};
+use text::{Joined, Searchable, Text};
+
+/// Where the lines go without `--coverage-out`.
+const USUAL_PLACE: string = "target/coverage/lcov.info";
+
+/// The files `--coverage` writes: one for lcov, and one of the lines of each test or "".
+class Wanted {
+    pub lcov: string,
+    pub tests: string,
+}
+
+/// What the flags ask for, if anything.
+fn wanted(Vec<string> argv) -> Option<Wanted> {
+    let out = new Wanted(USUAL_PLACE, "");
+    let any = false;
+    for i in 0..argv.len() {
+        any = any || argv[i] == "--coverage";
+        if i + 1 < argv.len() {
+            if argv[i] == "--coverage-out" {
+                out.lcov = argv[i + 1];
+                any = true;
+            } else if argv[i] == "--coverage-per-test" {
+                out.tests = argv[i + 1];
+                any = true;
+            }
+        }
+    }
+    return if any {
+        Option::Some(out)
+    } else {
+        Option::None
+    };
+}
+
+/// The project: the files below a folder, but for what it only depends on.
+shared class Project {
+    /// The folder, with a `/` behind it.
+    pub root: string,
+    /// The files asked for so far, and what each is here, "" for one of another project.
+    seen: HashMap<string, string>,
+}
+
+impl Project {
+    /// The one in the folder this process works in.
+    pub static fn here() -> Project {
+        return Project::at(realpath(".").unwrap_or(""));
+    }
+
+    pub static fn at(string root) -> Project {
+        return new Project(
+            if root.ends_with("/") {
+                root
+            } else {
+                root + "/"
+            },
+            HashMap::new(),
+        );
+    }
+
+    /// The path of `file` below the project's folder, or "" where it is not one of its own.
+    pub fn name_of(string file) -> string {
+        if let Option::Some(name) = self.seen.get(file) {
+            return name;
+        }
+        let name = "";
+        let real = realpath(file).unwrap_or("");
+        if real.starts_with(self.root) {
+            name = slice_bytes(real, self.root.len(), real.len()).unwrap_or("");
+            for part in name.split("/") {
+                if part == ".deps" {
+                    name = "";
+                }
+            }
+        }
+        self.seen.insert(file, name);
+        return name;
+    }
+}
+
+/// How often a test passed something of a line. The file is a place in `Ran.files`.
+class Hit {
+    pub file: int,
+    pub line: int,
+    pub times: int,
+}
+
+/// What is known of the lines of a program.
+class Ran {
+    /// The files it has something of, as the compiler names them.
+    pub files: Vec<string>,
+    /// All lines that something can run, each once with 0 times.
+    pub lines: Vec<Hit>,
+}
+
+/// What counts while the tests of a program run.
+shared class Watch {
+    counters: Counters,
+    /// The place of the line of each probe among those of `ran`, or -1.
+    places: Vec<int>,
+    pub ran: Ran,
+}
+
+impl Watch {
+    /// Has the program count from now on. `file` is that of its tests and `source` the text
+    /// it has: what the runner added to it is no code of the project.
+    pub static fn over(
+        Linked l,
+        Loaded program,
+        string file,
+        string source,
+    ) -> Result<Watch, string> {
+        let counters = Counters::new(l.probes.len())?;
+        if l.probes.len() > 0 {
+            program.count_at(counters.at)?;
+        }
+        let w = new Watch(counters, [], new Ran([], []));
+        let last = line_starts(source).len();
+        // The place of each file of the program in `ran.files`, and of each line.
+        let files: HashMap<int, int> = HashMap::new();
+        let lines: HashMap<int, int> = HashMap::new();
+        for x in l.probes {
+            w.places.push(w.place(l, x, file, last, files, lines));
+        }
+        for x in l.idle {
+            let _ = w.place(l, x, file, last, files, lines);
+        }
+        // One without lines may have some that no program says (`native::unmade`).
+        for i in 0..l.files.len() {
+            if !files.contains(i) {
+                w.ran.files.push(l.files[i]);
+            }
+        }
+        return Result::Ok(w);
+    }
+
+    fn place(
+        Linked l,
+        Line x,
+        string file,
+        int last,
+        HashMap<int, int> files,
+        HashMap<int, int> lines,
+    ) -> int {
+        if l.files[x.file] == file && x.line > last {
+            return -1;
+        }
+        let at = files.get(x.file).unwrap_or(self.ran.files.len());
+        if at == self.ran.files.len() {
+            files.insert(x.file, at);
+            self.ran.files.push(l.files[x.file]);
+        }
+        let key = at << 32 | x.line;
+        let k = lines.get(key).unwrap_or(self.ran.lines.len());
+        if k == self.ran.lines.len() {
+            lines.insert(key, k);
+            self.ran.lines.push(new Hit(at, x.line, 0));
+        }
+        return k;
+    }
+
+    /// What was counted since the last time.
+    pub fn hits() -> Vec<Hit> {
+        let all = self.ran.lines;
+        let counts = self.counters.taken();
+        for i in 0..counts.len() {
+            if self.places[i] >= 0 {
+                all[self.places[i]].times += counts[i];
+            }
+        }
+        let out: Vec<Hit> = [];
+        for x in all {
+            if x.times > 0 {
+                out.push(x);
+            }
+        }
+        return out;
+    }
+}
+
+/// A file of the project, and how often each line of it was run.
+class Counted {
+    /// Its path below the project's folder.
+    pub name: string,
+    /// How programs name it.
+    pub known: Vec<string>,
+    pub lines: HashMap<int, int>,
+}
+
+impl Counted {
+    /// The lines in order.
+    pub fn all() -> Vec<int> {
+        return sort(self.lines.keys());
+    }
+
+    pub fn hit() -> int {
+        let n = 0;
+        for times in self.lines.values() {
+            if times > 0 {
+                n += 1;
+            }
+        }
+        return n;
+    }
+}
+
+/// A test that ran: its lines, by file, and how long it took.
+class Tested {
+    pub file: string,
+    pub name: string,
+    pub nanos: int,
+    pub lines: Vec<(int, Vec<int>)>,
+}
+
+/// The lines of all programs.
+shared class Coverage {
+    project: Project,
+    pub files: Vec<Counted>,
+    /// The place of each file there, by its name.
+    places: HashMap<string, int>,
+    /// The tests in the order in which they were told of.
+    pub tests: Vec<Tested>,
+}
+
+impl Coverage {
+    pub static fn new(Project project) -> Coverage {
+        return new Coverage(project, [], HashMap::new(), []);
+    }
+
+    /// Adds the lines of a program, before what its tests did.
+    pub fn program(Ran ran) {
+        for i in 0..ran.files.len() {
+            let _ = self.place(ran.files[i]);
+        }
+        for x in ran.lines {
+            let at = self.place(ran.files[x.file]);
+            if at >= 0 {
+                let _ = self.files[at].lines.or_insert(x.line, 0);
+            }
+        }
+    }
+
+    /// The number of `file`, or -1 where it is not of the project.
+    fn place(string file) -> int {
+        let name = self.project.name_of(file);
+        if name == "" {
+            return -1;
+        }
+        let at = self.places.get(name).unwrap_or(self.files.len());
+        if at == self.files.len() {
+            self.places.insert(name, at);
+            self.files.push(new Counted(name, [], HashMap::new()));
+        }
+        for x in self.files[at].known {
+            if x == file {
+                return at;
+            }
+        }
+        self.files[at].known.push(file);
+        return at;
+    }
+
+    /// Adds what test `name` of `file` did in the program of `ran`.
+    pub fn test(Ran ran, string file, string name, int nanos, Vec<Hit> hits) {
+        let lines: Vec<(int, Vec<int>)> = [];
+        for i in 0..ran.files.len() {
+            let at = self.place(ran.files[i]);
+            let own: Vec<int> = [];
+            for x in hits {
+                if x.file == i && at >= 0 {
+                    let times = self.files[at].lines.get(x.line).unwrap_or(0);
+                    self.files[at].lines.insert(x.line, times + x.times);
+                    own.push(x.line);
+                }
+            }
+            if own.len() > 0 {
+                lines.push((at, sort(own)));
+            }
+        }
+        self.tests.push(new Tested(file, name, nanos, lines));
+    }
+
+    /// Adds what no program can say, after all of them.
+    pub fn settle() {
+        for i in 0..self.files.len() {
+            if let Result::Ok(text) = read_text(self.files[i].known[0]) {
+                self.files[i].lines = with_unmade(text, self.files[i].lines);
+            }
+        }
+    }
+
+    /// The numbers of the files with lines, by their names.
+    pub fn order() -> Vec<int> {
+        let names: Vec<string> = [];
+        for f in self.files {
+            if f.lines.len() > 0 {
+                names.push(f.name);
+            }
+        }
+        let out: Vec<int> = [];
+        for name in sort(names) {
+            out.push(self.places.get(name).unwrap_or(-1));
+        }
+        return out;
+    }
+
+    /// The text for lcov.
+    pub fn lcov() -> string {
+        let out: Vec<string> = ["TN:"];
+        for at in self.order() {
+            let f = self.files[at];
+            out.push("SF:" + f.name);
+            for line in f.all() {
+                out.push(format("DA:%i,%i", line, f.lines.get(line).unwrap_or(0)));
+            }
+            out.push(format("LF:%i\nLH:%i\nend_of_record", f.lines.len(), f.hit()));
+        }
+        return out.join("\n") + "\n";
+    }
+
+    /// The share of the lines that were run, for each file and for all.
+    pub fn summary() -> string {
+        let out = "";
+        let hit = 0;
+        let total = 0;
+        for at in self.order() {
+            let f = self.files[at];
+            hit += f.hit();
+            total += f.lines.len();
+            out += share(f.hit(), f.lines.len(), f.name);
+        }
+        return out + share(hit, total, "total");
+    }
+
+    /// What the last event of `--json` says; `lcov` is the file that was written, or "".
+    pub fn event(string lcov) -> string {
+        let files: Vec<string> = [];
+        let hit = 0;
+        let total = 0;
+        for at in self.order() {
+            let f = self.files[at];
+            hit += f.hit();
+            total += f.lines.len();
+            files
+                .push(
+                    format(
+                        "{\"file\":%s,\"hit\":%i,\"total\":%i}",
+                        quoted(f.name),
+                        f.hit(),
+                        f.lines.len(),
+                    ),
+                );
+        }
+        return format(
+            "{\"hit\":%i,\"total\":%i,\"lcov\":%s,\"files\":[%s]}",
+            hit,
+            total,
+            if lcov == "" {
+                "null"
+            } else {
+                quoted(lcov)
+            },
+            files.join(","),
+        );
+    }
+
+    /// The lines of each test as JSON.
+    pub fn by_test() -> string {
+        let all: Vec<string> = [];
+        for t in self.tests {
+            let files: Vec<string> = [];
+            for (at, lines) in t.lines {
+                let numbers: Vec<string> = [];
+                for n in lines {
+                    numbers.push(n.show());
+                }
+                files.push(quoted(self.files[at].name) + ":[" + numbers.join(",") + "]");
+            }
+            all.push(
+                format(
+                    "{\"file\":%s,\"name\":%s,\"lines\":{%s}}",
+                    quoted(t.file),
+                    quoted(t.name),
+                    files.join(","),
+                ),
+            );
+        }
+        return "{\"tests\":[" + all.join(",") + "]}\n";
+    }
+}
+
+/// `hit` of `total` in percent with one digit behind the point, a half to the even one as
+/// `coil test` has it.
+fn percent(int hit, int total) -> string {
+    if total == 0 {
+        return "-";
+    }
+    let n = 1000 * hit / total;
+    let rest = 2 * (1000 * hit % total);
+    if rest > total || rest == total && n % 10 != 2 {
+        n += 1;
+    }
+    return format("%i.%i%s", n / 10, n % 10, "%");
+}
+
+fn share(int hit, int total, string name) -> string {
+    return percent(hit, total).pad_left(6, " ") + "  " + hit.show().pad_left(5, " ") + "/" +
+           total.show().pad_right(5, " ") + "  " + name + "\n";
+}
+
+/// Writes `text` to the file at `path`, whose folder is made where there is none.
+fn put_file(string path, string text) -> Result<unit, string> {
+    let parts = path.split("/");
+    let _ = parts.pop();
+    let folder = parts.join("/");
+    if folder != "" {
+        let _ = create_dir_all(folder);
+    }
+    if write_bytes(path, to_bytes(text)).is_err() {
+        raise "coverage: cannot write `" + path + "`";
+    }
+    return Result::Ok(());
+}

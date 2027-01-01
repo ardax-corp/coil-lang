@@ -1,6 +1,7 @@
 // Makes the whole program of a file: reads its modules, compiles them, links them with the
 // runtime's, and makes it faster where that is asked for.
 use compiler::compile::compile_for;
+use compiler::load::is_builtin;
 use compiler::program::Program;
 use compiler::target::machine_of;
 use compiler::target::target_of;
@@ -9,6 +10,7 @@ use link::exports::exported;
 use link::link::Linked;
 use link::link::Piece;
 use link::link::link;
+use link::link::link_counted;
 use link::memory::Memory;
 use link::memory::choose;
 use link::runtime::runtime;
@@ -44,6 +46,10 @@ class Builder {
     /// Those with what its programs may do among them.
     flags: Vec<string>,
     runtimes: Vec<Option<Vec<Piece>>>,
+    /// The files whose lines get probes (`link::probes`), none without.
+    counted: Option<string -> bool>,
+    /// The paths of a file that has another text than on the disk, and that text.
+    pub changed: Option<(Vec<string>, string)>,
 }
 
 impl Builder {
@@ -86,7 +92,30 @@ impl Builder {
             memory,
             argv,
             [Option::None, Option::None, Option::None, Option::None],
+            Option::None,
+            Option::None,
         );
+    }
+
+    /// Has the programs count which lines run of the files that `counted` holds for.
+    pub fn count(string -> bool counted) {
+        self.counted = Option::Some(counted);
+        self.flags.push("--coverage");
+    }
+
+    pub fn count_nothing() {
+        self.counted = Option::None;
+    }
+
+    /// The text of the file at `path`.
+    pub fn text_of(string path) -> Option<string> {
+        if let Option::Some(changed) = self.changed {
+            let (paths, text) = changed;
+            if has(paths, path) {
+                return Option::Some(text);
+            }
+        }
+        return read_text(path).ok();
     }
 
     /// The folders that modules are looked for in.
@@ -97,9 +126,29 @@ impl Builder {
     /// The text of the module at `path` for the program `file`.
     pub fn text_at(string file, string path) -> Option<string> {
         return match place(self.roots, folder_of(file), path) {
-            Option::Some(at) => read_text(at).ok(),
+            Option::Some(at) => self.text_of(at),
             Option::None => Option::None,
         };
+    }
+
+    /// Where the text of each module of `program`, the one of `file`, is.
+    fn files(Program program, string file) -> Vec<string> {
+        let out: Vec<string> = [];
+        for m in program.found {
+            if m.module == "" {
+                out.push(file);
+                continue;
+            }
+            let path = m.module.replace_all("::", "/");
+            let own = "<coil>/" + path + ".coil";
+            let at = place(self.roots, folder_of(file), path).unwrap_or(own);
+            // A file may have the name of a module of the compiler and be another one.
+            if is_builtin(m.module) && self.text_of(at) != Option::Some(m.source) {
+                at = own;
+            }
+            out.push(at);
+        }
+        return out;
     }
 
     /// Makes the runtime of programs whose memory is counted, so that a copy of this
@@ -119,12 +168,8 @@ impl Builder {
     /// The whole program of a file with this text.
     pub fn linked_text(string file, string source) -> Result<Linked, string> {
         let machine = machine_of(self.flags, source);
-        let folder = folder_of(file);
-        let roots = self.roots;
-        let find = fn (string path) use (roots, folder) => match place(roots, folder, path) {
-            Option::Some(at) => read_text(at).ok(),
-            Option::None => Option::None,
-        };
+        let own = self;
+        let find = fn (string path) use (own, file) => own.text_at(file, path);
         let flag = named(source);
         let chosen = choose(
             source,
@@ -150,8 +195,12 @@ impl Builder {
             return Result::Err(program.errors(file));
         }
         let pieces = self.runtime(chosen.memory)?;
-        pieces.push(new Piece(program, "", files(program, file, roots, folder), false, exports));
-        let l = match link(pieces, self.cases, chosen.memory) {
+        pieces.push(new Piece(program, "", self.files(program, file), false, exports));
+        let linked = match self.counted {
+            Option::Some(counted) => link_counted(pieces, self.cases, chosen.memory, counted),
+            Option::None => link(pieces, self.cases, chosen.memory),
+        };
+        let l = match linked {
             Result::Ok(l) => l,
             Result::Err(why) => {
                 // What is wrong with a function for C is told at its place, which only
@@ -175,6 +224,7 @@ impl Builder {
             optimize_program(l.section, l.roots());
         }
         l.settle();
+        l.warnings = program.errors(file);
         for b in l.section.bodies {
             if let Result::Err(why) = verify(b.func) {
                 return Result::Err("bad MIR: " + b.name + ": " + why);
@@ -192,22 +242,6 @@ fn folder_of(string file) -> string {
     } else {
         parts.join("/")
     };
-}
-
-/// Where the text of each module of `program` is.
-fn files(Program program, string file, Vec<string> roots, string folder) -> Vec<string> {
-    let out: Vec<string> = [];
-    for m in program.found {
-        out.push(
-            if m.module == "" {
-                file
-            } else {
-                let path = m.module.replace_all("::", "/");
-                place(roots, folder, path).unwrap_or("<coil>/" + path + ".coil")
-            },
-        );
-    }
-    return out;
 }
 
 /// The file of the module at `path`, beside the program's file or under the

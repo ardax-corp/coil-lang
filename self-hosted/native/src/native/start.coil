@@ -1,6 +1,7 @@
 // The code that starts a program and what is not made from MIR: `main`, the functions
 // that run the program or one of its tests, and the few functions that the runtime calls.
 // `tables.coil` has their data, `stubs.coil` what is machine code.
+use native::counters::put_counters;
 use native::out::Module;
 use armature::graph::Graph;
 use armature::ir::Binary;
@@ -52,6 +53,9 @@ fn put_start(Module m, Linked l, Facts facts) -> Result<unit, string> {
     put(m, START, start_graph(l, main)?)?;
     if l.cases.len() > 0 {
         put_cases(m, l)?;
+    }
+    if l.probes.len() > 0 {
+        put_counters(m)?;
     }
     return put(m, "main", main_graph(facts.threads, l.cases.len() > 0)?);
 }
