@@ -53,7 +53,7 @@ the tests.
 - `native::mutate` is `coil mutate`, and `native::sites` finds what it changes in a source.
 - `native::driver` reads the command line of `tools/coil.coil`.
 
-To make a program, with Armature (3eecbdb) beside this repository:
+To make a program, with Armature (8a86b26) beside this repository:
 
     coil package -A --root src --root ../link/src --root ../opt/src --root ../compiler/src \
         --root ../syntax/src --root ../mir/src --root ../../../armature/src \
