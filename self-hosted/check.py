@@ -16,6 +16,8 @@ import sys
 import time
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+
 from bootstrap import ARMATURE, GRANTS, HERE, PARTS, REPO, STDLIB, checkout
 
 KNOWN = HERE / "known_failures.txt"

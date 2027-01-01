@@ -22,7 +22,8 @@ makes the command `coil` on x86-64 Linux with no Rust compiler. An earlier build
 new one; the first time that is the toolkit of the `edge` release, which only makes the compiler
 that makes the result. The script has the revisions of Armature and coil-stdlib that this tree is
 made with. With `--check` the result also makes itself and has to come out the same byte for byte.
-`--cache` keeps the code of functions for the next time, which halves the two minutes it takes.
+It takes about two minutes on four cores, and with `--cache`, which keeps the code of functions
+for the next time, one if most of them are the same.
 It finds the runtime's text and keeps the runtime's code in the folders beside it, so neither
 `--prelude` nor `--runtime` is needed.
 

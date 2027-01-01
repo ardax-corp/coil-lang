@@ -18,9 +18,9 @@ downloaded as it is and then makes only the one that makes the result.
 out is the same byte for byte.
 
 `--cache` takes the machine code of functions that did not change from the
-runs before, which halves the time. A change to Armature or to the passes of
-`native::crew` shows only without it, unless it also changes the version that
-each of the two has for this.
+runs before: about one minute in place of two if most are the same. A change
+to Armature or to the passes of `native::crew` shows only without it, unless
+it also changes the version that each of the two has for this.
 
 Armature and coil-stdlib come from GitHub, at the revisions below, into
 `.deps/self-hosted`. `--armature DIR` and `--stdlib DIR` take other checkouts.
