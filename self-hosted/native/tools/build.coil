@@ -7,7 +7,8 @@
 // and reads it there. Who makes a new builder empties DIR.
 // `--cache DIR` does the same for the code of the programs, and `--jobs N` threads make it,
 // one for each core without it.
-// `--target TRIPLE` makes them for another machine (`compiler::target` has the names).
+// `--target TRIPLE` makes them for another machine (`compiler::target` has the names), and
+// `--strip-symbols none` puts debug information in them.
 //
 // The flags are those of `link/tools/build.coil`. The second takes many files: for the n-th
 // one of LIST, it writes OUT_DIR/<n>.o, or OUT_DIR/<n>.no with why there is none. LIST.last

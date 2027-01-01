@@ -10,7 +10,7 @@ use io::fs::realpath;
 use link::link::Linked;
 use link::probes::Line;
 use link::probes::line_starts;
-use native::counters::Counters;
+use native::counts::Counters;
 use native::jit::Loaded;
 use native::json::quoted;
 use native::unmade::with_unmade;

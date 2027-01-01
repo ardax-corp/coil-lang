@@ -5,6 +5,8 @@ use collections::map::HashMap;
 use mir::func::Bind;
 use mir::func::Block;
 use mir::func::Func;
+use mir::func::Loc;
+use mir::func::LocOf;
 use mir::inst::BinOp;
 use mir::inst::CmpOp;
 use mir::inst::Const;
@@ -35,6 +37,10 @@ class Ssa {
     pub kept: HashMap<int, int>,
     /// How many locals have a name for a debugger, which is told their values.
     pub named: int,
+    /// Whether it is told those of all their words, not of the first alone.
+    pub wide: bool,
+    /// The place of the statement at hand, where that is noted.
+    pub now: Option<Loc>,
 }
 
 /// More locals than a function has.
@@ -53,6 +59,8 @@ impl Ssa {
             Vec::new(),
             HashMap::new(),
             0,
+            false,
+            Option::None,
         );
         s.block();
         s.sealed[0] = true;
@@ -88,6 +96,9 @@ impl Ssa {
     /// `op` gives the value `v`.
     pub fn put(int v, Op op) {
         self.func.blocks[self.current].insts.push(new Inst(v, op));
+        if let Option::Some(at) = self.now {
+            self.func.op_locs.push(new LocOf(v, at));
+        }
     }
 
     pub fn int(int n) -> int {
@@ -131,6 +142,9 @@ impl Ssa {
 
     pub fn end(Term t) {
         self.func.blocks[self.current].term = Option::Some(t);
+        if let Option::Some(at) = self.now {
+            self.func.term_locs.push(new LocOf(self.current, at));
+        }
     }
 
     /// Whether nothing comes after the current block.
@@ -155,7 +169,8 @@ impl Ssa {
     }
 
     fn bind(int local, int v) {
-        if local < self.named {
+        // `compiler::lower::slot` has the number of each word.
+        if local < self.named || self.wide && local % 65536 < self.named {
             self.func.local_binds.push(new Bind(local, v));
         }
     }

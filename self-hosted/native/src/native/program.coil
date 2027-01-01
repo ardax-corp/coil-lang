@@ -4,11 +4,12 @@ use armature::Artifact;
 use armature::compiled::Body as Code;
 use armature::graph::Graph;
 use armature::image::Plan;
+use armature::ir::Error;
 use collections::map::HashMap;
 use link::link::Linked;
 use link::memory::Memory;
 use link::memory::Strategy;
-use mir::func::{Body, Section};
+use mir::func::{Body, Func, Section};
 use native::body::body_graph;
 use native::body::entry_graph;
 use native::calls::put_exports;
@@ -17,6 +18,7 @@ use native::code::said;
 use native::crew::Crew;
 use native::crew::Orders;
 use native::crew::tidied;
+use native::debug::Debug;
 use native::hooks::COUNTS;
 use native::hooks::born_bits;
 use native::hooks::body_named;
@@ -24,6 +26,7 @@ use native::hooks::count_hook;
 use native::hooks::put_hooks;
 use native::kept::Kept;
 use native::machine::Machine;
+use native::marked::Marked;
 use native::names::CODE_BODIES;
 use native::names::MAIN_BODIES;
 use native::names::THREAD_BODIES;
@@ -94,8 +97,32 @@ fn program_object(
     string -> Kept keep,
 ) -> Result<Vec<byte>, string> {
     let m = Module::object(machine)?;
-    put_program(how, m, l, runtime, keep)?;
+    put_program(how, m, l, runtime, keep, Option::None)?;
     return m.finish();
+}
+
+/// The same with debug information. The files of the program are named from folder `home`.
+/// `kept` is a folder for the code of the runtime, or "".
+fn program_debugged(
+    Orders how,
+    Machine machine,
+    Linked l,
+    Section runtime,
+    string home,
+    string kept,
+) -> Result<Vec<byte>, string> {
+    let cpu = match machine.spec.linux_abi() {
+        Option::Some(cpu) => cpu,
+        Option::None => {
+            raise "no debug information for " + machine.facts.os + " yet";
+        },
+    };
+    let debug = Debug::of(l, cpu, home);
+    let m = Module::debugged(machine, fn (string symbol) use (debug) => debug.name(symbol))?;
+    how.debug = true;
+    how.folder = kept;
+    put_program(how, m, l, runtime, fn (string _) => Kept::nowhere(), Option::Some(debug))?;
+    return m.finish_told(debug.lines, debug.scopes, debug.sites);
 }
 
 /// The same as an image for pages of so many bytes.
@@ -108,7 +135,7 @@ fn program_image(
     string -> Kept keep,
 ) -> Result<Plan, string> {
     let m = Module::image(machine)?;
-    put_program(how, m, l, runtime, keep)?;
+    put_program(how, m, l, runtime, keep, Option::None)?;
     return m.plan(page);
 }
 
@@ -121,6 +148,7 @@ fn put_program(
     Linked l,
     Section runtime,
     string -> Kept keep,
+    Option<Debug> debug,
 ) -> Result<unit, string> {
     let w = Whole::new(l, m.machine);
     let around = w.around;
@@ -154,6 +182,13 @@ fn put_program(
         how,
         fn (string symbol, Code code) use (m) => m.define_compiled(symbol, code),
     );
+    if let Option::Some(d) = debug {
+        crew.told = Option::Some(
+            fn (int id, string symbol, Marked code) use (d) {
+                d.tell(id, symbol, code);
+            },
+        );
+    }
     for i in 0..l.section.bodies.len() {
         if l.section.bodies[i].entry.is_none() {
             // One of the memory strategy, whose code is made apart.
@@ -163,14 +198,18 @@ fn put_program(
         if let Option::Some(known) = world {
             f = viewed(f, known);
         }
-        crew.add(body_name(i), f.name, body_graph(w, i, f, false)?)?;
+        put_body(crew, w, i, f, false, debug, how.opt)?;
         if let Option::Some(pad) = f.cleanup {
-            crew.add(pad_name(i), f.name, body_graph(w, i, pad, true)?)?;
+            put_body(crew, w, i, pad, true, debug, how.opt)?;
         }
         crew.add(entry_symbol(i), f.name, entry_graph(w, i)?)?;
     }
     for k in 0..w.graphs.len() {
-        crew.add(made_name(k), made_name(k), w.graphs[k])?;
+        let rows: Vec<Vec<int>> = [];
+        if let Option::Some(d) = debug {
+            rows = d.whole(made_name(k), w.graphs[k], w.origins[k]);
+        }
+        crew.add_marked(made_name(k), made_name(k), w.graphs[k], rows)?;
     }
     crew.finish()?;
     let facts = w.finish(m)?;
@@ -225,12 +264,13 @@ fn put_program(
             around.born,
         ),
     );
-    let found = new Found(HashMap::new());
+    let found = new Found(HashMap::new(), HashMap::new());
     crew = Crew::new(
         how,
         fn (string symbol, Code code) use (found, kept) {
             kept.put(symbol, code.artifact());
             found.codes.insert(symbol, code.artifact());
+            found.bodies.insert(symbol, code);
             return Result::Ok(0);
         },
     );
@@ -256,7 +296,12 @@ fn put_program(
                 for r in code.relocations {
                     parts.want(r.symbol);
                 }
-                if let Result::Err(why) = m.define_artifact(symbol, code) {
+                let ok = if debug.is_some() {
+                    found.define(m, symbol)
+                } else {
+                    m.define_artifact(symbol, code)
+                };
+                if let Result::Err(why) = ok {
                     raise symbol + ": " + said(why);
                 }
             }
@@ -284,4 +329,42 @@ impl Parts {
 /// The code of the runtime's functions for one program.
 shared class Found {
     pub codes: HashMap<string, Artifact>,
+    /// The same with how to unwind it, of those made now.
+    pub bodies: HashMap<string, Code>,
+}
+
+impl Found {
+    pub fn define(Module m, string symbol) -> Result<int, Error> {
+        return match self.bodies.get(symbol) {
+            Option::Some(body) => m.define_compiled(symbol, body),
+            Option::None => Result::Err(Error::BadSymbol),
+        };
+    }
+}
+
+/// Hands on the code of body `i`, `f`, or with `pad` that of what it does as a panic passes
+/// it.
+fn put_body(
+    Crew crew,
+    Whole w,
+    int i,
+    Func f,
+    bool pad,
+    Option<Debug> debug,
+    bool opt,
+) -> Result<unit, string> {
+    let symbol = if pad {
+        pad_name(i)
+    } else {
+        body_name(i)
+    };
+    if let Option::Some(d) = debug {
+        let t = d.trail(i, pad, opt);
+        w.trail = Option::Some(t);
+        let g = body_graph(w, i, f, pad)?;
+        w.trail = Option::None;
+        d.expect(symbol, t);
+        return crew.add_marked(symbol, f.name, g, t.rows);
+    }
+    return crew.add(symbol, f.name, body_graph(w, i, f, pad)?);
 }

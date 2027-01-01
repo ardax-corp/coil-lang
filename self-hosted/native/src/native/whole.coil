@@ -24,6 +24,7 @@ use native::tables::Site;
 use native::tables::calls_host;
 use native::tables::facts_of;
 use native::tables::label_places;
+use native::trail::Trail;
 use opt::host::{LEAF, MAKES, PURE, host_effects};
 use text::{Searchable, Text};
 
@@ -54,6 +55,10 @@ shared class Whole {
     loops: Vec<Vec<int>>,
     /// The functions made for one place of a function.
     pub graphs: Vec<Graph>,
+    /// With debug information: where the operations of the function at hand come from, and
+    /// the places those functions were made for.
+    pub trail: Option<Trail>,
+    pub origins: Vec<Option<Loc>>,
     /// The function that answers each host native, and whether it may come back.
     families: Vec<string>,
     entering: Vec<bool>,
@@ -116,6 +121,8 @@ impl Whole {
             [],
             HashMap::new(),
             [],
+            [],
+            Option::None,
             [],
             families,
             entering,
@@ -250,6 +257,9 @@ impl Whole {
     /// The symbol of `g`, a function that only the code at hand calls.
     pub fn made(Graph g) -> string {
         self.graphs.push(g);
+        if let Option::Some(t) = self.trail {
+            self.origins.push(t.here());
+        }
         return made_name(self.graphs.len() - 1);
     }
 

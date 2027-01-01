@@ -37,8 +37,10 @@ fn settled(Ssa s) -> Vec<Block> {
         blocks.push(new Block(b.id, insts, Option::Some(renamed_term(term, s.same_as))));
     }
     let kept: Vec<int> = [];
-    for l in s.func.term_locs {
-        kept.push(l.key);
+    if !s.wide {
+        for l in s.func.term_locs {
+            kept.push(l.key);
+        }
     }
     thread_jumps(blocks, kept);
     return blocks;
@@ -572,11 +574,23 @@ fn numbered(Func f) -> Func {
         blocks.push(new Block(blocks.len(), insts, Option::Some(placed_term(term, block_of))));
     }
     let locs: Vec<LocOf> = [];
+    let has: Vec<bool> = [];
+    for _ in to {
+        has.push(false);
+    }
     for l in f.value_locs {
         if to[l.key] >= 0 {
             locs.push(new LocOf(to[l.key], l.loc));
+            has[l.key] = true;
         }
     }
+    // What has no place of its own has that of its statement (`Ssa.now`).
+    for l in f.op_locs {
+        if to[l.key] >= 0 && !has[l.key] {
+            locs.push(new LocOf(to[l.key], l.loc));
+        }
+    }
+    f.op_locs = [];
     locs = sort_by(locs, fn (LocOf l) => l.key);
     f.value_locs = locs;
     let ends: Vec<LocOf> = [];
