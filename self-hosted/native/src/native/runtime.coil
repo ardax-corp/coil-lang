@@ -80,16 +80,20 @@ static let FROM_C: Vec<string> = [
 ];
 
 /// Its functions for `machine`, each by its name with `coil_rt::` before it. `source` is what
-/// `runtime_source` gives.
-fn runtime_section(string source, Target machine) -> Result<Section, string> {
+/// `runtime_source` gives. Those in `more` are called from outside besides the usual ones.
+fn runtime_section(string source, Target machine, Vec<string> more) -> Result<Section, string> {
     let trusted = machine;
     trusted.may = anything();
     let program = compile_for(source, fn (string path) => Option::None, trusted);
     if program.functions.len() == 0 {
         raise program.errors("<coil>/coil_rt.coil");
     }
+    let from_outside = called(source);
+    for body in more {
+        add(from_outside, body);
+    }
     let l = link(
-        [new Piece(program, "", ["<coil>/coil_rt.coil"], false, called(source))],
+        [new Piece(program, "", ["<coil>/coil_rt.coil"], false, from_outside)],
         false,
         Memory::counting(),
     )?;

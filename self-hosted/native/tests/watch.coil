@@ -1,0 +1,166 @@
+// Programs under a debugger: where they stop, what runs there, and what the locals are.
+use link::build::Builder;
+use native::jit::loaded;
+use native::jit::page_size;
+use native::machine::Machine;
+use native::runtimes::Runtimes;
+use native::session::Condition;
+use native::session::Session;
+use native::session::path;
+use native::stops::Stops;
+use native::watch::Pile;
+use native::watch::Reason;
+use tests::assert;
+use text::{Joined, Searchable, Text};
+
+const PROGRAM: string = "class Point {
+    pub x: int,
+    pub tags: Vec<string>,
+}
+
+enum Shape {
+    Dot,
+    Box(int, float),
+}
+
+gen fn evens(int n) {
+    let i = 0;
+    while i < n {
+        yield i * 2;
+        i = i + 1;
+    }
+}
+
+fn inner(Point p, Shape s, (int, string) two) -> int {
+    let bad: Result<int, string> = Result::Err(\"no\");
+    let total = 0;
+    for e in evens(3) {
+        total = total + e;
+    }
+    if p.x > 7 {
+        panic \"boom\";
+    }
+    return total + two[0] + bad.unwrap_or(1);
+}
+
+fn main() {
+    let p = new Point(7, [\"a\", \"b\"]);
+    let one = inner(p, Shape::Box(5, 2.5), (1, \"t\"));
+    p.x = 8;
+    let more = inner(p, Shape::Dot, (2, \"u\"));
+}
+";
+
+fn session() -> Result<Session, string> {
+    let argv: Vec<string> = [
+        "--prelude",
+        "../../compiler/src/prelude",
+        "--jobs",
+        "1",
+        "--strip-symbols",
+        "none",
+    ];
+    let l = (Builder::of(argv)).linked_text("prog.coil", PROGRAM)?;
+    let runtimes = Runtimes::asked(argv, Machine::here()?)?;
+    let stops = Stops::of(l);
+    let make = fn () use (runtimes, l, stops) => loaded(runtimes.watched(l, page_size(), stops)?);
+    return Session::of("prog.coil", l, stops, make);
+}
+
+/// The functions that run and their lines, the innermost first.
+fn stack(Session s) -> string {
+    let out: Vec<string> = [];
+    for f in s.frames() {
+        out.push(
+            f.name + " " + match f.place {
+                Option::Some(at) => at.line.show(),
+                Option::None => "?",
+            },
+        );
+    }
+    return out.join(", ");
+}
+
+fn value(Session s, string of) -> string {
+    return match s.read(of) {
+        Result::Ok(x) => x.value,
+        Result::Err(why) => why,
+    };
+}
+
+test("a program stops, steps and ends at a panic") {
+    let s = session()?;
+    assert!(s.resume().is_err());
+    let inner = s.break_at("inner", Option::None)?;
+    let yielded = s.break_at("13", Option::Some(Condition::read("i == 2")?))?;
+    assert!(s.break_at("nothing", Option::None).is_err());
+    assert!(s.break_at("3", Option::None).is_err());
+
+    assert!(s.start() == Reason::Breakpoint(inner.op));
+    assert!(stack(s) == "inner 20, main 33");
+    assert!(value(s, "p") == "Point { x: 7, tags: [\"a\", \"b\"] }");
+    assert!(value(s, "p.tags[1]") == "\"b\"");
+    assert!(value(s, "s") == "Shape::Box(5, 2.5)");
+    assert!(value(s, "two") == "(1, \"t\")");
+    assert!(value(s, "two[1]") == "\"t\"");
+    assert!(value(s, "bad") == "<not set>");
+    assert!(value(s, "p.y").contains("has no field"));
+    assert!(value(s, "e").contains("no local"));
+
+    assert!(s.step_line(true)? == Reason::Next);
+    assert!(value(s, "bad") == "Result::Err(\"no\")");
+    assert!(stack(s) == "inner 21, main 33");
+
+    // The generator has a stack of its own.
+    assert!(s.resume()? == Reason::Breakpoint(yielded.op));
+    assert!(stack(s) == "evens 13, inner 22, main 33");
+    assert!(value(s, "i") == "2");
+    assert!(s.step_out()? == Reason::Finish);
+    assert!(s.name() == "inner");
+    s.delete_breakpoint(yielded.id)?;
+    assert!(s.step_out()? == Reason::Finish);
+    assert!(s.name() == "main");
+
+    s.clear_breakpoints();
+    assert!(s.resume()? == Reason::Panic);
+    assert!(stack(s) == "inner 26, main 35");
+    assert!(value(s, "total") == "6");
+    assert!(value(s, "s") == "Shape::Dot");
+    assert!((s.heap()?).kinds.len() > 0);
+    assert!(s.resume().is_err());
+
+    // It starts again from nothing.
+    let _ = s.break_at("32", Option::None)?;
+    assert!(s.start() != Reason::Panic);
+    assert!(stack(s) == "main 32");
+    assert!(s.step_operation()? == Reason::Step);
+}
+
+test("the frames of a stack") {
+    let pile = Pile::of(2);
+    pile.run(100, false);
+    pile.run(80, false);
+    pile.run(60, false);
+    assert!(pile.len() == 3);
+    // Two returned without a word, and another one was called.
+    pile.run(70, false);
+    assert!(pile.len() == 3 && pile.record(2) == 70);
+    pile.leave(70);
+    assert!(pile.len() == 2);
+    // A generator gets the stack.
+    pile.run(90, true);
+    assert!(pile.len() == 1 && pile.record(0) == 90);
+}
+
+test("conditions and paths") {
+    let c = Condition::read(" n <= 3 ")?;
+    assert!(c.of == "n" && c.holds(3) && !c.holds(4));
+    assert!((Condition::read("b != false")?).holds(1));
+    assert!(Condition::read("n ~ 3").is_err());
+    assert!(Condition::read("== 3").is_err());
+    let (base, steps) = path("a.b[1].c")?;
+    assert!(base == "a" && steps.len() == 3);
+    for wrong in ["", ".a", "a.", "a[", "a[x]", "a[1]b"] {
+        assert!(path(wrong).is_err());
+    }
+}

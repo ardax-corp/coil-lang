@@ -6,7 +6,12 @@
 //
 //     coil run [FLAGS] --prelude DIR [--root DIR]... [--opt] [--link LIBRARY]... FILE.coil [-- ARGS]
 //
-// runs it from memory, and
+// runs it from memory,
+//
+//     coil debug [FLAGS] --prelude DIR [--root DIR]... [--link LIBRARY]... FILE.coil [-x SCRIPT] [--batch]
+//
+// runs it so under a debugger, with the commands of `native::repl` or with `--dap` and no
+// file for an editor, and
 //
 //     coil test [FLAGS] --prelude DIR [--root DIR]... [--opt] [PATH]...
 //
@@ -27,6 +32,7 @@ use io::file::write_bytes;
 use io::fs::remove_file;
 use io::sync::println;
 use link::build::Builder;
+use native::debugger::debug_command;
 use native::driver::Package;
 use native::driver::apart;
 use native::driver::asked;
@@ -70,6 +76,9 @@ fn run(Vec<string> argv) -> Result<unit, string> {
         for _ in 0..what.args.len() + 1 {
             let _ = argv.pop();
         }
+    }
+    if what.debug {
+        exit(debug_command(argv, what)?);
     }
     let machine = Machine::asked(argv)?;
     let own = Machine::here()?;

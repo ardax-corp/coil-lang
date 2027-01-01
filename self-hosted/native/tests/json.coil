@@ -1,0 +1,46 @@
+// JSON as an editor sends it, read and written.
+use native::json::{Json, read_json};
+use string::to_bytes;
+use tests::assert;
+use text::{Searchable, Text, from_codepoints};
+
+fn again(string text) -> string {
+    return match read_json(to_bytes(text)) {
+        Result::Ok(x) => x.write(),
+        Result::Err(why) => why,
+    };
+}
+
+test("a message is read and written") {
+    let said = "{\"seq\":3,\"type\":\"request\",\"arguments\":{\"lines\":[1,-20],\"on\":true,\"no\":null}}";
+    assert!(again(said) == said);
+    let m = read_json(to_bytes(said)).ok() ?? panic "no JSON";
+    assert!(m.get("type").text() == Option::Some("request"));
+    assert!(m.get("seq").number() == Option::Some(3));
+    assert!(m.get("arguments").get("lines").list().len() == 2);
+    assert!(m.get("arguments").get("on").is_true());
+    // What is not there is nothing, and so is what is in it.
+    assert!(m.get("none").get("none") == Json::Null);
+    assert!(again(" { \"a\" : [ ] , \"b\" : { } } ") == "{\"a\":[],\"b\":{}}");
+}
+
+test("the signs of a text") {
+    let m = read_json(to_bytes("\"a\\n\\\"\\\\\\/\\u0041\\u00e9\\ud83d\\ude00\"")).ok() ??
+            panic "no JSON";
+    let text = m.text() ?? panic "no text";
+    assert!(text == "a\n\"\\/A" + from_codepoints([0xe9, 0x1f600]));
+    // Written and read again it is the same.
+    assert!(read_json(to_bytes(m.write())).ok() == Option::Some(m));
+}
+
+test("what is no JSON is refused") {
+    for text in ["", "{", "[1,]", "{\"a\"}", "\"open", "\"\\u12\"", "1 2", "nul", "-"] {
+        assert!(again(text).starts_with("no JSON at byte "));
+    }
+    // Lists in lists without end do not fill the stack.
+    let deep = "";
+    for _ in 0..100000 {
+        deep += "[";
+    }
+    assert!(read_json(to_bytes(deep)).ok() == Option::None);
+}

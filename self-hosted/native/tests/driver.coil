@@ -10,7 +10,6 @@ fn why(Vec<string> argv) -> string {
 }
 
 test("a command that is not there says so") {
-    assert!(why(["debug", "a.coil"]).contains("no `coil debug` yet"));
     assert!(why(["compile", "a.coil"]).contains("no `coil compile`"));
 }
 
@@ -69,4 +68,14 @@ test("mutate takes what test takes, and its own flags") {
 test("a flag may have its value behind an equals sign") {
     let words = apart(["test", "--coverage-out=a=b", "--other=c", "--", "--root=src"]);
     assert!(words.join(" ") == "test --coverage-out a=b --other=c -- --root=src");
+}
+
+test("debug takes a file and a script, or an editor") {
+    let p = asked(["debug", "--root", "src", "a.coil", "-x", "b.txt", "--batch"])?;
+    assert!(p.debug && p.batch && !p.dap);
+    assert!(p.file == "a.coil" && p.script == "b.txt");
+    assert!((asked(["debug", "--dap"])?).dap);
+    assert!(why(["debug"]).contains("needs a file"));
+    assert!(why(["debug", "--dap", "a.coil"]).contains("cannot be combined"));
+    assert!(why(["debug", "--dap", "--batch"]).contains("cannot be combined"));
 }
