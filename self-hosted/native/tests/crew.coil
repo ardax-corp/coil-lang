@@ -4,7 +4,6 @@ use armature::graph::Graph;
 use armature::ir::Binary;
 use armature::ir::Node;
 use armature::ir::Width;
-use armature::targets::PlatformAbi;
 use armature::targets::TargetSpec;
 use clock::wall_nanos;
 use io::fs::{list_dir, remove_dir_all};
@@ -56,7 +55,7 @@ shared class Out {
 fn code_of(int threads, string folder) -> Out {
     let out = new Out("", []);
     let how = new Orders(
-        new TargetSpec(PlatformAbi::LinuxSystemV, false),
+        TargetSpec::parse("x86_64").ok() ?? panic "no target",
         true,
         threads,
         folder,

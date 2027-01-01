@@ -53,7 +53,7 @@ the tests.
 - `native::mutate` is `coil mutate`, and `native::sites` finds what it changes in a source.
 - `native::driver` reads the command line of `tools/coil.coil`.
 
-To make a program, with Armature (e7a4cab) beside this repository:
+To make a program, with Armature (8a86b26) beside this repository:
 
     coil package -A --root src --root ../link/src --root ../opt/src --root ../compiler/src \
         --root ../syntax/src --root ../mir/src --root ../../../armature/src \
@@ -159,13 +159,14 @@ It does not have `// @spills`, and contract tests of a function that an attribut
 | `x86_64-unknown-linux-gnu`, `-musl` | all of the corpus |
 | `aarch64-unknown-linux-gnu`, `-musl` | as on x86-64, under qemu: every fourth program (gnu), 40 programs (musl) |
 | `x86_64-pc-windows-gnu` | as on x86-64 Linux, under wine: every fourth program |
-| `riscv64gc-unknown-linux-gnu` | as on x86-64, under qemu, one program of 16 tried |
+| `riscv64gc-unknown-linux-gnu` | as on x86-64, under qemu: every fourth program |
 | `x86_64-apple-darwin`, `aarch64-apple-darwin` | links with lld; no program was run yet |
 
 `tools/cross.py --target TRIPLE` makes the corpus for a target with a link kit
 (`docs/internals/cross-targets.md`) or a C compiler, runs it with qemu or wine, and compares it
-with the same programs for this machine. `tests/host/process_unix.coil` fails now and then under
-qemu, whose `posix_spawn` does not say that there is no such program.
+with the same programs for this machine. `tests/host/process_unix.coil` and
+`process_spawn.coil` fail now and then under qemu, whose `posix_spawn` does not say that there is
+no such program.
 
 What is missing:
 

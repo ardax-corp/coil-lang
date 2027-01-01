@@ -21,7 +21,7 @@ use armature::ir::infer_into;
 use armature::machine::Machine;
 use armature::passes::remap_node;
 use armature::registers::MAX_ARGUMENTS;
-use armature::scalar_graph::needs_scalar_abi;
+use armature::scalar_graph::needs_scalar_graph;
 use armature::stack::FIRST_SLOT;
 use armature::x64::float_target;
 use armature::x64::machine;
@@ -317,19 +317,11 @@ fn steady_mixed(Graph g, Machine target) -> Result<Graph, Error> {
 
 /// Whether Armature takes the way for functions that are not all plain numbers.
 fn mixed(Graph g) -> bool {
-    if needs_scalar_abi(g) {
-        return true;
-    }
+    let types: Vec<Vec<Width>> = Vec::with_capacity(g.blocks.len());
     for b in g.blocks {
-        if let Result::Ok(widths) = infer_into(Vec::new(), b.params, b.nodes) {
-            for w in widths {
-                if floating(w) {
-                    return true;
-                }
-            }
-        }
+        types.push(infer_into(Vec::new(), b.params, b.nodes).ok() ?? Vec::new());
     }
-    return false;
+    return needs_scalar_graph(g, types);
 }
 
 /// The same function, whose values stay where they are more often.
