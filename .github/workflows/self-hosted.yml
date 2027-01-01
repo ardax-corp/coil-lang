@@ -1,0 +1,55 @@
+# The compiler written in Coil (`self-hosted/`), without a Rust compiler: the
+# `edge` toolkit makes it, it makes itself, and the result runs the tests of
+# its packages and the corpus. What it made can be downloaded from the run.
+name: Self-hosted
+
+on:
+  pull_request:
+    branches: ['feature/**']
+    paths:
+      - 'self-hosted/**'
+      - 'compiler/src/prelude/**'
+      - 'tests/**'
+      - '.github/workflows/self-hosted.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  bootstrap:
+    name: self-hosted bootstrap
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make it, and let it make itself
+        run: self-hosted/bootstrap.py --check
+      # An archive keeps the file modes, which an artifact drops.
+      - run: tar -C target -czf self-hosted.tar.gz self-hosted
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coil-self-hosted-x86_64-linux
+          path: self-hosted.tar.gz
+          retention-days: 7
+
+  tests:
+    name: self-hosted ${{ matrix.what }}
+    needs: bootstrap
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [packages, corpus]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: coil-self-hosted-x86_64-linux
+      - run: mkdir -p target && tar -C target -xzf self-hosted.tar.gz
+      - run: self-hosted/check.py ${{ matrix.what }}
