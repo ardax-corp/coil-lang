@@ -48,7 +48,11 @@ impl Runtimes {
     /// `rt.coil`, `--runtime DIR` keeps what is made of it and `--cache DIR` the code of the
     /// programs. `--jobs N` threads make code, one for each core without it.
     pub static fn asked(Vec<string> argv, Machine machine) -> Result<Runtimes, string> {
-        let source = read_source(after(argv, "--prelude") + "/rt.coil")?;
+        let prelude = after(argv, "--prelude");
+        if prelude == "" {
+            raise "no folder with the runtime: name it with `--prelude DIR`, such as compiler/src/prelude";
+        }
+        let source = read_source(prelude + "/rt.coil")?;
         let kept = after(argv, "--runtime");
         if kept != "" {
             // A folder that cannot be made keeps nothing.

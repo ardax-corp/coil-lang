@@ -2,7 +2,8 @@
 // it from memory, `debug` runs it so under a debugger, `test` runs files of tests so, and
 // `mutate` tests the tests.
 
-use text::Searchable;
+use io::fs::is_dir;
+use text::{Joined, Searchable};
 
 /// The flags that the next argument belongs to.
 static let VALUED: Vec<string> = [
@@ -64,6 +65,34 @@ fn apart(Vec<string> argv) -> Vec<string> {
             }
         }
         out.push(a);
+    }
+    return out;
+}
+
+/// `argv` with what is beside the program `own`, unless it names a `--prelude`: the folder
+/// `prelude` with the text of the runtime, and the folder `runtime` for `--runtime`, which is
+/// for this compiler and that text alone.
+fn with_folders(Vec<string> argv, string own) -> Vec<string> {
+    let out: Vec<string> = [];
+    let kept = false;
+    for a in argv {
+        if a == "--prelude" {
+            return argv;
+        }
+        kept = kept || a == "--runtime";
+        out.push(a);
+    }
+    let parts = own.split("/");
+    parts.pop();
+    let home = parts.join("/");
+    if !is_dir(home + "/prelude").unwrap_or(false) {
+        return argv;
+    }
+    out.push("--prelude");
+    out.push(home + "/prelude");
+    if !kept && is_dir(home + "/runtime").unwrap_or(false) {
+        out.push("--runtime");
+        out.push(home + "/runtime");
     }
     return out;
 }
