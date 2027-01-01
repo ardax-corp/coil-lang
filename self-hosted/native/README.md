@@ -53,7 +53,9 @@ the tests.
 - `native::mutate` is `coil mutate`, and `native::sites` finds what it changes in a source.
 - `native::driver` reads the command line of `tools/coil.coil`.
 
-To make a program, with Armature (8a86b26) beside this repository:
+`../bootstrap.py` makes the command `coil` from all this, with the revision of Armature that it
+names, and no Rust compiler. To make the smaller tool that writes an object, with that Armature
+beside this repository:
 
     coil package -A --root src --root ../link/src --root ../opt/src --root ../compiler/src \
         --root ../syntax/src --root ../mir/src --root ../../../armature/src \
@@ -80,6 +82,9 @@ The command itself makes and maps code, so it needs two more grants:
     coil package -A --allow-libc --allow-memory (the roots above) -o coil tools/coil.coil
     ./coil run --root ../../../coil-stdlib/src --prelude ../../compiler/src/prelude --opt \
         --runtime DIR hello.coil -- its arguments
+
+Without `--prelude` it takes the folder `prelude` beside itself, and then a folder `runtime`
+there, if it is one, for `--runtime`.
 
 `tools/compare.py` builds the corpus as archives, which `coil run` runs, and as objects, runs
 both, and compares what they print and how they end. With `--jit COIL` it takes `COIL run`, the

@@ -21,15 +21,19 @@
 //     coil mutate [FLAGS] --prelude DIR [--root DIR]... [--opt] [PATH]
 //
 // changes the sources in one place at a time and runs the tests (`native::mutate`).
-// `--prelude` has the text of the runtime's modules (`compiler/src/prelude`), and `--link`
-// names an object or a library for `cc`. With `--target TRIPLE` `package` makes a program for
-// another machine, which the C compiler that CC names links, or else the usual one for that
-// machine, and `--strip-symbols none` puts debug information in it. `--runtime DIR` keeps the runtime's code in a folder, which is for this program and
-// this prelude alone, and `--cache DIR` that of the programs. `--jobs N` threads make code,
-// one for each core without it.
+// `--prelude` has the text of the runtime's modules (`compiler/src/prelude`). Without it that
+// is the folder `prelude` beside this program, and a folder `runtime` there, if it is one, is
+// for `--runtime`. `--link` names an object or a library for `cc`. With `--target TRIPLE`
+// `package` makes a program for another machine, which the C compiler that CC names links, or
+// else the usual one for that machine, and `--strip-symbols none` puts debug information in it.
+// `--runtime DIR` keeps the runtime's code in a folder, which is for this program and this
+// prelude alone, and `--cache DIR` that of the programs. `--jobs N` threads make code, one for
+// each core without it.
 use env::{args, exit, var};
 use io::file::write_bytes;
+use io::fs::read_link;
 use io::fs::remove_file;
+use io::sync::eprintln;
 use io::sync::println;
 use link::build::Builder;
 use native::debugger::debug_command;
@@ -37,6 +41,7 @@ use native::driver::Package;
 use native::driver::apart;
 use native::driver::asked;
 use native::driver::linker;
+use native::driver::with_folders;
 use native::jit::loaded;
 use native::jit::open_libraries;
 use native::jit::page_size;
@@ -47,7 +52,7 @@ use native::mutate::options_of;
 use native::runtimes::Runtimes;
 use native::suite::Suite;
 use process::{ProcessError, exec};
-use text::Searchable;
+use text::{Searchable, Text};
 
 fn main() {
     let argv = args().unwrap_or(Vec::new());
@@ -65,7 +70,9 @@ fn main() {
                 }
             }
         }
-        panic why;
+        // The mistake is the program's or the caller's, so there is no trace of this one.
+        let _ = eprintln(why.trim_end());
+        exit(1);
     }
 }
 
@@ -77,6 +84,7 @@ fn run(Vec<string> argv) -> Result<unit, string> {
             let _ = argv.pop();
         }
     }
+    argv = with_folders(argv, read_link("/proc/self/exe").unwrap_or(""));
     if what.debug {
         exit(debug_command(argv, what)?);
     }

@@ -1,4 +1,7 @@
-use native::driver::{apart, asked, linker};
+use clock::wall_nanos;
+use io::fs::{create_dir_all, remove_dir_all};
+use native::driver::{apart, asked, linker, with_folders};
+use string::format;
 use tests::assert;
 use text::{Joined, Searchable};
 
@@ -78,4 +81,22 @@ test("debug takes a file and a script, or an editor") {
     assert!(why(["debug"]).contains("needs a file"));
     assert!(why(["debug", "--dap", "a.coil"]).contains("cannot be combined"));
     assert!(why(["debug", "--dap", "--batch"]).contains("cannot be combined"));
+}
+
+test("the folders beside the program are for flags that were not given") {
+    let home = format("/tmp/coil-folders-%i", wall_nanos());
+    create_dir_all(home + "/prelude")?;
+    let own = home + "/coil";
+    let words = fn (Vec<string> argv) use (own) => with_folders(argv, own).join(" ");
+    let prelude = "run a.coil --prelude " + home + "/prelude";
+    assert!(words(["run", "a.coil"]) == prelude);
+    create_dir_all(home + "/runtime")?;
+    assert!(words(["run", "a.coil"]) == prelude + " --runtime " + home + "/runtime");
+    assert!(
+        words(["run", "--runtime", "x", "a.coil"])
+            .ends_with(" a.coil --prelude " + home + "/prelude"),
+    );
+    // What is kept there is made of the other prelude.
+    assert!(words(["run", "--prelude", "x", "a.coil"]) == "run --prelude x a.coil");
+    remove_dir_all(home)?;
 }

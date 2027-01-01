@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Tests of `bootstrap.py` and `check.py`, with programs in place of the compiler that only
+say what it would. They take a second."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+# Makes itself of any source but the greeting, which it makes and runs as a shell would.
+COMPILER = """#!/bin/sh
+case "$1" in
+  package)
+    for a; do
+      case "$a" in *hello.coil) hello=1 ;; esac
+      out="$a"
+    done
+    if [ -n "$hello" ]; then printf '#!/bin/sh\\necho hello\\n' > "$out"; else cp "$0" "$out"; fi
+    chmod +x "$out" ;;
+  run) echo hello ;;
+  *) exit 1 ;;
+esac
+"""
+
+
+def program(path, text):
+    path.write_text(text)
+    path.chmod(0o755)
+    return path
+
+
+class Scripts(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.tmp = Path(folder.name)
+        self.out = self.tmp / "out"
+        (self.tmp / "lib/src").mkdir(parents=True)
+
+    def script(self, name, *args):
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        return subprocess.run([sys.executable, HERE / name, *args, "--armature", self.tmp / "lib", "--stdlib", self.tmp / "lib"],
+                              capture_output=True, text=True, env=env)
+
+
+class Bootstrap(Scripts):
+    def bootstrap(self, *args):
+        return self.script("bootstrap.py", "--out", self.out, *args)
+
+    def files(self):
+        return {str(p.relative_to(self.out)): p.read_bytes() for p in self.out.rglob("*") if p.is_file()}
+
+    def seed(self):
+        return program(self.tmp / "seed", COMPILER)
+
+    def test_a_folder_of_others_stays_as_it_is(self):
+        for name in ("work", "prelude", "runtime"):
+            (self.out / name).mkdir(parents=True)
+            (self.out / name / "keep.txt").write_text("keep")
+        before = self.files()
+        for seed in ("/bin/false", self.seed()):
+            done = self.bootstrap("--seed", seed)
+            self.assertEqual(done.returncode, 1, done.stdout)
+            self.assertIn("is not empty", done.stderr)
+            self.assertEqual(self.files(), before)
+
+    def test_builds_again_with_its_last_result(self):
+        done = self.bootstrap("--check", "--seed", self.seed())
+        self.assertEqual(done.returncode, 0, done.stderr)
+        made = {p.name for p in self.out.iterdir()}
+        self.assertEqual(made, {".made-by-bootstrap", "coil", "prelude", "runtime"})
+        (self.out / "runtime/old").write_text("of the last compiler")
+        (self.tmp / "seed").unlink()
+        done = self.bootstrap()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual({p.name for p in self.out.iterdir()}, made)
+        self.assertFalse((self.out / "runtime/old").exists())
+
+    def test_a_failure_keeps_the_last_result(self):
+        self.assertEqual(self.bootstrap("--seed", self.seed()).returncode, 0)
+        before = self.files()
+        # It compiles, and what it makes does not run.
+        broken = program(self.tmp / "broken", COMPILER.replace("echo hello", "exit 3"))
+        for seed in ("/bin/false", broken):
+            self.assertEqual(self.bootstrap("--seed", seed).returncode, 1)
+            self.assertEqual(self.files(), before)
+            self.assertEqual(list(self.out.glob("work-*")), [])
+
+    def test_two_results_that_differ_are_kept(self):
+        seed = program(self.tmp / "seed", COMPILER.replace('cp "$0" "$out"', '{ cat "$0"; echo "#"; } > "$out"'))
+        done = self.bootstrap("--check", "--seed", seed)
+        self.assertEqual(done.returncode, 1)
+        self.assertFalse((self.out / "coil").exists())
+        work, = self.out.glob("work-*")
+        self.assertIn(str(work), done.stderr)
+        self.assertTrue((work / "second").exists() and (work / "third").exists())
+
+
+class Check(Scripts):
+    GOOD = "tests/strings/ansi_escape_literal.coil"
+    KNOWN = "tests/types/compile_fail/readonly_rest_arg.coil"
+
+    def check(self, files, end):
+        """`check.py corpus` on a runner that tells of `files`, each with whether it passes, and ends so."""
+        failed = sum(not ok for ok in files.values())
+        events = [{"event": "file", "file": f, "ok": ok, "cases": []} for f, ok in files.items()]
+        events.append({"event": "summary", "ok": not failed, "passed": len(files) - failed, "failed": failed, "total": len(files)})
+        lines = "\n".join(map(json.dumps, events))
+        coil = program(self.tmp / "coil", f"#!/bin/sh\ncat <<'END'\n{lines}\nEND\n{end}\n")
+        return self.script("check.py", "corpus", "--coil", coil).returncode
+
+    def test_passes(self):
+        self.assertEqual(self.check({self.GOOD: True}, "exit 0"), 0)
+
+    def test_known_failures_pass(self):
+        self.assertEqual(self.check({self.GOOD: True, self.KNOWN: False}, "exit 1"), 0)
+
+    def test_other_failures_and_mended_ones_do_not(self):
+        self.assertEqual(self.check({self.GOOD: False}, "exit 1"), 1)
+        self.assertEqual(self.check({self.KNOWN: True}, "exit 0"), 1)
+
+    def test_an_end_that_does_not_fit_the_summary_fails(self):
+        for end in ("exit 2", "exit 1", "kill -SEGV $$"):
+            self.assertNotEqual(self.check({self.GOOD: True}, end), 0, end)
+        for end in ("exit 2", "exit 0", "kill -KILL $$"):
+            self.assertNotEqual(self.check({self.GOOD: True, self.KNOWN: False}, end), 0, end)
+
+
+if __name__ == "__main__":
+    unittest.main()

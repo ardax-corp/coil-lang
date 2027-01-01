@@ -151,8 +151,8 @@ test("declarations that need more") {
 }
 
 test("patterns that match nothing Coil can match") {
-    assert!(help("fn f() { match x { 1..5 => 1 } }").contains("guard"));
-    assert!(help("fn f() { match x { \"a\" => 1 } }").contains("guard"));
+    assert!(help("fn f() { match x { 1..5 => 1 } }").contains("in the arm"));
+    assert!(help("fn f() { match x { \"a\" => 1 } }").contains("in the arm"));
     assert!(errors("fn f() { let A(x) = y; }").contains("may not match"));
     assert!(
         errors("fn f() { match x { A || B => 1 } }").contains("expected `|` between two patterns"),

@@ -1,0 +1,43 @@
+# What fails in the corpus with the compiler written in Coil, for `check.py`: a file, or
+# `FILE :: CASE`, and after ` -- ` why. Why it refuses other programs than the Rust compiler,
+# or with another code, is in `compiler/tools/errors_known.txt`.
+tests/codegen/sroa_box_once_identity.coil :: host observe then two call-args share the box -- #3826
+tests/codegen/sroa_box_once_identity.coil :: return then call-arg reuse the boxed identity -- #3826
+tests/collections/compile_fail/vec_zip_compound_assign.coil
+tests/comptime/compile_fail/comptime_unit_panics.coil
+tests/effects/compile_fail/fresh_argument_beside_shared_tuple.coil
+tests/effects/compile_fail/fresh_argument_beside_shared_variant.coil
+tests/effects/compile_fail/fresh_field_element_from_parameter.coil
+tests/effects/compile_fail/fresh_field_from_parameter.coil
+tests/effects/compile_fail/fresh_field_from_static.coil
+tests/effects/compile_fail/fresh_field_reassigned_from_parameter.coil
+tests/effects/compile_fail/pure_private_method_alias.coil
+tests/effects/compile_fail/pure_private_method_captured.coil
+tests/effects/compile_fail/pure_private_method_holds_argument.coil
+tests/effects/compile_fail/pure_private_method_pushed.coil
+tests/effects/compile_fail/pure_private_method_returned.coil
+tests/effects/compile_fail/pure_private_method_stores_argument.coil
+tests/errors/compile_fail/optional_missing_field.coil
+tests/errors/compile_fail/try_outside_function.coil
+tests/functions/compile_fail/polyfn_unrecorded_over_application.coil
+tests/generics/compile_fail/fn_key_generic_value.coil
+tests/generics/compile_fail/forall_relay_less_general.coil
+tests/generics/compile_fail/generic_fn_value_copied.coil
+tests/generics/compile_fail/generic_fn_value_copied_pair.coil
+tests/generics/compile_fail/generic_return_mismatch.coil
+tests/generics/compile_fail/unit_fn_in_vec_shared_method.coil
+tests/memory/compile_fail/gc_root_no_fields.coil
+tests/modules/compile_fail/call_name_of_mod_without_use.coil
+tests/modules/compile_fail/call_name_only_aliased.coil
+tests/patterns/compile_fail/tuple_scrutinee_pattern.coil
+tests/syntax/compile_fail/nesting_assignment_chain_past_the_limit.coil
+tests/syntax/compile_fail/nesting_past_the_checker_limit.coil
+tests/syntax/compile_fail/nesting_power_chain_past_the_limit.coil
+tests/tasks/compile_fail/generic_generator_receive_forall.coil
+tests/traits/compile_fail/existential_multi_param_trait.coil
+tests/traits/compile_fail/into_bound_no_instance.coil
+tests/traits/compile_fail/multi_param_missing_instance.coil
+tests/traits/compile_fail/option_instance_dict_no_clone.coil
+tests/types/compile_fail/readonly_class_weak_instance_param.coil
+tests/types/compile_fail/readonly_rest_arg.coil
+tests/types/compile_fail/readonly_vec_spread_rest.coil
