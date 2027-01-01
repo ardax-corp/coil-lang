@@ -22,7 +22,7 @@ About 318,000 lines of our own, 53,000 of them tests, and 82,000 of Cranelift in
 | `parser`, `compiler`, `comptime` | 217,000 | `syntax`, `compiler`, `opt`, `mir`, `link`. Not there: fork-join of loops (`--auto-par`), `--contracts`, `--fold-calls`, `--cow-report`, `--package` and `--dep`, `compiler::verify`, the facts that the language server asks for |
 | `coil-native`, `coil-runtime`, `coil-host`, `third_party` | 105,000 | `native`, for `package` on all desktop systems and `run` on x86-64 Linux |
 | `coil-wasm`, `coil-wasm-interp` | 13,000 | nothing makes wasm. Code that runs while compiling has `compiler::run` |
-| `src` (`coil`), `coil-args`, `coil-cli`, `reporting`, `common` | 23,000 | `native::driver` has `run`, `package`, `test`, `mutate` and `debug` with some of their flags |
+| `src` (`coil`), `coil-args`, `coil-cli`, `reporting`, `common` | 23,000 | `command` and `native::driver` have `run`, `package`, `test`, `mutate`, `debug` and `completions` with some of their flags |
 | `coil-test` | 7,000 | `native::suite`, `native::mutate`, on x86-64 Linux |
 | `coil-debug` | 5,000 | `native::debugger`, on x86-64 Linux |
 | `coil-dissect` | 500 | the text forms are in `mir::text` and `compiler::print`; there is no command |
@@ -41,7 +41,7 @@ others can go beside them.
 
 `coil` takes what today's takes and answers the same.
 
-1. A table of the commands and their flags, which parsing, `--help`, `completions` and the
+1. (Done: [`command`](command).) A table of the commands and their flags, which parsing, `--help`, `completions` and the
    errors for a wrong flag come from. `coil FILE`, `--version`, and `fmt`, `doc`, `lsp`, `verify`
    and `wire`, which run the programs of those names.
 2. The profiles (`--release`, `--profile`, `-g`, `--contracts`). A program is optimized without

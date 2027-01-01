@@ -1,0 +1,208 @@
+// A command line as text, one record a line, for a program that has one of its own and lets
+// `coil completions` write the scripts for it. The fields stand between tabs, and `PATH` is the
+// command below the program, words with spaces between, "" for the program itself:
+//
+//     cmd    PATH  ABOUT                       a command; the program first, with its name as PATH
+//     alias  PATH  NAME                        another name of a command
+//     flag   PATH  LONG  SHORT  VALUE  HINT  HELP
+//     arg    PATH  NAME  HINT  MANY  HELP      a word that is no flag; MANY is 1 where it repeats
+//     like   PATH  OTHER                       PATH takes what the command OTHER of `coil` does
+//
+// `VALUE` is "" for a flag without one, and `HINT` as in `command::model`. What is empty or
+// begins with `#` is left out.
+use command::model::{Command, Flag, Word, switch, valued};
+use text::{Joined, Searchable, Text};
+
+/// The flag with which a program writes its own (`coil-doc`, `coil-lsp`).
+const ASK: string = "--completion-spec";
+
+/// The words of a path.
+fn path_of(string text) -> Vec<string> {
+    let out: Vec<string> = [];
+    for w in text.split(" ") {
+        if w != "" {
+            out.push(w);
+        }
+    }
+    return out;
+}
+
+fn field(Vec<string> fields, int i) -> string {
+    return if i < fields.len() {
+        fields[i]
+    } else {
+        ""
+    };
+}
+
+/// Changes the command at `path` from `at` on below `c`, or says that there is none.
+fn changed(
+    Command c,
+    Vec<string> path,
+    int at,
+    Command -> Command change,
+) -> Result<Command, string> {
+    if at == path.len() {
+        return Result::Ok(change(c));
+    }
+    let i = match c.index(path[at]) {
+        Option::Some(i) => i,
+        Option::None => {
+            raise "`" + path.join(" ") + "` is used before its `cmd` line";
+        },
+    };
+    c.commands[i] = changed(c.commands[i], path, at + 1, change)?;
+    return Result::Ok(c);
+}
+
+fn known_hint(string hint) -> Result<unit, string> {
+    if hint == "" || hint == "file" || hint == "dir" || hint == "exe" || hint.starts_with("values:") {
+        return Result::Ok(());
+    }
+    raise "unknown hint `" + hint + "`";
+}
+
+/// The command line that `text` describes. `base` is that of `coil`, for `like`.
+fn read_spec(string text, Command base) -> Result<Command, string> {
+    let root: Option<Command> = Option::None;
+    let n = 0;
+    for line in text.split("\n") {
+        n += 1;
+        if line.ends_with("\r") {
+            line = line.slice(0, line.len() - 1).unwrap_or(line);
+        }
+        if line.trim() == "" || line.starts_with("#") {
+            continue;
+        }
+        match record(root, line.split("\t"), base) {
+            Result::Ok(c) => {
+                root = Option::Some(c);
+            },
+            Result::Err(why) => {
+                raise "spec line " + n.show() + ": " + why;
+            },
+        }
+    }
+    return match root {
+        Option::Some(c) => Result::Ok(c),
+        Option::None => Result::Err("the spec is empty"),
+    };
+}
+
+/// The command line `root` with what one record says.
+fn record(Option<Command> root, Vec<string> f, Command base) -> Result<Command, string> {
+    let kind = f[0];
+    let top = match root {
+        Option::Some(c) => c,
+        Option::None => {
+            if kind != "cmd" {
+                raise "the spec must start with the program's `cmd` line";
+            }
+            if field(f, 1) == "" {
+                raise "the first `cmd` line names the program";
+            }
+            return Result::Ok(Command::new(f[1], field(f, 2)));
+        },
+    };
+    let path = path_of(field(f, 1));
+    if kind == "cmd" {
+        let name = match path.pop() {
+            Option::Some(name) => name,
+            Option::None => {
+                raise "`cmd` needs a path";
+            },
+        };
+        let about = field(f, 2);
+        return changed(
+            top,
+            path,
+            0,
+            fn (Command c) use (name, about) {
+                if c.index(name).is_none() {
+                    c.commands.push(Command::new(name, about));
+                }
+                return c;
+            },
+        );
+    }
+    if kind == "alias" {
+        let name = field(f, 2);
+        return changed(
+            top,
+            path,
+            0,
+            fn (Command c) use (name) {
+                c.aliases.push(name);
+                return c;
+            },
+        );
+    }
+    if kind == "like" {
+        let other = match base.at(path_of(field(f, 2))) {
+            Option::Some(other) => other,
+            Option::None => {
+                raise "`like`: there is no `" + field(f, 2) + "` to copy";
+            },
+        };
+        return changed(
+            top,
+            path,
+            0,
+            fn (Command c) use (other) {
+                for x in other.flags {
+                    c.flags.push(x);
+                }
+                for w in other.words {
+                    c.words.push(w);
+                }
+                return c;
+            },
+        );
+    }
+    if kind == "flag" {
+        let long = field(f, 2);
+        let short = field(f, 3);
+        if long == "" && short == "" {
+            raise "a flag needs a long or a short name";
+        }
+        let flag = if field(f, 4) == "" {
+            switch(long, short, field(f, 6))
+        } else {
+            known_hint(field(f, 5))?;
+            valued(long, short, field(f, 4), field(f, 5), field(f, 6))
+        };
+        return changed(
+            top,
+            path,
+            0,
+            fn (Command c) use (flag) {
+                c.flags.push(flag);
+                return c;
+            },
+        );
+    }
+    if kind == "arg" {
+        if field(f, 2) == "" {
+            raise "a positional needs a name";
+        }
+        known_hint(field(f, 3))?;
+        let word = new Word(field(f, 2), field(f, 3), field(f, 5), field(f, 4) == "1", false);
+        return changed(
+            top,
+            path,
+            0,
+            fn (Command c) use (word) {
+                c.words.push(word);
+                return c;
+            },
+        );
+    }
+    raise "unknown record `" + kind + "`";
+}
+
+/// `c` with the flags and words of `other`, the program that reads what follows it.
+fn with_those_of(Command c, Command other) -> Command {
+    c.flags = other.flags;
+    c.words = other.words;
+    return c;
+}

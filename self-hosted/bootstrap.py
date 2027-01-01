@@ -46,7 +46,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 DEPS = REPO / ".deps/self-hosted"
-PARTS = ("native", "link", "opt", "compiler", "syntax", "mir")
+PARTS = ("native", "command", "link", "opt", "compiler", "syntax", "mir")
 PRELUDE = REPO / "compiler/src/prelude"
 GRANTS = ("-A", "--allow-libc", "--allow-memory")
 
@@ -121,8 +121,8 @@ def toolkit():
 
 
 def is_rust(coil):
-    """Whether `coil` is the one written in Rust, which has more commands and its runtime inside."""
-    return subprocess.run([str(coil), "--version"], capture_output=True).returncode == 0
+    """Whether `coil` is the one written in Rust, which has its runtime inside and not beside it."""
+    return not (coil.parent / "prelude").is_dir()
 
 
 def try_out(coil, work, stdlib):

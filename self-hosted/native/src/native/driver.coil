@@ -2,72 +2,10 @@
 // it from memory, `debug` runs it so under a debugger, `test` runs files of tests so, and
 // `mutate` tests the tests.
 
+use command::model::Command;
+use command::parse::Parsed;
 use io::fs::is_dir;
 use text::{Joined, Searchable};
-
-/// The flags that the next argument belongs to.
-static let VALUED: Vec<string> = [
-    "-o",
-    "--root",
-    "--prelude",
-    "--runtime",
-    "--cache",
-    "--strip-symbols",
-    "--memory",
-    "--link",
-    "--define",
-    "--target",
-    "--allow-dload",
-    "--dload-trusted",
-    "--dload-pin",
-    "--comptime-steps",
-    "--comptime-mem",
-    "--comptime-timeout",
-    "-j",
-    "--jobs",
-    "--seed",
-    "--wall-timeout",
-    "--cell",
-    "--contract-runs",
-    "--coverage-out",
-    "--coverage-per-test",
-    "--files",
-    "--operators",
-    "--timeout-factor",
-    "--min-score",
-    "-x",
-];
-
-fn has_value(string flag) -> bool {
-    for f in VALUED {
-        if f == flag {
-            return true;
-        }
-    }
-    return false;
-}
-
-/// `argv` with the value of each flag behind it, also where it was written `--flag=value`.
-/// What a program gets stays as it is.
-fn apart(Vec<string> argv) -> Vec<string> {
-    let out: Vec<string> = [];
-    let own = true;
-    for a in argv {
-        own = own && a != "--";
-        if own && a.starts_with("--") {
-            if let Option::Some(halves) = a.split_once("=") {
-                let (flag, value) = halves;
-                if has_value(flag) {
-                    out.push(flag);
-                    out.push(value);
-                    continue;
-                }
-            }
-        }
-        out.push(a);
-    }
-    return out;
-}
 
 /// `argv` with what is beside the program `own`, unless it names a `--prelude`: the folder
 /// `prelude` with the text of the runtime, and the folder `runtime` for `--runtime`, which is
@@ -118,85 +56,56 @@ class Package {
     pub linked: Vec<string>,
     /// What the program gets, for `run`.
     pub args: Vec<string>,
+    /// The flags, each value behind its own.
+    pub flags: Vec<string>,
 }
 
-/// What the arguments `argv` ask for, or why nothing here can do it.
-fn asked(Vec<string> argv) -> Result<Package, string> {
-    if argv.len() == 0 {
-        raise "usage: coil package [FLAGS] FILE.coil [-o PROGRAM], or coil run [FLAGS] FILE.coil [-- ARGS]";
-    }
-    let run = argv[0] == "run";
-    let mutate = argv[0] == "mutate";
-    let test = argv[0] == "test" || mutate;
-    let debug = argv[0] == "debug";
-    if !run && !test && !debug && argv[0] != "package" {
-        raise "the Armature backend has no `coil " + argv[0] +
-              "`, only `run`, `test`, `mutate`, `debug` and `package`";
-    }
+/// What `p`, the command line that `root` reads, asks the compiler for. One without a command
+/// runs a file.
+fn asked(Command root, Parsed p) -> Result<Package, string> {
+    let name = if p.path.len() == 0 {
+        "run"
+    } else {
+        p.path[0]
+    };
+    let tests = name == "test" || name == "mutate";
     let out = new Package(
-        run,
-        test,
-        mutate,
-        Vec::new(),
-        debug,
+        name == "run",
+        tests,
+        name == "mutate",
+        p.words,
+        name == "debug",
+        p.get("x").unwrap_or(""),
+        p.has("batch"),
+        p.has("dap"),
         "",
-        false,
-        false,
         "",
-        "",
-        Vec::new(),
-        Vec::new(),
+        p.all("link"),
+        p.rest,
+        p.flag_words(root),
     );
-    let i = 1;
-    while i < argv.len() {
-        let a = argv[i];
-        if a == "--" && run {
-            // The rest is for the program alone.
-            for k in i + 1..argv.len() {
-                out.args.push(argv[k]);
-            }
-            break;
-        }
-        if has_value(a) {
-            if i + 1 == argv.len() {
-                raise "`" + a + "` needs a value";
-            }
-            if a == "-o" {
-                out.out = argv[i + 1];
-            }
-            if a == "-x" && debug {
-                out.script = argv[i + 1];
-            }
-            if a == "--link" {
-                out.linked.push(argv[i + 1]);
-            }
-            i += 2;
-            continue;
-        }
-        if a == "--dap" && debug {
-            out.dap = true;
-        }
-        if a == "--batch" {
-            out.batch = true;
-        }
-        if string::slice_bytes(a, 0, 1).unwrap_or("") != "-" {
-            out.paths.push(a);
-            if out.file != "" && !test {
-                raise "two files: `" + out.file + "` and `" + a + "`";
-            }
-            out.file = a;
-        }
-        i += 1;
+    if tests {
+        return Result::Ok(out);
     }
-    if out.dap && (out.file != "" || out.script != "" || out.batch) {
-        raise "--dap cannot be combined with REPL flags or a positional file";
+    let named = p.get("entry").unwrap_or("");
+    out.file = if p.words.len() > 0 {
+        p.words[0]
+    } else {
+        named
+    };
+    if named != "" && named != out.file {
+        raise "error: pass the file as a word or with `--entry`, not both";
     }
-    if out.file == "" && !test && !out.dap {
-        raise "`coil " + argv[0] + "` needs a file";
+    if out.dap {
+        if out.file != "" || out.script != "" || out.batch {
+            raise "error: --dap cannot be combined with REPL flags or a positional file";
+        }
+        return Result::Ok(out);
     }
-    if out.out == "" {
-        out.out = without_end(out.file);
+    if out.file == "" {
+        raise "error: missing input file (pass a .coil file or `--entry`; see `coil --help`)";
     }
+    out.out = p.get("output").unwrap_or(without_end(out.file));
     return Result::Ok(out);
 }
 

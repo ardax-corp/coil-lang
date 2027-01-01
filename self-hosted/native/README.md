@@ -2,7 +2,7 @@
 
 Makes a machine code object of a program that [`link`](../link) made, with
 [Armature](https://github.com/ardax-corp/armature) as the backend: no Cranelift and nothing of the
-Rust compiler is in it. `tools/coil.coil` is the command: `package` makes a program, `run` runs it
+Rust compiler is in it. `tools/coil.coil` is the command `coil`: `package` makes a program, `run` runs it
 from memory, `debug` runs it so under a debugger, `test` runs files of tests so, and `mutate` tests
 the tests.
 
@@ -51,7 +51,8 @@ the tests.
 - `native::coverage` adds up which lines the tests ran, from the probes that `link::probes` puts
   in a program and that count in memory all copies of the process share (`native::counters`).
 - `native::mutate` is `coil mutate`, and `native::sites` finds what it changes in a source.
-- `native::driver` reads the command line of `tools/coil.coil`.
+- `native::driver` makes of the command line, which [`command`](../command) reads, what
+  `tools/coil.coil` does.
 
 `../bootstrap.py` makes the command `coil` from all this, with the revision of Armature that it
 names, and no Rust compiler. To make the smaller tool that writes an object, with that Armature
@@ -79,7 +80,8 @@ place in the program, so one more function at the front makes most of them new.
 
 The command itself makes and maps code, so it needs two more grants:
 
-    coil package -A --allow-libc --allow-memory (the roots above) -o coil tools/coil.coil
+    coil package -A --allow-libc --allow-memory (the roots above) --root ../command/src \
+        -o coil tools/coil.coil
     ./coil run --root ../../../coil-stdlib/src --prelude ../../compiler/src/prelude --opt \
         --runtime DIR hello.coil -- its arguments
 

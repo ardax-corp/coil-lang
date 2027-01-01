@@ -1,34 +1,35 @@
-// `coil` with nothing of the Rust compiler in it, as far as it goes:
+// `coil` with nothing of the Rust compiler in it. What it takes is in `command::table`, and
+// `coil --help` tells it:
 //
-//     coil package [FLAGS] --prelude DIR [--root DIR]... [--opt] [--link FILE]... FILE.coil [-o PROGRAM]
+//     coil [run] [FLAGS] FILE.coil [-- ARGS]
 //
-// makes a program with Armature and `cc`, and
+// runs a program from memory,
 //
-//     coil run [FLAGS] --prelude DIR [--root DIR]... [--opt] [--link LIBRARY]... FILE.coil [-- ARGS]
+//     coil package [FLAGS] FILE.coil [-o PROGRAM]
 //
-// runs it from memory,
+// makes one with Armature and `cc`,
 //
-//     coil debug [FLAGS] --prelude DIR [--root DIR]... [--link LIBRARY]... FILE.coil [-x SCRIPT] [--batch]
+//     coil debug [FLAGS] FILE.coil [-x SCRIPT] [--batch]
 //
-// runs it so under a debugger, with the commands of `native::repl` or with `--dap` and no
-// file for an editor, and
+// runs it under a debugger, with the commands of `native::repl` or with `--dap` and no file for
+// an editor, and
 //
-//     coil test [FLAGS] --prelude DIR [--root DIR]... [--opt] [PATH]...
+//     coil test [FLAGS] [PATH]...
+//     coil mutate [FLAGS] [PATH]
 //
-// runs tests, with the flags of `coil test` for their order and what is told
-// (`native::suite`), and
+// run tests (`native::suite`), the second for each small change of the sources
+// (`native::mutate`). `coil completions SHELL` writes what a shell completes, and `coil fmt`,
+// `lsp`, `doc`, `verify` and `wire` are programs of their own, which it runs.
 //
-//     coil mutate [FLAGS] --prelude DIR [--root DIR]... [--opt] [PATH]
-//
-// changes the sources in one place at a time and runs the tests (`native::mutate`).
-// `--prelude` has the text of the runtime's modules (`compiler/src/prelude`). Without it that
-// is the folder `prelude` beside this program, and a folder `runtime` there, if it is one, is
-// for `--runtime`. `--link` names an object or a library for `cc`. With `--target TRIPLE`
-// `package` makes a program for another machine, which the C compiler that CC names links, or
-// else the usual one for that machine, and `--strip-symbols none` puts debug information in it.
-// `--runtime DIR` keeps the runtime's code in a folder, which is for this program and this
-// prelude alone, and `--cache DIR` that of the programs. `--jobs N` threads make code, one for
-// each core without it.
+// The text of the runtime's modules (`compiler/src/prelude`) is the folder `prelude` beside this
+// program, or the one that `--prelude DIR` names. A folder `runtime` there, or that of
+// `--runtime DIR`, keeps the runtime's code, which is for this program and this prelude alone,
+// and `--cache DIR` that of the programs. With `--target TRIPLE` `package` makes a program for
+// another machine, and `--strip-symbols none` puts debug information in it.
+use command::front::answer;
+use command::front::read;
+use command::table::VERSION;
+use command::table::coil;
 use env::{args, exit, var};
 use io::file::write_bytes;
 use io::fs::read_link;
@@ -38,7 +39,6 @@ use io::sync::println;
 use link::build::Builder;
 use native::debugger::debug_command;
 use native::driver::Package;
-use native::driver::apart;
 use native::driver::asked;
 use native::driver::linker;
 use native::driver::with_folders;
@@ -60,7 +60,6 @@ fn main() {
         // The first is the program itself.
         let _ = argv.remove(0);
     }
-    argv = apart(argv);
     if let Result::Err(why) = run(argv) {
         if argv.len() > 0 && (argv[0] == "test" || argv[0] == "mutate") {
             for a in argv {
@@ -76,26 +75,20 @@ fn main() {
     }
 }
 
-fn run(Vec<string> argv) -> Result<unit, string> {
-    let what = asked(argv)?;
-    if what.args.len() > 0 {
-        // Those after `--` are the program's alone.
-        for _ in 0..what.args.len() + 1 {
-            let _ = argv.pop();
-        }
+fn run(Vec<string> given) -> Result<unit, string> {
+    let root = coil();
+    let own = read_link("/proc/self/exe").unwrap_or("");
+    let parsed = read(root, given)?;
+    if let Option::Some(status) = answer(root, parsed, own, VERSION)? {
+        exit(status);
     }
-    argv = with_folders(argv, read_link("/proc/self/exe").unwrap_or(""));
+    let what = asked(root, parsed)?;
+    let argv = with_folders(what.flags, own);
     if what.debug {
         exit(debug_command(argv, what)?);
     }
     let machine = Machine::asked(argv)?;
-    let own = Machine::here()?;
-    let here = machine.name() == own.name();
-    if (what.run || what.test) && !here {
-        raise "`coil " + argv[0] +
-              "` runs programs on this machine: `coil package --target` makes one for " +
-              machine.name();
-    }
+    let here = machine.name() == (Machine::here()?).name();
     let (cc, libraries) = linker(
         machine.facts.arch,
         machine.facts.os,
@@ -141,11 +134,11 @@ fn run(Vec<string> argv) -> Result<unit, string> {
     if what.run {
         open_libraries(what.linked)?;
         let program = loaded(runtimes.image(l, make.faster, page_size())?)?;
-        let given: Vec<string> = [what.file];
+        let words: Vec<string> = [what.file];
         for a in what.args {
-            given.push(a);
+            words.push(a);
         }
-        exit(if program.run(given)? {
+        exit(if program.run(words)? {
             0
         } else {
             1

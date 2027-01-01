@@ -1,0 +1,27 @@
+use clock::wall_nanos;
+use command::tools::find;
+use io::file::write_text;
+use io::fs::create_dir_all;
+use io::fs::remove_dir_all;
+use string::format;
+use tests::assert;
+
+test("a program is looked for beside coil, then in its home, then in the path") {
+    let at = format("/tmp/coil-tools-%i", wall_nanos());
+    for folder in ["own", "home/bin", "a", "b"] {
+        create_dir_all(at + "/" + folder)?;
+    }
+    let look = fn () use (at) => find(
+        "coil-x",
+        at + "/own",
+        at + "/home",
+        "/nowhere::" + at + "/a:" + at + "/b",
+    )
+        .unwrap_or("none");
+    assert!(look() == "none");
+    for folder in ["b", "a", "home/bin", "own"] {
+        write_text(at + "/" + folder + "/coil-x", "x")?;
+        assert!(look() == at + "/" + folder + "/coil-x");
+    }
+    remove_dir_all(at)?;
+}

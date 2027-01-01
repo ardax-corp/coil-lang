@@ -1,0 +1,240 @@
+// Reads the arguments of a program by its `Command`.
+use collections::vec::VecEq;
+use command::model::{Command, Flag};
+use text::{Joined, Searchable, Text};
+
+/// What the arguments say.
+class Parsed {
+    /// The names of the command and of those it is in, none for the program itself.
+    pub path: Vec<string>,
+    /// Each flag that is there, by its long name or else its short one, and its value.
+    pub flags: Vec<(string, string)>,
+    pub words: Vec<string>,
+    /// What is for the program that it runs, or for the one that gets all.
+    pub rest: Vec<string>,
+}
+
+impl Parsed {
+    pub fn has(string name) -> bool {
+        return self.get(name).is_some();
+    }
+
+    /// The value of the flag `name`, the last where it is there more than once.
+    pub fn get(string name) -> Option<string> {
+        return self.all(name).pop();
+    }
+
+    pub fn all(string name) -> Vec<string> {
+        let out: Vec<string> = [];
+        for (flag, value) in self.flags {
+            if flag == name {
+                out.push(value);
+            }
+        }
+        return out;
+    }
+
+    /// The flags as words: each with its dashes, and its value behind it.
+    pub fn flag_words(Command root) -> Vec<string> {
+        let c = root.at(self.path).unwrap_or(root);
+        let out: Vec<string> = [];
+        for (name, value) in self.flags {
+            let dashed = if name.len() == 1 {
+                "-" + name
+            } else {
+                "--" + name
+            };
+            let takes = match c.spelled(name, name.len() > 1) {
+                Option::Some(f) => (f.value != "", f.joined),
+                Option::None => (false, false),
+            };
+            let (valued, joined) = takes;
+            if joined && value != "" {
+                out.push(dashed + "=" + value);
+                continue;
+            }
+            out.push(dashed);
+            if valued && !joined {
+                out.push(value);
+            }
+        }
+        return out;
+    }
+}
+
+/// Why the arguments are wrong, in the words of today's `coil`.
+fn unexpected(string word) -> string {
+    return "unexpected argument '" + word + "' found";
+}
+
+class Reader {
+    command: Command,
+    out: Parsed,
+}
+
+impl Reader {
+    fn add(Flag f, string value) -> Result<unit, string> {
+        if !f.many && self.out.has(f.name()) {
+            raise "the argument '" + f.shown() + "' cannot be used multiple times";
+        }
+        let values = f.values();
+        if values.len() > 0 && !values.contains(value) {
+            raise "invalid value '" + value + "' for '" + f.shown() + "' (" + values.join(", ") +
+                  ")";
+        }
+        self.out.flags.push((f.name(), value));
+        return Result::Ok(());
+    }
+
+    /// Takes the flag at `argv[i]`, and its value if that is the next argument. Gives how many
+    /// it took.
+    fn flag(Vec<string> argv, int i) -> Result<int, string> {
+        let word = argv[i];
+        let long = word.starts_with("--");
+        let name = word
+            .slice(
+                if long {
+                    2
+                } else {
+                    1
+                },
+                word.len(),
+            )
+            .unwrap_or("");
+        let given: Option<string> = Option::None;
+        if long {
+            if let Option::Some(halves) = name.split_once("=") {
+                let (before, value) = halves;
+                name = before;
+                given = Option::Some(value);
+            }
+        } else if name.len() > 1 {
+            // `-j4` is a flag with its value, `-vh` are two.
+            let after = name.slice(1, name.len()).unwrap_or("");
+            name = name.slice(0, 1).unwrap_or("");
+            let f = match self.command.spelled(name, false) {
+                Option::Some(f) => f,
+                Option::None => {
+                    raise unexpected("-" + name);
+                },
+            };
+            if f.value == "" {
+                self.add(f, "")?;
+                return self.flag(["-" + after], 0);
+            }
+            given = Option::Some(
+                if after.starts_with("=") {
+                    after.slice(1, after.len()).unwrap_or("")
+                } else {
+                    after
+                },
+            );
+        }
+        let f = match self.command.spelled(name, long) {
+            Option::Some(f) => f,
+            Option::None => {
+                raise unexpected(word.split("=")[0]);
+            },
+        };
+        if f.value == "" {
+            if given.is_some() {
+                raise "unexpected value '" + given.unwrap_or("") + "' for '" + f.shown() +
+                      "' found; no more were expected";
+            }
+            self.add(f, "")?;
+            return Result::Ok(1);
+        }
+        if let Option::Some(value) = given {
+            self.add(f, value)?;
+            return Result::Ok(1);
+        }
+        if f.joined {
+            self.add(f, "")?;
+            return Result::Ok(1);
+        }
+        // What looks like a flag is none: a value that does has to follow a `=`.
+        if i + 1 == argv.len() || argv[i + 1].len() > 1 && argv[i + 1].starts_with("-") {
+            raise "a value is required for '" + f.shown() + "' but none was supplied";
+        }
+        self.add(f, argv[i + 1])?;
+        return Result::Ok(2);
+    }
+
+    fn word(string w) -> Result<unit, string> {
+        let n = self.command.words.len();
+        let here = self.out.words.len();
+        if here >= n && (n == 0 || !self.command.words[n - 1].many) {
+            raise unexpected(w);
+        }
+        self.out.words.push(w);
+        return Result::Ok(());
+    }
+
+    /// Reads all of `argv`. `program` is what the program is called.
+    pub fn read(Vec<string> argv, string program) -> Result<Parsed, string> {
+        let i = 0;
+        while i < argv.len() {
+            let a = argv[i];
+            if self.command.forwards {
+                self.out.rest.push(a);
+                i += 1;
+                continue;
+            }
+            if a == "--" {
+                for k in i + 1..argv.len() {
+                    if self.command.runs {
+                        self.out.rest.push(argv[k]);
+                    } else {
+                        self.word(argv[k])?;
+                    }
+                }
+                break;
+            }
+            if a.len() > 1 && a.starts_with("-") {
+                i += self.flag(argv, i)?;
+                continue;
+            }
+            if self.out.words.len() == 0 {
+                if let Option::Some(k) = self.command.index(a) {
+                    if self.out.flags.len() > 0 {
+                        raise "flags before `" + a + "` are for running a file: those of `" + a +
+                              "` stand behind it";
+                    }
+                    self.command = self.command.commands[k];
+                    self.out.path.push(self.command.name);
+                    i += 1;
+                    continue;
+                }
+            }
+            self.word(a)?;
+            i += 1;
+        }
+        if self.out.has("help") || self.out.has("version") {
+            return Result::Ok(self.out);
+        }
+        for w in 0..self.command.words.len() {
+            if self.command.words[w].needed && w >= self.out.words.len() {
+                raise "the following required arguments were not provided: <" +
+                      self.command.words[w].name + ">";
+            }
+        }
+        if self.command.commands.len() > 0 &&
+           self.command.words.len() == 0 &&
+           self.out.path.len() > 0 {
+            let names: Vec<string> = [];
+            for c in self.command.commands {
+                names.push(c.name);
+            }
+            raise "`" + program + " " + self.out.path.join(" ") + "` requires a subcommand (" +
+                  names.join(", ") + ")";
+        }
+        return Result::Ok(self.out);
+    }
+}
+
+/// What `argv`, without the program's own name, asks of `root`. Where `--help` is among the flags,
+/// nothing that is missing is a mistake.
+fn parse(Command root, Vec<string> argv) -> Result<Parsed, string> {
+    let r = new Reader(root, new Parsed(Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+    return r.read(argv, root.name);
+}

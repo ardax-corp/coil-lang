@@ -1,0 +1,98 @@
+use command::front::read;
+use command::help::help;
+use command::model::Command;
+use command::parse::Parsed;
+use command::parse::parse;
+use command::table::coil;
+use tests::assert;
+use text::{Joined, Searchable};
+
+fn words(string line) -> Vec<string> {
+    return line.split(" ");
+}
+
+fn why(string line) -> string {
+    return match parse(coil(), words(line)) {
+        Result::Ok(_) => "",
+        Result::Err(why) => why,
+    };
+}
+
+test("a flag has its value behind it, after a = or right after its letter") {
+    for line in ["test -j 4", "test -j4", "test -j=4", "test --jobs 4", "test --jobs=4"] {
+        let p = parse(coil(), words(line))?;
+        assert!(p.path.join(" ") == "test");
+        assert!(p.get("jobs").unwrap_or("") == "4", line);
+    }
+    let p = parse(coil(), ["test", "--coverage-out=a=b", "--define", "x=", "--root="])?;
+    assert!(p.flag_words(coil()).join("|") == "--coverage-out|a=b|--define|x=|--root|");
+}
+
+test("letters without values may stand together") {
+    let p = parse(coil(), words("test -vAj2 x"))?;
+    assert!(p.flag_words(coil()).join(" ") == "--verbose --allow-all --jobs 2");
+    assert!(p.words.join(" ") == "x");
+}
+
+test("a value that may be left out is not the next word") {
+    let p = parse(coil(), words("run --allow-memory --allow-memory=a::b x.coil"))?;
+    assert!(p.flag_words(coil()).join(" ") == "--allow-memory --allow-memory=a::b");
+    assert!(p.words.join(" ") == "x.coil");
+}
+
+test("the last of a flag counts, and all where it may be there more than once") {
+    let p = parse(coil(), words("run --root a --root b x.coil"))?;
+    assert!(p.all("root").join(" ") == "a b");
+    assert!(p.get("root").unwrap_or("") == "b");
+    assert!(why("run --memory gc --memory rc").contains("cannot be used multiple times"));
+}
+
+test("what follows two dashes is the program's, or else words") {
+    let p = parse(coil(), words("x.coil -- --help -- -v"))?;
+    assert!(p.path.len() == 0 && p.words.join(" ") == "x.coil");
+    assert!(p.rest.join(" ") == "--help -- -v");
+    let q = parse(coil(), words("test a -- --b"))?;
+    assert!(q.words.join(" ") == "a --b" && q.rest.len() == 0);
+}
+
+test("another program gets all that follows its name") {
+    let p = parse(coil(), words("fmt --check -h -- a --help"))?;
+    assert!(p.path.join(" ") == "fmt");
+    assert!(p.rest.join(" ") == "--check -h -- a --help");
+    assert!(p.flags.len() == 0);
+}
+
+test("mistakes are told") {
+    assert!(why("test --jbos 4") == "unexpected argument '--jbos' found");
+    assert!(why("run --fail-fast x") == "unexpected argument '--fail-fast' found");
+    assert!(why("test -Az") == "unexpected argument '-z' found");
+    assert!(why("test --json=1").contains("unexpected value '1' for '--json'"));
+    assert!(why("test --jobs").contains("a value is required for '--jobs <N>'"));
+    assert!(why("test --jobs --json").contains("a value is required for '--jobs <N>'"));
+    assert!(why("package a b") == "unexpected argument 'b' found");
+    assert!(why("package --strip-symbols some a").contains("(debug, all, none)"));
+    assert!(why("completions").contains("<SHELL>"));
+    assert!(why("--root x test").contains("flags before `test`"));
+    // With `--help` nothing is missing.
+    assert!(why("completions --help") == "");
+    let told = match read(coil(), ["test", "--x"]) {
+        Result::Ok(_) => "",
+        Result::Err(why) => why,
+    };
+    assert!(told == "error: unexpected argument '--x' found (see `coil test --help`)");
+}
+
+test("the help has every flag that is not hidden") {
+    let text = help(coil(), ["test"]);
+    assert!(text.contains("Usage: coil test [OPTIONS] [PATH]...\n"));
+    assert!(text.contains("\n  -j, --jobs <N>\n          Run N files at once\n"));
+    assert!(text.contains("--allow-memory[=<MODULE>]"));
+    assert!(!text.contains("--prelude"));
+    assert!(text.contains("-h, --help"));
+    assert!(help(coil(), []).contains("\n  mutate "));
+    // One of its own with the letter of the usual one.
+    let c = Command::new("x", "");
+    c.flags = [command::model::switch("host", "h", "The host")];
+    assert!(help(c, []).contains("-h, --host"));
+    assert!(help(c, []).contains("      --help"));
+}
