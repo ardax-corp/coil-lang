@@ -1,0 +1,148 @@
+//! `coil test --coverage`: which lines of a project its tests reach.
+use cli::bench::{Folder, Ran};
+use conv::parse_int;
+use tests::assert;
+use text::{Searchable, Text};
+
+/// A project with the module `mathx` and one file of tests.
+fn project(string name, string module, string cases) -> Folder {
+    let f = Folder::new(name);
+    f.holds("src/mathx.coil", module);
+    f.holds("tests/t.coil", cases);
+    return f;
+}
+
+fn covered(Folder f, Vec<string> args) -> Ran {
+    let all: Vec<string> = ["test", "--no-shuffle", "--coverage"];
+    for arg in args {
+        all.push(arg);
+    }
+    return f.ran(all);
+}
+
+/// How often line `line` of the project's only module ran, or -1.
+fn hits(string lcov, int line) -> int {
+    let start = "DA:" + line.show() + ",";
+    for told in lcov.lines() {
+        if told.starts_with(start) {
+            return parse_int(told.replace_first(start, "")).unwrap_or(-1);
+        }
+    }
+    return -1;
+}
+
+const CLAMP: string = "fn clamp(int x, int lo, int hi) -> int {
+    if x < lo {
+        return lo;
+    }
+    if x > hi {
+        return hi;
+    }
+    return x;
+}
+
+fn never_called(int x) -> int {
+    let y = x * 2;
+    return y + 1;
+}
+";
+
+test("lines that ran, one that did not, and a function that nobody calls") {
+    let f = project(
+        "coverage",
+        CLAMP,
+        "use mathx::clamp;
+
+test(\"clamps low\") {
+    if clamp(-5, 0, 10) != 0 { raise \"low\"; }
+}
+
+test(\"passes through\") {
+    if clamp(5, 0, 10) != 5 { raise \"through\"; }
+}
+",
+    );
+    for jobs in ["1", "2"] {
+        let r = covered(f, ["-j", jobs, "--coverage-per-test", "each.json"]);
+        assert!(r.is_fine(), r.told());
+        let lcov = f.text("target/coverage/lcov.info") ?? panic r.told();
+        let want = "TN:
+SF:src/mathx.coil
+DA:2,2
+DA:3,1
+DA:5,1
+DA:6,0
+DA:8,1
+DA:12,0
+DA:13,0
+LF:7
+LH:4
+end_of_record
+";
+        assert!(lcov == want, lcov);
+        let each = f.text("each.json") ?? panic r.told();
+        assert!(
+            each.contains("\"name\":\"clamps low\",\"lines\":{\"src/mathx.coil\":[2,3]}"),
+            each,
+        );
+    }
+    let r = covered(f, ["--coverage-out", "other.info"]);
+    assert!(r.is_fine() && f.text("other.info").is_some(), r.told());
+}
+
+test("a line counts whose value is known while compiling") {
+    let f = project(
+        "coverage-folds",
+        "fn top(int k) -> int {
+    let bytes = [k as byte, 255 as byte];
+    return bytes[1] as int;
+}
+
+fn more(int k) -> int {
+    let bytes = [k as byte, 255 as byte];
+    return (bytes[1] as int) * 3 + 1;
+}
+",
+        "use mathx::{more, top};
+
+test(\"both\") {
+    if top(1) != 255 || more(1) != 766 { raise \"wrong\"; }
+}
+",
+    );
+    let r = covered(f, []);
+    assert!(r.is_fine(), r.told());
+    let lcov = f.text("target/coverage/lcov.info") ?? panic r.told();
+    for line in [2, 3, 7, 8] {
+        assert!(hits(lcov, line) > 0, lcov);
+    }
+}
+
+test("a method as a value") {
+    let f = project(
+        "coverage-method",
+        "class Foo {
+    pub v: int,
+}
+
+impl Foo {
+    pub fn bump(Foo f) -> int {
+        return f.v + 1;
+    }
+}
+",
+        "use mathx::Foo;
+
+test(\"a method as a value\") {
+    let f = new Foo(1);
+    let g = new Foo(41);
+    let bump = f.bump();
+    if bump(g) != 42 || f.bump(g) != 42 { raise \"wrong\"; }
+}
+",
+    );
+    let r = covered(f, []);
+    assert!(r.is_fine(), r.told());
+    let lcov = f.text("target/coverage/lcov.info") ?? panic r.told();
+    assert!(hits(lcov, 7) == 2, lcov);
+}

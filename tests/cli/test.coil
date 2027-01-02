@@ -1,0 +1,580 @@
+//! `coil test`: which cases it finds, what of them counts, what it tells and how it ends.
+//! What a header says is tested in `self-hosted/native/tests/suite.coil`.
+use cli::bench::{Folder, Ran};
+use native::json::{Json, read_json};
+use string::to_bytes;
+use target;
+use tests::assert;
+use text::{Searchable, Text};
+
+const RAISES: string = "test(\"no\") {\n    raise \"no\";\n}\n";
+
+const PASSES: string = "test(\"yes\") {}\n";
+
+/// `coil test` in `f`, a file after the other.
+fn tested(Folder f, Vec<string> args) -> Ran {
+    return tested_by(1, f, args);
+}
+
+/// `coil test` in `f`, up to `jobs` cases at once.
+fn tested_by(int jobs, Folder f, Vec<string> args) -> Ran {
+    let all: Vec<string> = ["test", "--no-shuffle", "-j", jobs.show()];
+    for arg in args {
+        all.push(arg);
+    }
+    return f.ran(all);
+}
+
+/// Whether the run ended with these numbers, and with the exit code for them.
+fn counts(Ran r, int passed, int failed) -> bool {
+    let word = if failed == 0 {
+        "ok"
+    } else {
+        "FAILED"
+    };
+    let total = passed + failed;
+    let line = "test result: " + word + ". " + passed.show() + " passed; " + failed.show() +
+               " failed; " + total.show() + " total";
+    return r.err.contains(line) &&
+           r.code == (if failed == 0 {
+        0
+    } else {
+        1
+    });
+}
+
+/// What `--json` tells.
+fn events(Ran r) -> Vec<Json> {
+    let out: Vec<Json> = [];
+    for line in r.out.lines() {
+        match read_json(to_bytes(line)) {
+            Result::Ok(x) => out.push(x),
+            Result::Err(why) => panic why + ": " + line,
+        }
+    }
+    return out;
+}
+
+/// The files in the order they ran.
+fn files(Ran r) -> string {
+    let out = "";
+    for e in events(r) {
+        if let Option::Some(file) = e.get("file").text() {
+            out = out + file.replace_all("\\", "/") + " ";
+        }
+    }
+    return out;
+}
+
+/// The case `name` as `ok`, as the reason why it failed, or as `none`.
+fn verdict(Ran r, string name) -> string {
+    for e in events(r) {
+        for c in e.get("cases").list() {
+            if c.get("name").text() == Option::Some(name) {
+                return if c.get("ok").is_true() {
+                    "ok"
+                } else {
+                    c.get("reason").text() ?? "failed"
+                };
+            }
+        }
+    }
+    return "none";
+}
+
+fn cases(Ran r) -> int {
+    let n = 0;
+    for e in events(r) {
+        n += e.get("cases").list().len();
+    }
+    return n;
+}
+
+test("files in folders, other files, and a place without tests") {
+    let f = Folder::new("test-finds");
+    assert!(tested(f, ["nothing"]).code == 1);
+    f.holds("empty/notes.txt", "x\n");
+    assert!(tested(f, ["empty"]).code == 1);
+    f.holds("tests/b.coil", PASSES);
+    f.holds("tests/more/a.coil", PASSES);
+    f.holds("tests/ignored.txt", "x\n");
+    let r = tested(f, []);
+    assert!(counts(r, 2, 0) && r.err.contains("running 2 files"), r.told());
+}
+
+test("the exit code is that of the summary") {
+    let f = Folder::new("test-codes");
+    f.holds("no.coil", RAISES);
+    f.holds("yes.coil", PASSES);
+    for (file, failed) in [("yes.coil", 0), ("no.coil", 1)] {
+        let r = tested(f, [file]);
+        assert!(counts(r, 1 - failed, failed), r.told());
+    }
+}
+
+test("a case that fails, panics or ends the program leaves the others alone") {
+    let f = Folder::new("test-alone");
+    f.holds(
+        "a.coil",
+        "use env::exit;
+
+test(\"raises\") { raise \"why\"; }
+test(\"panics\") { panic \"boom\"; }
+test(\"exits\") { exit(0); }
+test(\"exits with a code\") { exit(3); }
+test(\"runs\") {}
+",
+    );
+    f.holds("b.coil", PASSES);
+    for jobs in [1, 3] {
+        let r = tested_by(jobs, f, ["--allow-exit", "."]);
+        assert!(counts(r, 2, 4), r.told());
+        for part in ["failed: why", "panic: boom", "env::exit(0)", "env::exit(3)"] {
+            assert!(r.err.contains(part), part + " is missing: " + r.told());
+        }
+    }
+}
+
+test("a crash fails its case") {
+    let f = Folder::new("test-crash");
+    f.holds(
+        "crash.coil",
+        "extern \"c\" {
+    fn strlen(int text) -> int;
+}
+
+test(\"it crashes\") {
+    let _ = strlen(4096);
+}
+
+test(\"it runs\") {}
+",
+    );
+    let r = tested(f, ["--allow-libc", "."]);
+    assert!(counts(r, 1, 1) && r.err.contains("crash.coil: it crashes ----"), r.told());
+    if target::os() != "windows" {
+        assert!(r.err.contains("the case crashed (signal 11"), r.told());
+    }
+}
+
+test("main alone passes when it ends, or exits with 0") {
+    let f = Folder::new("test-main");
+    f.holds("zero.coil", "use env::exit;\nfn main() {\n    exit(0);\n}\n");
+    f.holds("two.coil", "use env::exit;\nfn main() {\n    exit(2);\n}\n");
+    f.holds("end.coil", "fn main() {}\n");
+    let r = tested(f, ["--allow-exit", "."]);
+    assert!(counts(r, 2, 1) && r.err.contains("env::exit(2)"), r.told());
+}
+
+test("each case has statics of its own") {
+    let f = Folder::new("test-statics");
+    let source = "static let seen: Vec<int> = Vec::new();\n";
+    for i in 0..8 {
+        source = source + "test(\"push " + i.show() + "\") {\n    if seen.len() != 0 { raise \"of another case\"; }\n    seen.push(1);\n}\n";
+    }
+    f.holds("statics.coil", source);
+    let r = f.ran(["test", "--seed", "9", "-j", "1", "."]);
+    assert!(counts(r, 8, 0), r.told());
+}
+
+test("a seed gives an order, and the same one again") {
+    let f = Folder::new("test-seed");
+    for i in 10..22 {
+        f.holds("t" + i.show() + ".coil", PASSES);
+    }
+    let sorted = files(tested(f, ["--json", "."]));
+    let first = f.ran(["test", "--json", "--seed", "24301", "-j", "1", "."]);
+    let again = f.ran(["test", "--json", "--seed", "24301", "-j", "1", "."]);
+    assert!(sorted.split(" ").len() == 13, sorted);
+    assert!(files(first) == files(again), files(first) + "\n" + files(again));
+    assert!(files(first) != sorted && files(first).len() == sorted.len(), files(first));
+}
+
+test("--fail-fast stops at the first failure") {
+    let f = Folder::new("test-fast");
+    f.holds("a.coil", RAISES);
+    f.holds("b.coil", PASSES);
+    let r = tested(f, ["--fail-fast", "."]);
+    assert!(counts(r, 0, 1), r.told());
+}
+
+test("compile_fail: a program has to be refused, for the declared reason") {
+    let f = Folder::new("test-refused");
+    let wrong = "fn main() {\n  let x: int = \"no\";\n}\n";
+    f.holds("compile_fail/bad.coil", "// @expected E0102 — a string is no int.\n" + wrong);
+    f.holds("compile_fail/either.coil", "// @expected E0209 or E0102 — one of them.\n" + wrong);
+    let r = tested(f, ["."]);
+    assert!(counts(r, 2, 0), r.told());
+    f.holds("compile_fail/fine.coil", "// @expected E0102\nfn main() {}\n");
+    f.holds("compile_fail/other_reason.coil", "// @expected E0209\n" + wrong);
+    f.holds("compile_fail/no_reason.coil", wrong);
+    f.holds("not_compile_fail/yes.coil", PASSES);
+    let r = tested(f, ["."]);
+    assert!(counts(r, 3, 3), r.told());
+    assert!(r.err.contains("expected E0209, compiler reported E0102"), r.told());
+    assert!(r.err.contains("no expected error code"), r.told());
+}
+
+test("@output is what main prints, and nothing that cases have") {
+    let f = Folder::new("test-output");
+    let program = "use io::{stdout, write};
+use string::to_bytes;
+fn main() {
+    let _ = write(stdout(), to_bytes(\"a\\nb\"));
+}
+";
+    f.holds("right.coil", "// @output a\\nb\n" + program);
+    f.holds("upper.coil", "// @Output: a\\nb\n" + program);
+    let r = tested(f, ["."]);
+    assert!(counts(r, 2, 0), r.told());
+    f.holds("wrong.coil", "// @output a b\n" + program);
+    f.holds("old.coil", "// Output: a\\nb\n" + program);
+    for file in ["wrong.coil", "old.coil"] {
+        let r = tested(f, [file]);
+        assert!(r.code == 1, r.told());
+    }
+    f.holds("cases.coil", "// @output x\ntest(\"one\") {}\ntest(\"two\") {}\n");
+    assert!(tested(f, ["cases.coil"]).code == 1);
+}
+
+test("the flags of a file's header are for that file") {
+    let f = Folder::new("test-flags");
+    let source = "use env::var;\ntest(\"env\") {\n    let _ = var(\"HOME\");\n}\n";
+    f.holds("with.coil", "// @flags --allow-env\n" + source);
+    let r = tested(f, ["with.coil"]);
+    assert!(counts(r, 1, 0), r.told());
+    f.holds("without.coil", source);
+    let r = tested(f, ["."]);
+    assert!(counts(r, 1, 1) && r.err.contains("--allow-env"), r.told());
+    f.holds("bad.coil", "// @flags --comptime-steps lots\n" + source);
+    assert!(tested(f, ["bad.coil"]).code == 1);
+}
+
+test("a known failure has to fail in its cell, and @skip keeps a file out of one") {
+    let f = Folder::new("test-cell");
+    f.holds("fails.coil", "// @xfail slow #1 raises\n" + RAISES + PASSES);
+    f.holds("other.coil", "// @xfail fast #3 another cell\n" + PASSES);
+    f.holds(
+        "out.coil",
+        "// @skip gc does not compile there\nfn main() {\n  let x: int = \"s\";\n}\n",
+    );
+    let r = tested(f, ["--cell", "slow,gc", "."]);
+    assert!(counts(r, 2, 0), r.told());
+    assert!(r.err.contains("1 known failure"), r.told());
+    let plain = tested(f, ["."]);
+    assert!(counts(plain, 2, 2), plain.told());
+
+    f.holds("fixed.coil", "// @xfail slow #2 was broken\n" + PASSES);
+    f.holds("bare.coil", "// @xfail slow no issue\n" + PASSES);
+    f.holds("unsaid.coil", "// @skip slow\n" + PASSES);
+    let r = tested(f, ["--cell", "slow,gc", "."]);
+    assert!(r.code == 1, r.told());
+    for part in ["fixed.coil", "remove that line", "names no issue", "gives no reason"] {
+        assert!(r.err.contains(part), part + " is missing: " + r.told());
+    }
+}
+
+test("files and folders together, each file once") {
+    let f = Folder::new("test-paths");
+    f.holds("lib/helper.coil", "fn twice(int x) -> int {\n    return x * 2;\n}\n");
+    f.holds(
+        "t/a.coil",
+        "use helper;\ntest(\"one\") {\n    if helper::twice(2) != 4 { raise \"twice\"; }\n}\n",
+    );
+    f.holds("t/b.coil", PASSES);
+    f.holds("t/nested/c.coil", PASSES);
+    f.holds("t/notes.txt", "no test\n");
+    let r = tested(f, ["--root", "lib", "t/a.coil", "t/b.coil"]);
+    assert!(counts(r, 2, 0) && r.err.contains("running 2 files"), r.told());
+    let r = tested(f, ["t/b.coil", "t/nested"]);
+    assert!(counts(r, 2, 0), r.told());
+    let r = tested(f, ["t/nested/c.coil", "t/nested"]);
+    assert!(counts(r, 1, 0) && r.err.contains("running 1 file "), r.told());
+    let r = tested(f, [f.at("t/nested/c.coil")]);
+    assert!(counts(r, 1, 0), r.told());
+    for none in ["t/notes.txt", "t/missing.coil"] {
+        let r = tested(f, [none]);
+        assert!(r.code == 1 && r.err.contains(none), r.told());
+    }
+}
+
+test("the failures come last, with what the cases wrote") {
+    let f = Folder::new("test-report");
+    f.holds(
+        "noisy.coil",
+        "use io::{stderr, stdout, write};
+use string::to_bytes;
+
+test(\"passes\") {
+    write(stdout(), to_bytes(\"quiet unless asked\\n\"))?;
+}
+
+test(\"fails\") {
+    write(stdout(), to_bytes(\"on stdout\\n\"))?;
+    write(stderr(), to_bytes(\"on stderr\\n\"))?;
+    raise \"one is not two\";
+}
+",
+    );
+    f.holds("quiet.coil", PASSES);
+    let r = tested(f, ["."]);
+    assert!(counts(r, 2, 1), r.told());
+    let want = "noisy.coil: fails ----\nfailed: one is not two\nstdout:\non stdout\nstderr:\non stderr";
+    assert!(r.err.contains(want), r.told());
+    assert!(!r.err.contains("quiet unless asked") && !r.err.contains("quiet.coil"), r.told());
+    let (_, failures) = r.err.split_once("\nfailures:") ?? panic r.told();
+    assert!(failures.contains("\nfailed:\n    "), r.told());
+
+    let r = tested(f, ["--verbose", "--show-output", "."]);
+    assert!(r.err.contains("quiet.coil"), r.told());
+    assert!(
+        r.err.contains("noisy.coil: passes (output) ----\nstdout:\nquiet unless asked"),
+        r.told(),
+    );
+}
+
+test("a `?` that fails tells the error") {
+    let f = Folder::new("test-try");
+    f.holds(
+        "cases.coil",
+        "use io::open;
+
+test(\"io\") {
+    let f = open(\"no/such/file\", \"r\")?;
+}
+
+test(\"none\") {
+    let xs: Vec<int> = Vec::new();
+    let x = xs.pop()?;
+}
+",
+    );
+    let r = tested(f, ["--allow-read", "."]);
+    assert!(counts(r, 0, 2), r.told());
+    assert!(r.err.contains("cases.coil: io ----\nfailed: `?` got Err(NotFound)"), r.told());
+    assert!(r.err.contains("cases.coil: none ----\nfailed: `?` got None"), r.told());
+}
+
+test("a case that never ends is ended, and one that waits for its turn is not") {
+    let f = Folder::new("test-wall");
+    let source = "test(\"spins\") {\n    let i = 0;\n    while i >= 0 {\n        i = (i + 1) % 1000;\n    }\n}\n";
+    f.holds("spin.coil", source + PASSES);
+    let r = tested(f, ["--wall-timeout", "2", "."]);
+    assert!(
+        counts(r, 1, 1) && r.err.contains("spin.coil: spins ----\nfailed: timed out"),
+        r.told(),
+    );
+    for i in 0..6 {
+        f.holds("quick/q" + i.show() + ".coil", PASSES);
+    }
+    let r = tested_by(4, f, ["--wall-timeout", "1", "quick"]);
+    assert!(counts(r, 6, 0), r.told());
+}
+
+test("the threads that main left are joined before its output counts") {
+    let f = Folder::new("test-joins");
+    f.holds(
+        "late.coil",
+        "// @output main\\nlate\\n
+use clock::sleep_ms;
+use io::{stdout, write};
+use string::to_bytes;
+use thread::spawn;
+
+fn late() -> int {
+    sleep_ms(30);
+    let _ = write(stdout(), to_bytes(\"late\\n\"));
+    return 0;
+}
+
+fn main() {
+    let _ = spawn(late);
+    let _ = write(stdout(), to_bytes(\"main\\n\"));
+}
+",
+    );
+    let c = f.coil(["test", "-j", "1", "."]);
+    c.env("COIL_MAX_WORKER_THREADS", "1");
+    let r = cli::bench::finished(c);
+    assert!(counts(r, 1, 0), r.told());
+}
+
+test("the examples in the docs are cases") {
+    let f = Folder::new("test-docs");
+    f.holds(
+        "src/mathx.coil",
+        "/// Twice `x`.
+///
+/// ```
+/// use mathx::{double};
+/// if double(3) != 6 { raise \"double\"; }
+/// ```
+fn double(int x) -> int {
+    return x * 2;
+}
+",
+    );
+    f.holds(
+        "tests/doc.coil",
+        "use mathx::{double};
+
+test(\"double\") {
+    if double(2) != 4 { raise \"double\"; }
+}
+
+/// Passes.
+///
+/// ```
+/// # let x = 2;
+/// if x + 1 != 3 { raise \"add\"; }
+/// ```
+fn passes() {}
+
+/// Fails: an `Err` at the end of `main`.
+///
+/// ```
+/// if 1 + 1 != 3 { raise \"doc failed\"; }
+/// ```
+fn fails() {}
+
+/// Does not compile.
+///
+/// ```coil
+/// let x: int = \"no\";
+/// ```
+fn broken() {}
+
+/// Has to panic, but does not.
+///
+/// ```should_panic
+/// let x = 1;
+/// ```
+fn calm() {}
+
+/// Compiled and not run; not even compiled.
+///
+/// ```no_run
+/// panic(\"never\");
+/// ```
+///
+/// ```ignore
+/// broken(
+/// ```
+fn skipped() {}
+
+/// Must not compile, and does not; must not, and does.
+///
+/// ```compile_fail
+/// let x: int = \"no\";
+/// ```
+///
+/// ```compile_fail
+/// let x = 1;
+/// ```
+fn rejected() {}
+",
+    );
+    let r = tested(f, ["--json"]);
+    assert!(r.code == 1 && cases(r) == 9, r.told());
+    for (name, want) in [
+        ("double", "ok"),
+        ("doc: doc::passes (tests/doc.coil:9)", "ok"),
+        ("doc: doc::broken (tests/doc.coil:24)", "example does not compile"),
+        ("doc: doc::calm (tests/doc.coil:31)", "example did not panic (`should_panic`)"),
+        ("doc: doc::skipped (tests/doc.coil:38)", "ok"),
+        ("doc: doc::skipped (tests/doc.coil:42)", "none"),
+        ("doc: mathx::double (src/mathx.coil:3)", "ok"),
+        ("doc: doc::rejected (tests/doc.coil:49)", "ok"),
+        ("doc: doc::rejected (tests/doc.coil:53)", "`compile_fail` example compiled"),
+    ] {
+        assert!(verdict(r, name) == want, name + " is " + verdict(r, name) + "\n" + r.told());
+    }
+    let fails = verdict(r, "doc: doc::fails (tests/doc.coil:17)");
+    assert!(fails != "ok" && fails != "none", r.told());
+
+    let r = tested(f, ["--json", "--no-doc-tests"]);
+    assert!(r.code == 0 && cases(r) == 1 && verdict(r, "double") == "ok", r.told());
+
+    // The file itself does not compile, which nobody asks.
+    f.holds(
+        "src/stub.coil",
+        "/// A stub.\n///\n/// ```\n/// let y = 1;\n/// ```\nfn stub() -> int {}\n",
+    );
+    let r = tested(f, ["--json", "--doc-tests-only", "src"]);
+    assert!(r.code == 0 && cases(r) == 2, r.told());
+    assert!(verdict(r, "doc: stub::stub (src/stub.coil:3)") == "ok", r.told());
+}
+
+test("functions with a contract are called with random arguments") {
+    let f = Folder::new("test-contracts");
+    f.holds(
+        "tests/props.coil",
+        "use io::{stdout, write};
+use lib::twice;
+use string::to_bytes;
+
+fn clamp(int x, int lo, int hi) -> int
+    requires lo <= hi
+    ensures result >= lo && result <= hi
+{
+    if x < lo {
+        return lo;
+    }
+    if x > hi {
+        return hi;
+    }
+    return x;
+}
+
+// Wrong below -2.
+fn bad_abs(int x) -> int
+    ensures result >= 0
+{
+    if x < -2 {
+        return x;
+    }
+    if x < 0 {
+        return 0 - x;
+    }
+    return x;
+}
+
+// Writes, so it is never called.
+fn noisy(int x) -> int
+    ensures result == 0
+{
+    let _ = write(stdout(), to_bytes(\"noisy\"));
+    return x;
+}
+
+fn plain(int x) -> int {
+    return x;
+}
+
+test(\"by hand\") {
+    if clamp(5, 0, 3) != 3 || twice(2) != 4 { raise \"wrong\"; }
+}
+",
+    );
+    f.holds(
+        "src/lib.coil",
+        "fn twice(int x) -> int
+    requires x < 1000000 && x > -1000000
+    ensures result == x + x
+{
+    return x * 2;
+}
+
+test(\"of its own\") { raise \"does not run\"; }
+",
+    );
+    let r = tested(f, ["--json", "--contract-runs", "100"]);
+    assert!(r.code == 1, r.told());
+    assert!(verdict(r, "contract: clamp") == "ok" && verdict(r, "by hand") == "ok", r.told());
+    assert!(verdict(r, "contract: twice") == "ok", r.told());
+    let bad = verdict(r, "contract: bad_abs");
+    assert!(bad != "ok" && bad != "none", r.told());
+    assert!(cases(r) == 4, r.told());
+    let r = tested(f, ["--json", "--contract-runs", "0"]);
+    assert!(r.code == 0 && cases(r) == 1, r.told());
+}
