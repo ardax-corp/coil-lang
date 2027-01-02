@@ -93,6 +93,9 @@ fn settled(string name, Parsed p, Vec<string> flags) -> Vec<string> {
         out.push("0");
     }
     // A debugger shows each operation as the source has it, and where it is.
+    if name == "dissect" && p.has("tests") {
+        out.push("--cases");
+    }
     if name != "debug" {
         if !plain {
             out.push("--opt");
@@ -120,6 +123,8 @@ class Package {
     pub batch: bool,
     /// Whether an editor drives the debugger, and says which file.
     pub dap: bool,
+    /// Whether to print what the compiler makes of it.
+    pub dissect: bool,
     pub file: string,
     pub out: string,
     /// What `cc` gets besides the object: more objects and libraries.
@@ -148,6 +153,7 @@ fn asked(Command root, Parsed p) -> Result<Package, string> {
         p.get("x").unwrap_or(""),
         p.has("batch"),
         p.has("dap"),
+        name == "dissect",
         "",
         "",
         p.all("link"),

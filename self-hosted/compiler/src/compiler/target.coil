@@ -62,6 +62,8 @@ class Target {
     pub contracts: int,
     /// The packages that its modules are in.
     pub packages: Packages,
+    /// Whether to tell what is known of each function (`Program.facts`).
+    pub facts: bool,
 }
 
 /// No clause is checked.
@@ -94,6 +96,7 @@ fn this_target() -> Target {
         false,
         ALL,
         no_packages(),
+        false,
     );
 }
 
@@ -184,6 +187,7 @@ impl Target {
         self.may.take(words);
         for w in words {
             self.ends = self.ends || w == "--coverage";
+            self.facts = self.facts || w == "--effects";
         }
         for i in 0..words.len() - 1 {
             if words[i] == "--define" {

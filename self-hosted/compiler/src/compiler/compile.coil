@@ -6,6 +6,7 @@ use compiler::format::Piece;
 use compiler::format::pieces;
 use compiler::assigned::unassigned;
 use compiler::check::calls_refused;
+use compiler::check::Checked;
 use compiler::check::check;
 use compiler::contracts::inherit;
 use compiler::keys::keyed_values;
@@ -26,7 +27,9 @@ use compiler::types::Known;
 use compiler::grants::of_macros;
 use compiler::hir::Body;
 use compiler::hir::literal;
+use compiler::mono::Instances;
 use compiler::mono::instances;
+use compiler::load::Loader;
 use compiler::load::Module;
 use compiler::load::Modules;
 use compiler::load::imported_first;
@@ -41,8 +44,10 @@ use compiler::target::this_target;
 use compiler::lower::OUTSIDE;
 use compiler::derive::in_file;
 use compiler::effects::effect_mistakes;
+use compiler::effects::effects_told;
 use compiler::outside::for_module;
 use compiler::escape::escape_mistakes;
+use compiler::escape::escapes_told;
 use compiler::later::Later;
 use compiler::later::lost_to_c;
 use compiler::lower::Tables;
@@ -110,11 +115,29 @@ fn compile_for(string source, string -> Option<string> find, Target target) -> P
     return compile_in(source, find, no_macros(target));
 }
 
-/// The same for a program that may be one that runs the macros of another. `macros`
-/// is what they know.
-fn compile_in(string source, string -> Option<string> find, Macros macros) -> Program {
+/// What each function made for the program does and keeps, for `Program.facts`.
+fn facts_of(Checked checked, Instances made, Vec<string> natives) -> Vec<(string, string)> {
+    let own: Vec<int> = [];
+    for i in 0..made.bodies.len() {
+        let sig = checked.functions[made.from[i]];
+        if made.bodies[i].is_some() &&
+           sig.native == "" &&
+           !made.names.contains(i) &&
+           !checked.is_spare(made.from[i]) &&
+           (sig.type_params.len() == 0 || i != made.from[i]) {
+            own.push(i);
+        }
+    }
+    let out = effects_told(checked, made, natives, own);
+    for x in escapes_told(made, own) {
+        out.push(x);
+    }
+    return out;
+}
+
+/// The modules of a program after their macros are done.
+fn loaded(string source, string -> Option<string> find, Macros macros) -> Loader {
     let loader = read(source, find, macros.target, macros.owner);
-    let grants = macros.target.grants;
     let cyclic = loader.cycles();
     if loader.is_open() && !cyclic && !any_error(mistakes(loader.modules)) {
         expand(
@@ -125,6 +148,20 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
         );
         loader.cycles();
     }
+    return loader;
+}
+
+/// The program's file after its macros are done, and the mistakes until then.
+fn expanded(string source, string -> Option<string> find, Target target) -> (Module, Vec<Found>) {
+    let loader = loaded(source, find, no_macros(target));
+    return (loader.modules[0], mistakes(loader.modules));
+}
+
+/// The same for a program that may be one that runs the macros of another. `macros`
+/// is what they know.
+fn compile_in(string source, string -> Option<string> find, Macros macros) -> Program {
+    let loader = loaded(source, find, macros);
+    let grants = macros.target.grants;
     let program = new Modules(
         loader.modules,
         loader.next_id,
@@ -149,6 +186,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
             grants,
             Vec::new(),
             no_externs(),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -180,6 +218,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
             grants,
             Vec::new(),
             no_externs(),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -225,6 +264,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
             grants,
             Vec::new(),
             no_externs(),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -394,6 +434,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
             grants,
             Vec::new(),
             no_externs(),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -661,6 +702,7 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
             no_externs(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         );
     }
     let classes: Vec<Vec<int>> = [];
@@ -695,6 +737,11 @@ fn compile_in(string source, string -> Option<string> find, Macros macros) -> Pr
         externs,
         checked.exports,
         calm,
+        if macros.target.facts {
+            facts_of(checked, made, natives)
+        } else {
+            Vec::new()
+        },
     );
     // What runs a macro makes the constants it reads.
     if macros.open.len() == 0 {

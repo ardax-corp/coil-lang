@@ -441,6 +441,32 @@ fn debug_command() -> Command {
     return entry(c, "The `.coil` file (omit with `--dap`)");
 }
 
+fn dissect_command() -> Command {
+    let c = Command::new("dissect", "Compile a file and print what the compiler makes of it");
+    c.flags = with_making(
+        [
+            valued(
+                "fn",
+                "",
+                "PAT",
+                "",
+                "Only functions with PAT in their name, in any case of letters",
+            ),
+            switch("hir", "", "Also print each function as a tree with types and no sugar"),
+            switch("mir", "", "Print the MIR of each function (the default)"),
+            switch(
+                "effects",
+                "",
+                "Also print what each function does beside its result, and what it keeps of what it is given",
+            ),
+            switch("ast", "", "Also print the file as the parser reads it"),
+            switch("expand", "", "Print the file after its macros are done, and nothing else"),
+            switch("tests", "", "Take `test` blocks too, as `coil test` does"),
+        ],
+    );
+    return entry(c, "The `.coil` file");
+}
+
 fn completions_command() -> Command {
     let c = Command::new(
         "completions",
@@ -496,6 +522,7 @@ fn coil() -> Command {
         mutate_command(),
         package_command(),
         debug_command(),
+        dissect_command(),
         completions_command(),
         Command::new(
             "builtin-docs",

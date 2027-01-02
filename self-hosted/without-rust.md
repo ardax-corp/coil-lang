@@ -22,10 +22,10 @@ About 318,000 lines of our own, 53,000 of them tests, and 82,000 of Cranelift in
 | `parser`, `compiler`, `comptime` | 217,000 | `syntax`, `compiler`, `opt`, `mir`, `link`. Not there: fork-join of loops (`--auto-par`), `--fold-calls`, `--cow-report`, `compiler::verify`, the facts that the language server asks for |
 | `coil-native`, `coil-runtime`, `coil-host`, `third_party` | 105,000 | `native`, for `package` on all desktop systems and `run` on x86-64 Linux |
 | `coil-wasm`, `coil-wasm-interp` | 13,000 | nothing makes wasm. Code that runs while compiling has `compiler::run` |
-| `src` (`coil`), `coil-args`, `coil-cli`, `reporting`, `common` | 23,000 | `command` and `native::driver` have `run`, `package`, `test`, `mutate`, `debug` and `completions` with some of their flags |
+| `src` (`coil`), `coil-args`, `coil-cli`, `reporting`, `common` | 23,000 | `command` and `native::driver` have all but `compile`, and `package` with some of its flags |
 | `coil-test` | 7,000 | `native::suite`, `native::mutate`, on x86-64 Linux |
 | `coil-debug` | 5,000 | `native::debugger`, on x86-64 Linux |
-| `coil-dissect` | 500 | the text forms are in `mir::text` and `compiler::print`; there is no command |
+| `coil-dissect` | 500 | `native::dissect` |
 | `coil-load`, `coil-embed` | 700 | nothing loads a `.ccoil` |
 | `tests/*.rs` and the tests in the crates | 53,000 | the corpus in `tests/` and the tests of the packages here |
 | spool's `coil-fmt`, `coil-doc`, `coil-lsp`, `coil-verify` | 20,000 | nothing. They are built on the crates `parser` and `compiler` of this repository |
@@ -50,7 +50,7 @@ others can go beside them.
    it.
 4. (Done.) What a tool reads: `--log-json`, `--log-lsp`, `--deny-warnings`, `test --json` with
    warnings, `builtin-docs`.
-5. `dissect`.
+5. (Done.) `dissect`, with the text forms of our own.
 
 Done when spool's tests pass with this `coil`, and `spool build`, `run`, `test` and `check` work
 in a project with dependencies.
@@ -115,4 +115,6 @@ fuzzer compares `-O0` with the optimized program.
 - `-O1`, `-O3`, `-Os` as levels of their own: there is optimized and not.
 - `--opt-stats`, `--clone-budget`, `COIL_HIR_BISECT`, `COIL_MIR_VERIFY` (`native::bodies` always
   checks) and the unit tests of passes that no longer exist.
+- `dissect --spills` and `--boxes`: the first counts for Cranelift, and the compiler here makes no
+  boxes for lack of a layout.
 - `coil-embed`, if C finds no use for it.

@@ -12,6 +12,7 @@
 // is looked at as it is written: a call of a trait's function does what the trait
 // says, or nobody knows.
 use collections::map::HashMap;
+use collections::vec::VecEq;
 use compiler::builtin::native_writes;
 use compiler::comptime::const_name;
 use compiler::comptime::is_comptime;
@@ -230,20 +231,7 @@ fn effect_mistakes(
     if one.len() == 0 && any.len() == 0 {
         return out;
     }
-    let changing: Vec<bool> = [];
-    let named: HashMap<string, bool> = HashMap::new();
-    for c in checked.constants {
-        if c.made_by < 0 && c.decl.kind == BindingKind::StaticLet {
-            named.insert(short(c.name), true);
-        }
-        changing
-            .push(
-                match c.decl.kind {
-                    BindingKind::StaticLet => true,
-                    default => false,
-                },
-            );
-    }
+    let (changing, named) = statics(checked);
     if one.len() > 0 {
         let f = new Finder(
             made.bodies,
@@ -288,6 +276,56 @@ fn effect_mistakes(
         for i in any {
             f.report(checked, i, i, promised.get(i).unwrap_or(-1), granted, out);
         }
+    }
+    return out;
+}
+
+/// Which constants change, and the names of the statics that nothing changes.
+fn statics(Checked checked) -> (Vec<bool>, HashMap<string, bool>) {
+    let changing: Vec<bool> = [];
+    let named: HashMap<string, bool> = HashMap::new();
+    for c in checked.constants {
+        if c.made_by < 0 && c.decl.kind == BindingKind::StaticLet {
+            named.insert(short(c.name), true);
+        }
+        changing
+            .push(
+                match c.decl.kind {
+                    BindingKind::StaticLet => true,
+                    default => false,
+                },
+            );
+    }
+    return (changing, named);
+}
+
+/// What the functions `own` do beside their result, by their names.
+fn effects_told(
+    Checked checked,
+    Instances made,
+    Vec<string> natives,
+    Vec<int> own,
+) -> Vec<(string, string)> {
+    let (changing, named) = statics(checked);
+    let f = new Finder(
+        made.bodies,
+        natives,
+        changing,
+        named,
+        checked.functions,
+        made,
+        [],
+        [],
+        [],
+        [],
+        false,
+        nothing(),
+    );
+    f.solve(own);
+    let out: Vec<(string, string)> = [];
+    for i in own {
+        let name = f.name_of(i);
+        out.push((name, name + ": " + f.does(i)));
     }
     return out;
 }
@@ -920,7 +958,7 @@ impl Finder {
         return "";
     }
 
-    fn name_of(int f) -> string {
+    pub fn name_of(int f) -> string {
         return match self.bodies[f] {
             Option::Some(b) => b.name,
             Option::None => "",
@@ -977,6 +1015,42 @@ impl Finder {
         if is_const(checked, sig) {
             self.in_const(checked, i, sig, granted[sig.module], out);
         }
+    }
+
+    /// What function `i` does, with why.
+    pub fn does(int i) -> string {
+        let bits = self.seen(i);
+        let why: Vec<string> = [];
+        for c in self.explain(i) {
+            let text = c.what + " (" + names_of(c.bits) + ")";
+            if !why.contains(text) {
+                why.push(text);
+            }
+        }
+        if let Option::Some(b) = self.bodies[i] {
+            for p in 0..b.params {
+                if has(self.sums[i].latent, p) {
+                    why.push("calls parameter `" + b.locals[p].name + "`");
+                }
+            }
+            for p in 0..b.params {
+                if has(self.sums[i].writes, p) {
+                    why.push("changes `" + b.locals[p].name + "`");
+                }
+            }
+        }
+        let head = if bits & ~MUTATE != 0 || bits != 0 && self.sums[i].writes == 0 {
+            "uses {" + names_of(bits) + "}"
+        } else if why.len() > 0 {
+            "pure apart from its parameters"
+        } else {
+            "pure"
+        };
+        return if why.len() == 0 {
+            head
+        } else {
+            head + ": " + why.join("; ")
+        };
     }
 
     /// Whether function `i` only reads, or changes what it is given.

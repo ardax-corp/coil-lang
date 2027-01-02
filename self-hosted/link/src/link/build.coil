@@ -1,11 +1,15 @@
 // Makes the whole program of a file: reads its modules, compiles them, links them with the
 // runtime's, and makes it faster where that is asked for.
+use collections::map::HashMap;
 use compiler::compile::compile_for;
+use compiler::compile::expanded;
+use compiler::expanded::expanded_text;
 use compiler::load::is_builtin;
 use compiler::packages::no_packages;
 use compiler::packages::OWN;
 use compiler::packages::Packages;
 use compiler::program::Program;
+use compiler::target::Target;
 use compiler::target::machine_of;
 use compiler::target::target_of;
 use io::file::read_text;
@@ -14,6 +18,7 @@ use link::link::Linked;
 use link::link::Piece;
 use link::link::link;
 use link::link::link_counted;
+use link::memory::Chosen;
 use link::memory::Memory;
 use link::memory::choose;
 use link::runtime::runtime;
@@ -300,35 +305,80 @@ impl Builder {
         return self.linked_text(file, load(file)?);
     }
 
-    /// The whole program of a file with this text, or what is wrong with it, which `reports`
-    /// has if it is in a file.
-    pub fn linked_text(string file, string source) -> Result<Linked, string> {
-        self.reports = Vec::new();
-        let machine = machine_of(self.flags, source);
-        machine.packages = self.packages_for(file);
+    fn target_for(string file, string source) -> Target {
+        let t = machine_of(self.flags, source);
+        t.packages = self.packages_for(file);
+        return t;
+    }
+
+    fn finder(string file) -> string -> Option<string> {
         let own = self;
-        let find = fn (string path) use (own, file) => own.text_at(file, path);
+        return fn (string path) use (own, file) => own.text_at(file, path);
+    }
+
+    /// The strategy for the memory of the program of `file`, and its text for that.
+    fn chosen(string file, string source) -> Result<Chosen, string> {
         let flag = named(source);
-        let chosen = choose(
+        return choose(
             source,
             if flag != "" {
                 flag
             } else {
                 self.memory
             },
-            machine.may,
-            find,
-        )?;
-        let changed = chosen.modules;
-        let (plain, exports) = exported(chosen.source);
+            self.target_for(file, source).may,
+            self.finder(file),
+        );
+    }
+
+    /// The program of `file` alone, before it is linked and made faster, with what is known
+    /// of its functions, or what is wrong with it.
+    pub fn program(string file) -> Result<Program, string> {
+        let source = load(file)?;
+        let chosen = self.chosen(file, source)?;
+        let (plain, _) = exported(chosen.source);
         let program = compile_for(
             plain,
-            fn (string path) use (find, changed) => match changed.get(path) {
-                Option::Some(text) => Option::Some(text),
-                Option::None => find(path),
-            },
-            machine,
+            with_changed(self.finder(file), chosen.modules),
+            self.target_for(file, source),
         );
+        self.look_at(program, file);
+        if program.functions.len() == 0 || self.deny && self.is_refused() {
+            return Result::Err(told(self.form, self.reports));
+        }
+        return Result::Ok(program);
+    }
+
+    /// The text of `file` after its macros are done, or what is wrong with it.
+    pub fn expanded(string file) -> Result<string, string> {
+        let source = load(file)?;
+        let (m, found) = expanded(source, self.finder(file), self.target_for(file, source));
+        self.reports = Vec::new();
+        for f in found {
+            let at = if f.module == "" {
+                file
+            } else {
+                let path = f.module.replace_all("::", "/");
+                self.place(file, path).unwrap_or("<coil>/" + path + ".coil")
+            };
+            self.reports.push(new Report(at, f.source, f.diagnostics));
+        }
+        if self.is_refused() {
+            return Result::Err(told(self.form, self.reports));
+        }
+        let parts = file.split("/");
+        return Result::Ok(expanded_text(m, parts[parts.len() - 1]));
+    }
+
+    /// The whole program of a file with this text, or what is wrong with it, which `reports`
+    /// has if it is in a file.
+    pub fn linked_text(string file, string source) -> Result<Linked, string> {
+        self.reports = Vec::new();
+        let machine = self.target_for(file, source);
+        let find = self.finder(file);
+        let chosen = self.chosen(file, source)?;
+        let (plain, exports) = exported(chosen.source);
+        let program = compile_for(plain, with_changed(find, chosen.modules), machine);
         self.look_at(program, file);
         let said = told(self.form, self.reports);
         if program.functions.len() == 0 || self.deny && self.is_refused() {
@@ -382,6 +432,17 @@ fn verified(Linked l) -> Result<unit, string> {
         }
     }
     return Result::Ok(());
+}
+
+/// `find`, with the modules `changed` in place of those with the same path.
+fn with_changed(
+    string -> Option<string> find,
+    HashMap<string, string> changed,
+) -> string -> Option<string> {
+    return fn (string path) use (find, changed) => match changed.get(path) {
+        Option::Some(text) => Option::Some(text),
+        Option::None => find(path),
+    };
 }
 
 fn folder_of(string file) -> string {

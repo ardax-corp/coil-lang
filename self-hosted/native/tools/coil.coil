@@ -28,6 +28,7 @@
 // another machine, and `--strip-symbols none` puts debug information in it.
 use command::front::answer;
 use command::front::read;
+use command::parse::Parsed;
 use command::table::VERSION;
 use command::table::coil;
 use env::{args, exit, var};
@@ -39,6 +40,7 @@ use io::sync::print;
 use io::sync::println;
 use link::build::Builder;
 use link::link::Linked;
+use native::dissect::dissected;
 use native::docs::builtin_docs;
 use native::debugger::debug_command;
 use native::driver::Package;
@@ -97,7 +99,7 @@ fn run(Vec<string> given) -> Result<unit, string> {
         exit(debug_command(argv, what)?);
     }
     let form = Builder::of(argv).form;
-    return match made(what, argv) {
+    return match made(what, parsed, argv) {
         Result::Ok(_) => Result::Ok(()),
         Result::Err(why) => {
             if why != "" && form != Form::Pretty && !parsed.has("json") {
@@ -131,7 +133,23 @@ fn compiled(Builder make, string file) -> Result<Linked, string> {
 }
 
 /// Makes what was asked for, and runs it if that was.
-fn made(Package what, Vec<string> argv) -> Result<unit, string> {
+fn made(Package what, Parsed parsed, Vec<string> argv) -> Result<unit, string> {
+    if what.dissect {
+        let make = Builder::of(argv);
+        match dissected(make, what.file, parsed) {
+            Result::Ok(text) => {
+                let _ = print(text);
+            },
+            Result::Err(why) => {
+                if make.form != Form::Pretty && make.is_refused() {
+                    let _ = print(why);
+                    why = "";
+                }
+                raise why;
+            },
+        }
+        return Result::Ok(());
+    }
     let machine = Machine::asked(argv)?;
     let here = machine.name() == (Machine::here()?).name();
     let (cc, libraries) = linker(
