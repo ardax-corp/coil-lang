@@ -35,6 +35,7 @@ use native::names::SLAB_SYMBOLS;
 use native::runtime::CODE_OF;
 use native::runtime::FROM_C;
 use native::runtime::RUNTIME_PATH;
+use native::wasm::in_place;
 use string::slice_bytes;
 use text::{Searchable, Text};
 
@@ -492,6 +493,15 @@ impl Plain {
                 }
                 if sig.symbol == "coil_born" {
                     m.set(x.dest, c.int(self.around.born | m.number(args[3]).unwrap_or(0)));
+                    return Result::Ok(());
+                }
+                let first = if args.len() > 3 {
+                    m.number(args[3])
+                } else {
+                    Option::None
+                };
+                if let Option::Some(v) = in_place(c, sig.symbol, first) {
+                    m.set_word(x.dest, v);
                     return Result::Ok(());
                 }
                 let a: Vec<int> = [];

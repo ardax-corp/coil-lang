@@ -1,0 +1,4 @@
+# What fails as WebAssembly besides what `known_failures.txt` lists (`check.py corpus --wasm`).
+tests/functions/deep_recursion.coil :: deep non-tail countdown -- a host's stack is as deep as the host says
+tests/functions/deep_recursion.coil :: deeper than the initial stack -- as above
+tests/functions/deep_recursion.coil :: non-tail mutual recursion -- as above
