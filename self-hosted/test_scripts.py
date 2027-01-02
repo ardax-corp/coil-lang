@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of `bootstrap.py` and `check.py`, with programs in place of the compiler that only
+"""Tests of `bootstrap.py`, `across.py` and `check.py`, with programs in place of the compiler that only
 say what it would. They take a second."""
 
 import json
@@ -99,6 +99,29 @@ class Bootstrap(Scripts):
         work, = self.out.glob("work-*")
         self.assertIn(str(work), done.stderr)
         self.assertTrue((work / "second").exists() and (work / "third").exists())
+
+
+class Across(Scripts):
+    def across(self, what, *args):
+        return self.script("across.py", what, "x-y-z", "--folder", self.tmp / "across", "--out", self.out, *args)
+
+    def test_links_what_was_made_elsewhere(self):
+        coil = program(self.tmp / "coil", """#!/bin/sh
+for a; do out="$a"; done
+echo "$@" > "$out.o"
+"$CC" -o "$out" "$out.o" -lfar -laway
+rm "$out.o"
+""")
+        done = self.across("make", "--coil", coil)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        made = self.tmp / "across/x-y-z"
+        self.assertIn("--target x-y-z", (made / "coil.o").read_text())
+        os.environ["CC"] = str(program(self.tmp / "cc", '#!/bin/sh\necho "$@" > "$2"\n'))
+        self.addCleanup(os.environ.pop, "CC")
+        done = self.across("link")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual((self.out / "coil").read_text(), f"-o {self.out / 'coil'} {made / 'coil.o'} -lfar -laway\n")
+        self.assertTrue((self.out / "prelude/rt.coil").exists() and (self.out / "runtime").is_dir())
 
 
 class Check(Scripts):
