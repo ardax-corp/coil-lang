@@ -3,6 +3,7 @@
 use armature::graph::Graph;
 use armature::ir::Binary;
 use armature::ir::Node;
+use armature::ir::Prototype;
 use armature::ir::Width;
 use collections::map::HashMap;
 use mir::func::Func;
@@ -42,6 +43,13 @@ use native::loops::scan_graph;
 use native::plain::Arg;
 use native::plain::Plain;
 use native::plain::splice;
+use native::values::CODE;
+use native::values::MOST_GIVEN;
+use native::values::TAKES;
+use native::values::as_param;
+use native::values::entrance;
+use native::values::entrance_graph;
+use native::values::taking;
 use native::vectors::vector_op;
 use native::ranges::Ranges;
 use native::stops::AT_OPERATION;
@@ -1212,7 +1220,7 @@ impl Maker {
                 return self.call(x.dest, hi, more, target, args);
             },
             Op::CallIndirect { callee, args, dicts, pair } => {
-                self.call_value(x.dest, callee, args, dicts, pair);
+                return self.call_value(x.dest, callee, args, dicts, pair);
             },
             Op::Ffi { op, operand, args } => {
                 self.put(x.dest, ffi_op(self, op, operand, args));
@@ -2144,24 +2152,79 @@ impl Maker {
         m.fix(dest, 0);
     }
 
-    fn call_value(int dest, int callee, Vec<int> args, int dicts, Option<IndirectPair> pair) {
+    /// Calls a function value: its own code where that takes what is given, or else the runtime.
+    fn call_value(
+        int dest,
+        int callee,
+        Vec<int> args,
+        int dicts,
+        Option<IndirectPair> pair,
+    ) -> Result<unit, string> {
         let m = self.m;
         let c = m.c;
-        let at = self.words(args, Vec::new());
+        let end = c.label();
+        let results: Vec<Width> = [Width::I64];
+        if pair.is_some() {
+            results.push(Width::I64);
+        }
         let before = self.say();
+        // A word that is no object names the code of a method, which has no value.
+        if m.f.ty(callee) != Ty::I64 && dicts == 0 && args.len() <= MOST_GIVEN {
+            let value = m.word(callee);
+            let all: Vec<int> = [0];
+            let widths: Vec<Width> = [Width::I64];
+            for a in args {
+                all.push(m.word(a));
+                widths.push(Width::I64);
+            }
+            all.push(value);
+            widths.push(Width::I64);
+            let here = c.label();
+            let other = c.label();
+            let takes = c.load16(value, TAKES);
+            c.branch(c.with(Binary::Eq, takes, taking(args.len(), pair.is_some())), here, other);
+            m.at(here);
+            let width = if pair.is_some() {
+                Width::I64Pair
+            } else {
+                Width::I64
+            };
+            let r = c
+                .push(Node::Indirect(c.load(value, CODE), all, new Prototype(widths, width)));
+            if pair.is_some() {
+                c.jump(end, [c.push(Node::Word(r, 0)), c.push(Node::Word(r, 1))]);
+            } else {
+                c.jump(end, [r]);
+            }
+            m.at(other);
+            c.run(COLD, Vec::new());
+        }
+        let at = self.words(args, Vec::new());
         let r = self.run(
             "coil_native_call_value",
             [m.word(callee), at, c.int(args.len()), c.int(dicts)],
         );
-        self.unsay(before);
-        self.leave();
         if let Option::Some(p) = pair {
             // Its two words are in an object.
+            self.unsay(before);
+            self.leave();
+            before = self.say();
             let to = self.w.of(p.unpair);
-            self.direct(dest, Option::Some(p.hi), Vec::new(), to, [r]);
-            return;
+            let word = as_param(c, self.w.callee(to).params[0], r);
+            let two = c.push(Node::Direct(body_name(to), [0, word], Width::I64Pair));
+            c.jump(end, [c.push(Node::Word(two, 0)), c.push(Node::Word(two, 1))]);
+        } else {
+            c.jump(end, [r]);
         }
-        self.put(dest, r);
+        m.block += 1;
+        let first = c.start(end, results);
+        self.unsay(before);
+        self.leave();
+        self.put(dest, first);
+        if let Option::Some(p) = pair {
+            self.put(p.hi, first + 1);
+        }
+        return Result::Ok(());
     }
 
     /// Makes an object.
@@ -2197,6 +2260,15 @@ impl Maker {
         };
         let at = self.words(elems, last);
         let r = self.checked("coil_native_alloc", [c.int(code), at, c.int(count), c.int(extra)]);
+        if let AllocKind::Fn(target, shape, mask) = kind {
+            if let Option::Some(e) = entrance(self.w, target, shape, mask, n) {
+                let w = self.w;
+                let key = format("%i %i %i %i", target, shape, mask, n);
+                let symbol = w.once(key, fn () use (w, e) => entrance_graph(w, e))?;
+                c.store(r, CODE, c.push(Node::Address(symbol)));
+                c.store16(r, TAKES, c.int(taking(e.given, e.two)));
+            }
+        }
         self.put(dest, r);
         return Result::Ok(());
     }
@@ -2575,15 +2647,7 @@ fn entry_graph(Whole w, int index) -> Result<Graph, string> {
     let k = 0;
     for ty in f.params {
         let word = c.load(1, 8 * k);
-        args.push(
-            if ty == Ty::F64 {
-                c.float(word)
-            } else if ty == Ty::Bool {
-                c.word(c.with(Binary::Eq, c.with(Binary::And, word, 0xff), 1))
-            } else {
-                word
-            },
-        );
+        args.push(as_param(c, ty, word));
         k += 1;
     }
     let width = f.width;

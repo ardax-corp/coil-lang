@@ -16,6 +16,8 @@ the tests.
 - `native::fast` has the short ways of what programs do most (an element, a push, a count, a
   new object, a lookup or an insert in a map), in Coil. `native::plain` compiles a function on plain numbers, which the runtime
   and the memory strategy are, and puts such a function in place where it is called.
+- `native::values` makes the code that a function value carries, so that a call which gives all
+  arguments enters it without the runtime.
 - `native::hooks` has the functions of the program's memory strategy.
 - `native::loops` and `native::vectors` make loops on vectors and searches in bytes.
 - `native::views` has a loop look at its arrays once, before it: where their elements are and
