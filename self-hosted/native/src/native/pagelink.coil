@@ -52,7 +52,9 @@ impl PageKit {
             "coil-web"
         };
         if let Option::Some(path) = kit_file(TARGET, name + ".a") {
-            return Result::Ok(new PageKit(path.slice(0, path.len() - name.len() - 2).unwrap_or(""), name));
+            return Result::Ok(
+                new PageKit(path.slice(0, path.len() - name.len() - 2).unwrap_or(""), name),
+            );
         }
         raise "no `" + TARGET + "/" + name + ".a` to link the program with: " +
               "scripts/wasm/build_web_base.sh makes it, and `COIL_TARGETS_DIR` names the folder " +
