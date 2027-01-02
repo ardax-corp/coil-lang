@@ -39,11 +39,13 @@ shared class Trail {
     /// For a debugger that stops the program (`native::stops`): the number of the first
     /// operation of each block, and else nothing.
     pub stops: Vec<int>,
+    /// The place of its locals among those of the program, or -1.
+    pub known: int,
 }
 
 impl Trail {
     pub static fn new() -> Trail {
-        return new Trail([], -1, [], [], [], 0, HashMap::new(), -1, false, HashMap::new(), []);
+        return new Trail([], -1, [], [], [], 0, HashMap::new(), -1, false, HashMap::new(), [], -1);
     }
 
     /// One for a function whose locals have these names and values.

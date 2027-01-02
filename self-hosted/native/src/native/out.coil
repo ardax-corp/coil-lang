@@ -5,7 +5,9 @@ use armature::Relocation;
 use armature::compile_unit::compile;
 use armature::compiled::Body;
 use armature::data::Pointer;
+use armature::dwarf::DebugInfo;
 use armature::dwarf::InlineSite;
+use armature::dwarf::Type;
 use armature::dwarf::Line;
 use armature::dwarf::Scope;
 use armature::elf::Module as Elf;
@@ -188,10 +190,13 @@ impl Module {
         Vec<Line> lines,
         Vec<Scope> scopes,
         Vec<InlineSite> sites,
+        Vec<Type> types,
     ) -> Result<Vec<byte>, string> {
         if let Option::Some(t) = self.told {
             if lines.len() > 0 {
-                return t.to.writer.finish_debug_inline(lines, scopes, sites);
+                let info = DebugInfo::with_parameters(lines, Option::None, [], scopes, sites);
+                info.types = types;
+                return t.to.writer.finish_debug_info(info);
             }
         }
         return self.finish();

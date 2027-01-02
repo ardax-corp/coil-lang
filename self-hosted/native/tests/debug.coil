@@ -252,7 +252,7 @@ test("an object with names of its own") {
     let m = Module::debugged(machine, name)?;
     let t = Trail::new();
     let id = m.graph("coil_aot_0", pair(t)).ok() ?? panic "no function";
-    let bytes = m.finish_told([new Line(id, 0, "/home/a.coil", 3, 1)], Vec::new(), Vec::new())?;
+    let bytes = m.finish_told([new Line(id, 0, "/home/a.coil", 3, 1)], [], [], [])?;
     for part in [".debug_line", ".debug_info", ".eh_frame", "coil::two", "/home/a.coil"] {
         assert!(has(bytes, part));
     }

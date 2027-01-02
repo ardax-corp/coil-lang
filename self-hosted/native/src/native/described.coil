@@ -1,0 +1,480 @@
+// What a debugger other than `coil debug` is told of the types of locals: how the values lie
+// in memory, as `native::look` reads them, in Armature's words for it. An object shows as a
+// pointer to a record with its fields.
+use armature::dwarf::{Enumerator, Field, Scalar, Type, Variant};
+use collections::map::HashMap;
+use compiler::lower::slots_of;
+use compiler::lower::words_of;
+use compiler::types::Case;
+use compiler::types::ClassDef;
+use compiler::types::EnumDef;
+use compiler::types::Niche;
+use compiler::types::Ty;
+use compiler::types::cases;
+use compiler::types::is_object;
+use compiler::types::is_pair;
+use compiler::types::leaves;
+use compiler::types::niche;
+use compiler::types::plain_type;
+use compiler::types::tails;
+use compiler::types::ty_text;
+use compiler::types::with;
+use text::Joined;
+
+/// Where the words of an instance, a case or a tuple begin in its object, and how many are
+/// there. More are elsewhere, and then the first of these says where.
+const INSIDE: int = 24;
+
+const MOST_INSIDE: int = 4;
+
+/// What the field that says which case an enum is has as its name.
+const TAG: string = "case";
+
+/// The types of a program.
+shared class Described {
+    pub types: Vec<Type>,
+    /// The number of each in `types`, by a text that says all of it.
+    known: HashMap<string, int>,
+    /// What the types at hand name.
+    enums: Vec<EnumDef>,
+    classes: Vec<ClassDef>,
+}
+
+impl Described {
+    pub static fn new() -> Described {
+        return new Described([], HashMap::new(), [], []);
+    }
+
+    /// The types from here on name these enums and classes by number.
+    pub fn among(Vec<EnumDef> enums, Vec<ClassDef> classes) {
+        self.enums = enums;
+        self.classes = classes;
+    }
+
+    /// The type of a local of type `ty` that has so many words, one behind the other.
+    pub fn local(Ty ty, int words) -> Scalar {
+        let t = plain_type(ty);
+        return if words == 1 {
+            self.one(t)
+        } else {
+            self.many(t, words)
+        };
+    }
+
+    /// Type `text`, which `make` makes if it is not there yet. In itself it has a number
+    /// already.
+    fn made(string text, fn() -> Type make) -> Scalar {
+        if let Option::Some(i) = self.known.get(text) {
+            return Scalar::Type(i);
+        }
+        let i = self.types.len();
+        self.known.insert(text, i);
+        self.types.push(Type::Pointer(Scalar::U64));
+        self.types[i] = make();
+        return Scalar::Type(i);
+    }
+
+    fn pointer(string text, fn() -> Type make) -> Scalar {
+        let to = self.made(text, make);
+        return self.made("*" + text, fn () use (to) => Type::Pointer(to));
+    }
+
+    /// A value in one word.
+    fn one(Ty ty) -> Scalar {
+        let t = plain_type(ty);
+        let all = self;
+        return match t {
+            Ty::Int => Scalar::I64,
+            Ty::Float => Scalar::F64,
+            Ty::Float32 => Scalar::F64,
+            Ty::Bool => Scalar::Bool,
+            Ty::Byte => Scalar::U8,
+            Ty::String => self.pointer("string", fn () use (all) => all.text()),
+            Ty::Vec(e) => self.list(t, e, 0),
+            Ty::Array(e, n) => self.list(t, e, n),
+            Ty::Class(_, _, args) => self.instance(t, args),
+            Ty::Tuple(_) => self.pointer(
+                ty_text(t) + " object",
+                fn () use (all, t) => all.tuple_object(t),
+            ),
+            default => self.choice(t),
+        };
+    }
+
+    /// One in so many words.
+    fn many(Ty t, int words) -> Scalar {
+        let all = self;
+        let name = ty_text(t);
+        if let Ty::Tuple(items) = t {
+            return self.made(
+                name,
+                fn () use (all, name, items, words) {
+                    let fields: Vec<Field> = [];
+                    let at = 0;
+                    for k in 0..items.len() {
+                        let n = words_of(items[k], all.enums).len();
+                        if n > 0 {
+                            fields.push(new Field("_" + k.show(), all.local(items[k], n), 8 * at));
+                        }
+                        at += n;
+                    }
+                    return Type::Record(name, 8 * words, fields);
+                },
+            );
+        }
+        if let Option::Some(e) = ends(t) {
+            return self.made(
+                name,
+                fn () use (all, name, e) => Type::Record(
+                    name,
+                    16,
+                    [new Field("start", all.one(e), 0), new Field("end", all.one(e), 8)],
+                ),
+            );
+        }
+        if words == 2 && is_pair(t, self.enums) {
+            return self.made(
+                self.whole(t),
+                fn () use (all, t, name) => all.tagged(name, t, 16, Scalar::I64, 8, 0),
+            );
+        }
+        return self.made(
+            "words " + words.show(),
+            fn () use (words) => Type::Array(Scalar::U64, words),
+        );
+    }
+
+    /// `Option<int>` with what its cases are: another enum may have the same name.
+    fn whole(Ty t) -> string {
+        let out = ty_text(t) + " {";
+        for c in cases(t, self.enums).unwrap_or(Vec::new()) {
+            out += " " + c.name + "(" + texts(c.payload) + ")";
+        }
+        return out + " }";
+    }
+
+    /// An enum, or something that nothing more is known of.
+    fn choice(Ty t) -> Scalar {
+        let all = self;
+        let kinds = match cases(t, self.enums) {
+            Option::Some(kinds) => kinds,
+            Option::None => {
+                return Scalar::U64;
+            },
+        };
+        return match niche(t, self.enums) {
+            // 0 is the case that has nothing.
+            Niche::One => self.one(kinds[1].payload[0]),
+            // The lowest bit is set for the second.
+            Niche::Both => self.made(
+                self.whole(t),
+                fn () use (all, t, kinds) => Type::Union(
+                    ty_text(t),
+                    8,
+                    [
+                        new Field(kinds[0].name, all.one(kinds[0].payload[0]), 0),
+                        new Field(kinds[1].name, all.one(kinds[1].payload[0]), 0),
+                    ],
+                ),
+            ),
+            default => if is_object(t, self.enums) || is_pair(t, self.enums) {
+                self.pointer(self.whole(t) + " object", fn () use (all, t) => all.enum_object(t))
+            } else {
+                Scalar::U64
+            },
+        };
+    }
+
+    fn enum_object(Ty t) -> Type {
+        return self.tagged(ty_text(t), t, INSIDE + 8 * MOST_INSIDE, Scalar::U32, 8, INSIDE);
+    }
+
+    fn tuple_object(Ty t) -> Type {
+        let items: Vec<Ty> = match t {
+            Ty::Tuple(items) => items,
+            default => [],
+        };
+        return self.inside(ty_text(t), self.parts(items, [], INSIDE), items.len());
+    }
+
+    /// The cases of `t` by name.
+    fn names(Ty t, Scalar word) -> Scalar {
+        let all = cases(t, self.enums).unwrap_or(Vec::new());
+        return self.made(
+            self.whole(t) + if word == Scalar::U32 {
+                " case"
+            } else {
+                " tag"
+            },
+            fn () use (all, t, word) {
+                let out: Vec<Enumerator> = [];
+                for k in 0..all.len() {
+                    out.push(new Enumerator(all[k].name, k));
+                }
+                return Type::Enumeration(ty_text(t) + " case", word, out);
+            },
+        );
+    }
+
+    /// An enum whose tag, a `word`, is `tag` bytes from its start, and its payload `inside`.
+    fn tagged(string name, Ty t, int size, Scalar word, int tag, int inside) -> Type {
+        let out: Vec<Variant> = [];
+        let all = cases(t, self.enums).unwrap_or(Vec::new());
+        for k in 0..all.len() {
+            let c = all[k];
+            let fields = self.parts(c.payload, c.fields, inside);
+            if c.payload.len() > MOST_INSIDE {
+                fields = self.behind(name + "::" + c.name, fields);
+            }
+            out.push(new Variant(k, fields));
+        }
+        return Type::Tagged(name, size, new Field(TAG, self.names(t, word), tag), out);
+    }
+
+    /// The parts of a payload, one word each.
+    fn parts(Vec<Ty> payload, Vec<string> names, int inside) -> Vec<Field> {
+        let out: Vec<Field> = [];
+        for k in 0..payload.len() {
+            if payload[k] == Ty::Unit {
+                continue;
+            }
+            let name = if k < names.len() {
+                names[k]
+            } else {
+                "_" + k.show()
+            };
+            put(out, name, self.one(payload[k]), inside + 8 * k);
+        }
+        return out;
+    }
+
+    /// The object of `n` words with these fields.
+    fn inside(string name, Vec<Field> fields, int n) -> Type {
+        return Type::Record(
+            name,
+            INSIDE + 8 * MOST_INSIDE,
+            if n > MOST_INSIDE {
+                self.behind(name, fields)
+            } else {
+                fields
+            },
+        );
+    }
+
+    /// In place of `fields`, which are for more words than an object has room for, where
+    /// they are.
+    fn behind(string name, Vec<Field> fields) -> Vec<Field> {
+        let moved: Vec<Field> = [];
+        let size = 0;
+        let text = name + " fields {";
+        for f in fields {
+            moved.push(new Field(f.name, f.kind, f.offset - INSIDE));
+            size = f.offset - INSIDE + 8;
+            text += " " + f.name + "@" + f.offset.show();
+        }
+        if size == 0 {
+            return fields;
+        }
+        let to = self.pointer(
+            text + " }",
+            fn () use (name, size, moved) => Type::Record(name + " fields", size, moved),
+        );
+        return [new Field("fields", to, INSIDE)];
+    }
+
+    /// An instance of a class.
+    fn instance(Ty t, Vec<Ty> args) -> Scalar {
+        let i = match t {
+            Ty::Class(i, _, _) => i,
+            default => -1,
+        };
+        if i < 0 || i >= self.classes.len() {
+            return Scalar::U64;
+        }
+        let c = self.classes[i];
+        let of: Vec<Ty> = [];
+        for f in c.fields {
+            of.push(
+                plain_type(
+                    if args.len() > 0 {
+                        with(f.ty, args)
+                    } else {
+                        f.ty
+                    },
+                ),
+            );
+        }
+        let all = self;
+        return self.pointer(
+            ty_text(t) + " {" + texts(of) + " }",
+            fn () use (all, t, c, of) => all.fields_of(ty_text(t), c, of),
+        );
+    }
+
+    fn fields_of(string name, ClassDef c, Vec<Ty> of) -> Type {
+        let more = tails(c, self.enums);
+        // The fields by their words.
+        let at: Vec<Option<(string, Scalar)>> = [];
+        let words = of.len();
+        for m in more {
+            words += m.len();
+        }
+        for _ in 0..words {
+            at.push(Option::None);
+        }
+        for k in 0..of.len() {
+            let t = of[k];
+            let field = c.fields[k].name;
+            if more[k].len() == 0 {
+                at[k] = Option::Some((field, self.one(t)));
+            } else if is_pair(t, self.enums) {
+                at[k] = Option::Some((field, self.payload(t)));
+                at[more[k][0]] = Option::Some((field + "_" + TAG, self.names(t, Scalar::I64)));
+            } else {
+                let items = leaves(t);
+                at[k] = Option::Some((field + "_0", self.one(items[0])));
+                for j in 0..more[k].len() {
+                    at[more[k][j]] = Option::Some(
+                        (field + "_" + (j + 1).show(), self.one(items[j + 1])),
+                    );
+                }
+            }
+        }
+        let fields: Vec<Field> = [];
+        for k in 0..words {
+            if let Option::Some(one) = at[k] {
+                let (field, kind) = one;
+                put(fields, field, kind, INSIDE + 8 * k);
+            }
+        }
+        return self.inside(name, fields, words);
+    }
+
+    /// The word of a pair that is the payload of one of its cases.
+    fn payload(Ty t) -> Scalar {
+        let fields: Vec<Field> = [];
+        for c in cases(t, self.enums).unwrap_or(Vec::new()) {
+            if c.payload.len() > 0 && c.payload[0] != Ty::Unit {
+                fields.push(new Field(c.name, self.one(c.payload[0]), 0));
+            }
+        }
+        if fields.len() == 1 {
+            return fields[0].kind;
+        }
+        return self.made(
+            self.whole(t) + " payload",
+            fn () use (t, fields) => Type::Union(ty_text(t) + " payload", 8, fields),
+        );
+    }
+
+    /// A `Vec`, or with `n` an array of as many.
+    fn list(Ty t, Ty of, int n) -> Scalar {
+        let all = self;
+        let wide = slots_of(of, self.enums).len();
+        return self.pointer(
+            ty_text(t) + " {" + texts([of]) + " }",
+            fn () use (all, t, of, n, wide) {
+                let one = all.element(of, wide);
+                if n > 0 {
+                    one = all.made(
+                        "array " + ty_text(t) + " {" + texts([of]) + " }",
+                        fn () use (one, n) => Type::Array(one, n),
+                    );
+                }
+                let data = all.made(
+                    "data " + ty_text(t) + " {" + texts([of]) + " }",
+                    fn () use (one) => Type::Pointer(one),
+                );
+                return Type::Record(
+                    ty_text(t),
+                    64,
+                    [
+                        new Field("data", data, 16),
+                        // Of elements with more words each it counts those.
+                        new Field(
+                            if wide > 1 {
+                                "words"
+                            } else {
+                                "len"
+                            },
+                            Scalar::I64,
+                            24,
+                        ),
+                    ],
+                );
+            },
+        );
+    }
+
+    fn element(Ty of, int wide) -> Scalar {
+        return match of {
+            Ty::Float32 => Scalar::F32,
+            Ty::Bool => self.made(
+                "bool in 8 bytes",
+                fn () => Type::Enumeration(
+                    "bool",
+                    Scalar::U64,
+                    [new Enumerator("false", 0), new Enumerator("true", 1)],
+                ),
+            ),
+            default => if wide > 1 {
+                self.many(of, wide)
+            } else {
+                self.one(of)
+            },
+        };
+    }
+
+    /// A string has its bytes in the object, or elsewhere, or is a part of another one.
+    fn text() -> Type {
+        let bytes = self.made("bytes", fn () => Type::Array(Scalar::U8, 30));
+        let far = self.made("*byte", fn () => Type::Pointer(Scalar::U8));
+        return Type::Tagged(
+            "string",
+            40,
+            new Field("how", Scalar::U8, 8),
+            [
+                new Variant(0, [new Field("len", Scalar::U8, 9), new Field("text", bytes, 10)]),
+                new Variant(1, [new Field("text", far, 16), new Field("len", Scalar::I64, 32)]),
+                new Variant(
+                    2,
+                    [
+                        new Field("of", far, 16),
+                        new Field("start", Scalar::I64, 24),
+                        new Field("len", Scalar::U32, 32),
+                    ],
+                ),
+            ],
+        );
+    }
+}
+
+/// One more field, with another name if there is one of this already.
+fn put(Vec<Field> fields, string name, Scalar kind, int at) {
+    let taken = name == TAG || name == "";
+    for f in fields {
+        taken = taken || f.name == name;
+    }
+    if taken {
+        put(fields, name + "_", kind, at);
+        return;
+    }
+    fields.push(new Field(name, kind, at));
+}
+
+fn texts(Vec<Ty> all) -> string {
+    let out: Vec<string> = [];
+    for t in all {
+        out.push(ty_text(t));
+    }
+    return out.join(", ");
+}
+
+/// The type of the ends of a range.
+fn ends(Ty t) -> Option<Ty> {
+    return match t {
+        Ty::Range(e) => Option::Some(e),
+        Ty::RangeInclusive(e) => Option::Some(e),
+        default => Option::None,
+    };
+}

@@ -5,7 +5,6 @@ use armature::builtins::Native;
 use armature::dwarf::InlineSite;
 use armature::dwarf::Line;
 use armature::dwarf::Location;
-use armature::dwarf::Scalar;
 use armature::dwarf::Scope;
 use armature::dwarf::Variable;
 use armature::graph::Graph;
@@ -14,6 +13,7 @@ use compiler::outside::is_absolute;
 use link::link::Linked;
 use link::locals::Named;
 use mir::func::{InlineScope, Loc};
+use native::described::Described;
 use native::marked::Marked;
 use native::tables::Teller;
 use native::tables::entry_symbol;
@@ -41,6 +41,7 @@ shared class Debug {
     pub lines: Vec<Line>,
     pub scopes: Vec<Scope>,
     pub sites: Vec<InlineSite>,
+    pub types: Described,
 }
 
 impl Debug {
@@ -82,6 +83,7 @@ impl Debug {
             [],
             [],
             [],
+            Described::new(),
         );
     }
 
@@ -98,13 +100,8 @@ impl Debug {
         if let Option::Some(at) = self.locals.get(b.name) {
             let known = self.linked.locals[at];
             if !pad && !opt {
-                let names: Vec<Named> = [];
-                for x in known.names {
-                    if x.words == 1 {
-                        names.push(x);
-                    }
-                }
-                t = Trail::named(names, b.func.local_binds);
+                t = Trail::named(known.names, b.func.local_binds);
+                t.known = at;
             }
             for x in known.names {
                 if x.param {
@@ -181,6 +178,10 @@ impl Debug {
         }
         self.tell_inlined(id, runs);
         if t.at >= 0 && made.below >= 0 {
+            if t.known >= 0 {
+                let known = self.linked.locals[t.known];
+                self.types.among(known.enums, known.classes);
+            }
             self.tell_locals(id, runs, t.names, t.at - made.below - self.bias);
         }
     }
@@ -288,16 +289,20 @@ impl Debug {
         if which.len() == 0 {
             return;
         }
+        let at: Vec<int> = [];
+        let words = 0;
+        for x in names {
+            at.push(off + 8 * words);
+            words += x.words;
+        }
         let all: Vec<Variable> = [];
         for k in which {
-            let kind = match names[k].kind {
-                0 => Scalar::I64,
-                1 => Scalar::F64,
-                2 => Scalar::Bool,
-                default => Scalar::U64,
-            };
             all.push(
-                new Variable(names[k].name, kind, Location::Relative(self.pointer, off + 8 * k)),
+                new Variable(
+                    names[k].name,
+                    self.types.local(names[k].ty, names[k].words),
+                    Location::Relative(self.pointer, at[k]),
+                ),
             );
         }
         self.scopes.push(new Scope(id, start, end, all));

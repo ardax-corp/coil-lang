@@ -140,7 +140,7 @@ fn program_debugged(
         Option::Some(debug),
         Option::None,
     )?;
-    return m.finish_told(debug.lines, debug.scopes, debug.sites);
+    return m.finish_told(debug.lines, debug.scopes, debug.sites, debug.types.types);
 }
 
 /// The same as an image for pages of so many bytes.
