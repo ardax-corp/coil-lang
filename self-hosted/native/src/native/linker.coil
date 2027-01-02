@@ -146,11 +146,23 @@ impl Linker {
             script = output + ".map";
             ready = ready && write_text(script, version_script(names)).is_ok();
         }
+        // Of the files for a host only those for Linux have debug information (`native::host`).
+        let told = self.strip == "none" && shown.is_none();
+        if told && self.target.os == "windows" {
+            // A file beside the program, with its name.
+            more.push("-Xlinker");
+            more.push("--pdb=" + without_exe(output) + ".pdb");
+        }
         let out = if ready {
             self.run(self.line(from, output, more, script)?)
         } else {
             Result::Err("cannot write `" + from + "`")
         };
+        if told && self.target.os == "macos" && out.is_ok() {
+            // The linker leaves the debug information in the object. This puts it in a folder
+            // beside the program.
+            out = self.run(["dsymutil", output]);
+        }
         let _ = remove_file(from);
         if script != "" {
             let _ = remove_file(script);
@@ -232,6 +244,14 @@ impl Linker {
         }
         return "link it with: " + words.join(" ");
     }
+}
+
+fn without_exe(string name) -> string {
+    return if name.ends_with(".exe") {
+        name.slice(0, name.len() - ".exe".len()).unwrap_or(name)
+    } else {
+        name
+    };
 }
 
 /// A script for the linker of a shared library that shows `names` and nothing else.

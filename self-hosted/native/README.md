@@ -42,7 +42,8 @@ the tests.
   lld and a kit (`native::kits`). `native::host` makes what a program in C links or loads
   (`--emit obj|lib|shared`), with its header, and `native::natives` looks for C libraries.
 - `native::out` is what they all write to: an object file, or an image of a program for memory.
-- `native::debug` tells Armature's DWARF writer what the code came from. `native::trail` keeps
+- `native::debug` tells Armature's writers of debug information what the code came from, and
+  `native::described` what types are made of. `native::trail` keeps
   the place in the source of each operation while `native::code` writes a graph, `native::places`
   carries the places through the passes, which know nothing of them, and `native::marked` makes
   the machine code and says where each place starts in it.
@@ -111,18 +112,44 @@ program, as a benchmark wants it.
 
 ## Debug information
 
-`--strip-symbols none` puts debug information (DWARF) in the object of a program for Linux, as
-`coil package` of the Rust compiler does; without it there is none, and the code is the same as
-ever. gdb, `addr2line` and `objdump -l` then know the functions, files and lines, functions that
-the optimizer put in place show as frames of their own, and the tables for the unwinder let a
-debugger go up the stack. The runtime's functions have their names and nothing else.
-
-gdb can print the locals of a program made with `-O0`: numbers and `bool` as they are, and
-everything else as the word that it is. A value that takes more than one word is not there. In
-faster code there are none.
+`--strip-symbols none` puts debug information in a program, as `coil package` of the Rust compiler
+does; without it there is none, and the code is the same as ever. On Linux it is DWARF in the
+program, on macOS DWARF in `hello.dSYM` beside it, which `dsymutil` makes, and on Windows
+CodeView, which the linker puts in `hello.pdb`. gdb, lldb, WinDbg and `cdb`, `addr2line` and
+`objdump -l` then know the functions, files and lines, functions that the optimizer put in place
+show as frames of their own, and the tables for the unwinder let a debugger go up the stack. The
+runtime's functions have their names and nothing else.
 
     ./coil package --prelude ../../compiler/src/prelude --strip-symbols none -O0 hello.coil -o hello
     gdb -ex 'break hello.coil:3' -ex run -ex bt -ex 'info locals' hello
+
+A debugger can print the locals in the terms of C++. A value is freed after its last use, and then
+shows what is there now.
+
+Without `-O0` the code is the same as without debug information, so a local is only there while its
+register or its word of the frame holds it, mostly up to its last use, and after that a debugger
+calls it optimized out. `native::noted` says which values they are and `native::places` follows
+those through the passes. What has several words is listed in parts, `pair._0` and `pair._1`, which
+gdb prints as `print 'pair._0'`. CodeView has no numbers for a part of a function, so on Windows a
+local that became a number is missing.
+
+| Of this | it prints |
+|---|---|
+| a field of an instance | `p->x`; with more than four words of fields `p->fields->x` |
+| a `Vec` or an array | `xs->len`, `xs->data[1]`, in gdb also `*xs->data@xs->len` |
+| a tuple or a range | `pair._0`, `pair._1` |
+| an enum | `shape->is` is its case, `shape->as.Box._1` what that has; `some.as.Some` where the case has one value |
+| an `Option` or a `Result` of objects | the object or 0, and `r.Ok` and `r.Err`, of which one is there (the lowest bit is set for the second) |
+| a string | `text->is` says where its bytes are: `text->as.Inside.text` up to 30, else `text->as.Elsewhere.text` |
+
+`native::described` says it to Armature. `../check.py debugger` looks at such values, and at
+the locals of an optimized program, with the debugger of the system. On Windows that takes lld,
+from `--link-arg=-fuse-ld=lld` or a link kit: GNU ld 2.42 makes a `.pdb` whose file
+names are not aligned, and that of GCC 15.2 one with next to nothing in it. Microsoft's debuggers
+open neither.
+
+`cdb` takes `hello!hello.coil:12` for a place. It refuses a line whose code is in two places, as
+that of a loop often is, also in C: stop at the one before and step.
 
 ## `coil debug`
 
@@ -259,6 +286,5 @@ functions a page drives `main` with, one turn for each `task::next_frame()` (`na
 What is missing:
 
 - C libraries, debug information and threads for WebAssembly.
-- Debug information for Windows and macOS, and types of classes and enums in it.
 - A generator always has a stack of its own.
 - `#[memory(MarkSweep)]` does not collect in one test of pressure (`tests/mem/marksweep_collect.coil`).

@@ -13,15 +13,21 @@ use compiler::types::Ty;
 use link::locals::{Locals, Named};
 use mir::func::{Bind, Loc};
 use native::code::Code;
+use native::crew::Orders;
+use native::crew::made_marked;
 use native::crew::passes;
 use native::debug::visible;
 use native::machine::Machine;
 use native::marked::marked;
 use native::out::Module;
+use native::noted::Along;
+use native::noted::Noted;
+use native::noted::Value;
+use native::noted::fits;
+use native::noted::settled;
 use native::places::followed;
 use native::stops::kept;
 use native::trail::Trail;
-use native::trail::fits;
 use armature::dwarf::Line;
 use armature::ir::Error;
 use string::{format, slice_bytes};
@@ -43,6 +49,11 @@ fn at(int k) -> Option<Loc> {
 /// Goes to place `k` and calls `f<k>` there.
 fn told(Code c, Trail t, int k, int arg) -> int {
     t.move_to(at(k));
+    if let Option::Some(noted) = t.noted {
+        if k != 10 && k != 11 {
+            let _ = c.push(noted.node(k, Value::In(arg), -1));
+        }
+    }
     return c.call(format("f%i", k), [arg]);
 }
 
@@ -81,6 +92,11 @@ fn sample(Trail t) -> Graph {
     let left = told(c, t, 8, c.with(Binary::RemS, read, 4));
     let _ = c.with(Binary::Xor, left, 77);
     let all = c.op(Binary::Add, c.op(Binary::Add, b, again), c.op(Binary::Add, read, left));
+    if let Option::Some(noted) = t.noted {
+        // What is called with it is in other blocks.
+        let _ = c.push(noted.node(10, Value::In(all), -1));
+        let _ = c.push(noted.node(11, Value::In(all), -1));
+    }
     c.branch(c.with(Binary::Eq, all, 3), seldom, next);
     c.at(seldom);
     t.move_to(at(9));
@@ -136,12 +152,87 @@ test("places go through each pass") {
     let number = 0;
     for (pass, moves) in passes() {
         number += 1;
-        let (made, moved) = followed(g, rows, pass, moves);
+        let (made, moved) = followed(g, Along::rows(rows), pass, moves);
         g = made;
-        rows = moved;
+        rows = moved.rows;
         assert!(check(g, rows, t.places) >= 10);
         assert!(check(g, rows, t.places) <= before);
         assert!(verify_graph(g).is_ok());
+    }
+}
+
+/// How many calls of an `f<k>` have an argument that is known to be word `k` there. Of no
+/// other it is said to be something else.
+fn known(Graph g, Along along) -> int {
+    let n = 0;
+    for i in 0..g.blocks.len() {
+        let b = g.blocks[i];
+        let now: Vec<Value> = [];
+        for _ in 0..14 {
+            now.push(Value::Gone);
+        }
+        let next = 0;
+        for j in 0..b.nodes.len() {
+            while next < along.notes[i].len() && along.notes[i][next].at <= b.params.len() + j {
+                now[along.notes[i][next].word] = along.notes[i][next].value;
+                next += 1;
+            }
+            if let Node::Direct(name, args, _) = b.nodes[j] {
+                let k = parse_int(slice_bytes(name, 1, name.len()).unwrap_or("")).unwrap_or(-1);
+                if k < 0 || now[k] == Value::Gone {
+                    continue;
+                }
+                if settled(b.params.len(), b.nodes, args[0]) != now[k] &&
+                   Value::In(args[0]) != now[k] {
+                    panic format("another value than f%i has", k);
+                }
+                n += 1;
+            }
+        }
+    }
+    return n;
+}
+
+test("what the locals are goes through each pass") {
+    let t = Trail::new();
+    let noted = Noted::new();
+    t.noted = Option::Some(noted);
+    let (g, along) = noted.taken(sample(t), t.rows);
+    let all = known(g, along);
+    assert!(all == 10);
+    for (pass, moves) in passes() {
+        let (made, moved) = followed(g, along, pass, moves);
+        g = made;
+        along = moved;
+        assert!(known(g, along) == all);
+    }
+}
+
+test("the code is the same whether the locals are noted or not") {
+    for name in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-gnu"] {
+        let machine = Machine::asked(["--target", name], "")?;
+        let codes: Vec<Vec<byte>> = [];
+        let homes: Vec<int> = [];
+        for with in [false, true] {
+            let t = Trail::new();
+            let noted = Noted::new();
+            if with {
+                t.noted = Option::Some(noted);
+            }
+            let (g, along) = noted.taken(sample(t), t.rows);
+            let how = new Orders(machine.spec, true, 1, "", true);
+            let made = match made_marked(how, machine.native()?, isolate(g), along) {
+                Result::Ok(m) => m,
+                Result::Err(_) => panic "no code",
+            };
+            codes.push(made.body.artifact().bytes);
+            homes.push(made.homes.len());
+            for h in made.homes {
+                assert!(h.from >= 0 && h.from < h.to && h.to <= codes[codes.len() - 1].len());
+            }
+        }
+        assert!(codes[0] == codes[1]);
+        assert!(homes[0] == 0 && homes[1] > 12);
     }
 }
 
@@ -166,7 +257,7 @@ test("the code with places is the code without") {
             } else {
                 pair(t)
             };
-            let made = match marked(machine.native()?, isolate(g), t.rows) {
+            let made = match marked(machine.native()?, isolate(g), Along::rows(t.rows)) {
                 Result::Ok(m) => m,
                 Result::Err(_) => panic "no code",
             };
@@ -253,13 +344,11 @@ test("an object with names of its own") {
     let m = Module::debugged(machine, name)?;
     let t = Trail::new();
     let id = m.graph("coil_aot_0", pair(t)).ok() ?? panic "no function";
-    let bytes = m.finish_told([new Line(id, 0, "/home/a.coil", 3, 1)], Vec::new(), Vec::new())?;
+    let bytes = m.finish_told([new Line(id, 0, "/home/a.coil", 3, 1)], [], [], [])?;
     for part in [".debug_line", ".debug_info", ".eh_frame", "coil::two", "/home/a.coil"] {
         assert!(has(bytes, part));
     }
     assert!(!has(bytes, "coil_aot_0"));
-    let windows = Machine::asked(["--target", "x86_64-pc-windows-gnu"], "")?;
-    assert!(Module::debugged(windows, name).is_err());
 }
 
 test("each operation has the place of its statement") {

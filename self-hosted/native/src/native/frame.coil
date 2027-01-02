@@ -29,6 +29,7 @@ use mir::inst::reads;
 use native::code::Code;
 use native::counters::count_one;
 use native::homes::Due;
+use native::noted::Value;
 use native::homes::Homes;
 use native::names::LAYOUT_VALUES;
 use native::names::{VIEW_LOAD, VIEW_STORE};
@@ -488,6 +489,22 @@ impl Frame {
         return self.ids[v];
     }
 
+    /// What value `v` is here, without an operation that asks for it.
+    pub fn known(int v) -> Value {
+        if self.fixed[v] {
+            return if self.f.ty(v) == Ty::F64 {
+                Value::Gone
+            } else {
+                Value::Number(self.ints[v])
+            };
+        }
+        return if self.near(v) && self.ids[v] >= 0 {
+            Value::In(self.ids[v])
+        } else {
+            Value::Gone
+        };
+    }
+
     /// Value `v` as a word, the bits of a float.
     pub fn word(int v) -> int {
         if self.fixed[v] {
@@ -498,6 +515,15 @@ impl Frame {
             self.c.bits(id)
         } else {
             id
+        };
+    }
+
+    /// Value `v`, which was just made, as a word. Nothing else may want it as one.
+    pub fn made(int v) -> int {
+        return if !self.fixed[v] && self.ids[v] < 0 && self.conds[v] >= 0 {
+            self.c.word(self.conds[v])
+        } else {
+            self.word(v)
         };
     }
 

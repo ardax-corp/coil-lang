@@ -1,20 +1,25 @@
 // What a debugger is told of a program (`docs/internals/debug-info.md`): the name of each
 // function, the line and column each of its instructions is for, what was copied into it
 // from other functions, and where its locals are. Armature writes it as DWARF.
-use armature::builtins::Native;
 use armature::dwarf::InlineSite;
 use armature::dwarf::Line;
 use armature::dwarf::Location;
+use armature::dwarf::LocationRange;
 use armature::dwarf::Scalar;
 use armature::dwarf::Scope;
 use armature::dwarf::Variable;
 use armature::graph::Graph;
 use collections::map::HashMap;
+use collections::sort;
+use collections::sort_by;
 use compiler::outside::is_absolute;
 use link::link::Linked;
 use link::locals::Named;
-use mir::func::{InlineScope, Loc};
+use mir::func::{Bind, InlineScope, Loc};
+use native::described::Described;
+use native::marked::Home;
 use native::marked::Marked;
+use native::noted::Noted;
 use native::tables::Teller;
 use native::tables::entry_symbol;
 use native::tables::source_name;
@@ -22,6 +27,9 @@ use native::trail::Trail;
 use native::whole::body_name;
 use native::whole::pad_name;
 use text::Searchable;
+
+/// The number DWARF has for the first register of floats of x86-64.
+const XMM0: int = 17;
 
 shared class Debug {
     files: Vec<string>,
@@ -38,35 +46,42 @@ shared class Debug {
     /// The number of the frame pointer, and how far below it the memory of a frame starts.
     pointer: int,
     bias: int,
+    /// Whether it is written as CodeView.
+    codeview: bool,
     pub lines: Vec<Line>,
     pub scopes: Vec<Scope>,
     pub sites: Vec<InlineSite>,
+    pub types: Described,
 }
 
 impl Debug {
     /// For a program on `cpu`. The names of its files are from the folder `home`.
-    pub static fn of(Linked l, Native cpu, string home) -> Debug {
+    pub static fn of(Linked l, string cpu, bool codeview, string home) -> Debug {
         let files: Vec<string> = [];
         for f in l.files {
-            files
-                .push(
-                    // Those of the runtime are in angle brackets and nowhere on the disk.
-                    if is_absolute(f) || f.starts_with("<") || home == "" {
-                        f
-                    } else {
-                        home + "/" + f
-                    },
-                );
+            // Those of the runtime are in angle brackets and nowhere on the disk.
+            let path = if is_absolute(f) || f.starts_with("<") || home == "" {
+                f
+            } else {
+                home + "/" + f
+            };
+            // `cdb` takes a path for the name of its file only with these.
+            if codeview {
+                path = path.replace_all("/", "\\");
+            }
+            files.push(path);
         }
         let locals: HashMap<string, int> = HashMap::new();
         for i in 0..l.locals.len() {
             locals.insert(l.locals[i].function, i);
         }
-        let (pointer, bias) = match cpu {
-            Native::SystemV64 => (6, 0),
-            Native::Aapcs64 => (29, 0),
+        let (pointer, bias) = if cpu == "x86_64" {
+            (6, 0)
+        } else if cpu == "aarch64" {
+            (29, 0)
+        } else {
             // It is where the stack was before the call.
-            Native::Lp64d => (8, 16),
+            (8, 16)
         };
         return new Debug(
             files,
@@ -79,9 +94,11 @@ impl Debug {
             HashMap::new(),
             pointer,
             bias,
+            codeview,
             [],
             [],
             [],
+            Described::new(),
         );
     }
 
@@ -90,21 +107,19 @@ impl Debug {
         return self.names.get(symbol).unwrap_or(symbol);
     }
 
-    /// Where the operations of body `i` are to be noted. Without the passes of the backend
-    /// its locals are kept in its frame.
-    pub fn trail(int i, bool pad, bool opt) -> Trail {
+    /// Where the operations of body `i` are to be noted, whose locals have the values `binds`. Without the passes of the backend
+    /// its locals are kept in its frame, and with them they are noted (`native::noted`).
+    pub fn trail(int i, Vec<Bind> binds, bool pad, bool opt) -> Trail {
         let b = self.linked.section.bodies[i];
         let t = Trail::new();
         if let Option::Some(at) = self.locals.get(b.name) {
             let known = self.linked.locals[at];
-            if !pad && !opt {
-                let names: Vec<Named> = [];
-                for x in known.names {
-                    if x.words == 1 {
-                        names.push(x);
-                    }
+            if !pad {
+                t = Trail::named(known.names, binds);
+                t.known = at;
+                if opt {
+                    t.noted = Option::Some(Noted::new());
                 }
-                t = Trail::named(names, b.func.local_binds);
             }
             for x in known.names {
                 if x.param {
@@ -162,25 +177,43 @@ impl Debug {
             runs.push((from, to, t.places[place]));
         }
         let first = self.lines.len();
+        let site = self.sites.len();
+        self.tell_inlined(id, runs);
         for (from, _, loc) in runs {
+            // What was copied has to start with a line of its own.
+            let opens = false;
+            while site < self.sites.len() && self.sites[site].start <= from {
+                opens = self.sites[site].start == from;
+                site += 1;
+            }
             if let Option::Some(spot) = self.spot(loc) {
                 let (path, line, column) = spot;
                 let n = self.lines.len();
                 // Only the first two may be the same (`Trail.opened`).
-                if n > first + 1 {
+                if n > first + 1 && !opens {
                     let last = self.lines[n - 1];
-                    if last.line == line && last.column == column && last.path == path {
+                    // CodeView has no columns. `cdb` takes a line with two rows for two places.
+                    let here = last.column == column || self.codeview;
+                    if last.line == line && here && last.path == path {
                         continue;
                     }
                 }
                 self.lines.push(new Line(id, from, path, line, column));
+            } else if opens {
+                let around = self.sites[site - 1];
+                self.lines.push(new Line(id, from, around.path, around.line, around.column));
             }
         }
         if self.lines.len() == first {
             return;
         }
-        self.tell_inlined(id, runs);
-        if t.at >= 0 && made.below >= 0 {
+        if t.known >= 0 {
+            let known = self.linked.locals[t.known];
+            self.types.among(known.enums, known.classes);
+        }
+        if t.noted.is_some() {
+            self.tell_homes(id, size, runs, t.names, made.homes);
+        } else if t.at >= 0 && made.below >= 0 {
             self.tell_locals(id, runs, t.names, t.at - made.below - self.bias);
         }
     }
@@ -284,24 +317,164 @@ impl Debug {
         self.tell_scope(id, start, end, names, last, off);
     }
 
+    /// Tells where the locals `names` are, whose words are at `homes` for a while each. Each
+    /// is one of all of the function, so a debugger says of one that is nowhere at the time
+    /// that it is not there any more.
+    fn tell_homes(int id, int size, Vec<(int, int, Loc)> runs, Vec<Named> names, Vec<Home> homes) {
+        let all = sort_by(homes, fn (Home h) => h.from);
+        // At each of these something changes.
+        let cuts: Vec<int> = [];
+        for (from, _, _) in runs {
+            cuts.push(from);
+        }
+        for h in all {
+            cuts.push(h.from);
+            cuts.push(h.to);
+        }
+        cuts = sort(cuts);
+        let parts: Vec<Vec<(string, Scalar, int)>> = [];
+        let words = 0;
+        for x in names {
+            let of: Vec<(string, Scalar, int)> = [];
+            for (name, kind, k) in self.types.parts_of(x.name, x.ty, x.words) {
+                of.push((name, kind, words + k));
+            }
+            parts.push(of);
+            words += x.words;
+        }
+        let now: Vec<Option<Home>> = [];
+        for _ in 0..words {
+            now.push(Option::None);
+        }
+        let shown: Vec<Shown> = [];
+        let run = 0;
+        let next = 0;
+        // The locals that the code of run `seen` has.
+        let seen = -1;
+        let there: Vec<int> = [];
+        for k in 0..cuts.len() {
+            let at = cuts[k];
+            if k + 1 == cuts.len() || cuts[k + 1] == at {
+                continue;
+            }
+            while next < all.len() && all[next].from <= at {
+                now[all[next].word] = Option::Some(all[next]);
+                next += 1;
+            }
+            while run < runs.len() && runs[run][1] <= at {
+                run += 1;
+            }
+            if run == runs.len() || runs[run][0] > at {
+                continue;
+            }
+            if run != seen {
+                seen = run;
+                let loc = runs[run][2];
+                while loc.scope > 0 && loc.scope <= self.inlined.len() {
+                    loc = self.inlined[loc.scope - 1].call;
+                }
+                there = visible(names, loc.start);
+            }
+            for n in there {
+                for (name, kind, word) in parts[n] {
+                    if let Option::Some(h) = now[word] {
+                        if h.to > at && self.takes(kind, h.place) {
+                            put_shown(
+                                shown,
+                                name,
+                                kind,
+                                new LocationRange(at, cuts[k + 1], h.place),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let out: Vec<Variable> = [];
+        for x in shown {
+            out.push(new Variable(x.name, x.kind, Location::Ranges(x.ranges)));
+        }
+        if out.len() > 0 {
+            self.scopes.push(new Scope(id, 0, size, out));
+        }
+    }
+
+    /// Whether something of type `kind` can be said to be at `place` for a while. CodeView
+    /// has no numbers there, and only floats in the registers for those.
+    fn takes(Scalar kind, Location place) -> bool {
+        if !self.codeview {
+            return true;
+        }
+        return match place {
+            Location::Constant(_) => false,
+            Location::Register(r) => (kind == Scalar::F64) == (r >= XMM0),
+            default => true,
+        };
+    }
+
     fn tell_scope(int id, int start, int end, Vec<Named> names, Vec<int> which, int off) {
         if which.len() == 0 {
             return;
         }
+        let at: Vec<int> = [];
+        let words = 0;
+        for x in names {
+            at.push(off + 8 * words);
+            words += x.words;
+        }
         let all: Vec<Variable> = [];
         for k in which {
-            let kind = match names[k].kind {
-                0 => Scalar::I64,
-                1 => Scalar::F64,
-                2 => Scalar::Bool,
-                default => Scalar::U64,
-            };
             all.push(
-                new Variable(names[k].name, kind, Location::Relative(self.pointer, off + 8 * k)),
+                new Variable(
+                    names[k].name,
+                    self.types.local(names[k].ty, names[k].words),
+                    Location::Relative(self.pointer, at[k]),
+                ),
             );
         }
         self.scopes.push(new Scope(id, start, end, all));
     }
+}
+
+/// A local of an optimized function, and where it is at which time.
+shared class Shown {
+    pub name: string,
+    pub kind: Scalar,
+    pub ranges: Vec<LocationRange>,
+}
+
+/// Local `name` is where `range` says. Another one of its name has the same entry in `all`
+/// if its type is the same, and else another name.
+fn put_shown(Vec<Shown> all, string name, Scalar kind, LocationRange range) {
+    if let Scalar::Type(_) = kind {
+        if let Location::Constant(_) = range.location {
+            // Only a number can be one.
+            return;
+        }
+    }
+    let title = name;
+    let n = 1;
+    for x in all {
+        if x.name != title {
+            continue;
+        }
+        if x.kind == kind {
+            let last = x.ranges[x.ranges.len() - 1];
+            if last.end == range.start && last.location == range.location {
+                x.ranges[x.ranges.len() - 1] = new LocationRange(
+                    last.start,
+                    range.end,
+                    range.location,
+                );
+            } else {
+                x.ranges.push(range);
+            }
+            return;
+        }
+        n += 1;
+        title = name + "#" + n.show();
+    }
+    all.push(new Shown(title, kind, [range]));
 }
 
 /// Which of `names` something at byte `at` of the source means, one for each name: the one

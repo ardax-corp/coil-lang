@@ -1,0 +1,184 @@
+// What a debugger of the system is told of the locals of a program: what they are made of,
+// and objects for each system with that.
+use armature::dwarf::{Field, Scalar, Type};
+use link::build::Builder;
+use link::link::Linked;
+use native::described::Described;
+use native::machine::Machine;
+use native::runtimes::Runtimes;
+use string::{format, to_bytes};
+use tests::assert;
+use text::{Joined, Searchable};
+
+const PROGRAM: string = "enum Shape {
+    Dot,
+    Box(int, float),
+}
+
+enum Wide { A(int), B(string), C }
+
+class Node {
+    pub next: Option<Node>,
+    pub at: (int, int),
+}
+
+class Many {
+    pub a: int,
+    pub b: float,
+    pub wide: Wide,
+    pub d: bool,
+    pub is: byte,
+}
+
+fn main() {
+    let node = new Node(Option::None, (1, 2));
+    let many = new Many(1, 2.5, Wide::C, true, 7);
+    let shape = Shape::Box(5, 2.5);
+    let wide = Wide::A(3);
+    let some = Option::Some(7);
+    let pair = (5, \"t\");
+    let bad: Result<string, string> = Result::Err(\"no\");
+    let all: Vec<(int, int)> = [(1, 2)];
+    let flags: Vec<bool> = [true];
+    let three: [int; 3] = [7, 8, 9];
+    let ends = 1..4;
+}
+";
+
+fn program(string target) -> Result<(Linked, Runtimes), string> {
+    let argv: Vec<string> = [
+        "--prelude",
+        "../../compiler/src/prelude",
+        "--strip-symbols",
+        "none",
+        "--target",
+        target,
+    ];
+    return Result::Ok(
+        (
+            (Builder::of(argv)).linked_text("prog.coil", PROGRAM)?,
+            Runtimes::asked(argv, Machine::asked(argv, "")?)?,
+        ),
+    );
+}
+
+fn name_of(Scalar kind) -> string {
+    return match kind {
+        Scalar::I64 => "i64",
+        Scalar::U64 => "u64",
+        Scalar::U32 => "u32",
+        Scalar::U8 => "u8",
+        Scalar::F64 => "f64",
+        Scalar::Bool => "bool",
+        default => "?",
+    };
+}
+
+fn fields(Vec<Type> types, Vec<Field> all, int deep) -> string {
+    let out: Vec<string> = [];
+    for f in all {
+        out.push(f.name + "@" + f.offset.show() + " " + said(types, f.kind, deep));
+    }
+    return "{" + out.join(", ") + "}";
+}
+
+/// The type `kind`, with what it names up to `deep` levels down.
+fn said(Vec<Type> types, Scalar kind, int deep) -> string {
+    let i = match kind {
+        Scalar::Type(i) => i,
+        default => {
+            return name_of(kind);
+        },
+    };
+    return match types[i] {
+        Type::Pointer(to) => "*" + said(types, to, deep),
+        Type::Array(of, n) => "[" + said(types, of, deep) + "; " + n.show() + "]",
+        Type::Enumeration(name, _, _) => name,
+        // That of an enum with its fields' names, which are its cases.
+        Type::Union(name, _, all) => name + "|" + fields(types, all, 0),
+        Type::Record(name, size, all) => if deep == 0 {
+            name
+        } else {
+            format("%s:%i", name, size) + fields(types, all, deep - 1)
+        },
+        default => "?",
+    };
+}
+
+test("values are made of fields and elements") {
+    let (l, _) = program("x86_64-unknown-linux-gnu")?;
+    let all = Described::new();
+    let seen: Vec<string> = [];
+    for known in l.locals {
+        if known.function == "main" {
+            all.among(known.enums, known.classes);
+            for x in known.names {
+                let kind = all.local(x.ty, x.words);
+                seen.push(x.name + ": " + said(all.types, kind, 1));
+            }
+        }
+    }
+    let want = [
+        "node: *Node:56{next@24 *Node, at_0@32 i64, at_1@40 i64}",
+        "many: *Many:56{fields@24 *Many fields}",
+        "shape: *Shape:56{is@8 Shape case, as@24 Shape as|{Box@0 Shape::Box}}",
+        "wide: Wide:16{as@0 Wide as|{A@0 i64, B@0 *string}, is@8 Wide case}",
+        "some: Option<int>:16{as@0 Option<int> as|{Some@0 i64}, is@8 Option<int> case}",
+        "pair: (int, string):16{_0@0 i64, _1@8 *string}",
+        "bad: Result<string, string>|{Ok@0 *string, Err@0 *string}",
+        "all: *Vec<(int, int)>:64{data@16 *(int, int), words@24 i64}",
+        "flags: *Vec<bool>:64{data@16 *bool, len@24 i64}",
+        "three: *[int; 3]:64{data@16 *[i64; 3], len@24 i64}",
+        "ends: (int, int):16{_0@0 i64, _1@8 i64}",
+    ];
+    let lines = "\n" + seen.join("\n") + "\n";
+    for w in want {
+        if !lines.contains("\n" + w + "\n") {
+            panic w + " is not in" + lines;
+        }
+    }
+    // More words than an object has room for. No field has the name of another.
+    let inside = "";
+    for t in all.types {
+        if let Type::Record(name, size, of) = t {
+            if name != "Many fields" {
+                continue;
+            }
+            inside = size.show() + fields(all.types, of, 0);
+        }
+    }
+    assert!(
+        inside == "48{a@0 i64, b@8 f64, wide@16 Wide payload|{A@0 i64, B@0 *string}, d@24 bool, is_@32 u8, wide_is@40 Wide case}",
+    );
+}
+
+fn has(Vec<byte> bytes, string text) -> bool {
+    let want = string::to_bytes(text);
+    for i in 0..bytes.len() - want.len() {
+        let k = 0;
+        while k < want.len() && bytes[i + k] == want[k] {
+            k += 1;
+        }
+        if k == want.len() {
+            return true;
+        }
+    }
+    return false;
+}
+
+test("objects for each system say it") {
+    for (target, part) in [
+        ("aarch64-unknown-linux-gnu", ".debug_info"),
+        ("x86_64-pc-windows-gnu", ".debug$S"),
+        ("aarch64-apple-darwin", "__debug_info"),
+        ("x86_64-apple-darwin", "__debug_info"),
+    ] {
+        let (l, runtimes) = program(target)?;
+        let bytes = runtimes.object(l, false)?;
+        for x in [part, "prog.coil", "flags", "Wide", "at_1"] {
+            if !has(bytes, x) {
+                panic "the object for " + target + " has no " + x;
+            }
+        }
+    }
+}

@@ -1,6 +1,9 @@
 use armature::{Artifact, RelocKind, Relocation};
 use io::file::read_bytes;
 use io::file::write_bytes;
+use io::fs::create_dir_all;
+use io::fs::list_dir;
+use io::fs::remove_dir_all;
 use io::fs::remove_file;
 use native::kept::Kept;
 use string::{format, to_bytes};
@@ -48,4 +51,15 @@ test("kept code comes back as it was") {
     assert!(Kept::at(path).code("g").is_none());
     let _ = remove_file(path);
     assert!(Kept::nowhere().code("f").is_none());
+}
+
+test("what cannot be written leaves nothing behind") {
+    let folder = format("/tmp/coil-kept-%i", wall_nanos());
+    // A folder is where the file goes.
+    create_dir_all(folder + "/file")?;
+    let k = Kept::at(folder + "/file");
+    k.put("f", code());
+    k.save();
+    assert!((list_dir(folder)?).len() == 1);
+    remove_dir_all(folder)?;
 }

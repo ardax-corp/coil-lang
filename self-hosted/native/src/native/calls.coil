@@ -1178,28 +1178,86 @@ fn c_width(int tag) -> Width {
     };
 }
 
-fn widths_of(CTypes t) -> Vec<Width> {
-    let out: Vec<Width> = [];
+/// Where a C function finds a parameter: in the parameter `at` of its code, which starts
+/// `shift` bits in.
+readonly class Param {
+    pub at: int,
+    pub shift: int,
+}
+
+/// The parameters of the code of a C function of types `t`, and where each of its own is.
+/// With `packs` (`Machine::packs_stack`) each `bool` behind the registers is one byte; four
+/// bytes of the stack are one parameter of the code then.
+fn params_of(CTypes t, bool packs) -> (Vec<Width>, Vec<Param>) {
+    let widths: Vec<Width> = [];
+    let out: Vec<Param> = [];
+    let words = 0;
+    let floats = 0;
+    // The last parameter that is four bytes of the stack, and how many of them have a `bool`.
+    let group = 0;
+    let bytes = 0;
     for tag in t.params {
-        out.push(c_width(tag));
+        let float = tag == FLOAT || tag == FLOAT32;
+        let late = if float {
+            floats >= 8
+        } else {
+            words >= 8
+        };
+        if float {
+            floats += 1;
+        } else {
+            words += 1;
+        }
+        if packs && late && tag == BOOL {
+            if bytes == 0 || bytes == 4 {
+                group = widths.len();
+                widths.push(Width::I32);
+                bytes = 0;
+            }
+            out.push(new Param(group, 8 * bytes));
+            bytes += 1;
+        } else {
+            if late {
+                // It starts behind these four.
+                bytes = 0;
+            }
+            widths.push(c_width(tag));
+            out.push(new Param(widths.len() - 1, 0));
+        }
     }
-    return out;
+    return (widths, out);
 }
 
 /// The code of a C function of types `t` that calls `to` on the number `body`, the word
 /// `sig`, its arguments as words with the numbers `more` behind them, and their count.
-fn entry_graph(CTypes t, string to, int body, int sig, Vec<int> more) -> Result<Graph, string> {
-    let c = Code::new(widths_of(t));
+fn entry_graph(
+    CTypes t,
+    string to,
+    int body,
+    int sig,
+    Vec<int> more,
+    bool packs,
+) -> Result<Graph, string> {
+    let (widths, all) = params_of(t, packs);
+    let c = Code::new(widths);
     let slot = c.push(Node::StackSlot(8 * (t.params.len() + more.len()) + 8));
     for i in 0..more.len() {
         c.store(slot, 8 * (t.params.len() + i), c.int(more[i]));
     }
     for i in 0..t.params.len() {
+        let at = all[i].at;
         let w = match t.params[i] {
-            FLOAT => c.bits(i),
-            FLOAT32 => c.bits(c.push(Node::Convert(Conversion::Promote, i))),
-            BOOL => c.word(c.with(Binary::Ne, c.with(Binary::And, i, 255), 0)),
-            default => i,
+            FLOAT => c.bits(at),
+            FLOAT32 => c.bits(c.push(Node::Convert(Conversion::Promote, at))),
+            BOOL => {
+                let v = if widths[at] == Width::I32 {
+                    c.with(Binary::ShrU, c.word(at), all[i].shift)
+                } else {
+                    at
+                };
+                c.word(c.with(Binary::Ne, c.with(Binary::And, v, 255), 0))
+            },
+            default => at,
         };
         c.store(slot, 8 * i, w);
     }
@@ -1232,7 +1290,8 @@ fn put_ffi_tables(Module m, Linked l, Outside outside) -> Result<FfiTables, stri
     let rows = open_callbacks(l, outside);
     for k in outside.callbacks {
         if let Option::Some(t) = callback_types(k.aux) {
-            let g = entry_graph(t, "coil_native_callback", k.body, k.aux, [])?;
+            // It has no more than eight parameters, so all are in registers.
+            let g = entry_graph(t, "coil_native_callback", k.body, k.aux, [], false)?;
             let _ = put(m.graph(outside.callback(k.body, k.aux), g))?;
         } else {
             raise "a callback of signature " + k.aux.show();
@@ -1427,20 +1486,6 @@ fn is_linked(string stem, Vec<string> libraries) -> bool {
     return false;
 }
 
-/// Whether a `bool` comes after eight other words.
-fn bool_on_stack(CTypes t) -> bool {
-    let words = 0;
-    for tag in t.params {
-        if tag == BOOL && words >= 8 {
-            return true;
-        }
-        if tag != FLOAT && tag != FLOAT32 {
-            words += 1;
-        }
-    }
-    return false;
-}
-
 /// Puts the C function of each `extern fn`, and the table `coil_aot_exports` with the
 /// count and the name and the address of each, which the runtime always wants. Goes
 /// behind all other code, so that a name in use is seen.
@@ -1461,14 +1506,13 @@ fn put_exports(Module m, Linked l) -> Result<unit, string> {
             }
         }
         if let Option::Some(t) = export_types(x.sig) {
-            if m.machine.packs_stack() && bool_on_stack(t) {
-                raise "`extern fn " + x.symbol + "` takes a `bool` behind the registers, which macOS on ARM passes in one byte";
-            }
+            let packs = m.machine.packs_stack();
+            let (widths, _) = params_of(t, packs);
             // It is not new when some code calls it.
-            if !m.declare(x.symbol, widths_of(t), c_width(t.ret)).unwrap_or(false) {
+            if !m.declare(x.symbol, widths, c_width(t.ret)).unwrap_or(false) {
                 raise taken;
             }
-            let g = entry_graph(t, "coil_native_export", x.body, x.sig, x.structs)?;
+            let g = entry_graph(t, "coil_native_export", x.body, x.sig, x.structs, packs)?;
             let _ = put(m.graph(x.symbol, g))?;
         } else {
             raise "`extern fn " + x.symbol + "` has a type that C has not";

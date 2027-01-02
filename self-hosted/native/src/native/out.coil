@@ -5,9 +5,12 @@ use armature::Relocation;
 use armature::compile_unit::compile;
 use armature::compiled::Body;
 use armature::data::Pointer;
+use armature::dwarf::DebugInfo;
 use armature::dwarf::InlineSite;
+use armature::dwarf::Type;
 use armature::dwarf::Line;
 use armature::dwarf::Scope;
+use armature::coff::Module as Coff;
 use armature::elf::Module as Elf;
 use armature::graph::Graph;
 use armature::image::Module as Image;
@@ -15,9 +18,13 @@ use armature::image::Plan;
 use armature::image::image_writer;
 use armature::ir::Error;
 use armature::ir::Width;
+use armature::macho::Module as Mach;
 use armature::targets::ObjectWriter;
+use armature::targets::PlatformAbi;
 use armature::targets::Session;
+use armature::targets::coff_object;
 use armature::targets::elf_object;
+use armature::targets::macho_object;
 use collections::map::HashMap;
 use native::code::said;
 use native::machine::Machine;
@@ -36,8 +43,10 @@ shared class Module {
 
 /// Such an object, and what it calls the function or the data with each symbol.
 class Told {
-    pub to: Session<Elf>,
     pub name: fn(string) -> string,
+    /// Where a function names what.
+    pub sites: fn(int) -> Result<Vec<(int, string)>, string>,
+    pub finish: fn(DebugInfo) -> Result<Vec<byte>, string>,
 }
 
 impl Module {
@@ -75,20 +84,64 @@ impl Module {
     /// names that `name` gives for the symbols.
     pub static fn debugged(Machine machine, string -> string name) -> Result<Module, string> {
         let spec = machine.native()?;
-        let elf = match spec.linux_abi() {
-            Option::Some(cpu) => Elf::tuned_unwind(cpu, spec.riscv_v, spec.features),
-            Option::None => {
-                raise "no debug information for " + machine.facts.os;
+        if let Option::Some(cpu) = spec.linux_abi() {
+            let s = new Session(Elf::tuned_unwind(cpu, spec.riscv_v, spec.features));
+            return Result::Ok(
+                new Module(
+                    machine,
+                    elf_object(s),
+                    fn (string name, Body body) use (s) => s.writer.define_compiled(name, body),
+                    Option::None,
+                    Option::Some(
+                        new Told(
+                            name,
+                            fn (int id) use (s) => s.writer.symbol_sites(id),
+                            fn (DebugInfo info) use (s) => s.writer.finish_debug_info(info),
+                        ),
+                    ),
+                    Option::None,
+                ),
+            );
+        }
+        if machine.is_windows() {
+            let s = new Session(Coff::x86_64());
+            return Result::Ok(
+                new Module(
+                    machine,
+                    coff_object(s),
+                    fn (string name, Body body) use (s) => s.writer.define_compiled(name, body),
+                    Option::None,
+                    Option::Some(
+                        new Told(
+                            name,
+                            fn (int id) use (s) => s.writer.symbol_sites(id),
+                            fn (DebugInfo info) use (s) => s.writer.finish_debug_info(info),
+                        ),
+                    ),
+                    Option::None,
+                ),
+            );
+        }
+        let s = new Session(
+            if spec.abi == PlatformAbi::AppleArm64 {
+                Mach::unwind_arm64()
+            } else {
+                Mach::unwind_x86_64()
             },
-        };
-        let s = new Session(elf);
+        );
         return Result::Ok(
             new Module(
                 machine,
-                elf_object(s),
+                macho_object(s),
                 fn (string name, Body body) use (s) => s.writer.define_compiled(name, body),
                 Option::None,
-                Option::Some(new Told(s, name)),
+                Option::Some(
+                    new Told(
+                        name,
+                        fn (int id) use (s) => s.writer.symbol_sites(id),
+                        fn (DebugInfo info) use (s) => s.writer.finish_debug_info(info),
+                    ),
+                ),
                 Option::None,
             ),
         );
@@ -209,7 +262,7 @@ impl Module {
             return s.writer.symbol_sites(id);
         }
         if let Option::Some(t) = self.told {
-            return t.to.writer.symbol_sites(id);
+            return (t.sites)(id);
         }
         return match self.to.code.lines {
             Option::Some(lines) => lines.symbol_sites(id),
@@ -231,10 +284,19 @@ impl Module {
         Vec<Line> lines,
         Vec<Scope> scopes,
         Vec<InlineSite> sites,
+        Vec<Type> types,
     ) -> Result<Vec<byte>, string> {
         if let Option::Some(t) = self.told {
             if lines.len() > 0 {
-                return t.to.writer.finish_debug_inline(lines, scopes, sites);
+                let info = DebugInfo::with_parameters(
+                    lines,
+                    Option::None,
+                    Vec::new(),
+                    scopes,
+                    sites,
+                );
+                info.types = types;
+                return (t.finish)(info);
             }
         }
         return self.finish();

@@ -1,0 +1,22 @@
+// The same with `package --opt`, whose locals are in registers and come and go.
+use env::args;
+use io::sync::println;
+
+fn work(int n, float scale) -> float {
+    let total = n + 40;
+    let share = 0.5;
+    for x in 0..3 {
+        let twice = x * 2;
+        share = share * scale;
+        total += twice;
+    }
+    if total > 1000 {
+        return work(total - n, share) + work(n - 9, scale);
+    }
+    return share;
+}
+
+fn main() {
+    let n = args().unwrap_or(Vec::new()).len();
+    let _ = println(work(n + 6, 1.5).show());
+}

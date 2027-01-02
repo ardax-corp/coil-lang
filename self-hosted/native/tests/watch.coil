@@ -51,7 +51,7 @@ fn main() {
 }
 ";
 
-fn session() -> Result<Session, string> {
+fn session(string text) -> Result<Session, string> {
     let argv: Vec<string> = [
         "--prelude",
         "../../compiler/src/prelude",
@@ -60,7 +60,7 @@ fn session() -> Result<Session, string> {
         "--strip-symbols",
         "none",
     ];
-    let l = (Builder::of(argv)).linked_text("prog.coil", PROGRAM)?;
+    let l = (Builder::of(argv)).linked_text("prog.coil", text)?;
     let runtimes = Runtimes::asked(argv, Machine::here()?)?;
     let stops = Stops::of(l);
     let make = fn () use (runtimes, l, stops) => loaded(runtimes.watched(l, page_size(), stops)?);
@@ -89,7 +89,7 @@ fn value(Session s, string of) -> string {
 }
 
 test("a program stops, steps and ends at a panic") {
-    let s = session()?;
+    let s = session(PROGRAM)?;
     assert!(s.resume().is_err());
     let inner = s.break_at("inner", Option::None)?;
     let yielded = s.break_at("13", Option::Some(Condition::read("i == 2")?))?;
@@ -134,6 +134,29 @@ test("a program stops, steps and ends at a panic") {
     assert!(s.start() != Reason::Panic);
     assert!(stack(s) == "main 32");
     assert!(s.step_operation()? == Reason::Step);
+}
+
+test("a flag that the code only asks about") {
+    let s = session(
+        "fn odd(int n) -> bool { return n % 2 == 1; }
+fn sign(int n) -> int {
+    let less = n < 7;
+    let other = odd(n);
+    if !less && !other {
+        return 1;
+    }
+    return 2;
+}
+fn main() {
+    let one = sign(3);
+}
+",
+    )?;
+    let _ = s.break_at("5", Option::None)?;
+    assert!(s.start() != Reason::Panic);
+    assert!(stack(s) == "sign 5, main 11");
+    assert!(value(s, "less") == "true");
+    assert!(value(s, "other") == "true");
 }
 
 test("the frames of a stack") {

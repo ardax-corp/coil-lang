@@ -6,6 +6,7 @@ use clock::wall_nanos;
 use collections::map::HashMap;
 use io::file::read_bytes;
 use io::file::write_bytes;
+use io::fs::remove_file;
 use io::fs::rename;
 use string::{format, from_bytes, to_bytes};
 
@@ -17,7 +18,10 @@ const MARK: string = "coil code 2\n";
 fn written(string path, Vec<byte> bytes) {
     let part = format("%s.%i", path, wall_nanos());
     if let Result::Ok(_) = write_bytes(part, bytes) {
-        let _ = rename(part, path);
+        if rename(part, path).is_err() {
+            // On Windows one that is open stays as it is.
+            let _ = remove_file(part);
+        }
     }
 }
 

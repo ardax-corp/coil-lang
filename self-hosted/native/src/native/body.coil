@@ -756,7 +756,7 @@ impl Maker {
                 }
             }
             let bytes = 8 * t.words;
-            if t.stops.len() == 0 && bytes > 0 && bytes <= LOCALS {
+            if t.noted.is_none() && t.stops.len() == 0 && bytes > 0 && bytes <= LOCALS {
                 t.at = at;
                 return at + bytes;
             }
@@ -782,14 +782,20 @@ impl Maker {
     /// Writes value `v` where a debugger looks for the locals that are it.
     fn keep_local(int v) {
         if let Option::Some(t) = self.m.c.trail {
+            if let Option::Some(noted) = t.noted {
+                for k in t.slots_of(v) {
+                    let _ = self.m.c.push(noted.node(k, self.m.known(v), -1));
+                }
+                return;
+            }
             if t.at >= 0 {
                 for k in t.slots_of(v) {
-                    self.m.c.store(self.base, t.at + 8 * k, self.m.word(v));
+                    self.m.c.store(self.base, t.at + 8 * k, self.m.made(v));
                 }
             }
             if self.note >= 0 {
                 for k in t.slots_of(v) {
-                    self.m.c.store(self.note, 8 * (k + 1), self.m.word(v));
+                    self.m.c.store(self.note, 8 * (k + 1), self.m.made(v));
                 }
             }
         }

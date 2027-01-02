@@ -209,6 +209,8 @@ extern \"/a/libour.so.2\" { fn c_void(int x); }
 extern \"gone\" { fn nothing(Q q); }
 extern fn scale(int a, float b, bool c) -> float { return b; }
 extern fn quiet(string s) { }
+extern fn late(int a, int b, int c, int d, int e, int f, int g, int h, bool i, bool j, bool k,
+    bool l, bool m, int n, float o, bool p) -> float { return o; }
 fn more(int x) -> int { return x + 1; }
 fn both(int x, int y) -> int { return x + y; }
 fn main() {
@@ -306,7 +308,9 @@ fn object() -> Result<Vec<byte>, string> {
     o.calls_back = true;
     put_call(m, o, "t_each", sig([CALLBACK, CALLBACK, INT], INT))?;
     let types = new CTypes([FLOAT, BOOL, FLOAT32, PTR], FLOAT32);
-    let _ = put(m.graph("t_callback", entry_graph(types, "coil_native_callback", 9, 9, [])?))?;
+    let _ = put(
+        m.graph("t_callback", entry_graph(types, "coil_native_callback", 9, 9, [], false)?),
+    )?;
     // `fn(int) -> int`, for the one function of that kind that is a value.
     o.open = [7];
     let tables = put_ffi_tables(m, l, o)?;
