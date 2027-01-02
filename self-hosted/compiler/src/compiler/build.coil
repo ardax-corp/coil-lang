@@ -10,6 +10,7 @@ use compiler::check::in_order_of;
 use compiler::types::is_pointer;
 use collections::map::HashMap;
 use compiler::check::Checked;
+use compiler::check::Rules;
 use compiler::check::borrowed;
 use compiler::check::Inner;
 use compiler::check::DATA;
@@ -2128,13 +2129,32 @@ impl Builder {
         stmts.push(self.add(Ty::Unit, e.start, e.end, Kind::Let(l, Option::Some(made))));
         if let Ty::Class(i, _, _) = ty {
             if let Option::Some(r) = self.checked.rules.get(i) {
-                for c in r.clauses {
-                    stmts.push(self.rule(c, l, "new " + name));
+                if r.module == self.module {
+                    for c in r.clauses {
+                        stmts.push(self.rule(c, l, "new " + name));
+                    }
+                } else if r.facts {
+                    self.fact_checks(e, r, l, name, stmts);
                 }
             }
         }
         let tail = self.add(ty, e.start, e.end, Kind::Local(l));
         return self.add(ty, e.start, e.end, Kind::Block(stmts, Option::Some(tail)));
+    }
+
+    /// The checks of a class of another module, as if they were in `e`.
+    fn fact_checks(Expr e, Rules r, int l, string name, Vec<int> stmts) {
+        let from = self.body.exprs.len();
+        let here = self.module;
+        self.module = r.module;
+        for c in r.clauses {
+            stmts.push(self.rule(c, l, "new " + name));
+        }
+        self.module = here;
+        for i in from..self.body.exprs.len() {
+            self.body.exprs[i].start = e.start;
+            self.body.exprs[i].end = e.end;
+        }
     }
 
     /// How the tree names function `at` that is called as `p`.

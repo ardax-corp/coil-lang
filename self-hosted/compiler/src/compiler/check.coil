@@ -643,11 +643,14 @@ class Checked {
 }
 
 class Rules {
-    /// Where the class is, and only there they are checked.
+    /// Where the class is, and only there they are checked but for `facts`.
     pub module: int,
     pub clauses: Vec<Contract>,
     /// Whether it is of a `readonly class`.
     pub sealed: bool,
+    /// Whether it is, and they do no more than compare numbers of the object
+    /// (`levels::is_fact`): what the optimizer may rely on, so that each `new` checks them.
+    pub facts: bool,
     /// Its `self` and the names the clauses bind.
     pub locals: Vec<Local>,
     /// The calls in the clauses whose type parameters `given` has.
@@ -4195,6 +4198,7 @@ impl Checker {
                                 self.module,
                                 c.invariants,
                                 c.is_readonly,
+                                false,
                                 Vec::new(),
                                 Vec::new(),
                             ),
@@ -11366,6 +11370,17 @@ impl Checker {
                         ),
                     );
                 }
+                if let Option::Some(i) = self.alias_at(path) {
+                    // It may be a pointer to a function.
+                    if self.aliases[i].fields.is_none() && args.len() == 0 {
+                        let ty = self.any_type(t)?;
+                        return if is_c_function(ty) {
+                            Option::Some((PTR, ty, ""))
+                        } else {
+                            Option::None
+                        };
+                    }
+                }
                 if self.names.others.contains(name) {
                     // Those of `ffi::types`.
                     return if !lent {
@@ -11392,17 +11407,6 @@ impl Checker {
                 }
                 if args.len() > 0 {
                     return Option::None;
-                }
-                if let Option::Some(i) = self.alias_at(path) {
-                    // It may be a pointer to a function.
-                    if self.aliases[i].fields.is_none() {
-                        let ty = self.any_type(t)?;
-                        return if is_c_function(ty) {
-                            Option::Some((PTR, ty, ""))
-                        } else {
-                            Option::None
-                        };
-                    }
                 }
                 let tag = c_tag(name)?;
                 Option::Some((tag, plain_of(tag)?, number_name(tag).unwrap_or("")))
@@ -17236,7 +17240,7 @@ impl Checker {
     /// are checked.
     fn new_rules(Expr e, int class, Ty made) {
         if let Option::Some(r) = self.rules.get(class) {
-            if r.module == self.module {
+            if r.module == self.module || r.sealed {
                 self.local_of[e.id] = self.locals.len();
                 self.locals.push(new Local("self", made, LocalKind::Let, Option::None));
             }

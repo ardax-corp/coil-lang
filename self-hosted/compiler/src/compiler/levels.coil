@@ -115,6 +115,18 @@ fn at_level(Vec<Contract> clauses, int level) -> Vec<Contract> {
 /// Leaves in `checked` only the clauses that `level` has checked.
 fn keep_level(Checked checked, int level) {
     checked.level = level;
+    for class in checked.rules.keys() {
+        if let Option::Some(r) = checked.rules.get(class) {
+            r.facts = r.sealed;
+            for c in r.clauses {
+                r.facts = r.facts && is_fact(checked, c.expr);
+            }
+            if level == OFF || level != ALL && !r.facts {
+                r.clauses = [];
+            }
+            checked.rules.insert(class, r);
+        }
+    }
     if level == ALL {
         return;
     }
@@ -126,17 +138,5 @@ fn keep_level(Checked checked, int level) {
     }
     for f in checked.loop_clauses.keys() {
         checked.loop_clauses.insert(f, Vec::new());
-    }
-    for class in checked.rules.keys() {
-        if let Option::Some(r) = checked.rules.get(class) {
-            let stay = r.sealed && level != OFF;
-            for c in r.clauses {
-                stay = stay && is_fact(checked, c.expr);
-            }
-            if !stay {
-                r.clauses = [];
-                checked.rules.insert(class, r);
-            }
-        }
     }
 }
