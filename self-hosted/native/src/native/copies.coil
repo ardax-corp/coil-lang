@@ -9,7 +9,7 @@ use collections::map::HashMap;
 use collections::sort_by;
 use io::sync::eprintln;
 use link::link::Linked;
-use mem::raw::load64;
+use mem::raw::{load64, store64};
 use native::code::Code;
 use native::out::Module;
 use native::system::zeros_for_c;
@@ -28,14 +28,14 @@ extern "c" {
 }
 
 /// The word of a program that says where its counts are: that of the names, then one for
-/// each site.
+/// each site. Before them is whether they have been told.
 const COPIES: string = "coil_cow_counts";
 
 /// What a program is told before it runs: `coil_cow_start(tell, counts)` has it count at
 /// `counts`, and call `tell` when it ends the process.
 const COPIES_START: string = "coil_cow_start";
 
-/// `tell`, and where the stack is that `main` was called on.
+/// `tell`, and where the stack is that `main` was called on, 0 while it does not run.
 const TELL: string = "coil_cow_tell";
 
 const STACK: string = "coil_cow_stack";
@@ -81,6 +81,11 @@ fn keep_stack(Code c, int record) {
     c.store(c.push(Node::Address(STACK)), 0, record);
 }
 
+/// `main` is back on that stack, which is then in use like any other.
+fn leave_stack(Code c) {
+    c.store(c.push(Node::Address(STACK)), 0, c.int(0));
+}
+
 fn start_graph() -> Result<Graph, string> {
     let c = Code::new([Width::I64, Width::I64]);
     c.store(c.push(Node::Address(TELL)), 0, 0);
@@ -90,16 +95,20 @@ fn start_graph() -> Result<Graph, string> {
     return c.finish(Width::I64);
 }
 
-/// Calls `tell` on the stack it knows, or on the one where it is, which is then that of the
-/// command. On `windows` the two top words of a stack say its bounds (`FIBER_START_WIN` in
+/// Calls `tell`, if nobody has told the counts yet, on the stack it knows, or on the one where
+/// it is, which is then that of the command. On `windows` the two top words of a stack say its bounds (`FIBER_START_WIN` in
 /// `stubs.coil`), which are on the stack it knows, where the program left it.
 fn ended_graph(bool windows) -> Result<Graph, string> {
     let c = Code::new(Vec::new());
     let record = c.load(c.push(Node::Address(STACK)), 0);
     let tell = c.load(c.push(Node::Address(TELL)), 0);
+    let first = c.label();
     let other = c.label();
     let same = c.label();
     let out = c.label();
+    let counts = c.load(c.push(Node::Address(COPIES)), 0);
+    c.branch(c.with(Binary::Ne, c.load(counts, -8), 0), out, first);
+    c.at(first);
     c.branch(c.with(Binary::Ne, record, 0), other, same);
     c.at(same);
     let _ = c.push(Node::Call(tell, [c.int(0), c.int(0)], Width::I64));
@@ -154,7 +163,7 @@ impl Copies {
     /// Has the program count, whose `COPIES_START` is at `start` in memory. Should it end
     /// this process itself, that prints the counts.
     pub fn start(int start) {
-        self.at = zeros_for_c(8 * (self.places.len() + 1));
+        self.at = zeros_for_c(8 * (self.places.len() + 2)) + 8;
         RUNS = Option::Some(self);
         let _ = with_function(ended, self.at, 1, 8, start);
     }
@@ -169,6 +178,7 @@ impl Copies {
     /// What `tell` would print, which then prints nothing.
     pub fn text() -> string {
         self.told = true;
+        store64(self.at - 8, 1);
         let counts: Vec<int> = [];
         for i in 0..self.places.len() {
             counts.push(load64(self.at + 8 * (i + 1)));

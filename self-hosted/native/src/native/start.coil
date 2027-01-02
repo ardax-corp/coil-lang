@@ -2,6 +2,7 @@
 // that run the program or one of its tests, and the few functions that the runtime calls.
 // `tables.coil` has their data, `stubs.coil` what is machine code.
 use native::copies::keep_stack;
+use native::copies::leave_stack;
 use native::copies::put_copies;
 use native::counters::put_counters;
 use native::out::Module;
@@ -146,6 +147,9 @@ fn main_graph(bool threads, bool cases, bool copies) -> Result<Graph, string> {
         keep_stack(c, record);
     }
     let _ = c.call("coil_rt_fiber_start", [record, top, code, ctx, c.int(0)]);
+    if copies {
+        leave_stack(c);
+    }
     c.jump(ran, Vec::new());
     c.at(ran);
     c.store(ctx, CTX_STACK_LIMIT, limit);
