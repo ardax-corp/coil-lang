@@ -13,6 +13,8 @@ use link::archive::Place;
 use link::archive::Row;
 use link::archive::Symbol;
 use link::exports::Export;
+use link::idle::Idle;
+use link::idle::idle;
 use link::locals::Locals;
 use link::locals::named;
 use link::memory::Memory;
@@ -284,6 +286,7 @@ impl Linker {
             outside.push(x.function);
             self.take(self.firsts[last] + x.function);
         }
+        self.take_busy();
         let at = 0;
         while at < self.taken.len() {
             self.reach(self.taken[at])?;
@@ -644,6 +647,58 @@ impl Linker {
             Option::Some(f) => Result::Ok(f),
             Option::None => Result::Err("the runtime has no `" + name + "`"),
         };
+    }
+
+    /// The statics that are made in any case, whoever reads them: what makes one may write
+    /// something or panic, and its value may have a `drop` that runs in the end.
+    fn take_busy() {
+        let known: HashMap<int, bool> = HashMap::new();
+        for p in 0..self.parts.len() {
+            if self.parts[p].hooks {
+                continue;
+            }
+            for x in self.parts[p].program.made {
+                // A constant that was computed has no code.
+                let gone = x.constant && self.parts[p].program.functions[x.made_by].code.is_err();
+                if !gone && !self.is_idle(self.firsts[p] + x.made_by, known) {
+                    self.keep(p, x.slot);
+                }
+            }
+        }
+    }
+
+    /// Whether function `f` does nothing but make its value (`link::idle`). `known` has the
+    /// answers so far.
+    fn is_idle(int f, HashMap<int, bool> known) -> bool {
+        if let Option::Some(yes) = known.get(f) {
+            return yes;
+        }
+        // For one that calls itself.
+        known.insert(f, false);
+        let p = self.part_of(f);
+        if p < 0 {
+            return false;
+        }
+        let program = self.parts[p].program;
+        let out = match program.functions[f - self.firsts[p]].code {
+            Result::Ok(code) => match idle(code.mir, program.drops) {
+                Idle::No => false,
+                Idle::If(calls) => {
+                    let all = true;
+                    for t in calls {
+                        all = all &&
+                              match self.number(p, t) {
+                            Result::Ok(g) => self.is_idle(g, known),
+                            Result::Err(_) => false,
+                        };
+                    }
+                    all
+                },
+            },
+            Result::Err(_) => false,
+        };
+        known.insert(f, out);
+        return out;
     }
 
     /// The static with word `slot` of part `p` is one of the program.

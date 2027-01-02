@@ -59,6 +59,15 @@ test("a static is made before main, and one nobody reads is not") {
     assert!(!names(l).contains("$A") && !names(l).contains("$C"));
 }
 
+test("a static nobody reads is made where anyone could tell") {
+    let l = linked(
+        "class Res { pub n: int } impl Res { fn drop() { } } enum One { None, Of(Res) } fn two(int n) -> Vec<int> { return [n]; } fn half(int n) -> int { return 9 / n; } static let Calls: Vec<int> = two(2); static let Ends: Res = new Res(1); static let Holds: Vec<Res> = [new Res(2)]; static let Traps: int = half(0); static let Empty: Vec<Res> = []; fn main() { }",
+    )?;
+    let all = names(l);
+    assert!(all.contains("$Ends") && all.contains("$Holds") && all.contains("$Traps"), all);
+    assert!(!all.contains("$Calls") && !all.contains("$Empty"), all);
+}
+
 test("functions of one name get names of their own") {
     let l = linked(
         "fn same<T>(T x) -> T { return x; } fn main() { let _ = same(1); let _ = same(true); let _ = same(1.5); }",

@@ -712,9 +712,16 @@ impl Suite {
     pub fn ran(Linked l, string source, string file, string at) -> Told {
         let out = nothing_told();
         let used = self.is_used(file);
-        // One with no `main` either, such as a file of macros, had only to compile.
-        if l.titles.len() == 0 && (used || l.is_library()) {
+        // One with no `main` and no statics either, such as a file of macros, had only to
+        // compile.
+        if l.titles.len() == 0 && (used || l.is_library() && l.startup.len() == 0) {
             return out;
+        }
+        if l.titles.len() == 0 && l.is_library() {
+            return match self.make.linked_text(file, source + "\n\nfn main() {}\n") {
+                Result::Ok(whole) => self.ran(whole, source, file, at),
+                Result::Err(said) => as_a_whole(false, "", said),
+            };
         }
         let program = match self.ready(l, file) {
             Result::Ok(program) => program,
