@@ -1,5 +1,5 @@
 # The compiler written in Coil (`self-hosted/`), without a Rust compiler: the
-# `edge` toolkit makes it, it makes itself, and the result runs the tests of
+# seed of `bootstrap.lock` makes it, it makes itself, and the result runs the tests of
 # its packages and the corpus. What it made can be downloaded from the run.
 # It also makes itself for ARM Linux, Windows and macOS, where the same tests
 # run. macOS only with the label `ci:macos` or when this is started by hand
@@ -41,7 +41,9 @@ jobs:
       - uses: actions/checkout@v4
       - run: python3 self-hosted/test_scripts.py
       - name: Make it, and let it make itself
-        run: self-hosted/bootstrap.py --check
+        run: self-hosted/bootstrap.py --fresh --provenance --check
+        env:
+          GH_TOKEN: ${{ github.token }}
       # An archive keeps the file modes, which an artifact drops.
       - run: tar -C target -czf self-hosted.tar.gz self-hosted
       - uses: actions/upload-artifact@v4

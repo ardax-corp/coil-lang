@@ -16,7 +16,6 @@ makes `DIR/coil-seed-x86_64-linux.tar.xz` and prints its SHA-256. In it are
 Needs xz and the static C library (in libc6-dev on Ubuntu).
 """
 
-import hashlib
 import json
 import shutil
 import sys
@@ -25,7 +24,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-from bootstrap import ARMATURE, DEPS, DOCS, GRANTS, PARTS, PRELUDE, REPO, STDLIB, checkout, run, say
+from bootstrap import ARMATURE, DEPS, DOCS, GRANTS, PARTS, PRELUDE, REPO, STDLIB, checkout, locked, run, say, sha256
 
 COIL = REPO / "target/self-hosted/coil"
 NAME = "coil-seed-x86_64-linux"
@@ -55,7 +54,7 @@ def main():
             "changed": bool(run("git", "-C", REPO, "status", "--porcelain", "--untracked-files=no")),
             "armature": ARMATURE,
             "coil-stdlib": STDLIB,
-            "made from the edge toolkit with the SHA-256": (DEPS / "edge/sha256").read_text(),
+            "seed": locked(),
             "host": "x86-64 Linux, with a C compiler that links",
             "commands": ["self-hosted/bootstrap.py --fresh --check", "target/self-hosted/coil " + " ".join(flags)],
         }
@@ -64,7 +63,7 @@ def main():
         # The same bytes for the same files.
         run("tar", "-C", temp, "--sort=name", "--mtime=@0", "--owner=0", "--group=0", "--numeric-owner", "--mode=u=rwX,go=rX",
             "-cJf", packed, NAME)
-    say(f"{hashlib.sha256(packed.read_bytes()).hexdigest()}  {packed.name}")
+    say(f"{sha256(packed)}  {packed.name}")
 
 
 if __name__ == "__main__":
