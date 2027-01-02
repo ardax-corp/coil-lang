@@ -220,10 +220,12 @@ pub mod layout {
     /// (one per young size class, laid out as the nursery's): what a
     /// region's code bumps (step 4c).
     pub const HEAP_REGION_BUMPS: i64 = 17;
-    /// Byte offsets in a heap of its free gate (non-zero while a last
-    /// owner may be freed in place) and of the flag a free sets
-    /// (`docs/internals/memory-in-coil.md`, step 8).
+    /// Byte offset in a heap of its free gate (non-zero while a last owner
+    /// may be freed in place, `docs/internals/memory-in-coil.md`, step 8).
+    /// Every thread reads it at every free, and the published span beside it,
+    /// so nothing may write to their cache line while a program runs.
     pub const HEAP_FREE_GATE: i64 = 18;
+    /// Not used any more: a write at each free held every other thread up.
     pub const HEAP_FREED_EARLY: i64 = 19;
     /// The bits of an object's header word a freed slot keeps.
     pub const HEADER_KEEP: i64 = 20;
