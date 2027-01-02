@@ -212,6 +212,18 @@ fn making() -> Vec<Flag> {
             .repeated(),
         valued("jobs", "j", "N", "", "Make code on N threads (default: one for each CPU)"),
         valued("cache", "", "DIR", "dir", "Keep the code of functions in DIR for the next time"),
+        switch(
+            "deny-warnings",
+            "",
+            "Treat a warning in the project's own files as an error, not in those of `--package`, of `.deps` or of the compiler",
+        ),
+        switch("log-json", "", "Tell what is wrong with the program on stdout, as SARIF 2.1.0")
+            .not_with(["log-lsp"]),
+        switch(
+            "log-lsp",
+            "",
+            "Tell what is wrong with the program on stdout, a line of JSON for each: a `Diagnostic` of the Language Server Protocol",
+        ),
         // For who works on the compiler: `coil` has both beside it.
         valued("prelude", "", "DIR", "dir", "The text of the runtime").unseen(),
         valued("runtime", "", "DIR", "dir", "Keep the code of the runtime in DIR").unseen(),
@@ -300,7 +312,8 @@ fn test_command() -> Command {
             "file",
             "Also write test -> file -> lines JSON (implies --coverage)",
         ),
-        switch("json", "", "NDJSON events on stdout (start, file, summary, error)"),
+        switch("json", "", "NDJSON events on stdout (start, file, summary, error)")
+            .not_with(["log-json", "log-lsp"]),
         switch("no-doc-tests", "", "Do not run the code examples in `///` docs"),
         switch(
             "doc-tests-only",
@@ -362,7 +375,8 @@ fn mutate_command() -> Command {
         ),
         valued("wall-timeout", "", "S", "", "End a mutant's run after S seconds (default 60)"),
         valued("min-score", "", "P", "", "Exit 1 when the mutation score is below P percent"),
-        switch("json", "", "NDJSON events on stdout (plan, mutant, summary, error)"),
+        switch("json", "", "NDJSON events on stdout (plan, mutant, summary, error)")
+            .not_with(["log-json", "log-lsp"]),
         switch("verbose", "v", "Print every mutant as it finishes, not only survivors"),
     ] {
         own.push(f);
@@ -483,6 +497,10 @@ fn coil() -> Command {
         package_command(),
         debug_command(),
         completions_command(),
+        Command::new(
+            "builtin-docs",
+            "Print the documentation of the builtins as JSON, for the tools that show it",
+        ),
         tool("fmt", "Format `.coil` sources (runs `coil-fmt`)"),
         tool("lsp", "Start the Coil language server over stdin/stdout (runs `coil-lsp`)"),
         tool(

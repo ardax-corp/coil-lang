@@ -11,6 +11,7 @@ use io::fs::is_dir;
 use io::fs::list_dir;
 use io::fs::remove_dir_all;
 use io::sync::eprintln;
+use io::sync::print;
 use io::sync::println;
 use link::build::Builder;
 use link::build::load;
@@ -44,7 +45,6 @@ use native::jit::loaded;
 use native::jit::open_libraries;
 use native::jit::page_size;
 use native::json::or_null;
-use native::json::quoted;
 use native::kept::int_at;
 use native::kept::put_int;
 use native::kept::put_text;
@@ -55,6 +55,7 @@ use native::order::number_of;
 use native::order::seed_in;
 use native::runtimes::Runtimes;
 use string::{format, from_bytes, slice_bytes, to_bytes};
+use syntax::report::{Form, quoted};
 use text::{Joined, Searchable, Text};
 
 /// What a test prints last when it passes, and before the text of its error.
@@ -1155,6 +1156,11 @@ impl Report {
                         told.why
                     },
                 );
+        }
+        if !s.json && s.make.form != Form::Pretty {
+            // A tool reads these, so they go out as they come.
+            let _ = print(told.said);
+            told.said = "";
         }
         let events: Vec<string> = [];
         for c in told.cases {

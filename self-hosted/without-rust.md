@@ -48,8 +48,8 @@ others can go beside them.
    without asking, as today. Modules are first looked for in `src`.
 3. (Done.) `--package`, `--dep`: the modules of each dependency by the name that the project gives
    it.
-4. What a tool reads: `--log-json`, `--log-lsp`, `--deny-warnings`, `test --json` with warnings,
-   `builtin-docs`.
+4. (Done.) What a tool reads: `--log-json`, `--log-lsp`, `--deny-warnings`, `test --json` with
+   warnings, `builtin-docs`.
 5. `dissect`.
 
 Done when spool's tests pass with this `coil`, and `spool build`, `run`, `test` and `check` work

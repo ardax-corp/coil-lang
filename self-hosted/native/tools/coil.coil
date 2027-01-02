@@ -35,8 +35,11 @@ use io::file::write_bytes;
 use io::fs::read_link;
 use io::fs::remove_file;
 use io::sync::eprintln;
+use io::sync::print;
 use io::sync::println;
 use link::build::Builder;
+use link::link::Linked;
+use native::docs::builtin_docs;
 use native::debugger::debug_command;
 use native::driver::Package;
 use native::driver::asked;
@@ -45,13 +48,13 @@ use native::driver::with_folders;
 use native::jit::loaded;
 use native::jit::open_libraries;
 use native::jit::page_size;
-use native::json::quoted;
 use native::machine::Machine;
 use native::mutate::mutate;
 use native::mutate::options_of;
 use native::runtimes::Runtimes;
 use native::suite::Suite;
 use process::{ProcessError, exec};
+use syntax::report::{Form, message_told, quoted};
 use text::{Searchable, Text};
 
 fn main() {
@@ -70,7 +73,9 @@ fn main() {
             }
         }
         // The mistake is the program's or the caller's, so there is no trace of this one.
-        let _ = eprintln(why.trim_end());
+        if why != "" {
+            let _ = eprintln(why.trim_end());
+        }
         exit(1);
     }
 }
@@ -82,11 +87,51 @@ fn run(Vec<string> given) -> Result<unit, string> {
     if let Option::Some(status) = answer(root, parsed, own, VERSION)? {
         exit(status);
     }
+    if parsed.path.len() > 0 && parsed.path[0] == "builtin-docs" {
+        let _ = println(builtin_docs(with_folders(Vec::new(), own))?);
+        return Result::Ok(());
+    }
     let what = asked(root, parsed)?;
     let argv = with_folders(what.flags, own);
     if what.debug {
         exit(debug_command(argv, what)?);
     }
+    let form = Builder::of(argv).form;
+    return match made(what, argv) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(why) => {
+            if why != "" && form != Form::Pretty && !parsed.has("json") {
+                let _ = print(message_told(form, "", why));
+                why = "";
+            }
+            Result::Err(why)
+        },
+    };
+}
+
+/// The program of `file`, whose warnings are told. An error that is told here is "".
+fn compiled(Builder make, string file) -> Result<Linked, string> {
+    return match make.linked(file) {
+        Result::Ok(l) => {
+            if make.form != Form::Pretty {
+                let _ = print(l.warnings);
+            } else if l.warnings != "" {
+                let _ = eprintln(l.warnings.trim_end());
+            }
+            Result::Ok(l)
+        },
+        Result::Err(why) => {
+            if make.form != Form::Pretty && make.is_refused() {
+                let _ = print(why);
+                why = "";
+            }
+            Result::Err(why)
+        },
+    };
+}
+
+/// Makes what was asked for, and runs it if that was.
+fn made(Package what, Vec<string> argv) -> Result<unit, string> {
     let machine = Machine::asked(argv)?;
     let here = machine.name() == (Machine::here()?).name();
     let (cc, libraries) = linker(
@@ -129,7 +174,7 @@ fn run(Vec<string> given) -> Result<unit, string> {
         });
     }
     let make = Builder::of(argv);
-    let l = make.linked(what.file)?;
+    let l = compiled(make, what.file)?;
     let runtimes = Runtimes::asked(argv, machine)?;
     if what.run {
         open_libraries(what.linked)?;

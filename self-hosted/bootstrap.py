@@ -48,6 +48,7 @@ REPO = HERE.parent
 DEPS = REPO / ".deps/self-hosted"
 PARTS = ("native", "command", "link", "opt", "compiler", "syntax", "mir")
 PRELUDE = REPO / "compiler/src/prelude"
+DOCS = REPO / "compiler/src/builtin_docs"
 GRANTS = ("-A", "--allow-libc", "--allow-memory")
 
 # The revisions that this tree is made and tested with.
@@ -178,10 +179,12 @@ def build(seed, work, out, roots, stdlib, args):
         say("it makes itself, byte for byte")
     try_out(coil, work, stdlib)
 
-    for name in ("prelude", "runtime"):
+    shutil.copytree(DOCS, work / "builtin_docs")
+    for name in ("prelude", "builtin_docs", "runtime"):
         if (out / name).exists():
             shutil.rmtree(out / name)
-    (work / "prelude").rename(out / "prelude")
+    for name in ("prelude", "builtin_docs"):
+        (work / name).rename(out / name)
     (out / "runtime").mkdir()
     os.replace(coil, out / "coil")
 

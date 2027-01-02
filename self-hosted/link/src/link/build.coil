@@ -3,6 +3,7 @@
 use compiler::compile::compile_for;
 use compiler::load::is_builtin;
 use compiler::packages::no_packages;
+use compiler::packages::OWN;
 use compiler::packages::Packages;
 use compiler::program::Program;
 use compiler::target::machine_of;
@@ -18,6 +19,11 @@ use link::memory::choose;
 use link::runtime::runtime;
 use mir::verify::verify;
 use opt::optimize::optimize_program;
+use syntax::diagnostic::Diagnostic;
+use syntax::diagnostic::Severity;
+use syntax::report::Form;
+use syntax::report::Report;
+use syntax::report::told;
 use text::{Joined, Searchable, Text};
 
 /// The text of a file.
@@ -36,6 +42,21 @@ fn named(string source) -> string {
         }
     }
     return "";
+}
+
+/// `d`, a warning, as the error that `--deny-warnings` makes of it.
+fn denied(Diagnostic d) -> Diagnostic {
+    let help = match d.help {
+        Option::Some(help) => help + "\n",
+        Option::None => "",
+    };
+    help += "a warning, an error under `--deny-warnings`";
+    if d.code != "" {
+        help = help + "; `#[allow(" + d.code + ")] { … }` around the code allows it";
+    }
+    d.severity = Severity::Error;
+    d.help = Option::Some(help);
+    return d;
 }
 
 /// How programs are made, and the parts of the runtime for each strategy that one had.
@@ -57,6 +78,12 @@ class Builder {
     seen: Option<(string, Packages)>,
     /// The paths of a file that has another text than on the disk, and that text.
     pub changed: Option<(Vec<string>, string)>,
+    /// How what is wrong with a program is told.
+    pub form: Form,
+    /// Whether a warning in the project's own files is an error.
+    deny: bool,
+    /// The files of the program made last, and the mistakes in each.
+    pub reports: Vec<Report>,
 }
 
 impl Builder {
@@ -109,6 +136,15 @@ impl Builder {
             Packages::of(argv).unwrap_or(no_packages()),
             Option::None,
             Option::None,
+            if has(argv, "--log-json") {
+                Form::Sarif
+            } else if has(argv, "--log-lsp") {
+                Form::Lsp
+            } else {
+                Form::Pretty
+            },
+            has(argv, "--deny-warnings"),
+            Vec::new(),
         );
     }
 
@@ -193,6 +229,62 @@ impl Builder {
         return out;
     }
 
+    /// Notes the mistakes in `program`, the one of `file`, as `reports`.
+    fn look_at(Program program, string file) {
+        self.reports = Vec::new();
+        let files = self.files(program, file);
+        for i in 0..files.len() {
+            let found = program.found[i];
+            let list = found.diagnostics;
+            if self.deny && list.len() > 0 && self.is_own(found.module, files[i], file) {
+                list = [];
+                for d in found.diagnostics {
+                    list.push(
+                        match d.severity {
+                            Severity::Warning => denied(d),
+                            default => d,
+                        },
+                    );
+                }
+            }
+            self.reports.push(new Report(files[i], found.source, list));
+        }
+    }
+
+    /// Whether the module at `path`, which is in the file `at`, is the project's: not the
+    /// compiler's, nor that of a dependency.
+    fn is_own(string path, string at, string file) -> bool {
+        if at.starts_with("<coil>/") || has(at.split("/"), ".deps") {
+            return false;
+        }
+        if self.packages.is_none() {
+            return true;
+        }
+        let packages = self.packages_for(file);
+        if path == "" {
+            return packages.entry == OWN;
+        }
+        return match packages.place(path.split("::")) {
+            Option::Some(found) => {
+                let (_, owner) = found;
+                owner == OWN
+            },
+            Option::None => true,
+        };
+    }
+
+    /// Whether an error is among `reports`.
+    pub fn is_refused() -> bool {
+        for r in self.reports {
+            for d in r.diagnostics {
+                if d.severity == Severity::Error {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /// Makes the runtime of programs whose memory is counted, so that a copy of this
     /// process has it.
     pub fn prepare() -> Result<unit, string> {
@@ -204,11 +296,14 @@ impl Builder {
 
     /// The whole program of `file`.
     pub fn linked(string file) -> Result<Linked, string> {
+        self.reports = Vec::new();
         return self.linked_text(file, load(file)?);
     }
 
-    /// The whole program of a file with this text.
+    /// The whole program of a file with this text, or what is wrong with it, which `reports`
+    /// has if it is in a file.
     pub fn linked_text(string file, string source) -> Result<Linked, string> {
+        self.reports = Vec::new();
         let machine = machine_of(self.flags, source);
         machine.packages = self.packages_for(file);
         let own = self;
@@ -234,11 +329,17 @@ impl Builder {
             },
             machine,
         );
-        if program.functions.len() == 0 {
-            return Result::Err(program.errors(file));
+        self.look_at(program, file);
+        let said = told(self.form, self.reports);
+        if program.functions.len() == 0 || self.deny && self.is_refused() {
+            return Result::Err(said);
         }
         let pieces = self.runtime(chosen.memory)?;
-        pieces.push(new Piece(program, "", self.files(program, file), false, exports));
+        let files: Vec<string> = [];
+        for r in self.reports {
+            files.push(r.file);
+        }
+        pieces.push(new Piece(program, "", files, false, exports));
         let linked = match self.counted {
             Option::Some(counted) => link_counted(pieces, self.cases, chosen.memory, counted),
             Option::None => link(pieces, self.cases, chosen.memory),
@@ -249,16 +350,15 @@ impl Builder {
                 // What is wrong with a function for C is told at its place, which only
                 // the text with its `extern` says.
                 let own = compile_for(chosen.source, find, machine);
-                let told = if exports.len() > 0 && own.functions.len() == 0 {
-                    own.errors(file)
-                } else {
-                    ""
-                };
+                self.reports = Vec::new();
+                if exports.len() > 0 && own.functions.len() == 0 {
+                    self.look_at(own, file);
+                }
                 return Result::Err(
-                    if told == "" {
-                        why
+                    if self.is_refused() {
+                        told(self.form, self.reports)
                     } else {
-                        told
+                        why
                     },
                 );
             },
@@ -267,7 +367,7 @@ impl Builder {
             optimize_program(l.section, l.roots());
         }
         l.settle();
-        l.warnings = program.errors(file);
+        l.warnings = said;
         l.bare = self.bare;
         return Result::Ok(l);
     }
