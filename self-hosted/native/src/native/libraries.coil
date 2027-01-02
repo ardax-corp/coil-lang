@@ -405,6 +405,22 @@ impl Libraries {
         return Result::Ok(out);
     }
 
+    /// What emcc gets besides the object of `l`, for a web page. It may have any library by a
+    /// flag.
+    pub fn for_page(Linked l) -> Vec<string> {
+        let out = self.files;
+        for (_, path) in self.parts {
+            out.push(path);
+        }
+        for x in self.more {
+            out.push(x);
+        }
+        for x in l.externs.all {
+            l.libraries.push(stem(x.library));
+        }
+        return out;
+    }
+
     fn static_of(string name) -> string {
         for (of, path) in self.parts {
             if of == name {

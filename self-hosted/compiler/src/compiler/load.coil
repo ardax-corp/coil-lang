@@ -205,6 +205,8 @@ class Modules {
     /// What the program may do when it runs.
     pub may: Permits,
     pub packages: Packages,
+    /// How many bytes C's pointers have.
+    pub pointer: int,
 }
 
 /// How far `find_cycles` is with a module.

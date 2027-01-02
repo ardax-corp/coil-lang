@@ -639,6 +639,8 @@ class Checked {
     pub units: HashMap<int, bool>,
     /// Which contracts are checked when the program runs (`compiler::levels`).
     pub level: int,
+    /// How many bytes C's pointers have.
+    pub pointer: int,
 }
 
 class Rules {
@@ -931,6 +933,7 @@ fn check_once(Modules program, Vec<Copy> copies, bool last) -> Checked {
         (0, 0),
         Vec::new(),
         Vec::new(),
+        program.pointer,
     );
     let i = 0;
     while i < next_id {
@@ -1338,6 +1341,7 @@ fn check_once(Modules program, Vec<Copy> copies, bool last) -> Checked {
         c.fixed_patterns,
         c.units,
         ALL,
+        c.pointer,
     );
 }
 
@@ -2443,6 +2447,8 @@ class Checker {
     pub operators: Vec<Later>,
     /// What each `Vec::from` that is a value takes, what the elements are, and where it is.
     pub arrays: Vec<(Ty, Ty, Expr)>,
+    /// How many bytes C's pointers have.
+    pub pointer: int,
 }
 
 /// An operator on operands of type `ty`, which was not known where it stands: `-r`
@@ -11533,7 +11539,7 @@ impl Checker {
             self.aliases[i].shape = NO_SHAPE;
             return Option::None;
         }
-        let done = lay_out(x, self.shapes)?;
+        let done = lay_out(x, self.shapes, self.pointer)?;
         self.aliases[i].shape = self.shapes.len();
         self.shapes.push(done);
         return Option::Some(self.shapes.len() - 1);

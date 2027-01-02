@@ -38,6 +38,7 @@ fn main() {
                 loader.next_id,
                 this_target().may,
                 no_packages(),
+                8,
             );
             let after = mono_nanos();
             best[0] = least(best[0], after - start);

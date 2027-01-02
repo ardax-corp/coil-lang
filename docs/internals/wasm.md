@@ -97,7 +97,8 @@ NAME=libNAME.a` names.
   program's libraries, `libc.a` and `libcompiler_builtins.a` into a module
   of C alone, which exports each C function the program calls and the few
   the runtime takes from it (`coil_rt::c_exports`). The two archives come
-  with the wasm32-wasip1 kit (`scripts/build_target_kit.py`). The program and the runtime go into that
+  with the wasm32-wasip1 kit (`scripts/build_target_kit.py`, or `scripts/wasm/system_kit.sh` from
+  the packages of a Linux distribution). The program and the runtime go into that
   module as they go into an empty one otherwise
   (`coil-wasm/src/module.rs`, `Linked::absorb`): one memory, one shadow
   stack and one function table. The C library's allocator and the
@@ -125,6 +126,9 @@ NAME=libNAME.a` names.
   `userdata`, which Coil passes as the closure's word, for a `void *`),
   the call cuts the argument and widens a result as signed; any other difference is a packaging error. A callback
   takes and returns `int` as `int64_t`, as natively.
+- **The compiler written in Coil** makes an object of the program and lets lld put it and the C
+  together, with the same calls (`self-hosted/native/README.md`, "WebAssembly"). A pointer in an
+  `extern struct` has 4 bytes there.
 - **Not yet:** a struct after `...` (#3709), and `extern struct` fields of type
   `ptr` or `string` (their layout is the 64-bit one). C on
   `wasm32-unknown-emscripten` is linked by emcc ("Emscripten" below); on
@@ -220,6 +224,12 @@ without threads; `scripts/wasm/emscripten_smoke.sh` runs the browser build's
 examples, the tests that need threads and the frame loop under Node, with and
 without threads.
 
+The compiler written in Coil makes the same `wasm32-wasip1-threads` package. Its
+engine's guard word for the first instance follows all data, so the heap begins
+after it. `self-hosted/check.py corpus --wasm --threads tests/tasks` (CI's
+`self-hosted corpus`) runs the tests of threads and tasks on
+`scripts/wasi_threads.mjs`, a host for Node with a worker for each instance.
+
 ### Emscripten
 
 `coil package --target wasm32-unknown-emscripten` packages a program for
@@ -278,6 +288,14 @@ them under Node against native `coil`, drives `scripts/wasm/frames.coil`
 through `scripts/wasm/emscripten_frames.cjs`, which does what the page
 does, and runs `scripts/wasm/c_calls.coil` with a library emcc builds; CI's
 `wasm codegen parity` job runs it with emsdk 7.0.5.
+
+The compiler written in Coil makes the same files (`self-hosted/native/README.md`,
+"WebAssembly"). It makes an object of the program and lets LLVM's linker put it
+before the base, `coil-web.a` with the flags in `coil-web-link.txt`, so the data,
+the heap and `main` are the linker's business and `coil_web_reserve` is not
+called. emcc links a program with C from `coil-web.o`, as above. The page is
+`scripts/wasm/page.html`, which the kit has too. `self-hosted/check.py pages`
+runs its programs under Node.
 
 ## How a module is built
 

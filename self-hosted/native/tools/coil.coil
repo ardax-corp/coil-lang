@@ -29,7 +29,8 @@
 // program, or the one that `--prelude DIR` names. A folder `runtime` there, or that of
 // `--runtime DIR`, keeps the runtime's code, which is for this program and this prelude alone,
 // and `--cache DIR` that of the programs. With `--target TRIPLE` `package` makes a program for
-// another machine, and `--strip-symbols none` puts debug information in it.
+// another machine, and `--strip-symbols none` puts debug information in it. LLVM's linker links
+// one of WebAssembly that calls C (`native::weblink`).
 // `test --target wasm32-wasip1 --host "COMMAND"` runs the tests as modules of WebAssembly with
 // that command, which gets the name of the module.
 use command::front::answer;
@@ -71,11 +72,13 @@ use native::module::is_module;
 use native::module::packed;
 use native::mutate::mutate;
 use native::mutate::options_of;
+use native::pagelink::page_program;
 use native::runtimes::Runtimes;
 use native::suite::Suite;
 use native::system::own_path;
 use native::system::page_size;
 use native::system::processors;
+use native::weblink::web_program;
 use native::work::do_job;
 use native::work::job_in;
 use native::work::run_case;
@@ -339,18 +342,23 @@ fn made(Package what, Parsed parsed, Vec<string> argv) -> Result<unit, string> {
         return run_here(loaded(runtimes.image(l, make.faster, page_size())?)?, what);
     }
     let t = machine.facts;
+    if machine.is_page() {
+        if what.compile || what.emit != "exe" {
+            raise "a program for " + t.triple + " is a web page, which only `coil package` makes";
+        }
+        if !(what.out.ends_with(".html") || what.out.ends_with(".js") || what.out.ends_with(".wasm")) {
+            what.out = what.out + ".html";
+        }
+        return (page_program(runtimes, l, make.faster, from, what.out)?).write(what.out);
+    }
     if machine.is_wasm() {
         if what.compile || what.emit != "exe" {
             raise "a program for " + t.triple + " is one module, which only `coil package` makes";
         }
-        if (from.to_link(l, t.os, t.arch)?).len() > 0 {
-            raise "a module of WebAssembly with C libraries is not possible yet";
-        }
         if !what.out.ends_with(".wasm") {
             what.out = what.out + ".wasm";
         }
-        // It is whole as it is.
-        if write_bytes(what.out, runtimes.object(l, make.faster)?).is_err() {
+        if write_bytes(what.out, web_program(runtimes, l, make.faster, from, what.out)?).is_err() {
             raise "cannot write `" + what.out + "`";
         }
         return Result::Ok(());

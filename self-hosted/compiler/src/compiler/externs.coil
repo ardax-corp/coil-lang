@@ -259,11 +259,11 @@ fn plain_of(int tag) -> Option<Ty> {
 
 /// The size of a value of this tag, which is what it is aligned to; none where C
 /// has no such field.
-fn width(int tag) -> Option<int> {
+fn width(int tag, int pointer) -> Option<int> {
     return match tag {
         0 => Option::Some(8),
         1 => Option::Some(8),
-        2 => Option::Some(8),
+        2 => Option::Some(pointer),
         4 => Option::Some(1),
         5 => Option::Some(1),
         6 => Option::Some(2),
@@ -272,27 +272,27 @@ fn width(int tag) -> Option<int> {
         9 => Option::Some(2),
         10 => Option::Some(4),
         11 => Option::Some(8),
-        12 => Option::Some(8),
+        12 => Option::Some(pointer),
         17 => Option::Some(4),
         default => Option::None,
     };
 }
 
 /// The size and the alignment of a field.
-fn room(int word, Vec<Shaped> all) -> Option<(int, int)> {
+fn room(int word, Vec<Shaped> all, int pointer) -> Option<(int, int)> {
     let tag = tag_of(word);
     let aux = aux_of(word);
     if tag == STRUCT {
         return Option::Some((all[aux].size, all[aux].align));
     }
     if tag == ARRAY {
-        let one = width(aux & 31)?;
+        let one = width(aux & 31, pointer)?;
         return Option::Some((one * (aux >> 5), one));
     }
     let one = if is_lent(tag) {
-        8
+        pointer
     } else {
-        width(tag)?
+        width(tag, pointer)?
     };
     return Option::Some((one, one));
 }
@@ -321,14 +321,15 @@ fn lends(int id, Vec<Shaped> all) -> bool {
 
 /// Whether C has arrays of these in a struct.
 fn in_arrays(int tag) -> bool {
-    return tag != STRING && tag != PTR && width(tag).is_some();
+    return tag != STRING && tag != PTR && width(tag, 8).is_some();
 }
 
-/// Puts the fields of `x` in their places, as C does. False where one cannot be there.
-fn lay_out(Shaped x, Vec<Shaped> all) -> Option<Shaped> {
+/// Puts the fields of `x` in their places, as C does where a pointer has so many bytes.
+/// Nothing where one cannot be there.
+fn lay_out(Shaped x, Vec<Shaped> all, int pointer) -> Option<Shaped> {
     let at = 0;
     for word in x.tags {
-        let (size, align) = room(word, all)?;
+        let (size, align) = room(word, all, pointer)?;
         if align > x.align {
             x.align = align;
         }
@@ -530,7 +531,7 @@ fn flat(int id, int from, Vec<Shaped> all) -> Vec<(int, int)> {
                 out.push(f);
             }
         } else if tag == ARRAY {
-            let one = width(aux & 31).unwrap_or(1);
+            let one = width(aux & 31, 8).unwrap_or(1);
             for k in 0..aux >> 5 {
                 out.push((at + k * one, aux & 31));
             }

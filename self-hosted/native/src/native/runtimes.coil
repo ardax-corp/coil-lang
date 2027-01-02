@@ -25,12 +25,13 @@ use native::stops::ASKED;
 use native::stops::Stops;
 use native::program::runtime_text;
 use native::runtime::runtime_section;
+use native::webc::CLibrary;
 use string::{format, to_bytes};
 use text::{Joined, Searchable, Text};
 
 /// The runtimes made so far, by the constants that hold in each.
 shared class Runtimes {
-    machine: Machine,
+    pub machine: Machine,
     source: string,
     /// The folder they are kept in, "" for none.
     pub kept: string,
@@ -87,6 +88,11 @@ impl Runtimes {
 
     /// The object of `l`, with the runtime for its memory.
     pub fn object(Linked l, bool opt) -> Result<Vec<byte>, string> {
+        return self.object_with(l, opt, CLibrary::none());
+    }
+
+    /// The same of a program of WebAssembly that calls the C in `library`.
+    pub fn object_with(Linked l, bool opt, CLibrary library) -> Result<Vec<byte>, string> {
         if self.debug {
             return program_debugged(
                 self.orders(opt),
@@ -103,6 +109,7 @@ impl Runtimes {
             l,
             self.of(l, Vec::new())?,
             self.keeper(l, opt, "")?,
+            library,
         );
     }
 
@@ -204,7 +211,7 @@ impl Runtimes {
     fn fetched(Linked l, string key, Vec<string> more) -> Result<Section, string> {
         let text = runtime_text(l.memory, self.machine.has_host(l), self.source)?;
         if self.kept == "" {
-            return runtime_section(text, self.machine.facts, more);
+            return runtime_section(text, self.machine.runtime_facts(), more);
         }
         let path = format(
             "%s/rt-%i-%s%s.mir",
@@ -216,7 +223,7 @@ impl Runtimes {
         if let Result::Ok(bytes) = read_bytes(path) {
             return read_section(bytes);
         }
-        let s = runtime_section(text, self.machine.facts, more)?;
+        let s = runtime_section(text, self.machine.runtime_facts(), more)?;
         // Without a folder to write to it is made each time.
         written(path, write_section(s));
         return Result::Ok(s);

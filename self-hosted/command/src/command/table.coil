@@ -538,6 +538,11 @@ fn package_command() -> Command {
                 "values:debug,all,none",
                 "What to leave out of the executable: `debug` (default) what a debugger reads, `all` also its names, `none` nothing",
             ),
+            switch(
+                "threads",
+                "",
+                "With `--target wasm32-unknown-emscripten`: a page whose program may start threads",
+            ),
         ],
     );
     return entry(c, "The `.coil` file, which has `main`");

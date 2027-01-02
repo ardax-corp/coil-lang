@@ -163,9 +163,24 @@ static let NOT_WASI: Vec<string> = [
     "deep-stack",
 ];
 
-/// Whether a run here, or in a host of WebAssembly with `hosted`, has what the file needs. An
-/// error names what nobody knows.
-fn has_needs(string source, bool hosted) -> Result<bool, string> {
+/// The needs that a module of WebAssembly cannot meet: `may` are those of `NOT_WASI` it can.
+fn unmet(Vec<string> may) -> Vec<string> {
+    let out: Vec<string> = [];
+    for name in NOT_WASI {
+        let met = false;
+        for x in may {
+            met = met || x == name;
+        }
+        if !met {
+            out.push(name);
+        }
+    }
+    return out;
+}
+
+/// Whether a run that has nothing of what is in `unmet` has what the file needs. An error names
+/// what nobody knows.
+fn has_needs(string source, Vec<string> unmet) -> Result<bool, string> {
     for line in told(source, "needs") {
         for name in line.split(" ") {
             if name == "wasm" || name == "unix" && target::os() == "windows" {
@@ -187,11 +202,9 @@ fn has_needs(string source, bool hosted) -> Result<bool, string> {
             if !known {
                 raise "unknown `// @needs` feature `" + name + "`";
             }
-            if hosted && name != "" {
-                for x in NOT_WASI {
-                    if x == name {
-                        return Result::Ok(false);
-                    }
+            for x in unmet {
+                if x == name {
+                    return Result::Ok(false);
                 }
             }
         }

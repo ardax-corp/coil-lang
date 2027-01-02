@@ -37,6 +37,12 @@ use native::conventions::moves_of;
 use native::conventions::number_size;
 use native::machine::Machine;
 use native::stubs::C_CALL;
+use native::webc::CLibrary;
+use native::webc::C_NAME;
+use native::webc::Passed;
+use native::webc::bytes_of_tag;
+use native::webc::web_call;
+use native::webc::web_result;
 use string::to_bytes;
 use text::{Searchable, Text};
 
@@ -125,6 +131,8 @@ const CLOSURE: int = 0xffffffff;
 const WAY: string = "coil_native_va_call_";
 
 const THUNK: string = "coil_cb_thunk_";
+
+const FREES: string = "coil_c_free_";
 
 /// The names of C's own library, which every program is linked with.
 static let OF_C: Vec<string> = ["c", "system", "system.b", "ucrtbase", "msvcrt"];
@@ -305,7 +313,12 @@ fn layout(int id, ExternSig sig) -> Result<CStruct, string> {
             if size == 0 {
                 raise "a field of a struct with no C type";
             }
-            if f.offset % size != 0 {
+            // A pointer has four bytes in WebAssembly.
+            if f.offset % if size == 8 && bytes_of_tag(tag_of(f.tag)) == 4 {
+                4
+            } else {
+                size
+            } != 0 {
                 raise "a packed struct by its value";
             }
         }
@@ -487,6 +500,8 @@ shared class Outside {
     pub callbacks: Vec<Callback>,
     /// The signatures of those whose function is only known when it runs.
     pub open: Vec<int>,
+    /// What a module of WebAssembly is linked with.
+    pub library: CLibrary,
 }
 
 class Callback {
@@ -496,7 +511,15 @@ class Callback {
 
 impl Outside {
     pub static fn new(Machine machine, bool calls_back, bool looks_up) -> Outside {
-        return new Outside(machine, calls_back, looks_up, Vec::new(), Vec::new(), Vec::new());
+        return new Outside(
+            machine,
+            calls_back,
+            looks_up,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            CLibrary::none(),
+        );
     }
 
     pub static fn of(Linked l, Machine machine) -> Outside {
@@ -595,12 +618,12 @@ fn extern_call<T: Caller>(
     let ret = how.ret;
     if outside.machine.is_system_v() {
         r = c_node(x, outside, system_v(x, outside, how, given, buffer, args[2]));
+    } else if outside.machine.is_wasm() {
+        ret = in_memory(ret);
+        r = web(x, outside, sig, how, given, buffer, args[2])?;
     } else {
         let to = x.word_of(args[2]);
-        if let CRet::Struct { id, size, floats: _ } = ret {
-            // It is in the buffer in any case.
-            ret = CRet::Struct { id: id, size: size, floats: Vec::new() };
-        }
+        ret = in_memory(ret);
         let moves = moves_of(
             outside.machine,
             c_values(sig, how)?,
@@ -626,6 +649,88 @@ fn extern_call<T: Caller>(
         let _ = c.call("coil_native_ffi_done", [x.ctx()]);
     }
     return Result::Ok(out);
+}
+
+/// What is given, where a struct is in the buffer in any case.
+fn in_memory(CRet ret) -> CRet {
+    return match ret {
+        CRet::Struct { id, size, floats: _ } => CRet::Struct {
+            id: id,
+            size: size,
+            floats: Vec::new(),
+        },
+        default => ret,
+    };
+}
+
+/// The call of a C function in WebAssembly (`native::webc`): of the one in the library, or by
+/// `address` of one that the program only has a pointer to.
+fn web<T: Caller>(
+    T x,
+    Outside outside,
+    ExternSig sig,
+    CCall how,
+    Vec<Given> given,
+    int buffer,
+    int address,
+) -> Result<int, string> {
+    let c = x.code();
+    let passed: Vec<Passed> = [];
+    for i in 0..given.len() {
+        passed
+            .push(
+                match given[i] {
+                    Given::Word(v) => Passed::Word(v, bytes_of_tag(tag_at(sig, i))),
+                    Given::Float(v) => Passed::Float(v),
+                    Given::Single(v) => Passed::Single(v),
+                    Given::At(at) => match how.args[i] {
+                        CArg::Struct { id, size: _, lends: _ } => Passed::Bytes(
+                            at,
+                            layout(id, sig)?,
+                        ),
+                        default => Passed::Word(at, 4),
+                    },
+                },
+            );
+    }
+    let ret = match c_result(sig, how.ret)? {
+        Option::Some(CValue::Word(_)) => Option::Some(CValue::Word(bytes_of_tag(tag_of(sig.ret)))),
+        other => other,
+    };
+    let to = if outside.library.functions.contains(sig.symbol) {
+        0
+    } else {
+        x.word_of(address)
+    };
+    let call = web_call(
+        c,
+        outside.library,
+        sig.symbol,
+        to,
+        passed,
+        if how.variadic {
+            sig.params.len()
+        } else {
+            -1
+        },
+        ret,
+        buffer,
+    )?;
+    let r = c_node(x, outside, call.node);
+    if call.lent >= 0 && call.lent != buffer {
+        // The slots of the function stay until C is done: this is no call in its place.
+        c.store(call.lent, 0, 0);
+    }
+    return Result::Ok(web_result(c, ret, call.gives, r, buffer));
+}
+
+/// The tag of argument `i` of a call.
+fn tag_at(ExternSig sig, int i) -> int {
+    return if let Option::Some(all) = sig.variadic {
+        tag_of(all[i])
+    } else {
+        tag_of(sig.params[i])
+    };
 }
 
 /// The call itself, and what is around it where C may call the program.
@@ -687,11 +792,7 @@ fn system_v<T: Caller>(
 fn c_values(ExternSig sig, CCall how) -> Result<Vec<CValue>, string> {
     let out: Vec<CValue> = [];
     for i in 0..how.args.len() {
-        let tag = if let Option::Some(all) = sig.variadic {
-            tag_of(all[i])
-        } else {
-            tag_of(sig.params[i])
-        };
+        let tag = tag_at(sig, i);
         out.push(
             match how.args[i] {
                 CArg::Float => CValue::Float(8),
@@ -1169,37 +1270,54 @@ fn export_types(int sig) -> Option<CTypes> {
     return Option::Some(new CTypes(params, tags[sig & 7]));
 }
 
-fn c_width(int tag) -> Width {
+fn c_width(int tag, bool wasm) -> Width {
     return match tag {
         FLOAT => Width::F64,
         FLOAT32 => Width::F32,
         VOID => Width::Void,
-        default => Width::I64,
+        default => if wasm && bytes_of_tag(tag) < 8 {
+            Width::I32
+        } else {
+            Width::I64
+        },
     };
 }
 
-fn widths_of(CTypes t) -> Vec<Width> {
+fn widths_of(CTypes t, bool wasm) -> Vec<Width> {
     let out: Vec<Width> = [];
     for tag in t.params {
-        out.push(c_width(tag));
+        out.push(c_width(tag, wasm));
     }
     return out;
 }
 
 /// The code of a C function of types `t` that calls `to` on the number `body`, the word
-/// `sig`, its arguments as words with the numbers `more` behind them, and their count.
-fn entry_graph(CTypes t, string to, int body, int sig, Vec<int> more) -> Result<Graph, string> {
-    let c = Code::new(widths_of(t));
+/// `sig`, its arguments as words with the numbers `more` behind them, and their count. With
+/// `wasm` it is one of WebAssembly.
+fn entry_graph(
+    CTypes t,
+    string to,
+    int body,
+    int sig,
+    Vec<int> more,
+    bool wasm,
+) -> Result<Graph, string> {
+    let c = Code::new(widths_of(t, wasm));
     let slot = c.push(Node::StackSlot(8 * (t.params.len() + more.len()) + 8));
     for i in 0..more.len() {
         c.store(slot, 8 * (t.params.len() + i), c.int(more[i]));
     }
     for i in 0..t.params.len() {
+        let given = if c_width(t.params[i], wasm) == Width::I32 {
+            c.push(Node::Convert(Conversion::ZeroExtend, i))
+        } else {
+            i
+        };
         let w = match t.params[i] {
             FLOAT => c.bits(i),
             FLOAT32 => c.bits(c.push(Node::Convert(Conversion::Promote, i))),
-            BOOL => c.word(c.with(Binary::Ne, c.with(Binary::And, i, 255), 0)),
-            default => i,
+            BOOL => c.word(c.with(Binary::Ne, c.with(Binary::And, given, 255), 0)),
+            default => given,
         };
         c.store(slot, 8 * i, w);
     }
@@ -1208,10 +1326,14 @@ fn entry_graph(CTypes t, string to, int body, int sig, Vec<int> more) -> Result<
         match t.ret {
             FLOAT => c.float(r),
             FLOAT32 => c.push(Node::Convert(Conversion::Demote, c.float(r))),
-            default => r,
+            default => if c_width(t.ret, wasm) == Width::I32 {
+                c.push(Node::Convert(Conversion::Truncate, r))
+            } else {
+                r
+            },
         },
     );
-    return c.finish(c_width(t.ret));
+    return c.finish(c_width(t.ret, wasm));
 }
 
 /// What the start of the program tells the runtime of C: whether there is a table
@@ -1232,7 +1354,8 @@ fn put_ffi_tables(Module m, Linked l, Outside outside) -> Result<FfiTables, stri
     let rows = open_callbacks(l, outside);
     for k in outside.callbacks {
         if let Option::Some(t) = callback_types(k.aux) {
-            let g = entry_graph(t, "coil_native_callback", k.body, k.aux, [])?;
+            let wasm = m.machine.is_wasm();
+            let g = entry_graph(t, "coil_native_callback", k.body, k.aux, [], wasm)?;
             let _ = put(m.graph(outside.callback(k.body, k.aux), g))?;
         } else {
             raise "a callback of signature " + k.aux.show();
@@ -1254,7 +1377,7 @@ fn put_ffi_tables(Module m, Linked l, Outside outside) -> Result<FfiTables, stri
         put_structs(m, shapes)?;
     }
     let linked = if outside.looks_up {
-        put_linked(m, l.externs.all, l.libraries)?
+        put_linked(m, l.externs.all, l.libraries, outside.library)?
     } else {
         0
     };
@@ -1305,7 +1428,8 @@ fn open_callbacks(Linked l, Outside outside) -> Vec<Callback> {
     }
     for i in 0..l.section.bodies.len() {
         let b = l.section.bodies[i];
-        if !used.contains(b.entry ?? -1) {
+        let label = b.entry ?? -1;
+        if !used.contains(label) {
             continue;
         }
         for aux in outside.open {
@@ -1317,8 +1441,8 @@ fn open_callbacks(Linked l, Outside outside) -> Vec<Callback> {
                     t.params.len()
                 };
                 if b.func.params.len() == n {
-                    let _ = outside.callback(i, aux);
-                    out.push(new Callback(i, aux));
+                    let _ = outside.callback(label, aux);
+                    out.push(new Callback(label, aux));
                 }
             }
         }
@@ -1357,20 +1481,35 @@ fn put_structs(Module m, Vec<Shaped> shapes) -> Result<unit, string> {
 }
 
 /// The table of the C functions: the library, the name and the address of each. Gives
-/// how many there are.
-fn put_linked(Module m, Vec<External> all, Vec<string> libraries) -> Result<int, string> {
+/// how many there are. Code of WebAssembly calls those of `library` by their names, and the
+/// runtime only one that frees what another gave: no other has an address.
+fn put_linked(
+    Module m,
+    Vec<External> all,
+    Vec<string> libraries,
+    CLibrary library,
+) -> Result<int, string> {
+    let frees: Vec<string> = [];
+    if m.machine.is_wasm() {
+        for x in all {
+            if x.free >= 0 && library.functions.contains(all[x.free].symbol) {
+                frees.push(all[x.free].symbol);
+            }
+        }
+        put_frees(m, frees)?;
+    }
     let table: Vec<int> = [];
     let to: Vec<Pointer> = [];
     let texts: HashMap<string, string> = HashMap::new();
     for x in all {
-        let library = library_stem(x.library);
+        let of = library_stem(x.library);
         // A program has the address of what it only knows by a pointer. The runtime says
         // of a library that is not here that it is not linked.
-        if x.pointer != "" || !is_linked(library, libraries) {
+        if x.pointer != "" || !is_linked(of, libraries) {
             continue;
         }
         let row = 8 * table.len();
-        for text in [library, x.symbol] {
+        for text in [of, x.symbol] {
             if !texts.contains(text) {
                 let name = "coil_rt_linked_" + texts.len().show();
                 let bytes = to_bytes(text);
@@ -1379,9 +1518,18 @@ fn put_linked(Module m, Vec<External> all, Vec<string> libraries) -> Result<int,
                 texts.insert(text, name);
             }
         }
-        to.push(new Pointer(row, texts.get(library).unwrap_or(""), 0));
+        to.push(new Pointer(row, texts.get(of).unwrap_or(""), 0));
         to.push(new Pointer(row + 8, texts.get(x.symbol).unwrap_or(""), 0));
-        to.push(new Pointer(row + 16, x.symbol, 0));
+        if m.machine.is_wasm() {
+            for name in frees {
+                if name == x.symbol {
+                    to.push(new Pointer(row + 16, FREES + name, 0));
+                    break;
+                }
+            }
+        } else {
+            to.push(new Pointer(row + 16, x.symbol, 0));
+        }
         for _ in 0..3 {
             table.push(0);
         }
@@ -1392,6 +1540,24 @@ fn put_linked(Module m, Vec<External> all, Vec<string> libraries) -> Result<int,
     return Result::Ok(table.len() / 3);
 }
 
+/// The functions of WebAssembly by which the runtime calls the C functions `names`, each of which
+/// frees a text: it has two words for any.
+fn put_frees(Module m, Vec<string> names) -> Result<unit, string> {
+    let made: HashMap<string, bool> = HashMap::new();
+    for name in names {
+        if made.contains(name) {
+            continue;
+        }
+        made.insert(name, true);
+        let c = Code::new([Width::I64, Width::I64]);
+        let low = c.push(Node::Convert(Conversion::Truncate, 0));
+        let _ = c.push(Node::Direct(C_NAME + name, [low], Width::Void));
+        c.ret(c.int(0));
+        let _ = put(m.graph(FREES + name, c.finish(Width::I64)?))?;
+    }
+    return Result::Ok(());
+}
+
 /// `foo` for `/a/libfoo.so.1`, as `dload_request_stem` in `common/src/host.rs`.
 fn library_stem(string name) -> string {
     let parts = name.split("/");
@@ -1399,7 +1565,7 @@ fn library_stem(string name) -> string {
     if stem.contains(".so.") {
         stem = stem.split(".so.")[0];
     } else {
-        for end in [".so", ".dylib", ".dll"] {
+        for end in [".so", ".dylib", ".dll", ".a", ".o"] {
             if stem.ends_with(end) {
                 stem = stem.slice(0, stem.len() - end.len()).unwrap_or(stem);
                 break;
@@ -1465,10 +1631,10 @@ fn put_exports(Module m, Linked l) -> Result<unit, string> {
                 raise "`extern fn " + x.symbol + "` takes a `bool` behind the registers, which macOS on ARM passes in one byte";
             }
             // It is not new when some code calls it.
-            if !m.declare(x.symbol, widths_of(t), c_width(t.ret)).unwrap_or(false) {
+            if !m.declare(x.symbol, widths_of(t, false), c_width(t.ret, false)).unwrap_or(false) {
                 raise taken;
             }
-            let g = entry_graph(t, "coil_native_export", x.body, x.sig, x.structs)?;
+            let g = entry_graph(t, "coil_native_export", x.body, x.sig, x.structs, false)?;
             let _ = put(m.graph(x.symbol, g))?;
         } else {
             raise "`extern fn " + x.symbol + "` has a type that C has not";

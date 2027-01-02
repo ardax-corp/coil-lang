@@ -1,0 +1,179 @@
+// What a module for a web page has of Emscripten's C library instead of its own. The functions
+// `coil_web_…` and `coil_wasi_…` are those of `scripts/wasm/web_base.c`, which every such
+// program is linked with (`native::pagelink`). Its JavaScript runs C's constructors, then
+// `main`, and may call the module again for each frame.
+use armature::graph::Graph;
+use armature::ir::Binary;
+use armature::ir::Conversion;
+use armature::ir::Node;
+use armature::ir::Width;
+use armature::wasm_target::preview1;
+use native::code::Code;
+use native::code::said;
+use native::wasi::STATE_BYTES;
+use native::wasi::WASI;
+use native::webc::C_NAME;
+use string::slice_bytes;
+use text::Searchable;
+
+/// C's `main`, as clang names it.
+const PAGE_MAIN: string = "__main_argc_argv";
+
+/// Gives the thread of the page a place for its state at the low end of its stack, behind the
+/// word that C's library may keep there. May be done twice.
+const PAGE_THREAD: string = "coil_page_thread";
+
+/// Puts out what C's library still has of a line.
+const PAGE_FLUSH: string = "coil_page_flush";
+
+const THREAD_RUN: string = "coil_page_run";
+
+/// The largest block: a number of 32 bits with a sign.
+const MOST_PAGES: int = 0x7fff0000;
+
+/// Calls the function `name` of C on words, and gives its result as one.
+fn on_c(Code c, string name, Vec<(int, Width)> args, Width gives) -> int {
+    let passed: Vec<int> = [];
+    for (v, w) in args {
+        passed
+            .push(
+                if w == Width::I32 {
+                    c.push(Node::Convert(Conversion::Truncate, v))
+                } else {
+                    v
+                },
+            );
+    }
+    let r = c.push(Node::Direct(C_NAME + name, passed, gives));
+    return match gives {
+        Width::Void => c.int(0),
+        Width::I32 => c.push(Node::Convert(Conversion::SignExtend, r)),
+        default => r,
+    };
+}
+
+/// The function `name`, if it is one that only such a module has or has in another way.
+/// `exit` and `pages` are the names of those that end the program and give it memory.
+fn page_graph(
+    string name,
+    string exit,
+    string pages,
+    bool threads,
+) -> Result<Option<Graph>, string> {
+    let (w, half) = (Width::I64, Width::I32);
+    if name.starts_with(WASI) {
+        let field = slice_bytes(name, WASI.len(), name.len()).unwrap_or("");
+        let (count, wide) = match preview1(field) {
+            Result::Ok(known) => known,
+            Result::Err(why) => {
+                raise name + ": " + said(why);
+            },
+        };
+        let c = Code::new(words(count));
+        let args: Vec<(int, Width)> = [];
+        for k in 0..count {
+            args.push(
+                (
+                    k,
+                    if wide >> k & 1 != 0 {
+                        w
+                    } else {
+                        half
+                    },
+                ),
+            );
+        }
+        c.ret(
+            on_c(
+                c,
+                name,
+                args,
+                if field == "proc_exit" {
+                    Width::Void
+                } else {
+                    half
+                },
+            ),
+        );
+        return Result::Ok(Option::Some(c.finish(w)?));
+    }
+    if name == exit {
+        let c = Code::new(words(1));
+        c.ret(on_c(c, "coil_web_exit", [(0, half)], Width::Void));
+        return Result::Ok(Option::Some(c.finish(w)?));
+    }
+    if name == pages {
+        let c = Code::new(words(2));
+        let fits = c.label();
+        let none = c.label();
+        c.branch(c.op(Binary::LtU, 0, c.int(MOST_PAGES)), fits, none);
+        c.at(none);
+        c.ret(c.int(0));
+        c.at(fits);
+        // An address may be past the first half of the memory.
+        c.ret(
+            c.with(Binary::And, on_c(c, "coil_web_pages", [(0, half), (1, half)], half), 0xffffffff),
+        );
+        return Result::Ok(Option::Some(c.finish(w)?));
+    }
+    if name == PAGE_FLUSH {
+        let c = Code::new(Vec::new());
+        c.ret(on_c(c, "coil_web_flush", Vec::new(), Width::Void));
+        return Result::Ok(Option::Some(c.finish(w)?));
+    }
+    if !threads {
+        return Result::Ok(Option::None);
+    }
+    return of_threads(name);
+}
+
+/// The same for what only one with threads has.
+fn of_threads(string name) -> Result<Option<Graph>, string> {
+    let (w, half) = (Width::I64, Width::I32);
+    if name == PAGE_THREAD {
+        let c = Code::new(Vec::new());
+        let low = on_c(c, "coil_web_stack_low", Vec::new(), half);
+        let sp = c.call("coil_wasm_sp", Vec::new());
+        c.ret(c.call("coil_wasm_stack", [c.with(Binary::Add, low, 2 * STATE_BYTES), sp]));
+        return Result::Ok(Option::Some(c.finish(w)?));
+    }
+    if name == "coil_wasm_spawn" {
+        let c = Code::new(words(1));
+        let run = c.push(Node::Address(THREAD_RUN));
+        let r = on_c(c, "coil_web_spawn", [(run, half), (0, half)], half);
+        c.ret(c.word(c.with(Binary::LtS, r, 0)));
+        return Result::Ok(Option::Some(c.finish(w)?));
+    }
+    if name == "coil_wasm_wait" {
+        let c = Code::new(words(3));
+        c.ret(on_c(c, "coil_web_wait", [(0, half), (1, half), (2, w)], half));
+        return Result::Ok(Option::Some(c.finish(w)?));
+    }
+    if name == "coil_wasm_notify" {
+        let c = Code::new(words(2));
+        c.ret(on_c(c, "coil_web_notify", [(0, half), (1, half)], half));
+        return Result::Ok(Option::Some(c.finish(w)?));
+    }
+    return Result::Ok(Option::None);
+}
+
+fn words(int n) -> Vec<Width> {
+    let out: Vec<Width> = [];
+    for _ in 0..n {
+        out.push(Width::I64);
+    }
+    return out;
+}
+
+/// C's `main`, for the program that `start` runs.
+fn page_main(string start, bool threads) -> Result<Graph, string> {
+    let c = Code::new([Width::I32, Width::I32]);
+    let _ = c.push(Node::Direct(C_NAME + "coil_web_args", [0, 1], Width::Void));
+    if threads {
+        let _ = c.call(PAGE_THREAD, Vec::new());
+    }
+    let _ = c.push(Node::Direct(start, Vec::new(), Width::Void));
+    let _ = c.call(PAGE_FLUSH, Vec::new());
+    c.ret(c.push(Node::Const(Width::I32, 0)));
+    return c.finish(Width::I32);
+}

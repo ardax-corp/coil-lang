@@ -1,16 +1,22 @@
 // What a program is made for: the processor, the system and with them the file format and
 // the way C functions are called.
 use armature::targets::{Isa, PlatformAbi, TargetSpec};
+use collections::vec::VecEq;
 use compiler::target::{Target, target_of, this_target};
 use link::link::Linked;
 use native::processor::features_of;
 use text::{Joined, Searchable};
+
+/// Armature's name for modules whose threads are instances of them on one memory.
+const THREADS: string = "wasm32-wasip1-threads";
 
 class Machine {
     /// What `target::arch()` and the like say to the program.
     pub facts: Target,
     /// What Armature makes machine code for, and nothing for WebAssembly.
     pub spec: Option<TargetSpec>,
+    /// Whether the threads of a module of WebAssembly are instances of it on one memory.
+    pub shared: bool,
 }
 
 impl Machine {
@@ -18,7 +24,7 @@ impl Machine {
     /// that has what all of its kind have (`native::processor`).
     pub static fn of(Target facts, string cpu) -> Result<Machine, string> {
         if facts.arch == "wasm32" {
-            return Result::Ok(new Machine(facts, Option::None));
+            return Result::Ok(new Machine(facts, Option::None, facts.env == "threads"));
         }
         let object = match facts.described {
             Option::Some(d) => d.object,
@@ -44,11 +50,11 @@ impl Machine {
                 spec = spec.with(one);
             }
         }
-        return Result::Ok(new Machine(facts, Option::Some(spec)));
+        return Result::Ok(new Machine(facts, Option::Some(spec), false));
     }
 
     /// The one that `--target` names among the arguments `argv`, or else this one, with the
-    /// processor of `--target-cpu`, or else `cpu`.
+    /// processor of `--target-cpu`, or else `cpu`. A web page has threads with `--threads`.
     pub static fn asked(Vec<string> argv, string cpu) -> Result<Machine, string> {
         let t = target_of(argv)?;
         if cpu == "native" && t.triple != this_target().triple {
@@ -64,7 +70,14 @@ impl Machine {
                 cpu = argv[i + 1];
             }
         }
-        return Machine::of(t, cpu);
+        let m = Machine::of(t, cpu)?;
+        if argv.contains("--threads") {
+            if !m.is_page() {
+                raise "`--threads` is for `--target wasm32-unknown-emscripten`";
+            }
+            m.shared = true;
+        }
+        return Result::Ok(m);
     }
 
     /// The one this compiler runs on.
@@ -84,6 +97,9 @@ impl Machine {
         } else {
             "-" + self.facts.env
         };
+        if self.is_page() && self.shared {
+            env = "-threads";
+        }
         let more = match self.spec {
             Option::Some(spec) => spec.features.names(),
             Option::None => "",
@@ -106,9 +122,38 @@ impl Machine {
         return l.has_host() && !self.is_wasm();
     }
 
-    /// The name that Armature has for such a module.
+    /// Whether its threads are instances of such a module on one memory.
+    pub fn has_instances() -> bool {
+        return self.shared;
+    }
+
+    /// Whether programs for it run in a web page, with Emscripten's C library and JavaScript.
+    pub fn is_page() -> bool {
+        return self.facts.os == "emscripten";
+    }
+
+    /// What `target::os()` and the like say to the runtime: in a page it has the functions of
+    /// WASI too.
+    pub fn runtime_facts() -> Target {
+        let facts = self.facts;
+        if self.is_page() {
+            facts.os = "wasi";
+            facts.env = if self.shared {
+                "threads"
+            } else {
+                ""
+            };
+        }
+        return facts;
+    }
+
+    /// The name that Armature has for such a module, without C in it.
     pub fn module_name() -> string {
-        return "wasm32-wasip1";
+        return if self.has_instances() {
+            THREADS
+        } else {
+            "wasm32-wasip1"
+        };
     }
 
     /// What Armature makes machine code for.

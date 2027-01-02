@@ -52,9 +52,12 @@ use native::tables::facts_of;
 use native::tables::done;
 use native::tables::put_tables;
 use native::views::viewed;
+use native::wasm::THREAD_START;
+use native::wasm::left_to_c;
 use native::wasm::own_data;
 use native::wasm::own_graph;
 use native::wasm::shims;
+use native::webc::CLibrary;
 use native::whole::Needs;
 use native::whole::Program;
 use native::whole::Whole;
@@ -108,21 +111,27 @@ fn runtime_text(Memory memory, bool library, string source) -> Result<string, st
     return runtime_source(source, runtime_flags(memory, library));
 }
 
-/// The object file of `l`, which `put_program` fills.
+/// The object file of `l`, which `put_program` fills. With a `library` of C one of WebAssembly
+/// is no whole module but an object for the linker too.
 fn program_object(
     Orders how,
     Machine machine,
     Linked l,
     Section runtime,
     string -> Kept keep,
+    CLibrary library,
 ) -> Result<Vec<byte>, string> {
     let m = Module::object(machine)?;
+    m.link_c(library);
     if machine.is_wasm() {
         let names: Vec<string> = [];
         for b in runtime.bodies {
             names.push(b.name);
         }
         for (of, name) in shims(names) {
+            m.rename(of, name);
+        }
+        for (of, name) in left_to_c(library) {
             m.rename(of, name);
         }
     }
@@ -205,6 +214,7 @@ fn put_program(
 ) -> Result<unit, string> {
     let facts = facts_of(l);
     let outside = Outside::of(l, m.machine);
+    outside.library = m.library;
     // C may call back on a thread of its own.
     facts.threads = facts.threads || outside.calls_back || m.machine.has_host(l);
     let kit = new Kit(
@@ -328,6 +338,9 @@ fn put_program(
             parts.want(symbol_of(name));
         }
     }
+    if m.machine.has_instances() && !m.machine.is_page() {
+        parts.want(THREAD_START);
+    }
     if l.exports.len() > 0 && !m.machine.is_wasm() {
         parts.want("coil_native_export");
     }
@@ -379,7 +392,7 @@ fn put_program(
                     },
                 }
             } else if m.machine.is_wasm() {
-                if let Option::Some(g) = own_graph(symbol)? {
+                if let Option::Some(g) = own_graph(symbol, m.library, m.machine.has_instances())? {
                     crew.add(symbol, symbol, g)?;
                 } else if let Option::Some(bytes) = own_data(symbol) {
                     done(symbol, m.data(symbol, bytes, 8, false))?;

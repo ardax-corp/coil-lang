@@ -1,0 +1,45 @@
+// The script and the page of a program for the web.
+use native::pagelink::in_html;
+use native::pagelink::with_memory;
+use native::webc::memory_pages;
+use tests::assert;
+
+/// A module that imports a function, a table and a memory with these limits.
+fn importing(Vec<int> limits) -> Vec<byte> {
+    let all: Vec<int> = [3, 1, 101, 1, 102, 0, 0, 1, 101, 1, 116, 1, 0x70, 0, 1, 1, 101, 1, 109, 2];
+    for n in limits {
+        all.push(n);
+    }
+    let out: Vec<byte> = [];
+    for n in [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 0, 1, 7, 2, all.len()] {
+        out.push(n as byte);
+    }
+    for n in all {
+        out.push(n as byte);
+    }
+    return out;
+}
+
+test("the memory a module imports") {
+    assert!(memory_pages(importing([3, 0x92, 2, 0x80, 0x80, 2]))? == 274);
+    assert!(memory_pages(importing([0, 7]))? == 7);
+    let none: Vec<byte> = [];
+    for n in [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0] {
+        none.push(n as byte);
+    }
+    assert!(memory_pages(none)? == 0);
+    assert!(memory_pages(importing([0])).is_err());
+}
+
+test("the script makes the memory that the module needs") {
+    let script = "a();m=new WebAssembly.Memory({initial:12,maximum:32768,shared:true});b()";
+    let fits = "a();m=new WebAssembly.Memory({initial:18,maximum:32768,shared:true});b()";
+    assert!(with_memory(script, 18)? == fits);
+    assert!(with_memory(script, 12)? == script);
+    assert!(with_memory(script + script, 18).is_err());
+    assert!(with_memory("no memory here", 18).is_err());
+}
+
+test("a name in a page") {
+    assert!(in_html("a<b>&\"c\"") == "a&lt;b&gt;&amp;&quot;c&quot;");
+}

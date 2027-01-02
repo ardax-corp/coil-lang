@@ -1,0 +1,144 @@
+// What a module of WebAssembly says of its functions, and what of a call goes where for C.
+use armature::wasm::Module;
+use armature::ir::Error;
+use armature::ir::Function;
+use armature::ir::Node;
+use armature::ir::Width;
+use collections::map::HashMap;
+use mir::inst::{CField, CStruct};
+use native::code::Code;
+use native::conventions::CValue;
+use native::webc::CLibrary;
+use native::webc::CShape;
+use native::webc::Passed;
+use native::webc::WebCall;
+use native::webc::bytes_of_tag;
+use native::webc::exported;
+use native::webc::web_call;
+use tests::assert;
+
+const INT: int = 0;
+
+const PTR: int = 12;
+
+const FLOAT32: int = 17;
+
+fn of(Vec<Width> params, Width result) -> CShape {
+    return new CShape(params, result);
+}
+
+/// A library with this function.
+fn with(string name, CShape shape) -> CLibrary {
+    let all: HashMap<string, CShape> = HashMap::new();
+    all.insert(name, shape);
+    return new CLibrary(all, false);
+}
+
+/// How many numbers C gets, and the type of its result.
+fn passed(WebCall made) -> (int, Width) {
+    return match made.node {
+        Node::Direct(_, all, w) => (all.len(), w),
+        Node::Call(_, all, w) => (all.len(), w),
+        default => panic "no call",
+    };
+}
+
+fn part(Vec<byte> bytes, int from, int to) -> Vec<byte> {
+    let out: Vec<byte> = [];
+    for i in from..to {
+        out.push(bytes[i]);
+    }
+    return out;
+}
+
+fn module() -> Result<Vec<byte>, Error> {
+    let m = Module::with_target(Option::None, "wasm32");
+    let f = Function::new([Width::I32, Width::I64], Width::I64);
+    f.output = 1;
+    let _ = m.function("first", f)?;
+    let g = Function::new([Width::F32, Width::F64, Width::I32], Width::F32);
+    g.output = 0;
+    let _ = m.function("second", g)?;
+    return m.finish();
+}
+
+test("the functions a module exports have their types") {
+    let bytes = match module() {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => panic "no module",
+    };
+    let all = exported(bytes)?;
+    let first = all.get("first").ok_or("no first")?;
+    assert!(first.params.len() == 2 && first.params[0] == Width::I32);
+    assert!(first.result == Width::I64);
+    let second = all.get("second").ok_or("no second")?;
+    assert!(second.params.len() == 3 && second.params[1] == Width::F64);
+    assert!(second.result == Width::F32);
+    assert!(all.get("third").is_none());
+    let library = CLibrary::read(["first"], bytes)?;
+    assert!(library.functions.len() == 1);
+    assert!(CLibrary::read(["third"], bytes).is_err());
+    assert!(exported(part(bytes, 0, bytes.len() - 3)).is_err());
+    assert!(exported(part(bytes, 4, bytes.len())).is_err());
+}
+
+test("a pointer has 32 bits, and a program's int 64") {
+    assert!(bytes_of_tag(PTR) == 4);
+    assert!(bytes_of_tag(INT) == 8);
+    assert!(bytes_of_tag(FLOAT32) == 4);
+}
+
+test("an int of the program fits one of C's") {
+    let c = Code::new([Width::I64]);
+    let library = with("labs", of([Width::I32], Width::I32));
+    let made = web_call(
+        c,
+        library,
+        "labs",
+        -1,
+        [Passed::Word(0, 8)],
+        -1,
+        Option::Some(CValue::Word(8)),
+        -1,
+    )?;
+    assert!(passed(made) == (1, Width::I32));
+    assert!(made.lent == -1);
+    // A float does not.
+    let wrong = with("labs", of([Width::F64], Width::I32));
+    assert!(web_call(c, wrong, "labs", -1, [Passed::Word(0, 8)], -1, Option::None, -1).is_err());
+    let more = with("labs", of([Width::I32, Width::I32], Width::I32));
+    assert!(web_call(c, more, "labs", -1, [Passed::Word(0, 8)], -1, Option::None, -1).is_err());
+}
+
+test("C writes a struct it gives where its first argument says") {
+    let c = Code::new([Width::I64]);
+    let two = new CStruct(0, 16, 8, [new CField(0, INT), new CField(8, INT)]);
+    let one = new CStruct(1, 8, 8, [new CField(0, INT)]);
+    let buffer = c.push(Node::StackSlot(16));
+    let library = with("pair", of([Width::I32, Width::I64], Width::Void));
+    let args: Vec<Passed> = [Passed::Word(0, 8)];
+    let made = web_call(
+        c,
+        library,
+        "pair",
+        -1,
+        args,
+        -1,
+        Option::Some(CValue::Struct(two)),
+        buffer,
+    )?;
+    assert!(passed(made) == (2, Width::Void));
+    assert!(made.lent == buffer);
+    library = with("pair", of([Width::I64], Width::I64));
+    made = web_call(c, library, "pair", -1, args, -1, Option::Some(CValue::Struct(one)), buffer)?;
+    assert!(passed(made) == (1, Width::I64));
+}
+
+test("what goes to a ... is one address") {
+    let c = Code::new([Width::I64, Width::F64]);
+    let library = with("printf", of([Width::I32, Width::I32], Width::I32));
+    let args: Vec<Passed> = [Passed::Word(0, 4), Passed::Word(0, 8), Passed::Float(1)];
+    let made = web_call(c, library, "printf", -1, args, 1, Option::Some(CValue::Word(4)), -1)?;
+    assert!(passed(made) == (2, Width::I32));
+    assert!(made.lent >= 0);
+}

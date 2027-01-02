@@ -571,6 +571,7 @@ fn examine(string source, string -> Option<string> find, Macros macros, bool any
             macros.target.may
         },
         macros.target.packages,
+        macros.target.pointer_width / 8,
     );
     let found = mistakes(program.modules);
     let broken = any_error(found);

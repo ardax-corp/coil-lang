@@ -1,0 +1,269 @@
+// Links a program for a web page (`wasm32-unknown-emscripten`): a module, the script that loads
+// it and, where one is asked for, the page. Each program is linked with Emscripten's C library
+// and `scripts/wasm/web_base.c`, which `scripts/wasm/build_web_base.sh` puts in the target's
+// folder in two ways: as an archive for LLVM's linker alone with a script that is ready, and as
+// an object for emcc, which links a program that calls C or names libraries.
+use collections::map::HashMap;
+use compiler::described::kit_file;
+use env::var;
+use io::file::read_bytes;
+use io::file::read_text;
+use io::file::write_bytes;
+use io::fs::create_dir_all;
+use io::fs::remove_dir_all;
+use link::link::Linked;
+use native::libraries::Libraries;
+use native::runtimes::Runtimes;
+use native::webc::CLibrary;
+use native::webc::called_c;
+use native::webc::memory_pages;
+use native::weblink::linked_web;
+use process::exec;
+use string::to_bytes;
+use text::{Searchable, Text};
+
+const TARGET: string = "wasm32-unknown-emscripten";
+
+/// Where the script makes the memory of threads, before the pages that it has at first.
+const MEMORY: string = "new WebAssembly.Memory({initial:";
+
+/// A program for a page.
+class PageProgram {
+    pub module: Vec<byte>,
+    /// The script that loads the module, which it calls `name`.
+    script: string,
+    name: string,
+    /// The text of a page.
+    page: string,
+    threads: bool,
+}
+
+/// The files for target `TARGET`: those with and those without threads have other names.
+class PageKit {
+    pub folder: string,
+    pub name: string,
+}
+
+impl PageKit {
+    pub static fn find(bool threads) -> Result<PageKit, string> {
+        let name = if threads {
+            "coil-web-threads"
+        } else {
+            "coil-web"
+        };
+        if let Option::Some(path) = kit_file(TARGET, name + ".a") {
+            return Result::Ok(
+                new PageKit(path.slice(0, path.len() - name.len() - 2).unwrap_or(""), name),
+            );
+        }
+        raise "no `" + TARGET + "/" + name + ".a` to link the program with: " +
+              "scripts/wasm/build_web_base.sh makes it, and `COIL_TARGETS_DIR` names the folder " +
+              "with those of the targets";
+    }
+
+    fn file(string end) -> string {
+        return self.folder + self.name + end;
+    }
+
+    fn lines(string end) -> Result<Vec<string>, string> {
+        let out: Vec<string> = [];
+        for line in (text_of(self.file(end))?).split("\n") {
+            if line != "" {
+                out.push(line);
+            }
+        }
+        return Result::Ok(out);
+    }
+
+    /// The module of `object` with nothing but the base.
+    pub fn alone(string object, string folder) -> Result<(Vec<byte>, string), string> {
+        let line = self.lines("-link.txt")?;
+        for word in ["--whole-archive", self.file(".a"), "--no-whole-archive", object] {
+            line.push(word);
+        }
+        let module = linked_web(line, folder + "/program.wasm")?;
+        return Result::Ok((module, text_of(self.file(".js"))?));
+    }
+
+    /// What emcc makes of the base and `given`: the module and its script.
+    pub fn emcc(Vec<string> given, string folder) -> Result<(Vec<byte>, string), string> {
+        let command = var("COIL_EMCC").unwrap_or("emcc");
+        let line = self.lines("-flags.txt")?;
+        line.push(self.file(".o"));
+        for word in given {
+            line.push(word);
+        }
+        let script = folder + "/" + self.name + ".js";
+        line.push("-o");
+        line.push(script);
+        match exec(command, line) {
+            Result::Ok(0) => {},
+            Result::Ok(n) => {
+                raise "`" + command + "` ended with " + n.show();
+            },
+            Result::Err(_) => {
+                raise "cannot run `" + command + "`, which links C into the program: put " +
+                      "Emscripten's on PATH, or set COIL_EMCC";
+            },
+        }
+        let module = folder + "/" + self.name + ".wasm";
+        let text = text_of(script)?;
+        return match read_bytes(module) {
+            Result::Ok(bytes) => Result::Ok((bytes, text)),
+            Result::Err(_) => Result::Err("cannot read " + module),
+        };
+    }
+}
+
+fn text_of(string path) -> Result<string, string> {
+    return match read_text(path) {
+        Result::Ok(text) => Result::Ok(text),
+        Result::Err(_) => Result::Err("cannot read " + path),
+    };
+}
+
+/// The program `l`, linked with the libraries and flags for emcc in `from`. The folder that is
+/// there meanwhile has a name that begins with `at`.
+fn page_program(
+    Runtimes runtimes,
+    Linked l,
+    bool opt,
+    Libraries from,
+    string at,
+) -> Result<PageProgram, string> {
+    let folder = at + ".page";
+    if create_dir_all(folder).is_err() {
+        raise "cannot make " + folder;
+    }
+    let made = linked_in(folder, runtimes, l, opt, from.for_page(l));
+    let _ = remove_dir_all(folder);
+    return made;
+}
+
+fn linked_in(
+    string folder,
+    Runtimes runtimes,
+    Linked l,
+    bool opt,
+    Vec<string> given,
+) -> Result<PageProgram, string> {
+    let threads = runtimes.machine.has_instances();
+    let kit = PageKit::find(threads)?;
+    let called = called_c(l);
+    let alone = called.len() == 0 && given.len() == 0;
+    let library = new CLibrary(HashMap::new(), true);
+    if !alone {
+        // The C without the program has its types.
+        let more = given;
+        for name in called {
+            more.push("-Wl,--export=" + name);
+        }
+        let (c, _) = kit.emcc(more, folder)?;
+        library = CLibrary::read(called, c)?;
+        library.page = true;
+    }
+    let object = folder + "/program.o";
+    if write_bytes(object, runtimes.object_with(l, opt, library)?).is_err() {
+        raise "cannot write " + object;
+    }
+    let (module, script) = if alone {
+        kit.alone(object, folder)?
+    } else {
+        let more: Vec<string> = [object];
+        for word in given {
+            more.push(word);
+        }
+        kit.emcc(more, folder)?
+    };
+    if threads {
+        script = with_memory(script, memory_pages(module)?)?;
+    }
+    return Result::Ok(
+        new PageProgram(
+            module,
+            script,
+            kit.name + ".wasm",
+            text_of(kit.folder + "page.html")?,
+            threads,
+        ),
+    );
+}
+
+/// The `script` with a memory of `pages` at least, which a module of threads gets from it.
+fn with_memory(string script, int pages) -> Result<string, string> {
+    let parts = script.split(MEMORY);
+    if parts.len() != 2 {
+        raise "the script of Emscripten does not make the memory in one place";
+    }
+    let digits = 0;
+    let n = 0;
+    for b in to_bytes(parts[1]) {
+        let digit = (b as int) - 48;
+        if digit < 0 || digit > 9 {
+            break;
+        }
+        n = 10 * n + digit;
+        digits += 1;
+    }
+    if digits == 0 {
+        raise "the script of Emscripten makes a memory of no known size";
+    }
+    if n >= pages {
+        return Result::Ok(script);
+    }
+    return Result::Ok(
+        parts[0] + MEMORY + pages.show() +
+        string::slice_bytes(parts[1], digits, parts[1].len()).unwrap_or(""),
+    );
+}
+
+impl PageProgram {
+    /// Writes its files: `out` names the page (`.html`), the script (`.js`) or the module
+    /// (`.wasm`), and the others have the same name. Only the first has a page.
+    pub fn write(string out) -> Result<unit, string> {
+        let stem = out;
+        for end in [".html", ".js", ".wasm"] {
+            if out.ends_with(end) {
+                stem = string::slice_bytes(out, 0, out.len() - end.len()).unwrap_or(out);
+            }
+        }
+        put(stem + ".wasm", self.module)?;
+        put(stem + ".js", to_bytes(self.script.replace_all(self.name, last_of(stem) + ".wasm")))?;
+        if out.ends_with(".html") {
+            let text = self
+                .page
+                .replace_all("{{title}}", in_html(last_of(stem)))
+                .replace_all("{{script}}", in_html(last_of(stem) + ".js"))
+                .replace_all(
+                    "{{threads}}",
+                    if self.threads {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                );
+            put(out, to_bytes(text))?;
+        }
+        return Result::Ok(());
+    }
+}
+
+fn put(string path, Vec<byte> bytes) -> Result<unit, string> {
+    return match write_bytes(path, bytes) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(_) => Result::Err("cannot write " + path),
+    };
+}
+
+fn last_of(string path) -> string {
+    let parts = path.split("/");
+    return parts[parts.len() - 1];
+}
+
+fn in_html(string text) -> string {
+    return text
+        .replace_all("&", "&amp;")
+        .replace_all("<", "&lt;")
+        .replace_all(">", "&gt;")
+        .replace_all("\"", "&quot;");
+}

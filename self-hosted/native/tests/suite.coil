@@ -5,6 +5,7 @@ use native::headers::codes;
 use native::headers::for_cell;
 use native::headers::has_issue;
 use native::headers::has_needs;
+use native::headers::unmet;
 use native::headers::old_spelling;
 use native::headers::told;
 use native::headers::unescaped;
@@ -31,12 +32,15 @@ test("what the header says") {
 }
 
 test("what a file needs, and the old spelling") {
-    assert!(has_needs("// @needs ffi sockets\n", false)?);
-    assert!(!has_needs("// @needs unix sockets\n", true)?);
-    assert!(has_needs("// @needs word64\n", true)?);
-    assert!(has_needs("// @needs unix\n", false)? == (target::os() != "windows"));
-    assert!(!has_needs("// @needs wasm\n", false)?);
-    assert!(has_needs("// @needs wings\n", false).is_err());
+    let none: Vec<string> = [];
+    assert!(has_needs("// @needs unix sockets\n", none)?);
+    assert!(!has_needs("// @needs unix sockets\n", unmet(["ffi"]))?);
+    assert!(has_needs("// @needs word64\n", unmet(none))?);
+    assert!(!has_needs("// @needs ffi\n", unmet(none))?);
+    assert!(has_needs("// @needs ffi\n", unmet(["ffi"]))?);
+    assert!(has_needs("// @needs unix\n", none)? == (target::os() != "windows"));
+    assert!(!has_needs("// @needs wasm\n", none)?);
+    assert!(has_needs("// @needs wings\n", none).is_err());
     assert!(old_spelling("// Output: 3\n").is_some());
     assert!(old_spelling("// The output: 3\n").is_none());
 }
