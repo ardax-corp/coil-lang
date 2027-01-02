@@ -531,7 +531,8 @@ impl Object {
                     Op::Cast { kind, to, src: _ } => {
                         self.names.push(i.dest);
                         kind == CastKind::Word &&
-                        (to == Ty::I64 || to == Ty::MaybeObj || to == Ty::HeapRef)
+                        to != Ty::F64 &&
+                        to != Ty::Bool
                     },
                     Op::GcBarrier { object: _ } => {
                         self.names.push(i.dest);

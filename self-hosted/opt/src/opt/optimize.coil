@@ -16,6 +16,7 @@ use opt::effects::World;
 use opt::inline::Callees;
 use opt::homes::quiet_homes;
 use opt::inline::inline;
+use opt::joins::joined;
 use opt::known::by_label;
 use opt::known::called_by_name;
 use opt::known::made_of;
@@ -176,7 +177,7 @@ fn alone_and_inlined(Section s, bool whole) -> World {
                     break;
                 }
             }
-            if whole && twins.switched(f, world, HashMap::new(), polish) {
+            if whole && twins.switched(f, world, HashMap::new(), Vec::new(), polish) {
                 settle(f, themselves(f));
                 settled(f, world);
             }
@@ -186,7 +187,7 @@ fn alone_and_inlined(Section s, bool whole) -> World {
             if whole {
                 twins.plan(label, f, world);
                 // Its calls of itself.
-                if twins.switched(f, world, HashMap::new(), polish) {
+                if twins.switched(f, world, HashMap::new(), Vec::new(), polish) {
                     let _ = polish(f);
                 }
             }
@@ -206,7 +207,8 @@ fn on_its_own(Func f, World world) -> bool {
     // The words of one may say which case another is.
     for _ in 0..MOST_ROUNDS {
         let cut = cuts_in_place(f);
-        if !apart(f, world) && !cut {
+        let apart_now = apart(f, world);
+        if !joined(f, world) && !apart_now && !cut {
             break;
         }
         settle(f, themselves(f));

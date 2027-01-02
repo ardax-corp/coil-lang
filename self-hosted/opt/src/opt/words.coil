@@ -6,6 +6,13 @@
 // made for it, calls the twin. There the object is made from the words, or its
 // words are read, so that `opt::apart` leaves it out. The function stays for
 // its other calls.
+//
+// A function may write numbers to the object it is given. Then the twin makes one
+// of the words, and returns those it wrote.
+//
+// The same goes for what is such an object only in some cases (`opt::sums`).
+// The words of the object then come with the one that says which case it is, and
+// nothing makes the object again, so each use of it has to do with the words.
 use collections::map::HashMap;
 use mir::func::Block;
 use mir::func::Body;
@@ -24,7 +31,6 @@ use mir::inst::PRODUCT_TAG;
 use mir::inst::PhiArg;
 use mir::inst::Term;
 use mir::inst::Ty;
-use mir::inst::is_heap_word;
 use mir::inst::reads;
 use mir::rename::renamed;
 use mir::rename::renamed_term;
@@ -34,8 +40,24 @@ use opt::effects::World;
 use opt::effects::field_bits;
 use opt::effects::only_releases;
 use opt::effects::yields;
+use opt::joins::can_join;
+use opt::joins::is_made;
 use opt::shape::holds;
 use opt::shape::preds_of;
+use opt::sums::CASE;
+use opt::sums::Kind;
+use opt::sums::PLAIN;
+use opt::sums::Seen;
+use opt::sums::Sum;
+use opt::sums::Uses;
+use opt::sums::as_type;
+use opt::sums::both;
+use opt::sums::can_be;
+use opt::sums::is_counted;
+use opt::sums::number_of;
+use opt::sums::or_zero;
+use opt::sums::read_words;
+use opt::sums::zero_of;
 use text::Searchable;
 
 /// The most words that go one way.
@@ -51,6 +73,15 @@ class Gives {
     pub types: Vec<Ty>,
     /// Which of them are numbers, whatever their type says.
     pub numbers: Vec<bool>,
+    /// What the result is, and its case with the object.
+    pub what: Kind,
+    pub full: int,
+    /// How many of the words are those of an object. They are the first.
+    pub width: int,
+    /// Which word is that of the case without the object, which may be one of
+    /// those, and which is the case, or -1.
+    pub plain: int,
+    pub case: int,
 }
 
 /// The words a function reads of its parameter `at`.
@@ -58,6 +89,35 @@ class Takes {
     pub at: int,
     pub slots: Vec<int>,
     pub types: Vec<Ty>,
+    /// What it is, and its case with the object.
+    pub what: Kind,
+    pub full: int,
+    /// Those of `slots` that the function writes numbers to. The twin returns them
+    /// after its result.
+    pub writes: Vec<int>,
+}
+
+/// A value of several cases whose words are known or will be.
+class Held {
+    pub sum: Sum,
+    /// The types of its words by their numbers, and the words.
+    pub types: HashMap<int, Ty>,
+    pub words: HashMap<int, int>,
+    pub owned: bool,
+}
+
+/// An object that a twin makes of words it gets, and those of them it returns.
+class Written {
+    pub object: int,
+    pub slots: Vec<int>,
+}
+
+/// What a value of several cases is where it is made: the object, or -1, the
+/// word there is without one, or -1, and the case.
+class Made {
+    pub root: int,
+    pub plain: int,
+    pub case: int,
 }
 
 /// What a function's twin gives and takes, and the twin once a call wants it.
@@ -99,6 +159,9 @@ impl Twins {
         with_returns(from);
         let look = Look::of(from);
         let gives = look.gives(own, self);
+        if gives.is_none() {
+            gives = look.gives_cases(self);
+        }
         let takes = look.takes(own, self);
         if gives.is_some() || takes.len() > 0 {
             self.of.insert(own, new Twin(from, gives, takes, -1, false));
@@ -139,6 +202,8 @@ impl Twins {
             roots = words_returned(g, gives);
         }
         let views: HashMap<int, HashMap<int, int>> = HashMap::new();
+        let held: Vec<Held> = [];
+        let written: Vec<Written> = [];
         let params: Vec<int> = [];
         let taken = 0;
         for p in 0..g.params.len() {
@@ -151,6 +216,16 @@ impl Twins {
                     words.insert(x.slots[k], v);
                     params.push(v);
                 }
+                if x.writes.len() > 0 {
+                    made_of(g, g.params[p], words);
+                    written.push(new Written(g.params[p], x.writes));
+                    roots.push(g.params[p]);
+                    continue;
+                }
+                if x.what != Kind::Object {
+                    held.push(Look::of(g).held(g.params, x, words));
+                    continue;
+                }
                 for v in Look::of(g).names(g.params[p]) {
                     views.insert(v, words);
                 }
@@ -159,15 +234,28 @@ impl Twins {
             }
         }
         g.params = params;
-        let _ = self.switched(g, world, views, polish);
+        if !with_written(g, written) {
+            return Option::None;
+        }
+        let _ = self.switched(g, world, views, held, polish);
         if !read_from(g, views) {
             return Option::None;
+        }
+        for h in held {
+            if !read_words(g, h.sum, h.words, false) {
+                return Option::None;
+            }
         }
         // Each object it gave has to be gone.
         let _ = apart(g, world);
         for b in g.blocks {
             for i in b.insts {
-                if holds(roots, i.dest) {
+                // One that nothing read is a 0 by now.
+                let zero = match i.op {
+                    Op::Cast { kind: _, to: _, src: _ } => true,
+                    default => false,
+                };
+                if !zero && holds(roots, i.dest) {
                     return Option::None;
                 }
             }
@@ -182,6 +270,7 @@ impl Twins {
         Func f,
         World world,
         HashMap<int, HashMap<int, int>> views,
+        Vec<Held> given,
         fn(Func) -> bool polish,
     ) -> bool {
         if self.of.len() == 0 {
@@ -197,15 +286,16 @@ impl Twins {
             return false;
         }
         let look = Look::of(f);
+        let held = self.cases_held(look, world, views, given, polish);
         let found = false;
         for b in 0..f.blocks.len() {
             let insts: Vec<Inst> = [];
             let changed = false;
             for i in f.blocks[b].insts {
                 let target = called(i.op);
-                if self.fits(target, i, look, world, views) {
+                if self.fits(target, i, look, world, views, held) {
                     if let Option::Some(t) = self.wanted(target, world, polish) {
-                        insts = call_twin(f, insts, i, t, views);
+                        insts = call_twin(f, insts, i, t, views, held, look);
                         changed = true;
                         continue;
                     }
@@ -217,7 +307,101 @@ impl Twins {
                 found = true;
             }
         }
+        for h in held {
+            if h.owned && !read_words(f, h.sum, h.words, true) {
+                panic("a value of several cases was left in " + f.name);
+            }
+        }
         return found;
+    }
+
+    /// The values of several cases in `look.f` whose words are all that is read,
+    /// if the calls that return and that get them call twins: `given` and those
+    /// that calls return.
+    fn cases_held(
+        Look look,
+        World world,
+        HashMap<int, HashMap<int, int>> views,
+        Vec<Held> given,
+        fn(Func) -> bool polish,
+    ) -> Vec<Held> {
+        let held = given;
+        let calls: Vec<Inst> = [];
+        for b in look.f.blocks {
+            for i in b.insts {
+                let target = called(i.op);
+                if let Option::Some(t) = self.of.get(target) {
+                    calls.push(i);
+                    if let Option::Some(g) = t.gives {
+                        if g.what != Kind::Object && !t.failed {
+                            let beside = second_of(i.op);
+                            let sum = Sum::of(look.seen, i.dest, beside, g.what, g.full);
+                            held.push(new Held(sum, types_of(g), HashMap::new(), true));
+                        }
+                    }
+                }
+            }
+        }
+        let again = held.len() > 0;
+        while again {
+            again = false;
+            for k in 0..held.len() {
+                if !again && held[k].owned && !self.is_read(held[k], look, world, views, held) {
+                    held.remove(k);
+                    again = true;
+                }
+            }
+            if again {
+                continue;
+            }
+            // A twin that cannot be made takes what it needs with it.
+            for i in calls {
+                let target = called(i.op);
+                if !again && crosses(i, held) && self.fits(target, i, look, world, views, held) {
+                    again = self.wanted(target, world, polish).is_none();
+                }
+            }
+        }
+        return held;
+    }
+
+    /// Whether the value `h` that a call returns is only read by its words.
+    fn is_read(
+        Held h,
+        Look look,
+        World world,
+        HashMap<int, HashMap<int, int>> views,
+        Vec<Held> held,
+    ) -> bool {
+        let call = look.made[h.sum.v].unwrap_or(Op::KeepAlive { value: 0 });
+        if !self.fits(called(call), new Inst(h.sum.v, call), look, world, views, held) {
+            return false;
+        }
+        let twins = self;
+        let sum = h.sum;
+        let passes = fn (int dest, Op op, int x) use (twins, look, world, views, held, sum) {
+            let target = called(op);
+            return twins.fits(target, new Inst(dest, op), look, world, views, held) &&
+                   taken_as(twins, target, args_of(new Inst(dest, op)), x, sum);
+        };
+        let uses = match h.sum.uses(look.seen, passes) {
+            Option::Some(u) => u,
+            Option::None => {
+                return false;
+            },
+        };
+        for k in h.types.keys() {
+            let t = h.types.get(k).unwrap_or(Ty::I64);
+            if uses.more && is_counted(t) {
+                return false;
+            }
+        }
+        for k in 0..uses.slots.len() {
+            if !can_be(h.types.get(uses.slots[k]).unwrap_or(Ty::I64), uses.types[k]) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /// Whether the call `i` of `target` can take the twin and has something of
@@ -228,6 +412,7 @@ impl Twins {
         Look look,
         World world,
         HashMap<int, HashMap<int, int>> views,
+        Vec<Held> held,
     ) -> bool {
         if target < 0 || !self.of.contains(target) || holds(look.f.tail_targets, target) {
             return false;
@@ -237,11 +422,42 @@ impl Twins {
         if t.failed || args.len() != t.from.params.len() {
             return false;
         }
-        let gives = t.gives.is_some() && look.only_read(i.dest, self);
+        let gives = false;
+        if let Option::Some(g) = t.gives {
+            gives = if g.what == Kind::Object {
+                look.only_read(i.dest, self)
+            } else {
+                held_at(held, i.dest) >= 0
+            };
+            // Nothing makes that object again.
+            if !gives && g.what != Kind::Object {
+                return false;
+            }
+        }
         let spared = false;
         for x in t.takes {
             let v = args[x.at];
-            if let Option::Some(words) = views.get(v) {
+            if x.what != Kind::Object {
+                if !look.is_held(x, args, held) && look.case_words(x, args, self).is_none() {
+                    return false;
+                }
+                spared = true;
+                continue;
+            }
+            if x.writes.len() > 0 {
+                // What is written is put in the object again, so it has to be one that
+                // nobody else knows.
+                let times = 0;
+                for a in args {
+                    if look.first(a) == look.first(v) {
+                        times += 1;
+                    }
+                }
+                if times != 1 || views.contains(v) || !look.made_with(v, x.slots, self) {
+                    return false;
+                }
+                spared = true;
+            } else if let Option::Some(words) = views.get(v) {
                 for s in x.slots {
                     if !words.contains(s) {
                         return false;
@@ -276,21 +492,72 @@ fn higher(int a, int b) -> int {
     };
 }
 
-/// The function that `op` calls for one word, or -1.
+/// The function that `op` calls for one word or two, or -1.
 fn called(Op op) -> int {
     return match op {
         Op::Call {
-            hi,
+            hi: _,
             more,
             target,
             args: _,
-        } => if hi.is_none() && more.len() == 0 {
+        } => if more.len() == 0 {
             target
         } else {
             -1
         },
         default => -1,
     };
+}
+
+/// The second word that the call `op` returns, or -1.
+fn second_of(Op op) -> int {
+    return match op {
+        Op::Call {
+            hi,
+            more: _,
+            target: _,
+            args: _,
+        } => hi.unwrap_or(-1),
+        default => -1,
+    };
+}
+
+/// The types of the words of `g`, by their numbers.
+fn types_of(Gives g) -> HashMap<int, Ty> {
+    let out: HashMap<int, Ty> = HashMap::new();
+    for k in 0..g.width {
+        out.insert(k, g.types[k]);
+    }
+    if g.plain >= 0 {
+        out.insert(PLAIN, g.types[g.plain]);
+    }
+    if g.case >= 0 {
+        out.insert(CASE, g.types[g.case]);
+    }
+    return out;
+}
+
+/// The one of `held` that `v` is a name of, or -1.
+fn held_at(Vec<Held> held, int v) -> int {
+    for k in 0..held.len() {
+        if holds(held[k].sum.names, v) {
+            return k;
+        }
+    }
+    return -1;
+}
+
+/// Whether the call `i` returns or gets one of `held`.
+fn crosses(Inst i, Vec<Held> held) -> bool {
+    if held_at(held, i.dest) >= 0 {
+        return true;
+    }
+    for v in args_of(i) {
+        if held_at(held, v) >= 0 {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn args_of(Inst i) -> Vec<int> {
@@ -315,9 +582,9 @@ fn may_have_one(Func f) -> bool {
        f.tail_targets.len() > 0 ||
        f.home_base.is_some() ||
        f.pair_twin.is_some() ||
-       f.ret_hi.is_some() ||
+       f.ret_more.len() > 0 ||
        f.ret.is_none() ||
-       f.layout != Layout::Word ||
+       f.layout == Layout::TwoSlot && f.ret_hi.is_none() ||
        yields(f) {
         return false;
     }
@@ -386,11 +653,86 @@ class Look {
     pub kept: Vec<int>,
     /// The numbers it has as constants.
     numbers: Vec<bool>,
+    pub seen: Seen,
+}
+
+impl Gives {
+    /// How many words the object has that is always there, or -1.
+    pub fn object_words() -> int {
+        return if self.what == Kind::Object {
+            self.width
+        } else {
+            -1
+        };
+    }
+}
+
+/// Whether `op` makes an instance of an enum.
+fn is_variant(Op op) -> bool {
+    return match op {
+        Op::Alloc { kind, elems: _, kinds: _ } => tag_in(kind) >= 0,
+        Op::AllocAt {
+            slot: _,
+            owned: _,
+            kind,
+            elems: _,
+            kinds: _,
+        } => tag_in(kind) >= 0,
+        default => false,
+    };
+}
+
+fn tag_of(Op op) -> int {
+    return match op {
+        Op::Alloc { kind, elems: _, kinds: _ } => tag_in(kind),
+        Op::AllocAt {
+            slot: _,
+            owned: _,
+            kind,
+            elems: _,
+            kinds: _,
+        } => tag_in(kind),
+        default => -1,
+    };
+}
+
+fn tag_in(AllocKind kind) -> int {
+    return match kind {
+        AllocKind::Enum(tag) => if tag == PRODUCT_TAG {
+            -1
+        } else {
+            tag
+        },
+        default => -1,
+    };
+}
+
+/// How many words the object that `op` makes has.
+fn elems_in(Op op) -> int {
+    return match op {
+        Op::Alloc { kind, elems, kinds: _ } => if tag_in(kind) >= 0 {
+            elems.len()
+        } else {
+            size_of(op)
+        },
+        Op::AllocAt {
+            slot: _,
+            owned: _,
+            kind,
+            elems,
+            kinds: _,
+        } => if tag_in(kind) >= 0 {
+            elems.len()
+        } else {
+            size_of(op)
+        },
+        default => -1,
+    };
 }
 
 impl Look {
     pub static fn of(Func f) -> Look {
-        let l = new Look(f, [], [], [], read_homes(f), []);
+        let l = new Look(f, [], [], [], read_homes(f), [], Seen::of(f));
         for _ in f.types {
             l.made.push(Option::None);
             l.readers.push(Vec::new());
@@ -412,6 +754,18 @@ impl Look {
             }
         }
         return l;
+    }
+
+    /// Whether the object `v` has an owner.
+    pub fn is_counted(int v) -> bool {
+        for x in self.names(v) {
+            for i in self.readers[x] {
+                if let Op::RcInc { src: _, guard: _ } = i.op {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /// `v` and the values that are the same object.
@@ -473,7 +827,7 @@ impl Look {
                         more: _,
                         target,
                         args,
-                    } => taken_at(twins, target, args, x),
+                    } => taken_at(twins, target, args, x, false),
                     default => self.leaves(i.op),
                 };
                 if !fine {
@@ -510,7 +864,7 @@ impl Look {
                 args: _,
             } = op {
                 match twins.of.get(target) {
-                    Option::Some(t) => t.gives.map(fn (Gives g) => g.types.len()).unwrap_or(-1),
+                    Option::Some(t) => t.gives.map(fn (Gives g) => g.object_words()).unwrap_or(-1),
                     Option::None => -1,
                 }
             } else {
@@ -518,21 +872,49 @@ impl Look {
             },
             Option::None => -1,
         };
-        if n <= 0 || n > MOST {
-            return false;
+        let goes = n > 0 && n <= MOST && self.only_read(root, twins);
+        if !goes {
+            n = self.joined_words(root, twins);
         }
         for s in slots {
             if s >= n {
                 return false;
             }
         }
-        return self.only_read(root, twins);
+        return n > 0;
+    }
+
+    /// How many words the object `v` has if it is one that `opt::joins` takes apart
+    /// once the calls that get it call twins. Else 0.
+    fn joined_words(int v, Twins twins) -> int {
+        let s = self.seen;
+        if self.f.ty(v) != Ty::HeapRef {
+            return 0;
+        }
+        return can_join(
+            s,
+            v,
+            fn (Inst i, int x) use (twins, s) {
+                let target = called(i.op);
+                let args = args_of(i);
+                if target < 0 || !taken_at(twins, target, args, x, true) {
+                    return false;
+                }
+                for y in twins.of.get(target).unwrap_or(nothing()).takes {
+                    if y.writes.len() > 0 && y.at < args.len() && args[y.at] == x &&
+                       (s.block[i.dest] != s.block[x] || !is_made(s, x)) {
+                        return false;
+                    }
+                }
+                return true;
+            },
+        );
     }
 
     /// What the function, whose label is `own`, returns, if it is made in it
     /// each time.
     pub fn gives(int own, Twins twins) -> Option<Gives> {
-        if self.f.ret != Option::Some(Ty::HeapRef) {
+        if self.f.ret != Option::Some(Ty::HeapRef) || self.f.ret_hi.is_some() {
             return Option::None;
         }
         let out: Option<Gives> = Option::None;
@@ -550,9 +932,15 @@ impl Look {
                         continue;
                     }
                     let t = twins.of.get(target)?;
-                    t.gives?
+                    let g = t.gives?;
+                    if g.what != Kind::Object {
+                        return Option::None;
+                    }
+                    g
+                } else if size_of(op) > 0 {
+                    self.words_of(v, op, size_of(op))?
                 } else {
-                    self.words_of(v, op)?
+                    return Option::None;
                 };
                 if let Option::Some(was) = out {
                     if was.kind != g.kind || was.kinds != g.kinds || was.types != g.types {
@@ -569,9 +957,8 @@ impl Look {
     }
 
     /// The words of the object `v` that `op` makes.
-    fn words_of(int v, Op op) -> Option<Gives> {
-        let n = size_of(op);
-        if n <= 0 || n > MOST {
+    pub fn words_of(int v, Op op, int n) -> Option<Gives> {
+        if n < 0 || n > MOST || n == 0 && !is_variant(op) {
             return Option::None;
         }
         let (kind, elems, kinds) = match op {
@@ -625,17 +1012,299 @@ impl Look {
                 return Option::None;
             }
         }
-        return Option::Some(new Gives(kind, kinds, types, numbers));
+        return Option::Some(new Gives(kind, kinds, types, numbers, Kind::Object, 0, n, -1, -1));
+    }
+
+    /// What the value `lo`, with `hi` beside it or -1, is where it is made, if it
+    /// is made as a `what`.
+    pub fn made_as(Kind what, int lo, int hi) -> Option<Made> {
+        let root = self.first(lo);
+        let op = self.made[root].unwrap_or(Op::KeepAlive { value: root });
+        let object = size_of(op) > 0;
+        return match what {
+            Kind::Object => Option::None,
+            Kind::Some => if object {
+                Option::Some(new Made(root, -1, 1))
+            } else if self.seen.is_zero(lo) {
+                Option::Some(new Made(-1, -1, 0))
+            } else {
+                Option::None
+            },
+            Kind::Ok => if object {
+                Option::Some(new Made(root, -1, 0))
+            } else if self.seen.err_of(lo) >= 0 {
+                Option::Some(new Made(-1, self.seen.err_of(lo), 1))
+            } else {
+                Option::None
+            },
+            Kind::Pair => if let Option::Some(n) = self.seen.known.get(hi) {
+                if object {
+                    Option::Some(new Made(root, -1, n))
+                } else {
+                    Option::Some(new Made(-1, lo, n))
+                }
+            } else {
+                Option::None
+            },
+            Kind::Variant => if is_variant(op) {
+                Option::Some(new Made(root, -1, tag_of(op)))
+            } else {
+                Option::None
+            },
+        };
+    }
+
+    /// The words of a result that is an object in some cases, or an instance of
+    /// an enum, if it is made in the function each time.
+    pub fn gives_cases(Twins twins) -> Option<Gives> {
+        let what = match self.f.ret? {
+            Ty::NicheOpt => Kind::Some,
+            Ty::NicheRes => Kind::Ok,
+            Ty::HeapRef => Kind::Variant,
+            Ty::I64 => if self.f.ret_hi.is_some() {
+                Kind::Pair
+            } else {
+                return Option::None;
+            },
+            default => {
+                return Option::None;
+            },
+        };
+        // Each of these words is a 0 where its case does not have it.
+        let types: Vec<Ty> = [];
+        let seen_in: Vec<int> = [];
+        let objects: Vec<int> = [];
+        let others: Vec<int> = [];
+        for b in self.f.blocks {
+            if let Term::Return { lo, hi, more: _ } = b.end() {
+                let m = self.made_as(what, lo?, hi.unwrap_or(-1))?;
+                if m.root < 0 {
+                    others.push(m.case);
+                    continue;
+                }
+                let op = self.made[m.root]?;
+                let g = self.words_of(m.root, op, elems_in(op))?;
+                objects.push(m.case);
+                for k in 0..g.width {
+                    if k == types.len() {
+                        types.push(g.types[k]);
+                        seen_in.push(1);
+                    } else {
+                        types[k] = both(types[k], g.types[k])?;
+                        seen_in[k] += 1;
+                    }
+                }
+            }
+        }
+        if objects.len() == 0 || types.len() == 0 {
+            return Option::None;
+        }
+        let full = objects[0];
+        if what != Kind::Variant {
+            for c in objects {
+                if c != full {
+                    return Option::None;
+                }
+            }
+            if holds(others, full) {
+                return Option::None;
+            }
+        }
+        for k in 0..types.len() {
+            if seen_in[k] < objects.len() + others.len() {
+                types[k] = or_zero(types[k])?;
+            }
+        }
+        let width = types.len();
+        let plain = -1;
+        if others.len() > 0 && what != Kind::Some {
+            let t = if what == Kind::Pair {
+                self.f.ret?
+            } else {
+                Ty::NicheOpt
+            };
+            for k in 0..width {
+                if plain < 0 && t == Ty::I64 && types[k] == t {
+                    plain = k;
+                }
+            }
+            if plain < 0 {
+                plain = types.len();
+                types.push(t);
+            }
+        }
+        let case = -1;
+        if what != Kind::Pair {
+            case = types.len();
+            types.push(Ty::I64);
+        }
+        if let Option::Some(t) = self.f.ret_hi {
+            types.push(t);
+        }
+        if types.len() > MOST {
+            return Option::None;
+        }
+        return Option::Some(
+            new Gives(AllocKind::Array, 0, types, [], what, full, width, plain, case),
+        );
+    }
+
+    /// The parameter `x.at` as a value of several cases with the words `words`.
+    pub fn held(Vec<int> params, Takes x, HashMap<int, int> words) -> Held {
+        let beside = if x.what == Kind::Pair {
+            params[x.at + 1]
+        } else {
+            -1
+        };
+        let types: HashMap<int, Ty> = HashMap::new();
+        for k in 0..x.slots.len() {
+            types.insert(x.slots[k], x.types[k]);
+        }
+        let sum = Sum::of(self.seen, params[x.at], beside, x.what, x.full);
+        return new Held(sum, types, words, false);
+    }
+
+    /// Whether the argument of `args` that `x` is about is one of `held` and can
+    /// be handed on as these words.
+    pub fn is_held(Takes x, Vec<int> args, Vec<Held> held) -> bool {
+        let k = held_at(held, args[x.at]);
+        if k < 0 || !same_case(held[k].sum, x, args) {
+            return false;
+        }
+        for j in 0..x.slots.len() {
+            if let Option::Some(t) = held[k].types.get(x.slots[j]) {
+                if !can_be(t, x.types[j]) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /// What the argument of `args` that `x` is about is, if it is made here for
+    /// this.
+    pub fn case_words(Takes x, Vec<int> args, Twins twins) -> Option<Made> {
+        let hi = if x.what == Kind::Pair {
+            args[x.at + 1]
+        } else {
+            -1
+        };
+        let m = self.made_as(x.what, args[x.at], hi)?;
+        if x.what != Kind::Variant && (m.root >= 0) != (m.case == x.full) {
+            return Option::None;
+        }
+        if m.root >= 0 {
+            let op = self.made[m.root]?;
+            let g = self.words_of(m.root, op, elems_in(op))?;
+            for j in 0..x.slots.len() {
+                let s = x.slots[j];
+                if s >= 0 && s < g.width && !can_be(g.types[s], x.types[j]) {
+                    return Option::None;
+                }
+            }
+            if !self.only_read(m.root, twins) {
+                return Option::None;
+            }
+        }
+        return Option::Some(m);
+    }
+
+    /// The words the function reads of its parameter `p`, if that is an object in
+    /// some cases and nothing else is done with it.
+    fn taken_cases(int p, int own, Twins twins) -> Option<Takes> {
+        let params = self.f.params;
+        let (what, full) = match self.f.ty(params[p]) {
+            Ty::NicheOpt => (Kind::Some, 1),
+            Ty::NicheRes => (Kind::Ok, 0),
+            Ty::HeapRef => (Kind::Variant, 0),
+            Ty::I64 => (Kind::Pair, 0),
+            default => {
+                return Option::None;
+            },
+        };
+        // Either case of a pair may be the one with the object.
+        let end = if what == Kind::Pair {
+            2
+        } else {
+            full + 1
+        };
+        let beside = -1;
+        if what == Kind::Pair {
+            if p + 1 >= params.len() || self.f.ty(params[p + 1]) != Ty::I64 {
+                return Option::None;
+            }
+            beside = params[p + 1];
+        }
+        for full in full..end {
+            let sum = Sum::of(self.seen, params[p], beside, what, full);
+            if what == Kind::Pair && sum.names.len() == 1 {
+                continue;
+            }
+            let here = self;
+            let passes = fn (int dest, Op op, int x) use (twins, sum, own, p, here) {
+                let args = args_of(new Inst(dest, op));
+                if called(op) == own {
+                    for k in 0..args.len() {
+                        if args[k] == x && k != p {
+                            return false;
+                        }
+                    }
+                    return here.f.params.len() == args.len() &&
+                           (sum.kind != Kind::Pair || args[p + 1] == sum.beside);
+                }
+                return taken_as(twins, called(op), args, x, sum);
+            };
+            if let Option::Some(uses) = sum.uses(self.seen, passes) {
+                if let Option::Some(x) = self.with_theirs(uses, sum, p, own, twins) {
+                    return Option::Some(x);
+                }
+            }
+        }
+        return Option::None;
+    }
+
+    /// What `sum`, the parameter `p`, is taken as: by `uses` and what the calls
+    /// that get it read.
+    fn with_theirs(Uses uses, Sum sum, int p, int own, Twins twins) -> Option<Takes> {
+        for x in sum.names {
+            for i in self.readers[x] {
+                let target = called(i.op);
+                if target < 0 || target == own {
+                    continue;
+                }
+                let args = args_of(i);
+                let t = twins.of.get(target)?;
+                for y in t.takes {
+                    if args[y.at] == x {
+                        for k in 0..y.slots.len() {
+                            uses.add(y.slots[k], y.types[k])?;
+                        }
+                    }
+                }
+            }
+        }
+        if uses.slots.len() == 0 {
+            return Option::None;
+        }
+        for k in 0..uses.types.len() {
+            uses.types[k] = or_zero(uses.types[k])?;
+        }
+        return Option::Some(new Takes(p, uses.slots, uses.types, sum.kind, sum.full, []));
     }
 
     /// The parameters it only reads the words of. `own` is its label.
     pub fn takes(int own, Twins twins) -> Vec<Takes> {
         let out: Vec<Takes> = [];
         for p in 0..self.f.params.len() {
+            let x: Option<Takes> = Option::None;
             if self.f.ty(self.f.params[p]) == Ty::HeapRef {
-                if let Option::Some(x) = self.taken(p, own, twins) {
-                    out.push(x);
-                }
+                x = self.taken(p, own, twins);
+            }
+            if x.is_none() {
+                x = self.taken_cases(p, own, twins);
+            }
+            if let Option::Some(y) = x {
+                out.push(y);
             }
         }
         // A call of itself hands on only what is taken.
@@ -662,6 +1331,7 @@ impl Look {
     fn taken(int p, int own, Twins twins) -> Option<Takes> {
         let slots: Vec<int> = [];
         let types: Vec<Ty> = [];
+        let writes: Vec<int> = [];
         for x in self.names(self.f.params[p]) {
             if self.ends[x] {
                 return Option::None;
@@ -691,7 +1361,7 @@ impl Look {
                         }
                         if target != own {
                             let t = twins.of.get(target)?;
-                            if !taken_at(twins, target, args, x) {
+                            if !taken_at(twins, target, args, x, true) {
                                 return Option::None;
                             }
                             for y in t.takes {
@@ -702,9 +1372,33 @@ impl Look {
                                     for s in y.types {
                                         theirs.push(s);
                                     }
+                                    for s in y.writes {
+                                        if !holds(writes, s) {
+                                            writes.push(s);
+                                        }
+                                    }
                                 }
                             }
                         }
+                    },
+                    Op::HeapFieldStore {
+                        object,
+                        value,
+                        index,
+                        scalar,
+                        owned,
+                    } => {
+                        let t = self.f.ty(value);
+                        if object != x || value == x || !scalar || owned.is_some() ||
+                           t != Ty::I64 && t != Ty::F64 && t != Ty::Bool {
+                            return Option::None;
+                        }
+                        more = [index];
+                        theirs = [t];
+                        if !holds(writes, index) {
+                            writes.push(index);
+                        }
+                        ();
                     },
                     default => {},
                 }
@@ -727,6 +1421,13 @@ impl Look {
                         target: _,
                         args: _,
                     } => true,
+                    Op::HeapFieldStore {
+                        object: _,
+                        value: _,
+                        index: _,
+                        scalar: _,
+                        owned: _,
+                    } => true,
                     default => self.leaves(i.op),
                 };
                 if !fine {
@@ -734,7 +1435,7 @@ impl Look {
                 }
             }
         }
-        return Option::Some(new Takes(p, slots, types));
+        return Option::Some(new Takes(p, slots, types, Kind::Object, 0, writes));
     }
 
     /// Whether each call that gets parameter `p` can call a twin, if the
@@ -758,6 +1459,13 @@ impl Look {
                     return false;
                 }
                 for y in wants {
+                    if y.what != Kind::Object {
+                        if !self.is_taken(args[y.at], all) &&
+                           self.case_words(y, args, twins).is_none() {
+                            return false;
+                        }
+                        continue;
+                    }
                     if !self.is_taken(args[y.at], all) &&
                        !self.made_with(args[y.at], y.slots, twins) {
                         return false;
@@ -783,15 +1491,36 @@ impl Look {
 fn is_name(Op op) -> bool {
     return match op {
         Op::Cast { kind, to, src: _ } => kind == CastKind::Word &&
-                                         (to == Ty::HeapRef || to == Ty::I64 || to == Ty::MaybeObj),
+                                         to != Ty::F64 && to != Ty::Bool,
         Op::GcBarrier { object: _ } => true,
         default => false,
     };
 }
 
+/// Whether the function `target` takes `v` as the value of several cases `sum`
+/// wherever it is among `args`.
+fn taken_as(Twins twins, int target, Vec<int> args, int v, Sum sum) -> bool {
+    if let Option::Some(t) = twins.of.get(target) {
+        for x in t.takes {
+            if x.at < args.len() && args[x.at] == v && !same_case(sum, x, args) {
+                return false;
+            }
+        }
+        return taken_at(twins, target, args, v, false);
+    }
+    return false;
+}
+
+/// Whether `x` takes an argument of `args` that is `sum` as just that.
+fn same_case(Sum sum, Takes x, Vec<int> args) -> bool {
+    return x.what == sum.kind &&
+           (x.full == sum.full || x.what == Kind::Variant) &&
+           (x.what != Kind::Pair || args[x.at] == sum.v && args[x.at + 1] == sum.beside);
+}
+
 /// Whether the function `target` takes the words of `v` wherever it is among
-/// `args`.
-fn taken_at(Twins twins, int target, Vec<int> args, int v) -> bool {
+/// `args`. With `each` it takes them as those of an object that is always there.
+fn taken_at(Twins twins, int target, Vec<int> args, int v, bool each) -> bool {
     if let Option::Some(t) = twins.of.get(target) {
         let n = 0;
         for a in args {
@@ -800,7 +1529,7 @@ fn taken_at(Twins twins, int target, Vec<int> args, int v) -> bool {
             }
         }
         for x in t.takes {
-            if x.at < args.len() && args[x.at] == v {
+            if x.at < args.len() && args[x.at] == v && (!each || x.what == Kind::Object) {
                 n -= 1;
             }
         }
@@ -811,7 +1540,14 @@ fn taken_at(Twins twins, int target, Vec<int> args, int v) -> bool {
 
 /// Gives `f` a return on each way to one that returns what a phi there is.
 fn with_returns(Func f) {
-    if f.ret != Option::Some(Ty::HeapRef) {
+    let words = match f.ret.unwrap_or(Ty::F64) {
+        Ty::HeapRef => true,
+        Ty::NicheOpt => true,
+        Ty::NicheRes => true,
+        Ty::I64 => f.ret_hi.is_some(),
+        default => false,
+    };
+    if !words {
         return;
     }
     let n = 0;
@@ -852,6 +1588,8 @@ fn ends_with_phi(Func f, int b, Vec<int> preds) -> bool {
             Op::Const { value: _ } => true,
             Op::HomeStore { home: _, value: _ } => true,
             Op::RcDec { src: _, guard: _ } => true,
+            Op::RcInc { src: _, guard: _ } => true,
+            Op::Cast { kind: _, to: _, src: _ } => true,
             default => false,
         };
         if !fine {
@@ -905,11 +1643,27 @@ fn words_returned(Func g, Gives gives) -> Vec<int> {
     let look = Look::of(g);
     let roots: Vec<int> = [];
     for b in 0..g.blocks.len() {
-        if let Term::Return { lo, hi: _, more: _ } = g.blocks[b].end() {
+        if let Term::Return { lo, hi, more: _ } = g.blocks[b].end() {
             let v = lo.unwrap_or(0);
-            roots.push(look.first(v));
             let insts = g.blocks[b].insts;
             let words: Vec<int> = [];
+            if gives.what != Kind::Object {
+                let m = look.made_as(gives.what, v, hi.unwrap_or(-1)).unwrap_or(new Made(-1, v, 0));
+                if m.root >= 0 {
+                    roots.push(m.root);
+                }
+                words = case_returned(g, insts, look, m, hi, gives);
+                g.blocks[b].insts = insts;
+                g.blocks[b].term = Option::Some(
+                    Term::Return {
+                        lo: Option::Some(words[0]),
+                        hi: second(words),
+                        more: later(words),
+                    },
+                );
+                continue;
+            }
+            roots.push(look.first(v));
             for k in 0..gives.types.len() {
                 let w = g.value(gives.types[k]);
                 insts.push(new Inst(w, Op::ProductLoad { object: v, slot: k }));
@@ -936,9 +1690,11 @@ fn words_returned(Func g, Gives gives) -> Vec<int> {
     } else {
         Option::None
     };
-    if gives.types.len() > 1 {
-        g.layout = Layout::TwoSlot;
-    }
+    g.layout = if gives.types.len() > 1 {
+        Layout::TwoSlot
+    } else {
+        Layout::Word
+    };
     g.ret_more = [];
     for k in 2..gives.types.len() {
         g.ret_more.push(gives.types[k]);
@@ -946,8 +1702,228 @@ fn words_returned(Func g, Gives gives) -> Vec<int> {
     return roots;
 }
 
-fn is_counted(Ty t) -> bool {
-    return is_heap_word(t) || t == Ty::MaybeObj;
+/// Makes the object `v` of `words`, by their numbers, where `g` starts. They are
+/// all it has, so it has to be taken apart.
+fn made_of(Func g, int v, HashMap<int, int> words) {
+    let last = 0;
+    for k in words.keys() {
+        last = higher(last, k);
+    }
+    let kinds = 0;
+    let insts: Vec<Inst> = [
+        new Inst(v, Op::Alloc { kind: AllocKind::Object(0, last + 1), elems: [], kinds: 0 }),
+        new Inst(g.value(Ty::Bool), Op::RcInc { src: v, guard: Option::None }),
+    ];
+    for k in 0..last + 1 {
+        if let Option::Some(w) = words.get(k) {
+            let number = !is_counted(g.ty(w));
+            if number && k < 31 {
+                kinds |= 1 << 2 * k;
+            }
+            let op = Op::HeapFieldStore {
+                object: v,
+                value: w,
+                index: k,
+                scalar: number,
+                owned: Option::None,
+            };
+            insts.push(new Inst(g.value(g.ty(w)), op));
+        }
+    }
+    insts[0] = new Inst(
+        v,
+        Op::Alloc { kind: AllocKind::Object(0, last + 1), elems: [], kinds: kinds },
+    );
+    for i in g.blocks[g.entry].insts {
+        insts.push(i);
+    }
+    g.blocks[g.entry].insts = insts;
+}
+
+/// Returns what `written` says after what `g` returns. Whether that is not too much.
+fn with_written(Func g, Vec<Written> written) -> bool {
+    if written.len() == 0 {
+        return true;
+    }
+    let types: Vec<Ty> = [];
+    for b in 0..g.blocks.len() {
+        if let Term::Return { lo, hi, more } = g.blocks[b].end() {
+            let words: Vec<int> = [lo.unwrap_or(0)];
+            if let Option::Some(v) = hi {
+                words.push(v);
+            }
+            for v in more {
+                words.push(v);
+            }
+            let insts = g.blocks[b].insts;
+            for x in written {
+                for s in x.slots {
+                    let t = type_in(g, x.object, s);
+                    let w = g.value(t);
+                    insts.push(new Inst(w, Op::ProductLoad { object: x.object, slot: s }));
+                    words.push(w);
+                }
+                let op = Op::RcDec { src: x.object, guard: Option::None };
+                insts.push(new Inst(g.value(Ty::Bool), op));
+            }
+            types = [];
+            for w in words {
+                types.push(g.ty(w));
+            }
+            g.blocks[b].insts = insts;
+            g.blocks[b].term = Option::Some(
+                Term::Return { lo: Option::Some(words[0]), hi: second(words), more: later(words) },
+            );
+        }
+    }
+    if types.len() < 2 || types.len() > MOST {
+        return false;
+    }
+    g.ret_hi = Option::Some(types[1]);
+    g.ret_more = [];
+    for k in 2..types.len() {
+        g.ret_more.push(types[k]);
+    }
+    g.layout = Layout::TwoSlot;
+    return true;
+}
+
+/// The type of what `made_of` put in word `slot` of `object`.
+fn type_in(Func g, int object, int slot) -> Ty {
+    for i in g.blocks[g.entry].insts {
+        if let Op::HeapFieldStore {
+            object: of,
+            value,
+            index,
+            scalar: _,
+            owned: _,
+        } = i.op {
+            if of == object && index == slot {
+                return g.ty(value);
+            }
+        }
+    }
+    return Ty::I64;
+}
+
+/// The words that `gives` has for the case `m`, which `insts` get the making of.
+/// The function lets go of the object and has a count of each word.
+fn case_returned(
+    Func g,
+    Vec<Inst> insts,
+    Look look,
+    Made m,
+    Option<int> hi,
+    Gives gives,
+) -> Vec<int> {
+    let words = object_words(g, insts, look, m, gives.width);
+    for w in words {
+        if is_counted(g.ty(w)) {
+            insts.push(new Inst(g.value(Ty::Bool), Op::RcInc { src: w, guard: Option::None }));
+        }
+    }
+    if m.root >= 0 && look.is_counted(m.root) {
+        insts.push(new Inst(g.value(Ty::Bool), Op::RcDec { src: m.root, guard: Option::None }));
+    }
+    for k in words.len()..gives.width {
+        words.push(zero_of(g, insts, gives.types[k]));
+    }
+    for k in 0..gives.width {
+        words[k] = as_type(g, insts, words[k], gives.types[k]);
+    }
+    if m.plain >= 0 && gives.plain >= 0 && gives.plain < gives.width {
+        words[gives.plain] = m.plain;
+    }
+    for k in gives.width..gives.types.len() {
+        words.push(
+            if k == gives.plain && m.plain >= 0 {
+                as_type(g, insts, m.plain, gives.types[k])
+            } else if k == gives.case {
+                number_of(g, insts, m.case)
+            } else if k == gives.plain {
+                zero_of(g, insts, gives.types[k])
+            } else {
+                hi.unwrap_or(0)
+            },
+        );
+    }
+    return words;
+}
+
+/// The first `most` words of the object of the case `m`, none if it has none.
+fn object_words(Func f, Vec<Inst> insts, Look look, Made m, int most) -> Vec<int> {
+    let out: Vec<int> = [];
+    if m.root < 0 {
+        return out;
+    }
+    let op = look.made[m.root].unwrap_or(Op::KeepAlive { value: 0 });
+    if let Option::Some(g) = look.words_of(m.root, op, elems_in(op)) {
+        for k in 0..g.width {
+            if k < most {
+                let w = f.value(g.types[k]);
+                insts
+                    .push(
+                        new Inst(
+                            w,
+                            if is_variant(op) {
+                                Op::MatchPayload { scrutinee: m.root, index: k }
+                            } else {
+                                Op::ProductLoad { object: m.root, slot: k }
+                            },
+                        ),
+                    );
+                out.push(w);
+            }
+        }
+    }
+    return out;
+}
+
+/// The words `x` wants of the argument of `old` that is a value of several cases.
+fn case_passed(
+    Func f,
+    Vec<Inst> insts,
+    Look look,
+    Takes x,
+    Vec<int> old,
+    Vec<Held> held,
+) -> Vec<int> {
+    let out: Vec<int> = [];
+    let k = held_at(held, old[x.at]);
+    if k >= 0 {
+        for j in 0..x.slots.len() {
+            out.push(
+                if let Option::Some(w) = held[k].words.get(x.slots[j]) {
+                    as_type(f, insts, w, x.types[j])
+                } else {
+                    zero_of(f, insts, x.types[j])
+                },
+            );
+        }
+        return out;
+    }
+    let hi = if x.what == Kind::Pair {
+        old[x.at + 1]
+    } else {
+        -1
+    };
+    let m = look.made_as(x.what, old[x.at], hi).unwrap_or(new Made(-1, -1, 0));
+    let words = object_words(f, insts, look, m, MOST);
+    for j in 0..x.slots.len() {
+        let s = x.slots[j];
+        out.push(
+            if s == CASE {
+                number_of(f, insts, m.case)
+            } else if s == PLAIN && m.plain >= 0 {
+                as_type(f, insts, m.plain, x.types[j])
+            } else if s >= 0 && s < words.len() {
+                as_type(f, insts, words[s], x.types[j])
+            } else {
+                zero_of(f, insts, x.types[j])
+            },
+        );
+    }
+    return out;
 }
 
 fn second(Vec<int> words) -> Option<int> {
@@ -1042,6 +2018,8 @@ fn call_twin(
     Inst i,
     Twin t,
     HashMap<int, HashMap<int, int>> views,
+    Vec<Held> held,
+    Look look,
 ) -> Vec<Inst> {
     let old = args_of(i);
     let args: Vec<int> = [];
@@ -1053,6 +2031,12 @@ fn call_twin(
         }
         let x = t.takes[taken];
         taken += 1;
+        if x.what != Kind::Object {
+            for w in case_passed(f, insts, look, x, old, held) {
+                args.push(w);
+            }
+            continue;
+        }
         for k in 0..x.slots.len() {
             if let Option::Some(words) = views.get(old[p]) {
                 args.push(words.get(x.slots[k]).unwrap_or(0));
@@ -1063,27 +2047,97 @@ fn call_twin(
             }
         }
     }
+    let hi = match i.op {
+        Op::Call {
+            hi,
+            more: _,
+            target: _,
+            args: _,
+        } => hi,
+        default => Option::None,
+    };
+    // What it wrote comes after its result.
+    let outs: Vec<int> = [];
+    let stores: Vec<Inst> = [];
+    for x in t.takes {
+        for s in x.writes {
+            let k = 0;
+            while x.slots[k] != s {
+                k += 1;
+            }
+            let w = f.value(x.types[k]);
+            outs.push(w);
+            stores.push(
+                new Inst(
+                    f.value(x.types[k]),
+                    Op::HeapFieldStore {
+                        object: look.first(old[x.at]),
+                        value: w,
+                        index: s,
+                        scalar: true,
+                        owned: Option::None,
+                    },
+                ),
+            );
+        }
+    }
     if t.gives.is_none() {
+        let all: Vec<int> = [i.dest];
+        if let Option::Some(v) = hi {
+            all.push(v);
+        }
+        for w in outs {
+            all.push(w);
+        }
         insts
             .push(
                 new Inst(
                     i.dest,
-                    Op::Call { hi: Option::None, more: [], target: t.label, args: args },
+                    Op::Call { hi: second(all), more: later(all), target: t.label, args: args },
                 ),
             );
+        for x in stores {
+            insts.push(x);
+        }
         return insts;
     }
-    let gives = t.gives.unwrap_or(new Gives(AllocKind::Array, 0, [], []));
+    let gives = t.gives.unwrap_or(
+        new Gives(AllocKind::Array, 0, [], [], Kind::Object, 0, 0, -1, -1),
+    );
     let words: Vec<int> = [];
     for ty in gives.types {
         words.push(f.value(ty));
     }
-    let call = Op::Call { hi: second(words), more: later(words), target: t.label, args: args };
+    if let Option::Some(v) = hi {
+        words[words.len() - 1] = v;
+    }
+    let all = words;
+    for w in outs {
+        all.push(w);
+    }
+    let call = Op::Call { hi: second(all), more: later(all), target: t.label, args: args };
     insts.push(new Inst(words[0], call));
+    for x in stores {
+        insts.push(x);
+    }
     f.value_locs = placed(f.value_locs, i.dest, words[0]);
     f.op_locs = placed(f.op_locs, i.dest, words[0]);
     f.sets.pure_calls = without(f.sets.pure_calls, i.dest);
     f.sets.steady_calls = without(f.sets.steady_calls, i.dest);
+    if gives.what != Kind::Object {
+        let h = held[held_at(held, i.dest)];
+        for k in 0..gives.width {
+            h.words.insert(k, words[k]);
+        }
+        if gives.plain >= 0 {
+            h.words.insert(PLAIN, words[gives.plain]);
+        }
+        if gives.case >= 0 {
+            h.words.insert(CASE, words[gives.case]);
+        }
+        held[held_at(held, i.dest)] = h;
+        return insts;
+    }
     // The object has an owner, and it those the words came with.
     let owned = 0;
     for k in 0..words.len() {

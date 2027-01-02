@@ -31,7 +31,9 @@ others (`opt::words`, `opt::regions`).
 | `opt::streams` | runs a generator in the function that makes and reads it, or in the generator that delegates to it (`yield from`) |
 | `opt::apart` | keeps the words of an object or a small array that stays in its function as values, and drops objects that nothing reads |
 | `opt::cuts` | reads a piece cut out of a string, one that is only read, in the string it was cut from |
-| `opt::words` | gives a function that returns or only reads a small object a twin that returns or takes its words, for calls that need no object |
+| `opt::joins` | does the same for the objects of numbers that loops and branches choose from |
+| `opt::words` | gives a function that returns, reads or writes numbers to a small object a twin that returns or takes its words, for calls that need no object; also where there is an object only in some cases |
+| `opt::sums` | knows the values that are an object only in some cases, options, results and enums, and reads them from their words |
 | `opt::regions` | makes objects that all go at one time in a region, which frees them at once |
 | `opt::alone` | drops the check that an object has one owner where it cannot have two, also where it is given away |
 | `opt::passing` | drops the mark and the count of a name on the way to a part of an object, `a.b[i].c = v` |
