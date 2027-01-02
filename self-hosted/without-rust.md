@@ -22,11 +22,11 @@ About 318,000 lines of our own, 53,000 of them tests, and 82,000 of Cranelift in
 | `parser`, `compiler`, `comptime` | 217,000 | `syntax`, `compiler`, `opt`, `mir`, `link`. Not there: fork-join of loops (`--auto-par`), `--fold-calls`, `--cow-report`, `compiler::verify`, the facts that the language server asks for |
 | `coil-native`, `coil-runtime`, `coil-host`, `third_party` | 105,000 | `native`, for `package` on all desktop systems and `run` on x86-64 Linux |
 | `coil-wasm`, `coil-wasm-interp` | 13,000 | nothing makes wasm. Code that runs while compiling has `compiler::run` |
-| `src` (`coil`), `coil-args`, `coil-cli`, `reporting`, `common` | 23,000 | `command` and `native::driver` have all but `compile`, and `package` with some of its flags |
+| `src` (`coil`), `coil-args`, `coil-cli`, `reporting`, `common` | 23,000 | `command` and `native::driver` |
 | `coil-test` | 7,000 | `native::suite`, `native::mutate`, on x86-64 Linux |
 | `coil-debug` | 5,000 | `native::debugger`, on x86-64 Linux |
 | `coil-dissect` | 500 | `native::dissect` |
-| `coil-load`, `coil-embed` | 700 | nothing loads a `.ccoil` |
+| `coil-load`, `coil-embed` | 700 | `native::module`, `native::loader` with `compiler/src/prelude/load.coil` |
 | `tests/*.rs` and the tests in the crates | 53,000 | the corpus in `tests/` and the tests of the packages here |
 | spool's `coil-fmt`, `coil-doc`, `coil-lsp`, `coil-verify` | 20,000 | nothing. They are built on the crates `parser` and `compiler` of this repository |
 
@@ -67,9 +67,14 @@ Done when what `tests/package_cli.rs` and `tests/cross_target_cli.rs` check pass
 
 ### C. Archives and hosts that load them
 
-`compile`, `run X.ccoil`, and the library that loads a module into a host (`coil-load`), which
-spool's `kind = "module"` and wire's `coil.ccoil` need. An archive gets a format of our own:
-today's is that of a Rust library.
+(Done.) `compile`, `run X.ccoil`, and the library that loads a module into a host
+(`coil loader`, once `coil-load`), which spool's `kind = "module"` and wire's `coil.ccoil` need. An
+archive has a format of our own: an image that only has to be put in memory. A release need not
+carry the library: any `coil` writes it, for each target.
+
+Checked with the tests in Rust of the command line (`tests/*_cli.rs`), which run the program that
+`CARGO_BIN_EXE_coil` names: with the self-hosted `coil` there, all pass but those of what goes
+without a replacement (below) and of gdb in a program that a host loaded (#3949).
 
 ### D. Other systems
 
@@ -93,7 +98,8 @@ file says the same as today's.
 ### G. What the compiler does not do yet
 
 Fork-join of loops and calls (`--auto-par`), calls with known arguments computed while compiling,
-`--cow-report`, and the programs that run slower than through Cranelift (#3912).
+`--cow-report`, and the programs that run slower than through Cranelift (#3912). A cache of whole
+programs, which makes the second run of one start at once (#3907).
 
 ### H. Tests and scripts
 

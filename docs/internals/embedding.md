@@ -222,6 +222,10 @@ add(1);
 coil_runtime_reload(rt, "game.ccoil");                   /* after a rebuild: look the entries up again */
 ```
 
+What follows is how the compiler in Rust does it. The self-hosted one has the same C API with a
+file format of its own, and `coil loader` writes the library and its header
+([self-hosted/native](../../self-hosted/native/README.md#a-compiled-program)).
+
 - **Library.** `coil-load` (`libcoil_load.a`) maps and starts a program:
   it holds no runtime for it and compiles nothing. Each program brings its
   own runtime, the one written in Coil, in its code, with the `coil_runtime_*`

@@ -41,6 +41,8 @@ the tests.
   the place in the source of each operation while `native::code` writes a graph, `native::places`
   carries the places through the passes, which know nothing of them, and `native::marked` makes
   the machine code and says where each place starts in it.
+- `native::module` is the file of a compiled program (`.ccoil`), and `native::loader` makes the
+  library that loads one into a program in C. `native::hosts` lists what a host may call.
 - `native::jit` puts an image in memory and runs it, on x86-64 Linux. It needs no code but the C
   library's, and no compiler or linker on the machine that runs it.
 - `native::stops` lets a debugger stop a program: what the program calls before each operation, and
@@ -169,6 +171,32 @@ It does not have `// @spills`, and contract tests of a function that an attribut
 `extern fn`s of a program, and a header for C (`docs/internals/embedding.md`). Only those functions
 can be seen from outside, and `coil_start` and `coil_stop`. The machine code is that of the
 program otherwise, and the runtime is inside.
+
+## A compiled program
+
+    coil compile game.coil -o game.ccoil
+    coil run game.ccoil -- its arguments
+    coil loader -o libcoil_load.a
+
+`coil compile` writes the program and its runtime as an image for one machine, this one or that of
+`--target` (`native::module` says what is in the file). `coil run` only has to put it in memory: no
+compiler takes part, and a small program starts in about 10 ms. The file says which C libraries the
+program wants. Those that `--dload-pin` or `--dload-trusted` allowed while compiling may be opened;
+for another one `coil run` needs the flag. An image for another machine, a file that is cut off and
+one from a coil whose files look different are refused.
+
+`coil loader` writes the library with which a program in C loads such files, and its header
+`coil_load.h` beside it: `coil_runtime_load`, `coil_runtime_reload`, and what a linked program has
+(`docs/internals/embedding.md`, phase 4). It is written in Coil (`compiler/src/prelude/load.coil`)
+in the plain form that the runtime is written in, needs no runtime, and has about 40 KB. So there
+is none to ship for each system: `--target` makes that of another one.
+
+Different from what the Rust compiler makes:
+
+- gdb does not see the functions of a program that a host loaded (#3949).
+- On macOS and Windows neither is there yet, as `coil run` is not. The library is made for both, but
+  was only run on Linux.
+- There is no cache of compiled programs yet: `coil FILE` compiles each time (#3907).
 
 `--target-cpu NAME` makes a program for that processor and later ones. Without it a program for
 x86-64 runs on those of `x86-64-v3`, as before, and one for another machine everywhere.
