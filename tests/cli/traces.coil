@@ -1,0 +1,594 @@
+//! What a program that panics tells: the message, its place, and the functions that ran, also
+//! those that the compiler put into their callers, however the program is built.
+use cli::bench::{Folder, Ran, finished};
+use tests::assert;
+use text::{Joined, Searchable, Text};
+
+/// Ways to make code for a program in `main.coil`.
+static let WAYS: Vec<string> = ["", "-O0", "--fold-calls=off"];
+
+/// Runs `main.coil` of `f`, and looks for modules there. An explicit `panic` tells its frames
+/// only with `COIL_BACKTRACE`.
+fn run(Folder f, string way) -> Ran {
+    let args: Vec<string> = ["run", "--root", f.path];
+    if way != "" {
+        args.push(way);
+    }
+    args.push("main.coil");
+    return traced(f, args);
+}
+
+fn traced(Folder f, Vec<string> args) -> Ran {
+    let c = f.coil(args);
+    c.env("COIL_BACKTRACE", "1");
+    return finished(c);
+}
+
+/// The functions that a panic told of, as `name file:line:column`, the innermost first.
+fn trace(Ran r) -> string {
+    let out: Vec<string> = [];
+    for line in r.err.lines() {
+        if line.starts_with("  in ") {
+            if let Option::Some((name, at)) = line.split_once(" at ") {
+                let parts = at.replace_all("\\", "/").split("/");
+                out.push(name.replace_first("  in ", "") + " " + parts[parts.len() - 1]);
+            }
+        }
+    }
+    return out.join(", ");
+}
+
+/// Checks that `main.coil` in `f` panics with `want` as its trace in each way, and as the
+/// `.ccoil` that `coil compile` makes of it.
+fn check(Folder f, string want) -> Result<unit, string> {
+    for way in WAYS {
+        let r = run(f, way);
+        if r.code != 1 || trace(r) != want {
+            raise way + " " + trace(r) + "\n" + r.told();
+        }
+    }
+    let made = f.ran(["compile", "--root", f.path, "main.coil", "-o", "main.ccoil"]);
+    let r = traced(f, ["run", "main.ccoil"]);
+    if r.code != 1 || trace(r) != want {
+        raise "archive: " + trace(r) + "\n" + made.told() + r.told();
+    }
+    return Result::Ok(());
+}
+
+/// The same of a program in one file.
+fn checks(string source, string want) -> Result<unit, string> {
+    let f = Folder::new("trace");
+    f.holds("main.coil", source);
+    return check(f, want);
+}
+
+/// The first line that the program told on stderr, with only the last part of a path.
+fn first(string source, string way) -> string {
+    let f = Folder::new("place");
+    f.holds("main.coil", source);
+    let c = f.coil(
+        if way == "" {
+            ["run", "main.coil"]
+        } else {
+            ["run", way, "main.coil"]
+        },
+    );
+    c.env_remove("COIL_BACKTRACE");
+    return finished(c).err.split("\n")[0].trim();
+}
+
+test("a function in the loop of its caller") {
+    let source = "use io::{stdout, write};
+use string::to_bytes;
+
+fn boom(int i) -> int {
+    return 100 / (i - 1000);
+}
+
+fn run(int a, int b) -> int {
+    let total = 0;
+    for i in a..b {
+        total = total ^ boom(i);
+    }
+    return total;
+}
+
+fn main() {
+    let r = run(0, 5000);
+    let _ = write(stdout(), to_bytes(r.show()));
+}
+";
+    checks(source, "boom main.coil:5:11, run main.coil:11:24, main main.coil:17:12")?;
+}
+
+test("a call in a call in a call") {
+    let source = "use io::{stdout, write};
+use string::to_bytes;
+
+fn d(int i) -> int {
+    return 100 / (i - 1000);
+}
+
+fn c(int i) -> int {
+    return d(i + 1) + 1;
+}
+
+fn b(int i) -> int {
+    return c(i * 1) + 2;
+}
+
+fn run(int n) -> int {
+    let total = 0;
+    for i in 0..n {
+        total = total ^ b(i);
+    }
+    return total;
+}
+
+fn main() {
+    let _ = write(stdout(), to_bytes(run(5000).show()));
+}
+";
+    checks(
+        source,
+        "d main.coil:5:11, c main.coil:9:11, b main.coil:13:11, run main.coil:19:24, main main.coil:25:37",
+    )?;
+}
+
+test("a method") {
+    let source = "use io::{stdout, write};
+use string::to_bytes;
+
+class Table {
+    pub cells: Vec<int>,
+}
+
+impl Table {
+    pub fn at(int i) -> int {
+        return self.cells[i];
+    }
+}
+
+fn sum(Table t, int n) -> int {
+    let s = 0;
+    for i in 0..n {
+        s = s + t.at(i);
+    }
+    return s;
+}
+
+fn main() {
+    let t = new Table(cells: [1, 2, 3]);
+    let _ = write(stdout(), to_bytes(sum(t, 5).show()));
+}
+";
+    checks(source, "Table::at main.coil:10:15, sum main.coil:17:16, main main.coil:24:37")?;
+}
+
+test("a closure") {
+    let source = "use io::{stdout, write};
+use string::to_bytes;
+
+fn run(int n) -> int {
+    let f = fn (int x) => 100 / (x - 7);
+    let s = 0;
+    for i in 0..n {
+        s = s + f(i);
+    }
+    return s;
+}
+
+fn main() {
+    let _ = write(stdout(), to_bytes(run(10).show()));
+}
+";
+    checks(source, "run::<lambda@83> main.coil:5:26, run main.coil:8:16, main main.coil:14:37")?;
+}
+
+test("a loop of four rounds") {
+    let source = "use io::{stdout, write};
+use string::to_bytes;
+
+fn step(int i) -> int {
+    return 12 / (3 - i);
+}
+
+fn run() -> int {
+    let s = 0;
+    for i in 0..4 {
+        s = s + step(i);
+    }
+    return s;
+}
+
+fn main() {
+    let _ = write(stdout(), to_bytes(run().show()));
+}
+";
+    checks(source, "step main.coil:5:11, run main.coil:11:16, main main.coil:17:37")?;
+}
+
+test("an index in a loop that is rotated") {
+    let source = "use io::{stdout, write};
+use string::to_bytes;
+
+fn get(Vec<int> v, int i) -> int {
+    return v[i] * 2;
+}
+
+fn run(Vec<int> v) -> int {
+    let s = 0;
+    let i = 0;
+    while i <= v.len() {
+        s = s + get(v, i);
+        i = i + 1;
+    }
+    return s;
+}
+
+fn main() {
+    let _ = write(stdout(), to_bytes(run([1, 2, 3]).show()));
+}
+";
+    checks(source, "get main.coil:5:11, run main.coil:12:16, main main.coil:19:37")?;
+}
+
+test("the second call of a method, not the first") {
+    let source = "use io::{stdout, write};
+use string::to_bytes;
+
+class Ring {
+    items: Vec<int>,
+}
+
+impl Ring {
+    pub fn strict(int i) -> int {
+        return self.items[i];
+    }
+}
+
+fn main() {
+    let r = new Ring([1, 2]);
+    let _ = write(stdout(), to_bytes(r.strict(1).show()));
+    let _ = write(stdout(), to_bytes(r.strict(5).show()));
+}
+";
+    checks(source, "Ring::strict main.coil:10:15, main main.coil:17:37")?;
+}
+
+test("a generic function has its name in the source") {
+    let source = "use io::{stdout, write};
+use string::to_bytes;
+
+fn nth<T>(Vec<T> xs, int i) -> T {
+    return xs[i];
+}
+
+fn main() {
+    let _ = write(stdout(), to_bytes(nth([1, 2], 1).show()));
+    let _ = write(stdout(), to_bytes(nth([1, 2], 5).show()));
+}
+";
+    checks(source, "nth main.coil:5:11, main main.coil:10:37")?;
+}
+
+test("an explicit panic") {
+    let source = "use io::{stdout, write};
+use string::to_bytes;
+
+fn check(int i) -> int {
+    if i == 3 {
+        panic(\"three\");
+    }
+    return i * 2;
+}
+
+fn run(int n) -> int {
+    let s = 0;
+    for i in 0..n {
+        s = s + check(i);
+    }
+    return s;
+}
+
+fn main() {
+    let _ = write(stdout(), to_bytes(run(5).show()));
+}
+";
+    checks(source, "check main.coil:6:8, run main.coil:14:16, main main.coil:20:37")?;
+}
+
+test("a panic in an arm that seldom runs") {
+    let source = "use io::{stdout, write};
+use string::to_bytes;
+
+fn check(int i) -> int {
+    if i == 3 {
+        let k = i * 7 + 1;
+        panic(\"bad \" + k.show());
+    }
+    return i * 2;
+}
+
+fn run(int n) -> int {
+    let s = 0;
+    for i in 0..n {
+        s = s + check(i);
+    }
+    return s;
+}
+
+fn main() {
+    let _ = write(stdout(), to_bytes(run(5).show()));
+}
+";
+    checks(source, "check main.coil:7:8, run main.coil:15:16, main main.coil:21:37")?;
+}
+
+test("a method that is one index") {
+    let source = "use io::{stdout, write};
+use string::to_bytes;
+
+class Ring {
+    items: Vec<int>,
+}
+
+impl Ring {
+    pub fn strict(int i) -> int {
+        return self.items[i];
+    }
+}
+
+fn main() {
+    let r = new Ring([1, 2]);
+    let _ = write(stdout(), to_bytes(r.strict(5).show()));
+}
+";
+    checks(source, "Ring::strict main.coil:10:15, main main.coil:16:37")?;
+}
+
+test("an index in the argument of a call") {
+    let source = "use string::format;
+use io::{stdout, write};
+use string::to_bytes;
+
+fn main() {
+    let v = [1, 2, 3];
+    let k = v.len();
+    let _ = write(stdout(), to_bytes(format(\"%i\", v[k])));
+}
+";
+    checks(source, "main main.coil:8:50")?;
+}
+
+test("a resume in the argument of a call") {
+    let source = "use io::{stdout, write};
+use string::{format, to_bytes};
+
+gen fn g(int n) -> coroutine<int> {
+    yield n;
+}
+
+fn main() {
+    let h = g(3);
+    let _ = write(stdout(), to_bytes(format(\"%i\", (resume h).expect_yield())));
+    let _ = resume h;
+    let _ = write(stdout(), to_bytes(format(\"%i\", (resume h).expect_yield())));
+}
+";
+    checks(source, "main main.coil:12:51")?;
+}
+
+test("a cast that the compiler checks") {
+    let source = "fn to2(Vec<byte> v) -> [byte; 2] {
+    return v as [byte; 2];
+}
+
+fn main() {
+    let v: Vec<byte> = Vec::new();
+    v.push(1);
+    let a = to2(v);
+    if a[0] == 7 {
+        panic(\"unreachable\");
+    }
+}
+";
+    checks(source, "to2 main.coil:2:11, main main.coil:8:12")?;
+}
+
+const HELPER: string = "fn boom(int i) -> int {
+    return 100 / (i - 1000);
+}
+
+fn pick<T>(Vec<T> v, int i) -> T {
+    return v[i];
+}
+
+class Cell<T> {
+    pub items: Vec<T>,
+}
+
+impl Cell<T> {
+    pub fn get(int i) -> T {
+        return self.items[i];
+    }
+}
+
+trait Each<V> {
+    type Item;
+
+    fn sum_of(V xs, int from, Item -> int f) -> int {}
+}
+
+impl Each for Vec<T> {
+    type Item = T;
+
+    pub fn sum_of(Vec<T> xs, int from, T -> int f) -> int {
+        let sum = 0;
+        let i = 0;
+        while i < 3 {
+            sum = sum + f(xs[from + i]);
+            i = i + 1;
+        }
+        return sum;
+    }
+}
+";
+
+test("functions of another module have their own file") {
+    for (body, want) in [
+        ("boom(i)", "helper::boom helper.coil:2:11, run main.coil:8:24"),
+        ("pick(v, i)", "helper::pick helper.coil:6:11, run main.coil:8:24"),
+        ("c.get(i)", "helper::Cell::get helper.coil:15:15, run main.coil:8:24"),
+        (
+            "v.sum_of(i, fn (int x) => x + 1)",
+            "helper::Each__Vec<T>__sum_of helper.coil:32:26, run main.coil:8:24",
+        ),
+        (
+            "v.sum_of(0, fn (int x) => 6 / (x - 2))",
+            "run::<lambda@209> main.coil:8:50, helper::Each__Vec<T>__sum_of helper.coil:32:24, " +
+            "run main.coil:8:24",
+        ),
+    ] {
+        let f = Folder::new("trace-module");
+        f.holds("helper.coil", HELPER);
+        f.holds(
+            "main.coil",
+            "use helper::{boom, pick, Cell, Each};
+use io::{stdout, write};
+use string::to_bytes;
+
+fn run(Vec<int> v, Cell<int> c, int n) -> int {
+    let total = 0;
+    for i in 0..n {
+        total = total ^ " + body + ";
+    }
+    return total;
+}
+
+fn main() {
+    let c = new Cell(items: [1, 2]);
+    let v: Vec<int> = [1, 2, 3];
+    let _ = write(stdout(), to_bytes(run(v, c, 5000).show()));
+}
+",
+        );
+        check(f, want + ", main main.coil:16:37")?;
+    }
+}
+
+test("a method for a type that its module does not know is one frame") {
+    let f = Folder::new("trace-stub");
+    f.holds(
+        "rings.coil",
+        "class Ring<T> {
+    items: Vec<T>,
+}
+
+impl Ring<T> {
+    pub static fn of(Vec<T> xs) -> Ring<T> {
+        return new Ring(xs);
+    }
+
+    pub fn strict(int i) -> T {
+        return self.items[i];
+    }
+}
+",
+    );
+    f.holds(
+        "main.coil",
+        "use io::{stdout, write};
+use rings::Ring;
+use string::to_bytes;
+
+class Loc {
+    pub k: int,
+}
+
+fn main() {
+    let r = Ring::of([new Loc(1), new Loc(2)]);
+    let _ = write(stdout(), to_bytes(r.strict(1).k.show()));
+    let _ = write(stdout(), to_bytes(r.strict(5).k.show()));
+}
+",
+    );
+    check(f, "rings::Ring::strict rings.coil:11:15, main main.coil:12:37")?;
+}
+
+test("an explicit panic tells its frames only when asked") {
+    let f = Folder::new("trace-quiet");
+    f.holds("main.coil", "fn f() {\n    panic(\"stop\");\n}\n\nfn main() {\n    f();\n}\n");
+    for asked in [false, true] {
+        let c = f.coil(["run", "main.coil"]);
+        c.env_remove("COIL_BACKTRACE");
+        if asked {
+            c.env("COIL_BACKTRACE", "1");
+        }
+        let r = finished(c);
+        assert!(r.code == 1 && r.err.starts_with("panic: stop at "), r.told());
+        assert!((trace(r) != "") == asked, r.told());
+    }
+    f.holds("main.coil", "fn main() {\n    let xs = [1];\n    let _ = xs[xs.len()];\n}\n");
+    let c = f.coil(["run", "main.coil"]);
+    c.env_remove("COIL_BACKTRACE");
+    let r = finished(c);
+    assert!(trace(r) == "main main.coil:3:12", r.told());
+}
+
+test("the place of a panic is that of the expression") {
+    let contract = "fn half(int n) -> int requires n >= 0 { return n / 2; }
+fn mid(int x) -> int {
+    return half(x);
+}
+fn main() {
+    let a = mid(-4);
+}
+";
+    let forwarded = "use io::{stdout, write};
+use string::to_bytes;
+fn main() {
+    let a = 9223372036854775807;
+    let b = a + 1;
+    let _ = write(stdout(), to_bytes(b.show()));
+}
+";
+    let inlined = "use io::{stdout, write};
+use string::to_bytes;
+fn told(int x) {
+    let _ = write(stdout(), to_bytes(x.show()));
+}
+fn main() {
+    let a = 9223372036854775807;
+    let b = a + 1;
+    told(b);
+}
+";
+    let text = "fn at(string s, int i) -> int {
+    let n = 0;
+    let k = 0;
+    while k < 3 {
+        n = n + k;
+        k = k + 1;
+    }
+    let c = s[i] as int;
+    return c + n;
+}
+fn main() {
+    let a = at(\"abc\", 1);
+    let b = at(\"abc\", 7) + a;
+}
+";
+    for way in WAYS {
+        for (source, why, place) in [
+            (contract, "contract violated", "main.coil:3:"),
+            (forwarded, "integer overflow", "main.coil:5:"),
+            (inlined, "integer overflow", "main.coil:8:"),
+            (text, "index out of bounds", "main.coil:8:"),
+        ] {
+            let line = first(source, way);
+            assert!(line.starts_with("panic: ") && line.contains(why), line);
+            assert!(line.contains(place), line);
+        }
+    }
+}

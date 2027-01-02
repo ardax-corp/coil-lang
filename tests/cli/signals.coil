@@ -1,0 +1,364 @@
+// @needs unix
+//! Programs with `signal::on` handlers that get signals: what still runs, and how they end,
+//! run by `coil` and as executables. A Windows program only ever gets Ctrl+C and Ctrl+Break.
+use cli::bench::{Folder, with_library};
+use clock::{mono_nanos, sleep_ms};
+use io::close;
+use io::sync::read_line;
+use io::sync::read_to_end;
+use process::{Child, Command, Stdio};
+use signal::Signal;
+use string::from_bytes;
+use tests::assert;
+use text::{Searchable, Text};
+
+const HEAD: string = "use signal::{Action, Signal};
+use io::{stdout, write};
+use string::to_bytes;
+
+fn say(string s) {
+    let _ = write(stdout(), to_bytes(s + \"\\n\"));
+}
+
+fn forever() {
+    let i = 0;
+    while i >= 0 {
+        i += 1;
+    }
+}
+
+";
+
+/// Starts the program of `c`, and once it says that it is ready sends it each of `signals`,
+/// `pause` milliseconds apart. What it says then, and its exit code, which is 128 and the
+/// signal where one ended it.
+fn signalled(Command c, Vec<Signal> signals, int pause) -> Result<(string, int), string> {
+    c.stdin(Stdio::Pipe);
+    c.stdout(Stdio::Pipe);
+    c.stop_with_parent(true);
+    let child = match c.spawn() {
+        Result::Ok(x) => x,
+        Result::Err(e) => {
+            raise "the program does not start: " + e.show();
+        },
+    };
+    // Nobody writes to it, but the program is to wait for that.
+    let to = child.stdin() ?? panic "no input";
+    let from = child.stdout() ?? panic "no output";
+    let line = read_line(from).unwrap_or(Option::None) ?? "";
+    if line.trim() != "ready" {
+        let _ = child.kill();
+        raise "the program does not get ready: " + line;
+    }
+    for s in signals {
+        if child.signal(s).is_err() {
+            raise "the signal does not go out";
+        }
+        sleep_ms(pause);
+    }
+    let until = mono_nanos() + 30000000000;
+    while mono_nanos() < until {
+        if let Result::Ok(Option::Some(code)) = child.try_wait() {
+            let _ = close(to);
+            let rest = read_to_end(from).unwrap_or(Vec::new());
+            return Result::Ok((from_bytes(rest).unwrap_or("?"), code));
+        }
+        sleep_ms(20);
+    }
+    let _ = child.kill();
+    raise "the program does not stop";
+}
+
+/// Checks what the program of `body` says and how it ends, run and packaged.
+fn check(
+    string body,
+    Vec<Signal> signals,
+    int pause,
+    string out,
+    int code,
+) -> Result<unit, string> {
+    let f = Folder::new("signals");
+    f.holds("main.coil", HEAD + body);
+    let made = f.ran(with_library(["package", "--allow-exec", "main.coil", "-o", "app"]));
+    if !made.is_fine() {
+        raise made.told();
+    }
+    let run = f.coil(with_library(["run", "--allow-exec", "main.coil"]));
+    for c in [run, f.starts(f.at("app"), Vec::new())] {
+        let (said, ended) = signalled(c, signals, pause)?;
+        if said != out || ended != code {
+            raise "exit code " + ended.show() + "\n" + said;
+        }
+    }
+    return Result::Ok(());
+}
+
+test("the default action runs the defers and ends the program by the signal") {
+    let body = "fn main() {
+    let _ = signal::on(Signal::Interrupt, fn (Signal s) => Action::Default);
+    defer {
+        say(\"main defer\");
+    }
+    say(\"ready\");
+    forever();
+}
+";
+    check(body, [Signal::Interrupt], 0, "main defer\n", 130)?;
+}
+
+test("a stop goes through the calls, and through loops without calls") {
+    let body = "fn work() {
+    defer {
+        say(\"inner defer\");
+    }
+    say(\"ready\");
+    let i = 0;
+    while i >= 0 {
+        i += 1;
+    }
+}
+
+fn main() {
+    let _ = signal::on(Signal::Terminate, fn (Signal s) => Action::Exit(7));
+    defer {
+        say(\"outer defer\");
+    }
+    work();
+    say(\"not reached\");
+}
+";
+    check(body, [Signal::Terminate], 0, "inner defer\nouter defer\n", 7)?;
+}
+
+test("a stop wakes a sleep and reaches other threads") {
+    // Both defers may run at once.
+    let body = "use clock::sleep_ms;
+use thread::spawn;
+
+fn busy() -> int {
+    defer {
+        say(\"defer\");
+    }
+    say(\"ready\");
+    forever();
+    return 0;
+}
+
+fn main() {
+    let _ = signal::on(Signal::Interrupt, fn (Signal s) => Action::Exit(4));
+    defer {
+        say(\"defer\");
+    }
+    let _ = spawn(busy)?;
+    sleep_ms(60000);
+    say(\"slept\");
+}
+";
+    check(body, [Signal::Interrupt], 0, "defer\ndefer\n", 4)?;
+}
+
+test("a handler sees the signal, and the program may go on") {
+    let body = "fn on_user(Signal s) -> Action {
+    say(\"got \" + s.show());
+    return Action::Continue;
+}
+
+fn main() {
+    let _ = signal::on(Signal::User1, on_user);
+    let _ = signal::on(Signal::Interrupt, fn (Signal s) => Action::Exit(0));
+    defer {
+        say(\"bye\");
+    }
+    say(\"ready\");
+    forever();
+}
+";
+    check(
+        body,
+        [Signal::User1, Signal::User1, Signal::Interrupt],
+        300,
+        "got Signal::User1\ngot Signal::User1\nbye\n",
+        0,
+    )?;
+}
+
+test("a second signal ends a program whose defers take long") {
+    let body = "fn main() {
+    let _ = signal::on(Signal::Interrupt, fn (Signal s) => Action::Exit(3));
+    defer {
+        say(\"slow defer\");
+        forever();
+    }
+    say(\"ready\");
+    forever();
+}
+";
+    check(body, [Signal::Interrupt, Signal::Interrupt], 500, "slow defer\n", 130)?;
+}
+
+test("a signal that nobody can handle is refused") {
+    let body = "use signal::SignalError;
+
+fn main() {
+    say(\"ready\");
+    match signal::on(Signal::Other(9), fn (Signal s) => Action::Continue) {
+        Result::Err(SignalError::Forbidden) => say(\"forbidden\"),
+        default => say(\"accepted\"),
+    }
+}
+";
+    check(body, [], 0, "forbidden\n", 0)?;
+}
+
+test("a stop wakes what waits: a read, a receive, a child and tasks") {
+    let on = "fn main() {
+    let _ = signal::on(Signal::Interrupt, fn (Signal s) => Action::Exit(5));
+";
+    let defers = "    defer {
+        say(\"defer\");
+    }
+    say(\"ready\");
+";
+    for body in [
+        "use io::stdin;\nuse io::sync::read_line;\n\n" + on + defers + "    let _ = read_line(stdin());
+    say(\"returned\");
+}
+",
+        "use thread::{channel, recv};\n\n" + on + "    let (tx, rx) = channel()?;\n" + defers + "    let v: int = recv(rx)?;
+    say(\"returned\");
+}
+",
+        // The child outlives the program, so it gets no pipe of this test.
+        "use process::{Command, Stdio};\n\n" + on + "    let c = Command::new(\"sleep\");
+    c.arg(\"30\");
+    c.stdout(Stdio::Null);
+    let child = c.spawn()?;
+" + defers + "    let _ = child.wait();
+    say(\"returned\");
+}
+",
+        "use clock::sleep_ms;\nuse task::{Scope, scope};\n\n" + on + "    let _ = scope(fn (Scope s) {
+        let _ = s.spawn(fn () {
+            defer {
+                say(\"defer\");
+            }
+            say(\"ready\");
+            sleep_ms(30000);
+            1
+        });
+        sleep_ms(30000);
+        0
+    });
+    say(\"returned\");
+}
+",
+    ] {
+        check(body, [Signal::Interrupt], 0, "defer\n", 5)?;
+    }
+}
+
+/// Whether there is a process `pid`.
+fn lives(string pid) -> bool {
+    let c = Command::new("kill");
+    c.args(["-0", pid]);
+    c.stderr(Stdio::Null);
+    return c.status() == Result::Ok(0);
+}
+
+test("children that stop with their parent do, and others go on") {
+    let source = "use clock::sleep_ms;
+use process::{Command, Stdio};
+
+fn start(bool tied) -> int {
+    let c = Command::new(\"sleep\");
+    c.arg(\"30\");
+    c.stdout(Stdio::Null);
+    c.stop_with_parent(tied);
+    return match c.spawn() {
+        Result::Ok(child) => child.pid(),
+        Result::Err(_) => -1,
+    };
+}
+
+fn main() {
+    let _ = signal::on(Signal::Interrupt, fn (Signal s) => Action::Exit(0));
+    let tied = start(true);
+    let free = start(false);
+    say(\"ready\");
+    say(tied.show() + \" \" + free.show());
+    WAIT
+}
+";
+    for stops in [false, true] {
+        let wait = if stops {
+            "sleep_ms(30000);"
+        } else {
+            ""
+        };
+        let signals: Vec<Signal> = if stops {
+            [Signal::Interrupt]
+        } else {
+            Vec::new()
+        };
+        let f = Folder::new("signals-tied");
+        f.holds("main.coil", HEAD + source.replace_all("WAIT", wait));
+        let made = f.ran(["package", "--allow-exec", "main.coil", "-o", "app"]);
+        assert!(made.is_fine(), made.told());
+        let ways = [
+            f.coil(["run", "--allow-exec", "main.coil"]),
+            f.starts(f.at("app"), Vec::new()),
+        ];
+        for c in ways {
+            let (said, code) = signalled(c, signals, 300)?;
+            let (tied, free) = said.trim().split_once(" ") ?? panic said;
+            let until = mono_nanos() + 10000000000;
+            while lives(tied) && mono_nanos() < until {
+                sleep_ms(20);
+            }
+            let (tied_lives, free_lives) = (lives(tied), lives(free));
+            let end = Command::new("kill");
+            end.arg(free);
+            let _ = end.status();
+            assert!(code == 0 && !tied_lives && free_lives, said);
+        }
+    }
+}
+
+test("a signal is ignored, and gets its default back") {
+    // The first comes while it is ignored, the second after that.
+    let body = "use clock::sleep_ms;
+
+fn main() {
+    let _ = signal::on(Signal::Interrupt, fn (Signal s) => Action::Exit(3));
+    signal::ignore(Signal::Interrupt)?;
+    say(\"ready\");
+    sleep_ms(600);
+    say(\"still there\");
+    signal::reset(Signal::Interrupt)?;
+    sleep_ms(30000);
+    say(\"not reached\");
+}
+";
+    check(body, [Signal::Interrupt, Signal::Interrupt], 1200, "still there\n", 130)?;
+}
+
+test("one handler for several signals") {
+    let body = "use clock::sleep_ms;
+
+fn main() {
+    let all = signal::on_each(
+        [Signal::Interrupt, Signal::Terminate],
+        fn (Signal s) => Action::Exit(s.exit_code() - 100),
+    )?;
+    let refused = signal::on_each([Signal::Hangup, Signal::Other(9)], fn (Signal s) => Action::Continue);
+    let n = all.len();
+    let not = refused.is_err();
+    defer use (n, not) {
+        say(n.show() + \" \" + not.show() + \" \" + Signal::Interrupt.exit_code().show());
+    }
+    say(\"ready\");
+    sleep_ms(30000);
+}
+";
+    check(body, [Signal::Terminate], 0, "2 true 130\n", 43)?;
+}

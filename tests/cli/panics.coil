@@ -1,0 +1,393 @@
+//! How a program ends that panics: what is told, which code still runs, and the exit code.
+//! `traces.coil` has the places and the frames.
+use cli::bench::{Folder, Ran, finished};
+use tests::assert;
+use text::{Searchable, Text};
+
+/// Runs a program in one file, each way.
+fn runs(string source) -> Vec<Ran> {
+    let f = Folder::new("panics");
+    f.holds("main.coil", source);
+    return [f.ran(["run", "main.coil"]), f.ran(["run", "-O0", "main.coil"])];
+}
+
+test("what is told ends with its line") {
+    let worker = "use io::{stdout, write};
+use string::to_bytes;
+use thread::{join, spawn};
+
+fn work() -> int {
+    WORK
+}
+
+fn main() {
+    let h = spawn(work)?;
+    let _ = join(h);
+    let _ = write(stdout(), to_bytes(\"after\\n\"));
+}
+";
+    for body in ["panic \"boom\";", "let a = 9223372036854775807;\n    return a + 1;"] {
+        for r in runs(worker.replace_all("WORK", body)) {
+            assert!(r.is_fine() && r.out == "after\n", r.told());
+            assert!(r.err.starts_with("panic: ") && r.err.ends_with("\n"), r.told());
+        }
+    }
+    let overflow = "let a = 9223372036854775807;\n    let b = [a + 1];";
+    for body in ["panic \"boom\";", overflow, "raise \"bad\";"] {
+        for r in runs("fn main() {\n    " + body + "\n}\n") {
+            assert!(r.code == 1, r.told());
+            assert!(r.err.starts_with("panic: ") && r.err.ends_with("\n"), r.told());
+        }
+    }
+}
+
+const RESOURCE: string = "use gc::collect;
+use io::{stdout, write};
+use string::to_bytes;
+
+fn say(string s) {
+    let _ = write(stdout(), to_bytes(s + \"\\n\"));
+}
+
+class Res {
+    pub n: int,
+}
+
+impl Res {
+    fn drop() {
+        if self.n == 2 {
+            panic \"drop failed\";
+        }
+        say(\"dropped \" + self.n.show());
+    }
+}
+
+fn make(int n) {
+    let _ = new Res(n);
+}
+
+";
+
+test("a panic in a drop that nobody called ends the program at once") {
+    let body = "fn main() {
+    defer {
+        say(\"main defer\");
+    }
+    make(1);
+    make(2);
+    make(3);
+    collect();
+    say(\"after\");
+}
+";
+    for r in runs(RESOURCE + body) {
+        assert!(r.code != 0 && r.err.contains("drop failed"), r.told());
+        assert!(r.out.contains("dropped 1"), r.told());
+        for not in ["after", "main defer"] {
+            assert!(!r.out.contains(not), r.told());
+        }
+    }
+}
+
+test("a panic in the drop of a static, when main is done") {
+    let body = "static let KEEP: Res = new Res(2);
+
+fn main() {
+    say(\"main done\");
+}
+";
+    for r in runs(RESOURCE + body) {
+        assert!(r.code != 0 && r.err.contains("drop failed"), r.told());
+        assert!(r.out.contains("main done"), r.told());
+    }
+}
+
+test("a panic in the defer of a generator that was given up") {
+    let body = "gen fn bad() {
+    defer {
+        panic \"close failed\";
+    }
+    yield 1;
+    return 0;
+}
+
+fn abandon() {
+    let h = bad();
+    let _ = resume h;
+}
+
+fn main() {
+    abandon();
+    collect();
+    say(\"after\");
+}
+";
+    for r in runs(RESOURCE + body) {
+        assert!(r.code != 0 && r.err.contains("close failed"), r.told());
+        assert!(!r.out.contains("after"), r.told());
+    }
+}
+
+test("a drop that the program calls is a call like others") {
+    let body = "fn main() {
+    defer {
+        say(\"main defer\");
+    }
+    let r = new Res(2);
+    r.drop();
+    say(\"after\");
+}
+";
+    for r in runs(RESOURCE + body) {
+        assert!(r.code != 0 && r.err.contains("drop failed"), r.told());
+        assert!(r.out.contains("main defer") && !r.out.contains("after"), r.told());
+    }
+}
+
+test("a panic in a drop fails the test it is in") {
+    let f = Folder::new("panics-test");
+    f.holds(
+        "drop.coil",
+        RESOURCE + "test(\"drops\") {\n    make(2);\n    collect();\n}\n\ntest(\"runs\") {}\n",
+    );
+    let r = f.ran(["test", "."]);
+    assert!(r.code == 1 && r.err.contains("drop.coil: drops ----"), r.told());
+    assert!(r.err.contains("1 passed; 1 failed"), r.told());
+}
+
+/// The first line on stderr of a program that ends badly, and its exit code.
+fn ends(string source, string want, string place) -> Result<unit, string> {
+    for r in runs(source) {
+        let line = r.err.split("\n")[0].trim();
+        if r.code != 1 || !line.starts_with("panic: main returned Err(" + want + ")") {
+            raise r.told();
+        }
+        if !line.ends_with("main.coil:" + place) {
+            raise r.told();
+        }
+    }
+    return Result::Ok(());
+}
+
+test("an Err at the end of main") {
+    let g = "fn g(int n) -> Result<int, string> {
+    if n > 0 {
+        return Result::Ok(n);
+    }
+    raise \"neg\";
+}
+
+";
+    ends(g + "fn main() {\n    let v = g(0)?;\n}\n", "neg", "9:12")?;
+    ends(g + "fn main() {\n    let v = g(1)?;\n    return g(-1);\n}\n", "neg", "10:4")?;
+    ends("fn main() {\n    raise \"direct\";\n}\n", "direct", "2:4")?;
+    let typed = "fn main() -> Result<unit, string> {\n    let a = 1;\n    return ";
+    ends(typed + "Err(\"bad\");\n}\n", "bad", "3:4")?;
+    ends(typed + "Result::Err(\"bad\");\n}\n", "bad", "3:4")?;
+    let e = "enum E {\n    Bad(int),\n    Worse,\n}\n\nfn main() -> Result<int, E> {\n    return ";
+    ends(e + "Err(Bad(3));\n}\n", "E::Bad", "7:4")?;
+    ends(e + "Err(Worse);\n}\n", "E::Worse", "7:4")?;
+    let thread = "use thread::{channel, ChannelError};
+
+fn main() -> Result<unit, ChannelError> {
+    let pair = channel()?;
+    return ";
+    ends(thread + "Err(ChannelError::Closed);\n}\n", "Closed", "5:4")?;
+    for source in [thread + "Ok(());\n}\n", g + "fn main() {\n    let v = g(1)?;\n}\n"] {
+        for r in runs(source) {
+            assert!(r.is_fine() && r.err == "", r.told());
+        }
+    }
+}
+
+test("a realtime function that allocates or blocks is told of, once") {
+    let source = "use clock::sleep_ms;
+use thread::Atomic;
+
+static let hits: Atomic = Atomic::new(0);
+
+class Voice {
+    pub gain: float,
+}
+
+#[realtime]
+fn quiet(int n) -> int {
+    let i = 0;
+    let s = 0;
+    while i < n {
+        s += i;
+        i += 1;
+    }
+    let _ = hits.add(1);
+    return s;
+}
+
+#[realtime]
+fn noisy(int n) -> int {
+    let v: Vec<Voice> = [];
+    let i = 0;
+    while i < n {
+        v.push(new Voice(0.5));
+        i += 1;
+    }
+    return v.len();
+}
+
+#[realtime]
+fn sleepy() {
+    sleep_ms(0);
+}
+
+fn main() {
+    sleepy();
+    sleepy();
+    let total = 0;
+    for _ in 0..4 {
+        total += quiet(1000) + noisy(5);
+    }
+    if total != 4 * (499500 + 5) || hits.load() != 4 {
+        panic \"wrong\";
+    }
+}
+";
+    for r in runs(source) {
+        assert!(r.is_fine(), r.told());
+        assert!(r.err.split("realtime fn").len() == 3, r.told());
+        let blocks = "`sleepy` made 1 host call that may block or do IO (first: `clock_sleep_ms`)";
+        for part in [blocks, "`noisy` allocated 6 objects", "freed 6 objects", "grew array storage"] {
+            assert!(r.err.contains(part), part + " is missing: " + r.told());
+        }
+        assert!(!r.err.contains("`quiet`"), r.told());
+    }
+}
+
+/// Runs a program whose threads all take turns on one worker.
+fn on_one_worker(string source) -> Ran {
+    let f = Folder::new("panics-worker");
+    f.holds("main.coil", source);
+    let c = f.coil(["run", "main.coil"]);
+    c.env("COIL_MAX_WORKER_THREADS", "1");
+    return finished(c);
+}
+
+test("threads on one worker") {
+    let source = "use io::{stdout, write};
+use string::{format, to_bytes};
+use thread::{ThreadError, channel, detach, join, recv, send, spawn};
+
+fn seven() -> int {
+    return 7;
+}
+
+fn double(int x) -> int {
+    return x * 2;
+}
+
+fn boom() -> int {
+    panic \"one boom\";
+}
+
+fn spawn_and_join() -> int {
+    return match spawn(double, 21) {
+        Result::Ok(t) => join(t).unwrap_or(-2),
+        Result::Err(_) => -1,
+    };
+}
+
+fn produce(Sender tx) -> int {
+    let _ = send(tx, 9);
+    return 0;
+}
+
+fn ends() -> (Sender, Receiver) {
+    return match channel() {
+        Result::Ok(x) => x,
+        Result::Err(_) => panic \"no channel\",
+    };
+}
+
+fn late(Receiver rx) -> int {
+    let _ = recv(rx);
+    say(\"late\", 1);
+    return 0;
+}
+
+fn say(string what, int v) {
+    let _ = write(stdout(), to_bytes(format(\"%s %i\\n\", what, v)));
+}
+
+fn main() {
+    let a = spawn(double, 1)?;
+    let b = spawn(double, 2)?;
+    say(\"b before a\", join(b)? * 10 + join(a)?);
+    match join(spawn(boom)?) {
+        Result::Err(ThreadError::Panicked(m)) => say(m, 1),
+        default => say(\"no panic\", 0),
+    }
+    let twice = spawn(seven)?;
+    say(\"joined\", join(twice)?);
+    say(\"again\", if join(twice).is_err() { 1 } else { 0 });
+    let d = spawn(seven)?;
+    detach(d)?;
+    say(\"detached\", if join(d).is_err() { 1 } else { 0 });
+    say(\"nested\", join(spawn(spawn_and_join)?)?);
+    let (tx, rx) = ends();
+    let t = spawn(produce, tx)?;
+    say(\"received\", recv(rx).unwrap_or(-1));
+    let _ = join(t);
+    let (last, waits) = ends();
+    let _ = spawn(late, waits)?;
+    say(\"main\", 1);
+    let _ = send(last, 1);
+}
+";
+    let r = on_one_worker(source);
+    let want = "b before a 42
+one boom 1
+joined 7
+again 1
+detached 1
+nested 42
+received 9
+main 1
+late 1
+";
+    assert!(r.is_fine() && r.out == want && r.err.contains("one boom"), r.told());
+}
+
+test("a join near the end of the stack") {
+    let source = "use thread::{join, spawn};
+
+#[inline(never)]
+fn leaf(int n) -> int {
+    return n + 1;
+}
+
+#[inline(never)]
+fn once(int n) -> int {
+    return match spawn(fn () use (n) => leaf(n)) {
+        Result::Ok(h) => join(h).unwrap_or(0),
+        Result::Err(_) => 0,
+    };
+}
+
+#[inline(never)]
+fn deep(int n) -> int {
+    let got = if n % 50 == 0 { once(n) } else { n };
+    return deep(n + 1) + got;
+}
+
+fn main() {
+    let _ = deep(0);
+}
+";
+    // It went wrong in about a third of the runs.
+    for _ in 0..8 {
+        let r = on_one_worker(source);
+        assert!(r.code == 1, r.told());
+        assert!(
+            r.err.contains("panic: stack overflow: recursion exceeds the stack limit"),
+            r.told(),
+        );
+    }
+}
