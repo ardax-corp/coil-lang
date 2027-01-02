@@ -21,6 +21,11 @@ use compiler::comptime::const_name;
 use compiler::comptime::explain;
 use compiler::comptime::is_comptime;
 use compiler::reached::reached;
+use compiler::results::Entry;
+use compiler::results::key_of;
+use compiler::results::looks;
+use compiler::results::sources_of;
+use compiler::results::value_text;
 use compiler::run::machine_for;
 use compiler::types::can_change;
 use compiler::types::Known;
@@ -35,6 +40,7 @@ use compiler::load::Modules;
 use compiler::load::imported_first;
 use compiler::load::read;
 use compiler::expand::Macros;
+use compiler::expand::changed;
 use compiler::expand::expand;
 use compiler::expand::no_macros;
 use compiler::stage::settle;
@@ -826,6 +832,38 @@ fn empty_body(string name, Vec<EnumDef> enums, Vec<ClassDef> classes) -> Body {
 /// computed there again, unless that needs what only the compiler was given.
 const PARTS: int = 4096;
 
+/// By its place in `program.made`, the name that the value of each constant which may look at
+/// something is kept by.
+fn keys_of(
+    Program program,
+    Vec<Constant> constants,
+    Vec<Module> modules,
+    Target target,
+) -> HashMap<int, string> {
+    let out: HashMap<int, string> = HashMap::new();
+    if target.grants.len() == 0 {
+        return out;
+    }
+    let known: HashMap<string, string> = HashMap::new();
+    let of: HashMap<int, int> = HashMap::new();
+    for i in 0..program.made.len() {
+        of.insert(program.made[i].made_by, i);
+    }
+    for c in constants {
+        let path = modules[c.module].path;
+        if let Option::Some(i) = of.get(c.made_by) {
+            let may = for_module(target.grants, path);
+            if program.made[i].constant && looks(may, target) {
+                out.insert(
+                    i,
+                    key_of("const", c.name, may, "", sources_of(modules, c.module, known), target),
+                );
+            }
+        }
+    }
+    return out;
+}
+
 /// Computes the constants. Adds to `values` the functions that make them, with the
 /// value in place of what computes it, and reports the constants that have none.
 /// Whether there are any.
@@ -838,7 +876,9 @@ fn compute(
 ) -> bool {
     let wrong = false;
     let told: Vec<string> = [];
+    let keys = keys_of(program, constants, modules, target);
     let m = machine_for(program, target);
+    m.keys = keys;
     let i = 0;
     // The objects that are constants, and whether the program writes into one.
     let known: HashMap<int, int> = HashMap::new();
@@ -864,9 +904,11 @@ fn compute(
         if let Result::Err(why) = m.make(at) {
             // Something only a running program has is made there.
             let refused = why.contains("while compiling needs `--comptime-");
+            let offline = why.contains("with `--comptime-offline`");
             let text = why + m.told_place();
             m.shut();
             m = machine_for(program, target);
+            m.keys = keys;
             known = HashMap::new();
             if why.starts_with("not yet: ") || why.starts_with("needs ") || is_in(told, text) {
                 continue;
@@ -882,6 +924,8 @@ fn compute(
             d.help = Option::Some(
                 if refused {
                     "the build decides which files, environment variables and programs compile-time code may use"
+                } else if offline {
+                    "an offline build uses the results kept in the compile-time cache (`--comptime-cache`)"
                 } else if is_comptime(short(c.name)) {
                     "a `comptime` expression is computed while compiling; without `comptime` it is computed when the program runs"
                 } else {
@@ -914,8 +958,28 @@ fn compute(
         }
         changes = changes || c.changes;
         match made {
-            Result::Ok(body) => {
-                values.push((c.made_by, body));
+            Result::Ok(b) => {
+                values.push((c.made_by, b.body));
+                let key = keys.get(at).unwrap_or("");
+                let log = m.logs.get(at).unwrap_or(Vec::new());
+                if key != "" && log.len() > 0 {
+                    let text = value_text(words, m.heap, b.cells, program);
+                    target.keeps.keep(key, new Entry("const `" + c.name + "`", log, text));
+                    if m.old.get(at).unwrap_or(text) != text {
+                        program.found[c.module]
+                            .diagnostics
+                            .push(
+                                placed(
+                                    changed(
+                                        const_name(short(c.name)) + " has a new value: computed again with `--comptime-refresh`, it differs from the cached one",
+                                        c.start,
+                                        c.end,
+                                    ),
+                                    modules[c.module],
+                                ),
+                            );
+                    }
+                }
             },
             Result::Err(Left::Function(path)) => {
                 why = "`" + path + "` is a function value, which exists only while a program runs";

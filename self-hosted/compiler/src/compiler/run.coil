@@ -1,6 +1,7 @@
 // Runs functions of a compiled program inside the compiler: macros, and what a
 // program computes when it is compiled. A function that needs something from
 // outside (a file, the clock, a thread) ends with an error that names it.
+use collections::map::HashMap;
 use compiler::code::CONST;
 use compiler::code::MOVE;
 use compiler::code::JUMP;
@@ -59,10 +60,14 @@ use compiler::natives::product;
 use compiler::natives::S_OUTSIDE;
 use compiler::natives::SERVICES;
 use compiler::natives::serve;
+use compiler::outside::Access;
 use compiler::outside::Grant;
+use compiler::outside::Keeping;
 use compiler::outside::Outside;
 use compiler::outside::SECONDS;
 use compiler::outside::allowed;
+use compiler::outside::no_keeping;
+use compiler::results::value_of;
 use compiler::target::Target;
 use syntax::diagnostic::{LineMap, line_column};
 use prelude::num::{wrapping_add, wrapping_sub};
@@ -89,6 +94,15 @@ shared class Machine {
     pub grants: Vec<Grant>,
     /// How long one run of it may take where that reaches outside.
     pub seconds: int,
+    /// Whether and where the values of constants are kept, and the name that those of each have
+    /// there, by its place in `program.made` (`compiler::results`).
+    pub keeps: Keeping,
+    pub keys: HashMap<int, string>,
+    /// What those that were computed looked at, and what was kept of them but does not stand.
+    pub logs: HashMap<int, Vec<Access>>,
+    /// The same of all of them.
+    pub seen: Vec<Access>,
+    pub old: HashMap<int, string>,
     /// Which of `program.made` did something with those as they got their value.
     pub reached: Vec<bool>,
     reaches: bool,
@@ -119,6 +133,11 @@ fn machine(Program program, int steps) -> Machine {
         Option::None,
         program.grants,
         SECONDS,
+        no_keeping(),
+        HashMap::new(),
+        HashMap::new(),
+        Vec::new(),
+        HashMap::new(),
         made,
         false,
     );
@@ -129,6 +148,7 @@ fn machine_for(Program program, Target target) -> Machine {
     let m = machine(program, target.steps);
     m.heap.most = target.memory;
     m.seconds = target.seconds;
+    m.keeps = target.keeps;
     return m;
 }
 
@@ -180,12 +200,15 @@ impl Machine {
             return Result::Ok(());
         }
         self.made[i] = true;
+        if self.found(i) {
+            return Result::Ok(());
+        }
         let s = self.program.made[i];
         let before = self.outside;
         if s.constant {
             let module = self.program.functions[s.made_by].module;
             self.outside = Option::Some(
-                allowed(self.grants, self.program.found[module].module, self.seconds),
+                allowed(self.grants, self.program.found[module].module, self.seconds, self.keeps),
             );
         }
         let reaches = self.reaches;
@@ -197,12 +220,59 @@ impl Machine {
         self.reaches = self.reaches || reaches;
         if s.constant {
             self.shut();
+            if let Option::Some(o) = self.outside {
+                self.logs.insert(i, o.log);
+                for a in o.log {
+                    self.seen.push(a);
+                }
+            }
         }
         self.outside = before;
         for k in 0..s.words {
             self.globals[s.slot + k] = words[k];
         }
         return Result::Ok(());
+    }
+
+    /// Gives static `i` the value that is kept of it, if there is one.
+    fn found(int i) -> bool {
+        let key = self.keys.get(i).unwrap_or("");
+        if key == "" {
+            return false;
+        }
+        let e = match self.keeps.find(key) {
+            Option::Some(e) => e,
+            Option::None => {
+                return false;
+            },
+        };
+        if !self.keeps.stands(e) {
+            self.old.insert(i, e.value);
+            return false;
+        }
+        let s = self.program.made[i];
+        let classes = match self.program.functions[s.made_by].code {
+            Result::Ok(x) => x.hir.classes,
+            Result::Err(_) => {
+                return false;
+            },
+        };
+        match value_of(e.value, self.heap, classes, self.program) {
+            Option::Some(words) => {
+                if words.len() != s.words {
+                    return false;
+                }
+                for k in 0..s.words {
+                    self.globals[s.slot + k] = words[k];
+                }
+            },
+            Option::None => {
+                return false;
+            },
+        }
+        self.reached[i] = true;
+        self.reaches = true;
+        return true;
     }
 
     /// The words of static `i`, which has its value.

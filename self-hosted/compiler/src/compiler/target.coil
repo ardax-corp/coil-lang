@@ -9,7 +9,9 @@ use compiler::described::described;
 use compiler::heap::MOST_BYTES;
 use compiler::grants::nothing;
 use compiler::outside::Grant;
+use compiler::outside::Keeping;
 use compiler::outside::grant;
+use compiler::outside::no_keeping;
 use compiler::packages::Packages;
 use compiler::packages::no_packages;
 use conv::parse_int;
@@ -58,6 +60,8 @@ class Target {
     pub memory: int,
     /// How many seconds each may take, where it reads files or the like.
     pub seconds: int,
+    /// Whether and where what they come to is kept.
+    pub keeps: Keeping,
     /// What the program may do when it runs.
     pub may: Permits,
     /// Whether a function also says where its blocks end and where what cannot go wrong is,
@@ -100,6 +104,7 @@ fn this_target() -> Target {
         STEPS,
         MOST_BYTES,
         SECONDS,
+        no_keeping(),
         nothing(),
         false,
         false,
@@ -235,6 +240,9 @@ impl Target {
 
     pub fn take(Vec<string> words) {
         self.may.take(words);
+        for i in 0..words.len() {
+            self.keeps.take(words, i);
+        }
         for w in words {
             self.ends = self.ends || w == "--coverage";
             self.facts = self.facts || w == "--effects";

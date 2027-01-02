@@ -30,13 +30,8 @@ use compiler::stage::part_of;
 use compiler::stage::replace;
 use compiler::outside::allowed;
 use compiler::target::Target;
-use syntax::ast::Arg;
-use syntax::ast::AttrArg;
-use syntax::ast::AttrValue;
-use syntax::ast::Attribute;
-use syntax::ast::Block;
-use syntax::ast::Expr;
-use syntax::ast::ExprKind;
+use syntax::ast::{Arg, AttrArg, AttrValue, Attribute, Block, Expr, ExprKind};
+use compiler::results::{Entry, key_of, looks, sources_of, used_by};
 use syntax::ast::Item;
 use syntax::ast::ItemKind;
 use syntax::ast::MacroKind;
@@ -62,6 +57,8 @@ shared class Macros {
     pub providers: HashMap<string, Provider>,
     /// What a macro wrote, by its module, its function and what it was given.
     pub known: HashMap<string, string>,
+    /// What stands for the sources of each module (`compiler::results`).
+    pub sources: HashMap<string, string>,
     /// The machine the program is for.
     pub target: Target,
     /// The package whose view the program has that is compiled next (`compiler::packages`).
@@ -76,7 +73,14 @@ shared class Provider {
 }
 
 fn no_macros(Target target) -> Macros {
-    return new Macros(Vec::new(), HashMap::new(), HashMap::new(), target, target.packages.entry);
+    return new Macros(
+        Vec::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        target,
+        target.packages.entry,
+    );
 }
 
 /// The macro a use names, or why there is none.
@@ -85,6 +89,24 @@ enum Found {
     Macro(int, Macro),
     Nothing,
     Mistake(string),
+}
+
+/// What is kept of what something came to (`compiler::results`).
+enum Before {
+    Nothing,
+    Text(string),
+    /// It may not be that any more.
+    Old(string),
+}
+
+/// The note that something computed again came to something else.
+fn changed(string message, int start, int end) -> Diagnostic {
+    let d = Diagnostic::error("E0135", message, start, end);
+    d.severity = Severity::Note;
+    d.help = Option::Some(
+        "what it read from the environment or a program changed since it was cached",
+    );
+    return d;
 }
 
 /// What came of running a macro.
@@ -425,8 +447,61 @@ impl Expansion {
 
     // ---------------------------------------------------------------- running
 
-    /// What the `m` of `module` writes for `input`.
-    fn run(int module, Macro m, string input) -> Outcome {
+    /// What is kept as `key`, unless that has to be made again.
+    fn kept(string key) -> Before {
+        let keeps = self.macros.target.keeps;
+        return match if key == "" {
+            Option::None
+        } else {
+            keeps.find(key)
+        } {
+            Option::Some(e) => if keeps.stands(e) {
+                Before::Text(e.value)
+            } else {
+                Before::Old(e.value)
+            },
+            Option::None => Before::Nothing,
+        };
+    }
+
+    /// Keeps as `key` that `machine` wrote `text`, and tells where `before` was something else.
+    fn keep(
+        string key,
+        string name,
+        string text,
+        Before before,
+        Machine machine,
+        int start,
+        int end,
+    ) {
+        if key == "" {
+            return;
+        }
+        if let Option::Some(o) = machine.outside {
+            // The constants that it reads were made once for all that the machine runs.
+            let log = o.log;
+            for a in machine.seen {
+                log.push(a);
+            }
+            self.macros.target.keeps.keep(key, new Entry(name, log, text));
+        }
+        if let Before::Old(old) = before {
+            if old != text {
+                self
+                    .diagnostics
+                    .push(
+                        changed(
+                            name + " has new output: run again with `--comptime-refresh`, it differs from the cached one",
+                            start,
+                            end,
+                        ),
+                    );
+            }
+        }
+    }
+
+    /// What the `m` of `module` writes for `input`, for a use at `start..end`.
+    fn run(int module, Macro m, string input, int start, int end) -> Outcome {
         self.last = m.name;
         let path = self.modules[module].path;
         for p in self.macros.open {
@@ -439,6 +514,24 @@ impl Expansion {
         }
         let key = path + "::" + m.function + "\n" + input;
         if let Option::Some(text) = self.macros.known.get(key) {
+            return Outcome::Text(text);
+        }
+        let target = self.macros.target;
+        let kept = if looks(target.grants, target) {
+            key_of(
+                "macro",
+                m.function,
+                target.grants,
+                input,
+                sources_of(self.modules, module, self.macros.sources),
+                target,
+            )
+        } else {
+            ""
+        };
+        let before = self.kept(kept);
+        if let Before::Text(text) = before {
+            self.macros.known.insert(key, text);
             return Outcome::Text(text);
         }
         if !self.macros.providers.contains(path) {
@@ -454,6 +547,7 @@ impl Expansion {
             if let Option::Some(machine) = provider.machine {
                 let out = run_text(machine, "__coil_run_" + m.function, input);
                 if let Outcome::Text(text) = out {
+                    self.keep(kept, origin(m), text, before, machine, start, end);
                     self.macros.known.insert(key, text);
                 }
                 return match out {
@@ -543,7 +637,7 @@ impl Expansion {
         if more && args.len() == fixed {
             wire.count(0);
         }
-        match self.run(module, m, wire.done()) {
+        match self.run(module, m, wire.done(), e.start, e.end) {
             Outcome::Text(text) => {
                 let whole = if what == "an expression" {
                     "(" + text + "\n)"
@@ -624,8 +718,28 @@ impl Expansion {
             if self.block_mistakes(made, item, head.len(), body) {
                 return;
             }
-            let machine = maker(made, m.path, self.macros.target);
-            let run = run_text(machine, "__coil_run", "");
+            let target = self.macros.target;
+            let kept = if looks(target.grants, target) {
+                key_of(
+                    "block",
+                    m.path,
+                    target.grants,
+                    program,
+                    used_by(self.modules, self.at, self.macros.sources),
+                    target,
+                )
+            } else {
+                ""
+            };
+            let before = self.kept(kept);
+            let machine = maker(made, m.path, target);
+            let again = true;
+            let run = if let Before::Text(text) = before {
+                again = false;
+                Outcome::Text(text)
+            } else {
+                run_text(machine, "__coil_run", "")
+            };
             if let Outcome::Mistake(why) = run {
                 let at = machine.place[1] - head.len();
                 if machine.place[0] == 0 && at >= 0 && at < body.text.len() {
@@ -636,6 +750,17 @@ impl Expansion {
                 }
             }
             if let Outcome::Text(text) = run {
+                if again {
+                    self.keep(
+                        kept,
+                        "this `comptime` block",
+                        text,
+                        before,
+                        machine,
+                        item.start,
+                        key,
+                    );
+                }
                 self.macros.known.insert(m.path + "\n" + program, text);
             }
             run
@@ -742,7 +867,7 @@ impl Expansion {
             self.wrong(why, item.start, item.end, "");
             return true;
         }
-        match self.run(module, m, wire.done()) {
+        match self.run(module, m, wire.done(), a.start, a.end) {
             Outcome::Text(text) => {
                 let mistake = mistake_in(
                     text,
@@ -882,7 +1007,7 @@ impl Expansion {
     fn derive(Item item, Attribute a, int module, Macro m) -> Option<Edit> {
         let wire = Wire::over(self.source());
         wire.type_decl(item, self.modules[self.at].path, "");
-        match self.run(module, m, wire.done()) {
+        match self.run(module, m, wire.done(), a.start, a.end) {
             Outcome::Text(text) => {
                 if let Option::Some(d) = mistake_in(text, "declarations") {
                     self.unread(m, d, text, item);
@@ -1107,7 +1232,7 @@ fn provider_of(Program program, string path, Target target) -> Provider {
 /// The machine that runs the macros or a block of module `path`.
 fn maker(Program program, string path, Target target) -> Machine {
     let m = machine_for(program, target);
-    m.outside = Option::Some(allowed(program.grants, path, target.seconds));
+    m.outside = Option::Some(allowed(program.grants, path, target.seconds, target.keeps));
     return m;
 }
 

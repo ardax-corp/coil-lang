@@ -1,5 +1,7 @@
 // What code that runs while compiling does with files and the environment, where that
 // is allowed: a `Grant` allows a path or a name for the modules it is for.
+use collections::sort;
+use compiler::digest::sha256;
 use compiler::heap::ARRAY;
 use compiler::heap::CASE;
 use compiler::heap::Heap;
@@ -9,6 +11,7 @@ use compiler::natives::Answer;
 use env::{EnvError, cwd, var};
 use io::IoError;
 use io::Stream;
+use io::file::read_bytes;
 use io::await_readable;
 use io::await_writable;
 use io::close;
@@ -39,6 +42,7 @@ use io::net::tcp::shutdown;
 use task::timeout;
 use clock::mono_nanos;
 use mir::inst::PRODUCT_TAG;
+use string::to_bytes;
 use text::{Joined, Searchable, Text};
 
 /// `--comptime-read gen=api/`: the modules `gen` and `gen::…` may read what is in `api`.
@@ -48,6 +52,86 @@ class Grant {
     /// `read`, `write`, `env` or `net`.
     pub kind: string,
     pub what: string,
+}
+
+/// What becomes of the results of code that looks at any of these while compiling
+/// (`compiler::results`).
+class Keeping {
+    /// Whether they are kept.
+    pub on: bool,
+    /// Where, or "" for the folder of the user.
+    pub folder: string,
+    /// `--comptime-offline`: what is not there may not look at the environment or connect.
+    pub offline: bool,
+    /// `--comptime-refresh`: what did that is computed again.
+    pub refresh: bool,
+}
+
+/// Keeps nothing.
+fn no_keeping() -> Keeping {
+    return new Keeping(false, "", false, false);
+}
+
+impl Keeping {
+    /// Takes what the flag at `i` of `words` says, if it is for this.
+    pub fn take(Vec<string> words, int i) {
+        if words[i] == "--comptime-offline" {
+            self.offline = true;
+        } else if words[i] == "--comptime-refresh" {
+            self.refresh = true;
+        } else if words[i] == "--comptime-cache" && i + 1 < words.len() {
+            self.folder = words[i + 1];
+        }
+    }
+}
+
+/// Something that code looked at or wrote while compiling.
+class Access {
+    /// That of a `Grant`.
+    pub kind: string,
+    /// The path (from the folder of the build where it is in that), the name of the variable,
+    /// or `HOST:PORT`.
+    pub what: string,
+    /// What `digest_at` gave for what was read, else "".
+    pub digest: string,
+}
+
+fn add(Vec<byte> out, Vec<byte> more) {
+    for b in more {
+        out.push(b);
+    }
+}
+
+/// Stands for what somebody who reads `path` finds: the bytes of a file, the names in a
+/// folder, or nothing, and where a link leads.
+fn digest_at(string path) -> string {
+    let out: Vec<byte> = [];
+    if let Result::Ok(to) = read_link(path) {
+        out = to_bytes("link " + to + "\n");
+    }
+    if is_dir(path).unwrap_or(false) {
+        let names = list_dir(path).unwrap_or(Vec::new());
+        add(out, to_bytes("folder\n" + sort(names).join("\n")));
+    } else if let Result::Ok(bytes) = read_bytes(path) {
+        add(out, to_bytes("file\n"));
+        add(out, bytes);
+    } else {
+        add(out, to_bytes("nothing"));
+    }
+    return sha256(out);
+}
+
+/// `path` as it is from the folder of the build, where it is in that.
+fn from_here(string path) -> string {
+    let here = whole("");
+    if path == here {
+        return ".";
+    }
+    return if path.starts_with(here + "/") {
+        path.slice(here.len() + 1, path.len()).unwrap_or(path)
+    } else {
+        path
+    };
 }
 
 /// The grant of the flag `--comptime-<kind>` with the value `text`, unless there is no
@@ -99,6 +183,10 @@ shared class Outside {
     /// How long it may take, and when that is over.
     pub seconds: int,
     pub ends: int,
+    pub offline: bool,
+    /// What it looked at and wrote since `starts`, where that is asked for.
+    pub log: Vec<Access>,
+    pub logs: bool,
 }
 
 /// How many seconds one run may take (`--comptime-timeout 300`), and one wait for
@@ -107,8 +195,8 @@ const SECONDS: int = 300;
 
 const ONE_WAIT: int = 30;
 
-fn allowed(Vec<Grant> grants, string module, int seconds) -> Outside {
-    let out = new Outside([], [], [], [], [], [], seconds, 0);
+fn allowed(Vec<Grant> grants, string module, int seconds, Keeping keeps) -> Outside {
+    let out = new Outside([], [], [], [], [], [], seconds, 0, keeps.offline, [], keeps.on);
     out.starts();
     for g in for_module(grants, module) {
         if g.kind == "read" {
@@ -277,6 +365,36 @@ impl Outside {
     /// Another run begins.
     pub fn starts() {
         self.ends = mono_nanos() + self.seconds * 1000000000;
+        self.log = Vec::new();
+    }
+
+    fn note(string kind, string what) {
+        if !self.logs {
+            return;
+        }
+        let digest = "";
+        if kind == "read" || kind == "write" {
+            what = from_here(whole(what));
+        }
+        for a in self.log {
+            if a.kind == kind && a.what == what {
+                return;
+            }
+        }
+        if kind == "read" {
+            digest = digest_at(whole(what));
+        }
+        self.log.push(new Access(kind, what, digest));
+    }
+
+    /// Notes that it `doing`s, as in "reads environment variable `X`", or gives why it may not.
+    fn online(string kind, string what, string doing) -> string {
+        if self.offline {
+            return "with `--comptime-offline` there is no cached result for this, and it " + doing +
+                   " while compiling; build once without `--comptime-offline` to record it";
+        }
+        self.note(kind, what);
+        return "";
     }
 
     /// Why it is over, `""` when it is not.
@@ -309,6 +427,7 @@ impl Outside {
             self.writes
         };
         if is_under(path, roots) {
+            self.note(doing, path);
             return "";
         }
         return (if read {
@@ -335,6 +454,10 @@ impl Outside {
             if !may {
                 out.panic_ = "reading environment variable `" + name +
                              "` while compiling needs `--comptime-env " + name + "`";
+                return;
+            }
+            out.panic_ = self.online("env", name, "reads environment variable `" + name + "`");
+            if out.panic_ != "" {
                 return;
             }
             match var(name) {
@@ -437,6 +560,10 @@ impl Outside {
         if !may {
             out.panic_ = "connecting to `" + at + "` while compiling needs `--comptime-net " + at +
                          "`";
+            return Result::Ok(0);
+        }
+        out.panic_ = self.online("net", at, "connects to `" + at + "`");
+        if out.panic_ != "" {
             return Result::Ok(0);
         }
         let most = self.wait();

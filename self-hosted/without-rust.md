@@ -60,7 +60,7 @@ in a project with dependencies.
 1. (Done.) The C libraries of a program: `--link-static`, `--link-arg`, `--ffi-native`, `natives`.
 2. (Done.) `--emit obj|lib|shared` for a program in C, with the header. `--target-cpu`, the link
    kits with lld, `targets`, a machine that a file describes, Android and iOS.
-3. The cache of compile-time results (`--comptime-cache`, `--comptime-offline`,
+3. (Done.) The cache of compile-time results (`--comptime-cache`, `--comptime-offline`,
    `--comptime-refresh`).
 
 Done when what `tests/package_cli.rs` and `tests/cross_target_cli.rs` check passes.

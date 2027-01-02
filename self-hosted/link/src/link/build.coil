@@ -307,6 +307,7 @@ impl Builder {
     fn target_for(string file, string source) -> Target {
         let t = machine_of(self.flags, source);
         t.packages = self.packages_for(file);
+        t.keeps.on = true;
         return t;
     }
 

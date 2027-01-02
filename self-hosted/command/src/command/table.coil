@@ -159,6 +159,24 @@ fn while_compiling() -> Vec<Flag> {
             "Let compile-time code connect to HOST (any port) or HOST:PORT over TCP (repeatable, `MODULE=` as above)",
         )
             .repeated(),
+        valued(
+            "comptime-cache",
+            "",
+            "DIR",
+            "dir",
+            "Keep the results of compile-time IO in DIR (default ~/.cache/coil/comptime)",
+        ),
+        switch(
+            "comptime-offline",
+            "",
+            "Use cached compile-time results only: a result that is not cached may not read the environment or connect",
+        )
+            .not_with(["comptime-refresh"]),
+        switch(
+            "comptime-refresh",
+            "",
+            "Compute cached compile-time results that used the environment or the network again, and report which changed",
+        ),
     ];
 }
 
