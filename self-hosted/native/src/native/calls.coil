@@ -610,7 +610,7 @@ fn extern_call<T: Caller>(
                 -1
             },
             c_result(sig, how.ret)?,
-        );
+        )?;
         if moves.plain {
             r = c_node(x, outside, Node::Call(to, plain_values(given), width_of(how.ret)));
         } else {
@@ -1445,6 +1445,10 @@ fn bool_on_stack(CTypes t) -> bool {
 /// count and the name and the address of each, which the runtime always wants. Goes
 /// behind all other code, so that a name in use is seen.
 fn put_exports(Module m, Linked l) -> Result<unit, string> {
+    if m.machine.is_wasm() {
+        // Those are `native::page`'s, and no loader asks for a table.
+        l.exports = Vec::new();
+    }
     let table: Vec<int> = [l.exports.len()];
     let to: Vec<Pointer> = [];
     for i in 0..l.exports.len() {

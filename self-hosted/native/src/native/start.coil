@@ -10,18 +10,28 @@ use armature::ir::Node;
 use armature::ir::Width;
 use link::link::Linked;
 use native::code::Code;
+use native::hosted::MARK;
 use native::layout::CTX_BAIL;
 use native::layout::CTX_STACK_LIMIT;
 use native::hosts::HOST_CALLS;
 use native::hosts::LOADER_CALLS;
 use native::hosts::NEW_RUNTIME;
+use native::page::SETUP;
+use native::page::drive;
+use native::page::page_of;
+use native::page::put_page;
 use native::stubs::put_stubs;
 use native::tables::HEAP_BYTES;
+use native::wasm::MODULE_START;
+use native::whole::NEXT_FRAME;
+use native::wasm::module_start;
 use native::tables::Data;
 use native::tables::Facts;
+use native::tables::calls_host;
 use native::tables::done;
 use native::tables::entry_symbol;
 use native::tables::label_places;
+use string::to_bytes;
 
 /// The function that runs the program, an entry like those of its bodies.
 const START: string = "coil_aot_start";
@@ -50,10 +60,16 @@ const COMBINE: int = 0x517cc1b727220a95;
 
 /// Puts the code that starts the program into `m`.
 fn put_start(Module m, Linked l, Facts facts) -> Result<unit, string> {
-    put_stubs(m)?;
+    let wasm = m.machine.is_wasm();
+    if wasm && l.is_library() && l.exports.len() == 0 {
+        raise "a module without `main` and without an `extern fn`, which nobody can call";
+    }
+    if !wasm {
+        put_stubs(m)?;
+    }
     put(m, "coil_hash_bytes", hash_graph()?)?;
     put(m, START, start_graph(l, l.main)?)?;
-    if l.has_host() {
+    if m.machine.has_host(l) {
         put(m, "coil_runtime_new", new_graph()?)?;
         for (symbol, body, words) in HOST_CALLS {
             put(m, symbol, passing_graph(body, words)?)?;
@@ -76,11 +92,62 @@ fn put_start(Module m, Linked l, Facts facts) -> Result<unit, string> {
         put_counters(m)?;
     }
     let cases = l.cases.len() > 0;
+    let threads = facts.threads;
+    if wasm {
+        let places = label_places(l.section);
+        let page = page_of(
+            l,
+            l.main.and_then(fn (int label) use (places) => places.get(label)).unwrap_or(-1),
+            calls_host(l.section, NEXT_FRAME),
+        );
+        put_page(m, l, page)?;
+        if page.frames.is_some() {
+            put(m, SETUP, start_graph(l, Option::None)?)?;
+        }
+        return put(
+            m,
+            MODULE_START,
+            module_start(
+                page.calls,
+                fn (Code c, int ctx, int limit) use (page, threads) => drive(
+                    c,
+                    ctx,
+                    page,
+                    fn () use (c, ctx, limit, threads) => ended(c, ctx, limit, threads),
+                ),
+                fn (Code c) use (cases) => module_code(c, cases),
+                fn (Code c, int ctx, int limit) use (threads) => ended(c, ctx, limit, threads),
+            )?,
+        );
+    }
     if m.machine.facts.os == "android" {
-        put(m, APART, apart_graph(facts.threads, cases)?)?;
+        put(m, APART, apart_graph(threads, cases)?)?;
         return put(m, "main", starting_graph()?);
     }
-    return put(m, "main", main_graph(facts.threads, cases)?);
+    return put(m, "main", main_graph(threads, cases)?);
+}
+
+/// The address of the code that runs the program, or the test that was chosen.
+fn program_code(Code c, bool cases) -> int {
+    return if cases {
+        c.load(c.push(Node::Address("coil_test_start")), 0)
+    } else {
+        c.push(Node::Address(START))
+    };
+}
+
+/// The same in a module of WebAssembly, where the number of the test is behind `MARK`.
+fn module_code(Code c, bool cases) -> int {
+    if !cases {
+        return program_code(c, false);
+    }
+    let n = c.load(c.push(Node::Address("coil_test_number")), MARK.len());
+    let at = c.op(
+        Binary::Add,
+        c.push(Node::Address("coil_test_starts")),
+        c.with(Binary::Shl, n, 3),
+    );
+    return c.load(at, 0);
 }
 
 fn put(Module m, string name, Graph g) -> Result<unit, string> {
@@ -88,15 +155,28 @@ fn put(Module m, string name, Graph g) -> Result<unit, string> {
 }
 
 /// A start for each test, the table of them, and the word that names the one `main`
-/// calls: the program's own until something writes another one there.
+/// calls: the program's own until something writes another one there. In a module of
+/// WebAssembly the program's own is the first of the table, and the word is a number.
 fn put_cases(Module m, Linked l) -> Result<unit, string> {
     let table = Data::new();
+    if m.machine.is_wasm() {
+        table.address(START, 0);
+        let number = Data::new();
+        for b in to_bytes(MARK) {
+            number.bytes.push(b);
+        }
+        number.word(0);
+        number.define(m, "coil_test_number", 8)?;
+    }
     for k in 0..l.cases.len() {
         let name = "coil_aot_start_" + k.show();
         put(m, name, start_graph(l, Option::Some(l.cases[k]))?)?;
         table.address(name, 0);
     }
     table.define(m, "coil_test_starts", 8)?;
+    if m.machine.is_wasm() {
+        return Result::Ok(());
+    }
     let chosen = Data::new();
     chosen.address(START, 0);
     return chosen.define(m, "coil_test_start", 8);
@@ -215,11 +295,7 @@ fn put_main(Code c, int argc, int argv, Option<int> room, bool threads, bool cas
     c.store(ctx, CTX_STACK_LIMIT, limit);
     let rt = c.push(Node::Address("coil_rt_state"));
     let base = c.load(rt, RT_MAIN_STACK);
-    let code = if cases {
-        c.load(c.push(Node::Address("coil_test_start")), 0)
-    } else {
-        c.push(Node::Address(START))
-    };
+    let code = program_code(c, cases);
     let own = c.label();
     let ran = c.label();
     if room.is_some() {
@@ -237,6 +313,16 @@ fn put_main(Code c, int argc, int argv, Option<int> room, bool threads, bool cas
     let _ = c.push(Node::Call(code, [ctx, c.int(0)], Width::I64));
     c.jump(ran, Vec::new());
     c.at(ran);
+    c.store(result, 0, ended(c, ctx, limit, threads));
+    c.jump(end, Vec::new());
+    c.at(end);
+    return c.load(result, 0);
+}
+
+/// What comes after the program: it tells of its panic and frees what is left. Gives 1 after a
+/// panic. `limit` is that of this stack.
+fn ended(Code c, int ctx, int limit, bool threads) -> int {
+    let rt = c.push(Node::Address("coil_rt_state"));
     c.store(ctx, CTX_STACK_LIMIT, limit);
     c.store(rt, RT_REAL, limit);
     let stopped = c.with(Binary::Ne, c.load(ctx, CTX_BAIL), 0);
@@ -255,10 +341,7 @@ fn put_main(Code c, int argc, int argv, Option<int> room, bool threads, bool cas
         // Those the program did not wait for run to their end.
         let _ = c.call("coil_rt::thread_exit", [ctx]);
     }
-    c.store(result, 0, failed);
-    c.jump(end, Vec::new());
-    c.at(end);
-    return c.load(result, 0);
+    return failed;
 }
 
 fn status(Code c, int word) -> int {

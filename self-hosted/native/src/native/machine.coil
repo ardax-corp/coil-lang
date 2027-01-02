@@ -2,19 +2,24 @@
 // the way C functions are called.
 use armature::targets::{Isa, PlatformAbi, TargetSpec};
 use compiler::target::{Target, target_of, this_target};
+use link::link::Linked;
 use native::processor::features_of;
 use text::{Joined, Searchable};
 
 class Machine {
     /// What `target::arch()` and the like say to the program.
     pub facts: Target,
-    pub spec: TargetSpec,
+    /// What Armature makes machine code for, and nothing for WebAssembly.
+    pub spec: Option<TargetSpec>,
 }
 
 impl Machine {
     /// The one that `facts` tell of, with the processor that `cpu` names, or "" for one
     /// that has what all of its kind have (`native::processor`).
     pub static fn of(Target facts, string cpu) -> Result<Machine, string> {
+        if facts.arch == "wasm32" {
+            return Result::Ok(new Machine(facts, Option::None));
+        }
         let object = match facts.described {
             Option::Some(d) => d.object,
             Option::None => facts.os,
@@ -39,7 +44,7 @@ impl Machine {
                 spec = spec.with(one);
             }
         }
-        return Result::Ok(new Machine(facts, spec));
+        return Result::Ok(new Machine(facts, Option::Some(spec)));
     }
 
     /// The one that `--target` names among the arguments `argv`, or else this one, with the
@@ -76,7 +81,10 @@ impl Machine {
         } else {
             "-" + self.facts.env
         };
-        let more = self.spec.features.names();
+        let more = match self.spec {
+            Option::Some(spec) => spec.features.names(),
+            Option::None => "",
+        };
         return self.facts.arch + "-" + self.facts.os + env + if more == "" {
             ""
         } else {
@@ -84,27 +92,57 @@ impl Machine {
         };
     }
 
+    /// Whether programs for it are modules of WebAssembly, which Armature makes from graphs.
+    pub fn is_wasm() -> bool {
+        return self.spec.is_none();
+    }
+
+    /// Whether the runtime in `l` is one that a host starts. A module of WebAssembly starts its
+    /// own.
+    pub fn has_host(Linked l) -> bool {
+        return l.has_host() && !self.is_wasm();
+    }
+
+    /// The name that Armature has for such a module.
+    pub fn module_name() -> string {
+        return "wasm32-wasip1";
+    }
+
+    /// What Armature makes machine code for.
+    pub fn native() -> Result<TargetSpec, string> {
+        return match self.spec {
+            Option::Some(spec) => Result::Ok(spec),
+            Option::None => Result::Err(self.name() + " has no machine code"),
+        };
+    }
+
+    fn calls_as(PlatformAbi abi) -> bool {
+        return match self.spec {
+            Option::Some(spec) => spec.abi == abi,
+            Option::None => false,
+        };
+    }
+
     pub fn is_windows() -> bool {
-        return self.spec.abi == PlatformAbi::WindowsX64;
+        return self.calls_as(PlatformAbi::WindowsX64);
     }
 
     /// Whether numbers on the stack take no more bytes than they have.
     pub fn packs_stack() -> bool {
-        return self.spec.abi == PlatformAbi::AppleArm64;
+        return self.calls_as(PlatformAbi::AppleArm64);
     }
 
     /// RISC-V has every number of 32 bits in a register with its sign, also one without.
     pub fn is_riscv() -> bool {
-        return self.spec.abi == PlatformAbi::LinuxLp64d;
+        return self.calls_as(PlatformAbi::LinuxLp64d);
     }
 
     /// Whether C functions get their arguments as on x86-64 Linux.
     pub fn is_system_v() -> bool {
-        return self.spec.abi == PlatformAbi::LinuxSystemV ||
-               self.spec.abi == PlatformAbi::MacX86_64;
+        return self.calls_as(PlatformAbi::LinuxSystemV) || self.calls_as(PlatformAbi::MacX86_64);
     }
 
-    pub fn isa() -> Isa {
-        return self.spec.isa();
+    pub fn isa() -> Result<Isa, string> {
+        return Result::Ok((self.native()?).isa());
     }
 }

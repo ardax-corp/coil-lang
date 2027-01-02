@@ -133,6 +133,7 @@ static let TRIPLES: Vec<(string, string, string, string)> = [
     ("aarch64-apple-ios", "aarch64", "ios", ""),
     ("aarch64-apple-ios-sim", "aarch64", "ios", ""),
     ("x86_64-pc-windows-msvc", "x86_64", "windows", "msvc"),
+    ("wasm32-wasip1", "wasm32", "wasi", ""),
 ];
 
 fn triples() -> Vec<string> {
@@ -227,16 +228,22 @@ impl Target {
                       " (or `host`, or a `target.toml` describing one)";
             }
         }
-        // All of them have words of 64 bits, the low byte first.
         self.family = if self.os == "windows" {
             "windows"
         } else if UNIXES.contains(self.os) {
             "unix"
+        } else if self.arch == "wasm32" {
+            "wasm"
         } else {
             // The runtime reaches it through the functions of `coil_platform.h`.
             "platform"
         };
-        self.pointer_width = 64;
+        self.pointer_width = if self.arch == "wasm32" {
+            32
+        } else {
+            64
+        };
+        // The low byte of a word comes first in all of them.
         self.endian = "little";
         return Result::Ok(());
     }

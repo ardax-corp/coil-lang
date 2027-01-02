@@ -160,7 +160,7 @@ impl Runtimes {
             named = format(
                 "%s/rt-%i-%s-%s%s%s",
                 self.kept,
-                sum(runtime_text(l.memory, l.has_host(), self.source)?),
+                sum(runtime_text(l.memory, self.machine.has_host(l), self.source)?),
                 self.machine.name(),
                 l.memory.name.replace_all(":", ""),
                 if opt {
@@ -182,11 +182,11 @@ impl Runtimes {
 
     /// The one for `l`, where something also calls the functions in `more`.
     fn of(Linked l, Vec<string> more) -> Result<Section, string> {
-        let key = runtime_flags(l.memory, l.has_host()).join(" ");
+        let key = runtime_flags(l.memory, self.machine.has_host(l)).join(" ");
         if more.len() > 0 {
             key += " watched";
         }
-        if l.has_host() {
+        if self.machine.has_host(l) {
             more = for_hosts();
         }
         for i in 0..self.flags.len() {
@@ -202,7 +202,7 @@ impl Runtimes {
 
     /// The runtime from the folder, or made and put there.
     fn fetched(Linked l, string key, Vec<string> more) -> Result<Section, string> {
-        let text = runtime_text(l.memory, l.has_host(), self.source)?;
+        let text = runtime_text(l.memory, self.machine.has_host(l), self.source)?;
         if self.kept == "" {
             return runtime_section(text, self.machine.facts, more);
         }

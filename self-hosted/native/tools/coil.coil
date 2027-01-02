@@ -30,6 +30,8 @@
 // `--runtime DIR`, keeps the runtime's code, which is for this program and this prelude alone,
 // and `--cache DIR` that of the programs. With `--target TRIPLE` `package` makes a program for
 // another machine, and `--strip-symbols none` puts debug information in it.
+// `test --target wasm32-wasip1 --host "COMMAND"` runs the tests as modules of WebAssembly with
+// that command, which gets the name of the module.
 use command::front::answer;
 use command::front::read;
 use command::parse::Parsed;
@@ -276,6 +278,12 @@ fn made(Package what, Parsed parsed, Vec<string> argv) -> Result<unit, string> {
         },
     )?;
     let from = Libraries::of(argv)?;
+    let hosted = what.test && !what.mutate && machine.is_wasm() && parsed.has("host");
+    if (what.run || what.test) && !machine.is_here() && !hosted {
+        raise "`coil " + parsed.path[0] +
+              "` runs programs on this machine: `coil package --target` makes one for " +
+              machine.facts.triple;
+    }
     if what.test {
         let flags = argv;
         argv = [parsed.path[0]];
@@ -326,6 +334,22 @@ fn made(Package what, Parsed parsed, Vec<string> argv) -> Result<unit, string> {
         return run_here(loaded(runtimes.image(l, make.faster, page_size())?)?, what);
     }
     let t = machine.facts;
+    if machine.is_wasm() {
+        if what.compile || what.emit != "exe" {
+            raise "a program for " + t.triple + " is one module, which only `coil package` makes";
+        }
+        if (from.to_link(l, t.os, t.arch)?).len() > 0 {
+            raise "a module of WebAssembly with C libraries is not possible yet";
+        }
+        if !what.out.ends_with(".wasm") {
+            what.out = what.out + ".wasm";
+        }
+        // It is whole as it is.
+        if write_bytes(what.out, runtimes.object(l, make.faster)?).is_err() {
+            raise "cannot write `" + what.out + "`";
+        }
+        return Result::Ok(());
+    }
     if what.compile {
         let libraries = from.to_say(l)?;
         let exports = l.exports.len();
@@ -342,7 +366,7 @@ fn made(Package what, Parsed parsed, Vec<string> argv) -> Result<unit, string> {
     let for_host = what.emit != "exe";
     if for_host {
         // Who links it chooses what to leave out.
-        runtimes.debug = machine.spec.linux_abi().is_some();
+        runtimes.debug = (machine.native()?).linux_abi().is_some();
     } else if l.is_library() {
         raise "`" + what.file +
               "` has no `main`, which an executable starts with; `--emit lib` makes a library";

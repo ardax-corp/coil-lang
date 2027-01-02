@@ -396,6 +396,20 @@ fn test_command() -> Command {
             "",
             "Name this run's configuration: a file whose header lists it (`// @xfail NAME #issue`) must fail, and fails the run if it passes; `// @skip NAME <why>` keeps a file out",
         ),
+        valued(
+            "target",
+            "",
+            "TRIPLE",
+            "",
+            "The machine to make the tests for: `host` (default), or `wasm32-wasip1` with --host",
+        ),
+        valued(
+            "host",
+            "",
+            "COMMAND",
+            "",
+            "What runs a module of WebAssembly, such as `wasmtime run`: each case gets one, whose file is its last argument",
+        ),
     ] {
         own.push(f);
     }

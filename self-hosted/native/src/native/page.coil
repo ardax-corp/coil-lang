@@ -1,0 +1,217 @@
+// What a host calls of a module of WebAssembly besides `_start`: each `extern fn` of the
+// program by its name, room for the texts they take, and the frames of a page
+// (`docs/internals/wasm.md`). What each does is in the last WASI block of `rt.coil`.
+use armature::graph::Graph;
+use armature::ir::Binary;
+use armature::ir::Conversion;
+use armature::ir::Node;
+use armature::ir::Width;
+use link::exports::Export;
+use link::link::Linked;
+use native::code::Code;
+use native::layout::CTX_BAIL;
+use native::out::Module;
+use native::tables::done;
+use native::tables::entry_symbol;
+use native::wasm::SHIM;
+
+/// The numbers of types in the signature of an `extern fn` (`link::exports`).
+const NOTHING: int = 0;
+
+const FLOAT: int = 2;
+
+const BOOL: int = 3;
+
+const POINTER: int = 4;
+
+const TEXT: int = 5;
+
+const HANDLE: int = 6;
+
+/// The function that runs what goes before `main`.
+const SETUP: string = "coil_aot_setup";
+
+/// What `_start` has to do for a host that goes on with the module.
+class Page {
+    /// The body of `main` where it waits for frames. Then the page may ask for them.
+    pub frames: Option<int>,
+    /// Whether there are functions to call.
+    pub calls: bool,
+}
+
+/// What `_start` of the program `l` has to do, whose `main` is body `main`.
+fn page_of(Linked l, int main, bool frames) -> Page {
+    return new Page(
+        if frames && main >= 0 {
+            Option::Some(main)
+        } else {
+            Option::None
+        },
+        l.exports.len() > 0,
+    );
+}
+
+/// The type that a host has for a value of type `code`: a pointer and a `bool` are 32 bits.
+fn host_width(int code) -> Width {
+    return match code {
+        NOTHING => Width::Void,
+        FLOAT => Width::F64,
+        BOOL => Width::I32,
+        POINTER => Width::I32,
+        TEXT => Width::I32,
+        default => Width::I64,
+    };
+}
+
+/// A value of the host's as a word.
+fn word_of(Code c, int code, int v) -> int {
+    if code == BOOL {
+        return c.word(c.with(Binary::Ne, c.push(Node::Convert(Conversion::ZeroExtend, v)), 0));
+    }
+    return match host_width(code) {
+        Width::F64 => c.bits(v),
+        Width::I32 => c.push(Node::Convert(Conversion::ZeroExtend, v)),
+        default => v,
+    };
+}
+
+/// A word as the host's value.
+fn host_value(Code c, Width w, int v) -> int {
+    return match w {
+        Width::F64 => c.float(v),
+        Width::I32 => c.push(Node::Convert(Conversion::Truncate, v)),
+        default => v,
+    };
+}
+
+/// The function for `x`, which runs its body: its arguments as words on the stack for
+/// `coil_rt::wasi_export`.
+fn export_graph(Export x) -> Result<Graph, string> {
+    if x.structs.len() > 0 {
+        raise "`extern fn " + x.symbol +
+              "` takes or gives a struct, which a module of WebAssembly cannot do yet";
+    }
+    let n = x.sig >> 3 & 31;
+    let codes: Vec<int> = [];
+    let widths: Vec<Width> = [];
+    for i in 0..n {
+        codes.push(x.sig >> 8 + 3 * i & 7);
+        widths.push(host_width(codes[i]));
+    }
+    let c = Code::new(widths);
+    let words = c.push(Node::StackSlot(8 * n + 8));
+    for i in 0..n {
+        c.store(words, 8 * i, word_of(c, codes[i], i));
+    }
+    let ctx = c.push(Node::Address("coil_rt_ctx"));
+    let r = c.call(SHIM + "export", [ctx, c.int(x.body), c.int(x.sig), words, c.int(n)]);
+    let gives = host_width(x.sig & 7);
+    c.ret(host_value(c, gives, r));
+    return c.finish(gives);
+}
+
+/// The function `name` of the runtime for a host, which takes values of the types `params`.
+/// The runtime gets the first `n`, after the context if it `asks` for that.
+fn shim(string name, bool asks, Vec<Width> params, int n, Width gives) -> Result<Graph, string> {
+    let c = Code::new(params);
+    let given: Vec<int> = [];
+    if asks {
+        given.push(c.push(Node::Address("coil_rt_ctx")));
+    }
+    for i in 0..n {
+        given
+            .push(
+                if params[i] == Width::I32 {
+                    c.push(Node::Convert(Conversion::ZeroExtend, i))
+                } else {
+                    i
+                },
+            );
+    }
+    c.ret(host_value(c, gives, c.call(SHIM + name, given)));
+    return c.finish(gives);
+}
+
+/// Puts all of them into `m`.
+fn put_page(Module m, Linked l, Page page) -> Result<unit, string> {
+    let half = Width::I32;
+    let all: Vec<(string, Graph)> = [
+        ("coil_wasm_drive_frames", shim("drive_ask", false, Vec::new(), 0, Width::Void)?),
+    ];
+    if page.frames.is_some() {
+        all.push(("coil_wasm_frame", shim("frame", true, Vec::new(), 0, half)?));
+    } else {
+        let c = Code::new(Vec::new());
+        c.ret(host_value(c, half, c.int(0)));
+        all.push(("coil_wasm_frame", c.finish(half)?));
+    }
+    if page.calls {
+        all.push(("coil_wasm_alloc", shim("malloc", false, [half], 1, half)?));
+        all.push(("coil_wasm_free", shim("free", false, [half, half], 1, Width::Void)?));
+        if has_handles(l.exports) {
+            let w = Width::I64;
+            all.push(("coil_handle_release", shim("handle_release", true, [w], 1, half)?));
+        }
+    }
+    for i in 0..l.exports.len() {
+        for (name, _) in all {
+            if name == l.exports[i].symbol {
+                raise "`extern fn " + name +
+                      "` has the name of one of the module's own functions: rename it";
+            }
+        }
+        all.push((l.exports[i].symbol, export_graph(l.exports[i])?));
+    }
+    for (name, g) in all {
+        done(name, m.graph(name, g))?;
+        m.export(name);
+    }
+    return Result::Ok(());
+}
+
+fn has_handles(Vec<Export> exports) -> bool {
+    for x in exports {
+        if x.sig & 7 == HANDLE {
+            return true;
+        }
+        for i in 0..(x.sig >> 3 & 31) {
+            if x.sig >> 8 + 3 * i & 7 == HANDLE {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Runs `main` as the first of a page's frames, if the page asked for that, and leaves the
+/// module to it. Else this goes on. `ends` is what a program ends with after a panic.
+fn drive(Code c, int ctx, Page page, fn() -> int ends) {
+    if let Option::Some(main) = page.frames {
+        let asked = c.label();
+        let alone = c.label();
+        c.branch(c.with(Binary::Ne, c.call(SHIM + "driven", Vec::new()), 0), asked, alone);
+        c.at(asked);
+        if page.calls {
+            let _ = c.call(SHIM + "embed", [ctx]);
+        }
+        let _ = c.call(SETUP, [ctx, c.int(0)]);
+        let failed = c.label();
+        let ready = c.label();
+        c.branch(c.with(Binary::Ne, c.load(ctx, CTX_BAIL), 0), failed, ready);
+        c.at(failed);
+        let _ = c.call(SHIM + "exit", [ends()]);
+        c.ret(c.int(0));
+        c.at(ready);
+        let code = c.push(Node::Address(entry_symbol(main)));
+        let how = c.call(SHIM + "drive", [ctx, code]);
+        let stopped = c.label();
+        let goes = c.label();
+        c.branch(c.with(Binary::LtS, how, 0), stopped, goes);
+        c.at(stopped);
+        let _ = c.call(SHIM + "exit", [c.int(1)]);
+        c.jump(goes, Vec::new());
+        c.at(goes);
+        c.ret(c.int(0));
+        c.at(alone);
+    }
+}

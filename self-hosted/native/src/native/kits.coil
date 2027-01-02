@@ -329,6 +329,9 @@ fn state_of(string triple, string here, string build) -> Result<State, string> {
     if t.os == "ios" {
         return Result::Ok(new State(triple, "", true, "`--emit lib`: Xcode links the app"));
     }
+    if t.arch == "wasm32" {
+        return Result::Ok(new State(triple, "", true, "needs no kit: the module is whole"));
+    }
     if flavor(t) == "" {
         return Result::Ok(new State(triple, "", false, "builds only on its own host"));
     }
