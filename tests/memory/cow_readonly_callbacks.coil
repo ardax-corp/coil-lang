@@ -1,0 +1,96 @@
+// A function value whose type takes an argument `readonly` leaves it alone:
+// the caller neither copies a shared value before the call nor counts the
+// call as a write of what it came from. One whose type does not still gets
+// a value of its own.
+use tests::assert;
+
+enum Kind {
+    Small,
+    Large,
+}
+
+class Shape {
+    pub kind: Kind,
+    pub size: int,
+}
+
+class Hooks {
+    pub read: fn(readonly Shape, int) -> int,
+    pub edit: fn(Shape, int) -> int,
+    pub pick: fn(readonly Kind, int) -> int,
+    pub same: fn(readonly Shape) -> readonly Shape,
+}
+
+fn read(readonly Shape s, int by) -> int {
+    return s.size * by;
+}
+
+fn edit(Shape s, int by) -> int {
+    s.size = s.size * by;
+    return s.size;
+}
+
+fn pick(readonly Kind k, int by) -> int {
+    return match k {
+        Kind::Small => by,
+        Kind::Large => by * 10,
+    };
+}
+
+fn same(readonly Shape s) -> readonly Shape {
+    return s;
+}
+
+fn hooks() -> Hooks {
+    return new Hooks(read, edit, pick, same);
+}
+
+// Reads an enum out of a `readonly` vector and hands it to a function value.
+fn picked(readonly Hooks h, readonly Vec<Shape> shapes) -> int {
+    let sum = 0;
+    for s in shapes {
+        sum += h.pick(s.kind, 2);
+    }
+    return sum;
+}
+
+// Passing `readonly` values on is an error if `picked` counts as writing them.
+fn checked(readonly Hooks h, readonly Vec<Shape> shapes) -> int {
+    return picked(h, shapes);
+}
+
+test("a reading callback leaves every copy") {
+    let h = hooks();
+    let s = new Shape(Kind::Small, 3);
+    let saved = s;
+    assert!(h.read(s, 2) == 6, "read");
+    s.size = 4;
+    assert!(h.read(s, 2) == 8, "read after a write");
+    assert!(saved.size == 3, "the copy keeps its size");
+}
+
+test("a writing callback changes only the argument") {
+    let h = hooks();
+    let s = new Shape(Kind::Small, 3);
+    let saved = s;
+    assert!(h.edit(s, 2) == 6, "edit");
+    assert!(s.size == 6, "the argument sees the write");
+    assert!(saved.size == 3, "the copy does not");
+}
+
+test("a returned argument keeps its value") {
+    let h = hooks();
+    let s = new Shape(Kind::Small, 3);
+    let back = h.same(s);
+    s.size = 9;
+    assert!(back.size == 3, "the result is a value of its own");
+}
+
+test("an enum of a readonly vector can be passed") {
+    let shapes = [new Shape(Kind::Small, 1), new Shape(Kind::Large, 2)];
+    let v: Vec<Shape> = Vec::new();
+    for s in shapes {
+        v.push(s);
+    }
+    assert!(checked(hooks(), v) == 22, "small and large");
+}

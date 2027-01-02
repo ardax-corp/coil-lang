@@ -22,6 +22,18 @@ fn uniques_in_loops(src: &str) -> Vec<usize> {
 /// [`uniques_in_loops`] of a program whose last module is (`last`) or may
 /// not be this one.
 fn uniques_in_loops_of(src: &str, last: bool) -> Vec<usize> {
+    let body = rewritten(src, last);
+    let mut loops = Vec::new();
+    body.visit_ids(body.root.expect("root"), &mut |id| {
+        if matches!(body.expr(id).kind, HirKind::Loop { .. } | HirKind::ForIn { .. }) {
+            loops.push(uniques(&body, id));
+        }
+    });
+    loops
+}
+
+/// `f` of the program after copy-on-write.
+fn rewritten(src: &str, last: bool) -> HirBody {
     let src = format!("{CLASSES}{src}");
     let owned = Box::leak(src.into_boxed_str());
     let ast = parser::Pratt::default().parse(owned).expect("parse");
@@ -37,14 +49,7 @@ fn uniques_in_loops_of(src: &str, last: bool) -> Vec<usize> {
     let mutates: Vec<u64> = summaries.iter().map(|s| s.mutates).collect();
     let (out, notes, _) = program.cow_rewrite(&checker, "", &module, i, &mutates);
     assert!(notes.is_empty(), "{notes:?}");
-    let body = out.unwrap_or_else(|| module.bodies[i].clone());
-    let mut loops = Vec::new();
-    body.visit_ids(body.root.expect("root"), &mut |id| {
-        if matches!(body.expr(id).kind, HirKind::Loop { .. } | HirKind::ForIn { .. }) {
-            loops.push(uniques(&body, id));
-        }
-    });
-    loops
+    out.unwrap_or_else(|| module.bodies[i].clone())
 }
 
 fn uniques(body: &HirBody, at: HirId) -> usize {
@@ -224,4 +229,24 @@ fn a_trait_value_is_made_unique_only_for_an_impl_that_writes() {
     assert_eq!(loops("s.tag += 1;", true), vec![false, true]);
     assert_eq!(loops("", true), vec![false, false]);
     assert_eq!(loops("", false), vec![true, true]);
+}
+
+#[test]
+fn a_function_value_makes_only_what_it_may_write_unique() {
+    let count = |call: &str| {
+        let body = rewritten(
+            &format!(
+                "class Hooks {{ pub read: fn(readonly Func, int) -> int, pub edit: fn(Func, int) -> int }}
+                 fn f(Hooks h, Func x) -> int {{ let g = x; {call} }}"
+            ),
+            false,
+        );
+        uniques(&body, body.root.expect("root"))
+    };
+    assert_eq!(count("return h.read(g, 1);"), 0);
+    assert_eq!(count("let read = h.read; return read(g, 1);"), 0);
+    assert!(count("return h.edit(g, 1);") > 0);
+    // A type variable may stand for a type the function writes.
+    let open = rewritten("class Hook<T> { pub call: fn(T) -> int }\nfn f<T>(Hook<T> h, T x) -> int { let g = x; return h.call(g); }", false);
+    assert!(uniques(&open, open.root.expect("root")) > 0);
 }

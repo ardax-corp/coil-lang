@@ -2331,6 +2331,11 @@ fn fn_type_mutates(ty: Option<&Ty>) -> u64 {
     out
 }
 
+/// The parameters a function value of type `ty` takes `readonly`.
+pub(super) fn fn_type_readonly(ty: Option<&Ty>) -> u64 {
+    (0..64).filter(|&i| matches!(fn_param_ty(ty, i), Some(Ty::Readonly(_)))).fold(0, |bits, i| bits | (1 << i))
+}
+
 /// The parameters a function value of type `ty` takes at a type variable:
 /// the ones [`fn_type_mutates`] leaves to the call that passes the function
 /// ([`BoundCallee::Param`]).
@@ -3032,8 +3037,12 @@ impl Cx<'_> {
         for Passed { params, arg, ty, name } in passed {
             let hit = params & mutates;
             // A scalar or a string is passed by value: no callee changes
-            // anything of the caller's through it (#3040).
-            if hit == 0 || ty.as_ref().is_some_and(passed_by_value) {
+            // anything of the caller's through it (#3040). Nor through an
+            // enum, a tuple or an `Option` that holds no object.
+            if hit == 0
+                || ty.as_ref().is_some_and(passed_by_value)
+                || holds_no_object(self.checker, ty.as_ref(), &mut HashSet::default())
+            {
                 continue;
             }
             let bits = self.roots(w, arg);
