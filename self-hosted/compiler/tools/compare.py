@@ -399,7 +399,7 @@ def main():
         def compile_all(rust):
             listing = tmp / "list"
             listing.write_text("".join(f"{f}\n" for f in files))
-            done = subprocess.run([RELEASE / "coil", "run", "-A", tmp / "compile.ccoil", "--", "--root", stdlib, "--root", REPO / "examples/src", *GRANTS, "--file-flags", tmp / "coil", rust, listing], cwd=REPO)
+            done = subprocess.run([RELEASE / "coil", "run", "-A", tmp / "compile.ccoil", "--", "--root", stdlib, "--root", REPO / "examples/src", "--prelude", REPO / "compiler/src/prelude", *GRANTS, "--file-flags", tmp / "coil", rust, listing], cwd=REPO)
             if done.returncode:
                 last = tmp / "coil/last"
                 sys.exit(f"stopped at {last.read_text()}" if last.exists() else "not started")

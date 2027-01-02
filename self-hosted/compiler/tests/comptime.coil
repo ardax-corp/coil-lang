@@ -31,6 +31,7 @@ fn module(string path) -> Option<string> {
 
 fn on(string os) -> Target {
     let t = this_target();
+    t.prelude = "../../compiler/src/prelude";
     t.os = os;
     t.steps = 10000;
     t.defines.push(define("LEVEL=3"));
