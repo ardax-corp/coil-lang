@@ -1,43 +1,55 @@
-use armature::{Artifact, RelocKind, Relocation};
+// The code of the runtime's functions in a file, for the next program.
+use armature::compile_unit::compile;
+use armature::compiled::Body;
+use armature::graph::Block;
+use armature::graph::Exit;
+use armature::graph::Graph;
+use armature::ir::Node;
+use armature::ir::Width;
+use clock::wall_nanos;
 use io::file::read_bytes;
 use io::file::write_bytes;
 use io::fs::remove_file;
 use native::kept::Kept;
-use string::{format, to_bytes};
-use clock::wall_nanos;
+use native::machine::Machine;
+use string::format;
 use tests::assert;
 
-fn code() -> Artifact {
-    return new Artifact(
-        to_bytes("some bytes"),
-        [
-            new Relocation(1, RelocKind::X86Call32, "coil_rt::x", -4),
-            new Relocation(5, RelocKind::X86Address32, "data", 1 << 40),
-        ],
-    );
+/// A function that calls `to` with `n`.
+fn caller(Machine m, string to, int n) -> Body {
+    let b = Block::new([]);
+    let a = b.push(Node::Const(Width::I64, n));
+    b.exit = Exit::Return(b.push(Node::Direct(to, [a], Width::I64)));
+    return compile(m.spec, false, new Graph([b], Width::I64)).ok() ?? panic "no code";
+}
+
+fn same(Option<Body> a, Body b) -> bool {
+    let a = (a ?? panic "the code is gone").artifact();
+    let b = b.artifact();
+    return a.bytes == b.bytes &&
+           a.relocations.len() == 1 &&
+           a.relocations[0].symbol == b.relocations[0].symbol &&
+           a.relocations[0].kind == b.relocations[0].kind &&
+           a.relocations[0].addend == b.relocations[0].addend;
 }
 
 test("kept code comes back as it was") {
     let path = format("/tmp/coil-kept-%i", wall_nanos());
     let k = Kept::at(path);
     assert!(k.code("f").is_none());
-    k.put("f", code());
-    k.put("g", new Artifact(to_bytes("g"), []));
-    k.put("h", new Artifact(to_bytes("h"), [new Relocation(0, RelocKind::ArmCall26, "x", 0)]));
+    let m = Machine::here().ok() ?? panic "no machine";
+    let f = caller(m, "coil_rt::x", 1);
+    let g = caller(m, "y", 1 << 40);
+    k.put("f", f);
+    k.put("g", g);
     k.save();
     let again = Kept::at(path);
-    assert!((again.code("h") ?? panic "h is gone").relocations[0].kind == RelocKind::ArmCall26);
-    assert!(again.code("g").is_some());
-    if let Option::Some(f) = again.code("f") {
-        assert!(f.bytes == to_bytes("some bytes"));
-        assert!(f.relocations.len() == 2);
-        assert!(f.relocations[0].addend == -4);
-        assert!(f.relocations[0].kind == RelocKind::X86Call32);
-        assert!(f.relocations[1].symbol == "data");
-        assert!(f.relocations[1].addend == 1 << 40);
-    } else {
-        panic "f is gone";
-    }
+    assert!(same(again.code("f"), f) && same(again.code("g"), g));
+    // More goes behind what is there.
+    again.put("h", g);
+    again.save();
+    let more = Kept::at(path);
+    assert!(same(more.code("f"), f) && same(more.code("h"), g));
     // Half a file has nothing.
     let bytes: Vec<byte> = read_bytes(path).unwrap_or(Vec::new());
     let half: Vec<byte> = [];
@@ -47,5 +59,7 @@ test("kept code comes back as it was") {
     let _ = write_bytes(path, half);
     assert!(Kept::at(path).code("g").is_none());
     let _ = remove_file(path);
-    assert!(Kept::nowhere().code("f").is_none());
+    let none = Kept::nowhere();
+    none.put("f", f);
+    assert!(none.code("f").is_none());
 }
