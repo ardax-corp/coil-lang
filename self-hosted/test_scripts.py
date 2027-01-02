@@ -15,6 +15,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
+import bootstrap
 import measure
 
 HERE = Path(__file__).resolve().parent
@@ -140,9 +141,10 @@ class Seed(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.tmp = Path(folder.name)
         self.repo = self.tmp / "repo"
-        for part in ("native", "link", "opt", "compiler", "syntax", "mir"):
+        for part in bootstrap.PARTS:
             (self.repo / "self-hosted" / part / "src").mkdir(parents=True)
         (self.repo / "compiler/src/prelude").mkdir(parents=True)
+        (self.repo / "compiler/src/builtin_docs").mkdir()
         (self.tmp / "lib/src").mkdir(parents=True)
         shutil.copy(HERE / "bootstrap.py", self.repo / "self-hosted")
         self.packed = self.pack("good", COMPILER)
