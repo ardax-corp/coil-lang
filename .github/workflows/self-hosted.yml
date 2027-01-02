@@ -14,6 +14,7 @@ on:
       - 'self-hosted/**'
       - 'compiler/src/prelude/**'
       - 'tests/**'
+      - 'scripts/wasm/**'
       - '.github/workflows/self-hosted.yml'
   workflow_dispatch:
     inputs:
@@ -69,6 +70,13 @@ jobs:
         with:
           name: coil-self-hosted-x86_64-linux
       - run: mkdir -p target && tar -C target -xzf self-hosted.tar.gz
+      # What C in a module is linked with.
+      - if: contains(matrix.what, '--wasm')
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends clang lld wasi-libc libclang-rt-18-dev-wasm32
+          CC=clang-18 scripts/wasm/system_kit.sh "$RUNNER_TEMP/kits"
+          echo "COIL_TARGETS_DIR=$RUNNER_TEMP/kits" >> "$GITHUB_ENV"
       - run: self-hosted/check.py ${{ matrix.what }}
 
   across:

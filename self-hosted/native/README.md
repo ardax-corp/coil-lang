@@ -199,7 +199,14 @@ processor, and the runtime is the same `rt.coil`, whose block for WASI is its C 
   that may wait, leaves and is called again later (`native::waits`).
 - The host's stack ends where the host says, and nobody can ask where. Each function takes as much of the
   stack in memory as it may take of that one, so the check at its start holds for both.
-- There is one thread, no process, no socket and no C function.
+- There is one thread, no process and no socket.
+- C is linked into the module with LLVM's linker (`native::weblink`): `--link libgeo.a`, and C's own
+  library from the folder `wasm32-wasip1` of a link kit, which `COIL_TARGETS_DIR` names or a
+  release of coil has. `scripts/wasm/system_kit.sh` makes one of the packages of a Linux distribution.
+  The C is linked twice: first alone, to read the types of its functions, since the program may say
+  `int` where C has 32 bits, then with the object that Armature makes of the program
+  (`native::webc`). The runtime takes its memory from C's library then. A program that calls no C has
+  no linker and nothing of this.
 
 A module shows its `extern fn`s to the host, which calls them once `_start` is back, and the
 functions a page drives `main` with, one turn for each `task::next_frame()` (`native::page`).
@@ -209,7 +216,7 @@ functions a page drives `main` with, one turn for each `task::next_frame()` (`na
 
 What is missing:
 
-- C libraries, debug information and threads for WebAssembly.
+- Debug information and threads for WebAssembly.
 - Debug information for Windows and macOS, and types of classes and enums in it.
 - A generator always has a stack of its own.
 - `#[memory(MarkSweep)]` does not collect in one test of pressure (`tests/mem/marksweep_collect.coil`).

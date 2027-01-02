@@ -97,7 +97,8 @@ NAME=libNAME.a` names.
   program's libraries, `libc.a` and `libcompiler_builtins.a` into a module
   of C alone, which exports each C function the program calls and the few
   the runtime takes from it (`coil_rt::c_exports`). The two archives come
-  with the wasm32-wasip1 kit (`scripts/build_target_kit.py`). The program and the runtime go into that
+  with the wasm32-wasip1 kit (`scripts/build_target_kit.py`, or `scripts/wasm/system_kit.sh` from
+  the packages of a Linux distribution). The program and the runtime go into that
   module as they go into an empty one otherwise
   (`coil-wasm/src/module.rs`, `Linked::absorb`): one memory, one shadow
   stack and one function table. The C library's allocator and the
@@ -125,6 +126,9 @@ NAME=libNAME.a` names.
   `userdata`, which Coil passes as the closure's word, for a `void *`),
   the call cuts the argument and widens a result as signed; any other difference is a packaging error. A callback
   takes and returns `int` as `int64_t`, as natively.
+- **The compiler written in Coil** makes an object of the program and lets lld put it and the C
+  together, with the same calls (`self-hosted/native/README.md`, "WebAssembly"). A pointer in an
+  `extern struct` has 4 bytes there.
 - **Not yet:** a struct after `...` (#3709), and `extern struct` fields of type
   `ptr` or `string` (their layout is the 64-bit one). C on
   `wasm32-unknown-emscripten` is linked by emcc ("Emscripten" below); on

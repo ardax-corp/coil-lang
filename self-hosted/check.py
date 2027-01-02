@@ -8,7 +8,8 @@
 
 The corpus is `tests`. What fails there must be in `known_failures.txt`, and
 what is listed there must fail: a line goes when its file passes. As WebAssembly
-what `known_failures_wasm.txt` lists must fail too.
+what `known_failures_wasm.txt` lists must fail too. Files and programs that call
+C run there when COIL_TARGETS_DIR names a folder that `scripts/wasm/system_kit.sh` made.
 """
 
 import argparse
@@ -122,6 +123,36 @@ def hosts(coil, stdlib):
     return right
 
 
+# What the programs in `scripts/wasm` print that call C.
+CALLS_C = {
+    "c_calls": "abs = 5\nstrlen = 5\nprintf 7 seven 7.25\ntwice = 42\nadd = 11 22\nwrap = 3.0\napply = 27 41\n"
+               "each = 60\nwith_text = 8\nhalve = 2.0\nitem = 15\npointers = 8 30 5\ndeclared twice = -42 -8 true",
+    "c_waits": "12",
+}
+
+
+def calls_c(coil, stdlib):
+    """Whether modules with C in them, `scripts/wasm/c_lib.c` and the C library, work."""
+    right = True
+    with tempfile.TemporaryDirectory() as work:
+        library = f"{work}/libgeo.a"
+        for command in (["clang", "--target=wasm32-wasi", "-O2", "-c", "scripts/wasm/c_lib.c", "-o", f"{work}/c_lib.o"],
+                        ["ar", "rcs", library, f"{work}/c_lib.o"]):
+            subprocess.run(command, cwd=REPO, check=True)
+        for name, says in CALLS_C.items():
+            for faster in (["--opt"], []):
+                made = f"{work}/{name}.wasm"
+                done = subprocess.run([coil, "package", *faster, "--target", "wasm32-wasip1", "--allow-libc", "--allow-dload", "geo",
+                                       "--link", library, "--root", stdlib / "src", f"scripts/wasm/{name}.coil", "-o", made],
+                                      cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                if done.returncode == 0:
+                    done = subprocess.run([*NODE.split(), made], cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                good = done.returncode == 0 and done.stdout.rstrip("\n") == says
+                right = right and good
+                print(f"{' '.join([name, *faster])}: {'as it should' if good else done.stdout}")
+    return right
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("what", nargs="?", choices=("packages", "corpus"))
@@ -146,6 +177,10 @@ def main():
         right = corpus(coil, stdlib, args.paths or ["tests"], args.wasm) and right
         if args.wasm and not args.paths:
             right = hosts(coil, stdlib) and right
+            if os.environ.get("COIL_TARGETS_DIR"):
+                right = calls_c(coil, stdlib) and right
+            else:
+                print("C in WebAssembly: not tried, COIL_TARGETS_DIR is not set (scripts/wasm/system_kit.sh)")
     sys.exit(not right)
 
 
