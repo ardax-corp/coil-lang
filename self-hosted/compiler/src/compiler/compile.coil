@@ -808,23 +808,22 @@ fn compute(
     let wrong = false;
     let told: Vec<string> = [];
     let m = machine_for(program, target);
-    let i = 0;
+    // By the function that makes it, which constant it is. `program.made` has those of
+    // imported modules first, as they are made, and not in the order of `constants`.
+    let numbers: HashMap<int, int> = HashMap::new();
+    for i in 0..constants.len() {
+        numbers.insert(constants[i].made_by, i);
+    }
     // The objects that are constants, and whether the program writes into one.
     let known: HashMap<int, int> = HashMap::new();
     let changes = false;
-    let number = -1;
-    for c in constants {
-        number += 1;
-        // Those before are of C functions.
-        while i < program.made.len() &&
-              program.functions[program.made[i].made_by].name.starts_with("__module_setup_part") {
-            i += 1;
-        }
-        if i == program.made.len() || program.made[i].made_by != c.made_by {
+    for at in 0..program.made.len() {
+        // Some are what the runtime knows of C functions.
+        let number = numbers.get(program.made[at].made_by) ?? -1;
+        if number < 0 {
             continue;
         }
-        let at = i;
-        i += 1;
+        let c = constants[number];
         if !program.made[at].constant || program.functions[c.made_by].code.is_err() {
             continue;
         }
