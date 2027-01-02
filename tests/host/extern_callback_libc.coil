@@ -1,0 +1,41 @@
+// @needs ffi
+// @flags --allow-libc
+// C's `bsearch` compares by functions of the program. Others stand before them, which an
+// optimized program is made without: a function keeps the number that values have for it.
+use tests::assert;
+
+extern "c" {
+    fn bsearch(string key, string base, int count, int size, fn(string a, string b) -> bool order) -> ptr;
+}
+
+fn twice(int x) -> int {
+    return x * 2;
+}
+
+fn thrice(int x) -> int {
+    return twice(x) + x;
+}
+
+/// For C that is "greater" or "equal": what is found is not before the key.
+fn is_later(string a, string b) -> bool {
+    return a[0] > b[0];
+}
+
+fn is_sooner(string a, string b) -> bool {
+    return is_later(b, a);
+}
+
+fn is_found(ptr p) -> bool {
+    return p != ptr::null();
+}
+
+test("C calls a function of the program") {
+    assert!(thrice(2) == 6);
+    assert!(is_found(bsearch("c", "abcdef", 6, 1, is_later)));
+    assert!(!is_found(bsearch("x", "abcdef", 6, 1, is_later)));
+}
+
+test("and another one") {
+    assert!(is_found(bsearch("b", "fedcba", 6, 1, is_sooner)));
+    assert!(!is_found(bsearch("A", "fedcba", 6, 1, is_sooner)));
+}
