@@ -21,7 +21,10 @@ use native::code::said;
 use native::layout::CTX_BAIL;
 use native::layout::CTX_RT;
 use native::layout::CTX_STACK_LIMIT;
-use native::machine::THREADS;
+use native::emscripten::PAGE_MAIN;
+use native::emscripten::THREAD_RUN;
+use native::emscripten::page_graph;
+use native::machine::Machine;
 use native::pow::POW_TABLES;
 use native::wasi::STATE_BYTES;
 use native::wasi::host;
@@ -62,6 +65,9 @@ const ENVIRON: string = "environ";
 const LEFT: string = "coil_c_";
 
 const MOST_BLOCK: int = 0xffff0000;
+
+/// The function of the runtime that has the memory grow.
+const PAGES: string = "sbrk";
 
 /// Says where the memory for the runtime is, and sets up C's library where there is one.
 const CONSTRUCTED: string = "coil_wasm_constructed";
@@ -108,11 +114,11 @@ shared class Web {
 }
 
 impl Web {
-    pub static fn new(string name) -> Web {
-        let threads = name == THREADS;
-        let exports = shown(threads);
+    pub static fn new(Machine machine) -> Web {
+        let threads = machine.has_instances();
+        let exports = shown(machine);
         return new Web(
-            new Session(opened(name, exports)),
+            new Session(opened(machine.module_name(), exports, threads)),
             HashMap::new(),
             exports,
             Vec::new(),
@@ -122,7 +128,7 @@ impl Web {
 
     /// Makes an object of it, before anything is in it.
     pub fn link_c() {
-        self.to.writer = opened("wasm32-object", self.exports);
+        self.to.writer = opened("wasm32-object", self.exports, self.threads);
     }
 
     /// The host may call `name` too.
@@ -215,21 +221,23 @@ impl Web {
 }
 
 /// What a host sees of each module.
-fn shown(bool threads) -> Vec<string> {
-    return if threads {
+fn shown(Machine machine) -> Vec<string> {
+    return if machine.is_page() {
+        [PAGE_MAIN]
+    } else if machine.has_instances() {
         [MODULE_START, THREAD_START]
     } else {
         [MODULE_START]
     };
 }
 
-fn opened(string name, Vec<string> exports) -> Wasm {
+fn opened(string name, Vec<string> exports, bool threads) -> Wasm {
     let m = Wasm::with_target(Option::None, name);
     // All come from `malloc`, from data or from the stack.
     m.trust_pointers();
     m.count_calls();
     m.tail_calls();
-    if name == THREADS {
+    if threads {
         // The runtime has them from `malloc`, and gives them back.
         m.given_stacks();
     }
@@ -264,6 +272,12 @@ fn in_place(Code c, string name, Option<int> first) -> Option<int> {
 /// elsewhere, and the two of C's that work on floats. Nothing for one that `wasi.coil` has.
 fn own_graph(string name, CLibrary library, bool threads) -> Result<Option<Graph>, string> {
     let w = Width::I64;
+    if library.page {
+        let own = page_graph(name, LEFT + "exit", LEFT + PAGES, threads)?;
+        if own.is_some() {
+            return Result::Ok(own);
+        }
+    }
     if name.starts_with(LEFT) {
         return Result::Ok(
             Option::Some(left_graph(slice_bytes(name, LEFT.len(), name.len()).unwrap_or(""))?),
@@ -271,6 +285,11 @@ fn own_graph(string name, CLibrary library, bool threads) -> Result<Option<Graph
     }
     if name == CONSTRUCTED {
         let c = Code::new(Vec::new());
+        if library.page {
+            // JavaScript has done it.
+            c.ret(c.int(0));
+            return Result::Ok(Option::Some(c.finish(w)?));
+        }
         if library.is_empty() {
             let state = c.push(Node::Address(STATE));
             c.store(
@@ -292,8 +311,8 @@ fn own_graph(string name, CLibrary library, bool threads) -> Result<Option<Graph
         c.ret(c.float(c.call(SHIM + name, [c.bits(0), c.bits(1)])));
         return Result::Ok(Option::Some(c.finish(Width::F64)?));
     }
-    if name == THREAD_START && threads {
-        return Result::Ok(Option::Some(thread_start()?));
+    if threads && (name == THREAD_START || name == THREAD_RUN) {
+        return Result::Ok(Option::Some(thread_start(library.page)?));
     }
     if threads {
         // `wasi.coil` has the atomic ones.
@@ -339,6 +358,10 @@ fn left_to_c(CLibrary library) -> Vec<(string, string)> {
             out.push((name, LEFT + name));
             out.push((SHIM + name, LEFT + name));
         }
+    }
+    if library.page {
+        // Emscripten's JavaScript has to learn of each growth.
+        out.push((SHIM + PAGES, LEFT + PAGES));
     }
     return out;
 }
@@ -410,15 +433,30 @@ fn own_names(string source, bool threads) -> Vec<string> {
     return out;
 }
 
-/// Runs the thread whose block is the second argument, on the stack in that block.
-fn thread_start() -> Result<Graph, string> {
-    let c = Code::new([Width::I32, Width::I32]);
-    let block = c.push(Node::Convert(Conversion::ZeroExtend, 1));
+/// Runs the thread whose block is the second argument, on the stack in that block. C's library
+/// gives a `page` the block alone, and its own stack is there again after that.
+fn thread_start(bool page) -> Result<Graph, string> {
+    let params: Vec<Width> = [Width::I32];
+    if !page {
+        params.push(Width::I32);
+    }
+    let c = Code::new(params);
+    let block = c.push(Node::Convert(Conversion::ZeroExtend, params.len() - 1));
+    let before = if page {
+        c.call("coil_wasm_sp", Vec::new())
+    } else {
+        0
+    };
     let top = c.with(Binary::And, c.with(Binary::Add, block, BLOCK_BYTES), -16);
     let _ = c.call("coil_wasm_stack", [c.with(Binary::Add, block, STATE_BYTES), top]);
     let ctx = c.load(block, BLOCK_CONTEXT);
     c.store(c.load(ctx, CTX_RT), RT_LIMIT, c.with(Binary::Sub, top, BUDGET));
     let _ = c.call(THREAD, [block]);
+    if page {
+        let _ = c.call("coil_wasm_stack", [c.int(0), before]);
+        c.ret(c.push(Node::Const(Width::I32, 0)));
+        return c.finish(Width::I32);
+    }
     c.ret(c.int(0));
     return c.finish(Width::Void);
 }

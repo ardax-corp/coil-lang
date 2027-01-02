@@ -18,6 +18,8 @@ use native::hosts::LOADER_CALLS;
 use native::hosts::NEW_RUNTIME;
 use native::page::SETUP;
 use native::page::drive;
+use native::emscripten::PAGE_MAIN;
+use native::emscripten::page_main;
 use native::page::page_of;
 use native::page::put_page;
 use native::stubs::put_stubs;
@@ -103,6 +105,9 @@ fn put_start(Module m, Linked l, Facts facts) -> Result<unit, string> {
         put_page(m, l, page)?;
         if page.frames.is_some() {
             put(m, SETUP, start_graph(l, Option::None)?)?;
+        }
+        if m.machine.is_page() {
+            put(m, PAGE_MAIN, page_main(MODULE_START, m.machine.has_instances())?)?;
         }
         return put(
             m,

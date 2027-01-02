@@ -9,6 +9,8 @@ use armature::ir::Width;
 use link::exports::Export;
 use link::link::Linked;
 use native::code::Code;
+use native::emscripten::PAGE_FLUSH;
+use native::emscripten::PAGE_THREAD;
 use native::layout::CTX_BAIL;
 use native::out::Module;
 use native::tables::done;
@@ -111,9 +113,21 @@ fn export_graph(Export x) -> Result<Graph, string> {
 }
 
 /// The function `name` of the runtime for a host, which takes values of the types `params`.
-/// The runtime gets the first `n`, after the context if it `asks` for that.
-fn shim(string name, bool asks, Vec<Width> params, int n, Width gives) -> Result<Graph, string> {
+/// The runtime gets the first `n`, after the context if it `asks` for that. The functions
+/// `first` and `last` run before and after it, where they are not "".
+fn shim(
+    string name,
+    bool asks,
+    Vec<Width> params,
+    int n,
+    Width gives,
+    string first,
+    string last,
+) -> Result<Graph, string> {
     let c = Code::new(params);
+    if first != "" {
+        let _ = c.call(first, Vec::new());
+    }
     let given: Vec<int> = [];
     if asks {
         given.push(c.push(Node::Address("coil_rt_ctx")));
@@ -128,29 +142,44 @@ fn shim(string name, bool asks, Vec<Width> params, int n, Width gives) -> Result
                 },
             );
     }
-    c.ret(host_value(c, gives, c.call(SHIM + name, given)));
+    let r = c.call(SHIM + name, given);
+    if last != "" {
+        let _ = c.call(last, Vec::new());
+    }
+    c.ret(host_value(c, gives, r));
     return c.finish(gives);
 }
 
 /// Puts all of them into `m`.
 fn put_page(Module m, Linked l, Page page) -> Result<unit, string> {
     let half = Width::I32;
+    // It comes before `main`.
+    let first = if m.machine.is_page() && m.machine.has_instances() {
+        PAGE_THREAD
+    } else {
+        ""
+    };
+    let last = if m.machine.is_page() {
+        PAGE_FLUSH
+    } else {
+        ""
+    };
     let all: Vec<(string, Graph)> = [
-        ("coil_wasm_drive_frames", shim("drive_ask", false, Vec::new(), 0, Width::Void)?),
+        ("coil_wasm_drive_frames", shim("drive_ask", false, Vec::new(), 0, Width::Void, first, "")?),
     ];
     if page.frames.is_some() {
-        all.push(("coil_wasm_frame", shim("frame", true, Vec::new(), 0, half)?));
+        all.push(("coil_wasm_frame", shim("frame", true, Vec::new(), 0, half, "", last)?));
     } else {
         let c = Code::new(Vec::new());
         c.ret(host_value(c, half, c.int(0)));
         all.push(("coil_wasm_frame", c.finish(half)?));
     }
     if page.calls {
-        all.push(("coil_wasm_alloc", shim("malloc", false, [half], 1, half)?));
-        all.push(("coil_wasm_free", shim("free", false, [half, half], 1, Width::Void)?));
+        all.push(("coil_wasm_alloc", shim("malloc", false, [half], 1, half, "", "")?));
+        all.push(("coil_wasm_free", shim("free", false, [half, half], 1, Width::Void, "", "")?));
         if has_handles(l.exports) {
             let w = Width::I64;
-            all.push(("coil_handle_release", shim("handle_release", true, [w], 1, half)?));
+            all.push(("coil_handle_release", shim("handle_release", true, [w], 1, half, "", "")?));
         }
     }
     for i in 0..l.exports.len() {

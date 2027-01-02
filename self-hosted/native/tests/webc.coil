@@ -31,7 +31,7 @@ fn of(Vec<Width> params, Width result) -> CShape {
 fn with(string name, CShape shape) -> CLibrary {
     let all: HashMap<string, CShape> = HashMap::new();
     all.insert(name, shape);
-    return new CLibrary(all);
+    return new CLibrary(all, false);
 }
 
 /// How many numbers C gets, and the type of its result.

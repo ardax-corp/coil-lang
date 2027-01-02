@@ -72,6 +72,7 @@ use native::module::is_module;
 use native::module::packed;
 use native::mutate::mutate;
 use native::mutate::options_of;
+use native::pagelink::page_program;
 use native::runtimes::Runtimes;
 use native::suite::Suite;
 use native::system::own_path;
@@ -341,6 +342,15 @@ fn made(Package what, Parsed parsed, Vec<string> argv) -> Result<unit, string> {
         return run_here(loaded(runtimes.image(l, make.faster, page_size())?)?, what);
     }
     let t = machine.facts;
+    if machine.is_page() {
+        if what.compile || what.emit != "exe" {
+            raise "a program for " + t.triple + " is a web page, which only `coil package` makes";
+        }
+        if !(what.out.ends_with(".html") || what.out.ends_with(".js") || what.out.ends_with(".wasm")) {
+            what.out = what.out + ".html";
+        }
+        return (page_program(runtimes, l, make.faster, from, what.out)?).write(what.out);
+    }
     if machine.is_wasm() {
         if what.compile || what.emit != "exe" {
             raise "a program for " + t.triple + " is one module, which only `coil package` makes";

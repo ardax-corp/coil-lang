@@ -338,7 +338,7 @@ fn put_program(
             parts.want(symbol_of(name));
         }
     }
-    if m.machine.has_instances() {
+    if m.machine.has_instances() && !m.machine.is_page() {
         parts.want(THREAD_START);
     }
     if l.exports.len() > 0 && !m.machine.is_wasm() {

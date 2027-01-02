@@ -25,10 +25,35 @@ const BUILTINS: string = "libcompiler_builtins.a";
 /// As large as the stack of a module without C.
 const STACK: int = 1048576;
 
+/// The module that LLVM's linker makes of `words`, which is in the file `out` for a moment.
+fn linked_web(Vec<string> words, string out) -> Result<Vec<byte>, string> {
+    let command = find_lld()?;
+    let line: Vec<string> = ["-flavor", "wasm"];
+    for word in words {
+        line.push(word);
+    }
+    line.push("-o");
+    line.push(out);
+    match exec(command, line) {
+        Result::Ok(0) => {},
+        Result::Ok(n) => {
+            raise "`" + command + "` ended with " + n.show();
+        },
+        Result::Err(_) => {
+            raise "cannot run `" + command +
+                  "`, which links C into the program: install lld, or set COIL_LLD";
+        },
+    }
+    let module = read_bytes(out);
+    let _ = remove_file(out);
+    return match module {
+        Result::Ok(bytes) => Result::Ok(bytes),
+        Result::Err(_) => Result::Err("cannot read " + out),
+    };
+}
+
 /// What a program is linked with.
 class WebLinker {
-    /// The lld that links.
-    command: string,
     /// The libraries and objects the program names, then those of every one.
     given: Vec<string>,
     own: Vec<string>,
@@ -50,15 +75,15 @@ impl WebLinker {
                 },
             }
         }
-        return Result::Ok(new WebLinker(find_lld()?, for_lld(given), own));
+        // Without a linker there is nothing to do with them.
+        let _ = find_lld()?;
+        return Result::Ok(new WebLinker(for_lld(given), own));
     }
 
-    /// The module of `more` and the libraries, which is in the file `out` for a moment.
+    /// The module of `more` and the libraries, by way of the file `out`.
     fn run(Vec<string> more, string out) -> Result<Vec<byte>, string> {
         let line: Vec<string> = [];
         let own: Vec<string> = [
-            "-flavor",
-            "wasm",
             "--no-entry",
             "--stack-first",
             "-z",
@@ -67,28 +92,12 @@ impl WebLinker {
             "-O2",
             "--strip-all",
         ];
-        let last: Vec<string> = ["-o", out];
-        for part in [own, more, self.given, self.own, last] {
+        for part in [own, more, self.given, self.own] {
             for word in part {
                 line.push(word);
             }
         }
-        match exec(self.command, line) {
-            Result::Ok(0) => {},
-            Result::Ok(n) => {
-                raise "`" + self.command + "` ended with " + n.show();
-            },
-            Result::Err(_) => {
-                raise "cannot run `" + self.command +
-                      "`, which links C into the program: install lld, or set COIL_LLD";
-            },
-        }
-        let module = read_bytes(out);
-        let _ = remove_file(out);
-        return match module {
-            Result::Ok(bytes) => Result::Ok(bytes),
-            Result::Err(_) => Result::Err("cannot read " + out),
-        };
+        return linked_web(line, out);
     }
 
     /// The C that `l` calls, linked without it, which has its types.

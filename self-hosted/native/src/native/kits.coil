@@ -3,6 +3,7 @@
 // there names. `docs/internals/cross-targets.md` has where they are looked for.
 use command::table::VERSION;
 use compiler::described::Fields;
+use compiler::described::kit_file;
 use compiler::described::target_roots;
 use compiler::digest::sha256;
 use compiler::target::Target;
@@ -328,6 +329,21 @@ fn state_of(string triple, string here, string build) -> Result<State, string> {
     }
     if t.os == "ios" {
         return Result::Ok(new State(triple, "", true, "`--emit lib`: Xcode links the app"));
+    }
+    if t.os == "emscripten" {
+        let base = kit_file(triple, "coil-web.a").is_some();
+        return Result::Ok(
+            new State(
+                triple,
+                "",
+                base,
+                if base {
+                    "has its base, and needs Emscripten only for C"
+                } else {
+                    "no kit installed"
+                },
+            ),
+        );
     }
     if t.arch == "wasm32" {
         return Result::Ok(new State(triple, "", true, "needs no kit: the module is whole"));

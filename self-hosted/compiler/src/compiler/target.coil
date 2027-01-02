@@ -139,6 +139,7 @@ static let TRIPLES: Vec<(string, string, string, string)> = [
     ("x86_64-pc-windows-msvc", "x86_64", "windows", "msvc"),
     ("wasm32-wasip1", "wasm32", "wasi", ""),
     ("wasm32-wasip1-threads", "wasm32", "wasi", "threads"),
+    ("wasm32-unknown-emscripten", "wasm32", "emscripten", ""),
 ];
 
 fn triples() -> Vec<string> {

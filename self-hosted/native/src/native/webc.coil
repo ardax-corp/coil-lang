@@ -30,16 +30,18 @@ class CShape {
 /// The functions that a program calls of the libraries it is linked with.
 class CLibrary {
     pub functions: HashMap<string, CShape>,
+    /// Whether it is Emscripten's, which every program for a web page is linked with.
+    pub page: bool,
 }
 
 impl CLibrary {
     /// Of a program that calls nothing.
     pub static fn none() -> CLibrary {
-        return new CLibrary(HashMap::new());
+        return new CLibrary(HashMap::new(), false);
     }
 
     pub fn is_empty() -> bool {
-        return self.functions.len() == 0;
+        return self.functions.len() == 0 && !self.page;
     }
 
     /// The libraries linked as `module`, which exports the `functions`.
@@ -53,7 +55,7 @@ impl CLibrary {
                 raise "the C function `" + name + "` is in no library";
             }
         }
-        return Result::Ok(new CLibrary(out));
+        return Result::Ok(new CLibrary(out, false));
     }
 }
 
@@ -175,13 +177,14 @@ impl Reader {
         raise "a module of WebAssembly with a name that is no text";
     }
 
-    pub fn limits() -> Result<unit, string> {
+    /// The least of what has limits.
+    pub fn limits() -> Result<int, string> {
         let flags = self.next()?;
-        let _ = self.number()?;
+        let least = self.number()?;
         if flags & 1 != 0 {
             let _ = self.number()?;
         }
-        return Result::Ok(());
+        return Result::Ok(least);
     }
 
     pub fn widths() -> Result<Vec<Width>, string> {
@@ -247,9 +250,9 @@ fn exported(Vec<byte> module) -> Result<HashMap<string, CShape>, string> {
                     types.push(r.number()?);
                 } else if kind == 1 {
                     let _ = r.next()?;
-                    r.limits()?;
+                    let _ = r.limits()?;
                 } else if kind == 2 {
-                    r.limits()?;
+                    let _ = r.limits()?;
                 } else {
                     let _ = r.take(2)?;
                 }
@@ -270,6 +273,36 @@ fn exported(Vec<byte> module) -> Result<HashMap<string, CShape>, string> {
         }
     }
     return Result::Ok(out);
+}
+
+/// The pages that the memory has at first which `module` imports, or 0 if it imports none.
+fn memory_pages(Vec<byte> module) -> Result<int, string> {
+    let all = new Reader(module, 8);
+    while !all.done() {
+        let id = all.next()?;
+        let size = all.number()?;
+        let r = new Reader(all.take(size)?, 0);
+        if id != 2 {
+            continue;
+        }
+        for _ in 0..r.number()? {
+            let _ = r.name()?;
+            let _ = r.name()?;
+            let kind = r.next()?;
+            if kind == 2 {
+                return r.limits();
+            }
+            if kind == 0 {
+                let _ = r.number()?;
+            } else if kind == 1 {
+                let _ = r.next()?;
+                let _ = r.limits()?;
+            } else {
+                let _ = r.take(2)?;
+            }
+        }
+    }
+    return Result::Ok(0);
 }
 
 /// What a call gives a C function: a word, of which C has so many bytes, a float, or the

@@ -47,7 +47,7 @@ impl Module {
     /// An object file, or a whole module of WebAssembly.
     pub static fn object(Machine machine) -> Result<Module, string> {
         if machine.is_wasm() {
-            let web = Web::new(machine.module_name());
+            let web = Web::new(machine);
             return Result::Ok(
                 new Module(
                     machine,
