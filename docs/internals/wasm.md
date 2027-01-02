@@ -224,6 +224,12 @@ without threads; `scripts/wasm/emscripten_smoke.sh` runs the browser build's
 examples, the tests that need threads and the frame loop under Node, with and
 without threads.
 
+The compiler written in Coil makes the same `wasm32-wasip1-threads` package. Its
+engine's guard word for the first instance follows all data, so the heap begins
+after it. `self-hosted/check.py corpus --wasm --threads tests/tasks` (CI's
+`self-hosted corpus`) runs the tests of threads and tasks on
+`scripts/wasi_threads.mjs`, a host for Node with a worker for each instance.
+
 ### Emscripten
 
 `coil package --target wasm32-unknown-emscripten` packages a program for

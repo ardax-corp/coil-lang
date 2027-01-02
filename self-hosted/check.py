@@ -5,6 +5,7 @@
     self-hosted/check.py packages        # or one of the two
     self-hosted/check.py corpus tests/strings
     self-hosted/check.py corpus --wasm   # the corpus as modules of WebAssembly, in Node
+    self-hosted/check.py corpus --wasm --threads tests/tasks   # with threads
 
 The corpus is `tests`. What fails there must be in `known_failures.txt`, and
 what is listed there must fail: a line goes when its file passes. As WebAssembly
@@ -30,6 +31,7 @@ KNOWN = HERE / "known_failures.txt"
 WASM = HERE / "known_failures_wasm.txt"
 # Node 22 needs the second flag (`scripts/wasi_coil.mjs`).
 NODE = "node --no-warnings --no-turbo-fast-api-calls scripts/wasi_coil.mjs"
+NODE_THREADS = NODE.replace("wasi_coil", "wasi_threads")
 
 
 def known(lists):
@@ -54,11 +56,13 @@ def packages(coil, roots):
     return failed
 
 
-def corpus(coil, stdlib, paths, wasm):
+def corpus(coil, stdlib, paths, wasm, threads=False):
     """Whether what fails below `paths` is what is known to."""
     lists = [KNOWN, WASM] if wasm else [KNOWN]
     listed, files, failed, summary, trouble = known(lists), set(), set(), None, False
     target = ["--target", "wasm32-wasip1", "--host", NODE] if wasm else []
+    if threads:
+        target = ["--target", "wasm32-wasip1-threads", "--host", NODE_THREADS]
     run = subprocess.Popen([coil, "test", "--json", "--allow-read", "--allow-write", "--allow-net", "--allow-env", *target,
                             "--root", stdlib / "src", "--root", "examples/src", *paths],
                            cwd=REPO, stdout=subprocess.PIPE, text=True, errors="replace")
@@ -161,7 +165,10 @@ def main():
     ap.add_argument("--armature", type=Path, metavar="DIR", help="a checkout of Armature")
     ap.add_argument("--stdlib", type=Path, metavar="DIR", help="a checkout of coil-stdlib")
     ap.add_argument("--wasm", action="store_true", help="the corpus as WebAssembly")
+    ap.add_argument("--threads", action="store_true", help="with --wasm: each thread in an instance of its own")
     args = ap.parse_args()
+    if args.threads and not args.wasm:
+        ap.error("--threads is for --wasm")
     if args.wasm and args.what != "corpus":
         ap.error("--wasm is for the corpus")
     coil = args.coil.resolve()
@@ -174,8 +181,8 @@ def main():
     if args.what != "corpus":
         right = not packages(coil, roots)
     if args.what != "packages":
-        right = corpus(coil, stdlib, args.paths or ["tests"], args.wasm) and right
-        if args.wasm and not args.paths:
+        right = corpus(coil, stdlib, args.paths or ["tests"], args.wasm, args.threads) and right
+        if args.wasm and not args.threads and not args.paths:
             right = hosts(coil, stdlib) and right
             if os.environ.get("COIL_TARGETS_DIR"):
                 right = calls_c(coil, stdlib) and right

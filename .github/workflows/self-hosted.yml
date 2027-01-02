@@ -59,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [packages, corpus, corpus --wasm]
+        what: [packages, corpus, corpus --wasm, corpus --wasm --threads tests/tasks]
     steps:
       - uses: actions/checkout@v4
       - if: contains(matrix.what, '--wasm')
