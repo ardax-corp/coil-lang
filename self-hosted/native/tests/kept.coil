@@ -20,7 +20,8 @@ fn caller(Machine m, string to, int n) -> Body {
     let b = Block::new([]);
     let a = b.push(Node::Const(Width::I64, n));
     b.exit = Exit::Return(b.push(Node::Direct(to, [a], Width::I64)));
-    return compile(m.spec, false, new Graph([b], Width::I64)).ok() ?? panic "no code";
+    let spec = m.spec ?? panic "no machine code";
+    return compile(spec, false, new Graph([b], Width::I64)).ok() ?? panic "no code";
 }
 
 fn same(Option<Body> a, Body b) -> bool {
