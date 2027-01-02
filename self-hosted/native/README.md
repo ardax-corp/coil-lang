@@ -116,7 +116,8 @@ copy then counts, so the program runs slower.
 both, and compares what they print and how they end. With `--jit COIL` it takes `COIL run`, the
 command above, in place of the objects. The memory strategies are
 `--memory gc|arena|none`. `--fold-calls off` leaves the calls with known arguments in an optimized
-program, as a benchmark wants it.
+program, as a benchmark wants it. `--auto-par off` keeps the work of an optimized program on one
+thread (`opt::forks`, `opt::arms`).
 
 ## Debug information
 
