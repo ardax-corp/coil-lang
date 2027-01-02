@@ -248,7 +248,9 @@ processor, and the runtime is the same `rt.coil`, whose block for WASI is its C 
   that may wait, leaves and is called again later (`native::waits`).
 - The host's stack ends where the host says, and nobody can ask where. Each function takes as much of the
   stack in memory as it may take of that one, so the check at its start holds for both.
-- There is one thread, no process and no socket.
+- There is one thread, no process and no socket. With `wasm32-wasip1-threads` each thread is an
+  instance of the module on one memory, in which it has a block for its state and its stack
+  (`WS_THREAD` in `rt.coil`), and the operations on shared words are atomic. Such a program has no C.
 - C is linked into the module with LLVM's linker (`native::weblink`): `--link libgeo.a`, and C's own
   library from the folder `wasm32-wasip1` of a link kit, which `COIL_TARGETS_DIR` names or a
   release of coil has. `scripts/wasm/system_kit.sh` makes one of the packages of a Linux distribution.
@@ -261,11 +263,12 @@ A module shows its `extern fn`s to the host, which calls them once `_start` is b
 functions a page drives `main` with, one turn for each `task::next_frame()` (`native::page`).
 
 `test --target wasm32-wasip1 --host "COMMAND"` runs each test as a module with that command.
-`../check.py corpus --wasm` does it with the corpus in Node.
+`../check.py corpus --wasm` does it with the corpus in Node, and with `--threads` on
+`scripts/wasi_threads.mjs`, where each thread is a worker.
 
 What is missing:
 
-- Debug information and threads for WebAssembly.
+- Debug information for WebAssembly.
 - Debug information for Windows and macOS, and types of classes and enums in it.
 - A generator always has a stack of its own.
 - `#[memory(MarkSweep)]` does not collect in one test of pressure (`tests/mem/marksweep_collect.coil`).

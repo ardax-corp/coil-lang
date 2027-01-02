@@ -35,6 +35,7 @@ use native::headers::has_issue;
 use native::headers::has_needs;
 use native::headers::old_spelling;
 use native::headers::told;
+use native::headers::unmet;
 use native::headers::unescaped;
 use native::hosted::Hosted;
 use native::coverage::Coverage;
@@ -748,8 +749,7 @@ impl Suite {
         if let Option::Some(why) = old_spelling(source) {
             return as_a_whole(false, why, "");
         }
-        let hosted = self.host.len() > 0;
-        match has_needs(source, hosted, hosted && WebLinker::find(Vec::new()).is_ok()) {
+        match has_needs(source, self.unmet()) {
             Result::Ok(here) => {
                 if !here {
                     return nothing_told();
@@ -798,6 +798,20 @@ impl Suite {
             }
         }
         return out;
+    }
+
+    /// What a file may need that there is nothing of.
+    pub fn unmet() -> Vec<string> {
+        if self.host.len() == 0 {
+            return Vec::new();
+        }
+        let may: Vec<string> = [];
+        if self.runtimes.machine.has_instances() {
+            may.push("threads");
+        } else if WebLinker::find(Vec::new()).is_ok() {
+            may.push("ffi");
+        }
+        return unmet(may);
     }
 
     /// The program of `file`, ready to run. `at` is what the names of its files begin with.
