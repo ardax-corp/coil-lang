@@ -19,8 +19,11 @@ use collections::map::HashMap;
 use native::code::Code;
 use native::code::said;
 use native::layout::CTX_BAIL;
+use native::layout::CTX_RT;
 use native::layout::CTX_STACK_LIMIT;
+use native::machine::THREADS;
 use native::pow::POW_TABLES;
+use native::wasi::STATE_BYTES;
 use native::wasi::host;
 use native::webc::CLibrary;
 use native::webc::CONSTRUCTORS;
@@ -42,14 +45,15 @@ const PARK: string = "coil_rt::wasm_park_";
 /// `malloc` start and where the pages it has end.
 const STATE: string = "coil_wasm_block";
 
-const STATE_BYTES: int = 4096;
-
 const STATE_BREAK: int = 0;
 
 const STATE_END: int = 408;
 
-/// Is behind all data, so the memory from there on is for `malloc`.
+/// Is behind all data but the word by which Armature knows that a first instance has put the
+/// data there. The memory behind both is for `malloc`.
 const HEAP: string = "coil_wasm_heap";
+
+const HEAP_FROM: int = 128;
 
 const ENVIRON: string = "environ";
 
@@ -68,6 +72,24 @@ const POWERS: string = "coil_wasm_powers";
 /// (`PK_…` in `rt.coil`, `NATIVE_CTX_PARK` and on in `common/src/rt_layout.rs`).
 static let PARK_AT: Vec<int> = [312, 336, 352, 360, 368];
 
+/// What the host calls in a new instance, with the number of the thread and its block, and the
+/// function of the runtime that it is.
+const THREAD_START: string = "wasi_thread_start";
+
+const THREAD: string = "coil_rt::wasm_thread";
+
+/// The block of a thread (`WS_THREAD` in `rt.coil`): its state, in which the context is at
+/// `BLOCK_CONTEXT`, then its stack.
+const BLOCK_BYTES: int = 1048560;
+
+const BLOCK_CONTEXT: int = 464;
+
+/// Where the runtime keeps the end of a thread's stack (`RT_LIMIT` in `rt.coil`).
+const RT_LIMIT: int = 2752;
+
+/// Gives the address of the calling thread's state.
+const STATE_OF: string = "coil_wasm_state";
+
 /// How much of the host's stack the calls of a program may take. Each function takes as much
 /// of the stack in memory as it may take of that one, which nothing here can ask for.
 const BUDGET: int = 393216;
@@ -81,16 +103,26 @@ shared class Web {
     exports: Vec<string>,
     /// What each function names, by its number.
     names: Vec<Vec<string>>,
+    /// Whether each thread has a state of its own.
+    threads: bool,
 }
 
 impl Web {
     pub static fn new(string name) -> Web {
-        return new Web(new Session(opened(name)), HashMap::new(), [MODULE_START], Vec::new());
+        let threads = name == THREADS;
+        let exports = shown(threads);
+        return new Web(
+            new Session(opened(name, exports)),
+            HashMap::new(),
+            exports,
+            Vec::new(),
+            threads,
+        );
     }
 
     /// Makes an object of it, before anything is in it.
     pub fn link_c() {
-        self.to.writer = opened("wasm32-object");
+        self.to.writer = opened("wasm32-object", self.exports);
     }
 
     /// The host may call `name` too.
@@ -114,6 +146,12 @@ impl Web {
             for j in 0..g.blocks[i].nodes.len() {
                 match g.blocks[i].nodes[j] {
                     Node::Direct(to, args, width) => {
+                        if to == STATE_OF && !self.threads {
+                            // That of the one thread there is.
+                            named.push(STATE);
+                            g.blocks[i].nodes[j] = Node::Address(STATE);
+                            continue;
+                        }
                         let other = self.known(to);
                         named.push(other);
                         if other != to {
@@ -176,13 +214,26 @@ impl Web {
     }
 }
 
-fn opened(string name) -> Wasm {
+/// What a host sees of each module.
+fn shown(bool threads) -> Vec<string> {
+    return if threads {
+        [MODULE_START, THREAD_START]
+    } else {
+        [MODULE_START]
+    };
+}
+
+fn opened(string name, Vec<string> exports) -> Wasm {
     let m = Wasm::with_target(Option::None, name);
     // All come from `malloc`, from data or from the stack.
     m.trust_pointers();
     m.count_calls();
     m.tail_calls();
-    m.export_only([MODULE_START]);
+    if name == THREADS {
+        // The runtime has them from `malloc`, and gives them back.
+        m.given_stacks();
+    }
+    m.export_only(exports);
     return m;
 }
 
@@ -197,7 +248,7 @@ fn ended(Session<Wasm> m) -> Result<Vec<byte>, Error> {
 /// What `coil_wasm_…` `name`, which takes the numbers `args` so far as they are known, is where
 /// it is an address or a number. Code makes of it what it gives.
 fn in_place(Code c, string name, Option<int> first) -> Option<int> {
-    if name == "coil_wasm_state" || name == "coil_wasm_shared" {
+    if name == "coil_wasm_shared" {
         return Option::Some(c.push(Node::Address(STATE)));
     }
     if name == "coil_wasm_pow_tables" {
@@ -211,7 +262,7 @@ fn in_place(Code c, string name, Option<int> first) -> Option<int> {
 
 /// A function that the program or the runtime calls and neither has: what is machine code
 /// elsewhere, and the two of C's that work on floats. Nothing for one that `wasi.coil` has.
-fn own_graph(string name, CLibrary library) -> Result<Option<Graph>, string> {
+fn own_graph(string name, CLibrary library, bool threads) -> Result<Option<Graph>, string> {
     let w = Width::I64;
     if name.starts_with(LEFT) {
         return Result::Ok(
@@ -222,7 +273,11 @@ fn own_graph(string name, CLibrary library) -> Result<Option<Graph>, string> {
         let c = Code::new(Vec::new());
         if library.is_empty() {
             let state = c.push(Node::Address(STATE));
-            c.store(state, STATE_BREAK, c.push(Node::Address(HEAP)));
+            c.store(
+                state,
+                STATE_BREAK,
+                c.with(Binary::Add, c.push(Node::Address(HEAP)), HEAP_FROM),
+            );
             let pages = c.call("coil_wasm_pages", Vec::new());
             c.store(state, STATE_END, c.with(Binary::Shl, pages, 16));
         } else {
@@ -237,7 +292,13 @@ fn own_graph(string name, CLibrary library) -> Result<Option<Graph>, string> {
         c.ret(c.float(c.call(SHIM + name, [c.bits(0), c.bits(1)])));
         return Result::Ok(Option::Some(c.finish(Width::F64)?));
     }
-    // One thread is all there is.
+    if name == THREAD_START && threads {
+        return Result::Ok(Option::Some(thread_start()?));
+    }
+    if threads {
+        // `wasi.coil` has the atomic ones.
+        return Result::Ok(Option::None);
+    }
     if name == "coil_atomic_add" {
         let c = Code::new([w, w]);
         let was = c.load(0, 0);
@@ -335,8 +396,11 @@ fn shims(Vec<string> names) -> Vec<(string, string)> {
 }
 
 /// The functions of the text of the runtime that only a module of WebAssembly calls.
-fn own_names(string source) -> Vec<string> {
+fn own_names(string source, bool threads) -> Vec<string> {
     let out: Vec<string> = [];
+    if threads {
+        out.push(THREAD);
+    }
     for own in [SHIM, PARK] {
         let parts = source.split("\n    fn " + own.split("::")[1]);
         for k in 1..parts.len() {
@@ -344,6 +408,19 @@ fn own_names(string source) -> Vec<string> {
         }
     }
     return out;
+}
+
+/// Runs the thread whose block is the second argument, on the stack in that block.
+fn thread_start() -> Result<Graph, string> {
+    let c = Code::new([Width::I32, Width::I32]);
+    let block = c.push(Node::Convert(Conversion::ZeroExtend, 1));
+    let top = c.with(Binary::And, c.with(Binary::Add, block, BLOCK_BYTES), -16);
+    let _ = c.call("coil_wasm_stack", [c.with(Binary::Add, block, STATE_BYTES), top]);
+    let ctx = c.load(block, BLOCK_CONTEXT);
+    c.store(c.load(ctx, CTX_RT), RT_LIMIT, c.with(Binary::Sub, top, BUDGET));
+    let _ = c.call(THREAD, [block]);
+    c.ret(c.int(0));
+    return c.finish(Width::Void);
 }
 
 /// `_start`: `memory` for the runtime, then what `main` does elsewhere (`start::main_graph`).

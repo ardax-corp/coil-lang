@@ -6,6 +6,9 @@ use link::link::Linked;
 use native::processor::features_of;
 use text::{Joined, Searchable};
 
+/// Armature's name for modules whose threads are instances of them on one memory.
+const THREADS: string = "wasm32-wasip1-threads";
+
 class Machine {
     /// What `target::arch()` and the like say to the program.
     pub facts: Target,
@@ -106,9 +109,18 @@ impl Machine {
         return l.has_host() && !self.is_wasm();
     }
 
+    /// Whether its threads are instances of such a module on one memory.
+    pub fn has_instances() -> bool {
+        return self.is_wasm() && self.facts.env == "threads";
+    }
+
     /// The name that Armature has for such a module.
     pub fn module_name() -> string {
-        return "wasm32-wasip1";
+        return if self.has_instances() {
+            THREADS
+        } else {
+            "wasm32-wasip1"
+        };
     }
 
     /// What Armature makes machine code for.

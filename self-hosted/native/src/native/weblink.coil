@@ -125,6 +125,9 @@ fn web_program(
     if called_c(l).len() == 0 {
         return runtimes.object(l, opt);
     }
+    if runtimes.machine.has_instances() {
+        raise "no C in a module of WebAssembly with threads: make it for " + TARGET;
+    }
     let linker = WebLinker::find(from.to_link(l, "wasi", "wasm32")?)?;
     let library = linker.library(l, at)?;
     return linker.link(runtimes.object_with(l, opt, library)?, at);

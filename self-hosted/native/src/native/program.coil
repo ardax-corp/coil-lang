@@ -52,6 +52,7 @@ use native::tables::facts_of;
 use native::tables::done;
 use native::tables::put_tables;
 use native::views::viewed;
+use native::wasm::THREAD_START;
 use native::wasm::left_to_c;
 use native::wasm::own_data;
 use native::wasm::own_graph;
@@ -337,6 +338,9 @@ fn put_program(
             parts.want(symbol_of(name));
         }
     }
+    if m.machine.has_instances() {
+        parts.want(THREAD_START);
+    }
     if l.exports.len() > 0 && !m.machine.is_wasm() {
         parts.want("coil_native_export");
     }
@@ -388,7 +392,7 @@ fn put_program(
                     },
                 }
             } else if m.machine.is_wasm() {
-                if let Option::Some(g) = own_graph(symbol, m.library)? {
+                if let Option::Some(g) = own_graph(symbol, m.library, m.machine.has_instances())? {
                     crew.add(symbol, symbol, g)?;
                 } else if let Option::Some(bytes) = own_data(symbol) {
                     done(symbol, m.data(symbol, bytes, 8, false))?;

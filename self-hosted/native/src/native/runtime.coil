@@ -91,7 +91,7 @@ fn runtime_section(string source, Target machine, Vec<string> more) -> Result<Se
     }
     let from_outside = called(source);
     if machine.arch == "wasm32" {
-        for body in own_names(source) {
+        for body in own_names(source, machine.env == "threads") {
             add(from_outside, body);
         }
     }

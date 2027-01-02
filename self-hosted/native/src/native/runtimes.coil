@@ -31,7 +31,7 @@ use text::{Joined, Searchable, Text};
 
 /// The runtimes made so far, by the constants that hold in each.
 shared class Runtimes {
-    machine: Machine,
+    pub machine: Machine,
     source: string,
     /// The folder they are kept in, "" for none.
     pub kept: string,

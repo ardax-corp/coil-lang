@@ -15,6 +15,11 @@ use armature::wasm_ops::get;
 use armature::wasm_ops::index32;
 use armature::wasm_target::host_import;
 use armature::wasm_target::preview1;
+use armature::wasm_threads::compare_exchange;
+use armature::wasm_threads::fetch_add;
+use armature::wasm_threads::notify;
+use armature::wasm_threads::use_stack;
+use armature::wasm_threads::wait;
 use native::webc::C_NAME;
 use text::{Searchable, Text};
 
@@ -22,6 +27,13 @@ use text::{Searchable, Text};
 const WASI: string = "coil_wasi_";
 
 const PREVIEW: string = "wasi_snapshot_preview1.";
+
+/// The function of a host with threads that starts one.
+const SPAWN: string = "wasi.thread-spawn";
+
+/// The state of that part of the runtime (`WS_…` in `rt.coil`), and how much there is of it.
+/// Each thread has one.
+const STATE_BYTES: int = 4096;
 
 // Opcodes.
 const UNREACHABLE: int = 0x00;
@@ -35,6 +47,10 @@ const GLOBAL: int = 0x23;
 const MEMORY_SIZE: int = 0x3f;
 
 const MEMORY_GROW: int = 0x40;
+
+const LESS: int = 0x48;
+
+const MINUS: int = 0x6b;
 
 const WRAP: int = 0xa7;
 
@@ -91,6 +107,14 @@ fn own_body(string name) -> Option<(Body, int)> {
         constant(c, Width::I64, 0);
     } else if name == "coil_wasm_trap" {
         c.emit(UNREACHABLE);
+    } else if name == "coil_wasm_state" {
+        // Right below the stack, for the first thread in the page before all data.
+        c.emit(GLOBAL);
+        fixes.push((c.offset(), Fixup::Global(1)));
+        c.emit(1);
+        constant(c, Width::I32, STATE_BYTES);
+        c.emit(MINUS);
+        c.emit(UNSIGNED);
     } else {
         return Option::None;
     }
@@ -139,6 +163,41 @@ fn wasi_body(string name) -> Result<Option<Helper>, Error> {
     );
 }
 
+/// What threads have besides: atomic operations, sleeping and waking, and their stacks.
+fn of_threads(string name) -> Option<(Body, int)> {
+    for (known, make, takes) in [
+        ("coil_atomic_add", fetch_add, 2),
+        ("coil_atomic_cas", compare_exchange, 3),
+        ("coil_wasm_wait", wait, 3),
+        ("coil_wasm_notify", notify, 2),
+        ("coil_wasm_stack", use_stack, 2),
+    ] {
+        if known == name {
+            return Option::Some((make(), takes));
+        }
+    }
+    return Option::None;
+}
+
+/// Starts a thread with the block that is its argument: 0 when it did.
+fn spawn_body() -> Helper {
+    let c = Code::reserve(16);
+    c.emit(0);
+    get(c, 0);
+    c.emit(WRAP);
+    c.emit(CALL);
+    let fixes: Vec<(int, Fixup)> = [(c.offset(), Fixup::Direct(SPAWN))];
+    // The number of the thread, or less than 0.
+    constant(c, Width::I32, 0);
+    c.emit(LESS);
+    c.emit(UNSIGNED);
+    c.emit(END);
+    return new Helper(
+        new Body(c, fixes, false, 0, 1),
+        Option::Some(new Dependency(SPAWN, SPAWN, new Prototype([Width::I32], Width::I32))),
+    );
+}
+
 fn on_words(string name, Prototype given, int takes) -> Result<unit, Error> {
     let right = given.result == Width::I64 && given.params.len() == takes;
     for w in given.params {
@@ -151,7 +210,15 @@ fn on_words(string name, Prototype given, int takes) -> Result<unit, Error> {
 }
 
 fn resolve(string _, string name, Prototype given) -> Result<Option<Helper>, Error> {
-    if let Option::Some(made) = own_body(name) {
+    if name == "coil_wasm_spawn" {
+        on_words(name, given, 1)?;
+        return Result::Ok(Option::Some(spawn_body()));
+    }
+    let own = own_body(name);
+    if own.is_none() {
+        own = of_threads(name);
+    }
+    if let Option::Some(made) = own {
         let (body, takes) = made;
         on_words(name, given, takes)?;
         return Result::Ok(Option::Some(new Helper(body, Option::None)));
@@ -170,7 +237,7 @@ fn bind(string _, string name, Prototype given) -> Result<(string, string), Erro
         // For the linker to find.
         return Result::Ok(("env", name.slice(C_NAME.len(), name.len()).unwrap_or("")));
     }
-    return host_import(true, false, name, given.params, given.result);
+    return host_import(true, true, name, given.params, given.result);
 }
 
 /// What Armature asks for the functions that are neither the program's nor the runtime's.
