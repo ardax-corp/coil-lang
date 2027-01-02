@@ -49,6 +49,10 @@ function by its def, a static method (`H::wrap(s, i)`), whose def names
 no function summary, by its body's name (#2222). Before #2222 such a call
 was unknown, so its argument was made unique before every call and its
 result shared, a copy per call once the argument was shared.
+A function value writes no argument that its type takes `readonly`
+(`fn_type_readonly`), and nothing it is given can be written through an
+enum, tuple or `Option` that holds no object. Before that, `h.read(m)`
+with `read: fn(readonly M)` copied a shared `m` at every call.
 
 ### Writes through a bound (#2921)
 

@@ -1010,6 +1010,13 @@ fn arg_use(body: &HirBody, lookup: &CallLookup<'_>, callee: &Callee, args: &[Hir
         {
             return host_use(body, short, args, all);
         }
+        // A function value writes no argument its type takes `readonly`.
+        if let Callee::Value(f) = callee
+            && positional
+        {
+            let kept = crate::hir::effects::fn_type_readonly(body.expr(*f).ty.as_ref());
+            return ArgUse { written: all & !kept, ..unknown };
+        }
         return unknown;
     };
     if !positional {
