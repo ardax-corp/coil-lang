@@ -92,6 +92,7 @@ fn made(string source, string deps) -> Result<Program, string> {
         let all = packages(home, deps)?;
         let target = this_target();
         target.packages = all;
+        target.prelude = "../../compiler/src/prelude";
         let program = compile_for(
             source,
             fn (string path) use (all) => match all.place(path.split("/")) {

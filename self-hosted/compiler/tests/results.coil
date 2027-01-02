@@ -43,6 +43,7 @@ fn target(string at, string more) -> Target {
     let flags = "--comptime-env RESULTS_X --comptime-read " + at + "/in --comptime-cache " + at +
                 "/kept " + more;
     let t = machine_of(flags.trim().split(" "), "");
+    t.prelude = "../../compiler/src/prelude";
     t.keeps.on = true;
     return t;
 }

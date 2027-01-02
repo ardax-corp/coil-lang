@@ -39,7 +39,9 @@ comptime if target::defined(\"NOT\") {
 fn main() {
     let a = twice!(seven()); // kept
 }";
-    let (m, _) = expanded(source, find, this_target());
+    let target = this_target();
+    target.prelude = "../../compiler/src/prelude";
+    let (m, _) = expanded(source, find, target);
     let text = expanded_text(m, "a.coil");
     assert!(text.starts_with("// About.\nuse macro"), text);
     assert!(
@@ -59,7 +61,9 @@ fn main() {
 
 test("a file without macros is as it was") {
     let source = "// About.\n\nfn main() {\n    // in\n    let _ = 1;\n}\n";
-    let (m, _) = expanded(source, find, this_target());
+    let target = this_target();
+    target.prelude = "../../compiler/src/prelude";
+    let (m, _) = expanded(source, find, target);
     let text = expanded_text(m, "a.coil");
     assert!(text == source, text);
 }
