@@ -56,13 +56,15 @@ jobs:
     needs: bootstrap
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      EMSDK_VERSION: 7.0.5
     strategy:
       fail-fast: false
       matrix:
-        what: [packages, corpus, corpus --wasm, corpus --wasm --threads tests/tasks]
+        what: [packages, corpus, corpus --wasm, corpus --wasm --threads tests/tasks, pages]
     steps:
       - uses: actions/checkout@v4
-      - if: contains(matrix.what, '--wasm')
+      - if: contains(matrix.what, '--wasm') || matrix.what == 'pages'
         uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -77,6 +79,25 @@ jobs:
           sudo apt-get install -qy --no-install-recommends clang lld wasi-libc libclang-rt-18-dev-wasm32
           CC=clang-18 scripts/wasm/system_kit.sh "$RUNNER_TEMP/kits"
           echo "COIL_TARGETS_DIR=$RUNNER_TEMP/kits" >> "$GITHUB_ENV"
+      # What a program for a web page is linked with. LLVM's linker is the system's.
+      - if: matrix.what == 'pages'
+        uses: actions/cache@v4
+        with:
+          path: ~/emsdk
+          key: emsdk-${{ env.EMSDK_VERSION }}
+      - if: matrix.what == 'pages'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends lld
+          if [ ! -x ~/emsdk/emsdk ]; then
+            git clone --depth 1 https://github.com/emscripten-core/emsdk ~/emsdk
+          fi
+          ~/emsdk/emsdk install "$EMSDK_VERSION"
+          ~/emsdk/emsdk activate "$EMSDK_VERSION"
+          source ~/emsdk/emsdk_env.sh
+          scripts/wasm/build_web_base.sh "$RUNNER_TEMP/kits/wasm32-unknown-emscripten"
+          echo "COIL_TARGETS_DIR=$RUNNER_TEMP/kits" >> "$GITHUB_ENV"
+          echo "$EMSDK/upstream/emscripten" >> "$GITHUB_PATH"
       - run: self-hosted/check.py ${{ matrix.what }}
 
   across:

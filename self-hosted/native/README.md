@@ -224,6 +224,8 @@ x86-64 runs on those of `x86-64-v3`, as before, and one for another machine ever
 | `riscv64gc-unknown-linux-gnu` | as on x86-64, under qemu: every fourth program |
 | `x86_64-apple-darwin`, `aarch64-apple-darwin` | links with lld; no program was run yet |
 | `wasm32-wasip1` | all of the corpus that WASI has what it needs for, in Node |
+| `wasm32-wasip1-threads` | the tests of tasks and threads, in Node |
+| `wasm32-unknown-emscripten` | 13 examples, a page's frames and C, each with and without threads, in Node |
 
 `coil run`, `test`, `mutate` and `debug` are for the machine that `coil` itself is made for.
 `../across.py` makes it here for another one, which then only links it, and CI runs the packages'
@@ -259,12 +261,22 @@ processor, and the runtime is the same `rt.coil`, whose block for WASI is its C 
   (`native::webc`). The runtime takes its memory from C's library then. A program that calls no C has
   no linker and nothing of this.
 
+`package --target wasm32-unknown-emscripten` writes `APP.wasm`, the script `APP.js` that loads it and the
+page `APP.html`; `-o APP.js` writes no page, and `--threads` has each thread in a web worker. The
+runtime is the one for WASI, and the functions of WASI and the memory come from
+Emscripten's C library by way of `scripts/wasm/web_base.c` (`native::emscripten`).
+`scripts/wasm/build_web_base.sh` puts that in the folder `wasm32-unknown-emscripten` of a link kit, with
+what it needs of Emscripten. LLVM's linker makes the module of it (`native::pagelink`). emcc is only needed
+there and for a program that calls C or has a `--link`, which may also be a flag such as
+`--link=-sUSE_SDL=3`. COIL_EMCC names it, or else it is the one on PATH.
+
 A module shows its `extern fn`s to the host, which calls them once `_start` is back, and the
 functions a page drives `main` with, one turn for each `task::next_frame()` (`native::page`).
 
 `test --target wasm32-wasip1 --host "COMMAND"` runs each test as a module with that command.
 `../check.py corpus --wasm` does it with the corpus in Node, and with `--threads` on
-`scripts/wasi_threads.mjs`, where each thread is a worker.
+`scripts/wasi_threads.mjs`, where each thread is a worker. `../check.py pages` runs programs for web
+pages in Node too.
 
 What is missing:
 

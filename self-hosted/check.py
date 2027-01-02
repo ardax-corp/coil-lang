@@ -6,6 +6,7 @@
     self-hosted/check.py corpus tests/strings
     self-hosted/check.py corpus --wasm   # the corpus as modules of WebAssembly, in Node
     self-hosted/check.py corpus --wasm --threads tests/tasks   # with threads
+    self-hosted/check.py pages           # programs for a web page, in Node
 
 The corpus is `tests`. What fails there must be in `known_failures.txt`, and
 what is listed there must fail: a line goes when its file passes. As WebAssembly
@@ -16,6 +17,7 @@ C run there when COIL_TARGETS_DIR names a folder that `scripts/wasm/system_kit.s
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -157,9 +159,59 @@ def calls_c(coil, stdlib):
     return right
 
 
+# What runs in a web page, in Node instead of one: a cross-section of the examples.
+PAGES = ["fib", "vec", "tree", "collections_map", "coro_gen", "coro_send", "thread_join", "thread_channel", "string_fmt", "option",
+         "result", "raise_try", "panic"]
+
+
+def pages(coil, stdlib):
+    """Whether programs for `wasm32-unknown-emscripten` do what they do natively, with and without threads. Where there
+    is `emcc`, also those that call C."""
+    right = True
+
+    def told(what, done, says, status=0):
+        nonlocal right
+        good = done.returncode == status and done.stdout.rstrip("\n") == says.rstrip("\n")
+        right = right and good
+        print(f"{what}: {'as it should' if good else f'{done.returncode} {done.stdout} {done.stderr}'}", flush=True)
+
+    def run(*command):
+        return subprocess.run(command, cwd=REPO, capture_output=True, text=True)
+
+    def package(what, source, out, *flags):
+        nonlocal right
+        done = run(coil, "package", "--opt", "--target", "wasm32-unknown-emscripten", "--root", stdlib / "src", *flags, source, "-o", out)
+        if done.returncode:
+            right = False
+            print(f"{what}: {done.stdout}{done.stderr}", flush=True)
+        return done.returncode == 0
+
+    with tempfile.TemporaryDirectory() as work:
+        for threads in ([], ["--threads"]):
+            for name in PAGES:
+                what, source, out = " ".join([name, *threads]), f"examples/{name}.coil", f"{work}/{name}.js"
+                if package(what, source, out, *threads):
+                    own = run(coil, "run", "--opt", "--root", stdlib / "src", source)
+                    told(what, run("node", out), own.stdout, own.returncode)
+            what = " ".join(["frames", *threads])
+            if package(what, "scripts/wasm/frames.coil", f"{work}/frames.html", *threads):
+                told(what, run("node", "scripts/wasm/emscripten_frames.cjs", f"{work}/frames.js"), HOSTS["frames"])
+            if not shutil.which("emcc"):
+                continue
+            what, library = " ".join(["c_calls", *threads]), f"{work}/libgeo.a"
+            Path(library).unlink(missing_ok=True)
+            for command in (["emcc", "-O2", *(["-pthread"] if threads else []), "-c", "scripts/wasm/c_lib.c", "-o", f"{work}/c_lib.o"],
+                            ["emar", "rcs", library, f"{work}/c_lib.o"]):
+                subprocess.run(command, cwd=REPO, check=True)
+            if package(what, "scripts/wasm/c_calls.coil", f"{work}/c_calls.js", "--allow-libc", "--allow-dload", "geo",
+                       "--link", library, *threads):
+                told(what, run("node", f"{work}/c_calls.js"), CALLS_C["c_calls"])
+    return right
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("what", nargs="?", choices=("packages", "corpus"))
+    ap.add_argument("what", nargs="?", choices=("packages", "corpus", "pages"))
     ap.add_argument("paths", nargs="*", help="files or folders of the corpus")
     ap.add_argument("--coil", type=Path, default=REPO / "target/self-hosted" / ("coil.exe" if os.name == "nt" else "coil"))
     ap.add_argument("--armature", type=Path, metavar="DIR", help="a checkout of Armature")
@@ -177,6 +229,8 @@ def main():
     armature = (args.armature or checkout("armature", ARMATURE)).resolve()
     stdlib = (args.stdlib or checkout("coil-stdlib", STDLIB)).resolve()
     roots = [x for root in [*(HERE / p / "src" for p in PARTS), armature / "src", stdlib / "src"] for x in ("--root", root)]
+    if args.what == "pages":
+        sys.exit(not pages(coil, stdlib))
     right = True
     if args.what != "corpus":
         right = not packages(coil, roots)

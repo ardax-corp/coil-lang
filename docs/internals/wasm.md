@@ -289,6 +289,14 @@ through `scripts/wasm/emscripten_frames.cjs`, which does what the page
 does, and runs `scripts/wasm/c_calls.coil` with a library emcc builds; CI's
 `wasm codegen parity` job runs it with emsdk 7.0.5.
 
+The compiler written in Coil makes the same files (`self-hosted/native/README.md`,
+"WebAssembly"). It makes an object of the program and lets LLVM's linker put it
+before the base, `coil-web.a` with the flags in `coil-web-link.txt`, so the data,
+the heap and `main` are the linker's business and `coil_web_reserve` is not
+called. emcc links a program with C from `coil-web.o`, as above. The page is
+`scripts/wasm/page.html`, which the kit has too. `self-hosted/check.py pages`
+runs its programs under Node.
+
 ## How a module is built
 
 `coil-wasm` compiles MIR to wasm (#3167). A package (`coil_wasm::coil_rt`) is
