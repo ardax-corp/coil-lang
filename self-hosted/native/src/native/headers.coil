@@ -153,8 +153,20 @@ fn has_issue(string text) -> bool {
     return false;
 }
 
-/// Whether a run here has what the file needs. An error names what nobody knows.
-fn has_needs(string source) -> Result<bool, string> {
+/// What a module of WebAssembly goes without: WASI has none of it, or one thread is all there is.
+static let NOT_WASI: Vec<string> = [
+    "sockets",
+    "symlinks",
+    "ffi",
+    "processes",
+    "threads",
+    "unix",
+    "deep-stack",
+];
+
+/// Whether a run here, or in a host of WebAssembly with `hosted`, has what the file needs. An
+/// error names what nobody knows.
+fn has_needs(string source, bool hosted) -> Result<bool, string> {
     for line in told(source, "needs") {
         for name in line.split(" ") {
             if name == "wasm" || name == "unix" && target::os() == "windows" {
@@ -175,6 +187,13 @@ fn has_needs(string source) -> Result<bool, string> {
             }
             if !known {
                 raise "unknown `// @needs` feature `" + name + "`";
+            }
+            if hosted && name != "" {
+                for x in NOT_WASI {
+                    if x == name {
+                        return Result::Ok(false);
+                    }
+                }
             }
         }
     }

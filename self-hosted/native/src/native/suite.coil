@@ -37,6 +37,7 @@ use native::headers::old_spelling;
 use native::headers::past;
 use native::headers::told;
 use native::headers::unescaped;
+use native::hosted::Hosted;
 use native::coverage::Coverage;
 use native::coverage::Hit;
 use native::coverage::Project;
@@ -71,6 +72,12 @@ const PASSED: string = "\x01coil-test-ok\n";
 
 const FAILED: string = "\x01coil-test-err:";
 
+/// A program of tests: in the memory of this process, or a module that another program runs.
+enum Ready {
+    Here(Loaded),
+    Module(Hosted),
+}
+
 /// Before the arguments of another process of this command, which say what it does.
 const AT_WORK: string = "--at-work";
 
@@ -103,6 +110,8 @@ class Suite {
     pub wanted: Option<Wanted>,
     /// Tells nothing.
     pub silent: bool,
+    /// What runs a module of WebAssembly and its first arguments, nothing for tests in here.
+    pub host: Vec<string>,
 }
 
 /// How a test ended.
@@ -478,6 +487,7 @@ impl Suite {
             false,
             wanted(argv),
             false,
+            [],
         );
         if s.wanted.is_some() {
             s.count_lines();
@@ -497,6 +507,8 @@ impl Suite {
                 s.jobs = seed_in(next)?;
             } else if a == "--wall-timeout" {
                 s.seconds = seed_in(next)?;
+            } else if a == "--host" {
+                s.host = next.split(" ");
             } else if a == "--cell" {
                 s.cells = next.split(",");
             } else if a == "--contract-runs" {
@@ -635,10 +647,16 @@ impl Suite {
 
     /// Runs a test in another process, for as many milliseconds at most if not 0: number `n`,
     /// or `main` with -1.
-    pub fn case(Loaded program, string file, string name, int n, string at, int millis) -> Case {
+    pub fn case(Ready program, string file, string name, int n, string at, int millis) -> Case {
         let libraries = self.libraries;
         let at_work = AT_WORK;
         let words = fn () use (program, libraries, file, n, at, at_work) {
+            let program = match program {
+                Ready::Here(program) => program,
+                Ready::Module(_) => {
+                    raise "modules of WebAssembly do not run with `test` on Windows yet";
+                },
+            };
             if program.file == "" {
                 let plan = program.plan ?? panic "a program without an image";
                 write_program(at + ".image", plan, libraries)?;
@@ -660,16 +678,29 @@ impl Suite {
             ];
             return Result::Ok(job);
         };
-        let run = fn () use (program, file, n) {
-            if n >= 0 {
-                if let Result::Err(why) = program.choose(n) {
-                    panic why;
+        let run = match program {
+            Ready::Here(program) => fn () use (program, file, n) {
+                if n >= 0 {
+                    if let Result::Err(why) = program.choose(n) {
+                        panic why;
+                    }
                 }
-            }
-            return match program.run([file]) {
-                Result::Ok(ok) => 1 - (ok as int),
-                Result::Err(why) => panic why,
-            };
+                return match program.run([file]) {
+                    Result::Ok(ok) => 1 - (ok as int),
+                    Result::Err(why) => panic why,
+                };
+            },
+            Ready::Module(program) => {
+                let path = at + ".wasm";
+                if let Result::Err(why) = program.put(path, n) {
+                    return unrun(name, false, why, "");
+                }
+                fn () use (program, path) {
+                    let why = program.run(path);
+                    let _ = eprintln(why);
+                    return 127;
+                }
+            },
         };
         let since = mono_nanos();
         let how = match started(at + ".out", at + ".err", millis, new Work(run, words)) {
@@ -718,7 +749,7 @@ impl Suite {
         if let Option::Some(why) = old_spelling(source) {
             return as_a_whole(false, why, "");
         }
-        match has_needs(source) {
+        match has_needs(source, self.host.len() > 0) {
             Result::Ok(here) => {
                 if !here {
                     return nothing_told();
@@ -769,14 +800,19 @@ impl Suite {
         return out;
     }
 
-    /// The program in memory.
-    pub fn ready(Linked l) -> Result<Loaded, string> {
-        return loaded(self.runtimes.image(l, self.make.faster, page_size())?);
+    /// The program, ready to run.
+    pub fn ready(Linked l) -> Result<Ready, string> {
+        if self.host.len() > 0 {
+            let code = self.runtimes.object(l, self.make.faster)?;
+            return Result::Ok(Ready::Module(Hosted::new(code, self.host)));
+        }
+        let image = self.runtimes.image(l, self.make.faster, page_size())?;
+        return Result::Ok(Ready::Here(loaded(image)?));
     }
 
     /// The same, where the functions have no more values on the stack than the `// @spills` of
     /// `source` allow. Those are for the code as it is made without other wishes.
-    fn within(Linked l, string source) -> Result<Loaded, string> {
+    fn within(Linked l, string source) -> Result<Ready, string> {
         let most = budgets(source)?;
         if most.len() == 0 ||
            !self.make.faster ||
@@ -789,7 +825,7 @@ impl Suite {
         if let Option::Some(why) = past(most, counts) {
             raise why;
         }
-        return loaded(plan);
+        return Result::Ok(Ready::Here(loaded(plan)?));
     }
 
     /// Whether `file` is not below what was named: one of the project that a test uses, of
@@ -827,7 +863,13 @@ impl Suite {
         };
         let watch: Option<Watch> = Option::None;
         if self.coverage {
-            match Watch::over(l, program, file, source) {
+            let here = match program {
+                Ready::Here(here) => here,
+                Ready::Module(_) => {
+                    return as_a_whole(false, "no lines are counted in a module of WebAssembly", "");
+                },
+            };
+            match Watch::over(l, here, file, source) {
                 Result::Ok(w) => {
                     out.ran = w.ran;
                     watch = Option::Some(w);

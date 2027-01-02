@@ -182,8 +182,9 @@ const C_CALL: string = "coil_native_c_call";
 
 /// Puts them all into `m`.
 fn put_stubs(Module m) -> Result<unit, string> {
-    let trap = trap_of(m.machine);
-    for (name, code) in stubs_of(m.machine) {
+    let isa = m.machine.isa()?;
+    let trap = trap_of(isa);
+    for (name, code) in stubs_of(m.machine, isa) {
         put(m, name, code)?;
     }
     let ways: Vec<(string, Vec<int>)> = [
@@ -200,15 +201,15 @@ fn put_stubs(Module m) -> Result<unit, string> {
         put(m, name, own)?;
     }
     if m.is_image() && m.machine.facts.os == "linux" {
-        match m.machine.isa() {
+        match m.machine.isa()? {
             Isa::X86_64 => {},
             Isa::Aarch64 => put(m, SYNC, code_of(SYNC_ARM))?,
             Isa::Riscv64 => put(m, SYNC, code_of(SYNC_RV))?,
         }
     }
     put(m, "coil_native_probe", trap)?;
-    put(m, "coil_atomic_cas", atomic(m.machine, Operation::CompareExchange))?;
-    return put(m, "coil_atomic_add", atomic(m.machine, Operation::FetchAdd));
+    put(m, "coil_atomic_cas", atomic(m.machine, isa, Operation::CompareExchange))?;
+    return put(m, "coil_atomic_add", atomic(m.machine, isa, Operation::FetchAdd));
 }
 
 fn put(Module m, string name, Vec<byte> code) -> Result<unit, string> {
@@ -218,8 +219,8 @@ fn put(Module m, string name, Vec<byte> code) -> Result<unit, string> {
     };
 }
 
-fn atomic(Machine machine, Operation op) -> Vec<byte> {
-    return match machine.isa() {
+fn atomic(Machine machine, Isa isa, Operation op) -> Vec<byte> {
+    return match isa {
         Isa::X86_64 => if machine.is_windows() {
             win64(op)
         } else {
@@ -230,15 +231,15 @@ fn atomic(Machine machine, Operation op) -> Vec<byte> {
     };
 }
 
-fn trap_of(Machine machine) -> Vec<byte> {
-    return match machine.isa() {
+fn trap_of(Isa isa) -> Vec<byte> {
+    return match isa {
         Isa::X86_64 => bytes_of(TRAP),
         Isa::Aarch64 => code_of([TRAP_ARM]),
         Isa::Riscv64 => code_of([TRAP_RV]),
     };
 }
 
-fn stubs_of(Machine machine) -> Vec<(string, Vec<byte>)> {
+fn stubs_of(Machine machine, Isa isa) -> Vec<(string, Vec<byte>)> {
     if machine.is_system_v() {
         return [
             ("coil_rt_save", bytes_of(SAVE)),
@@ -246,7 +247,7 @@ fn stubs_of(Machine machine) -> Vec<(string, Vec<byte>)> {
             ("coil_rt_fiber_switch", bytes_of(FIBER_SWITCH)),
         ];
     }
-    return match machine.isa() {
+    return match isa {
         Isa::X86_64 => [
             ("coil_rt_save", bytes_of(SAVE_WIN)),
             ("coil_rt_fiber_start", bytes_of(FIBER_START_WIN)),

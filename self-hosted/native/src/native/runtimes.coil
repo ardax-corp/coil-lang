@@ -129,7 +129,10 @@ impl Runtimes {
     /// Whether that is known for its machine, and the numbers are those that `// @spills` is
     /// written for: others have other registers.
     pub fn counts() -> bool {
-        return self.machine.facts.arch == "x86_64" && self.machine.spec.linux_abi().is_some();
+        if let Option::Some(spec) = self.machine.spec {
+            return self.machine.facts.arch == "x86_64" && spec.linux_abi().is_some();
+        }
+        return false;
     }
 
     /// The same that a debugger can stop (`native::stops`).
