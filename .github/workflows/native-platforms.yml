@@ -21,6 +21,7 @@ on:
       - '!docs/**'
       - '!.claude/**'
       - '!**/*.md'
+      - 'compiler/src/**'
       - '!compiler/examples/**'
       - '!parser/examples/**'
       - '!tests/**/*.coil'
