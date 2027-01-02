@@ -3,18 +3,9 @@
 // a name that a function is left out for.
 use compiler::externs::EXTERN;
 use compiler::externs::extern_writes;
-use compiler::model::MACRO;
-use compiler::preludes::ARBITRARY;
-use compiler::preludes::FFI_BUFFERS;
-use compiler::preludes::MEM;
-use compiler::preludes::PROCESS;
-use compiler::preludes::SIGNAL;
-use compiler::preludes::SIMD;
 use compiler::tasks::PRELUDE_TASK;
 use compiler::tasks::PRELUDE_THREAD;
-use compiler::tasks::TASK;
 use compiler::tasks::THREAD;
-use compiler::tasks::THREAD_LOCKS;
 use text::Searchable;
 
 /// The runtime has no such function: `build` and `mono` put the number in place of
@@ -610,10 +601,7 @@ static let MODULES: Vec<Own> = [
     new Own("gc", "gc_", GC),
     new Own("ffi", "", FFI),
     new Own("symbol", "symbol_", SYMBOL),
-    new Own("macro", "", MACRO),
-    new Own("task", "", TASK),
     new Own("thread", "thread_", THREAD),
-    new Own("thread_locks", "", THREAD_LOCKS),
     new Own("prelude::task", "", PRELUDE_TASK),
     new Own("prelude::thread", "", PRELUDE_THREAD),
     new Own("prelude::num", "num_", NUM),
@@ -628,18 +616,14 @@ static let MODULES: Vec<Own> = [
     new Own("prelude::process", "", PRELUDE_PROCESS),
     new Own("prelude::signal", "", PRELUDE_SIGNAL),
     new Own("prelude::ffi", "ffi_", PRELUDE_FFI),
-    new Own("arbitrary", "", ARBITRARY),
-    new Own("ffi_buffers", "", FFI_BUFFERS),
-    new Own("mem", "", MEM),
-    new Own("process", "", PROCESS),
-    new Own("signal", "", SIGNAL),
-    new Own("simd", "", SIMD),
 ];
 
-/// The modules above that are Coil code like any other.
+/// The modules that are Coil code like any other. Each is a file of `--prelude`, the
+/// folder of the runtime (`compiler/src/prelude`).
 static let WHOLE: Vec<string> = [
     "arbitrary",
     "ffi_buffers",
+    "macro",
     "mem",
     "process",
     "signal",
@@ -740,7 +724,12 @@ fn home(string module, string item) -> string {
     };
 }
 
-/// The declarations of the module `path`.
+/// Whether the compiler has the module `path`.
+fn is_own(string path) -> bool {
+    return is_whole(path) || declarations(path).is_some();
+}
+
+/// The declarations of the module `path`, for one that is not a file.
 fn declarations(string path) -> Option<string> {
     for m in MODULES {
         if m.path == path {

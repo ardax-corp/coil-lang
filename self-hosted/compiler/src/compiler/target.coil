@@ -57,6 +57,9 @@ class Target {
     /// Whether to note the statement that each operation is for, as debuggers and the
     /// report on copies want it.
     pub marks: bool,
+    /// The folder with the compiler's modules that are files, `--prelude`. Without one
+    /// (`""`) a program cannot use them.
+    pub prelude: string,
     /// Whether calls with known arguments are computed (`compiler::fold`).
     pub folds: bool,
 }
@@ -81,6 +84,7 @@ fn this_target() -> Target {
         nothing(),
         false,
         false,
+        "",
         false,
     );
 }
@@ -140,7 +144,7 @@ fn define(string text) -> (string, string) {
 }
 
 /// The machine of `target_of` with what the flags among `words` say: `--define NAME=VALUE`,
-/// `--comptime-…` and `--allow-…`, as the Rust compiler takes them. With `--file-flags`
+/// `--comptime-…` and `--allow-…`, as the Rust compiler takes them, and `--prelude DIR`. With `--file-flags`
 /// those of the line `// @flags` of `source` count too, as in a test.
 fn machine_of(Vec<string> words, string source) -> Target {
     let t = target_of(words).unwrap_or(this_target());
@@ -168,6 +172,8 @@ impl Target {
         for i in 0..words.len() - 1 {
             if words[i] == "--define" {
                 self.defines.push(define(words[i + 1]));
+            } else if words[i] == "--prelude" {
+                self.prelude = words[i + 1];
             } else if words[i] == "--strip-symbols" {
                 self.marks = self.marks || words[i + 1] == "none";
             } else if words[i] == "--fold-calls" {

@@ -4,6 +4,7 @@ use compiler::builtin::PRELUDE_TRAITS;
 use compiler::builtin::declarations;
 use compiler::builtin::home;
 use compiler::builtin::is_attribute;
+use compiler::builtin::is_own;
 use compiler::builtin::is_whole;
 use compiler::comptime::has_comptime;
 use compiler::comptime::hoisted;
@@ -18,6 +19,7 @@ use compiler::target::Target;
 use compiler::target::TargetName;
 use compiler::target::gate;
 use compiler::target::target_names;
+use io::file::read_text;
 use syntax::ast::Expr;
 use syntax::ast::ExprKind;
 use syntax::ast::File;
@@ -45,6 +47,8 @@ class Module {
     pub diagnostics: Vec<Diagnostic>,
     /// Whether it is one of the compiler, whose functions the runtime has.
     pub native: bool,
+    /// Whether its text is the compiler's.
+    pub own: bool,
     pub macros: Vec<Macro>,
     /// Its text while macros write it.
     pub stage: Stage,
@@ -298,6 +302,7 @@ impl Loader {
             Vec::new(),
             parsed.diagnostics,
             native,
+            native,
             Vec::new(),
             new Stage(
                 source + "\n",
@@ -486,7 +491,7 @@ impl Loader {
                             path = ["ffi_buffers"];
                         }
                         // The compiler's own module `simd` comes before `simd.coil`.
-                        if !own || path.len() != 1 || declarations(path[0]).is_some() {
+                        if !own || path.len() != 1 || is_own(path[0]) {
                             at = self.module(path, find);
                         }
                     }
@@ -534,14 +539,28 @@ impl Loader {
         if let Option::Some(at) = self.known.get(name) {
             return at;
         }
-        if let Option::Some(text) = declarations(name) {
-            return self.add(name, text, name != "macro");
+        if let Option::Some(text) = self.own_text(name) {
+            let at = self.add(name, text, name != "macro");
+            self.modules[at].own = true;
+            return at;
         }
         if let Option::Some(text) = find(path.join("/")) {
             return self.add(name, text, false);
         }
         self.known.insert(name, -1);
         return -1;
+    }
+
+    /// The text of the compiler's module `name`.
+    fn own_text(string name) -> Option<string> {
+        if !is_whole(name) {
+            return declarations(name);
+        }
+        return if self.target.prelude == "" {
+            Option::None
+        } else {
+            read_text(self.target.prelude + "/" + name + ".coil").ok()
+        };
     }
 
     /// Whether module `at` declares `item`.
