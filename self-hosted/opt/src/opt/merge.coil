@@ -1,0 +1,366 @@
+// Homes that take the place of others.
+//
+// Each name of an object that the function owns has a home of its own, and an
+// object that goes from one name to the next from one home to the next. Two
+// homes are one where nothing may unwind while both hold something: what the
+// object did between them is then no store at all. And a home less is a word
+// less to clear when the function starts.
+use collections::map::HashMap;
+use mir::func::Func;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use opt::effects::World;
+use opt::effects::only_releases;
+use opt::homes::objects;
+use opt::homes::read_homes;
+use opt::homes::unwinds;
+use opt::settle::is_phi;
+use opt::shape::Stale;
+use opt::shape::filled;
+use opt::shape::holds;
+use opt::shape::preds_of;
+
+/// Gives homes that are not in use at the same time one place. Whether there were any.
+fn merged_homes(Func f, World world) -> bool {
+    let n = f.homes.len();
+    if n == 0 || n > 60 || f.home_base.is_some() || !world.quiet {
+        return false;
+    }
+    if let Option::Some(pad) = f.cleanup {
+        if !only_releases(pad) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    for x in read_homes(f) {
+        if x {
+            return false;
+        }
+    }
+    let w = Homes::of(f, world);
+    let place = w.places();
+    let count = 0;
+    for h in 0..n {
+        if place[h] == h {
+            count += 1;
+        }
+    }
+    if count == n {
+        return false;
+    }
+    w.stored_in(f, place);
+    // The places that are left, from 0 on.
+    let at = filled(n, -1);
+    let homes = f.homes;
+    f.homes = Vec::new();
+    for h in 0..n {
+        if place[h] == h {
+            at[h] = f.homes.len();
+            f.homes.push(homes[h]);
+        }
+    }
+    for b in 0..f.blocks.len() {
+        for k in 0..f.blocks[b].insts.len() {
+            if let Op::HomeStore { home, value } = f.blocks[b].insts[k].op {
+                f.blocks[b].insts[k].op = Op::HomeStore { home: at[home], value: value };
+            }
+        }
+    }
+    if let Option::Some(pad) = f.cleanup {
+        cleared(pad, at);
+        pad.homes = f.homes;
+        f.cleanup = Option::Some(pad);
+    }
+    return true;
+}
+
+/// Leaves out of `pad` what it does to the homes that `at` has no place for.
+fn cleared(Func pad, Vec<int> at) {
+    let gone: HashMap<int, bool> = HashMap::new();
+    let kept: Vec<Inst> = [];
+    for i in pad.blocks[0].insts {
+        match i.op {
+            Op::HomeLoad { home } => {
+                if at[home] < 0 {
+                    gone.insert(i.dest, true);
+                } else {
+                    kept.push(new Inst(i.dest, Op::HomeLoad { home: at[home] }));
+                }
+            },
+            Op::RcDec { src, guard: _ } => {
+                if !gone.contains(src) {
+                    kept.push(i);
+                }
+            },
+            default => kept.push(i),
+        }
+    }
+    pad.blocks[0].insts = kept;
+}
+
+/// When the homes of a function hold something.
+class Homes {
+    f: Func,
+    world: World,
+    zero: Vec<bool>,
+    /// The homes that may hold something at the end of each block: a bit each.
+    ends: Vec<int>,
+    preds: Vec<Vec<int>>,
+    /// Those each is full at the same time as, where something may unwind.
+    beside: Vec<int>,
+    /// The objects stored in each at some place.
+    held: Vec<Vec<int>>,
+    /// The object that each value is.
+    object: Vec<int>,
+    /// How often what left the one went to the other.
+    handed: HashMap<int, int>,
+    /// The most of those.
+    most: int,
+}
+
+impl Homes {
+    pub static fn of(Func f, World world) -> Homes {
+        let zero: Vec<bool> = [];
+        for _ in f.types {
+            zero.push(false);
+        }
+        for b in f.blocks {
+            for i in b.insts {
+                if let Op::Const { value } = i.op {
+                    if let Const::I64(x) = value {
+                        zero[i.dest] = x == 0;
+                    }
+                }
+            }
+        }
+        let held: Vec<Vec<int>> = [];
+        for _ in f.homes {
+            held.push(Vec::new());
+        }
+        let object = objects(f);
+        for b in f.blocks {
+            for i in b.insts {
+                if let Op::HomeStore { home, value } = i.op {
+                    if !holds(held[home], object[value]) {
+                        held[home].push(object[value]);
+                    }
+                }
+            }
+        }
+        let n = f.blocks.len();
+        let w = new Homes(
+            f,
+            world,
+            zero,
+            filled(n, 0),
+            preds_of(f.blocks),
+            filled(f.homes.len(), 0),
+            held,
+            object,
+            HashMap::new(),
+            0,
+        );
+        w.fill();
+        w.meet();
+        return w;
+    }
+
+    fn start(int b) -> int {
+        let bits = 0;
+        for p in self.preds[b] {
+            bits |= self.ends[p];
+        }
+        return bits;
+    }
+
+    fn then(Inst i, int full) -> int {
+        if let Op::HomeStore { home, value } = i.op {
+            return if self.zero[value] {
+                full & ~(1 << home)
+            } else {
+                full | 1 << home
+            };
+        }
+        return full;
+    }
+
+    /// Finds `ends`.
+    fn fill() {
+        let n = self.f.blocks.len();
+        let stale = Stale::all(n);
+        let again = true;
+        while again {
+            again = false;
+            for b in 0..n {
+                if !stale.take(b) {
+                    continue;
+                }
+                let full = self.start(b);
+                for i in self.f.blocks[b].insts {
+                    full = self.then(i, full);
+                }
+                if full != self.ends[b] {
+                    self.ends[b] = full;
+                    stale.after(self.f.blocks[b].end());
+                    again = true;
+                }
+            }
+        }
+    }
+
+    /// Finds `beside` and `handed`.
+    fn meet() {
+        for b in 0..self.f.blocks.len() {
+            let full = self.start(b);
+            self.stand(full);
+            let left: Vec<int> = [];
+            let came: Vec<(int, int)> = [];
+            for i in self.f.blocks[b].insts {
+                if let Op::HomeStore { home, value } = i.op {
+                    if self.zero[value] {
+                        left.push(home);
+                    } else {
+                        came.push((home, self.object[value]));
+                    }
+                    full = self.then(i, full);
+                } else if !is_phi(i) && unwinds(i.op, self.world) {
+                    self.stand(full);
+                    self.hand(left, came);
+                    left = Vec::new();
+                    came = Vec::new();
+                }
+            }
+            self.stand(full);
+            self.hand(left, came);
+        }
+    }
+
+    fn stand(int full) {
+        if full & (full - 1) == 0 {
+            return;
+        }
+        for h in 0..self.beside.len() {
+            if full >> h & 1 != 0 {
+                self.beside[h] |= full;
+            }
+        }
+    }
+
+    fn hand(Vec<int> left, Vec<(int, int)> came) {
+        for a in left {
+            for (b, x) in came {
+                if a != b && holds(self.held[a], x) {
+                    let key = if a < b {
+                        a * 64 + b
+                    } else {
+                        b * 64 + a
+                    };
+                    let times = self.handed.get(key).unwrap_or(0) + 1;
+                    self.handed.insert(key, times);
+                    if times > self.most {
+                        self.most = times;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The home that each goes into, itself for one that stays.
+    pub fn places() -> Vec<int> {
+        let n = self.f.homes.len();
+        let place: Vec<int> = [];
+        let group: Vec<int> = [];
+        for h in 0..n {
+            place.push(h);
+            group.push(1 << h);
+        }
+        // First those that hand something over most often.
+        let most = self.most;
+        while most >= 0 {
+            for a in 0..n {
+                for b in a + 1..n {
+                    if place[a] == a &&
+                       place[b] == b &&
+                       self.f.homes[a] == self.f.homes[b] &&
+                       self.beside[a] & group[b] == 0 &&
+                       self.handed.get(a * 64 + b).unwrap_or(0) == most {
+                        group[a] |= group[b];
+                        self.beside[a] |= self.beside[b];
+                        // Whom `b` is beside is beside all of them now.
+                        for c in 0..n {
+                            if self.beside[c] & group[a] != 0 {
+                                self.beside[c] |= group[a];
+                            }
+                        }
+                        for c in 0..n {
+                            if place[c] == b {
+                                place[c] = a;
+                            }
+                        }
+                    }
+                }
+            }
+            most -= 1;
+        }
+        return place;
+    }
+
+    /// Makes each store one to its place. Of those up to where something may unwind next only what
+    /// the place holds then counts.
+    pub fn stored_in(Func f, Vec<int> place) {
+        for b in 0..f.blocks.len() {
+            let full = self.start(b);
+            let insts = f.blocks[b].insts;
+            let out: Vec<Inst> = [];
+            let from = 0;
+            while from < insts.len() {
+                let to = from;
+                while to < insts.len() && (is_phi(insts[to]) || !unwinds(insts[to].op, self.world)) {
+                    full = self.then(insts[to], full);
+                    to += 1;
+                }
+                let full_places = 0;
+                for h in 0..place.len() {
+                    if full >> h & 1 != 0 {
+                        full_places |= 1 << place[h];
+                    }
+                }
+                for k in from..to {
+                    let i = insts[k];
+                    if let Op::HomeStore { home, value } = i.op {
+                        let p = place[home];
+                        let stays = if self.zero[value] {
+                            full_places >> p & 1 == 0
+                        } else {
+                            full >> home & 1 != 0 && !stored_later(insts, home, k + 1, to)
+                        };
+                        if stays {
+                            out.push(new Inst(i.dest, Op::HomeStore { home: p, value: value }));
+                        }
+                    } else {
+                        out.push(i);
+                    }
+                }
+                if to < insts.len() {
+                    out.push(insts[to]);
+                }
+                from = to + 1;
+            }
+            f.blocks[b].insts = out;
+        }
+    }
+}
+
+/// Whether one of `insts` from `from` to `to` stores to `home`.
+fn stored_later(Vec<Inst> insts, int home, int from, int to) -> bool {
+    for k in from..to {
+        if let Op::HomeStore { home: h, value: _ } = insts[k].op {
+            if h == home {
+                return true;
+            }
+        }
+    }
+    return false;
+}

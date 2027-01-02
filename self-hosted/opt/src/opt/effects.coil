@@ -17,6 +17,7 @@ use opt::host::LEAF;
 use opt::host::MAKES;
 use opt::host::PURE;
 use opt::host::host_effects;
+use opt::host::keeps_none;
 use opt::shape::holds;
 use text::Searchable;
 
@@ -162,12 +163,15 @@ class World {
     calm: HashMap<int, bool>,
     /// The functions that take over a count of each argument.
     pub takers: HashMap<int, bool>,
+    /// The parameters that each function may give another name or holder: bits.
+    pub keeps: HashMap<int, int>,
 }
 
 impl World {
     pub static fn of(Section s) -> World {
         let w = new World(
             true,
+            HashMap::new(),
             HashMap::new(),
             HashMap::new(),
             HashMap::new(),
@@ -233,6 +237,11 @@ impl World {
         }
         w.find_calm(s);
         return w;
+    }
+
+    /// Whether a call of `label` may leave its argument `at` with one more name or holder.
+    pub fn is_kept(int label, int at) -> bool {
+        return at >= 60 || self.keeps.get(label).unwrap_or(-1) >> at & 1 != 0;
     }
 
     /// The new function `label` does what `old` does.
@@ -487,7 +496,7 @@ impl World {
                 let bits = host_effects(id);
                 if bits & (PURE | MAKES) != 0 || self.readers.contains(id) {
                     0
-                } else if bits & LEAF != 0 {
+                } else if bits & LEAF != 0 || self.quiet && keeps_none(id) {
                     FIELDS | ELEMENTS | LENGTHS | SHRINKS | SHARES
                 } else {
                     EVERYTHING
@@ -739,7 +748,7 @@ impl World {
 
     /// Whether a call of `label` leaves each object it did not make with its
     /// owners, and copies none.
-    fn is_calm(int label) -> bool {
+    pub fn is_calm(int label) -> bool {
         return self.calm.contains(label);
     }
 

@@ -38,6 +38,8 @@ others (`opt::words`, `opt::regions`).
 | `opt::regions` | makes objects that all go at one time in a region, which frees them at once |
 | `opt::alone` | drops the check that an object has one owner where it cannot have two, also where it is given away |
 | `opt::passing` | drops the mark and the count of a name on the way to a part of an object, `a.b[i].c = v` |
+| `opt::keeps` | tells which of its arguments a function may give another name, so that one owner stays one over a call |
+| `opt::walks` | drops the counts and marks of a loop that goes through a tree or list the caller holds |
 | `opt::counts` | drops counts of an object that another count keeps |
 | `opt::early` | computes once in front of a test what both its ways compute |
 | `opt::loops` | computes before a loop what is the same each time around, behind a copy of its test if it may stop the program |
@@ -46,6 +48,7 @@ others (`opt::words`, `opt::regions`).
 | `opt::lanes` | runs loops over arrays of numbers eight elements at a time |
 | `opt::picks` | picks one of two numbers without a branch |
 | `opt::homes` | drops stores to unwind homes that nothing can tell |
+| `opt::merge` | gives homes that are not in use at the same time one place |
 | `opt::shape`, `opt::turns` | dominators and loops, and loops whose index goes by one |
 | `opt::effects`, `opt::host` | what an instruction or a function of the runtime may do |
 

@@ -1,0 +1,363 @@
+// Walks through what the caller holds.
+//
+// A loop that goes from a tree to one of its branches counts each on its way:
+// the branch gains an owner before the tree above it loses one. The caller owns
+// the first for as long as the function runs, and so all below it, where the
+// function and those it calls leave every object with its owners. Then none of
+// those counts is needed.
+use collections::map::HashMap;
+use mir::func::Func;
+use mir::inst::CastKind;
+use mir::inst::Const;
+use mir::inst::Inst;
+use mir::inst::Op;
+use mir::inst::Term;
+use mir::inst::Ty;
+use mir::inst::is_heap_word;
+use mir::inst::reads;
+use opt::effects::SHARES;
+use opt::effects::World;
+use opt::homes::read_homes;
+use opt::shape::filled;
+
+/// Leaves out the counts of what `f`, the function `label`, reaches from its parameters, and the
+/// marks of their names, in whose place `to` tells what stands. Whether there were any.
+fn walks(Func f, int label, World world, Vec<int> to) -> bool {
+    if !world.quiet || !world.is_calm(label) || world.takers.contains(label) {
+        return false;
+    }
+    let n = 0;
+    for b in f.blocks {
+        for i in b.insts {
+            if let Op::RcInc { src: _, guard: _ } = i.op {
+                n += 1;
+            }
+        }
+    }
+    if n == 0 {
+        return false;
+    }
+    // A name keeps the words it had where another writes to them.
+    let only_reads = true;
+    for b in f.blocks {
+        for i in b.insts {
+            only_reads = only_reads && world.changed_by(i.op) & ~SHARES == 0;
+        }
+    }
+    let held = held_by_caller(f, only_reads);
+    let bad = given_away(f, held, only_reads, world);
+    let any = false;
+    for b in f.blocks {
+        for i in b.insts {
+            if let Op::RcDec { src, guard: _ } = i.op {
+                any = any || held[src] >= 0 && !bad[held[src]];
+            }
+        }
+    }
+    if !any {
+        return false;
+    }
+    for b in 0..f.blocks.len() {
+        let kept: Vec<Inst> = [];
+        for i in f.blocks[b].insts {
+            let v = match i.op {
+                Op::RcInc { src, guard: _ } => src,
+                Op::RcDec { src, guard: _ } => src,
+                default => -1,
+            };
+            if v >= 0 && held[v] >= 0 && !bad[held[v]] {
+                continue;
+            }
+            if let Op::HomeStore { home, value } = i.op {
+                if held[value] >= 0 && !bad[held[value]] {
+                    // The home is empty from here on, as it is where the count would end.
+                    let none = f.value(Ty::I64);
+                    to.push(none);
+                    kept.push(new Inst(none, Op::Const { value: Const::I64(0) }));
+                    kept.push(new Inst(i.dest, Op::HomeStore { home: home, value: none }));
+                    continue;
+                }
+            }
+            if held[i.dest] >= 0 && !bad[held[i.dest]] {
+                if let Op::Cow { src, unique: _, field: _ } = i.op {
+                    to[i.dest] = src;
+                    continue;
+                }
+            }
+            kept.push(i);
+        }
+        // Who gets a part of it owns it.
+        let v = given_back(f.blocks[b].end());
+        if v >= 0 && held[v] >= 0 && !bad[held[v]] {
+            let token = f.value(Ty::Bool);
+            to.push(token);
+            kept.push(new Inst(token, Op::RcInc { src: v, guard: Option::None }));
+        }
+        f.blocks[b].insts = kept;
+    }
+    return true;
+}
+
+/// For each object that is a parameter, was read out of one, or is one of these, the walk it is of:
+/// its first value. Else -1. None has one where a word is made an object, which could be another
+/// name of these.
+fn held_by_caller(Func f, bool names) -> Vec<int> {
+    // Those that are not, where all are thought to be first.
+    let other: Vec<bool> = [];
+    for _ in f.types {
+        other.push(false);
+    }
+    let params: HashMap<int, bool> = HashMap::new();
+    for p in f.params {
+        params.insert(p, true);
+    }
+    let again = true;
+    while again {
+        again = false;
+        for b in f.blocks {
+            for i in b.insts {
+                if other[i.dest] {
+                    continue;
+                }
+                let is = match i.op {
+                    Op::Phi { ty, args } => {
+                        let all = is_heap_word(ty);
+                        for a in args {
+                            all = all && !other[a.value];
+                        }
+                        all
+                    },
+                    Op::Cast { kind, to: _, src } => kind == CastKind::Word && !other[src],
+                    default => {
+                        let from = part_of(i.op, names);
+                        from >= 0 && !other[from] && is_heap_word(f.ty(i.dest))
+                    },
+                };
+                if !is {
+                    other[i.dest] = true;
+                    again = true;
+                }
+            }
+        }
+    }
+    let walk = filled(f.types.len(), -1);
+    for b in f.blocks {
+        for i in b.insts {
+            let hidden = match i.op {
+                Op::Cast { kind: _, to, src } => is_heap_word(to) && other[src],
+                Op::RcInc { src, guard: _ } => !is_heap_word(f.ty(src)) && other[src],
+                Op::RcDec { src, guard: _ } => !is_heap_word(f.ty(src)) && other[src],
+                default => false,
+            };
+            if hidden {
+                return walk;
+            }
+        }
+    }
+    for p in f.params {
+        if is_heap_word(f.ty(p)) {
+            walk[p] = p;
+        }
+    }
+    again = true;
+    while again {
+        again = false;
+        for b in f.blocks {
+            for i in b.insts {
+                if other[i.dest] {
+                    continue;
+                }
+                let from: Vec<int> = [];
+                if let Op::Phi { ty: _, args } = i.op {
+                    for a in args {
+                        from.push(a.value);
+                    }
+                } else {
+                    from.push(part_of(i.op, names));
+                }
+                // All of one walk have its least name.
+                let least = walk[i.dest];
+                for v in from {
+                    if v >= 0 && walk[v] >= 0 && (least < 0 || walk[v] < least) {
+                        least = walk[v];
+                    }
+                }
+                if least < 0 {
+                    continue;
+                }
+                from.push(i.dest);
+                for v in from {
+                    if walk[v] != least {
+                        walk[v] = least;
+                        again = true;
+                    }
+                }
+            }
+        }
+    }
+    return walk;
+}
+
+/// The object whose word or part `op` reads, or that it names anew, or -1. With `names`, also where
+/// the name is marked.
+fn part_of(Op op, bool names) -> int {
+    return match op {
+        Op::MatchPayload { scrutinee, index: _ } => scrutinee,
+        Op::ProductLoad { object, slot: _ } => object,
+        Op::Index { array, index: _, unchecked: _ } => array,
+        Op::Cast { kind, to: _, src } => if kind == CastKind::Word {
+            src
+        } else {
+            -1
+        },
+        Op::Cow { src, unique, field } => if names && !unique && field.is_none() {
+            src
+        } else {
+            -1
+        },
+        default => -1,
+    };
+}
+
+/// The walks of which something gets an owner that is to stay, or that are used in a way not
+/// known here.
+fn given_away(Func f, Vec<int> walk, bool names, World world) -> Vec<bool> {
+    let bad: Vec<bool> = [];
+    for _ in f.types {
+        bad.push(false);
+    }
+    let read = read_homes(f);
+    let returned: HashMap<int, bool> = HashMap::new();
+    let marked: HashMap<int, bool> = HashMap::new();
+    for b in f.blocks {
+        for i in b.insts {
+            if let Op::Cow { src: _, unique: _, field: _ } = i.op {
+                if walk[i.dest] >= 0 {
+                    marked.insert(walk[i.dest], true);
+                }
+            }
+            let fine = match i.op {
+                Op::Phi { ty: _, args: _ } => walk[i.dest] >= 0,
+                Op::RcInc { src: _, guard } => guard.is_none(),
+                Op::RcDec { src: _, guard } => guard.is_none(),
+                Op::HomeStore { home, value: _ } => !read[home],
+                Op::ArrayLen { array: _ } => true,
+                Op::Cmp {
+                    op: _,
+                    ty: _,
+                    lhs: _,
+                    rhs: _,
+                } => true,
+                Op::StrEq {
+                    lhs: _,
+                    rhs: _,
+                    ne: _,
+                    strings: _,
+                } => true,
+                Op::Call {
+                    hi: _,
+                    more: _,
+                    target,
+                    args: _,
+                } => !world.takers.contains(target),
+                default => part_of(i.op, names) >= 0,
+            };
+            if !fine {
+                for v in reads(i.op) {
+                    if walk[v] >= 0 {
+                        bad[walk[v]] = true;
+                    }
+                }
+            }
+        }
+        // What is taken out of it here has no name of the walk.
+        if let Term::JumpIfMatch {
+            scrutinee: _,
+            tag: _,
+            payloads: _,
+            taken: _,
+            not_taken: _,
+        } = b.end() {
+            continue;
+        }
+        let back = given_back(b.end());
+        for v in b.end().uses() {
+            if walk[v] >= 0 {
+                if v == back && f.ty(v) == Ty::HeapRef {
+                    returned.insert(walk[v], true);
+                } else {
+                    bad[walk[v]] = true;
+                }
+            }
+        }
+    }
+    for p in f.params {
+        // One with two owners that gets written to has to have its mark.
+        let both = marked.contains(p) && returned.contains(p);
+        if walk[p] == p && !bad[p] && (both || !even(f, walk, p)) {
+            bad[p] = true;
+        }
+    }
+    return bad;
+}
+
+/// The one value that a function which ends with `t` gives back, or -1.
+fn given_back(Term t) -> int {
+    if let Term::Return { lo, hi, more } = t {
+        if hi.is_none() && more.len() == 0 {
+            return lo.unwrap_or(-1);
+        }
+    }
+    return -1;
+}
+
+/// Whether what the function counts up of walk `w` it counts down again before it returns, but for
+/// what it gives back, and never before.
+fn even(Func f, Vec<int> walk, int w) -> bool {
+    let at = filled(f.blocks.len(), -1);
+    at[f.entry] = 0;
+    let work: Vec<int> = [f.entry];
+    while work.len() > 0 {
+        let b = work[work.len() - 1];
+        work.pop();
+        let n = at[b];
+        for i in f.blocks[b].insts {
+            match i.op {
+                Op::RcInc { src, guard: _ } => {
+                    if walk[src] == w {
+                        n += 1;
+                    }
+                },
+                Op::RcDec { src, guard: _ } => {
+                    if walk[src] == w {
+                        n -= 1;
+                    }
+                },
+                default => {},
+            }
+            if n < 0 {
+                return false;
+            }
+        }
+        if let Term::Return { lo: _, hi: _, more: _ } = f.blocks[b].end() {
+            let v = given_back(f.blocks[b].end());
+            let owed = if v >= 0 && walk[v] == w {
+                1
+            } else {
+                0
+            };
+            if n != owed {
+                return false;
+            }
+        }
+        for t in f.blocks[b].targets() {
+            if at[t] < 0 {
+                at[t] = n;
+                work.push(t);
+            } else if at[t] != n {
+                return false;
+            }
+        }
+    }
+    return true;
+}
